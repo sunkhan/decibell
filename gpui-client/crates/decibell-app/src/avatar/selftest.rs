@@ -23,16 +23,30 @@ const MARK: &str = "AVATAR-MARK";
 /// Stored 400 × 200 (red left, blue right) with EXIF Orientation 6 written by exiv2.
 const ORIENTATION_6_JPEG: &[u8] = include_bytes!("../../assets/orientation-6.jpg");
 
+/// `avatar-file-chooser`: the picture buttons through a fake FileChooser portal.
+#[path = "chooser.rs"]
+mod chooser;
+
 pub fn selftests() -> Vec<SelfTest> {
-    vec![SelfTest {
-        name: "avatar-editor",
-        about: "throwaway account: Settings → Account → a dropped PNG, then a real Orientation=6 JPEG (saved upright) through the picture editor; a second client sees each new version; Remove",
-        run: |cx| Box::pin(parent(cx)),
-    }]
+    vec![
+        SelfTest {
+            name: "avatar-editor",
+            about: "throwaway account: Settings → Account → a dropped PNG, then a real Orientation=6 JPEG (saved upright) through the picture editor; a second client sees each new version; Remove",
+            run: |cx| Box::pin(parent(cx)),
+        },
+        SelfTest {
+            name: "avatar-file-chooser",
+            about: "throwaway account on a private bus with a fake FileChooser portal: Add a picture (cancelled: nothing), Add a picture (a PNG: the editor, Save, a new version), Change picture (another); the dialog asked for one file with the Images filter current",
+            run: |cx| Box::pin(chooser::parent(cx)),
+        },
+    ]
 }
 
 pub fn checks() -> Vec<SelfTest> {
-    vec![SelfTest { name: "avatar-editor", about: "(in the app) the avatar editor's flow", run: |cx| Box::pin(check(cx)) }]
+    vec![
+        SelfTest { name: "avatar-editor", about: "(in the app) the avatar editor's flow", run: |cx| Box::pin(check(cx)) },
+        SelfTest { name: "avatar-file-chooser", about: "(in the app) the picture buttons through the portal", run: |cx| Box::pin(chooser::check(cx)) },
+    ]
 }
 
 struct Stack {
