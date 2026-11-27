@@ -467,6 +467,7 @@ impl Render for FocusView {
         let owner_name = user_name(uid, &info.owner_name, cx);
         let shown_name = display_name(server, uid, &owner_name, cx);
         let label: SharedString = if own { "Your screen".into() } else { format!("{shown_name}'s screen").into() };
+        decibell_shell::probes::text("focus-label", &label);
         let state = StreamStates::global(cx).read(cx).get(uid);
         let (has_picture, stalled) = (state.picture.is_some(), state.stalled);
         let encoder = own.then(|| model.live.voice.own_stream.read(cx).live().map(|l| l.encoder.clone())).flatten();

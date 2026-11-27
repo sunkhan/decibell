@@ -327,6 +327,7 @@ impl Render for MiniPlayer {
             &SharedString::default(),
             cx,
         );
+        decibell_shell::probes::text("mini-name", &name);
         let state = crate::video_events::StreamStates::global(cx).read(cx).get(uid);
         let (has_picture, stalled) = (state.picture.is_some(), state.stalled);
         let theme = cx.theme();

@@ -120,6 +120,10 @@ impl Render for ParticipantTile {
         let speaking = model.live.voice.speaking.read(cx).is_speaking(d.uid);
         let username = user_name(d.uid, &d.name, cx);
         let shown = display_name(d.server, d.uid, &username, cx);
+        if decibell_shell::probes::enabled() {
+            // The name as drawn (the people self-tests: a nickname reaching a tile on screen).
+            decibell_shell::probes::text(format!("voice-tile-name:{}", d.uid), &shown);
+        }
         let theme = cx.theme();
         let height = crate::layout::tile_height(d.width);
         let icon = if d.mini { 11. } else { 14. };
@@ -384,6 +388,9 @@ impl Render for StreamTile {
         let owner_name = user_name(owner, &d.info.owner_name, cx);
         let shown = display_name(d.server, owner, &owner_name, cx);
         let label: SharedString = if d.own { "Your screen".into() } else { format!("{shown}'s screen").into() };
+        if decibell_shell::probes::enabled() {
+            decibell_shell::probes::text(format!("stream-tile-label:{owner}"), &label);
+        }
         let thumbnail = (!d.call).then(|| model.live.voice.thumbnails.read(cx).get(owner).map(|t| t.image.clone())).flatten();
         let state = StreamStates::global(cx).read(cx).get(owner);
         let (has_picture, stalled) = (state.picture.is_some(), state.stalled);

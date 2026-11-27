@@ -436,7 +436,7 @@ async fn set_nickname_in_tab(cx: &TestCx, members: &Entity<crate::server::member
 
 async fn check_nickname_own(cx: TestCx) -> Result<()> {
     signed_in(&cx).await?;
-    let (_, tab) = open_settings(&cx, TabId::Members).await?;
+    let (window, tab) = open_settings(&cx, TabId::Members).await?;
     let Tab::Members(members) = tab else { bail!("not the Members tab") };
     let me = search_in_tab(&cx, &members, "alice").await?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
@@ -448,6 +448,35 @@ async fn check_nickname_own(cx: TestCx) -> Result<()> {
     cx.log(format_args!("alice set her own nickname {nickname:?} from her row: on the record after {} ms, the field closed", t.as_millis()));
     set_nickname_in_tab(&cx, &members, &me, &original).await?;
     cx.log(format_args!("and put it back to {original:?}"));
+    // The Audit Log open, her entries on screen: a nickname of hers arriving reshapes them.
+    let (_, tab) = show(&cx, &window, TabId::Audit).await?;
+    let Tab::Audit(audit) = tab else { bail!("not the Audit Log") };
+    let shown = move |audit: &Entity<crate::server::audit::AuditLogTab>, cx: &App| audit.read(cx).shown_member(me.uid).map(|s| s.to_string());
+    // Her name as the log shows it now: her nickname, or the account name without one.
+    let plain = if original.is_empty() { "alice".to_string() } else { original.clone() };
+    {
+        let (audit, plain) = (audit.clone(), plain.clone());
+        wait_for(&cx, Duration::from_secs(15), "her entries in the log", move |cx| shown(&audit, cx).as_deref() == Some(plain.as_str())).await?;
+    }
+    let logged = format!("alice log {}", tag());
+    let result = async {
+        for (value, want) in [(logged.as_str(), logged.as_str()), (original.as_str(), plain.as_str())] {
+            let request = Request::SetNickname { server: daily_gaming(), username: "alice".into(), uid: me.uid, nickname: value.to_string() };
+            cx.update(move |_, cx| requests::send(request, cx, |_, _| {}))?;
+            let (audit, want_owned) = (audit.clone(), want.to_string());
+            let t = wait_for(&cx, Duration::from_secs(10), "the log's sentences to name her so", move |cx| shown(&audit, cx).as_deref() == Some(want_owned.as_str())).await?;
+            cx.log(format_args!("her nickname {value:?} while the Audit Log shows her entries: they name her {want:?}, {} ms", t.as_millis()));
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    if result.is_err() {
+        // Leave the stack as found.
+        let request = Request::SetNickname { server: daily_gaming(), username: "alice".into(), uid: me.uid, nickname: original.clone() };
+        let _ = cx.update(move |_, cx| requests::send(request, cx, |_, _| {}));
+        cx.sleep(Duration::from_secs(1)).await;
+    }
+    result?;
     // Rustaceans: @everyone has no Change Nickname, and alice holds nothing that grants it.
     let rust = ServerId::from_central(2);
     wait_for(&cx, Duration::from_secs(30), "Rustaceans' roster", move |cx| model(cx).community(rust, cx).is_some_and(|c| c.roster.read(cx).member(1).is_some())).await?;

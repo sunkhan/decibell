@@ -786,6 +786,12 @@ impl AuditLogTab {
         }
     }
 
+    /// The name the shaped sentences give `uid` (the self-tests: a nickname reaching the log).
+    #[cfg(feature = "fixtures")]
+    pub(crate) fn shown_member(&self, uid: i64) -> Option<SharedString> {
+        self.named.borrow().get(&uid).map(|(_, shown)| shown.clone())
+    }
+
     #[cfg(feature = "fixtures")]
     /// Focus the search box (the self-tests type into it).
     pub(crate) fn focus_search(&self, window: &mut Window, cx: &mut App) {

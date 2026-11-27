@@ -34,7 +34,8 @@ pub(super) fn selftests() -> Vec<SelfTest> {
         SelfTest { name: "people-status", about: "throwaway accounts in Daily Gaming: each status from the menu as a watcher sees it, Invisible offline in the roster and not callable; the custom status cap, counter, edit, clear, hidden while invisible, a 60 s clear-after", run: |cx| Box::pin(parent(cx, "people-status")) },
         SelfTest { name: "people-interest", about: "throwaway accounts in Daily Gaming: a member row drawn is watched, the member's status change redraws its dot, scrolled away it is released", run: |cx| Box::pin(parent(cx, "people-interest")) },
         SelfTest { name: "people-profile", about: "throwaway accounts: the popout's avatar opens the profile screen, its friend actions, the Privacy tab encrypted (safety number drawn and copied), a value selected and copied", run: |cx| Box::pin(parent(cx, "people-profile")) },
-        SelfTest { name: "people-popout-stream", about: "as perf3 on a null sink: perf4 streams in Lounge; perf4's popout shows the live section (Live in #Lounge); its click joins Lounge and watches the stream large", run: |cx| Box::pin(popout_stream_parent(cx)) },
+        SelfTest { name: "people-popout-stream", about: "as perf3 on a null sink: perf4 streams in Lounge; perf4's popout shows the live section (Live in #Lounge, the poster polled there); the stream moves to Squad and the section and poster follow; its click joins Squad and watches the stream large", run: |cx| Box::pin(popout_stream_parent(cx)) },
+        SelfTest { name: "people-voice-nickname", about: "as perf3 on a null sink, in Lounge with perf4 streaming: perf4's nickname set and cleared reaches its tile, its stream tile, the focused stream's label and the mini-player", run: |cx| Box::pin(voice_parent(cx, "people-voice-nickname")) },
     ]
 }
 
@@ -45,6 +46,7 @@ pub(super) fn checks() -> Vec<SelfTest> {
         SelfTest { name: "home-people-interest", about: "(in the app) people-interest as A", run: |cx| Box::pin(check_interest(cx)) },
         SelfTest { name: "home-people-profile", about: "(in the app) people-profile as A", run: |cx| Box::pin(check_profile(cx)) },
         SelfTest { name: "home-people-popout-stream", about: "(in the app) people-popout-stream as perf3", run: |cx| Box::pin(check_popout_stream(cx)) },
+        SelfTest { name: "home-people-voice-nickname", about: "(in the app) people-voice-nickname as perf3", run: |cx| Box::pin(check_voice_nickname(cx)) },
     ]
 }
 
@@ -564,12 +566,16 @@ fn profile_open_for(uid: Uid, cx: &App) -> bool {
 async fn check_profile(cx: TestCx) -> Result<()> {
     let s = session(&cx).await?;
     let b_name = s.actor.peer.clone();
+    let renamed = format!("{b_name}r");
     let a = format!("#{}", s.me);
     let b_steps = steps(&[
         "e2ee-ready", PASSPHRASE, "wait", "e2ee", "ready", "print", "b-keys",
         "friends", "wait", "friend", &a, "pending_incoming", "print", "b-asked",
         "wait-file", &s.cue_path("b-accept"), "friend-accept", &a, "print", "b-accepted",
         "wait", "friend", &a, "none", "print", "b-removed",
+        // A rename (Settings → Account's), and back (central allows two a day).
+        "wait-file", &s.cue_path("b-rename"), "rename", &renamed, &s.actor.password, "print", "b-renamed",
+        "wait-file", &s.cue_path("b-rename-back"), "rename", &b_name, &s.actor.password, "print", "b-renamed-back",
         "wait-file", &s.cue_path("done"), "logout", "wait", "logged-out",
     ]);
     let (mut b, peer, _b_profile) = s.participant(&cx, "b", &b_name, b_steps).await?;
@@ -668,6 +674,22 @@ async fn check_profile(cx: TestCx) -> Result<()> {
     drop(clipboard);
     cx.keystroke("escape")?;
     wait_for(&cx, Duration::from_secs(5), "the screen to close", |cx| !model(cx).overlays.read(cx).is_open(modal::USER_PROFILE)).await?;
+
+    // The popout open on B while B renames: the quick DM's placeholder follows, there and back.
+    cx.update(move |_, cx| decibell_common::open_profile_at(peer, point(px(500.), px(160.)), None, cx))?;
+    let placeholder = |cx: &App| crate::hooks::shown::<ProfilePopup>(cx).map(|p| p.read(cx).placeholder_name().to_string());
+    {
+        let name = b_name.clone();
+        wait_for(&cx, Duration::from_secs(5), "the popout on B", move |cx| placeholder(cx).as_deref() == Some(name.as_str())).await?;
+    }
+    for (cue, mark, name) in [("b-rename", "b-renamed", renamed.clone()), ("b-rename-back", "b-renamed-back", b_name.clone())] {
+        s.cue(cue)?;
+        b.mark(&cx, mark).await?;
+        let want = name.clone();
+        let t = wait_for(&cx, Duration::from_secs(10), "the placeholder to follow the rename", move |cx| placeholder(cx).as_deref() == Some(want.as_str())).await?;
+        cx.log(format_args!("B renamed to {name:?} while its popout was open: \"Message @{name}\", {} ms after B's answer", t.as_millis()));
+    }
+    cx.keystroke("escape")?;
     s.cue("done")?;
     sign_out(&cx).await
 }
@@ -708,6 +730,12 @@ fn stack_uid(name: &str) -> Result<Uid> {
 /// The app as perf3, its sound on a null sink this parent owns (unloaded after the child has gone:
 /// nothing is heard and the real microphone stays closed, as in the voice tests).
 async fn popout_stream_parent(cx: TestCx) -> Result<()> {
+    voice_parent(cx, "people-popout-stream").await
+}
+
+/// The app as perf3 (`check`), its sound on a null sink this parent owns. After the child, perf4's
+/// nickname in Daily Gaming is cleared whatever happened (a test sets one).
+async fn voice_parent(cx: TestCx, check: &'static str) -> Result<()> {
     let Some(stack) = stack()? else {
         cx.log("SKIP: the local stack is down (tools/dev/local-stack.sh up)");
         return Ok(());
@@ -723,13 +751,23 @@ async fn popout_stream_parent(cx: TestCx) -> Result<()> {
             return Ok(());
         }
     };
-    let profile = TempDir::new("people-popout-stream")?;
-    let child = spawn("home-people-popout-stream", "perf3", Some(STREAM_VIEWER), &stack, &profile.0, &[(SINK_ENV, sink.name().to_string())]);
+    let profile = TempDir::new(check)?;
+    let child = spawn(&format!("home-{check}"), "perf3", Some(STREAM_VIEWER), &stack, &profile.0, &[(SINK_ENV, sink.name().to_string())]);
     let result = match child {
         Ok(child) => finish(&cx, vec![child]).await,
         Err(e) => Err(e),
     };
     let unloaded = sink.unload();
+    if check == "people-voice-nickname" {
+        // Leave the stack as found: perf4 without a nickname, even after a failure.
+        let dir = TempDir::new("people-voice-nickname-cleanup")?;
+        let dg = "Daily Gaming";
+        let mut client = Headless::start("cleanup", &dir.0, &stack.central, steps(&["login", STREAMER, "wait", "connected", dg, "nickname", dg, "-", "print", "cleared", "logout", "wait", "logged-out"]))?;
+        match client.mark(&cx, "cleared").await {
+            Ok(()) => cx.log("perf4's nickname in Daily Gaming cleared (whatever the test left)"),
+            Err(e) => cx.log(format_args!("clearing perf4's nickname failed: {e:#}")),
+        }
+    }
     match result? {
         Outcome::Passed => {
             unloaded?;
@@ -742,14 +780,13 @@ async fn popout_stream_parent(cx: TestCx) -> Result<()> {
     }
 }
 
-async fn check_popout_stream(cx: TestCx) -> Result<()> {
-    use decibell_model::live::voice::session::VoiceE2eePhase;
+/// Signed in as perf3 with Daily Gaming connected, the keys unlocked (MLS voice needs them), the
+/// devices on the parent's null sink, muted and deafened. The sink's name.
+async fn voice_ready(cx: &TestCx) -> Result<String> {
     let sink = std::env::var(SINK_ENV).context("no null sink")?;
-    let file = stream_file().context("the recording")?;
-    let central = std::env::var("DECIBELL_CENTRAL").context("DECIBELL_CENTRAL")?;
-    signed_in(&cx).await?;
+    signed_in(cx).await?;
     cx.update(|_, cx| decibell_harness::focus::hold_window_focus(Some(true), cx))?;
-    connected(&cx, daily_gaming()).await?;
+    connected(cx, daily_gaming()).await?;
     // The keys (MLS voice needs them), then the devices on the sink, muted and deafened.
     let started = Instant::now();
     loop {
@@ -771,7 +808,7 @@ async fn check_popout_stream(cx: TestCx) -> Result<()> {
         ensure!(started.elapsed() < Duration::from_secs(30), "the E2EE keys never became ready ({status:?})");
         cx.sleep(Duration::from_millis(100)).await;
     }
-    wait_for(&cx, Duration::from_secs(10), "the passphrase dialog to close", |cx| model(cx).live.e2ee.read(cx).passphrase.is_none()).await?;
+    wait_for(cx, Duration::from_secs(10), "the passphrase dialog to close", |cx| model(cx).live.e2ee.read(cx).passphrase.is_none()).await?;
     cx.sleep(Duration::from_millis(400)).await;
     {
         let sink = sink.clone();
@@ -782,15 +819,51 @@ async fn check_popout_stream(cx: TestCx) -> Result<()> {
             actions::voice::set_deafen(true, cx);
         })?;
     }
+    Ok(sink)
+}
+
+/// In `channel` of Daily Gaming with MLS ready.
+fn in_channel(channel: &str, cx: &App) -> bool {
+    use decibell_model::live::voice::session::VoiceE2eePhase;
+    let m = model(cx);
+    let s = m.live.voice.session.read(cx);
+    s.connected().is_some_and(|(server, id)| {
+        server == daily_gaming() && m.community(server, cx).is_some_and(|c| c.channels.read(cx).get(&id).is_some_and(|ch| &*ch.name == channel))
+    }) && s.e2ee.as_ref().is_some_and(|e| e.phase == VoiceE2eePhase::Ready)
+}
+
+/// The session's device streams (they open a moment after it starts) all on the sink and its monitor.
+async fn streams_on_sink(cx: &TestCx, sink: &str) -> Result<()> {
+    let started = Instant::now();
+    let streams = loop {
+        let streams = decibell_harness::test_audio::ensure_only_on(sink).context("the session's devices")?;
+        if !streams.sinks.is_empty() && !streams.sources.is_empty() {
+            break streams;
+        }
+        ensure!(started.elapsed() < Duration::from_secs(10), "the session's streams never opened: {streams:?}");
+        cx.sleep(Duration::from_millis(200)).await;
+    };
+    cx.log(format_args!("the session's streams are on the null sink and its monitor: {streams:?}"));
+    Ok(())
+}
+
+async fn check_popout_stream(cx: TestCx) -> Result<()> {
+    let file = stream_file().context("the recording")?;
+    let central = std::env::var("DECIBELL_CENTRAL").context("DECIBELL_CENTRAL")?;
+    let sink = voice_ready(&cx).await?;
 
     // perf4 streams the recording in Lounge.
     let streamer = stack_uid(STREAMER)?;
     let streamer_profile = TempDir::new("people-streamer")?;
     let stop = streamer_profile.0.join("stop");
+    let moved = streamer_profile.0.join("move");
     let dg = "Daily Gaming";
+    let recording = file.display().to_string();
     let steps = steps(&[
         "login", STREAMER, "wait", "connected", dg, "open-server", dg, "e2ee-ready", VOICE_PASSPHRASE, "mute", "deafen",
-        "voice-join", "Lounge", "wait", "mls", "ready", "stream-file", &file.display().to_string(), "print", "streaming",
+        "voice-join", "Lounge", "wait", "mls", "ready", "stream-file", &recording, "print", "streaming",
+        // The stream moves: stopped in Lounge, started again in Squad.
+        "wait-file", &moved.display().to_string(), "stream-stop", "voice-join", "Squad", "wait", "mls", "ready", "stream-file", &recording, "print", "moved",
         "wait-file", &stop.display().to_string(), "stream-stop", "voice-leave", "logout", "wait", "logged-out",
     ]);
     let mut peer = Headless::start("streamer", &streamer_profile.0, &central, steps)?;
@@ -808,36 +881,121 @@ async fn check_popout_stream(cx: TestCx) -> Result<()> {
     cx.log(format_args!("the popout's live section: {drawn:?}"));
     ensure!(drawn.first().is_some_and(|c| c == "#Lounge"), "the section names {drawn:?}, not #Lounge");
     ensure!(drawn.get(1).is_some_and(|t| t == "Watch stream"), "the preview isn't watchable here: {drawn:?}");
+    let polled = crate::hooks::drawn("profile-popup-polled");
+    ensure!(polled == ["voice-lounge"], "the poster is polled from {polled:?}, not Lounge");
+
+    // The stream moves to Squad while the popout is open: the section and the poster follow.
+    std::fs::write(&moved, b"")?;
+    peer.mark(&cx, "moved").await?;
+    let t = wait_for(&cx, Duration::from_secs(20), "the section to follow the stream to Squad", |_| {
+        crate::hooks::drawn("profile-popup-stream").first().is_some_and(|c| c == "#Squad") && crate::hooks::drawn("profile-popup-polled") == ["voice-lounge-2"]
+    })
+    .await?;
+    cx.log(format_args!("the stream moved to Squad: the popout's section names #Squad and polls its poster there, {} ms after the move", t.as_millis()));
     quiet(&cx).await?;
 
-    // Its click: join Lounge, watch perf4 large.
+    // Its click: join the stream's channel (Squad now), watch perf4 large.
     click_probe(&cx, "popup-stream").await?;
-    let t = wait_for(&cx, Duration::from_secs(30), "Lounge joined and the stream focused", move |cx| {
+    let t = wait_for(&cx, Duration::from_secs(30), "Squad joined and the stream focused", move |cx| {
         let m = model(cx);
-        let s = m.live.voice.session.read(cx);
-        let joined = s.connected().is_some_and(|(server, channel)| server == daily_gaming() && m.community(server, cx).is_some_and(|c| c.channels.read(cx).get(&channel).is_some_and(|ch| &*ch.name == "Lounge")))
-            && s.e2ee.as_ref().is_some_and(|e| e.phase == VoiceE2eePhase::Ready);
-        joined && m.live.voice.watching.read(cx).focused == Some(streamer) && m.nav.read(cx).active_view == ActiveView::Voice
+        in_channel("Squad", cx) && m.live.voice.watching.read(cx).focused == Some(streamer) && m.nav.read(cx).active_view == ActiveView::Voice
     })
     .await?;
     let closed = cx.update(|_, cx| model(cx).overlays.read(cx).profile_popup.is_none())?;
-    cx.log(format_args!("the click joined Lounge (MLS ready) and focused perf4's stream {} ms later; the popout closed: {closed}", t.as_millis()));
+    cx.log(format_args!("the click joined Squad (MLS ready) and focused perf4's stream {} ms later; the popout closed: {closed}", t.as_millis()));
     ensure!(closed, "the popout stayed open");
-    // The session's device streams open a moment after it starts: all on the sink and its monitor.
-    let started = Instant::now();
-    let streams = loop {
-        let streams = decibell_harness::test_audio::ensure_only_on(&sink).context("the session's devices")?;
-        if !streams.sinks.is_empty() && !streams.sources.is_empty() {
-            break streams;
-        }
-        ensure!(started.elapsed() < Duration::from_secs(10), "the session's streams never opened: {streams:?}");
-        cx.sleep(Duration::from_millis(200)).await;
-    };
-    cx.log(format_args!("the session's streams are on the null sink and its monitor: {streams:?}"));
+    streams_on_sink(&cx, &sink).await?;
+
+    cx.update(|_, cx| actions::voice::leave_voice_channel(cx))?;
+    wait_for(&cx, Duration::from_secs(15), "leaving the channel", |cx| model(cx).live.voice.session.read(cx).connected().is_none()).await?;
+    std::fs::write(&stop, b"")?;
+    peer.line(&cx, "DONE", Duration::from_secs(60)).await.ok();
+    sign_out(&cx).await
+}
+
+// ── people-voice-nickname (2.8: names in the voice view) ────────────────────────────────────────
+
+/// What a voice view drew under a text probe.
+fn drawn(key: &str) -> Option<String> {
+    probes::text_of(key).map(|t| t.to_string())
+}
+
+async fn check_voice_nickname(cx: TestCx) -> Result<()> {
+    let file = stream_file().context("the recording")?;
+    let central = std::env::var("DECIBELL_CENTRAL").context("DECIBELL_CENTRAL")?;
+    let sink = voice_ready(&cx).await?;
+    let streamer = stack_uid(STREAMER)?;
+    let profile = TempDir::new("people-voice-nickname-streamer")?;
+    let cue = |name: &str| profile.0.join(name).display().to_string();
+    let nickname = format!("perf4 nick {}", std::process::id());
+    let dg = "Daily Gaming";
+    let peer_steps = steps(&[
+        "login", STREAMER, "wait", "connected", dg, "open-server", dg, "e2ee-ready", VOICE_PASSPHRASE, "mute", "deafen",
+        "voice-join", "Lounge", "wait", "mls", "ready", "stream-file", &file.display().to_string(), "print", "streaming",
+        "wait-file", &cue("nick"), "nickname", dg, &nickname, "print", "nicked",
+        "wait-file", &cue("unnick"), "nickname", dg, "-", "print", "unnicked",
+        "wait-file", &cue("stop"), "stream-stop", "voice-leave", "logout", "wait", "logged-out",
+    ]);
+    let mut peer = Headless::start("streamer", &profile.0, &central, peer_steps)?;
+    peer.line(&cx, "STREAMING", Duration::from_secs(90)).await?;
+
+    // Into Lounge, on the voice view: perf4's tile and its stream tile.
+    let lounge = cx.update(|_, cx| {
+        model(cx).community(daily_gaming(), cx).and_then(|c| c.channels.read(cx).list().iter().find(|ch| &*ch.name == "Lounge").map(|ch| ch.id.clone()))
+    })?;
+    let lounge = lounge.context("no Lounge in Daily Gaming")?;
+    cx.update(move |_, cx| {
+        actions::servers::open_server(daily_gaming(), cx);
+        model(cx).nav.update(cx, |nav, cx| nav.set_active_view(ActiveView::Voice, cx));
+        actions::voice::join_voice_channel(daily_gaming(), lounge, cx).detach();
+    })?;
+    wait_for(&cx, Duration::from_secs(30), "Lounge joined (MLS ready)", |cx| in_channel("Lounge", cx)).await?;
+    streams_on_sink(&cx, &sink).await?;
+    let (tile, stream_tile) = (format!("voice-tile-name:{streamer}"), format!("stream-tile-label:{streamer}"));
+    let (t, s) = (tile.clone(), stream_tile.clone());
+    wait_for(&cx, Duration::from_secs(15), "perf4's tiles under the account name", move |_| {
+        drawn(&t).as_deref() == Some("perf4") && drawn(&s).as_deref() == Some("perf4's screen")
+    })
+    .await?;
+    cx.log("in Lounge: perf4's tile reads \"perf4\", its stream tile \"perf4's screen\"");
+
+    // perf4 sets a nickname: both tiles follow.
+    std::fs::write(cue("nick"), b"")?;
+    peer.mark(&cx, "nicked").await?;
+    let (t, s, n) = (tile.clone(), stream_tile.clone(), nickname.clone());
+    let took = wait_for(&cx, Duration::from_secs(10), "the tiles to show the nickname", move |_| {
+        drawn(&t).as_deref() == Some(n.as_str()) && drawn(&s) == Some(format!("{n}'s screen"))
+    })
+    .await?;
+    cx.log(format_args!("perf4 set the nickname {nickname:?}: its tile and stream tile follow, {} ms", took.as_millis()));
+
+    // The stream focused: its label; then the mini-player (the voice view left while watching).
+    cx.update(move |_, cx| actions::voice::focus_stream(streamer, cx))?;
+    let n = nickname.clone();
+    wait_for(&cx, Duration::from_secs(15), "the focused stream's label", move |_| drawn("focus-label") == Some(format!("{n}'s screen"))).await?;
+    cx.log("the focused stream's label names the nickname");
+    cx.update(|_, cx| actions::servers::go_home(cx))?;
+    let n = nickname.clone();
+    wait_for(&cx, Duration::from_secs(15), "the mini-player", move |_| drawn("mini-name").as_deref() == Some(n.as_str())).await?;
+    cx.log("left for Home while watching: the mini-player names the nickname");
+
+    // Cleared while the mini-player shows: it follows; back on the voice view, the tiles too.
+    std::fs::write(cue("unnick"), b"")?;
+    peer.mark(&cx, "unnicked").await?;
+    wait_for(&cx, Duration::from_secs(10), "the mini-player back to the account name", |_| drawn("mini-name").as_deref() == Some("perf4")).await?;
+    cx.update(|_, cx| {
+        actions::servers::open_server(daily_gaming(), cx);
+        model(cx).nav.update(cx, |nav, cx| nav.set_active_view(ActiveView::Voice, cx));
+        let watching = model(cx).live.voice.watching.clone();
+        watching.update(cx, |w, cx| w.set_focused(None, cx));
+    })?;
+    let t = tile.clone();
+    wait_for(&cx, Duration::from_secs(10), "the tile back to the account name", move |_| drawn(&t).as_deref() == Some("perf4")).await?;
+    cx.log("cleared: the mini-player and the tile read \"perf4\" again");
 
     cx.update(|_, cx| actions::voice::leave_voice_channel(cx))?;
     wait_for(&cx, Duration::from_secs(15), "leaving Lounge", |cx| model(cx).live.voice.session.read(cx).connected().is_none()).await?;
-    std::fs::write(&stop, b"")?;
+    std::fs::write(cue("stop"), b"")?;
     peer.line(&cx, "DONE", Duration::from_secs(60)).await.ok();
     sign_out(&cx).await
 }

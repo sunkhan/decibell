@@ -791,66 +791,78 @@ async fn check_user_menu(cx: TestCx) -> Result<()> {
 /// Her own nickname set from the menu's dialog reaches the rows already drawn: her messages'
 /// headers and the quoted lines of replies to her (`useDisplayName` re-renders both), then back.
 async fn own_nickname_in_rows(cx: &TestCx, me: Uid) -> Result<()> {
+    // Her own message and her reply to it, posted in #off-topic (the channel tests post in): a
+    // header naming her and a quoted line naming her, both laid out at the list's end.
     let server = daily_gaming();
-    cx.update(|_, cx| {
-        actions::servers::open_server(daily_gaming(), cx);
-        model(cx).nav.update(cx, |nav, cx| nav.set_active_channel(Some("general".into()), cx))
+    let channel = "off-topic";
+    cx.update(move |_, cx| {
+        actions::servers::open_server(server, cx);
+        model(cx).nav.update(cx, |nav, cx| nav.set_active_channel(Some(channel.into()), cx))
     })?;
-    wait_for(cx, Duration::from_secs(15), "#general's rows", |cx| decibell_chat::shown_list(cx).is_some_and(|l| !l.read(cx).visible_ids().is_empty())).await?;
-    quiet(cx).await?;
-    // The rows laid out now that name her: as the sender (a header) and as the quoted author.
-    let rows = move |cx: &mut App| -> (Vec<i64>, Vec<i64>) {
-        let Some(list) = decibell_chat::shown_list(cx) else { return Default::default() };
-        let list = list.read(cx);
-        let mut sent = Vec::new();
-        let mut quoted = Vec::new();
-        for id in list.row_ids() {
-            let Some((message, facts)) = list.row(id) else { continue };
-            if list.shown_names(id).is_none() {
-                continue;
-            }
-            if message.sender_uid == me && !facts.grouped {
-                sent.push(id);
-            }
-            if message.reply.as_ref().is_some_and(|r| r.sender_uid == me) && !facts.grouped {
-                quoted.push(id);
-            }
+    wait_for(cx, Duration::from_secs(15), "#off-topic's newest page", move |cx| {
+        model(cx).chat.channels.read(cx).get(server, channel).is_some_and(|s| s.read(cx).fetched) && decibell_chat::shown_list(cx).is_some()
+    })
+    .await?;
+    let run = std::process::id();
+    let (anchor_text, reply_text) = (format!("nickname rows anchor {run}"), format!("nickname rows reply {run}"));
+    let echoed = |text: String| {
+        move |cx: &mut App| -> Option<i64> {
+            let slice = model(cx).chat.channels.read(cx).get(server, channel).cloned()?;
+            let id = slice.read(cx).rows().iter().find(|m| m.id > 0 && *m.content == *text).map(|m| m.id);
+            id
         }
-        (sent, quoted)
     };
-    let (sent, quoted) = cx.update(move |_, cx| rows(cx))?;
-    if sent.is_empty() && quoted.is_empty() {
-        cx.log("no row naming her is laid out in #general: the rows' nickname isn't checked");
-    } else {
-        nickname_reaches_rows(cx, me, sent, quoted).await?;
-    }
-    // A quoted line's author with no nickname (the owner may set anyone's): the line follows too.
-    let quoted_author = cx.update(move |_, cx| {
-        let list = decibell_chat::shown_list(cx)?;
-        let list = list.read(cx);
-        let community = model(cx).community(server, cx)?;
-        let roster = community.roster.read(cx);
-        list.row_ids().into_iter().find_map(|id| {
-            let (message, facts) = list.row(id)?;
-            let uid = message.reply.as_ref()?.sender_uid;
-            let empty = roster.member(uid).is_some_and(|m| m.nickname.is_empty() && !m.is_owner);
-            (uid > 0 && uid != me && !facts.grouped && empty && list.shown_names(id).is_some_and(|(_, r)| r.is_some())).then_some(uid)
-        })
-    })?;
-    match quoted_author {
-        Some(uid) => {
-            let quoted: Vec<i64> = cx.update(move |_, cx| {
-                let Some(list) = decibell_chat::shown_list(cx) else { return Vec::new() };
-                let list = list.read(cx);
-                list.row_ids()
-                    .into_iter()
-                    .filter(|id| list.row(*id).is_some_and(|(m, f)| !f.grouped && m.reply.as_ref().is_some_and(|r| r.sender_uid == uid)) && list.shown_names(*id).is_some())
-                    .collect()
-            })?;
-            nickname_reaches_rows(cx, uid, Vec::new(), quoted).await?;
+    let mut posted: Vec<i64> = Vec::new();
+    let result = async {
+        {
+            let text = anchor_text.clone();
+            cx.update(move |_, cx| actions::chat::send_message(server, channel.into(), &text, 0, cx))?;
         }
-        None => cx.log("no quoted author without a nickname is laid out in #general: the quoted lines aren't checked"),
+        let find = echoed(anchor_text.clone());
+        wait_for(cx, Duration::from_secs(15), "the anchor's echo", move |cx| find(cx).is_some()).await?;
+        let anchor = cx.update({
+            let find = echoed(anchor_text.clone());
+            move |_, cx| find(cx)
+        })?
+        .context("the anchor")?;
+        posted.push(anchor);
+        {
+            let text = reply_text.clone();
+            cx.update(move |_, cx| actions::chat::send_message(server, channel.into(), &text, anchor, cx))?;
+        }
+        let find = echoed(reply_text.clone());
+        wait_for(cx, Duration::from_secs(15), "the reply's echo", move |cx| find(cx).is_some()).await?;
+        let reply = cx.update({
+            let find = echoed(reply_text.clone());
+            move |_, cx| find(cx)
+        })?
+        .context("the reply")?;
+        posted.push(reply);
+        wait_for(cx, Duration::from_secs(10), "both rows laid out", move |cx| {
+            decibell_chat::shown_list(cx).is_some_and(|l| {
+                let l = l.read(cx);
+                l.shown_names(anchor).is_some() && l.shown_names(reply).is_some_and(|(_, quoted)| quoted.is_some())
+            })
+        })
+        .await?;
+        quiet(cx).await?;
+        cx.log("posted her message and her reply to it in #off-topic: a header and a quoted line name her");
+        nickname_reaches_rows(cx, me, vec![anchor, reply], vec![reply]).await
     }
+    .await;
+    // Delete what was posted, and wait for the server's confirmation, whatever happened.
+    for id in posted.iter().copied() {
+        cx.update(move |_, cx| actions::chat::delete_message(server, channel.into(), id, cx))?;
+    }
+    let ids = posted.clone();
+    let deleted = wait_for(cx, Duration::from_secs(20), "the server to confirm the deletes", move |cx| {
+        let slice = model(cx).chat.channels.read(cx).get(server, channel).cloned();
+        ids.iter().all(|id| slice.as_ref().is_none_or(|s| s.read(cx).find(*id).is_none() && !s.read(cx).is_deleting(*id)))
+    })
+    .await;
+    result?;
+    deleted?;
+    cx.log(format_args!("deleted the {} message(s) posted", posted.len()));
     Ok(())
 }
 
@@ -867,7 +879,20 @@ async fn nickname_reaches_rows(cx: &TestCx, uid: Uid, sent: Vec<i64>, quoted: Ve
         (nick, m.name_of(me, &fallback, cx))
     })?;
     let nickname = format!("rows {}", std::process::id());
-    for (step, value) in [("set", nickname.as_str()), ("revert", original.as_str())] {
+    let result = set_and_check(cx, me, &sent, &quoted, &nickname, &original, &account).await;
+    // Put the nickname back whatever happened (the stack is left as found).
+    let now = cx.update(move |_, cx| model(cx).community(server, cx).and_then(|c| c.roster.read(cx).member(me).map(|m| m.nickname.to_string())))?;
+    if now.as_deref() != Some(original.as_str()) {
+        let args = decibell_core::api::community::SetNicknameArgs { server_id: server.wire(), username: Some(account.to_string()), uid: me, nickname: original.clone() };
+        let _ = decibell_core::api::community::set_nickname(args).await;
+        cx.log(format_args!("put {account}'s nickname back to {original:?} after a failure"));
+    }
+    result
+}
+
+async fn set_and_check(cx: &TestCx, me: Uid, sent: &[i64], quoted: &[i64], nickname: &str, original: &str, account: &SharedString) -> Result<()> {
+    let server = daily_gaming();
+    for (step, value) in [("set", nickname), ("revert", original)] {
         cx.update(move |_, cx| crate::menu::request_dialog(crate::menu::DialogRequest::Nickname { server, uid: me }, cx))?;
         wait_for(cx, Duration::from_secs(5), "the nickname dialog", |cx| crate::hooks::shown::<UserMenu>(cx).is_some_and(|m| m.read(cx).dialog().is_some())).await?;
         quiet(cx).await?;
@@ -876,7 +901,7 @@ async fn nickname_reaches_rows(cx: &TestCx, uid: Uid, sent: Vec<i64>, quoted: Ve
         cx.type_text(value)?;
         cx.keystroke("enter")?;
         let want: SharedString = if value.is_empty() { account.clone() } else { value.to_string().into() };
-        let (s2, q2) = (sent.clone(), quoted.clone());
+        let (s2, q2) = (sent.to_vec(), quoted.to_vec());
         let t = wait_for(cx, Duration::from_secs(10), "the rows to name her so", move |cx| {
             let Some(list) = decibell_chat::shown_list(cx) else { return false };
             let list = list.read(cx);
@@ -886,7 +911,7 @@ async fn nickname_reaches_rows(cx: &TestCx, uid: Uid, sent: Vec<i64>, quoted: Ve
         })
         .await?;
         cx.log(format_args!(
-            "{account}'s nickname {step} to {value:?}: {} header(s) and {} quoted line(s) in #general follow, {} ms",
+            "{account}'s nickname {step} to {value:?}: {} header(s) and {} quoted line(s) drawn follow, {} ms",
             sent.len(),
             quoted.len(),
             t.as_millis()

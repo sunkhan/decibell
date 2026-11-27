@@ -39,6 +39,8 @@ Live steps (voice, people, calls):
   devices                         load the account's device list
   device-sign-out <id | @file>    sign one device out (the id, or a file holding it)
   friends-only <on|off>           Settings → Privacy's friends-only DMs (the account's)
+  nickname <community> <text|->   our own nickname in one of our communities (- clears it)
+  rename <new name> <password>    Settings → Account's rename (central allows two a day)
   join <community>                join a public community of central's directory (as Browse's Join)
   leave <community>               leave one of our communities
   call <user> | answer | decline | hangup
@@ -91,6 +93,8 @@ pub enum LiveStep {
     WatchRoster(String, usize),
     Codecs,
     FriendsOnly(bool),
+    Nickname(String, String),
+    Rename(String, String),
     Join(String),
     Leave(String),
 }
@@ -173,6 +177,8 @@ pub fn parse(arg: &str, it: &mut Args) -> Result<Option<LiveStep>, String> {
             other => return Err(format!("friends-only: on or off, not {other:?}")),
         }),
         "join" => LiveStep::Join(next(arg, it)?),
+        "nickname" => LiveStep::Nickname(next(arg, it)?, next(arg, it)?),
+        "rename" => LiveStep::Rename(next(arg, it)?, next(arg, it)?),
         "leave" => LiveStep::Leave(next(arg, it)?),
         _ => return Ok(None),
     }))
@@ -461,6 +467,24 @@ pub async fn run(step: &LiveStep, model: &Model, timeout: Duration, cx: &mut Asy
         LiveStep::FriendsOnly(on) => {
             let on = *on;
             cx.update(|cx| actions::dm::set_friends_only_dms(on, cx));
+        }
+        LiveStep::Nickname(community, text) => {
+            let (server, uid, name) = cx.update(|cx| {
+                let id = model.servers.read(cx).servers().iter().find(|s| &*s.name == community.as_str()).map(|s| s.id);
+                let id = id.ok_or(format!("nickname: not a member of {community:?}"))?;
+                let auth = model.auth.read(cx);
+                Ok::<_, String>((id, auth.uid, auth.username.clone().unwrap_or_default().to_string()))
+            })?;
+            let nickname = if text == "-" { String::new() } else { text.clone() };
+            let args = decibell_core::api::community::SetNicknameArgs { server_id: server.wire(), username: Some(name), uid, nickname };
+            decibell_core::api::community::set_nickname(args).await.map_err(|e| format!("nickname: {e}"))?;
+        }
+        LiveStep::Rename(new, password) => {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            let (new, password) = (new.clone(), password.clone());
+            cx.update(|cx| actions::auth::rename_account(new, password, cx, move |r, _| drop(tx.send(r))));
+            let name = rx.await.map_err(|_| "rename: no answer".to_string())?.map_err(|e| format!("rename: {}", e.js_string()))?;
+            crate::say(format!("RENAMED {name}"));
         }
         LiveStep::Join(name) => {
             // The directory arrives after the sign-in (`request_server_list`).

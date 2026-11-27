@@ -157,6 +157,11 @@ impl ProfilePopup {
     }
 
     /// The quick DM's placeholder names the person as the popup does now.
+    /// The name in the quick DM's placeholder ("Message @name"), as last set.
+    pub fn placeholder_name(&self) -> &SharedString {
+        &self.placeholder_name
+    }
+
     fn follow_name(&mut self, cx: &mut Context<Self>) {
         let Some(open) = self.open.clone() else { return };
         let name = popup_name(&open, cx);
@@ -186,6 +191,8 @@ impl ProfilePopup {
         if self.polled.is_some() && self.thumbnail.take().is_some() {
             cx.notify();
         }
+        // The self-tests read where the poster is polled from.
+        crate::hooks::record("profile-popup-polled", || at.iter().map(|(_, channel)| channel.to_string()).collect());
         self.polled = at;
         let uid = open.uid;
         self.thumbnail_task = Some(cx.spawn(async move |this, cx| {
