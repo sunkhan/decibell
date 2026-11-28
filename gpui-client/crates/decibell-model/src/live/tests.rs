@@ -909,8 +909,9 @@ fn the_window_title(cx: &mut TestAppContext) {
 fn a_refused_codec_switch_rolls_back_with_a_toast(cx: &mut TestAppContext) {
     let model = signed_in(cx);
     cx.update(|cx| model.live.voice.codecs.update(cx, |c, cx| c.set_toggles(true, true, cx)));
-    cx.update(|cx| crate::actions::voice::set_codec_toggles(false, true, cx));
+    // (Read in the same update: the refusal lands as soon as it ends.)
     let shown = cx.update(|cx| {
+        crate::actions::voice::set_codec_toggles(false, true, cx);
         let c = model.live.voice.codecs.read(cx);
         (c.use_av1, c.use_h265)
     });
