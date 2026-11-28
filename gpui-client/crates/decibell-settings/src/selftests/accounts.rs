@@ -52,6 +52,11 @@ pub fn selftests() -> Vec<SelfTest> {
             about: "throwaway account in a call: Account's Log Out ends the call for the peer, shows the sign-in page and leaves the account's device list",
             run: |cx| Box::pin(with_sink(cx, "settings-log-out")),
         },
+        SelfTest {
+            name: "settings-audio-in-call",
+            about: "throwaway account in a DM call (a headless peer, P2P over loopback, both on a null sink): Settings → Audio meters the call's input (a sound played into the call shows on the tab's meter, no mic test beside it); hung up, it rests at -96",
+            run: |cx| Box::pin(with_sink(cx, "settings-audio-in-call")),
+        },
     ]
 }
 
@@ -62,6 +67,7 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "settings-password-wrong", about: "(in the app) a wrong current password", run: |cx| Box::pin(check_password_wrong(cx)) },
         SelfTest { name: "settings-rename-refusals", about: "(in the app) rename refusals", run: |cx| Box::pin(check_rename_refusals(cx)) },
         SelfTest { name: "settings-log-out", about: "(in the app) Log Out in a call", run: |cx| Box::pin(check_log_out(cx)) },
+        SelfTest { name: "settings-audio-in-call", about: "(in the app) the Audio tab's meter in a call", run: |cx| Box::pin(check_audio_in_call(cx)) },
     ]
 }
 
@@ -498,4 +504,73 @@ async fn check_log_out(cx: TestCx) -> Result<()> {
     cx.log(format_args!("the account's other device lists no device {device} any more"));
     peer.done(&cx).await?;
     Ok(())
+}
+
+// ── settings-audio-in-call ───────────────────────────────────────────────────────────────────
+
+/// The Audio tab in a DM call: a call is a voice session for the tab (`mediaSessionActive`), so
+/// its meter shows the call's input level.
+async fn check_audio_in_call(cx: TestCx) -> Result<()> {
+    use decibell_model::live::Sound;
+    let sink = std::env::var(CUE_SINK_ENV).ok().filter(|s| !s.is_empty()).context("no null sink for the call")?;
+    let monitor = format!("{sink}.monitor");
+    let password = env("DECIBELL_TEST_PASSWORD")?;
+    throwaway_sign_in(&cx, true, &password).await?;
+    let uid = cx.update(|_, cx| model(cx).auth.read(cx).uid)?;
+    // The call's devices: the parent's null sink and its monitor, the raw path (no processing:
+    // the input is the monitor of the call's own output), muted (nothing is sent to the peer).
+    let (s, m) = (sink.clone(), monitor.clone());
+    cx.update(move |_, cx| {
+        actions::voice::set_input_device(Some(m), cx);
+        actions::voice::set_output_device(Some(s), cx);
+        actions::voice::set_aec_enabled(false, cx);
+        actions::voice::set_noise_suppression_level(0, cx);
+        actions::voice::set_agc_enabled(false, cx);
+        actions::voice::set_mute(true, cx);
+    })?;
+    let peer_name = format!("c{}", random_hex(10));
+    let me = format!("#{uid}");
+    let mut peer = Headless::start(
+        "peer",
+        &["register", &peer_name, &password, "login-as", &peer_name, &password, "wait", "logged-in", "audio-devices", &sink, "mute", "deafen",
+          "call", &me, "wait", "call", "active", "print", "active", "wait", "call", "idle", "print", "ended", "logout", "wait", "logged-out"],
+    )?;
+    wait_for(&cx, Duration::from_secs(60), "the incoming call", |cx| model(cx).live.calls.read(cx).status == CallStatus::Incoming).await?;
+    cx.update(|_, cx| actions::calls::accept_call(cx))?;
+    wait_for(&cx, Duration::from_secs(30), "the call to connect", |cx| model(cx).live.calls.read(cx).status == CallStatus::Active).await?;
+    peer.line(&cx, "MARK active", Duration::from_secs(30)).await?;
+    open_on(&cx, TabId::Audio).await?;
+    let tab = audio_tab(&cx)?;
+    wait_for(&cx, Duration::from_secs(5), "the tab to see the call as a voice session", {
+        let tab = tab.clone();
+        move |cx| tab.read(cx).in_session()
+    })
+    .await?;
+    // A session's meter rests at the bar's floor (-60 dB: the session reports no quieter).
+    let t = tab.clone();
+    wait_for(&cx, Duration::from_secs(6), "the meter at rest on a silent input", move |cx| t.read(cx).level() <= -55.).await?;
+    let rest = cx.update(|_, cx| tab.read(cx).level())?;
+    cx.log(format_args!("in a call with {peer_name}, Settings → Audio open: the tab's meter rests at {rest:.1} dB"));
+    cx.update(|_, cx| model(cx).live.cues.update(cx, |c, cx| c.play(Sound::UserJoin, cx)))?;
+    let mut peak = -96f32;
+    let begun = Instant::now();
+    while begun.elapsed() < Duration::from_millis(1500) {
+        peak = peak.max(cx.update(|_, cx| tab.read(cx).level())?);
+        cx.sleep(Duration::from_millis(20)).await;
+    }
+    cx.log(format_args!("user_join in the call: the tab's meter peaked at {peak:.1} dB (the call's level)"));
+    ensure!(peak > -40. && peak > rest + 15., "the Audio tab's meter didn't follow the call's input (peak {peak:.1} dB, rest {rest:.1})");
+    ensure!(!test_audio::has_thread("decibell-mic-test"), "a mic test runs beside the call");
+    cx.update(|_, cx| actions::calls::end_call(None, true, cx))?;
+    peer.line(&cx, "MARK ended", Duration::from_secs(30)).await?;
+    wait_for(&cx, Duration::from_secs(5), "the meter to rest after the call", {
+        let tab = tab.clone();
+        move |cx| !tab.read(cx).in_session() && tab.read(cx).level() <= -95.
+    })
+    .await?;
+    cx.log("hung up: the tab's meter is back at -96 dB");
+    peer.done(&cx).await?;
+    cx.keystroke("escape")?;
+    cx.sleep(Duration::from_millis(500)).await;
+    log_out(&cx).await
 }

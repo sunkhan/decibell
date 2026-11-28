@@ -109,6 +109,12 @@ impl AutoAway {
         self.supported && self.minutes > 0
     }
 
+    /// The threshold configured last (minutes; 0 = never) and whether auto-away runs at all
+    /// (statuses on central and a threshold): self-tests read it after Privacy's select.
+    pub fn configured(&self) -> (u32, bool) {
+        (self.minutes, self.enabled())
+    }
+
     fn threshold(&self) -> Duration {
         Duration::from_secs(u64::from(self.minutes) * 60)
     }

@@ -288,7 +288,8 @@ impl Render for DevicesTab {
                         .bg(theme.color_bg_light)
                         .px_4()
                         .py_3p5()
-                        .child(Label::new("No other devices are signed in.").size(12.).color(theme.color_text_muted)),
+                        .child(Label::new("No other devices are signed in.").size(12.).color(theme.color_text_muted))
+                        .children(decibell_shell::probes::probe("devices-none")),
                 )
             } else {
                 section.child(div().flex().flex_col().gap_2().children(others.iter().map(|d| device_row(d, now, busy, true, cx))))

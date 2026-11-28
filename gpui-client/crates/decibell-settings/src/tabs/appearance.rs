@@ -52,6 +52,12 @@ pub struct AppearanceTab {
 }
 
 impl AppearanceTab {
+    /// The theme card that has the focus (its index in `ThemeId::ALL`), if one has (self-tests:
+    /// the cards are one tab stop).
+    pub fn focused_card(&self, window: &Window) -> Option<usize> {
+        self.cards.iter().position(|f| f.is_focused(window))
+    }
+
     pub fn new(close: CloseLink, _: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = Model::global(cx).clone();
         let mut watch = Watch::new();
@@ -242,6 +248,7 @@ fn scale_slider(
                                 .pad(6., 2.)
                                 .disabled(is_default)
                                 .hide_when_disabled()
+                                .probe(format!("{id}-reset"))
                                 .on_click(move |_, _, cx| reset(cx)),
                         ),
                 ),
@@ -465,6 +472,7 @@ impl Render for AppearanceTab {
                     ],
                     s.time_format,
                 )
+                .probe("appearance-time-format")
                 .on_change(|format: &TimeFormat, _, cx| {
                     let settings = Model::global(cx).settings.clone();
                     let format = *format;

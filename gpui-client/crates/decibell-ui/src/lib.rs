@@ -134,7 +134,16 @@ pub fn open_external(url: &str, cx: &mut gpui::App) {
     cx.open_url(url);
 }
 
+/// The stand-in's call: the URL, the app.
+pub type OpenUrl = std::rc::Rc<dyn Fn(&str, &mut gpui::App)>;
+
 /// What [`open_external`] calls instead of the browser (self-tests: it records the URL).
-pub struct ExternalOpener(pub std::rc::Rc<dyn Fn(&str, &mut gpui::App)>);
+pub struct ExternalOpener(pub OpenUrl);
 
 impl gpui::Global for ExternalOpener {}
+
+/// The theme the first window's first frame was drawn in (the app's root records it as it first
+/// renders): a self-test reads it to tell that a restart opened straight in the saved theme.
+pub struct FirstFrameTheme(pub ThemeId);
+
+impl gpui::Global for FirstFrameTheme {}

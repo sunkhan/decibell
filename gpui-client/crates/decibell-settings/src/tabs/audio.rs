@@ -117,6 +117,16 @@ pub struct AudioTab {
 }
 
 impl AudioTab {
+    /// Whether the tab meters a voice session (a channel or a DM call) rather than a mic test.
+    pub fn in_session(&self) -> bool {
+        self.connected
+    }
+
+    /// Whether the tab draws the stream output's device select (the separate output is on).
+    pub fn stream_output_shown(&self) -> bool {
+        self.shown.separate_stream_output
+    }
+
     pub fn new(close: CloseLink, _: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = Model::global(cx).clone();
         let mut watch = Watch::new();
@@ -486,6 +496,7 @@ impl AudioTab {
                 }),
             )
             .child(canvas(move |b, _, _| bar_bounds.set(b), |_, _, _, _| {}).absolute().size_full())
+            .children(decibell_shell::probes::probe("audio-threshold-bar"))
             .child(
                 div()
                     .absolute()
@@ -628,6 +639,7 @@ impl Render for AudioTab {
                 .gap_2p5()
                 .child(
                     ToggleRow::new("audio-aec", "Echo Cancellation", "Remove speaker audio bleeding into your microphone", s.aec)
+                        .probe("audio-aec")
                         .on_toggle(move |_, _, cx| actions::voice::set_aec_enabled(!s.aec, cx)),
                 )
                 .child(
@@ -637,10 +649,12 @@ impl Render for AudioTab {
                         "AI-powered noise removal for fans, keyboards, and background noise",
                         s.ns > 0,
                     )
+                    .probe("audio-ns")
                     .on_toggle(move |_, _, cx| actions::voice::set_noise_suppression_level(if s.ns > 0 { 0 } else { 1 }, cx)),
                 )
                 .child(
                     ToggleRow::new("audio-agc", "Automatic Gain Control", "Normalize your microphone volume for consistent levels", s.agc)
+                        .probe("audio-agc")
                         .on_toggle(move |_, _, cx| actions::voice::set_agc_enabled(!s.agc, cx)),
                 ),
         );
@@ -658,6 +672,7 @@ impl Render for AudioTab {
                         "Route stream audio to a different output device than voice chat",
                         separate,
                     )
+                    .probe("audio-separate-stream")
                     .on_toggle(move |_, _, cx| actions::voice::set_separate_stream_output(!separate, cx)),
                 )
                 .when(separate, |this| {

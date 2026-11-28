@@ -207,6 +207,10 @@ impl Render for MainView {
                 )
             })
             .when(!consent_shown, |this| this.child(crash_reporting_banner(&ink)))
+            .map(|this| {
+                crate::probes::flag("crash-banner", !consent_shown);
+                this
+            })
             .child(self.server_bar.clone().cached(StyleRefinement::default().w_full().h(px(BAR_HEIGHT))))
             .child(
                 // `chrome-ground`: the gutter takes the chrome palette's ground colour only.
@@ -230,6 +234,8 @@ fn crash_reporting_banner(ink: &crate::ink::Ink) -> impl IntoElement {
         .border_color(ink.color_border_divider)
         .bg(ink.color_accent_soft)
         .px_4()
+        .relative()
+        .children(crate::probes::probe("crash-banner"))
         .child(
             Label::new("Decibell sends anonymous crash reports to help us fix bugs. You can disable this in Settings → Privacy.")
                 .size(12.)
@@ -248,6 +254,8 @@ fn crash_reporting_banner(ink: &crate::ink::Ink) -> impl IntoElement {
                 .cursor_pointer()
                 .hover(|s| s.bg(ink.color_accent_mid))
                 .tooltip(title_tooltip("Dismiss"))
+                .relative()
+                .children(crate::probes::probe("crash-banner-dismiss"))
                 .on_click(|_: &ClickEvent, _, cx| {
                     let settings = Model::global(cx).settings.clone();
                     settings.update(cx, |s, cx| s.change(|v| v.crash_reporting_consent_shown = true, cx));

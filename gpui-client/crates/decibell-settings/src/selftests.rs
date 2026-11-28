@@ -29,6 +29,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use decibell_harness::{Frames, SelfTest, TestCx, test_audio};
 use decibell_model::live::e2ee::E2eeStatus;
 use decibell_model::live::hotkeys::InputMode;
+use decibell_model::stores::settings::TimeFormat;
 use decibell_model::stores::overlays::modal;
 use decibell_model::{Model, actions};
 use decibell_shell::probes;
@@ -51,7 +52,7 @@ pub fn selftests() -> Vec<SelfTest> {
         },
         SelfTest {
             name: "settings-appearance-apply",
-            about: "a theme switch is one frame; theme, text size and density apply live and outlive a restart",
+            about: "a theme switch is one frame; the theme cards are one tab stop (arrows move it); theme, text size, density and a clicked 12-hour time format apply live and outlive a restart, whose first frame is in the saved theme; the sliders' Reset puts the defaults back",
             run: |cx| Box::pin(perf1(cx, "settings-appearance-apply", Phases::Restart)),
         },
         SelfTest {
@@ -66,22 +67,22 @@ pub fn selftests() -> Vec<SelfTest> {
         },
         SelfTest {
             name: "settings-rename",
-            about: "throwaway account: rename through the dialog; the account, the names store and the shell follow",
+            about: "throwaway account: one device lists no other (no sign-out-all); the rename dialog's same-name check, 32-character cap and central's wrong-password refusal; then a rename the account, the names store and the shell follow",
             run: |cx| Box::pin(throwaway(cx, "settings-rename", 1)),
         },
         SelfTest {
             name: "settings-privacy-dms",
-            about: "friends-only DMs toggles, settles on the account's echo and outlives a restart (then put back)",
+            about: "friends-only DMs toggles, settles on the account's echo and outlives a restart (then put back); the Away select (keyboard) sets auto-away's threshold: 10 min → 1 min → never",
             run: |cx| Box::pin(perf1(cx, "settings-privacy-dms", Phases::Restart)),
         },
         SelfTest {
             name: "settings-e2ee",
-            about: "throwaway account: set up encryption; a fresh profile is locked, a wrong passphrase refused, the right one unlocks",
-            run: |cx| Box::pin(throwaway(cx, "settings-e2ee", 2)),
+            about: "throwaway account: set up encryption; a fresh profile is locked, a wrong passphrase refused, the right one unlocks; another fresh profile's \"Forgot your passphrase?\" resets the keys (a new key, ready, the toast)",
+            run: |cx| Box::pin(throwaway(cx, "settings-e2ee", 3)),
         },
         SelfTest {
             name: "settings-audio-meter",
-            about: "device lists load and follow a device appearing / going (no poll); the meter holds the input-level reporting only while shown; on a null sink: the mic test meters a cue and the looping ring and rests at -96, no thread stays; the input mode and its release delay outlive a restart",
+            about: "device lists load and follow a device appearing / going (no poll); the meter holds the input-level reporting only while shown; on a null sink: the mic test meters a cue and the looping ring and rests at -96, no thread stays; the sensitivity bar and the processing switches clicked; the input mode, release delay, threshold and processing outlive a restart",
             run: |cx| Box::pin(perf1(cx, "settings-audio-meter", Phases::Restart)),
         },
         SelfTest {
@@ -108,6 +109,16 @@ pub fn selftests() -> Vec<SelfTest> {
             name: "settings-close-ways",
             about: "the pane's ✕ and a press on the backdrop close Settings (as Esc does: settings-open); About shows a failed-update notice and opening it marks the notice read",
             run: |cx| Box::pin(perf1(cx, "settings-close-ways", Phases::One)),
+        },
+        SelfTest {
+            name: "settings-audio-in-voice",
+            about: "as perf3 on a null sink (the voice tests' account): Settings → Audio open while in Lounge meters the voice session's input (a sound played into the session shows on the tab's meter, Test mic hidden), and after leaving it rests at -96",
+            run: |cx| Box::pin(in_voice(cx, "settings-audio-in-voice")),
+        },
+        SelfTest {
+            name: "settings-crash-banner",
+            about: "a new profile's main view shows the crash reports banner (\"… You can disable this in Settings → Privacy.\"); its ✕ hides it, and after a restart it stays hidden",
+            run: |cx| Box::pin(perf1(cx, "settings-crash-banner", Phases::Restart)),
         },
     ]
     .into_iter()
@@ -320,7 +331,9 @@ async fn perf1(cx: TestCx, check: &'static str, phases: Phases) -> Result<()> {
     // The sound part plays on a null sink and meters its monitor, never the desktop's devices.
     // This process owns the sink and unloads it after the child has gone (declared before the
     // child: dropped after it), so no stream of the child can be moved to the real output.
-    let mut env = vec![("DECIBELL_CHECK_PHASE", "1".to_string())];
+    // What phase 1 leaves for phase 2 to compare (a file in the profile).
+    let handoff = profile.0.join("phase1-handoff.txt");
+    let mut env = vec![("DECIBELL_CHECK_PHASE", "1".to_string()), ("DECIBELL_TEST_HANDOFF", handoff.display().to_string())];
     let sink = if check == "settings-audio-meter" {
         match test_audio::NullSink::load("") {
             Ok(sink) => {
@@ -350,7 +363,8 @@ async fn perf1(cx: TestCx, check: &'static str, phases: Phases) -> Result<()> {
     }
     if phases == Phases::Restart {
         cx.log("restarting on the same profile (the saved sign-in signs in)");
-        let second = spawn(check, None, &stack, &profile.0, &[("DECIBELL_CHECK_PHASE", "2".into())], &[CUE_SINK_ENV])?;
+        let left = std::fs::read_to_string(&handoff).unwrap_or_default();
+        let second = spawn(check, None, &stack, &profile.0, &[("DECIBELL_CHECK_PHASE", "2".into()), ("DECIBELL_TEST_HANDOFF_VALUE", left)], &[CUE_SINK_ENV])?;
         second.finish(&cx, CHILD_LIMIT).await?;
     }
     Ok(())
@@ -474,6 +488,8 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "settings-network-leave", about: "(in the app) leaving Network applies a typed speed", run: |cx| Box::pin(check_network_leave(cx)) },
         SelfTest { name: "settings-idle", about: "(in the app) every tab at rest", run: |cx| Box::pin(check_idle(cx)) },
         SelfTest { name: "settings-close-ways", about: "(in the app) ✕, the backdrop, About's notice", run: |cx| Box::pin(check_close_ways(cx)) },
+        SelfTest { name: "settings-crash-banner", about: "(in the app) the first-run crash reports banner", run: |cx| Box::pin(check_crash_banner(cx)) },
+        SelfTest { name: "settings-audio-in-voice", about: "(in the app) the Audio tab's meter in a voice session", run: |cx| Box::pin(check_audio_in_voice(cx)) },
     ]
     .into_iter()
     .chain(accounts::checks())
@@ -704,6 +720,24 @@ async fn check_appearance(cx: TestCx) -> Result<()> {
         ensure!(theme == ThemeId::Graphite, "the theme didn't outlive the restart ({theme})");
         ensure!(applied.0 == ThemeId::Graphite, "the window didn't open in the saved theme");
         ensure!(text == 16.0 && density == 1.15, "text size / density didn't outlive the restart");
+        // The very first frame was drawn in it (the theme is applied before the window opens).
+        let first = cx.update(|_, cx| cx.try_global::<decibell_ui::FirstFrameTheme>().map(|f| f.0))?;
+        cx.log(format_args!("the first frame after the restart was drawn in {first:?}"));
+        ensure!(first == Some(ThemeId::Graphite), "the first frame after the restart was drawn in {first:?}, not the saved Graphite");
+        let format = cx.update(|_, cx| model(cx).settings.read(cx).time_format())?;
+        ensure!(format == TimeFormat::H12, "the time format didn't outlive the restart ({format:?})");
+        // The sliders' Reset: each puts its default back (and hides itself).
+        open_on(&cx, TabId::Appearance).await?;
+        step(&cx, "the text size's Reset", async |cx| click_probe(cx, "appearance-text-reset").await, |cx| {
+            (model(cx).settings.read(cx).text_size_px() - f64::from(decibell_theme::DEFAULT_TEXT_SIZE_PX)).abs() < 1e-6
+        })
+        .await?;
+        step(&cx, "the density's Reset", async |cx| click_probe(cx, "appearance-density-reset").await, |cx| {
+            (model(cx).settings.read(cx).row_scale() - f64::from(decibell_theme::DEFAULT_ROW_SCALE)).abs() < 1e-6
+                && (cx.theme().scaled.list_row_avatar_scale - 1.).abs() < 1e-4
+        })
+        .await?;
+        cx.log("the Resets put the default text size and density back");
         return log_out(&cx).await;
     }
     open_on(&cx, TabId::Appearance).await?;
@@ -738,6 +772,12 @@ async fn check_appearance(cx: TestCx) -> Result<()> {
     // A real click on a card.
     step(&cx, "a click on Graphite's card", async |cx| click_probe(cx, "theme-card:graphite").await, |cx| {
         cx.theme().id == ThemeId::Graphite
+    })
+    .await?;
+    roving_tab(&cx).await?;
+    // The time format: a click on "12-hour" (the restart checks it is kept).
+    step(&cx, "the 12-hour segment", async |cx| click_probe(cx, "appearance-time-format:1").await, |cx| {
+        model(cx).settings.read(cx).time_format() == TimeFormat::H12
     })
     .await?;
     // Text size and density apply live.
@@ -898,6 +938,15 @@ async fn check_rename(cx: TestCx) -> Result<()> {
     let password = env("DECIBELL_TEST_PASSWORD")?;
     let old = throwaway_sign_in(&cx, true, &password).await?;
     let next = env("DECIBELL_TEST_RENAME")?;
+    // A new account has one device: Devices says no other is signed in, with no "sign out all".
+    open_on(&cx, TabId::Devices).await?;
+    wait_for(&cx, Duration::from_secs(10), "the device list", |cx| device_ids(cx).is_some()).await?;
+    let listed = cx.update(|_, cx| device_ids(cx))?.unwrap_or_default();
+    ensure!(listed.len() == 1 && listed[0].1, "a new account lists {listed:?}, expected only this device");
+    wait_probe(&cx, "devices-none").await?;
+    draw_pending(&cx)?;
+    ensure!(probes::bounds("devices-sign-out-all").is_none(), "\"Sign out of all other devices\" shows with no other device");
+    cx.log("one device: \"No other devices are signed in.\", no sign-out-all button");
     open_on(&cx, TabId::Account).await?;
     click_probe(&cx, "account-rename").await?;
     let account = |cx: &App| match crate::handles::settings(cx).and_then(|o| o.read(cx).view().map(|v| v.view())) {
@@ -914,9 +963,34 @@ async fn check_rename(cx: TestCx) -> Result<()> {
     wait_for(&cx, Duration::from_secs(5), "the same-name check", move |cx| error(cx).is_some()).await?;
     let refused = cx.update(move |_, cx| error(cx))?;
     ensure!(refused.as_deref() == Some("That's already your username."), "the same-name check: {refused:?}");
+    // The name field holds 32 characters at most (`maxLength={32}`): 40 typed, 32 kept.
+    cx.keystroke("shift-tab")?;
+    retype(&cx, &"a".repeat(40))?;
+    draw_pending(&cx)?;
+    let held = cx.update(move |_, cx| account(cx).map(|a| a.read(cx).rename.name_value(cx)))?.unwrap_or_default();
+    cx.log(format_args!("40 characters typed into the name: it holds {}", held.chars().count()));
+    ensure!(held == "a".repeat(32), "the name field holds {held:?}, expected 32 characters");
+    // A wrong password: central's words in the dialog (Electron shows the error as it comes), the
+    // dialog stays open and nothing is renamed.
+    retype(&cx, &next)?;
+    cx.keystroke("tab")?;
+    retype(&cx, "not-this-accounts-password")?;
+    cx.keystroke("enter")?;
+    let busy = move |cx: &App| account(cx).is_some_and(|a| a.read(cx).rename.busy);
+    wait_for(&cx, Duration::from_secs(20), "central's answer to a wrong password", move |cx| {
+        !busy(cx) && error(cx).is_some_and(|e| e.as_ref() != "That's already your username.")
+    })
+    .await?;
+    let wrong = cx.update(move |_, cx| error(cx))?;
+    let still = cx.update(|_, cx| model(cx).auth.read(cx).username.clone())?;
+    cx.log(format_args!("a wrong password: {wrong:?}; the name is still {still:?}"));
+    ensure!(wrong.as_deref() == Some("Wrong password."), "a wrong password: {wrong:?}");
+    ensure!(still.as_deref() == Some(old.as_str()), "renamed with a wrong password");
     // Typed in capitals: the field lower-cases as typed (`onChange`), else the rules refuse it.
     cx.keystroke("shift-tab")?;
     retype(&cx, &next.to_uppercase())?;
+    cx.keystroke("tab")?;
+    retype(&cx, &password)?;
     cx.keystroke("enter")?;
     let uid = cx.update(|_, cx| model(cx).auth.read(cx).uid)?;
     let expected = next.clone();
@@ -960,6 +1034,7 @@ async fn check_privacy(cx: TestCx) -> Result<()> {
     let events = cx.update(|_, cx| model(cx).pump_stats().events)? - events_before;
     ensure!(cx.update(|_, cx| value(cx))?, "the switch went back after central's answer");
     cx.log(format_args!("on, settled ({events} core events since)"));
+    away_select(&cx).await?;
     cx.sleep(Duration::from_millis(500)).await;
     Ok(())
 }
@@ -1000,6 +1075,9 @@ async fn check_e2ee(cx: TestCx) -> Result<()> {
         flow(cx).is_some_and(|f| f.mode == decibell_model::live::e2ee::PassphraseMode::Unlock)
     })
     .await?;
+    if phase() == 3 {
+        return forgot_passphrase(&cx).await;
+    }
     // The prompt focuses its field as it opens.
     cx.type_text("not-the-passphrase-at-all")?;
     cx.keystroke("enter")?;
@@ -1021,12 +1099,18 @@ async fn check_audio(cx: TestCx) -> Result<()> {
     signed_in(&cx).await?;
     let meters = |cx: &App| model(cx).live.voice.input_level.read(cx).meters();
     let mode = |cx: &App| InputMode::of(model(cx).settings.read(cx).get());
+    let processing = |cx: &App| {
+        let s = model(cx).settings.read(cx).get().clone();
+        (s.voice_threshold_db, s.aec_enabled, s.noise_suppression_level, s.agc_enabled, s.ptt_release_delay_ms)
+    };
     if phase() == 2 {
         let kept = cx.update(move |_, cx| mode(cx))?;
         ensure!(kept == InputMode::PushToTalk, "the input mode didn't outlive the restart ({kept:?})");
-        let delay = cx.update(|_, cx| model(cx).settings.read(cx).get().ptt_release_delay_ms)?;
-        ensure!(delay == Some(250), "the release delay didn't outlive the restart ({delay:?})");
-        cx.log("after the restart: push to talk, released 250 ms after the key");
+        cx.log("after the restart: push to talk");
+        let want = env("DECIBELL_TEST_HANDOFF_VALUE")?;
+        let now = format!("{:?}", cx.update(move |_, cx| processing(cx))?);
+        cx.log(format_args!("after the restart: (threshold, echo cancellation, noise suppression, gain control, release delay) {now}"));
+        ensure!(now == want, "the threshold / processing / release delay didn't outlive the restart: {now}, set {want}");
         cx.update(|_, cx| actions::hotkeys::set_input_mode(false, None, cx))?;
         cx.sleep(Duration::from_millis(500)).await;
         return log_out(&cx).await;
@@ -1050,6 +1134,7 @@ async fn check_audio(cx: TestCx) -> Result<()> {
     wait_for(&cx, Duration::from_secs(2), "the Audio tab again", move |cx| meters(cx) == 1).await?;
     audio_devices_follow(&cx).await?;
     audio_sound(&cx).await?;
+    audio_processing(&cx).await?;
     cx.keystroke("escape")?;
     wait_for(&cx, Duration::from_secs(2), "closing to let go of it (after the fade-out)", move |cx| meters(cx) == 0).await?;
     cx.log("the meter is held exactly while the threshold bar shows");
@@ -1064,6 +1149,63 @@ async fn check_audio(cx: TestCx) -> Result<()> {
     cx.log("Settings closed: nothing watches the devices, no audio thread of ours exists");
     cx.update(|_, cx| actions::hotkeys::set_input_mode(true, Some(250), cx))?;
     cx.sleep(Duration::from_millis(600)).await;
+    let kept = format!("{:?}", cx.update(move |_, cx| processing(cx))?);
+    cx.log(format_args!("set for the restart: {kept}"));
+    ensure!(kept.ends_with("Some(250))"), "the release delay: {kept}");
+    std::fs::write(env("DECIBELL_TEST_HANDOFF")?, kept)?;
+    Ok(())
+}
+
+/// The sensitivity bar and the three processing switches, clicked: each reaches the settings
+/// (the restart checks they are kept).
+async fn audio_processing(cx: &TestCx) -> Result<()> {
+    let s = |cx: &App| model(cx).settings.read(cx).get().clone();
+    let before = cx.update(|_, cx| s(cx))?;
+    let bar = wait_probe(cx, "audio-threshold-bar").await?;
+    let at = point(bar.left() + bar.size.width * 0.25, bar.center().y);
+    cx.mouse_down(at, 1, Modifiers::default())?;
+    // The drag's release listener is registered by the frame after the press.
+    draw_pending(cx)?;
+    cx.mouse_up(at)?;
+    park(cx)?;
+    wait_for(cx, Duration::from_secs(3), "the threshold from the bar", move |cx| s(cx).voice_threshold_db != before.voice_threshold_db).await?;
+    let db = cx.update(|_, cx| s(cx).voice_threshold_db)?;
+    cx.log(format_args!("a click a quarter along the bar: threshold {db:?} dB (was {:?})", before.voice_threshold_db));
+    ensure!(db.is_some_and(|db| (-46.5..=-43.5).contains(&db)), "a click a quarter along the −60..0 dB bar set {db:?}");
+    for (key, what) in [("audio-aec", "echo cancellation"), ("audio-ns", "noise suppression"), ("audio-agc", "gain control")] {
+        let was = cx.update(|_, cx| {
+            let v = s(cx);
+            (v.aec_enabled, v.noise_suppression_level, v.agc_enabled)
+        })?;
+        click_probe(cx, key).await?;
+        wait_for(cx, Duration::from_secs(3), &format!("{what} switched"), move |cx| {
+            let v = s(cx);
+            (v.aec_enabled, v.noise_suppression_level, v.agc_enabled) != was
+        })
+        .await?;
+    }
+    let after = cx.update(|_, cx| {
+        let v = s(cx);
+        (v.aec_enabled, v.noise_suppression_level, v.agc_enabled)
+    })?;
+    cx.log(format_args!("the switches: (echo cancellation, noise suppression, gain control) {:?} → {after:?}", (before.aec_enabled, before.noise_suppression_level, before.agc_enabled)));
+    ensure!(
+        after == (!before.aec_enabled, if before.noise_suppression_level > 0 { 0 } else { 1 }, !before.agc_enabled),
+        "a switch didn't flip its setting: {after:?}"
+    );
+    // "Separate stream output device": on, its device select shows (the voice output's devices);
+    // off again.
+    ensure!(!before.separate_stream_output, "a new profile starts with a separate stream output");
+    click_probe(cx, "audio-separate-stream").await?;
+    wait_for(cx, Duration::from_secs(3), "the separate stream output on", move |cx| s(cx).separate_stream_output).await?;
+    let tab = audio_tab(cx)?;
+    wait_for(cx, Duration::from_secs(3), "the stream output's device select", move |cx| tab.read(cx).stream_output_shown()).await?;
+    cx.log("the separate stream output: on, its device select shown");
+    // Past the double-click interval: a second press there is a new click, not the first's double.
+    cx.sleep(Duration::from_millis(700)).await;
+    click_probe(cx, "audio-separate-stream").await?;
+    let tab = audio_tab(cx)?;
+    wait_for(cx, Duration::from_secs(3), "the separate stream output off", move |cx| !s(cx).separate_stream_output && !tab.read(cx).stream_output_shown()).await?;
     Ok(())
 }
 
@@ -1331,6 +1473,12 @@ async fn check_keybinds(cx: TestCx) -> Result<()> {
     wait_for(&cx, Duration::from_secs(3), "the new row to record", move |cx| recording(cx) && hotkeys(cx).len() == 1).await?;
     let paused = cx.update(|_, cx| model(cx).live.hotkeys.read(cx).recording)?;
     ensure!(paused, "the listener isn't paused while recording");
+    // The core's own listener drops presses meanwhile (`hotkeys_set_paused`): a push to mute
+    // press handed to it changes nothing of the mic gate.
+    cx.sleep(Duration::from_millis(300)).await;
+    let (baseline, while_recording) = core_ptm_press();
+    cx.log(format_args!("while recording, a push to mute press handed to the core: the gate {baseline:?} → {while_recording:?}"));
+    ensure!(while_recording == baseline, "the core's listener isn't paused while recording: the gate went {baseline:?} → {while_recording:?}");
     let ctrl = Modifiers::control();
     modifier(&cx, CONTROL_L, true, ctrl)?;
     modifier(&cx, SHIFT_L, true, ctrl_shift())?;
@@ -1343,6 +1491,11 @@ async fn check_keybinds(cx: TestCx) -> Result<()> {
     .await?;
     let first = cx.update(move |_, cx| hotkeys(cx))?;
     cx.log(format_args!("recorded {} as {:?} under a fresh id", first[0].action, first[0].keys));
+    // Recording over: the core takes presses again.
+    cx.sleep(Duration::from_millis(300)).await;
+    let (baseline, after) = core_ptm_press();
+    cx.log(format_args!("recording over: the same press: the gate {baseline:?} → {after:?}"));
+    ensure!(after == decibell_core::media::voice_gate::Gate::Closed, "the core's listener stayed paused after recording: the gate {after:?}");
     // Escape alone cancels: the new row goes.
     click_probe(&cx, "keybind-add").await?;
     wait_for(&cx, Duration::from_secs(3), "the second row to record", move |cx| recording(cx) && hotkeys(cx).len() == 2).await?;
@@ -1416,6 +1569,7 @@ async fn check_keybinds(cx: TestCx) -> Result<()> {
     wait_for(&cx, Duration::from_secs(3), "Shift + the back button", move |cx| !recording(cx) && keys_of(cx, 1) == ["Shift", "Mouse4"]).await?;
     cx.log("Shift + the back button: [\"Shift\", \"Mouse4\"]");
     park(&cx)?;
+    keybind_action_and_switch(&cx).await?;
 
     // Remove both.
     click_probe(&cx, "keybind-remove:1").await?;
@@ -1676,3 +1830,303 @@ async fn check_idle(cx: TestCx) -> Result<()> {
 
 // The account flows with other devices (devices, the password, renames, Log Out).
 mod accounts;
+
+fn appearance_tab(cx: &App) -> Option<gpui::Entity<crate::tabs::appearance::AppearanceTab>> {
+    crate::handles::settings(cx).and_then(|o| o.read(cx).view().map(|v| v.view())).and_then(|v| v.downcast::<crate::tabs::appearance::AppearanceTab>().ok())
+}
+
+/// The theme cards are one tab stop (`tabIndex={i === focusedIndex ? 0 : -1}`): Tab around the
+/// whole Settings window (the modal keeps it inside) stops on one card, the selected one; an arrow
+/// on it moves to the next card, and Tab then leaves the cards.
+async fn roving_tab(cx: &TestCx) -> Result<()> {
+    let selected = cx.update(|_, cx| model(cx).settings.read(cx).theme().index())?;
+    let read = |cx: &TestCx| {
+        cx.update(|window, cx| (window.focused(cx), appearance_tab(cx).and_then(|a| a.read(cx).focused_card(window))))
+    };
+    let mut seen: Vec<gpui::FocusHandle> = Vec::new();
+    let mut cards = Vec::new();
+    for _ in 0..120 {
+        cx.keystroke("tab")?;
+        draw_pending(cx)?;
+        let (focused, card) = read(cx)?;
+        let Some(focused) = focused else { continue };
+        if seen.first() == Some(&focused) {
+            break;
+        }
+        if let Some(card) = card {
+            cards.push(card);
+        }
+        seen.push(focused);
+    }
+    cx.log(format_args!("Tab around Settings: {} stops, the theme cards among them: {cards:?} (selected {selected})", seen.len()));
+    ensure!(seen.len() > 3 && seen.len() < 120, "Tab didn't come round ({} stops)", seen.len());
+    ensure!(cards == [selected], "the theme cards are not one tab stop on the selected card: {cards:?}");
+    // On the card: the arrow moves the focus to the next card; Tab leaves the cards from there.
+    for _ in 0..seen.len() {
+        if read(cx)?.1.is_some() {
+            break;
+        }
+        cx.keystroke("tab")?;
+        draw_pending(cx)?;
+    }
+    cx.keystroke("right")?;
+    draw_pending(cx)?;
+    let moved = read(cx)?.1;
+    cx.keystroke("tab")?;
+    draw_pending(cx)?;
+    let after = read(cx)?.1;
+    cx.log(format_args!("the right arrow moved the focus to card {moved:?}; Tab from there: {after:?}"));
+    ensure!(moved == Some((selected + 1) % ThemeId::ALL.len()), "the arrow moved the focus to {moved:?}");
+    ensure!(after.is_none(), "Tab from a card went to another card ({after:?})");
+    park(cx)
+}
+
+/// The unlock prompt's "Forgot your passphrase? Reset your keys": the dialog turns into Reset
+/// keys; a new passphrase twice makes a new identity here (a new key id, ready, the toast).
+async fn forgot_passphrase(cx: &TestCx) -> Result<()> {
+    use decibell_model::live::e2ee::PassphraseMode;
+    let e2ee = |cx: &App| {
+        let e = model(cx).live.e2ee.read(cx);
+        (e.status, e.key_id, e.passphrase.clone())
+    };
+    let (_, key_before, _) = cx.update(|_, cx| e2ee(cx))?;
+    cx.settle().await?;
+    click_probe(cx, "passphrase-forgot").await?;
+    wait_for(cx, Duration::from_secs(5), "the Reset keys dialog", move |cx| e2ee(cx).2.is_some_and(|f| f.mode == PassphraseMode::Reset)).await?;
+    cx.log("\"Forgot your passphrase?\": the dialog is Reset keys now");
+    cx.settle().await?;
+    let next = format!("{}-reset", env("DECIBELL_TEST_PASSPHRASE")?);
+    // The new passphrase has the focus: it, Tab, it again, Enter.
+    cx.type_text(&next)?;
+    cx.keystroke("tab")?;
+    cx.type_text(&next)?;
+    cx.keystroke("enter")?;
+    wait_for(cx, Duration::from_secs(60), "the reset", move |cx| {
+        let (status, key, flow) = e2ee(cx);
+        status == E2eeStatus::Ready && flow.is_none() && key != key_before
+    })
+    .await?;
+    let (_, key_after, _) = cx.update(|_, cx| e2ee(cx))?;
+    let toast = cx.update(|_, cx| model(cx).toasts.read(cx).toasts().iter().any(|t| &*t.title == "Encryption keys reset"))?;
+    cx.log(format_args!("reset from the unlock prompt: key {key_before} → {key_after}, ready; the toast: {toast}"));
+    ensure!(toast, "no \"Encryption keys reset\" toast");
+    log_out(cx).await
+}
+
+/// The first-run disclosure (`CrashReportingBanner`): on a new profile it shows over the main view
+/// until its ✕, and never again (the flag is saved; the restart reads it).
+async fn check_crash_banner(cx: TestCx) -> Result<()> {
+    signed_in(&cx).await?;
+    let shown_flag = |cx: &App| model(cx).settings.read(cx).get().crash_reporting_consent_shown;
+    if phase() == 2 {
+        cx.settle().await?;
+        draw_pending(&cx)?;
+        let (flag, banner) = cx.update(|_, cx| (shown_flag(cx), probes::flag_set("crash-banner")))?;
+        cx.log(format_args!("after the restart: dismissed {flag}, the banner drawn {banner}"));
+        ensure!(flag && !banner, "the banner came back after a restart (dismissed {flag}, drawn {banner})");
+        return log_out(&cx).await;
+    }
+    ensure!(!cx.update(|_, cx| shown_flag(cx))?, "a new profile starts with the banner already dismissed");
+    let banner = wait_probe(&cx, "crash-banner").await?;
+    cx.log(format_args!("a new profile: the banner is drawn ({:.0} × {:.0} px)", f32::from(banner.size.width), f32::from(banner.size.height)));
+    step(&cx, "the banner's ✕", async |cx| click_probe(cx, "crash-banner-dismiss").await, |cx| {
+        model(cx).settings.read(cx).get().crash_reporting_consent_shown
+    })
+    .await?;
+    draw_pending(&cx)?;
+    ensure!(!probes::flag_set("crash-banner"), "the main view still draws the banner after its ✕");
+    cx.log("✕: dismissed and gone");
+    // Let the debounced save reach config.json before the restart.
+    cx.sleep(Duration::from_millis(800)).await;
+    Ok(())
+}
+
+/// "Show me as Away": the select, by the keyboard as a person would (open, arrows, Enter), sets
+/// the threshold auto-away runs with (10 min → 1 min → never); the idle source itself is
+/// `idle-x11`'s.
+async fn away_select(cx: &TestCx) -> Result<()> {
+    let state = |cx: &App| {
+        let m = model(cx);
+        (m.settings.read(cx).get().away_after_minutes, m.live.presence.auto_away.read(cx).configured())
+    };
+    let first = cx.update(|_, cx| state(cx))?;
+    ensure!(first.0 == 10 && first.1 == (10, true), "a new profile's Away: {first:?}, expected 10 min, running");
+    for (presses, want, running) in [(2, 1u32, true), (1, 0, false)] {
+        click_probe(cx, "privacy-away-select").await?;
+        cx.sleep(Duration::from_millis(200)).await;
+        for _ in 0..presses {
+            cx.keystroke("up")?;
+        }
+        cx.keystroke("enter")?;
+        wait_for(cx, Duration::from_secs(5), &format!("Away after {want} min"), move |cx| state(cx) == (want, (want, running))).await?;
+        cx.log(format_args!("the select: Away after {want} min (0 = never); auto-away configured {:?}", cx.update(|_, cx| state(cx).1)?));
+        cx.sleep(Duration::from_millis(400)).await;
+    }
+    Ok(())
+}
+
+/// Hand the core a push to mute press (as a listener would) and release it: the mic gate before
+/// it and while it was held. A paused listener drops the press (`hotkeys::dispatch`).
+fn core_ptm_press() -> (decibell_core::media::voice_gate::Gate, decibell_core::media::voice_gate::Gate) {
+    use decibell_core::hotkeys::{Action, dispatch};
+    use decibell_core::media::voice_gate::gate;
+    let before = gate();
+    dispatch("settings-selftest", Action::PushToMute, true);
+    let held = gate();
+    dispatch("settings-selftest", Action::PushToMute, false);
+    (before, held)
+}
+
+/// The first row's action select, by the keyboard: Push to talk. With voice activity on, the
+/// tab offers "Switch now", which turns push to talk on.
+async fn keybind_action_and_switch(cx: &TestCx) -> Result<()> {
+    use decibell_core::hotkeys::Action;
+    use decibell_model::live::hotkeys::HOTKEY_ACTIONS;
+    let action = |cx: &App| {
+        model(cx).settings.read(cx).get().hotkeys.first().and_then(|b| Action::parse(&b.action))
+    };
+    let mode = |cx: &App| InputMode::of(model(cx).settings.read(cx).get());
+    cx.update(|_, cx| actions::hotkeys::set_input_mode(false, None, cx))?;
+    let now = cx.update(|_, cx| action(cx))?;
+    let at = HOTKEY_ACTIONS.iter().position(|(a, ..)| Some(*a) == now).with_context(|| format!("the first row's action {now:?}"))?;
+    // Another action first (the next one down, or up from the last), then push to talk (the
+    // list's first): each by the keyboard, each saved.
+    let other = if at + 1 < HOTKEY_ACTIONS.len() { at + 1 } else { at - 1 };
+    for (from, to) in [(at, other), (other, 0)] {
+        click_probe(cx, "keybind-action:0").await?;
+        cx.sleep(Duration::from_millis(200)).await;
+        let key = if to > from { "down" } else { "up" };
+        for _ in 0..from.abs_diff(to) {
+            cx.keystroke(key)?;
+        }
+        cx.keystroke("enter")?;
+        let want = HOTKEY_ACTIONS[to].0;
+        wait_for(cx, Duration::from_secs(3), &format!("the first row's action to be {want:?}"), move |cx| action(cx) == Some(want)).await?;
+        cx.log(format_args!("the action select: {:?} → {want:?}", HOTKEY_ACTIONS[from].0));
+        cx.sleep(Duration::from_millis(400)).await;
+    }
+    ensure!(cx.update(|_, cx| mode(cx))? == InputMode::VoiceActivity, "the input mode moved by itself");
+    cx.sleep(Duration::from_millis(300)).await;
+    click_probe(cx, "keybinds-switch-ptt").await?;
+    wait_for(cx, Duration::from_secs(3), "\"Switch now\" to turn push to talk on", move |cx| mode(cx) == InputMode::PushToTalk).await?;
+    cx.log("\"Push to talk keys work once Input Mode is Push to talk. Switch now\": clicked, push to talk is on");
+    cx.update(|_, cx| actions::hotkeys::set_input_mode(false, None, cx))?;
+    Ok(())
+}
+
+/// The voice tests' account (it has E2EE keys on the stack, unlocked with their passphrase).
+const VOICE_ACCOUNT: &str = "perf3";
+const VOICE_PASSPHRASE: &str = "decibell-m3-test-passphrase";
+
+/// A `perf3` child whose sound stays on a null sink of this process's.
+async fn in_voice(cx: TestCx, check: &'static str) -> Result<()> {
+    let stack = skip_without_stack!(cx);
+    let profile = Profile::new(check)?;
+    let sink = match test_audio::NullSink::load("-voice") {
+        Ok(sink) => sink,
+        Err(e) => {
+            cx.log(format_args!("SKIP: no null sink ({e:#}): a voice session would play on the desktop's devices"));
+            return Ok(());
+        }
+    };
+    let env = vec![(CUE_SINK_ENV, sink.name().to_string())];
+    let child = spawn(check, Some(VOICE_ACCOUNT), &stack, &profile.0, &env, &[])?;
+    let result = wait_end_or_skip(&cx, child).await;
+    sink.unload()?;
+    result.map(|_| ())
+}
+
+async fn check_audio_in_voice(cx: TestCx) -> Result<()> {
+    use decibell_model::live::Sound;
+    use decibell_model::live::e2ee::PassphraseMode;
+    let server = decibell_model::ServerId::from_central(1);
+    signed_in(&cx).await?;
+    wait_for(&cx, Duration::from_secs(30), "Daily Gaming to connect", move |cx| model(cx).connections.read(cx).is_connected(server)).await?;
+    let started = Instant::now();
+    loop {
+        let (status, busy) = cx.update(|_, cx| {
+            let e = model(cx).live.e2ee.read(cx);
+            (e.status, e.passphrase.as_ref().is_some_and(|f| f.busy))
+        })?;
+        match status {
+            E2eeStatus::Ready => break,
+            E2eeStatus::Locked | E2eeStatus::NotSetUp if !busy => {
+                let mode = if status == E2eeStatus::Locked { PassphraseMode::Unlock } else { PassphraseMode::Setup };
+                cx.update(move |_, cx| {
+                    model(cx).live.e2ee.update(cx, |e, cx| e.open(mode, cx));
+                    actions::e2ee::submit_passphrase(VOICE_PASSPHRASE.into(), VOICE_PASSPHRASE.into(), cx);
+                })?;
+            }
+            _ => {}
+        }
+        ensure!(started.elapsed() < Duration::from_secs(30), "the E2EE keys never became ready ({status:?})");
+        cx.sleep(Duration::from_millis(100)).await;
+    }
+    wait_for(&cx, Duration::from_secs(10), "the passphrase dialog to close", |cx| model(cx).live.e2ee.read(cx).passphrase.is_none()).await?;
+    // The session's devices: the parent's null sink and its monitor; the raw path metered (the
+    // input is the monitor of the session's own output, which echo cancellation would remove).
+    let sink = env(CUE_SINK_ENV)?;
+    cx.update(move |_, cx| {
+        actions::voice::set_input_device(Some(format!("{sink}.monitor")), cx);
+        actions::voice::set_output_device(Some(sink), cx);
+        actions::voice::set_aec_enabled(false, cx);
+        actions::voice::set_noise_suppression_level(0, cx);
+        actions::voice::set_agc_enabled(false, cx);
+        // Muted (nothing is sent) and deafened (the others in Lounge aren't played: only our own
+        // sounds reach the session's output, and so its input).
+        actions::voice::set_mute(true, cx);
+        actions::voice::set_deafen(true, cx);
+    })?;
+    open_on(&cx, TabId::Audio).await?;
+    let meters = |cx: &App| model(cx).live.voice.input_level.read(cx).meters();
+    wait_for(&cx, Duration::from_secs(5), "the Audio tab to hold the meter", move |cx| meters(cx) == 1).await?;
+    let lounge = cx
+        .update(move |_, cx| {
+            let community = model(cx).community(server, cx)?;
+            community.channels.read(cx).list().iter().find(|c| &*c.name == "Lounge").map(|c| c.id.clone())
+        })?
+        .context("Daily Gaming has no Lounge")?;
+    let joining = cx.update({
+        let lounge = lounge.clone();
+        move |_, cx| actions::voice::join_voice_channel(server, lounge, cx)
+    })?;
+    joining.await.map_err(|e| anyhow::anyhow!("joining Lounge: {e}"))?;
+    let l = lounge.clone();
+    wait_for(&cx, Duration::from_secs(20), "the voice session in Lounge", move |cx| {
+        let s = model(cx).live.voice.session.read(cx);
+        s.is_connected_to(server, &l) && s.media_session_active()
+    })
+    .await?;
+    let tab = audio_tab(&cx)?;
+    ensure!(cx.update(|_, cx| tab.read(cx).in_session())?, "the Audio tab doesn't see the voice session");
+    // The connect sound plays as the session starts: the meter rests once it has.
+    wait_for(&cx, Duration::from_secs(6), "the connect sound to end", |_| !test_audio::has_thread("decibell-cue")).await?;
+    let t = tab.clone();
+    // A session's meter rests at the bar's floor (-60 dB: the session reports no quieter).
+    wait_for(&cx, Duration::from_secs(6), "the meter at rest on a silent input", move |cx| t.read(cx).level() <= -55.).await?;
+    let rest = cx.update(|_, cx| tab.read(cx).level())?;
+    cx.log(format_args!("in Lounge with Settings → Audio open: the tab's meter rests at {rest:.1} dB (silent input)"));
+    // A sound in voice is mixed into the session's output, which its input (the monitor) hears.
+    cx.update(|_, cx| model(cx).live.cues.update(cx, |c, cx| c.play(Sound::UserJoin, cx)))?;
+    let mut peak = -96f32;
+    let begun = Instant::now();
+    while begun.elapsed() < Duration::from_millis(1500) {
+        peak = peak.max(cx.update(|_, cx| tab.read(cx).level())?);
+        cx.sleep(Duration::from_millis(20)).await;
+    }
+    cx.log(format_args!("user_join in voice: the tab's meter peaked at {peak:.1} dB (the session's level, not a mic test)"));
+    ensure!(peak > -40. && peak > rest + 15., "the Audio tab's meter didn't follow the voice session's input (peak {peak:.1} dB, rest {rest:.1})");
+    ensure!(!test_audio::has_thread("decibell-mic-test"), "a mic test runs beside the voice session");
+    cx.update(|_, cx| {
+        actions::voice::leave_voice_channel(cx);
+        actions::voice::set_deafen(false, cx);
+        actions::voice::set_mute(false, cx);
+    })?;
+    wait_for(&cx, Duration::from_secs(10), "leaving Lounge", |cx| !model(cx).live.voice.session.read(cx).media_session_active()).await?;
+    let tab = audio_tab(&cx)?;
+    wait_for(&cx, Duration::from_secs(3), "the meter to rest after leaving", move |cx| tab.read(cx).level() <= -95.).await?;
+    cx.log("left Lounge: the tab's meter is back at -96 dB (no session, no test)");
+    cx.keystroke("escape")?;
+    cx.sleep(Duration::from_millis(600)).await;
+    log_out(&cx).await
+}

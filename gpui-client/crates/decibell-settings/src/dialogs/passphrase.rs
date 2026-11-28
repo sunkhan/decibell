@@ -123,6 +123,7 @@ impl Render for PassphraseOverlay {
                         theme.color_text_secondary,
                     )
                     .disabled(busy)
+                    .probe("passphrase-forgot")
                     .on_click(|_, _, cx| {
                         let e2ee = Model::global(cx).live.e2ee.clone();
                         e2ee.update(cx, |e, cx| e.open(PassphraseMode::Reset, cx));

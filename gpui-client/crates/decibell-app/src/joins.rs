@@ -21,6 +21,11 @@ pub fn selftests() -> Vec<SelfTest> {
             run: |cx| Box::pin(dm_composer(cx)),
         },
         SelfTest {
+            name: "settings-keybind-mouse-guide",
+            about: "Settings → Keybinds as KDE's portal reports it (the fixture, no core): a mouse side button pressed while a row records opens the remap guide and saves nothing; on KDE Open mouse settings runs `systemsettings kcm_mouse` (a stand-in records it: nothing opens); Dismiss closes the guide and keeps the row",
+            run: |cx| Box::pin(keybind_mouse_guide(cx)),
+        },
+        SelfTest {
             name: "join-type-to-focus-hotkeys",
             about: "push to talk on a bare V with the focused fallback armed: V with no text field focused presses push to talk and types nothing; \"a\" focuses the composer and types \"a\"; in the DM call's theater no key reaches the hidden composer",
             run: |cx| Box::pin(type_to_focus_hotkeys(cx)),
@@ -315,4 +320,86 @@ async fn theater_hides_composer(cx: &TestCx) -> Result<()> {
     .await;
     close(&w);
     result
+}
+
+async fn keybind_mouse_guide(cx: TestCx) -> Result<()> {
+    let w = open_screen(&cx, "settings-keybinds")?;
+    let result = keybind_mouse_guide_in(&w).await;
+    close(&w);
+    result
+}
+
+async fn keybind_mouse_guide_in(w: &TestCx) -> Result<()> {
+    use decibell_settings::tabs::TabView;
+    use decibell_settings::tabs::keybinds::{KeybindsTab, LaunchStandIn};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    w.settle().await?;
+    let tab = w
+        .update(|_, cx| match decibell_settings::handles::settings(cx)?.read(cx).view()? {
+            TabView::Keybinds(tab) => Some(tab.clone()),
+            _ => None,
+        })?
+        .context("Settings → Keybinds isn't shown")?;
+    let keys = |cx: &gpui::App, id: &str| {
+        decibell_model::Model::global(cx).settings.read(cx).get().hotkeys.iter().find(|b| b.id == id).map(|b| b.keys.clone())
+    };
+    let before = w.update(move |_, cx| keys(cx, "fx-deafen"))?.context("the fixture's deafen row")?;
+    // Record the deafen row and press the back button (anywhere: the recorder takes the window's
+    // presses while it records).
+    w.update(|window, cx| tab.update(cx, |t: &mut KeybindsTab, cx| t.start_recording(Some("fx-deafen".into()), window, cx)))?;
+    w.settle().await?;
+    let at = w.update(|window, cx| decibell_ui::visible_window_bounds(window, cx).center())?;
+    w.update(move |window, cx| {
+        window.dispatch_event(
+            gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                button: gpui::MouseButton::Navigate(gpui::NavigationDirection::Back),
+                position: at,
+                modifiers: gpui::Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                button: gpui::MouseButton::Navigate(gpui::NavigationDirection::Back),
+                position: at,
+                modifiers: gpui::Modifiers::default(),
+                click_count: 1,
+            }),
+            cx,
+        );
+    })?;
+    w.settle().await?;
+    let (guide, after) = w.update(|_, cx| (tab.read(cx).mouse_guide_shown(), keys(cx, "fx-deafen")))?;
+    w.log(format_args!("the back button while recording under the portal: the guide {guide:?}; the row's keys {after:?}"));
+    ensure!(guide == Some(("fx-deafen".to_string(), "Mouse4".to_string())), "no remap guide for the back button: {guide:?}");
+    ensure!(after.as_ref() == Some(&before), "the portal can't bind a mouse button, yet the row changed to {after:?}");
+    let kde = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default().to_uppercase().split(':').any(|d| d == "KDE");
+    if kde {
+        let ran: Rc<RefCell<Vec<String>>> = Rc::default();
+        w.update({
+            let ran = ran.clone();
+            move |_, cx| {
+                cx.set_global(LaunchStandIn(Rc::new(move |program, args| {
+                    ran.borrow_mut().push(format!("{program} {}", args.join(" ")));
+                    true
+                })))
+            }
+        })?;
+        w.update(|_, cx| tab.update(cx, |t, cx| t.open_mouse_settings(cx)))?;
+        let (runs, failed) = (ran.borrow().clone(), w.update(|_, cx| tab.read(cx).open_failed())?);
+        w.update(|_, cx| cx.remove_global::<LaunchStandIn>())?;
+        w.log(format_args!("Open mouse settings ran {runs:?} (the stand-in), failed: {failed}"));
+        ensure!(runs == ["systemsettings kcm_mouse"] && !failed, "Open mouse settings: {runs:?}, failed {failed}");
+    } else {
+        w.log("not KDE Plasma: the guide has no Open mouse settings here (its steps are the desktop's)");
+    }
+    w.update(|_, cx| tab.update(cx, |t, cx| t.dismiss_guide(cx)))?;
+    w.settle().await?;
+    let (guide, kept) = w.update(|_, cx| (tab.read(cx).mouse_guide_shown(), keys(cx, "fx-deafen")))?;
+    ensure!(guide.is_none() && kept.as_ref() == Some(&before), "Dismiss: the guide {guide:?}, the row {kept:?}");
+    w.log("Dismiss: the guide closed, the row kept its keys");
+    Ok(())
 }

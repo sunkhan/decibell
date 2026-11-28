@@ -85,6 +85,11 @@ impl RenameForm {
         self.name.update(cx, |name, cx| name.focus(window, cx));
     }
 
+    /// What the name field holds (self-tests: its 32-character cap).
+    pub fn name_value(&self, cx: &App) -> String {
+        self.name.read(cx).value().to_string()
+    }
+
     pub fn cancel(&mut self) {
         if self.open && !self.busy {
             self.open = false;

@@ -279,6 +279,7 @@ pub struct SegmentedControl<T: Clone + PartialEq + 'static> {
     selected: T,
     disabled: bool,
     on_change: Option<ChangeHandler<T>>,
+    probe: Option<SharedString>,
 }
 
 impl<T: Clone + PartialEq + 'static> SegmentedControl<T> {
@@ -289,11 +290,18 @@ impl<T: Clone + PartialEq + 'static> SegmentedControl<T> {
             selected,
             disabled: false,
             on_change: None,
+            probe: None,
         }
     }
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Where each segment is, for the self-tests: `<key>:<index>` (`decibell_harness::probes`).
+    pub fn probe(mut self, key: impl Into<SharedString>) -> Self {
+        self.probe = Some(key.into());
         self
     }
 
@@ -342,9 +350,12 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for SegmentedControl<T> {
             let on_change = self.on_change.clone();
             let value = segment.value;
             let title = segment.title;
+            let probe = self.probe.as_ref().and_then(|key| decibell_harness::probes::probe(SharedString::from(format!("{key}:{index}"))));
             options.push(
                 div()
                     .id(id)
+                    .relative()
+                    .children(probe)
                     .when_some(title, |this, title| this.tooltip(crate::title_tooltip(title)))
                     .track_focus(&focus)
                     .flex()

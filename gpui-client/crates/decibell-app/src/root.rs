@@ -88,6 +88,10 @@ fn refocus_if_undrawn(root: &FocusHandle, handle: FocusHandle, window: &mut Wind
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !cx.has_global::<decibell_ui::FirstFrameTheme>() {
+            let id = cx.theme().id;
+            cx.set_global(decibell_ui::FirstFrameTheme(id));
+        }
         let os_title = decibell_shell::window_title(cx);
         if os_title != self.os_title {
             window.set_window_title(&os_title);

@@ -173,7 +173,7 @@ fn away_row(minutes: u32, window: &mut Window, cx: &mut App) -> AnyElement {
                 ),
         )
         .child(
-            div().w(px(144.)).flex_none().child(
+            div().w(px(144.)).flex_none().relative().children(decibell_shell::probes::probe("privacy-away-select")).child(
                 Select::options("privacy-away-select", Some(minutes), options)
                     .size(SelectSize::Sm)
                     .on_change(|m: &u32, _, cx| {

@@ -438,7 +438,8 @@ impl KeybindsTab {
         cx.notify();
     }
 
-    fn dismiss_guide(&mut self, cx: &mut Context<Self>) {
+    /// The guide's Dismiss.
+    pub fn dismiss_guide(&mut self, cx: &mut Context<Self>) {
         let Some((id, _)) = self.mouse_guide.take() else { return };
         // A new row that never got a key isn't worth keeping.
         let empty = Model::global(cx).settings.read(cx).get().hotkeys.iter().any(|b| b.id == id && b.keys.is_empty());
@@ -448,12 +449,36 @@ impl KeybindsTab {
         cx.notify();
     }
 
-    fn open_mouse_settings(&mut self, cx: &mut Context<Self>) {
-        let ok = self.desktop == Desktop::Kde && launch_detached("systemsettings", &["kcm_mouse"]);
+    /// The row whose mouse guide is open and the button it is about (self-tests).
+    pub fn mouse_guide_shown(&self) -> Option<(String, String)> {
+        self.mouse_guide.clone()
+    }
+
+    /// Whether "Open mouse settings" failed (its note shows).
+    pub fn open_failed(&self) -> bool {
+        self.open_failed
+    }
+
+    /// The guide's "Open mouse settings" (KDE Plasma's mouse page).
+    pub fn open_mouse_settings(&mut self, cx: &mut Context<Self>) {
+        let ok = self.desktop == Desktop::Kde
+            && match cx.try_global::<LaunchStandIn>() {
+                Some(stand_in) => (stand_in.0)("systemsettings", &["kcm_mouse"]),
+                None => launch_detached("systemsettings", &["kcm_mouse"]),
+            };
         self.open_failed = !ok;
         cx.notify();
     }
 }
+
+/// What "Open mouse settings" runs instead of the desktop's program (a self-test records it:
+/// nothing opens on the desktop the test runs on). Returns whether it "started".
+pub struct LaunchStandIn(pub Launch);
+
+/// The stand-in's call: the program and its arguments; whether it "started".
+pub type Launch = std::rc::Rc<dyn Fn(&str, &[&str]) -> bool>;
+
+impl gpui::Global for LaunchStandIn {}
 
 /// `spawn(cmd, args, { detached: true, stdio: "ignore" }).unref()`: the program runs in a process
 /// group of its own with no stdio, and when it exits a thread of ours that exists only until then
@@ -572,6 +597,7 @@ impl KeybindsTab {
                         this.child(
                             Button::new("keybinds-guide-open", "Open mouse settings")
                                 .size(ButtonSize::Sm)
+                                .probe("keybinds-guide-open")
                                 .on_click(cx.listener(|this, _, _, cx| this.open_mouse_settings(cx))),
                         )
                     })
@@ -584,6 +610,7 @@ impl KeybindsTab {
                     .child(
                         Btn::new("keybinds-guide-dismiss", "Dismiss", dismiss_look, theme.radius_sm)
                             .text(12., 500.)
+                            .probe("keybinds-guide-dismiss")
                             .pad(8., 6.)
                             .on_click(cx.listener(|this, _, _, cx| this.dismiss_guide(cx))),
                     ),
@@ -628,7 +655,7 @@ impl KeybindsTab {
             })
             .collect();
         let id_for_action = b.id.clone();
-        let select = div().w(px(210.)).flex_none().child(
+        let select = div().w(px(210.)).flex_none().relative().children(decibell_shell::probes::probe(format!("keybind-action:{index}"))).child(
             Select::options(("keybind-action", index), Some(action), options).on_change(cx.listener(
                 move |this, a: &Action, _, cx| this.set_action(id_for_action.clone(), *a, cx),
             )),
@@ -854,6 +881,7 @@ impl Render for KeybindsTab {
                     .child(
                         TextLink::new("keybinds-switch-ptt", "Switch now", theme.color_accent_bright, theme.color_accent_bright)
                             .text(12., 500.)
+                            .probe("keybinds-switch-ptt")
                             .on_click(|_, _, cx| actions::hotkeys::set_input_mode(true, None, cx)),
                     ),
             );
