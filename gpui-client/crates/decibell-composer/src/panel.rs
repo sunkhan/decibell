@@ -10,8 +10,8 @@
 //! The code area doesn't wrap (`wrap="off"`): it scrolls sideways (the wheel's horizontal
 //! deltas, Shift with the wheel), following the caret, and colours the tokens as they are typed
 //! (the renderer's transparent `<textarea>` over a `highlightNodes` `<pre>`: here the field's own
-//! text is styled, `decibell_text::code_colorizer`, the code blocks' palette). Its horizontal
-//! overflow has no scrollbar drawn (the renderer's textarea shows Chromium's).
+//! text is styled, `decibell_text::code_colorizer`, the code blocks' palette). While a line runs
+//! on, Chromium's horizontal bar shows under the area (`decibell_ui::HorizontalScrollbar`).
 
 use decibell_text::input::{InputEvent, InputState, InputStyle, Selection, TextArea};
 use decibell_text::{Engine, Formula, MathBlock, Wrapping};
@@ -351,13 +351,15 @@ impl Render for SnippetPanel {
                 .relative()
                 .h(px(176.))
                 .w_full()
+                .flex()
+                .flex_col()
                 .overflow_hidden()
                 .rounded(ink.radius_md)
                 .border_1()
                 .border_color(if focused { ink.color_accent } else { ink.color_border })
                 .bg(ink.color_bg_darkest)
                 .child(
-                    ScrollArea::new("snippet-code").track_scroll(&self.scroll).size_full().child(
+                    ScrollArea::new("snippet-code").track_scroll(&self.scroll).w_full().flex_1().min_h_0().child(
                         // `wrap="off"`: the lines run on and the area scrolls sideways.
                         div()
                             .id("snippet-code-x")
@@ -385,6 +387,8 @@ impl Render for SnippetPanel {
                             .child(div().flex_none().min_w_full().p(px(CODE_PAD)).child(TextArea::new(&self.field, mono(12.5, Wrapping::PRE, cx)))),
                     ),
                 )
+                // The textarea's own horizontal bar, at the box's bottom while a line runs on.
+                .child(decibell_ui::HorizontalScrollbar::new("snippet-code-bar", &self.scroll_x).corner(self.scroll.max_offset() > px(0.5)))
                 .into_any_element(),
             SnippetKind::Math => div()
                 .w_full()

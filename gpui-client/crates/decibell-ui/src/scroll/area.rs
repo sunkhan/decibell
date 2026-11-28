@@ -32,8 +32,8 @@ const BAR: f32 = 10.;
 /// The thumb's shortest length in CSS px.
 const MIN_THUMB: f32 = 20.;
 /// Holding an arrow or the track: the first repeat after this, then one every [`REPEAT_EVERY`].
-const REPEAT_DELAY: Duration = Duration::from_millis(250);
-const REPEAT_EVERY: Duration = Duration::from_millis(50);
+pub(super) const REPEAT_DELAY: Duration = Duration::from_millis(250);
+pub(super) const REPEAT_EVERY: Duration = Duration::from_millis(50);
 
 /// Where to put a range of the content when making it visible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -359,7 +359,7 @@ impl ParentElement for ScrollArea {
 }
 
 /// The bar's thickness in px at `scale`: `floor(10 × scale)` device px.
-fn bar_width(scale: f32) -> f32 {
+pub(super) fn bar_width(scale: f32) -> f32 {
     (BAR * scale).floor() / scale
 }
 
@@ -687,7 +687,7 @@ impl BarGeometry {
 
 /// What a press on the bar hit.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum BarPart {
+pub(super) enum BarPart {
     Up,
     Down,
     Thumb,
