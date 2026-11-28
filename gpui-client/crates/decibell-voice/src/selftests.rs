@@ -69,6 +69,7 @@ const TESTS: &[(&str, &str)] = &[
     ("voice-processing", "echo cancellation, noise suppression and gain control as saved (off, level 1, off) reach the engine when a channel session starts (the core's log, read by the parent), a change in the session reaches it at once, and a DM call's engine gets the saved values when it connects; the user panel reads \"Call · perf4\" in the call"),
     ("voice-audio-tab", "Settings → Audio: dragging the sensitivity bar sets the threshold under the pointer, live during the drag; push to talk without a key shows the \"No push to talk key\" hint; in a DM call with perf4 the tab's meter follows the call's input (a sound played on the test sink, heard through its monitor)"),
     ("voice-bitrate", "in Squad: an admin (alice, headless) changes Squad's bitrate to 96 kbps and the running encoder is retuned to 96 000 bps (the core's log, read by the parent); then put back"),
+    ("voice-hotkey-actions", "the press actions as the core reports a bound hotkey: Leave takes us out of Lounge with the Disconnect sound; with perf4 calling, Answer connects the call; perf4 calling again, Decline ends it on both sides"),
     ("voice-golive-software", "DECIBELL_ENCODER=software (no hardware encoder): Go Live with Auto reaches SVT-AV1 through the real capture path (a fake ScreenCast portal on a private bus handing over a test-pattern PipeWire node, never the desktop); the greyed preset moves to an encodable one; a refused picker's error is gone on reopen; the peer sees an AV1 stream announced unlocked; our preview decodes it and mutes the stream gain, which comes back when the preview goes; the desktop ending the capture ends the stream; the dialog closes when the session ends"),
     ("call-out", "perf3 calls perf4 from the DM header: Calling…, Ringing…, answered (P2P over loopback, on the test sink), hung up; perf4 already in a call: Busy"),
     ("call-timeout", "an unanswered call: after 45 s the caller ends it (No answer) and the callee sees a missed call"),
@@ -104,6 +105,7 @@ pub fn selftests() -> Vec<SelfTest> {
         SelfTest { name: "call-voice-exclusive", about: about("call-voice-exclusive"), run: |cx| Box::pin(parent(cx, "call-voice-exclusive")) },
         SelfTest { name: "call-share", about: about("call-share"), run: |cx| Box::pin(parent(cx, "call-share")) },
         SelfTest { name: "voice-focus-view", about: about("voice-focus-view"), run: |cx| Box::pin(parent(cx, "voice-focus-view")) },
+        SelfTest { name: "voice-hotkey-actions", about: about("voice-hotkey-actions"), run: |cx| Box::pin(parent(cx, "voice-hotkey-actions")) },
         SelfTest {
             name: "voice-bitrate",
             about: about("voice-bitrate"),
@@ -351,6 +353,7 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "call-voice-exclusive", about: "(in the app) a call and a voice channel", run: |cx| Box::pin(calls_flows::check_voice_exclusive(cx)) },
         SelfTest { name: "call-share", about: "(in the app) a screen share in a call", run: |cx| Box::pin(calls_flows::check_share(cx)) },
         SelfTest { name: "voice-focus-view", about: "(in the app) the focused stream's overlays and fullscreen", run: |cx| Box::pin(check_focus_view(cx)) },
+        SelfTest { name: "voice-hotkey-actions", about: "(in the app) leave / answer / decline by hotkey", run: |cx| Box::pin(check_hotkey_actions(cx)) },
         SelfTest { name: "voice-bitrate", about: "(in the app) a live bitrate retune", run: |cx| Box::pin(check_bitrate(cx)) },
         SelfTest { name: "voice-audio-tab", about: "(in the app) Settings → Audio's sensitivity, hint and meter in a call", run: |cx| Box::pin(check_audio_tab(cx)) },
         SelfTest { name: "voice-processing", about: "(in the app) audio processing pushed to the engine", run: |cx| Box::pin(check_processing(cx)) },
@@ -1801,6 +1804,57 @@ async fn check_bitrate(cx: TestCx) -> Result<()> {
     admin.wait_line(&cx, &format!("BITRATE Squad {before}"), Duration::from_secs(20)).await?;
     wait_for(&cx, Duration::from_secs(10), "Squad back", move |cx| bitrate(cx) == Some(before)).await?;
     leave(&cx).await?;
+    Ok(())
+}
+
+// ── voice-hotkey-actions ────────────────────────────────────────────────────────────────
+
+/// A bound hotkey's press as the core reports it (`hotkey_action`; the key itself reaching the core
+/// is the hotkey self-tests' part: `hotkeys-focused`, `hotkey-cli`).
+fn hotkey(cx: &TestCx, action: decibell_core::hotkeys::Action) -> Result<()> {
+    use decibell_core::events::{CoreEvent, HotkeyActionPayload};
+    cx.update(move |_, cx| {
+        model(cx).sink().queue().push(decibell_model::pump::Incoming::Core(CoreEvent::HotkeyAction(HotkeyActionPayload { action, pressed: true })))
+    })
+}
+
+async fn check_hotkey_actions(cx: TestCx) -> Result<()> {
+    use decibell_core::hotkeys::Action;
+    use decibell_model::live::calls::CallStatus;
+    let Some(sink) = test_sink() else {
+        cx.log("SKIP: no null sink: a connected call would open the peer's real devices");
+        return Ok(());
+    };
+    ready(&cx).await?;
+    join(&cx, LOUNGE).await?;
+    let cues = CueLog::start(&cx)?;
+    hotkey(&cx, Action::LeaveVoice)?;
+    wait_for(&cx, Duration::from_secs(10), "Leave by hotkey", |cx| !model(cx).live.voice.session.read(cx).media_session_active()).await?;
+    ensure!(cues.take().contains(&Cue::Play(Sound::Disconnect)), "no Disconnect sound for the hotkey's Leave");
+    cx.log("Leave by hotkey: out of Lounge, the Disconnect sound");
+    let status = |cx: &mut App| model(cx).live.calls.read(cx).status;
+    let peer = Peer::start(&steps(&[
+        "audio-devices", &sink, "print", "ready", "wait-file", "@cue:call", "call", ACCOUNT, "wait", "call", "active", "print", "connected",
+        "wait-file", "@cue:hangup", "hangup", "wait", "call", "idle", "print", "ended", "wait-file", "@cue:call2", "call", ACCOUNT, "wait",
+        "call", "outgoing", "wait", "call", "idle", "print", "declined", "logout",
+    ]))?;
+    peer.wait_line(&cx, "MARK ready", Duration::from_secs(60)).await?;
+    peer.cue("call")?;
+    wait_for(&cx, Duration::from_secs(20), "perf4's call to ring", move |cx| status(cx) == CallStatus::Incoming).await?;
+    hotkey(&cx, Action::AnswerCall)?;
+    wait_for(&cx, Duration::from_secs(30), "Answer by hotkey to connect", move |cx| status(cx) == CallStatus::Active).await?;
+    peer.wait_line(&cx, "MARK connected", Duration::from_secs(10)).await?;
+    cx.log("Answer by hotkey: the call connected (perf4 sees it active)");
+    peer.cue("hangup")?;
+    peer.wait_line(&cx, "MARK ended", Duration::from_secs(15)).await?;
+    wait_for(&cx, Duration::from_secs(10), "the call to end", move |cx| status(cx) == CallStatus::Idle).await?;
+    wait_for(&cx, Duration::from_secs(10), "the call's engine to stop", |cx| !model(cx).live.voice.session.read(cx).media_session_active()).await?;
+    peer.cue("call2")?;
+    wait_for(&cx, Duration::from_secs(20), "perf4's second call to ring", move |cx| status(cx) == CallStatus::Incoming).await?;
+    hotkey(&cx, Action::DeclineCall)?;
+    wait_for(&cx, Duration::from_secs(10), "Decline by hotkey", move |cx| status(cx) == CallStatus::Idle).await?;
+    peer.wait_line(&cx, "MARK declined", Duration::from_secs(15)).await?;
+    cx.log("Decline by hotkey: idle here, and perf4's outgoing call ended");
     Ok(())
 }
 
