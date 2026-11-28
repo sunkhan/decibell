@@ -27,15 +27,15 @@ pub(super) const VAULT: &str = "vault";
 pub(super) const VAULT_ACCOUNT: &str = "perf3";
 const VAULT_PEER: &str = "perf4";
 const MEDIA_PEER: &str = "perf3";
-const COMMUNITY: &str = "Daily Gaming";
+pub(super) const COMMUNITY: &str = "Daily Gaming";
 
-fn headless_exe() -> Option<PathBuf> {
+pub(super) fn headless_exe() -> Option<PathBuf> {
     let candidate = std::env::current_exe().ok()?.parent()?.join("decibell-headless");
     candidate.exists().then_some(candidate)
 }
 
 /// A second client: `decibell-headless` running one script; its stdout lines arrive on a channel.
-struct Peer {
+pub(super) struct Peer {
     label: &'static str,
     process: Child,
     lines: mpsc::Receiver<String>,
@@ -44,7 +44,7 @@ struct Peer {
 }
 
 impl Peer {
-    fn start(label: &'static str, steps: &[&str]) -> Result<Peer> {
+    pub(super) fn start(label: &'static str, steps: &[&str]) -> Result<Peer> {
         Self::start_with_timeout(label, steps, 60)
     }
 
@@ -76,7 +76,7 @@ impl Peer {
     }
 
     /// Until a line starting with `prefix` (a FAILED line fails); returns it.
-    async fn line(&mut self, cx: &TestCx, prefix: &str, limit: Duration) -> Result<String> {
+    pub(super) async fn line(&mut self, cx: &TestCx, prefix: &str, limit: Duration) -> Result<String> {
         let started = Instant::now();
         loop {
             while let Ok(line) = self.lines.try_recv() {
@@ -93,7 +93,7 @@ impl Peer {
         }
     }
 
-    async fn mark(&mut self, cx: &TestCx, name: &str) -> Result<()> {
+    pub(super) async fn mark(&mut self, cx: &TestCx, name: &str) -> Result<()> {
         self.line(cx, &format!("MARK {name}"), Duration::from_secs(90)).await.map(|_| ())
     }
 
@@ -297,18 +297,21 @@ pub(super) async fn check_vault(cx: TestCx) -> Result<()> {
     let before = cx.update(|_, cx| model(cx).chat.channels.read(cx).get(daily_gaming(), VAULT).map_or(0, |s| s.read(cx).rows().len()))?;
     let tag = tag();
     let (text, edited) = (format!("sealed {tag}"), format!("sealed and edited {tag}"));
+    let dir = TempDir::new("composer-vault")?;
+    // Where the second member writes the file it fetched and opened with the escrowed key.
+    let fetched = dir.0.join("fetched-by-peer.png");
+    let fetched_arg = fetched.to_string_lossy().into_owned();
     let mut peer = Peer::start(
         "vault",
         &[
             "login", VAULT_PEER, "wait", "connected", COMMUNITY, "open-server", COMMUNITY, "e2ee-ready", PASSPHRASE, "history", VAULT,
-            "print", "ready", "wait-message", VAULT, &text, "dump", "chat", VAULT, "wait-edited", VAULT, &edited, "dump", "chat", VAULT,
-            "wait-gone", VAULT, &edited, "dump", "chat", VAULT, "logout", "wait", "logged-out",
+            "print", "ready", "wait-message", VAULT, &text, "dump", "chat", VAULT, "fetch-file", VAULT, &text, &fetched_arg, "wait-edited", VAULT, &edited,
+            "dump", "chat", VAULT, "wait-gone", VAULT, &edited, "dump", "chat", VAULT, "logout", "wait", "logged-out",
         ],
     )?;
     peer.mark(&cx, "ready").await?;
 
     // A message with a picture, sealed on the way out.
-    let dir = TempDir::new("composer-vault")?;
     let png = dir.0.join(format!("{tag}-sealed.png"));
     write_png(&png)?;
     let png_size = std::fs::metadata(&png)?.len();
@@ -316,7 +319,7 @@ pub(super) async fn check_vault(cx: TestCx) -> Result<()> {
     wait_for(&cx, Duration::from_secs(10), "the chip", |cx| model(cx).chat.composer.read(cx).for_channel(daily_gaming(), VAULT).count() == 1).await?;
     send_with_attachments(&cx, &composer, &text).await?;
     let id = echoed(&cx, VAULT, &text).await?;
-    let result = vault_flow(&cx, &composer, &mut peer, id, &text, &edited, &png, png_size, before).await;
+    let result = vault_flow(&cx, &composer, &mut peer, id, &text, &edited, &png, png_size, &fetched, before).await;
     if result.is_err() && cx.update(|_, cx| row(VAULT, id, cx).is_some())? {
         let _ = delete(&cx, VAULT, &[id]).await;
     }
@@ -334,6 +337,7 @@ async fn vault_flow(
     edited: &str,
     png: &std::path::Path,
     png_size: u64,
+    fetched: &std::path::Path,
     before: usize,
 ) -> Result<()> {
     let name = png.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -382,6 +386,37 @@ async fn vault_flow(
     };
     ensure!(f["keyDigest"] == digest.as_str(), "the second client holds another key ({} against ours {digest})", f["keyDigest"]);
     cx.log(format_args!("the second client opened it: {} with {name} ({png_size} B, 64×48, the uploader's key)", m["content"]));
+    // …and fetched the file, opened with that key: the bytes we uploaded.
+    peer.line(cx, "FETCHED", Duration::from_secs(60)).await?;
+    let original = std::fs::read(png)?;
+    ensure!(std::fs::read(fetched)? == original, "the file the second member fetched isn't the one uploaded");
+    cx.log(format_args!("the second client fetched the sealed file and opened it: the {} bytes uploaded", original.len()));
+    // This app's downloads manager: the sealed file saved to disk, opened as it streams.
+    let folder = fetched.with_file_name("downloads");
+    std::fs::create_dir_all(&folder)?;
+    let attachment = cx.update(|_, cx| row(VAULT, id, cx).and_then(|m| m.attachments.first().cloned()))?.context("our attachment")?;
+    let attachment_id = attachment.id;
+    let started = cx.update(|_, cx| {
+        actions::transfers::set_download_dir(folder.to_string_lossy().into_owned(), cx);
+        let request = actions::chat::download_request(daily_gaming(), attachment.id, Some(&attachment), None, cx);
+        actions::transfers::start_download(request, cx)
+    })?;
+    ensure!(started.await, "the sealed file's download didn't start");
+    let download = |cx: &App| model(cx).live.transfers.read(cx).downloads().iter().find(|d| d.attachment_id == attachment_id).cloned();
+    wait_for(cx, Duration::from_secs(30), "the sealed file's download", move |cx| {
+        download(cx).is_some_and(|d| d.state == decibell_model::live::transfers::DownloadState::Done)
+    })
+    .await?;
+    let d = cx.update(|_, cx| download(cx))?.context("the download's row")?;
+    let saved = std::fs::read_dir(&folder)?.flatten().map(|e| e.path()).find(|p| p.is_file()).context("nothing saved in the download folder")?;
+    ensure!(d.encrypted && std::fs::read(&saved)? == original, "the downloaded file (encrypted {}) isn't the one uploaded", d.encrypted);
+    cx.log(format_args!("downloaded through the Transfers panel's manager: {} holds the {} bytes uploaded (the row says encrypted)", saved.display(), original.len()));
+    std::fs::remove_file(&saved)?;
+    cx.update(|_, cx| {
+        if let Some(control) = model(cx).live.transfers.read(cx).control() {
+            control.remove(std::slice::from_ref(&d.id));
+        }
+    })?;
 
     // An edit stays sealed.
     cx.update(|_, cx| actions::chat::edit_message(daily_gaming(), VAULT.into(), id, edited, cx))?;
@@ -427,7 +462,7 @@ async fn vault_flow(
 }
 
 /// The stack's Daily Gaming database, when this machine has it and sqlite3.
-fn server_db() -> Option<std::path::PathBuf> {
+pub(super) fn server_db() -> Option<std::path::PathBuf> {
     let dev = std::env::var_os("DECIBELL_DEV_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/decibell-dev"));

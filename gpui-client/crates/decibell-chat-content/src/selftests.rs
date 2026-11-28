@@ -51,6 +51,11 @@ pub fn selftests() -> Vec<SelfTest> {
             run: |cx| Box::pin(parent(cx, "content-viewer")),
         },
         SelfTest {
+            name: "content-viewer-tools",
+            about: "the viewer over #clips' gallery: exactly the clicked message's pictures, idle after the fly-in and the fly-out, End / Home, + / − / 0, the wheel zooming toward the pointer, R and the rotate button (a tool's press never closes the viewer), the minimap's press and drag, Ctrl+S and the save button (the file as stored), Open in browser on a link picture (recorded, not opened)",
+            run: |cx| Box::pin(parent(cx, "content-viewer-tools")),
+        },
+        SelfTest {
             name: "content-embed",
             about: "a link to a loopback page unfurls into a card; the Privacy toggle hides it and brings it back; the same link from a sender without EMBED_LINKS has no card",
             run: |cx| Box::pin(parent(cx, "content-embed")),
@@ -93,6 +98,11 @@ pub fn selftests() -> Vec<SelfTest> {
             run: |cx| Box::pin(fixture_parent(cx, "media-audio-play")),
         },
         SelfTest {
+            name: "media-resume-volume",
+            about: "the video's volume bar and mute button save the volume (config.json) and the next video starts with it; a video left part-way reads \"Paused at 0:02\" and a click plays it on from there (fixture, null audio sink)",
+            run: |cx| Box::pin(fixture_parent(cx, "media-resume-volume")),
+        },
+        SelfTest {
             name: "media-persist",
             about: "a playing video's row scrolled away: the file plays on, no picture is presented; scrolled back: pictures again; another channel: stopped (the renderer's clearChannel); a second video replaces the first, audio plays beside video",
             run: |cx| Box::pin(fixture_parent(cx, "media-persist")),
@@ -104,7 +114,7 @@ pub fn selftests() -> Vec<SelfTest> {
         },
         SelfTest {
             name: "media-keys",
-            about: "the audio card's focus and Space, its Failed to load line and the retry; the video's keys (Space, the arrows, F, Escape), the fullscreen download button, the controls' 300 ms fade and 0 list frames after it (fixture, null audio sink)",
+            about: "the audio card's focus and Space, its Failed to load line and the retry; the video's keys (Space, the arrows, F, Escape), F with the pointer resting bringing the controls up without a move, the fullscreen download button, the controls' 300 ms fade and 0 list frames after it (fixture, null audio sink)",
             run: |cx| Box::pin(fixture_parent(cx, "media-keys")),
         },
     ]
@@ -117,6 +127,7 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "content-cache-bound", about: "(in the app)", run: |cx| Box::pin(check_cache_bound(cx)) },
         SelfTest { name: "content-gif", about: "(in the app)", run: |cx| Box::pin(check_gif(cx)) },
         SelfTest { name: "content-viewer", about: "(in the app)", run: |cx| Box::pin(check_viewer(cx)) },
+        SelfTest { name: "content-viewer-tools", about: "(in the app)", run: |cx| Box::pin(crate::viewer_selftests::check_viewer_tools(cx)) },
         SelfTest { name: "content-embed", about: "(in the app)", run: |cx| Box::pin(check_embed(cx)) },
         SelfTest { name: "content-invite", about: "(in the app)", run: |cx| Box::pin(check_invite(cx)) },
         SelfTest { name: "content-rows", about: "(in the app)", run: |cx| Box::pin(check_rows(cx)) },
@@ -129,6 +140,7 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "media-video-play", about: "(in the app)", run: |cx| Box::pin(check_media_video(cx)) },
         SelfTest { name: "media-audio-play", about: "(in the app)", run: |cx| Box::pin(check_media_audio(cx)) },
         SelfTest { name: "media-persist", about: "(in the app)", run: |cx| Box::pin(check_media_persist(cx)) },
+        SelfTest { name: "media-resume-volume", about: "(in the app)", run: |cx| Box::pin(check_media_resume(cx)) },
         SelfTest { name: "media-poster", about: "(in the app)", run: |cx| Box::pin(check_media_poster(cx)) },
         SelfTest { name: "media-keys", about: "(in the app)", run: |cx| Box::pin(check_media_keys(cx)) },
     ]
@@ -290,7 +302,7 @@ pub(crate) async fn parent_as(cx: TestCx, check: &'static str, account: &'static
 
 /// The fixture checks need no stack: a child only so the fixture they install (a memory fetcher,
 /// the shell's fixture state) stays out of this process.
-async fn fixture_parent(cx: TestCx, check: &'static str) -> Result<()> {
+pub(crate) async fn fixture_parent(cx: TestCx, check: &'static str) -> Result<()> {
     // An empty profile (no saved sign-in: the app stays signed out), its own empty session bus,
     // and a central nothing listens on.
     let profile = Profile(std::env::temp_dir().join(format!("decibell-{check}-{}", std::process::id())));
@@ -309,7 +321,7 @@ async fn fixture_parent(cx: TestCx, check: &'static str) -> Result<()> {
         .env_remove("DECIBELL_PERF")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if check == "media-keys" {
+    if check == "media-keys" || check == "transfers-panel-ui" || check == "media-resume-volume" {
         // It presses the audio card and the fullscreen download button where they were drawn.
         command.env("DECIBELL_TEST_PROBES", "1");
     }
@@ -624,7 +636,7 @@ fn scroll_by(list: &Entity<decibell_chat::MessageList>, delta: f64, cx: &mut App
     list.update(cx, |l, cx| l.scroll_by_precise(delta, cx));
 }
 
-async fn rest(cx: &TestCx, list: &Entity<decibell_chat::MessageList>) -> Result<()> {
+pub(crate) async fn rest(cx: &TestCx, list: &Entity<decibell_chat::MessageList>) -> Result<()> {
     for _ in 0..200 {
         cx.settle().await?;
         let l = list.clone();
@@ -1440,6 +1452,88 @@ fn fixture_media(id: i64) -> decibell_model::chat::viewers::ActiveMedia {
     }
 }
 
+/// `media-resume-volume`: the video's volume bar and mute button set the saved volume (written
+/// to `config.json`, which the next start reads) and the next video starts with it; a video left
+/// part-way reads "Paused at 0:02" and a click plays it on from there (`PersistentVideoLayer`'s
+/// `lastTime`).
+async fn check_media_resume(cx: TestCx) -> Result<()> {
+    use decibell_shell::probes;
+    let (w, pane) = fixture_window(&cx, crate::fixture::ATTACHMENTS)?;
+    let result = async {
+        let playback = media_setup(&w)?;
+        let list = w.update(|_, cx| pane.read(cx).list.clone())?;
+        let (id, at) = find_video(&w, &list).await?;
+        w.settle().await?;
+        w.click(at)?;
+        let p = playback.clone();
+        wait_for(&w, Duration::from_secs(10), "playing", move |cx| p.read(cx).video_times().0 > 300_000).await?;
+        w.mouse_move(point(at.x + px(2.), at.y))?;
+        let p = playback.clone();
+        wait_for(&w, Duration::from_secs(2), "the controls", move |cx| p.read(cx).controls() == (true, 1.)).await?;
+        // The volume bar at a quarter, then the mute button.
+        let bar = probes::bounds("media-volume-bar").context("the volume bar")?;
+        let quarter = point(bar.left() + bar.size.width * 0.25, bar.center().y);
+        w.mouse_move(quarter)?;
+        w.sleep(Duration::from_millis(60)).await;
+        w.click(quarter)?;
+        wait_for(&w, Duration::from_secs(2), "the volume at a quarter", |cx| model(cx).settings.read(cx).get().media_video_volume.is_some_and(|v| (v - 0.25).abs() < 0.03)).await?;
+        let mute = probes::bounds("media-mute").context("the mute button")?;
+        w.click(mute.center())?;
+        wait_for(&w, Duration::from_secs(2), "muted", |cx| model(cx).settings.read(cx).get().media_video_muted).await?;
+        let volume = w.update(|_, cx| model(cx).settings.read(cx).get().media_video_volume)?.unwrap_or_default();
+        // Saved where the next start reads it.
+        let file = PathBuf::from(std::env::var_os("DECIBELL_USER_DATA_DIR").context("no profile")?).join("config.json");
+        let started = Instant::now();
+        loop {
+            let saved: serde_json::Value = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+            let saved = &saved["settings"];
+            if saved["media_video_muted"] == true && saved["media_video_volume"].as_f64().is_some_and(|v| (v - volume).abs() < 1e-6) {
+                break;
+            }
+            ensure!(started.elapsed() < Duration::from_secs(5), "config.json doesn't hold the volume and mute: {saved}");
+            w.sleep(Duration::from_millis(100)).await;
+        }
+        cx.log(format_args!("the volume bar at a quarter: {volume:.2}; the mute button: muted; config.json holds both"));
+        // Left part-way: another video replaces it.
+        let p = playback.clone();
+        wait_for(&w, Duration::from_secs(10), "2.2 s in", move |cx| p.read(cx).video_times().0 > 2_200_000).await?;
+        let left_at = w.update(|_, cx| playback.read(cx).video_times().0)?;
+        w.update(|_, cx| model(cx).chat.video.update(cx, |v, cx| v.set_active(Some(fixture_media(990_002)), cx)))?;
+        let p = playback.clone();
+        wait_for(&w, Duration::from_secs(10), "the other video", move |cx| p.read(cx).active_ids().0 == Some(990_002) && p.read(cx).video_times().0 > 0).await?;
+        // The next video starts with the saved volume, muted.
+        let applied = w.update(|_, cx| playback.read(cx).volumes())?;
+        ensure!(applied.1 && (applied.0 - volume).abs() < 1e-6, "the next video's volume: {applied:?}");
+        let channel = ChannelId::from(crate::fixture::ATTACHMENTS);
+        let label = w.update(|_, cx| crate::playback::paused_label(&channel, id, cx))?;
+        cx.log(format_args!("left at {:.2} s for another video: the card reads {label:?}", left_at as f64 / 1e6));
+        ensure!(label.as_deref() == Some("Paused at 0:02"), "the card left at {left_at} µs reads {label:?}");
+        // A click on its card: on from there.
+        w.update(|_, cx| list.update(cx, |_, cx| cx.notify()))?;
+        w.settle().await?;
+        let (_, at) = find_video(&w, &list).await?;
+        w.click(at)?;
+        let p = playback.clone();
+        wait_for(&w, Duration::from_secs(10), "the first video again", move |cx| p.read(cx).active_ids().0 == Some(id) && p.read(cx).video_times().0 > 0).await?;
+        let first = w.update(|_, cx| playback.read(cx).video_times().0)?;
+        cx.log(format_args!("played again: from {:.2} s", first as f64 / 1e6));
+        ensure!(first >= left_at - 300_000, "played again from {first} µs, not from where it was left ({left_at} µs)");
+        anyhow::Ok(())
+    }
+    .await;
+    w.update(|_, cx| {
+        let m = model(cx);
+        m.chat.video.update(cx, |v, cx| v.set_active(None, cx));
+        m.settings.update(cx, |s, cx| s.change(|v| {
+            v.media_video_volume = None;
+            v.media_video_muted = false;
+        }, cx));
+    })?;
+    let _ = wait_for(&w, Duration::from_secs(10), "the players' threads to end", |_| media_threads().is_empty()).await;
+    let _ = w.update(|window, _| window.remove_window());
+    result
+}
+
 async fn check_media_audio(cx: TestCx) -> Result<()> {
     let (w, pane) = fixture_window(&cx, crate::fixture::ATTACHMENTS)?;
     let result = async {
@@ -1784,10 +1878,11 @@ async fn check_media_keys(cx: TestCx) -> Result<()> {
         wait_for(&w, Duration::from_secs(3), "Space to play the video again", phase(Phase::Playing)).await?;
 
         // ── The controls' fade: the pointer rests on the playing video ──
+        // The idle timer counts from the pointer's last move (`resetIdleTimer`): so does this.
+        let rested = Instant::now();
         w.mouse_move(point(at.x + px(3.), at.y))?;
         let p = playback.clone();
         wait_for(&w, Duration::from_secs(2), "the controls", move |cx| p.read(cx).controls() == (true, 1.)).await?;
-        let rested = Instant::now();
         let p = playback.clone();
         wait_for(&w, Duration::from_secs(5), "the resting pointer to hide the controls", move |cx| !p.read(cx).controls().0).await?;
         let hidden_after = rested.elapsed();
@@ -1806,14 +1901,14 @@ async fn check_media_keys(cx: TestCx) -> Result<()> {
         };
         let fade_frames = w.frames()?.since(frames_before).drawn;
         cx.log(format_args!(
-            "pointer resting on the playing video: controls to go after {} ms; faded out in {} ms over {fade_frames} frames ({} values between 1 and 0 seen, first {:.2}, last {:.2})",
+            "pointer resting on the playing video: controls to go {} ms after its last move; faded out in {} ms over {fade_frames} frames ({} values between 1 and 0 seen, first {:.2}, last {:.2})",
             hidden_after.as_millis(),
             faded.as_millis(),
             between.len(),
             between.first().copied().unwrap_or(1.),
             between.last().copied().unwrap_or(0.)
         ));
-        ensure!(hidden_after >= Duration::from_millis(2900) && hidden_after < Duration::from_millis(3600), "the controls went after {} ms", hidden_after.as_millis());
+        ensure!(hidden_after >= Duration::from_millis(2990) && hidden_after < Duration::from_millis(3400), "the controls went {} ms after the pointer's last move", hidden_after.as_millis());
         ensure!(between.len() >= 3, "the controls did not fade ({between:?})");
         ensure!(between.windows(2).all(|pair| pair[1] < pair[0]), "the fade is not monotonic: {between:?}");
         ensure!(faded >= Duration::from_millis(200) && faded < Duration::from_millis(600), "the fade took {} ms", faded.as_millis());
@@ -1841,8 +1936,20 @@ async fn check_media_keys(cx: TestCx) -> Result<()> {
         // ── Fullscreen: F, the download button, Escape ──
         w.keystroke("f")?;
         ensure!(w.update(|_, cx| playback.read(cx).fullscreen)?, "F did not go fullscreen");
-        // The stage is another element now (the overlay): the pointer has to move on it for the
-        // controls, and the button with them, to show.
+        // The pointer rests (it moved under 3 s ago): the controls stay up in fullscreen, as the
+        // renderer's wrapper keeps its hover (it is the same element in both states).
+        // They are up in fullscreen with no move of this test's pointer. (The compositor may send
+        // the real pointer's leave and enter around the switch: the controls dip, and GPUI's enter
+        // re-hovers at its position with a move of its own.)
+        let mut lowest = 1f32;
+        for _ in 0..12 {
+            lowest = lowest.min(w.update(|_, cx| playback.read(cx).controls().1)?);
+            w.sleep(Duration::from_millis(40)).await;
+        }
+        let p = playback.clone();
+        let up = wait_for(&w, Duration::from_secs(1), "the controls up in fullscreen, the pointer still", move |cx| p.read(cx).controls() == (true, 1.)).await;
+        cx.log(format_args!("F with the pointer resting: the controls up without a move (drawn at {lowest:.2} or more over the first 0.5 s)"));
+        up?;
         w.sleep(Duration::from_millis(300)).await;
         w.mouse_move(point(at.x + px(9.), at.y + px(4.)))?;
         wait_for(&w, Duration::from_secs(5), "the fullscreen download button", |_| probes::bounds("media-download").is_some()).await?;

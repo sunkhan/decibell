@@ -28,15 +28,27 @@ const PATCH_NOTES: &str =
     "Patch 0.9.4\n- voice: smoother jitter buffer\n- streams: 5 fps slides mode\n- chat: link previews for clips\n";
 
 pub fn selftests() -> Vec<SelfTest> {
-    vec![SelfTest {
-        name: CHECK,
-        about: "local stack: download #clips' patch-notes.txt and ultrawide.png through the panel (pause, resume), bytes as uploaded",
-        run: |cx| Box::pin(parent(cx)),
-    }]
+    vec![
+        SelfTest {
+            name: CHECK,
+            about: "local stack: download #clips' patch-notes.txt and ultrawide.png through the panel (the 100 KiB/s cap measured; pause, resume), bytes as uploaded",
+            run: |cx| Box::pin(parent(cx)),
+        },
+        SelfTest {
+            name: PANEL_UI,
+            about: "the Transfers panel on fixture rows (no network): each row's buttons, Clear, a click opening a finished file, the risky-file confirmation (Cancel, Open anyway), the row menu (Remove, Go to message), the Uploads tab's Pause / Resume / Cancel and a finished upload's Go to message",
+            run: |cx| Box::pin(crate::selftests::fixture_parent(cx, PANEL_UI)),
+        },
+    ]
 }
 
+const PANEL_UI: &str = "transfers-panel-ui";
+
 pub fn checks() -> Vec<SelfTest> {
-    vec![SelfTest { name: CHECK, about: "(in the app) the downloads of content-download", run: |cx| Box::pin(check(cx)) }]
+    vec![
+        SelfTest { name: CHECK, about: "(in the app) the downloads of content-download", run: |cx| Box::pin(check(cx)) },
+        SelfTest { name: PANEL_UI, about: "(in the app)", run: |cx| Box::pin(check_panel_ui(cx)) },
+    ]
 }
 
 // ── The parent: one child app ─────────────────────────────────────────────────────────────
@@ -231,6 +243,15 @@ async fn check(cx: TestCx) -> Result<()> {
         download_of(picture_id, cx).is_some_and(|d| d.state == DownloadState::Active && d.received_bytes > 0)
     })
     .await?;
+    // The cap, seen: the bytes over 1.5 s of the download, against Settings' limit.
+    let sample = |cx: &mut App| download_of(picture_id, cx).map(|d| (Instant::now(), d.received_bytes));
+    let (t0, b0) = cx.update(|_, cx| sample(cx))?.context("the row")?;
+    cx.sleep(Duration::from_millis(1500)).await;
+    let (t1, b1) = cx.update(|_, cx| sample(cx))?.context("the row")?;
+    let rate = (b1 - b0) as f64 / t1.duration_since(t0).as_secs_f64();
+    let cap = decibell_attachments::MIN_LIMIT_BPS as f64;
+    cx.log(format_args!("under the {:.0} KiB/s cap: {:.1} KiB/s over {:.2} s", cap / 1024., rate / 1024., t1.duration_since(t0).as_secs_f64()));
+    ensure!(rate <= cap * 1.25 && rate >= cap * 0.5, "the capped download ran at {:.1} KiB/s against a {:.0} KiB/s cap", rate / 1024., cap / 1024.);
     let row = cx.update(|_, cx| download_of(picture_id, cx))?.context("the row")?;
     click_probe(&cx, &format!("transfer-{}-Pause", row.id)).await?;
     wait_for(&cx, Duration::from_secs(5), "paused", move |cx| download_of(picture_id, cx).is_some_and(|d| d.state == DownloadState::Paused)).await?;
@@ -257,6 +278,48 @@ async fn check(cx: TestCx) -> Result<()> {
         other => bail!("Show in folder would reveal {other:?}"),
     }
     cx.log(format_args!("Show in folder: {}", picture_path.display()));
+
+    // 3b. The download button beside a message's media (the gallery's "Download all"), clicked:
+    // every picture of the message, as the community stores them.
+    cx.update(|_, cx| {
+        model(cx).live.transfers.update(cx, |t, cx| t.close_panel(cx));
+        model(cx).settings.update(cx, |s, cx| s.change(|v| v.download_limit_bps = 0, cx));
+    })?;
+    let gallery = cx.update(|_, cx| {
+        let slice = model(cx).chat.channels.read(cx).get(server, "clips").cloned()?;
+        let slice = slice.read(cx);
+        slice.rows().iter().rev().find(|m| m.attachments.iter().filter(|a| a.kind == decibell_attachments::AttachmentKind::Image).count() >= 2).cloned()
+    })?;
+    let gallery = gallery.context("no gallery in #clips")?;
+    let list = cx.update(|_, cx| decibell_chat::shown_list(cx))?.context("the list")?;
+    let gid = gallery.id;
+    cx.update(|_, cx| list.update(cx, |l, cx| l.jump_to_message(gid, cx)))?;
+    wait_for(&cx, Duration::from_secs(10), "the gallery on screen", move |cx| decibell_chat::shown_list(cx).is_some_and(|l| l.read(cx).visible_ids().contains(&gid))).await?;
+    cx.sleep(Duration::from_millis(600)).await;
+    let body = cx.update(|_, cx| list.read(cx).body_point(gid, 0.5).or_else(|| list.read(cx).row_screen_y(gid).map(|y| gpui::point(list.read(cx).bounds().center().x, list.read(cx).bounds().top() + gpui::px(y + 30.)))))?.context("the gallery's row")?;
+    cx.mouse_move(body)?;
+    cx.sleep(Duration::from_millis(150)).await;
+    let mut pictures: Vec<Attachment> = gallery.attachments.iter().filter(|a| a.kind == decibell_attachments::AttachmentKind::Image).cloned().collect();
+    pictures.sort_by_key(|a| a.position);
+    let first = pictures.first().map(|a| a.id).context("no picture")?;
+    click_probe(&cx, &format!("download-{first}")).await?;
+    let want: Vec<i64> = pictures.iter().map(|a| a.id).collect();
+    let w = want.clone();
+    wait_for(&cx, Duration::from_secs(30), "the gallery's downloads", move |cx| w.iter().all(|id| download_of(*id, cx).is_some_and(|d| d.state == DownloadState::Done))).await?;
+    let mut gallery_rows = Vec::new();
+    for a in &pictures {
+        let row = cx.update(|_, cx| download_of(a.id, cx))?.context("a gallery row")?;
+        let saved = cx.update(|_, cx| super::manager(cx).context("manager")?.open_path(&row.id).map_err(anyhow::Error::from))??;
+        ensure!(std::fs::read(&saved)? == std::fs::read(stored(a))?, "{} differs from the stored file", a.filename);
+        std::fs::remove_file(&saved)?;
+        gallery_rows.push(row.id.clone());
+    }
+    cx.log(format_args!("the download button beside the gallery's pictures: {} files, each as stored", want.len()));
+    cx.update(|_, cx| {
+        if let Some(control) = model(cx).live.transfers.read(cx).control() {
+            control.remove(&gallery_rows);
+        }
+    })?;
 
     // 4. Leave nothing: the files, the rows, the panel.
     std::fs::remove_file(&path)?;
@@ -302,4 +365,312 @@ impl StatusLine for DownloadView {
     fn status_line(&self) -> String {
         super::format::download_status(self, 0)
     }
+}
+
+// ── `transfers-panel-ui`: the panel's buttons, menu and confirmation on fixture rows ────────
+
+/// What the panel asked the download manager and the upload queue for; the rows it lists.
+#[derive(Clone, Default)]
+struct Calls(std::rc::Rc<std::cell::RefCell<Vec<String>>>, std::rc::Rc<std::cell::RefCell<Vec<DownloadView>>>);
+
+impl Calls {
+    fn push(&self, call: String) {
+        self.0.borrow_mut().push(call);
+    }
+
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.borrow_mut())
+    }
+}
+
+impl decibell_model::live::transfers::DownloadControl for Calls {
+    /// The store lists from its manager again as it pleases: the fixture's rows.
+    fn list(&self) -> Vec<DownloadView> {
+        self.1.borrow().clone()
+    }
+    fn start(&self, _: decibell_model::live::transfers::StartArgs) -> futures::future::LocalBoxFuture<'static, Result<String, gpui::SharedString>> {
+        Box::pin(async { Err("fixture".into()) })
+    }
+    fn pause(&self, id: &str) {
+        self.push(format!("pause {id}"));
+    }
+    fn resume(&self, id: &str) {
+        self.push(format!("resume {id}"));
+    }
+    fn cancel(&self, id: &str) {
+        self.push(format!("cancel {id}"));
+    }
+    fn remove(&self, ids: &[String]) {
+        self.push(format!("remove {}", ids.join(",")));
+    }
+    fn clear_finished(&self) {
+        self.push("clear".into());
+    }
+    fn configure(&self, _: Option<PathBuf>, _: bool) {}
+    fn ask_each_time(&self) -> bool {
+        false
+    }
+}
+
+impl decibell_model::live::transfers::UploadControl for Calls {
+    fn set_paused(&self, pending_id: &str, paused: bool, _: &mut App) {
+        self.push(format!("{} upload {pending_id}", if paused { "pause" } else { "resume" }));
+    }
+    fn cancel(&self, pending_id: &str, _: &mut App) {
+        self.push(format!("cancel upload {pending_id}"));
+    }
+}
+
+/// The panel opened again on Downloads, past its entrance.
+async fn reopen(cx: &TestCx) -> Result<()> {
+    use decibell_model::live::transfers::TransfersTab;
+    cx.update(|_, cx| model(cx).live.transfers.update(cx, |t, cx| t.open_panel(Some(TransfersTab::Downloads), cx)))?;
+    wait_for(cx, Duration::from_secs(3), "the panel again", |cx| model(cx).live.transfers.read(cx).panel_open).await?;
+    cx.sleep(Duration::from_millis(350)).await;
+    cx.settle().await?;
+    Ok(())
+}
+
+async fn press(cx: &TestCx, key: &str, button: gpui::MouseButton) -> Result<()> {
+    let key_owned = key.to_string();
+    wait_for(cx, Duration::from_secs(5), &format!("{key} on screen"), move |_| decibell_shell::probes::bounds(&key_owned).is_some()).await?;
+    // A row of the panel's list past its visible height: scrolled into view first, as a person
+    // scrolls to it (a press outside the panel closes it).
+    if key.starts_with("transfer-") {
+        for _ in 0..20 {
+            let (row, panel) = (decibell_shell::probes::bounds(key), decibell_shell::probes::bounds("transfers-panel"));
+            let (Some(row), Some(panel)) = (row, panel) else { break };
+            let (top, bottom) = (panel.top() + gpui::px(56.), panel.bottom() - gpui::px(44.));
+            if row.top() >= top && row.bottom() <= bottom {
+                break;
+            }
+            let dy = if row.bottom() > bottom { gpui::px(-60.) } else { gpui::px(60.) };
+            let at = panel.center();
+            cx.update(move |window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                        position: at,
+                        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), dy)),
+                        modifiers: gpui::Modifiers::default(),
+                        touch_phase: gpui::TouchPhase::Moved,
+                        source: Default::default(),
+                    }),
+                    cx,
+                )
+            })?;
+            cx.sleep(Duration::from_millis(150)).await;
+            cx.settle().await?;
+        }
+    }
+    let at = decibell_shell::probes::bounds(key).context("probe vanished")?.center();
+    cx.mouse_move(at)?;
+    cx.sleep(Duration::from_millis(60)).await;
+    if button == gpui::MouseButton::Left {
+        cx.click(at)?;
+    } else {
+        cx.update(|window, cx| {
+            let modifiers = gpui::Modifiers::default();
+            window.dispatch_event(gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { button, position: at, modifiers, click_count: 1, first_mouse: false }), cx);
+            window.dispatch_event(gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button, position: at, modifiers, click_count: 1 }), cx);
+        })?;
+    }
+    cx.sleep(Duration::from_millis(80)).await;
+    Ok(())
+}
+
+/// The calls one press made: exactly `want`.
+async fn expect(cx: &TestCx, calls: &Calls, key: &str, want: &[&str]) -> Result<()> {
+    press(cx, key, gpui::MouseButton::Left).await?;
+    let got = calls.take();
+    if got != want {
+        let state = cx.update(|window, cx| {
+            let t = model(cx).live.transfers.read(cx);
+            format!("panel open {}, tab {:?}, control {}, {key} at {:?}, the panel at {:?}, window {:?}", t.panel_open, t.tab, t.control().is_some(), decibell_shell::probes::bounds(key), decibell_shell::probes::bounds("transfers-panel"), window.viewport_size())
+        })?;
+        anyhow::bail!("{key}: {got:?}, not {want:?} ({state})");
+    }
+    Ok(())
+}
+
+pub(crate) async fn check_panel_ui(cx: TestCx) -> Result<()> {
+    use decibell_model::live::transfers::{AttachmentKind, DownloadState, TransfersTab};
+    let calls = Calls::default();
+    let sink = super::DesktopSink::default();
+    // The app attaches its own downloads manager as it starts: after that, never over this test's.
+    let started = wait_for(&cx, Duration::from_secs(15), "the app's downloads manager", |cx| super::manager(cx).is_some()).await;
+    if started.is_err() {
+        cx.log("the app attached no downloads manager of its own (no profile directory?)");
+    }
+    cx.update(|window, cx| {
+        let model = super::screens::seed(TransfersTab::Downloads, cx);
+        cx.set_global(sink.clone());
+        // The fixture's rows, and a finished program (a risky file) on top.
+        let mut rows = super::screens::downloads();
+        let mut risky = rows.iter().find(|d| d.id == "d5").cloned().context("the fixture's done row")?;
+        risky.id = "d9".into();
+        risky.filename = "tool-setup.exe".into();
+        risky.kind = AttachmentKind::Document;
+        risky.started_at += 60_000;
+        rows.push(risky);
+        *calls.1.borrow_mut() = rows;
+        model.live.transfers.update(cx, |t, cx| {
+            drop(t.attach_downloads(std::rc::Rc::new(calls.clone()), cx));
+            t.set_upload_control(std::rc::Rc::new(calls.clone()));
+            t.open_panel(Some(TransfersTab::Downloads), cx);
+            anyhow::Ok(())
+        })?;
+        window.refresh();
+        anyhow::Ok(())
+    })??;
+    let opened = |sink: &super::DesktopSink| std::mem::take(&mut *sink.0.borrow_mut());
+    wait_for(&cx, Duration::from_secs(5), "the panel", |_| decibell_shell::probes::bounds("transfers-panel").is_some()).await?;
+    // Past its entrance (`dropIn`), at rest, before anything is pressed.
+    cx.sleep(Duration::from_millis(300)).await;
+    cx.settle().await?;
+    // This test's control is the one the panel reaches, and the rows are the fixture's.
+    let (answers, rows) = cx.update(|_, cx| {
+        let t = model(cx).live.transfers.read(cx);
+        if let Some(control) = t.control() {
+            control.pause("probe");
+        }
+        (calls.take(), t.downloads().len())
+    })?;
+    ensure!(answers == ["pause probe"] && rows == 8, "the panel's control isn't the test's ({answers:?}) or the rows aren't the fixture's ({rows})");
+
+    // Each row's buttons: what the manager is asked for.
+    expect(&cx, &calls, "transfer-d1-Pause", &["pause d1"]).await?;
+    expect(&cx, &calls, "transfer-d1-Cancel", &["cancel d1"]).await?;
+    expect(&cx, &calls, "transfer-d2-Resume", &["resume d2"]).await?;
+    expect(&cx, &calls, "transfer-d3-Retry", &["resume d3"]).await?;
+    expect(&cx, &calls, "transfer-d4-Retry", &["resume d4"]).await?;
+    expect(&cx, &calls, "transfer-d4-Remove from list", &["remove d4"]).await?;
+    // The file deleted since it finished: "Deleted", struck, and "Download again".
+    let deleted = cx.update(|_, cx| model(cx).live.transfers.read(cx).downloads().iter().find(|d| d.id == "d7").cloned())?.context("the deleted row")?;
+    ensure!(deleted.state == DownloadState::Done && deleted.missing, "the fixture's d7 isn't a deleted file");
+    let status = super::format::download_status(&deleted, super::screens::NOW_MS);
+    ensure!(status.contains("Deleted"), "the deleted file's row reads {status:?}");
+    expect(&cx, &calls, "transfer-d7-Download again", &["resume d7"]).await?;
+    expect(&cx, &calls, "transfer-d5-Show in folder", &[]).await?;
+    ensure!(opened(&sink) == [("reveal", "d5".to_string())], "Show in folder didn't reveal d5");
+    expect(&cx, &calls, "transfers-clear", &["clear"]).await?;
+    cx.log(format_args!("rows: Pause, Cancel, Resume, Retry, Remove, \"Download again\" on the deleted file ({status:?}), Show in folder, Clear"));
+
+    // A finished file opens with a click; a program asks first (Cancel: nothing; Open anyway: opened).
+    press(&cx, "transfer-row-d5", gpui::MouseButton::Left).await?;
+    ensure!(opened(&sink) == [("open", "d5".to_string())], "a click on a finished file didn't open it");
+    press(&cx, "transfer-row-d9", gpui::MouseButton::Left).await?;
+    ensure!(opened(&sink).is_empty(), "tool-setup.exe opened without asking");
+    cx.sleep(Duration::from_millis(350)).await;
+    press(&cx, "transfers-risky-cancel", gpui::MouseButton::Left).await?;
+    ensure!(opened(&sink).is_empty(), "Cancel opened the program");
+    // The confirmation is the title-bar button's, outside the panel: a press on it closes the
+    // panel as any press outside does (`TransfersPanel`'s document listener), and it stays up.
+    ensure!(!cx.update(|_, cx| model(cx).live.transfers.read(cx).panel_open)?, "a press on the confirmation left the panel open");
+    reopen(&cx).await?;
+    press(&cx, "transfer-row-d9", gpui::MouseButton::Left).await?;
+    cx.sleep(Duration::from_millis(350)).await;
+    press(&cx, "transfers-risky-confirm", gpui::MouseButton::Left).await?;
+    ensure!(opened(&sink) == [("open", "d9".to_string())], "Open anyway didn't open tool-setup.exe");
+    cx.log("a finished file opens on a click; tool-setup.exe asks \"Open this file?\": Cancel opens nothing, Open anyway opens it (a press on the confirmation closes the panel, as in Electron)");
+    reopen(&cx).await?;
+
+    // The row menu (a right press): Show in folder, Go to message, Remove from list.
+    cx.sleep(Duration::from_millis(300)).await;
+    press(&cx, "transfer-row-d6", gpui::MouseButton::Right).await?;
+    for item in ["Open", "Show in folder", "Go to message", "Remove from list"] {
+        let key = format!("menu-item:{item}");
+        wait_for(&cx, Duration::from_secs(2), &format!("the menu's {item}"), move |_| decibell_shell::probes::bounds(&key).is_some()).await?;
+    }
+    expect(&cx, &calls, "menu-item:Remove from list", &["remove d6"]).await?;
+    press(&cx, "transfer-row-d7", gpui::MouseButton::Right).await?;
+    press(&cx, "menu-item:Go to message", gpui::MouseButton::Left).await?;
+    let jumped = wait_for(&cx, Duration::from_secs(3), "the jump to the deleted file's message", |cx| {
+        let m = model(cx);
+        let asked = m.chat.channels.read(cx).jump_request().is_some_and(|j| j.message_id == 9_120 && &*j.channel == "general");
+        asked || decibell_chat::shown_list(cx).is_some_and(|l| l.read(cx).highlighted() == Some(9_120))
+    })
+    .await;
+    jumped?;
+    cx.log("the row menu: Open, Show in folder, Go to message, Remove from list; Remove and Go to message do what they say");
+
+    // Uploads: Pause / Resume / Cancel reach the queue; a finished upload goes to its message.
+    cx.update(|_, cx| model(cx).live.transfers.update(cx, |t, cx| t.open_panel(Some(TransfersTab::Uploads), cx)))?;
+    cx.sleep(Duration::from_millis(200)).await;
+    expect(&cx, &calls, "transfer-u1-Pause", &["pause upload u1"]).await?;
+    expect(&cx, &calls, "transfer-u2-Resume", &["resume upload u2"]).await?;
+    expect(&cx, &calls, "transfer-u1-Cancel", &["cancel upload u1"]).await?;
+    // The finished upload's message arrives in #general (as the upload's own message does) and
+    // its row goes there.
+    let general: ChannelId = "general".into();
+    let (message_id, attachment_id) = (9_400_001i64, 9_400_101i64);
+    cx.update(|_, cx| {
+        use decibell_core::events::{AttachmentPayload, CoreEvent, MessageReceivedPayload};
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let event = CoreEvent::MessageReceived(MessageReceivedPayload {
+            context: "general".into(),
+            server_id: ServerId::from_central(DAILY_GAMING).wire(),
+            sender: "carol".into(),
+            sender_uid: 3,
+            recipient: String::new(),
+            recipient_uid: 0,
+            content: "the upload's message".into(),
+            timestamp: now.to_string(),
+            id: message_id,
+            attachments: vec![AttachmentPayload {
+                id: attachment_id,
+                message_id,
+                kind: "document".into(),
+                filename: "patch-notes-v2.txt".into(),
+                mime: "text/plain".into(),
+                size_bytes: 2_048,
+                url: String::new(),
+                position: 0,
+                created_at: now,
+                purged_at: 0,
+                width: 0,
+                height: 0,
+                thumbnail_size_bytes: 0,
+                thumbnail_sizes_mask: 0,
+                duration_ms: 0,
+                placeholder: String::new(),
+                encrypted: false,
+            }],
+            nonce: String::new(),
+            edited_at: 0,
+            reply_to: 0,
+            reply_to_sender: String::new(),
+            reply_to_sender_uid: 0,
+            reply_to_content: String::new(),
+            reply_to_attachment_kinds: Vec::new(),
+            encrypted: false,
+            decrypt_error: String::new(),
+            encrypted_attachments: Vec::new(),
+            suppress_embeds: false,
+        });
+        decibell_model::events::route(&model(cx), event, cx);
+    })?;
+    cx.update(|_, cx| {
+        let names = |_: ServerId, channel: &ChannelId| (gpui::SharedString::new_static("Daily Gaming"), channel.clone());
+        let list: Vec<_> = super::screens::uploads()
+            .into_iter()
+            .map(|mut p| {
+                if p.pending_id == "u3" {
+                    p.attachment_id = Some(attachment_id);
+                    p.channel = general.clone();
+                }
+                p
+            })
+            .collect();
+        model(cx).live.transfers.update(cx, |t, cx| t.sync_uploads(&list, names, cx));
+    })?;
+    cx.sleep(Duration::from_millis(150)).await;
+    press(&cx, "transfer-row-u3", gpui::MouseButton::Left).await?;
+    wait_for(&cx, Duration::from_secs(3), "the finished upload's message", move |cx| {
+        let asked = model(cx).chat.channels.read(cx).jump_request().is_some_and(|j| j.message_id == message_id);
+        asked || decibell_chat::shown_list(cx).is_some_and(|l| l.read(cx).highlighted() == Some(message_id))
+    })
+    .await?;
+    cx.log(format_args!("uploads: Pause, Resume and Cancel reach the queue; the finished one's row went to message {message_id}"));
+    cx.update(|_, cx| model(cx).live.transfers.update(cx, |t, cx| t.close_panel(cx)))?;
+    Ok(())
 }

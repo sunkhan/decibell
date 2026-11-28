@@ -400,3 +400,195 @@ pub(super) async fn check_pane_live(cx: TestCx) -> Result<()> {
     ensure!(first.is_some_and(|f| (f - y).abs() < 0.5) && later.is_some_and(|l| (l - y).abs() < 0.5), "the row read moved: {y} → {first:?} / {later:?}");
     Ok(())
 }
+
+/// Shuts down this app's own established TCP connections to `host:port` (found through
+/// `/proc/self/fd` and `/proc/self/net/tcp`): to the core, its community connection ended
+/// unexpectedly, so it reports the loss and reconnects. The descriptors stay open (the core owns
+/// them); nothing outside this process is touched. How many were shut.
+#[cfg(target_os = "linux")]
+fn sever(host: &str, port: u16) -> usize {
+    use std::os::fd::{FromRawFd as _, IntoRawFd as _};
+    let Ok(ip) = host.parse::<std::net::Ipv4Addr>() else { return 0 };
+    let remote = format!("{:08X}:{:04X}", u32::from_le_bytes(ip.octets()), port);
+    let table = std::fs::read_to_string("/proc/self/net/tcp").unwrap_or_default();
+    // sl, local, remote, state (01 = established), …, inode (the tenth field).
+    let inodes: std::collections::HashSet<String> = table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            (f.get(2) == Some(&remote.as_str()) && f.get(3) == Some(&"01")).then(|| f.get(9).map(|i| format!("socket:[{i}]"))).flatten()
+        })
+        .collect();
+    if inodes.is_empty() {
+        return 0;
+    }
+    let mut shut = 0;
+    for entry in std::fs::read_dir("/proc/self/fd").into_iter().flatten().flatten() {
+        let Ok(link) = std::fs::read_link(entry.path()) else { continue };
+        if !inodes.contains(link.to_string_lossy().as_ref()) {
+            continue;
+        }
+        let Some(fd) = entry.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else { continue };
+        // SAFETY: `fd` is an open TCP socket of this process (just listed); the stream only
+        // borrows it for the shutdown and gives it back unclosed.
+        let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        let _ = stream.into_raw_fd();
+        shut += 1;
+    }
+    shut
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sever(_: &str, _: u16) -> usize {
+    0
+}
+
+/// `composer-echo-reconnect`: the echo watchdog of a send waits for its community to come back
+/// before it asks (`checkEcho`: while not connected, wait for the next re-sync).
+pub(super) async fn check_echo_reconnect(cx: TestCx) -> Result<()> {
+    use decibell_model::chat::history::{ECHO_PAGE_LIMIT, HistorySender, WaitKey};
+    if !cfg!(target_os = "linux") {
+        cx.log("SKIP: the community connection is dropped through /proc (Linux)");
+        return Ok(());
+    }
+    let composer = open(&cx, OFF_TOPIC).await?;
+    let (host, port) = cx
+        .update(|_, cx| model(cx).servers.read(cx).get(daily_gaming()).map(|s| (s.host.to_string(), s.port as u16)))?
+        .context("Daily Gaming's endpoint")?;
+    // The watchdog's asks (pages of ECHO_PAGE_LIMIT after the bubble) for #off-topic: when, and
+    // whether the community was connected then. They go out as before.
+    let history = cx.update(|_, cx| model(cx).chat.history.clone())?;
+    let real = cx.update(|_, cx| history.read(cx).sender())?;
+    let asks: std::rc::Rc<std::cell::RefCell<Vec<(Instant, bool)>>> = std::rc::Rc::default();
+    let recording: HistorySender = {
+        let (asks, real) = (asks.clone(), real.clone());
+        std::rc::Rc::new(move |key: WaitKey, request, cx: &mut App, sent| {
+            if request.limit == ECHO_PAGE_LIMIT && matches!(&key, WaitKey::Channel(s, c) if *s == daily_gaming() && &**c == OFF_TOPIC) {
+                let connected = model(cx).connections.read(cx).is_connected(daily_gaming());
+                asks.borrow_mut().push((Instant::now(), connected));
+            }
+            real(key, request, cx, sent)
+        })
+    };
+    cx.update(|_, cx| history.update(cx, |h, _| h.set_sender(recording)))?;
+    let text = format!("never sent {}", tag());
+    let result = async {
+        let nonce = super::unsent_bubble(&cx, &text)?;
+        let started = Instant::now();
+        let pending = |cx: &App| model(cx).chat.channels.read(cx).get(daily_gaming(), OFF_TOPIC).is_some_and(|s| s.read(cx).bubble(&nonce).is_some_and(|m| m.pending));
+        // Down from 29 s to 31 s: every connection the core makes meanwhile is shut at once.
+        while started.elapsed() < Duration::from_secs(29) {
+            cx.sleep(Duration::from_millis(200)).await;
+        }
+        let (mut shut, mut down_at) = (0, None);
+        while started.elapsed() < Duration::from_secs(31) {
+            shut += sever(&host, port);
+            if down_at.is_none() && !cx.update(|_, cx| model(cx).connections.read(cx).is_connected(daily_gaming()))? {
+                down_at = Some(started.elapsed());
+            }
+            cx.sleep(Duration::from_millis(5)).await;
+        }
+        let down_at = down_at.context("the community never showed as disconnected")?;
+        cx.log(format_args!("dropped at {:.2} s ({shut} socket(s) shut by 31 s)", down_at.as_secs_f64()));
+        ensure!(cx.update(|_, cx| pending(cx))?, "the bubble went while the community was down");
+        let early: Vec<_> = asks.borrow().iter().map(|(at, connected)| (at.duration_since(started), *connected)).collect();
+        if early.iter().any(|(_, connected)| *connected) {
+            // A reconnect landed between two shut-downs just as the watchdog fired.
+            return Err(decibell_harness::inconclusive(format!("an ask went out over a connection that came back between two shut-downs: {early:?}")));
+        }
+        ensure!(early.is_empty(), "the watchdog asked while the community was down: {early:?}");
+        let back = wait_for(&cx, Duration::from_secs(30), "the community to come back", |cx| model(cx).connections.read(cx).is_connected(daily_gaming())).await?;
+        let back_at = Duration::from_secs(31) + back;
+        let n = nonce.clone();
+        wait_for(&cx, Duration::from_secs(30), "the watchdog to withdraw the bubble", move |cx| {
+            model(cx).chat.channels.read(cx).get(daily_gaming(), OFF_TOPIC).is_some_and(|s| s.read(cx).bubble(&n).is_none())
+        })
+        .await?;
+        let withdrawn_at = started.elapsed();
+        let first_ask = asks.borrow().first().map(|(at, connected)| (at.duration_since(started), *connected)).context("withdrawn without asking the server")?;
+        cx.log(format_args!(
+            "back at about {:.1} s; the first ask at {:.2} s (connected {}), withdrawn at {:.1} s",
+            back_at.as_secs_f64(),
+            first_ask.0.as_secs_f64(),
+            first_ask.1,
+            withdrawn_at.as_secs_f64()
+        ));
+        ensure!(first_ask.1 && first_ask.0 >= Duration::from_secs(31), "the first ask went out at {:?} (connected {})", first_ask.0, first_ask.1);
+        let toast = cx.update(|_, cx| {
+            model(cx).toasts.read(cx).toasts().iter().any(|t| &*t.title == "Message not sent" && t.body.as_deref() == Some("The server didn't confirm it. Your text is back in the message box."))
+        })?;
+        ensure!(toast, "no \"Message not sent\" toast saying the server didn't confirm it");
+        wait_for(&cx, Duration::from_secs(5), "the text back in the box", |cx| composer_of(OFF_TOPIC, cx).is_some_and(|c| !c.read(cx).input().read(cx).value().is_empty())).await?;
+        let composer = cx.update(|_, cx| composer_of(OFF_TOPIC, cx))?.context("no composer")?;
+        ensure!(value(&cx, &composer)? == text, "the box holds {:?}", value(&cx, &composer)?);
+        cx.log("the toast shown, the text back in the box");
+        set_value(&cx, &composer, "")?;
+        anyhow::Ok(())
+    }
+    .await;
+    cx.update(|_, cx| history.update(cx, |h, _| h.set_sender(real)))?;
+    let _ = composer;
+    result
+}
+
+/// `composer-upload-refused`: a file over the community's attachment limit (a sparse file: no
+/// disk used) sent with a small one, uploads capped at 100 KiB/s. The server refuses the big one
+/// at its upload's start (413): while the small one still uploads, the bubble's in-flight row for
+/// it reads the renderer's "init failed: HTTP 413 Payload Too Large"; then the message posts with
+/// the small file alone (as `ChatPanel` sends what is ready), and is deleted.
+pub(super) async fn check_upload_refused(cx: TestCx) -> Result<()> {
+    use decibell_model::chat::composer::PendingStatus;
+    let composer = open(&cx, OFF_TOPIC).await?;
+    let dir = TempDir::new("upload-refused")?;
+    let tag = tag();
+    let big = dir.0.join(format!("{tag}-too-big.bin"));
+    let small = dir.0.join(format!("{tag}-small.bin"));
+    // 300 MiB: over the stack's 100 MiB limit (and the default).
+    std::fs::File::create(&big)?.set_len(300 * 1024 * 1024)?;
+    // Several seconds at the cap: the window in which the refused row shows beside it.
+    std::fs::write(&small, (0..600 * 1024u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 24) as u8).collect::<Vec<u8>>())?;
+    let was = cx.update(|_, cx| model(cx).settings.read(cx).get().upload_limit_bps)?;
+    cx.update(|_, cx| model(cx).settings.update(cx, |s, cx| s.change(|v| v.upload_limit_bps = decibell_attachments::MIN_LIMIT_BPS, cx)))?;
+    let text = format!("refused beside {tag}");
+    let mut id = 0;
+    let result = async {
+        cx.update(|_, cx| composer.update(cx, |c, cx| c.attach(vec![UploadSource::Path(small.clone()), UploadSource::Path(big.clone())], cx)))?;
+        wait_for(&cx, Duration::from_secs(20), "the two chips", |cx| model(cx).chat.composer.read(cx).for_channel(daily_gaming(), OFF_TOPIC).count() == 2).await?;
+        let big_id = cx
+            .update(|_, cx| model(cx).chat.composer.read(cx).for_channel(daily_gaming(), OFF_TOPIC).find(|p| p.total_bytes > 200 * 1024 * 1024).map(|p| p.id.clone()))?
+            .context("the big chip")?;
+        send_with_attachments(&cx, &composer, &text).await?;
+        // While the small file uploads: the bubble's row for the big one, refused.
+        let b = big_id.clone();
+        wait_for(&cx, Duration::from_secs(20), "the refused row in the bubble", move |cx| {
+            let m = model(cx);
+            let failed = m.chat.composer.read(cx).get(&b).is_some_and(|p| p.status == PendingStatus::Failed);
+            let in_bubble = m.chat.channels.read(cx).get(daily_gaming(), OFF_TOPIC).is_some_and(|s| s.read(cx).rows().iter().any(|r| r.pending && r.pending_attachments.contains(&b)));
+            failed && in_bubble
+        })
+        .await?;
+        let (error, others) = cx.update(|_, cx| {
+            let c = model(cx).chat.composer.read(cx);
+            (c.get(&big_id).and_then(|p| p.error.as_ref().map(|e| e.to_string())), c.for_channel(daily_gaming(), OFF_TOPIC).filter(|p| p.id != big_id && !p.status.is_terminal()).count())
+        })?;
+        cx.log(format_args!("the bubble's row for the 300 MiB file: {error:?} (the small one still uploading: {})", others == 1));
+        ensure!(error.as_deref() == Some("init failed: HTTP 413 Payload Too Large"), "the refused row reads {error:?}");
+        // The message posts with what was ready: the small file.
+        id = echoed(&cx, OFF_TOPIC, &text).await?;
+        let posted = id;
+        wait_for(&cx, Duration::from_secs(30), "the posted file", move |cx| row(OFF_TOPIC, posted, cx).is_some_and(|m| m.attachments.len() == 1)).await?;
+        let name = cx.update(|_, cx| row(OFF_TOPIC, posted, cx).and_then(|m| m.attachments.first().map(|a| a.filename.to_string())))?;
+        ensure!(name.as_deref().is_some_and(|n| n.ends_with("-small.bin")), "the message carries {name:?}");
+        cx.log("then the message posted with the small file alone");
+        anyhow::Ok(())
+    }
+    .await;
+    cx.update(|_, cx| model(cx).settings.update(cx, |s, cx| s.change(|v| v.upload_limit_bps = was, cx)))?;
+    if id > 0 {
+        delete(&cx, OFF_TOPIC, &[id]).await?;
+    }
+    result
+}
+

@@ -423,3 +423,25 @@ fn trims_and_a_jump_to_present(cx: &mut TestAppContext) {
         assert!(!s.fetched && !s.has_more_after && s.has_more_before);
     });
 }
+
+/// The reply-to-you rail (`MessageBubble`'s `repliesToMe`, channels only): another member's
+/// reply to one of ours; never our own reply, a reply to someone else, or anything in a DM
+/// (`DmChatPanel` draws no rail: in a DM nearly every reply is to you).
+#[gpui::test]
+fn the_reply_rail_is_another_members_reply_to_us_in_a_channel(cx: &mut TestAppContext) {
+    let reply = |id: i64, sender: Uid, to: Uid| {
+        let mut m = (*stored(id, sender, "re", 1_764_000_000 + id)).clone();
+        m.reply = Some(Arc::new(crate::chat::message::Reply { id: 1, sender: "someone".into(), sender_uid: to, content: "x".into(), attachment_kinds: Arc::from([]) }));
+        Arc::new(m)
+    };
+    let rows = [stored(1, ME, "ours", 1_764_000_000), reply(2, 2, ME), reply(3, ME, ME), reply(4, 2, 3)];
+    let channel = channel_slice(cx);
+    let dm = cx.new(|_| MessageSlice::new(SliceKind::Dm { peer: 2 }, ME, false));
+    for (slice, in_channel) in [(channel, true), (dm, false)] {
+        slice.update(cx, |s, cx| {
+            s.set_window(&rows, false, false, cx);
+            let railed: Vec<bool> = s.facts().iter().map(|f| f.replies_to_me).collect();
+            assert_eq!(railed, [false, in_channel, false, false], "in a {}", if in_channel { "channel" } else { "DM" });
+        });
+    }
+}

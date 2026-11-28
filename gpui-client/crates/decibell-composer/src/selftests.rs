@@ -64,6 +64,11 @@ tests! {
     "composer-code-panel", "the code panel: Rust colours as typed, a long line runs on and the area follows the caret sideways, Tab / Shift+Tab indent and outdent, Enter keeps the indent, Ctrl+Enter inserts the fence; the math panel's Escape cancels", check_code_panel;
     "chat-message-ui", "on a sent message: the time's full date-time tooltip; the emoji info popover (click, Escape, a click elsewhere, the same emoji again); a reply's quoted line says \"Jump to message\" and jumps; Shift+click on the trash deletes with no confirmation; Settings' 12 / 24 h re-labels the time at once", check_message_ui;
     "composer-echo-watchdog", "a send whose packet never reached the server (its bubble, no call): after 30 s the server is asked, then the bubble is withdrawn with \"The server didn't confirm it.\" and the text is back in the box", check_echo_watchdog;
+    "composer-echo-reconnect", "a send whose packet never left, its community dropped from 29 s to 31 s (this app's own sockets shut): at 30 s the watchdog waits instead of asking; once the connection is back it asks the server, then withdraws the bubble with the toast and the text back", check_echo_reconnect;
+    "chat-delete-others", "as carol (Manage Messages): another member's message (headless perf1) has the trash; it and its confirmation delete it for both", check_delete_others;
+    "chat-delete-refused", "as perf2 (no Manage Messages): carol's message (headless) has no trash; a delete asked anyway takes the row away, the server refuses, the row comes back with the reason in a toast", check_delete_refused;
+    "chat-replies", "a reply to us (headless erin) carries the rail, erin's reply to erin doesn't; the quoted name opens erin's profile; Reply rails our message and Escape cancels; our message deleted, the reply loaded again reads \"Original message was deleted\" and isn't a button; a reply to a message far back in #general jumps there, loading it (then deleted)", check_replies;
+    "composer-upload-refused", "a sparse 300 MiB file sent beside a small one (uploads capped at 100 KiB/s): the server refuses it at the upload's start (413) and its row in the bubble reads \"init failed: HTTP 413 Payload Too Large\" while the small one uploads; the message posts with the small file alone (then deleted)", check_upload_refused;
     "composer-attach-media", "an MP4 and an MP3 attached from disk: the chips, the stored row and a second client (headless) carry the size, length, ThumbHash and thumbnails the Electron client stored for the same files", check_attach_media;
     "search-has", "a video, an audio file, a document and a link posted in #off-topic: has:video / audio / document / file / link each find exactly ours of that kind, and every result holds it (then deleted)", check_search_has;
     "emoji-frequent", "picks put Frequently used first, newest first, no repeats; a second run on the same profile reads them back from ui.json", check_emoji_frequent;
@@ -75,8 +80,10 @@ tests! {
 
 mod media;
 mod more;
+mod rows;
 use media::{check_attach_media, check_vault, check_vault_newcomer};
-use more::{check_code_block, check_emoji_frequent, check_pane_live, check_search_has};
+use more::{check_code_block, check_echo_reconnect, check_emoji_frequent, check_pane_live, check_search_has, check_upload_refused};
+use rows::{check_delete_others, check_delete_refused, check_replies};
 
 async fn check_code_panel(cx: TestCx) -> Result<()> {
     use crate::panel::SnippetKind;
@@ -306,10 +313,9 @@ async fn check_message_ui(cx: TestCx) -> Result<()> {
 /// watchdog a send starts once its call returned, for a message whose packet never left (as a
 /// lost echo or a send lost in a reconnect looks). The server is asked for what was stored
 /// since, has nothing, and the bubble goes with its text back in the box.
-async fn check_echo_watchdog(cx: TestCx) -> Result<()> {
-    let composer = open(&cx, OFF_TOPIC).await?;
-    let text = format!("never sent {}", tag());
-    let nonce = cx
+/// A bubble in #off-topic whose packet never left (no call), watched as a send's is: its nonce.
+fn unsent_bubble(cx: &TestCx, text: &str) -> Result<gpui::SharedString> {
+    cx
         .update(|_, cx| {
             let model = model(cx);
             let (uid, name) = {
@@ -320,13 +326,19 @@ async fn check_echo_watchdog(cx: TestCx) -> Result<()> {
             let nonce = actions::chat::new_nonce();
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
             let after = slice.read(cx).newest_stored_id();
-            let mut bubble = Message::optimistic(name?, uid, text.clone().into(), now, nonce.clone(), 0, after);
+            let mut bubble = Message::optimistic(name?, uid, text.to_string().into(), now, nonce.clone(), 0, after);
             bubble.channel = OFF_TOPIC.into();
             slice.update(cx, |s, cx| s.push_bubble(std::sync::Arc::new(bubble), cx));
             actions::chat::watch_echo(daily_gaming(), OFF_TOPIC.into(), nonce.clone(), cx);
             Some(nonce)
         })?
-        .context("no #off-topic slice or no username")?;
+        .context("no #off-topic slice or no username")
+}
+
+async fn check_echo_watchdog(cx: TestCx) -> Result<()> {
+    let composer = open(&cx, OFF_TOPIC).await?;
+    let text = format!("never sent {}", tag());
+    let nonce = unsent_bubble(&cx, &text)?;
     ensure!(cx.update(|_, cx| own_rows(OFF_TOPIC, &text, cx))? == vec![(0, true)], "the bubble is up and pending");
     ensure!(value(&cx, &composer)?.is_empty(), "the box starts empty");
     let started = Instant::now();
@@ -420,7 +432,12 @@ async fn run_child(cx: &TestCx, check: &'static str, stack: &Stack, profile: &Te
     let exe = std::env::current_exe()?;
     let mut command = Command::new(exe);
     // #vault needs an account with E2EE keys on the stack.
-    let account = if check.starts_with("composer-vault") { media::VAULT_ACCOUNT } else { ACCOUNT };
+    let account = match check {
+        _ if check.starts_with("composer-vault") => media::VAULT_ACCOUNT,
+        // A moderator: Manage Messages.
+        "chat-delete-others" => "carol",
+        _ => ACCOUNT,
+    };
     command
         .arg("--check")
         .arg(check)

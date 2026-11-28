@@ -35,6 +35,8 @@ pub mod style;
 pub mod tile;
 pub mod transfers;
 pub mod viewer;
+#[cfg(feature = "fixtures")]
+mod viewer_selftests;
 
 use std::rc::Rc;
 
