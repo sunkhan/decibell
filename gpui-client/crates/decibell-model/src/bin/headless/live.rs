@@ -32,6 +32,9 @@ Live steps (voice, people, calls):
                                   other devices lock; a pinned peer sees a key change)
   audio-devices <sink>            the voice / call devices: <sink> for output, its monitor for
                                   input (a test's null sink: nothing heard, no real microphone)
+  channel-bitrate <channel> <kbps>
+                                  an admin's edit of a voice channel of the open community: its
+                                  Opus bitrate (0 = the client default), waited for until echoed
   peer-info <user>                one line `DUMP peer-info <json>` (keys, safety number)
   devices                         load the account's device list
   device-sign-out <id | @file>    sign one device out (the id, or a file holding it)
@@ -76,6 +79,7 @@ pub enum LiveStep {
     E2eeReady(String),
     E2eeReset(String),
     AudioDevices(String),
+    ChannelBitrate(String, i32),
     PeerInfo(String),
     Devices,
     DeviceSignOut(String),
@@ -144,6 +148,11 @@ pub fn parse(arg: &str, it: &mut Args) -> Result<Option<LiveStep>, String> {
         "e2ee-ready" => LiveStep::E2eeReady(next(arg, it)?),
         "e2ee-reset" => LiveStep::E2eeReset(next(arg, it)?),
         "audio-devices" => LiveStep::AudioDevices(next(arg, it)?),
+        "channel-bitrate" => {
+            let channel = next(arg, it)?;
+            let kbps = next(arg, it)?.parse().map_err(|_| "channel-bitrate: kbps")?;
+            LiveStep::ChannelBitrate(channel, kbps)
+        }
         "peer-info" => LiveStep::PeerInfo(next(arg, it)?),
         "devices" => LiveStep::Devices,
         "device-sign-out" => LiveStep::DeviceSignOut(next(arg, it)?),
@@ -361,6 +370,50 @@ pub async fn run(step: &LiveStep, model: &Model, timeout: Duration, cx: &mut Asy
             actions::voice::set_input_device(Some(format!("{sink}.monitor")), cx);
             actions::voice::set_output_device(Some(sink.clone()), cx);
         }),
+        LiveStep::ChannelBitrate(name, kbps) => {
+            let (server, channel) = cx.update(|cx| {
+                let server = model.nav.read(cx).active_server.ok_or("channel-bitrate: no community open")?;
+                let community = model.community(server, cx).ok_or("channel-bitrate: the community isn't loaded")?;
+                let channel = community
+                    .channels
+                    .read(cx)
+                    .list()
+                    .iter()
+                    .find(|c| &*c.name == name.as_str())
+                    .cloned()
+                    .ok_or(format!("channel-bitrate: no channel {name:?}"))?;
+                Ok::<_, String>((server, channel))
+            })?;
+            decibell_core::api::channels::update_channel_retention(decibell_core::api::channels::UpdateChannelRetentionArgs {
+                server_id: server.wire(),
+                channel_id: channel.id.to_string(),
+                retention_days_text: channel.retention_days_text,
+                retention_days_image: channel.retention_days_image,
+                retention_days_video: channel.retention_days_video,
+                retention_days_document: channel.retention_days_document,
+                retention_days_audio: channel.retention_days_audio,
+                voice_bitrate_kbps: Some(*kbps),
+                slowmode_seconds: None,
+                topic: None,
+            })
+            .await
+            .map_err(|e| format!("channel-bitrate: {e}"))?;
+            let id = channel.id.clone();
+            let started = Instant::now();
+            loop {
+                let now = cx.update(|cx| {
+                    model.community(server, cx).and_then(|c| c.channels.read(cx).get(&id).map(|c| c.voice_bitrate_kbps))
+                });
+                if now == Some(*kbps) {
+                    break;
+                }
+                if started.elapsed() > timeout {
+                    return Err(format!("channel-bitrate: {name} never echoed {kbps} kbps (now {now:?})"));
+                }
+                cx.background_executor().timer(Duration::from_millis(50)).await;
+            }
+            crate::say(format!("BITRATE {name} {kbps}"));
+        }
         LiveStep::PeerInfo(name) => {
             let uid = cx.update(|cx| need_uid(model, name, cx))?;
             let (tx, rx) = futures::channel::oneshot::channel();

@@ -39,13 +39,16 @@ Streaming (test only):
   stream-pause                    stop sending frames (the stream stays announced: what a
                                   watcher sees when the streamer's frames no longer arrive)
   stream-resume                   send again, from where it stopped
-  stream-stop                     end it (announced as ended)";
+  stream-stop                     end it (announced as ended)
+  stream-thumbnail <file.jpg>     send a JPEG as the stream's poster (`send_stream_thumbnail`, what
+                                  the renderer's encoder sent); viewers fetch it for their tiles";
 
 #[derive(Debug, Clone)]
 pub enum StreamStep {
     File(PathBuf),
     Pause(bool),
     Stop,
+    Thumbnail(PathBuf),
 }
 
 pub fn parse(arg: &str, it: &mut std::vec::IntoIter<String>) -> Result<Option<StreamStep>, String> {
@@ -54,6 +57,7 @@ pub fn parse(arg: &str, it: &mut std::vec::IntoIter<String>) -> Result<Option<St
         "stream-pause" => StreamStep::Pause(true),
         "stream-resume" => StreamStep::Pause(false),
         "stream-stop" => StreamStep::Stop,
+        "stream-thumbnail" => StreamStep::Thumbnail(PathBuf::from(it.next().ok_or("stream-thumbnail: missing the file")?)),
         _ => return Ok(None),
     }))
 }
@@ -343,6 +347,17 @@ pub async fn run(step: &StreamStep, model: &Model, cx: &mut AsyncApp) -> Result<
             crate::say(if *on { "STREAM-PAUSED" } else { "STREAM-RESUMED" }.to_string());
         }
         StreamStep::Stop => stop(model, cx).await,
+        StreamStep::Thumbnail(path) => {
+            let jpeg = std::fs::read(path).map_err(|e| format!("stream-thumbnail: {}: {e}", path.display()))?;
+            let key = cx
+                .update(|cx| model.live.voice.session.read(cx).connected())
+                .ok_or("stream-thumbnail: not in a voice channel")?;
+            let bytes = jpeg.len();
+            streaming::send_stream_thumbnail(key.0.wire(), key.1.to_string(), jpeg)
+                .await
+                .map_err(|e| format!("stream-thumbnail: {e}"))?;
+            crate::say(format!("THUMBNAIL-SENT {bytes}"));
+        }
     }
     Ok(())
 }

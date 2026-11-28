@@ -281,17 +281,18 @@ pub fn voice_keys_ready(model: &Model, cx: &mut App) -> bool {
     }
 }
 
-struct JoinPlan {
+pub(crate) struct JoinPlan {
     prev: Option<VoiceKey>,
     switching: bool,
     was_streaming: bool,
     take_along: bool,
-    bitrate: Option<i32>,
+    /// The channel's Opus bitrate (kbps; 0 = the client's default), asked of the core at join.
+    pub(crate) bitrate: Option<i32>,
 }
 
 /// The synchronous half of a join: capture the stream state, show the switch, stop the
 /// old channel's watches.
-fn begin_join(model: &Model, server: ServerId, channel: ChannelId, cx: &mut App) -> JoinPlan {
+pub(crate) fn begin_join(model: &Model, server: ServerId, channel: ChannelId, cx: &mut App) -> JoinPlan {
     let voice = model.live.voice.clone();
     let prev = voice.session.read(cx).connected();
     // Channel ids are slugs: the same id on another server is a switch too.

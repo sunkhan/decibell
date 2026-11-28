@@ -335,6 +335,103 @@ fn no_keys_no_voice(cx: &mut TestAppContext) {
     model.live.e2ee.read_with(cx, |e, _| assert_eq!(e.status, E2eeStatus::Locked));
 }
 
+/// Without CONNECT_VOICE in a channel (the server's resolved bits) the sidebar's click is refused
+/// with the renderer's toast and nothing joins; a channel with no bits sent is not gated.
+#[gpui::test]
+fn a_voice_channel_without_connect_is_refused_with_a_toast(cx: &mut TestAppContext) {
+    use crate::stores::permissions::perm;
+    let model = signed_in(cx);
+    let mut gated = channel("lounge", "voice");
+    gated.my_permissions = perm::VIEW_CHANNEL | perm::SPEAK;
+    deliver(&model, cx, [CoreEvent::ChannelListUpdated(ChannelListUpdatedPayload { server_id: "1".into(), channels: vec![gated] })]);
+    cx.update(|cx| crate::actions::voice::click_voice_channel(gaming(), "lounge".into(), cx));
+    cx.run_until_parked();
+    assert!(
+        toasts(&model, cx).iter().any(|t| t.0 == Severity::Error && t.1 == "You don't have permission to join this voice channel."),
+        "{:?}",
+        toasts(&model, cx)
+    );
+    model.live.voice.session.read_with(cx, |s, _| assert!(s.connected().is_none() && !s.media_session_active()));
+}
+
+/// A join the core fails puts us back out of voice and is only logged (the renderer's
+/// `joinVoiceChannel` catch), with no toast. (No core runs here: every core call fails.)
+#[gpui::test]
+fn a_failed_join_puts_us_back_out_of_voice_without_a_toast(cx: &mut TestAppContext) {
+    let model = signed_in(cx);
+    deliver(
+        &model,
+        cx,
+        [CoreEvent::E2eeStatusChanged(E2eeStatusPayload { supported: true, status: "ready".into(), key_id: 1, fingerprint: String::new() })],
+    );
+    let before = toasts(&model, cx).len();
+    cx.update(|cx| crate::actions::voice::click_voice_channel(gaming(), "lounge".into(), cx));
+    cx.run_until_parked();
+    model.live.voice.session.read_with(cx, |s, _| assert!(s.connected().is_none(), "still shown in voice after a failed join"));
+    assert_eq!(toasts(&model, cx).len(), before, "a failed join is only logged: {:?}", toasts(&model, cx));
+}
+
+/// A join asks the core for the channel's own bitrate (the admin's choice, `voice_bitrate_kbps`).
+#[gpui::test]
+fn a_join_asks_for_the_channels_bitrate(cx: &mut TestAppContext) {
+    let model = signed_in(cx);
+    let mut squad = channel("squad", "voice");
+    squad.voice_bitrate_kbps = 96;
+    deliver(&model, cx, [CoreEvent::ChannelListUpdated(ChannelListUpdatedPayload { server_id: "1".into(), channels: vec![squad] })]);
+    let plan = cx.update(|cx| crate::actions::voice::begin_join(&model, gaming(), "squad".into(), cx));
+    assert_eq!(plan.bitrate, Some(96));
+}
+
+/// Locked keys: a click on a voice channel opens the Unlock prompt with its toast, and joins
+/// nothing.
+#[gpui::test]
+fn locked_keys_open_the_unlock_prompt_instead_of_voice(cx: &mut TestAppContext) {
+    let model = signed_in(cx);
+    deliver(
+        &model,
+        cx,
+        [CoreEvent::E2eeStatusChanged(E2eeStatusPayload { supported: true, status: "locked".into(), key_id: 1, fingerprint: String::new() })],
+    );
+    model.live.e2ee.update(cx, |e, cx| e.cancel(cx));
+    cx.update(|cx| crate::actions::voice::click_voice_channel(gaming(), "lounge".into(), cx));
+    cx.run_until_parked();
+    model.live.e2ee.read_with(cx, |e, _| assert_eq!(e.passphrase.as_ref().map(|f| f.mode), Some(PassphraseMode::Unlock)));
+    assert!(toasts(&model, cx).iter().any(|t| t.1 == "Unlock encryption to join voice"));
+    model.live.voice.session.read_with(cx, |s, _| assert!(s.connected().is_none()));
+}
+
+/// The MLS group's edges are toasted once each: a quarantine names the unverified members, a
+/// failure says to rejoin; a state for another channel changes nothing.
+#[gpui::test]
+fn mls_quarantine_and_failure_are_toasted_once(cx: &mut TestAppContext) {
+    let model = signed_in(cx);
+    cx.update(|cx| crate::actions::voice::enter_channel(&model, key("lounge"), true, false, cx));
+    let state = |channel: &str, state: &str, unverified: &[&str]| {
+        CoreEvent::VoiceE2eeState(VoiceE2eeStatePayload {
+            server_id: "1".into(),
+            channel_id: channel.into(),
+            state: state.into(),
+            epoch: 3,
+            members: 2,
+            unverified: unverified.iter().map(|u| u.to_string()).collect(),
+        })
+    };
+    deliver(&model, cx, [state("lounge", "ready", &[]), state("squad", "failed", &[])]);
+    assert!(toasts(&model, cx).iter().all(|t| t.1 != "Voice encryption failed"), "another channel's state toasted");
+    deliver(&model, cx, [state("lounge", "quarantine", &["42"]), state("lounge", "quarantine", &["42"])]);
+    let unverified: Vec<_> = toasts(&model, cx).into_iter().filter(|t| t.1 == "Unverified member in voice").collect();
+    assert_eq!(unverified.len(), 1, "{unverified:?}");
+    assert_eq!(unverified[0].0, Severity::Warning);
+    assert!(unverified[0].2.as_deref().is_some_and(|b| b.contains("could not be verified")), "{unverified:?}");
+    deliver(&model, cx, [state("lounge", "failed", &[]), state("lounge", "failed", &[])]);
+    let failed: Vec<_> = toasts(&model, cx).into_iter().filter(|t| t.1 == "Voice encryption failed").collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0].0, Severity::Error);
+    model.live.voice.session.read_with(cx, |s, _| {
+        assert_eq!(s.e2ee.as_ref().map(|e| e.phase), Some(crate::live::voice::session::VoiceE2eePhase::Failed))
+    });
+}
+
 // ── Calls ───────────────────────────────────────────────────────────────────
 
 #[derive(Default)]
