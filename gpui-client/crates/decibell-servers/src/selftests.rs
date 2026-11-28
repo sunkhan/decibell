@@ -56,7 +56,7 @@ pub fn selftests() -> Vec<SelfTest> {
         },
         SelfTest {
             name: "servers-join-link",
-            about: "throwaway account: join by the deep-link dialog, a pasted code-only link and an old host:port link; bad links' errors",
+            about: "throwaway account: join by the deep-link dialog, a pasted code-only link and an old host:port link; bad links' errors; the dialog with central down (\"Not connected to central server\", Accept disabled) and with the community refusing the authentication (its words, Accept enabled again)",
             run: |cx| Box::pin(throwaway(cx, "servers-join-link")),
         },
         SelfTest {
@@ -1044,7 +1044,83 @@ async fn check_join_link(cx: TestCx) -> Result<()> {
         wait_for(&cx, Duration::from_secs(5), &format!("{what} (Tab, Enter) to close the dialog"), move |cx| !pending(cx)).await?;
         cx.log(format_args!("an unknown code's dialog: Invalid invite, Accept disabled; {what} pressed from the keyboard closed it"));
     }
+    join_dialog_errors(&cx, &design.invite).await?;
     log_out(&cx).await
+}
+
+/// The deep-link dialog when central can't answer (the core's answer then: "Not connected to
+/// central server", put in the invite store's place of the resolve) and when the community
+/// refuses the authentication (the notice the store gets from `community_auth_responded`).
+async fn join_dialog_errors(cx: &TestCx, code: &str) -> Result<()> {
+    use decibell_model::error::UiError;
+    use decibell_model::stores::overlays::AuthErrorNotice;
+    let pending = |cx: &mut App| model(cx).servers.read(cx).pending_invite.is_some();
+    let dialog = |cx: &App| crate::current::<crate::join::JoinOverlay>(cx);
+    // Central down: a code-only link can't be looked up; the dialog says why and can't join.
+    let previous = cx.update(|_, cx| {
+        model(cx).invites.update(cx, |i, _| {
+            i.replace_resolver(std::rc::Rc::new(|code, cx| {
+                let invites = model(cx).invites.clone();
+                cx.defer(move |cx| invites.update(cx, |i, cx| i.finish(code, Err(UiError::not_running()), cx)));
+            }))
+        })
+    })?;
+    let result = async {
+        ensure!(cx.update(|_, cx| crate::open_invite_link("decibell://invite/QQQQ2222QQ", cx))?, "the link didn't parse");
+        wait_for(cx, Duration::from_secs(10), "the dialog's lookup to fail", move |cx| {
+            dialog(cx).is_some_and(|j| j.read(cx).shown_error(cx).is_some())
+        })
+        .await?;
+        settle_drawn(cx).await?;
+        let (error, accept, invalid) = cx.update(move |_, cx| {
+            let j = dialog(cx).expect("the dialog");
+            let j = j.read(cx);
+            (j.shown_error(cx), j.can_accept(cx), j.state(cx).invalid)
+        })?;
+        cx.log(format_args!("central down: the dialog says {error:?}; Accept enabled {accept}; Invalid invite {invalid}"));
+        ensure!(error.as_deref() == Some("Not connected to central server") && !accept && !invalid, "central down: {error:?}, accept {accept}, invalid {invalid}");
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    cx.update(move |_, cx| {
+        model(cx).invites.update(cx, |i, _| {
+            i.replace_resolver(previous);
+        })
+    })?;
+    result?;
+    cx.update(|_, cx| model(cx).servers.update(cx, |s, cx| s.set_pending_invite(None, cx)))?;
+    wait_for(cx, Duration::from_secs(5), "the dialog to close", move |cx| !pending(cx)).await?;
+    cx.sleep(Duration::from_millis(400)).await;
+    // The community refuses the authentication: the message shows in the dialog, which stops
+    // waiting and can be tried again.
+    let link = format!("decibell://invite/{code}");
+    ensure!(cx.update(|_, cx| crate::open_invite_link(&link, cx))?, "the link didn't parse");
+    wait_for(cx, Duration::from_secs(15), "the dialog to resolve the code", move |cx| {
+        dialog(cx).is_some_and(|j| j.read(cx).state(cx).name.is_some() && j.read(cx).state(cx).server_id().is_some())
+    })
+    .await?;
+    cx.sleep(Duration::from_millis(300)).await;
+    let server = cx.update(move |_, cx| dialog(cx).and_then(|j| j.read(cx).state(cx).server_id()))?.context("the dialog's community")?;
+    let refusal = "You are banned from this server.";
+    cx.update(move |_, cx| {
+        model(cx).overlays.update(cx, |o, cx| {
+            o.set_auth_error(Some(AuthErrorNotice { server, message: refusal.into(), error_code: "banned".into() }), cx)
+        })
+    })?;
+    settle_drawn(cx).await?;
+    let (error, accept) = cx.update(move |_, cx| {
+        let j = dialog(cx).expect("the dialog");
+        let j = j.read(cx);
+        (j.shown_error(cx), j.can_accept(cx))
+    })?;
+    cx.log(format_args!("an authentication refusal: the dialog says {error:?}; Accept enabled {accept}"));
+    ensure!(error.as_deref() == Some(refusal) && accept, "an auth refusal: {error:?}, accept {accept}");
+    cx.update(|_, cx| {
+        model(cx).overlays.update(cx, |o, cx| o.set_auth_error(None, cx));
+        model(cx).servers.update(cx, |s, cx| s.set_pending_invite(None, cx));
+    })?;
+    wait_for(cx, Duration::from_secs(5), "the dialog to close", move |cx| !pending(cx)).await?;
+    Ok(())
 }
 
 async fn paste_and_join(cx: &TestCx, text: &str) -> Result<()> {

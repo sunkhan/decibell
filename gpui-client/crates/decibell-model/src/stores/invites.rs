@@ -74,6 +74,12 @@ impl InviteResolve {
         }
     }
 
+    /// Who answers from now on, handing back the one asking until now (self-tests: central down,
+    /// as the core answers then).
+    pub fn replace_resolver(&mut self, resolver: InviteResolver) -> InviteResolver {
+        std::mem::replace(&mut self.resolver, resolver)
+    }
+
     /// The entry for a code (as typed: trimmed and upper-cased here).
     pub fn get(&self, code: &str) -> Option<&InviteEntry> {
         self.entries.get(code.trim().to_uppercase().as_str())

@@ -33,7 +33,7 @@ pub(crate) struct JoinState {
 }
 
 impl JoinState {
-    fn server_id(&self) -> Option<ServerId> {
+    pub(crate) fn server_id(&self) -> Option<ServerId> {
         (!self.host.is_empty() && self.port != 0).then(|| ServerId::from_wire(&format!("{}:{}", self.host, self.port)))
     }
 
