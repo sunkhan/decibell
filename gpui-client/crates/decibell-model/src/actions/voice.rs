@@ -390,12 +390,9 @@ async fn carry_stream(model: &Model, server: ServerId, channel: ChannelId, cx: &
 /// not re-sent: the engine opened the saved ones (a re-send was an audible pop).
 pub fn apply_voice_prefs(model: &Model, cx: &mut App) {
     let s = model.settings.read(cx).get().clone();
-    let threshold = s.voice_threshold_db.unwrap_or(-50.0);
     fire(
         "set_voice_threshold",
-        api::voice::set_voice_threshold(api::voice::SetVoiceThresholdArgs {
-            threshold_db: if threshold <= -60.0 { -96.0 } else { threshold },
-        }),
+        api::voice::set_voice_threshold(api::voice::SetVoiceThresholdArgs { threshold_db: core_threshold_db(s.voice_threshold_db) }),
         cx,
     );
     if s.separate_stream_output {
@@ -646,9 +643,16 @@ pub fn set_voice_threshold(db: f64, cx: &mut App) {
     change(&model, |s| s.voice_threshold_db = Some(db), cx);
     fire(
         "set_voice_threshold",
-        api::voice::set_voice_threshold(api::voice::SetVoiceThresholdArgs { threshold_db: if db <= -60.0 { -96.0 } else { db } }),
+        api::voice::set_voice_threshold(api::voice::SetVoiceThresholdArgs { threshold_db: core_threshold_db(Some(db)) }),
         cx,
     );
+}
+
+/// The gate threshold the core is handed for the saved one (`setVoiceThreshold`): unset is the
+/// core's −50 dB, the bar's left end (−60) is "Off" (−96: the gate always open).
+pub(crate) fn core_threshold_db(saved: Option<f64>) -> f64 {
+    let threshold = saved.unwrap_or(-50.0);
+    if threshold <= -60.0 { -96.0 } else { threshold }
 }
 
 /// Retune the running encoder for a new channel bitrate (`m3::channel_updated`).

@@ -382,6 +382,24 @@ fn a_join_asks_for_the_channels_bitrate(cx: &mut TestAppContext) {
     assert_eq!(plan.bitrate, Some(96));
 }
 
+/// The threshold the core is handed: the saved one, rounded to halves and clamped to the bar
+/// (−60 … 0); the bar's left end is "Off" (−96), unset the core's −50. The same value goes after
+/// a join (`apply_voice_prefs`) and on a drag (`set_voice_threshold`).
+#[gpui::test]
+fn the_threshold_handed_to_the_core_follows_the_saved_one(cx: &mut TestAppContext) {
+    use crate::actions::voice::core_threshold_db;
+    let model = signed_in(cx);
+    assert_eq!(core_threshold_db(None), -50.0);
+    assert_eq!(core_threshold_db(Some(-60.0)), -96.0);
+    assert_eq!(core_threshold_db(Some(-15.0)), -15.0);
+    for (dragged, saved) in [(-15.26, -15.5), (-70.0, -60.0), (3.0, 0.0), (-42.74, -42.5)] {
+        cx.update(|cx| crate::actions::voice::set_voice_threshold(dragged, cx));
+        let now = model.settings.read_with(cx, |s, _| s.get().voice_threshold_db);
+        assert_eq!(now, Some(saved), "dragged to {dragged}");
+    }
+    assert_eq!(core_threshold_db(Some(-60.0)), -96.0, "the bar's left end opens the gate");
+}
+
 /// Locked keys: a click on a voice channel opens the Unlock prompt with its toast, and joins
 /// nothing.
 #[gpui::test]
