@@ -13,6 +13,8 @@
 //! - `settings-rename-refusals`: a taken name refused; two renames; the third refused (two a day);
 //!   the community we are in and a watcher see each new name live; the first name still signs in
 //!   and can't be registered by anyone else.
+//! - `settings-log-out-voice`: in a voice channel of Design Lab (both accounts' MLS keys set up, the
+//!   session on the parent's null sink): Account's Log Out takes us out; the peer sees us leave.
 //! - `settings-log-out`: in a call, Account's Log Out: the peer sees the call end, the sign-in page
 //!   shows, and the account's other device no longer lists this one. The call's sound stays on the
 //!   parent's null sink (both clients' devices are set to it), never the desktop's.
@@ -48,6 +50,11 @@ pub fn selftests() -> Vec<SelfTest> {
             run: |cx| Box::pin(throwaway(cx, "settings-rename-refusals", 1)),
         },
         SelfTest {
+            name: "settings-log-out-voice",
+            about: "throwaway account in a voice channel (MLS, on a null sink): Account's Log Out takes us out of it; the peer sees us leave",
+            run: |cx| Box::pin(with_sink(cx, "settings-log-out-voice")),
+        },
+        SelfTest {
             name: "settings-log-out",
             about: "throwaway account in a call: Account's Log Out ends the call for the peer, shows the sign-in page and leaves the account's device list",
             run: |cx| Box::pin(with_sink(cx, "settings-log-out")),
@@ -67,6 +74,7 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "settings-password-wrong", about: "(in the app) a wrong current password", run: |cx| Box::pin(check_password_wrong(cx)) },
         SelfTest { name: "settings-rename-refusals", about: "(in the app) rename refusals", run: |cx| Box::pin(check_rename_refusals(cx)) },
         SelfTest { name: "settings-log-out", about: "(in the app) Log Out in a call", run: |cx| Box::pin(check_log_out(cx)) },
+        SelfTest { name: "settings-log-out-voice", about: "(in the app) Log Out in voice", run: |cx| Box::pin(check_log_out_voice(cx)) },
         SelfTest { name: "settings-audio-in-call", about: "(in the app) the Audio tab's meter in a call", run: |cx| Box::pin(check_audio_in_call(cx)) },
     ]
 }
@@ -573,4 +581,100 @@ async fn check_audio_in_call(cx: TestCx) -> Result<()> {
     cx.keystroke("escape")?;
     cx.sleep(Duration::from_millis(500)).await;
     log_out(&cx).await
+}
+
+// ── settings-log-out-voice (1.8) ─────────────────────────────────────────────────────────────
+
+const VOICE_COMMUNITY: &str = "Design Lab";
+/// A voice channel no other self-test uses (the voice pass's are Daily Gaming's Lounge / Squad).
+const VOICE_CHANNEL: &str = "Crit Room";
+
+/// Set encryption up with `passphrase` (MLS voice needs the keys), as the passphrase dialog would.
+async fn e2ee_ready(cx: &TestCx, passphrase: &str) -> Result<()> {
+    use decibell_model::live::e2ee::PassphraseMode;
+    let status = |cx: &App| model(cx).live.e2ee.read(cx).status;
+    wait_for(cx, Duration::from_secs(20), "the E2EE status", move |cx| status(cx) != E2eeStatus::Unavailable).await?;
+    if cx.update(move |_, cx| status(cx))? != E2eeStatus::Ready {
+        let p = passphrase.to_string();
+        cx.update(move |_, cx| {
+            let m = model(cx);
+            let mode = if m.live.e2ee.read(cx).status == E2eeStatus::Locked { PassphraseMode::Unlock } else { PassphraseMode::Setup };
+            m.live.e2ee.update(cx, |e, cx| e.open(mode, cx));
+            actions::e2ee::submit_passphrase(p.clone(), p, cx);
+        })?;
+    }
+    wait_for(cx, Duration::from_secs(60), "encryption to be ready", move |cx| {
+        status(cx) == E2eeStatus::Ready && model(cx).live.e2ee.read(cx).passphrase.is_none()
+    })
+    .await?;
+    // The dialog takes every click for its 300 ms fade-out.
+    cx.sleep(Duration::from_millis(400)).await;
+    Ok(())
+}
+
+async fn check_log_out_voice(cx: TestCx) -> Result<()> {
+    let sink = std::env::var(CUE_SINK_ENV).ok().filter(|s| !s.is_empty()).context("no null sink for the voice session")?;
+    let monitor = format!("{sink}.monitor");
+    let password = env("DECIBELL_TEST_PASSWORD")?;
+    let passphrase = env("DECIBELL_TEST_PASSPHRASE")?;
+    let name = throwaway_sign_in(&cx, true, &password).await?;
+    let uid = cx.update(|_, cx| model(cx).auth.read(cx).uid)?;
+    e2ee_ready(&cx, &passphrase).await?;
+    let (s, m) = (sink.clone(), monitor.clone());
+    cx.update(move |_, cx| {
+        actions::voice::set_input_device(Some(m), cx);
+        actions::voice::set_output_device(Some(s), cx);
+        actions::voice::set_mute(true, cx);
+        actions::voice::set_deafen(true, cx);
+    })?;
+    // In Design Lab (Browse's Join of a public community).
+    wait_for(&cx, Duration::from_secs(20), "central's directory", |cx| {
+        model(cx).servers.read(cx).discoverable().iter().any(|s| &*s.name == VOICE_COMMUNITY)
+    })
+    .await?;
+    let target = cx
+        .update(|_, cx| {
+            model(cx).servers.read(cx).discoverable().iter().find(|s| &*s.name == VOICE_COMMUNITY).map(|s| (s.id, s.host.to_string(), s.port))
+        })?
+        .context("gone")?;
+    let server = target.0;
+    cx.update(move |_, cx| actions::servers::connect(target.0, target.1, target.2, cx, |_, _| {}))?;
+    wait_for(&cx, Duration::from_secs(30), "Design Lab to connect", move |cx| model(cx).connections.read(cx).is_connected(server)).await?;
+    // The peer: another throwaway with keys, in the same channel, on the same sink.
+    let peer_name = format!("v{}", random_hex(10));
+    let me = format!("#{uid}");
+    let mut peer = Headless::start(
+        "peer",
+        &["register", &peer_name, &password, "login-as", &peer_name, &password, "wait", "logged-in", "e2ee-ready", &passphrase,
+          "join", VOICE_COMMUNITY, "open-server", VOICE_COMMUNITY, "audio-devices", &sink, "mute", "deafen",
+          "voice-join", VOICE_CHANNEL, "wait", "voice", VOICE_CHANNEL, &me, "print", "both",
+          "wait", "voice-gone", VOICE_CHANNEL, &me, "print", "gone",
+          "voice-leave", "leave", VOICE_COMMUNITY, "idle", "1", "logout", "wait", "logged-out"],
+    )?;
+    let channel = cx
+        .update(move |_, cx| {
+            let community = model(cx).community(server, cx)?;
+            let channels = community.channels.read(cx);
+            channels.list().iter().find(|c| &*c.name == VOICE_CHANNEL).map(|c| c.id.clone())
+        })?
+        .context("Design Lab has no Crit Room")?;
+    let joined = cx.update(move |_, cx| actions::voice::join_voice_channel(server, channel, cx))?;
+    joined.await.map_err(|e| anyhow::anyhow!("joining {VOICE_CHANNEL}: {e}"))?;
+    wait_for(&cx, Duration::from_secs(30), "our voice session", |cx| model(cx).live.voice.session.read(cx).connected().is_some()).await?;
+    peer.line(&cx, "MARK both", Duration::from_secs(120)).await?;
+    cx.log(format_args!("{name} and {peer_name} in {VOICE_CHANNEL} (MLS): Settings → Account → Log Out"));
+    open_on(&cx, TabId::Account).await?;
+    click_probe(&cx, "account-log-out").await?;
+    wait_for(&cx, Duration::from_secs(20), "the sign-in page", |cx| {
+        !model(cx).auth.read(cx).is_authenticated && probes::flag_set("page-sign-in")
+    })
+    .await?;
+    ensure!(cx.update(|_, cx| model(cx).live.voice.session.read(cx).connected().is_none())?, "still in a voice session after Log Out");
+    peer.line(&cx, "MARK gone", Duration::from_secs(30)).await?;
+    cx.log("signed out: our voice session ended and the peer saw us leave the channel");
+    peer.done(&cx).await?;
+    // Out of Design Lab again (a typed password signs in on another device).
+    let cleanup = Headless::start("cleanup", &["login-as", &name, &password, "wait", "logged-in", "leave", VOICE_COMMUNITY, "idle", "1", "logout", "wait", "logged-out"])?;
+    cleanup.done(&cx).await?;
+    Ok(())
 }

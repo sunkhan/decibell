@@ -72,6 +72,7 @@ const TESTS: &[(&str, &str)] = &[
     ("voice-hotkey-actions", "the press actions as the core reports a bound hotkey: Leave takes us out of Lounge with the Disconnect sound; with perf4 calling, Answer connects the call; perf4 calling again, Decline ends it on both sides"),
     ("voice-user-gain", "perf4 in Lounge: the user menu's Mute saves the local mute and the engine gets gain 0 for perf4 (the core's log, read by the parent); perf4 leaving and rejoining gets it again (replayed on the roster change); Unmute gives gain 1"),
     ("voice-golive-software", "DECIBELL_ENCODER=software (no hardware encoder): Go Live with Auto reaches SVT-AV1 through the real capture path (a fake ScreenCast portal on a private bus handing over a test-pattern PipeWire node, never the desktop); the greyed preset moves to an encodable one; a refused picker's error is gone on reopen; the peer sees an AV1 stream announced unlocked; our preview decodes it and mutes the stream gain, which comes back when the preview goes; the desktop ending the capture ends the stream; the dialog closes when the session ends"),
+    ("voice-log-out-stream", "streaming in Lounge (the software encoder on the fake portal's test pattern, as voice-golive-software): Settings → Account → Log Out ends the stream and the session; the peer sees the stream end and us leave"),
     ("call-out", "perf3 calls perf4 from the DM header: Calling…, Ringing…, answered (P2P over loopback, on the test sink), hung up; perf4 already in a call: Busy"),
     ("call-timeout", "an unanswered call: after 45 s the caller ends it (No answer) and the callee sees a missed call"),
     ("call-elsewhere", "perf4 calls perf3, whose second (headless) device answers: the card here says Answered on another device for 3 s, then goes"),
@@ -98,6 +99,7 @@ pub fn selftests() -> Vec<SelfTest> {
         SelfTest { name: "voice-switch", about: about("voice-switch"), run: |cx| Box::pin(parent(cx, "voice-switch")) },
         SelfTest { name: "voice-stall", about: about("voice-stall"), run: |cx| Box::pin(parent(cx, "voice-stall")) },
         SelfTest { name: "voice-golive-software", about: about("voice-golive-software"), run: |cx| Box::pin(parent_golive(cx, "voice-golive-software")) },
+        SelfTest { name: "voice-log-out-stream", about: about("voice-log-out-stream"), run: |cx| Box::pin(parent_golive(cx, "voice-log-out-stream")) },
         SelfTest { name: "voice-watch-hidden", about: about("voice-watch-hidden"), run: |cx| Box::pin(parent(cx, "voice-watch-hidden")) },
         SelfTest { name: "voice-member-drag", about: about("voice-member-drag"), run: |cx| Box::pin(parent_env(cx, "voice-member-drag", "alice", Vec::new())) },
         SelfTest { name: "call-out", about: about("call-out"), run: |cx| Box::pin(parent(cx, "call-out")) },
@@ -356,6 +358,7 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "voice-switch", about: "(in the app) switching channels", run: |cx| Box::pin(check_switch(cx)) },
         SelfTest { name: "voice-stall", about: "(in the app) the probed decoder, the fullscreen cursor, a stalled stream", run: |cx| Box::pin(check_stall(cx)) },
         SelfTest { name: "voice-golive-software", about: "(in the app) Go Live on the software encoder", run: |cx| Box::pin(check_golive_software(cx)) },
+        SelfTest { name: "voice-log-out-stream", about: "(in the app) Log Out while streaming", run: |cx| Box::pin(check_log_out_stream(cx)) },
         SelfTest { name: "voice-watch-hidden", about: "(in the app) a watched stream while minimised", run: |cx| Box::pin(check_watch_hidden(cx)) },
         SelfTest { name: "voice-member-drag", about: "(in the app) drag a voice member to another channel", run: |cx| Box::pin(check_member_drag(cx)) },
         SelfTest { name: "call-out", about: "(in the app) an outgoing call", run: |cx| Box::pin(calls_flows::check_out(cx)) },
@@ -2776,6 +2779,85 @@ async fn check_golive_software(cx: TestCx) -> Result<()> {
     cx.log("left voice: the Go Live dialog closed with the session");
     peer.cue("quit")?;
     cx.update(move |_, cx| actions::voice::update_stream_settings(|s| *s = start.clone(), cx))?;
+    Ok(())
+}
+
+// ── voice-log-out-stream (PARITY 1.8) ───────────────────────────────────────────────────
+
+/// Settings → Account's Log Out while we stream in voice (Electron's `handleLogout`: the sign-out
+/// ends every session): our stream and the voice session end, and the peer sees both go. This
+/// profile's device is the only thing signed out (its own, made for this run).
+async fn check_log_out_stream(cx: TestCx) -> Result<()> {
+    use decibell_model::live::voice::VideoCodec;
+    use decibell_model::live::voice::go_live::STREAM_PRESETS;
+    use decibell_model::live::voice::streams::OwnStreamPhase;
+    use decibell_model::stores::overlays::modal;
+    ready(&cx).await?;
+    join(&cx, LOUNGE).await?;
+    let peer = Peer::start(&steps(&[
+        "voice-join", "Lounge", "wait", "mls", "ready", "print", "joined",
+        "wait", "stream", ACCOUNT, "any", "print", "saw-stream",
+        "wait", "stream-gone", ACCOUNT, "print", "saw-end",
+        "wait", "voice-gone", "Lounge", ACCOUNT, "print", "saw-leave",
+        "voice-leave", "logout", "wait", "logged-out", "print", "done",
+    ]))?;
+    peer.wait_line(&cx, "MARK joined", Duration::from_secs(60)).await?;
+    cx.update(|_, cx| crate::codecs::ensure_caps(cx))?;
+    wait_for(&cx, Duration::from_secs(30), "the encoder caps", |cx| {
+        let e = crate::codecs::Encoders::global(cx);
+        let e = e.read(cx);
+        e.loaded && !e.caps.is_empty()
+    })
+    .await?;
+    // Data saver (720p30, what the test pattern is), no sound, Auto.
+    let saver = STREAM_PRESETS.iter().find(|p| p.id == "saver").context("no Data saver preset")?;
+    cx.update(move |_, cx| {
+        actions::voice::update_stream_settings(
+            |s| {
+                s.share_audio = false;
+                s.enforced_codec = VideoCodec::Unknown;
+                s.apply_preset(saver);
+            },
+            cx,
+        )
+    })?;
+    click_probe(&cx, "dock-share").await?;
+    wait_for(&cx, Duration::from_secs(5), "the Go Live dialog", |_| probes::flag_set("go-live-open")).await?;
+    click_probe(&cx, "go-live-start").await?;
+    wait_for(&cx, Duration::from_secs(30), "the stream to go live", |cx| {
+        let o = model(cx).live.voice.own_stream.read(cx);
+        o.is_live() || (o.phase == OwnStreamPhase::Idle && o.error.is_some())
+    })
+    .await?;
+    let error = cx.update(|_, cx| model(cx).live.voice.own_stream.read(cx).error.clone())?;
+    ensure!(cx.update(|_, cx| model(cx).live.voice.own_stream.read(cx).is_live())?, "Go Live failed: {error:?}");
+    wait_for(&cx, Duration::from_secs(5), "the dialog to close once live", |_| !probes::flag_set("go-live-open")).await?;
+    cx.sleep(Duration::from_millis(400)).await;
+    peer.wait_line(&cx, "MARK saw-stream", Duration::from_secs(15)).await?;
+    cx.log("streaming in Lounge, the peer sees the stream: Settings → Account → Log Out");
+    cx.update(|_, cx| {
+        let m = model(cx);
+        m.nav.update(cx, |n, cx| n.set_settings_tab("account", cx));
+        m.overlays.update(cx, |o, cx| o.open_modal(modal::SETTINGS, cx));
+    })?;
+    wait_for(&cx, Duration::from_secs(5), "Settings → Account's Log Out", |_| probes::bounds("account-log-out").is_some()).await?;
+    cx.sleep(Duration::from_millis(400)).await;
+    click_probe(&cx, "account-log-out").await?;
+    let t = wait_for(&cx, Duration::from_secs(20), "the sign-in page", |cx| {
+        !model(cx).auth.read(cx).is_authenticated && probes::flag_set("page-sign-in")
+    })
+    .await?;
+    let (phase, session) = cx.update(|_, cx| {
+        let m = model(cx);
+        (m.live.voice.own_stream.read(cx).phase == OwnStreamPhase::Idle, m.live.voice.session.read(cx).connected().is_some())
+    })?;
+    ensure!(phase, "our stream isn't idle after Log Out");
+    ensure!(!session, "still in a voice session after Log Out");
+    cx.log(format_args!("signed out ({} ms): our stream ended and we left the voice session", t.as_millis()));
+    peer.wait_line(&cx, "MARK saw-end", Duration::from_secs(15)).await?;
+    peer.wait_line(&cx, "MARK saw-leave", Duration::from_secs(15)).await?;
+    cx.log("the peer saw the stream end and us leave Lounge");
+    peer.wait_line(&cx, "MARK done", Duration::from_secs(30)).await?;
     Ok(())
 }
 
