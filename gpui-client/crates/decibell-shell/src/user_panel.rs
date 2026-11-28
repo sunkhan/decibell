@@ -248,11 +248,11 @@ impl Render for UserPanel {
         });
 
         let session_row = channel_name.map(|name| {
-            let latency_color = match self.latency {
-                Some(ms) if ms <= 70 => t.color_success,
-                Some(ms) if ms < 175 => t.color_warning,
-                Some(_) => t.color_error,
-                None => t.color_success,
+            use decibell_model::live::voice::stats::{LatencyLevel, latency_level};
+            let latency_color = match self.latency.map(latency_level) {
+                Some(LatencyLevel::Good) | None => t.color_success,
+                Some(LatencyLevel::Fair) => t.color_warning,
+                Some(LatencyLevel::Poor) => t.color_error,
             };
             let latency: SharedString = match self.latency {
                 Some(ms) => format!("{ms}ms").into(),

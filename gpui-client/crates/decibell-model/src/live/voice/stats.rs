@@ -67,6 +67,25 @@ impl VoiceStats {
     }
 }
 
+/// How a ping reads (`latencyMs <= 70 ? "text-success" : latencyMs < 175 ? "text-warning" :
+/// "text-error"`: the user panel, the voice header, the call stage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LatencyLevel {
+    Good,
+    Fair,
+    Poor,
+}
+
+pub fn latency_level(ms: u32) -> LatencyLevel {
+    if ms <= 70 {
+        LatencyLevel::Good
+    } else if ms < 175 {
+        LatencyLevel::Fair
+    } else {
+        LatencyLevel::Poor
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::{AppContext as _, TestAppContext};
@@ -95,5 +114,13 @@ mod tests {
             st.clear(cx);
         });
         stats.read_with(cx, |st, _| assert!(st.samples().is_empty() && st.latency_ms.is_none()));
+    }
+
+    #[test]
+    fn a_ping_reads_good_to_70_ms_fair_below_175_poor_from_there() {
+        use super::{LatencyLevel::*, latency_level};
+        for (ms, level) in [(0, Good), (70, Good), (71, Fair), (174, Fair), (175, Poor), (900, Poor)] {
+            assert_eq!(latency_level(ms), level, "{ms} ms");
+        }
     }
 }

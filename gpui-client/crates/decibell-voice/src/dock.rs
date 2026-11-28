@@ -272,13 +272,12 @@ impl HeaderStats {
 
 /// `latencyMs <= 70 ? success : < 175 ? warning : error`.
 pub fn latency_tone(ms: u32, cx: &App) -> Hsla {
+    use decibell_model::live::voice::stats::{LatencyLevel, latency_level};
     let t = cx.theme();
-    if ms <= 70 {
-        t.color_success
-    } else if ms < 175 {
-        t.color_warning
-    } else {
-        t.color_error
+    match latency_level(ms) {
+        LatencyLevel::Good => t.color_success,
+        LatencyLevel::Fair => t.color_warning,
+        LatencyLevel::Poor => t.color_error,
     }
 }
 
