@@ -57,7 +57,10 @@ Account and communities:
   login-as <name> <password>      password sign-in as any account of the local stack (a
                                   throwaway one `register` made); `wait logged-in` follows
   logout                          Settings → Account's Log Out: hangs up a call first, then signs out
+  rename <new name> <password>    Settings → Account's rename (central's refusal fails the step)
+  avatar <file.jpg | ->           upload our picture (a JPEG file), or remove it (-)
   wait booted | logged-in | logged-out
+  wait username <name>            we are signed in under that name (our own rename, from any device)
   wait connected <community>      it answered our authentication
   wait roster <community>         its first roster page is in
   wait online <community> <user>  that member shows as online (offline: `wait offline …`)
@@ -105,6 +108,8 @@ enum Step {
     Register { name: String, password: String },
     LoginAs { name: String, password: String },
     Logout,
+    Rename { name: String, password: String },
+    Avatar(String),
     Wait(Wait),
     OpenServer(String),
     OpenChannel(String),
@@ -124,6 +129,7 @@ enum Wait {
     Booted,
     LoggedIn,
     LoggedOut,
+    Username(String),
     Connected(String),
     Roster(String),
     Presence { community: String, user: String, online: bool },
@@ -160,6 +166,8 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
             "register" => Step::Register { name: next(&arg, &mut it)?, password: next(&arg, &mut it)? },
             "login-as" => Step::LoginAs { name: next(&arg, &mut it)?, password: next(&arg, &mut it)? },
             "logout" => Step::Logout,
+            "rename" => Step::Rename { name: next(&arg, &mut it)?, password: next(&arg, &mut it)? },
+            "avatar" => Step::Avatar(next(&arg, &mut it)?),
             "open-server" => Step::OpenServer(next(&arg, &mut it)?),
             "join" => Step::Join(next(&arg, &mut it)?),
             "leave" => Step::Leave(next(&arg, &mut it)?),
@@ -173,6 +181,7 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
                     "booted" => Wait::Booted,
                     "logged-in" => Wait::LoggedIn,
                     "logged-out" => Wait::LoggedOut,
+                    "username" => Wait::Username(next("wait username", &mut it)?),
                     "connected" => Wait::Connected(next("wait connected", &mut it)?),
                     "roster" => Wait::Roster(next("wait roster", &mut it)?),
                     "online" | "offline" => Wait::Presence {
@@ -305,6 +314,7 @@ fn holds(wait: &Wait, model: &Model, cx: &App) -> bool {
             let auth = model.auth.read(cx);
             auth.booted && !auth.is_authenticated && !auth.is_logging_in
         }
+        Wait::Username(name) => model.auth.read(cx).username.as_deref() == Some(name.as_str()),
         Wait::Connected(name) => community_named(model, name, cx)
             .is_some_and(|(id, community)| community.is_some() && model.connections.read(cx).is_connected(id)),
         Wait::Roster(name) => community_named(model, name, cx)
@@ -567,6 +577,18 @@ async fn run_step(step: &Step, model: &Model, timeout: Duration, cx: &mut AsyncA
         // Any account of the local stack (central is loopback: checked before anything ran).
         Step::LoginAs { name, password } => cx.update(|cx| actions::auth::sign_in(name.clone(), password.clone(), cx)),
         Step::Logout => cx.update(actions::auth::log_out),
+        Step::Rename { name, password } => {
+            let (tx, rx) = futures::channel::oneshot::channel();
+            let (n, p) = (name.clone(), password.clone());
+            cx.update(|cx| actions::auth::rename_account(n, p, cx, move |r, _| drop(tx.send(r))));
+            let renamed = rx.await.map_err(|_| "rename: no answer".to_string())?.map_err(|e| format!("rename {name}: {e}"))?;
+            say(format!("RENAMED {renamed}"));
+        }
+        Step::Avatar(file) => {
+            let jpeg = if file == "-" { Vec::new() } else { std::fs::read(file).map_err(|e| format!("avatar {file}: {e}"))? };
+            let upload = cx.update(|_| actions::presence::upload_avatar(jpeg));
+            upload.await.map_err(|e| format!("avatar {file}: {e}"))?;
+        }
         Step::Wait(wait) => {
             if !wait_for(wait, model, timeout, cx).await {
                 let auth = cx.update(|cx| dump(&["auth".to_string()], model, cx));

@@ -42,6 +42,8 @@ Live steps (voice, people, calls):
   nickname <community> <text|->   our own nickname in one of our communities (- clears it)
   rename <new name> <password>    Settings → Account's rename (central allows two a day)
   join <community>                join a public community of central's directory (as Browse's Join)
+  connect <host:port>             join a community by its address (its owner, or a public one)
+  invite-create <community> <s>   an invite to that community lasting s seconds; prints `INVITE <code>`
   leave <community>               leave one of our communities
   call <user> | answer | decline | hangup
   watch <user>[,<user>...]        register presence interest (as a view showing them); a user is a
@@ -97,6 +99,8 @@ pub enum LiveStep {
     Rename(String, String),
     Join(String),
     Leave(String),
+    Connect(String),
+    InviteCreate(String, i64),
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +184,12 @@ pub fn parse(arg: &str, it: &mut Args) -> Result<Option<LiveStep>, String> {
         "nickname" => LiveStep::Nickname(next(arg, it)?, next(arg, it)?),
         "rename" => LiveStep::Rename(next(arg, it)?, next(arg, it)?),
         "leave" => LiveStep::Leave(next(arg, it)?),
+        "connect" => LiveStep::Connect(next(arg, it)?),
+        "invite-create" => {
+            let community = next(arg, it)?;
+            let secs = next(arg, it)?.parse().map_err(|_| "invite-create: seconds")?;
+            LiveStep::InviteCreate(community, secs)
+        }
         _ => return Ok(None),
     }))
 }
@@ -504,6 +514,47 @@ pub async fn run(step: &LiveStep, model: &Model, timeout: Duration, cx: &mut Asy
             let (tx, rx) = futures::channel::oneshot::channel();
             cx.update(|cx| actions::servers::connect(server.0, server.1, server.2, cx, move |r, _| drop(tx.send(r))));
             rx.await.map_err(|_| "join: no answer".to_string())?.map_err(|e| format!("join {name:?}: {e}"))?;
+        }
+        LiveStep::Connect(address) => {
+            let (host, port) = address.rsplit_once(':').ok_or("connect: host:port")?;
+            let port: i32 = port.parse().map_err(|_| "connect: bad port")?;
+            let server = decibell_model::ServerId::from_wire(address);
+            let (tx, rx) = futures::channel::oneshot::channel();
+            let host = host.to_string();
+            cx.update(|cx| actions::servers::connect(server, host, port, cx, move |r, _| drop(tx.send(r))));
+            rx.await.map_err(|_| "connect: no answer".to_string())?.map_err(|e| format!("connect {address}: {e}"))?;
+        }
+        LiveStep::InviteCreate(community, secs) => {
+            let id = cx.update(|cx| model.servers.read(cx).servers().iter().find(|s| &*s.name == community.as_str()).map(|s| s.id));
+            let id = id.ok_or(format!("invite-create: {community:?} is not one of our communities"))?;
+            let before = cx.update(|cx| model.community(id, cx).map(|c| c.moderation.read(cx).invites.len()).unwrap_or(0));
+            let expires_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) + secs;
+            let args = decibell_core::api::community::CreateInviteArgs {
+                server_id: id.wire(),
+                expires_at,
+                max_uses: 0,
+                for_user: None,
+                for_uid: None,
+                request_id: None,
+            };
+            decibell_core::api::community::create_invite(args).await.map_err(|e| format!("invite-create: {e}"))?;
+            let started = Instant::now();
+            let code = loop {
+                let code = cx.update(|cx| {
+                    model.community(id, cx).and_then(|c| {
+                        let m = c.moderation.read(cx);
+                        (m.invites.len() > before).then(|| m.invites.first().map(|i| i.code.to_string())).flatten()
+                    })
+                });
+                if let Some(code) = code {
+                    break code;
+                }
+                if started.elapsed() > timeout {
+                    return Err("invite-create: no invite came back".into());
+                }
+                cx.background_executor().timer(Duration::from_millis(20)).await;
+            };
+            crate::say(format!("INVITE {code}"));
         }
         LiveStep::Leave(name) => {
             let id = cx.update(|cx| model.servers.read(cx).servers().iter().find(|s| &*s.name == name.as_str()).map(|s| s.id));
