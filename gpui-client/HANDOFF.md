@@ -10,7 +10,7 @@ for every behaviour. Owner decision 2026-11-26: GPUI, not Qt (`qt-client/` is th
 (the stream path), `gpui-client/PARITY.md` (the checklist), `docs/FEATURES.md`, `ARCHITECTURE.md` §7.3,
 `electron-client/HANDOFF.md` §5 (native gotchas apply here too).
 
-## Resume here (state on 2026-11-27, late evening: working in small checkpoints, the owner's usage limit is close)
+## Resume here (state on 2026-11-28, evening: checkpoint after round 2's first slices; the owner sets the pace)
 
 **Read this section, then `PARITY.md`, then the `docs/wip-*.md` notes of the worktrees below.** Nothing else is
 needed to continue. The local stack is up unless the machine restarted (`tools/dev/local-stack.sh status` /
@@ -49,10 +49,10 @@ briefed from the audit reports (`docs/parity-audit-{a,b,c}.md`), the `PARITY.md`
    closure is set), and the member list and the GIF picker use the same check. `search-paging` 3 of 3,
    `search-paging-fixture` 2 of 2. The rest of that agent's round 2 is one WIP commit on `wip/r2-chat`
    (`1e2d9566`, rebased onto the head; `docs/wip-r2-chat.md` there).
-4. **Finish round 2 for every area** (round 1 is landed everywhere), landing each as before
-   (below), until **no `PARITY.md` row is `partial`**. Quirk numbers reserved for round 2 so parallel work
-   doesn't collide: sign-in 51–54, people 55–58, chat 59–64, app 65–70, voice 71–76 (`docs/electron-quirks.md`
-   ends at #49 on `wip/land4`; #37–#39 and #47 are unused).
+4. **Finish round 2** (the list above), two or three agents at a time, each on a bounded slice that it
+   commits row by row, landed as it hands back; then one combined verification
+   (`tools/verify-tree.sh`, then every name of `--selftest list` through `tools/selftest.sh`). Quirk numbers:
+   sign-in 51–54, people 55–58, chat 59–64, app 65–70, voice 73–76 (71 and 72 are used).
 5. **Audit again** with three fresh agents (the first audit's brief is the model: every FEATURES §1–§9 row rule
    by rule against Electron's code, the row's self-tests run through `tools/selftest.sh`). The first audit
    found the sign-in page untypable after every earlier check had passed: don't skip this.
@@ -66,8 +66,36 @@ briefed from the audit reports (`docs/parity-audit-{a,b,c}.md`), the `PARITY.md`
 
 ### The checklist today
 
-`PARITY.md` on the head: **32 rows `done`, 10 `needs owner`, 52 `partial`** of 94 (10 / 1 / 83 after the first
-audit). Round 1 is landed for every area; the 52 are round 2's (the `wip/r2-*` branches hold its start).
+`PARITY.md` on the head (`02c94377`): **49 rows `done`, 17 `needs owner`, 28 `partial`** of 94 (10 / 1 / 83
+after the first audit). Still `partial`: 1.4 1.5 1.8 1.9 · 2.2 2.8 · 4.6 · 6.7 · 7.4 7.6 7.7–7.11 · 8.1–8.7 ·
+9.7–9.10 9.12 9.13.
+
+**Round 2 so far, landed and verified** (2026-11-28): text chat slices A and B (rows 5.4, 6.1–6.3, 6.5, 6.8,
+6.10, 6.12, 6.15, 6.16 done; 6.4, 6.6, 6.9, 6.11 need the owner; the image viewer's captures now differ from
+Electron's by 0.07–0.38 %, and two viewer bugs fixed: a press on any tool closed it, the light themes' wash
+survived a theme switch), voice slice A (7.3 done; 7.1, 7.2, 7.5 need the owner; Escape leaves fullscreen; a
+latency change renders two views instead of seven; a DM call reads "Call · name"), app / settings slice A
+(9.1–9.6 done; a modal keeps a dropped focus; every URL through one opener; feature inits run once).
+
+**The combined verification of that head** (quiet machine): `tools/win-check.sh --shaders` rc 0, 747 unit
+tests, both flavours, `check-ship.sh`, 22 of 22 release tests, and **every self-test of the client through
+`tools/selftest.sh`: 248 of 251 passed**. The three: `dm-send-receive` and `media-keys` failed once and passed
+twice on rerun; **`composer-echo-reconnect` (new in slice B) fails two runs in three** ("the bubble went while
+the community was down"): either the watchdog withdraws a bubble while the community is still down, or the
+test's timing sits on the 30 s boundary: find out which before row 6.12 is trusted. The Windows Native Check is
+green on the last three pushes.
+
+**What is left of round 2, by worktree** (each agent's `docs/wip-r2-*.md` says what its later slice needs):
+`r2-signin` (1.4, 1.5, 1.8, 1.9; WIP `35a2de07`, unrun), `r2-people` (2.2, 2.8; WIP, unrun; the quick-DM fix it
+waited for is landed), `r2-voice` (7.4's threshold push, 7.6's menu click, 7.7–7.11, 8.1–8.7), `r2-app`
+(9.7–9.13), `r2-chat` (6.7: 4:2:2 / 4:4:4 video is refused, an owner choice; the cards' captures), and 4.6 (an
+invite card's Join press; no worktree).
+
+**Core changes described and not made** (HANDOFF §5; each needs Electron's whole bar): `password_login` makes
+the new connection usable before the login reply sets the token, so a request in that gap gets the session
+dropped by central ("Connection closed" right after a sign-out and sign-in in one process); `decibell-audio`
+runs `DefaultDeviceWatch::start` outside its `catch_unwind`; a stream start with codec 0 is announced as 0;
+the threshold push isn't logged (7.4's last rule can't be read back).
 
 **Trial accounts for the owner: `try1` and `try2`** (password as the stack's; members of Daily Gaming and
 Design Lab). No test or agent uses them, and the owner doesn't use the shared accounts: on 2026-11-27 he tried
