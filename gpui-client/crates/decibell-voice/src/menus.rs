@@ -697,7 +697,12 @@ fn device_menu(input: bool, anchor: Bounds<Pixels>, cx: &mut Context<PanelPopove
                 Label::new(if input { "INPUT DEVICE" } else { "OUTPUT DEVICE" }).size(11.).weight(600.).tracking(0.07).color(theme.color_text_muted),
             ),
         )
-        .child(div().id("device-list").max_h(px(240.)).overflow_y_scroll().py_1().children(rows))
+        .child(
+            div()
+                .relative()
+                .child(div().id("device-list").max_h(px(240.)).overflow_y_scroll().py_1().children(rows))
+                .children(decibell_shell::probes::probe("device-list")),
+        )
         .into_any_element();
     floating("device-menu", point(anchor.left(), anchor.top()), Side::Above, content, cx)
 }

@@ -334,6 +334,8 @@ impl StreamTile {
 }
 
 /// `ACTION_PRIMARY`: solid white over video. `ACTION_SECONDARY`: outlined white.
+/// `owner` names its test probe (`stream-<id>:<owner>`).
+#[allow(clippy::too_many_arguments)]
 pub fn action_button(
     owner: Uid,
     id: &'static str,

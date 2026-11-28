@@ -105,9 +105,9 @@ impl Render for Root {
                     cx.stop_propagation();
                     return;
                 }
-                // Escape for the DM call's stage and the incoming-call card (their listeners on
-                // `window` in the renderer).
-                if event.keystroke.key == "escape" && decibell_voice::calls::escape(cx) {
+                // Escape for the DM call's stage and the incoming-call card, and for the voice
+                // view's focused stream (their listeners on `window` in the renderer).
+                if event.keystroke.key == "escape" && (decibell_voice::calls::escape(cx) || decibell_voice::focus::escape(cx)) {
                     cx.stop_propagation();
                     return;
                 }

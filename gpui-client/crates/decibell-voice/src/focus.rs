@@ -28,7 +28,7 @@ use decibell_ui::motion::{self, Transition};
 use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, title_tooltip};
 use decibell_video::{Fit, StatsSampler, StreamRates, VideoHub, VideoView, Viewer};
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, IntoElement, KeyDownEvent, MouseButton, Render,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, IntoElement, MouseButton, Render,
     SharedString, StyleRefinement, Subscription, Task, Window, canvas, div, prelude::*, px,
 };
 
@@ -323,6 +323,27 @@ pub fn set_stream_volume(volume: f64, cx: &mut App) {
         .detach();
 }
 
+/// Escape while the voice view shows a focused stream steps back: fullscreen → the panel → the
+/// grid (`StreamViewPanel`'s keydown listener on `window`). The root calls it for an Escape
+/// nothing focused took (a dialog, a menu, a text field come first); true when it was used. A
+/// listener of this view's own missed the Escape in fullscreen, where the view draws in a layer.
+pub fn escape(cx: &mut App) -> bool {
+    let Some(model) = cx.try_global::<Model>().cloned() else { return false };
+    let (focused, fullscreen) = {
+        let w = model.live.voice.watching.read(cx);
+        (w.focused, w.fullscreen)
+    };
+    if focused.is_none() || model.nav.read(cx).active_view != decibell_model::stores::navigation::ActiveView::Voice {
+        return false;
+    }
+    if fullscreen {
+        set_fullscreen(false, cx);
+    } else {
+        back_to_grid(cx);
+    }
+    true
+}
+
 fn back_to_grid(cx: &mut App) {
     let model = Model::global(cx).clone();
     let fullscreen = model.live.voice.watching.read(cx).fullscreen;
@@ -456,16 +477,6 @@ impl Render for FocusView {
         decibell_shell::probes::flag("focus-overlay", self.overlay);
         let theme = cx.theme();
         let radius = theme.radius_lg;
-        // Escape steps back: fullscreen → the panel → the grid.
-        let keys = canvas(|_, _, _| {}, move |_, _, window, _| {
-            window.on_key_event(move |e: &KeyDownEvent, phase, _, cx| {
-                if phase == gpui::DispatchPhase::Bubble && e.keystroke.key == "escape" {
-                    if fullscreen { set_fullscreen(false, cx) } else { back_to_grid(cx) }
-                }
-            });
-        })
-        .absolute()
-        .size_0();
         // Where the video sits, for the mini-player's shrink (and the grow out of it).
         let ui = VoiceUi::try_global(cx);
         let grow_to = self.grow.as_ref().map(|g| g.to.clone());
@@ -562,7 +573,6 @@ impl Render for FocusView {
             }))
             .children(decibell_shell::probes::probe("focus-video"))
             .child(record)
-            .child(keys)
             .child(div().size_full().when(!growing, |this| {
                 this.child(VideoView::new(&viewer).fit(Fit::Contain).when(!fullscreen, |v| v.rounded(radius - px(1.))))
             }))
