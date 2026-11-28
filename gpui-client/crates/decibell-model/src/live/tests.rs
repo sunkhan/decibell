@@ -400,6 +400,23 @@ fn the_threshold_handed_to_the_core_follows_the_saved_one(cx: &mut TestAppContex
     assert_eq!(core_threshold_db(Some(-60.0)), -96.0, "the bar's left end opens the gate");
 }
 
+/// Without SPEAK in a voice channel (permissions v3) our join predicts the server's "No speak"
+/// state on us at once, and the user panel's mic reads blocked (`channel_permission`).
+#[gpui::test]
+fn joining_without_speak_shows_us_suppressed(cx: &mut TestAppContext) {
+    use crate::stores::permissions::perm;
+    let model = signed_in(cx);
+    let mut squad = channel("squad", "voice");
+    squad.my_permissions = perm::VIEW_CHANNEL | perm::CONNECT_VOICE;
+    deliver(&model, cx, [CoreEvent::ChannelListUpdated(ChannelListUpdatedPayload { server_id: "1".into(), channels: vec![squad] })]);
+    assert!(!cx.update(|cx| model.channel_permission(gaming(), "squad", perm::SPEAK, cx)));
+    let _ = cx.update(|cx| crate::actions::voice::begin_join(&model, gaming(), "squad".into(), cx));
+    model.live.voice.rosters.read_with(cx, |r, _| {
+        let c = r.channel(&key("squad")).expect("our join shows us in Squad");
+        assert!(c.state(ME).suppressed, "we aren't shown suppressed without SPEAK");
+    });
+}
+
 /// Locked keys: a click on a voice channel opens the Unlock prompt with its toast, and joins
 /// nothing.
 #[gpui::test]

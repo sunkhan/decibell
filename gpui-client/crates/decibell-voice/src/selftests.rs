@@ -2046,7 +2046,8 @@ async fn check_member_drag(cx: TestCx) -> Result<()> {
         "voice-join", "Lounge", "wait", "mls", "ready", "print", "joined",
         "wait", "voice", "Squad", PEER, "print", "moved",
         "wait", "voice", "Lounge", PEER, "print", "back",
-        "wait", "voice-gone", "Lounge", PEER, "print", "disconnected",
+        "wait", "voice", "Squad", PEER, "print", "moved-by-menu",
+        "wait", "voice-gone", "Squad", PEER, "print", "disconnected",
         "wait-file", "@cue:quit", "logout",
     ]))?;
     peer.wait_line(&cx, "MARK joined", Duration::from_secs(60)).await?;
@@ -2123,9 +2124,25 @@ async fn check_member_drag(cx: TestCx) -> Result<()> {
         .await?;
         cx.log(format_args!("the user menu's {}: the roster shows it", if muted { "Server mute" } else { "Server unmute" }));
     }
+    for deafened in [true, false] {
+        menu("menu-voice-deafen").await?;
+        let key = squad_key.clone();
+        wait_for(&cx, Duration::from_secs(10), if deafened { "perf4 server deafened" } else { "perf4 server undeafened" }, move |cx| {
+            model(cx).live.voice.rosters.read(cx).channel(&key).is_some_and(|c| c.state(peer_uid).server_deafened == deafened)
+        })
+        .await?;
+        cx.log(format_args!("the user menu's {}: the roster shows it", if deafened { "Server deafen" } else { "Server undeafen" }));
+    }
+    // Move to… opens the channel list inline; Squad moves perf4 there.
+    menu("menu-voice-move").await?;
+    settle_drawn(&cx).await?;
+    click_probe(&cx, &format!("user-menu:menu-voice-move:{SQUAD}")).await?;
+    wait_for(&cx, Duration::from_secs(10), "perf4 moved to Squad by the menu", move |cx| in_channel(cx, SQUAD, peer_uid)).await?;
+    peer.wait_line(&cx, "MARK moved-by-menu", Duration::from_secs(10)).await?;
+    cx.log("the user menu's Move to… → Squad: perf4 moved there, and sees it");
     menu("menu-voice-disconnect").await?;
     cx.update(|_, cx| decibell_harness::focus::hold_window_focus(None, cx))?;
-    wait_for(&cx, Duration::from_secs(10), "perf4 out of voice", move |cx| !in_channel(cx, LOUNGE, peer_uid)).await?;
+    wait_for(&cx, Duration::from_secs(10), "perf4 out of voice", move |cx| !in_channel(cx, SQUAD, peer_uid)).await?;
     peer.wait_line(&cx, "MARK disconnected", Duration::from_secs(10)).await?;
     cx.log("the user menu's Disconnect from voice: perf4 left voice, and sees it");
     for category in ["information", "text-channels"] {
