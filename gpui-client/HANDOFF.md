@@ -85,11 +85,22 @@ the community was down"): either the watchdog withdraws a bubble while the commu
 test's timing sits on the 30 s boundary: find out which before row 6.12 is trusted. The Windows Native Check is
 green on the last three pushes.
 
-**What is left of round 2, by worktree** (each agent's `docs/wip-r2-*.md` says what its later slice needs):
-`r2-signin` (1.4, 1.5, 1.8, 1.9; WIP `35a2de07`, unrun), `r2-people` (2.2, 2.8; WIP, unrun; the quick-DM fix it
-waited for is landed), `r2-voice` (7.4's threshold push, 7.6's menu click, 7.7–7.11, 8.1–8.7), `r2-app`
-(9.7–9.13), `r2-chat` (6.7: 4:2:2 / 4:4:4 video is refused, an owner choice; the cards' captures), and 4.6 (an
-invite card's Join press; no worktree).
+**Round 2, second batch: written and committed, NOT yet built or tested** (2026-11-28 night: the owner needed
+the machine, so every build was stopped; nothing of it is landed). Four branches, each with its rows committed
+and a notes file naming the self-tests to run: `wip/r2-voice-b` in `.worktrees/r2-voice` (7.4, 7.6, 7.7–7.11),
+`wip/r2-app-b` in `.worktrees/r2-app` (9.7–9.10, 9.12, 9.13), `wip/r2-signin` in `.worktrees/r2-signin` (1.4,
+1.5, 1.8, 1.9, 4.6), `wip/r2-people` in `.worktrees/r2-people` (2.1's file-chooser test, 2.2, 2.8). **Next, when
+the machine is free:** per branch, one test build and its self-test list once (`docs/wip-r2-*.md` there), fixes
+by the branch's agent, then land; then one combined verification. **Test builds are made without LTO** (four
+fat-LTO links at once sat on the memory ceiling for over half an hour):
+`CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_TARGET_DIR=target-nolto
+tools/heavy.sh cargo build --release -p decibell-app --features dev-local` (and the headless binary), then
+`tools/selftest.sh --bin target-nolto/release/decibell …`; the real release profile is built once, by
+`tools/verify-tree.sh`, at the combined verification. Tests run in batches at the end of a slice, once each,
+not after every row (owner, 2026-11-28).
+
+**Left after that batch:** 8.1–8.7 (streams: the voice agent's next slice), 6.7 (4:2:2 / 4:4:4 video is
+refused: an owner choice; the cards' captures), and `composer-echo-reconnect`.
 
 **Core changes described and not made** (HANDOFF §5; each needs Electron's whole bar): `password_login` makes
 the new connection usable before the login reply sets the token, so a request in that gap gets the session
