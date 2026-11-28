@@ -316,9 +316,9 @@ pub fn paging_page(n: u32, seq: u32) -> MessageSearchReceivedPayload {
     }
 }
 
-/// The search a stage runs and the server's answer to it (its seq set when it is routed).
-fn search(stage: Stage) -> Option<(SearchQuery, MessageSearchReceivedPayload)> {
-    let answer = |messages: Vec<ChannelMessagePayload>, total: i64, capped: bool, skipped: Vec<String>, has_more: bool| MessageSearchReceivedPayload {
+/// A first page of Daily Gaming's answer (its `seq` 0 until it is routed).
+pub fn answer(messages: Vec<ChannelMessagePayload>, total: i64, capped: bool, skipped: Vec<String>, has_more: bool) -> MessageSearchReceivedPayload {
+    MessageSearchReceivedPayload {
         server_id: shell::DAILY_GAMING.to_string(),
         seq: 0,
         success: true,
@@ -333,7 +333,11 @@ fn search(stage: Stage) -> Option<(SearchQuery, MessageSearchReceivedPayload)> {
         partial: false,
         retry_after_ms: 0,
         first_page: true,
-    };
+    }
+}
+
+/// The search a stage runs and the server's answer to it (its seq set when it is routed).
+fn search(stage: Stage) -> Option<(SearchQuery, MessageSearchReceivedPayload)> {
     match stage {
         Stage::Results => Some((q("wayland", vec![]), answer(wayland_results(), 10_000, true, vec!["vault".into()], true))),
         Stage::ResultsEmpty => Some((q("zzyzx", vec![]), answer(Vec::new(), 0, false, vec!["vault".into()], false))),

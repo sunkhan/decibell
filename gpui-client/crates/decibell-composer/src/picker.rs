@@ -318,6 +318,19 @@ impl Picker {
         &self.results
     }
 
+    /// The emoji body's sections in order (`frequent` first once anything was picked), and the
+    /// frequently used emoji as they show (the self-tests).
+    pub fn sections(&self) -> Vec<&'static str> {
+        self.sections.list.iter().map(|(id, ..)| *id).collect()
+    }
+
+    pub fn frequent(&self) -> Vec<&'static str> {
+        if self.recent_len == 0 {
+            return Vec::new();
+        }
+        self.recent.iter().map(|index| emoji_data::get(*index).native).collect()
+    }
+
     /// The GIF grid's scroll position (the self-tests scroll it).
     pub fn gif_scroll(&self) -> Option<ScrollHandle> {
         self.gif.as_ref().map(|g| g.scroll.clone())

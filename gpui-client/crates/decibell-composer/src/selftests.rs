@@ -65,11 +65,18 @@ tests! {
     "chat-message-ui", "on a sent message: the time's full date-time tooltip; the emoji info popover (click, Escape, a click elsewhere, the same emoji again); a reply's quoted line says \"Jump to message\" and jumps; Shift+click on the trash deletes with no confirmation; Settings' 12 / 24 h re-labels the time at once", check_message_ui;
     "composer-echo-watchdog", "a send whose packet never reached the server (its bubble, no call): after 30 s the server is asked, then the bubble is withdrawn with \"The server didn't confirm it.\" and the text is back in the box", check_echo_watchdog;
     "composer-attach-media", "an MP4 and an MP3 attached from disk: the chips, the stored row and a second client (headless) carry the size, length, ThumbHash and thumbnails the Electron client stored for the same files", check_attach_media;
+    "search-has", "a video, an audio file, a document and a link posted in #off-topic: has:video / audio / document / file / link each find exactly ours of that kind, and every result holds it (then deleted)", check_search_has;
+    "emoji-frequent", "picks put Frequently used first, newest first, no repeats; a second run on the same profile reads them back from ui.json", check_emoji_frequent;
+    "chat-code-block", "a 20-line code block: collapsed, its copy button copies exactly the code and shows the tick until it times out, Expand grows the row, Collapse puts it back (then deleted)", check_code_block;
+    "chat-pane-live", "a channel whose newest page gets no answer: \"Loading history…\" blank for 300 ms, then shown; then \"Couldn't load messages.\" and Retry (a jump meanwhile: \"Couldn't load that message\"), Retry loads it; a jump to a message that isn't there: \"Couldn't find that message\"; #general scrolled back, another channel and back: the row read is where it was", check_pane_live;
+    "composer-vault-newcomer", "#vault: a sealed message, then a new account (headless, registered for the run) joins Daily Gaming; this app escrows the epoch key to it and the newcomer opens the message; it leaves, the message is deleted", check_vault_newcomer;
     "composer-vault", "#vault (encrypted): a message with a picture is sealed; a second member (headless) opens both with the real facts; an edit stays sealed; the trash and its confirmation delete it on both (the list keeps no row)", check_vault;
 }
 
 mod media;
-use media::{check_attach_media, check_vault};
+mod more;
+use media::{check_attach_media, check_vault, check_vault_newcomer};
+use more::{check_code_block, check_emoji_frequent, check_pane_live, check_search_has};
 
 async fn check_code_panel(cx: TestCx) -> Result<()> {
     use crate::panel::SnippetKind;
@@ -97,6 +104,40 @@ async fn check_code_panel(cx: TestCx) -> Result<()> {
     ensure!(f32::from(bounds.size.width) > view + 1., "the long line wrapped: the field is {} px in a {view} px area", f32::from(bounds.size.width));
     ensure!(scrolled > 0., "the area didn't follow the caret sideways");
     cx.log(format_args!("{styled} coloured ranges; the field is {:.0} px wide in a {view:.0} px area, scrolled {scrolled:.0} px to the caret", f32::from(bounds.size.width)));
+    // The textarea's horizontal bar: drawn under the area while the line runs on; its left arrow
+    // steps 40 px back, the thumb dragged to the start scrolls to the start.
+    let bar = {
+        let started = Instant::now();
+        loop {
+            if let Some(b) = decibell_harness::probes::bounds("hbar:snippet-code-bar") {
+                break b;
+            }
+            ensure!(started.elapsed() < Duration::from_secs(3), "no horizontal bar under the overflowing code area");
+            cx.sleep(Duration::from_millis(30)).await;
+        }
+    };
+    let scale = cx.update(|window, _| window.scale_factor())?;
+    let thickness = (10. * scale).floor() / scale;
+    ensure!((f32::from(bar.size.height) - thickness).abs() < 0.01, "the bar is {} px tall, not {thickness}", f32::from(bar.size.height));
+    cx.click(gpui::point(bar.left() + gpui::px(5.), bar.center().y))?;
+    cx.sleep(Duration::from_millis(100)).await;
+    let (stepped, _) = cx.update(|_, cx| panel.read(cx).sideways())?;
+    ensure!((scrolled - stepped - 40.).abs() < 0.5 || (scrolled < 40. && stepped == 0.), "the left arrow moved {scrolled} → {stepped}, not 40 px");
+    // The thumb (most of the track: the line is a little longer than the area) dragged left
+    // past the start.
+    let from = bar.center();
+    let to = gpui::point(bar.left() - gpui::px(40.), bar.center().y);
+    cx.mouse_move(from)?;
+    cx.sleep(Duration::from_millis(50)).await;
+    cx.update(|window, cx| {
+        window.dispatch_event(gpui::PlatformInput::MouseDown(gpui::MouseDownEvent { button: gpui::MouseButton::Left, position: from, modifiers: gpui::Modifiers::default(), click_count: 1, first_mouse: false }), cx);
+        window.dispatch_event(gpui::PlatformInput::MouseMove(gpui::MouseMoveEvent { position: to, pressed_button: Some(gpui::MouseButton::Left), modifiers: gpui::Modifiers::default() }), cx);
+        window.dispatch_event(gpui::PlatformInput::MouseUp(gpui::MouseUpEvent { button: gpui::MouseButton::Left, position: to, modifiers: gpui::Modifiers::default(), click_count: 1 }), cx);
+    })?;
+    cx.sleep(Duration::from_millis(100)).await;
+    let (dragged, _) = cx.update(|_, cx| panel.read(cx).sideways())?;
+    ensure!(dragged == 0., "the thumb dragged to the start left the area at {dragged} px");
+    cx.log(format_args!("the horizontal bar: {thickness} px tall under the area; the left arrow {scrolled:.0} → {stepped:.0} px, the thumb dragged to the start → 0"));
     // Enter keeps the indent; Shift+Tab takes it away.
     cx.keystroke("enter")?;
     cx.type_text("x")?;
@@ -138,7 +179,12 @@ async fn check_message_ui(cx: TestCx) -> Result<()> {
     let composer = open(&cx, OFF_TOPIC).await?;
     let list = list_of(&cx, &composer)?;
     let tag = tag();
-    let text = format!("ui {tag} 😀");
+    // An emoji with no Twemoji drawing (the lookup drops U+FE0F: quirk #3), drawn as characters.
+    let fallback = ["🏃\u{200d}♂\u{fe0f}", "🤷\u{200d}♀\u{fe0f}", "👨\u{200d}⚕\u{fe0f}", "🏳\u{fe0f}\u{200d}🌈"]
+        .into_iter()
+        .find(|e| decibell_richtext::emoji::twemoji_asset(e).is_none())
+        .context("every candidate has a Twemoji drawing")?;
+    let text = format!("ui {tag} 😀 {fallback}");
     let id = send(&cx, &composer, OFF_TOPIC, &text).await?;
     let mut posted = vec![id];
     let result = async {
@@ -178,6 +224,26 @@ async fn check_message_ui(cx: TestCx) -> Result<()> {
         let l = list.clone();
         wait_for(&cx, Duration::from_secs(2), "a click elsewhere to close it", move |cx| l.read(cx).emoji_popover().is_none()).await?;
         cx.log("the emoji popover: :grinning:, closed by Escape, a click elsewhere and the emoji again");
+        // The emoji drawn as characters is a button too (`Twemoji.tsx`'s text fallback). After a
+        // frame: the closed card's hitbox is in the frame drawn before (no person clicks faster).
+        cx.sleep(Duration::from_millis(100)).await;
+        let text_emoji = cx.update(|_, cx| list.read(cx).emoji_point(id, 1))?.context("the text emoji on screen")?;
+        let target = cx.update(|_, cx| list.read(cx).target_at(text_emoji, cx))?;
+        let opens = cx.update(|_, cx| list.read(cx).emoji_popover_opens())?;
+        cx.click(text_emoji)?;
+        let l = list.clone();
+        let opened = wait_for(&cx, Duration::from_secs(2), "the text emoji's popover", move |cx| l.read(cx).emoji_popover().is_some()).await;
+        if let Err(e) = opened {
+            let now = cx.update(|_, cx| list.read(cx).emoji_popover_opens())?;
+            bail!("{e}: the text emoji {fallback:?} at {text_emoji:?}: a press there hits {target:?}; popovers opened {opens} → {now}");
+        }
+        let (on, what, title) = cx.update(|_, cx| list.read(cx).emoji_popover())?.context("the popover")?;
+        let want = decibell_richtext::emoji::shortcode_of(fallback).map_or_else(|| fallback.to_string(), |id| format!(":{id}:"));
+        ensure!(on == id && &*what == fallback && *title == *want, "the text emoji's popover: message {on}, {what:?} named {title:?} (expected {want:?})");
+        cx.keystroke("escape")?;
+        let l = list.clone();
+        wait_for(&cx, Duration::from_secs(2), "Escape to close it", move |cx| l.read(cx).emoji_popover().is_none()).await?;
+        cx.log(format_args!("an emoji drawn as characters ({fallback}) opens the popover too: {want}"));
 
         // A reply: its quoted line says where a click goes, and goes there.
         // Reply from the row's hover action, as a person does.
@@ -336,10 +402,25 @@ async fn parent(cx: TestCx, check: &'static str) -> Result<()> {
         return Ok(());
     };
     let profile = TempDir::new(check)?;
+    // `emoji-frequent` runs twice on one profile: the second run reads what the first picked.
+    let phases: &[&str] = if check == "emoji-frequent" { &["1", "2"] } else { &["1"] };
+    for phase in phases {
+        if phases.len() > 1 {
+            cx.log(format_args!("phase {phase}{}", if *phase == "2" { ": the same profile again" } else { "" }));
+        }
+        if !run_child(&cx, check, &stack, &profile, phase).await? {
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
+/// One child app on `profile`; `false` when it skipped (no `--login` in this build).
+async fn run_child(cx: &TestCx, check: &'static str, stack: &Stack, profile: &TempDir, phase: &str) -> Result<bool> {
     let exe = std::env::current_exe()?;
     let mut command = Command::new(exe);
     // #vault needs an account with E2EE keys on the stack.
-    let account = if check == "composer-vault" { media::VAULT_ACCOUNT } else { ACCOUNT };
+    let account = if check.starts_with("composer-vault") { media::VAULT_ACCOUNT } else { ACCOUNT };
     command
         .arg("--check")
         .arg(check)
@@ -349,9 +430,17 @@ async fn parent(cx: TestCx, check: &'static str) -> Result<()> {
         .env("DECIBELL_CENTRAL", &stack.central)
         .env("DECIBELL_DEV_PASSWORD", &stack.password)
         .env("DECIBELL_TEST_PROBES", "1")
+        .env("DECIBELL_CHECK_PHASE", phase)
         .env_remove("DECIBELL_PERF")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if check == "composer-vault-newcomer" {
+        // The key fills ([chkeys]) in the output when it fails.
+        command.env("DECIBELL_LOG", "info");
+    }
+    if check == "chat-message-ui" || check == "chat-pane-live" {
+        command.env("DECIBELL_LOG", "warn");
+    }
     if check == "composer-paste-image" {
         // X11 (XWayland): GPUI reads clipboard pictures there. The clipboard itself is set with
         // the Wayland tools, which KWin bridges to X11.
@@ -381,15 +470,18 @@ async fn parent(cx: TestCx, check: &'static str) -> Result<()> {
     }
     if err.iter().any(|l| l.contains("--login refused")) && err.iter().any(|l| l.contains("dev-local")) {
         cx.log("SKIP: this binary has no --login (build with --features dev-local)");
-        return Ok(());
+        return Ok(false);
     }
     if !status.success() {
+        for line in err.iter().filter(|l| check == "composer-vault-newcomer" && l.contains("chkeys")) {
+            cx.log(format_args!("│ stderr: {line}"));
+        }
         for line in err.iter().rev().take(16).rev() {
             cx.log(format_args!("│ stderr: {line}"));
         }
         bail!("{check} failed in the app ({status}, after {:.1} s)", started.elapsed().as_secs_f64());
     }
-    Ok(())
+    Ok(true)
 }
 
 // ── Helpers inside the app ─────────────────────────────────────────────────────────────────────
@@ -1091,6 +1183,18 @@ async fn check_gif_picker(cx: TestCx) -> Result<()> {
     let pages = fixture.asked.borrow().iter().filter(|(q, pos, _)| q == "cat" && pos.as_deref() == Some("1")).count();
     ensure!(pages == 1, "the next page was asked for {pages} times");
     cx.log(format_args!("scrolled {to_end:.0} px to the grid's end in one move: page 2 asked for once, 24 GIFs"));
+    // Privacy's "Unfiltered GIF search": the open picker asks again, unfiltered (`content_filter=off`
+    // in the provider's request, `decibell-unfurl`'s vectors); switched back, filtered again.
+    let filtered = fixture.asked.borrow().iter().all(|(_, _, unfiltered)| !unfiltered);
+    ensure!(filtered, "a request went out unfiltered with the setting off: {:?}", fixture.asked.borrow());
+    for on in [true, false] {
+        let before = fixture.asked.borrow().len();
+        cx.update(|_, cx| model(cx).settings.update(cx, |s, cx| s.change(|v| v.gif_unfiltered = on, cx)))?;
+        wait_for(&cx, Duration::from_secs(3), "the search again after the Privacy switch", |_| fixture.asked.borrow().len() > before).await?;
+        let last = fixture.asked.borrow().last().cloned().context("no request")?;
+        ensure!(last.0 == "cat" && last.2 == on, "with Unfiltered GIF search {}: {last:?}", if on { "on" } else { "off" });
+    }
+    cx.log("Unfiltered GIF search on: \"cat\" asked again unfiltered; off: filtered again");
     let url = cx.update(|window, cx| picker.update(cx, |p, cx| p.send_gif_shown(0, window, cx)))?.context("a GIF")?;
     wait_for(&cx, Duration::from_secs(2), "picking a GIF to close the picker", |cx| composer.read(cx).picker().is_none()).await?;
     let id = echoed(&cx, OFF_TOPIC, &url).await?;

@@ -200,6 +200,8 @@ pub struct MessageList {
     pub(super) code_scroll: Vec<(RowKey, u32, f32, f32)>,
     tip: Option<Tip>,
     pub(super) emoji_popover: Option<EmojiPopover>,
+    /// Popovers opened so far (the self-tests: one that opened and closed at once).
+    emoji_popover_opens: u32,
     /// A press on a button hides its tooltip until the pointer leaves it (Chromium's).
     tip_suppressed: Option<(RowKey, Target)>,
     /// The last row as last seen, and the one fading in (`isLast`'s entrance) since when.
@@ -353,6 +355,7 @@ impl MessageList {
             code_scroll: Vec::new(),
             tip: None,
             emoji_popover: None,
+            emoji_popover_opens: 0,
             tip_suppressed: None,
             last_key: None,
             fade: None,
@@ -1180,6 +1183,28 @@ impl MessageList {
         self.bench.take()
     }
 
+    /// Window points of row `id`'s `n`-th code block: its copy button, its Expand / Collapse bar
+    /// (when it collapses), and whether it is expanded.
+    pub fn code_points(&self, id: i64, n: usize) -> Option<(Point<Pixels>, Option<Point<Pixels>>, bool)> {
+        let index = self.core.index_of_id(id)?;
+        let (copy, toggle, expanded) = self.core.entries[index].layout.as_ref()?.code_points(n)?;
+        let row_y = self.row_screen_y(id)?;
+        let at = |[x, y]: [f32; 2]| point(self.bounds.left() + px(x), self.bounds.top() + px(row_y + y));
+        Some((at(copy), toggle.map(at), expanded))
+    }
+
+    /// What a press at `position` would hit: (row id, the target), for a self-test that says why
+    /// a click did nothing.
+    pub fn target_at(&self, position: Point<Pixels>, cx: &App) -> Option<(i64, String)> {
+        let (index, hit) = self.hit(position, cx)?;
+        Some((self.core.entries[index].message.id, format!("{:?}", hit.target)))
+    }
+
+    /// Whether a code block's "copied" tick shows.
+    pub fn code_copied(&self) -> bool {
+        self.copied.is_some()
+    }
+
     /// A row's exact height, once measured.
     pub fn row_height(&self, id: i64) -> Option<f32> {
         let entry = &self.core.entries[self.core.index_of_id(id)?];
@@ -1681,8 +1706,7 @@ impl MessageList {
             Target::Emoji(span) => {
                 // A second click on the same emoji closes it (`prev.anchor === anchor ? null`).
                 if self.emoji_popover.as_ref().is_some_and(|open| open.key == key && open.span == span) {
-                    self.emoji_popover = None;
-                    cx.notify();
+                    self.close_emoji_popover(cx);
                     return;
                 }
                 let (Some(document), Some([bx, by, bw, bh]), Some(row_y)) =
@@ -1714,6 +1738,7 @@ impl MessageList {
                         });
                     }
                 });
+                self.emoji_popover_opens += 1;
                 self.emoji_popover =
                     Some(EmojiPopover { key, span, emoji: emoji.into(), title, asset, anchor, position: self.drawn.position, _escape: escape });
                 cx.notify();
@@ -1727,6 +1752,11 @@ impl MessageList {
         if self.emoji_popover.take().is_some() {
             cx.notify();
         }
+    }
+
+    /// Popovers opened so far.
+    pub fn emoji_popover_opens(&self) -> u32 {
+        self.emoji_popover_opens
     }
 
     /// The emoji whose info popover is open: (its message, the emoji, what the popover names it).
@@ -1753,7 +1783,7 @@ impl MessageList {
             .spans()
             .iter()
             .enumerate()
-            .filter(|(_, span)| matches!(span.kind, decibell_richtext::SpanKind::Emoji { asset: Some(_) }))
+            .filter(|(_, span)| matches!(span.kind, decibell_richtext::SpanKind::Emoji { .. }))
             .filter_map(|(at, _)| rich.emoji_box(at as u32).map(|b| (at, b)))
             .nth(n)?;
         let [x, y, w, h] = span.1;

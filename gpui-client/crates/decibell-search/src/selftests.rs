@@ -49,6 +49,7 @@ pub fn selftests() -> Vec<SelfTest> {
             about: "results whose last card is taller than the 400 px look-ahead, the end reached by a scroll longer than it: the next page is asked for once, a short page that leaves the end near asks for the next by itself, the last asks for nothing (fixture, no network)",
             run: |cx| Box::pin(paging_fixture(cx)),
         },
+        parent!("search-ui", "(local stack) the sort control clicked (Oldest ascending, Relevant, Newest), a capped count read \"N+\", the error state's Try again, the date picker by keys, a typed date and a click, Backspace on chips, Escape closing the menu, then the box, then the panel"),
         parent!("search-jump", "(local stack) Jump to a result far back in #general: lands with 0 px later movement, flashes, back to the present"),
         parent!("search-narrow", "(local stack) below 1024 px the results float over the chat; Jump closes them"),
         parent!("search-encrypted", "(local stack) a word search reports #vault (encrypted) as not searched, and the notice says so"),
@@ -409,6 +410,7 @@ pub fn checks() -> Vec<SelfTest> {
         check!("search-supersede", check_supersede),
         check!("search-refused", check_refused),
         check!("search-paging", check_paging),
+        check!("search-ui", check_ui),
         check!("search-jump", check_jump),
         check!("search-narrow", check_narrow),
         check!("search-encrypted", check_encrypted),
@@ -950,6 +952,164 @@ async fn check_paging(cx: TestCx) -> Result<()> {
     // The panel's height holds about 6 cards; the window is the viewport and half a viewport
     // either side.
     ensure!(peak_built <= 24, "{peak_built} rows laid out at once: the list isn't windowed");
+    Ok(())
+}
+
+/// The middle of the sort control's `n`-th segment (three equal ones).
+async fn sort_segment(cx: &TestCx, n: usize) -> Result<gpui::Point<Pixels>> {
+    refresh_probes(cx).await?;
+    if let Some(results) = cx.update(|_, cx| crate::shown_results(cx))? {
+        cx.update(|_, cx| results.update(cx, |_, cx| cx.notify()))?;
+        cx.sleep(Duration::from_millis(100)).await;
+    }
+    let b = wait_probe(cx, "search-sort").await?;
+    Ok(point(b.left() + b.size.width * ((2 * n + 1) as f32 / 6.), b.center().y))
+}
+
+fn box_draft(cx: &TestCx) -> Result<SearchQuery> {
+    cx.update(|_, cx| crate::shown_box(cx).map(|b| b.read(cx).draft().clone()))?.context("no box")
+}
+
+fn box_focused(cx: &TestCx) -> Result<bool> {
+    cx.update(|window, cx| crate::shown_box(cx).is_some_and(|b| gpui::Focusable::focus_handle(b.read(cx).input().read(cx), cx).is_focused(window)))
+}
+
+async fn check_ui(cx: TestCx) -> Result<()> {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use decibell_model::chat::search::SearchArgs;
+    use decibell_model::chat::search::SearchFilter as F;
+
+    ready(&cx).await?;
+    let mut s = Searcher::new();
+    let a = s.type_search(&cx, "wayland in:general").await?;
+    ensure!(a.results.windows(2).all(|w| w[0].id > w[1].id), "Newest isn't newest first");
+
+    // The sort control, clicked: each segment runs the search again.
+    for (n, want) in [(1, SearchSort::Oldest), (2, SearchSort::Relevance), (0, SearchSort::Newest)] {
+        s.pace(&cx).await;
+        let seq = cx.update(|_, cx| model(cx).chat.search.read(cx).seq)?;
+        let at = sort_segment(&cx, n).await?;
+        cx.click(at)?;
+        park_pointer(&cx)?;
+        let r = wait_answer(&cx, seq).await?;
+        let sort = cx.update(|_, cx| model(cx).chat.search.read(cx).sort)?;
+        ensure!(sort == want, "segment {n} set {sort:?}, not {want:?}");
+        ensure!(r.total == a.total, "{want:?}: {} results, Newest had {}", r.total, a.total);
+        match want {
+            SearchSort::Oldest => ensure!(r.results.windows(2).all(|w| w[0].id < w[1].id), "Oldest isn't oldest first"),
+            SearchSort::Newest => ensure!(r.results.windows(2).all(|w| w[0].id > w[1].id), "Newest isn't newest first"),
+            SearchSort::Relevance => ensure!(!r.results.is_empty() && r.results.iter().all(|m| m.content.to_lowercase().contains("wayland")), "Relevant's results"),
+        }
+        cx.log(format_args!("clicked {want:?}: {} results, first {}", r.total, r.results.first().map_or(0, |m| m.id)));
+    }
+
+    // The capped count and the error state, from answers made here: the requests are recorded
+    // (none leaves), the answers routed as the core's.
+    let real = cx.update(|_, cx| model(cx).chat.search.read(cx).sender())?;
+    let sent: Rc<RefCell<Vec<SearchArgs>>> = Rc::default();
+    let record = sent.clone();
+    cx.update(|_, cx| model(cx).chat.search.update(cx, |st, _| st.set_sender(Rc::new(move |args, _, _| record.borrow_mut().push(args)))))?;
+    let query = SearchQuery { text: "wayland".into(), filters: vec![general()] };
+    let routed = async {
+        cx.update(|_, cx| model(cx).chat.search.update(cx, |st, cx| st.run(daily_gaming(), &query, cx)))?;
+        wait_for(&cx, Duration::from_secs(5), "the recorded request", |_| sent.borrow().len() == 1).await?;
+        let seq = sent.borrow()[0].seq;
+        let mut capped = crate::fixture::answer(crate::fixture::wayland_results(), 10_000, true, Vec::new(), true);
+        capped.seq = seq;
+        cx.update(|_, cx| decibell_model::events::route(&model(cx), decibell_core::events::CoreEvent::MessageSearchReceived(capped), cx))?;
+        let want = format!("{}+ results", decibell_model::regional::Regional::get().group(10_000));
+        let w = want.clone();
+        wait_for(&cx, Duration::from_secs(5), "the capped title", move |_| probes::text_of("search-title").is_some_and(|t| *t == *w)).await?;
+        cx.log(format_args!("a capped count: the title reads {want:?}"));
+
+        cx.update(|_, cx| model(cx).chat.search.update(cx, |st, cx| st.run(daily_gaming(), &query, cx)))?;
+        wait_for(&cx, Duration::from_secs(5), "the second recorded request", |_| sent.borrow().len() == 2).await?;
+        let mut failed = crate::fixture::answer(Vec::new(), -1, false, Vec::new(), false);
+        failed.seq = sent.borrow()[1].seq;
+        failed.success = false;
+        failed.message = "Search failed.".into();
+        cx.update(|_, cx| decibell_model::events::route(&model(cx), decibell_core::events::CoreEvent::MessageSearchReceived(failed), cx))?;
+        wait_for(&cx, Duration::from_secs(5), "the error state", |cx| model(cx).chat.search.read(cx).status == SearchStatus::Error).await?;
+        anyhow::Ok(())
+    }
+    .await;
+    cx.update(|_, cx| model(cx).chat.search.update(cx, |st, _| st.set_sender(real)))?;
+    routed?;
+    let retry = wait_probe(&cx, "search-retry").await?;
+    s.pace(&cx).await;
+    let seq = cx.update(|_, cx| model(cx).chat.search.read(cx).seq)?;
+    cx.click(retry.center())?;
+    park_pointer(&cx)?;
+    let r = wait_answer(&cx, seq).await?;
+    ensure!(r.total > 0 && &*r.query.text == "wayland", "Try again: {} results for {:?}", r.total, r.query.text);
+    cx.log(format_args!("the error state's Try again searched again: {} results", r.total));
+
+    // Backspace on chips: at the field's start it takes the last chip (and keeps the text).
+    focus_box(&cx).await?;
+    clear_box(&cx).await?;
+    cx.type_text("in:general ")?;
+    cx.type_text("abc")?;
+    let d = box_draft(&cx)?;
+    ensure!(d.filters == vec![general()] && &*d.text == "abc", "typed: {d:?}");
+    cx.keystroke("backspace")?;
+    let d = box_draft(&cx)?;
+    ensure!(d.filters.len() == 1 && &*d.text == "ab", "Backspace after the text took {d:?}");
+    cx.keystroke("home")?;
+    cx.keystroke("backspace")?;
+    let d = box_draft(&cx)?;
+    ensure!(d.filters.is_empty() && &*d.text == "ab", "Backspace at the start: {d:?}");
+    cx.log("Backspace: after text deletes a letter; at the start removes the chip, the text stays");
+
+    // The date picker: ← one day, ↑ a week, Enter takes the active day.
+    focus_box(&cx).await?;
+    clear_box(&cx).await?;
+    cx.type_text("before:")?;
+    wait_for(&cx, Duration::from_secs(3), "the date picker", |cx| crate::shown_box(cx).is_some_and(|b| b.read(cx).picker_day().is_some())).await?;
+    let today = cx.update(|_, cx| crate::shown_box(cx).and_then(|b| b.read(cx).picker_day()))?.context("no day")?;
+    cx.keystroke("left")?;
+    cx.keystroke("up")?;
+    let moved = cx.update(|_, cx| crate::shown_box(cx).and_then(|b| b.read(cx).picker_day()))?.context("no day")?;
+    ensure!(moved == today - Days::new(8), "← ↑ moved {today} to {moved}");
+    cx.keystroke("enter")?;
+    let d = box_draft(&cx)?;
+    ensure!(d.filters.contains(&F::Before(moved)), "Enter in the picker: {d:?}");
+    // A typed date and Enter.
+    cx.type_text("after:2026-11-01")?;
+    cx.keystroke("enter")?;
+    let first = chrono::NaiveDate::from_ymd_opt(2026, 11, 1).context("a date")?;
+    let d = box_draft(&cx)?;
+    ensure!(d.filters.contains(&F::After(first)), "a typed date: {d:?}");
+    // A click on a day (the menu drawn again first: a probe keeps the last bounds it saw).
+    cx.type_text("during:")?;
+    wait_for(&cx, Duration::from_secs(3), "the date picker", |cx| crate::shown_box(cx).is_some_and(|b| b.read(cx).picker_day().is_some())).await?;
+    refresh_probes(&cx).await?;
+    let pick = if chrono::Datelike::day(&today) > 2 { today - Days::new(2) } else { today };
+    let cell = wait_probe(&cx, &format!("search-day:{pick}")).await?;
+    cx.mouse_move(cell.center())?;
+    cx.sleep(Duration::from_millis(100)).await;
+    cx.click(cell.center())?;
+    let d = box_draft(&cx)?;
+    ensure!(d.filters.contains(&F::During(pick)), "a clicked day ({pick}): {d:?}");
+    cx.log(format_args!("the date picker: ← ↑ Enter → before:{moved}, typed after:{first}, clicked during:{pick}"));
+    park_pointer(&cx)?;
+
+    // Escape: the menu, then the box, then (nothing focused) the panel.
+    focus_box(&cx).await?;
+    clear_box(&cx).await?;
+    cx.type_text("gg")?;
+    if !cx.update(|_, cx| crate::shown_box(cx).is_some_and(|b| b.read(cx).menu_open()))? {
+        cx.keystroke("down")?;
+    }
+    ensure!(cx.update(|_, cx| model(cx).chat.search.read(cx).open)?, "the panel isn't open");
+    cx.keystroke("escape")?;
+    ensure!(!cx.update(|_, cx| crate::shown_box(cx).is_some_and(|b| b.read(cx).menu_open()))? && box_focused(&cx)?, "the first Escape: the menu closes, the box keeps the focus");
+    cx.keystroke("escape")?;
+    ensure!(!box_focused(&cx)? && cx.update(|_, cx| model(cx).chat.search.read(cx).open)?, "the second Escape: the box lets go, the panel stays");
+    cx.keystroke("escape")?;
+    wait_for(&cx, Duration::from_secs(2), "the third Escape to close the panel", |cx| !model(cx).chat.search.read(cx).open).await?;
+    cx.log("Escape: the menu, then the box, then the panel");
     Ok(())
 }
 

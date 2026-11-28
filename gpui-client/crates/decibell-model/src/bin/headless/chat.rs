@@ -477,11 +477,21 @@ fn rows_json(s: &MessageSlice) -> Value {
                         "size": a.size_bytes, "width": a.width, "height": a.height, "durationMs": a.duration_ms,
                         "thumbnailSizesMask": a.thumbnail_sizes_mask, "placeholder": &*a.placeholder,
                         "encrypted": a.encrypted, "key": a.key_b64.is_some(), "chunkBytes": a.chunk_bytes,
+                        // Which key, not the key: the self-tests compare it with the uploader's.
+                        "keyDigest": a.key_b64.as_deref().map(key_digest),
                     })).collect::<Vec<_>>(),
                 })
             })
             .collect(),
     )
+}
+
+/// A file key's fingerprint (std's SipHash: the same in every binary of one toolchain).
+fn key_digest(key_b64: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    key_b64.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
 }
 
 /// `dump chat <channel>`, `dump dm <user>`, `dump search`.

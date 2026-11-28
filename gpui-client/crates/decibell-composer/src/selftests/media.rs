@@ -45,13 +45,18 @@ struct Peer {
 
 impl Peer {
     fn start(label: &'static str, steps: &[&str]) -> Result<Peer> {
+        Self::start_with_timeout(label, steps, 60)
+    }
+
+    /// [`Self::start`], each of the script's steps given `seconds`.
+    fn start_with_timeout(label: &'static str, steps: &[&str], seconds: u32) -> Result<Peer> {
         let exe = headless_exe().context("decibell-headless is not built next to this binary")?;
         let profile = TempDir::new(&format!("{label}-peer"))?;
         let central = std::env::var("DECIBELL_CENTRAL").context("DECIBELL_CENTRAL is not set")?;
         let mut process = Command::new(exe)
             .arg("--user-data-dir")
             .arg(&profile.0)
-            .args(["--timeout", "60"])
+            .args(["--timeout", &seconds.to_string()])
             .args(steps)
             .env("DECIBELL_CENTRAL", central)
             .stdout(Stdio::piped())
@@ -367,7 +372,16 @@ async fn vault_flow(
         f["filename"] == name.as_str() && f["mime"] == "image/png" && f["size"].as_u64() == Some(png_size) && f["width"] == 64 && f["height"] == 48 && f["key"] == true && f["encrypted"] == true && f["placeholder"] == a.placeholder.as_ref(),
         "the second client's file: {f}"
     );
-    cx.log(format_args!("the second client opened it: {} with {name} ({png_size} B, 64×48, its key)", m["content"]));
+    // The same file key the upload sealed (compared by fingerprint; the bytes it opens are
+    // `media-sealed`'s).
+    let digest = {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        a.key_b64.as_deref().unwrap_or_default().hash(&mut hasher);
+        format!("{:016x}", hasher.finish())
+    };
+    ensure!(f["keyDigest"] == digest.as_str(), "the second client holds another key ({} against ours {digest})", f["keyDigest"]);
+    cx.log(format_args!("the second client opened it: {} with {name} ({png_size} B, 64×48, the uploader's key)", m["content"]));
 
     // An edit stays sealed.
     cx.update(|_, cx| actions::chat::edit_message(daily_gaming(), VAULT.into(), id, edited, cx))?;
@@ -412,6 +426,36 @@ async fn vault_flow(
     Ok(())
 }
 
+/// The stack's Daily Gaming database, when this machine has it and sqlite3.
+fn server_db() -> Option<std::path::PathBuf> {
+    let dev = std::env::var_os("DECIBELL_DEV_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/decibell-dev"));
+    let db = dev.join("run/communities/gaming/community.db");
+    (db.exists() && Command::new("sqlite3").arg("--version").stdout(Stdio::null()).status().is_ok()).then_some(db)
+}
+
+/// Who sealed `name`'s current-epoch #vault key blob, read from the community's database.
+fn current_blob_sealer(name: &str) -> Option<String> {
+    let db = server_db()?;
+    let sql = format!(
+        "SELECT sender FROM channel_key_blobs WHERE channel_id = 'vault' AND recipient = '{name}' AND epoch = (SELECT MAX(epoch) FROM channel_key_epochs WHERE channel_id = 'vault') LIMIT 1;"
+    );
+    let out = Command::new("sqlite3").arg("-readonly").arg(&db).arg(sql).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// #vault's newest key epoch and whether a rotation is owed, read from the community's database.
+fn vault_epoch_state() -> Option<(u32, bool)> {
+    let db = server_db()?;
+    let sql = "SELECT (SELECT IFNULL(MAX(epoch), 0) FROM channel_key_epochs WHERE channel_id = 'vault'), (SELECT COUNT(*) FROM channel_key_rotations WHERE channel_id = 'vault');";
+    let out = Command::new("sqlite3").arg("-readonly").arg(&db).arg(sql).output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let (epoch, owed) = text.split_once('|')?;
+    Some((epoch.parse().ok()?, owed != "0"))
+}
+
 /// The community's own row for an attachment: `filename|mime|size|width|height|duration|encrypted`.
 fn server_row(attachment: i64) -> Option<String> {
     let dev = std::env::var_os("DECIBELL_DEV_DIR")
@@ -429,4 +473,99 @@ fn server_row(attachment: i64) -> Option<String> {
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (out.status.success() && !text.is_empty()).then_some(text)
+}
+
+/// `composer-vault-newcomer`: a member who joins after #vault's key epoch reads its history. This
+/// app (perf3, holding the channel's keys) posts a sealed message; a new account (headless,
+/// registered for the run, encryption set up) joins Daily Gaming afterwards and opens #vault: the
+/// community names a holder to escrow the epoch key to it, this app seals it, and the newcomer
+/// opens the message. Then the newcomer leaves the community and the message is deleted.
+pub(super) async fn check_vault_newcomer(cx: TestCx) -> Result<()> {
+    if headless_exe().is_none() {
+        cx.log("SKIP: decibell-headless is not built next to this binary (cargo build --release -p decibell-model --features local-central --bin decibell-headless)");
+        return Ok(());
+    }
+    wait_for(&cx, Duration::from_secs(30), "the sign-in", |cx| model(cx).auth.read(cx).is_authenticated).await?;
+    unlock(&cx).await?;
+    let composer = open(&cx, VAULT).await?;
+    let tag = tag();
+    let text = format!("before the newcomer {tag}");
+    let id = send(&cx, &composer, VAULT, &text).await?;
+    let sealed = cx.update(|_, cx| row(VAULT, id, cx).is_some_and(|m| m.encrypted))?;
+    // A new account, letters and digits (the stack's names), for this run only.
+    let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let name = format!("nc{}x{}", std::process::id() % 100_000, millis % 100_000);
+    let password = std::env::var("DECIBELL_DEV_PASSWORD").context("no DECIBELL_DEV_PASSWORD")?;
+    let result = async {
+        ensure!(sealed, "the message isn't sealed");
+        // The newcomer opens #vault's history once this file exists (after its key was sealed).
+        let dir = TempDir::new("vault-newcomer")?;
+        let go = dir.0.join("go").to_string_lossy().into_owned();
+        // The fill walks every viewer without the key, paced to central's key lookups: Daily
+        // Gaming's ~300 seeded members (none has keys) come before the newcomer.
+        let mut peer = Peer::start_with_timeout(
+            "newcomer",
+            &[
+                "register", &name, &password, "login-as", &name, &password, "wait", "logged-in", "e2ee-ready", PASSPHRASE, "join", COMMUNITY, "wait",
+                "connected", COMMUNITY, "open-server", COMMUNITY, "print", "joined", "wait-file", &go, "history", VAULT, "wait-message", VAULT, &text,
+                "dump", "chat", VAULT, "leave", COMMUNITY, "logout", "wait", "logged-out",
+            ],
+            240,
+        )?;
+        peer.line(&cx, &format!("REGISTERED {name}"), Duration::from_secs(60)).await?;
+        peer.mark(&cx, "joined").await?;
+        let started = Instant::now();
+        let joined_epoch = vault_epoch_state().map(|(epoch, _)| epoch);
+        cx.log(format_args!("{name} registered, set up encryption and joined after the message was sealed"));
+        // The community asked an online holder (the lowest uid: this app's perf3 when no lower
+        // holder is online) to seal the epoch key for the newcomer: its blob, sealed by us.
+        let mut sender = None;
+        while started.elapsed() < Duration::from_secs(200) && sender.is_none() && server_db().is_some() {
+            cx.sleep(Duration::from_millis(1000)).await;
+            sender = current_blob_sealer(&name);
+        }
+        std::fs::write(&go, b"go")?;
+        if sender.is_none() && server_db().is_none() {
+            cx.log("SKIP: the community's database isn't readable here: the escrow is judged by the newcomer reading only");
+        } else {
+            ensure!(sender.as_deref() == Some(VAULT_ACCOUNT), "the newcomer's #vault key blob: sealed by {sender:?}, not by {VAULT_ACCOUNT} (this app)");
+            cx.log(format_args!("the newcomer's #vault key blob was sealed by {VAULT_ACCOUNT} (this app) {} ms after it joined", started.elapsed().as_millis()));
+        }
+        let dump = peer.chat_dump(&cx).await?;
+        let m = dumped(&dump, &text).context("the newcomer has no such row")?;
+        ensure!(m["encrypted"] == Value::Bool(true) && m["decryptError"] == "None", "the newcomer's row: {m}");
+        cx.log(format_args!("the newcomer opened it {} ms after joining: the epoch key was escrowed to it", started.elapsed().as_millis()));
+        peer.line(&cx, "DONE", Duration::from_secs(30)).await?;
+        // The newcomer left: the community asks this app to rotate #vault's key. The run is over
+        // once the new epoch reached perf4 and perf5 too (else `composer-vault`'s peer couldn't
+        // read #vault afterwards).
+        if let Some(joined_epoch) = joined_epoch {
+            let left = Instant::now();
+            loop {
+                // A new epoch, no rotation owed, and perf4 and perf5 holding it.
+                let rotated = vault_epoch_state().is_some_and(|(epoch, owed)| epoch > joined_epoch && !owed);
+                if rotated && ["perf4", "perf5"].iter().all(|who| current_blob_sealer(who).is_some()) {
+                    let epoch = vault_epoch_state().map_or(0, |(epoch, _)| epoch);
+                    cx.log(format_args!("after the newcomer left: epoch {joined_epoch} rotated to {epoch}, which reached perf4 and perf5 in {} ms", left.elapsed().as_millis()));
+                    break;
+                }
+                ensure!(left.elapsed() < Duration::from_secs(240), "the key rotated after the newcomer left never reached perf4 and perf5");
+                cx.sleep(Duration::from_millis(1000)).await;
+            }
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    if result.is_err() {
+        // The newcomer leaves Daily Gaming whatever happened (a member that stays would be the
+        // stack's for good).
+        if let Ok(mut cleanup) = Peer::start(
+            "newcomer-cleanup",
+            &["login-as", &name, &password, "wait", "logged-in", "wait", "connected", COMMUNITY, "leave", COMMUNITY, "idle", "2", "logout", "wait", "logged-out"],
+        ) {
+            let _ = cleanup.line(&cx, "DONE", Duration::from_secs(60)).await;
+        }
+    }
+    delete(&cx, VAULT, &[id]).await?;
+    result
 }

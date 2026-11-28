@@ -430,7 +430,7 @@ impl Render for ChatPane {
             Body::Failed => centered()
                 .gap_3()
                 .child(Label::new("Couldn't load messages.").size(14.).color(muted))
-                .child(Button::new("retry-history", "Retry").on_click(cx.listener(|this, _, _, cx| this.retry(cx))))
+                .child(Button::new("retry-history", "Retry").probe("retry-history").on_click(cx.listener(|this, _, _, cx| this.retry(cx))))
                 .into_any_element(),
             Body::Welcome => match &shown.welcome {
                 Some(view) => centered().child(view.clone()).into_any_element(),

@@ -361,6 +361,7 @@ impl SearchBox {
                 .when(day == today && !on, |this| {
                     this.child(div().absolute().bottom_1().size_1().rounded_full().bg(ink.accent))
                 })
+                .children(crate::probe(format!("search-day:{day}")))
         });
         div()
             .px_2()

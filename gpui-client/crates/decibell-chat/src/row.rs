@@ -661,6 +661,20 @@ impl RowLayout {
         (height > 0.).then_some([self.content_x, self.bubble_y + y, self.content_width, height])
     }
 
+    /// Row-local points of the `n`-th code block's copy button and (when it collapses) its
+    /// Expand / Collapse bar, and whether it is expanded: for pointer-driven tests.
+    pub fn code_points(&self, n: usize) -> Option<([f32; 2], Option<[f32; 2]>, bool)> {
+        let code = self.codes.get(n)?;
+        let [body_x, body_y, ..] = self.body_bounds();
+        let [x, y, w, h] = code.copy_bounds();
+        let copy = [body_x + x + w / 2., body_y + code.y + y + h / 2.];
+        let toggle = code.collapsible.then(|| {
+            let (top, bottom) = (code.pre_top() + code.pre_height, code.height - CODE_MARGIN_Y);
+            [body_x + code.width / 2., body_y + code.y + (top + bottom) / 2.]
+        });
+        Some((copy, toggle, code.expanded))
+    }
+
     /// The body's box in the row: [x, y, width, height].
     pub fn body_bounds(&self) -> [f32; 4] {
         let height = self.rich().map_or(0., |layout| layout.height());

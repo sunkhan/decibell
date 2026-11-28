@@ -632,6 +632,11 @@ impl SearchBox {
         &self.draft
     }
 
+    /// The day the open date picker has active (the self-tests).
+    pub fn picker_day(&self) -> Option<Day> {
+        self.date_op().map(|_| self.cal_day)
+    }
+
     pub fn menu_open(&self) -> bool {
         self.menu
     }

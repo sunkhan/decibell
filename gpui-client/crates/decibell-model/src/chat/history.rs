@@ -192,9 +192,14 @@ impl HistoryRequests {
         let _ = waiter.done.send(reply);
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_sender(&mut self, sender: HistorySender) {
+    /// Replace how requests leave (unit tests; a self-test whose requests must fail puts the
+    /// one it took back with [`Self::sender`]).
+    pub fn set_sender(&mut self, sender: HistorySender) {
         self.sender = sender;
+    }
+
+    pub fn sender(&self) -> HistorySender {
+        self.sender.clone()
     }
 
     /// A reply arrived (after the page was applied to the store).

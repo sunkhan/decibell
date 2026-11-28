@@ -465,12 +465,15 @@ impl Render for ResultsView {
             .pr_2()
             .child(div().min_w_0().flex_1().child(Label::new(title).size(14.).weight(600.).color(ink.bright).truncate()))
             .child(
-                div().w(px(196.)).flex_none().child(
-                    SegmentedControl::new("search-sort", sorts, sort).on_change(|sort: &SearchSort, _, cx| {
+                div()
+                    .relative()
+                    .w(px(196.))
+                    .flex_none()
+                    .child(SegmentedControl::new("search-sort", sorts, sort).on_change(|sort: &SearchSort, _, cx| {
                         let model = Model::global(cx).clone();
                         model.chat.search.update(cx, |s, cx| s.set_sort(*sort, cx));
-                    }),
-                ),
+                    }))
+                    .children(crate::probe("search-sort")),
             )
             .child(
                 div()

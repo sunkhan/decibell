@@ -52,12 +52,12 @@ pub fn selftests() -> Vec<SelfTest> {
         },
         SelfTest {
             name: "content-embed",
-            about: "a link to a loopback page unfurls into a card; the Privacy toggle hides it",
+            about: "a link to a loopback page unfurls into a card; the Privacy toggle hides it and brings it back; the same link from a sender without EMBED_LINKS has no card",
             run: |cx| Box::pin(parent(cx, "content-embed")),
         },
         SelfTest {
             name: "content-invite",
-            about: "invite cards: Design Lab's resolves from central with Join (not joined); Daily Gaming's shows Joined with Open; an unknown code shows Invalid invite with Join disabled",
+            about: "invite cards: Design Lab's resolves from central with Join (not joined), and still shows with link previews off and from a sender without EMBED_LINKS; Daily Gaming's shows Joined with Open; an unknown code shows Invalid invite with Join disabled",
             run: |cx| Box::pin(parent(cx, "content-invite")),
         },
         SelfTest {
@@ -931,6 +931,11 @@ async fn check_viewer(cx: TestCx) -> Result<()> {
 
 /// A message routed into the client only (never sent): what a live message looks like.
 fn inject(channel: &ChannelId, id: i64, content: &str, cx: &mut App) {
+    inject_with(channel, id, content, false, cx)
+}
+
+/// [`inject`], `suppress_embeds` as the community stamps it on a sender without EMBED_LINKS.
+fn inject_with(channel: &ChannelId, id: i64, content: &str, suppress_embeds: bool, cx: &mut App) {
     use decibell_core::events::{CoreEvent, MessageReceivedPayload};
     let event = CoreEvent::MessageReceived(MessageReceivedPayload {
         context: channel.to_string(),
@@ -953,7 +958,7 @@ fn inject(channel: &ChannelId, id: i64, content: &str, cx: &mut App) {
         encrypted: false,
         decrypt_error: String::new(),
         encrypted_attachments: Vec::new(),
-        suppress_embeds: false,
+        suppress_embeds,
     });
     decibell_model::events::route(&model(cx), event, cx);
 }
@@ -1038,9 +1043,30 @@ async fn embed_with_loopback(cx: TestCx) -> Result<()> {
     cx.update(|_, cx| model(cx).settings.update(cx, |s, cx| s.change(|v| v.link_previews_enabled = was, cx)))?;
     let l = list.clone();
     let back = wait_for(&cx, Duration::from_secs(5), "the card to come back", move |cx| l.read(cx).row_height(id).is_some_and(|h| (h - with_card).abs() < 0.5)).await;
+    // A sender without EMBED_LINKS (`suppress_embeds`): the same link, previews on, and no card;
+    // the same link again without the flag has it (both rows grouped under the first).
+    let ch = channel.clone();
+    let c = content.clone();
+    cx.update(|_, cx| {
+        inject_with(&ch, id + 1, &c, true, cx);
+        inject_with(&ch, id + 2, &c, false, cx);
+    })?;
+    let l = list.clone();
+    wait_for(&cx, Duration::from_secs(5), "the two messages", move |cx| l.read(cx).row_height(id + 1).is_some() && l.read(cx).row_height(id + 2).is_some()).await?;
+    rest(&cx, &list).await?;
+    cx.sleep(Duration::from_millis(300)).await;
+    let suppressed = cx.update(|_, cx| list.read(cx).row_height(id + 1))?.unwrap_or(0.);
+    let unsuppressed = cx.update(|_, cx| list.read(cx).row_height(id + 2))?.unwrap_or(0.);
+    let card_back = cx.update(|_, cx| list.read(cx).row_height(id))?.unwrap_or(0.);
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = std::net::TcpStream::connect(("127.0.0.1", port));
     cx.log(format_args!("unfurled after {} ms; the row is {with_card} px with the card, {bare} px without", unfurled.as_millis()));
+    cx.log(format_args!("the same link from a sender without EMBED_LINKS: {suppressed} px; again with the flag off: {unsuppressed} px (the card: {} px)", with_card - bare));
+    ensure!(
+        (unsuppressed - suppressed - (with_card - bare)).abs() < 0.5 && (card_back - with_card).abs() < 0.5,
+        "suppress_embeds: {suppressed} px against {unsuppressed} px unsuppressed (the card is {} px), the first row {card_back} px (with its card {with_card})",
+        with_card - bare
+    );
     gone?;
     back?;
     cx.log("toggle off: the card went; the toggle is back as it was");
@@ -1073,6 +1099,26 @@ async fn check_invite(cx: TestCx) -> Result<()> {
         Ok(())
     };
     probe(&cx, format!("invite-card-join:{code}")).await?;
+    // Link previews off (Privacy): invite cards still show; they resolve against our central.
+    let was = cx.update(|_, cx| model(cx).settings.read(cx).get().link_previews_enabled)?;
+    cx.update(|_, cx| model(cx).settings.update(cx, |s, cx| s.change(|v| v.link_previews_enabled = false, cx)))?;
+    let ch = channel.clone();
+    let c = content.clone();
+    cx.update(|_, cx| inject(&ch, id + 3, &c, cx))?;
+    let l = list.clone();
+    let off = wait_for(&cx, Duration::from_secs(5), "the card with link previews off", move |cx| l.read(cx).row_height(id + 3).is_some_and(|h| h > 200.)).await;
+    let first = cx.update(|_, cx| list.read(cx).row_height(id))?.unwrap_or(0.);
+    cx.update(|_, cx| model(cx).settings.update(cx, |s, cx| s.change(|v| v.link_previews_enabled = was, cx)))?;
+    off?;
+    ensure!(first > 200., "the first invite's card went with link previews off ({first} px)");
+    cx.log("link previews off: invite cards still show");
+    // Nor does EMBED_LINKS gate them (`LinkEmbeds.tsx`): a sender without it still shows the card.
+    let ch = channel.clone();
+    let c = content.clone();
+    cx.update(|_, cx| inject_with(&ch, id + 4, &c, true, cx))?;
+    let l = list.clone();
+    wait_for(&cx, Duration::from_secs(5), "the card from a sender without EMBED_LINKS", move |cx| l.read(cx).row_height(id + 4).is_some_and(|h| h > 200.)).await?;
+    cx.log("a sender without EMBED_LINKS (suppress_embeds): the invite card still shows");
     // A community we're in: "Joined" and Open.
     let gaming = std::env::var("DECIBELL_TEST_GAMING_INVITE").ok().filter(|c| !c.is_empty()).context("no Daily Gaming invite in accounts.json")?;
     let ch = channel.clone();
