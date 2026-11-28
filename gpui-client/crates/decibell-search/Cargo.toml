@@ -8,7 +8,7 @@ publish.workspace = true
 [features]
 # The deterministic search state the screens are drawn from (the shell's and the chat's fixtures
 # plus a seeded search store), its JSON export for the Electron captures, and the screens.
-fixtures = ["decibell-shell/fixtures", "decibell-chat/fixtures", "decibell-model/fixtures", "dep:serde_json"]
+fixtures = ["decibell-shell/fixtures", "dep:decibell-chat", "decibell-chat/fixtures", "decibell-model/fixtures", "dep:serde_json"]
 
 [[bin]]
 name = "decibell-search-fixture"
@@ -24,7 +24,8 @@ decibell-text.workspace = true
 decibell-model.workspace = true
 decibell-common.workspace = true
 decibell-shell.workspace = true
-decibell-chat.workspace = true
+# The chat fixture the search fixture seeds from, and the self-tests' list (nothing else).
+decibell-chat = { workspace = true, optional = true }
 decibell-richtext = { path = "../decibell-richtext" }
 decibell-attachments = { path = "../decibell-attachments" }
 # The member lookup of `from:` (`search_members`) and the event payloads of the fixtures. zbus on

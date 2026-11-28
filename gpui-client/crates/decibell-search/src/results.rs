@@ -214,15 +214,13 @@ impl ResultsView {
         })
     }
 
-    /// The renderer ignores Esc when the key's target is an input. GPUI says nothing about the
-    /// focused element's kind: the panel closes when the focus is nowhere, in the panel, or on
-    /// the message list, and otherwise stays (a text field, but also a focused button elsewhere).
-    fn escape_closes(&self, window: &Window, cx: &App) -> bool {
-        let Some(focused) = window.focused(cx) else { return true };
-        if self.focus.contains_focused(window, cx) {
-            return true;
-        }
-        decibell_chat::shown_list(cx).is_some_and(|list| list.read(cx).focus_handle() == &focused)
+    /// The renderer ignores Esc when the key's target is an input (a text field here); anything
+    /// above the panel that takes the key (a menu, a modal) stops it before this sees it. The
+    /// focus being nowhere is the root's here (it takes the focus a blurred field lets go, where
+    /// the renderer's goes to `body`), so it closes then too: Escape twice in the box, then once
+    /// more, closes the panel (`search-ui`).
+    fn escape_closes(&self, window: &Window, _: &App) -> bool {
+        !decibell_text::input::text_field_focused(window)
     }
 
     pub fn server(&self) -> ServerId {
