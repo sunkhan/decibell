@@ -303,11 +303,10 @@ the pointer over the whole window while the button is held).
 
 ## 8. Open
 
-- **Fullscreen by the F key with a resting pointer** shows the controls (and the download button) only once
-  the pointer moves: the fullscreen stage is another element than the card's and starts un-hovered. The
-  renderer's wrapper is the same element in both states and keeps its hover.
-- **Deleting the only message of an encrypted channel leaves its row drawn** (seen by `media-sealed` in the
-  stack's `#vault`; the server did delete it). Not playback's; for whoever owns the list.
+- ~~Fullscreen by the F key with a resting pointer~~ (2026-11-28): the controls come up with no move of the
+  pointer (`media-keys`): the compositor's leave and enter around the switch make them dip, and GPUI's Wayland
+  enter re-hovers with a move of its own at the pointer's position.
+- ~~Deleting the only message of an encrypted channel leaves its row drawn~~: fixed in round 1 (`composer-vault`).
 - **The captures** of the cards in seven themes beside Electron pages are not made: a capture renders one
   headless frame and no picture is decoded there. What a capture screen needs is a `decibell_video::Still`
   made from a fixture frame uploaded into a slot (the poster and the stage both draw one).
@@ -317,10 +316,12 @@ the pointer over the whole window while the button is held).
 - **HDR**: the conversion is an approximation (§2a) nobody has looked at; mastering metadata is not read; no
   HDR output.
 - **A device at another sample rate** costs a seek when the output device changes mid-file (§3).
-- **4:2:2 / 4:4:4** video is refused ("Unsupported format (codec, not 4:2:0)"); Chromium plays it in software.
-- **Uploads from this client record no size, duration or poster for a video** (`decibell-attachments`'
-  `MediaProbe` has no implementor): `decibell_media::probe` gives the turned size and the duration from the
-  header and would be the place to start; the card's box then falls back to its default shape.
+- **4:2:2 / 4:4:4** video is refused ("Unsupported format (codec, not 4:2:0)"); Chromium plays it in software,
+  at full chroma. Two ways, a choice to make: chroma downsampled to 4:2:0 in the software decoder before the
+  slots (small, but it drops the colour resolution Chromium keeps: against the quality-first rule), or 4:4:4 /
+  4:2:2 slots and shaders on every GPU path (design work). Neither is built.
+- ~~Uploads from this client record no size, duration or poster for a video~~: fixed in round 1 (`media_probe`,
+  `composer-attach-media`).
 - **The shared FFmpeg prefix** has no VP9 hwaccels until it is rebuilt from `tools/build-ffmpeg.sh` (the stamp
   differs, so the script rebuilds; `cargo clean -p ffmpeg-sys-next` in every target directory after the swap).
   Against the old prefix VP9 fails the lazy probe on every hardware decoder with its reason and plays in
