@@ -366,6 +366,8 @@ impl AudioTab {
                 card = card.child(
                     div()
                         .mt_3()
+                        .relative()
+                        .children(decibell_harness::probes::probe("audio-no-ptt-hint"))
                         .flex()
                         .flex_wrap()
                         .items_baseline()
@@ -468,6 +470,7 @@ impl AudioTab {
         let mut bar = div()
             .id("audio-threshold-bar")
             .relative()
+            .children(decibell_harness::probes::probe("audio-threshold-bar"))
             .h(px(6.))
             .w_full()
             .rounded_full()

@@ -375,6 +375,11 @@ impl Render for VoicePane {
                 )
                 .into_any_element(),
         };
+        // Cached at the size it lays itself out at: a latency or speaking change renders this
+        // pane (an ancestor of what changed) without rendering the dock again. A change of the
+        // dock's own (a button coming or going) renders this pane too (GPUI renders a notifying
+        // view's ancestors), so the size follows.
+        let dock_size = self.dock.read(cx).size(cx);
         let dock = (!s.fullscreen).then(|| {
             div()
                 .absolute()
@@ -383,7 +388,7 @@ impl Render for VoicePane {
                 .bottom_4()
                 .flex()
                 .justify_center()
-                .child(self.dock.clone())
+                .child(self.dock.clone().cached(StyleRefinement::default().w(dock_size.width).h(dock_size.height)))
         });
         div().relative().size_full().flex().flex_col().bg(bg).children(header).child(body).children(dock)
     }

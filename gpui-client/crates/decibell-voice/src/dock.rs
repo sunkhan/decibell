@@ -76,10 +76,7 @@ pub fn dock_divider(over_video: bool, cx: &App) -> impl IntoElement + use<> {
 /// The stream-audio app picker's button (`StreamAudioButton`): only while a stream with sound is
 /// live where apps can be picked. Opens the picker in a popover over it.
 pub fn stream_audio_button(id: &'static str, over_video: bool, bounds: &BoundsCell, cx: &App) -> Option<impl IntoElement + use<>> {
-    let model = Model::global(cx);
-    let live = model.live.voice.own_stream.read(cx).is_live();
-    let share_audio = StreamSettings::of(model.settings.read(cx).get()).share_audio;
-    if !(live && share_audio && actions::voice::can_pick_stream_audio_apps()) {
+    if !streaming_audio_button_shown(cx) {
         return None;
     }
     let bounds = bounds.clone();
@@ -99,6 +96,8 @@ pub fn stream_audio_button(id: &'static str, over_video: bool, bounds: &BoundsCe
 pub struct Dock {
     /// STREAM in the connected channel (permissions v2: resolved per channel by the server).
     can_stream: bool,
+    /// "Share sound" at the last settings change.
+    share_audio: bool,
     audio_bounds: BoundsCell,
     _watch: Watch,
 }
@@ -110,12 +109,13 @@ impl Dock {
         watch
             .store(&model.live.voice.session, cx)
             .store(&model.live.voice.own_stream, cx)
+            // The stream-audio button follows "share sound" (and the dock's size with it).
             .store_if(&model.settings, cx, |this: &mut Self, s, _| {
-                let _ = this;
-                let _ = s;
-                true
+                let share = StreamSettings::of(s.get()).share_audio;
+                std::mem::replace(&mut this.share_audio, share) != share
             });
-        Self { can_stream, audio_bounds: BoundsCell::new(), _watch: watch }
+        let share_audio = StreamSettings::of(model.settings.read(cx).get()).share_audio;
+        Self { can_stream, share_audio, audio_bounds: BoundsCell::new(), _watch: watch }
     }
 
     pub fn set_can_stream(&mut self, can: bool, cx: &mut Context<Self>) {
@@ -124,6 +124,38 @@ impl Dock {
             cx.notify();
         }
     }
+}
+
+impl Dock {
+    /// The dock's size as its render lays it out (the pane draws it cached at this size: a cached
+    /// view can't size itself): `p-1.5` and a 1 px border around 40 px buttons, `gap-1.5`, dividers
+    /// of 1 px with `mx-0.5`, the 56 px Leave.
+    pub fn size(&self, cx: &App) -> gpui::Size<gpui::Pixels> {
+        const BUTTON: f32 = 40.;
+        const GAP: f32 = 6.;
+        const DIVIDER: f32 = 1. + 2. * 2.;
+        const LEAVE: f32 = 56.;
+        let model = Model::global(cx);
+        let streaming = model.live.voice.own_stream.read(cx).is_live();
+        let mut items: Vec<f32> = vec![BUTTON, BUTTON];
+        if self.can_stream || streaming {
+            items.extend([DIVIDER, BUTTON]);
+            if streaming_audio_button_shown(cx) {
+                items.push(BUTTON);
+            }
+        }
+        items.extend([DIVIDER, LEAVE]);
+        let width = items.iter().sum::<f32>() + GAP * (items.len() - 1) as f32 + 2. * 6. + 2. * 1.;
+        gpui::size(px(width), px(BUTTON + 2. * 6. + 2. * 1.))
+    }
+}
+
+/// The stream-audio button shows ([`stream_audio_button`]'s rule).
+fn streaming_audio_button_shown(cx: &App) -> bool {
+    let model = Model::global(cx);
+    model.live.voice.own_stream.read(cx).is_live()
+        && StreamSettings::of(model.settings.read(cx).get()).share_audio
+        && actions::voice::can_pick_stream_audio_apps()
 }
 
 impl Render for Dock {

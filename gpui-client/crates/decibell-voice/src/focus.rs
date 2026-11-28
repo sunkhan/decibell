@@ -188,15 +188,6 @@ impl FocusView {
         }));
     }
 
-    /// The pointer rests on a control: keep them.
-    fn hold(&mut self, cx: &mut Context<Self>) {
-        self.hide_timer = None;
-        if !self.overlay {
-            self.overlay = true;
-            cx.notify();
-        }
-    }
-
     fn hide(&mut self, cx: &mut Context<Self>) {
         self.hide_timer = None;
         if self.overlay {
@@ -462,6 +453,7 @@ impl Render for FocusView {
         // The overlays fade in 150 ms (`transition-opacity duration-150`): frames only while
         // they move.
         let t = motion::transition_flag(window, cx, "focus-overlay", self.overlay, Transition::new(150, motion::EASE));
+        decibell_shell::probes::flag("focus-overlay", self.overlay);
         let theme = cx.theme();
         let radius = theme.radius_lg;
         // Escape steps back: fullscreen → the panel → the grid.
@@ -619,11 +611,6 @@ impl Render for FocusView {
                     .gap_1p5()
                     .opacity(t)
                     .when(t == 0., |this| this.invisible())
-                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                        if *hovered {
-                            this.hold(cx)
-                        }
-                    }))
                     .when(fullscreen, |this| {
                         this.child(div().mr_1p5().child(Label::new("Esc to exit").size(11.).color(white(0.5)).nowrap()))
                     })
@@ -686,11 +673,6 @@ impl Render for FocusView {
                                 .bg(black(0.7))
                                 .p_1p5()
                                 .shadow(theme.shadow_float.clone())
-                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                    if *hovered {
-                                        this.hold(cx)
-                                    }
-                                }))
                                 .child(dock_button(
                                     "fs-mute",
                                     if muted { "Unmute" } else { "Mute" },

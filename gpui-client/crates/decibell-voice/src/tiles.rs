@@ -10,7 +10,7 @@
 //! with the person's avatar colour); stream tiles are video, so what is over them is the fixed
 //! dark scrim of [`crate::scrim`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use decibell_common::{BoundsCell, NicknameWatch, UserAvatar, Watch, display_name, open_profile_beside, open_user_menu, user_name, want_member};
 use decibell_model::live::voice::speaking::SpeakingChanged;
@@ -282,7 +282,20 @@ pub struct StreamTile {
     viewer: Option<Viewer>,
     /// The owner's nickname in the voice session's community (looked up, followed).
     nickname: NicknameWatch,
+    /// The tile's tab stop (a handle of its own so the self-tests can tell where the keyboard
+    /// focus is: [`focused_stream_tile`]).
+    focus: gpui::FocusHandle,
     _watch: Watch,
+}
+
+thread_local! {
+    /// With test probes on: each stream tile's focus handle, by owner.
+    static TILE_FOCUS: std::cell::RefCell<HashMap<Uid, gpui::FocusHandle>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// The stream tile holding the keyboard focus (with test probes on; none otherwise).
+pub fn focused_stream_tile(window: &Window) -> Option<Uid> {
+    TILE_FOCUS.with(|t| t.borrow().iter().find(|(_, handle)| handle.is_focused(window)).map(|(uid, _)| *uid))
 }
 
 impl StreamTile {
@@ -297,7 +310,11 @@ impl StreamTile {
         let viewer = data.watching.then(|| crate::players::viewer(data.info.owner_uid, cx));
         let mut nickname = NicknameWatch::default();
         nickname.follow(data.server, data.info.owner_uid, cx);
-        Self { data, viewer, nickname, _watch: watch }
+        let focus = cx.focus_handle().tab_index(0).tab_stop(true);
+        if decibell_shell::probes::enabled() {
+            TILE_FOCUS.with(|t| t.borrow_mut().insert(data.info.owner_uid, focus.clone()));
+        }
+        Self { data, viewer, nickname, focus, _watch: watch }
     }
 
     pub fn set(&mut self, data: StreamData, cx: &mut Context<Self>) {
@@ -318,6 +335,7 @@ impl StreamTile {
 
 /// `ACTION_PRIMARY`: solid white over video. `ACTION_SECONDARY`: outlined white.
 pub fn action_button(
+    owner: Uid,
     id: &'static str,
     primary: bool,
     icon: Option<(IconName, f32, bool)>,
@@ -347,6 +365,8 @@ pub fn action_button(
             cx.stop_propagation();
             on_click(cx);
         })
+        .relative()
+        .children(decibell_shell::probes::probe(format!("stream-{id}:{owner}")))
         .when_some(icon, |this, (name, size, bold)| {
             this.child(Icon::new(name).size(px(size)).stroke_width(if bold { 2.5 } else { 2. }).color(fg))
         })
@@ -369,6 +389,7 @@ impl Render for StreamTile {
         let height = crate::layout::tile_height(d.width);
         let radius = if d.mini { theme.radius_md } else { theme.radius_lg };
         let can_watch = d.blocked.is_none();
+        let poster_shown = self.viewer.is_none() && thumbnail.is_some();
 
         let content: AnyElement = match &self.viewer {
             Some(viewer) => div()
@@ -434,11 +455,11 @@ impl Render for StreamTile {
             let buttons: Vec<AnyElement> = if d.call {
                 if d.watching {
                     vec![
-                        action_button("focus", true, Some((IconName::StageExpand, 14., false)), "Focus", None, cx, move |cx| {
+                        action_button(owner, "focus", true, Some((IconName::StageExpand, 14., false)), "Focus", None, cx, move |cx| {
                             focus_call_stream(owner, cx)
                         })
                         .into_any_element(),
-                        action_button("stop", false, Some((IconName::StageClose, 14., true)), "Stop", None, cx, move |cx| {
+                        action_button(owner, "stop", false, Some((IconName::StageClose, 14., true)), "Stop", None, cx, move |cx| {
                             actions::calls::unwatch_call_stream(owner, cx)
                         })
                         .into_any_element(),
@@ -446,6 +467,7 @@ impl Render for StreamTile {
                 } else {
                     vec![
                         action_button(
+                            owner,
                             "watch",
                             true,
                             Some((IconName::StagePlay, 12., false)),
@@ -459,18 +481,18 @@ impl Render for StreamTile {
                 }
             } else if d.watching {
                 vec![
-                    action_button("focus", true, Some((IconName::StageExpand, 14., false)), "Focus", None, cx, move |cx| {
+                    action_button(owner, "focus", true, Some((IconName::StageExpand, 14., false)), "Focus", None, cx, move |cx| {
                         actions::voice::focus_stream(owner, cx)
                     })
                     .into_any_element(),
-                    action_button("stop", false, Some((IconName::StageClose, 14., true)), "Stop", None, cx, move |cx| {
+                    action_button(owner, "stop", false, Some((IconName::StageClose, 14., true)), "Stop", None, cx, move |cx| {
                         actions::voice::stop_watching_stream(owner, cx)
                     })
                     .into_any_element(),
                 ]
             } else if d.own {
                 vec![
-                    action_button("preview", true, Some((IconName::StagePlay, 12., false)), "Preview", None, cx, move |cx| {
+                    action_button(owner, "preview", true, Some((IconName::StagePlay, 12., false)), "Preview", None, cx, move |cx| {
                         actions::voice::focus_stream(owner, cx)
                     })
                     .into_any_element(),
@@ -478,6 +500,7 @@ impl Render for StreamTile {
             } else if d.watching_others {
                 vec![
                     action_button(
+                        owner,
                         "switch",
                         true,
                         Some((IconName::StagePlay, 12., false)),
@@ -488,6 +511,7 @@ impl Render for StreamTile {
                     )
                     .into_any_element(),
                     action_button(
+                        owner,
                         "watch-too",
                         false,
                         Some((IconName::StagePlus, 14., true)),
@@ -500,7 +524,7 @@ impl Render for StreamTile {
                 ]
             } else {
                 vec![
-                    action_button("watch", true, Some((IconName::StagePlay, 12., false)), "Watch stream", None, cx, move |cx| {
+                    action_button(owner, "watch", true, Some((IconName::StagePlay, 12., false)), "Watch stream", None, cx, move |cx| {
                         actions::voice::focus_stream(owner, cx)
                     })
                     .into_any_element(),
@@ -618,7 +642,7 @@ impl Render for StreamTile {
             .bg(black(1.))
             .shadow(theme.shadow_raised.clone())
             // `tabIndex={canWatch ? 0 : -1}`: Enter / Space run the click's action.
-            .when(can_watch, |this| tab_stop(this, &theme.shadow_raised, cx))
+            .when(can_watch, |this| tab_stop(this.track_focus(&self.focus), &theme.shadow_raised, cx))
             .when(can_watch, |this| this.cursor_pointer())
             .when(!can_watch, |this| this.cursor_not_allowed())
             .tooltip(title_tooltip(d.blocked.clone().unwrap_or_else(|| label.clone())))
@@ -636,6 +660,7 @@ impl Render for StreamTile {
                 }
             })
             .children(decibell_shell::probes::probe(format!("stream-tile:{owner}{}", if mini { ":mini" } else { "" })))
+            .when(poster_shown, |this| this.children(decibell_shell::probes::probe(format!("stream-poster:{owner}"))))
             .child(div().absolute().inset_0().flex().items_center().justify_center().child(content))
             .children(actions)
             .child(pills)
@@ -775,10 +800,12 @@ impl Render for OverflowTile {
                 .when(i > 0, |this| this.ml(px(-8.)))
                 .child(UserAvatar::new(*uid, name, stack))
         });
+        decibell_shell::probes::flag("overflow-list", self.open);
         div()
             .id("overflow-tile")
             .group("overflow-tile")
             .relative()
+            .children(decibell_shell::probes::probe("overflow-tile"))
             .flex()
             .flex_col()
             .flex_none()

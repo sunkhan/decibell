@@ -73,10 +73,12 @@ pub fn init(cx: &mut App) {
     players::Players::install(cx);
     decibell_shell::register_pane(cx, decibell_shell::Slot::Voice, |_, cx| cx.new(pane::VoicePane::new).into());
     decibell_shell::register_pane(cx, decibell_shell::Slot::DmCallStage, |_, cx| cx.new(calls::CallStage::new).into());
-    decibell_shell::register_overlay(cx, |_, cx| cx.new(mini::MiniPlayer::new).into());
-    decibell_shell::register_overlay(cx, |_, cx| cx.new(go_live::GoLiveDialog::new).into());
-    decibell_shell::register_overlay(cx, |_, cx| cx.new(menus::PanelPopovers::new).into());
-    decibell_shell::register_overlay(cx, |_, cx| cx.new(calls::IncomingCall::new).into());
+    // Each overlay watches everything it draws, so it is drawn cached: the main layout renders
+    // for every change on its path (a latency readout's), and they replay instead of rendering.
+    decibell_shell::register_overlay(cx, |_, cx| CachedOverlay::wrap(cx.new(mini::MiniPlayer::new).into(), cx));
+    decibell_shell::register_overlay(cx, |_, cx| CachedOverlay::wrap(cx.new(go_live::GoLiveDialog::new).into(), cx));
+    decibell_shell::register_overlay(cx, |_, cx| CachedOverlay::wrap(cx.new(menus::PanelPopovers::new).into(), cx));
+    decibell_shell::register_overlay(cx, |_, cx| CachedOverlay::wrap(cx.new(calls::IncomingCall::new).into(), cx));
     decibell_shell::register_user_panel_action(cx, |action, anchor, _, cx| state::panel_action(action, anchor, cx));
     // The first voice session needs the codec caps (decode, and the encoder probe for Go Live).
     // When a session ends (left, hung up, disconnected by a moderator), what the renderer draws
@@ -94,6 +96,24 @@ pub fn init(cx: &mut App) {
             was_active = active;
         })
         .detach();
+    }
+}
+
+/// An overlay drawn cached over the whole window (the shell draws overlays uncached, as children
+/// of the main layout): it renders only when it notifies, never because the main layout rendered
+/// for something else. Its own root places itself (absolute, deferred layers).
+struct CachedOverlay(gpui::AnyView);
+
+impl CachedOverlay {
+    fn wrap(inner: gpui::AnyView, cx: &mut App) -> gpui::AnyView {
+        cx.new(|_| CachedOverlay(inner)).into()
+    }
+}
+
+impl gpui::Render for CachedOverlay {
+    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::Styled as _;
+        self.0.clone().cached(gpui::StyleRefinement::default().absolute().top_0().left_0().size_full())
     }
 }
 

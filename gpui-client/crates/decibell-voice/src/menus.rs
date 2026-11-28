@@ -652,8 +652,11 @@ fn device_menu(input: bool, anchor: Bounds<Pixels>, cx: &mut Context<PanelPopove
     let selected = if input { settings.input_device.clone() } else { settings.output_device.clone() };
     let theme = cx.theme();
     let row = |id: SharedString, name: Option<String>, label: SharedString, on: bool| {
+        let probe = decibell_shell::probes::probe(id.clone());
         div()
             .id(id)
+            .relative()
+            .children(probe)
             .flex()
             .w_full()
             .items_center()
