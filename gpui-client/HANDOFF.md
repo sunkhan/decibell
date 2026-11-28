@@ -137,9 +137,10 @@ install for the core's recovery from decoder / encoder / capture panics, no star
 kept; one line in `gpui-client/Cargo.toml` reverts it); **the Windows install is 99.6 MB** against a limit of a
 quarter of Electron's Windows install, which nobody has measured (`tools\perf\windows\install-size.ps1`; 3.9 to
 4.7 MB would go with a change to the core's `ffmpeg-next` features on Windows, described in `PACKAGING.md`
-§9.5, not made: it needs Electron's bar on Windows); three core changes described and not made (the same:
+§9.5, not made: it needs Electron's bar on Windows); four core changes described and not made (the same:
 `avdevice` / `avfilter`; `decibell-audio` runs `DefaultDeviceWatch::start` outside its `catch_unwind`; a stream
-start with codec 0 is announced as 0); the second-device half of the leave race (needs a server change); the
+start with codec 0 is announced as 0; a central request sent between a password sign-in and its reply carries
+no token, and central drops the session for it: §5's first item); the second-device half of the leave race (needs a server change); the
 encoder's 10 s keyframe interval and 133 ms rate buffer; the quirks that are choices rather than constraints
 (`docs/electron-quirks.md` #12, #13, #26–#36, #40–#49: among them a "Block" entry and the wider right-click
 menu on a person, the mic test metering through the user's own processing, Network applying a typed value on
@@ -1096,6 +1097,49 @@ Release build, RTX 4080 (NVIDIA 595), KDE Wayland; other agents' builds ran besi
 
 ## 5. Open items
 
+- **Core change described, not made: "Connection closed" right after a sign-out and sign-in in one process**
+  (`r2-app`, 2026-11-28; found with `dm-e2ee-keys`, the app's log teed to a file). **Cause:** central closes the
+  whole session (`manager_.leave`, `src/server/main.cpp` ~600–614: "[Security] Dropped packet - Missing or
+  invalid JWT.") on any packet outside the few unauthenticated types that carries no valid JWT. The core's
+  `password_login` (`crates/decibell-core/src/api/auth.rs`, `s.central = Some(client)` right after
+  `client.login(…)` *sends* the request) makes the new connection the one every request uses while
+  `s.token` is still `None` (cleared at sign-out; set only when the LoginRes arrives, `net/central.rs` ~352,
+  a bcrypt later). A request in that window builds its packet with `s.token.as_deref() == None`, central drops
+  the session, the read loop ends ("Read error: Connection reset by peer", "Central server read loop ended,
+  starting reconnect"), and what was in flight fails with "Connection closed" / "Central connection closed
+  before response" until the resume a reconnect later (~0.5 s). A first sign-in rarely meets it: nothing is
+  mounted yet that asks; after a sign-out the views of the last session (the open conversation's peer state,
+  avatars) ask as soon as the model changes. Seen 16:26:32: central's log "Session joined" → "Dropped packet -
+  Missing or invalid JWT." → "Session left" for the re-signed-in account, the core's reset and reconnect, and
+  `dm-e2ee-keys`' "B's keys asked of the core: Err(\"Connection closed\"); again". **The fix (core):** never send
+  a JWT-requiring packet to central without a token: one helper (`fn central_sender(s: &AppState) ->
+  Result<(mpsc::Sender<Vec<u8>>, String), CoreError>`: the write channel and the token, "Not signed in" as
+  `ErrorKind::NotConnected` when `s.token` is `None`) used by every central request (`api/*.rs`,
+  `e2ee/session.rs::send_central`, `api/devices.rs::ask_central`, the presence / avatar paths). Keeping the
+  client out of `s.central` until the reply instead would break the LoginRes handler's resend and password
+  fallback, which write through `s.central`. **Verify:** CLAUDE.md's whole bar; `dm-e2ee-keys` without the
+  "asked again" line; no "Dropped packet" in central's log after a re-sign-in. **Done on the model side:** a
+  failed peer-state request no longer holds its key (`decibell-home/src/e2ee.rs`: `failed`, asked again by the
+  next `want` and at the next sign-in, a reconnect's resume included; unit test
+  `a_failed_request_is_asked_again`), so the open conversation gets its answer without being reopened.
+
+- **Core change described, not made: `decibell-audio` starts its default-device watch outside its guard**
+  (`r2-app`, 2026-11-28; the core needs Electron's whole bar, so it was left alone). In
+  `crates/decibell-core/src/media/mod.rs` the voice session's audio thread (`thread::Builder::new()
+  .name("decibell-audio")`, ~line 360) runs `let _default_watch = default_device_watch::DefaultDeviceWatch::start(watch_tx);`
+  (line 364) **before** `let outcome = std::panic::catch_unwind(…run_audio_pipeline…)` (line 371). A panic in
+  `start` (off Linux it spawns the watcher thread and, on it, the OS notification probe; on Linux it returns
+  `None`) unwinds out of the thread: the session stays "connected" with dead audio and no `VoiceEvent::Error`,
+  and the native client's panic hook counts `decibell-audio` as a guarded thread (`decibell-panic`'s
+  `CORE_GUARDED_THREADS`), so it reports a *recovered* panic that nothing recovered. **The two-line fix:**
+  move that `let _default_watch = …start(watch_tx);` line into the `catch_unwind` closure, first, before
+  `pipeline::run_audio_pipeline(…)` (`watch_tx` moves in with it; the guard still lives exactly as long as
+  the pipeline, and is dropped by the unwind, which stops the watcher). **Verify:** CLAUDE.md's whole bar
+  (Electron's typecheck, `npx napi build`, `smoke-load.cjs`, both crates' `cargo test --lib`), the native
+  client's voice self-tests (`voice-join`, `voice-cues`, `voice-switch`), and on Windows the default-device
+  follow (the owner: change the default output during a call, the session moves to it;
+  `docs/windows-owner-checks.md`).
+
 - **App, settings and shell (rows 9.x), what `wip/fix-app` left** (parity audit C):
   - *Select and copy fixed text*: built for the rows 9.x name (the device address, the E2EE fingerprint, the
     keybind command lines: `decibell_ui::Label::selectable(id)`, a `decibell_text::TextSelection` per label;
@@ -1244,10 +1288,10 @@ Release build, RTX 4080 (NVIDIA 595), KDE Wayland; other agents' builds ran besi
   inactive window read as not focused and type-to-focus sent its keys to the composer. It now asks the window's
   focus against every live field's handle. For the same reason a field's typing step no longer ends when the
   window goes to the background (GPUI blurs the field then; Chromium ends a typing command only on a selection
-  change): `input-undo` failed whenever another window took the focus in its pause. Still open: with a modal up,
-  an explicit `window.blur()` gives the focus to the root, outside the modal's layer, so its Esc / Enter / Tab no
-  longer reach it (a press in a modal focuses its layer, so only an explicit blur gets there); a fix would hand the
-  focus to the topmost open modal instead.
+  change): `input-undo` failed whenever another window took the focus in its pause. With a modal up, a
+  dropped focus (an explicit `window.blur()`, a focused control that went away) went to the root, outside the
+  modal's layer, so its Esc / Enter / Tab no longer reached it: the root now gives it to the topmost open modal
+  (`decibell_ui::topmost_modal`, kept by `Modal` as it opens and closes; `root-modal-blur`, r2-app).
 - **Self-test harness (integrate-d)**: `TestCx::settle` waits for draws to stop; presents that run on without
   draws for 1.5 s are a present-only animation (the active tile's glow breathes while the window has the
   desktop's focus, a speaking ring) and no longer keep it waiting (the content tests failed on that whenever the
@@ -1257,11 +1301,15 @@ Release build, RTX 4080 (NVIDIA 595), KDE Wayland; other agents' builds ran besi
   mid-measurement: `TestCx::watched_sleep` sleeps while watching the window's activation and the pointer, and the
   idle checks (kit, shell, voice, server settings) take a disturbed try again, inconclusive after three (five in
   `shell-idle`).
-- **Feature `init`s are not all idempotent**: `decibell-chat`, `-composer`, `-home`, `-chat-content`,
-  `-server-settings` and `-search` register again when called twice (voice, servers and settings keep a once
-  guard). The capture tool now calls `registry::init_features` for the shell's `main-*` screens (their panes are
-  the features', as in the app: `main-home` 0.27–0.40 %, `main-server` 0.46–0.54 % against Electron); the other
-  screens still join only (they install their own crate).
+- **Feature `init`s register once** (r2-app, 2026-11-28): a second run of `chat-content`'s `install`, `server-settings`'
+  `init` or the app's `join_features` drew a second copy of each overlay (the media menu, the fullscreen layer, the
+  image viewer, both settings hosts, the avatar editor) and the voice crate's user-menu sections twice;
+  `composer`'s swapped the editor registry under panes already built. Each `init` now asks
+  `decibell_shell::first_registration(name)` first (`home`, `search`, `voice`, `servers` and `settings` had their
+  own guard); `chat-content`'s `install` still swaps the fetcher on a second call (`features-init-twice`). Inits run
+  once per process anyway (the app's boot, the capture tool): a second sign-in doesn't run them. The capture tool
+  calls `registry::init_features` for the shell's `main-*` screens (their panes are the features', as in the app:
+  `main-home` 0.27–0.40 %, `main-server` 0.46–0.54 % against Electron); the other screens join only.
 
 - **Leaving a community right after joining it** (owner's side agent, 2026-11-26). Central tells every device of
   an account "you joined" (MEMBERSHIP_ADDED) a moment after a join, the joining device included; the core waits

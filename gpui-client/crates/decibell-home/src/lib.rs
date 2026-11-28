@@ -51,13 +51,16 @@ pub fn init(cx: &mut gpui::App) {
     }
     cx.set_global(Registered);
     menu::register_own_sections(cx);
-    // Nothing about a peer's keys carries over to the next account.
+    // Nothing about a peer's keys carries over to the next account; a sign-in (a reconnect's
+    // too) asks again what failed to be answered.
     if let Some(model) = cx.try_global::<decibell_model::Model>().cloned() {
         cx.observe(&model.auth, |auth, cx| {
-            if !auth.read(cx).is_authenticated
-                && let Some(store) = e2ee::PeerInfos::existing(cx)
-            {
-                store.update(cx, |s, cx| s.clear(cx));
+            if !auth.read(cx).is_authenticated {
+                if let Some(store) = e2ee::PeerInfos::existing(cx) {
+                    store.update(cx, |s, cx| s.clear(cx));
+                }
+            } else {
+                e2ee::PeerInfos::retry_failed(cx);
             }
         })
         .detach();

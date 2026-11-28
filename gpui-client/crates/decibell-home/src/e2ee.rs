@@ -37,6 +37,10 @@ pub type InfoKey = (E2eeStatus, i64);
 struct Entry {
     key: InfoKey,
     info: Option<PeerInfo>,
+    /// The request for this key failed (central's connection went, the core wasn't running):
+    /// the next [`PeerInfos::want`] asks again, and so does the next sign-in
+    /// ([`PeerInfos::retry_failed`]).
+    failed: bool,
 }
 
 /// One peer's answer changed (arrived, or went stale).
@@ -83,24 +87,25 @@ impl PeerInfos {
 
     /// A screen's fixture: the answer the core would give.
     pub fn seed(&mut self, uid: Uid, key: InfoKey, info: PeerInfo, cx: &mut Context<Self>) {
-        self.entries.insert(uid, Entry { key, info: Some(info) });
+        self.entries.insert(uid, Entry { key, info: Some(info), failed: false });
         cx.emit(PeerInfoChanged(uid));
         cx.notify();
     }
 
-    /// Ask the core about `uid` unless an answer for the current key is in or on its way. Our
-    /// status "unavailable" asks nothing (the renderer's early return).
-    pub fn want(uid: Uid, cx: &mut App) {
+    /// Ask the core about `uid` unless an answer for the current key is in or on its way (a
+    /// failed one is asked again). Our status "unavailable" asks nothing (the renderer's early
+    /// return). Whether a request went out.
+    pub fn want(uid: Uid, cx: &mut App) -> bool {
         if uid <= 0 {
-            return;
+            return false;
         }
         let key = current_key(uid, cx);
         let store = PeerInfos::entity(cx);
         let fresh = store.update(cx, |s, cx| {
-            if s.entries.get(&uid).is_some_and(|e| e.key == key) {
+            if s.entries.get(&uid).is_some_and(|e| e.key == key && !e.failed) {
                 return false;
             }
-            let had = s.entries.insert(uid, Entry { key, info: None }).is_some_and(|e| e.info.is_some());
+            let had = s.entries.insert(uid, Entry { key, info: None, failed: false }).is_some_and(|e| e.info.is_some());
             if had {
                 cx.emit(PeerInfoChanged(uid));
                 cx.notify();
@@ -108,12 +113,23 @@ impl PeerInfos {
             true
         });
         if !fresh || key.0 == E2eeStatus::Unavailable {
-            return;
+            return false;
         }
         let name = Model::global(cx).name_of(uid, &SharedString::default(), cx).to_string();
         let request = api::e2ee::e2ee_peer_info(api::e2ee::PeerInfoArgs { username: name, uid: Some(uid) });
         call(cx, request, move |result, cx| {
-            let Ok(info) = result else { return };
+            let info = match result {
+                Ok(info) => info,
+                Err(e) => {
+                    log::info!("[e2ee] peer {uid}'s state not answered ({e}): asked again at the next want or sign-in");
+                    store.update(cx, |s, _| {
+                        if let Some(entry) = s.entries.get_mut(&uid).filter(|e| e.key == key) {
+                            entry.failed = true;
+                        }
+                    });
+                    return;
+                }
+            };
             let info = PeerInfo {
                 has_keys: info.has_keys,
                 fingerprint: info.fingerprint.into(),
@@ -125,11 +141,13 @@ impl PeerInfos {
                 // Only the request for the key still wanted lands.
                 if let Some(entry) = s.entries.get_mut(&uid).filter(|e| e.key == key) {
                     entry.info = Some(info);
+                    entry.failed = false;
                     cx.emit(PeerInfoChanged(uid));
                     cx.notify();
                 }
             });
         });
+        true
     }
 
     /// A view of `uid` mounted (the renderer's hook fetched per mounted view: opening a
@@ -145,6 +163,16 @@ impl PeerInfos {
             });
         }
         PeerInfos::want(uid, cx);
+    }
+
+    /// A sign-in (central's connection is up again): the peers whose last request failed are
+    /// asked again, so a view showing one gets its answer without being opened again.
+    pub fn retry_failed(cx: &mut App) {
+        let Some(store) = PeerInfos::existing(cx) else { return };
+        let failed: Vec<Uid> = store.read(cx).entries.iter().filter(|(_, e)| e.failed).map(|(uid, _)| *uid).collect();
+        for uid in failed {
+            PeerInfos::want(uid, cx);
+        }
     }
 
     /// Sign-out: nothing carries over to the next account.
@@ -181,6 +209,33 @@ mod tests {
             model.live.e2ee.update(cx, |e, cx| e.mark_peer_changed(5, 100, cx));
             PeerInfos::want(5, cx);
             assert!(store.read(cx).get(5, (E2eeStatus::Unavailable, 100)).is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_request_is_asked_again(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            Model::init(cx, None);
+            let model = Model::global(cx).clone();
+            let ready = decibell_core::events::E2eeStatusPayload { supported: true, status: "ready".into(), key_id: 1, fingerprint: String::new() };
+            model.live.e2ee.update(cx, |e, cx| e.apply_status(&ready, cx));
+            // No core runs here: the request fails (as one does when central's connection goes).
+            assert!(PeerInfos::want(7, cx), "the first want asks");
+            assert!(!PeerInfos::want(7, cx), "a second want while it is on its way asks nothing");
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let store = PeerInfos::existing(cx).expect("the store");
+            assert!(store.read(cx).entries.get(&7).is_some_and(|e| e.failed && e.info.is_none()), "the failure is kept");
+            // The failure doesn't hold the key: the next want asks again, and so does a sign-in.
+            assert!(PeerInfos::want(7, cx), "a want after the failure asks again");
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let store = PeerInfos::existing(cx).expect("the store");
+            assert!(store.read(cx).entries.get(&7).is_some_and(|e| e.failed));
+            PeerInfos::retry_failed(cx);
+            assert!(store.read(cx).entries.get(&7).is_some_and(|e| !e.failed), "a sign-in asks the failed peer again");
         });
     }
 }
