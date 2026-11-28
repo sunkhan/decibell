@@ -92,7 +92,7 @@ pub fn selftests() -> Vec<SelfTest> {
         },
         SelfTest {
             name: "settings-network-caps",
-            about: "a speed preset and a typed custom cap apply and are saved",
+            about: "a speed preset and a typed custom cap apply and are saved; the custom box's spin button (a press steps once, held it repeats from 500 ms every 150 ms) and the wheel over the focused box step it as Chromium's number input, applied on blur; the wheel leaves a box without the focus alone",
             run: |cx| Box::pin(perf1(cx, "settings-network-caps", Phases::One)),
         },
         SelfTest {
@@ -114,6 +114,11 @@ pub fn selftests() -> Vec<SelfTest> {
             name: "settings-audio-in-voice",
             about: "as perf3 on a null sink (the voice tests' account): Settings → Audio open while in Lounge meters the voice session's input (a sound played into the session shows on the tab's meter, Test mic hidden), and after leaving it rests at -96",
             run: |cx| Box::pin(in_voice(cx, "settings-audio-in-voice")),
+        },
+        SelfTest {
+            name: "settings-codecs",
+            about: "Settings → Codecs: the AV1 and H.265 switches (where this machine encodes them) and Take stream with me, clicked, reach the core and outlive a restart; Refresh probes both again (Refreshing…, then the lists)",
+            run: |cx| Box::pin(perf1(cx, "settings-codecs", Phases::Restart)),
         },
         SelfTest {
             name: "settings-crash-banner",
@@ -489,6 +494,7 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "settings-idle", about: "(in the app) every tab at rest", run: |cx| Box::pin(check_idle(cx)) },
         SelfTest { name: "settings-close-ways", about: "(in the app) ✕, the backdrop, About's notice", run: |cx| Box::pin(check_close_ways(cx)) },
         SelfTest { name: "settings-crash-banner", about: "(in the app) the first-run crash reports banner", run: |cx| Box::pin(check_crash_banner(cx)) },
+        SelfTest { name: "settings-codecs", about: "(in the app) Settings → Codecs", run: |cx| Box::pin(check_codecs(cx)) },
         SelfTest { name: "settings-audio-in-voice", about: "(in the app) the Audio tab's meter in a voice session", run: |cx| Box::pin(check_audio_in_voice(cx)) },
     ]
     .into_iter()
@@ -1631,6 +1637,7 @@ async fn check_network(cx: TestCx) -> Result<()> {
         cx.log(format_args!("the attachment service runs: its caps are {up} / {down} B/s"));
         ensure!((up, down) == (10 * 1024 * 1024, (3.5 * 1024. * 1024.) as u64), "the service didn't get the caps");
     }
+    network_spin(&cx).await?;
     click_probe(&cx, "rate-up:Unlimited").await?;
     click_probe(&cx, "rate-down:Unlimited").await?;
     wait_for(&cx, Duration::from_secs(3), "Unlimited", move |cx| caps(cx) == (0, 0)).await?;
@@ -1705,12 +1712,18 @@ async fn check_network_leave(cx: TestCx) -> Result<()> {
 #[derive(Default)]
 struct CountingUpdateHooks {
     notice_seen: std::cell::Cell<u32>,
+    installs: std::cell::Cell<u32>,
+    release_pages: std::cell::Cell<u32>,
 }
 
 impl crate::UpdateHooks for CountingUpdateHooks {
     fn check(&self, _: &mut App) {}
-    fn quit_and_install(&self, _: &mut App) {}
-    fn open_release_page(&self, _: &mut App) {}
+    fn quit_and_install(&self, _: &mut App) {
+        self.installs.set(self.installs.get() + 1);
+    }
+    fn open_release_page(&self, _: &mut App) {
+        self.release_pages.set(self.release_pages.get() + 1);
+    }
     fn failed_notice_seen(&self, _: &mut App) {
         self.notice_seen.set(self.notice_seen.get() + 1);
     }
@@ -1736,17 +1749,20 @@ async fn check_close_ways(cx: TestCx) -> Result<()> {
     wait_for(&cx, Duration::from_secs(2), "the tab's view to go", |cx| shown_tab(cx).is_none()).await?;
     // About with a failed-update notice: it shows, and opening About marks it read (once).
     let hooks = std::rc::Rc::new(CountingUpdateHooks::default());
-    let (previous, before) = cx.update({
+    let (previous, before, kept_state) = cx.update({
         let hooks = hooks.clone();
         move |_, cx| {
             let previous = crate::SettingsHooks::get(cx).update.clone();
             crate::SettingsHooks::set_update_hooks(hooks, cx);
             let update = model(cx).update.clone();
             let before = update.read(cx).failed_notice.clone();
+            let u = update.read(cx);
+            let kept = (u.status.clone(), u.mode, u.current_version.clone());
             update.update(cx, |u, cx| u.set_failed_notice(Some("Version 9.9.9 didn't start (test), so 0.9.4 was kept.".into()), cx));
-            (previous, before)
+            (previous, before, kept)
         }
     })?;
+    let (status_before, mode_before, version_before) = kept_state;
     let result = async {
         open_on(&cx, TabId::About).await?;
         settle_drawn(&cx).await?;
@@ -1755,6 +1771,20 @@ async fn check_close_ways(cx: TestCx) -> Result<()> {
         cx.log(format_args!("About opened with a failed-update notice: marked read {seen} time(s), still shown: {shown}"));
         ensure!(seen == 1, "opening About marked the notice read {seen} times");
         ensure!(shown, "About doesn't show the notice");
+        // About's buttons call the updater's hooks (which `release_e2e.py` runs against its fake
+        // GitHub: the release page, the restart into the update): a package manager's install
+        // offers "Open release page", a downloaded update "Restart".
+        use decibell_model::stores::update::{UpdateMode, UpdateStatus};
+        let state = |status: UpdateStatus, mode: UpdateMode, cx: &TestCx| {
+            cx.update(move |_, cx| model(cx).update.update(cx, |u, cx| u.set(status, mode, "0.9.4".into(), cx)))
+        };
+        state(UpdateStatus::Available { version: "9.9.9".into() }, UpdateMode::NotifyOnly, &cx)?;
+        click_probe(&cx, "update-release-page").await?;
+        state(UpdateStatus::Downloaded { version: "9.9.9".into() }, UpdateMode::SelfUpdate, &cx)?;
+        click_probe(&cx, "update-restart").await?;
+        let (pages, installs) = (hooks.release_pages.get(), hooks.installs.get());
+        cx.log(format_args!("About's Open release page clicked: {pages} call(s); its Restart: {installs}"));
+        ensure!(pages == 1 && installs == 1, "About's buttons called the release page {pages} and the restart {installs} times");
         cx.keystroke("escape")?;
         wait_for(&cx, Duration::from_secs(3), "Settings closed", |cx| !settings_open(cx)).await?;
         Ok::<_, anyhow::Error>(())
@@ -1765,7 +1795,10 @@ async fn check_close_ways(cx: TestCx) -> Result<()> {
             crate::SettingsHooks::set_update_hooks(previous, cx);
         }
         let update = model(cx).update.clone();
-        update.update(cx, |u, cx| u.set_failed_notice(before, cx));
+        update.update(cx, |u, cx| {
+            u.set_failed_notice(before, cx);
+            u.set(status_before, mode_before, version_before, cx);
+        });
     })?;
     result?;
     log_out(&cx).await
@@ -2129,4 +2162,164 @@ async fn check_audio_in_voice(cx: TestCx) -> Result<()> {
     cx.keystroke("escape")?;
     cx.sleep(Duration::from_millis(600)).await;
     log_out(&cx).await
+}
+
+/// `<input type="number" min="0.1" step="0.5">`'s spin button and wheel (Chromium's, which the
+/// renderer's boxes have: no CSS hides them): a press on the upper / lower half steps once, held
+/// it steps again after 500 ms and every 150 ms; the wheel over the focused box steps it, over a
+/// box without the focus it doesn't; like typing, the value applies when the box loses the focus.
+async fn network_spin(cx: &TestCx) -> Result<()> {
+    use crate::tabs::network::{Direction, mbps_to_bps};
+    let text = |cx: &App| network(cx).map(|n| n.read(cx).custom_text(Direction::Upload, cx)).unwrap_or_default();
+    let upload = |cx: &App| model(cx).settings.read(cx).get().upload_limit_bps;
+    click_probe(cx, "rate-up-custom").await?;
+    retype(cx, "7")?;
+    let up = wait_probe(cx, "rate-up-custom-spin-up").await?;
+    let down = wait_probe(cx, "rate-up-custom-spin-down").await?;
+    let mut seen = Vec::new();
+    for at in [up.center(), down.center()] {
+        cx.click(at)?;
+        draw_pending(cx)?;
+        seen.push(cx.update(|_, cx| text(cx))?);
+    }
+    cx.log(format_args!("7, the spin button's up then down: {seen:?}"));
+    ensure!(seen == ["7.1", "6.6"], "the spin button stepped {seen:?}, expected 7.1 then 6.6 (min 0.1, step 0.5)");
+    let wheel = |cx: &TestCx, lines: f32| {
+        let at = up.center();
+        cx.update(move |window, cx| {
+            window.dispatch_event(
+                PlatformInput::Scroll(gpui::ScrollEvent {
+                    position: at,
+                    delta: gpui::ScrollDelta::Lines(point(0., lines)),
+                    modifiers: Modifiers::default(),
+                    touch_phase: gpui::TouchPhase::Moved,
+                    source: Default::default(),
+                }),
+                cx,
+            );
+        })
+    };
+    wheel(cx, 1.)?;
+    draw_pending(cx)?;
+    let after_up = cx.update(|_, cx| text(cx))?;
+    wheel(cx, -1.)?;
+    draw_pending(cx)?;
+    let after_down = cx.update(|_, cx| text(cx))?;
+    cx.log(format_args!("the wheel over the focused box: away {after_up:?}, back {after_down:?}"));
+    ensure!(after_up == "7.1" && after_down == "6.6", "the wheel stepped {after_up:?} / {after_down:?}");
+    // Held: one step at the press, then from 500 ms every 150 ms.
+    cx.mouse_down(up.center(), 1, Modifiers::default())?;
+    cx.sleep(Duration::from_millis(1250)).await;
+    cx.mouse_up(up.center())?;
+    draw_pending(cx)?;
+    let held = cx.update(|_, cx| text(cx))?;
+    cx.sleep(Duration::from_millis(400)).await;
+    let later = cx.update(|_, cx| text(cx))?;
+    let steps = ((held.parse::<f64>().unwrap_or(0.) - 6.6) / 0.5).round() as i64;
+    cx.log(format_args!("the up half held 1.25 s: {held} ({steps} steps); 400 ms after the release: {later}"));
+    ensure!((4..=7).contains(&steps), "held 1.25 s the spin button stepped {steps} times (1, then every 150 ms from 500 ms: 6)");
+    ensure!(later == held, "the spin button went on after its release ({held} → {later})");
+    // Tab away: the box loses the focus and its value applies.
+    park(cx)?;
+    cx.keystroke("tab")?;
+    let want = mbps_to_bps(held.parse::<f64>()?);
+    wait_for(cx, Duration::from_secs(3), "the stepped value to apply", move |cx| upload(cx) == want).await?;
+    // Without the focus the wheel leaves the box alone.
+    let before = cx.update(|_, cx| text(cx))?;
+    wheel(cx, 1.)?;
+    draw_pending(cx)?;
+    let unfocused = cx.update(|_, cx| text(cx))?;
+    cx.log(format_args!("blurred: {held} MB/s applied; the wheel over the box without the focus: {before:?} → {unfocused:?}"));
+    ensure!(unfocused == before, "the wheel stepped a box without the focus");
+    Ok(())
+}
+
+async fn check_codecs(cx: TestCx) -> Result<()> {
+    signed_in(&cx).await?;
+    let state = |cx: &App| {
+        let m = model(cx);
+        let c = m.live.voice.codecs.read(cx);
+        (c.use_av1, c.use_h265, m.settings.read(cx).get().take_stream_on_channel_switch)
+    };
+    let loaded = |cx: &mut App| model(cx).live.voice.codecs.read(cx).loaded;
+    open_on(&cx, TabId::Codecs).await?;
+    wait_for(&cx, Duration::from_secs(20), "the codec capabilities (opening the tab loads them)", loaded).await?;
+    let core = || async {
+        decibell_core::api::streaming::get_codec_settings().await.map(|t| (t.use_av1, t.use_h265)).map_err(|e| anyhow::anyhow!("{e}"))
+    };
+    if phase() == 2 {
+        let want = env("DECIBELL_TEST_HANDOFF_VALUE")?;
+        let now = format!("{:?}", cx.update(|_, cx| state(cx))?);
+        cx.log(format_args!("after the restart: (AV1, H.265, Take stream with me) {now}"));
+        ensure!(now == want, "the switches didn't outlive the restart: {now}, set {want}");
+        return log_out(&cx).await;
+    }
+    let (has_av1, has_h265) = cx.update(|_, cx| {
+        let c = model(cx).live.voice.codecs.read(cx);
+        (
+            c.encode.iter().any(|e| e.codec == decibell_model::live::voice::codecs::VideoCodec::Av1),
+            c.encode.iter().any(|e| e.codec == decibell_model::live::voice::codecs::VideoCodec::H265),
+        )
+    })?;
+    let before = cx.update(|_, cx| state(cx))?;
+    cx.log(format_args!("encodes AV1 {has_av1}, H.265 {has_h265}; (AV1, H.265, Take stream with me) {before:?}"));
+    for (key, has, which) in [("codecs-av1", has_av1, 0usize), ("codecs-h265", has_h265, 1)] {
+        if !has {
+            cx.log(format_args!("no {key} encoder here: its switch is disabled (not clicked)"));
+            continue;
+        }
+        let was = cx.update(|_, cx| state(cx))?;
+        click_probe(&cx, key).await?;
+        wait_for(&cx, Duration::from_secs(3), &format!("{key} switched"), move |cx| {
+            let s = state(cx);
+            if which == 0 { s.0 != was.0 } else { s.1 != was.1 }
+        })
+        .await?;
+        // The core took it (a refusal would put the switch back with a toast).
+        cx.sleep(Duration::from_millis(500)).await;
+        let (now, in_core) = (cx.update(|_, cx| state(cx))?, core().await?);
+        cx.log(format_args!("{key}: {:?} → {now:?}; the core's codec settings {in_core:?}", was));
+        ensure!((now.0, now.1) == in_core, "the core's codec settings {in_core:?} aren't the switches' {now:?}");
+        ensure!(if which == 0 { now.0 != was.0 } else { now.1 != was.1 }, "{key} went back (refused)");
+        cx.sleep(Duration::from_millis(300)).await;
+    }
+    let was = cx.update(|_, cx| state(cx))?;
+    click_probe(&cx, "codecs-take-stream").await?;
+    wait_for(&cx, Duration::from_secs(3), "Take stream with me switched", move |cx| state(cx).2 != was.2).await?;
+    // Refresh: both probes again (Refreshing… meanwhile), then the lists.
+    let saw_refreshing = std::rc::Rc::new(std::cell::Cell::new(false));
+    let _watch = cx.update({
+        let saw = saw_refreshing.clone();
+        move |_, cx| {
+            let codecs = model(cx).live.voice.codecs.clone();
+            cx.observe(&codecs, move |c, cx| {
+                if c.read(cx).refreshing {
+                    saw.set(true);
+                }
+            })
+        }
+    })?;
+    cx.sleep(Duration::from_millis(300)).await;
+    click_probe(&cx, "codecs-refresh").await?;
+    wait_for(&cx, Duration::from_secs(3), "Refreshing…", {
+        let saw = saw_refreshing.clone();
+        move |_| saw.get()
+    })
+    .await?;
+    let t = wait_for(&cx, Duration::from_secs(30), "the refresh to end", |cx| {
+        let c = model(cx).live.voice.codecs.read(cx);
+        c.loaded && !c.refreshing
+    })
+    .await?;
+    let lists = cx.update(|_, cx| {
+        let c = model(cx).live.voice.codecs.read(cx);
+        (c.encode.len(), c.decode.len())
+    })?;
+    cx.log(format_args!("Refresh: Refreshing… then {} encoders / {} decoders listed, {} ms", lists.0, lists.1, t.as_millis()));
+    ensure!(lists.1 > 0, "Refresh left no decoder listed");
+    let kept = format!("{:?}", cx.update(|_, cx| state(cx))?);
+    cx.log(format_args!("set for the restart: {kept}"));
+    std::fs::write(env("DECIBELL_TEST_HANDOFF")?, kept)?;
+    cx.sleep(Duration::from_millis(600)).await;
+    Ok(())
 }

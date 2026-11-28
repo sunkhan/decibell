@@ -116,9 +116,12 @@ pub fn print_markers(cx: &mut App) {
     .detach();
 }
 
-/// Serve `DECIBELL_DEV_CONTROL`, if set.
+/// Serve `DECIBELL_DEV_CONTROL`, if set. With it, a URL the app would open in the browser is
+/// printed instead (`decibell: open-external <url>`): the release tests read it, and no browser
+/// opens on the machine they run on.
 pub fn serve_control(window: AnyWindowHandle, cx: &mut App) {
     let Some(path) = std::env::var_os("DECIBELL_DEV_CONTROL").map(PathBuf::from) else { return };
+    cx.set_global(decibell_ui::ExternalOpener(std::rc::Rc::new(|url, _| println!("decibell: open-external {url}"))));
     let (tx, mut rx) = futures::channel::mpsc::unbounded::<String>();
     let spawned = std::thread::Builder::new().name("decibell-devctl".into()).spawn(move || {
         // Each writer's lines, then wait (blocked in open) for the next writer.
@@ -190,6 +193,16 @@ fn run_command(command: &str, window: AnyWindowHandle, cx: &mut App) -> bool {
         "update-check" => {
             let hooks = decibell_settings::SettingsHooks::get(cx).update.clone();
             hooks.map(|h| h.check(cx)).is_some()
+        }
+        // About's "Open release page" and "Restart", as their clicks call them (the release tests
+        // run signed out, where Settings can't open; `settings-close-ways` clicks them).
+        "update-release-page" => {
+            let hooks = decibell_settings::SettingsHooks::get(cx).update.clone();
+            hooks.map(|h| h.open_release_page(cx)).is_some()
+        }
+        "update-restart" => {
+            let hooks = decibell_settings::SettingsHooks::get(cx).update.clone();
+            hooks.map(|h| h.quit_and_install(cx)).is_some()
         }
         // What opening Settings → About does with a failed-start notice (the release tests run
         // signed out, where Settings can't open).

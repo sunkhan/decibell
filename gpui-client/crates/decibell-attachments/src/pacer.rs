@@ -189,6 +189,37 @@ mod tests {
         assert!(t.elapsed() < Duration::from_millis(20));
     }
 
+    /// Settings → Network's "Takes effect immediately, even mid-transfer": a cap changed while a
+    /// transfer is being paced applies to the rest of it (the cap is read per slice, and no
+    /// sleep outlasts `MAX_SLEEP`).
+    #[tokio::test]
+    async fn a_cap_changed_mid_transfer_applies_at_once() {
+        let limits = std::sync::Arc::new(Limits::default());
+        limits.set_download(MIN_LIMIT_BPS);
+        let raise = limits.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            raise.set_download(16 * MIN_LIMIT_BPS);
+        });
+        let mut p = Pacer::new();
+        let t = Instant::now();
+        // 1.6 MB: 16 s at 100 KiB/s; ~0.5 s at it, then the rest at 1.6 MiB/s: about 1.5 s.
+        assert!(p.take(16 * MIN_LIMIT_BPS as usize, &limits, Direction::Down, None).await);
+        let s = t.elapsed().as_secs_f64();
+        assert!((1.0..2.5).contains(&s), "raised mid-transfer, it took {s:.2} s (16 s at the first cap)");
+        // And lowered mid-transfer: the rest goes at the new, lower cap.
+        limits.set_download(16 * MIN_LIMIT_BPS);
+        let lower = limits.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            lower.set_download(MIN_LIMIT_BPS);
+        });
+        let t = Instant::now();
+        assert!(p.take(8 * MIN_LIMIT_BPS as usize, &limits, Direction::Down, None).await);
+        let s = t.elapsed().as_secs_f64();
+        assert!(s > 2.5, "lowered mid-transfer, it took {s:.2} s (0.5 s at the first cap)");
+    }
+
     #[tokio::test]
     async fn pacer_cancels() {
         let limits = Limits::default();

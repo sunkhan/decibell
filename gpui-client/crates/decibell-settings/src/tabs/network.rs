@@ -17,7 +17,7 @@ use decibell_common::Watch;
 use decibell_model::{Model, actions};
 use decibell_text::input::{InputEvent, InputState, numeric};
 use decibell_ui::{ActiveTheme as _, Button, FontRole, Label, ScrollHandle, TextField, TextFieldVariant};
-use gpui::{AnyElement, App, AppContext as _, Context, Entity, IntoElement, Render, SharedString, Subscription, Window, div, prelude::*};
+use gpui::{AnyElement, App, AppContext as _, Context, Entity, Focusable as _, IntoElement, Render, SharedString, Subscription, Window, div, prelude::*};
 
 use super::TabId;
 use crate::rows::{Btn, Look, ToggleRow, card};
@@ -96,6 +96,12 @@ pub fn step_custom(text: &str, up: bool) -> Option<String> {
     let value = MIN_MBPS + next * STEP_MBPS;
     (value >= MIN_MBPS - 1e-9).then(|| format_number(value))
 }
+
+/// Chromium's spin button (`SpinButtonElement`): a press steps once, and holding it steps again
+/// after the first delay, then every interval (`LayoutTheme::SpinButtonInitialDelay` /
+/// `SpinButtonRepeatInterval`).
+pub const SPIN_INITIAL_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+pub const SPIN_REPEAT: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// A number as JavaScript prints it (`String(7.6)` → "7.6"), past f64 noise.
 fn format_number(v: f64) -> String {
@@ -193,6 +199,8 @@ pub struct NetworkTab {
     upload: Custom,
     download: Custom,
     default_dir: String,
+    /// A spin button held down: its repeat (dropped, and so stopped, by the release).
+    spinning: Option<gpui::Task<()>>,
     _subscriptions: Vec<Subscription>,
     _watch: Watch,
 }
@@ -238,9 +246,22 @@ impl NetworkTab {
                 .downloads_default
                 .clone()
                 .unwrap_or_else(|| default_download_dir().display().to_string()),
+            spinning: None,
             _subscriptions: subscriptions,
             _watch: watch,
         }
+    }
+
+    /// What a box holds now (self-tests).
+    pub fn custom_text(&self, direction: Direction, cx: &App) -> String {
+        match direction {
+            Direction::Upload => &self.upload,
+            Direction::Download => &self.download,
+        }
+        .input
+        .read(cx)
+        .value()
+        .to_string()
     }
 
     /// A box holds text it hasn't applied yet (it has the focus: a blur applies it).
@@ -317,6 +338,39 @@ impl NetworkTab {
         }
     }
 
+    /// A press on a half of the spin button (`SpinButtonElement`): the box takes the focus (the
+    /// press is the input's), the value steps once, and again while the button is held.
+    fn spin_press(&mut self, direction: Direction, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.custom(direction).input.clone();
+        input.update(cx, |input, cx| input.focus(window, cx));
+        self.step(direction, up, cx);
+        self.spinning = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SPIN_INITIAL_DELAY).await;
+            loop {
+                if this.update(cx, |this, cx| this.step(direction, up, cx)).is_err() {
+                    return;
+                }
+                cx.background_executor().timer(SPIN_REPEAT).await;
+            }
+        }));
+        cx.notify();
+    }
+
+    /// The wheel over a box that has the focus steps it as Chromium's number input does (one step
+    /// per event, up for a wheel turned away; the pane doesn't scroll meanwhile). Over a box
+    /// without the focus the pane scrolls.
+    fn wheel(&mut self, direction: Direction, event: &gpui::ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.custom(direction).input.read(cx).focus_handle(cx).is_focused(window);
+        if !focused {
+            return;
+        }
+        let dy = event.delta.pixel_delta(gpui::px(16.)).y;
+        if dy != gpui::px(0.) {
+            self.step(direction, dy > gpui::px(0.), cx);
+        }
+        cx.stop_propagation();
+    }
+
     fn pick_folder(&mut self, cx: &mut Context<Self>) {
         let default = self.default_dir.clone();
         let picked = cx.prompt_for_paths(gpui::PathPromptOptions { files: false, directories: true, ..Default::default() });
@@ -329,7 +383,7 @@ impl NetworkTab {
         .detach();
     }
 
-    fn rate_row(&self, direction: Direction, cx: &mut Context<Self>) -> AnyElement {
+    fn rate_row(&self, direction: Direction, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let (label, description, bps, custom) = match direction {
             Direction::Upload => (
                 "Upload limit",
@@ -373,6 +427,68 @@ impl NetworkTab {
                 .on_click(cx.listener(move |this, _, _, cx| this.pick_preset(direction, mbps, cx)))
         }));
         let box_id = if direction == Direction::Upload { "rate-up-custom" } else { "rate-down-custom" };
+        let focused = custom.input.read(cx).focus_handle(cx).is_focused(window);
+        let group: SharedString = format!("{box_id}-hover").into();
+        // `::-webkit-inner-spin-button`: inside the box after the text, its width always taken,
+        // seen while the box is hovered or focused (`opacity`, as Chromium's style; never by
+        // switching it in and out of the layout).
+        let half = |up: bool, cx: &mut Context<Self>| {
+            let theme = cx.theme();
+            let color = theme.color_text_secondary;
+            div()
+                .id((box_id, if up { 1usize } else { 2usize }))
+                .relative()
+                .flex_1()
+                .w_full()
+                .rounded(theme.radius_sm)
+                .hover(|s| s.bg(theme.color_surface_hover))
+                .cursor_default()
+                .children(decibell_shell::probes::probe(format!("{box_id}-spin-{}", if up { "up" } else { "down" })))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.spin_press(direction, up, window, cx);
+                    }),
+                )
+                .child(
+                    gpui::canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let c = bounds.center();
+                            let (w, h) = (gpui::px(3.5), gpui::px(2.5));
+                            let mut path = gpui::PathBuilder::fill();
+                            if up {
+                                path.move_to(gpui::point(c.x - w, c.y + h));
+                                path.line_to(gpui::point(c.x, c.y - h));
+                                path.line_to(gpui::point(c.x + w, c.y + h));
+                            } else {
+                                path.move_to(gpui::point(c.x - w, c.y - h));
+                                path.line_to(gpui::point(c.x, c.y + h));
+                                path.line_to(gpui::point(c.x + w, c.y - h));
+                            }
+                            path.close();
+                            if let Ok(path) = path.build() {
+                                window.paint_path(path, color);
+                            }
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+        };
+        let spin = div()
+            .flex_none()
+            .ml_1()
+            .w(gpui::px(15.))
+            .h(gpui::px(18.))
+            .flex()
+            .flex_col()
+            .opacity(if focused { 1. } else { 0. })
+            .group_hover(group.clone(), |s| s.opacity(1.))
+            .child(half(true, cx))
+            .child(half(false, cx));
+        let theme = cx.theme();
         card(cx)
             .p_4()
             .child(div().mb_0p5().child(Label::new(label).size(13.).weight(500.).color(theme.color_text_primary)))
@@ -388,7 +504,9 @@ impl NetworkTab {
                     .child(
                         div()
                             .relative()
+                            .group(group)
                             .children(decibell_shell::probes::probe(box_id))
+                            .on_scroll(cx.listener(move |this, event: &gpui::ScrollEvent, window, cx| this.wheel(direction, event, window, cx)))
                             // `type="number"`: the arrows step the value (before the field's own
                             // caret moves see them).
                             .capture_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
@@ -402,7 +520,7 @@ impl NetworkTab {
                                 this.step(direction, up, cx);
                                 cx.stop_propagation();
                             }))
-                            .child(TextField::new(box_id).variant(TextFieldVariant::Compact).editor(&custom.input)),
+                            .child(TextField::new(box_id).variant(TextFieldVariant::Compact).editor(&custom.input).trailing(spin)),
                     )
                     .child(Label::new("MB/s").size(12.).color(theme.color_text_muted)),
             )
@@ -411,7 +529,7 @@ impl NetworkTab {
 }
 
 impl Render for NetworkTab {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.shown.clone();
         let theme = cx.theme();
         let shown_dir = if s.dir.is_empty() { self.default_dir.clone() } else { s.dir.clone() };
@@ -510,9 +628,29 @@ impl Render for NetworkTab {
             .gap_4()
             .child(downloads)
             .child(speed_intro)
-            .child(self.rate_row(Direction::Upload, cx))
-            .child(self.rate_row(Direction::Download, cx));
-        super::pane(TabId::Network, &self.scroll, &self.close).child(body)
+            .child(self.rate_row(Direction::Upload, window, cx))
+            .child(self.rate_row(Direction::Download, window, cx));
+        // A held spin button stops with its release, wherever the pointer is then.
+        let release = self.spinning.is_some().then(|| {
+            let entity = cx.entity();
+            gpui::canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    let entity = entity.clone();
+                    window.on_mouse_event(move |_: &gpui::MouseUpEvent, phase, _, cx| {
+                        if phase == gpui::DispatchPhase::Capture {
+                            entity.update(cx, |this, cx| {
+                                this.spinning = None;
+                                cx.notify();
+                            });
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_0()
+        });
+        super::pane(TabId::Network, &self.scroll, &self.close).child(body).children(release)
     }
 }
 

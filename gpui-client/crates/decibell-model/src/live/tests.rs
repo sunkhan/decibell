@@ -901,3 +901,26 @@ fn the_window_title(cx: &mut TestAppContext) {
     model.nav.update(cx, |n, cx| n.set_active_view(ActiveView::Server, cx));
     cx.read(|cx| assert_eq!(crate::live::window_title(&model, cx).as_ref(), "Daily Gaming — Decibell"));
 }
+
+/// Settings → Codecs: a switch the core refuses goes back to where it was, with the renderer's
+/// "Failed to update codec setting" toast (`CodecsTab.tsx`'s rollback). No core runs here, so
+/// the core's answer is a failure.
+#[gpui::test]
+fn a_refused_codec_switch_rolls_back_with_a_toast(cx: &mut TestAppContext) {
+    let model = signed_in(cx);
+    cx.update(|cx| model.live.voice.codecs.update(cx, |c, cx| c.set_toggles(true, true, cx)));
+    cx.update(|cx| crate::actions::voice::set_codec_toggles(false, true, cx));
+    let shown = cx.update(|cx| {
+        let c = model.live.voice.codecs.read(cx);
+        (c.use_av1, c.use_h265)
+    });
+    assert_eq!(shown, (false, true), "the switch moves at once");
+    cx.run_until_parked();
+    let (after, toast) = cx.update(|cx| {
+        let c = model.live.voice.codecs.read(cx);
+        let toast = model.toasts.read(cx).toasts().iter().any(|t| t.severity == Severity::Error && &*t.title == "Failed to update codec setting");
+        ((c.use_av1, c.use_h265), toast)
+    });
+    assert_eq!(after, (true, true), "refused: back to where it was");
+    assert!(toast, "the refusal's toast");
+}

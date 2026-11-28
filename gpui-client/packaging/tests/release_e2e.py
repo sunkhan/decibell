@@ -283,13 +283,29 @@ def updater_cases(binary, work, key, public):
           and landed.read_bytes() == payload, f"ranges {ranges}")
     gh.server.close()
 
-    # 6. A package manager's install: notify only, nothing downloaded.
+    # 6. A package manager's install: notify only, nothing downloaded; About's "Open release page"
+    #    (as its click calls it, through the control pipe) hands the feed's page to the browser
+    #    opener, which a development build with the pipe prints instead of opening.
     gh = FakeGitHub(key, "9.9.9", payload)
     profile, env = profile_env("notify-only", kind="tarball")
     env["DECIBELL_TEST_UPDATE_ORIGIN"] = gh.server.origin
-    lines, _ = run_app(binary, profile, env, lambda ls: any("Available" in l for l in ls))
-    s = states(lines)
+    control = work / "notify-only" / "control"
+    os.mkfifo(control)
+    env["DECIBELL_DEV_CONTROL"] = str(control)
+    page_asked = []
+
+    def open_page_when_available(ls):
+        if not page_asked and any("Available" in l for l in ls):
+            with open(control, "w") as fifo:
+                fifo.write("update-release-page\n")
+            page_asked.append(True)
+        return any(l.startswith("decibell: open-external ") for l in ls)
+
+    lines, _ = run_app(binary, profile, env, open_page_when_available)
+    s = [x for x in states(lines) if not x.startswith(("relaunch", "notice"))]
     check("updater: a tarball / package-manager install only says it is available", s[-1:] == ['Available { version: "9.9.9" }'] and gh.downloads == 0, " → ".join(s))
+    opened = [l[len("decibell: open-external "):] for l in lines if l.startswith("decibell: open-external ")]
+    check("updater: About's Open release page opens the feed's release page", opened == [f"https://github.com/{REPO}/releases/tag/native-v9.9.9"], f"{opened}")
     gh.server.close()
 
     # 7. Restart (the update chip, through the control pipe) on a start that was opened with an
@@ -313,6 +329,28 @@ def updater_cases(binary, work, key, public):
     lines, code = run_app(binary, profile, env, restart_when_ready, args=["decibell://invite/ABCD234567"])
     relaunch = [l for l in lines if l.startswith("decibell: update relaunch")]
     check("updater: Restart quits and starts this version again with --apply-update alone (no old link)",
+          sent and relaunch == ['decibell: update relaunch ["--apply-update"]'], relaunch[0] if relaunch else f"no relaunch (exit {code})")
+    gh.server.close()
+
+    # 7b. The same from About's "Restart" (`UpdateHooks::quit_and_install`, as its click calls it).
+    gh = FakeGitHub(key, "9.9.9", payload)
+    profile, env = profile_env("restart-about")
+    env["DECIBELL_TEST_UPDATE_ORIGIN"] = gh.server.origin
+    control = work / "restart-about" / "control"
+    os.mkfifo(control)
+    env["DECIBELL_DEV_CONTROL"] = str(control)
+    sent = []
+
+    def about_restart_when_ready(ls):
+        if not sent and any(l == 'decibell: update Downloaded { version: "9.9.9" }' for l in ls):
+            with open(control, "w") as fifo:
+                fifo.write("update-restart\n")
+            sent.append(True)
+        return any(l.startswith("decibell: update relaunch") for l in ls)
+
+    lines, code = run_app(binary, profile, env, about_restart_when_ready)
+    relaunch = [l for l in lines if l.startswith("decibell: update relaunch")]
+    check("updater: About's Restart quits and starts this version again with --apply-update",
           sent and relaunch == ['decibell: update relaunch ["--apply-update"]'], relaunch[0] if relaunch else f"no relaunch (exit {code})")
     gh.server.close()
 

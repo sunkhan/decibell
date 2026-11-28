@@ -136,6 +136,7 @@ impl Render for CodecsTab {
             theme.radius_md,
         )
         .disabled(refreshing)
+        .probe("codecs-refresh")
         .on_click(|_, _, cx| actions::voice::init_codec_caps(true, cx));
 
         let list = |title: &'static str, caps: &[CodecCap], labels: &HashMap<VideoCodec, SharedString>, skipped: &[SkippedDecoder], cx: &App| {
@@ -197,6 +198,7 @@ impl Render for CodecsTab {
                     use_av1 && has_av1,
                 )
                 .disabled(!has_av1)
+                .probe("codecs-av1")
                 .on_toggle(move |_, _, cx| actions::voice::set_codec_toggles(!use_av1, use_h265, cx)),
             )
             .child(
@@ -211,6 +213,7 @@ impl Render for CodecsTab {
                     use_h265 && has_h265,
                 )
                 .disabled(!has_h265)
+                .probe("codecs-h265")
                 .on_toggle(move |_, _, cx| actions::voice::set_codec_toggles(use_av1, !use_h265, cx)),
             )
             .child(
@@ -220,6 +223,7 @@ impl Render for CodecsTab {
                     "When you move to another voice channel while screen sharing, carry the stream into the new channel instead of ending it.",
                     take,
                 )
+                .probe("codecs-take-stream")
                 .on_toggle(move |_, _, cx| {
                     let settings = Model::global(cx).settings.clone();
                     settings.update(cx, |s, cx| s.change(|v| v.take_stream_on_channel_switch = !take, cx));

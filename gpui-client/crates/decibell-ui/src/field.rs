@@ -144,6 +144,7 @@ pub struct TextField {
     input: Option<AnyElement>,
     editor: Option<Entity<InputState>>,
     max_height: f32,
+    trailing: Option<AnyElement>,
 }
 
 /// The boxes the renderer draws around an `<input>`.
@@ -179,7 +180,15 @@ impl TextField {
             input: None,
             editor: None,
             max_height: 160.,
+            trailing: None,
         }
+    }
+
+    /// An element after the text, inside the box (a number input's spin button), which takes its
+    /// width from the text's.
+    pub fn trailing(mut self, trailing: impl IntoElement) -> Self {
+        self.trailing = Some(trailing.into_any_element());
+        self
     }
 
     pub fn variant(mut self, variant: TextFieldVariant) -> Self {
@@ -395,5 +404,6 @@ impl RenderOnce for TextField {
                 )
             })
             .child(div().flex_1().min_w_0().child(content))
+            .children(self.trailing)
     }
 }
