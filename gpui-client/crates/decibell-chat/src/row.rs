@@ -710,6 +710,15 @@ impl RowLayout {
     }
 
     /// The quoted line's box from the row's top, when it quotes a message that is still there.
+    /// The quoted line's box whatever it holds (a deleted parent's "Original message was
+    /// deleted" too), and whether it names the parent: for pointer-driven tests.
+    pub fn quoted_line(&self) -> Option<([f32; 4], bool)> {
+        let reply = self.reply.as_ref()?;
+        let end = reply.snippet.as_ref().map_or(reply.snippet_x, |snippet| reply.snippet_x + snippet.width());
+        let line_height = self.header_y - ROW_PAD_TOP - REPLY_MARGIN_BOTTOM;
+        Some(([self.content_x, self.bubble_y + ROW_PAD_TOP, end, line_height], reply.name.is_some()))
+    }
+
     pub fn reply_line_bounds(&self) -> Option<[f32; 4]> {
         let reply = self.reply.as_ref()?;
         reply.name.as_ref()?;

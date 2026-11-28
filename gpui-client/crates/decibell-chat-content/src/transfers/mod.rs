@@ -169,7 +169,29 @@ fn toast_error(title: &'static str, body: String, cx: &mut App) {
 }
 
 /// "Open" (`downloads:open`): only a finished download whose file still exists.
+/// Self-tests: what Open and Show in folder asked for, kept instead of handed to the desktop.
+#[cfg(feature = "fixtures")]
+#[derive(Clone, Default)]
+pub(crate) struct DesktopSink(pub std::rc::Rc<std::cell::RefCell<Vec<(&'static str, String)>>>);
+
+#[cfg(feature = "fixtures")]
+impl gpui::Global for DesktopSink {}
+
+/// Whether a self-test's sink took the request.
+fn sunk(what: &'static str, id: &str, cx: &App) -> bool {
+    #[cfg(feature = "fixtures")]
+    if let Some(sink) = cx.try_global::<DesktopSink>() {
+        sink.0.borrow_mut().push((what, id.to_string()));
+        return true;
+    }
+    let _ = (what, id, cx);
+    false
+}
+
 pub(crate) fn open_download(id: &str, cx: &mut App) {
+    if sunk("open", id, cx) {
+        return;
+    }
     let Some(manager) = manager(cx) else { return };
     match manager.open_path(id) {
         Ok(path) => cx.open_with_system(&path),
@@ -179,6 +201,9 @@ pub(crate) fn open_download(id: &str, cx: &mut App) {
 
 /// "Show in folder": the file, else its `.part`, else the folder it was going to.
 pub(crate) fn show_in_folder(id: &str, cx: &mut App) {
+    if sunk("reveal", id, cx) {
+        return;
+    }
     let Some(manager) = manager(cx) else { return };
     match manager.reveal_path(id) {
         Some(RevealTarget::Item(path)) => cx.reveal_path(&path),

@@ -21,6 +21,11 @@ Message steps (the open community):
   history <channel> [before [<id>] | around <id> | newer]
                                   show the channel and load a page; waits for the reply
   send <channel> <text>           send (paced); `send-burst <channel> <n> <text>` sends n
+  fetch-file <channel> <text> <path>
+                                  the first file of the loaded message whose text is <text>,
+                                  fetched (opened with its key when sealed) into <path>
+  send-reply <channel> <parent text> <text>
+                                  reply to the newest loaded message whose text is <parent text>
   edit <channel> <id|last> <text> edit one of our messages (`last`: the newest one)
   delete <channel> <id|last|mine|prefix:<text>>
                                   delete our message(s): an id, the newest, every loaded one,
@@ -53,6 +58,11 @@ Message steps (the open community):
 pub enum ChatStep {
     History { channel: String, mode: HistoryMode },
     Send { channel: String, text: String, count: u32 },
+    /// The first file of the loaded message whose text is `text`, fetched (decrypted when
+    /// sealed) into `path`.
+    FetchFile { channel: String, text: String, path: String },
+    /// A reply to the loaded message whose text is `parent`.
+    SendReply { channel: String, parent: String, text: String },
     Edit { channel: String, target: String, text: String },
     Delete { channel: String, target: String },
     DmOpen(String),
@@ -90,7 +100,7 @@ pub enum ChatWait {
 pub fn is_step(cmd: &str) -> bool {
     matches!(
         cmd,
-        "history" | "send" | "send-burst" | "edit" | "delete" | "dm-open" | "dm-send" | "dm-delete" | "dm-read" | "dm-privacy" | "search"
+        "history" | "send" | "send-reply" | "fetch-file" | "send-burst" | "edit" | "delete" | "dm-open" | "dm-send" | "dm-delete" | "dm-read" | "dm-privacy" | "search"
     ) || cmd.starts_with("wait-") && cmd != "wait-file"
 }
 
@@ -123,6 +133,8 @@ pub fn parse(cmd: &str, it: &mut std::vec::IntoIter<String>) -> Result<ChatStep,
             ChatStep::History { channel, mode }
         }
         "send" => ChatStep::Send { channel: next("channel", it)?, text: next("text", it)?, count: 1 },
+        "fetch-file" => ChatStep::FetchFile { channel: next("channel", it)?, text: next("text", it)?, path: next("path", it)? },
+        "send-reply" => ChatStep::SendReply { channel: next("channel", it)?, parent: next("parent text", it)?, text: next("text", it)? },
         "send-burst" => {
             let channel = next("channel", it)?;
             let count = next("count", it)?.parse().map_err(|_| "send-burst: count")?;
@@ -294,6 +306,40 @@ pub async fn run(step: &ChatStep, model: &Model, timeout: Duration, cx: &mut Asy
                     SendOutcome::Sent { nonce } => crate::say(format!("SENT {channel} {nonce} {text}")),
                     other => crate::say(format!("NOT-SENT {channel} {other:?}")),
                 }
+            }
+        }
+        ChatStep::FetchFile { channel, text, path } => {
+            let (server, id) = cx.update(|cx| open_channel(model, channel, cx))?;
+            let file = cx.update(|cx| {
+                let s = slice(model, server, &id, cx).ok_or("channel not loaded")?;
+                let m = s.read(cx).rows().iter().rev().find(|m| m.id > 0 && *m.content == **text).cloned().ok_or(format!("no loaded message {text:?}"))?;
+                m.attachments.first().map(|a| a.id).ok_or(format!("{text:?} has no file"))
+            })?;
+            let (tx, rx) = futures::channel::oneshot::channel();
+            let wire = server.wire();
+            decibell_model::chat::composer::CoreAttachmentService::with_attachments(move |svc| {
+                tokio::spawn(async move {
+                    let _ = tx.send(svc.fetch_all(&wire, file, None).await.map_err(|e| e.to_string()));
+                });
+            });
+            let timer = Box::pin(cx.background_executor().timer(timeout));
+            let bytes = match futures::future::select(rx, timer).await {
+                futures::future::Either::Left((Ok(result), _)) => result.map_err(|e| format!("fetch-file {file}: {e}"))?,
+                futures::future::Either::Left((Err(_), _)) => return Err(format!("fetch-file {file}: the fetch went away")),
+                futures::future::Either::Right(_) => return Err(format!("fetch-file {file}: nothing in {timeout:?}")),
+            };
+            std::fs::write(path, &bytes).map_err(|e| format!("fetch-file: writing {path}: {e}"))?;
+            crate::say(format!("FETCHED {channel} {file} {} bytes", bytes.len()));
+        }
+        ChatStep::SendReply { channel, parent, text } => {
+            let (server, id) = cx.update(|cx| open_channel(model, channel, cx))?;
+            let parent_id = cx.update(|cx| {
+                let s = slice(model, server, &id, cx).ok_or("channel not loaded")?;
+                s.read(cx).rows().iter().rev().find(|m| m.id > 0 && *m.content == **parent).map(|m| m.id).ok_or(format!("no loaded message {parent:?}"))
+            })?;
+            match cx.update(|cx| chat_actions::send_message(server, id.clone(), text, parent_id, cx)) {
+                SendOutcome::Sent { nonce } => crate::say(format!("SENT {channel} {nonce} {text}")),
+                other => crate::say(format!("NOT-SENT {channel} {other:?}")),
             }
         }
         ChatStep::Edit { channel, target, text } => {

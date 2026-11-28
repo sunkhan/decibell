@@ -445,6 +445,21 @@ impl MessageList {
         &self.focus
     }
 
+    /// The message the composer is replying to (its row shows the rail).
+    pub fn reply_target(&self) -> Option<i64> {
+        self.reply_target
+    }
+
+    /// The window position of the middle of row `id`'s quoted line's text, whatever it holds,
+    /// and whether it names the parent (a deleted parent's line doesn't): for pointer-driven
+    /// tests.
+    pub fn quoted_line_point(&self, id: i64) -> Option<(Point<Pixels>, bool)> {
+        let index = self.core.index_of_id(id)?;
+        let ([x, y, w, h], named) = self.core.entries[index].layout.as_ref()?.quoted_line()?;
+        let row_y = self.row_screen_y(id)?;
+        Some((point(self.bounds.left() + px(x + w * 0.75), self.bounds.top() + px(row_y + y + h / 2.)), named))
+    }
+
     /// The composer is replying to this message (its row shows the rail).
     pub fn set_reply_target(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
         if self.reply_target != id {

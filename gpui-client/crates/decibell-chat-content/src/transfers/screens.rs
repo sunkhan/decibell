@@ -18,7 +18,7 @@ use super::FixedNow;
 use crate::pictures::{Fetcher, Pictures, Source};
 
 /// 2026-11-26 18:00 UTC.
-const NOW_MS: i64 = 1_795_716_000_000;
+pub(crate) const NOW_MS: i64 = 1_795_716_000_000;
 const MIB: u64 = 1024 * 1024;
 
 /// No picture exists: previews show their kind glyph, as the capture pages' `<img>`s fail.
@@ -126,6 +126,13 @@ fn build(tab: TransfersTab, cx: &mut App) -> gpui::AnyView {
     if cx.has_global::<decibell_ui::AssumeClientDecorations>() {
         cx.set_reduce_motion(true);
     }
+    seed(tab, cx);
+    cx.new(decibell_shell::Shell::new).into()
+}
+
+/// The fixture state behind the screens (also the self-test's): the signed-in shell, every
+/// download and upload state, the panel open on `tab`.
+pub(crate) fn seed(tab: TransfersTab, cx: &mut App) -> decibell_model::Model {
     let model = shell::apply(Scene::Server, cx);
     if Pictures::global(cx).is_none() {
         crate::install(Rc::new(NoPictures), true, cx);
@@ -150,7 +157,7 @@ fn build(tab: TransfersTab, cx: &mut App) -> gpui::AnyView {
         t.sync_uploads(&list, names, cx);
         t.open_panel(Some(tab), cx);
     });
-    cx.new(decibell_shell::Shell::new).into()
+    model
 }
 
 pub fn screens() -> Vec<Screen> {

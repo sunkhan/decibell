@@ -494,6 +494,7 @@ impl RenderOnce for ConfirmModal {
                 })
                 .disabled(self.confirm_disabled)
                 .loading(self.busy)
+                .map(|button| if decibell_harness::probes::enabled() { button.probe(format!("{id}-confirm")) } else { button })
                 .on_click(move |event, window, cx| {
                     if open && confirmable && let Some(handler) = &on_confirm {
                         handler(event, window, cx);
@@ -504,6 +505,7 @@ impl RenderOnce for ConfirmModal {
             let on_cancel = on_cancel.clone();
             Button::new((id.clone(), "cancel"), self.cancel_label.clone())
                 .variant(ButtonVariant::Secondary)
+                .map(|button| if decibell_harness::probes::enabled() { button.probe(format!("{id}-cancel")) } else { button })
                 .on_click(move |event, window, cx| {
                     if open && let Some(handler) = &on_cancel {
                         handler(event, window, cx);

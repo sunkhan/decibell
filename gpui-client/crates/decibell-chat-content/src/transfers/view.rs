@@ -539,7 +539,10 @@ impl TransfersButton {
                 right = right.child(
                     div()
                         .id("transfers-clear")
+                        .relative()
                         .cursor_pointer()
+                        // First: an absolute child without offsets sits where it would flow.
+                        .children(decibell_shell::probes::probe("transfers-clear"))
                         .child(footer_text("Clear", secondary, cx))
                         .on_click(cx.listener(move |_, _, _, cx| {
                             let Some(model) = Self::model(cx) else { return };

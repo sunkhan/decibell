@@ -322,10 +322,13 @@ fn menu_row(
     let disabled = item.disabled;
     let keep_open = item.keep_open;
     let on_click = item.on_click.clone();
+    // Where the row is, for the self-tests (`menu-item:<label>`; nothing unless probes are on).
+    let probe = decibell_harness::probes::enabled().then(|| decibell_harness::probes::probe(format!("menu-item:{}", item.label))).flatten();
 
     div()
         .id(id)
         .track_focus(&focus)
+        .when_some(probe, |this, probe| this.relative().child(probe))
         .flex()
         .w_full()
         .items_center()

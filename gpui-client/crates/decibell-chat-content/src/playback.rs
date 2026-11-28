@@ -644,6 +644,11 @@ impl Playback {
 
     /// Whether the video's controls are wanted (`controlsVisible`), and how opaque they were
     /// drawn last: 1 shown, 0 gone, in between while they fade (self-tests).
+    /// The volumes a player starts with: (video, video muted, audio, audio muted) (self-tests).
+    pub fn volumes(&self) -> (f64, bool, f64, bool) {
+        self.volumes
+    }
+
     pub fn controls(&self) -> (bool, f32) {
         (self.video.is_some() && self.controls_visible(), self.controls_drawn.get())
     }
@@ -930,6 +935,7 @@ fn icon_button(id: &'static str, icon: IconName, title: &'static str, on_click: 
         .tooltip(title_tooltip(title))
         // `text-white/80`: the renderer's own literal on the black scrim.
         .child(Icon::new(icon).size(px(16.)).color(gpui::Hsla { a: 0.8, ..white }))
+        .when(decibell_harness::probes::enabled(), |button| button.relative().children(crate::player::probe(id)))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
@@ -978,6 +984,7 @@ fn bar(ratio: f32, group: &'static str, cx: &App) -> gpui::Div {
         .child(div().absolute().left_0().right_0().h(px(4.)).rounded_full().bg(gpui::Hsla { a: 0.15, ..white }))
         .child(div().absolute().left_0().h(px(4.)).w(gpui::relative(ratio.clamp(0., 1.))).rounded_full().bg(theme.color_accent))
         .child(thumb(ratio, 12., gpui::black(), true, group, cx))
+        .children(crate::player::probe(group))
 }
 
 /// What the video card's surface draws while its attachment is the playing one: the picture

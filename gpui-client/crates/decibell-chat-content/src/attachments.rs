@@ -662,6 +662,7 @@ impl AttachmentSlot {
                     .color(color)
                     .group_hover(group.clone(), hover_color),
             )
+            .when(decibell_harness::probes::enabled(), |d| d.children(crate::player::probe(format!("download-{first}"))))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, _, cx| {
                 // One at a time: with "ask where to save" on, each opens its own dialog.
