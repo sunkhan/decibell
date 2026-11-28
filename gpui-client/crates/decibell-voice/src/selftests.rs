@@ -70,6 +70,7 @@ const TESTS: &[(&str, &str)] = &[
     ("voice-audio-tab", "Settings → Audio: dragging the sensitivity bar sets the threshold under the pointer, live during the drag; push to talk without a key shows the \"No push to talk key\" hint; in a DM call with perf4 the tab's meter follows the call's input (a sound played on the test sink, heard through its monitor)"),
     ("voice-bitrate", "in Squad: an admin (alice, headless) changes Squad's bitrate to 96 kbps and the running encoder is retuned to 96 000 bps (the core's log, read by the parent); then put back"),
     ("voice-hotkey-actions", "the press actions as the core reports a bound hotkey: Leave takes us out of Lounge with the Disconnect sound; with perf4 calling, Answer connects the call; perf4 calling again, Decline ends it on both sides"),
+    ("voice-user-gain", "perf4 in Lounge: the user menu's Mute saves the local mute and the engine gets gain 0 for perf4 (the core's log, read by the parent); perf4 leaving and rejoining gets it again (replayed on the roster change); Unmute gives gain 1"),
     ("voice-golive-software", "DECIBELL_ENCODER=software (no hardware encoder): Go Live with Auto reaches SVT-AV1 through the real capture path (a fake ScreenCast portal on a private bus handing over a test-pattern PipeWire node, never the desktop); the greyed preset moves to an encodable one; a refused picker's error is gone on reopen; the peer sees an AV1 stream announced unlocked; our preview decodes it and mutes the stream gain, which comes back when the preview goes; the desktop ending the capture ends the stream; the dialog closes when the session ends"),
     ("call-out", "perf3 calls perf4 from the DM header: Calling…, Ringing…, answered (P2P over loopback, on the test sink), hung up; perf4 already in a call: Busy"),
     ("call-timeout", "an unanswered call: after 45 s the caller ends it (No answer) and the callee sees a missed call"),
@@ -105,6 +106,16 @@ pub fn selftests() -> Vec<SelfTest> {
         SelfTest { name: "call-voice-exclusive", about: about("call-voice-exclusive"), run: |cx| Box::pin(parent(cx, "call-voice-exclusive")) },
         SelfTest { name: "call-share", about: about("call-share"), run: |cx| Box::pin(parent(cx, "call-share")) },
         SelfTest { name: "voice-focus-view", about: about("voice-focus-view"), run: |cx| Box::pin(parent(cx, "voice-focus-view")) },
+        SelfTest {
+            name: "voice-user-gain",
+            about: about("voice-user-gain"),
+            run: |cx| {
+                Box::pin(parent_env_log(cx, "voice-user-gain", ACCOUNT, vec![("DECIBELL_LOG".into(), "info".into())], |lines| {
+                    in_log_stretches(lines, USER_GAIN_LOG)?;
+                    Ok("the engine's log: perf4's gain 0 on the local mute, 0 again on its rejoin, 1 on unmute".into())
+                }))
+            },
+        },
         SelfTest { name: "voice-hotkey-actions", about: about("voice-hotkey-actions"), run: |cx| Box::pin(parent(cx, "voice-hotkey-actions")) },
         SelfTest {
             name: "voice-bitrate",
@@ -353,6 +364,7 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "call-voice-exclusive", about: "(in the app) a call and a voice channel", run: |cx| Box::pin(calls_flows::check_voice_exclusive(cx)) },
         SelfTest { name: "call-share", about: "(in the app) a screen share in a call", run: |cx| Box::pin(calls_flows::check_share(cx)) },
         SelfTest { name: "voice-focus-view", about: "(in the app) the focused stream's overlays and fullscreen", run: |cx| Box::pin(check_focus_view(cx)) },
+        SelfTest { name: "voice-user-gain", about: "(in the app) a local mute reaching the engine", run: |cx| Box::pin(check_user_gain(cx)) },
         SelfTest { name: "voice-hotkey-actions", about: "(in the app) leave / answer / decline by hotkey", run: |cx| Box::pin(check_hotkey_actions(cx)) },
         SelfTest { name: "voice-bitrate", about: "(in the app) a live bitrate retune", run: |cx| Box::pin(check_bitrate(cx)) },
         SelfTest { name: "voice-audio-tab", about: "(in the app) Settings → Audio's sensitivity, hint and meter in a call", run: |cx| Box::pin(check_audio_tab(cx)) },
@@ -1614,18 +1626,25 @@ const PROCESSING_LOG: &[(&str, &[&str])] = &[
 ];
 
 fn processing_in_log(lines: &[String]) -> Result<String> {
-    let marks: Vec<usize> = PROCESSING_LOG
+    in_log_stretches(lines, PROCESSING_LOG)?;
+    Ok("the engine's log: AEC off, NS 1, AGC off at the channel's start; NS 3 on the change; AEC off, NS 3, AGC off at the call's start".into())
+}
+
+/// Every line of each stretch's list appears (as a substring) between its mark and the next
+/// stretch's mark (the first stretch starts at the log's start when its mark is empty).
+fn in_log_stretches(lines: &[String], spec: &[(&str, &[&str])]) -> Result<()> {
+    let marks: Vec<usize> = spec
         .iter()
         .map(|(mark, _)| if mark.is_empty() { Some(0) } else { lines.iter().position(|l| l.contains(mark)) })
         .collect::<Option<Vec<_>>>()
         .context("the child's log lacks a selftest-mark line")?;
-    for (i, (mark, wanted)) in PROCESSING_LOG.iter().enumerate() {
+    for (i, (mark, wanted)) in spec.iter().enumerate() {
         let stretch = &lines[marks[i]..marks.get(i + 1).copied().unwrap_or(lines.len())];
         for want in *wanted {
             ensure!(stretch.iter().any(|l| l.contains(want)), "the child's log has no {want:?} after {:?}", if mark.is_empty() { "the start" } else { mark });
         }
     }
-    Ok("the engine's log: AEC off, NS 1, AGC off at the channel's start; NS 3 on the change; AEC off, NS 3, AGC off at the call's start".into())
+    Ok(())
 }
 
 async fn check_processing(cx: TestCx) -> Result<()> {
@@ -1855,6 +1874,64 @@ async fn check_hotkey_actions(cx: TestCx) -> Result<()> {
     wait_for(&cx, Duration::from_secs(10), "Decline by hotkey", move |cx| status(cx) == CallStatus::Idle).await?;
     peer.wait_line(&cx, "MARK declined", Duration::from_secs(15)).await?;
     cx.log("Decline by hotkey: idle here, and perf4's outgoing call ended");
+    Ok(())
+}
+
+// ── voice-user-gain ─────────────────────────────────────────────────────────────────────
+
+const USER_GAIN_LOG: &[(&str, &[&str])] = &[
+    ("selftest-mark: local mute", &["[pipeline] SetUserVolume:", "gain=0.000"]),
+    ("selftest-mark: rejoined", &["gain=0.000"]),
+    ("selftest-mark: unmuted", &["gain=1.000"]),
+];
+
+async fn check_user_gain(cx: TestCx) -> Result<()> {
+    use decibell_model::live::voice::gain::locally_muted;
+    ready(&cx).await?;
+    join(&cx, LOUNGE).await?;
+    let peer_uid = account_uid(PEER)?;
+    let peer = Peer::start(&steps(&[
+        "voice-join", "Lounge", "wait", "mls", "ready", "print", "joined", "wait-file", "@cue:leave", "voice-leave", "print", "left",
+        "wait-file", "@cue:rejoin", "voice-join", "Lounge", "wait", "mls", "ready", "print", "rejoined", "wait-file", "@cue:quit",
+        "voice-leave", "logout",
+    ]))?;
+    peer.wait_line(&cx, "MARK joined", Duration::from_secs(60)).await?;
+    wait_for(&cx, Duration::from_secs(10), "perf4 in Lounge", move |cx| in_channel(cx, LOUNGE, peer_uid)).await?;
+    let muted = move |cx: &mut App| locally_muted(model(cx).settings.read(cx).get(), peer_uid);
+    let menu_mute = || {
+        let cx = cx.clone();
+        async move {
+            cx.update(|_, cx| decibell_harness::focus::hold_window_focus(Some(true), cx))?;
+            wait_for(&cx, Duration::from_secs(5), "no menu open", |cx| model(cx).overlays.read(cx).context_menu.is_none()).await?;
+            cx.update(move |_, cx| decibell_common::open_user_menu(peer_uid, point(gpui::px(700.), gpui::px(200.)), Some(daily_gaming()), cx))?;
+            wait_for(&cx, Duration::from_secs(5), "the user menu", |cx| model(cx).overlays.read(cx).context_menu.is_some()).await?;
+            settle_drawn(&cx).await?;
+            let clicked = click_probe(&cx, "user-menu:user-menu-mute").await;
+            cx.update(|_, cx| decibell_harness::focus::hold_window_focus(None, cx))?;
+            clicked
+        }
+    };
+    log::warn!("selftest-mark: local mute");
+    menu_mute().await?;
+    wait_for(&cx, Duration::from_secs(5), "the local mute saved", move |cx| muted(cx)).await?;
+    cx.log("the user menu's Mute: perf4 muted for us (saved)");
+    cx.sleep(Duration::from_secs(1)).await;
+    peer.cue("leave")?;
+    peer.wait_line(&cx, "MARK left", Duration::from_secs(15)).await?;
+    wait_for(&cx, Duration::from_secs(10), "perf4 gone", move |cx| !in_channel(cx, LOUNGE, peer_uid)).await?;
+    log::warn!("selftest-mark: rejoined");
+    peer.cue("rejoin")?;
+    peer.wait_line(&cx, "MARK rejoined", Duration::from_secs(60)).await?;
+    wait_for(&cx, Duration::from_secs(10), "perf4 back", move |cx| in_channel(cx, LOUNGE, peer_uid)).await?;
+    cx.sleep(Duration::from_secs(2)).await;
+    ensure!(cx.update(move |_, cx| muted(cx))?, "the local mute didn't outlive perf4's rejoin");
+    log::warn!("selftest-mark: unmuted");
+    menu_mute().await?;
+    wait_for(&cx, Duration::from_secs(5), "the local mute lifted", move |cx| !muted(cx)).await?;
+    cx.sleep(Duration::from_secs(1)).await;
+    cx.log("perf4 rejoined still muted for us; the menu's Unmute lifted it");
+    peer.cue("quit")?;
+    leave(&cx).await?;
     Ok(())
 }
 
