@@ -1977,10 +1977,9 @@ async fn wait_streams(cx: &TestCx, what: &str, sinks: &[&str], sources: &[&str])
 }
 
 /// Opens a user-panel button's device menu (a right click): it lists `device` (none: any device;
-/// a sink's monitor isn't listed as an input, as in the renderer's `enumerateDevices`); closed again by
-/// a press outside it. (Its rows' clicks aren't driven here: their probes lie where the menu is
-/// laid out before it is placed: `docs/wip-r2-voice.md`.)
-async fn open_device_menu(cx: &TestCx, button: &str, device: Option<&str>) -> Result<()> {
+/// a sink's monitor isn't listed as an input, as in the renderer's `enumerateDevices`), sits whole
+/// in the window above the button; then a click on `pick`'s row picks it (none: closed again).
+async fn open_device_menu(cx: &TestCx, button: &str, device: Option<&str>, pick: Option<&str>) -> Result<()> {
     cx.update(|_, cx| decibell_harness::focus::hold_window_focus(Some(true), cx))?;
     let opened = async {
         wait_for(cx, Duration::from_secs(5), "no popover open", |cx| crate::state::VoiceUi::global(cx).read(cx).popover.is_none()).await?;
@@ -2001,8 +2000,32 @@ async fn open_device_menu(cx: &TestCx, button: &str, device: Option<&str>) -> Re
             }
         })
         .await?;
-        cx.update(|_, cx| crate::state::VoiceUi::global(cx).update(cx, |u, cx| u.close_popover(cx)))?;
-        wait_for(cx, Duration::from_secs(5), "the device menu to close", |cx| crate::state::VoiceUi::global(cx).read(cx).popover.is_none()).await?;
+        settle_drawn(cx).await?;
+        let card = wait_probe(cx, "device-menu").await?;
+        let window = cx.update(|window, _| window.viewport_size())?;
+        ensure!(
+            card.top() >= gpui::px(0.) && card.bottom() <= window.height && card.bottom() <= at.top(),
+            "the device menu at {card:?} isn't whole in the {window:?} window above {button} at {at:?}"
+        );
+        match pick {
+            Some(name) => {
+                let row = wait_probe(cx, &format!("device-{name}")).await?;
+                ensure!(row.top() >= card.top() && row.bottom() <= card.bottom(), "{name}'s row at {row:?} is outside the menu at {card:?}");
+                cx.click(row.center())?;
+                park_pointer(cx)?;
+                wait_for(cx, Duration::from_secs(5), "the device menu to close", |cx| crate::state::VoiceUi::global(cx).read(cx).popover.is_none()).await?;
+                let picked = name.to_string();
+                wait_for(cx, Duration::from_secs(5), "the pick saved", move |cx| {
+                    let s = model(cx).settings.read(cx).get();
+                    s.output_device.as_deref() == Some(&*picked) || s.input_device.as_deref() == Some(&*picked)
+                })
+                .await?;
+            }
+            None => {
+                cx.update(|_, cx| crate::state::VoiceUi::global(cx).update(cx, |u, cx| u.close_popover(cx)))?;
+                wait_for(cx, Duration::from_secs(5), "the device menu to close", |cx| crate::state::VoiceUi::global(cx).read(cx).popover.is_none()).await?;
+            }
+        }
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -2022,15 +2045,13 @@ async fn check_devices(cx: TestCx) -> Result<()> {
     cx.log(format_args!("in Lounge: output on {first}, input from its monitor"));
     // Each menu lists the devices again as it opens (it watches the lists while open).
     // The buttons' device menus open on a right click and list the devices (the new sink too).
-    open_device_menu(&cx, "user-panel-deafen", Some(&second)).await?;
-    open_device_menu(&cx, "user-panel-mute", None).await?;
-    cx.log(format_args!("right click on Deafen / Mute: the output device menu (listing {second}) / the input device menu"));
-    // A device picked in the session (what the menus' rows and Settings → Audio's pickers call)
-    // moves the engine there at once.
-    let out = second.clone();
-    cx.update(move |_, cx| actions::voice::set_output_device(Some(out), cx))?;
+    open_device_menu(&cx, "user-panel-mute", None, None).await?;
+    cx.log("right click on Mute: the input device menu, whole above the button");
+    // The deafen button's menu: a click on the new sink's row moves the session's output there.
+    open_device_menu(&cx, "user-panel-deafen", Some(&second), Some(&second)).await?;
     wait_streams(&cx, "after picking the output", &[&second], &[&first_mon]).await?;
-    cx.log(format_args!("output picked in the session: the voice output moved to {second}"));
+    cx.log(format_args!("right click on Deafen, then {second}'s row: the voice output moved there"));
+    // The input (a sink's monitor isn't listed: picked as Settings → Audio's picker would).
     let input = second_mon.clone();
     cx.update(move |_, cx| actions::voice::set_input_device(Some(input), cx))?;
     wait_streams(&cx, "after picking the input", &[&second], &[&second_mon]).await?;

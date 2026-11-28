@@ -400,7 +400,17 @@ impl Render for PanelPopovers {
             Some(PanelPopover::StreamAudio(anchor)) if live => Some(stream_audio_popover(anchor, window, cx).into_any_element()),
             Some(PanelPopover::StreamAudio(_)) => None,
         };
-        div().children(body).when(popover.is_some(), |this| this.child(escape_closes()))
+        // The window is the floating cards' containing box: an absolute `Placed` inside a box of
+        // no height had none to lay out in, so the device list (a scroll box, which may shrink to
+        // nothing) collapsed while the card was placed, and the card was placed as if it were its
+        // header alone: its rows then ran from the button down past the window's bottom.
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .children(body)
+            .when(popover.is_some(), |this| this.child(escape_closes()))
     }
 }
 
@@ -638,6 +648,8 @@ fn floating(id: &'static str, anchor: gpui::Point<Pixels>, prefer: Side, content
         .bg(theme.color_bg_secondary)
         .shadow(theme.shadow_modal.clone())
         .on_mouse_down_out(|_, _, cx| close_popover(cx))
+        .relative()
+        .children(decibell_shell::probes::probe(id))
         .child(content);
     decibell_ui::layer(4, Placed::new(Placement::Menu { anchor, prefer }).child(card))
 }
