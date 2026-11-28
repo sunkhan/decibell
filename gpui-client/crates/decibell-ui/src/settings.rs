@@ -484,6 +484,11 @@ fn nav_item(item: NavItem, rail: bool, window: &mut Window, cx: &mut App) -> Any
     let on_click = item.on_click.clone();
     let tooltip_shown = rail && (*hover.state.read(cx) || focus_visible);
     let anchor = *bounds.read(cx);
+    // The self-tests read which rail label shows (none in the full sidebar).
+    if let Some(key) = item.probe.as_ref().filter(|_| decibell_harness::probes::enabled()) {
+        let shown = if tooltip_shown { label.clone() } else { SharedString::default() };
+        decibell_harness::probes::text(format!("rail-label:{key}"), &shown);
+    }
 
     div()
         .id(item.id.clone())

@@ -117,8 +117,13 @@ pub fn selftests() -> Vec<SelfTest> {
         },
         SelfTest {
             name: "server-settings-narrow",
-            about: "Server and Channel Settings below 1024 px fold the sidebar into the rail; above, the full sidebar",
+            about: "Server Settings, user Settings and Channel Settings below 1024 px fold the sidebar into the 64 px rail, whose icons show their name on hover and on keyboard focus; above, the full sidebar",
             run: |cx| Box::pin(settings_narrow(cx)),
+        },
+        SelfTest {
+            name: "server-settings-leave-shake",
+            about: "Server Settings with an unsaved Overview edit: Esc, a press on the backdrop, the ✕ and another tab each shake the save bar and keep the window (and the tab); undone, Esc closes",
+            run: |cx| Box::pin(settings_leave_shake(cx)),
         },
         SelfTest {
             name: "members-nickname",
@@ -1583,6 +1588,11 @@ async fn pane_left(cx: &TestCx, visible: (f32, f32)) -> Result<(f32, f32)> {
 }
 
 async fn settings_narrow(cx: TestCx) -> Result<()> {
+    // The windows this test opens carry the probes (where each nav item is, which rail label shows).
+    decibell_harness::probes::enable_for_selftest();
+    for (visible, rail) in [((900., 700.), true), ((1280., 800.), false)] {
+        user_and_channel_settings(&cx, visible, rail).await?;
+    }
     let (left, width) = pane_left(&cx, (900., 700.)).await?;
     cx.log(format_args!("900 px wide: the pane starts {left} px in, {width} px wide"));
     ensure!(left < 140., "below 1024 px the sidebar should be the 64 px rail (pane at {left})");
@@ -1722,4 +1732,109 @@ async fn picture_editor(cx: TestCx) -> Result<()> {
     )
     .await?;
     Ok(())
+}
+
+/// User Settings and Channel Settings at `visible`: the rail (nav items narrower than its 64 px)
+/// or the full sidebar; on the rail, a hovered icon and a keyboard-focused one show their name.
+async fn user_and_channel_settings(cx: &TestCx, visible: (f32, f32), rail: bool) -> Result<()> {
+    use decibell_harness::probes;
+    let test = open_fixture_window(cx, visible)?;
+    let result = async {
+        let wide = move |key: &str| probes::bounds(key).map(|b| f32::from(b.size.width));
+        let fits = move |w: f32| if rail { w < 64. } else { w > 150. };
+        // User Settings.
+        test.update(|_, cx| model(cx).overlays.update(cx, |o, cx| o.open_modal(modal::SETTINGS, cx)))?;
+        wait_for(&test, Duration::from_secs(5), "user Settings' nav", move |_| wide("settings-tab:privacy").is_some_and(fits)).await?;
+        test.settle_drawn().await?;
+        test.log(format_args!("{} px wide: user Settings' Privacy item is {:.0} px wide", visible.0, wide("settings-tab:privacy").unwrap_or(0.)));
+        if rail {
+            let label = |key: &str| probes::text_of(&format!("rail-label:{key}")).map(|t| t.to_string()).unwrap_or_default();
+            let item = probes::bounds("settings-tab:privacy").context("the Privacy item")?;
+            test.mouse_move(item.center())?;
+            wait_for(&test, Duration::from_secs(3), "Privacy's rail label on hover", move |_| label("settings-tab:privacy") == "Privacy").await?;
+            let corner = test.update(|w, cx| decibell_ui::visible_window_bounds(w, cx).origin)?;
+            test.mouse_move(gpui::point(corner.x + px(2.), corner.y + px(2.)))?;
+            wait_for(&test, Duration::from_secs(3), "the label to go with the pointer", move |_| label("settings-tab:privacy").is_empty()).await?;
+            test.log("the rail: Privacy's name shows while the pointer is on its icon, and goes with it");
+            // The keyboard: Tab until a rail icon has the focus; its name shows.
+            let keys = ["account", "devices", "appearance", "privacy", "audio", "keybinds", "network", "codecs", "about"];
+            let mut shown = None;
+            for _ in 0..30 {
+                test.keystroke("tab")?;
+                test.settle_drawn().await?;
+                shown = keys.iter().map(|k| (k, label(&format!("settings-tab:{k}")))).find(|(_, l)| !l.is_empty());
+                if shown.is_some() {
+                    break;
+                }
+            }
+            let (key, text) = shown.context("Tab never focused a rail icon that showed its name")?;
+            test.log(format_args!("the rail: Tab focused {key}'s icon, its name shows: {text:?}"));
+            ensure!(text.to_lowercase() == **key, "the focused icon {key} shows {text:?}");
+        }
+        test.keystroke("escape")?;
+        wait_for(&test, Duration::from_secs(3), "user Settings to close", |cx| !model(cx).overlays.read(cx).is_open(modal::SETTINGS)).await?;
+        test.sleep(Duration::from_millis(400)).await;
+        // Channel Settings (#general).
+        test.update(|_, cx| model(cx).overlays.update(cx, |o, cx| o.open_channel_settings(ChannelId::from("general"), cx)))?;
+        wait_for(&test, Duration::from_secs(5), "Channel Settings' nav", move |_| wide("channel-tab:Overview").is_some_and(fits)).await?;
+        test.log(format_args!("{} px wide: Channel Settings' Overview item is {:.0} px wide", visible.0, wide("channel-tab:Overview").unwrap_or(0.)));
+        test.keystroke("escape")?;
+        wait_for(&test, Duration::from_secs(3), "Channel Settings to close", |cx| host::channel_window(cx).is_none()).await?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    close_window(&test);
+    result
+}
+
+/// Unsaved edits hold the window (`leaveGuard.ts`): every way out shakes the open tab's save bar.
+async fn settings_leave_shake(cx: TestCx) -> Result<()> {
+    decibell_harness::probes::enable_for_selftest();
+    let test = open_fixture_window(&cx, (1280., 800.))?;
+    let result = async {
+        test.update(|_, cx| model(cx).nav.update(cx, |n, cx| n.set_active_channel(None, cx)))?;
+        test.update(|_, cx| model(cx).overlays.update(cx, |o, cx| o.open_modal(modal::SERVER_SETTINGS, cx)))?;
+        wait_for(&test, Duration::from_secs(5), "Server Settings", |cx| host::server_window(cx).is_some()).await?;
+        let window = test.update(|_, cx| host::server_window(cx))?.context("no window")?;
+        test.settle_drawn().await?;
+        let overview = match test.update(|_, cx| window.read(cx).tab().clone())? {
+            Tab::Overview(o) => o,
+            _ => bail!("Server Settings didn't open on Overview"),
+        };
+        test.update(|_, cx| overview.update(cx, |o, cx| o.fixture_edit_name(Some("Daily Gaming (unsaved)"), cx)))?;
+        test.settle_drawn().await?;
+        ensure!(test.update(|_, cx| window.read(cx).tab().dirty(cx))?, "the edit didn't make the tab dirty");
+        let state = |test: &TestCx| {
+            test.update(|_, cx| {
+                let w = host::server_window(cx);
+                (model(cx).overlays.read(cx).is_open(modal::SERVER_SETTINGS), w.as_ref().map(|w| w.read(cx).nudge()), w.map(|w| w.read(cx).tab().id()))
+            })
+        };
+        let corner = test.update(|w, cx| decibell_ui::visible_window_bounds(w, cx).origin)?;
+        let ways: [(&str, Box<dyn Fn(&TestCx) -> Result<()>>); 4] = [
+            ("Esc", Box::new(|t: &TestCx| t.keystroke("escape").map(|_| ()))),
+            ("a press on the backdrop", Box::new(move |t: &TestCx| t.click(gpui::point(corner.x + px(6.), corner.y + px(6.))))),
+            ("the ✕", Box::new(|t: &TestCx| t.click(decibell_harness::probes::bounds("settings-pane-close").context("the ✕")?.center()))),
+            ("the Members tab", Box::new(|t: &TestCx| t.click(decibell_harness::probes::bounds("server-tab:members").context("the Members tab")?.center()))),
+        ];
+        for (what, act) in ways {
+            let (_, before, _) = state(&test)?;
+            act(&test)?;
+            test.settle_drawn().await?;
+            let (open, after, tab) = state(&test)?;
+            test.log(format_args!("unsaved, {what}: open {open}, the bar's nudges {before:?} → {after:?}, on {tab:?}"));
+            ensure!(open && after == before.map(|n| n + 1) && tab == Some(TabId::Overview), "{what} with an unsaved edit: open {open}, nudges {before:?} → {after:?}, tab {tab:?}");
+            test.sleep(Duration::from_millis(450)).await;
+        }
+        test.update(|_, cx| overview.update(cx, |o, cx| o.fixture_edit_name(None, cx)))?;
+        test.settle_drawn().await?;
+        ensure!(!test.update(|_, cx| window.read(cx).tab().dirty(cx))?, "still dirty after undoing");
+        test.keystroke("escape")?;
+        wait_for(&test, Duration::from_secs(3), "Esc to close it", |cx| !model(cx).overlays.read(cx).is_open(modal::SERVER_SETTINGS)).await?;
+        test.log("undone: Esc closes Server Settings");
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    close_window(&test);
+    result
 }

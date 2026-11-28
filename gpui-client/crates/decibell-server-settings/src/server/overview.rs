@@ -961,6 +961,14 @@ impl Render for OverviewTab {
 #[cfg(feature = "fixtures")]
 impl OverviewTab {
     /// The `transfer-ownership` screen: bob chosen, half his name typed.
+    /// The self-tests: an unsaved edit of the name, as typing would make it (`None`: as stored).
+    #[cfg(feature = "fixtures")]
+    pub fn fixture_edit_name(&mut self, name: Option<&str>, cx: &mut Context<Self>) {
+        let stored = Self::stored_meta(self.ctx.server, cx).0;
+        let text = name.map(str::to_string).unwrap_or(stored);
+        self.name.update(cx, |input, cx| input.set_value(&text, cx));
+    }
+
     pub fn fixture_transfer(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let bob = crate::fixture::members().into_iter().find(|m| m.uid == 2).map(|m| Member::from(&m));
         self.transfer_target = bob;

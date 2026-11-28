@@ -604,6 +604,7 @@ impl Render for ChannelSettingsWindow {
         for t in tabs {
             frame = frame.item(
                 NavItem::new(SharedString::from(format!("channel-tab-{}", t.label())), t.icon(), t.label())
+                    .probe(format!("channel-tab:{}", t.label()))
                     .active(t == active)
                     .dot(tab_dirty(t))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select_tab(t, cx))),

@@ -48,7 +48,7 @@ pub fn selftests() -> Vec<SelfTest> {
         },
         SelfTest {
             name: "attention",
-            about: "an incoming call (a headless peer) flashes the unfocused window, as KWin reports; not under Do Not Disturb",
+            about: "an incoming call (a headless peer) flashes the unfocused window, as KWin reports; not under Do Not Disturb; not while the window has the focus",
             run: |cx| Box::pin(attention(cx)),
         },
         SelfTest {
@@ -63,7 +63,7 @@ pub fn selftests() -> Vec<SelfTest> {
         },
         SelfTest {
             name: "window-state",
-            about: "resize, quit, start: the same size; maximised comes back maximised; a place off every screen is dropped (X11)",
+            about: "resize, quit, start: the same size; maximised comes back maximised; a place off every screen is dropped (X11); X11's WM_NORMAL_HINTS minimum less _GTK_FRAME_EXTENTS is the visible 800 × 600",
             run: |cx| Box::pin(window_state_test(cx)),
         },
         SelfTest {
@@ -453,6 +453,25 @@ impl Kwin {
             active: w["active"].as_bool().unwrap_or(false),
             demands_attention: w["demandsAttention"].as_bool().unwrap_or(false),
         }))
+    }
+
+    /// Gives `child`'s window the focus, and waits until KWin says it has it.
+    async fn activate(&self, cx: &TestCx, child: u32) -> Result<()> {
+        let started = Instant::now();
+        loop {
+            let out = Command::new(self.perf.join("winctl.sh")).args(["activate", &child.to_string()]).output()?;
+            if out.status.success() && self.window(child)?.is_some_and(|w| w.active) {
+                return Ok(());
+            }
+            ensure!(
+                started.elapsed() < Duration::from_secs(8),
+                "the child's window didn't take the focus ({}): {}{}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            cx.sleep(Duration::from_millis(300)).await;
+        }
     }
 
     /// Moves the focus from `child`'s window to the desktop of its output, and waits until KWin says so.
@@ -866,6 +885,8 @@ async fn attention(cx: TestCx) -> Result<()> {
         "call", CALLEE, "print", "calling", "wait-file", &cue("hangup1").display().to_string(), "hangup", "wait", "call", "idle", "print", "ended",
         "wait-file", &cue("call2").display().to_string(),
         "call", CALLEE, "print", "calling2", "wait-file", &cue("hangup2").display().to_string(), "hangup", "wait", "call", "idle", "print", "ended2",
+        "wait-file", &cue("call3").display().to_string(),
+        "call", CALLEE, "print", "calling3", "wait-file", &cue("hangup3").display().to_string(), "hangup", "wait", "call", "idle", "print", "ended3",
         "logout", "wait", "logged-out",
     ]
     .iter()
@@ -904,6 +925,20 @@ async fn attention(cx: TestCx) -> Result<()> {
     cx.log("under Do Not Disturb: the call rang in, no attention request");
     std::fs::write(cue("hangup2"), b"")?;
     peer.wait_line(&cx, "MARK ended2", Duration::from_secs(30)).await?;
+
+    // The window has the focus: the call rings in it, nothing asks for attention (Electron's
+    // `if (w.isFocused()) return`).
+    app.wait_line(&cx, "platform-check: ready for a focused call", Duration::from_secs(30)).await?;
+    kwin.activate(&cx, app.pid()).await?;
+    std::fs::write(cue("call3"), b"")?;
+    peer.wait_line(&cx, "MARK calling3", Duration::from_secs(60)).await?;
+    let focused = app.wait_line(&cx, "platform-check: incoming while focused", Duration::from_secs(20)).await?;
+    let state = kwin.window(app.pid())?.unwrap_or_default();
+    cx.log(format_args!("focused: {focused}; KWin: active {}, demands attention {}", state.active, state.demands_attention));
+    ensure!(focused.ends_with("no request"), "{focused}");
+    ensure!(!state.demands_attention, "KWin reports the focused ringing window as demanding attention");
+    std::fs::write(cue("hangup3"), b"")?;
+    peer.wait_line(&cx, "MARK ended3", Duration::from_secs(30)).await?;
     let status = app.wait_exit(&cx, Duration::from_secs(60)).await?;
     { let tail = app.tail(); ensure!(status.success(), "the app's check failed ({status}):\n{}", tail); }
     let status = peer.wait_exit(&cx, Duration::from_secs(30)).await?;
@@ -944,6 +979,15 @@ async fn check_attention(cx: TestCx) -> Result<()> {
     wait_for(&cx, Duration::from_secs(60), "the second call to end", move |cx| status(cx) == CallStatus::Idle).await?;
     drop(restore);
     wait_for(&cx, Duration::from_secs(20), "Online again", |cx| model(cx).live.presence.own.read(cx).display() != DisplayStatus::Dnd).await?;
+    // The third call, with the window focused (the parent gives it the focus).
+    let requests = crate::attention::REQUESTS.load(Ordering::Relaxed);
+    say(format_args!("ready for a focused call"));
+    wait_for(&cx, Duration::from_secs(90), "the third call", move |cx| status(cx) == CallStatus::Incoming).await?;
+    cx.sleep(Duration::from_millis(1500)).await;
+    let now = crate::attention::REQUESTS.load(Ordering::Relaxed);
+    let active = cx.update(|window, _| window.is_window_active())?;
+    say(format_args!("incoming while focused (active {active}): {}", if now == requests { "no request" } else { "a request was made" }));
+    wait_for(&cx, Duration::from_secs(60), "the third call to end", move |cx| status(cx) == CallStatus::Idle).await?;
     cx.update(|_, cx| decibell_model::actions::auth::sign_out(cx))?;
     wait_for(&cx, Duration::from_secs(20), "the sign-out", |cx| !model(cx).auth.read(cx).is_authenticated).await?;
     Ok(())
@@ -1273,6 +1317,22 @@ async fn window_state_test(cx: TestCx) -> Result<()> {
             ensure!(line.ends_with("on screen"), "{line}");
             cx.log(format_args!("{session}: saved at 100000,100000 → opened at {line}"));
         }
+        if session == "x11" && cfg!(target_os = "linux") {
+            // The minimum the window asks of X11: 800 × 600 visible, so the shadow margin
+            // (`_GTK_FRAME_EXTENTS`) added to WM_NORMAL_HINTS' minimum; and a resize below it
+            // stays at it (the window manager keeps the hint).
+            let min = run("min").await?;
+            for line in &min {
+                cx.log(format_args!("{session}: {line}"));
+            }
+            let visible = min.iter().find_map(|l| l.strip_prefix("visible minimum ")).context("no minimum read")?;
+            if min.iter().any(|l| l.ends_with(", scale 1")) {
+                ensure!(visible == "800x600", "{session}: the visible minimum is {visible}, not 800x600");
+            } else {
+                // GPUI's X11 hint is unscaled at another scale (HANDOFF §5): measured, said.
+                cx.log(format_args!("{session}: not at scale 1: the hint is GPUI's unscaled one (HANDOFF §5), visible minimum {visible}"));
+            }
+        }
     }
     Ok(())
 }
@@ -1345,6 +1405,36 @@ async fn check_window_state(cx: TestCx) -> Result<()> {
                 f32::from(bounds.origin.y),
                 if on { "on screen" } else { "off every screen" }
             ));
+        }
+        #[cfg(target_os = "linux")]
+        "min" => {
+            use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+            use x11rb::connection::Connection as _;
+            use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+            let id = cx.update(|window, _| match window.window_handle().map(|h| h.as_raw()) {
+                Ok(RawWindowHandle::Xcb(h)) => Some(h.window.get()),
+                Ok(RawWindowHandle::Xlib(h)) => Some(h.window as u32),
+                _ => None,
+            })?;
+            let id = id.context("not an X11 window")?;
+            let (conn, _) = x11rb::connect(None).context("connecting to the window's X server")?;
+            let hints = x11rb::properties::WmSizeHints::get_normal_hints(&conn, id)?.reply()?.context("no WM_NORMAL_HINTS")?;
+            let (min_w, min_h) = hints.min_size.context("no minimum in WM_NORMAL_HINTS")?;
+            let atom = conn.intern_atom(false, b"_GTK_FRAME_EXTENTS")?.reply()?.atom;
+            let extents = conn.get_property(false, id, atom, AtomEnum::CARDINAL, 0, 4)?.reply()?;
+            let e: Vec<u32> = extents.value32().map(|v| v.collect()).unwrap_or_default();
+            ensure!(e.len() == 4, "no _GTK_FRAME_EXTENTS ({e:?})");
+            let scale = cx.update(|window, _| window.scale_factor())?;
+            // The hint is in pixels, the extents too; the visible minimum in logical pixels.
+            let visible = ((min_w as f32 - (e[0] + e[1]) as f32) / scale, (min_h as f32 - (e[2] + e[3]) as f32) / scale);
+            say(format_args!("WM_NORMAL_HINTS minimum {min_w}x{min_h}, _GTK_FRAME_EXTENTS {e:?}, scale {scale}"));
+            say(format_args!("visible minimum {}x{}", visible.0.round() as i32, visible.1.round() as i32));
+            // Asked for less, the window manager holds the minimum.
+            let small = gpui::size(px(400.), px(300.));
+            cx.update(|window, _| window.resize(small))?;
+            cx.sleep(Duration::from_millis(800)).await;
+            let now = cx.update(|window, _| window.bounds().size)?;
+            say(format_args!("asked for 400x300: the window is {}x{}", f32::from(now.width), f32::from(now.height)));
         }
         other => bail!("unknown phase {other:?}"),
     }

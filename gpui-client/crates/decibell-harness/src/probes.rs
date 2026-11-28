@@ -18,7 +18,17 @@ pub fn enabled() -> bool {
         return false;
     }
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("DECIBELL_TEST_PROBES").is_some_and(|v| v == "1"))
+    FORCED.load(std::sync::atomic::Ordering::Relaxed)
+        || *ENABLED.get_or_init(|| std::env::var_os("DECIBELL_TEST_PROBES").is_some_and(|v| v == "1"))
+}
+
+static FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turns the probes on in this process from now on: a self-test that drives a window it opens
+/// itself (no `--check` child to start with `DECIBELL_TEST_PROBES=1`). What renders after this
+/// carries them.
+pub fn enable_for_selftest() {
+    FORCED.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 thread_local! {
