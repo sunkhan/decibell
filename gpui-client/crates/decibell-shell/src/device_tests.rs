@@ -18,6 +18,17 @@
 //!   refused with central's text under the form; one leaves and the app signs in; then, while the
 //!   proxy holds the app off, a ninth device takes the slot: the app's reconnect is refused and the
 //!   "Can't reconnect" toast says why.
+//! - `accounts-copied-install`: a copy of the install (the same device id) signs in: central replaces
+//!   the app's connection (`SESSION_CLOSED {REPLACED}`), the core takes a new id and signs in again
+//!   as a device of its own; the app shows nothing (the renderer has no handler either).
+//! - `accounts-own-profile-sync`: the app renames the account and sets a picture, the other device
+//!   follows; the other device renames it and sets another, the app follows.
+//! - `accounts-revoked-community`: central cut off from the app by the proxy, another device signs
+//!   the app's device out: its community closes the session at central's next heartbeat answer and
+//!   refuses the token after; central back, the resume is refused and the page says why.
+//! - `accounts-community-cert`: an unlisted community of the test's own (below): its invite card's
+//!   Join (in a DM from its owner) joins; restarted with a certificate central doesn't vouch for,
+//!   the card's Join opens the prompt; Cancel stays out; Trust runs the join again, which joins.
 //! - `accounts-second-device`: a headless second device of the account sets a status, a custom
 //!   status and friends-only DMs, DMs a friend, asks for a friendship and joins a public
 //!   community; the app follows each (own presence, settings, the DM list, the friend list, the
@@ -42,7 +53,7 @@ use decibell_model::{Uid, actions};
 use gpui::{App, SharedString};
 
 use crate::probes;
-use crate::selftests::{Profile, Stack, model, stack, wait_for};
+use crate::selftests::{Profile, Stack, click_probe, model, stack, wait_for};
 
 const MARK: &str = "ACCOUNTS-MARK";
 const CHILD_LIMIT: Duration = Duration::from_secs(240);
@@ -65,6 +76,26 @@ pub fn selftests() -> Vec<SelfTest> {
             run: |cx| Box::pin(device_limit(cx)),
         },
         SelfTest {
+            name: "accounts-copied-install",
+            about: "a copy of the install (its device id) signs in: the app is replaced, takes a new id and signs in again as a device of its own, nothing shown",
+            run: |cx| Box::pin(copied_install(cx)),
+        },
+        SelfTest {
+            name: "accounts-own-profile-sync",
+            about: "our rename and picture from the app reach the account's other device, and the other device's reach the app",
+            run: |cx| Box::pin(own_profile_sync(cx)),
+        },
+        SelfTest {
+            name: "accounts-revoked-community",
+            about: "a device signed out while central can't reach it: its community closes the session at central's next heartbeat answer and refuses it; back on central, the sign-in page says why",
+            run: |cx| Box::pin(revoked_community(cx)),
+        },
+        SelfTest {
+            name: "accounts-community-cert",
+            about: "an unlisted community of the test's own: its invite card's Join (a DM from its owner) joins; restarted with a certificate central doesn't vouch for, the Join opens \"Certificate changed\"; Cancel stays out; Trust runs the join again, which joins",
+            run: |cx| Box::pin(community_cert(cx)),
+        },
+        SelfTest {
             name: "accounts-second-device",
             about: "another device of the account changes status, custom status, friends-only, DMs, asks a friend, joins a community: the app follows each",
             run: |cx| Box::pin(second_device(cx)),
@@ -82,6 +113,10 @@ pub fn checks() -> Vec<SelfTest> {
         },
         SelfTest { name: "accounts-device-limit", about: "(in the app) the device limit", run: |cx| Box::pin(check_device_limit(cx)) },
         SelfTest { name: "accounts-second-device", about: "(in the app) another device's changes", run: |cx| Box::pin(check_second_device(cx)) },
+        SelfTest { name: "accounts-copied-install", about: "(in the app) replaced by a copy", run: |cx| Box::pin(check_copied_install(cx)) },
+        SelfTest { name: "accounts-own-profile-sync", about: "(in the app) own rename and picture", run: |cx| Box::pin(check_own_profile_sync(cx)) },
+        SelfTest { name: "accounts-revoked-community", about: "(in the app) revoked at the community", run: |cx| Box::pin(check_revoked_community(cx)) },
+        SelfTest { name: "accounts-community-cert", about: "(in the app) a community's certificate", run: |cx| Box::pin(check_community_cert(cx)) },
     ]
 }
 
@@ -241,8 +276,14 @@ struct Headless {
 
 impl Headless {
     fn start(label: &str, central: &str, steps: &[&str]) -> Result<Headless> {
+        Self::start_prepared(label, central, steps, |_| Ok(()))
+    }
+
+    /// [`Headless::start`] with `prepare` run on the fresh profile first (a copied config).
+    fn start_prepared(label: &str, central: &str, steps: &[&str], prepare: impl FnOnce(&Path) -> Result<()>) -> Result<Headless> {
         let exe = headless_exe().context("decibell-headless is not built next to this binary")?;
         let profile = Profile::new(&format!("accounts-{label}-{}", random_hex(6)))?;
+        prepare(&profile.0)?;
         let mut child = Command::new(exe)
             .arg("--user-data-dir")
             .arg(&profile.0)
@@ -791,4 +832,608 @@ async fn check_second_device(cx: TestCx) -> Result<()> {
     wait_for(&cx, Duration::from_secs(90), "the other device to leave the community", move |cx| !joined(cx)).await?;
     cx.log(format_args!("the other device left {COMMUNITY}: gone here too"));
     log_out(&cx).await
+}
+
+// ── accounts-copied-install (1.4) ────────────────────────────────────────────────────────────
+
+/// The device id an app's profile holds (`config.json`'s `device_id`).
+fn profile_device_id(profile: &Path) -> Result<Option<String>> {
+    let text = match std::fs::read_to_string(profile.join("config.json")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    let Some(at) = text.find("\"device_id\"") else { return Ok(None) };
+    let rest = &text[at + "\"device_id\"".len()..];
+    let start = rest.find('"').context("device_id: no value")? + 1;
+    let end = rest[start..].find('"').context("device_id: unterminated")?;
+    Ok(Some(rest[start..start + end].to_string()))
+}
+
+async fn copied_install(cx: TestCx) -> Result<()> {
+    let stack = skip_unless_ready!(cx);
+    let (a, password) = throwaway("ca");
+    cx.log(format_args!("throwaway account {a}"));
+    register(&cx, &stack.central, &a, &password).await?;
+    let profile = Profile::new("accounts-copied-install")?;
+    let stop = profile.0.join("stop-copy");
+    let env = [("DECIBELL_TEST_ACCOUNT", a.clone()), ("DECIBELL_TEST_PASSWORD", password.clone())];
+    let mut app = App1::spawn("accounts-copied-install", &stack.central, &stack, &profile.0, &env)?;
+    let id = app.wait_mark(&cx, "device-id", Duration::from_secs(60)).await?;
+    cx.log(format_args!("the app is signed in as device id {id}; a copy of its install (that id) signs in"));
+    let stop_path = stop.display().to_string();
+    let copied = id.clone();
+    let mut copy = Headless::start_prepared(
+        "copy",
+        &stack.central,
+        &["login-as", &a, &password, "wait", "logged-in", "print", "up", "wait-file", &stop_path, "logout", "wait", "logged-out"],
+        move |dir| Ok(std::fs::write(dir.join("config.json"), format!("{{\"device_id\": \"{copied}\"}}"))?),
+    )?;
+    copy.line(&cx, "MARK up", Duration::from_secs(60)).await?;
+    app.wait_mark(&cx, "renewed", Duration::from_secs(120)).await?;
+    std::fs::write(&stop, b"")?;
+    copy.done(&cx).await?;
+    cx.log("the copy stayed signed in and signed out at the end");
+    app.finish(&cx).await
+}
+
+async fn check_copied_install(cx: TestCx) -> Result<()> {
+    local_only()?;
+    let (a, password) = (env("DECIBELL_TEST_ACCOUNT")?, env("DECIBELL_TEST_PASSWORD")?);
+    let profile = PathBuf::from(env("DECIBELL_USER_DATA_DIR")?);
+    sign_in(&cx, &a, &password).await?;
+    let (device, _) = this_device(&cx).await?;
+    let id = profile_device_id(&profile)?.context("no device id in config.json")?;
+    let epoch = cx.update(|_, cx| model(cx).dm.list.read(cx).resync_epoch())?;
+    cx.log(format_args!("signed in as {a}: device row {device}, device id {id}"));
+    mark(format_args!("device-id {id}"));
+    // Central replaces this connection (`SESSION_CLOSED {REPLACED}`): the core takes a new id and
+    // signs in again as a device of its own. Nothing shows: the renderer has no handler for it.
+    let started = Instant::now();
+    loop {
+        if profile_device_id(&profile)?.is_some_and(|now| now != id) {
+            break;
+        }
+        ensure!(started.elapsed() < Duration::from_secs(60), "the device id was never renewed");
+        cx.sleep(Duration::from_millis(100)).await;
+    }
+    let renewed = profile_device_id(&profile)?.unwrap_or_default();
+    cx.log(format_args!("replaced by the copy: this install's id is now {renewed}"));
+    wait_for(&cx, Duration::from_secs(60), "the sign-in again as a device of its own", move |cx| {
+        model(cx).dm.list.read(cx).resync_epoch() > epoch
+    })
+    .await?;
+    let (shown, notice) = cx.update(|_, cx| {
+        let auth = model(cx).auth.read(cx);
+        (auth.is_authenticated && !probes::flag_set("page-sign-in"), auth.login_notice.clone())
+    })?;
+    ensure!(shown && notice.is_none(), "the app left the main view (notice {notice:?})");
+    let (device_after, _) = this_device(&cx).await?;
+    let listed = cx.update(|_, cx| model(cx).live.devices.read(cx).list.as_ref().map_or(0, |l| l.len()))?;
+    cx.log(format_args!("signed in again: device row {device_after} (was {device}); the account lists {listed} devices"));
+    ensure!(device_after != device, "still the copied device's row");
+    ensure!(listed == 2, "{listed} devices listed: the app and the copy expected");
+    mark("renewed");
+    log_out(&cx).await
+}
+
+// ── accounts-own-profile-sync (1.4) ──────────────────────────────────────────────────────────
+
+const AVATAR_A: &[u8] = include_bytes!("../assets/selftest-avatar-a.jpg");
+const AVATAR_B: &[u8] = include_bytes!("../assets/selftest-avatar-b.jpg");
+
+async fn own_profile_sync(cx: TestCx) -> Result<()> {
+    let stack = skip_unless_ready!(cx);
+    let (a, password) = throwaway("pa");
+    let (n1, n2) = (format!("{a}x"), format!("{a}y"));
+    cx.log(format_args!("throwaway account {a}: the app renames it to {n1}, its other device to {n2}"));
+    register(&cx, &stack.central, &a, &password).await?;
+    let profile = Profile::new("accounts-own-profile-sync")?;
+    let avatar_b = profile.0.join("avatar-b.jpg");
+    std::fs::write(&avatar_b, AVATAR_B)?;
+    let env = [
+        ("DECIBELL_TEST_ACCOUNT", a.clone()),
+        ("DECIBELL_TEST_PASSWORD", password.clone()),
+        ("DECIBELL_TEST_RENAME", n1.clone()),
+        ("DECIBELL_TEST_RENAME_OTHER", n2.clone()),
+    ];
+    let mut app = App1::spawn("accounts-own-profile-sync", &stack.central, &stack, &profile.0, &env)?;
+    let uid = app.wait_mark(&cx, "up", Duration::from_secs(60)).await?;
+    let me = format!("#{uid}");
+    let stop = profile.0.join("stop-other").display().to_string();
+    let picture = avatar_b.display().to_string();
+    let steps = [
+        "login-as", &a, &password, "wait", "logged-in", "print", "up",
+        "wait", "username", &n1, "print", "saw-rename",
+        "wait", "avatar", &me, "any", "print", "saw-avatar",
+        "rename", &n2, &password, "print", "renamed",
+        "avatar", &picture, "print", "avatar-set",
+        "wait-file", &stop, "logout", "wait", "logged-out",
+    ];
+    let mut other = Headless::start("other", &stack.central, &steps)?;
+    other.line(&cx, "MARK up", Duration::from_secs(60)).await?;
+    std::fs::write(profile.0.join("go"), b"")?;
+    other.line(&cx, "MARK saw-rename", Duration::from_secs(60)).await?;
+    cx.log(format_args!("the other device is signed in as {n1} now"));
+    other.line(&cx, "MARK saw-avatar", Duration::from_secs(60)).await?;
+    cx.log("the other device has our new picture");
+    app.wait_mark(&cx, "followed", Duration::from_secs(90)).await?;
+    std::fs::write(&stop, b"")?;
+    other.done(&cx).await?;
+    app.finish(&cx).await
+}
+
+async fn check_own_profile_sync(cx: TestCx) -> Result<()> {
+    local_only()?;
+    let (a, password) = (env("DECIBELL_TEST_ACCOUNT")?, env("DECIBELL_TEST_PASSWORD")?);
+    let (n1, n2) = (env("DECIBELL_TEST_RENAME")?, env("DECIBELL_TEST_RENAME_OTHER")?);
+    sign_in(&cx, &a, &password).await?;
+    let uid = cx.update(|_, cx| model(cx).auth.read(cx).uid)?;
+    mark(format_args!("up {uid}"));
+    let go = PathBuf::from(env("DECIBELL_USER_DATA_DIR")?).join("go");
+    let started = Instant::now();
+    while !go.exists() {
+        ensure!(started.elapsed() < Duration::from_secs(90), "no go from the test");
+        cx.sleep(Duration::from_millis(100)).await;
+    }
+    // Our rename (Settings → Account's action) and our picture: the other device follows.
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let (name, pw) = (n1.clone(), password.clone());
+    cx.update(move |_, cx| actions::auth::rename_account(name, pw, cx, move |r, _| drop(tx.send(r))))?;
+    let renamed = rx.await.context("no answer")?.map_err(|e| anyhow::anyhow!("rename: {e}"))?;
+    ensure!(*renamed == *n1, "renamed to {renamed}");
+    cx.log(format_args!("renamed here to {n1}"));
+    let upload = cx.update(|_, _| actions::presence::upload_avatar(AVATAR_A.to_vec()))?;
+    upload.await.map_err(|e| anyhow::anyhow!("upload: {e}"))?;
+    let version = |cx: &App| {
+        let m = model(cx);
+        let uid = m.auth.read(cx).uid;
+        m.live.presence.avatars.read(cx).get(uid).map(|e| e.version.to_string()).unwrap_or_default()
+    };
+    let first = cx.update(move |_, cx| version(cx))?;
+    cx.log(format_args!("our picture uploaded here (version {first:?})"));
+    // The other device renames the account and sets another picture: this one follows.
+    let want = n2.clone();
+    wait_for(&cx, Duration::from_secs(90), "the other device's rename", move |cx| {
+        let m = model(cx);
+        let uid = m.auth.read(cx).uid;
+        m.auth.read(cx).username.as_deref() == Some(want.as_str()) && m.name_of(uid, &SharedString::default(), cx).as_ref() == want.as_str()
+    })
+    .await?;
+    cx.log(format_args!("the other device renamed the account: {n2} here (the account and the names store)"));
+    wait_for(&cx, Duration::from_secs(90), "the other device's picture", move |cx| {
+        let now = version(cx);
+        !now.is_empty() && now != first
+    })
+    .await?;
+    let last = cx.update(move |_, cx| version(cx))?;
+    cx.log(format_args!("the other device's picture: version {last:?} here"));
+    mark("followed");
+    log_out(&cx).await
+}
+
+// ── accounts-revoked-community (1.5) ─────────────────────────────────────────────────────────
+
+async fn revoked_community(cx: TestCx) -> Result<()> {
+    let stack = skip_unless_ready!(cx);
+    let (a, password) = throwaway("va");
+    cx.log(format_args!("throwaway account {a}"));
+    register(&cx, &stack.central, &a, &password).await?;
+    let proxy = Proxy::start(&stack.central)?;
+    let profile = Profile::new("accounts-revoked-community")?;
+    let env = [("DECIBELL_TEST_ACCOUNT", a.clone()), ("DECIBELL_TEST_PASSWORD", password.clone())];
+    let mut app = App1::spawn("accounts-revoked-community", &proxy.addr, &stack, &profile.0, &env)?;
+    let device = app.wait_mark(&cx, "device", Duration::from_secs(90)).await?;
+    // The app no longer hears central (so no SESSION_CLOSED reaches it); its community link stays.
+    proxy.cut();
+    cx.log(format_args!("central cut off from the app; another device signs its device {device} out"));
+    let other = Headless::start(
+        "other",
+        &stack.central,
+        &["login-as", &a, &password, "wait", "logged-in", "devices", "wait", "devices", "device-sign-out", &device, "idle", "1", "logout", "wait", "logged-out"],
+    )?;
+    other.done(&cx).await?;
+    std::fs::write(profile.0.join("signed-out"), b"")?;
+    let result = async {
+        app.wait_mark(&cx, "dropped", Duration::from_secs(150)).await?;
+        proxy.restore();
+        app.wait_mark(&cx, "notice", Duration::from_secs(90)).await
+    }
+    .await;
+    proxy.restore();
+    // Leave the community again (a typed password still signs in on another device).
+    let cleanup = Headless::start(
+        "cleanup",
+        &stack.central,
+        &["login-as", &a, &password, "wait", "logged-in", "leave", COMMUNITY, "idle", "1", "logout", "wait", "logged-out"],
+    )?;
+    cleanup.done(&cx).await?;
+    result?;
+    app.finish(&cx).await
+}
+
+async fn check_revoked_community(cx: TestCx) -> Result<()> {
+    local_only()?;
+    let (a, password) = (env("DECIBELL_TEST_ACCOUNT")?, env("DECIBELL_TEST_PASSWORD")?);
+    sign_in(&cx, &a, &password).await?;
+    // Join Design Lab from the directory (Browse's Join).
+    wait_for(&cx, Duration::from_secs(20), "central's directory", |cx| {
+        model(cx).servers.read(cx).discoverable().iter().any(|s| &*s.name == COMMUNITY)
+    })
+    .await?;
+    let target = cx
+        .update(|_, cx| model(cx).servers.read(cx).discoverable().iter().find(|s| &*s.name == COMMUNITY).map(|s| (s.id, s.host.to_string(), s.port)))?
+        .context("gone")?;
+    let server = target.0;
+    cx.update(move |_, cx| actions::servers::connect(target.0, target.1, target.2, cx, |_, _| {}))?;
+    wait_for(&cx, Duration::from_secs(30), "Design Lab to connect", move |cx| model(cx).connections.read(cx).is_connected(server)).await?;
+    let (device, _) = this_device(&cx).await?;
+    cx.log(format_args!("signed in as {a} (device {device}), in {COMMUNITY}"));
+    mark(format_args!("device {device}"));
+    let signed_out = PathBuf::from(env("DECIBELL_USER_DATA_DIR")?).join("signed-out");
+    let started = Instant::now();
+    while !signed_out.exists() {
+        ensure!(started.elapsed() < Duration::from_secs(90), "the test never signed the device out");
+        cx.sleep(Duration::from_millis(100)).await;
+    }
+    // Central tells the community with its next heartbeat answer (every 30 s on the stack): the
+    // community closes our session and refuses the token from then on.
+    let since = Instant::now();
+    wait_for(&cx, Duration::from_secs(120), "the community to drop the signed-out device", move |cx| {
+        !model(cx).connections.read(cx).is_connected(server)
+    })
+    .await?;
+    let dropped_after = since.elapsed();
+    ensure!(cx.update(|_, cx| model(cx).auth.read(cx).is_authenticated)?, "signed out before the community dropped us (central reached us?)");
+    // Its reconnect is refused: the link stays down.
+    cx.sleep(Duration::from_secs(5)).await;
+    ensure!(!cx.update(move |_, cx| model(cx).connections.read(cx).is_connected(server))?, "the community took the revoked token back");
+    cx.log(format_args!(
+        "with central out of reach, {COMMUNITY} closed the session {:.1} s after the sign-out and refused it since",
+        dropped_after.as_secs_f64()
+    ));
+    mark("dropped");
+    // Central back: the resume is refused, the sign-in page says why.
+    let notice = "You were signed out on this device. Sign in again to keep using it here.";
+    wait_for(&cx, Duration::from_secs(90), "the sign-in page's notice", |cx| {
+        let auth = model(cx).auth.read(cx);
+        !auth.is_authenticated && auth.login_notice.as_deref() == Some(notice)
+    })
+    .await?;
+    cx.log(format_args!("central back: the sign-in page says {notice:?}"));
+    mark("notice");
+    Ok(())
+}
+
+// ── accounts-community-cert (1.9, 4.6) ───────────────────────────────────────────────────────
+//
+// A community of the test's own (the stack's `community_server` binary, on a loopback address and
+// a data directory of its own, stopped and removed by the test whatever happens), unlisted: it
+// never shows in Browse. Its owner (a throwaway, headless) joins it by its address, makes an invite
+// (registered with central) and DMs the app's throwaway account the link. The app presses the
+// card's Join (4.6) and joins, then leaves. The test restarts the community with a new certificate
+// and a wrong community secret, so central keeps reporting the old fingerprint (the new heartbeats
+// are refused) while the server presents the new one: what a client sees when a community's
+// certificate doesn't match what central vouches for (1.9). The card's Join then meets the new
+// certificate. The shared stack's servers are never touched; central keeps the community's row
+// (`si-<hex>`, "test: certificate mismatch") and its invite until it expires an hour later.
+
+fn dev_dir() -> PathBuf {
+    std::env::var_os("DECIBELL_DEV_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/decibell-dev"))
+}
+
+/// A string field of the stack's `accounts.json`.
+fn stack_field(key: &str) -> Result<String> {
+    let text = std::fs::read_to_string(dev_dir().join("run/accounts.json")).context("reading the stack's accounts.json")?;
+    let needle = format!("\"{key}\"");
+    let at = text.find(&needle).with_context(|| format!("accounts.json has no {key}"))?;
+    let rest = &text[at + needle.len()..];
+    let start = rest.find('"').context("no value")? + 1;
+    let end = rest[start..].find('"').context("unterminated")?;
+    Ok(rest[start..start + end].to_string())
+}
+
+/// sha256-hex of a PEM certificate's DER (what the client pins).
+fn fingerprint(cert: &Path) -> Result<String> {
+    let out = Command::new("openssl").args(["x509", "-noout", "-fingerprint", "-sha256", "-in"]).arg(cert).output()?;
+    ensure!(out.status.success(), "openssl x509: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    let hex = text.split('=').nth(1).context("no fingerprint")?.trim().replace(':', "").to_lowercase();
+    ensure!(hex.len() == 64, "a fingerprint of {} digits", hex.len());
+    Ok(hex)
+}
+
+struct TestCommunity {
+    dir: PathBuf,
+    ip: String,
+    name: String,
+    owner: String,
+    server: Option<std::process::Child>,
+}
+
+impl TestCommunity {
+    /// None (with why) when this machine lacks what it needs.
+    fn new(owner: &str) -> Result<std::result::Result<TestCommunity, String>> {
+        let bin = dev_dir().join("bin");
+        for (path, what) in [(bin.join("community_server"), "the stack's community_server"), (bin.join("bindshim.so"), "the stack's bind shim")] {
+            if !path.exists() {
+                return Ok(Err(format!("{what} is not built ({})", path.display())));
+            }
+        }
+        for tool in ["openssl", "sqlite3"] {
+            if Command::new(tool).arg("-version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_err() {
+                return Ok(Err(format!("{tool} is not installed")));
+            }
+        }
+        // A free loopback address (the bind shim moves the server's wildcard binds there).
+        let tag = random_hex(6);
+        let mut ip = None;
+        for i in 0..40u32 {
+            let octet = 100 + (u32::from_str_radix(&tag[..4], 16).unwrap_or(0) + i * 7) % 150;
+            let candidate = format!("127.0.0.{octet}");
+            let taken = TcpStream::connect_timeout(&format!("{candidate}:8082").parse()?, Duration::from_millis(200)).is_ok();
+            if !taken {
+                ip = Some(candidate);
+                break;
+            }
+        }
+        let ip = ip.context("no free loopback address in 127.0.0.100–249")?;
+        let dir = dev_dir().join("scratch").join(format!("selftest-community-{tag}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        Ok(Ok(TestCommunity { dir, ip, name: format!("si-{tag}"), owner: owner.to_string(), server: None }))
+    }
+
+    /// A fresh self-signed certificate; its fingerprint.
+    fn new_cert(&self) -> Result<String> {
+        let (crt, key) = (self.dir.join("server.crt"), self.dir.join("server.key"));
+        let out = Command::new("openssl")
+            .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=decibell-selftest"])
+            .arg("-keyout")
+            .arg(&key)
+            .arg("-out")
+            .arg(&crt)
+            .output()?;
+        ensure!(out.status.success(), "openssl req: {}", String::from_utf8_lossy(&out.stderr));
+        fingerprint(&crt)
+    }
+
+    fn start(&mut self, secret: &str) -> Result<()> {
+        let keys = dev_dir().join("run/keys");
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join("server.log"))?;
+        let child = Command::new(dev_dir().join("bin/community_server"))
+            .current_dir(&self.dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("DECIBELL_JWT_PUBLIC_KEY_FILE", keys.join("central/jwt_ed25519.pem.pub"))
+            .env("DECIBELL_COMMUNITY_SECRET", secret)
+            .env("DECIBELL_CENTRAL_HOST", "127.0.0.1")
+            .env("DECIBELL_CENTRAL_PORT", stack_field("central")?.rsplit_once(':').map(|(_, p)| p.to_string()).unwrap_or_default())
+            .env("DECIBELL_CENTRAL_CERT_FINGERPRINT", stack_field("central_cert_sha256")?)
+            .env("DECIBELL_PUBLIC_IP", &self.ip)
+            .env("DECIBELL_SERVER_NAME", &self.name)
+            .env("DECIBELL_SERVER_DESC", "test: certificate mismatch (accounts-community-cert)")
+            .env("DECIBELL_OWNER_USERNAME", &self.owner)
+            .env("DECIBELL_DB_PATH", "./community.db")
+            .env("DECIBELL_ATTACHMENTS_ROOT", "./attachments")
+            .env("DECIBELL_HEARTBEAT_INTERVAL_SECONDS", "2")
+            .env("LD_PRELOAD", dev_dir().join("bin/bindshim.so"))
+            .env("DECIBELL_DEV_BIND_IP", &self.ip)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            .spawn()
+            .context("starting community_server")?;
+        self.server = Some(child);
+        let addr: std::net::SocketAddr = format!("{}:8082", self.ip).parse()?;
+        let started = Instant::now();
+        while TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err() {
+            if let Some(status) = self.server.as_mut().and_then(|c| c.try_wait().ok().flatten()) {
+                bail!("community_server ended ({status}): {}", self.log_tail());
+            }
+            ensure!(started.elapsed() < Duration::from_secs(20), "community_server never listened on {addr}: {}", self.log_tail());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.server.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn log_tail(&self) -> String {
+        let text = std::fs::read_to_string(self.dir.join("server.log")).unwrap_or_default();
+        text.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" | ")
+    }
+
+    fn registered(&self) -> bool {
+        std::fs::read_to_string(self.dir.join("server.log")).is_ok_and(|t| t.contains("Cached central server_id"))
+    }
+}
+
+impl Drop for TestCommunity {
+    fn drop(&mut self) {
+        self.stop();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn community_cert(cx: TestCx) -> Result<()> {
+    let stack = skip_unless_ready!(cx);
+    let (owner, password) = throwaway("ko");
+    let a = format!("ka{}", &owner[2..]);
+    let mut community = match TestCommunity::new(&owner)? {
+        Ok(c) => c,
+        Err(why) => {
+            cx.log(format_args!("SKIP: {why}"));
+            return Ok(());
+        }
+    };
+    let secret = std::fs::read_to_string(dev_dir().join("run/keys/community_secret"))?.trim().to_string();
+    cx.log(format_args!(
+        "throwaway accounts {owner} (the community's owner) and {a} (the app); the test's community {} on {}:8082 ({})",
+        community.name,
+        community.ip,
+        community.dir.display()
+    ));
+    register(&cx, &stack.central, &owner, &password).await?;
+    register(&cx, &stack.central, &a, &password).await?;
+    let first = community.new_cert()?;
+    community.start(&secret)?;
+    let started = Instant::now();
+    while !community.registered() {
+        ensure!(started.elapsed() < Duration::from_secs(20), "the test's community never registered: {}", community.log_tail());
+        cx.sleep(Duration::from_millis(100)).await;
+    }
+    let address = format!("{}:8082", community.ip);
+    let result = async {
+        // The owner joins by the address and makes an invite (an hour: it lapses at central by
+        // itself), then DMs the app's account its link.
+        let mut maker = Headless::start(
+            "owner",
+            &stack.central,
+            &["login-as", &owner, &password, "wait", "logged-in", "connect", &address, "wait", "connected", &community.name,
+              "invite-create", &community.name, "3600", "logout", "wait", "logged-out"],
+        )?;
+        let code = maker.line(&cx, "INVITE ", Duration::from_secs(60)).await?.trim_start_matches("INVITE ").trim().to_string();
+        maker.done(&cx).await?;
+        let link = format!("decibell://invite/{code}");
+        let sender = Headless::start(
+            "owner-dm",
+            &stack.central,
+            &["login-as", &owner, &password, "wait", "logged-in", "dm-send", &a, &link, "idle", "1", "logout", "wait", "logged-out"],
+        )?;
+        sender.done(&cx).await?;
+        cx.log(format_args!("certificate {}…; the owner's invite {code}, DMed to {a}", &first[..16]));
+        let profile = Profile::new("accounts-community-cert")?;
+        let env = [
+            ("DECIBELL_TEST_ACCOUNT", a.clone()),
+            ("DECIBELL_TEST_PASSWORD", password.clone()),
+            ("DECIBELL_TEST_OWNER", owner.clone()),
+            ("DECIBELL_TEST_COMMUNITY", community.name.clone()),
+            ("DECIBELL_TEST_COMMUNITY_IP", community.ip.clone()),
+            ("DECIBELL_TEST_INVITE", code.clone()),
+            ("DECIBELL_TEST_CERT_OLD", first.clone()),
+        ];
+        let mut app = App1::spawn("accounts-community-cert", &stack.central, &stack, &profile.0, &env)?;
+        app.wait_mark(&cx, "left", Duration::from_secs(120)).await?;
+        // Restarted with a new certificate and a secret central refuses: central keeps vouching for
+        // the old one.
+        community.stop();
+        let second = community.new_cert()?;
+        community.start("not-the-community-secret")?;
+        cx.log(format_args!("restarted with certificate {}… (central still reports {}…)", &second[..16], &first[..16]));
+        std::fs::write(profile.0.join("cert-new"), &second)?;
+        app.finish(&cx).await
+    }
+    .await;
+    community.stop();
+    result
+}
+
+async fn check_community_cert(cx: TestCx) -> Result<()> {
+    local_only()?;
+    let (a, password, owner) = (env("DECIBELL_TEST_ACCOUNT")?, env("DECIBELL_TEST_PASSWORD")?, env("DECIBELL_TEST_OWNER")?);
+    let (name, ip, code) = (env("DECIBELL_TEST_COMMUNITY")?, env("DECIBELL_TEST_COMMUNITY_IP")?, env("DECIBELL_TEST_INVITE")?);
+    let old = env("DECIBELL_TEST_CERT_OLD")?;
+    let profile = PathBuf::from(env("DECIBELL_USER_DATA_DIR")?);
+    sign_in(&cx, &a, &password).await?;
+    // The owner's DM, open: its invite card resolves against central.
+    let o = owner.clone();
+    wait_for(&cx, Duration::from_secs(30), "the owner's DM", move |cx| {
+        model(cx).dm.list.read(cx).conversations().any(|c| *c.username == *o)
+    })
+    .await?;
+    let peer = cx
+        .update(move |_, cx| model(cx).dm.list.read(cx).conversations().find(|c| *c.username == *owner).map(|c| (c.peer, c.username.clone())))?
+        .context("gone")?;
+    cx.update(move |_, cx| actions::dm::open_dm(peer.0, peer.1, cx))?;
+    let c = code.clone();
+    wait_for(&cx, Duration::from_secs(20), "central's answer for the invite", move |cx| model(cx).invites.read(cx).get(&c).is_some_and(|e| !e.loading)).await?;
+    let resolved = cx.update({
+        let code = code.clone();
+        move |_, cx| model(cx).invites.read(cx).get(&code).and_then(|e| e.resolved.as_ref().map(|r| r.server_name.to_string()))
+    })?;
+    ensure!(resolved.as_deref() == Some(name.as_str()), "the invite resolves to {resolved:?}, not {name}");
+    let join = format!("invite-card-join:{code}");
+    let joined = {
+        let name = name.clone();
+        move |cx: &App| {
+            let m = model(cx);
+            m.servers.read(cx).servers().iter().find(|s| *s.name == *name).is_some_and(|s| m.connections.read(cx).is_connected(s.id))
+        }
+    };
+    let press = async |cx: &TestCx, key: &str| -> Result<()> {
+        let k = key.to_string();
+        wait_for(cx, Duration::from_secs(20), &format!("the probe {key}"), move |_| probes::bounds(&k).is_some()).await?;
+        cx.settle().await?;
+        draw(cx)?;
+        click_probe(cx, key).await
+    };
+    // 4.6: a press on the card's Join joins (no prompt: the certificate is the one central vouches for).
+    press(&cx, &join).await?;
+    let after = joined.clone();
+    let t = wait_for(&cx, Duration::from_secs(30), "the card's Join to join", move |cx| after(cx)).await?;
+    ensure!(cx.update(|_, cx| model(cx).overlays.read(cx).cert_mismatch.is_none())?, "a certificate prompt for the certificate central vouches for");
+    cx.log(format_args!("the invite card's Join: joined {name} {} ms after the press", t.as_millis()));
+    let o = format!("invite-card-open:{code}");
+    wait_for(&cx, Duration::from_secs(10), "the card's Open", move |_| probes::bounds(&o).is_some()).await?;
+    let server = cx.update({
+        let name = name.clone();
+        move |_, cx| model(cx).servers.read(cx).servers().iter().find(|s| *s.name == *name).map(|s| s.id)
+    })?
+    .context("gone")?;
+    cx.update(move |_, cx| actions::servers::leave(server, cx))?;
+    let n = name.clone();
+    wait_for(&cx, Duration::from_secs(10), "leaving it", move |cx| !model(cx).servers.read(cx).servers().iter().any(|s| *s.name == *n)).await?;
+    let j = join.clone();
+    wait_for(&cx, Duration::from_secs(10), "the card's Join again", move |_| probes::bounds(&j).is_some()).await?;
+    cx.log("left: the card shows Join again (Joined / Open while a member)");
+    mark("left");
+    // 1.9: restarted with a new certificate.
+    let flag = profile.join("cert-new");
+    let started = Instant::now();
+    while !flag.exists() {
+        ensure!(started.elapsed() < Duration::from_secs(60), "the test never restarted the community");
+        cx.sleep(Duration::from_millis(100)).await;
+    }
+    let new = std::fs::read_to_string(&flag)?.trim().to_string();
+    let prompt = |cx: &App| model(cx).overlays.read(cx).cert_mismatch.as_ref().map(|n| (format!("{}:{}", n.cert.host, n.cert.port), n.cert.fingerprint.to_string()));
+    let endpoint = format!("{ip}:8082");
+    for attempt in ["Cancel", "Trust"] {
+        press(&cx, &join).await?;
+        wait_for(&cx, Duration::from_secs(20), "the certificate prompt", move |cx| prompt(cx).is_some()).await?;
+        let (at, presented) = cx.update(move |_, cx| prompt(cx))?.context("the prompt went")?;
+        ensure!(at == endpoint, "the prompt names {at}, the community is {endpoint}");
+        ensure!(presented == new, "the prompt shows {presented}, the server presents {new}");
+        ensure!(presented != old, "the prompt shows the certificate central vouches for");
+        press(&cx, if attempt == "Cancel" { "cert-cancel" } else { "cert-trust" }).await?;
+        wait_for(&cx, Duration::from_secs(10), "the prompt to close", move |cx| prompt(cx).is_none()).await?;
+        if attempt == "Cancel" {
+            cx.sleep(Duration::from_secs(1)).await;
+            let after = joined.clone();
+            ensure!(!cx.update(move |_, cx| after(cx))?, "Cancel joined");
+            cx.log(format_args!("the card's Join after the restart: \"Certificate changed\" with the new certificate {}…; Cancel: not joined", &new[..16]));
+        }
+    }
+    // The card's Join runs again after Trust (`redeem_invite_retrying`).
+    let after = joined.clone();
+    wait_for(&cx, Duration::from_secs(30), "the join, run again after Trust", move |cx| after(cx)).await?;
+    let pins = std::fs::read_to_string(profile.join("cert_pins.json")).unwrap_or_default();
+    ensure!(pins.contains(&format!("\"{endpoint}\": \"{new}\"")), "cert_pins.json doesn't pin the new certificate: {pins}");
+    cx.log(format_args!("Trust new certificate: the join ran again and joined; {endpoint} pinned to the new certificate"));
+    cx.update(move |_, cx| actions::servers::leave(server, cx))?;
+    cx.sleep(Duration::from_millis(500)).await;
+    log_out(&cx).await
+}
+
+/// Draw what is pending (a modifiers event naming no key): a click reaches this frame.
+fn draw(cx: &TestCx) -> Result<()> {
+    cx.update(|window, cx| window.dispatch_event(gpui::PlatformInput::ModifiersChanged(gpui::ModifiersChangedEvent::default()), cx))
+        .map(|_| ())
 }
