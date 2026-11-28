@@ -617,42 +617,37 @@ pub fn rows(tiles: Vec<AnyElement>, cols: usize) -> impl IntoElement {
 }
 
 /// `VoiceEncryptionBadge`: the connected channel's MLS state.
-fn encryption_badge(e2ee: &Option<(VoiceE2eePhase, u64, u32, Vec<Uid>)>, cx: &mut Context<VoicePane>) -> impl IntoElement + use<> {
-    let model = Model::global(cx).clone();
-    let theme = cx.theme();
-    let phase = e2ee.as_ref().map(|e| e.0).unwrap_or(VoiceE2eePhase::Joining);
-    let (label, bg, fg, title): (&str, _, _, SharedString) = match phase {
+/// The header's MLS badge (`VoiceE2eeBadge`): its label and title for the group's phase.
+fn badge_words(e2ee: &Option<(VoiceE2eePhase, u64, u32, Vec<Uid>)>, name: impl Fn(Uid) -> String) -> (&'static str, SharedString) {
+    match e2ee.as_ref().map(|e| e.0).unwrap_or(VoiceE2eePhase::Joining) {
         VoiceE2eePhase::Ready => {
             let (epoch, members) = e2ee.as_ref().map(|e| (e.1, e.2)).unwrap_or((0, 0));
             (
                 "Encrypted",
-                theme.color_success.opacity(0.15),
-                theme.color_success,
                 format!("End-to-end encrypted (MLS epoch {epoch}, {} members)", decibell_model::regional::Regional::get().group(members as u64)).into(),
             )
         }
         VoiceE2eePhase::Quarantine => {
-            let names: Vec<String> = e2ee
-                .as_ref()
-                .map(|e| e.3.iter().map(|uid| model.name_of(*uid, &"Unknown user".into(), cx).to_string()).collect())
-                .unwrap_or_default();
-            (
-                "Unverified member",
-                theme.color_warning.opacity(0.15),
-                theme.color_warning,
-                format!("Not sending: {} could not be verified", names.join(", ")).into(),
-            )
+            let names: Vec<String> = e2ee.as_ref().map(|e| e.3.iter().map(|uid| name(*uid)).collect()).unwrap_or_default();
+            ("Unverified member", format!("Not sending: {} could not be verified", names.join(", ")).into())
         }
-        VoiceE2eePhase::Failed => {
-            ("Encryption failed", theme.color_error.opacity(0.15), theme.color_error, "Leave and rejoin the channel".into())
-        }
-        _ => (
-            "Securing…",
-            theme.color_text_muted.opacity(0.15),
-            theme.color_text_muted,
-            "Joining the channel's encryption group".into(),
-        ),
+        VoiceE2eePhase::Failed => ("Encryption failed", "Leave and rejoin the channel".into()),
+        _ => ("Securing…", "Joining the channel's encryption group".into()),
+    }
+}
+
+fn encryption_badge(e2ee: &Option<(VoiceE2eePhase, u64, u32, Vec<Uid>)>, cx: &mut Context<VoicePane>) -> impl IntoElement + use<> {
+    let model = Model::global(cx).clone();
+    let (label, title) = badge_words(e2ee, |uid| model.name_of(uid, &"Unknown user".into(), cx).to_string());
+    decibell_shell::probes::text("voice-e2ee", &SharedString::from(label));
+    let theme = cx.theme();
+    let tone = match e2ee.as_ref().map(|e| e.0).unwrap_or(VoiceE2eePhase::Joining) {
+        VoiceE2eePhase::Ready => theme.color_success,
+        VoiceE2eePhase::Quarantine => theme.color_warning,
+        VoiceE2eePhase::Failed => theme.color_error,
+        _ => theme.color_text_muted,
     };
+    let (bg, fg) = (tone.opacity(0.15), tone);
     div()
         .id("voice-e2ee")
         .flex()
@@ -666,4 +661,24 @@ fn encryption_badge(e2ee: &Option<(VoiceE2eePhase, u64, u32, Vec<Uid>)>, cx: &mu
         .tooltip(title_tooltip(title))
         .child(Icon::new(IconName::ChatLock).size(px(11.)).color(fg))
         .child(Label::new(label).font(FontRole::Meta).size(theme.scaled.text_micro).weight(500.).color(fg).nowrap())
+}
+
+#[cfg(test)]
+mod badge_tests {
+    use super::*;
+
+    #[test]
+    fn the_mls_badge_reads_the_groups_phase() {
+        let name = |uid: Uid| format!("u{uid}");
+        let state = |phase| Some((phase, 7u64, 3u32, vec![42 as Uid, 43]));
+        assert_eq!(badge_words(&None, name).0, "Securing…");
+        assert_eq!(badge_words(&state(VoiceE2eePhase::Joining), name).0, "Securing…");
+        assert_eq!(badge_words(&state(VoiceE2eePhase::Resyncing), name).0, "Securing…");
+        let (label, title) = badge_words(&state(VoiceE2eePhase::Ready), name);
+        assert_eq!(label, "Encrypted");
+        assert!(title.starts_with("End-to-end encrypted (MLS epoch 7, 3 members"), "{title}");
+        let (label, title) = badge_words(&state(VoiceE2eePhase::Quarantine), name);
+        assert_eq!((label, title.as_ref()), ("Unverified member", "Not sending: u42, u43 could not be verified"));
+        assert_eq!(badge_words(&state(VoiceE2eePhase::Failed), name), ("Encryption failed", "Leave and rejoin the channel".into()));
+    }
 }

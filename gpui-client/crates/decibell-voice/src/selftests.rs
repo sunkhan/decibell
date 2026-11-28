@@ -784,6 +784,12 @@ async fn check_join(cx: TestCx) -> Result<()> {
     ensure!(cx.update(|_, cx| model(cx).nav.read(cx).active_view == ActiveView::Voice)?, "the voice view didn't open");
     wait_probe(&cx, &format!("participant-tile:{me}")).await?;
     cx.log("our tile is on the stage");
+    // The header's MLS badge reads the group's phase (its other states: unit `the_mls_badge_reads_the_groups_phase`).
+    wait_for(&cx, Duration::from_secs(5), "the header's badge to read Encrypted", |_| {
+        probes::text_of("voice-e2ee").as_deref() == Some("Encrypted")
+    })
+    .await?;
+    cx.log("the header's badge reads \"Encrypted\" with the group ready");
     let peer = Peer::start(&steps(&[
         "print", "ready", "wait-file", "@cue:join", "voice-join", "Lounge", "wait", "mls", "ready", "print", "joined",
         "wait-file", "@cue:leave", "voice-leave", "print", "left", "wait-file", "@cue:quit", "logout",
