@@ -275,6 +275,18 @@ impl Layout {
         (right > left).then_some((left, right))
     }
 
+    /// The rectangles of the text a `text()` call with `tag` put in the paragraph, one per line.
+    pub fn tag_rects(&self, tag: u32, visit: impl FnMut([f32; 4])) {
+        let (mut from, mut to) = (u32::MAX, 0);
+        for item in self.paragraph.items.iter().filter(|item| item.tag == tag) {
+            from = from.min(item.text.0);
+            to = to.max(item.text.1);
+        }
+        if from < to {
+            self.rects_for_range(from, to, visit);
+        }
+    }
+
     /// The rectangles of a text range, one per line: (x, y, width, height) px from the
     /// layout's top-left, each as high as its line box.
     pub fn rects_for_range(&self, from: u32, to: u32, mut visit: impl FnMut([f32; 4])) {

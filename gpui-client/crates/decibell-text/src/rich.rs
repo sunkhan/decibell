@@ -207,6 +207,9 @@ pub struct RichLayout {
     math_colors: MathColors,
     /// Span indices that are links, sorted.
     links: Box<[u32]>,
+    /// Span indices of emoji drawn as characters (no Twemoji drawing), sorted: they are
+    /// buttons too (`Twemoji.tsx`'s text fallback keeps its `onClick`).
+    text_emojis: Box<[u32]>,
 }
 
 pub(crate) struct RichCache {
@@ -288,6 +291,7 @@ impl Engine {
         let RichContent { document, source, edited } = content;
         let mut blocks = Vec::new();
         let mut links = Vec::new();
+        let mut text_emojis = Vec::new();
         let mut y = 0.0f32;
         let mut span_index = 0u32;
         let block_count = document.blocks().count();
@@ -304,7 +308,7 @@ impl Engine {
                     let key = block_key(content_key, block_index as u32);
                     // Boxes are found again on a cache hit: they are cheap, and the
                     // emoji must be rasterised before the row is shown either way.
-                    self.collect_boxes(document, source, spans, first_span, style, scale, &mut boxes, &mut links);
+                    self.collect_boxes(document, source, spans, first_span, style, scale, &mut boxes, &mut links, &mut text_emojis);
                     let layout = self.rich.texts.layout(key, width, scale, || {
                         let paragraph = self.rich.texts.paragraph(key, || {
                             self.rich_paragraph(document, source, spans, first_span, marker, style, scale)
@@ -367,6 +371,7 @@ impl Engine {
                 error: style.error,
             },
             links: links.into(),
+            text_emojis: text_emojis.into(),
         }
     }
 
@@ -387,15 +392,18 @@ impl Engine {
         scale: f32,
         boxes: &mut Vec<(u32, BoxContent)>,
         links: &mut Vec<u32>,
+        text_emojis: &mut Vec<u32>,
     ) {
         let emoji_size = Self::emoji_size(document);
         for (index, span) in spans.iter().enumerate() {
             let tag = first_span + index as u32;
             match span.kind {
-                SpanKind::Emoji { asset: Some(asset) } => {
+                // As `rich_paragraph` decides: a box when the Twemoji is prepared, else characters.
+                SpanKind::Emoji { asset } => {
                     let device_px = (emoji_size * scale).round() as u32;
-                    if self.emoji.prepare(asset, device_px).is_some() {
-                        boxes.push((tag, BoxContent::Emoji(asset)));
+                    match asset.filter(|asset| self.emoji.prepare(*asset, device_px).is_some()) {
+                        Some(asset) => boxes.push((tag, BoxContent::Emoji(asset))),
+                        None => text_emojis.push(tag),
                     }
                 }
                 SpanKind::Math => {
@@ -569,7 +577,26 @@ impl RichLayout {
         self.emoji_boxes().find(|(tag, _)| *tag == span).map(|(_, bounds)| bounds)
     }
 
+    /// The emoji a click opens the info popover for: Twemoji boxes, then emoji drawn as
+    /// characters (each its run's first line box).
     fn emoji_boxes(&self) -> impl Iterator<Item = (u32, [f32; 4])> + '_ {
+        self.twemoji_boxes().chain(self.text_emojis.iter().filter_map(|tag| self.text_emoji_box(*tag).map(|bounds| (*tag, bounds))))
+    }
+
+    fn text_emoji_box(&self, tag: u32) -> Option<[f32; 4]> {
+        self.blocks.iter().find_map(|block| match &block.kind {
+            BlockKind::Text { layout, .. } => {
+                let mut first = None;
+                layout.tag_rects(tag, |rect| {
+                    first.get_or_insert(rect);
+                });
+                first.map(|[x, y, w, h]| [x, y + block.y, w, h])
+            }
+            _ => None,
+        })
+    }
+
+    fn twemoji_boxes(&self) -> impl Iterator<Item = (u32, [f32; 4])> + '_ {
         self.blocks.iter().flat_map(|block| {
             let (layout, boxes) = match &block.kind {
                 BlockKind::Text { layout, boxes } if !boxes.is_empty() => (Some(layout), &boxes[..]),
