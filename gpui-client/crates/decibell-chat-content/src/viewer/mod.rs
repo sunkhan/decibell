@@ -45,7 +45,7 @@ use self::geometry::{Area, MAX_SCALE, Size, View, clamp_scale, clamp_view, ease,
 use crate::actions::{self, Target};
 use crate::attachments::OpenRequest;
 use crate::pictures::{Fit, Look, PicKey, Pictures, Source, Spec, Want};
-use crate::style::{ContentStyle, label, label_in};
+use crate::style::{ContentStyle, label_in};
 
 const FLY: Duration = Duration::from_millis(300);
 const IDLE: Duration = Duration::from_millis(2500);
@@ -236,6 +236,27 @@ pub fn current_pan(cx: &App) -> Option<(f32, f32)> {
     v.session.as_ref().map(|s| (s.view.x, s.view.y))
 }
 
+/// The open viewer's view: (zoom, pan x, pan y, rotation in degrees) (self-tests).
+pub fn current_view(cx: &App) -> Option<(f32, f32, f32, i32)> {
+    let v = live(cx)?;
+    let v = v.read(cx);
+    v.session.as_ref().map(|s| (s.view.scale, s.view.x, s.view.y, s.view.rot))
+}
+
+/// Where the open viewer draws its picture now, in window coordinates (self-tests).
+pub fn current_picture_bounds(cx: &App) -> Option<Bounds<Pixels>> {
+    let v = live(cx)?;
+    let v = v.read(cx);
+    let view = v.session.as_ref()?.view;
+    Some(v.picture_bounds(view, v.natural(cx)))
+}
+
+/// The open viewer's stage, in window coordinates (self-tests).
+pub fn current_stage(cx: &App) -> Option<Bounds<Pixels>> {
+    let v = live(cx)?;
+    v.read(cx).session.as_ref().map(|s| s.stage)
+}
+
 /// The viewer's overlay view.
 pub fn overlay(_window: &mut Window, cx: &mut App) -> AnyView {
     cx.new(ImageViewer::new).into()
@@ -299,7 +320,7 @@ struct Session {
     /// The fit decode turned a quarter (or more), keyed by the decode's image id and the turn.
     turned: Option<(u64, i32, Arc<RenderImage>)>,
     turn_job: Option<Task<()>>,
-    wash: Option<(SharedString, Arc<RenderImage>)>,
+    wash: Option<stage::Wash>,
     focused: bool,
 }
 
@@ -307,6 +328,9 @@ struct Session {
 pub struct ImageViewer {
     session: Option<Session>,
     focus: FocusHandle,
+    /// The minimap held down (its size): the view follows the pointer until the release, as the
+    /// renderer's pointer capture does.
+    minimap_drag: Option<(f32, f32)>,
     _watch: Watch,
 }
 
@@ -322,7 +346,7 @@ impl ImageViewer {
             // view is one, through `set_wants`).
             let _ = pictures;
         }
-        Self { session: None, focus: cx.focus_handle(), _watch: watch }
+        Self { session: None, focus: cx.focus_handle(), minimap_drag: None, _watch: watch }
     }
 
     fn item(&self) -> Option<&ViewerImage> {
@@ -408,6 +432,20 @@ impl ImageViewer {
             (None, false) => {}
         }
         let _ = window;
+    }
+
+    /// Whether the chrome (tools, close, arrows, filmstrip, minimap) takes presses: while it
+    /// shows (`live`: `pointer-events-auto` only then). Hidden, a press goes to the stage.
+    fn chrome_live(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.phase == Phase::Open && !s.idle)
+    }
+
+    /// A press on a live part of the chrome is that part's: it never reaches the stage's own
+    /// press (in the renderer the stage is a sibling under the chrome, not its ancestor).
+    fn live_press(&mut self, _: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.chrome_live() {
+            cx.stop_propagation();
+        }
     }
 
     fn wake(&mut self, cx: &mut Context<Self>) {
@@ -703,6 +741,13 @@ impl ImageViewer {
 
     fn mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         self.wake(cx);
+        if let Some(size) = self.minimap_drag {
+            if event.pressed_button == Some(MouseButton::Left) {
+                self.minimap_move(event.position, size, cx);
+                return;
+            }
+            self.minimap_drag = None;
+        }
         let nat = self.natural(cx);
         let stage = self.stage_size();
         let Some(session) = &mut self.session else { return };
@@ -723,6 +768,9 @@ impl ImageViewer {
     }
 
     fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.minimap_drag.take().is_some() {
+            return;
+        }
         let nat = self.natural(cx);
         let stage = self.stage_size();
         let Some(session) = &mut self.session else { return };
@@ -943,10 +991,14 @@ impl Render for ImageViewer {
             })
             .collect();
         let wash = stage::wash(&item, &self.session.as_ref().expect("checked").wash, cx);
-        if let Some((k, image)) = &wash
+        if let Some(new) = &wash
             && let Some(s) = &mut self.session
+            && !s.wash.as_ref().is_some_and(|old| Arc::ptr_eq(&old.2, &new.2))
         {
-            s.wash = Some((k.clone(), image.clone()));
+            // Another picture or theme: the wash it replaces leaves the atlas.
+            if let Some((_, _, old)) = s.wash.replace(new.clone()) {
+                cx.defer(move |cx| cx.drop_image(old, None));
+            }
         }
         self.request_turn(&level0, view.rot, cx);
         let detail_image = self.session.as_ref().and_then(|s| s.detail.as_ref()).map(|d| (d.image.clone(), d.region, d.rot));
@@ -956,7 +1008,7 @@ impl Render for ImageViewer {
         let (card_border, shadow) = (theme.chrome.color_border, theme.shadow_float.clone());
         let entity = cx.entity();
         let wash_opacity = stage::wash_opacity(cx) * shown_amount;
-        let wash_layer = wash.clone().map(|(_, image)| {
+        let wash_layer = wash.clone().map(|(_, _, image)| {
             div()
                 .absolute()
                 .size_full()
@@ -1087,12 +1139,18 @@ impl Render for ImageViewer {
                 .when(disabled, |d| d.opacity(0.35))
                 .tooltip(title_tooltip(title))
                 .child(Icon::new(icon).size(px(18.)).color(theme.chrome.color_text_secondary))
+                .when(decibell_harness::probes::enabled(), |d| d.relative().children(decibell_harness::probes::probe(id)))
         };
         let card = |d: gpui::Div| d.rounded(theme.radius_lg).border_1().border_color(card_border).bg(card_bg).shadow(shadow.clone());
         let percent = format!("{}%", (view.scale * 100.).round());
         let can_save = self.target().is_some_and(|t| actions::can_save(&t));
         let toolbar = card(div().flex().items_center().gap(px(2.)).p_1())
+            .id("viewer-toolbar")
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::live_press))
             .child(tool("viewer-zoom-out", IconName::ViewerZoomOut, "Zoom out (−)", at_fit).on_click(cx.listener(move |this, _, _, cx| {
+                if !this.chrome_live() {
+                    return;
+                }
                 let v = this.current_view(Instant::now());
                 let fit = this.fit(cx);
                 this.zoom_toward(step_scale(v.scale, fit, -1), (0., 0.), Duration::from_millis(220), cx);
@@ -1110,18 +1168,24 @@ impl Render for ImageViewer {
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.chrome.color_surface_hover))
                     .tooltip(title_tooltip(if at_fit { "Actual size (1)" } else { "Fit to screen (0)" }))
-                    .child(label_in(percent, &style.invite_meta, Wrapping::NOWRAP, theme.chrome.color_text_secondary))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_zoom((0., 0.), cx))),
+                    .child(label_in(percent, &style.viewer_zoom, Wrapping::NOWRAP, theme.chrome.color_text_secondary))
+                    .on_click(cx.listener(|this, _, _, cx| if this.chrome_live() { this.toggle_zoom((0., 0.), cx) })),
             )
             .child(tool("viewer-zoom-in", IconName::ViewerZoomIn, "Zoom in (+)", view.scale >= MAX_SCALE).on_click(cx.listener(move |this, _, _, cx| {
+                if !this.chrome_live() {
+                    return;
+                }
                 let v = this.current_view(Instant::now());
                 let fit = this.fit(cx);
                 this.zoom_toward(step_scale(v.scale, fit, 1), (0., 0.), Duration::from_millis(220), cx);
             })))
             .child(div().mx_1().h_5().w(px(1.)).bg(card_border))
-            .child(tool("viewer-rotate", IconName::ViewerRotate, "Rotate (R)", false).on_click(cx.listener(|this, _, _, cx| this.rotate(cx))))
+            .child(tool("viewer-rotate", IconName::ViewerRotate, "Rotate (R)", false).on_click(cx.listener(|this, _, _, cx| if this.chrome_live() { this.rotate(cx) })))
             .child(div().mx_1().h_5().w(px(1.)).bg(card_border))
             .child(tool("viewer-copy", IconName::ViewerCopy, "Copy image (Ctrl+C)", false).on_click(cx.listener(|this, _, _, cx| {
+                if !this.chrome_live() {
+                    return;
+                }
                 if let Some(t) = this.target() {
                     actions::copy_image(t, cx);
                 }
@@ -1129,6 +1193,9 @@ impl Render for ImageViewer {
             .child(if can_save {
                 tool("viewer-save", IconName::ViewerDownload, "Save (Ctrl+S)", false)
                     .on_click(cx.listener(|this, _, _, cx| {
+                if !this.chrome_live() {
+                    return;
+                }
                         if let Some(t) = this.target() {
                             actions::save(&t, decibell_attachments::AttachmentKind::Image, false, cx);
                         }
@@ -1137,6 +1204,9 @@ impl Render for ImageViewer {
             } else {
                 tool("viewer-open", IconName::ViewerExternal, "Open in browser", false)
                     .on_click(cx.listener(|this, _, _, cx| {
+                if !this.chrome_live() {
+                    return;
+                }
                         if let Some(t) = this.target() {
                             actions::open_in_browser(&t, cx);
                         }
@@ -1145,10 +1215,11 @@ impl Render for ImageViewer {
             });
         let close_button = card(div().size_10().flex().items_center().justify_center())
             .id("viewer-close")
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::live_press))
             .cursor_pointer()
             .tooltip(title_tooltip("Close (Esc)"))
             .child(Icon::new(IconName::ViewerClose).size(px(18.)).color(theme.chrome.color_text_secondary))
-            .on_click(cx.listener(|this, _, _, cx| this.close(cx)));
+            .on_click(cx.listener(|this, _, _, cx| if this.chrome_live() { this.close(cx) }));
         let stage_bounds = self.session.as_ref().map_or(Bounds::default(), |s| s.stage);
         let center_y = self.area().top + self.area().h / 2.;
         let arrows = strip.then(|| {
@@ -1166,9 +1237,10 @@ impl Render for ImageViewer {
                     .when(side == "left", |b| b.left_4())
                     .when(side == "right", |b| b.right_4())
                     .cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::live_press))
                     .tooltip(title_tooltip(if side == "left" { "Previous (←)" } else { "Next (→)" }))
                     .child(Icon::new(if side == "left" { IconName::ViewerChevronLeft } else { IconName::ViewerChevronRight }).size(px(20.)).color(theme.chrome.color_text_secondary))
-                    .on_click(cx.listener(move |this, _, _, cx| this.go(target as usize, cx)));
+                    .on_click(cx.listener(move |this, _, _, cx| if this.chrome_live() { this.go(target as usize, cx) }));
                 out.push(button);
             }
             out
@@ -1241,6 +1313,9 @@ struct Ink {
     color_bg_light: Hsla,
     color_text_secondary: Hsla,
     color_text_primary: Hsla,
+    color_text_muted: Hsla,
+    color_accent: Hsla,
+    color_error: Hsla,
     color_border: Hsla,
     radius_md: Pixels,
     radius_lg: Pixels,
@@ -1255,6 +1330,9 @@ impl Ink {
             color_bg_light: c.color_bg_light,
             color_text_secondary: c.color_text_secondary,
             color_text_primary: c.color_text_primary,
+            color_text_muted: c.color_text_muted,
+            color_accent: c.color_accent,
+            color_error: c.color_error,
             color_border: c.color_border,
             radius_md: theme.radius_md,
             radius_lg: theme.radius_lg,
@@ -1330,7 +1408,7 @@ impl ImageViewer {
         let size_text = item.size_bytes.filter(|b| *b > 0).map(crate::attachments::format_file_size);
         let meta = [dims, size_text].into_iter().flatten().collect::<Vec<_>>().join(" · ");
         let avatar: gpui::AnyElement = if has_sender {
-            UserAvatar::new(uid, item.sender.clone().unwrap_or_default(), 36.).into_any_element()
+            UserAvatar::new(uid, item.sender.clone().unwrap_or_default(), 36.).chrome().into_any_element()
         } else {
             div()
                 .size_9()
@@ -1343,17 +1421,20 @@ impl ImageViewer {
                 .child(Icon::new(IconName::ViewerLink).size(px(16.)).color(theme.color_text_secondary))
                 .into_any_element()
         };
-        let mut top = div().flex().min_w_0().items_baseline().gap_2().child(div().min_w_0().child(label_in(name, &style.invite_title.color(theme.color_text_primary), Wrapping::TRUNCATE, theme.color_text_primary)));
+        let mut top = div().flex().min_w_0().items_baseline().gap_2().child(div().min_w_0().child(label_in(name, &style.viewer_name, Wrapping::TRUNCATE, theme.color_text_primary)));
         if has_sender {
-            let mut when = crate::fmt::posted_at(item.timestamp, format);
+            // `font-meta tabular-nums`, the channel in `font-channel` inside it.
+            let when = crate::fmt::posted_at(item.timestamp, format);
+            let mut stamp = div().flex_none().flex().child(label_in(when, &style.viewer_numbers, Wrapping::NOWRAP, theme.color_text_muted));
             if let Some(channel) = channel {
-                when.push_str(&format!(" · #{channel}"));
+                // Its own label: the leading space kept (it isn't a line's start in the span).
+                stamp = stamp.child(label_in(format!(" · #{channel}"), &style.viewer_channel, Wrapping::PRE, theme.color_text_muted));
             }
-            top = top.child(div().flex_none().child(label(when, &style.invite_meta, Wrapping::NOWRAP)));
+            top = top.child(stamp);
         }
         let mut bottom = div().flex().min_w_0().items_center().gap(px(6.)).child(div().min_w_0().child(label_in(item.filename.clone(), &style.invite_meta, Wrapping::TRUNCATE, theme.color_text_secondary)));
         if !meta.is_empty() {
-            bottom = bottom.child(div().flex_none().child(label(meta, &style.invite_meta, Wrapping::NOWRAP)));
+            bottom = bottom.child(div().flex_none().child(label_in(meta, &style.viewer_numbers, Wrapping::NOWRAP, theme.color_text_muted)));
         }
         if loading && !failed {
             bottom = bottom.child(
@@ -1362,21 +1443,20 @@ impl ImageViewer {
                     .flex_none()
                     .items_center()
                     .gap(px(6.))
-                    .child(label("·", &style.invite_meta, Wrapping::NOWRAP))
+                    .child(label_in("·", &style.invite_meta, Wrapping::NOWRAP, theme.color_text_muted))
                     .child(Spinner::new().size(px(12.)))
-                    .child(label("Loading original", &style.invite_meta, Wrapping::NOWRAP)),
+                    .child(label_in("Loading original", &style.invite_meta, Wrapping::NOWRAP, theme.color_text_muted)),
             );
         }
         if failed {
-            let error = cx.theme().color_error;
-            let accent = cx.theme().color_accent;
+            let (error, accent) = (theme.color_error, theme.color_accent);
             bottom = bottom.child(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
                     .gap(px(6.))
-                    .child(label("·", &style.invite_meta, Wrapping::NOWRAP))
+                    .child(label_in("·", &style.invite_meta, Wrapping::NOWRAP, theme.color_text_muted))
                     .child(label_in("Couldn't load the original", &style.invite_meta, Wrapping::NOWRAP, error))
                     .child(
                         div()
@@ -1440,12 +1520,12 @@ impl ImageViewer {
                     .relative()
                     .size_11()
                     .flex_none()
-                    .when(current, |d| d.child(ring(4., cx.theme().color_accent)).child(ring(2., theme.color_bg_light)))
+                    .when(current, |d| d.child(ring(4., theme.color_accent)).child(ring(2., theme.color_bg_light)))
                     .when(!current, |d| d.opacity(0.55).hover(|s| s.opacity(1.)))
                     .cursor_pointer()
                     .tooltip(title_tooltip(item.filename.clone()))
                     .child(div().absolute().size_full().rounded(theme.radius_md).overflow_hidden().child(tile.element()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.go(i, cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| if this.chrome_live() { this.go(i, cx) })),
             );
         }
         if let Some(pictures) = Pictures::global(cx) {
@@ -1453,6 +1533,8 @@ impl ImageViewer {
             cx.defer(move |cx| pictures.update(cx, |p, cx| p.set_wants(owner, wants, cx)));
         }
         div()
+            .id("viewer-filmstrip")
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::live_press))
             .flex()
             .items_center()
             .gap_1()
@@ -1463,7 +1545,7 @@ impl ImageViewer {
             .bg(card_bg)
             .shadow(cx.theme().shadow_float.clone())
             .child(row)
-            .child(div().flex_none().px_2().child(label(format!("{} / {}", session.index + 1, session.items.len()), &style.invite_meta, Wrapping::NOWRAP)))
+            .child(div().flex_none().px_2().child(label_in(format!("{} / {}", session.index + 1, session.items.len()), &style.viewer_numbers, Wrapping::NOWRAP, theme.color_text_muted)))
             .into_any_element()
     }
 
@@ -1480,13 +1562,22 @@ impl ImageViewer {
         let frac = [(-left / dw).max(0.), (-top / dh).max(0.), ((stage.w - left) / dw).min(1.), ((stage.h - top) / dh).min(1.)];
         let level0 = self.level_zero(cx);
         let theme = Ink::of(cx);
-        let accent = cx.theme().color_accent;
+        let accent = theme.color_accent;
+        // `rounded-sm` on the picture and on the frame of the visible part.
+        let small = cx.theme().radius_sm;
         let card_bg = Hsla { a: 0.9, ..theme.color_bg_light };
         let mover = cx.listener(move |this: &mut Self, event: &MouseDownEvent, _, cx| {
+            if !this.chrome_live() {
+                return;
+            }
             cx.stop_propagation();
             this.minimap_move(event.position, (w, h), cx);
+            this.minimap_drag = Some((w, h));
         });
         div()
+            .id("viewer-minimap-card")
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::live_press))
+            .shadow(cx.theme().shadow_float.clone())
             .p(px(6.))
             .rounded(theme.radius_lg)
             .border_1()
@@ -1499,6 +1590,7 @@ impl ImageViewer {
                     .w(px(w))
                     .h(px(h))
                     .cursor_grab()
+                    .children(decibell_harness::probes::probe("viewer-minimap"))
                     .child(
                         canvas(
                             |_, _, _| {},
@@ -1506,7 +1598,7 @@ impl ImageViewer {
                                 cx.set_global(MinimapAt(bounds.origin));
                                 if let Some(p) = &level0 {
                                     let placement = crate::pictures::decode::Placement { x: 0., y: 0., width: w, height: h, crop: (0, 0, p.placement.out.0, p.placement.out.1), out: p.placement.out };
-                                    let _ = window.paint_image(placement.bounds(bounds.origin), placement.image_bounds(bounds.origin), Corners::all(px(2.)), p.image.clone(), 0, false);
+                                    let _ = window.paint_image(placement.bounds(bounds.origin), placement.image_bounds(bounds.origin), Corners::all(small), p.image.clone(), 0, false);
                                 }
                                 let r = Bounds::new(bounds.origin + point(px(frac[0] * w), px(frac[1] * h)), size(px((frac[2] - frac[0]) * w), px((frac[3] - frac[1]) * h)));
                                 // Everything outside the visible part dims (`0 0 0 999px rgb(0 0 0 / .45)`).
@@ -1519,7 +1611,7 @@ impl ImageViewer {
                                 ] {
                                     window.paint_quad(gpui::fill(b, dim));
                                 }
-                                window.paint_quad(gpui::quad(r, Corners::all(px(2.)), gpui::transparent_black(), gpui::Edges::all(px(2.)), accent, gpui::BorderStyle::default()));
+                                window.paint_quad(gpui::quad(r, Corners::all(small), gpui::transparent_black(), gpui::Edges::all(px(2.)), accent, gpui::BorderStyle::default()));
                             },
                         )
                         .size_full(),

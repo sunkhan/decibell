@@ -44,6 +44,8 @@ pub struct Engine {
     faces: RefCell<HashMap<FontSpec, Face>>,
     /// A face → the same face with `liga` and `clig` off.
     unligated: RefCell<HashMap<FontId, FontId>>,
+    /// Each face's `font-variant-numeric: tabular-nums` variant (`tnum` on).
+    tabular: RefCell<HashMap<FontId, Face>>,
     /// (font, size bits) → the advance of a space.
     spaces: RefCell<HashMap<(FontId, u32), f32>>,
     break_normal: LineSegmenterBorrowed<'static>,
@@ -88,6 +90,7 @@ impl Engine {
             text_system,
             faces: RefCell::default(),
             unligated: RefCell::default(),
+            tabular: RefCell::default(),
             spaces: RefCell::default(),
             break_normal: LineSegmenter::new_for_non_complex_scripts(normal),
             break_all: LineSegmenter::new_for_non_complex_scripts(break_all),
@@ -201,13 +204,36 @@ impl Engine {
         }
         let id = match self.text_system.get_font_for_id(face.id) {
             Some(mut font) => {
-                font.features = FontFeatures(Arc::new(vec![("liga".into(), 0), ("clig".into(), 0)]));
+                // The face's own features (`tnum`) stay on.
+                let mut features = font.features.0.as_ref().clone();
+                features.extend([("liga".into(), 0), ("clig".into(), 0)]);
+                font.features = FontFeatures(Arc::new(features));
                 self.text_system.resolve_font(&font)
             }
             None => face.id,
         };
         self.unligated.borrow_mut().insert(face.id, id);
         id
+    }
+
+    /// `face` with `font-variant-numeric: tabular-nums` (OpenType `tnum`): every figure as wide
+    /// as the others. Cached per face.
+    pub fn tabular(&self, face: Face) -> Face {
+        if let Some(tabular) = self.tabular.borrow().get(&face.id) {
+            return *tabular;
+        }
+        let tabular = match self.text_system.get_font_for_id(face.id) {
+            Some(mut font) => {
+                let mut features = font.features.0.as_ref().clone();
+                features.push(("tnum".into(), 1));
+                font.features = FontFeatures(Arc::new(features));
+                let id = self.text_system.resolve_font(&font);
+                Face { id, ..face }
+            }
+            None => face,
+        };
+        self.tabular.borrow_mut().insert(face.id, tabular);
+        tabular
     }
 
     /// Shapes `text` (no `\n`) in one font and size. Appends the glyphs in visual order and

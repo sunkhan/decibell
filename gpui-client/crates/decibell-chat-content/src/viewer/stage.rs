@@ -24,13 +24,18 @@ pub fn stage_color(cx: &App) -> Hsla {
     decibell_ui::hsla(cx.theme().id.scopes().image_viewer.viewer_stage)
 }
 
-/// The wash of `item`, from its ThumbHash; kept while the same item shows.
-pub fn wash(item: &Option<ViewerImage>, current: &Option<(SharedString, Arc<RenderImage>)>, cx: &App) -> Option<(SharedString, Arc<RenderImage>)> {
+/// A wash and what it was made for: the item and the theme (whose filters it carries).
+pub type Wash = (SharedString, decibell_theme::ThemeId, Arc<RenderImage>);
+
+/// The wash of `item`, from its ThumbHash; kept while the same item shows in the same theme.
+pub fn wash(item: &Option<ViewerImage>, current: &Option<Wash>, cx: &App) -> Option<Wash> {
     let item = item.as_ref()?;
-    if let Some((key, image)) = current
+    let theme = cx.theme().id;
+    if let Some((key, made_in, image)) = current
         && *key == item.key
+        && *made_in == theme
     {
-        return Some((key.clone(), image.clone()));
+        return Some((key.clone(), *made_in, image.clone()));
     }
     let hash = item.placeholder.as_ref()?;
     let decoded = decibell_attachments::thumbhash::decode_b64(hash)?;
@@ -45,7 +50,7 @@ pub fn wash(item: &Option<ViewerImage>, current: &Option<(SharedString, Arc<Rend
             _ => {}
         }
     }
-    Some((item.key.clone(), Arc::new(crate::pictures::decode::render_image(&rgba))))
+    Some((item.key.clone(), theme, Arc::new(crate::pictures::decode::render_image(&rgba))))
 }
 
 fn saturate(img: &mut RgbaImage, s: f32) {

@@ -47,6 +47,14 @@ pub struct ContentStyle {
     pub invite_title: TextStyle,
     pub invite_description: TextStyle,
     pub invite_meta: TextStyle,
+    /// The image viewer's `font-meta tabular-nums` texts (the date, the size, the count), the
+    /// channel after the date (`font-channel`, inheriting the figures), the zoom percent
+    /// (`font-medium`).
+    pub viewer_numbers: TextStyle,
+    pub viewer_channel: TextStyle,
+    pub viewer_zoom: TextStyle,
+    /// The viewer's sender (`text-[14px] font-semibold`: fixed, not the message size).
+    pub viewer_name: TextStyle,
     pub button: TextStyle,
     /// Chromium's broken-image alt text: what the `<button>` inherits (the message text).
     pub alt: TextStyle,
@@ -70,6 +78,13 @@ impl ContentStyle {
         let leading = theme.palette.t_lh_body;
         let mut tombstone = text(FontRole::Sans, 12., 400., theme.color_text_muted);
         tombstone.face = face(&engine, theme, FontRole::Sans, 400., true);
+        let tabular = |mut style: TextStyle| {
+            style.face = engine.tabular(style.face);
+            style
+        };
+        let viewer_numbers = tabular(text(FontRole::Meta, scaled.text_meta, 400., theme.color_text_muted));
+        let viewer_channel = tabular(text(FontRole::Channel, scaled.text_meta, 400., theme.color_text_muted));
+        let viewer_zoom = tabular(text(FontRole::Meta, scaled.text_meta, 500., theme.color_text_secondary));
         let mut invite_label = text(FontRole::Meta, scaled.text_micro, 600., theme.color_text_muted);
         invite_label.letter_spacing = theme.palette.tracking_section * scaled.text_micro;
         ContentStyle {
@@ -91,6 +106,10 @@ impl ContentStyle {
             invite_title: text(FontRole::Sans, scaled.text_body, 600., theme.color_text_bright),
             invite_description: text(FontRole::Sans, scaled.text_meta, 400., theme.color_text_secondary).leading(leading),
             invite_meta: text(FontRole::Meta, scaled.text_meta, 400., theme.color_text_muted),
+            viewer_numbers,
+            viewer_channel,
+            viewer_zoom,
+            viewer_name: text(FontRole::Sans, 14., 600., theme.color_text_primary),
             button: text(FontRole::Sans, 13., 600., theme.color_on_accent),
             alt: text(FontRole::Sans, scaled.text_body, 400., theme.color_text_primary),
             engine,
