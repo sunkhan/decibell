@@ -129,6 +129,11 @@ pub fn register_user_menu(cx: &mut App, extension: UserMenuExtension) {
     registry.0.sort_by_key(|e| e.order);
 }
 
+/// How many sections features added to the user menu (a test compares two readings).
+pub fn user_menu_extension_count(cx: &App) -> usize {
+    cx.try_global::<Registry>().map_or(0, |r| r.0.len())
+}
+
 fn extensions(cx: &App) -> Vec<UserMenuExtension> {
     cx.try_global::<Registry>().map(|r| r.0.clone()).unwrap_or_default()
 }

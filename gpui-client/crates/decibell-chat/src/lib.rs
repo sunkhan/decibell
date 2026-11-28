@@ -39,6 +39,9 @@ pub use source::{ChannelSource, Jump, ListSource};
 /// `Slot::Chat` and follows the navigation's active text channel.
 pub fn init(cx: &mut gpui::App) {
     use gpui::AppContext as _;
+    if !decibell_shell::first_registration("chat", cx) {
+        return;
+    }
     decibell_shell::register_pane(cx, decibell_shell::Slot::Chat, |window, cx| cx.new(|cx| ChatPane::for_active_channel(window, cx)).into());
 }
 

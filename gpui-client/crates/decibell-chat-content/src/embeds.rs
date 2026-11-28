@@ -654,7 +654,7 @@ impl EmbedsSlot {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_, _, cx| {
                         if let Some(target) = decibell_unfurl::links::external_link_target(&url) {
-                            cx.open_url(&target);
+                            decibell_ui::open_external(&target, cx);
                         }
                     }),
             );

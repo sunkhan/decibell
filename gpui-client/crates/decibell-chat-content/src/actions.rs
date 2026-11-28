@@ -152,7 +152,7 @@ pub fn copy_link(target: &Target, cx: &mut App) {
 pub fn open_in_browser(target: &Target, cx: &mut App) {
     let Some(link) = target.page_url.clone().or_else(|| target.url.clone()) else { return };
     if let Some(url) = decibell_unfurl::links::external_link_target(&link) {
-        cx.open_url(&url);
+        decibell_ui::open_external(&url, cx);
     }
 }
 

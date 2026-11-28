@@ -35,6 +35,16 @@ pub fn selftests() -> Vec<SelfTest> {
         crate::hotkeys::selftest(),
         crate::layout_selftest::selftest(),
         SelfTest {
+            name: "features-init-twice",
+            about: "the features' inits and joins run a second time in one process: no pane, overlay, channel-menu entry or user-menu section is registered twice, and the key bindings stay as they were",
+            run: |cx| Box::pin(features_init_twice(cx)),
+        },
+        SelfTest {
+            name: "root-modal-blur",
+            about: "with a modal up, a dropped focus (an explicit blur) goes to the modal's layer, not the window's root: Esc still closes it, then the root has the focus again",
+            run: |cx| Box::pin(root_modal_blur(cx)),
+        },
+        SelfTest {
             name: "regional-read-crates",
             about: "(the regional self-test's child) the labels other crates draw in this process's regional formats: the audit log's day heading, the Transfers panel's time, the viewer's posted line, the invite card's member count, a search result's time",
             run: |cx| Box::pin(regional_read_crates(cx)),
@@ -292,5 +302,77 @@ async fn regional_read_crates(cx: TestCx) -> Result<()> {
         println!("regional-read: {key} {then} {label}");
         cx.log(format_args!("{key}: {label:?}"));
     }
+    Ok(())
+}
+
+/// A modal for `root-modal-blur`: open until its close request.
+struct BlurFixture {
+    open: bool,
+    closes: u32,
+}
+
+impl gpui::Render for BlurFixture {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::ParentElement as _;
+        decibell_ui::Modal::new("root-modal-blur", self.open)
+            .on_close(cx.listener(|this, _: &decibell_ui::CloseRequest, _, cx| {
+                this.open = false;
+                this.closes += 1;
+                cx.notify();
+            }))
+            .child(decibell_ui::dialog_card(320., cx).child(decibell_ui::Label::new("A dialog")))
+    }
+}
+
+async fn root_modal_blur(cx: TestCx) -> Result<()> {
+    use gpui::AppContext as _;
+    let root = cx.update(|window, _| window.root::<crate::root::Root>().flatten())?.context("the window's root isn't the app's")?;
+    let fixture = cx.update(|_, cx| cx.new(|_| BlurFixture { open: true, closes: 0 }))?;
+    cx.update({
+        let fixture = fixture.clone();
+        move |_, cx| root.update(cx, |r, cx| r.set_overlay(fixture.into(), cx))
+    })?;
+    cx.settle().await?;
+    let modal_focused = |cx: &TestCx| cx.update(|window, cx| decibell_ui::topmost_modal(cx).is_some_and(|m| m.contains_focused(window, cx)));
+    ensure!(modal_focused(&cx)?, "the open modal didn't take the focus");
+    // Something drops the focus while the modal is up.
+    cx.update(|window, cx| window.blur(cx))?;
+    cx.settle().await?;
+    let after_blur = modal_focused(&cx)?;
+    cx.log(format_args!("after window.blur() with the modal up, the modal's layer has the focus: {after_blur}"));
+    ensure!(after_blur, "the dropped focus went outside the modal (the root took it)");
+    cx.keystroke("escape")?;
+    cx.settle().await?;
+    let (open, closes) = cx.update(|_, cx| (fixture.read(cx).open, fixture.read(cx).closes))?;
+    ensure!(!open && closes == 1, "Esc after the blur didn't reach the modal (open {open}, closes {closes})");
+    // Closed: nothing is up, so a dropped focus is the root's again.
+    cx.sleep(Duration::from_millis(400)).await;
+    cx.update(|window, cx| window.blur(cx))?;
+    cx.settle().await?;
+    let (modal, root_has) = cx.update(|window, cx| (decibell_ui::topmost_modal(cx).is_some(), window.focused(cx).is_some()))?;
+    cx.log(format_args!("closed: a modal still registered {modal}; after another blur something has the focus: {root_has}"));
+    ensure!(!modal && root_has, "after the modal closed the dropped focus wasn't taken back by the root");
+    Ok(())
+}
+
+async fn features_init_twice(cx: TestCx) -> Result<()> {
+    let reading = |cx: &TestCx| {
+        cx.update(|_, cx| {
+            let [panes, overlays, channel_menu] = decibell_shell::registered_counts(cx);
+            (panes, overlays, channel_menu, decibell_home::menu::user_menu_extension_count(cx), cx.key_bindings().borrow().bindings().count())
+        })
+    };
+    let first = reading(&cx)?;
+    ensure!(first.0 > 0 && first.1 > 0 && first.3 > 0, "the features registered nothing the first time: {first:?}");
+    cx.update(|_, cx| {
+        crate::registry::init_features(cx);
+        crate::registry::join_features(cx);
+    })?;
+    cx.settle().await?;
+    let second = reading(&cx)?;
+    cx.log(format_args!(
+        "(panes, overlays, channel-menu entries, user-menu sections, key bindings): after the first init {first:?}, after a second {second:?}"
+    ));
+    ensure!(first == second, "a second init registered again: {first:?} → {second:?}");
     Ok(())
 }

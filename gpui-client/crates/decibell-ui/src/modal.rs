@@ -38,6 +38,26 @@ struct ModalState {
     was_open: bool,
 }
 
+/// The modals open now, in the order they opened (their layers' focus handles): where the focus
+/// goes back to when something drops it while one is up ([`topmost_modal`]).
+#[derive(Default)]
+struct OpenModals(Vec<gpui::WeakFocusHandle>);
+
+impl gpui::Global for OpenModals {}
+
+fn open_modals(cx: &mut App) -> &mut OpenModals {
+    cx.default_global::<OpenModals>()
+}
+
+/// The layer of the modal opened last that is still open, if any: the window's root gives the
+/// focus there instead of taking it when the focus is dropped (an explicit `blur()`, a focused
+/// control that went away) while a modal is up, so the modal keeps its Esc, Enter and Tab.
+pub fn topmost_modal(cx: &mut App) -> Option<FocusHandle> {
+    let open = open_modals(cx);
+    open.0.retain(|weak| weak.upgrade().is_some());
+    open.0.last().and_then(gpui::WeakFocusHandle::upgrade)
+}
+
 /// A modal layer over the whole window: the backdrop darkens and the content fades in over
 /// 300 ms as `open` turns true, and out as it turns false (render it whether open or not, as
 /// ConfirmModal is: it stays drawn through the fade-out, then draws nothing). The renderer's
@@ -138,6 +158,7 @@ impl RenderOnce for Modal {
                 state.restore = restore;
                 state.was_open = true;
             });
+            open_modals(cx).0.push(focus.downgrade());
             let focus = focus.clone();
             window.defer(cx, move |window, cx| {
                 if !focus.contains_focused(window, cx) {
@@ -149,6 +170,8 @@ impl RenderOnce for Modal {
                 state.was_open = false;
                 state.restore.take()
             });
+            let closed = focus.clone();
+            open_modals(cx).0.retain(|weak| weak.upgrade().is_some_and(|handle| handle != closed));
             if let Some(restore) = restore {
                 window.defer(cx, move |window, cx| restore.focus(window, cx));
             }

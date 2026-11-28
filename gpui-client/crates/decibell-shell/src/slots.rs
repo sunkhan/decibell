@@ -149,6 +149,22 @@ fn registry(cx: &mut App) -> &mut Registry {
     cx.default_global::<Registry>()
 }
 
+/// Whether `feature` registered already in this process, marking it registered: a feature's
+/// `init` returns early when it did, so a second call (a screen built in the app, a test) adds no
+/// second overlay, menu section or listener.
+pub fn first_registration(feature: &'static str, cx: &mut App) -> bool {
+    #[derive(Default)]
+    struct Registered(std::collections::HashSet<&'static str>);
+    impl Global for Registered {}
+    cx.default_global::<Registered>().0.insert(feature)
+}
+
+/// How much the features registered (panes, overlays, channel-menu entries): a test compares two
+/// readings.
+pub fn registered_counts(cx: &App) -> [usize; 3] {
+    cx.try_global::<Registry>().map_or([0; 3], |r| [r.panes.len(), r.overlays.len(), r.channel_menu.len()])
+}
+
 /// Fill `slot` with the view `build` makes (replacing the shell's default or placeholder).
 pub fn register_pane(cx: &mut App, slot: Slot, build: impl Fn(&mut Window, &mut App) -> AnyView + 'static) {
     registry(cx).panes.insert(slot, Rc::new(build));

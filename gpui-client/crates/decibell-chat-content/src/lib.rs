@@ -90,12 +90,16 @@ pub fn install_fixture(fetcher: Rc<dyn Fetcher>, cx: &mut App) {
     }
 }
 
-/// Installs everything with `fetcher` (screens pass a memory one). Idempotent per fetcher.
+/// Installs everything with `fetcher` (screens pass a memory one). A second call swaps the
+/// fetcher only: the slots, overlays and keys are registered once.
 pub fn install(fetcher: Rc<dyn Fetcher>, fixture: bool, cx: &mut App) {
     let engine = Engine::global(cx);
     cx.set_global(Shared { engine, fixture });
     Pictures::install(fetcher, cx);
     playback::Playback::init(cx);
+    if !decibell_shell::first_registration("chat-content", cx) {
+        return;
+    }
     let attachments = attachments::AttachmentSlot::new(cx).shared();
     let inflight = Rc::new(inflight::InflightSlot::new(cx));
     let embeds = Rc::new(embeds::EmbedsSlot::new(cx));

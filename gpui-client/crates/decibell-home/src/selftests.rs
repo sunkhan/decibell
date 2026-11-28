@@ -81,6 +81,7 @@ pub fn selftests() -> Vec<SelfTest> {
         SelfTest { name: "status-custom", about: "a throwaway account sets a status message clearing after 30 min, a watcher sees it, then it is cleared", run: |cx| Box::pin(parties(cx, "status-custom", &["a", "b"])) },
         SelfTest { name: "user-menu-moderation", about: "as alice (owner): a placeholder's menu, nickname set and reverted, the ban dialog opened and cancelled; none as a member", run: |cx| Box::pin(alice(cx, "home-user-menu-moderation")) },
         SelfTest { name: "home-idle", about: "as alice: the Friends page and an open conversation at rest draw 0 frames over 5 s", run: |cx| Box::pin(alice(cx, "home-idle")) },
+        SelfTest { name: "links-open", about: "as alice: a link clicked in a channel message and in a DM goes to the browser through decibell_ui::open_external (a stand-in records it: no browser opens), as the URL the parser wrote", run: |cx| Box::pin(alice(cx, "home-links-open")) },
     ]
     .into_iter()
     .chain(people::selftests())
@@ -343,6 +344,7 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "home-profile-popup", about: "(in the app) carol's popout", run: |cx| Box::pin(check_profile_popup(cx)) },
         SelfTest { name: "home-user-menu-moderation", about: "(in the app) the moderation entries", run: |cx| Box::pin(check_user_menu(cx)) },
         SelfTest { name: "home-idle", about: "(in the app) idle frames", run: |cx| Box::pin(check_idle(cx)) },
+        SelfTest { name: "home-links-open", about: "(in the app) link clicks in a channel and a DM", run: |cx| Box::pin(check_links(cx)) },
         SelfTest { name: "home-actor", about: "(in the app) one participant of a two-account test", run: |cx| Box::pin(actor(cx)) },
         SelfTest { name: "home-dm-read-rules", about: "(in the app) the reader of dm-read-rules", run: |cx| Box::pin(read_rules::check(cx)) },
         SelfTest { name: "home-dm-quick-send", about: "(in the app) the quick DM while scrolled back", run: |cx| Box::pin(dm_flows::check_quick_send(cx)) },
@@ -1486,4 +1488,131 @@ async fn status_custom(cx: &TestCx, actor: &Actor, me: Uid) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A link in a channel message and in a DM, clicked: what reaches the browser (a stand-in for
+/// `decibell_ui::open_external` records it), then the messages are deleted again.
+async fn check_links(cx: TestCx) -> Result<()> {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    signed_in(&cx).await?;
+    let opened: Rc<RefCell<Vec<String>>> = Rc::default();
+    cx.update({
+        let opened = opened.clone();
+        move |_, cx| cx.set_global(decibell_ui::ExternalOpener(Rc::new(move |url, _| opened.borrow_mut().push(url.to_string()))))
+    })?;
+    let token = format!("{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos());
+
+    // A channel: Daily Gaming's #off-topic.
+    let server = daily_gaming();
+    connected(&cx, server).await?;
+    let channel = cx
+        .update(move |_, cx| {
+            let community = model(cx).community(server, cx)?;
+            community.channels.read(cx).list().iter().find(|c| &*c.name == "off-topic").map(|c| c.id.clone())
+        })?
+        .context("Daily Gaming has no #off-topic")?;
+    cx.update({
+        let channel = channel.clone();
+        move |_, cx| {
+            actions::servers::open_server(server, cx);
+            model(cx).nav.update(cx, |n, cx| {
+                n.set_active_channel(Some(channel), cx);
+                n.set_active_view(ActiveView::Server, cx);
+            });
+        }
+    })?;
+    let url = format!("https://example.com/decibell-link-test/channel-{token}");
+    let text = format!("link check {url}");
+    wait_for(&cx, Duration::from_secs(15), "the channel's list", |cx| decibell_chat::shown_list(cx).is_some()).await?;
+    cx.update({
+        let (channel, text) = (channel.clone(), text.clone());
+        move |_, cx| {
+            let _ = actions::chat::send_message(server, channel, &text, 0, cx);
+        }
+    })?;
+    let channel_row = |cx: &App, channel: &str, text: &str| {
+        let slice = model(cx).chat.channels.read(cx).get(server, channel)?.clone();
+        slice.read(cx).rows().iter().find(|m| m.id > 0 && &*m.content == text).map(|m| m.id)
+    };
+    wait_for(&cx, Duration::from_secs(15), "the channel message's echo", {
+        let (channel, text) = (channel.to_string(), text.clone());
+        move |cx| channel_row(cx, &channel, &text).is_some()
+    })
+    .await?;
+    let id = cx.update({
+        let (channel, text) = (channel.to_string(), text.clone());
+        move |_, cx| channel_row(cx, &channel, &text)
+    })?
+    .context("the echo vanished")?;
+    cx.settle().await?;
+    let at = wait_point(&cx, "the channel message's link", move |cx| decibell_chat::shown_list(cx)?.read(cx).link_point(id, cx)).await?;
+    cx.click(at)?;
+    park_pointer(&cx)?;
+    wait_for(&cx, Duration::from_secs(5), "the channel link to open", {
+        let (opened, url) = (opened.clone(), url.clone());
+        move |_| opened.borrow().contains(&url)
+    })
+    .await?;
+    cx.log(format_args!("a link in a channel message opened {url} (through the stand-in)"));
+    cx.update({
+        let channel = channel.clone();
+        move |_, cx| actions::chat::delete_message(server, channel, id, cx)
+    })?;
+
+    // A DM: alice's conversation with bob.
+    cx.update(|_, cx| actions::dm::open_dm(BOB_UID, "bob".into(), cx))?;
+    wait_for(&cx, Duration::from_secs(15), "bob's conversation", |cx| {
+        crate::hooks::shown::<Conversation>(cx).is_some() && model(cx).dm.list.read(cx).slice(BOB_UID).is_some_and(|s| s.read(cx).fetched)
+    })
+    .await?;
+    let dm_url = format!("https://example.com/decibell-link-test/dm-{token}");
+    let dm_text = format!("link check {dm_url}");
+    cx.update({
+        let text = dm_text.clone();
+        move |_, cx| {
+            let _ = actions::dm::send_dm(BOB_UID, &text, 0, cx);
+        }
+    })?;
+    wait_for(&cx, Duration::from_secs(15), "the DM's echo", {
+        let text = dm_text.clone();
+        move |cx| has_echo(BOB_UID, &text, cx)
+    })
+    .await?;
+    let dm_id = cx
+        .update({
+            let text = dm_text.clone();
+            move |_, cx| conversation_rows(BOB_UID, cx).iter().find(|m| m.id > 0 && *m.content == *text).map(|m| m.id)
+        })?
+        .context("the DM echo vanished")?;
+    cx.settle().await?;
+    let at = wait_point(&cx, "the DM's link", move |cx| {
+        crate::hooks::shown::<Conversation>(cx)?.read(cx).list().read(cx).link_point(dm_id, cx)
+    })
+    .await?;
+    cx.click(at)?;
+    park_pointer(&cx)?;
+    wait_for(&cx, Duration::from_secs(5), "the DM link to open", {
+        let (opened, url) = (opened.clone(), dm_url.clone());
+        move |_| opened.borrow().contains(&url)
+    })
+    .await?;
+    cx.log(format_args!("a link in a DM opened {dm_url} (through the stand-in)"));
+    cx.update(move |_, cx| actions::dm::delete_dm(BOB_UID, dm_id, cx))?;
+    let all = opened.borrow().clone();
+    ensure!(all == [url, dm_url], "opened {all:?}: one URL per click");
+    cx.sleep(Duration::from_millis(500)).await;
+    Ok(())
+}
+
+/// Polls for a point the views compute (a link laid out after its row drew).
+async fn wait_point(cx: &TestCx, what: &str, at: impl Fn(&App) -> Option<gpui::Point<Pixels>>) -> Result<gpui::Point<Pixels>> {
+    let started = Instant::now();
+    loop {
+        if let Some(point) = cx.update(|_, cx| at(cx))? {
+            return Ok(point);
+        }
+        ensure!(started.elapsed() < Duration::from_secs(10), "no point for {what} within 10 s");
+        cx.sleep(Duration::from_millis(100)).await;
+    }
 }

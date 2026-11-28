@@ -51,7 +51,7 @@ pub use field::{Field, TextField, TextFieldVariant};
 pub use interaction::Hover;
 pub use identity::{Avatar, BellMark, LetterAvatar, Presence, StatusDot, StatusPill};
 pub use menu::{ContextMenu, MenuEntry, MenuItem};
-pub use modal::{CloseRequest, ConfirmModal, ConfirmTone, Modal, delete_message_tip, dialog_card};
+pub use modal::{CloseRequest, ConfirmModal, ConfirmTone, Modal, delete_message_tip, dialog_card, topmost_modal};
 pub use settings::{NavItem, SaveBar, SettingsPane, SettingsWindow};
 pub use structure::{
     Badge, BadgeTone, Banner, EmptyState, ErrorCard, Heading, Notice, SectionLabel, divider,
@@ -121,3 +121,20 @@ pub fn screens() -> Vec<Screen> {
     screens.extend(kit::screens());
     screens
 }
+
+/// A URL for the user's browser (GPUI's `open_url`): every link the app hands out goes through
+/// here, so a self-test can put a stand-in in its place ([`ExternalOpener`]) and no browser opens
+/// on the desktop it runs on.
+pub fn open_external(url: &str, cx: &mut gpui::App) {
+    if let Some(opener) = cx.try_global::<ExternalOpener>() {
+        let opener = opener.0.clone();
+        opener(url, cx);
+        return;
+    }
+    cx.open_url(url);
+}
+
+/// What [`open_external`] calls instead of the browser (self-tests: it records the URL).
+pub struct ExternalOpener(pub std::rc::Rc<dyn Fn(&str, &mut gpui::App)>);
+
+impl gpui::Global for ExternalOpener {}

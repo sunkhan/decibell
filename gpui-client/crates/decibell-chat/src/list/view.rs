@@ -1245,6 +1245,31 @@ impl MessageList {
         Some(point(self.bounds.left() + px(x + w / 2.), self.bounds.top() + px(row_y + y + h / 2.)))
     }
 
+    /// The window position of a point on the first link in row `id`'s body (where a click opens
+    /// it), for pointer-driven tests: the body is searched with the list's own hit test.
+    pub fn link_point(&self, id: i64, cx: &App) -> Option<Point<Pixels>> {
+        let index = self.core.index_of_id(id)?;
+        let layout = self.core.entries[index].layout.as_ref()?;
+        let [bx, by, bw, bh] = layout.body_bounds();
+        let row_y = self.row_screen_y(id)?;
+        let mut y = by + 1.;
+        while y < by + bh {
+            let mut x = bx + 1.;
+            while x < bx + bw {
+                let at = point(self.bounds.left() + px(x), self.bounds.top() + px(row_y + y));
+                if let Some((hit_index, hit)) = self.hit(at, cx)
+                    && hit_index == index
+                    && matches!(hit.target, Target::Link(_))
+                {
+                    return Some(at);
+                }
+                x += 2.;
+            }
+            y += 3.;
+        }
+        None
+    }
+
     /// The window position of the middle of row `id`'s time, for pointer-driven tests.
     pub fn time_point(&self, id: i64) -> Option<Point<Pixels>> {
         let index = self.core.index_of_id(id)?;

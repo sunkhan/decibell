@@ -43,6 +43,10 @@ use gpui::{App, AppContext as _};
 /// Once at start-up (the app's `registry::init_features`, after the chat crate's): the chat pane's
 /// composer and the list's inline editor.
 pub fn init(cx: &mut App) {
+    // Once: a second editor registry would leave the panes built so far on the first one.
+    if !decibell_shell::first_registration("composer", cx) {
+        return;
+    }
     let build: decibell_chat::ComposerBuilder = Rc::new(|server, channel, list, window, cx| {
         let target: Rc<dyn ComposerTarget> = Rc::new(ChannelTarget { server, channel });
         let list = list.clone();

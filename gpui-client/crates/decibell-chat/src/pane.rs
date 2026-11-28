@@ -238,7 +238,7 @@ impl ChatPane {
                 self.confirm_delete = Some(*id);
                 cx.notify();
             }
-            ListEvent::OpenLink(url) => cx.open_url(url),
+            ListEvent::OpenLink(url) => decibell_ui::open_external(url, cx),
             // The image viewer is the attachments crate's.
             ListEvent::OpenMedia(_) | ListEvent::AtBottom(_) => {}
         }

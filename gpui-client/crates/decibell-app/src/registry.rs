@@ -63,6 +63,8 @@ pub fn selftests() -> Vec<SelfTest> {
 /// `register_overlay`, `register_channel_menu`). Called once at start-up, after the model, before
 /// the window opens (app and screens alike).
 pub fn init_features(cx: &mut gpui::App) {
+    // Each crate's `init` registers once per process; a second call here changes nothing
+    // (`features-init-twice`).
     decibell_chat::init(cx);
     decibell_voice::init(cx);
     decibell_settings::init(cx);
@@ -84,6 +86,9 @@ pub fn init_features(cx: &mut gpui::App) {
 /// Account's picture. Registrations only (no model
 /// needed): the capture tool calls this too, so screens show the joined pieces.
 pub fn join_features(cx: &mut gpui::App) {
+    if !decibell_shell::first_registration("app-joins", cx) {
+        return;
+    }
     decibell_home::dm::set_dm_composer(cx, decibell_composer::dm_composer);
     // The custom status dialog's emoji picker: the composer's, emoji tab only.
     decibell_home::status::set_emoji_picker(cx, |request, window, cx| {

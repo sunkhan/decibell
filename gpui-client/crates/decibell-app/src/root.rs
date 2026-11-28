@@ -45,7 +45,7 @@ impl Root {
             // the frame didn't draw yet (the inline editor focuses itself as it is built): only if
             // it still isn't drawn after the next frame.
             cx.on_focus_lost(window, |this: &mut Root, window, cx| match window.focused(cx) {
-                None => this.focus.focus(window, cx),
+                None => take_focus(&this.focus, window, cx),
                 Some(handle) => refocus_if_undrawn(&this.focus, handle, window),
             }),
             crate::hotkeys::release_on_blur(window, cx),
@@ -56,6 +56,15 @@ impl Root {
     pub fn set_overlay(&mut self, overlay: AnyView, cx: &mut Context<Self>) {
         self.overlay = Some(overlay);
         cx.notify();
+    }
+}
+
+/// The focus dropped (nothing has it, or what had it is gone): to the modal opened last while one is
+/// up (its layer keeps the dialog's Esc, Enter and Tab: the root is outside it), else the root.
+fn take_focus(root: &FocusHandle, window: &mut Window, cx: &mut gpui::App) {
+    match decibell_ui::topmost_modal(cx) {
+        Some(modal) => modal.focus(window, cx),
+        None => root.focus(window, cx),
     }
 }
 
@@ -71,7 +80,7 @@ fn refocus_if_undrawn(root: &FocusHandle, handle: FocusHandle, window: &mut Wind
     window.on_next_frame(move |window, _| {
         window.on_next_frame(move |window, cx| {
             if window.focused(cx).is_none_or(|f| f == handle && f != root && !root.contains(&f, window)) {
-                root.focus(window, cx);
+                take_focus(&root, window, cx);
             }
         });
     });

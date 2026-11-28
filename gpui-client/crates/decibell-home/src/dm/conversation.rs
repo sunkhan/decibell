@@ -298,7 +298,7 @@ impl Conversation {
                 self.confirm_delete = Some(*id);
                 cx.notify();
             }
-            ListEvent::OpenLink(url) => cx.open_url(url),
+            ListEvent::OpenLink(url) => decibell_ui::open_external(url, cx),
             ListEvent::AtBottom(at) => {
                 self.list_bottom = *at;
                 self.update_reading(cx);

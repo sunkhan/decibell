@@ -56,6 +56,9 @@ pub fn pin_now(secs: Option<i64>) {
 /// The shell's channel menu already has "Channel Settings" / "Category Settings" (as the
 /// renderer's), which open the channel window.
 pub fn init(cx: &mut App) {
+    if !decibell_shell::first_registration("server-settings", cx) {
+        return;
+    }
     decibell_shell::register_overlay(cx, |window, cx| cx.new(|cx| host::ServerSettingsHost::new(window, cx)).into());
     decibell_shell::register_overlay(cx, |window, cx| cx.new(|cx| host::ChannelSettingsHost::new(window, cx)).into());
 }

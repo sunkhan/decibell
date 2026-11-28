@@ -225,7 +225,7 @@ impl UpdateHooks for Hooks {
     fn open_release_page(&self, cx: &mut App) {
         if let Some(installed) = cx.try_global::<Installed>() {
             let page: SharedString = installed.updater.release_page().into();
-            cx.open_url(&page);
+            decibell_ui::open_external(&page, cx);
         }
     }
 

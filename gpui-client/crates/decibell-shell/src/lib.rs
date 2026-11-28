@@ -51,8 +51,9 @@ pub use server_bar::{BAR_HEIGHT, ServerBar, TILE_HEIGHT, TILE_WIDTH};
 pub use server_pane::ServerPane;
 pub use shell::{Shell, titlebar_title, window_title};
 pub use slots::{
-    ChannelMenuTarget, ChannelReorder, PaneBuilder, PanelAction, PanelActionHandler, Placeholder, Slot, build_slot, is_registered,
-    register_channel_menu, register_channel_reorder, register_overlay, register_pane, register_user_panel_action,
+    ChannelMenuTarget, ChannelReorder, PaneBuilder, PanelAction, PanelActionHandler, Placeholder, Slot, build_slot,
+    first_registration, is_registered, register_channel_menu, register_channel_reorder, register_overlay, register_pane,
+    register_user_panel_action, registered_counts,
 };
 pub use requests::SidebarMenu;
 pub use user_panel::{PanelHeight, UserPanel};
