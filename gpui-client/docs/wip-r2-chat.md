@@ -1,94 +1,51 @@
-# Round 2 of the chat parity work (`wip/r2-chat`): what is left
+# Text chat, round 2 (`wip/r2-chat`, `wip/r2-chat-b`): what is left
 
-Slice A (rows 5.4, 6.1–6.5, 6.15) is finished: every row is `done` except 6.4, `needs owner` for one real
-KLIPY search (the key's quota). Its tests and results are in those rows of `PARITY.md`. Slice B is everything
-below; it is not started.
+Slices A (rows 5.4, 6.1–6.5, 6.15) and B (6.6–6.12, 6.16, the image viewer's captures) are done as far as one
+Linux machine with the local stack can take them; `PARITY.md` has each row's tests and results. What is left:
 
-## Learned in slice A (for whoever goes on)
+## Open work (a session here can do it)
 
-- **A test that holds a strong `Entity<MessageList>` across a channel switch keeps the old list alive**, and
-  the list saves its scroll position in its slice only when it is released (`MessageList::leave`, on
-  release). The return visit then lands at the bottom. Keep a `WeakEntity` (or drop the handle) before
-  switching away (`chat-pane-live`).
-- **Probes keep the last bounds they saw.** A probe read right after the layout changed (the member list
-  coming in narrows the chat, a menu drawn again) is stale. Notify the view, wait one frame, then read the
-  probe (`search-ui`'s calendar, `chat-pane-live`'s Retry).
-- **The root view takes the focus that a blurred field lets go** (`decibell-app/src/root.rs`,
-  `on_focus_lost`), where the renderer's focus goes to `body`. A rule like "nothing is focused" must read
-  "no text field is focused" (`decibell_text::input::text_field_focused`). GPUI's `observe_keystrokes`
-  still sees a key an *action* handled; only a raw key handler that stops propagation (modals, popovers,
-  `Select`) hides it (`finish_dispatch_key_event`).
-- **`suppress_embeds` in a test:** a row injected right after another from the same sender is grouped
-  under it. Compare it with an unsuppressed twin injected beside it, not with the first row.
-- **The emoji picker's search puts 👨‍🚀 before 🚀 for "rocket".** Pick by the emoji, not by the first
-  result (`selftests/more.rs`, `pick_by_search`).
-- **#vault's key fills are slow on the stack by design**: the filler walks every viewer without the key in
-  uid order, one identity lookup each at central's 4 / s, and Daily Gaming has ~300 seeded members with no
-  keys, so a newcomer (the highest uid) gets its blob after ~75 s (`composer-vault-newcomer` waits 200 s;
-  run it with `DECIBELL_SELFTEST_TIMEOUT=600`). Each run registers a throwaway account (`nc…`), which
-  leaves Daily Gaming at the end; its leaving owes a rotation, and the test waits for the new epoch to
-  reach perf4 and perf5. If a run is killed midway, check `channel_key_rotations` and the newest epoch's
-  `channel_key_blobs` in `~/.cache/decibell-dev/run/communities/gaming/community.db` (`sqlite3 -readonly`):
-  the next app signed in as perf3 rotates, and the first `composer-vault` after that may time out once
-  while perf4's blob is on its way.
-- **A member who joins never re-fetches keys by itself.** After a fill the community notifies no one, so
-  the new member's rows stay sealed until it loads the channel's history again; the newcomer waits for its
-  blob before it opens the history. Electron runs the same core.
-- The first runs of `composer-code-panel` and `chat-code-block` after the build timed out once each
-  opening #off-topic ("waiting for #off-topic and its composer"), then passed four times: not explained.
+- **6.7, 4:2:2 / 4:4:4 video** is refused at the demuxer ("Unsupported format (codec, not 4:2:0)"); Chromium
+  plays it in software at full chroma. A choice first (`docs/media-design.md` §8): chroma downsampled to 4:2:0 in
+  the software decoder (small; drops colour resolution Chromium keeps), or 4:4:4 / 4:2:2 slots and shaders on
+  every GPU path. Then a test clip (`ffmpeg -f lavfi -i testsrc … -pix_fmt yuv444p`, the system has ffmpeg) and a
+  `media-*` test.
+- **6.7, the cards' captures** in seven themes beside Electron pages: a capture renders one headless frame and
+  decodes no picture, so a screen needs a `decibell_video::Still` filled from a fixture frame (the poster and the
+  stage both draw one), and an Electron twin page showing the same frame.
+- **`tabular-nums`**: Electron sets it in 56 places; the text engine can now make a tabular face
+  (`Engine::tabular`, used by the image viewer's header, size, counter and zoom). The other places (message times,
+  member counts, transfer sizes, the call timer…) are other rows' to check against their captures.
+- **Capture pairs** (how the viewer's were made, for the next screens): `tools/electron-captures/run.sh --pages
+  image-viewer,image-viewer-zoomed`, `decibell-capture --screen image-viewer --all-themes`, `pairs.mjs`. A
+  worktree needs `electron-client/node_modules` and `src/components/emoji/twemoji-data.json` linked from the main
+  tree, and the content pictures exported first (`cargo run -p decibell-chat-content --features fixtures --bin
+  decibell-content-fixture -- tools/electron-captures/pages/fixtures tools/electron-captures/.work/content-files`),
+  or the Electron pages show "Couldn't load the original" and every theme differs by 15–29 %.
 
-## Slice B: rows 6.6–6.12, 6.16, the viewer captures
+## Learned in slice B
 
-- **6.6 Attachments**
-  - The 413 / 507 on the in-flight row as UI. For the 413, attach a sparse file over the community's
-    limit: it is refused at init, before any bytes go.
-  - Wayland image paste (GPUI patch 0050). Try a helper process that owns the selection only if it
-    saves the owner's clipboard first and puts it back after (see `decibell-app/src/copy_image.rs`'s
-    `Kept`: Klipper first, then `wl-copy`). Otherwise the owner checks it, with the steps.
-- **6.7 Media playback** (`docs/media-design.md` §8; its "uploads record no probe" item was fixed in
-  round 1, so update the doc)
-  - F-key fullscreen with a resting pointer must show the controls.
-  - 4:2:2 / 4:4:4 must play in software (swscale to 4:2:0), as Chromium plays them.
-  - The download button beside a card, clicked.
-  - Volume / mute persistence, and "Paused at m:ss" resuming.
-  - Seven-theme captures of the cards: a `decibell_video::Still` filled from a fixture frame.
-  - Then the owner's listening test.
-- **6.8 Image viewer**
-  - Save (Ctrl+S / the button) writes the file.
-  - Rotate (R).
-  - The minimap's presses.
-  - Wheel zoom toward the pointer.
-  - Home / End / + / − / 0.
-  - Open in browser.
-  - The gallery is exactly the clicked message's pictures (`content-viewer` asserts only ≥ 2).
-  - The fly-in / out ends idle.
-  - The seven-theme comparison of `image-viewer` / `image-viewer-zoomed` with their Electron twins
-    (`tools/electron-captures/run.sh`, `pairs.mjs`, `decibell-capture` with the `capture` feature).
-- **6.9 Transfers**
-  - The Uploads tab: pause / resume a row, Go to message.
-  - The risky-file confirm, Cancel, Retry, Clear, the "Deleted" row and the row menu (one fixture test).
-  - A live encrypted download from #vault by another account than the uploader: the bytes decrypted
-    (5.4 proves the second account holds the uploader's file key, by fingerprint, and `media-sealed`
-    decrypts with it; no headless step downloads a file yet).
-  - The speed cap seen live.
-- **6.10 Edit / delete**
-  - A Manage Messages delete. carol (uid 3) has the Moderator role, `MANAGE_MESSAGES` = bit 6. bob
-    (uid 2) is Admin, alice (uid 1) the owner, perf* are Members without bit 6. Never try1 / try2 (the
-    owner's trial accounts).
-  - The other member's message comes from a headless peer (`Peer` in `selftests/media.rs`).
-  - Without the permission there is no trash: run as perf2 on carol's message.
-  - A refused delete restores the row.
-- **6.11 Replies**
-  - A jump to a parent not loaded.
-  - The name opens the profile.
-  - The deleted-parent line isn't clickable.
-  - The reply-to-you rail (channels only). It needs a headless `send-reply <channel> <id> <text>`;
-    `actions::chat::send_message` already takes `reply_to`.
-  - The rail on the message being answered.
-  - Escape cancels.
-- **6.12 Send pacing**: the watchdog waits for a reconnect before it asks.
-- **6.16 Time format**: Settings → Appearance's 12 / 24 h survives a restart (two phases on one
-  profile, as `emoji-frequent` / `header-members-toggle` do).
-
-New quirk rows take numbers 59–64 (none used in slice A). Edit only the Status and Evidence cells of PARITY
-rows, and keep any literal `|` out of a cell.
+- **A failed upload alone never shows its row**: with nothing else to send, the bubble goes in the same update
+  as the failure (Electron's too). The 413 row is visible only while another file of the same message uploads
+  (`composer-upload-refused` caps uploads at 100 KiB/s and sends a small file beside the refused one).
+- **Dropping a community connection without root or a server restart**: shut this process's own socket through
+  `/proc/self/fd` and `/proc/self/net/tcp` (`TcpStream::from_raw_fd`, `shutdown`, `into_raw_fd`); the core sees
+  its read loop end and reconnects after 0.5–1.5 s. To hold it down across a moment, shut every new socket
+  every 5 ms (`composer-echo-reconnect`).
+- **The fixture child's main window draws the fixture shell**: a fixture test can seed a screen's state into the
+  running app (`transfers::screens::seed`) and press probes there, no second window. Let the panel's entrance
+  finish (`settle`) before pressing.
+- **Opens, reveals and browser links in tests**: `transfers::DesktopSink` (fixtures only) and `decibell_ui::ExternalOpener`
+  record instead of handing the path or URL to the desktop.
+- **A cache keyed on the item alone outlives a theme change**: the viewer's wash was made once per picture, so
+  `--all-themes` (and a theme switch with the viewer open) kept the first theme's filters; it is keyed on the
+  theme too now. Look for the same in other per-item bitmaps made from theme values.
+- **A probe after its element's text in a block `div` is drawn one line low**: an absolute child without
+  offsets takes its static position (below the label). Put the probe first, or in a flex container.
+- **Self-test binaries without LTO**: `CARGO_TARGET_DIR=target-nolto CARGO_PROFILE_RELEASE_LTO=false
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 tools/heavy.sh cargo build --release …` rebuilds the app in about
+  25 s against 7+ minutes with fat LTO (and much less memory); `tools/selftest.sh --bin
+  target-nolto/release/decibell`. The code is the same; timing bounds are best judged on the real build too.
+- **Heavy builds when several agents build at once**: the build slice counts page cache, sits at its ceiling and
+  thrashes (a one-minute crate taking 20 CPU-minutes). A build that is stale anyway is better stopped (only your
+  own PIDs) than left to slow everyone.
