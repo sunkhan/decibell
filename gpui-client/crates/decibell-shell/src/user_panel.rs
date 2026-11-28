@@ -11,6 +11,7 @@
 use crate::ink::Ink;
 use crate::slots::{PanelAction, user_panel_action};
 use decibell_common::{BoundsCell, StatusMessageText, UserAvatar, Watch, dot_presence};
+use decibell_model::Uid;
 use decibell_model::live::calls::CallStatus;
 use decibell_model::live::presence::{DisplayStatus, OwnStatus};
 use decibell_model::stores::overlays::modal;
@@ -57,6 +58,8 @@ pub struct UserPanel {
     deafen_bounds: BoundsCell,
     /// What the panel shows of the voice stats: only the latency.
     latency: Option<u32>,
+    /// The DM call's peer at the last render (their name is drawn: renames redraw).
+    call_peer: Option<Uid>,
     _watch: Watch,
 }
 
@@ -75,7 +78,8 @@ impl UserPanel {
             .store(&model.update, cx)
             .store_if(&voice.stats, cx, |this, stats, _| std::mem::replace(&mut this.latency, stats.latency_ms) != stats.latency_ms)
             .event(&voice.speaking, cx, move |_, e: &decibell_model::live::voice::speaking::SpeakingChanged| e.uid == me || e.uid == 0)
-            .people(cx, move |_, uid| uid == me)
+            // Us, and the DM call's peer (named, never a uid: "Call · <name>").
+            .people(cx, move |this: &Self, uid| uid == me || this.call_peer == Some(uid))
             // The connected channel's name and our SPEAK there.
             .store(&model.communities, cx);
         let latency = voice.stats.read(cx).latency_ms;
@@ -89,6 +93,7 @@ impl UserPanel {
             mute_bounds: BoundsCell::new(),
             deafen_bounds: BoundsCell::new(),
             latency,
+            call_peer: None,
             _watch: watch,
         }
     }
@@ -183,8 +188,10 @@ impl Render for UserPanel {
             && actions::voice::can_pick_stream_audio_apps()
             && decibell_model::live::voice::go_live::StreamSettings::of(model.settings.read(cx).get()).share_audio;
         let stream_count = voice.streams.read(cx).session(connected.as_ref(), call_peer.is_some()).len();
+        self.call_peer = call_peer;
         let channel_name: Option<SharedString> = if let Some(peer) = call_peer {
-            Some(format!("Call · {peer}").into())
+            // The peer's name (`UserPanel.tsx` draws the uid: people never see uids, quirk #71).
+            Some(SharedString::from(format!("Call · {}", decibell_common::user_name(peer, &SharedString::default(), cx))))
         } else {
             connected.as_ref().map(|(server, channel)| {
                 model
@@ -193,6 +200,9 @@ impl Render for UserPanel {
                     .unwrap_or_else(|| "Voice".into())
             })
         };
+        if let Some(name) = &channel_name {
+            crate::probes::text("user-panel-session", name);
+        }
         let update = model.update.read(cx);
         let chip = match (&update.status, update.mode) {
             (UpdateStatus::Downloaded { version }, UpdateMode::SelfUpdate) => Some(version.clone()),
