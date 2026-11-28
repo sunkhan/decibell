@@ -74,7 +74,8 @@ impl NullSink {
         pactl(&["unload-module", &module.to_string()])?;
         let (name, defaults) = (self.name.clone(), self.defaults.clone());
         std::mem::forget(self);
-        ensure!(!pactl(&["list", "short", "sinks"])?.contains(&name), "{name} is still listed after unloading module {module}");
+        // By the exact name: another test sink of this process (`<name>-second`) shares the prefix.
+        ensure!(!names("sinks")?.iter().any(|(_, listed)| *listed == name), "{name} is still listed after unloading module {module}");
         let now = self::defaults()?;
         ensure!(now == defaults, "the default devices moved while the null sink existed: {defaults:?} → {now:?}");
         Ok(())

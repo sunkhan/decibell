@@ -81,7 +81,7 @@ pub fn selftests() -> Vec<SelfTest> {
         },
         SelfTest {
             name: "settings-audio-meter",
-            about: "device lists load and follow a device appearing / going (no poll); the meter holds the input-level reporting only while shown; on a null sink: the mic test meters a cue and the looping ring and rests at -96, no thread stays; the input mode outlives a restart",
+            about: "device lists load and follow a device appearing / going (no poll); the meter holds the input-level reporting only while shown; on a null sink: the mic test meters a cue and the looping ring and rests at -96, no thread stays; the input mode and its release delay outlive a restart",
             run: |cx| Box::pin(perf1(cx, "settings-audio-meter", Phases::Restart)),
         },
         SelfTest {
@@ -1024,7 +1024,9 @@ async fn check_audio(cx: TestCx) -> Result<()> {
     if phase() == 2 {
         let kept = cx.update(move |_, cx| mode(cx))?;
         ensure!(kept == InputMode::PushToTalk, "the input mode didn't outlive the restart ({kept:?})");
-        cx.log("after the restart: push to talk");
+        let delay = cx.update(|_, cx| model(cx).settings.read(cx).get().ptt_release_delay_ms)?;
+        ensure!(delay == Some(250), "the release delay didn't outlive the restart ({delay:?})");
+        cx.log("after the restart: push to talk, released 250 ms after the key");
         cx.update(|_, cx| actions::hotkeys::set_input_mode(false, None, cx))?;
         cx.sleep(Duration::from_millis(500)).await;
         return log_out(&cx).await;

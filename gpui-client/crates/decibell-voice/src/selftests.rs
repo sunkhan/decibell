@@ -58,10 +58,17 @@ const TESTS: &[(&str, &str)] = &[
     ("voice-golive-dialog", "the Go Live dialog opens, presets switch, software-only caps grey presets out (no capture)"),
     ("call-ring", "perf4 calls: the card rings and the ring loops on the test sink until declined; again under Do Not Disturb: the card, no ring; answer, the call stage connects (P2P over loopback) and takes the microphone from a running mic test, hang up"),
     ("voice-cues", "in Lounge on a null sink: a sound and the looping ring play in the session's own output stream (no second stream, no cue thread) and show on the session's input meter; the mic test is refused; nothing is left open after leaving"),
-    ("voice-switch", "switching voice channels shows us in the new one at once"),
+    ("voice-switch", "switching voice channels shows us in the new one at once; then the dock's Leave button takes us out with the Disconnect sound"),
     ("voice-stall", "watching a stream on the decoder the probe found; fullscreen hides the cursor with the overlays; the streamer stops sending: Reconnecting… after 3 s, gone with the next picture"),
     ("voice-watch-hidden", "a watched stream (1080p60 H.264 from a headless peer) stops decoding while the window is minimised: CPU and decoded pictures with the window shown, minimised as before the pause (measured), minimised now (no decoder thread, nothing decoded, the watch goes on); restored, a keyframe is asked for and the picture comes back"),
-    ("voice-member-drag", "as alice (Daily Gaming's owner, out of voice): perf4 in Lounge is dragged from the sidebar onto Squad; while the drag is in flight the channels it may land on pulse; dropped, perf4 is moved there; then the user menu's voice moderation: server mute and unmute reach the roster, Disconnect from voice takes perf4 out"),
+    ("voice-member-drag", "as alice (Daily Gaming's owner, out of voice): perf4 in Lounge is dragged from the sidebar onto Squad; while the drag is in flight the channels it may land on pulse; dropped, perf4 is moved there; then dropped on perf5's row in Lounge's member list, perf4 is moved back; then the user menu's voice moderation: server mute and unmute reach the roster, Disconnect from voice takes perf4 out"),
+    ("voice-focus-view", "a focused stream (a headless peer's file): the overlays go 2.5 s after the pointer last moved, also when it rests on a control, and nothing is drawn while it rests (on the video, on a control); fullscreen by its button, left by Escape and by a double click; Escape then goes back to the grid"),
+    ("voice-two-streams", "two headless streamers (perf4 with a poster, perf5) in Lounge, the window at 800 × 600: perf4's poster is drawn on its unwatched tile; our deafen reaches perf5's roster; \"+N more\" opens its list and a second click closes it; Tab reaches a stream tile and Enter watches it; Watch too keeps both, the viewer counts reach the roster; Stop, then Switch keeps only the other; a focused fullscreen stream that ends leaves fullscreen and the focus with the stop sound, and so does one whose streamer leaves"),
+    ("voice-member-drag-refused", "as perf3 (a Member, no MOVE_MEMBERS), out of voice: perf4's sidebar row can't be dragged onto Squad: no drag, perf4 stays, no toast"),
+    ("voice-devices", "in Lounge with two null sinks of the test's (the desktop's devices untouched): a right click on Deafen / Mute opens the output / input device menu listing the new sink; an output and an input picked in the session move the engine's streams there at once; the separate stream output opens a stream output on the first sink beside the voice output, and off again leaves only the voice output"),
+    ("voice-processing", "echo cancellation, noise suppression and gain control as saved (off, level 1, off) reach the engine when a channel session starts (the core's log, read by the parent), a change in the session reaches it at once, and a DM call's engine gets the saved values when it connects; the user panel reads \"Call · perf4\" in the call"),
+    ("voice-audio-tab", "Settings → Audio: dragging the sensitivity bar sets the threshold under the pointer, live during the drag; push to talk without a key shows the \"No push to talk key\" hint; in a DM call with perf4 the tab's meter follows the call's input (a sound played on the test sink, heard through its monitor)"),
+    ("voice-bitrate", "in Squad: an admin (alice, headless) changes Squad's bitrate to 96 kbps and the running encoder is retuned to 96 000 bps (the core's log, read by the parent); then put back"),
     ("voice-golive-software", "DECIBELL_ENCODER=software (no hardware encoder): Go Live with Auto reaches SVT-AV1 through the real capture path (a fake ScreenCast portal on a private bus handing over a test-pattern PipeWire node, never the desktop); the greyed preset moves to an encodable one; a refused picker's error is gone on reopen; the peer sees an AV1 stream announced unlocked; our preview decodes it and mutes the stream gain, which comes back when the preview goes; the desktop ending the capture ends the stream; the dialog closes when the session ends"),
     ("call-out", "perf3 calls perf4 from the DM header: Calling…, Ringing…, answered (P2P over loopback, on the test sink), hung up; perf4 already in a call: Busy"),
     ("call-timeout", "an unanswered call: after 45 s the caller ends it (No answer) and the callee sees a missed call"),
@@ -96,6 +103,46 @@ pub fn selftests() -> Vec<SelfTest> {
         SelfTest { name: "call-elsewhere", about: about("call-elsewhere"), run: |cx| Box::pin(parent(cx, "call-elsewhere")) },
         SelfTest { name: "call-voice-exclusive", about: about("call-voice-exclusive"), run: |cx| Box::pin(parent(cx, "call-voice-exclusive")) },
         SelfTest { name: "call-share", about: about("call-share"), run: |cx| Box::pin(parent(cx, "call-share")) },
+        SelfTest { name: "voice-focus-view", about: about("voice-focus-view"), run: |cx| Box::pin(parent(cx, "voice-focus-view")) },
+        SelfTest {
+            name: "voice-bitrate",
+            about: about("voice-bitrate"),
+            run: |cx| {
+                Box::pin(parent_env_log(cx, "voice-bitrate", ACCOUNT, vec![("DECIBELL_LOG".into(), "info".into())], |lines| {
+                    let want = "[pipeline] Live voice bitrate change: 96000 bps";
+                    ensure!(lines.iter().any(|l| l.contains(want)), "the child's log has no {want:?}");
+                    Ok(format!("the engine's log: {want:?}"))
+                }))
+            },
+        },
+        SelfTest { name: "voice-audio-tab", about: about("voice-audio-tab"), run: |cx| Box::pin(parent(cx, "voice-audio-tab")) },
+        SelfTest {
+            name: "voice-processing",
+            about: about("voice-processing"),
+            run: |cx| Box::pin(parent_env_log(cx, "voice-processing", ACCOUNT, vec![("DECIBELL_LOG".into(), "info".into())], processing_in_log)),
+        },
+        SelfTest {
+            name: "voice-devices",
+            about: about("voice-devices"),
+            run: |cx| {
+                Box::pin(async move {
+                    // The second sink outlives the child (unloaded after it has gone).
+                    let second = match test_audio::NullSink::load("-second") {
+                        Ok(sink) => sink,
+                        Err(e) => {
+                            cx.log(format_args!("SKIP: no second null sink ({e:#})"));
+                            return Ok(());
+                        }
+                    };
+                    let extra = vec![(SECOND_SINK_ENV.to_string(), second.name().to_string())];
+                    let result = parent_env(cx, "voice-devices", ACCOUNT, extra).await;
+                    drop(second);
+                    result
+                })
+            },
+        },
+        SelfTest { name: "voice-member-drag-refused", about: about("voice-member-drag-refused"), run: |cx| Box::pin(parent(cx, "voice-member-drag-refused")) },
+        SelfTest { name: "voice-two-streams", about: about("voice-two-streams"), run: |cx| Box::pin(parent(cx, "voice-two-streams")) },
     ]
 }
 
@@ -167,6 +214,17 @@ async fn parent(cx: TestCx, name: &'static str) -> Result<()> {
 }
 
 async fn parent_env(cx: TestCx, name: &'static str, account: &str, extra: Vec<(String, String)>) -> Result<()> {
+    parent_env_log(cx, name, account, extra, |_| Ok(String::new())).await
+}
+
+/// [`parent_env`], then `check` on the child's log (its stderr lines) once it has passed.
+async fn parent_env_log(
+    cx: TestCx,
+    name: &'static str,
+    account: &str,
+    extra: Vec<(String, String)>,
+    check: impl FnOnce(&[String]) -> Result<String>,
+) -> Result<()> {
     let Some(stack) = stack()? else {
         cx.log("SKIP: the local stack is down (tools/dev/local-stack.sh up)");
         return Ok(());
@@ -249,6 +307,10 @@ async fn parent_env(cx: TestCx, name: &'static str, account: &str, extra: Vec<(S
         unloaded?;
         cx.log("null sink unloaded; the default devices are as they were");
     }
+    let said = check(&err)?;
+    if !said.is_empty() {
+        cx.log(said);
+    }
     Ok(())
 }
 
@@ -288,6 +350,13 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "call-elsewhere", about: "(in the app) answered on another device", run: |cx| Box::pin(calls_flows::check_elsewhere(cx)) },
         SelfTest { name: "call-voice-exclusive", about: "(in the app) a call and a voice channel", run: |cx| Box::pin(calls_flows::check_voice_exclusive(cx)) },
         SelfTest { name: "call-share", about: "(in the app) a screen share in a call", run: |cx| Box::pin(calls_flows::check_share(cx)) },
+        SelfTest { name: "voice-focus-view", about: "(in the app) the focused stream's overlays and fullscreen", run: |cx| Box::pin(check_focus_view(cx)) },
+        SelfTest { name: "voice-bitrate", about: "(in the app) a live bitrate retune", run: |cx| Box::pin(check_bitrate(cx)) },
+        SelfTest { name: "voice-audio-tab", about: "(in the app) Settings → Audio's sensitivity, hint and meter in a call", run: |cx| Box::pin(check_audio_tab(cx)) },
+        SelfTest { name: "voice-processing", about: "(in the app) audio processing pushed to the engine", run: |cx| Box::pin(check_processing(cx)) },
+        SelfTest { name: "voice-devices", about: "(in the app) devices changed during a session", run: |cx| Box::pin(check_devices(cx)) },
+        SelfTest { name: "voice-member-drag-refused", about: "(in the app) a member drag without MOVE_MEMBERS", run: |cx| Box::pin(check_member_drag_refused(cx)) },
+        SelfTest { name: "voice-two-streams", about: "(in the app) two streamers: posters, +N more, keyboard, Switch / Watch too, a focused stream ending", run: |cx| Box::pin(check_two_streams(cx)) },
     ]
 }
 
@@ -630,14 +699,21 @@ impl Peer {
 
     /// The same as another account of the stack (a second device of ours: `perf3`).
     fn start_as(account: &str, steps: &[String]) -> Result<Peer> {
+        let mut script: Vec<String> = ["e2ee-ready", PASSPHRASE, "mute", "deafen"].map(String::from).to_vec();
+        script.extend(steps.iter().cloned());
+        Self::start_plain(account, &script)
+    }
+
+    /// Signed in with Daily Gaming open, nothing else (no encryption step: alice, the owner, has no
+    /// keys on the test central and must not get any).
+    fn start_plain(account: &str, steps: &[String]) -> Result<Peer> {
         let exe = headless_exe().context("decibell-headless not built")?;
         let profile = Profile::new("voice-peer")?;
         let cues = profile.0.join("cues");
         std::fs::create_dir_all(&cues)?;
         let mut args: Vec<String> = vec!["--user-data-dir".into(), profile.0.display().to_string(), "--timeout".into(), "60".into()];
         args.extend(
-            ["login", account, "wait", "connected", COMMUNITY, "open-server", COMMUNITY, "e2ee-ready", PASSPHRASE, "mute", "deafen"]
-                .map(String::from),
+            ["login", account, "wait", "connected", COMMUNITY, "open-server", COMMUNITY].map(String::from),
         );
         args.extend(steps.iter().map(|s| s.replace("@cue:", &format!("{}/", cues.display()))));
         let mut child = Command::new(exe)
@@ -1233,10 +1309,663 @@ async fn check_golive(cx: TestCx) -> Result<()> {
     Ok(())
 }
 
+// ── voice-focus-view ────────────────────────────────────────────────────────────────────
+
+/// The pointer rests at `at` (moved there once): the overlays go after [`crate::focus::OVERLAY_HIDE`]
+/// and then nothing is drawn for `window`. A try the desktop disturbed (the real pointer, the
+/// focus) is taken again; three are inconclusive. Returns what was drawn and presented.
+async fn rest_at(cx: &TestCx, at: gpui::Point<Pixels>, what: &str) -> Result<Frames> {
+    let mut last = String::new();
+    for attempt in 1..=3 {
+        cx.mouse_move(at + point(gpui::px(attempt as f32), gpui::px(0.)))?;
+        wait_for(cx, Duration::from_secs(1), "the overlays to show", |_| probes::flag_set("focus-overlay")).await?;
+        let moved = Instant::now();
+        let hidden = wait_for(
+            cx,
+            crate::focus::OVERLAY_HIDE + Duration::from_secs(2),
+            "the overlays to go",
+            |_| !probes::flag_set("focus-overlay"),
+        )
+        .await;
+        let after = moved.elapsed();
+        cx.sleep(Duration::from_millis(400)).await; // their 150 ms fade
+        // A draw may follow a change on screen (the header's latency readout, the MLS badge, a
+        // roster): counted as `voice-speaking-idle` does; the video's own presents aren't draws.
+        let changes = Changes::start(cx)?;
+        let before = cx.frames()?;
+        let disturbed = cx.watched_sleep(Duration::from_secs(5)).await?;
+        let frames = cx.frames()?.since(before);
+        let changed = changes.count();
+        last = format!(
+            "{what}, try {attempt}: the overlays {} {:.2} s after the pointer stopped; then {} drawn ({changed} changes on screen) / {} presented (the video) in 5 s{}",
+            if hidden.is_ok() { "went" } else { "stayed" },
+            after.as_secs_f64(),
+            frames.drawn,
+            frames.presented,
+            disturbed.as_ref().map_or(String::new(), |d| format!(" (disturbed: {d})"))
+        );
+        cx.log(&last);
+        if disturbed.is_some() {
+            continue;
+        }
+        hidden.with_context(|| last.clone())?;
+        ensure!(after >= crate::focus::OVERLAY_HIDE - Duration::from_millis(100), "{what}: the overlays went after {after:?}");
+        ensure!(frames.drawn <= u64::from(changed), "{what}: drawn at rest with nothing changed: {last}");
+        return Ok(frames);
+    }
+    Err(decibell_harness::inconclusive(format_args!("{what}: three tries disturbed ({last})")))
+}
+
+async fn check_focus_view(cx: TestCx) -> Result<()> {
+    let Some(file) = stream_file() else {
+        cx.log("SKIP: vendor/streams/*.dbv not found above the binary");
+        return Ok(());
+    };
+    ready(&cx).await?;
+    join(&cx, LOUNGE).await?;
+    let peer_uid = account_uid(PEER)?;
+    let path = file.display().to_string();
+    let peer = Peer::start(&steps(&[
+        "voice-join", "Lounge", "wait", "mls", "ready", "stream-file", &path, "print", "streaming",
+        "wait-file", "@cue:stop", "stream-stop", "voice-leave", "logout",
+    ]))?;
+    peer.wait_line(&cx, "STREAMING", Duration::from_secs(60)).await?;
+    click_probe(&cx, &format!("stream-tile:{peer_uid}")).await?;
+    let state = move |cx: &mut App| crate::video_events::StreamStates::global(cx).read(cx).get(peer_uid);
+    wait_for(&cx, Duration::from_secs(15), "the first picture", move |cx| state(cx).picture.is_some()).await?;
+    let video = wait_probe(&cx, "focus-video").await?;
+    // Resting on the video, then on a control (the stats button): the renderer re-arms its hide
+    // timer with every move over a control, so the overlays go there too.
+    rest_at(&cx, video.center(), "resting on the video").await?;
+    cx.mouse_move(video.center())?;
+    wait_for(&cx, Duration::from_secs(1), "the overlays", |_| probes::flag_set("focus-overlay")).await?;
+    let stats = wait_probe(&cx, "focus-stats").await?;
+    rest_at(&cx, stats.center(), "resting on the stats button").await?;
+    // Fullscreen: its button; Escape leaves it (still focused); a double click leaves it too.
+    let watching = move |cx: &mut App| {
+        let w = model(cx).live.voice.watching.read(cx);
+        (w.focused, w.fullscreen)
+    };
+    for leave_by in ["Escape", "a double click"] {
+        cx.mouse_move(video.center())?;
+        wait_for(&cx, Duration::from_secs(1), "the overlays", |_| probes::flag_set("focus-overlay")).await?;
+        let button = wait_probe(&cx, "focus-fullscreen").await?;
+        cx.click(button.center())?;
+        wait_for(&cx, Duration::from_secs(5), "fullscreen", move |cx| watching(cx) == (Some(peer_uid), true)).await?;
+        cx.sleep(Duration::from_millis(600)).await;
+        if leave_by == "Escape" {
+            draw_pending(&cx)?;
+            cx.keystroke("escape")?;
+        } else {
+            // A double click as the platform reports it: the second press and its release
+            // carry click count 2.
+            let video = wait_probe(&cx, "focus-video").await?;
+            let at = video.center();
+            cx.mouse_down(at, 1, gpui::Modifiers::default())?;
+            cx.mouse_up(at)?;
+            cx.mouse_down(at, 2, gpui::Modifiers::default())?;
+            cx.update(move |window, cx| {
+                window.dispatch_event(
+                    gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                        button: gpui::MouseButton::Left,
+                        position: at,
+                        modifiers: gpui::Modifiers::default(),
+                        click_count: 2,
+                    }),
+                    cx,
+                );
+            })?;
+        }
+        wait_for(&cx, Duration::from_secs(5), "fullscreen to end", move |cx| watching(cx) == (Some(peer_uid), false)).await?;
+        cx.log(format_args!("fullscreen by its button, left by {leave_by}: still focused"));
+        cx.sleep(Duration::from_millis(600)).await;
+    }
+    // Escape out of the panel: back to the grid, still watching.
+    draw_pending(&cx)?;
+    cx.keystroke("escape")?;
+    wait_for(&cx, Duration::from_secs(5), "back to the grid", move |cx| watching(cx).0.is_none()).await?;
+    ensure!(cx.update(move |_, cx| model(cx).live.voice.watching.read(cx).is_watching(peer_uid))?, "Escape stopped watching");
+    cx.log("Escape from the focused panel: back to the grid, still watching");
+    cx.update(|_, cx| actions::voice::stop_watching_stream(peer_uid, cx))?;
+    peer.cue("stop")?;
+    let _ = peer.wait_line(&cx, "STREAM-STOPPED", Duration::from_secs(15)).await;
+    leave(&cx).await?;
+    Ok(())
+}
+
+// ── voice-two-streams ───────────────────────────────────────────────────────────────────
+
+async fn hover_click(cx: &TestCx, tile: &str, button: &str) -> Result<()> {
+    let tile = wait_probe(cx, tile).await?;
+    cx.mouse_move(tile.center())?;
+    cx.sleep(Duration::from_millis(300)).await;
+    click_probe(cx, button).await
+}
+
+async fn check_two_streams(cx: TestCx) -> Result<()> {
+    let Some(file) = stream_file() else {
+        cx.log("SKIP: vendor/streams/*.dbv not found above the binary");
+        return Ok(());
+    };
+    let poster = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/poster-bob.jpg");
+    ready(&cx).await?;
+    join(&cx, LOUNGE).await?;
+    // The app's minimum size (after the join: the sidebar's rows sit under the user panel there):
+    // three people beside two streams overflow the stage's row (2 fit at this width).
+    cx.update(|window, _| window.resize(gpui::size(gpui::px(800.), gpui::px(600.))))?;
+    cx.sleep(Duration::from_millis(500)).await;
+    let (a, b) = (account_uid("perf4")?, account_uid("perf5")?);
+    let (path, poster) = (file.display().to_string(), poster.display().to_string());
+    let pa = Peer::start_as("perf4", &steps(&[
+        "voice-join", "Lounge", "wait", "mls", "ready", "stream-file", &path, "stream-thumbnail", &poster, "print", "streaming",
+        "wait-file", "@cue:quit", "voice-leave", "print", "left", "wait-file", "@cue:bye", "logout",
+    ]))?;
+    let pb = Peer::start_as("perf5", &steps(&[
+        "voice-join", "Lounge", "wait", "mls", "ready", "stream-file", &path, "print", "streaming",
+        "wait", "voice-state", ACCOUNT, "deafened", "print", "saw-deafen", "wait", "voice-state", ACCOUNT, "undeafened",
+        "print", "saw-undeafen", "wait-file", "@cue:stop", "stream-stop", "print", "stopped", "wait-file", "@cue:bye",
+        "voice-leave", "logout",
+    ]))?;
+    pa.wait_line(&cx, "STREAMING", Duration::from_secs(60)).await?;
+    pb.wait_line(&cx, "STREAMING", Duration::from_secs(60)).await?;
+    wait_probe(&cx, &format!("stream-tile:{a}")).await?;
+    wait_probe(&cx, &format!("stream-tile:{b}")).await?;
+    cx.log("perf4 and perf5 stream in Lounge");
+
+    // 7.8: our deafen as a peer sees it (perf5's roster), then undeafened.
+    click_probe(&cx, "dock-deafen").await?;
+    pb.wait_line(&cx, "MARK saw-deafen", Duration::from_secs(20)).await?;
+    click_probe(&cx, "dock-deafen").await?;
+    pb.wait_line(&cx, "MARK saw-undeafen", Duration::from_secs(20)).await?;
+    cx.log("perf5 saw our deafen and undeafen in its roster");
+
+    // 8.6: perf4's poster (pushed by the server) on its unwatched tile.
+    wait_probe(&cx, &format!("stream-poster:{a}")).await?;
+    cx.log("perf4's poster is drawn on its unwatched tile");
+
+    // 7.3: "+N more" at this width; a second click on the tile closes the list.
+    let more = wait_probe(&cx, "overflow-tile").await?;
+    cx.click(more.center())?;
+    wait_for(&cx, Duration::from_secs(2), "the hidden people's list", |_| probes::flag_set("overflow-list")).await?;
+    cx.sleep(Duration::from_millis(300)).await;
+    cx.mouse_down(more.center(), 1, gpui::Modifiers::default())?;
+    cx.sleep(Duration::from_millis(100)).await;
+    cx.mouse_up(more.center())?;
+    cx.sleep(Duration::from_millis(400)).await;
+    ensure!(!probes::flag_set("overflow-list"), "a second click on \"+N more\" left its list open");
+    cx.log("\"+N more\" opens its list; a second click closes it");
+
+    // 7.3: the keyboard reaches a stream tile; Enter watches it.
+    let watching = move |cx: &mut App| {
+        let w = model(cx).live.voice.watching.read(cx);
+        (w.list().to_vec(), w.focused, w.fullscreen)
+    };
+    cx.mouse_move(point(gpui::px(1.), gpui::px(300.)))?;
+    let mut reached = None;
+    for presses in 1..=80 {
+        cx.press("tab")?;
+        cx.sleep(Duration::from_millis(30)).await;
+        if let Some(uid) = cx.update(|window, _| crate::tiles::focused_stream_tile(window))? {
+            reached = Some((uid, presses));
+            break;
+        }
+    }
+    let (tabbed, presses) = reached.context("80 Tab presses never reached a stream tile")?;
+    // The tile was drawn focused (its keyboard click is registered when it paints focused).
+    settle_drawn(&cx).await?;
+    cx.press("enter")?;
+    wait_for(&cx, Duration::from_secs(5), "Enter to watch the tile", move |cx| watching(cx).1 == Some(tabbed)).await?;
+    cx.log(format_args!("Tab reached {tabbed}'s stream tile after {presses} presses; Enter focused it"));
+    cx.sleep(Duration::from_millis(400)).await;
+    draw_pending(&cx)?;
+    cx.keystroke("escape")?;
+    wait_for(&cx, Duration::from_secs(5), "back to the grid", move |cx| watching(cx).1.is_none()).await?;
+    if tabbed != a {
+        cx.update(|_, cx| {
+            actions::voice::stop_watching_stream(tabbed, cx);
+            actions::voice::watch_stream_too(a, cx);
+        })?;
+    }
+    wait_for(&cx, Duration::from_secs(5), "watching perf4 only", move |cx| watching(cx).0 == vec![a]).await?;
+    cx.sleep(Duration::from_millis(400)).await;
+
+    // 7.3 / 8.4: Watch too keeps both; the viewer counts reach the roster.
+    hover_click(&cx, &format!("stream-tile:{b}"), &format!("stream-watch-too:{b}")).await?;
+    wait_for(&cx, Duration::from_secs(5), "Watch too", move |cx| {
+        let (list, focused, _) = watching(cx);
+        list.contains(&a) && list.contains(&b) && focused.is_none()
+    })
+    .await?;
+    let count = move |cx: &mut App, uid: Uid| {
+        let m = model(cx);
+        m.live.voice.streams.read(cx).of_user(uid).map(|s| s.info.watcher_count).unwrap_or(0)
+    };
+    wait_for(&cx, Duration::from_secs(10), "both viewer counts", move |cx| count(cx, a) >= 1 && count(cx, b) >= 1).await?;
+    cx.log(format_args!(
+        "Watch too: both watched, still the grid; viewers {} / {}",
+        cx.update(move |_, cx| count(cx, a))?,
+        cx.update(move |_, cx| count(cx, b))?
+    ));
+    // Stop perf5's, then Switch to it: only perf5's stays, focused.
+    hover_click(&cx, &format!("stream-tile:{b}"), &format!("stream-stop:{b}")).await?;
+    wait_for(&cx, Duration::from_secs(5), "Stop", move |cx| watching(cx).0 == vec![a]).await?;
+    cx.sleep(Duration::from_millis(400)).await;
+    hover_click(&cx, &format!("stream-tile:{b}"), &format!("stream-switch:{b}")).await?;
+    wait_for(&cx, Duration::from_secs(5), "Switch", move |cx| watching(cx).0 == vec![b] && watching(cx).1 == Some(b)).await?;
+    cx.log("Stop, then Switch: only perf5's stream stays, focused");
+
+    // 8.4: perf5's stream ends while focused and fullscreen.
+    let cues = CueLog::start(&cx)?;
+    cx.sleep(Duration::from_millis(600)).await;
+    cx.update(move |_, cx| model(cx).live.voice.watching.update(cx, |w, cx| w.set_fullscreen(true, cx)))?;
+    wait_for(&cx, Duration::from_secs(5), "fullscreen", move |cx| watching(cx).2).await?;
+    pb.cue("stop")?;
+    pb.wait_line(&cx, "MARK stopped", Duration::from_secs(20)).await?;
+    wait_for(&cx, Duration::from_secs(10), "the ended stream to leave the stage", move |cx| {
+        let (list, focused, fullscreen) = watching(cx);
+        !list.contains(&b) && focused.is_none() && !fullscreen
+    })
+    .await?;
+    wait_for(&cx, Duration::from_secs(3), "the stop sound", {
+        let seen = cues.seen.clone();
+        move |_| seen.borrow().contains(&Cue::Play(Sound::StreamStop))
+    })
+    .await?;
+    cx.log("perf5's stream ended while focused in fullscreen: fullscreen left, focus and watch cleared, the stop sound");
+    // perf4 leaves while its stream is focused in fullscreen.
+    cx.update(move |_, cx| actions::voice::focus_stream(a, cx))?;
+    cx.sleep(Duration::from_millis(600)).await;
+    cx.update(move |_, cx| model(cx).live.voice.watching.update(cx, |w, cx| w.set_fullscreen(true, cx)))?;
+    wait_for(&cx, Duration::from_secs(5), "perf4 focused in fullscreen", move |cx| watching(cx) == (vec![a], Some(a), true)).await?;
+    cues.take();
+    pa.cue("quit")?;
+    pa.wait_line(&cx, "MARK left", Duration::from_secs(20)).await?;
+    wait_for(&cx, Duration::from_secs(10), "the leaver's stream to leave the stage", move |cx| watching(cx) == (Vec::new(), None, false)).await?;
+    wait_for(&cx, Duration::from_secs(3), "the stop sound", {
+        let seen = cues.seen.clone();
+        move |_| seen.borrow().contains(&Cue::Play(Sound::StreamStop))
+    })
+    .await?;
+    cx.log("perf4 left voice while focused in fullscreen: the same");
+    pa.cue("bye")?;
+    pb.cue("bye")?;
+    leave(&cx).await?;
+    Ok(())
+}
+
+// ── voice-processing ────────────────────────────────────────────────────────────────────
+
+/// What the engine logs for `voice-processing`, per stretch of the child's log: the channel
+/// session's start (the saved values; the three pushes run concurrently, so in any order), then
+/// after the first mark the change in the session, then after the second the call's start.
+const PROCESSING_LOG: &[(&str, &[&str])] = &[
+    ("", &["[pipeline] AEC enabled=false", "[pipeline] NS level=1", "[pipeline] AGC enabled=false"]),
+    ("selftest-mark: changed in the session", &["[pipeline] NS level=3"]),
+    ("selftest-mark: calling", &["[pipeline] AEC enabled=false", "[pipeline] NS level=3", "[pipeline] AGC enabled=false"]),
+];
+
+fn processing_in_log(lines: &[String]) -> Result<String> {
+    let marks: Vec<usize> = PROCESSING_LOG
+        .iter()
+        .map(|(mark, _)| if mark.is_empty() { Some(0) } else { lines.iter().position(|l| l.contains(mark)) })
+        .collect::<Option<Vec<_>>>()
+        .context("the child's log lacks a selftest-mark line")?;
+    for (i, (mark, wanted)) in PROCESSING_LOG.iter().enumerate() {
+        let stretch = &lines[marks[i]..marks.get(i + 1).copied().unwrap_or(lines.len())];
+        for want in *wanted {
+            ensure!(stretch.iter().any(|l| l.contains(want)), "the child's log has no {want:?} after {:?}", if mark.is_empty() { "the start" } else { mark });
+        }
+    }
+    Ok("the engine's log: AEC off, NS 1, AGC off at the channel's start; NS 3 on the change; AEC off, NS 3, AGC off at the call's start".into())
+}
+
+async fn check_processing(cx: TestCx) -> Result<()> {
+    let Some(sink) = test_sink() else {
+        cx.log("SKIP: no null sink: a connected call would open the peer's real devices");
+        return Ok(());
+    };
+    ready(&cx).await?;
+    cx.update(|_, cx| {
+        actions::voice::set_aec_enabled(false, cx);
+        actions::voice::set_noise_suppression_level(1, cx);
+        actions::voice::set_agc_enabled(false, cx);
+    })?;
+    join(&cx, LOUNGE).await?;
+    cx.sleep(Duration::from_secs(2)).await;
+    log::warn!("selftest-mark: changed in the session");
+    cx.update(|_, cx| actions::voice::set_noise_suppression_level(3, cx))?;
+    cx.sleep(Duration::from_secs(1)).await;
+    leave(&cx).await?;
+    let peer_uid = account_uid(PEER)?;
+    let peer = Peer::start(&steps(&[
+        "audio-devices", &sink, "print", "ready-for-call", "wait", "call", "incoming", "answer", "wait", "call", "active", "print", "connected",
+        "wait", "call", "idle", "print", "ended", "logout",
+    ]))?;
+    peer.wait_line(&cx, "MARK ready-for-call", Duration::from_secs(60)).await?;
+    log::warn!("selftest-mark: calling");
+    cx.update(move |_, cx| actions::calls::start_call(peer_uid, cx))?;
+    wait_for(&cx, Duration::from_secs(30), "the call to connect", |cx| {
+        model(cx).live.calls.read(cx).status == decibell_model::live::calls::CallStatus::Active
+    })
+    .await?;
+    peer.wait_line(&cx, "MARK connected", Duration::from_secs(10)).await?;
+    cx.sleep(Duration::from_secs(1)).await;
+    let label = probes::text_of("user-panel-session");
+    ensure!(label.as_deref() == Some("Call · perf4"), "the user panel reads {label:?} in the call");
+    cx.log("in the call the user panel reads \"Call · perf4\" (Electron draws the uid: quirk #71)");
+    cx.update(|_, cx| actions::calls::end_call(Some("Call ended"), true, cx))?;
+    peer.wait_line(&cx, "MARK ended", Duration::from_secs(15)).await?;
+    wait_for(&cx, Duration::from_secs(10), "the call's engine to stop", |cx| !model(cx).live.voice.session.read(cx).media_session_active()).await?;
+    Ok(())
+}
+
+// ── voice-audio-tab ─────────────────────────────────────────────────────────────────────
+
+fn meters(cx: &mut App) -> usize {
+    model(cx).live.voice.input_level.read(cx).meters()
+}
+
+async fn open_audio_tab(cx: &TestCx) -> Result<()> {
+    cx.update(|_, cx| model(cx).overlays.update(cx, |o, cx| o.open_modal(decibell_model::stores::overlays::modal::SETTINGS, cx)))?;
+    click_probe(cx, "settings-tab:audio").await?;
+    wait_for(cx, Duration::from_secs(5), "the Audio tab's meter", |cx| meters(cx) == 1).await?;
+    settle_drawn(cx).await?;
+    Ok(())
+}
+
+async fn close_settings(cx: &TestCx) -> Result<()> {
+    cx.update(|_, cx| model(cx).overlays.update(cx, |o, cx| o.close_modal(cx)))?;
+    wait_for(cx, Duration::from_secs(5), "the meter let go", |cx| meters(cx) == 0).await?;
+    cx.sleep(Duration::from_millis(400)).await;
+    Ok(())
+}
+
+async fn check_audio_tab(cx: TestCx) -> Result<()> {
+    let Some(sink) = test_sink() else {
+        cx.log("SKIP: no null sink: a connected call would open the peer's real devices");
+        return Ok(());
+    };
+    ready(&cx).await?;
+    open_audio_tab(&cx).await?;
+    // The sensitivity bar: a drag from a quarter to three quarters sets what is under the pointer
+    // (−60 … 0 dB, halves), saved while it moves.
+    let threshold = |cx: &mut App| model(cx).settings.read(cx).get().voice_threshold_db;
+    let bar = wait_probe(&cx, "audio-threshold-bar").await?;
+    let at = |f: f32| point(bar.left() + bar.size.width * f, bar.center().y);
+    cx.mouse_down(at(0.25), 1, gpui::Modifiers::default())?;
+    let mut seen: Vec<f64> = Vec::new();
+    for step in 1..=10 {
+        cx.mouse_drag(at(0.25 + 0.5 * step as f32 / 10.))?;
+        cx.sleep(Duration::from_millis(40)).await;
+        if let Some(db) = cx.update(|_, cx| threshold(cx))?
+            && seen.last() != Some(&db)
+        {
+            seen.push(db);
+        }
+    }
+    cx.mouse_up(at(0.75))?;
+    cx.sleep(Duration::from_millis(300)).await;
+    let saved = cx.update(|_, cx| threshold(cx))?.context("no threshold saved after the drag")?;
+    ensure!((saved - -15.).abs() <= 1., "the drag ended at three quarters of the bar but saved {saved} dB, not about -15");
+    ensure!(seen.len() >= 4, "the threshold didn't follow the drag ({seen:?})");
+    cx.log(format_args!("the sensitivity bar dragged from 1/4 to 3/4: {} values on the way, {saved} dB saved", seen.len()));
+    // Push to talk with no key: the hint.
+    cx.update(|_, cx| actions::hotkeys::set_input_mode(true, None, cx))?;
+    wait_probe(&cx, "audio-no-ptt-hint").await?;
+    cx.log("push to talk with no key bound: \"No push to talk key yet\" shows");
+    cx.update(|_, cx| actions::hotkeys::set_input_mode(false, None, cx))?;
+    close_settings(&cx).await?;
+
+    // The meter during a DM call follows the call's input: a sound on the test sink, heard
+    // through its monitor (our input), with echo cancellation off so it isn't taken out.
+    let peer_uid = account_uid(PEER)?;
+    let peer = Peer::start(&steps(&[
+        "audio-devices", &sink, "print", "ready-for-call", "wait", "call", "incoming", "answer", "wait", "call", "active", "print", "connected",
+        "wait", "call", "idle", "print", "ended", "logout",
+    ]))?;
+    peer.wait_line(&cx, "MARK ready-for-call", Duration::from_secs(60)).await?;
+    cx.update(|_, cx| actions::voice::set_aec_enabled(false, cx))?;
+    cx.update(move |_, cx| actions::calls::start_call(peer_uid, cx))?;
+    wait_for(&cx, Duration::from_secs(30), "the call to connect", |cx| {
+        model(cx).live.calls.read(cx).status == decibell_model::live::calls::CallStatus::Active
+    })
+    .await?;
+    peer.wait_line(&cx, "MARK connected", Duration::from_secs(10)).await?;
+    cx.update(|_, cx| {
+        actions::voice::set_mute(false, cx);
+        actions::voice::set_deafen(false, cx);
+    })?;
+    open_audio_tab(&cx).await?;
+    cx.sleep(Duration::from_millis(800)).await;
+    let level = |cx: &mut App| model(cx).live.voice.input_level.read(cx).db;
+    let rest = cx.update(|_, cx| level(cx))?;
+    cx.update(|_, cx| model(cx).live.cues.update(cx, |c, cx| c.play(Sound::UserJoin, cx)))?;
+    let mut peak = -96f32;
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_millis(1500) {
+        peak = peak.max(cx.update(|_, cx| level(cx))?);
+        cx.sleep(Duration::from_millis(20)).await;
+    }
+    on_test_sink("the call's meter")?;
+    ensure!(peak > -60., "in the call the meter never rose above -60 dB while a sound played (rest {rest:.1}, peak {peak:.1})");
+    cx.log(format_args!("in the call the Audio tab's meter follows the call's input: {rest:.1} dB at rest, {peak:.1} dB with a sound on the sink"));
+    close_settings(&cx).await?;
+    cx.update(|_, cx| {
+        actions::voice::set_mute(true, cx);
+        actions::voice::set_deafen(true, cx);
+        actions::calls::end_call(Some("Call ended"), true, cx);
+    })?;
+    peer.wait_line(&cx, "MARK ended", Duration::from_secs(15)).await?;
+    wait_for(&cx, Duration::from_secs(10), "the call's engine to stop", |cx| !model(cx).live.voice.session.read(cx).media_session_active()).await?;
+    Ok(())
+}
+
+// ── voice-bitrate ───────────────────────────────────────────────────────────────────────
+
+async fn check_bitrate(cx: TestCx) -> Result<()> {
+    ready(&cx).await?;
+    let squad = decibell_model::ChannelId::from(SQUAD);
+    let bitrate = {
+        let squad = squad.clone();
+        move |cx: &mut App| model(cx).community(daily_gaming(), cx).and_then(|c| c.channels.read(cx).get(&squad).map(|c| c.voice_bitrate_kbps))
+    };
+    let before = cx.update({
+        let bitrate = bitrate.clone();
+        move |_, cx| bitrate(cx)
+    })?
+    .context("Squad isn't listed")?;
+    ensure!(before != 96, "Squad is at 96 kbps already (a test left it there?)");
+    join(&cx, SQUAD).await?;
+    let before_s = before.to_string();
+    let admin = Peer::start_plain("alice", &steps(&[
+        "print", "ready", "wait-file", "@cue:set", "channel-bitrate", "Squad", "96", "wait-file", "@cue:reset", "channel-bitrate", "Squad", &before_s,
+        "logout",
+    ]))?;
+    admin.wait_line(&cx, "MARK ready", Duration::from_secs(60)).await?;
+    admin.cue("set")?;
+    admin.wait_line(&cx, "BITRATE Squad 96", Duration::from_secs(20)).await?;
+    wait_for(&cx, Duration::from_secs(10), "Squad at 96 kbps here", {
+        let bitrate = bitrate.clone();
+        move |cx| bitrate(cx) == Some(96)
+    })
+    .await?;
+    cx.sleep(Duration::from_secs(1)).await;
+    cx.log(format_args!("alice set Squad to 96 kbps (it was {before}); the session saw it"));
+    admin.cue("reset")?;
+    admin.wait_line(&cx, &format!("BITRATE Squad {before}"), Duration::from_secs(20)).await?;
+    wait_for(&cx, Duration::from_secs(10), "Squad back", move |cx| bitrate(cx) == Some(before)).await?;
+    leave(&cx).await?;
+    Ok(())
+}
+
+// ── voice-devices ───────────────────────────────────────────────────────────────────────
+
+/// The second null sink `voice-devices`' parent made.
+const SECOND_SINK_ENV: &str = "DECIBELL_TEST_SINK2";
+
+fn right_click(cx: &TestCx, position: gpui::Point<Pixels>) -> Result<()> {
+    use gpui::{Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+    cx.mouse_move(position)?;
+    cx.update(|window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Right, position, modifiers: Modifiers::default(), click_count: 1, first_mouse: false }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Right, position, modifiers: Modifiers::default(), click_count: 1 }),
+            cx,
+        );
+    })
+}
+
+/// Our playback sinks and capture sources become exactly `sinks` / `sources` (sorted).
+async fn wait_streams(cx: &TestCx, what: &str, sinks: &[&str], sources: &[&str]) -> Result<test_audio::Streams> {
+    let mut want_sinks: Vec<String> = sinks.iter().map(|s| s.to_string()).collect();
+    let mut want_sources: Vec<String> = sources.iter().map(|s| s.to_string()).collect();
+    want_sinks.sort();
+    want_sources.sort();
+    let started = Instant::now();
+    loop {
+        let mut now = test_audio::streams_of(std::process::id())?;
+        now.sinks.sort();
+        now.sources.sort();
+        now.sinks.dedup();
+        now.sources.dedup();
+        if now.sinks == want_sinks && now.sources == want_sources && now.unlinked == 0 {
+            return Ok(now);
+        }
+        ensure!(started.elapsed() < Duration::from_secs(10), "{what}: our streams are {now:?}, not on {want_sinks:?} / {want_sources:?}");
+        cx.sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Opens a user-panel button's device menu (a right click): it lists `device` (none: any device;
+/// a sink's monitor isn't listed as an input, as in the renderer's `enumerateDevices`); closed again by
+/// a press outside it. (Its rows' clicks aren't driven here: their probes lie where the menu is
+/// laid out before it is placed: `docs/wip-r2-voice.md`.)
+async fn open_device_menu(cx: &TestCx, button: &str, device: Option<&str>) -> Result<()> {
+    cx.update(|_, cx| decibell_harness::focus::hold_window_focus(Some(true), cx))?;
+    let opened = async {
+        wait_for(cx, Duration::from_secs(5), "no popover open", |cx| crate::state::VoiceUi::global(cx).read(cx).popover.is_none()).await?;
+        let at = wait_probe(cx, button).await?;
+        right_click(cx, at.center())?;
+        let input = button == "user-panel-mute";
+        wait_for(cx, Duration::from_secs(5), "the device menu", move |cx| {
+            matches!(crate::state::VoiceUi::global(cx).read(cx).popover, Some(crate::state::PanelPopover::Devices { input: i, .. }) if i == input)
+        })
+        .await?;
+        let listed = device.map(str::to_string);
+        wait_for(cx, Duration::from_secs(10), "the device in the menu's list", move |cx| {
+            let d = model(cx).live.voice.devices.read(cx);
+            let list = if input { &d.inputs } else { &d.outputs };
+            match &listed {
+                Some(name) => list.iter().any(|d| *d.name == **name),
+                None => !list.is_empty(),
+            }
+        })
+        .await?;
+        cx.update(|_, cx| crate::state::VoiceUi::global(cx).update(cx, |u, cx| u.close_popover(cx)))?;
+        wait_for(cx, Duration::from_secs(5), "the device menu to close", |cx| crate::state::VoiceUi::global(cx).read(cx).popover.is_none()).await?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    cx.update(|_, cx| decibell_harness::focus::hold_window_focus(None, cx))?;
+    opened
+}
+
+async fn check_devices(cx: TestCx) -> Result<()> {
+    let (Some(first), Ok(second)) = (test_sink(), std::env::var(SECOND_SINK_ENV)) else {
+        cx.log("SKIP: the two test sinks aren't here (no pactl)");
+        return Ok(());
+    };
+    let (first_mon, second_mon) = (format!("{first}.monitor"), format!("{second}.monitor"));
+    ready(&cx).await?;
+    join(&cx, LOUNGE).await?;
+    wait_streams(&cx, "joined", &[&first], &[&first_mon]).await?;
+    cx.log(format_args!("in Lounge: output on {first}, input from its monitor"));
+    // Each menu lists the devices again as it opens (it watches the lists while open).
+    // The buttons' device menus open on a right click and list the devices (the new sink too).
+    open_device_menu(&cx, "user-panel-deafen", Some(&second)).await?;
+    open_device_menu(&cx, "user-panel-mute", None).await?;
+    cx.log(format_args!("right click on Deafen / Mute: the output device menu (listing {second}) / the input device menu"));
+    // A device picked in the session (what the menus' rows and Settings → Audio's pickers call)
+    // moves the engine there at once.
+    let out = second.clone();
+    cx.update(move |_, cx| actions::voice::set_output_device(Some(out), cx))?;
+    wait_streams(&cx, "after picking the output", &[&second], &[&first_mon]).await?;
+    cx.log(format_args!("output picked in the session: the voice output moved to {second}"));
+    let input = second_mon.clone();
+    cx.update(move |_, cx| actions::voice::set_input_device(Some(input), cx))?;
+    wait_streams(&cx, "after picking the input", &[&second], &[&second_mon]).await?;
+    cx.log(format_args!("input picked in the session: the capture moved to {second_mon}"));
+    // The separate stream output, on the first sink: a stream output there beside the voice output.
+    let stream_out = first.clone();
+    cx.update(move |_, cx| {
+        actions::voice::set_stream_output_device(Some(stream_out), cx);
+        actions::voice::set_separate_stream_output(true, cx);
+    })?;
+    wait_streams(&cx, "with the separate stream output on", &[&first, &second], &[&second_mon]).await?;
+    cx.log(format_args!("the separate stream output: streams play on {first}, voice on {second}"));
+    cx.update(|_, cx| actions::voice::set_separate_stream_output(false, cx))?;
+    wait_streams(&cx, "with the separate stream output off", &[&second], &[&second_mon]).await?;
+    cx.log("off again: one output, voice and streams mixed");
+    // Back on the first sink, as the parent's sink checks expect.
+    let (out, input) = (first.clone(), first_mon.clone());
+    cx.update(move |_, cx| {
+        actions::voice::set_output_device(Some(out), cx);
+        actions::voice::set_input_device(Some(input), cx);
+    })?;
+    wait_streams(&cx, "back", &[&first], &[&first_mon]).await?;
+    leave(&cx).await?;
+    Ok(())
+}
+
 // ── voice-member-drag ───────────────────────────────────────────────────────────────────
 
 /// As alice, who owns Daily Gaming and isn't in voice (no E2EE needed: she never joins): drag
 /// perf4's row in the sidebar's Lounge roster onto Squad.
+/// Press at `from`, move past the drag threshold, then to `to` in steps (a drag's moves); the
+/// button stays down. Whether a member drag is in flight there.
+async fn drag_over(cx: &TestCx, from: gpui::Point<Pixels>, to: gpui::Point<Pixels>) -> Result<bool> {
+    cx.mouse_down(from, 1, gpui::Modifiers::default())?;
+    for step in 1..=12 {
+        let f = step as f32 / 12.;
+        cx.mouse_drag(point(from.x + (to.x - from.x) * f, from.y + (to.y - from.y) * f))?;
+        cx.sleep(Duration::from_millis(30)).await;
+    }
+    Ok(probes::flag_set("member-drag"))
+}
+
+/// As perf3 (a Member: no MOVE_MEMBERS), out of voice: perf4's row can't be dragged: no drag
+/// starts, the drop moves nobody, no toast.
+async fn check_member_drag_refused(cx: TestCx) -> Result<()> {
+    ready(&cx).await?;
+    let peer_uid = account_uid(PEER)?;
+    let peer = Peer::start(&steps(&["voice-join", "Lounge", "wait", "mls", "ready", "print", "joined", "wait-file", "@cue:quit", "voice-leave", "logout"]))?;
+    peer.wait_line(&cx, "MARK joined", Duration::from_secs(60)).await?;
+    wait_for(&cx, Duration::from_secs(10), "perf4 in Lounge's roster", move |cx| in_channel(cx, LOUNGE, peer_uid)).await?;
+    for category in ["information", "text-channels"] {
+        click_probe(&cx, &format!("category:{category}")).await?;
+    }
+    cx.sleep(Duration::from_millis(300)).await;
+    let row = wait_probe(&cx, &format!("voice-member:{peer_uid}")).await?;
+    let target = wait_probe(&cx, &format!("voice:{SQUAD}")).await?;
+    let toasts_before = cx.update(|_, cx| model(cx).toasts.read(cx).toasts().len())?;
+    let dragging = drag_over(&cx, row.center(), target.center()).await?;
+    cx.mouse_up(target.center())?;
+    cx.sleep(Duration::from_secs(2)).await;
+    ensure!(!dragging, "a drag started on perf4's row without MOVE_MEMBERS");
+    ensure!(cx.update(move |_, cx| in_channel(cx, LOUNGE, peer_uid))?, "perf4 left Lounge");
+    let toasts = cx.update(|_, cx| model(cx).toasts.read(cx).toasts().len())?;
+    ensure!(toasts == toasts_before, "the refused drag toasted");
+    cx.log("as a Member without MOVE_MEMBERS: no drag starts on perf4's row, perf4 stays in Lounge, no toast");
+    for category in ["information", "text-channels"] {
+        click_probe(&cx, &format!("category:{category}")).await?;
+    }
+    peer.cue("quit")?;
+    Ok(())
+}
+
 async fn check_member_drag(cx: TestCx) -> Result<()> {
     wait_for(&cx, Duration::from_secs(30), "the sign-in", |cx| model(cx).auth.read(cx).is_authenticated).await?;
     wait_for(&cx, Duration::from_secs(30), "Daily Gaming to connect", |cx| model(cx).connections.read(cx).is_connected(daily_gaming())).await?;
@@ -1256,7 +1985,8 @@ async fn check_member_drag(cx: TestCx) -> Result<()> {
     let peer = Peer::start(&steps(&[
         "voice-join", "Lounge", "wait", "mls", "ready", "print", "joined",
         "wait", "voice", "Squad", PEER, "print", "moved",
-        "wait", "voice-gone", "Squad", PEER, "print", "disconnected",
+        "wait", "voice", "Lounge", PEER, "print", "back",
+        "wait", "voice-gone", "Lounge", PEER, "print", "disconnected",
         "wait-file", "@cue:quit", "logout",
     ]))?;
     peer.wait_line(&cx, "MARK joined", Duration::from_secs(60)).await?;
@@ -1273,15 +2003,8 @@ async fn check_member_drag(cx: TestCx) -> Result<()> {
         ensure!(target.bottom() < panel.top() - gpui::px(40.), "Squad's row ({target:?}) is under the user panel ({panel:?})");
     }
     cx.log(format_args!("perf4's row at {:?}, Squad's at {:?}", row.center(), target.center()));
-    // Press, move past the drag threshold, then over Squad in steps (a drag's moves).
-    cx.mouse_down(row.center(), 1, gpui::Modifiers::default())?;
-    let (from, to) = (row.center(), target.center());
-    for step in 1..=12 {
-        let f = step as f32 / 12.;
-        cx.mouse_drag(point(from.x + (to.x - from.x) * f, from.y + (to.y - from.y) * f))?;
-        cx.sleep(Duration::from_millis(30)).await;
-    }
-    let pulsing = probes::flag_set("member-drag");
+    let to = target.center();
+    let pulsing = drag_over(&cx, row.center(), to).await?;
     cx.log(format_args!("dragging over Squad: the drop targets pulse ({pulsing})"));
     ensure!(pulsing, "no drag in flight after moving perf4's row onto Squad");
     cx.mouse_up(to)?;
@@ -1297,9 +2020,27 @@ async fn check_member_drag(cx: TestCx) -> Result<()> {
     wait_for(&cx, Duration::from_secs(5), "the drag to end", |_| !probes::flag_set("member-drag")).await?;
     cx.log("the peer sees itself in Squad; the pulse ended with the drag");
 
+    // A drop on a channel's member list (part of its drop zone): perf5 in Lounge, perf4 dropped
+    // on perf5's row there.
+    let other_uid = account_uid("perf5")?;
+    let other = Peer::start_as("perf5", &steps(&["voice-join", "Lounge", "wait", "mls", "ready", "print", "joined", "wait-file", "@cue:quit", "voice-leave", "logout"]))?;
+    other.wait_line(&cx, "MARK joined", Duration::from_secs(60)).await?;
+    wait_for(&cx, Duration::from_secs(10), "perf5 in Lounge's roster", move |cx| in_channel(cx, LOUNGE, other_uid)).await?;
+    cx.sleep(Duration::from_millis(300)).await;
+    draw_pending(&cx)?;
+    let row = wait_probe(&cx, &format!("voice-member:{peer_uid}")).await?;
+    let target = wait_probe(&cx, &format!("voice-member:{other_uid}")).await?;
+    ensure!(drag_over(&cx, row.center(), target.center()).await?, "no drag in flight over perf5's row");
+    cx.mouse_up(target.center())?;
+    let t = wait_for(&cx, Duration::from_secs(10), "perf4 back in Lounge", move |cx| in_channel(cx, LOUNGE, peer_uid)).await?;
+    peer.wait_line(&cx, "MARK back", Duration::from_secs(10)).await?;
+    cx.log(format_args!("dropped on perf5's row in Lounge's member list: perf4 moved to Lounge {} ms later", t.as_millis()));
+    wait_for(&cx, Duration::from_secs(5), "the drag to end", |_| !probes::flag_set("member-drag")).await?;
+    other.cue("quit")?;
+
     // The user menu's voice moderation (the owner may moderate anyone): server mute and unmute
     // show on the roster, Disconnect takes perf4 out of voice.
-    let squad_key = (daily_gaming(), decibell_model::ChannelId::from(SQUAD));
+    let squad_key = (daily_gaming(), decibell_model::ChannelId::from(LOUNGE));
     // The menu closes when its window loses the focus; other windows share this desktop.
     cx.update(|_, cx| decibell_harness::focus::hold_window_focus(Some(true), cx))?;
     let menu = |entry: &'static str| {
@@ -1324,7 +2065,7 @@ async fn check_member_drag(cx: TestCx) -> Result<()> {
     }
     menu("menu-voice-disconnect").await?;
     cx.update(|_, cx| decibell_harness::focus::hold_window_focus(None, cx))?;
-    wait_for(&cx, Duration::from_secs(10), "perf4 out of voice", move |cx| !in_channel(cx, SQUAD, peer_uid)).await?;
+    wait_for(&cx, Duration::from_secs(10), "perf4 out of voice", move |cx| !in_channel(cx, LOUNGE, peer_uid)).await?;
     peer.wait_line(&cx, "MARK disconnected", Duration::from_secs(10)).await?;
     cx.log("the user menu's Disconnect from voice: perf4 left voice, and sees it");
     for category in ["information", "text-channels"] {
@@ -2197,6 +2938,16 @@ async fn check_switch(cx: TestCx) -> Result<()> {
     })
     .await?;
     cx.log(format_args!("Squad confirmed, MLS ready after {} ms", t.as_millis()));
-    leave(&cx).await?;
+    // Leaving by the dock's Leave button (clicked): out of voice, our Disconnect sound.
+    let cues = CueLog::start(&cx)?;
+    click_probe(&cx, "dock-leave").await?;
+    wait_for(&cx, Duration::from_secs(10), "the dock's Leave to end the session", |cx| {
+        !model(cx).live.voice.session.read(cx).media_session_active()
+    })
+    .await?;
+    wait_for(&cx, Duration::from_secs(10), "us gone from Squad's roster", move |cx| !in_channel(cx, SQUAD, me)).await?;
+    let heard = cues.take();
+    ensure!(heard.contains(&Cue::Play(Sound::Disconnect)), "no Disconnect sound for the dock's Leave: {heard:?}");
+    cx.log("the dock's Leave button: out of voice, gone from the roster, the Disconnect sound");
     Ok(())
 }

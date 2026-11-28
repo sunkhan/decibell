@@ -180,6 +180,25 @@ impl TestCx {
         self.update(|window, cx| window.dispatch_keystroke(keystroke, cx))
     }
 
+    /// A key pressed and released (a key down, then its key up), as a keyboard sends it: what a
+    /// keyboard click needs (Enter / Space on a focused element clicks on the key up).
+    /// [`TestCx::keystroke`] sends the key down only.
+    pub fn press(&self, keystroke: &'static str) -> Result<()> {
+        let keystroke = Keystroke::parse(keystroke)?;
+        self.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                    code: KeyCode::Unknown,
+                }),
+                cx,
+            );
+            window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke, code: KeyCode::Unknown }), cx);
+        })
+    }
+
     /// Types `text` one character at a time, each as the key press the platform sends for
     /// it: key listeners first, then the focused field's input handler.
     pub fn type_text(&self, text: &str) -> Result<()> {
