@@ -31,7 +31,9 @@ folder applied in lexical order. Pin: `a3ce8d5e88e35697b2ba1cf9cb3c6816089b8281`
 | `0032-gpui-surface-latest-frame.patch` | `WgpuSurface::latest_frame()` / `D3d11Surface::latest_frame()`: the newest picture's `Arc`, for showing it in another surface. | A played video's card shows the frame it stopped on (the renderer's canvas capture): the client keeps the slot the last picture is in and draws it from a surface of its own (`decibell_video::Still`), with no read-back and no copy. |
 | `0040-gpui-keyboard-key-text.patch` | `App::keyboard_key_text(code)` (`Platform::key_text`, default `None`): what the current keyboard layout types for a physical key (`KeyCode` of `0012`) with no modifier held, a dead key giving its accent: on Linux from the xkb keymap GPUI already holds (Wayland: the compositor's `wl_keyboard.keymap` at the layout last in effect; X11: the server's keymap and group), a fresh `xkb_state` with no modifiers; on Windows `MapVirtualKeyExW` + `ToUnicodeEx` (flag 4: the dead-key state untouched) with the UI thread's layout. | Settings → Keybinds labels keys as the layout labels them (`Z` on the German key in Y's place), as the renderer does through `navigator.keyboard.getLayoutMap()`; the keymap lives inside GPUI on Linux. Reads the layout only, listens to no key (CLAUDE.md, hotkeys). |
 | `0041-gpui-file-dialog-filters.patch` | `PathPromptOptions::filters` (`PathFilter { name, mime_types, patterns }`; the struct now derives `Default`): the open dialog's type list, the first entry selected: the desktop portal's `filters` / `current_filter` (MIME types and globs) on Linux, `IFileOpenDialog::SetFileTypes` (the patterns) on Windows. | The picture pickers (avatar, server picture, the editor's "choose another") offer pictures first, as the renderer's `<input type="file" accept={PICTURE_ACCEPT}>` does; GPUI's dialogs took no filter. |
+| `0042-gpui-inset-shadows-padding-box.patch` | `Window::paint_inset_shadows` takes the element's border widths and cuts inset shadows from the padding box, as CSS does: the bounds inside the borders, each corner radius reduced by the wider of the two borders beside it (never below 0); `Style::paint` passes its widths. | GPUI cut them from the border box, so the light themes' `shadow-raised` hairline (`inset 0 0 0 1px`) landed under a 1 px border instead of inside it, on every raised card and tile. |
 | `0050-wayland-clipboard-image-and-text.patch` | Reading the Wayland clipboard (and the primary selection) gives one item with the offer's picture first and its text after it, when it offers both, instead of the text alone. | Pasting a browser's "Copy image" (a picture and its HTML / URL text) into the message box pasted text: GPUI read the text and stopped. Chromium hands both to the page and the composer attaches the picture (`usePasteToAttach`); a text field still takes the text. |
+| `0051-wgpu-headless-shared-context.patch` | The headless renderer (GPUI's `test-support` only) publishes its device as `shared_context()` when no window's live context is. | A picture made for a `WgpuSurface` (a `decibell_video::Still`) is on `shared_context()`'s device; in a capture there was none, so a playing video card could not be captured. |
 
 ## How the patches are applied
 
@@ -854,6 +856,30 @@ filter is `decibell_picture_editor::picture_filters()` ("Images": PNG, JPEG, Web
 files", as Chromium lists an `accept` list). Not run by a self-test: a portal dialog is the desktop's own
 window (the owner checks it: `gpui-client/HANDOFF.md` §6); Windows compiled only. Upstream: Zed's file
 pickers have no type lists; small and self-contained.
+## 0042: inset shadows from the padding box
+
+`crates/gpui/src/window.rs` (+38 / −2, a test included), `style.rs` (+6 / −1).
+
+**What.** `paint_inset_shadows(bounds, corner_radii, border_widths, shadows)`: the box the shadows are cut from is
+`bounds` inside `border_widths`, and each corner radius is reduced by the wider of the two borders beside it (CSS
+reduces the two axes separately, an elliptical corner; GPUI's corners are circular, so the wider width keeps the
+curve inside both, and uniform borders, all this client draws, are exact). The hole is then cut from that box as at
+the pin. `Style::paint` passes `border_widths` whether or not the border is visible: the padding box is the layout's.
+
+**Why.** CSS paints an inset `box-shadow` inside the padding box, under nothing; GPUI painted it from the border box
+and then drew the border over it. The light themes' `shadow-raised` (`…, inset 0 0 0 1px rgba(…, 0.07)`) put its
+hairline under a card's 1 px border (the border pixel darker, the one inside it lighter than Chromium's) on every
+raised card, tile and field.
+
+**Effect** (the capture pairs, `gpui-client/docs/captures.md`, 2026-11-29): no screen of the main set got worse
+beyond Electron's own run-to-run variation, and the ones with raised cards improved in the light themes:
+`voice-stage-4` 0.47–0.62 → 0.47–0.57 %, `voice-focus` 0.46–0.57 → 0.46–0.55 %. The media video card (cropped from
+`content-attachments-tall`): matinee and graphite-light 1.67 → 0.50 %, console-light and console-split 1.47 →
+0.29 %. Tests: `test_inset_shadows_are_cut_from_the_padding_box` and the pin's
+`test_collapsed_inset_shadow_hole_is_an_empty_point_on_the_pixel_grid`, both passing in the pinned workspace
+(`cd vendor/gpui-src && cargo test -p gpui --lib inset_shadow`; the client's workspace can't test GPUI itself).
+Upstream: yes (a CSS-compatibility fix; the signature change is the only API cost).
+
 ## 0050: the Wayland clipboard keeps the picture beside the text
 
 `gpui_linux/src/linux/wayland/clipboard.rs` (+18 / −6), after `0015`.
@@ -873,3 +899,22 @@ result is cached until the offer changes, as before. X11 already reads image typ
 picture alone.
 
 Upstream: plausible (a behaviour change for Zed's editor, which pastes `item.text()` and would be unaffected).
+
+## 0051: the headless renderer's device is the shared one
+
+`crates/gpui_wgpu/src/wgpu_context.rs` (+7), in `WgpuContext::new_headless`.
+
+**What.** When the headless renderer makes its device, it also publishes it as the process's `shared_context()`,
+unless a window's context is there and not lost.
+
+**Why.** `0001`'s external surfaces draw pictures made on `shared_context()`'s device, and `0005` skips a picture
+from another device. A capture (`decibell-capture`, GPUI's headless platform) had no shared context, so a
+`decibell_video::Still` could not be made there and a playing video card could not be captured beside Electron's
+(`content-media-playing`, row 6.7).
+
+**Shipping builds are untouched.** `new_headless` exists only under `cfg(any(test, feature = "bench-support",
+feature = "test-support"))`, and only `decibell-app`'s `capture` feature turns `test-support` on (`cargo tree -p
+decibell-app -e features -i gpui_wgpu` with `ship`, `dev-local` or the default features lists no `test-support`).
+In a test-support process that also opens windows, a window's live context keeps its place.
+
+Upstream: plausible, as a test-support convenience.

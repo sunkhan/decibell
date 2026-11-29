@@ -1,0 +1,101 @@
+diff --git a/crates/gpui/src/style.rs b/crates/gpui/src/style.rs
+index 323c79e..1d058f9 100644
+--- a/crates/gpui/src/style.rs
++++ b/crates/gpui/src/style.rs
+@@ -737,7 +737,12 @@ impl Style {
+             ));
+         }
+ 
+-        window.paint_inset_shadows(bounds, corner_radii, &self.box_shadow);
++        window.paint_inset_shadows(
++            bounds,
++            corner_radii,
++            self.border_widths.to_pixels(rem_size),
++            &self.box_shadow,
++        );
+ 
+         continuation(window, cx);
+ 
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index 06edcfc..7d942e8 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -5157,15 +5157,34 @@ impl Window {
+ 
+     /// Paint the inset shadows from `shadows` into the scene at the current z-index. Should
+     /// be called after the element's background so the shadow layers on top of the fill.
++    /// As in CSS they are cut from the padding box: `bounds` inside `border_widths`, each corner
++    /// radius reduced by the wider of the two borders beside it.
+     /// Drop shadows are skipped; paint those with [`Self::paint_drop_shadows`] before the background.
+     pub fn paint_inset_shadows(
+         &mut self,
+         bounds: Bounds<Pixels>,
+         corner_radii: Corners<Pixels>,
++        border_widths: Edges<Pixels>,
+         shadows: &[BoxShadow],
+     ) {
+         self.invalidator.debug_assert_paint();
+ 
++        let zero = Pixels::ZERO;
++        let bounds = Bounds {
++            origin: bounds.origin + point(border_widths.left, border_widths.top),
++            size: size(
++                (bounds.size.width - border_widths.left - border_widths.right).max(zero),
++                (bounds.size.height - border_widths.top - border_widths.bottom).max(zero),
++            ),
++        };
++        let inner = |radius: Pixels, a: Pixels, b: Pixels| (radius - a.max(b)).max(zero);
++        let corner_radii = Corners {
++            top_left: inner(corner_radii.top_left, border_widths.top, border_widths.left),
++            top_right: inner(corner_radii.top_right, border_widths.top, border_widths.right),
++            bottom_right: inner(corner_radii.bottom_right, border_widths.bottom, border_widths.right),
++            bottom_left: inner(corner_radii.bottom_left, border_widths.bottom, border_widths.left),
++        };
++
+         let scale_factor = self.scale_factor();
+         let content_mask = self.snapped_content_mask();
+         let opacity = self.element_opacity();
+@@ -5178,7 +5197,6 @@ impl Window {
+             let hole = (bounds + shadow.offset).dilate(-shadow.spread_radius);
+             // Clamp at zero so a large spread can't produce negative radii, which would
+             // break the SDF in the shader.
+-            let zero = Pixels::ZERO;
+             let hole_corner_radii = Corners {
+                 top_left: (corner_radii.top_left - shadow.spread_radius).max(zero),
+                 top_right: (corner_radii.top_right - shadow.spread_radius).max(zero),
+@@ -10916,6 +10934,26 @@ mod tests {
+         });
+     }
+ 
++    #[gpui::test]
++    fn test_inset_shadows_are_cut_from_the_padding_box(cx: &mut TestAppContext) {
++        test_paint_at_scales(cx, |window| {
++            let bounds = Bounds::new(point(px(10.), px(20.)), size(px(100.), px(50.)));
++            let shadow = crate::BoxShadow::new(px(0.), px(0.), crate::red())
++                .spread_radius(px(1.))
++                .inset();
++            window.next_frame.scene.clear();
++            window.paint_inset_shadows(bounds, crate::Corners::all(px(8.)), crate::Edges::all(px(1.)), &[shadow]);
++            let shadows = &window.next_frame.scene.shadows;
++            assert_eq!(shadows.len(), 1);
++            let scale = window.scale_factor();
++            let padding_box = Bounds::new(point(px(11.), px(21.)), size(px(98.), px(48.)));
++            assert_eq!(shadows[0].bounds, window.cover_bounds(padding_box));
++            assert_eq!(shadows[0].corner_radii, crate::Corners::all(px(7.)).scale(scale));
++            assert_eq!(shadows[0].shape_bounds, window.cover_bounds(padding_box.dilate(px(-1.))));
++            assert_eq!(shadows[0].shape_corner_radii, crate::Corners::all(px(6.)).scale(scale));
++        });
++    }
++
+     #[gpui::test]
+     fn test_collapsed_inset_shadow_hole_is_an_empty_point_on_the_pixel_grid(
+         cx: &mut TestAppContext,
+@@ -10929,7 +10967,7 @@ mod tests {
+                         .spread_radius(spread_radius)
+                         .inset();
+                     window.next_frame.scene.clear();
+-                    window.paint_inset_shadows(bounds, Default::default(), &[shadow]);
++                    window.paint_inset_shadows(bounds, Default::default(), Default::default(), &[shadow]);
+                     let shadows = &window.next_frame.scene.shadows;
+                     assert_eq!(shadows.len(), 1);
+                     let hole = shadows[0].shape_bounds;

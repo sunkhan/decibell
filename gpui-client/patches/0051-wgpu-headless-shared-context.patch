@@ -1,0 +1,18 @@
+diff --git a/crates/gpui_wgpu/src/wgpu_context.rs b/crates/gpui_wgpu/src/wgpu_context.rs
+index 48765de..c045e1f 100644
+--- a/crates/gpui_wgpu/src/wgpu_context.rs
++++ b/crates/gpui_wgpu/src/wgpu_context.rs
+@@ -277,6 +277,13 @@ impl WgpuContext {
+         }
+         let created = Self::create_headless()?;
+         *headless = Some(created.clone());
++        // Publish the device as the process's shared context unless a window's live one is,
++        // so that pictures made for a `WgpuSurface` (on `shared_context()`'s device) draw in
++        // headless captures and tests too.
++        let mut shared = SHARED_CONTEXT.lock();
++        if shared.as_ref().is_none_or(|context| context.device_lost()) {
++            *shared = Some(created.0.clone());
++        }
+         Ok(created)
+     }
+ 
