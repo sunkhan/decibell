@@ -37,6 +37,40 @@ lives there).
 - **A full audit, three fresh agents over every FEATURES §1–§9 row, when his weekly usage resets (about
   2026-12-02)**, then the fixes it finds, then the final report. Until then spend little: he was at 93 %.
 
+### An outside review's findings, checked against the code (2026-11-29; none fixed yet, all are in RC1)
+
+Read, not run. **Confirmed:**
+- **Hover actions aren't drawn where no row on screen has an attachment, embed or editor** (the app registers
+  `ChatSlots`, so `row.rs` skips its own bar, and `list/element.rs` calls `paint_hover_actions` only inside
+  `if !prepaint.slots.is_empty()`). Clicks still land (hit-testing is by geometry), which is why every
+  self-test passes: add a test that reads what is drawn.
+- **Windows D3D11VA never paces a file's pictures**: `windows/d3d11va.rs` has no `cx.admit(pts)` (the three
+  Linux decoders and software have it) and no `flush()`, so a video attachment plays as fast as it decodes and
+  every seek opens a new decoder.
+- **A failed jump leaves the list drawing every frame for an hour**: `jump_dir` arms `slide` with a start
+  3600 s ahead, the failed fetch clears `pending_jump` only, and the frame asks for another while a slide exists.
+- **Panics on the UI thread** (fatal): `decibell-ui/src/select.rs` Page Up / Down with no options
+  (`clamp(0, -1)`: a search that matches nothing); `decibell-text` `set_marked` records the marked range before
+  `settle` trims the text to its byte cap, and inserts IME text without the field's filter; so
+  `storage::parse_float` (byte slicing; also Settings → Network's box) can meet non-ASCII preedit; and
+  `audit::parse_utc` slices at every byte offset before its boundary check (a detail part "until " + non-ASCII).
+- **Never freed**: avatars and server pictures go through GPUI's asset cache (`use_render_image`) and nothing
+  calls `remove_asset` / `drop_image` for a replaced or evicted one (the avatar store's 400 cap frees its own
+  bytes only); `calls.rs` `breathing_ring` leaks its SVG bytes per render; the picture editor releases its
+  textures only on its own close path.
+- **Untrusted input**: `pictures/anim.rs` allocates a GIF's canvas at its declared size with no cap (65535² is
+  17 GB; `decode_any` opens it twice); `decibell-unfurl/src/http.rs` buffers a gzip header without a size cap
+  and rescans it per chunk (only decoded bytes are capped; the 8 s / 60 s timeouts are the only bound).
+- **Unsound, rare**: `linux/mod.rs` `submit_and_wait` returns an error on a 5 s fence timeout while the
+  submission may still run, and `Work::drop` then destroys the pool; `decibell-media/src/output.rs` writes
+  `PULSE_SINK` with `set_var` at run time (as the shared core's voice path does).
+
+**Not confirmed:** the "100 % CPU loop in `measure_slice`": the two `inexact += 1` sites can double-count, but
+every path that rebuilds a row recounts (`heights_changed`); settle it with a test. **Suggestions, facts hold,
+gain not measured:** `.people(cx, |_, _| true)` in `dm_rows.rs` and five server-settings tabs; two next-frame
+callbacks per focus change (`root.rs` `refocus_if_undrawn`); the snippet panel colours on the UI thread; the
+16 Hz meter, call timers and voice rows as leaf cached views.
+
 ### What to do next, in order
 
 Everything is landed and pushed; **nothing is in flight**. What is left is the quiet-desktop part of the final
