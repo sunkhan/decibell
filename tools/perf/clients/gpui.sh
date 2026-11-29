@@ -65,11 +65,21 @@ client_preflight() {
   # The saved sign-in every scenario starts from: one sign-in as perf1, then quit. A development build keeps the
   # profile's at-rest key in <profile>/dev-local.key (never the desktop keyring): a profile that was signed in by an
   # earlier build, under a keyring key, has credentials this build cannot read, so it signs in once more.
-  if [[ ! -f "$GPUI_PROFILE/dev-local.key" ]] || ! python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1])); sys.exit(0 if c.get("saved_login") or c.get("credentials") else 1)' \
+  # A saved sign-in is proved by one launch: central refuses one whose device was signed out since (the stack's
+  # self-tests sign devices out), and the client then forgets it; `--login` on a launch whose saved sign-in is being
+  # refused would not type the password, so it signs in on a launch of its own after that.
+  if [[ -f "$GPUI_PROFILE/dev-local.key" ]] && python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1])); sys.exit(0 if c.get("saved_login") or c.get("credentials") else 1)' \
       "$GPUI_PROFILE/config.json" 2>/dev/null; then
-    echo "gpui: signing the profile in as $GPUI_ACCOUNT (saved sign-in)" >&2
-    client_launch --login >/dev/null && client_ready && client_stop || return 1
+    client_launch >/dev/null
+    if _gpui_wait_log '^decibell: signed-in ' 25 2>/dev/null && _gpui_wait_log '^decibell: connected Daily Gaming$' 30 2>/dev/null; then
+      client_stop
+      return 0
+    fi
+    client_stop
+    echo "gpui: the saved sign-in of $GPUI_PROFILE did not sign in (refused?)" >&2
   fi
+  echo "gpui: signing the profile in as $GPUI_ACCOUNT (saved sign-in)" >&2
+  client_launch --login >/dev/null && client_ready && client_stop || return 1
 }
 
 # Prints the app's pid. `--login` (only from preflight) signs in with the stack's password.

@@ -43,7 +43,8 @@
 #   --media-window S     seconds of each playing window (default 20; --quick 8)
 #   --dbv FILE[,FILE]    the recordings for watch-* (default gpui-client/vendor/streams/1080p60_h264.dbv; watch-2:
 #                        1440p120_h264.dbv twice)
-#   --streamers a[,b]    the stack accounts streaming them (default perf4[,<none>]: a user streams one stream)
+#   --streamers a[,b]    the stack accounts streaming them, with E2EE keys (default perf4,perf5; watch-1 uses the first): a
+#                        user streams one stream, and perf3 is the watching client
 #   --voice-channel NAME (default Lounge)
 #   --quick              validation lengths: settle 15 s, 30 samples, 2 startup runs (+1 discarded), 1 scroll run;
 #                        results get a -quick suffix and the table goes to results/<client>-baseline-quick.md
@@ -85,7 +86,7 @@ shift 2
 
 quick=0 settle="" duration="" interval=1 srun="" scroll_runs="" scroll_secs=6 scroll_speed=1000
 server="Daily Gaming" channel="general"
-dbv="" streamers="perf4" voice_channel="Lounge" media_window=""
+dbv="" streamers="perf4,perf5" voice_channel="Lounge" media_window=""
 while (($#)); do
   case "$1" in
     --quick) quick=1; shift ;;
@@ -274,7 +275,7 @@ sc_watch() {
   fi
   ((${#files[@]} == count)) || die "$name needs $count .dbv files (--dbv)"
   local accts=(); IFS=, read -r -a accts <<<"$streamers"
-  ((${#accts[@]} >= count)) || die "$name needs $count streamer accounts with E2EE keys (--streamers a,b): the stack has perf3 and perf4, and perf3 is the watching client"
+  ((${#accts[@]} >= count)) || die "$name needs $count streamer accounts with E2EE keys (--streamers a,b: perf4,perf5; perf3 is the watching client)"
   if has client_voice_profile; then client_voice_profile; fi
   client_preflight
   null_sink_up "$d"
