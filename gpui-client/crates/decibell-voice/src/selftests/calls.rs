@@ -60,7 +60,8 @@ fn connects(cx: &TestCx) -> bool {
 }
 
 /// The conversation with `peer` open and its call button usable (they're online, calls are relayed,
-/// no call is running).
+/// no call is running), as the model says and as the last frame drew it: the button's probe stands
+/// in both states, and a click on a frame still drawn with the disabled one does nothing.
 async fn conversation_with(cx: &TestCx, peer: Uid, name: &str) -> Result<()> {
     let name = name.to_string();
     cx.update(move |_, cx| actions::dm::open_dm(peer, name.into(), cx))?;
@@ -70,7 +71,7 @@ async fn conversation_with(cx: &TestCx, peer: Uid, name: &str) -> Result<()> {
         calls.call_signaling && calls.status == CallStatus::Idle && decibell_common::presence_of(peer, false, cx).is_online()
     })
     .await?;
-    Ok(())
+    wait_drawn(cx, "the call button usable", || probes::flag_set("dm-call-enabled")).await
 }
 
 // ── call-out ────────────────────────────────────────────────────────────────────────────────

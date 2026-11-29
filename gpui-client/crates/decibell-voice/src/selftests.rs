@@ -420,6 +420,41 @@ async fn wait_probe(cx: &TestCx, key: &str) -> Result<Bounds<Pixels>> {
     probes::bounds(key).context("probe vanished")
 }
 
+/// Waits until a frame has drawn what the model already says (`drawn` reads a probe flag a view
+/// records as it renders): a click before that reaches the last frame's handlers (CONVENTIONS,
+/// GPUI gotcha 14). The window draws a change at the compositor's next frame callback, which a
+/// window the compositor isn't showing (fully covered by another) doesn't get; after 1 s without
+/// it the pending frame is drawn here, and the log says so. Still not drawn then, the view wasn't
+/// told of the change (a missing observation): a failure.
+async fn wait_drawn(cx: &TestCx, what: &str, drawn: impl Fn() -> bool) -> Result<()> {
+    if drawn() {
+        return Ok(());
+    }
+    let started = Instant::now();
+    let before = cx.frames()?;
+    while started.elapsed() < Duration::from_secs(1) {
+        cx.sleep(Duration::from_millis(5)).await;
+        if drawn() {
+            let frames = cx.frames()?.since(before);
+            cx.log(format_args!("    ({what}: drawn {} ms after the model said so, {} frames drawn meanwhile)", started.elapsed().as_millis(), frames.drawn));
+            return Ok(());
+        }
+    }
+    let frames = cx.frames()?.since(before);
+    let (visible, active) = cx.update(|window, _| (window.is_visible(), window.is_window_active()))?;
+    draw_pending(cx)?;
+    ensure!(
+        drawn(),
+        "{what}: not drawn 1 s after the model said so ({} frames drawn meanwhile, the window visible {visible}, active {active}), nor once the pending frame was drawn: the view wasn't told",
+        frames.drawn
+    );
+    cx.log(format_args!(
+        "    ({what}: not drawn 1 s after the model said so ({} frames drawn meanwhile, the window visible {visible}, active {active}); the pending frame drawn here had it)",
+        frames.drawn
+    ));
+    Ok(())
+}
+
 /// Rest the pointer where nothing reacts to it: the middle of the voice header's empty stretch,
 /// else the middle of the channel header (no hover, no tooltip there).
 fn park_pointer(cx: &TestCx) -> Result<()> {
