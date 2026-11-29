@@ -193,7 +193,7 @@ pub async fn run(step: &AdminStep, model: &Model, timeout: Duration, cx: &mut As
                 let gone = id.clone();
                 wait_until(timeout, cx, "channel-delete-prefix", |cx| {
                     cx.update(|cx| {
-                        model.community(server, cx).is_none_or(|c| !c.channels.read(cx).list().iter().any(|c| c.id.to_string() == gone))
+                        model.community(server, cx).is_none_or(|c| !c.channels.read(cx).list().iter().any(|c| c.id == gone))
                     })
                 })
                 .await?;
