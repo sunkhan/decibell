@@ -13,6 +13,7 @@ use decibell_core::events::CoreEvent;
 use decibell_model::regional::Regional;
 use decibell_model::save_echo::EchoSave;
 use decibell_model::stores::community::Member;
+use decibell_theme::ThemeId;
 use decibell_model::stores::permissions::perm;
 use decibell_model::{Model, actions};
 use decibell_picture_editor::{EditorOptions, PictureEditor, PictureEditorEvent, PictureSource};
@@ -24,7 +25,7 @@ use decibell_ui::{
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, ExternalPaths, Image, ImageFormat, ImageSource,
     IntoElement, ObjectFit, PathPromptOptions, Point, Pixels, Render, SharedString, Subscription, Task, Window, div,
-    img, point, prelude::*, px,
+    img, point, prelude::*, px, svg,
 };
 
 use super::{SettingsTab, TabContext};
@@ -552,6 +553,20 @@ fn preview_radius(cx: &App) -> Pixels {
     cx.theme().radius_md * 2.
 }
 
+/// A rounded rectangle's dashed outline (alpha only, tinted when drawn): `width` wide, centred on
+/// the border's middle line, dashes of three widths with gaps of three, as Chromium draws
+/// `border-dashed`.
+fn dashed_box_svg(w: f32, h: f32, border: f32, radius: f32) -> String {
+    let half = border / 2.;
+    let dash = border * 3.;
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><rect x="{half}" y="{half}" width="{iw}" height="{ih}" rx="{r}" ry="{r}" fill="none" stroke="#fff" stroke-width="{border}" stroke-dasharray="{dash} {dash}"/></svg>"##,
+        iw = w - border,
+        ih = h - border,
+        r = (radius - half).max(0.),
+    )
+}
+
 impl Render for OverviewTab {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = Model::global(cx).clone();
@@ -609,7 +624,9 @@ impl Render for OverviewTab {
                         .child(InputBox::new("server-name", &self.name).text(14., 500).pad(12., 8.)),
                 )
                 .child(
-                    div().child(div().mb_1().child(caps_label("Description", cx))).child(
+                    // The renderer's `<textarea>` is inline: its wrapper keeps a line box's descender
+                    // gap (5 px, measured in the capture set) under it, which the `<input>` above lacks.
+                    div().pb(px(5.)).child(div().mb_1().child(caps_label("Description", cx))).child(
                         InputBox::new("server-description", &self.description)
                             .text(13., 400)
                             .leading(1.5)
@@ -696,7 +713,10 @@ impl Render for OverviewTab {
                 .object_fit(ObjectFit::Cover)
                 .rounded(radius)
                 .into_any_element(),
+            // `border-2 border-dashed`: GPUI's dashes are tighter than Chromium's (dash 6, gap 6 at
+            // 2 px), so the box is an SVG outline of the same pattern, tinted with the border colour.
             None => div()
+                .relative()
                 .flex()
                 .flex_col()
                 .w(px(256.))
@@ -704,10 +724,14 @@ impl Render for OverviewTab {
                 .items_center()
                 .justify_center()
                 .gap_1p5()
-                .rounded(radius)
-                .border_2()
-                .border_dashed()
-                .border_color(theme.color_border)
+                .child(
+                    div().absolute().inset_0().child(
+                        svg()
+                            .data(dashed_box_svg(256., 88., 2., f32::from(radius)).as_bytes())
+                            .size_full()
+                            .text_color(theme.color_border),
+                    ),
+                )
                 .child(Icon::new(IconName::PictureImage).size(px(18.)).color(theme.color_text_muted))
                 .child(
                     Label::new(if can_manage { "Drop a picture or click" } else { "No picture" })
@@ -835,6 +859,10 @@ impl Render for OverviewTab {
 
         // ── ownership ──
         let transfer = is_owner.then(|| {
+            // `.dsel-trigger` in the console themes: the meta (mono) face and a typed `▾` for the chevron
+            // (what `Select` does there).
+            let terminal = !matches!(theme.id, ThemeId::Nocturne | ThemeId::Matinee | ThemeId::Graphite | ThemeId::GraphiteLight);
+            let face = if terminal { FontRole::Meta } else { FontRole::Sans };
             let trigger_label: AnyElement = match &self.transfer_target {
                 Some(m) => {
                     let label: SharedString =
@@ -846,13 +874,13 @@ impl Render for OverviewTab {
                         .items_center()
                         .gap_2()
                         .child(UserAvatar::new(m.uid, target_name.clone(), 18.))
-                        .child(div().min_w_0().flex_1().child(Label::new(label).size(13.).color(theme.color_text_primary).truncate()))
+                        .child(div().min_w_0().flex_1().child(Label::new(label).font(face).size(13.).color(theme.color_text_primary).truncate()))
                         .into_any_element()
                 }
                 None => div()
                     .min_w_0()
                     .flex_1()
-                    .child(Label::new("Choose a member…").size(13.).color(theme.color_text_muted).truncate())
+                    .child(Label::new("Choose a member…").font(face).size(13.).color(theme.color_text_muted).truncate())
                     .into_any_element(),
             };
             let open = self.owner_picker.is_some();
@@ -880,7 +908,15 @@ impl Render for OverviewTab {
                 .child(self.picker_trigger.probe())
                 .children(decibell_harness::probes::probe("owner-picker-trigger"))
                 .child(trigger_label)
-                .child(Icon::new(IconName::SelectChevron).size(px(14.)).color(theme.color_text_muted))
+                .child(if terminal {
+                    Label::new("▾")
+                        .font(FontRole::Meta)
+                        .size(13.)
+                        .color(if open { theme.color_accent } else { theme.color_text_muted })
+                        .into_any_element()
+                } else {
+                    Icon::new(IconName::SelectChevron).size(px(14.)).color(theme.color_text_muted).into_any_element()
+                })
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_owner_picker(window, cx)));
             let can_run = !target_name.is_empty() && confirm_text == target_name.as_ref() && !self.transferring;
             div()

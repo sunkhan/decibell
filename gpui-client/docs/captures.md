@@ -54,7 +54,7 @@ Nothing was dropped: every screen of the set has both sides.
 | `call-stage` | 0.73 | 1.01 | 0.68 | 1.00 | 0.78 | 1.18 | 0.89 | 0.68–1.18 |
 | `settings-appearance` | 0.25 | 0.25 | 0.23 | 0.25 | 0.16 | 0.22 | 0.21 | 0.16–0.25 |
 | `settings-account` | 0.17 | 0.17 | 0.14 | 0.16 | 0.13 | 0.16 | 0.15 | 0.13–0.17 |
-| `server-settings-overview` | 0.96 | 1.01 | 0.86 | 0.95 | 0.90 | 1.08 | 1.08 | 0.86–1.08 |
+| `server-settings-overview` | 0.74 | 0.76 | 0.66 | 0.72 | 0.65 | 0.77 | 0.76 | 0.65–0.77 |
 | `server-settings-roles` | 0.68 | 0.66 | 0.61 | 0.64 | 0.53 | 0.60 | 0.59 | 0.53–0.68 |
 | `search-results` | 1.71 | 1.56 | 1.48 | 1.51 | 1.34 | 1.32 | 1.27 | 1.27–1.71 |
 | `profile-popup` | 0.88 | 1.37 | 0.86 | 1.24 | 0.75 | 1.53 | 1.48 | 0.75–1.53 |
@@ -84,13 +84,10 @@ server tile's glow, and 1–2 px placement differences.
   - The call panel reads "Call · perf2" in the native client and "Call · 7" in Electron, which shows
     the peer's raw uid.
   - The tiles' avatar plates differ slightly.
-- **`server-settings-overview`, 0.9–1.1 %.** Three causes:
-  - The server picture's drop box has a solid border in the native client and a dashed one in
-    Electron.
-  - The Public listing row is about 2 px shorter in the native client, so everything below it sits
-    about 2 px higher.
-  - In the console themes, Transfer ownership's "Choose a member…" select uses the sans face with a
-    ⌄ chevron in the native client, and the console mono face with a › in Electron.
+- **`server-settings-overview`, 0.65–0.77 %.** What remains is text line boxes: the native text engine
+  rounds line heights up to whole pixels, so the Public listing row and what follows sit 1–2 px lower
+  than in Chromium. (Fixed: the picture drop box's dash pattern, the 5 px descender gap under the
+  Description textarea, Transfer ownership's mono face and ▾ in the console themes.)
 
 ## Regenerate
 
