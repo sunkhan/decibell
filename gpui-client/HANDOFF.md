@@ -21,37 +21,44 @@ lives there).
 | What | Where | State |
 |---|---|---|
 | **The pushed head** | `gpui-client` = `origin/gpui-client` (see `git log -1`) | Every round 1 and round 2 slice is on it. Windows Native Check green through `1be717a1`, the Native Client Release dry run green on `1d2826e2`; the runs for the two pushes after that (the chat slice with 4:2:2 / 4:4:4 video, the stream rows) were still going: **read both workflows' results first** (`gh run list --branch gpui-client`). |
-| **In flight** | `.worktrees/r2-chat`, branch `wip/r2-chat-d` | The chat agent's last step, closing row 6.7: GPUI patch `0051` (the headless renderer publishes its context as `shared_context()`, test-support only, so a capture can draw a `Still`), the playing video card's capture in seven themes, GPUI patch `0042` (inset shadows cut from the padding box, as CSS does; the whole capture set rerun after it). If the session died: its notes are `docs/wip-r2-chat.md` there. |
+| **In flight** | `.worktrees/r2-voice`, branch `wip/flaky` | One agent on three flaky self-tests (`call-out`, `call-share`, `regional`): cause, product or test, fix, five runs each ("What to do next", step 2). Nothing else is unlanded. |
 | **Landed worktrees, removable** | `.worktrees/r2-app`, `r2-signin`, `r2-people`, `r2-voice`, `captures`, `land4`, the `wip/windows` one | Everything in them is on the head (`git cherry refs/heads/gpui-client <branch>` shows only `-`). Each holds a `target-nolto/` test build; remove them when disk is wanted. The owner's trial binary is the **main tree's** `target/release/decibell`: rebuild it after landings (`tools/verify-tree.sh` does). |
 
 ### What to do next, in order
 
-1. **Land the chat agent's last step** (`tools/land.sh pick wip/r2-chat-d`, four `cargo check` configurations,
-   `tools/fetch-gpui.sh --force` in the main tree because patches come with it, push).
-2. **One combined verification of the head** (quiet machine, about two hours): `tools/verify-tree.sh <log>`, then
-   every name of `--selftest list` (except `content-copy-image-child` and `regional-read`) once through
-   `tools/selftest.sh`; rerun only failures. **This run matters more than usual:** the stream slice fixed
-   `decibell_harness::probes::probe` (a probe placed after a sibling recorded its bounds one sibling-height too
-   low), which moves every probe in the client, and only eight voice tests have run on it. Known to fail now and
-   then, all open: `video-vaapi` (about one run in three on NVIDIA's VA-API shim: "the picture differs from
-   software decode's"; find out whether it is the shim under load or our reorder queue), `dm-send-receive` and
-   `media-keys` (each failed once in the last full run and passed twice on rerun).
+1. ~~Land the chat agent's last step~~ **done** (`b254150c`: GPUI patches `0042` and `0051`, the playing video
+   card's capture; row 6.7 is `needs owner`). Windows Native Check green on it.
+2. **The combined verification of `b254150c`** (2026-11-29 morning; the owner may have been at the desktop):
+   `tools/win-check.sh --shaders` rc 0, **760 unit tests**, both flavours, `check-ship.sh`, **24 of 24 release
+   tests**, and every self-test once: **255 of 269 passed first time, 12 more on one rerun**
+   (`kit-idle` inconclusive "disturbed by the desktop", `input-typing`, `chat-scroll-spec`, `regional`,
+   `chat-hover`, `chat-live`, `voice-join`, `voice-speaking-idle`, `voice-mute` (those three back to back:
+   "waiting for server-tile:1 on screen"), `call-timeout`, `gif-picker`, `media-memory`). **Two are flaky for
+   real: `call-out` fails 4 runs of 5** ("timed out after 5 s waiting for the outgoing call": the click on the
+   DM header's call button starts nothing) **and `call-share` 2 of 4** (frames drawn at rest on the call
+   stage); `regional` failed 3 of 6 ("the member list's header never showed the new count"). An agent is on
+   those three in `.worktrees/r2-voice`, branch `wip/flaky`: land its fixes, then rerun those tests.
+   Run every self-test with **`tools/selftest.sh --all`** (the list prints a description after each name; the
+   run above fed whole lines in and ran every word as a test, which is why its log has thousands of
+   `FAIL <word>` lines). Logs: `~/.cache/decibell-dev/scratch/verify3/`.
+   Still open besides: `video-vaapi` (about one run in three on NVIDIA's VA-API shim; it passed in this run).
 3. **A second audit is the architect's call, not a rule of the goal**: the first one (three agents, every
    FEATURES §1–§9 row rule by rule against Electron's code) found the sign-in page untypable after every earlier
    check had passed. If the owner's usage allows, repeat it with fresh agents on the rows that changed most
    (§6 chat, §7–§8 voice / streams, §9 settings); if not, say in the final report that it was not repeated.
-4. **The final phase, on a quiet machine: ask the owner for about fifty untouched minutes first.** Electron's
-   full baseline (`tools/perf/scenarios.sh electron all`, about 24 minutes) and the table of the ship build
-   against it for every §3 target (idle RAM first; the driver's share beside it, per `CLAUDE.md`); two clean
-   full self-test runs; Electron's bar (the core has not changed since it last passed on `bd662c6e`, but run
-   it), both `cargo test`s, both workflows; then print `PARITY.md`, the table, the captures' table
-   (`docs/captures.md`) and the "Needs owner" list (§6).
+4. **The final phase, on a quiet machine: ask the owner for about two and a half untouched hours first** (the
+   desktop must not be used: the frame-count and typing tests fail when it is). Electron's full baseline
+   (`tools/perf/scenarios.sh electron all`, about 24 minutes) and the table of the ship build against it for
+   every §3 target (idle RAM first; the driver's share beside it, per `CLAUDE.md`); two clean full self-test
+   runs (`tools/selftest.sh --all`, about 50 minutes each); Electron's bar (nothing outside `gpui-client/` and
+   `tools/perf/` has changed since it last passed on `bd662c6e`, but run it), both `cargo test`s, both
+   workflows; then print `PARITY.md`, the table, the captures' table (`docs/captures.md`) and the "Needs
+   owner" list (§6).
 
 ### The checklist today
 
-`PARITY.md` on the head (`cae934e9`): **67 rows `done`, 26 `needs owner`, 1 `partial`** of 94 (10 / 1 / 83 after
-the first audit; 49 / 17 / 28 a day ago). The one `partial` row is 6.7 (the playing video card's capture; in
-flight above).
+`PARITY.md` on the head (`b254150c`): **67 rows `done`, 27 `needs owner`, none `partial`** of 94 (10 / 1 / 83
+after the first audit; 49 / 17 / 28 a day before).
 
 **Landed on 2026-11-29** (each branch: one no-LTO test build, its self-test list once, failures fixed and rerun
 by its agent, then four `cargo check` configurations on the stacked tree):
@@ -82,9 +89,8 @@ by its agent, then four `cargo check` configurations on the stacked tree):
   2 % of pixels differing. Server Settings → Overview was brought closer after it (a dashed picture box drawn as
   an SVG outline, the description's gap, the console themes' owner select).
 
-**The last combined verification** was of `02c94377` (2026-11-28): `tools/win-check.sh --shaders` rc 0, 747 unit
-tests, both flavours, `check-ship.sh`, 22 of 22 release tests, 248 of 251 self-tests. Nothing landed since has
-had a full run: step 2 above.
+**The last combined verification** is step 2 above (`b254150c`, 2026-11-29); the one before was of `02c94377`
+(2026-11-28): 747 unit tests, 22 of 22 release tests, 248 of 251 self-tests.
 
 **How test builds are made** (four fat-LTO links at once sat on the memory ceiling for over half an hour):
 `CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_TARGET_DIR=target-nolto
@@ -286,8 +292,8 @@ linked (all git-excluded through `.git/info/exclude`).
 | Worktree / branch | Work |
 |---|---|
 | `.worktrees/land` / `wip/land` | the architect's landing tree, driven by `tools/land.sh` (pick an agent's commits, resolve, four `cargo check` configurations, then fast-forward the main tree); reset to the head before each pick |
-| `.worktrees/r2-chat` / `wip/r2-chat-d` | the one branch in flight on 2026-11-29: row 6.7's close (GPUI patches `0042`, `0051`, the playing card's capture); `wip/r2-chat`, `wip/r2-chat-b` are superseded WIP history (landed as `wip/r2-chat-b-clean`, `wip/r2-chat-c`) |
-| `.worktrees/r2-voice` / `wip/r2-streams` | landed (voice slices B and C, the stream rows): removable |
+| `.worktrees/r2-chat` / `wip/r2-chat-d` | landed (text chat's slices, GPUI patches `0042`, `0051`): removable; `wip/r2-chat`, `wip/r2-chat-b` are superseded WIP history |
+| `.worktrees/r2-voice` / `wip/flaky` | in flight on 2026-11-29: the three flaky self-tests (voice slices B and C and the stream rows, `wip/r2-streams`, are landed) |
 | `.worktrees/r2-app`, `r2-signin`, `r2-people` / `wip/r2-app-b`, `wip/r2-signin`, `wip/r2-people` | landed: removable |
 | `.worktrees/captures` / `wip/visual-fixes` | landed (the seven-theme capture set, Server Settings → Overview's fixes); holds a built capture binary: removable |
 | `.worktrees/land4`, `.worktrees/windows` / `wip/land4`, `wip/windows` | landed long ago: removable |

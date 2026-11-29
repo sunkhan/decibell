@@ -2,6 +2,7 @@
 # Run self-tests one at a time on this machine, each in its own process with a fresh profile.
 #
 #   tools/selftest.sh [--bin <decibell>] [--keep-logs <dir>] <name>...        (names as `--selftest list` prints)
+#   tools/selftest.sh [--bin <decibell>] [--keep-logs <dir>] --all            (every self-test, once)
 #
 # Why a wrapper: a self-test drives a real window on the desktop. Two test windows open at once take each
 # other's focus and pointer, and frame counts, clicks, typing and drags then fail at random (2026-11-27:
@@ -19,17 +20,29 @@ set -uo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 bin="$here/../target/release/decibell"
 logs=
+all=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --bin) bin=$2; shift 2 ;;
     --keep-logs) logs=$2; shift 2 ;;
-    -h|--help) sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --all) all=1; shift ;;
+    -h|--help) sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) break ;;
   esac
 done
-[ $# -gt 0 ] || { sed -n '2,5p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
 [ -x "$bin" ] || { echo "selftest.sh: no binary at $bin" >&2; exit 1; }
 bin=$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")
+if [ "$all" = 1 ]; then
+  # `--selftest list` prints "name   what it checks" per line: the name is the first word, never the line
+  # (2026-11-29: a full run fed whole lines in and ran every word of every description as a test).
+  # The two left out are children other tests start themselves.
+  listdir=$(mktemp -d "${XDG_CACHE_HOME:-$HOME/.cache}/decibell-dev/selftest-list.XXXXXX")
+  set -- $(DECIBELL_USER_DATA_DIR=$listdir "$bin" --selftest list 2>/dev/null | awk '{print $1}' \
+    | grep -vE '^(content-copy-image-child|regional-read)$')
+  rm -rf "$listdir"
+  echo "selftest.sh: every self-test: $# names"
+fi
+[ $# -gt 0 ] || { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 1; }
 
 cache=${XDG_CACHE_HOME:-$HOME/.cache}/decibell-dev
 lock=$cache/selftest.lock
