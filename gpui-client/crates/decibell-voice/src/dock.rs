@@ -171,6 +171,8 @@ impl Render for Dock {
         let theme = cx.theme();
         div()
             .id("voice-dock")
+            .relative()
+            .children(decibell_shell::probes::probe("voice-dock"))
             .occlude()
             .flex()
             .items_center()

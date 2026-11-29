@@ -77,6 +77,13 @@ pub fn flag(key: &'static str, on: bool) {
     }
 }
 
+/// Forgets what `key` recorded: a test that needs to know whether an element is drawn *now*
+/// forgets it, lets the window draw, and reads [`bounds`] again (a probe keeps its last bounds
+/// after its element is gone).
+pub fn forget(key: &str) {
+    BOUNDS.with(|b| b.borrow_mut().remove(key));
+}
+
 /// The bounds `key` was last laid out at.
 pub fn bounds(key: &str) -> Option<Bounds<Pixels>> {
     BOUNDS.with(|b| b.borrow().get(key).copied())

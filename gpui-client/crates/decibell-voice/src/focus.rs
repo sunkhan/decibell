@@ -649,6 +649,7 @@ impl Render for FocusView {
                 this.child(
                     div().absolute().left_3().bottom_3().opacity(t).when(t == 0., |this| this.invisible()).child(
                         VolumeControl::new("focus-volume", self.gain.volume)
+                            .probe("focus-volume")
                             .on_change(move |v, _, cx| {
                                 let _ = me.update(cx, |this, cx| this.set_volume(v, cx));
                             })

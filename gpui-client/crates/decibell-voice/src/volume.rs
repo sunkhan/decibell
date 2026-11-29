@@ -22,6 +22,8 @@ const THUMB: f32 = 14.;
 #[derive(IntoElement)]
 pub struct VolumeControl {
     id: ElementId,
+    /// The self-tests' probes: `<key>:mute` and `<key>:track`.
+    probe: Option<SharedString>,
     volume: u8,
     on_change: Option<ChangeHandler>,
     on_toggle_mute: Option<ToggleHandler>,
@@ -29,7 +31,13 @@ pub struct VolumeControl {
 
 impl VolumeControl {
     pub fn new(id: impl Into<ElementId>, volume: u8) -> Self {
-        Self { id: id.into(), volume, on_change: None, on_toggle_mute: None }
+        Self { id: id.into(), probe: None, volume, on_change: None, on_toggle_mute: None }
+    }
+
+    /// Where the mute toggle and the track are, for the self-tests (`decibell_harness::probes`).
+    pub fn probe(mut self, key: impl Into<SharedString>) -> Self {
+        self.probe = Some(key.into());
+        self
     }
 
     pub fn on_change(mut self, f: impl Fn(u8, &mut Window, &mut App) + 'static) -> Self {
@@ -61,6 +69,8 @@ impl RenderOnce for VolumeControl {
         let muted = volume == 0;
         let fill = volume as f32 / 100.;
         let on_change = self.on_change.clone();
+        let probe = |part: &str| self.probe.as_ref().and_then(|key| decibell_shell::probes::probe(format!("{key}:{part}")));
+        let (track_probe, mute_probe) = (probe("track"), probe("mute"));
         let track = {
             let on_change = on_change.clone();
             let dragging = dragging.clone();
@@ -74,6 +84,7 @@ impl RenderOnce for VolumeControl {
                 .rounded_full()
                 .bg(white(0.22))
                 .cursor_pointer()
+                .children(track_probe)
                 .child(div().absolute().left_0().top_0().h_1().w(px(thumb_x + THUMB / 2.)).rounded_full().bg(accent))
                 .child(
                     div()
@@ -145,6 +156,8 @@ impl RenderOnce for VolumeControl {
             .child(
                 div()
                     .id((self.id.clone(), "mute"))
+                    .relative()
+                    .children(mute_probe)
                     .cursor_pointer()
                     .tooltip(title_tooltip(if muted { "Unmute stream" } else { "Mute stream" }))
                     .on_click(move |_: &ClickEvent, window, cx| {

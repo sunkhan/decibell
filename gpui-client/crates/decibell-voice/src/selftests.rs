@@ -78,11 +78,18 @@ const TESTS: &[(&str, &str)] = &[
     ("call-timeout", "an unanswered call: after 45 s the caller ends it (No answer) and the callee sees a missed call"),
     ("call-elsewhere", "perf4 calls perf3, whose second (headless) device answers: the card here says Answered on another device for 3 s, then goes"),
     ("call-voice-exclusive", "in Lounge, calling perf4 leaves the channel; joining Lounge during the call ends it"),
+    ("voice-stream-gate", "(PARITY 8.1) a throwaway voice channel whose @everyone overwrite denies STREAM (made by alice, deleted by the parent whatever happens): no share button in the dock or the empty room and the copy doesn't offer it; the overwrite cleared, both come back while we're there; denied again with the Go Live dialog open, the dialog stays (as the renderer's) and Go Live is refused by the community with its toast; Stop sharing ends our side"),
+    ("voice-golive-sources", "(PARITY 8.1) DECIBELL_GO_LIVE_SOURCES=fixture, the in-app source grid (the Windows grid's code) on the fake portal: Go Live does nothing until a source is picked; Screen 2, then a window on the Windows tab, picked by a click; Go Live then starts"),
+    ("voice-stream-audio", "(PARITY 8.3) perf4 streams a recording with a 440 Hz tone, levels read from two null sinks' monitors: heard on the voice output only while watched; the stream volume's track at 25 % plays it at about a quarter, its mute silences it; the separate stream output plays it on that sink alone and follows the option and its device; server-muted by alice, the stream keeps its sound; unwatched, silent"),
+    ("voice-stream-sound", "(PARITY 8.3) our Go Live with sound (the fake portal, the core's PipeWire tap): two test tones of the parent's are listed (the second once it starts, by the 2 s refresh), never Decibell; Only these / All except / All apps and ticks, in the dialog and in the live popover, reach the tap (its links read from the PipeWire graph, the captured level for one ticked tone); a ticked tone that stops stays listed as not running; the tap's sink goes with the stream"),
     ("call-share", "perf4 shares a recording in a call: the stream tile, watched; back to the tiles and focus again; theater; fullscreen and Escape; the mini-player; stopped while fullscreen: tile gone, fullscreen left, decoder freed; shared again, then perf4 hangs up"),
 ];
 
 #[path = "selftests/calls.rs"]
 mod calls_flows;
+
+#[path = "selftests/streams.rs"]
+mod streams_flows;
 
 fn about(name: &str) -> &'static str {
     TESTS.iter().find(|(n, _)| *n == name).map(|(_, a)| *a).unwrap_or("")
@@ -161,6 +168,9 @@ pub fn selftests() -> Vec<SelfTest> {
         SelfTest { name: "voice-member-drag-refused", about: about("voice-member-drag-refused"), run: |cx| Box::pin(parent(cx, "voice-member-drag-refused")) },
         SelfTest { name: "voice-two-streams", about: about("voice-two-streams"), run: |cx| Box::pin(parent(cx, "voice-two-streams")) },
     ]
+    .into_iter()
+    .chain(streams_flows::tests())
+    .collect()
 }
 
 /// The stack as `accounts.json` describes it.
@@ -379,6 +389,9 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "voice-member-drag-refused", about: "(in the app) a member drag without MOVE_MEMBERS", run: |cx| Box::pin(check_member_drag_refused(cx)) },
         SelfTest { name: "voice-two-streams", about: "(in the app) two streamers: posters, +N more, keyboard, Switch / Watch too, a focused stream ending", run: |cx| Box::pin(check_two_streams(cx)) },
     ]
+    .into_iter()
+    .chain(streams_flows::checks())
+    .collect()
 }
 
 fn model(cx: &App) -> Model {

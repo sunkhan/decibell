@@ -538,6 +538,7 @@ impl VoicePane {
         } else {
             "People show up here as they join.".into()
         };
+        decibell_shell::probes::text("voice-alone-copy", &SharedString::from(copy.clone()));
         let tile = s.alone.and_then(|uid| self.people.tiles.get(&uid)).map(|t| {
             t.clone().cached(StyleRefinement::default().w(px(tile_w)).h(px(layout::tile_height(tile_w))))
         });
@@ -563,6 +564,8 @@ impl VoicePane {
         let share = s.can_stream.then(|| {
             div()
                 .id("alone-share")
+                .relative()
+                .children(decibell_shell::probes::probe("alone-share"))
                 .flex()
                 .items_center()
                 .gap_2()

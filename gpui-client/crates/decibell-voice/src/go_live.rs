@@ -667,6 +667,8 @@ impl Render for GoLiveDialog {
         let panel = panel_rows.map(|(rows, advanced)| {
             div()
                 .id("go-live-options")
+                .relative()
+                .children(decibell_shell::probes::probe("go-live-options"))
                 .occlude()
                 .flex()
                 .flex_col()
@@ -1245,9 +1247,14 @@ fn options_for_panel(s: &StreamSettings, sound_available: bool, starting: bool, 
         IconName::SettingsSpeaker,
         "Share sound",
         sound_description,
-        Switch::new("go-live-sound", share_audio)
-            .disabled(!sound_available || starting)
-            .on_toggle(|_, _, cx| actions::voice::update_stream_settings(|st| st.share_audio = !st.share_audio, cx))
+        div()
+            .relative()
+            .children(decibell_shell::probes::probe("go-live-sound"))
+            .child(
+                Switch::new("go-live-sound", share_audio)
+                    .disabled(!sound_available || starting)
+                    .on_toggle(|_, _, cx| actions::voice::update_stream_settings(|st| st.share_audio = !st.share_audio, cx)),
+            )
             .into_any_element(),
         picker,
         cx,
@@ -1548,11 +1555,17 @@ pub fn audio_app_picker(dense: bool, cx: &App) -> AnyElement {
         ],
         s.audio_mode,
     )
+    .probe("stream-audio-mode")
     .on_change(|m, _, cx| actions::voice::set_stream_audio_mode(*m, cx));
     let row = |id: SharedString, name: SharedString, checked: bool, active: bool, owns_window: bool, gone: bool| {
         let app_id = id.clone();
+        // `stream-audio-app:<id>` for an app that is running, `stream-audio-gone:<id>` for a
+        // remembered tick of one that isn't.
+        let probe = decibell_shell::probes::probe(format!("stream-audio-{}:{id}", if gone { "gone" } else { "app" }));
         div()
             .id(SharedString::from(format!("app-{id}")))
+            .relative()
+            .children(probe)
             .flex()
             .items_center()
             .gap_2p5()
@@ -1608,6 +1621,9 @@ pub fn audio_app_picker(dense: bool, cx: &App) -> AnyElement {
             })
             .into_any_element()
     };
+    if let Some(hint) = &hint {
+        decibell_shell::probes::text("stream-audio-hint", &SharedString::from(hint.clone()));
+    }
     let list = (!all_mode).then(|| {
         let mut rows: Vec<AnyElement> = apps
             .apps
@@ -1616,7 +1632,7 @@ pub fn audio_app_picker(dense: bool, cx: &App) -> AnyElement {
             .collect();
         rows.extend(not_running.iter().map(|id| row(id.clone().into(), id.clone().into(), true, false, false, true)));
         let empty = rows.is_empty();
-        div()
+        let list = div()
             .id("stream-audio-apps")
             .flex()
             .flex_col()
@@ -1633,7 +1649,9 @@ pub fn audio_app_picker(dense: bool, cx: &App) -> AnyElement {
                     div().px_2().py_3().flex().justify_center().child(Label::new("No apps are playing sound").size(12.).color(theme.color_text_muted)),
                 )
             })
-            .children(rows)
+            .children(rows);
+        // The list's visible box, for the self-tests (a probe inside it would scroll with the rows).
+        div().relative().child(list).children(decibell_shell::probes::probe("stream-audio-apps"))
     });
     div()
         .flex()

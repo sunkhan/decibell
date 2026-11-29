@@ -8,7 +8,7 @@ publish.workspace = true
 [features]
 # The deterministic fixtures the screens are drawn from (hand-built core events through the
 # model's router), their JSON export for the Electron captures, and the screens themselves.
-fixtures = ["dep:serde_json", "dep:base64", "decibell-shell/fixtures"]
+fixtures = ["dep:base64", "decibell-shell/fixtures"]
 
 [[bin]]
 name = "decibell-voice-fixture"
@@ -30,7 +30,8 @@ decibell-core = { path = "../../../crates/decibell-core", default-features = fal
 anyhow.workspace = true
 futures.workspace = true
 log.workspace = true
-serde_json = { version = "1", optional = true }
+# The fixtures' JSON, and the self-tests' read of the PipeWire graph (`pw-dump`: the stream-sound tap).
+serde_json = "1"
 base64 = { version = "0.22", optional = true }
 
 # The source grid's stills and icons become GPUI images (the versions GPUI itself uses).
