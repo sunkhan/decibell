@@ -25,6 +25,10 @@ mod chat;
 #[path = "headless/stream.rs"]
 mod stream;
 
+// Test-only steps of a community's owner (a throwaway channel and its overwrite, voice moderation).
+#[path = "headless/admin.rs"]
+mod admin;
+
 use decibell_model::local_key::{FixedKey, KeychainKey, LocalKey, LocalKeyProvider};
 use decibell_model::stores::community::{ChannelKind, Community};
 use decibell_model::stores::permissions::perm;
@@ -99,7 +103,7 @@ Exit status: 0 when every step ran, 1 when one failed or timed out, 2 for bad us
 unsafe environment.";
 
 fn usage() -> String {
-    format!("{USAGE}\n\n{}\n\n{}\n\n{}\n\n{DUMPS}", chat::USAGE, live::USAGE, stream::USAGE)
+    format!("{USAGE}\n\n{}\n\n{}\n\n{}\n\n{}\n\n{DUMPS}", chat::USAGE, live::USAGE, stream::USAGE, admin::USAGE)
 }
 
 #[derive(Debug, Clone)]
@@ -122,6 +126,7 @@ enum Step {
     Chat(chat::ChatStep),
     Live(live::LiveStep),
     Stream(stream::StreamStep),
+    Admin(admin::AdminStep),
 }
 
 #[derive(Debug, Clone)]
@@ -211,9 +216,12 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
             cmd if chat::is_step(cmd) => Step::Chat(chat::parse(cmd, &mut it)?),
             other => match stream::parse(other, &mut it)? {
                 Some(step) => Step::Stream(step),
-                None => match live::parse(other, &mut it)? {
-                    Some(step) => Step::Live(step),
-                    None => return Err(format!("unknown step or option {other:?}")),
+                None => match admin::parse(other, &mut it)? {
+                    Some(step) => Step::Admin(step),
+                    None => match live::parse(other, &mut it)? {
+                        Some(step) => Step::Live(step),
+                        None => return Err(format!("unknown step or option {other:?}")),
+                    },
                 },
             },
         };
@@ -660,6 +668,7 @@ async fn run_step(step: &Step, model: &Model, timeout: Duration, cx: &mut AsyncA
         Step::Chat(step) => chat::run(step, model, timeout, cx).await?,
         Step::Live(step) => live::run(step, model, timeout, cx).await?,
         Step::Stream(step) => stream::run(step, model, cx).await?,
+        Step::Admin(step) => admin::run(step, model, timeout, cx).await?,
         Step::WaitFile(path) => {
             let started = Instant::now();
             while !path.exists() {

@@ -259,6 +259,11 @@ fn need_uid(model: &Model, name: &str, cx: &App) -> Result<Uid, String> {
     uid_of(model, name, cx).ok_or(format!("no user named {name:?}"))
 }
 
+/// [`need_uid`] for the other step modules.
+pub fn uid_by_name(model: &Model, name: &str, cx: &mut AsyncApp) -> Result<Uid, String> {
+    cx.update(|cx| need_uid(model, name, cx))
+}
+
 pub async fn run(step: &LiveStep, model: &Model, timeout: Duration, cx: &mut AsyncApp) -> Result<(), String> {
     match step {
         LiveStep::VoiceJoin(name) => {
