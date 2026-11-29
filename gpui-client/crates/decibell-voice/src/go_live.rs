@@ -1387,6 +1387,7 @@ fn advanced_panel(
             .collect(),
         s.resolution,
     )
+    .probe("go-live-resolution")
     .disabled(disabled)
     .on_change(|v, _, cx| {
         let v = *v;

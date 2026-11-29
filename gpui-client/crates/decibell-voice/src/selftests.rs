@@ -55,7 +55,7 @@ const TESTS: &[(&str, &str)] = &[
     ("voice-speaking-idle", "in Lounge with a quiet peer: 0 frames drawn over 10 s (unfocused, then focused)"),
     ("voice-mute", "the dock's mute / deafen reach the model and the peer"),
     ("voice-watch", "a headless peer streams a .dbv recording: watched through the whole path at its rate, 0 dropped; mini-player; stop frees the decoder"),
-    ("voice-golive-dialog", "the Go Live dialog opens, presets switch, software-only caps grey presets out (no capture)"),
+    ("voice-golive-dialog", "(Advanced's resolution writes the stream settings) the Go Live dialog opens, presets switch, software-only caps grey presets out (no capture)"),
     ("call-ring", "perf4 calls: the card rings and the ring loops on the test sink until declined; again under Do Not Disturb: the card, no ring; answer, the call stage connects (P2P over loopback) and takes the microphone from a running mic test, hang up"),
     ("voice-cues", "in Lounge on a null sink: a sound and the looping ring play in the session's own output stream (no second stream, no cue thread) and show on the session's input meter; the mic test is refused; nothing is left open after leaving"),
     ("voice-switch", "switching voice channels shows us in the new one at once; then the dock's Leave button takes us out with the Disconnect sound"),
@@ -1328,6 +1328,14 @@ async fn check_golive(cx: TestCx) -> Result<()> {
     let now = cx.update(|_, cx| settings(cx))?;
     ensure!(now.preset().map(|p| p.id) == Some("saver"), "Smooth switched although software can't encode it");
     cx.log("smooth: greyed out (software-only caps), the click did nothing");
+    // Advanced's resolution writes the stream settings (1080p30 and 720p30 encode in software here).
+    use decibell_model::live::voice::go_live::StreamResolution;
+    for (index, want) in [(1, StreamResolution::P1080), (0, StreamResolution::P720)] {
+        settle_drawn(&cx).await?;
+        click_probe(&cx, &format!("go-live-resolution:{index}")).await?;
+        wait_for(&cx, Duration::from_secs(3), &format!("Advanced's {want:?} saved"), move |cx| settings(cx).resolution == want).await?;
+        cx.log(format_args!("Advanced → resolution {want:?}: saved in the stream settings"));
+    }
     click_probe(&cx, "go-live-close").await?;
     wait_for(&cx, Duration::from_secs(5), "the dialog to close", |_| !probes::flag_set("go-live-open")).await?;
     // Put the settings back as they were.
