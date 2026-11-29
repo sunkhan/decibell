@@ -9,7 +9,7 @@
 #
 #   client      clients/<client>.sh: the hooks (clients/electron.sh documents them; clients/gpui.sh is the stub)
 #   scenarios   install-size startup idle-home idle-channel idle-channel-hidden scroll    (all: in that order)
-#               watch-1 watch-2 media-play-h264 media-play-vp9                            (on their own)
+#               watch-1 watch-2 media-play-h264 media-play-vp9 media-play-h264444         (on their own)
 #     install-size   the installed app (measured only, never run) and this build
 #     startup        warm: 1 discarded + 5 runs, saved sign-in, launch -> first visible window -> settled
 #     idle-home      signed in, Home, window focused; settle, then samples
@@ -30,6 +30,7 @@
 #                    desktop focused (the client visible), and after the player was stopped; the client's own frame
 #                    counts over both windows (pictures presented against the file's rate, pictures dropped)
 #     media-play-vp9   the same with a 1080p30 VP9 + Opus WebM
+#     media-play-h264444  the same with a 1080p30 H.264 High 4:4:4 Predictive + AAC MP4 (software decode in both)
 #                    (media-play-*: not part of `all`; `media-table` rebuilds results/media-play.md from every run of
 #                    every client)
 #   --media-window S     seconds of each playing window (default 20; --quick 8)
@@ -392,7 +393,7 @@ sc_media() {
 # Every media-play run of every client, one table: $RESULTS/media-play[-quick].md.
 media_table() {
   local out="$RESULTS/media-play$suffix.md" all=()
-  mapfile -t all < <(ls -d "$RESULTS"/*-media-play-* 2>/dev/null | grep -E -- "-media-play-(h264|vp9)-[0-9]{8}-[0-9]{6}$suffix\$" | sort)
+  mapfile -t all < <(ls -d "$RESULTS"/*-media-play-* 2>/dev/null | grep -E -- "-media-play-(h264|vp9|h264444)-[0-9]{8}-[0-9]{6}$suffix\$" | sort)
   ((${#all[@]})) || die "no media-play results$suffix"
   python3 -I "$PERF/linux/media_summary.py" table "$out" "${all[@]}"
   say "media table: $out"
@@ -470,6 +471,7 @@ case "$what" in
   watch-table) watch_table ;;
   media-play-h264) sc_media media-play-h264 h264; media_table ;;
   media-play-vp9) sc_media media-play-vp9 vp9; media_table ;;
+  media-play-h264444) sc_media media-play-h264444 h264444; media_table ;;
   media-table) media_table ;;
   table)
     for s in install-size startup idle-home idle-channel idle-channel-hidden scroll; do
@@ -478,5 +480,5 @@ case "$what" in
     ((${#DIRS[@]})) || die "no results for $client$suffix"
     table
     ;;
-  *) die "unknown scenario $what (install-size startup idle-home idle-channel idle-channel-hidden scroll watch-1 watch-2 watch-table media-play-h264 media-play-vp9 media-table all table)" ;;
+  *) die "unknown scenario $what (install-size startup idle-home idle-channel idle-channel-hidden scroll watch-1 watch-2 watch-table media-play-h264 media-play-vp9 media-play-h264444 media-table all table)" ;;
 esac
