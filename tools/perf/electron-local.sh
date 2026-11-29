@@ -23,6 +23,11 @@
 #                               left and that the owner's profile / keyrings / mimeapps.list were not written
 #   electron-local.sh probe | pid | pids | port | cmd [port] | paths
 #
+# Profiles: DECIBELL_EB_PROFILE=electron-profile-<name> runs every command above on a second isolated profile
+# ($DECIBELL_DEV_DIR/electron-profile-<name>, its instance state in $DECIBELL_DEV_DIR/electron-local/electron-profile-<name>)
+# with the same build, probe, private bus + keyring, pin and guards. The watch scenarios use electron-profile-voice (perf3:
+# MLS voice needs E2EE keys): DECIBELL_EB_PROFILE=electron-profile-voice electron-local.sh run && ... signin --user perf3.
+#
 # Isolation (what the real client keeps where, and where this one keeps it instead):
 #   - Chromium profile, config.json (saved sign-in, settings, device id), cert_pins.json, e2ee/ keystore + local.key:
 #     all under app.getPath('userData') = --user-data-dir=$PROFILE_ROOT/user-data.
@@ -46,11 +51,18 @@ REPO="$(cd "$here/../.." && pwd)"
 DEV_DIR="${DECIBELL_DEV_DIR:-$HOME/.cache/decibell-dev}"
 TREE="$DEV_DIR/electron-baseline"            # git worktree (detached) of this repo
 TARGET="$DEV_DIR/electron-baseline-target"   # its own cargo target dir
-PROFILE_ROOT="$DEV_DIR/electron-profile"
+# Which isolated profile: electron-profile (perf1, the idle rows) or a sibling such as electron-profile-voice (perf3, the
+# watch scenarios). Only names of that family are accepted, so it can never point at the owner's profile.
+PROFILE_NAME="${DECIBELL_EB_PROFILE:-electron-profile}"
+[[ "$PROFILE_NAME" =~ ^electron-profile(-[a-z0-9]+)?$ ]] \
+  || { echo "electron-local: DECIBELL_EB_PROFILE=$PROFILE_NAME: only electron-profile or electron-profile-<name>" >&2; exit 1; }
+PROFILE_ROOT="$DEV_DIR/$PROFILE_NAME"
 PROFILE="$PROFILE_ROOT/user-data"            # --user-data-dir
 KEYRING="$PROFILE_ROOT/keyring"              # the throwaway gnome-keyring's XDG_DATA_HOME + control dir
 BUS="$PROFILE_ROOT/session-bus"              # private session bus socket
-STATE="$DEV_DIR/electron-local"              # pid, logs, build + probe stamps, shim, bus config
+STATE="$DEV_DIR/electron-local"              # build + probe stamps (shared by every profile)
+RUN="$STATE"                                 # this profile's instance: pid, port, logs, shim, bus config, stamp
+[[ "$PROFILE_NAME" == electron-profile ]] || RUN="$STATE/$PROFILE_NAME"
 CENTRAL="127.0.0.1:18080"
 LIVE_IP="178.104.131.247"
 LIVE_KEY="$LIVE_IP:8080"
@@ -59,7 +71,7 @@ REAL_PROFILE="$HOME/.config/decibell-electron-client"
 REAL_KEYRINGS=("$HOME/.local/share/keyrings" "$HOME/.local/share/kwalletd" "$HOME/.config/mimeapps.list")
 DEFAULT_CDP_PORT=9333
 NODE="${NODE:-node}"
-mkdir -p "$STATE"
+mkdir -p "$STATE" "$RUN"
 
 die() { echo "electron-local: $*" >&2; exit 1; }
 log() { echo "[electron-local] $*" >&2; }
@@ -214,8 +226,8 @@ except Exception as e:
 
 # ---------------------------------------------------------------------------------------------------- private bus
 
-bus_pid() { [[ -f "$STATE/bus.pid" ]] && kill -0 "$(cat "$STATE/bus.pid")" 2>/dev/null && cat "$STATE/bus.pid"; }
-keyring_pid() { [[ -f "$STATE/keyring.pid" ]] && kill -0 "$(cat "$STATE/keyring.pid")" 2>/dev/null && cat "$STATE/keyring.pid"; }
+bus_pid() { [[ -f "$RUN/bus.pid" ]] && kill -0 "$(cat "$RUN/bus.pid")" 2>/dev/null && cat "$RUN/bus.pid"; }
+keyring_pid() { [[ -f "$RUN/keyring.pid" ]] && kill -0 "$(cat "$RUN/keyring.pid")" 2>/dev/null && cat "$RUN/keyring.pid"; }
 
 # Starts a process detached (own session), stdout/stderr appended to $1, and prints its pid (the real one: setsid(1)
 # forks when the caller leads its process group, so $! would be setsid's own pid). $2: stdin text ("" = /dev/null).
@@ -249,7 +261,7 @@ bus_up() {
   bus_down quiet
   mkdir -p "$PROFILE_ROOT" "$KEYRING/run"
   chmod 700 "$PROFILE_ROOT" "$KEYRING" "$KEYRING/run"
-  cat >"$STATE/bus.conf" <<EOF
+  cat >"$RUN/bus.conf" <<EOF
 <!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
 <!-- electron-local.sh: the test client's private session bus. No servicedir: nothing is ever activated on it. -->
@@ -265,21 +277,21 @@ bus_up() {
 </busconfig>
 EOF
   rm -f "$BUS"
-  spawn "$STATE/bus.log" "" dbus-daemon --config-file="$STATE/bus.conf" --nofork >"$STATE/bus.pid"
+  spawn "$RUN/bus.log" "" dbus-daemon --config-file="$RUN/bus.conf" --nofork >"$RUN/bus.pid"
   local i
   for i in $(seq 50); do [[ -S "$BUS" ]] && break; sleep 0.1; done
-  [[ -S "$BUS" ]] || die "private session bus did not start (see $STATE/bus.log)"
+  [[ -S "$BUS" ]] || die "private session bus did not start (see $RUN/bus.log)"
   # The keyring daemon: its own data dir and control dir (the owner's runs with /run/user/<uid>/keyring).
-  spawn "$STATE/keyring.log" "$KEYRING_PASSWORD" env "DBUS_SESSION_BUS_ADDRESS=unix:path=$BUS" \
+  spawn "$RUN/keyring.log" "$KEYRING_PASSWORD" env "DBUS_SESSION_BUS_ADDRESS=unix:path=$BUS" \
       "XDG_DATA_HOME=$KEYRING" "XDG_RUNTIME_DIR=$KEYRING/run" \
       gnome-keyring-daemon --foreground --components=secrets --unlock --control-directory="$KEYRING/run" \
-      >"$STATE/keyring.pid"
+      >"$RUN/keyring.pid"
   for i in $(seq 50); do
     busctl --address="unix:path=$BUS" list --no-pager 2>/dev/null | grep -q '^org.freedesktop.secrets ' && break
     sleep 0.1
   done
   busctl --address="unix:path=$BUS" list --no-pager 2>/dev/null | grep -q '^org.freedesktop.secrets ' \
-    || die "throwaway keyring did not come up on the private bus (see $STATE/keyring.log)"
+    || die "throwaway keyring did not come up on the private bus (see $RUN/keyring.log)"
 }
 
 bus_down() {
@@ -291,7 +303,7 @@ bus_down() {
   for p in "$(keyring_pid || true)" "$(bus_pid || true)"; do
     [[ -n "$p" ]] && kill -KILL "$p" 2>/dev/null || true
   done
-  rm -f "$STATE/bus.pid" "$STATE/keyring.pid" "$BUS"
+  rm -f "$RUN/bus.pid" "$RUN/keyring.pid" "$BUS"
   [[ "${1:-}" == quiet ]] || true
 }
 
@@ -314,13 +326,13 @@ tree_pids() {
 
 root_pid() {
   local p
-  [[ -f "$STATE/client.pid" ]] || return 1
-  p="$(cat "$STATE/client.pid")"
+  [[ -f "$RUN/client.pid" ]] || return 1
+  p="$(cat "$RUN/client.pid")"
   [[ -d "/proc/$p" ]] && [[ "$(readlink "/proc/$p/exe" 2>/dev/null)" == "$(realpath "$(stamp_get EB_BIN)")" ]] || return 1
   echo "$p"
 }
 
-cdp_port() { [[ -f "$STATE/cdp.port" ]] && cat "$STATE/cdp.port" || echo ""; }
+cdp_port() { [[ -f "$RUN/cdp.port" ]] && cat "$RUN/cdp.port" || echo ""; }
 
 # Sockets of the instance (TCP + UDP): "proto state local peer" per line.
 tree_sockets() {
@@ -348,7 +360,7 @@ verify_process() { # static checks of the running main process, before anything 
   local pid="$1" addon i; addon="$(stamp_get EB_ADDON)"
   # (Its environment cannot be read back: Chromium writes its process title over the original argv + environ block,
   # so /proc/<pid>/environ is blank. The launch command is built here with DECIBELL_CENTRAL=127.0.0.1:18080.)
-  grep -qx "DECIBELL_CENTRAL=$CENTRAL" <(tr ' ' '\n' <"$STATE/client.cmd") \
+  grep -qx "DECIBELL_CENTRAL=$CENTRAL" <(tr ' ' '\n' <"$RUN/client.cmd") \
     || { kill_now; die "ABORT: the launch command has no DECIBELL_CENTRAL=$CENTRAL"; }
   for i in $(seq 150); do
     grep -qF "$addon" "/proc/$pid/maps" 2>/dev/null && break
@@ -401,19 +413,19 @@ if d.get(key) != "0" * 64:
 launch_argv() { # $1 cdp port ("" = none), rest: extra args
   local port="$1"; shift
   local bin appdir; bin="$(stamp_get EB_BIN)"; appdir="$(stamp_get EB_APPDIR)"
-  mkdir -p "$STATE/shim"
-  cat >"$STATE/shim/xdg-settings" <<EOF
+  mkdir -p "$RUN/shim"
+  cat >"$RUN/shim/xdg-settings" <<EOF
 #!/bin/sh
 # electron-local.sh shim: never write the desktop's URL-scheme registration from the test client.
-echo "\$(date -Iseconds) xdg-settings \$*" >>"$STATE/xdg-settings.log"
+echo "\$(date -Iseconds) xdg-settings \$*" >>"$RUN/xdg-settings.log"
 if [ "\$1" = set ]; then shift; exec /usr/bin/xdg-settings check "\$@" >/dev/null 2>&1; fi
 exec /usr/bin/xdg-settings "\$@"
 EOF
-  chmod +x "$STATE/shim/xdg-settings"
+  chmod +x "$RUN/shim/xdg-settings"
   local a=(env -u ELECTRON_RUN_AS_NODE -u ELECTRON_ENABLE_LOGGING -u ELECTRON_ENABLE_STACK_DUMPING -u NODE_OPTIONS
            -u ELECTRON_OZONE_PLATFORM_HINT -u VITE_DEV_SERVER_URL -u DECIBELL_GPU_SANDBOX_OFF -u DECIBELL_STREAM_DUMP
            -u GNOME_KEYRING_CONTROL -u SSH_AUTH_SOCK
-           "PATH=$STATE/shim:$PATH" "DBUS_SESSION_BUS_ADDRESS=unix:path=$BUS" "DECIBELL_CENTRAL=$CENTRAL" "$bin")
+           "PATH=$RUN/shim:$PATH" "DBUS_SESSION_BUS_ADDRESS=unix:path=$BUS" "DECIBELL_CENTRAL=$CENTRAL" "$bin")
   [[ -n "$appdir" ]] && a+=("$appdir")
   a+=("--user-data-dir=$PROFILE" "--password-store=gnome-libsecret")
   [[ -n "$port" ]] && a+=("--remote-debugging-port=$port")
@@ -428,7 +440,7 @@ prepare_launch() {
   cmd_probe
   bus_up
   poison_live_pin
-  [[ -f "$STATE/real.stamp" ]] || touch "$STATE/real.stamp"
+  [[ -f "$RUN/real.stamp" ]] || touch "$RUN/real.stamp"
 }
 
 # ---------------------------------------------------------------------------------------------------- commands
@@ -448,15 +460,17 @@ cmd_run() {
   prepare_launch
   local argv=()
   mapfile -d '' argv < <(launch_argv "$port" "${extra[@]}")
-  printf '%s ' "${argv[@]}" >"$STATE/client.cmd"; echo >>"$STATE/client.cmd"
-  echo "$port" >"$STATE/cdp.port"
-  echo "=== $(date -Iseconds) launch" >>"$STATE/client.log"
-  local pid; pid="$(spawn "$STATE/client.log" "" "${argv[@]}")"
-  echo "$pid" >"$STATE/client.pid"
+  printf '%s ' "${argv[@]}" >"$RUN/client.cmd"; echo >>"$RUN/client.cmd"
+  echo "$port" >"$RUN/cdp.port"
+  : >"$RUN/client.extra"   # signin's restart launches the same way (e.g. --mute-audio)
+  if ((${#extra[@]})); then printf '%s\0' "${extra[@]}" >"$RUN/client.extra"; fi
+  echo "=== $(date -Iseconds) launch" >>"$RUN/client.log"
+  local pid; pid="$(spawn "$RUN/client.log" "" "${argv[@]}")"
+  echo "$pid" >"$RUN/client.pid"
   sleep 0.3
-  [[ -d "/proc/$pid" ]] || { tail -20 "$STATE/client.log" >&2; die "the client exited at once"; }
+  [[ -d "/proc/$pid" ]] || { tail -20 "$RUN/client.log" >&2; die "the client exited at once"; }
   verify_process "$pid"
-  log "pid $pid: probed addon loaded, DECIBELL_CENTRAL=$CENTRAL; profile $PROFILE; log $STATE/client.log"
+  log "pid $pid: probed addon loaded, DECIBELL_CENTRAL=$CENTRAL; profile $PROFILE; log $RUN/client.log"
   if has_saved_signin; then
     if wait_central 45; then
       log "saved sign-in: connected to central $CENTRAL; no socket to $LIVE_IP"
@@ -504,8 +518,9 @@ cmd_signin() {
   sleep 2
   has_saved_signin || die "the sign-in was not saved in $PROFILE/config.json"
   log "restarting once to prove the saved sign-in"
+  local extra=(); [[ -s "$RUN/client.extra" ]] && mapfile -d '' extra <"$RUN/client.extra"
   cmd_stop
-  cmd_run --cdp-port "$port" >/dev/null
+  cmd_run --cdp-port "$port" -- "${extra[@]}" >/dev/null
   node_cmd "$here/electron-cdp.mjs" "$port" wait-main 60 >/dev/null \
     || die "the saved sign-in did not reach the main layout after a restart"
   log "saved sign-in works: signed in by itself after a restart (pid $(root_pid))"
@@ -526,14 +541,14 @@ cmd_open() {
 
 untouched_report() {
   local touched
-  touched="$(find "$REAL_PROFILE" "${REAL_KEYRINGS[@]}" -newer "$STATE/real.stamp" 2>/dev/null | head -5)"
+  touched="$(find "$REAL_PROFILE" "${REAL_KEYRINGS[@]}" -newer "$RUN/real.stamp" 2>/dev/null | head -5)"
   if [[ -n "$touched" ]]; then
     log "WARNING: written since the first launch of this session (the real client or another keyring user?):"
     echo "$touched" >&2
     return 1
   fi
   log "owner's profile ($REAL_PROFILE), keyrings (~/.local/share/keyrings, kwalletd) and mimeapps.list: untouched" \
-      "since $(date -r "$STATE/real.stamp" -Iseconds)"
+      "since $(date -r "$RUN/real.stamp" -Iseconds)"
 }
 
 cmd_stop() {
@@ -550,12 +565,12 @@ cmd_stop() {
     log "stray processes with this profile: SIGKILL"
     kill_now; sleep 0.5
   fi
-  rm -f "$STATE/client.pid"
+  rm -f "$RUN/client.pid"
   [[ -z "$(tree_pids)" ]] || die "processes left: $(tree_pids | tr '\n' ' ')"
   bus_down
-  if [[ -f "$STATE/real.stamp" ]]; then
+  if [[ -f "$RUN/real.stamp" ]]; then
     untouched_report || true
-    rm -f "$STATE/real.stamp"
+    rm -f "$RUN/real.stamp"
   fi
   log "stopped"
 }
@@ -566,7 +581,7 @@ repo        $REPO
 worktree    $TREE ($(git -C "$TREE" rev-parse --short HEAD 2>/dev/null || echo none))
 target      $TARGET
 profile     $PROFILE_ROOT (user-data/ = --user-data-dir, keyring/ = throwaway gnome-keyring, session-bus = private bus)
-state       $STATE (client.log, client.cmd, build.env, probe.ok, xdg-settings.log, bus.conf)
+state       $STATE (build.env, probe.ok); instance $RUN (client.log, client.cmd, xdg-settings.log, bus.conf)
 binary      $(stamp_get EB_BIN) ($(stamp_get EB_MODE), $(stamp_get EB_COMMIT | cut -c1-10))
 addon       $(stamp_get EB_ADDON)
 central     $CENTRAL
@@ -593,7 +608,7 @@ case "${1:-}" in
   pids) tree_pids ;;
   port) cdp_port ;;
   cmd) shift; prepare_launch; argv=(); mapfile -d '' argv < <(launch_argv "${1:-}")
-       printf '%s ' "${argv[@]}" >"$STATE/client.cmd"; echo >>"$STATE/client.cmd"; printf '%q ' "${argv[@]}"; echo ;;
+       printf '%s ' "${argv[@]}" >"$RUN/client.cmd"; echo >>"$RUN/client.cmd"; printf '%q ' "${argv[@]}"; echo ;;
   paths) cmd_paths ;;
   *) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2 ;;
 esac

@@ -2,7 +2,7 @@
 # the local-central feature, electron-builder --linux dir) and run against the local test stack in the isolated
 # profile ~/.cache/decibell-dev/electron-profile. Sourced by scenarios.sh; $PERF is tools/perf.
 #
-# The hook contract (every client file defines these; clients/gpui.sh is the stub to fill in):
+# The hook contract (every client file defines these; clients/gpui.sh is the native client's):
 #   client_describe            one line: what is being measured (version, commit, build)
 #   client_preflight           fail (non-zero) when the client cannot run: not built, stack down, no saved sign-in
 #   client_launch              start the client; print its root pid on the last stdout line
@@ -22,6 +22,14 @@
 #   client_scroll SECS PX_S HZ the scroll benchmark on the open channel: one JSON line (electron-scroll.mjs format)
 #   client_screenshot OUT      (optional) a PNG of the window's content
 #   client_facts PID           (optional) one JSON object stored with each result (display server, ...)
+# The watch scenarios' hooks (optional; without client_voice_join / client_watch they refuse to run):
+#   client_voice_profile       switch to the voice account's own profile (before client_preflight)
+#   client_voice_join S C      unlock the E2EE keys if asked, mute + deafen, join voice channel C of server S
+#   client_watch UID           watch UID's stream large; client_watch_too UID: watch another one as well
+#   client_video_stats UID     one JSON line of the player's counters: received / decoded / presented / replaced /
+#                              dropped (cumulative; null where the client has no such count), monotonicMs, codec,
+#                              path, width, height
+#   client_leave_voice         leave the voice channel
 
 EL="$PERF/electron-local.sh"
 EL_DEV_DIR="${DECIBELL_DEV_DIR:-$HOME/.cache/decibell-dev}"
@@ -45,13 +53,15 @@ client_preflight() {
   [[ -f "$EL_STATE/build.env" ]] || { echo "electron: not built: $EL build" >&2; return 1; }
   python3 -I -c 'import socket; socket.create_connection(("127.0.0.1",18080),timeout=2).close()' 2>/dev/null \
     || { echo "electron: the local stack is down: tools/dev/local-stack.sh up" >&2; return 1; }
-  python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1])); sys.exit(0 if c.get("saved_login") or c.get("credentials") else 1)' \
-      "$EL_USER_DATA/config.json" 2>/dev/null \
-    || { echo "electron: no saved sign-in: $EL run && $EL signin" >&2; return 1; }
   "$EL" probe >/dev/null
+  local saved='import json,sys; c=json.load(open(sys.argv[1])); sys.exit(0 if c.get("saved_login") or c.get("credentials") else 1)'
+  if ! python3 -I -c "$saved" "$EL_USER_DATA/config.json" 2>/dev/null; then
+    if [[ -n "${EL_VOICE:-}" ]]; then _el_voice_signin || return 1
+    else echo "electron: no saved sign-in: $EL run && $EL signin" >&2; return 1; fi
+  fi
 }
 
-client_launch() { "$EL" run --cdp-port "$EL_PORT" | tail -1; }
+client_launch() { "$EL" run --cdp-port "$EL_PORT" "${EL_LAUNCH_EXTRA[@]}" | tail -1; }
 
 client_ready() {
   "$EL" wait-main 90 >/dev/null
@@ -128,24 +138,56 @@ client_facts() {
     --desktop-file /usr/share/applications/decibell.desktop
 }
 
-# ---- voice (the watch-1 / watch-2 scenarios): NOT IMPLEMENTED YET -----------------------------------------------------
-# scenarios.sh's watch scenarios call these optional hooks (clients/gpui.sh has them); without them they refuse to run.
-# What the Electron side needs, precisely:
-#   client_voice_profile   MLS voice needs an account with E2EE keys: perf3 (passphrase decibell-m3-test-passphrase).
-#                          electron-local.sh keeps ONE isolated profile ($DECIBELL_DEV_DIR/electron-profile, perf1):
-#                          it needs a profile option (e.g. EL_PROFILE_NAME=electron-profile-voice → its own user-data
-#                          and config.json) and `electron-local.sh signin --user perf3` into it once. Never the real
-#                          profile. perf3 can't be in voice from both clients at once (one uid, one voice session):
-#                          measure the two clients one after the other against the same streambot streams.
-#   client_voice_join S C  over CDP (electron-cdp.mjs): if the E2EE prompt is up (PassphraseModal), type the passphrase
-#                          into its input and press its submit button (or open it from Settings → Privacy); then set
-#                          mute + deafen BEFORE joining (`invoke("set_voice_mute", {muted:true})`,
-#                          `invoke("set_voice_deafen", {deafened:true})` through window.decibell.invoke) and click the
-#                          voice channel's row in the channel list (the row whose text is C under the server S).
-#   client_watch UID       click the stream tile (role=button, aria-label "<name>'s screen") or call the renderer's
-#                          streamActions.focusStream through a window hook if one is exposed; watch_stream_too likewise.
-#   client_video_stats UID the player's counters: useStreamStatsStore.getState().statsByUser[UID] (the renderer only
-#                          publishes rates every 500 ms, not cumulative counts: record inputFps / fps / dropped).
+# ---- voice (the watch-1 / watch-2 scenarios) ------------------------------------------------------------------------
+# MLS voice needs E2EE keys: the watch scenarios run as perf3 (keys on the stack, passphrase below) in a second isolated
+# profile, electron-profile-voice (electron-local.sh's DECIBELL_EB_PROFILE: same build, probe, private bus + keyring,
+# pin and guards), so perf1's profile (the idle rows) is untouched. perf3 can't be in voice from two clients at once
+# (one uid, one voice session): the GPUI client's run uses its own perf3 profile, one client after the other.
+# Everything is driven over CDP (electron-voice.mjs) on the unmodified packaged client: element.click() on the real
+# controls, the E2EE prompt's own input. Nothing is audible: scenarios.sh routes every audio stream of the client to a
+# null sink (playback, and capture from its monitor: no microphone is opened), the process starts with Chromium's
+# --mute-audio (the interface sounds are Web Audio), and the user panel's Mute + Deafen are on before the voice engine
+# starts (the core keeps both for the engine it starts). The streams come from tools/perf/streambot.sh.
+
+EL_VOICE_PASSPHRASE="${EL_VOICE_PASSPHRASE:-decibell-m3-test-passphrase}"
+EL_VOICE_ACCOUNT=perf3
+EL_LAUNCH_EXTRA=()
+_el_voice() { node "$PERF/electron-voice.mjs" "$EL_PORT" "$@"; }
+
+# Switch the hooks to the voice account and profile (called by scenarios.sh before client_preflight).
+client_voice_profile() {
+  export DECIBELL_EB_PROFILE=electron-profile-voice
+  EL_USER_DATA="$EL_DEV_DIR/$DECIBELL_EB_PROFILE/user-data"
+  EL_LAUNCH_EXTRA=(-- --mute-audio)
+  EL_VOICE=1
+}
+
+# The voice profile signs in once (electron-local.sh signin: typed over CDP, central checked, restarted to prove the
+# saved sign-in), muted like every voice launch.
+_el_voice_signin() {
+  echo "electron: signing the voice profile in as $EL_VOICE_ACCOUNT (saved sign-in)" >&2
+  "$EL" run --cdp-port "$EL_PORT" -- --mute-audio >/dev/null || return 1
+  "$EL" signin --user "$EL_VOICE_ACCOUNT" >&2 || { "$EL" stop >&2; return 1; }
+  "$EL" stop >&2
+}
+
+# Unlock the E2EE keys if the prompt is up, mute + deafen, then join the voice channel (one JSON line).
+client_voice_join() {
+  local pid; pid="$("$EL" pid)" || return 1
+  tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q -- '--mute-audio' || { echo "electron: not started with --mute-audio" >&2; return 1; }
+  _el_voice join "$1" "$2" "$EL_VOICE_PASSPHRASE" 90
+}
+
+# The first stream large ("Watch stream"); client_watch_too: back to the grid, "Watch too", then the first one's
+# "Focus" again (it stays large, the second plays in the filmstrip; both decode).
+client_watch() { _el_voice watch "$1" 60; }
+client_watch_too() { _el_voice watch-too "$1" 60; }
+
+# The player's counters (one JSON line: received / decoded / dropped cumulative; presented / replaced null: which
+# drawn frames Chromium composited is not observable per stream).
+client_video_stats() { _el_voice stats "$1"; }
+
+client_leave_voice() { _el_voice leave; }
 
 # ---- attachment playback (the media-play-* scenarios) ---------------------------------------------------------------
 # The clip is posted by media-host.sh (the GPUI client's check, as perf2) before these run; this client (perf1, the
