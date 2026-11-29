@@ -71,4 +71,20 @@ PARITY rows 7.4, 7.6–7.11 updated (7.9, 7.10 done; the rest needs owner, with 
   harness question (probes in a `Placed` child inside a deferred layer), open.
 - The user menu stays open after its Mute toggle (the test closes it).
 
-## Left: rows 8.x
+## Slice C (rows 8.1–8.7), branch `wip/r2-voice-c`
+
+Run 2026-11-29: `voice-mini-player voice-golive-dialog voice-watch voice-two-streams` passed. Left:
+
+- **8.1, STREAM gating**: needs a voice channel where an account with keys lacks STREAM. Either a seeded
+  channel (a change to `tools/dev/seed.py`, the owner's call) or a headless step that sets a member
+  overwrite, plus a cleanup that runs even after a failed test (a second headless process in the test's
+  error path).
+- **8.1, the Windows source grid**: `DECIBELL_GO_LIVE_SOURCES=fixture` draws it on Linux; a self-test
+  pressing a source and Go Live becoming enabled is not written (`sources/windows.rs` untouched).
+- **8.3 stream audio**: not started. A tone played into the test's null sink by a process of the
+  test's, Go Live through the fake portal in "Only these", the app row appearing, a tick saved,
+  the 2 s refresh, changes while live.
+- **The device menu's inner probes** (slice B): the card's probe is placed right (470–748 above the
+  button), the probes inside it lie one card-height lower (the list at 748, a row at 772), and a click
+  there misses. Whether a click where a row is *drawn* works is the owner's check (row 7.6); the cause in
+  the harness (probes in a `Placed` child of a deferred layer) is open.
