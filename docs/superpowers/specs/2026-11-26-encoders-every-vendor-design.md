@@ -880,4 +880,24 @@ A Go Live from this machine (NVENC), watched from a second client, before and af
   The pixel-rate rules leave about twice the room measured here.
 - 4K60 and 1440p120 on Linux: the encode call takes 14 ms a 4K frame even queued (the frame is
   copied from the capture and uploaded), so those sizes were tight before this and still are.
+  **Measured again on 2026-11-29, machine quieter, when the Linux ceiling went from 4K60 to 4K120**
+  (owner; `hardware_ceiling`): `quality_bench`, NVENC on the RTX 4080, `game` content, 5 s a row,
+  paced, the encode call's p50 / p99 in ms (H.264, HEVC, AV1):
+
+  | Size | 60 fps | 120 fps (frame: 8.3 ms) |
+  |---|---|---|
+  | 1080p | 6.4 / 6.9, 5.8 / 6.7, 5.4 / 5.9 (`delay=0`: the call waits for its packet) | 1.6 / 2.4, 1.7 / 2.9, 1.6 / 2.2 |
+  | 1440p | 3.1 / 4.2, 3.3 / 4.6, 2.6 / 4.1 | 2.6 / 3.6, 2.8 / 4.7, 2.6 / 5.0 |
+  | 4K | 6.3 / 9.2, 6.2 / 7.5, 6.2 / 9.7 | 7.8 / 8.8, 8.1 / 8.8, 6.3 / 9.1 |
+
+  1080p120 and 1440p120 fit their frame with room; 4K120 does not (its p99 is past the frame for
+  every codec). Queued, the call is mostly the upload, so it is CPU time on the encoder thread:
+  about 0.2 of a core at 1080p120, 0.3 at 1440p120, 0.4 at 4K60, a whole core at 4K120. Not in
+  these numbers, because the bench makes its own frames: the capture thread's copy out of the
+  PipeWire buffer (one more pass over the frame) and the compositor's readback into shared memory.
+  A real 1440p120 share of a game has not been measured.
+- **Future work, not planned: capture without the copies** (DMA-BUF from the compositor straight to
+  the encoder, as Windows keeps frames on the GPU from capture to encoder). The owner's call on
+  2026-11-29: earlier attempts kept running into GPU driver problems (black frames, tiling), so
+  the capture path is left alone for now.
 - Encode times: the machine was never idle.

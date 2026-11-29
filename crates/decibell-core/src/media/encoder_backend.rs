@@ -317,15 +317,29 @@ fn vendor_of(candidate: Candidate, adapters: &[Adapter]) -> u32 {
     candidate.adapter.and_then(|i| adapters.get(i)).map_or(0, |a| a.vendor_id)
 }
 
-/// The largest stream a hardware backend is offered at. These are the
-/// ceilings the two platforms advertised before backends were named
-/// (Windows: 1440p for H.264, 4K otherwise, 120 fps; Linux: 4K60), kept so
-/// nothing changes for a machine that streamed before.
+/// The largest stream a hardware backend is offered at: fixed ceilings, not
+/// something measured on the machine (the probe only says whether a backend
+/// encodes at all). Windows: 1440p for H.264, 4K otherwise, 120 fps, as it
+/// advertised before backends were named.
+///
+/// Linux: 4K at 120 fps since 2026-11-29 (owner; it was 4K60). The Linux
+/// capture hands over CPU frames (PipeWire shared memory), and every frame
+/// is copied once out of the capture and once more into the encoder, so the
+/// frame rate a machine holds falls with the picture's size. NVENC on an
+/// RTX 4080 / i7-12700K, queued, the encode call's p50 / p99
+/// (`quality_bench`, 2026-11-29; the capture's own copy and the
+/// compositor's readback are on top and were not measured): 1080p120 1.6 /
+/// 2.9 ms, 1440p120 2.7 / 5.0 ms, 4K60 6.3 / 9.7 ms, 4K120 8.0 / 9.1 ms
+/// against an 8.3 ms frame. So 1080p120 and 1440p120 hold; 4K120 is offered
+/// but does not: the capture drops what the encoder cannot take, and the
+/// stream runs below 120. Capturing without the copies (DMA-BUF straight to
+/// the encoder) is possible future work, not planned: earlier attempts ran
+/// into GPU driver problems.
 pub fn hardware_ceiling(os: Os, codec: CodecKind) -> (u32, u32, u32) {
     match (os, codec) {
         (Os::Windows, CodecKind::H264Hw) => (2560, 1440, 120),
         (Os::Windows, _) => (3840, 2160, 120),
-        (Os::Linux, _) => (3840, 2160, 60),
+        (Os::Linux, _) => (3840, 2160, 120),
     }
 }
 
@@ -835,7 +849,7 @@ mod tests {
         assert_eq!(h264.encoder_name, "h264_qsv");
         let hevc = report.cap(H265).unwrap();
         assert_eq!((hevc.max_width, hevc.max_height, hevc.max_fps), (3840, 2160, 120));
-        assert_eq!(hardware_ceiling(Os::Linux, H264Hw), (3840, 2160, 60));
+        assert_eq!(hardware_ceiling(Os::Linux, H264Hw), (3840, 2160, 120));
     }
 
     fn plan_ids(plan: &[StartCandidate]) -> Vec<String> {

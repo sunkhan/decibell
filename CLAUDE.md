@@ -183,7 +183,12 @@ push, wait for it to go green, then tag (HANDOFF §5.15).
   vaapi|software` forces one, and `crates/decibell-core/tools/verify-encoders.md` is the one command per
   backend for hardware nobody here has. Software is offered only when no hardware encoder works at all,
   within CPU-count limits, and needs an FFmpeg with SVT-AV1 4.0+ (`tools/ffmpeg-encoders.md`; the Electron
-  addon's has none and keeps its WebCodecs fallback).
+  addon's has none and keeps its WebCodecs fallback). **Linux hardware encode is offered up to 4K at 120 fps**
+  (owner, 2026-11-29; it was 4K60: `encoder_backend::hardware_ceiling` is a fixed ceiling, not a measurement, and
+  both clients read it). The Linux capture still hands over CPU frames (PipeWire shared memory), so what holds
+  depends on the picture's size: on an RTX 4080 1080p120 and 1440p120 do, 4K120 doesn't quite. Capturing without
+  those copies (DMA-BUF straight to the encoder) is possible future work and **not to be attempted now** (owner:
+  earlier attempts kept running into GPU driver problems).
 - **Native client: dates, times and numbers follow the system's regional formats** (owner, 2026-11-26:
   "the date system is hardcoded to the US system; it should follow the system's setting"). The UI language
   stays English; the short-date order and separator, 12- / 24-hour time, the first day of the week and
