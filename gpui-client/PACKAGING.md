@@ -196,6 +196,42 @@ downloads `latest.yml` / `latest-linux.yml` / `latest-mac.yml` from it. **A nati
   looks checked;
 - the native updater **never asks for `releases/latest`** and ignores Electron's tags and assets (§6).
 
+### Release candidates (test builds for the owner and friends)
+
+Owner request, 2026-11-29: installers people can download before the first real native release. A candidate
+is a **GitHub pre-release** made from a dry run's artifacts, never a `native-v*` tag (that would publish):
+
+```sh
+gh workflow run "Native Client Release" --ref gpui-client          # the dry run: builds and checks, publishes nothing
+gh run download <run id> -n gpui-linux -D rc/linux && gh run download <run id> -n gpui-windows -D rc/windows
+gh release create native-<VER>-rc<N> --repo sunkhan/decibell --target <the run's commit> \
+   --prerelease --latest=false --title "…" --notes-file notes.md rc/windows/* rc/linux/*
+gh api repos/sunkhan/decibell/releases/latest --jq .tag_name       # must still print an ev* tag
+```
+
+- The tag `native-<VER>-rc<N>` starts no workflow (`native-v*`, `ev*` and `v*` are the only tag triggers) and
+  a pre-release can never be "latest", so Electron's updater is untouched; check `releases/latest` anyway.
+- A dry run bakes nothing: no `sentry.json` (no crash reports), no `gifs.json` (no GIF search), no update key.
+  The candidate checks the `native-latest` feed like any ship build; until a real release exists that is a
+  404, shown as up to date. **A candidate carries the plain version** (`0.9.4`), so the real release of the
+  same version is not offered to it ("versions only go up"): testers install it by hand, or the first real
+  release takes the next version.
+- It runs against the **live** servers with real accounts, as a new device with its own profile
+  (`~/.config/decibell`, `%APPDATA%\decibell`), beside the Electron client. On Windows the installer takes
+  the `decibell://` keys; the `.deb` conflicts with Electron's.
+- Before publishing, on Linux: `packaging/check-ship.sh` on the tarball's binary, `--version` of it and of
+  the AppImage, and a start without network or the desktop's keyring:
+  `unshare -rn dbus-run-session -- env DECIBELL_USER_DATA_DIR=<scratch> <binary> --perf` (a `first-frame`
+  line; the private bus has no secret service, so nothing reaches the keyring). The Windows installer is
+  only what CI checked (install, `--version`, uninstall on a runner without a GPU).
+- To withdraw one: `gh release delete native-<VER>-rc<N> --cleanup-tag --repo sunkhan/decibell`.
+
+**`native-0.9.4-rc1`** (2026-11-29): from run 46261302011 on `05c5effc`; Windows installer, AppImage,
+tarball, `.deb`, the symbols and the FFmpeg / dav1d / SVT-AV1 sources. On this machine the tarball's binary
+passed `check-ship.sh` and drew its first frame in 178 ms (Vulkan, Vulkan Video probed) in an empty network
+namespace. Nobody has run the Windows build on real graphics hardware yet: the owner and friends are the
+first (`docs/windows-owner-checks.md`).
+
 ## 6. Updates
 
 `decibell-release` (`update.rs`, `feed.rs`, `apply.rs`, `http.rs`) + `decibell-app/src/updater.rs`:

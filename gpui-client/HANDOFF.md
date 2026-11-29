@@ -24,6 +24,17 @@ lives there).
 | **In flight** | nothing | Every agent's work is landed. `.worktrees/perf` (`wip/perf-watch`, the measurement tooling) and `.worktrees/r2-voice` (`wip/flaky`, the flaky-test fixes) are landed too. |
 | **Landed worktrees, removable** | `.worktrees/r2-app`, `r2-signin`, `r2-people`, `r2-voice`, `captures`, `land4`, the `wip/windows` one | Everything in them is on the head (`git cherry refs/heads/gpui-client <branch>` shows only `-`). Each holds a `target-nolto/` test build; remove them when disk is wanted. The owner's trial binary is the **main tree's** `target/release/decibell`: rebuild it after landings (`tools/verify-tree.sh` does). |
 
+### Owner's plan (2026-11-29, his words: "the client needs to be perfect")
+
+- **Release candidate 1 is published** for him and his friends to test on Windows and Linux until then:
+  <https://github.com/sunkhan/decibell/releases/tag/native-0.9.4-rc1> (a pre-release, not "latest"; how it
+  was made, what it lacks and how to make the next one: `PACKAGING.md` §5 "Release candidates"). It runs
+  against the live servers. **Expect bug reports from that testing**: fix them on the branch (the local
+  stack still is the only place tests run), then publish `-rc2` the same way.
+- **The quiet-desktop run waits for his word** (step 3 below); he turns automatic locking off himself.
+- **A full audit, three fresh agents over every FEATURES §1–§9 row, when his weekly usage resets (about
+  2026-12-02)**, then the fixes it finds, then the final report. Until then spend little: he was at 93 %.
+
 ### What to do next, in order
 
 Everything is landed and pushed; **nothing is in flight**. What is left is the quiet-desktop part of the final
@@ -55,9 +66,7 @@ phase, then the final report.
    then `tools/selftest.sh --all`. Rerun only the self-tests that fail. A quick (not for conclusions) run of
    the table on 2026-11-29: every target met except idle RAM on the total (121.7 MB against ≤ 113.9; met on
    what is ours with the driver's ~37 MB beside it).
-4. **A second audit is the owner's call** (asked 2026-11-29, when he was at 93 % of his weekly usage; he asked
-   what each would cost: roughly one agent's session for the reduced one, three plus the fixes it finds for the
-   full one): the first one found the sign-in
+4. **The second audit: decided, the full one, after the usage reset** (above). Why it matters: the first one found the sign-in
    page untypable after every earlier check had passed. Proposed: one agent on the highest-risk rows (§6 chat,
    §7–§8 voice / streams, §9 settings). If it isn't run, the final report says so.
 5. **The final report**, printed in the session: `PARITY.md`; `tools/perf/results/compare.md`; the checks of
