@@ -38,6 +38,11 @@ thread_local! {
 }
 
 /// A child for an element (positioned `relative()`) whose bounds a test needs, when probes are on.
+///
+/// Pinned to the element's top-left corner: an absolute child with no insets sits at its static
+/// position, which in a block box (GPUI's default display) comes after its in-flow siblings
+/// before it. A probe placed after a child recorded bounds that far below the element (the
+/// device menu's list read one list-height under the card it is drawn in).
 pub fn probe(key: impl Into<SharedString>) -> Option<impl IntoElement> {
     if !enabled() {
         return None;
@@ -51,6 +56,8 @@ pub fn probe(key: impl Into<SharedString>) -> Option<impl IntoElement> {
             |_, _, _, _| {},
         )
         .absolute()
+        .top_0()
+        .left_0()
         .size_full(),
     )
 }

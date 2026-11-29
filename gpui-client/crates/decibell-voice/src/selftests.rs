@@ -65,7 +65,7 @@ const TESTS: &[(&str, &str)] = &[
     ("voice-focus-view", "a focused stream (a headless peer's file): the overlays go 2.5 s after the pointer last moved, also when it rests on a control, and nothing is drawn while it rests (on the video, on a control); fullscreen by its button, left by Escape and by a double click; Escape then goes back to the grid"),
     ("voice-two-streams", "two headless streamers (perf4 with a poster, perf5) in Lounge, the window at 800 × 600: perf4's poster is drawn on its unwatched tile; our deafen reaches perf5's roster; \"+N more\" opens its list and a second click closes it; Tab reaches a stream tile and Enter watches it; Watch too keeps both, the viewer counts reach the roster; Stop, then Switch keeps only the other; a focused fullscreen stream that ends leaves fullscreen and the focus with the stop sound, and so does one whose streamer leaves"),
     ("voice-member-drag-refused", "as perf3 (a Member, no MOVE_MEMBERS), out of voice: perf4's sidebar row can't be dragged onto Squad: no drag, perf4 stays, no toast"),
-    ("voice-devices", "in Lounge with two null sinks of the test's (the desktop's devices untouched): a right click on Deafen / Mute opens the output / input device menu listing the new sink; an output and an input picked in the session move the engine's streams there at once; the separate stream output opens a stream output on the first sink beside the voice output, and off again leaves only the voice output"),
+    ("voice-devices", "in Lounge with two null sinks of the test's (the desktop's devices untouched): a right click on Deafen / Mute opens the output / input device menu, whole above the button; a click on the new sink's row in the output menu (scrolled into the list's view) picks it and moves the voice output there at once; an input picked in the session moves the capture there at once; the separate stream output opens a stream output on the first sink beside the voice output, and off again leaves only the voice output"),
     ("voice-processing", "echo cancellation, noise suppression and gain control as saved (off, level 1, off) reach the engine when a channel session starts (the core's log, read by the parent), a change in the session reaches it at once, and a DM call's engine gets the saved values when it connects; the user panel reads \"Call · perf4\" in the call"),
     ("voice-audio-tab", "Settings → Audio: dragging the sensitivity bar sets the threshold under the pointer, live during the drag; push to talk without a key shows the \"No push to talk key\" hint; in a DM call with perf4 the tab's meter follows the call's input (a sound played on the test sink, heard through its monitor)"),
     ("voice-bitrate", "in Squad: an admin (alice, headless) changes Squad's bitrate to 96 kbps and the running encoder is retuned to 96 000 bps (the core's log, read by the parent); then put back"),
@@ -2076,8 +2076,10 @@ async fn wait_streams(cx: &TestCx, what: &str, sinks: &[&str], sources: &[&str])
 
 /// Opens a user-panel button's device menu (a right click): it lists `device` (none: any device;
 /// a sink's monitor isn't listed as an input, as in the renderer's `enumerateDevices`), sits whole
-/// in the window above the button; closed again.
-async fn open_device_menu(cx: &TestCx, button: &str, device: Option<&str>) -> Result<()> {
+/// in the window above the button; then, with `pick`, `device`'s row is scrolled into the list's
+/// view (the list scrolls past 240 px, as the renderer's `max-h-[240px]`) and clicked, which picks
+/// it and closes the menu; without, the menu is closed again.
+async fn open_device_menu(cx: &TestCx, button: &str, device: Option<&str>, pick: bool) -> Result<()> {
     cx.update(|_, cx| decibell_harness::focus::hold_window_focus(Some(true), cx))?;
     let opened = async {
         wait_for(cx, Duration::from_secs(5), "no popover open", |cx| crate::state::VoiceUi::global(cx).read(cx).popover.is_none()).await?;
@@ -2105,8 +2107,53 @@ async fn open_device_menu(cx: &TestCx, button: &str, device: Option<&str>) -> Re
             card.top() >= gpui::px(0.) && card.bottom() <= window.height && card.bottom() <= at.top(),
             "the device menu at {card:?} isn't whole in the {window:?} window above {button} at {at:?}"
         );
-        cx.update(|_, cx| crate::state::VoiceUi::global(cx).update(cx, |u, cx| u.close_popover(cx)))?;
-        wait_for(cx, Duration::from_secs(5), "the device menu to close", |cx| crate::state::VoiceUi::global(cx).read(cx).popover.is_none()).await?;
+        let list = wait_probe(cx, "device-list").await?;
+        ensure!(list.top() >= card.top() && list.bottom() <= card.bottom(), "the device list at {list:?} isn't inside the menu at {card:?}");
+        match (pick, device) {
+            (true, Some(name)) => {
+                let key = format!("device-{name}");
+                // Scrolled into the list's view, a wheel notch at a time.
+                let mut row = wait_probe(cx, &key).await?;
+                let mut notches = 0;
+                while row.top() < list.top() || row.bottom() > list.bottom() {
+                    ensure!(notches < 40, "{name}'s row at {row:?} never scrolled into the list at {list:?}");
+                    let dy = if row.bottom() > list.bottom() { gpui::px(-32.) } else { gpui::px(32.) };
+                    let at = list.center();
+                    cx.update(move |window, cx| {
+                        window.dispatch_event(
+                            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                                position: at,
+                                delta: gpui::ScrollDelta::Pixels(point(gpui::px(0.), dy)),
+                                modifiers: gpui::Modifiers::default(),
+                                touch_phase: gpui::TouchPhase::Moved,
+                                source: Default::default(),
+                            }),
+                            cx,
+                        )
+                    })?;
+                    settle_drawn(cx).await?;
+                    row = probes::bounds(&key).context("the row's probe vanished")?;
+                    notches += 1;
+                }
+                ensure!(row.top() >= card.top() && row.bottom() <= card.bottom(), "{name}'s row at {row:?} is outside the menu at {card:?}");
+                cx.log(format_args!("the menu at {card:?}, its list at {list:?}; {name}'s row at {row:?} after {notches} wheel notch(es)"));
+                cx.click(row.center())?;
+                park_pointer(cx)?;
+                wait_for(cx, Duration::from_secs(5), "the device menu to close on the pick", |cx| crate::state::VoiceUi::global(cx).read(cx).popover.is_none()).await?;
+                let picked = name.to_string();
+                let input = button == "user-panel-mute";
+                wait_for(cx, Duration::from_secs(5), "the row's device saved", move |cx| {
+                    let s = model(cx).settings.read(cx).get();
+                    let chosen = if input { &s.input_device } else { &s.output_device };
+                    chosen.as_deref() == Some(&*picked)
+                })
+                .await?;
+            }
+            _ => {
+                cx.update(|_, cx| crate::state::VoiceUi::global(cx).update(cx, |u, cx| u.close_popover(cx)))?;
+                wait_for(cx, Duration::from_secs(5), "the device menu to close", |cx| crate::state::VoiceUi::global(cx).read(cx).popover.is_none()).await?;
+            }
+        }
         Ok::<_, anyhow::Error>(())
     }
     .await;
@@ -2126,16 +2173,13 @@ async fn check_devices(cx: TestCx) -> Result<()> {
     cx.log(format_args!("in Lounge: output on {first}, input from its monitor"));
     // Each menu lists the devices again as it opens (it watches the lists while open).
     // The buttons' device menus open on a right click and list the devices (the new sink too).
-    open_device_menu(&cx, "user-panel-mute", None).await?;
+    open_device_menu(&cx, "user-panel-mute", None, false).await?;
     cx.log("right click on Mute: the input device menu, whole above the button");
-    // The deafen button's menu lists the new sink. (Its rows aren't clicked here: inside the placed,
-    // scrolling menu their probes don't match the card's placed bounds; `docs/wip-r2-voice.md`.)
-    open_device_menu(&cx, "user-panel-deafen", Some(&second)).await?;
-    cx.log(format_args!("right click on Deafen: the output device menu, whole above the button, listing {second}"));
-    let out = second.clone();
-    cx.update(move |_, cx| actions::voice::set_output_device(Some(out), cx))?;
+    // The deafen button's menu lists the new sink; a click on its row picks it. (The input menu's
+    // rows aren't clicked: a sink's monitor isn't listed, and any other row is a real device.)
+    open_device_menu(&cx, "user-panel-deafen", Some(&second), true).await?;
     wait_streams(&cx, "after picking the output", &[&second], &[&first_mon]).await?;
-    cx.log(format_args!("output picked in the session (the rows' action): the voice output moved to {second}"));
+    cx.log(format_args!("right click on Deafen, then {second}'s row: the menu closed and the voice output moved there at once"));
     // The input (a sink's monitor isn't listed: picked as Settings → Audio's picker would).
     let input = second_mon.clone();
     cx.update(move |_, cx| actions::voice::set_input_device(Some(input), cx))?;
