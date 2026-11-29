@@ -340,6 +340,46 @@ async fn calm(cx: &TestCx) {
     cx.log("    (the window kept drawing for 3 s; going on)");
 }
 
+/// Cached views rendered so far, in every window (GPUI's counter): a frame that renders none is an
+/// animation's, a hover's or the window's own, one that renders some follows a notify.
+fn views_rendered() -> u64 {
+    gpui::CACHED_VIEWS_RENDERED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What [`TestCx::watched_sleep`] watches, for a measurement that takes its own steps: the window's
+/// focus changing hands (also one undone between two looks) and a pointer that isn't the test's.
+struct FocusWatch {
+    flips: std::rc::Rc<std::cell::Cell<usize>>,
+    active: bool,
+    _entity: gpui::Entity<FocusWatcher>,
+    _subscription: gpui::Subscription,
+}
+
+struct FocusWatcher;
+
+impl FocusWatch {
+    fn start(cx: &TestCx) -> Result<Self> {
+        let flips = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let counter = flips.clone();
+        let (entity, subscription, active) = cx.update(move |window, cx| {
+            let entity = gpui::AppContext::new(cx, |_| FocusWatcher);
+            let subscription = entity.update(cx, |_, cx| cx.observe_window_activation(window, move |_, _, _| counter.set(counter.get() + 1)));
+            (entity, subscription, window.is_window_active())
+        })?;
+        Ok(Self { flips, active, _entity: entity, _subscription: subscription })
+    }
+
+    /// What disturbed the measurement since [`FocusWatch::start`], the pointer resting at `at`; `None`.
+    fn disturbed(&self, cx: &TestCx, at: gpui::Point<Pixels>) -> Result<Option<String>> {
+        let (active, pointer) = cx.update(|window, _| (window.is_window_active(), window.mouse_position()))?;
+        let flips = self.flips.get().max(usize::from(active != self.active));
+        let moved = pointer != at;
+        Ok((flips > 0 || moved).then(|| {
+            format!("{flips} focus changes (focused {} → {active}){}", self.active, if moved { ", the pointer moved" } else { "" })
+        }))
+    }
+}
+
 /// Pictures presented per second over `window`.
 async fn presented_rate(cx: &TestCx, stream: &decibell_video::Stream, window: Duration) -> f64 {
     let a = stream.stats().presented;
@@ -358,9 +398,12 @@ pub(super) async fn check_share(cx: TestCx) -> Result<()> {
     ready(&cx).await?;
     let perf4 = account_uid(PEER)?;
     let path = file.display().to_string();
+    // perf4 shares once this side is in the call too: a STREAM_START that reaches a side still
+    // connecting is dropped, here as in the renderer (`useCallEvents.ts`), and perf4's side can go
+    // active before this one.
     let peer = Peer::start(&on_sink(steps(&[
         "print", "ready-for-call", "wait-file", "@cue:call", "call", ACCOUNT, "wait", "call", "active", "print", "connected",
-        "stream-file", &path, "print", "streaming", "wait-file", "@cue:stop", "stream-stop", "print", "stopped",
+        "wait-file", "@cue:share", "stream-file", &path, "print", "streaming", "wait-file", "@cue:stop", "stream-stop", "print", "stopped",
         "wait-file", "@cue:again", "stream-file", &path, "print", "streaming-again", "wait-file", "@cue:hangup", "hangup", "wait", "call", "idle",
         "print", "ended", "logout",
     ])))?;
@@ -371,6 +414,7 @@ pub(super) async fn check_share(cx: TestCx) -> Result<()> {
     wait_for(&cx, Duration::from_secs(20), "the call to connect", |cx| call_status(cx) == CallStatus::Active).await?;
     peer.wait_line(&cx, "MARK connected", Duration::from_secs(10)).await?;
     session_on_test_sink(&cx, "in the call").await?;
+    peer.cue("share")?;
     peer.wait_line(&cx, "MARK streaming", Duration::from_secs(20)).await?;
     let tile = format!("stream-tile:{perf4}");
     listed(&cx, perf4).await?;
@@ -401,26 +445,54 @@ pub(super) async fn check_share(cx: TestCx) -> Result<()> {
     // A still pointer, over the video and off the stage, in 250 ms buckets: over the video the
     // overlays fade in, and out 2.5 s later (each ~150 ms, drawn at the display's rate); outside
     // those two fades, and off the stage throughout, a picture costs a present and nothing draws.
-    for (what, at) in [
-        ("over the video", probes::bounds("call-video").context("the video")?.center()),
-        ("on the title bar", cx.update(|window, cx| {
-            let v = decibell_ui::visible_window_bounds(window, cx);
-            point(v.left() + v.size.width * 0.4, v.top() + gpui::px(12.))
-        })?),
-    ] {
-        let (stores, _subs) = Changes::watch_all(&cx)?;
-        cx.mouse_move(at)?;
-        let mut windows = Vec::new();
-        for _ in 0..16 {
-            let from = cx.frames()?;
-            cx.sleep(Duration::from_millis(250)).await;
-            windows.push(cx.frames()?.since(from).drawn);
+    // The desktop is shared: a try during which the window's focus changed hands (GPUI redraws the
+    // window then, and what moves only while it is focused starts or stops) measured the desktop,
+    // not the stage, and is made again (three tries, then inconclusive).
+    let title_bar = cx.update(|window, cx| {
+        let v = decibell_ui::visible_window_bounds(window, cx);
+        point(v.left() + v.size.width * 0.4, v.top() + gpui::px(12.))
+    })?;
+    for (what, at) in [("over the video", probes::bounds("call-video").context("the video")?.center()), ("on the title bar", title_bar)] {
+        let mut last = String::new();
+        let mut measured = false;
+        for attempt in 1..=3 {
+            if attempt > 1 {
+                // Back to where the first try started: off the stage (the overlays go at once
+                // when the pointer leaves the video), their fade over.
+                cx.mouse_move(title_bar + point(gpui::px(1.), gpui::px(0.)))?;
+                cx.sleep(Duration::from_millis(800)).await;
+            }
+            let (stores, _subs) = Changes::watch_all(&cx)?;
+            let focus = FocusWatch::start(&cx)?;
+            cx.mouse_move(at)?;
+            let mut windows = Vec::new();
+            let mut rendered = Vec::new();
+            for _ in 0..16 {
+                let (from, views) = (cx.frames()?, views_rendered());
+                cx.sleep(Duration::from_millis(250)).await;
+                windows.push(cx.frames()?.since(from).drawn);
+                rendered.push(views_rendered() - views);
+            }
+            let disturbed = focus.disturbed(&cx, at)?;
+            let notified: Vec<String> = stores.borrow().iter().map(|(k, n)| format!("{k} {n}")).collect();
+            last = format!(
+                "drawn per 250 ms {windows:?}, cached views rendered {rendered:?}; stores that notified: [{}]{}",
+                notified.join(", "),
+                disturbed.as_ref().map(|d| format!(" (disturbed: {d})")).unwrap_or_default()
+            );
+            cx.log(format_args!("the pointer still {what}: {last}"));
+            if disturbed.is_some() {
+                continue;
+            }
+            let fades: &[usize] = if what == "over the video" { &[0, 1, 9, 10, 11] } else { &[] };
+            let rest: u64 = windows.iter().enumerate().filter(|(i, _)| !fades.contains(i)).map(|(_, n)| *n).sum();
+            ensure!(rest <= 12, "the pointer still {what}: {rest} drawn outside the overlays' fades in 4 s ({last})");
+            measured = true;
+            break;
         }
-        let notified: Vec<String> = stores.borrow().iter().map(|(k, n)| format!("{k} {n}")).collect();
-        cx.log(format_args!("the pointer still {what}: drawn per 250 ms {windows:?}; stores that notified: [{}]", notified.join(", ")));
-        let fades: &[usize] = if what == "over the video" { &[0, 1, 9, 10, 11] } else { &[] };
-        let rest: u64 = windows.iter().enumerate().filter(|(i, _)| !fades.contains(i)).map(|(_, n)| *n).sum();
-        ensure!(rest <= 12, "the pointer still {what}: {rest} drawn outside the overlays' fades in 4 s ({windows:?})");
+        if !measured {
+            return Err(decibell_harness::inconclusive(format_args!("the pointer still {what}: no undisturbed try in three ({last})")));
+        }
     }
     // The overlays up over the playing video, the pointer still on its middle and then on a
     // control: pictures cost presents; the overlays go 2.5 s after the last move either way (the
@@ -581,12 +653,34 @@ pub(super) async fn check_share(cx: TestCx) -> Result<()> {
     cx.log(format_args!("theater from the video's controls: the video {:.0} → {:.0} px tall; Escape went back to the tiles, then out of theater", f32::from(before.size.height), f32::from(during.size.height)));
     // Quiet a while after the round trip, the pointer still on the stage (builds with the old
     // overlay hold drew every frame from a few seconds on here).
+    // A try during which the window's focus changed hands is made again, as above.
     cx.sleep(crate::focus::OVERLAY_HIDE + Duration::from_millis(600)).await;
-    let from = cx.frames()?;
-    cx.sleep(Duration::from_secs(6)).await;
-    let after = cx.frames()?.since(from);
-    cx.log(format_args!("6 s after the theater round trip (the pointer still on its button): {} drawn / {} presented", after.drawn, after.presented));
-    ensure!(after.drawn <= 24, "{} frames drawn in 6 s at rest after the theater round trip", after.drawn);
+    let mut measured = false;
+    let mut last = String::new();
+    for _ in 0..3 {
+        let (stores, _subs) = Changes::watch_all(&cx)?;
+        let (from, views) = (cx.frames()?, views_rendered());
+        let disturbed = cx.watched_sleep(Duration::from_secs(6)).await?;
+        let after = cx.frames()?.since(from);
+        let notified: Vec<String> = stores.borrow().iter().map(|(k, n)| format!("{k} {n}")).collect();
+        last = format!(
+            "{} drawn / {} presented, {} cached views rendered; stores that notified: [{}]{}",
+            after.drawn,
+            after.presented,
+            views_rendered() - views,
+            notified.join(", "),
+            disturbed.as_ref().map(|d| format!(" (disturbed: {d})")).unwrap_or_default()
+        );
+        cx.log(format_args!("6 s after the theater round trip (the pointer still on its button): {last}"));
+        if disturbed.is_none() {
+            ensure!(after.drawn <= 24, "{} frames drawn in 6 s at rest after the theater round trip ({last})", after.drawn);
+            measured = true;
+            break;
+        }
+    }
+    if !measured {
+        return Err(decibell_harness::inconclusive(format_args!("at rest after the theater round trip: no undisturbed try in three ({last})")));
+    }
 
     peer.cue("hangup")?;
     wait_for(&cx, Duration::from_secs(15), "the call to end", |cx| call_status(cx) == CallStatus::Idle).await?;
