@@ -271,8 +271,8 @@ tools/dev/local-stack.sh down
 ```
 
 `scenarios.sh <client> <scenario|all> [--quick]` runs, for any client with a `clients/<client>.sh` (the hooks:
-launch, ready, goto-home, goto-channel, minimize, stop, …; `clients/electron.sh` documents them, `clients/gpui.sh` is the
-stub): `install-size` (the installed app, measured only, and the build), `startup` (1 discarded + 5 warm runs with
+launch, ready, goto-home, goto-channel, minimize, stop, …; `clients/electron.sh` documents them, `clients/gpui.sh` has the
+native client's): `install-size` (the installed app, measured only, and the build), `startup` (1 discarded + 5 warm runs with
 the saved sign-in, from Home), `idle-home` (window focused), `idle-channel` (Daily Gaming #general, the 10k-message
 fixture, opened through CDP so nothing has keyboard focus; the desktop focused with `winctl unfocus`, the client
 visible: the headline), `idle-channel-hidden` (the same, minimized), `scroll` (`electron-scroll.mjs`: 1000 px/s for
@@ -301,7 +301,10 @@ safeStorage never reaches the desktop's KWallet / keyring); `xdg-settings` shimm
 `decibell://` handler on every start). Before every launch it proves the addon honours `DECIBELL_CENTRAL` (loads it
 in an empty network namespace with a listener on 127.0.0.1:18080), and after it checks the sockets (central
 127.0.0.1:18080, nothing to the live address; a wrong pin for the live central in `cert_pins.json` would stop a
-sign-in there anyway). `stop` reports whether the owner's profile, keyrings or `mimeapps.list` changed.
+sign-in there anyway). `stop` reports whether the owner's profile, keyrings or `mimeapps.list` changed. A second
+profile, `DECIBELL_EB_PROFILE=electron-profile-voice` (perf3, for the watch scenarios), gets all of the same: its own
+`~/.cache/decibell-dev/electron-profile-voice/` (user data, keyring, private bus) and instance state in
+`~/.cache/decibell-dev/electron-local/electron-profile-voice/`, the same build, probe, pin and checks.
 
 **Not comparable to the installed app, by construction**: the installed `/opt/Decibell` also runs Sentry (DSN baked:
 main + renderer SDKs), checks GitHub for updates 5 s after load (`resources/package-type` = deb), and keeps its
@@ -319,6 +322,47 @@ still one frame per vsync, so with a channel open and the window visible the cli
 occlusion tracking and stops drawing. The Windows baseline's idle-channel run (0.58 %, "another window focused")
 can only have had the client covered (a visible client would have drawn the glow at 279 Hz), so its Linux
 counterpart is `idle-channel-hidden`; `idle-channel` is what a visible, unfocused client costs on Linux.
+
+### The final comparison (`scenarios.sh compare`)
+
+Both clients, every scenario, on a quiet machine, one client after the other (perf3 can't be in voice from both at
+once), then one table:
+
+```sh
+tools/dev/local-stack.sh status                   # up and seeded (tools/dev/local-stack.sh up)
+# Built beforehand: the Electron baseline (electron-local.sh build: seconds when current), the native client and the
+# stream bot (gpui-client: cargo build --release -p decibell-app --features dev-local; cargo build --release
+# -p decibell-model --features local-central --bin decibell-headless), the ship build (gpui-client/PACKAGING.md §9)
+tools/perf/scenarios.sh electron all              # ~24 min: install-size, startup, idle ×3, scroll
+tools/perf/scenarios.sh gpui all                  # ~24 min
+tools/perf/scenarios.sh electron watch-2 --streamers perf4,perf5    # ~8 min (2 min settle + 5 min samples)
+tools/perf/scenarios.sh gpui watch-2 --streamers perf4,perf5        # ~8 min
+tools/perf/scenarios.sh compare --ship <ship build's binary> [--driver-mb <n>]   # seconds: results/compare.md
+```
+
+`compare` reads the newest full (non-quick) result of each scenario of both clients and prints one row per target of
+`gpui-client/HANDOFF.md` §4, idle RAM first: Electron's number, the target derived from it (≤ 1/3 idle private memory,
+≤ 1/10 idle CPU, ≤ 30 own wakeups / s, 0 frames at idle, ≤ 1/3 startup to a visible window, ≤ 1/4 install size;
+watching two streams: CPU ≤ 1/3, GPU ≤ Electron's, no frame lost beyond the source's; scrolling: missed vsyncs), the
+native client's number and met / not met. Its header names every result directory it read, when it was taken and with
+what settle / samples, and the notes of each run (a busy machine). Rows, from the runs' own files:
+
+- RAM: `idle-channel`'s private memory (mean; private dirty and PSS beside it). When the total is over the target and
+  `--driver-mb <n>` gives the GPU driver's own share (a minimal Vulkan window on the same driver, e.g. `vkcube` measured
+  with `measure.sh --pid`), the share is shown beside the total and the row is judged on what is ours (CLAUDE.md,
+  "Native client: GPUI, judged by resources first"); without it the row says so.
+- CPU, own wakeups, frames: `idle-channel`'s whole-window rates (`summary.json` `window`); frames are met only at 0.
+- Startup: `startup`'s median launch → visible window. Install size: Electron's `/opt/Decibell` on disk; the native
+  client's `--ship <path>` (a binary: a stripped copy; a directory: every file in it), else the dev-local binary's
+  `install-size` run, labelled as not the ship build.
+- Watching two streams: `watch-2`'s CPU and GPU (SM / decoder; a higher decoder figure is not held against the native
+  client when Electron decoded in software, its CPU paid for that), and per stream received − presented over the
+  window (≤ 3 in flight, 0 dropped; Electron: received − decoded, it draws every decoded frame).
+- Scrolling: `scroll`'s missed vsyncs over every run (met at 0).
+
+`--quick` reads the quick results instead (`results/compare-quick.md`): for proving the pipeline, never for numbers.
+`scenarios.sh watch-table [--quick]` writes `results/watch[-quick].md`: the newest watch run of each client side by
+side, then every run.
 
 ### Wheel and key scrolling (`electron-wheel-linux.py`)
 
@@ -416,14 +460,40 @@ WebCodecs path: the core announces the stream and makes its sender, MLS-sealed l
 frames through `api::streaming::send_video_frame` at its timing (DBV1 at its fps, DBV2 on its arrival times), looped. A
 watcher's keyframe request (the core's `keyframe_requested`) makes it jump to the recording's next keyframe, as the
 renderer forced one. A user streams one stream: N streams need N keyed accounts. State, logs and profiles live in
-`$DECIBELL_DEV_DIR/streambot/`. Loopback only; nothing plays or captures sound.
+`$DECIBELL_DEV_DIR/streambot/`. Loopback only. The streamers are muted and deafened and send video only, but their
+voice engines open the default output and microphone: the watch scenarios route them to their null sink (below); run
+by hand, they use the real ones.
 
-The watch scenarios run it for you: `scenarios.sh gpui watch-1` (one 1080p60 H.264 stream, or `--dbv`) and `watch-2`
-(two streams, `--streamers a,b`): the client joins Lounge as perf3 (its own profile), unlocks its keys, watches the
-stream(s) large, the desktop takes the focus with the client visible, and `measure.sh --gpu pmon` samples it (CPU,
-private memory, wakeups per thread, GPU sm / dec). The GPUI client's hub counters before and after the window
-(`decibell: video-stats` over the control pipe) give `video-rates.json`: received / decoded / presented / replaced per
-second and frames dropped. `clients/electron.sh` has no voice hooks yet (see the notes in that file).
+The watch scenarios run it for you, for both clients: `scenarios.sh <client> watch-1` (one 1080p60 H.264 stream, or
+`--dbv`) and `watch-2` (two streams of 1440p120 H.264, `--streamers a,b`: two accounts with E2EE keys, perf4,perf5):
+the client joins Lounge as perf3 (its own profile), unlocks its keys, mutes and deafens before joining, watches the
+first stream large and the second as well (in the filmstrip, decoding), the desktop takes the focus with the client
+visible, and `measure.sh --gpu pmon` samples it (CPU, private memory, wakeups per thread, GPU sm / dec). The client's
+counters at the start and the end of the window give `video-rates.json`: received / decoded / presented / replaced per
+second and frames dropped, per stream. `scenarios.sh watch-table` puts both clients side by side.
+
+- **GPUI client** (`clients/gpui.sh`): the control pipe (`unlock`, `voice`, `watch`, `video-stats`: the hub's counters).
+- **Electron client** (`clients/electron.sh`, `electron-voice.mjs` over CDP on the unmodified packaged client, profile
+  `electron-profile-voice`, signed in once as perf3 by the preflight): the "Unlock encrypted messages" prompt's input
+  and submit button if it is up (any other mode of the prompt, set up / reset, is refused: it would make new keys), the
+  user panel's Mute and Deafen, then the voice channel's row; the stream tile's "Watch stream"; for the second, back to
+  the grid, its "Watch too", then the first one's "Focus" again. Counters: StreamVideoPlayer keeps them in refs, read
+  through React's fiber tree from its canvas (read only): received (frames from native, before any drop), decoded
+  (each is drawn to the canvas), dropped (the player's backpressure sheds; the deltas it then skips until a keyframe
+  are not counted, so received − decoded is the loss). Which drawn frames Chromium composited is not observable per
+  stream: presented / replaced are null (the window's frames are `frames_s`). The decoder Chromium picked is in
+  `goto.json` (`media_log`: `FFmpegVideoDecoder`, `kIsPlatformVideoDecoder` false on this machine: software).
+- **Nothing is audible, no microphone is opened**: for the run, `scenarios.sh` loads a null sink
+  (`decibell-perf-null`; refused if it would move the desktop's default sink or source) and routes every audio stream
+  of the client and the stream bot there: PipeWire's ALSA plugin (the shared core's cpal streams) through
+  `PIPEWIRE_NODE` + `node.dont-fallback` (playback into it, capture from its monitor; a stream that lost it stays
+  unlinked instead of moving to a real device), Chromium through `PULSE_SINK` / `PULSE_SOURCE`; it is unloaded on every
+  exit (`pactl list short modules | grep -c decibell` is 0 afterwards). Electron is also started with `--mute-audio`.
+  Without it the GPUI client's native mute / deafen sounds reached the headset at -9 dBFS, and every voice engine
+  (both clients, the stream bot) captured the real microphone, muted. `linux/audio_streams.py` records the client's
+  streams while it joins (`audio-join.json`, `pactl subscribe`) and at the end (`audio-end.json`): device, and each
+  playback stream's peak (`pw-record` linked to that stream only, no fallback); a stream on a real device with sound,
+  or a capture from one, is a warning and a note on the run.
 
 ## Chat scrolling and selection against the live client
 

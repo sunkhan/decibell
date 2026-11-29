@@ -22,7 +22,9 @@
 #
 # Against the local stack only: DECIBELL_CENTRAL must be a loopback address (the headless binary refuses anything else),
 # taken from tools/dev/local-stack.sh client-env when unset. State: $DECIBELL_DEV_DIR/streambot/ (profiles, logs, pids).
-# Nothing plays or captures sound: the streamers are muted and deafened and send video only.
+# The streamers are muted and deafened and send video only; their voice engines still open the default output and
+# microphone (PipeWire ALSA streams), unless PIPEWIRE_NODE points them elsewhere: scenarios.sh's watch scenarios route
+# them to a null sink.
 set -euo pipefail
 
 PERF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
