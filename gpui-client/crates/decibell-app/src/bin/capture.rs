@@ -27,6 +27,8 @@ usage: decibell-capture --screen <name> (--out <file.png> | --out-dir <dir>) [op
   --scale <factor>     device pixels per logical px, default 1
   --out <file.png>     where to write a single capture
   --out-dir <dir>      write <dir>/<screen>-<theme>.png
+  --app                every feature's panes in the shell, as the app draws them (the main-*
+                       screens always; others otherwise show only what their own crate builds)
   --list";
 
 // Only the Linux build reads these.
@@ -38,6 +40,7 @@ struct Args {
     scale: f32,
     out: Option<PathBuf>,
     out_dir: Option<PathBuf>,
+    app: bool,
 }
 
 fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String> {
@@ -45,6 +48,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String>
 
     let (mut screen, mut theme, mut all_themes) = (None, ThemeId::default(), false);
     let (mut size, mut scale, mut out, mut out_dir) = ((1280., 800.), 1., None, None);
+    let mut app = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("{arg} needs a value"));
@@ -52,6 +56,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String>
             "--screen" => screen = Some(value()?),
             "--theme" => theme = value()?.parse().map_err(|error| format!("{error}"))?,
             "--all-themes" => all_themes = true,
+            "--app" => app = true,
             "--size" => {
                 let value = value()?;
                 size = value
@@ -104,6 +109,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Args>, String>
         scale,
         out,
         out_dir,
+        app,
     }))
 }
 
@@ -162,7 +168,7 @@ fn capture(args: &Args) -> anyhow::Result<()> {
         // build the rest themselves (the capture skips the app's boot). The shell's whole-window
         // screens (`main-*`) show the panes the features register, as the app does: their
         // crates' `init` (which joins them too).
-        if args.screen.starts_with("main-") {
+        if args.app || args.screen.starts_with("main-") {
             if cx.try_global::<decibell_model::Model>().is_none() {
                 decibell_model::Model::init(cx, None);
             }

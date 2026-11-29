@@ -20,6 +20,10 @@ node tools/electron-captures/pairs.mjs                  # GPUI | Electron | diff
 tools/electron-captures/typecheck.sh                    # tsc over runtime/ + pages/ (strict)
 ```
 
+`tools/electron-captures/final-set.sh` makes the set of main screens in all seven themes (native drawn
+with `decibell-capture --app`, every feature's panes in the shell): the pairs and their page under
+`~/.cache/decibell-dev/captures/final/`, the contact sheets and table in `docs/captures.md`.
+
 (paths from `gpui-client/`.) Output: `gpui-client/target/electron-captures/<page>-<theme>.png`, plus
 `<page>-<theme>.json` when the page's `setup()` returned data. `pairs.mjs` reads the GPUI captures from
 `gpui-client/target-kit/captures` (`--gpui <dir>`), the Electron ones from the default out dir
