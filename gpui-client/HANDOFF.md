@@ -37,39 +37,42 @@ lives there).
 - **A full audit, three fresh agents over every FEATURES §1–§9 row, when his weekly usage resets (about
   2026-12-02)**, then the fixes it finds, then the final report. Until then spend little: he was at 93 %.
 
-### An outside review's findings, checked against the code (2026-11-29; none fixed yet, all are in RC1)
+### The outside review's findings: fixed by the owner in `cb6ff6fd`, reviewed 2026-11-29
 
-Read, not run. **Confirmed:**
-- **Hover actions aren't drawn where no row on screen has an attachment, embed or editor** (the app registers
-  `ChatSlots`, so `row.rs` skips its own bar, and `list/element.rs` calls `paint_hover_actions` only inside
-  `if !prepaint.slots.is_empty()`). Clicks still land (hit-testing is by geometry), which is why every
-  self-test passes: add a test that reads what is drawn.
-- **Windows D3D11VA never paces a file's pictures**: `windows/d3d11va.rs` has no `cx.admit(pts)` (the three
-  Linux decoders and software have it) and no `flush()`, so a video attachment plays as fast as it decodes and
-  every seek opens a new decoder.
-- **A failed jump leaves the list drawing every frame for an hour**: `jump_dir` arms `slide` with a start
-  3600 s ahead, the failed fetch clears `pending_jump` only, and the frame asks for another while a slide exists.
-- **Panics on the UI thread** (fatal): `decibell-ui/src/select.rs` Page Up / Down with no options
-  (`clamp(0, -1)`: a search that matches nothing); `decibell-text` `set_marked` records the marked range before
-  `settle` trims the text to its byte cap, and inserts IME text without the field's filter; so
-  `storage::parse_float` (byte slicing; also Settings → Network's box) can meet non-ASCII preedit; and
-  `audit::parse_utc` slices at every byte offset before its boundary check (a detail part "until " + non-ASCII).
-- **Never freed**: avatars and server pictures go through GPUI's asset cache (`use_render_image`) and nothing
-  calls `remove_asset` / `drop_image` for a replaced or evicted one (the avatar store's 400 cap frees its own
-  bytes only); `calls.rs` `breathing_ring` leaks its SVG bytes per render; the picture editor releases its
-  textures only on its own close path.
-- **Untrusted input**: `pictures/anim.rs` allocates a GIF's canvas at its declared size with no cap (65535² is
-  17 GB; `decode_any` opens it twice); `decibell-unfurl/src/http.rs` buffers a gzip header without a size cap
-  and rescans it per chunk (only decoded bytes are capped; the 8 s / 60 s timeouts are the only bound).
-- **Unsound, rare**: `linux/mod.rs` `submit_and_wait` returns an error on a 5 s fence timeout while the
-  submission may still run, and `Work::drop` then destroys the pool; `decibell-media/src/output.rs` writes
-  `PULSE_SINK` with `set_var` at run time (as the shared core's voice path does).
+`cb6ff6fd` (the owner's, made with another tool) fixes the findings below; `cf7edfcd` repairs what kept it from
+building (it added `libc` to `decibell-media` without the lock entry, so every `--locked` build and both
+workflows failed; its two gzip tests compared `Error::Terminated`'s Display text; clippy's reversed-range lint
+in its input test). On that head: four `cargo check --locked` configurations, 423 tests of the fifteen touched
+crates, clippy, `tools/win-check.sh` rc 0, 64 of 65 targeted self-tests (`shell-idle` inconclusive: the desktop
+was in use), 24 of 24 release tests.
 
-**Not confirmed:** the "100 % CPU loop in `measure_slice`": the two `inexact += 1` sites can double-count, but
-every path that rebuilds a row recounts (`heights_changed`); settle it with a test. **Suggestions, facts hold,
-gain not measured:** `.people(cx, |_, _| true)` in `dm_rows.rs` and five server-settings tabs; two next-frame
-callbacks per focus change (`root.rs` `refocus_if_undrawn`); the snippet panel colours on the UI thread; the
-16 Hz meter, call timers and voice rows as leaf cached views.
+**Right as written:** the hover bar is drawn whenever `ChatSlots` is registered; a jump keeps its direction in
+`pending_slide_from` and arms the slide only at the landing; `inexact` counts a row once (and is reset when a
+full scan measures nothing); Select's Page keys with no options; `parse_utc` / `parse_float` on non-ASCII;
+`amend` shifts or clears the IME's marked range, reversed UTF-16 ranges are normalised; D3D11VA asks
+`cx.admit` and flushes, as the Linux decoders do; a fence timeout waits for the device to idle before anything
+is destroyed (it reports the device lost, so the hub reopens instead of denying the backend); the picture
+editor releases its textures on release; `breathing_ring` no longer leaks; the gzip reader caps the header
+(64 KiB), empty members and input without output; `fetch_all` is capped at 256 MiB; call and focus timers end
+with their stream; FFmpeg enums are range-checked before the transmute.
+
+**Open after the review (owner to decide / the audit to pick up):**
+- **`decibell-media/src/output.rs` was rewritten**: a named device on Linux now plays through a hand-written
+  `libpulse-simple` thread (dlopen) instead of cpal with `PULSE_SINK`. It has no sample-exact test and nobody
+  has listened to it (CLAUDE.md's audio rule asks for both); the core's voice path still calls `set_var`, so
+  the hazard it was written against remains; without `libpulse-simple.so.0` a chosen device silently becomes
+  the default one; a default-device open no longer clears a `PULSE_SINK` the voice path left. Recommended:
+  put the file back and solve `PULSE_SINK` once, in the core.
+- **Pictures still on GPUI's never-freed default path**: message-row avatars (`list/element.rs`,
+  `list/view.rs`: `use_render_image`), **stream posters** (`Thumbnails::set` makes a new image about every
+  15 s per stream and nothing releases the old one), the profile popout's preview, the account picture, Server
+  Settings' picture. `UserAvatar`, the server bar and Browse go through the new `BoundedImageCache`.
+- **The GIF cap is 64 megapixels**: 256 MiB a canvas, up to three copies per decoder and two decoders per
+  picture. Lower it (16 to 24 MP).
+- Brotli has no cap on input that produces no output (gzip has one now).
+- No self-test reads whether the hover bar is *drawn* (they click by geometry): the bug would pass again.
+- Not confirmed and unchanged in substance: the `measure_slice` loop. The review's suggestions on
+  subscriptions, cached leaf views and focus frames are not done.
 
 ### What to do next, in order
 
