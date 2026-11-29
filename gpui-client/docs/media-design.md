@@ -52,9 +52,10 @@ one of its rows.
 | ADTS (`aac`) | | AAC | yes | yes |
 | AVI | | | no (no demuxer) | no: "This file can't be played" |
 
-10-bit 4:2:0 plays (HEVC Main 10, AV1 Main at 10 bits, VP9 profile 2; §2a). Not played, on purpose: **4:2:2 /
-4:4:4 video** (the client's picture slots are 4:2:0, `video-design.md` §5.2; Chromium plays 4:4:4 in software,
-rare in what people share), AC-3 / E-AC-3 / DTS /
+10-bit 4:2:0 plays (HEVC Main 10, AV1 Main at 10 bits, VP9 profile 2; §2a). **4:2:2 / 4:4:4 video** (H.264 High
+4:2:2 and High 4:4:4 Predictive, HEVC range extensions, VP9 profiles 1 and 3, at 8 to 12 bits) plays in software
+with its chroma brought to 4:2:0 for the slots (§8, quirk #60); RGB, alpha and 16-bit layouts are refused by name
+("Unsupported format (h264, gbrp)"). Not played, on purpose: AC-3 / E-AC-3 / DTS /
 ALAC / Theora / MPEG-4 Part 2 (Chromium does not play them either). A file with a picture we cannot decode is
 refused whole ("Unsupported format (codec)") rather than played as sound.
 
@@ -307,19 +308,32 @@ the pointer over the whole window while the button is held).
   pointer (`media-keys`): the compositor's leave and enter around the switch make them dip, and GPUI's Wayland
   enter re-hovers with a move of its own at the pointer's position.
 - ~~Deleting the only message of an encrypted channel leaves its row drawn~~: fixed in round 1 (`composer-vault`).
-- **The captures** of the cards in seven themes beside Electron pages are not made: a capture renders one
-  headless frame and no picture is decoded there. What a capture screen needs is a `decibell_video::Still`
-  made from a fixture frame uploaded into a slot (the poster and the stage both draw one).
+- **The cards' captures** (2026-11-29): at rest (the video card with its poster, a grid cell, the audio card) they
+  are paired with Electron's `content-attachments-tall` page in seven themes, each card cropped and registered:
+  0.28–1.68 % of pixels past the 2 % fuzz for the video card, 1.66–1.91 % for a grid cell, 1.70–1.84 % for the
+  audio card, all text rasterisation, sub-pixel placement (Chromium's rows sit at fractional y, ours on whole
+  pixels) and, in the light themes, `shadow-raised`'s inset hairline (below). Fixed from them: a grid cell's scrim
+  filled its rounded bottom corners; the sizes and times lacked `tabular-nums`. **Playing** is not captured: a
+  `Still` holds textures on the device its frame was made on, and the headless renderer's device is private to
+  `gpui_wgpu` (`WgpuContext::new_headless`, never published as `shared_context()`), so a still made in a capture
+  draws nothing there. It needs a GPUI patch (the headless context made the shared one), then a fixture hook that
+  shows a playing card with a `Still` for its picture.
+- **Inset shadows sit under the border** (seen in these pairs; every bordered element with an inset shadow): GPUI
+  cuts inset shadows from the border box (`style.rs` paints them with the element's bounds), CSS from the padding
+  box, so the light themes' `shadow-raised` hairline (`inset 0 0 0 1px`) lands under a 1 px border instead of
+  inside it (the border pixel darker, the one inside it lighter).
 - **10-bit on NVDEC, VA-API and D3D11VA**: refused at open, software decodes instead (Vulkan Video is the first
   choice on all three Linux vendors, so this is the fallback's fallback; on Windows it means 10-bit is software
   until P010 slots are written in `windows/slots.rs`).
 - **HDR**: the conversion is an approximation (§2a) nobody has looked at; mastering metadata is not read; no
   HDR output.
 - **A device at another sample rate** costs a seek when the output device changes mid-file (§3).
-- **4:2:2 / 4:4:4** video is refused ("Unsupported format (codec, not 4:2:0)"); Chromium plays it in software,
-  at full chroma. Two ways, a choice to make: chroma downsampled to 4:2:0 in the software decoder before the
-  slots (small, but it drops the colour resolution Chromium keeps: against the quality-first rule), or 4:4:4 /
-  4:2:2 slots and shaders on every GPU path (design work). Neither is built.
+- **4:2:2 / 4:4:4** video plays in software with its chroma brought to 4:2:0 (decided 2026-11-29; quirk #60): the
+  demuxer marks the track (`VideoTrack::wide_chroma`), the hub gives every hardware decoder up for that file only
+  (their slots are 4:2:0) and the software decoder hands the luma over as decoded and scales each chroma plane alone
+  with swscale (grey, bicubic, exact rounding) into buffers kept between pictures (`decode::ChromaDown`: 1.03 ms a
+  1080p 4:4:4 picture). Chromium keeps full chroma; that would take 4:4:4 / 4:2:2 slots and shaders on every GPU
+  path (design work, not planned). Tests: `media-wide-chroma`, the media matrix, the hub's and `decode`'s units.
 - ~~Uploads from this client record no size, duration or poster for a video~~: fixed in round 1 (`media_probe`,
   `composer-attach-media`).
 - **The shared FFmpeg prefix** has no VP9 hwaccels until it is rebuilt from `tools/build-ffmpeg.sh` (the stamp

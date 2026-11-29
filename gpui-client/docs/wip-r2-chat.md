@@ -1,27 +1,48 @@
-# Text chat, round 2 (`wip/r2-chat`, `wip/r2-chat-b`): what is left
+# Text chat, round 2 (`wip/r2-chat`, `wip/r2-chat-b`, `wip/r2-chat-c`): what is left
 
-Slices A (rows 5.4, 6.1–6.5, 6.15) and B (6.6–6.12, 6.16, the image viewer's captures) are done as far as one
-Linux machine with the local stack can take them; `PARITY.md` has each row's tests and results. What is left:
+Slices A (rows 5.4, 6.1–6.5, 6.15), B (6.6–6.12, 6.16, the image viewer's captures) and C (6.7's 4:2:2 / 4:4:4
+video and the cards' captures; 6.12's reconnect) are done as far as one Linux machine with the local stack can take
+them; `PARITY.md` has each row's tests and results. What is left:
 
-## Open work (a session here can do it)
+## Open work (a session here can do it, after a decision)
 
-- **6.7, 4:2:2 / 4:4:4 video** is refused at the demuxer ("Unsupported format (codec, not 4:2:0)"); Chromium
-  plays it in software at full chroma. A choice first (`docs/media-design.md` §8): chroma downsampled to 4:2:0 in
-  the software decoder (small; drops colour resolution Chromium keeps), or 4:4:4 / 4:2:2 slots and shaders on
-  every GPU path. Then a test clip (`ffmpeg -f lavfi -i testsrc … -pix_fmt yuv444p`, the system has ffmpeg) and a
-  `media-*` test.
-- **6.7, the cards' captures** in seven themes beside Electron pages: a capture renders one headless frame and
-  decodes no picture, so a screen needs a `decibell_video::Still` filled from a fixture frame (the poster and the
-  stage both draw one), and an Electron twin page showing the same frame.
-- **`tabular-nums`**: Electron sets it in 56 places; the text engine can now make a tabular face
-  (`Engine::tabular`, used by the image viewer's header, size, counter and zoom). The other places (message times,
-  member counts, transfer sizes, the call timer…) are other rows' to check against their captures.
-- **Capture pairs** (how the viewer's were made, for the next screens): `tools/electron-captures/run.sh --pages
-  image-viewer,image-viewer-zoomed`, `decibell-capture --screen image-viewer --all-themes`, `pairs.mjs`. A
-  worktree needs `electron-client/node_modules` and `src/components/emoji/twemoji-data.json` linked from the main
-  tree, and the content pictures exported first (`cargo run -p decibell-chat-content --features fixtures --bin
-  decibell-content-fixture -- tools/electron-captures/pages/fixtures tools/electron-captures/.work/content-files`),
-  or the Electron pages show "Couldn't load the original" and every theme differs by 15–29 %.
+- **6.7, the playing card's capture** needs a GPUI patch: a `decibell_video::Still` holds textures on the device its
+  frame was made on, and the headless renderer's device is private to `gpui_wgpu` (`WgpuContext::new_headless`
+  never publishes it as `shared_context()`), so a still made in a capture draws nothing there. With the patch (the
+  headless context made the shared one, test-support only), a fixture hook in `playback.rs` can show a playing card
+  with a `Still` for its picture, paired with Electron's card after a press on play.
+- **Inset shadows under the border** (every bordered element with one, light themes): GPUI paints inset shadows
+  from the border box, CSS from the padding box, so `shadow-raised`'s `inset 0 0 0 1px` hairline lands under a 1 px
+  border (`docs/media-design.md` §8). A GPUI patch (`paint_inset_shadows` inside the border widths) or a
+  `decibell-ui` helper that widens an inset layer by the element's border; either touches every such element's
+  captures.
+- **`tabular-nums`**: Electron sets it in 56 places; the text engine makes a tabular face (`Engine::tabular`, used
+  by the image viewer and now the media cards' sizes and times). The other places (message times, member counts,
+  transfer sizes, the call timer…) are other rows' to check against their captures.
+- **Capture pairs** (how the viewer's and the cards' were made, for the next screens): `tools/electron-captures/run.sh
+  --pages image-viewer,image-viewer-zoomed` (or `content-attachments,content-attachments-tall`),
+  `decibell-capture --screen image-viewer --all-themes` (the tall attachments page with `--size 1280x3400`, renamed
+  `content-attachments-tall-<theme>.png`), `pairs.mjs`. A worktree needs `electron-client/node_modules` and
+  `src/components/emoji/twemoji-data.json` linked from the main tree, and the content pictures exported first
+  (`cargo run -p decibell-chat-content --features fixtures --bin decibell-content-fixture -- tools/electron-captures/pages/fixtures
+  tools/electron-captures/.work/content-files`), or the Electron pages show "Couldn't load the original" and every
+  theme differs by 15–29 %.
+
+## Learned in slice C
+
+- **An unanswered question is not an answer**: a history request is abandoned (answered with nothing) when its
+  connection authenticates again, so "no reply" after a drop says nothing about what the server holds. The echo
+  watchdogs ask again when the connection dropped or re-authenticated meanwhile (the resync epoch moved).
+- **Pairing one element inside a long page**: Chromium places rows at fractional y (a card's bar started at
+  2164.56), the GPUI list on whole pixels, so crop each element and search a few pixels of offset before counting
+  (`~/.cache/decibell-dev/scratch/r2-chat/cards/regions.py` did it); `_content.tsx` now reports the media cards'
+  boxes and line heights (`cards` in the page's JSON).
+- **A player reports only "This video can't be decoded on this device"**: why the hub gave a decoder up is in the
+  stream's stats (`fallback_reason`) and events, which the player does not expose; check reasons in the hub's units
+  (`Scripted` backend), not through a player.
+- **Perf runs on a new clip**: `tools/perf/media-clips.sh` makes it (synthetic, in `~/.cache/decibell-dev/perf-media`);
+  `GPUI_BIN=<target-nolto>/release/decibell TMPDIR=<scratch> tools/perf/scenarios.sh <client> media-play-<clip>` under
+  the self-test lock and a `heavy.sh` slot. The owner's Discord at 130–145 % of a core was the machine's load.
 
 ## Learned in slice B
 
