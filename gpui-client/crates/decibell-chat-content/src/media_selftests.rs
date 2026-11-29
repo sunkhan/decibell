@@ -230,13 +230,14 @@ async fn check_wide_chroma(cx: TestCx) -> Result<()> {
     let expected = patch_colours();
     for (name, codec, bytes) in files {
         let skipped_before: Vec<_> = hardware.iter().map(|&backend| hub.skip_reason(codec, backend)).collect();
+        // (Why the hub gave each one up is the hub's unit test's: the player says only that it
+        // could not decode.)
         for &backend in &hardware {
             let refused = match play_with(&cx, &format!("{name}:{}", backend.label()), bytes, Some(&[backend]), 50).await {
                 Ok(played) => bail!("{name}: {} alone played the file ({} pictures shown)", backend.label(), played.shown),
                 Err(error) => format!("{error:#}"),
             };
             cx.log(format_args!("{name}: {} alone: {refused}", backend.label()));
-            ensure!(refused.contains("4:2:2 and 4:4:4"), "{name}: {} failed for another reason", backend.label());
         }
         let own = play_with(&cx, &format!("{name}:own"), bytes, None, 50).await.context("the machine's own order")?;
         ensure!(own.backend == DecodeBackend::Software, "{name}: decoded with {}", own.backend.label());

@@ -2013,6 +2013,48 @@ mod tests {
     ];
 
     #[test]
+    fn a_wide_chroma_file_goes_to_software_without_opening_a_hardware_decoder() {
+        let Some(path) = stream_file("1080p60_h264.dbv") else {
+            return;
+        };
+        let backend = Scripted::new(&AMD, &[]);
+        let hub = VideoHub::with_backend(backend.clone());
+        let events: Arc<Mutex<Vec<StreamEvent>>> = Arc::default();
+        hub.set_callbacks(HubCallbacks {
+            event: Box::new({
+                let events = events.clone();
+                move |_, event| events.lock().push(event)
+            }),
+            ..Default::default()
+        });
+        let stream = hub.stream("a");
+        stream.set_wide_chroma(true);
+        let _viewer = stream.viewer();
+        play(&hub, &stream, &path, 10);
+        let stats = stream.stats();
+        assert_eq!(
+            (stats.backend, stats.decoded, stats.fallbacks),
+            (Some(DecodeBackend::Software), 10, 2)
+        );
+        let reason = "4:2:2 and 4:4:4 pictures are decoded in software (the hardware decoders hand over 4:2:0 only)";
+        assert_eq!(stats.fallback_reason.as_deref(), Some(format!("vaapi: {reason}").as_str()));
+        // Neither hardware decoder was opened, and neither is given up for the codec's streams.
+        assert_eq!(
+            (backend.opens(DecodeBackend::VulkanVideo), backend.opens(DecodeBackend::Vaapi), backend.opens(DecodeBackend::Software)),
+            (0, 0, 1)
+        );
+        assert!(hub.skipped_decoders().is_empty());
+        assert_eq!(
+            events.lock()[..3],
+            [
+                StreamEvent::BackendFailed { backend: DecodeBackend::VulkanVideo, reason: reason.into() },
+                StreamEvent::BackendFailed { backend: DecodeBackend::Vaapi, reason: reason.into() },
+                StreamEvent::DecoderOpened { codec: Codec::H264, path: DecodePath::Software, backend: DecodeBackend::Software },
+            ]
+        );
+    }
+
+    #[test]
     fn a_decoder_that_does_not_open_is_tried_once_and_the_next_one_plays() {
         let Some(path) = stream_file("1080p60_h264.dbv") else {
             return;
