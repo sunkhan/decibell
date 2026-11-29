@@ -1811,7 +1811,8 @@ async fn settings_leave_shake(cx: TestCx) -> Result<()> {
             })
         };
         let corner = test.update(|w, cx| decibell_ui::visible_window_bounds(w, cx).origin)?;
-        let ways: [(&str, Box<dyn Fn(&TestCx) -> Result<()>>); 4] = [
+        type Way = Box<dyn Fn(&TestCx) -> Result<()>>;
+        let ways: [(&str, Way); 4] = [
             ("Esc", Box::new(|t: &TestCx| t.keystroke("escape").map(|_| ()))),
             ("a press on the backdrop", Box::new(move |t: &TestCx| t.click(gpui::point(corner.x + px(6.), corner.y + px(6.))))),
             ("the ✕", Box::new(|t: &TestCx| t.click(decibell_harness::probes::bounds("settings-pane-close").context("the ✕")?.center()))),

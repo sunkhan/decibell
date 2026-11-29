@@ -1409,7 +1409,6 @@ async fn check_window_state(cx: TestCx) -> Result<()> {
         #[cfg(target_os = "linux")]
         "min" => {
             use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-            use x11rb::connection::Connection as _;
             use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
             let id = cx.update(|window, _| match window.window_handle().map(|h| h.as_raw()) {
                 Ok(RawWindowHandle::Xcb(h)) => Some(h.window.get()),
