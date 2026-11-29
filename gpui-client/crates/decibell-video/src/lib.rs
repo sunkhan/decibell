@@ -105,7 +105,7 @@ pub(crate) mod surface {
 pub use codec::{Codec, CodecSupport, DecodeBackend, DecodePath, SkippedBackend};
 #[cfg(feature = "core")]
 pub use core_glue::{POOL_BUFFER_BYTES, POOL_BUFFERS, POOLED_STREAMS, enable_frame_pool};
-pub use decode::{LumaRow, barcode};
+pub use decode::{LumaRow, barcode, wide_chroma_depth};
 pub use hub::{
     EncodedFrame, EventCallback, Fault, HubCallbacks, InterestCallback, KeyframeCallback,
     STALLED_AFTER, Stream, StreamEvent, VideoHub, Viewer, shutdown,

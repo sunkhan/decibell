@@ -40,3 +40,15 @@ pub(crate) fn codec_name(id: ff::AVCodecID) -> String {
             .into_owned()
     }
 }
+
+/// FFmpeg's name of a pixel format ("gbrp", "yuva420p"); "unknown" for one it does not name.
+pub(crate) fn pixel_format_name(format: std::ffi::c_int) -> String {
+    if format < 0 || format >= ff::AVPixelFormat::AV_PIX_FMT_NB as std::ffi::c_int {
+        return "unknown".into();
+    }
+    // Safety: a value inside the enum's range; the name is static or null.
+    unsafe {
+        let name = ff::av_get_pix_fmt_name(std::mem::transmute::<std::ffi::c_int, ff::AVPixelFormat>(format));
+        if name.is_null() { "unknown".into() } else { CStr::from_ptr(name).to_string_lossy().into_owned() }
+    }
+}

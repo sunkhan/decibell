@@ -145,6 +145,8 @@ pub(crate) struct StreamTarget {
     reorder: AtomicBool,
     /// A file whose pictures are 10 / 12-bit (`Stream::set_deep`).
     deep: AtomicBool,
+    /// A file whose pictures are 4:2:2 / 4:4:4 (`Stream::set_wide_chroma`).
+    wide_chroma: AtomicBool,
 }
 
 impl StreamTarget {
@@ -156,6 +158,7 @@ impl StreamTarget {
             counters: Arc::new(Counters::new()),
             reorder: AtomicBool::new(false),
             deep: AtomicBool::new(false),
+            wide_chroma: AtomicBool::new(false),
         }
     }
 
@@ -167,6 +170,11 @@ impl StreamTarget {
     /// Whether the stream's pictures are deeper than 8 bits (a file; said by its demuxer).
     pub(crate) fn deep(&self) -> bool {
         self.deep.load(RELAXED)
+    }
+
+    /// Whether the stream's pictures have more chroma than 4:2:0 (a file; said by its demuxer).
+    pub(crate) fn wide_chroma(&self) -> bool {
+        self.wide_chroma.load(RELAXED)
     }
 
     pub(crate) fn set_reorder(&self, reorder: bool) {
@@ -471,6 +479,7 @@ impl VideoHub {
                     counters,
                     reorder: AtomicBool::new(false),
                     deep: AtomicBool::new(false),
+                    wide_chroma: AtomicBool::new(false),
                 };
                 Arc::new(StreamShared {
                     key: key.into(),
@@ -1131,6 +1140,15 @@ fn open_decoder(
             // A codec only files use: software, without a word about the hardware decoders.
             continue;
         }
+        if backend.path() == DecodePath::Hardware && stream.target.wide_chroma() {
+            // A 4:2:2 / 4:4:4 file: every hardware path hands pictures over in 4:2:0 slots, and
+            // the software decoder brings the chroma to 4:2:0 itself (`decode::ChromaDown`).
+            // Given up for this file only: the decoder may well take the codec's 4:2:0 streams.
+            let reason = "4:2:2 and 4:4:4 pictures are decoded in software (the hardware decoders hand over 4:2:0 only)";
+            gave_up(hub, stream, decoding, backend, reason.into());
+            last_reason = Some(format!("{}: {reason}", backend.label()));
+            continue;
+        }
         if let Some(reason) = hub.selector.skipped(codec, backend) {
             last_reason = Some(format!("{}: {reason}", backend.label()));
             continue;
@@ -1369,6 +1387,12 @@ impl Stream {
     /// given up for this stream only: it may well decode the codec's 8-bit streams.
     pub fn set_deep(&self, deep: bool) {
         self.shared.target.deep.store(deep, RELAXED);
+    }
+
+    /// Says that the stream's pictures are 4:2:2 or 4:4:4 (a file; before its first packet):
+    /// only the software decoder is used, which brings the chroma to 4:2:0 for the slots.
+    pub fn set_wide_chroma(&self, wide: bool) {
+        self.shared.target.wide_chroma.store(wide, RELAXED);
     }
 
     pub fn orientation(&self) -> crate::Orientation {

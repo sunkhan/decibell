@@ -8,7 +8,7 @@ use decibell_video::{Codec, Orientation, PADDING, Packet, PacketBytes};
 use ffmpeg_sys_next as ff;
 use parking_lot::Mutex;
 
-use crate::ffi::{av_error, codec_name, from_micros, to_micros};
+use crate::ffi::{av_error, codec_name, from_micros, pixel_format_name, to_micros};
 use crate::source::{Avio, Source};
 
 /// Why a file cannot be played, as the card says it.
@@ -43,6 +43,8 @@ pub struct VideoTrack {
     pub orientation: Orientation,
     /// The pictures are 10 or 12-bit.
     pub deep: bool,
+    /// The pictures are 4:2:2 or 4:4:4 (the software decoder brings them to 4:2:0).
+    pub wide_chroma: bool,
     /// Frames per second as the container says (0.0: unknown).
     pub frame_rate: f64,
     /// The codec's configuration record (avcC, hvcC, av1C), if the container has one.
@@ -238,17 +240,22 @@ impl Demuxer {
                     // not, and neither do the GPUs; FFmpeg's decoder gives it to us all the same).
                     let format = (*parameters).format;
                     let is = |wanted: ff::AVPixelFormat| format == wanted as c_int;
+                    // 4:2:2 and 4:4:4 at those depths: software only, its chroma brought to
+                    // 4:2:0 for the slots (docs/media-design.md §2a, quirk #60).
+                    let wide = decibell_video::wide_chroma_depth(format);
                     let deep = is(ff::AVPixelFormat::AV_PIX_FMT_YUV420P10LE)
                         || is(ff::AVPixelFormat::AV_PIX_FMT_YUV420P12LE)
-                        || is(ff::AVPixelFormat::AV_PIX_FMT_P010LE);
+                        || is(ff::AVPixelFormat::AV_PIX_FMT_P010LE)
+                        || wide.is_some_and(|depth| depth > 8);
                     let playable = deep
+                        || wide.is_some()
                         || is(ff::AVPixelFormat::AV_PIX_FMT_YUV420P)
                         || is(ff::AVPixelFormat::AV_PIX_FMT_YUVJ420P)
                         || is(ff::AVPixelFormat::AV_PIX_FMT_NV12)
                         || is(ff::AVPixelFormat::AV_PIX_FMT_NONE);
                     if !playable {
-                        // 4:2:2 and 4:4:4: the client's slots are 4:2:0 (docs/video-design.md §5.2).
-                        unsupported.get_or_insert_with(|| format!("{}, not 4:2:0", codec_name(id)));
+                        // RGB (H.264 / VP9 4:4:4 in GBR), alpha, 4:1:1, 16-bit and the like.
+                        unsupported.get_or_insert_with(|| format!("{}, {}", codec_name(id), pixel_format_name(format)));
                         continue;
                     }
                     let rate = if (*stream).avg_frame_rate.den != 0 && (*stream).avg_frame_rate.num != 0 {
@@ -276,6 +283,7 @@ impl Demuxer {
                         height,
                         orientation,
                         deep,
+                        wide_chroma: wide.is_some(),
                         frame_rate: if rate.den != 0 { rate.num as f64 / rate.den as f64 } else { 0.0 },
                         description: extradata,
                         index: index as c_int,

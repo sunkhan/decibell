@@ -34,6 +34,11 @@ pub fn selftests() -> Vec<SelfTest> {
             run: |cx| Box::pin(check_output_device(cx)),
         },
         SelfTest {
+            name: "media-wide-chroma",
+            about: "4:2:2 and 4:4:4 files (H.264 High 4:2:2 at 8 and 10 bits, High 4:4:4 Predictive, VP9 profile 1): each hardware decoder of the order alone refuses the file, by itself the file is decoded in software and played to its end with no hardware decoder given up for the codec, and the drawn colour patches match their BT.601 values (the chroma brought to 4:2:0)",
+            run: |cx| Box::pin(check_wide_chroma(cx)),
+        },
+        SelfTest {
             name: "media-vp9-hw",
             about: "a VP9 file on each hardware decoder of this machine's order: the lazy probe, the first picture against software pixel for pixel, the file played to its end; then the order as it is (which decoder a VP9 file gets)",
             run: |cx| Box::pin(check_vp9_hw(cx)),
@@ -196,6 +201,79 @@ async fn check_vp9_hw(cx: TestCx) -> Result<()> {
     Ok(())
 }
 
+/// The colour patches of the chroma files (`tests/assets/make.py`, `PATCHES`): R'G'B' as the
+/// file stores it (BT.601, limited range, the codes rounded as make.py rounds them), 0..255.
+fn patch_colours() -> Vec<[f64; 3]> {
+    const PATCHES: [[f64; 3]; 4] = [[0.8, 0.15, 0.15], [0.15, 0.7, 0.2], [0.2, 0.25, 0.85], [0.85, 0.75, 0.15]];
+    PATCHES
+        .iter()
+        .map(|&[r, g, b]| {
+            let y = (16. + 219. * (0.299 * r + 0.587 * g + 0.114 * b)).round();
+            let cb = (128. + 224. * (-0.168736 * r - 0.331264 * g + 0.5 * b)).round();
+            let cr = (128. + 224. * (0.5 * r - 0.418688 * g - 0.081312 * b)).round();
+            let (y, cb, cr) = ((y - 16.) / 219., (cb - 128.) / 224., (cr - 128.) / 224.);
+            [y + 1.402 * cr, y - 0.344136 * cb - 0.714136 * cr, y + 1.772 * cb].map(|v| (v * 255.).clamp(0., 255.))
+        })
+        .collect()
+}
+
+async fn check_wide_chroma(cx: TestCx) -> Result<()> {
+    use decibell_video::{Codec, DecodeBackend, DecodePath};
+    let hub = cx.app().update(VideoHub::global);
+    let hardware: Vec<DecodeBackend> = hub.decoder_order().into_iter().filter(|backend| backend.path() == DecodePath::Hardware).collect();
+    let files: [(&str, Codec, &[u8]); 4] = [
+        ("h264_422.mp4", Codec::H264, include_bytes!("../../decibell-media/tests/assets/h264_422.mp4")),
+        ("h264_422_10.mp4", Codec::H264, include_bytes!("../../decibell-media/tests/assets/h264_422_10.mp4")),
+        ("h264_444.mp4", Codec::H264, include_bytes!("../../decibell-media/tests/assets/h264_444.mp4")),
+        ("vp9_p1.webm", Codec::Vp9, include_bytes!("../../decibell-media/tests/assets/vp9_p1.webm")),
+    ];
+    let expected = patch_colours();
+    for (name, codec, bytes) in files {
+        let skipped_before: Vec<_> = hardware.iter().map(|&backend| hub.skip_reason(codec, backend)).collect();
+        for &backend in &hardware {
+            let refused = match play_with(&cx, &format!("{name}:{}", backend.label()), bytes, Some(&[backend]), 50).await {
+                Ok(played) => bail!("{name}: {} alone played the file ({} pictures shown)", backend.label(), played.shown),
+                Err(error) => format!("{error:#}"),
+            };
+            cx.log(format_args!("{name}: {} alone: {refused}", backend.label()));
+            ensure!(refused.contains("4:2:2 and 4:4:4"), "{name}: {} failed for another reason", backend.label());
+        }
+        let own = play_with(&cx, &format!("{name}:own"), bytes, None, 50).await.context("the machine's own order")?;
+        ensure!(own.backend == DecodeBackend::Software, "{name}: decoded with {}", own.backend.label());
+        for (&backend, before) in hardware.iter().zip(skipped_before) {
+            ensure!(
+                hub.skip_reason(codec, backend) == before,
+                "{name}: {} was given up for every {} stream: {:?}",
+                backend.label(),
+                codec.label(),
+                hub.skip_reason(codec, backend)
+            );
+        }
+        let picture = own.shot.picture().context("no picture")?;
+        let cells = own.shot.luma(picture, 0.5, 0.25);
+        let mut drawn = Vec::new();
+        for (index, want) in expected.iter().enumerate() {
+            let got = own.shot.mean_rgb(picture, (index as f32 + 0.5) / 4., 0.75);
+            let off = got.iter().zip(want).map(|(got, want)| (got - want).abs()).fold(0., f64::max);
+            drawn.push(format!("[{:.0} {:.0} {:.0}] for [{:.0} {:.0} {:.0}]", got[0], got[1], got[2], want[0], want[1], want[2]));
+            ensure!(off <= 6., "{name}: patch {index} is drawn [{:.1} {:.1} {:.1}], expected [{:.1} {:.1} {:.1}]", got[0], got[1], got[2], want[0], want[1], want[2]);
+        }
+        cx.log(format_args!(
+            "{name}: software, {} pictures shown, {} late, first picture after {:.0} ms; patches {}; the barcode's black cells at {cells:.1}",
+            own.shown,
+            own.late,
+            own.first_picture.as_secs_f64() * 1e3,
+            drawn.join(", ")
+        ));
+        ensure!(cells < 12., "{name}: black is drawn at {cells:.1}");
+    }
+    cx.log(format_args!(
+        "hardware decoders of this machine's order: {}",
+        if hardware.is_empty() { "none".into() } else { hardware.iter().map(|backend| backend.label()).collect::<Vec<_>>().join(", ") }
+    ));
+    Ok(())
+}
+
 /// What is behind the picture: a colour no test picture has.
 const BACKDROP: u32 = 0xff00ff;
 
@@ -253,6 +331,22 @@ impl Shot {
             }
         }
         (left <= right && top <= bottom).then(|| (left, top, right - left + 1, bottom - top + 1))
+    }
+
+    /// The mean R, G and B (0..255) of a small square around a point given as fractions of
+    /// `picture`.
+    pub fn mean_rgb(&self, picture: (u32, u32, u32, u32), fx: f32, fy: f32) -> [f64; 3] {
+        let (cx, cy) = (picture.0 as f32 + picture.2 as f32 * fx, picture.1 as f32 + picture.3 as f32 * fy);
+        let mut sum = [0f64; 3];
+        for dy in -2i32..=2 {
+            for dx in -2i32..=2 {
+                let rgb = self.rgb((cx as i32 + dx).max(0) as u32, (cy as i32 + dy).max(0) as u32);
+                for (sum, value) in sum.iter_mut().zip(rgb) {
+                    *sum += value as f64;
+                }
+            }
+        }
+        sum.map(|sum| sum / 25.)
     }
 
     /// The mean luma (0..255) of a small square around a point given as fractions of `picture`.

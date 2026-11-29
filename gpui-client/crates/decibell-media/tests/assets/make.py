@@ -32,6 +32,37 @@ def frames(count, w=W, h=H, mark=False):
     return bytes(out)
 
 
+# The colour patches of the chroma files (R'G'B', 0..1): a red, a green, a blue and a yellow, none
+# at a gamut edge (so nothing clips on the way back).
+PATCHES = [(0.8, 0.15, 0.15), (0.15, 0.7, 0.2), (0.2, 0.25, 0.85), (0.85, 0.75, 0.15)]
+
+
+def ycbcr(rgb):
+    """BT.601, limited range (8-bit codes)."""
+    r, g, b = rgb
+    y = 16 + 219 * (0.299 * r + 0.587 * g + 0.114 * b)
+    cb = 128 + 224 * (-0.168736 * r - 0.331264 * g + 0.5 * b)
+    cr = 128 + 224 * (0.5 * r - 0.418688 * g - 0.081312 * b)
+    return [int(round(v)) for v in (y, cb, cr)]
+
+
+def frames444(count, w, h):
+    """4:4:4 pictures: the barcode over grey in the top half, the four PATCHES side by side in the
+    bottom half (each a quarter of the width; edges on even columns, so 4:2:2 keeps them)."""
+    out = bytearray()
+    for n in range(count):
+        planes = [np.full((h, w), v, np.uint8) for v in (96, 128, 128)]
+        for cell in range(16):
+            bit = (n >> (15 - cell)) & 1
+            planes[0][: h // 2, cell * w // 16 : (cell + 1) * w // 16] = 235 if bit else 16
+        for i, rgb in enumerate(PATCHES):
+            for plane, v in zip(planes, ycbcr(rgb)):
+                plane[h // 2 :, i * w // 4 : (i + 1) * w // 4] = v
+        for plane in planes:
+            out += plane.tobytes()
+    return bytes(out)
+
+
 def marked(y, w, h):
     """Corner marks for the rotation test: the stored picture's bottom-left 16 x 16 is white,
     its bottom-right 16 x 16 black (the barcode is the top half)."""
@@ -58,15 +89,17 @@ def run(*args):
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args], check=True)
 
 
-def make(seconds, name, vargs, aargs, fps=FPS, w=W, h=H, extra=(), mark=False, rotation=None):
+def make(seconds, name, vargs, aargs, fps=FPS, w=W, h=H, extra=(), mark=False, rotation=None, colour=False):
     with tempfile.TemporaryDirectory() as tmp:
         ins = []
         if vargs is not None:
             raw = os.path.join(tmp, "v.yuv")
-            open(raw, "wb").write(frames(int(seconds * fps), w, h, mark))
+            count = int(seconds * fps)
+            open(raw, "wb").write(frames444(count, w, h) if colour else frames(count, w, h, mark))
             # The track's display matrix (what a phone writes for a portrait recording).
             turn = ["-noautorotate", "-display_rotation", str(rotation)] if rotation is not None else []
-            ins += ["-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", f"{w}x{h}", "-r", str(fps), *turn, "-i", raw]
+            source = "yuv444p" if colour else "yuv420p"
+            ins += ["-f", "rawvideo", "-pix_fmt", source, "-s", f"{w}x{h}", "-r", str(fps), *turn, "-i", raw]
         if aargs is not None:
             pcm = os.path.join(tmp, "a.pcm")
             open(pcm, "wb").write(clicks(seconds))
@@ -129,6 +162,21 @@ if __name__ == "__main__":
                     "-tag:v", "hvc1"] + TEN
         make(S, "hevc10_pq.mp4", hdr("smpte2084"), None, w=320, h=240, extra=FAST)
         make(S, "hevc10_hlg.mp4", hdr("arib-std-b67"), None, w=320, h=240, extra=FAST)
+    # More chroma than 4:2:0 (H.264 High 4:2:2 at 8 and 10 bits, High 4:4:4 Predictive, VP9
+    # profile 1): played in software, the chroma brought to 4:2:0 (media-wide-chroma). Colour
+    # patches, BT.601 said in the bitstream and the container.
+    if only("chroma"):
+        BT601 = ["-colorspace", "smpte170m", "-color_primaries", "smpte170m", "-color_trc", "smpte170m"]
+        X264C = ["-c:v", "libx264", "-preset", "veryslow", "-crf", "16", "-g", "25", "-bf", "2"] + BT601
+        make(S, "h264_422.mp4", X264C + ["-pix_fmt", "yuv422p", "-profile:v", "high422"], None, w=320, h=240,
+             extra=FAST, colour=True)
+        make(S, "h264_422_10.mp4", X264C + ["-pix_fmt", "yuv422p10le", "-profile:v", "high422"], None, w=320,
+             h=240, extra=FAST, colour=True)
+        make(S, "h264_444.mp4", X264C + ["-pix_fmt", "yuv444p", "-profile:v", "high444"], None, w=320, h=240,
+             extra=FAST, colour=True)
+        make(S, "vp9_p1.webm", ["-c:v", "libvpx-vp9", "-crf", "20", "-b:v", "0", "-g", "25", "-deadline", "good",
+                                "-cpu-used", "2", "-pix_fmt", "yuv444p", "-profile:v", "1"] + BT601, None, w=320,
+             h=240, colour=True)
     if only("matrix"):
         # Audio.
         make(S, "cbr.mp3", None, ["-c:a", "libmp3lame", "-b:a", "32k"])

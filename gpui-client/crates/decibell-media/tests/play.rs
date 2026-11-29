@@ -49,6 +49,11 @@ fn every_file_of_the_matrix_plays_to_its_end() {
         ("vp9_p2.webm", Some(Codec::Vp9), false),
         ("hevc10_pq.mp4", Some(Codec::Hevc), false),
         ("hevc10_hlg.mp4", Some(Codec::Hevc), false),
+        // More chroma than 4:2:0 (320 x 240): software, the chroma brought to 4:2:0.
+        ("h264_422.mp4", Some(Codec::H264), false),
+        ("h264_422_10.mp4", Some(Codec::H264), false),
+        ("h264_444.mp4", Some(Codec::H264), false),
+        ("vp9_p1.webm", Some(Codec::Vp9), false),
         ("cbr.mp3", None, true),
         ("vbr_noxing.mp3", None, true),
         ("vorbis.ogg", None, true),
@@ -74,7 +79,8 @@ fn every_file_of_the_matrix_plays_to_its_end() {
                 assert_eq!(status.video.map(|video| video.codec), codec, "{name}");
                 assert_eq!(status.has_audio, sound, "{name}");
                 if let Some(video) = status.video {
-                    let size = if name.contains("10") || name.contains("p2") || name.contains("hw") { (320, 240) } else { (128, 72) };
+                    let size = ["10", "p2", "hw", "422", "444", "p1"].iter().any(|tag| name.contains(tag));
+                    let size = if size { (320, 240) } else { (128, 72) };
                     assert_eq!((video.width, video.height), size, "{name}");
                 }
                 assert!((1_600_000..=2_200_000).contains(&status.duration), "{name}: duration {}", status.duration);

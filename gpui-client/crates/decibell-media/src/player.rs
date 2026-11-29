@@ -671,6 +671,7 @@ impl Control {
             // Before the first packet: the first picture is drawn the right way up.
             stream.set_orientation(video.orientation);
             stream.set_deep(video.deep);
+            stream.set_wide_chroma(video.wide_chroma);
         }
         let (duration, target) = {
             let mut state = inner.state.lock();

@@ -696,6 +696,170 @@ impl Narrow {
     }
 }
 
+/// A planar YUV layout with more chroma than 4:2:0: 4:2:2, 4:4:0 or 4:4:4 (H.264 High 4:2:2 /
+/// High 4:4:4 Predictive, HEVC range extensions, VP9 profiles 1 and 3, AV1 High / Professional),
+/// at 8, 10 or 12 bits in the low bits of little-endian samples, without alpha. Only files have
+/// them, and only the software decoder takes them: it brings the chroma to 4:2:0 for the slots
+/// ([`ChromaDown`]; quirk #60).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WideChroma {
+    /// log2 of the chroma's horizontal and vertical subsampling (0 or 1; never both 1).
+    pub shift_w: u8,
+    pub shift_h: u8,
+    /// Bits per sample: 8, 10 or 12.
+    pub depth: u8,
+    /// A `yuvj` format: full range whatever the frame says.
+    pub jpeg: bool,
+}
+
+pub(crate) fn wide_chroma(format: c_int) -> Option<WideChroma> {
+    if format < 0 || format >= ff::AVPixelFormat::AV_PIX_FMT_NB as c_int {
+        return None;
+    }
+    // Safety: a value inside the enum's range; the descriptor is FFmpeg's static table entry.
+    let descriptor = unsafe { ff::av_pix_fmt_desc_get(std::mem::transmute::<c_int, ff::AVPixelFormat>(format)).as_ref()? };
+    let refused = ff::AV_PIX_FMT_FLAG_BE
+        | ff::AV_PIX_FMT_FLAG_PAL
+        | ff::AV_PIX_FMT_FLAG_BITSTREAM
+        | ff::AV_PIX_FMT_FLAG_HWACCEL
+        | ff::AV_PIX_FMT_FLAG_RGB
+        | ff::AV_PIX_FMT_FLAG_ALPHA
+        | ff::AV_PIX_FMT_FLAG_BAYER
+        | ff::AV_PIX_FMT_FLAG_FLOAT
+        | ff::AV_PIX_FMT_FLAG_XYZ;
+    if descriptor.nb_components != 3
+        || descriptor.flags & ff::AV_PIX_FMT_FLAG_PLANAR as u64 == 0
+        || descriptor.flags & refused as u64 != 0
+    {
+        return None;
+    }
+    let (shift_w, shift_h) = (descriptor.log2_chroma_w, descriptor.log2_chroma_h);
+    if shift_w > 1 || shift_h > 1 || (shift_w, shift_h) == (1, 1) {
+        return None;
+    }
+    let depth = descriptor.comp[0].depth;
+    let sample = if depth > 8 { 2 } else { 1 };
+    // Three planes of one sample each, the code in the low bits, every component as deep.
+    let separate = descriptor.comp[..3]
+        .iter()
+        .enumerate()
+        .all(|(index, comp)| comp.plane == index as c_int && comp.step == sample && comp.offset == 0 && comp.shift == 0 && comp.depth == depth);
+    if !separate || !matches!(depth, 8 | 10 | 12) {
+        return None;
+    }
+    let jpeg = [ff::AVPixelFormat::AV_PIX_FMT_YUVJ422P, ff::AVPixelFormat::AV_PIX_FMT_YUVJ444P, ff::AVPixelFormat::AV_PIX_FMT_YUVJ440P]
+        .iter()
+        .any(|&jpeg| format == jpeg as c_int);
+    Some(WideChroma { shift_w, shift_h, depth: depth as u8, jpeg })
+}
+
+/// The bits per sample of a 4:2:2 / 4:4:0 / 4:4:4 layout the software decoder plays (`None`:
+/// not one of those). For the demuxer, to accept such a file (`AVCodecParameters::format`).
+pub fn wide_chroma_depth(format: c_int) -> Option<u8> {
+    wide_chroma(format).map(|wide| wide.depth)
+}
+
+// swscale's flags (stable values; an enum since FFmpeg 8, macros before).
+const SWS_BICUBIC: c_int = 0x4;
+const SWS_ACCURATE_RND: c_int = 0x40000;
+
+/// Brings a [`WideChroma`] picture's chroma to 4:2:0: each chroma plane scaled by swscale as a
+/// grey image of its own (bicubic, exact rounding) into a buffer kept between pictures, at the
+/// source's depth. Luma is never touched: the uploader reads it from the decoder's frame as it
+/// does a 4:2:0 picture's. Siting: halving the width puts the chroma between two luma columns
+/// (centred), keeping it leaves 4:2:2's co-sited columns (left); halving the height always puts
+/// it between two rows, as both 4:2:0 conventions have it.
+pub(crate) struct ChromaDown {
+    sws: *mut ff::SwsContext,
+    /// What `sws` was made for: the source format and the chroma's size in and out.
+    made_for: Option<(c_int, (usize, usize), (usize, usize))>,
+    stride: usize,
+    planes: [Vec<u8>; 2],
+}
+
+// Safety: the scaler is used and freed by whichever thread owns the decoder, one at a time.
+unsafe impl Send for ChromaDown {}
+
+impl Default for ChromaDown {
+    fn default() -> Self {
+        Self { sws: std::ptr::null_mut(), made_for: None, stride: 0, planes: [Vec::new(), Vec::new()] }
+    }
+}
+
+impl Drop for ChromaDown {
+    fn drop(&mut self) {
+        // Safety: null or made by `sws_getContext` here.
+        unsafe { ff::sws_freeContext(self.sws) };
+    }
+}
+
+impl ChromaDown {
+    /// The frame's U and V at 4:2:0 (`(width + 1) / 2 × (height + 1) / 2` samples).
+    fn convert(&mut self, info: &FrameInfo, wide: WideChroma) -> DecodeResult<(Plane<'_>, Plane<'_>)> {
+        let (width, height) = (info.width as usize, info.height as usize);
+        let input = (width.div_ceil(1 << wide.shift_w), height.div_ceil(1 << wide.shift_h));
+        let output = (width.div_ceil(2), height.div_ceil(2));
+        let sample = if wide.depth > 8 { 2 } else { 1 };
+        let key = (info.format, input, output);
+        if self.made_for != Some(key) {
+            let grey = match wide.depth {
+                8 => ff::AVPixelFormat::AV_PIX_FMT_GRAY8,
+                10 => ff::AVPixelFormat::AV_PIX_FMT_GRAY10LE,
+                _ => ff::AVPixelFormat::AV_PIX_FMT_GRAY12LE,
+            };
+            // Safety: the old scaler is ours; the sizes are positive (checked by the caller).
+            unsafe {
+                ff::sws_freeContext(self.sws);
+                self.made_for = None;
+                self.sws = ff::sws_getContext(
+                    input.0 as c_int,
+                    input.1 as c_int,
+                    grey,
+                    output.0 as c_int,
+                    output.1 as c_int,
+                    grey,
+                    SWS_BICUBIC | SWS_ACCURATE_RND,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                );
+            }
+            if self.sws.is_null() {
+                return Err(DecodeError::decoder(format!(
+                    "swscale cannot bring {}x{} chroma to {}x{}",
+                    input.0, input.1, output.0, output.1
+                )));
+            }
+            // Rows rounded up for swscale's vector writes, and room past the last one.
+            self.stride = (output.0 * sample).next_multiple_of(64);
+            for plane in &mut self.planes {
+                plane.clear();
+                plane.resize(self.stride * output.1 + 64, 0);
+            }
+            self.made_for = Some(key);
+        }
+        for (index, plane) in self.planes.iter_mut().enumerate() {
+            let source = [info.data[index + 1] as *const u8, std::ptr::null(), std::ptr::null(), std::ptr::null()];
+            let source_stride = [info.linesize[index + 1], 0, 0, 0];
+            let target = [plane.as_mut_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()];
+            let target_stride = [self.stride as c_int, 0, 0, 0];
+            // Safety: a decoded frame's plane holds `linesize × rows` bytes; the buffer holds
+            // `stride × rows` and the padding.
+            let rows = unsafe {
+                ff::sws_scale(self.sws, source.as_ptr(), source_stride.as_ptr(), 0, input.1 as c_int, target.as_ptr(), target_stride.as_ptr())
+            };
+            if rows <= 0 {
+                return Err(DecodeError::decoder(format!("swscale failed on the chroma ({})", av_error(rows))));
+            }
+        }
+        let bytes = self.stride * (output.1 - 1) + output.0 * sample;
+        Ok((
+            Plane { bytes: &self.planes[0][..bytes], stride: self.stride },
+            Plane { bytes: &self.planes[1][..bytes], stride: self.stride },
+        ))
+    }
+}
+
 /// Gets software pictures to where the renderer samples them.
 pub(crate) trait Uploader: Send {
     /// Uploads the picture and makes it the stream's newest. False: no slot was free.
@@ -715,6 +879,8 @@ pub(crate) fn software_threads() -> usize {
 pub(crate) struct SoftwareDecoder {
     decoder: FfDecoder,
     uploader: Box<dyn Uploader>,
+    /// Made at a file's first 4:2:2 / 4:4:4 picture.
+    chroma: Option<ChromaDown>,
 }
 
 impl SoftwareDecoder {
@@ -727,11 +893,15 @@ impl SoftwareDecoder {
         Ok(Self {
             decoder: FfDecoder::open(codec, description, None, software_threads(), reorder)?,
             uploader,
+            chroma: None,
         })
     }
 
     fn hand_over(&mut self, cx: &FrameCx<'_>) -> DecodeResult<bool> {
         let info = self.decoder.frame_info();
+        if let Some(wide) = wide_chroma(info.format) {
+            return self.hand_over_wide(&info, wide, cx);
+        }
         let is = |format: ff::AVPixelFormat| info.format == format as c_int;
         // 8-bit, and the 10 / 12-bit layouts the software decoders give (files only: the
         // streamer sends 8-bit).
@@ -788,6 +958,37 @@ impl SoftwareDecoder {
         };
         cx.counters.set_size(info.width, info.height);
         self.uploader.upload(&picture, cx)
+    }
+
+    /// A 4:2:2 / 4:4:0 / 4:4:4 picture: its luma as decoded, its chroma brought to 4:2:0
+    /// ([`ChromaDown`]), then uploaded as any 4:2:0 picture of its depth.
+    fn hand_over_wide(&mut self, info: &FrameInfo, wide: WideChroma, cx: &FrameCx<'_>) -> DecodeResult<bool> {
+        let (width, height) = (info.width as usize, info.height as usize);
+        if width == 0 || height == 0 || info.linesize.iter().any(|&stride| stride <= 0) {
+            return Err(DecodeError::decoder("the decoder returned an empty picture"));
+        }
+        let sample = if wide.depth > 8 { 2 } else { 1 };
+        let Self { uploader, chroma, .. } = self;
+        let (u, v) = chroma.get_or_insert_with(ChromaDown::default).convert(info, wide)?;
+        let mut color = info.color;
+        color.full_range |= wide.jpeg;
+        color.depth = wide.depth;
+        color.chroma_centered = wide.shift_w == 0;
+        let stride = info.linesize[0] as usize;
+        let picture = SwPicture {
+            width: info.width,
+            height: info.height,
+            color,
+            high_bits: false,
+            // Safety: as `hand_over`'s planes.
+            luma: Plane {
+                bytes: unsafe { std::slice::from_raw_parts(info.data[0], stride * (height - 1) + width * sample) },
+                stride,
+            },
+            chroma: Chroma::Planar(u, v),
+        };
+        cx.counters.set_size(info.width, info.height);
+        uploader.upload(&picture, cx)
     }
 }
 
@@ -860,6 +1061,98 @@ mod tests {
     fn every_codec_has_a_software_decoder() {
         for codec in Codec::ALL {
             assert!(has_software_decoder(codec), "{codec:?}");
+        }
+    }
+
+    #[test]
+    fn wide_chroma_layouts() {
+        use ff::AVPixelFormat::*;
+        let wide = |format: ff::AVPixelFormat| wide_chroma(format as c_int).map(|w| (w.shift_w, w.shift_h, w.depth, w.jpeg));
+        assert_eq!(wide(AV_PIX_FMT_YUV422P), Some((1, 0, 8, false)));
+        assert_eq!(wide(AV_PIX_FMT_YUVJ422P), Some((1, 0, 8, true)));
+        assert_eq!(wide(AV_PIX_FMT_YUV444P), Some((0, 0, 8, false)));
+        assert_eq!(wide(AV_PIX_FMT_YUV440P), Some((0, 1, 8, false)));
+        assert_eq!(wide(AV_PIX_FMT_YUV422P10LE), Some((1, 0, 10, false)));
+        assert_eq!(wide(AV_PIX_FMT_YUV444P12LE), Some((0, 0, 12, false)));
+        // 4:2:0 is the slots' own; RGB, alpha, big-endian, 16-bit, 4:1:1, interleaved and
+        // hardware frames are not converted.
+        for format in [
+            AV_PIX_FMT_YUV420P,
+            AV_PIX_FMT_YUV420P10LE,
+            AV_PIX_FMT_NV12,
+            AV_PIX_FMT_GBRP,
+            AV_PIX_FMT_YUVA444P,
+            AV_PIX_FMT_YUV444P10BE,
+            AV_PIX_FMT_YUV444P16LE,
+            AV_PIX_FMT_YUV411P,
+            AV_PIX_FMT_NV16,
+            AV_PIX_FMT_CUDA,
+        ] {
+            assert_eq!(wide(format), None, "{format:?}");
+        }
+        assert_eq!(wide_chroma(-1), None);
+    }
+
+    /// A frame of `format` whose planes are `planes` (each `stride` bytes a row).
+    fn frame(format: ff::AVPixelFormat, (width, height): (u32, u32), planes: &mut [Vec<u8>; 3], strides: [usize; 3]) -> FrameInfo {
+        FrameInfo {
+            width,
+            height,
+            coded_width: width,
+            coded_height: height,
+            format: format as c_int,
+            sw_format: format as c_int,
+            color: ColorInfo { matrix: Matrix::Bt709, full_range: false, chroma_centered: false, depth: 8, transfer: Transfer::Sdr },
+            data: [planes[0].as_mut_ptr(), planes[1].as_mut_ptr(), planes[2].as_mut_ptr()],
+            linesize: strides.map(|stride| stride as c_int),
+        }
+    }
+
+    #[test]
+    fn chroma_down_halves_what_has_more_than_four_two_zero() {
+        let (width, height) = (64usize, 32usize);
+        // 4:4:4: U is 60 on the left half and 200 on the right, V a flat 90.
+        let mut planes = [
+            vec![0u8; width * height],
+            (0..width * height).map(|i| if i % width < width / 2 { 60 } else { 200 }).collect(),
+            vec![90u8; width * height],
+        ];
+        let info = frame(ff::AVPixelFormat::AV_PIX_FMT_YUV444P, (width as u32, height as u32), &mut planes, [width; 3]);
+        let wide = wide_chroma(info.format).unwrap();
+        let mut down = ChromaDown::default();
+        let (u, v) = down.convert(&info, wide).unwrap();
+        let (half_w, half_h) = (width / 2, height / 2);
+        for y in 0..half_h {
+            let (u, v) = (u.row(y, half_w), v.row(y, half_w));
+            assert!(v.iter().all(|&s| s == 90), "row {y}: {v:?}");
+            // Flat away from the edge (bicubic rings next to it), the edge where it was.
+            assert!(u[..half_w / 2 - 2].iter().all(|&s| s == 60), "row {y}: {u:?}");
+            assert!(u[half_w / 2 + 2..].iter().all(|&s| s == 200), "row {y}: {u:?}");
+            assert!(u[half_w / 2 - 1] < 130 && u[half_w / 2] > 130, "row {y}: {u:?}");
+        }
+
+        // 4:2:2 at 10 bits: the columns are kept, rows halved; a vertical edge in V.
+        let chroma_w = width / 2;
+        let sample = |v: u16| v.to_le_bytes();
+        let mut planes = [
+            vec![0u8; width * 2 * height],
+            (0..chroma_w * height).flat_map(|i| sample(if (i % chroma_w) % 2 == 0 { 100 } else { 900 })).collect(),
+            (0..chroma_w * height).flat_map(|i| sample(if i / chroma_w < height / 2 { 200 } else { 800 })).collect(),
+        ];
+        let info = frame(ff::AVPixelFormat::AV_PIX_FMT_YUV422P10LE, (width as u32, height as u32), &mut planes, [width * 2, chroma_w * 2, chroma_w * 2]);
+        let wide = wide_chroma(info.format).unwrap();
+        let (u, v) = down.convert(&info, wide).unwrap();
+        let read = |plane: &Plane<'_>, y: usize| -> Vec<u16> { plane.row(y, half_w * 2).as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect() };
+        for y in 0..half_h {
+            // Every other column 100 / 900: unchanged across, as each row pair agrees.
+            let u = read(&u, y);
+            assert!(u.iter().enumerate().all(|(x, &s)| s == if x % 2 == 0 { 100 } else { 900 }), "row {y}: {u:?}");
+            let v = read(&v, y);
+            // (Bicubic over- and undershoots within two rows of the edge.)
+            let want = if y < half_h / 2 - 2 { Some(200) } else if y > half_h / 2 + 1 { Some(800) } else { None };
+            if let Some(want) = want {
+                assert!(v.iter().all(|&s| s == want), "row {y}: {v:?}");
+            }
         }
     }
 }
