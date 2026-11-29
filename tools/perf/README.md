@@ -442,7 +442,8 @@ A video attachment played from its card in the client's main window, for both cl
 tools/perf/media-clips.sh                       # once: the two clips, generated with the system's ffmpeg into
                                                 # ~/.cache/decibell-dev/perf-media (1080p60 H.264 + AAC, 1080p30 VP9 + Opus;
                                                 # synthetic, never downloaded, never committed)
-tools/perf/scenarios.sh gpui media-play-h264    # and media-play-vp9; `electron` for the other client
+tools/perf/scenarios.sh gpui media-play-h264    # and media-play-vp9, media-play-h264444 (1080p30 H.264 High 4:4:4,
+                                                # software in both); `electron` for the other client
 tools/perf/scenarios.sh gpui media-table        # results/media-play.md from every run of both clients
 ```
 
