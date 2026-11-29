@@ -493,12 +493,12 @@ pub(super) async fn check_echo_reconnect(cx: TestCx) -> Result<()> {
         let down_at = down_at.context("the community never showed as disconnected")?;
         cx.log(format_args!("dropped at {:.2} s ({shut} socket(s) shut by 31 s)", down_at.as_secs_f64()));
         ensure!(cx.update(|_, cx| pending(cx))?, "the bubble went while the community was down");
+        // An ask may go out over a connection that came back for a moment between two
+        // shut-downs; the drop then leaves it unanswered and the watchdog waits again (the bubble
+        // stayed, above). It never asks over no connection.
         let early: Vec<_> = asks.borrow().iter().map(|(at, connected)| (at.duration_since(started), *connected)).collect();
-        if early.iter().any(|(_, connected)| *connected) {
-            // A reconnect landed between two shut-downs just as the watchdog fired.
-            return Err(decibell_harness::inconclusive(format!("an ask went out over a connection that came back between two shut-downs: {early:?}")));
-        }
-        ensure!(early.is_empty(), "the watchdog asked while the community was down: {early:?}");
+        ensure!(early.iter().all(|(_, connected)| *connected), "the watchdog asked while the community was down: {early:?}");
+        cx.log(format_args!("asks while it flapped (each over a connection that came back for a moment): {}", early.len()));
         let back = wait_for(&cx, Duration::from_secs(30), "the community to come back", |cx| model(cx).connections.read(cx).is_connected(daily_gaming())).await?;
         let back_at = Duration::from_secs(31) + back;
         let n = nonce.clone();
@@ -515,7 +515,9 @@ pub(super) async fn check_echo_reconnect(cx: TestCx) -> Result<()> {
             first_ask.1,
             withdrawn_at.as_secs_f64()
         ));
-        ensure!(first_ask.1 && first_ask.0 >= Duration::from_secs(31), "the first ask went out at {:?} (connected {})", first_ask.0, first_ask.1);
+        let last_ask = asks.borrow().last().map(|(at, connected)| (at.duration_since(started), *connected)).context("no ask")?;
+        ensure!(asks.borrow().iter().all(|(_, connected)| *connected), "an ask went out with the community down");
+        ensure!(last_ask.0 >= Duration::from_secs(31), "the ask that withdrew it went out at {:?}, while the community flapped", last_ask.0);
         let toast = cx.update(|_, cx| {
             model(cx).toasts.read(cx).toasts().iter().any(|t| &*t.title == "Message not sent" && t.body.as_deref() == Some("The server didn't confirm it. Your text is back in the message box."))
         })?;

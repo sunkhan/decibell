@@ -678,21 +678,30 @@ pub fn watch_echo(server: ServerId, channel: ChannelId, nonce: SharedString, cx:
         async move |cx| {
             cx.background_executor().timer(ECHO_TIMEOUT).await;
             let pending = |cx: &mut gpui::AsyncApp| cx.update(|cx| slice.read(cx).bubble(&nonce).filter(|m| m.pending).cloned());
+            let connected = |cx: &mut gpui::AsyncApp| cx.update(|cx| model.connections.read(cx).is_connected(server));
             loop {
-                if pending(cx).is_none() {
-                    return;
+                while !connected(cx) {
+                    if pending(cx).is_none() {
+                        return;
+                    }
+                    let back = cx.update(|cx| model.chat.channels.update(cx, |c, _| c.wait_for_reconnect(server)));
+                    if back.await.is_err() {
+                        return;
+                    }
                 }
-                if cx.update(|cx| model.connections.read(cx).is_connected(server)) {
+                let Some(sent) = pending(cx) else { return };
+                let key = WaitKey::Channel(server, channel.clone());
+                let epoch = cx.update(|cx| model.chat.channels.read(cx).resync_epoch(server));
+                let answered = ask_server(cx, key, sent.sent_after_id, &|cx| pending(cx).is_none()).await;
+                // Unanswered because the community dropped meanwhile (its requests are abandoned
+                // when it authenticates again): what it holds is still unknown, so ask again once
+                // it is back, never withdraw on a guess (Electron withdraws here: quirk #59). A
+                // live connection that stays silent still withdraws, as before.
+                let dropped = !connected(cx) || cx.update(|cx| model.chat.channels.read(cx).resync_epoch(server)) != epoch;
+                if answered || !dropped {
                     break;
                 }
-                let back = cx.update(|cx| model.chat.channels.update(cx, |c, _| c.wait_for_reconnect(server)));
-                if back.await.is_err() {
-                    return;
-                }
             }
-            let Some(sent) = pending(cx) else { return };
-            let key = WaitKey::Channel(server, channel.clone());
-            ask_server(cx, key, sent.sent_after_id, &|cx| pending(cx).is_none()).await;
             let Some(bubble) = pending(cx) else { return };
             cx.update(|cx| {
                 slice.update(cx, |s, cx| s.remove_by_nonce(&nonce, cx));
@@ -713,26 +722,28 @@ pub fn watch_echo(server: ServerId, channel: ChannelId, nonce: SharedString, cx:
 }
 
 /// Page through what was stored after `sent_after_id` until the bubble is settled, the
-/// server has nothing newer, or no answer comes (`askServer`).
+/// server has nothing newer, or no answer comes (`askServer`). Whether the server answered:
+/// `false` when a page got no answer (the connection dropped under it, or the wait ran out).
 pub(crate) async fn ask_server(
     cx: &mut gpui::AsyncApp,
     key: WaitKey,
     sent_after_id: i64,
     settled: &dyn Fn(&mut gpui::AsyncApp) -> bool,
-) {
+) -> bool {
     let mut after = sent_after_id;
     for _ in 0..ECHO_CHECK_PAGES {
         let req = if after > 0 { HistoryRequest::after(after, ECHO_PAGE_LIMIT) } else { HistoryRequest::latest(ECHO_PAGE_LIMIT) };
         let reply = cx.update(|cx| request_history(key.clone(), req, cx)).await;
         if settled(cx) {
-            return;
+            return true;
         }
-        let Some(reply) = reply else { return };
+        let Some(reply) = reply else { return false };
         if after == 0 || !reply.has_more_after || reply.newest_id <= after {
-            return;
+            return true;
         }
         after = reply.newest_id;
     }
+    true
 }
 
 /// `encryptedAttachmentArgs`: an edit re-seals the whole body, so the message's sealed

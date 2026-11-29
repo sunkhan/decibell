@@ -401,15 +401,25 @@ pub fn watch_echo(peer: Uid, nonce: SharedString, cx: &mut App) {
         async move |cx| {
             cx.background_executor().timer(ECHO_TIMEOUT).await;
             let pending = |cx: &mut gpui::AsyncApp| cx.update(|cx| slice.read(cx).bubble(&nonce).filter(|m| m.pending).cloned());
-            // Central offline: the sign-in's re-sync usually settles it; ask after it.
-            while pending(cx).is_some() && !cx.update(|cx| central_signed_in(&model, cx)) {
-                let back = cx.update(|cx| model.dm.list.update(cx, |l, _| l.wait_for_resync()));
-                if back.await.is_err() {
-                    return;
+            let signed_in = |cx: &mut gpui::AsyncApp| cx.update(|cx| central_signed_in(&model, cx));
+            loop {
+                // Central offline: the sign-in's re-sync usually settles it; ask after it.
+                while pending(cx).is_some() && !signed_in(cx) {
+                    let back = cx.update(|cx| model.dm.list.update(cx, |l, _| l.wait_for_resync()));
+                    if back.await.is_err() {
+                        return;
+                    }
+                }
+                let Some(sent) = pending(cx) else { return };
+                let epoch = cx.update(|cx| model.dm.list.read(cx).resync_epoch());
+                let answered = ask_server(cx, WaitKey::Dm(peer), sent.sent_after_id, &|cx| pending(cx).is_none()).await;
+                // Unanswered because central dropped meanwhile: ask again once it is back
+                // (quirk #59); a live but silent central still withdraws.
+                let dropped = !signed_in(cx) || cx.update(|cx| model.dm.list.read(cx).resync_epoch()) != epoch;
+                if answered || !dropped {
+                    break;
                 }
             }
-            let Some(sent) = pending(cx) else { return };
-            ask_server(cx, WaitKey::Dm(peer), sent.sent_after_id, &|cx| pending(cx).is_none()).await;
             let Some(bubble) = pending(cx) else { return };
             cx.update(|cx| {
                 model.dm.list.update(cx, |l, cx| l.remove_by_nonce(peer, &nonce, cx));

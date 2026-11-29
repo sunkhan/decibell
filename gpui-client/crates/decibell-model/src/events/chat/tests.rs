@@ -470,3 +470,64 @@ fn sign_out_leaves_nothing(cx: &mut TestAppContext) {
         assert!(model.chat.drafts.read(cx).is_empty());
     });
 }
+
+/// Row 6.12's rule, `checkEcho`: the echo check never withdraws a send while its community is
+/// down. An ask that a drop leaves unanswered (the requests of the old connection are abandoned
+/// when it authenticates again) is asked again on the new connection; only an answer without our
+/// send withdraws it. (Electron withdraws on the unanswered ask: quirk #59.)
+#[gpui::test]
+fn an_echo_check_a_drop_leaves_unanswered_asks_again(cx: &mut TestAppContext) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let model = signed_in(cx, vec![channel("general", 0, SEND)]);
+    deliver(&model, cx, [history(1..=10, 0, false)]);
+    let slice = general(&model, cx).unwrap();
+    // Requests are "sent" and wait for their answer; each one recorded.
+    let asked: Rc<RefCell<Vec<HistoryRequest>>> = Rc::default();
+    let record = asked.clone();
+    model.chat.history.update(cx, |h, _| h.set_sender(Rc::new(move |_, request, cx, sent| {
+        record.borrow_mut().push(request);
+        sent(true, cx)
+    })));
+    // A send whose packet never reached the server: its bubble, watched.
+    let nonce: gpui::SharedString = "n-1".into();
+    cx.update(|cx| {
+        let mut bubble = crate::chat::Message::optimistic("perf2".into(), ME, "lost".into(), 1_764_000_100, nonce.clone(), 0, 10);
+        bubble.channel = "general".into();
+        slice.update(cx, |s, cx| s.push_bubble(std::sync::Arc::new(bubble), cx));
+        crate::actions::chat::watch_echo(gaming(), "general".into(), nonce.clone(), cx);
+    });
+    let pending = |cx: &mut TestAppContext| slice.read_with(cx, |s, _| s.bubble(&nonce).is_some_and(|m| m.pending));
+    cx.executor().advance_clock(crate::actions::chat::ECHO_TIMEOUT);
+    cx.run_until_parked();
+    assert_eq!(asked.borrow().len(), 1, "connected at 30 s: the server is asked");
+    // The community drops and comes back before it answers: that ask is abandoned.
+    deliver(
+        &model,
+        cx,
+        [
+            CoreEvent::ConnectionLost(ConnectionEventPayload { server_type: "community".into(), server_id: Some("1".into()) }),
+            auth_ok(vec![channel("general", 0, SEND)]),
+        ],
+    );
+    assert!(pending(cx), "a drop left the ask unanswered: withdrawn on a guess");
+    assert_eq!(asked.borrow().len(), 2, "the server is asked again on the new connection");
+    assert_eq!(asked.borrow()[1].after_id, 10);
+    // Its answer: nothing of ours after 10. Withdrawn, the text back.
+    deliver(
+        &model,
+        cx,
+        [CoreEvent::ChannelHistoryReceived(ChannelHistoryReceivedPayload {
+            server_id: "1".into(),
+            channel_id: "general".into(),
+            messages: vec![],
+            has_more: false,
+            has_more_after: false,
+            around_id: 0,
+            after_id: 10,
+            before_id: 0,
+        })],
+    );
+    assert!(!pending(cx), "answered without our send: withdrawn");
+    assert!(toasts(&model, cx).iter().any(|(t, _)| t == "Message not sent"));
+}
