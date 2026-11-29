@@ -531,3 +531,57 @@ fn an_echo_check_a_drop_leaves_unanswered_asks_again(cx: &mut TestAppContext) {
     assert!(!pending(cx), "answered without our send: withdrawn");
     assert!(toasts(&model, cx).iter().any(|(t, _)| t == "Message not sent"));
 }
+
+/// The DM twin (`checkDmEcho`): an ask that central's drop leaves unanswered is asked again once
+/// central has signed us in again; only its answer withdraws the send.
+#[gpui::test]
+fn a_dm_echo_check_a_drop_leaves_unanswered_asks_again(cx: &mut TestAppContext) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let model = signed_in(cx, vec![]);
+    deliver(&model, cx, [dm(1, 3, ME, "hi", "")]);
+    let asked: Rc<RefCell<Vec<HistoryRequest>>> = Rc::default();
+    let record = asked.clone();
+    model.chat.history.update(cx, |h, _| h.set_sender(Rc::new(move |_, request, cx, sent| {
+        record.borrow_mut().push(request);
+        sent(true, cx)
+    })));
+    let nonce: gpui::SharedString = "dn-1".into();
+    cx.update(|cx| {
+        let bubble = std::sync::Arc::new(crate::chat::message::Message::optimistic("perf2".into(), ME, "lost".into(), 0, nonce.clone(), 0, 1));
+        model.dm.list.update(cx, |l, cx| l.add_message(3, bubble, true, "u3".into(), true, cx));
+        crate::actions::dm::watch_echo(3, nonce.clone(), cx);
+    });
+    let pending = |cx: &mut TestAppContext| model.dm.list.read_with(cx, |l, cx| l.slice(3).unwrap().read(cx).bubble(&nonce).is_some_and(|m| m.pending));
+    cx.executor().advance_clock(crate::actions::chat::ECHO_TIMEOUT);
+    cx.run_until_parked();
+    assert_eq!(asked.borrow().len(), 1, "signed in at 30 s: central is asked");
+    deliver(
+        &model,
+        cx,
+        [
+            CoreEvent::ConnectionLost(ConnectionEventPayload { server_type: "central".into(), server_id: None }),
+            CoreEvent::ConnectionRestored(ConnectionEventPayload { server_type: "central".into(), server_id: None }),
+            CoreEvent::LoginSucceeded(LoginSucceededPayload { username: "perf2".into(), uid: ME, renames: true, devices: true }),
+        ],
+    );
+    assert!(pending(cx), "a drop left the ask unanswered: withdrawn on a guess");
+    assert_eq!(asked.borrow().len(), 2, "central is asked again once it signed us in");
+    assert_eq!(asked.borrow()[1].after_id, 1);
+    deliver(
+        &model,
+        cx,
+        [CoreEvent::DmHistoryReceived(DmHistoryReceivedPayload {
+            peer: "u3".into(),
+            peer_uid: 3,
+            messages: vec![],
+            has_more: false,
+            has_more_after: false,
+            around_id: 0,
+            after_id: 1,
+            before_id: 0,
+        })],
+    );
+    assert!(!pending(cx), "answered without our send: withdrawn");
+    assert!(toasts(&model, cx).iter().any(|(t, _)| t == "Message not sent"));
+}
