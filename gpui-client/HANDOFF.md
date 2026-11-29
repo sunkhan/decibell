@@ -57,12 +57,17 @@ editor releases its textures on release; `breathing_ring` no longer leaks; the g
 with their stream; FFmpeg enums are range-checked before the transmute.
 
 **Open after the review (owner to decide / the audit to pick up):**
-- **`decibell-media/src/output.rs` was rewritten**: a named device on Linux now plays through a hand-written
-  `libpulse-simple` thread (dlopen) instead of cpal with `PULSE_SINK`. It has no sample-exact test and nobody
-  has listened to it (CLAUDE.md's audio rule asks for both); the core's voice path still calls `set_var`, so
-  the hazard it was written against remains; without `libpulse-simple.so.0` a chosen device silently becomes
-  the default one; a default-device open no longer clears a `PULSE_SINK` the voice path left. Recommended:
-  put the file back and solve `PULSE_SINK` once, in the core.
+- ~~`decibell-media/src/output.rs` was rewritten~~ **resolved in `3f53cd2f` + `c98b4712`** (the owner's tool,
+  from a prompt written here; reviewed 2026-11-29): the file is back on its cpal path, and both it and the
+  core name a chosen device in the ALSA PCM string (`pulse:DEVICE='<node>'`) instead of writing `PULSE_SINK` /
+  `PULSE_SOURCE`. cpal 0.15.3 is vendored at `crates/vendor/cpal` for one constructor
+  (`AlsaDevice::from_pcm_name`: it differs from crates.io's by that alone) and patched into all three roots.
+  Checked here: no `set_var` / `remove_var` of those variables is left; the core's 471 unit tests and its new
+  null-sink test (playback and capture land on the test sink, the environment untouched); Electron's bar;
+  four `cargo check --locked` configurations; 322 tests of decibell-media / -model / -voice / -settings (the
+  sample-exact ones unedited); Windows Native Check green. The self-tests and the ship check are the other
+  tool's report (10 of 10, `check-ship.sh` passes), not rerun here. **It stays "needs owner" until the
+  listening test in §6** ("Linux ALSA `pulse:DEVICE` audio routing").
 - **Pictures still on GPUI's never-freed default path**: message-row avatars (`list/element.rs`,
   `list/view.rs`: `use_render_image`), **stream posters** (`Thumbnails::set` makes a new image about every
   15 s per stream and nothing releases the old one), the profile popout's preview, the account picture, Server
