@@ -40,25 +40,31 @@ Nothing was dropped: every screen of the set has both sides.
   - `search-results` drew no composer or attachment rows (3–3.6 %).
   - The Settings screens drew an empty pane behind the window (2.4 % in console-split).
 
-## Results (2026-11-29, `gpui-client` at 5bc2545c)
+## Results (2026-11-29, `gpui-client` at 8ee938b6 with GPUI patch `0042`)
 
 | screen | nocturne | matinee | graphite | graphite-light | console | console-light | console-split | range |
 |---|--:|--:|--:|--:|--:|--:|--:|--:|
-| `auth` | 0.20 | 0.19 | 0.17 | 0.18 | 0.17 | 0.19 | 0.19 | 0.17–0.20 |
+| `auth` | 0.19 | 0.19 | 0.17 | 0.18 | 0.17 | 0.19 | 0.19 | 0.17–0.19 |
 | `auth-register` | 0.28 | 0.27 | 0.24 | 0.26 | 0.27 | 0.29 | 0.29 | 0.24–0.29 |
 | `main-home` | 0.31 | 0.32 | 0.27 | 0.30 | 0.34 | 0.40 | 0.38 | 0.27–0.40 |
 | `dm-plain` | 0.82 | 0.81 | 0.86 | 0.77 | 0.64 | 0.69 | 0.66 | 0.64–0.86 |
 | `main-server` | 0.52 | 0.54 | 0.47 | 0.51 | 0.47 | 0.54 | 0.50 | 0.47–0.54 |
-| `voice-stage-4` | 0.52 | 0.61 | 0.47 | 0.57 | 0.49 | 0.62 | 0.58 | 0.47–0.62 |
-| `voice-focus` | 0.53 | 0.57 | 0.49 | 0.53 | 0.46 | 0.53 | 0.49 | 0.46–0.57 |
-| `call-stage` | 0.73 | 1.01 | 0.68 | 1.00 | 0.78 | 1.18 | 0.89 | 0.68–1.18 |
-| `settings-appearance` | 0.25 | 0.25 | 0.23 | 0.25 | 0.16 | 0.22 | 0.21 | 0.16–0.25 |
-| `settings-account` | 0.17 | 0.17 | 0.14 | 0.16 | 0.13 | 0.16 | 0.15 | 0.13–0.17 |
-| `server-settings-overview` | 0.74 | 0.76 | 0.66 | 0.72 | 0.65 | 0.77 | 0.76 | 0.65–0.77 |
-| `server-settings-roles` | 0.68 | 0.66 | 0.61 | 0.64 | 0.53 | 0.60 | 0.59 | 0.53–0.68 |
+| `voice-stage-4` | 0.51 | 0.56 | 0.47 | 0.52 | 0.49 | 0.57 | 0.53 | 0.47–0.57 |
+| `voice-focus` | 0.53 | 0.55 | 0.49 | 0.52 | 0.46 | 0.51 | 0.47 | 0.46–0.55 |
+| `call-stage` | 0.73 | 1.00 | 0.68 | 0.99 | 0.78 | 1.17 | 0.88 | 0.68–1.17 |
+| `settings-appearance` | 0.24 | 0.25 | 0.23 | 0.25 | 0.16 | 0.22 | 0.21 | 0.16–0.25 |
+| `settings-account` | 0.16 | 0.17 | 0.14 | 0.16 | 0.13 | 0.16 | 0.15 | 0.13–0.17 |
+| `server-settings-overview` | 0.73 | 0.76 | 0.66 | 0.72 | 0.65 | 0.77 | 0.76 | 0.65–0.77 |
+| `server-settings-roles` | 0.67 | 0.66 | 0.61 | 0.64 | 0.53 | 0.60 | 0.59 | 0.53–0.67 |
 | `search-results` | 1.71 | 1.56 | 1.48 | 1.51 | 1.34 | 1.32 | 1.27 | 1.27–1.71 |
-| `profile-popup` | 0.88 | 1.37 | 0.86 | 1.24 | 0.75 | 1.53 | 1.48 | 0.75–1.53 |
-| `image-viewer` | 0.09 | 0.08 | 0.07 | 0.07 | 0.10 | 0.11 | 0.14 | 0.07–0.14 |
+| `profile-popup` | 0.88 | 1.37 | 0.86 | 1.24 | 0.75 | 1.53 | 1.53 | 0.75–1.53 |
+| `image-viewer` | 0.08 | 0.08 | 0.07 | 0.07 | 0.10 | 0.11 | 0.14 | 0.07–0.14 |
+
+Against the previous run (at 5bc2545c, before `0042` cut inset shadows from the padding box): no screen got
+worse beyond Electron's own run-to-run variation (below), and the ones with raised cards are better in the light themes (`voice-stage-4` 0.47–0.62 → 0.47–0.57,
+`voice-focus` 0.46–0.57 → 0.46–0.55). `profile-popup` in console-split read 1.48 then 1.53: Electron's own capture
+of it varies by about that much between runs (its "Live in #Lounge" preview is shot mid-fade; two Electron runs of
+console-split differ in 39,888 pixels, of console-light in none).
 
 Below 1 %, what remains is mostly glyph edges and anti-aliasing (two text rasterisers), the active
 server tile's glow, and 1–2 px placement differences.
@@ -71,7 +77,7 @@ server tile's glow, and 1–2 px placement differences.
   - Chromium draws broken images with their alt text ("picture-100000.jpg").
 - **`profile-popup`, 0.8–1.5 %.** Three causes:
   - The "Live in #Lounge" preview is solid accent green in the native client and a lighter green in
-    Electron.
+    Electron, whose capture catches it mid-fade (its tint, and console-split's figure, vary between runs).
   - The native client draws the popout's "Message @carol" field focused (accent border). Electron's
     offscreen capture shows no focus.
   - The channel behind the popout shows "Loading history…" in Electron and is empty in the native

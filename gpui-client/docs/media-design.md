@@ -308,20 +308,16 @@ the pointer over the whole window while the button is held).
   pointer (`media-keys`): the compositor's leave and enter around the switch make them dip, and GPUI's Wayland
   enter re-hovers with a move of its own at the pointer's position.
 - ~~Deleting the only message of an encrypted channel leaves its row drawn~~: fixed in round 1 (`composer-vault`).
-- **The cards' captures** (2026-11-29): at rest (the video card with its poster, a grid cell, the audio card) they
-  are paired with Electron's `content-attachments-tall` page in seven themes, each card cropped and registered:
-  0.28–1.68 % of pixels past the 2 % fuzz for the video card, 1.66–1.91 % for a grid cell, 1.70–1.84 % for the
-  audio card, all text rasterisation, sub-pixel placement (Chromium's rows sit at fractional y, ours on whole
-  pixels) and, in the light themes, `shadow-raised`'s inset hairline (below). Fixed from them: a grid cell's scrim
-  filled its rounded bottom corners; the sizes and times lacked `tabular-nums`. **Playing** is not captured: a
-  `Still` holds textures on the device its frame was made on, and the headless renderer's device is private to
-  `gpui_wgpu` (`WgpuContext::new_headless`, never published as `shared_context()`), so a still made in a capture
-  draws nothing there. It needs a GPUI patch (the headless context made the shared one), then a fixture hook that
-  shows a playing card with a `Still` for its picture.
-- **Inset shadows sit under the border** (seen in these pairs; every bordered element with an inset shadow): GPUI
-  cuts inset shadows from the border box (`style.rs` paints them with the element's bounds), CSS from the padding
-  box, so the light themes' `shadow-raised` hairline (`inset 0 0 0 1px`) lands under a 1 px border instead of
-  inside it (the border pixel darker, the one inside it lighter).
+- ~~The cards' captures~~ (2026-11-29): the cards at rest (the video card with its poster, a grid cell, the audio
+  card) and playing (`content-media-playing`: "A clip" paused at 0:05 in its player, the picture a `Still` of the
+  clip's fixture frame, GPUI patch `0051`; Electron plays a real clip of the same frame) are paired with Electron's
+  pages in seven themes, each card cropped and registered. With patch `0042` (inset shadows inside the border, as
+  CSS): video card 0.28–0.75 %, grid cell 1.67–1.94 %, audio card 1.70–1.84 %, playing card 4.1–4.7 % of pixels past
+  the 2 % fuzz. What remains is text rasterisation, Chromium's fractional row positions (the card 1 px apart at its
+  bottom) and, playing, the picture's scaling (GPUI box-filters a minified picture, patch `0005`). Fixed from them:
+  a grid cell's scrim filled its rounded corners; sizes and times lacked `tabular-nums`; the scrims
+  (`from-black/85 via-black/50 to-transparent`) had lost their middle stop (GPUI gradients take two: now two
+  layers, `style::video_scrim`).
 - **10-bit on NVDEC, VA-API and D3D11VA**: refused at open, software decodes instead (Vulkan Video is the first
   choice on all three Linux vendors, so this is the fallback's fallback; on Windows it means 10-bit is software
   until P010 slots are written in `windows/slots.rs`).

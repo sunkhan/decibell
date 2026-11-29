@@ -674,6 +674,35 @@ to close before it clicks anything: the dialog takes every click while it is ope
   **and** `DECIBELL_CENTRAL=host:port` is set (a value without `:port` falls back silently). Check the address
   before typing a password.
 
+- **Learned in text chat's round 2** (rows 5.4, 6.1–6.16; was `docs/wip-r2-chat.md`):
+  - *An unanswered question is not an answer*: a history request is abandoned (answered with nothing) when its
+    connection authenticates again, so "no reply" after a drop says nothing about what the server holds; the echo
+    watchdogs ask again when the resync epoch moved (quirk #59).
+  - *Dropping a community connection in a test, without root*: shut this process's own socket through
+    `/proc/self/fd` and `/proc/self/net/tcp` (`TcpStream::from_raw_fd`, `shutdown`, `into_raw_fd`); the core
+    reconnects after 0.5–1.5 s (`composer-echo-reconnect`).
+  - *A fixture test's child app draws the fixture shell in its main window*: seed a screen's state into it
+    (`transfers::screens::seed`) and press probes there; let an entrance finish before pressing.
+    `transfers::DesktopSink` and `decibell_ui::ExternalOpener` record opens and links instead of handing them out.
+  - *A probe after its element's text in a block `div` is drawn one line low* (an absolute child without offsets
+    takes its static position): put it first, or in a flex container.
+  - *A cache keyed on the item alone outlives a theme change* (the image viewer's wash was): key per-item bitmaps
+    made from theme values on the theme too.
+  - *A player says only "This video can't be decoded on this device"*: why the hub gave a decoder up is in the
+    stream's stats and events; test reasons in the hub's units (`Scripted`), not through a player.
+  - *A failed upload alone never shows its row*: with nothing else to send, the bubble goes in the same update
+    (Electron's too); `composer-upload-refused` sends a small file beside the refused one, uploads capped.
+  - *Pairing one element of a long page*: Chromium places rows at fractional y, the GPUI list on whole pixels;
+    crop the element from both and count at the best offset within ±5 px. `_content.tsx` reports the media cards'
+    boxes and line heights. The playing card's page (`content-media-playing`) plays a real clip through the
+    harness's loopback media server, as the app does (Chromium refuses media from a custom scheme).
+  - *`tabular-nums`*: Electron sets it in 56 places; `Engine::tabular` makes the face (the image viewer and the
+    media cards use it). The rest (message times, member counts, transfer sizes, the call timer…) are their rows'
+    to check against captures.
+  - *Perf on a new clip*: `tools/perf/media-clips.sh` makes it; `GPUI_BIN=<target-nolto>/release/decibell
+    TMPDIR=<scratch> tools/perf/scenarios.sh <client> media-play-<clip>` under the self-test lock and a `heavy.sh`
+    slot.
+
 ## 4. Measurements (this machine: i7-12700K, RTX 4080, CachyOS / KDE Plasma Wayland, 2560×1440 at 280 Hz)
 
 _The Electron baseline and each phase's numbers against the targets go here._
