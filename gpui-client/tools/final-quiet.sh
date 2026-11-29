@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # The final phase's quiet-desktop part: the GPU driver's share, the Electron and native baselines, the
 # two-stream runs, the comparison table, then every self-test once. About two hours; the desktop must stay
-# untouched and unlocked (KDE: wrap it in `kde-inhibit --screenSaver --power`, with the owner's OK: a locked
-# screen draws no frames and the self-tests fail). Everything is logged to $R/quiet.log; run it detached.
+# untouched and unlocked: a locked screen draws no frames and the self-tests fail. The owner says when to run
+# it and turns automatic locking off himself for it (2026-11-29: he declined `kde-inhibit`). Everything is
+# logged to $R/quiet.log; run it detached.
 #
 #   tools/final-quiet.sh        (R=<dir> for the logs, SHIP=<unpacked tarball of the ship build>)
 set -uo pipefail

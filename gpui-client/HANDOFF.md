@@ -46,15 +46,18 @@ phase, then the final report.
    failures ("13 drawn outside the overlays' fades", "43 frames drawn in 6 s at rest") never came back in 12
    runs and are unexplained**: the test now logs which views rendered and which stores notified, so the next
    failure names its source. `video-vaapi` (about one run in three on NVIDIA's VA-API shim) is still open.
-3. **The quiet-desktop run: `tools/final-quiet.sh`** (about two hours, the owner away, the screen unlocked:
-   ask him first, and ask before wrapping it in `kde-inhibit --screenSaver --power`): the GPU driver's share
+3. **The quiet-desktop run: `tools/final-quiet.sh`** (about two hours, the owner away. **He says when, and he
+   turns automatic screen locking off himself for it** (answered 2026-11-29: no `kde-inhibit`); don't start it
+   on your own): the GPU driver's share
    (vkcube under `measure.sh`), `scenarios.sh electron all`, `gpui all`, `watch-2` for both clients (the
    Electron voice hooks exist since `02740efe`), `scenarios.sh compare --ship <unpacked tarball> --driver-mb
    <n>` (the table for every HANDOFF §4 target, idle RAM first, written to `tools/perf/results/compare.md`),
    then `tools/selftest.sh --all`. Rerun only the self-tests that fail. A quick (not for conclusions) run of
    the table on 2026-11-29: every target met except idle RAM on the total (121.7 MB against ≤ 113.9; met on
    what is ours with the driver's ~37 MB beside it).
-4. **A second audit is the owner's call** (asked 2026-11-29; it costs usage): the first one found the sign-in
+4. **A second audit is the owner's call** (asked 2026-11-29, when he was at 93 % of his weekly usage; he asked
+   what each would cost: roughly one agent's session for the reduced one, three plus the fixes it finds for the
+   full one): the first one found the sign-in
    page untypable after every earlier check had passed. Proposed: one agent on the highest-risk rows (§6 chat,
    §7–§8 voice / streams, §9 settings). If it isn't run, the final report says so.
 5. **The final report**, printed in the session: `PARITY.md`; `tools/perf/results/compare.md`; the checks of
