@@ -10,7 +10,7 @@ for every behaviour. Owner decision 2026-11-26: GPUI, not Qt (`qt-client/` is th
 (the stream path), `gpui-client/PARITY.md` (the checklist), `docs/FEATURES.md`, `ARCHITECTURE.md` §7.3,
 `electron-client/HANDOFF.md` §5 (native gotchas apply here too).
 
-## Resume here (state on 2026-11-29: round 2 is landed; one row is still `partial`; the combined verification and the final phase are next)
+## Resume here (state on 2026-11-29, afternoon: every row closed and verified at build level; the quiet-desktop run and the final report are left)
 
 **Read this section, then `PARITY.md`.** Nothing else is needed to continue. The local stack is up unless the
 machine restarted (`tools/dev/local-stack.sh status` / `up`); a reboot also empties `/tmp` (nothing that matters
@@ -20,40 +20,53 @@ lives there).
 
 | What | Where | State |
 |---|---|---|
-| **The pushed head** | `gpui-client` = `origin/gpui-client` (see `git log -1`) | Every round 1 and round 2 slice is on it. Windows Native Check green through `1be717a1`, the Native Client Release dry run green on `1d2826e2`; the runs for the two pushes after that (the chat slice with 4:2:2 / 4:4:4 video, the stream rows) were still going: **read both workflows' results first** (`gh run list --branch gpui-client`). |
-| **In flight** | `.worktrees/r2-voice`, branch `wip/flaky` | One agent on three flaky self-tests (`call-out`, `call-share`, `regional`): cause, product or test, fix, five runs each ("What to do next", step 2). Nothing else is unlanded. |
+| **The pushed head** | `gpui-client` = `origin/gpui-client` (see `git log -1`) | Every round 1 and round 2 slice is on it. Windows Native Check and the Native Client Release dry run are green on `05c5effc` (the last commit that changes the client's code). |
+| **In flight** | nothing | Every agent's work is landed. `.worktrees/perf` (`wip/perf-watch`, the measurement tooling) and `.worktrees/r2-voice` (`wip/flaky`, the flaky-test fixes) are landed too. |
 | **Landed worktrees, removable** | `.worktrees/r2-app`, `r2-signin`, `r2-people`, `r2-voice`, `captures`, `land4`, the `wip/windows` one | Everything in them is on the head (`git cherry refs/heads/gpui-client <branch>` shows only `-`). Each holds a `target-nolto/` test build; remove them when disk is wanted. The owner's trial binary is the **main tree's** `target/release/decibell`: rebuild it after landings (`tools/verify-tree.sh` does). |
 
 ### What to do next, in order
 
-1. ~~Land the chat agent's last step~~ **done** (`b254150c`: GPUI patches `0042` and `0051`, the playing video
-   card's capture; row 6.7 is `needs owner`). Windows Native Check green on it.
-2. **The combined verification of `b254150c`** (2026-11-29 morning; the owner may have been at the desktop):
-   `tools/win-check.sh --shaders` rc 0, **760 unit tests**, both flavours, `check-ship.sh`, **24 of 24 release
-   tests**, and every self-test once: **255 of 269 passed first time, 12 more on one rerun**
-   (`kit-idle` inconclusive "disturbed by the desktop", `input-typing`, `chat-scroll-spec`, `regional`,
-   `chat-hover`, `chat-live`, `voice-join`, `voice-speaking-idle`, `voice-mute` (those three back to back:
-   "waiting for server-tile:1 on screen"), `call-timeout`, `gif-picker`, `media-memory`). **Two are flaky for
-   real: `call-out` fails 4 runs of 5** ("timed out after 5 s waiting for the outgoing call": the click on the
-   DM header's call button starts nothing) **and `call-share` 2 of 4** (frames drawn at rest on the call
-   stage); `regional` failed 3 of 6 ("the member list's header never showed the new count"). An agent is on
-   those three in `.worktrees/r2-voice`, branch `wip/flaky`: land its fixes, then rerun those tests.
-   Run every self-test with **`tools/selftest.sh --all`** (the list prints a description after each name; the
-   run above fed whole lines in and ran every word as a test, which is why its log has thousands of
-   `FAIL <word>` lines). Logs: `~/.cache/decibell-dev/scratch/verify3/`.
-   Still open besides: `video-vaapi` (about one run in three on NVIDIA's VA-API shim; it passed in this run).
-3. **A second audit is the architect's call, not a rule of the goal**: the first one (three agents, every
-   FEATURES §1–§9 row rule by rule against Electron's code) found the sign-in page untypable after every earlier
-   check had passed. If the owner's usage allows, repeat it with fresh agents on the rows that changed most
-   (§6 chat, §7–§8 voice / streams, §9 settings); if not, say in the final report that it was not repeated.
-4. **The final phase, on a quiet machine: ask the owner for about two and a half untouched hours first** (the
-   desktop must not be used: the frame-count and typing tests fail when it is). Electron's full baseline
-   (`tools/perf/scenarios.sh electron all`, about 24 minutes) and the table of the ship build against it for
-   every §3 target (idle RAM first; the driver's share beside it, per `CLAUDE.md`); two clean full self-test
-   runs (`tools/selftest.sh --all`, about 50 minutes each); Electron's bar (nothing outside `gpui-client/` and
-   `tools/perf/` has changed since it last passed on `bd662c6e`, but run it), both `cargo test`s, both
-   workflows; then print `PARITY.md`, the table, the captures' table (`docs/captures.md`) and the "Needs
-   owner" list (§6).
+Everything is landed and pushed; **nothing is in flight**. What is left is the quiet-desktop part of the final
+phase, then the final report.
+
+1. **Done, on `05c5effc` (2026-11-29, the code is unchanged since; later commits are `tools/perf` and docs):**
+   `tools/win-check.sh --shaders` rc 0; 760 unit tests; the whole `cargo test --locked --workspace` 883 passed,
+   0 failed, 67 ignored (104 test binaries); both flavours; `check-ship.sh`; 24 of 24 release tests; Electron's
+   bar (typecheck 0 errors, `npx napi build` with 0 binding changes, smoke PASS, core 470 passed, addon 1);
+   Windows Native Check green; the Native Client Release dry run green (manual run 46261302011). The ship
+   build's tarball unpacked is **92.4 MB** (14 files; target ≤ 104.2). Logs:
+   `~/.cache/decibell-dev/scratch/final/{tree.log,client-test.log,electron-bar.log}`.
+2. **The self-tests on `b254150c`** (2026-11-29 morning): 255 of 269 passed first time, 12 more on one rerun.
+   Most one-off failures were **the screen locker** (it came on at 10:58, fifteen idle minutes into the run: a
+   window that isn't shown gets no frame callbacks; `regional`, `chat-hover`, `chat-live`, `voice-join`,
+   `voice-speaking-idle`, `voice-mute` failed inside the lock). `call-out` (4 of 5 failing) and `regional` were
+   test races, fixed in `05c5effc`'s three commits (5 of 5 each): a click goes to the last frame drawn, so a
+   test waits for the *drawn* enabled button (`dm-call-enabled`, `wait_drawn`), not for the model.
+   `call-share` had a real ordering race fixed (perf4 shared before our side was active); **its two frame-count
+   failures ("13 drawn outside the overlays' fades", "43 frames drawn in 6 s at rest") never came back in 12
+   runs and are unexplained**: the test now logs which views rendered and which stores notified, so the next
+   failure names its source. `video-vaapi` (about one run in three on NVIDIA's VA-API shim) is still open.
+3. **The quiet-desktop run: `tools/final-quiet.sh`** (about two hours, the owner away, the screen unlocked:
+   ask him first, and ask before wrapping it in `kde-inhibit --screenSaver --power`): the GPU driver's share
+   (vkcube under `measure.sh`), `scenarios.sh electron all`, `gpui all`, `watch-2` for both clients (the
+   Electron voice hooks exist since `02740efe`), `scenarios.sh compare --ship <unpacked tarball> --driver-mb
+   <n>` (the table for every HANDOFF §4 target, idle RAM first, written to `tools/perf/results/compare.md`),
+   then `tools/selftest.sh --all`. Rerun only the self-tests that fail. A quick (not for conclusions) run of
+   the table on 2026-11-29: every target met except idle RAM on the total (121.7 MB against ≤ 113.9; met on
+   what is ours with the driver's ~37 MB beside it).
+4. **A second audit is the owner's call** (asked 2026-11-29; it costs usage): the first one found the sign-in
+   page untypable after every earlier check had passed. Proposed: one agent on the highest-risk rows (§6 chat,
+   §7–§8 voice / streams, §9 settings). If it isn't run, the final report says so.
+5. **The final report**, printed in the session: `PARITY.md`; `tools/perf/results/compare.md`; the checks of
+   step 1 with their output; the self-test run; `docs/captures.md`'s table; the "Needs owner" list (§6).
+
+**Sound in measurement runs (incident, 2026-11-29):** while the Electron voice hooks were being written, one
+native `watch-2` run played the client's mute / deafen sound on the owner's headset (the native client plays
+interface sounds natively, so Chromium's `--mute-audio` does nothing for it), and every voice engine in those
+runs (both clients, the stream bot) opened the real microphone while muted. Since `e49fe914` the watch
+scenarios load a null sink and route all playback and capture of the clients and the stream bot to it
+(`tools/perf/linux/audio_streams.py`; removed on exit). Any new scenario that joins voice must do the same.
+`dev.rs` has a bug the hooks work around: `--login` never types while a refused saved sign-in is booting.
 
 ### The checklist today
 
@@ -293,7 +306,7 @@ linked (all git-excluded through `.git/info/exclude`).
 |---|---|
 | `.worktrees/land` / `wip/land` | the architect's landing tree, driven by `tools/land.sh` (pick an agent's commits, resolve, four `cargo check` configurations, then fast-forward the main tree); reset to the head before each pick |
 | `.worktrees/r2-chat` / `wip/r2-chat-d` | landed (text chat's slices, GPUI patches `0042`, `0051`): removable; `wip/r2-chat`, `wip/r2-chat-b` are superseded WIP history |
-| `.worktrees/r2-voice` / `wip/flaky` | in flight on 2026-11-29: the three flaky self-tests (voice slices B and C and the stream rows, `wip/r2-streams`, are landed) |
+| `.worktrees/r2-voice`, `.worktrees/perf` / `wip/flaky`, `wip/perf-watch` | landed (the flaky-test fixes; the Electron voice hooks and `scenarios.sh compare`): removable. `.worktrees/perf` links `gpui-client/target`, `gpui-client/vendor` and `tools/perf/results` to the main tree's: remove the worktree, never follow the links |
 | `.worktrees/r2-app`, `r2-signin`, `r2-people` / `wip/r2-app-b`, `wip/r2-signin`, `wip/r2-people` | landed: removable |
 | `.worktrees/captures` / `wip/visual-fixes` | landed (the seven-theme capture set, Server Settings → Overview's fixes); holds a built capture binary: removable |
 | `.worktrees/land4`, `.worktrees/windows` / `wip/land4`, `wip/windows` | landed long ago: removable |
