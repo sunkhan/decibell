@@ -48,3 +48,6 @@ stream-dump = ["decibell-core/stream-dump"]
 # DECIBELL_CENTRAL=host:port in an optimised build (core src/net/central.rs), for tests and measurements against
 # the local servers of src/server/tests + src/community/tests. Off in every shipped build.
 local-central = ["decibell-core/local-central"]
+
+[patch.crates-io]
+cpal = { path = "../../crates/vendor/cpal" }
