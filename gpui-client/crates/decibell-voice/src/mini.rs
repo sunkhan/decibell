@@ -428,6 +428,8 @@ impl Render for MiniPlayer {
                 .cursor_pointer()
                 .tooltip(title_tooltip(title))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .relative()
+                .children(decibell_shell::probes::probe(id))
                 .child(Icon::new(icon).size(px(15.)).color(white(0.9)))
         };
         let mini = div()
@@ -531,6 +533,7 @@ impl Render for MiniPlayer {
                 div()
                     .id("mini-grip")
                     .absolute()
+                    .children(decibell_shell::probes::probe("mini-grip"))
                     .when(grip_right, |this| this.right_0())
                     .when(!grip_right, |this| this.left_0())
                     .when(grip_bottom, |this| this.bottom_0())

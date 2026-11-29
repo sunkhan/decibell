@@ -71,6 +71,7 @@ const TESTS: &[(&str, &str)] = &[
     ("voice-bitrate", "in Squad: an admin (alice, headless) changes Squad's bitrate to 96 kbps and the running encoder is retuned to 96 000 bps (the core's log, read by the parent); then put back"),
     ("voice-hotkey-actions", "the press actions as the core reports a bound hotkey: Leave takes us out of Lounge with the Disconnect sound; with perf4 calling, Answer connects the call; perf4 calling again, Decline ends it on both sides"),
     ("voice-user-gain", "perf4 in Lounge: the user menu's Mute saves the local mute and the engine gets gain 0 for perf4 (the core's log, read by the parent); perf4 leaving and rejoining gets it again (replayed on the roster change); Unmute gives gain 1"),
+    ("voice-mini-player", "perf4 streams in Lounge, watched, then the voice view left: the mini-player dragged to the top-left corner settles there and saves it; its grip dragged makes it wider and saves the width; × stops watching and it goes"),
     ("voice-golive-software", "DECIBELL_ENCODER=software (no hardware encoder): Go Live with Auto reaches SVT-AV1 through the real capture path (a fake ScreenCast portal on a private bus handing over a test-pattern PipeWire node, never the desktop); the greyed preset moves to an encodable one; a refused picker's error is gone on reopen; the peer sees an AV1 stream announced unlocked; our preview decodes it and mutes the stream gain, which comes back when the preview goes; the desktop ending the capture ends the stream; the dialog closes when the session ends"),
     ("voice-log-out-stream", "streaming in Lounge (the software encoder on the fake portal's test pattern, as voice-golive-software): Settings → Account → Log Out ends the stream and the session; the peer sees the stream end and us leave"),
     ("call-out", "perf3 calls perf4 from the DM header: Calling…, Ringing…, answered (P2P over loopback, on the test sink), hung up; perf4 already in a call: Busy"),
@@ -108,6 +109,7 @@ pub fn selftests() -> Vec<SelfTest> {
         SelfTest { name: "call-voice-exclusive", about: about("call-voice-exclusive"), run: |cx| Box::pin(parent(cx, "call-voice-exclusive")) },
         SelfTest { name: "call-share", about: about("call-share"), run: |cx| Box::pin(parent(cx, "call-share")) },
         SelfTest { name: "voice-focus-view", about: about("voice-focus-view"), run: |cx| Box::pin(parent(cx, "voice-focus-view")) },
+        SelfTest { name: "voice-mini-player", about: about("voice-mini-player"), run: |cx| Box::pin(parent(cx, "voice-mini-player")) },
         SelfTest {
             name: "voice-user-gain",
             about: about("voice-user-gain"),
@@ -367,6 +369,7 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "call-voice-exclusive", about: "(in the app) a call and a voice channel", run: |cx| Box::pin(calls_flows::check_voice_exclusive(cx)) },
         SelfTest { name: "call-share", about: "(in the app) a screen share in a call", run: |cx| Box::pin(calls_flows::check_share(cx)) },
         SelfTest { name: "voice-focus-view", about: "(in the app) the focused stream's overlays and fullscreen", run: |cx| Box::pin(check_focus_view(cx)) },
+        SelfTest { name: "voice-mini-player", about: "(in the app) the mini-player's drag, resize and ×", run: |cx| Box::pin(check_mini_player(cx)) },
         SelfTest { name: "voice-user-gain", about: "(in the app) a local mute reaching the engine", run: |cx| Box::pin(check_user_gain(cx)) },
         SelfTest { name: "voice-hotkey-actions", about: "(in the app) leave / answer / decline by hotkey", run: |cx| Box::pin(check_hotkey_actions(cx)) },
         SelfTest { name: "voice-bitrate", about: "(in the app) a live bitrate retune", run: |cx| Box::pin(check_bitrate(cx)) },
@@ -1329,6 +1332,82 @@ async fn check_golive(cx: TestCx) -> Result<()> {
     wait_for(&cx, Duration::from_secs(5), "the dialog to close", |_| !probes::flag_set("go-live-open")).await?;
     // Put the settings back as they were.
     cx.update(move |_, cx| actions::voice::update_stream_settings(|s| *s = start.clone(), cx))?;
+    leave(&cx).await?;
+    Ok(())
+}
+
+// ── voice-mini-player ───────────────────────────────────────────────────────────────────
+
+async fn drag(cx: &TestCx, from: gpui::Point<Pixels>, to: gpui::Point<Pixels>) -> Result<()> {
+    cx.mouse_down(from, 1, gpui::Modifiers::default())?;
+    for step in 1..=12 {
+        let f = step as f32 / 12.;
+        cx.mouse_drag(point(from.x + (to.x - from.x) * f, from.y + (to.y - from.y) * f))?;
+        cx.sleep(Duration::from_millis(20)).await;
+    }
+    cx.mouse_up(to)?;
+    Ok(())
+}
+
+async fn check_mini_player(cx: TestCx) -> Result<()> {
+    use decibell_model::stores::layout::PipCorner;
+    let Some(file) = stream_file() else {
+        cx.log("SKIP: vendor/streams/*.dbv not found above the binary");
+        return Ok(());
+    };
+    ready(&cx).await?;
+    join(&cx, LOUNGE).await?;
+    let peer_uid = account_uid(PEER)?;
+    let path = file.display().to_string();
+    let peer = Peer::start(&steps(&["voice-join", "Lounge", "wait", "mls", "ready", "stream-file", &path, "print", "streaming", "wait-file", "@cue:stop", "stream-stop", "voice-leave", "logout"]))?;
+    peer.wait_line(&cx, "STREAMING", Duration::from_secs(60)).await?;
+    click_probe(&cx, &format!("stream-tile:{peer_uid}")).await?;
+    wait_for(&cx, Duration::from_secs(15), "the first picture", move |cx| crate::video_events::StreamStates::global(cx).read(cx).get(peer_uid).picture.is_some()).await?;
+    // Leave the voice view: the mini-player takes the stream.
+    cx.update(|_, cx| model(cx).nav.update(cx, |n, cx| n.set_active_view(ActiveView::Server, cx)))?;
+    wait_for(&cx, Duration::from_secs(5), "the mini-player", |_| probes::flag_set("mini-player")).await?;
+    settle_drawn(&cx).await?;
+    let prefs = |cx: &mut App| {
+        let p = model(cx).layout.read(cx).prefs().clone();
+        (p.pip_corner, p.pip_width)
+    };
+    let (corner, width) = cx.update(|_, cx| prefs(cx))?;
+    ensure!(corner == PipCorner::BottomRight, "the mini-player starts in {corner:?}");
+    // A drag to the top-left: it settles in that corner (the spring), saved.
+    let mini = wait_probe(&cx, "mini-player").await?;
+    let size = cx.update(|window, _| window.viewport_size())?;
+    let target = point(size.width * 0.25, size.height * 0.25);
+    drag(&cx, mini.center(), target).await?;
+    wait_for(&cx, Duration::from_secs(5), "the top-left corner saved", move |cx| prefs(cx).0 == PipCorner::TopLeft).await?;
+    cx.sleep(Duration::from_millis(800)).await;
+    settle_drawn(&cx).await?;
+    let placed = wait_probe(&cx, "mini-player").await?;
+    ensure!(placed.center().x < size.width / 2. && placed.center().y < size.height / 2., "the mini-player sits at {placed:?}, not top-left");
+    cx.log(format_args!("dragged to the top-left: it settled at {:?} and the corner is saved", placed.origin));
+    // The grip (now at its bottom-right, away from the corner) drawn outward: wider, saved.
+    let grip = wait_probe(&cx, "mini-grip").await?;
+    drag(&cx, grip.center(), grip.center() + point(gpui::px(120.), gpui::px(0.))).await?;
+    wait_for(&cx, Duration::from_secs(5), "a wider width saved", move |cx| prefs(cx).1 > width).await?;
+    let wider = cx.update(|_, cx| prefs(cx).1)?;
+    cx.log(format_args!("the grip dragged 120 px: width {width} → {wider}, saved"));
+    // ×: stops watching; the mini-player goes.
+    settle_drawn(&cx).await?;
+    let close = wait_probe(&cx, "mini-close").await?;
+    cx.mouse_move(close.center())?;
+    cx.sleep(Duration::from_millis(200)).await;
+    cx.click(close.center())?;
+    wait_for(&cx, Duration::from_secs(5), "× to stop watching", move |cx| !model(cx).live.voice.watching.read(cx).is_watching(peer_uid)).await?;
+    wait_for(&cx, Duration::from_secs(5), "the mini-player to go", |_| !probes::flag_set("mini-player")).await?;
+    cx.log("×: watching stopped, the mini-player gone");
+    // Put the corner and width back (the profile is the test's own; tidy all the same).
+    cx.update(move |_, cx| {
+        model(cx).layout.update(cx, |l, cx| {
+            l.set_pip_corner(PipCorner::BottomRight, cx);
+            l.set_pip_width(width as f32, cx);
+        })
+    })?;
+    peer.cue("stop")?;
+    let _ = peer.wait_line(&cx, "STREAM-STOPPED", Duration::from_secs(15)).await;
     leave(&cx).await?;
     Ok(())
 }
