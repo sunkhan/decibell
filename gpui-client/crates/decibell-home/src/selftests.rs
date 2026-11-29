@@ -808,8 +808,7 @@ async fn own_nickname_in_rows(cx: &TestCx, me: Uid) -> Result<()> {
     let echoed = |text: String| {
         move |cx: &mut App| -> Option<i64> {
             let slice = model(cx).chat.channels.read(cx).get(server, channel).cloned()?;
-            let id = slice.read(cx).rows().iter().find(|m| m.id > 0 && *m.content == *text).map(|m| m.id);
-            id
+            slice.read(cx).rows().iter().find(|m| m.id > 0 && *m.content == *text).map(|m| m.id)
         }
     };
     let mut posted: Vec<i64> = Vec::new();
