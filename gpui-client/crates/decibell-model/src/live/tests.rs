@@ -443,6 +443,34 @@ fn a_stream_ended_by_the_capture_or_the_encoder_says_why(cx: &mut TestAppContext
     model.live.voice.own_stream.read_with(cx, |o, _| assert!(matches!(o.phase, OwnStreamPhase::Idle)));
 }
 
+/// A carry the core refuses ("Take stream with me" on a switch: `move_stream_to_channel` fails;
+/// here every core call fails) ends our stream: idle, logged only, no toast (the renderer's
+/// `joinVoiceChannel` catch).
+#[gpui::test]
+fn a_failed_carry_ends_the_stream_without_a_toast(cx: &mut TestAppContext) {
+    use crate::live::voice::VideoCodec;
+    use crate::live::voice::streams::{LiveStream, OwnStreamPhase};
+    let model = signed_in(cx);
+    let live = LiveStream {
+        codec: VideoCodec::Av1,
+        enforced: VideoCodec::Unknown,
+        width: 1280,
+        height: 720,
+        fps: 30,
+        has_audio: false,
+        encoder: "Software (SVT-AV1)".into(),
+        server: Some(gaming()),
+        channel: Some("lounge".into()),
+    };
+    model.live.voice.own_stream.update(cx, |o, cx| o.set_phase(OwnStreamPhase::Live(live), cx));
+    let before = toasts(&model, cx).len();
+    let m = model.clone();
+    cx.spawn(async move |mut cx| crate::actions::voice::carry_stream(&m, gaming(), "squad".into(), &mut cx).await).detach();
+    cx.run_until_parked();
+    model.live.voice.own_stream.read_with(cx, |o, _| assert!(matches!(o.phase, OwnStreamPhase::Idle), "still live after a failed carry"));
+    assert_eq!(toasts(&model, cx).len(), before, "a failed carry is only logged");
+}
+
 /// Locked keys: a click on a voice channel opens the Unlock prompt with its toast, and joins
 /// nothing.
 #[gpui::test]

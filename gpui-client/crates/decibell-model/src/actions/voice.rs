@@ -347,7 +347,7 @@ async fn stop_stream_engine(key: Option<&VoiceKey>) {
 /// Carry the live stream into the channel just joined (`StreamCapture.retarget`): the
 /// core re-points the senders and re-announces; capture and the encoder keep running.
 /// On failure the stream ends.
-async fn carry_stream(model: &Model, server: ServerId, channel: ChannelId, cx: &mut AsyncApp) {
+pub(crate) async fn carry_stream(model: &Model, server: ServerId, channel: ChannelId, cx: &mut AsyncApp) {
     let (live, settings) = cx.update(|cx| {
         (model.live.voice.own_stream.read(cx).live().cloned(), StreamSettings::of(model.settings.read(cx).get()))
     });
