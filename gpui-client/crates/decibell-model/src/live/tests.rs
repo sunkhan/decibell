@@ -417,6 +417,32 @@ fn joining_without_speak_shows_us_suppressed(cx: &mut TestAppContext) {
     });
 }
 
+/// Our stream ending without us: the desktop's capture ended → info "Stream ended" (Electron's
+/// `streamEnded.ts` wording), the encode loop died → error "Stream stopped"; the stop sound each
+/// time, the stream back to idle. Not live: nothing shown.
+#[gpui::test]
+fn a_stream_ended_by_the_capture_or_the_encoder_says_why(cx: &mut TestAppContext) {
+    use crate::live::voice::streams::OwnStreamPhase;
+    let model = signed_in(cx);
+    let cues = cues(&model, cx);
+    let live = |model: &Model, cx: &mut TestAppContext| model.live.voice.own_stream.update(cx, |o, cx| o.set_phase(OwnStreamPhase::Starting, cx));
+    live(&model, cx);
+    deliver(&model, cx, [CoreEvent::StreamCaptureEnded]);
+    live(&model, cx);
+    deliver(&model, cx, [CoreEvent::NativeStreamFailed(NativeStreamFailedPayload { reason: "nvenc: device lost".into() })]);
+    deliver(&model, cx, [CoreEvent::StreamCaptureEnded]);
+    let shown: Vec<_> = toasts(&model, cx).into_iter().filter(|t| t.1.starts_with("Stream")).collect();
+    assert_eq!(
+        shown,
+        vec![
+            (Severity::Info, "Stream ended".into(), Some("The shared screen or window is no longer available.".into())),
+            (Severity::Error, "Stream stopped".into(), Some("The GPU encoder or screen capture stopped. Try going live again.".into())),
+        ]
+    );
+    assert_eq!(cues.borrow().iter().filter(|c| **c == Cue::Play(Sound::StreamStop)).count(), 2);
+    model.live.voice.own_stream.read_with(cx, |o, _| assert!(matches!(o.phase, OwnStreamPhase::Idle)));
+}
+
 /// Locked keys: a click on a voice channel opens the Unlock prompt with its toast, and joins
 /// nothing.
 #[gpui::test]
