@@ -771,11 +771,13 @@ const SWS_ACCURATE_RND: c_int = 0x40000;
 /// it between two rows, as both 4:2:0 conventions have it.
 pub(crate) struct ChromaDown {
     sws: *mut ff::SwsContext,
-    /// What `sws` was made for: the source format and the chroma's size in and out.
-    made_for: Option<(c_int, (usize, usize), (usize, usize))>,
+    made_for: Option<ScalerKey>,
     stride: usize,
     planes: [Vec<u8>; 2],
 }
+
+/// What a [`ChromaDown`]'s scaler was made for: the source format and the chroma's size in and out.
+type ScalerKey = (c_int, (usize, usize), (usize, usize));
 
 // Safety: the scaler is used and freed by whichever thread owns the decoder, one at a time.
 unsafe impl Send for ChromaDown {}
