@@ -933,6 +933,12 @@ mod tests {
         assert_eq!(got.len(), 1 << 20);
     }
 
+    /// What ended the stream: `Error::Terminated` prints as "terminated" and carries the reason
+    /// as its source.
+    fn cause(error: &Error) -> String {
+        std::error::Error::source(error).map(|source| source.to_string()).unwrap_or_default()
+    }
+
     #[test]
     fn oversized_gzip_header_rejected() {
         // Gzip header with FNAME (0x08) and > MAX_GZIP_HEADER bytes without a terminating NUL.
@@ -941,7 +947,7 @@ mod tests {
         let mut d = Decoder::for_coding("gzip");
         let mut c = Collector::new(1 << 20, None);
         let err = d.feed(&hdr, &mut c).unwrap_err();
-        assert!(err.to_string().contains("gzip header too large"), "unexpected error: {err}");
+        assert!(cause(&err).contains("gzip header too large"), "unexpected error: {err}: {}", cause(&err));
 
         // Also when fed in small chunks.
         let mut d = Decoder::for_coding("gzip");
@@ -954,7 +960,7 @@ mod tests {
             }
         }
         let err = failed.expect("chunked oversized header must fail");
-        assert!(err.to_string().contains("gzip header too large"), "unexpected error: {err}");
+        assert!(cause(&err).contains("gzip header too large"), "unexpected error: {err}: {}", cause(&err));
     }
 
     #[test]
@@ -972,9 +978,6 @@ mod tests {
             stream.extend_from_slice(&empty);
         }
         let err = decode_all("gzip", &stream, 1 << 20).unwrap_err();
-        assert!(
-            err.to_string().contains("too many empty gzip members"),
-            "unexpected error: {err}"
-        );
+        assert!(cause(&err).contains("too many empty gzip members"), "unexpected error: {err}: {}", cause(&err));
     }
 }

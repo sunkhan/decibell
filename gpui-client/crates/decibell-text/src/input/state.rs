@@ -1141,6 +1141,8 @@ mod tests {
     use super::*;
 
     #[test]
+    // The reversed ranges are the point: an IME may hand one over.
+    #[allow(clippy::reversed_empty_ranges)]
     fn utf16_range_normalizes_reversed_ranges() {
         let text = "a😀b";
         assert_eq!(utf16_range_to_bytes(text, &(1..3)), 1..5);

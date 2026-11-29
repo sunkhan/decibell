@@ -1987,6 +1987,7 @@ dependencies = [
  "decibell-panic",
  "decibell-video",
  "ffmpeg-sys-next",
+ "libc",
  "log",
  "parking_lot",
 ]
