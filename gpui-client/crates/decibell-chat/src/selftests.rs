@@ -895,6 +895,9 @@ async fn regional(cx: TestCx) -> Result<()> {
         let online = line("members").with_context(|| format!("{}: the child printed no member count:\n{stdout}", case.name))?;
         ensure!(online == case.online, "{}: the member list's header reads {online:?}, expected {:?}", case.name, case.online);
         cx.log(format_args!("{}: {stamp:?} · {divider:?} · {online:?}", case.name));
+        if let Some(late) = line("late") {
+            cx.log(format_args!("    ({}: {late})", case.name));
+        }
 
         // One label of each crate that draws a date, a time or a count, 40 days ago.
         let clock = |t: &LocalTime| {
@@ -991,15 +994,47 @@ async fn regional_read(cx: TestCx) -> Result<()> {
             Some(roster.upsert(member, revision + 1, counts, cx))
         })
     })?;
-    ensure!(applied == Some(true), "the roster took no delta");
+    // `upsert` also says true when it holds a delta back (a first page on its way): the count must
+    // be the roster's now.
+    let held = cx.update(|_, cx| {
+        let community = decibell_model::Model::global(cx).community(server, cx)?;
+        community.roster.read(cx).meta().map(|m| (m.online_count, m.refetching))
+    })?;
+    ensure!(applied == Some(true) && held == Some((1234, false)), "the roster took no delta (applied {applied:?}; online count, refetching {held:?})");
+    // The header shows it once the window draws: at the compositor's next frame callback, which a
+    // window it isn't showing (fully covered by another) doesn't get. After 1 s without it the
+    // pending frame is drawn here (a modifiers event that names no key draws it first, CONVENTIONS
+    // GPUI gotcha 14), and the log says so; the list re-renders then only if it was told of the
+    // change (a cached view not notified replays its last paint).
     let started = Instant::now();
+    let before = cx.frames()?;
+    let mut drew_pending = false;
     let online = loop {
         if let Some(text) = decibell_shell::probes::text_of("members-header:online").filter(|t| t.contains("234")) {
             break text;
         }
-        ensure!(started.elapsed() < Duration::from_secs(10), "the member list's header never showed the new count");
+        if !drew_pending && started.elapsed() >= Duration::from_secs(1) {
+            drew_pending = true;
+            let frames = cx.frames()?.since(before);
+            let (visible, active) = cx.update(|window, _| (window.is_visible(), window.is_window_active()))?;
+            // The parent relays it.
+            println!(
+                "regional-read: late the header not drawn 1 s after the delta ({} frames drawn meanwhile, the window visible {visible}, active {active}): the pending frame drawn here",
+                frames.drawn
+            );
+            cx.update(|window, cx| window.dispatch_event(PlatformInput::ModifiersChanged(gpui::ModifiersChangedEvent::default()), cx))?;
+            continue;
+        }
+        ensure!(
+            started.elapsed() < Duration::from_secs(10),
+            "the member list's header never showed the new count (it reads {:?})",
+            decibell_shell::probes::text_of("members-header:online")
+        );
         cx.sleep(Duration::from_millis(50)).await;
     };
+    if !drew_pending && started.elapsed() >= Duration::from_millis(100) {
+        println!("regional-read: late the header drawn {} ms after the delta", started.elapsed().as_millis());
+    }
     println!("regional-read: members {online}");
     cx.log(format_args!("member list header {online:?}"));
     Ok(())
