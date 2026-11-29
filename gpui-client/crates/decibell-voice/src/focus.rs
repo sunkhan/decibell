@@ -162,6 +162,12 @@ impl FocusView {
             self.shown = focused.map(|uid| (uid, crate::players::viewer(uid, cx)));
             self.sampler = StatsSampler::new();
             self.rates = None;
+            if self.shown.is_none() {
+                self.stats_timer = None;
+                self.hide_timer = None;
+            } else if self.stats && self.stats_timer.is_none() {
+                self.start_stats_timer(cx);
+            }
             // Our own preview: the (global) stream-audio gain is muted while it shows, restored
             // when it goes (switching to someone else's, or leaving).
             let own = focused == Some(me) && me > 0;
@@ -196,19 +202,23 @@ impl FocusView {
         }
     }
 
+    fn start_stats_timer(&mut self, cx: &mut Context<Self>) {
+        self.sample(cx);
+        self.stats_timer = Some(cx.spawn(async |this, cx| {
+            loop {
+                cx.background_executor().timer(STATS_REFRESH).await;
+                if this.update(cx, |this, cx| this.sample(cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
     fn toggle_stats(&mut self, cx: &mut Context<Self>) {
         self.stats = !self.stats;
         self.stats_timer = None;
-        if self.stats {
-            self.sample(cx);
-            self.stats_timer = Some(cx.spawn(async |this, cx| {
-                loop {
-                    cx.background_executor().timer(STATS_REFRESH).await;
-                    if this.update(cx, |this, cx| this.sample(cx)).is_err() {
-                        break;
-                    }
-                }
-            }));
+        if self.stats && self.shown.is_some() {
+            self.start_stats_timer(cx);
         }
         cx.notify();
     }

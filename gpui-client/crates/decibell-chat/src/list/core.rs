@@ -62,9 +62,11 @@ impl Entry {
     }
 
     /// The content changed: measure again (the old height is the estimate meanwhile).
-    pub fn invalidate(&mut self) {
-        self.exact = false;
+    /// Returns whether the entry was previously exact.
+    pub fn invalidate(&mut self) -> bool {
+        let was_exact = std::mem::replace(&mut self.exact, false);
         self.layout = None;
+        was_exact
     }
 }
 

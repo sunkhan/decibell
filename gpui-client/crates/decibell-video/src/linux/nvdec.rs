@@ -411,7 +411,13 @@ impl NvdecDecoder {
             )));
         }
         let (width, height) = (info.width, info.height);
-        if width == 0 || height == 0 || info.data[0].is_null() || info.data[1].is_null() {
+        if width == 0
+            || height == 0
+            || info.data[0].is_null()
+            || info.data[1].is_null()
+            || info.linesize[0] <= 0
+            || info.linesize[1] <= 0
+        {
             return Err(DecodeError::decoder("the decoder returned an empty picture"));
         }
         let color = surface_color(info.color);

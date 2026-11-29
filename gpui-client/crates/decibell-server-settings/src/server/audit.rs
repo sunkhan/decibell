@@ -108,11 +108,10 @@ pub fn actions_of(category: Category) -> Vec<String> {
 
 /// `"2026-10-12 22:40 UTC"` (format_utc on the server) → unix seconds.
 pub fn parse_utc(s: &str) -> Option<i64> {
-    let b = s.as_bytes();
-    for start in 0..b.len() {
+    for (start, _) in s.char_indices() {
         let rest = &s[start..];
-        if rest.len() < 20 || !rest.is_char_boundary(0) {
-            continue;
+        if rest.len() < 20 {
+            break;
         }
         let digits = |r: std::ops::Range<usize>| -> Option<i64> {
             let t = rest.get(r)?;
@@ -1217,6 +1216,8 @@ mod tests {
         assert_eq!(parse_utc("2026-10-12 22:40 UTC"), Some(1_791_844_800));
         assert_eq!(parse_utc("until 1970-01-01 00:01 UTC"), Some(60));
         assert_eq!(parse_utc("2026-10-12 22:40"), None);
+        assert_eq!(parse_utc("Reason: café — 2026-10-12 22:40 UTC"), Some(1_791_844_800));
+        assert_eq!(parse_utc("café — no timestamp here"), None);
     }
 
     #[test]

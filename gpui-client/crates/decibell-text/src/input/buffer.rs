@@ -311,6 +311,11 @@ impl Buffer {
             anchor: shift(self.selection.anchor),
             head: shift(self.selection.head),
         };
+        if let Some(marked) = &self.marked {
+            let start = shift(marked.start);
+            let end = shift(marked.end);
+            self.marked = (start < end).then_some(start..end);
+        }
         self.revision += 1;
         self.history.amend(
             Edit {
@@ -891,5 +896,32 @@ mod tests {
         buffer.set_marked(None, "y", None);
         buffer.unmark();
         assert_eq!((buffer.text(), buffer.marked()), ("ayb", None));
+    }
+
+    #[test]
+    fn set_marked_clamps_or_clears_marked_range_on_max_utf8_truncation() {
+        let mut buffer = Buffer::new(Rules {
+            multiline: false,
+            max_utf8: Some(5),
+            ..Rules::default()
+        });
+        typed(&mut buffer, "abc");
+        // Partial truncation: "abcdefg" -> "abcde", marked shrinks to 3..5.
+        buffer.set_marked(None, "defg", Some(4..4));
+        assert_eq!(buffer.text(), "abcde");
+        assert_eq!(buffer.marked(), Some(3..5));
+        assert_eq!(buffer.selection(), Selection::caret(5));
+        // Updating the preedit with a multi-byte character that cannot fit at byte 4..7
+        // truncates the whole preedit and clears `marked` to `None`.
+        buffer.commit(None, "d");
+        assert_eq!(buffer.text(), "abcd");
+        buffer.set_marked(None, "か", Some(3..3));
+        assert_eq!(buffer.text(), "abcd");
+        assert_eq!(buffer.marked(), None);
+        assert_eq!(buffer.selection(), Selection::caret(4));
+        // Subsequent commit does not panic.
+        buffer.commit(None, "e");
+        assert_eq!(buffer.text(), "abcde");
+        assert_eq!(buffer.marked(), None);
     }
 }

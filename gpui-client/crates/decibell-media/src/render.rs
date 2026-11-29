@@ -232,7 +232,8 @@ impl Shared {
                 self.segment_start.load(RELAXED),
                 self.segment_pts.load(RELAXED),
             );
-            if before & 1 == 0 && self.segment_seq.load(Ordering::Acquire) == before {
+            std::sync::atomic::fence(Ordering::Acquire);
+            if before & 1 == 0 && self.segment_seq.load(Ordering::Relaxed) == before {
                 return segment;
             }
             std::hint::spin_loop();
@@ -251,7 +252,8 @@ impl Shared {
             let anchor = self.clock_at.load(RELAXED);
             let running = self.clock_running.load(RELAXED);
             let epoch = self.clock_epoch.load(RELAXED);
-            if before & 1 == 0 && self.clock_seq.load(Ordering::Acquire) == before {
+            std::sync::atomic::fence(Ordering::Acquire);
+            if before & 1 == 0 && self.clock_seq.load(Ordering::Relaxed) == before {
                 let pts = if running {
                     pts + (self.ns(at) - anchor) / 1000
                 } else {

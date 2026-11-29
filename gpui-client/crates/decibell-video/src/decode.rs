@@ -479,7 +479,13 @@ impl FfDecoder {
             let transfer = int(std::ptr::addr_of!((*frame).color_trc).cast());
             let primaries = int(std::ptr::addr_of!((*frame).color_primaries).cast());
             // Bits per sample, from the format's descriptor (8 when FFmpeg has none).
-            let descriptor = ff::av_pix_fmt_desc_get(std::mem::transmute::<c_int, ff::AVPixelFormat>(sw_format));
+            let descriptor = if sw_format >= 0
+                && sw_format < ff::AVPixelFormat::AV_PIX_FMT_NB as c_int
+            {
+                ff::av_pix_fmt_desc_get(std::mem::transmute::<c_int, ff::AVPixelFormat>(sw_format))
+            } else {
+                std::ptr::null()
+            };
             let depth = if descriptor.is_null() {
                 8
             } else {

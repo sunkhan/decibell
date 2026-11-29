@@ -42,6 +42,9 @@ pub fn parse_float(text: &str) -> Option<f64> {
     let mut end = 0;
     let mut best = None;
     while end < bytes.len() {
+        if !bytes[end].is_ascii() {
+            break;
+        }
         end += 1;
         let prefix = &t[..end];
         if prefix.ends_with(['e', 'E', '+', '-', '.']) {
@@ -447,6 +450,9 @@ mod tests {
         assert_eq!(parse_float(""), None);
         assert_eq!(parse_float("abc"), None);
         assert_eq!(parse_float("1."), Some(1.));
+        assert_eq!(parse_float("1.5é"), Some(1.5));
+        assert_eq!(parse_float("é"), None);
+        assert_eq!(parse_float("10—"), Some(10.));
     }
 
     #[test]

@@ -571,10 +571,12 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Select<T> {
                         "home" if !searchable => move_to(state, enabled_from(&groups, &flat, 0, 1)),
                         "end" if !searchable => move_to(state, enabled_from(&groups, &flat, flat.len() as isize - 1, -1)),
                         "pagedown" | "pageup" => {
-                            let step: isize = if key == "pagedown" { 1 } else { -1 };
-                            let target = (active.unwrap_or(0) as isize + step * PAGE as isize)
-                                .clamp(0, flat.len() as isize - 1);
-                            move_to(state, enabled_from(&groups, &flat, target, -step));
+                            if !flat.is_empty() {
+                                let step: isize = if key == "pagedown" { 1 } else { -1 };
+                                let target = (active.unwrap_or(0) as isize + step * PAGE as isize)
+                                    .clamp(0, flat.len() as isize - 1);
+                                move_to(state, enabled_from(&groups, &flat, target, -step));
+                            }
                         }
                         "enter" => choose_now = active,
                         "escape" => state.close(),

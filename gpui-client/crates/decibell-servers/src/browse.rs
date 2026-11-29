@@ -504,6 +504,7 @@ impl Render for BrowseView {
             let column_width = grid.column_width;
             let measured = self.measured.clone();
             let view = cx.entity().downgrade();
+            let image_cache = decibell_common::shared_image_cache(cx);
             ScrollArea::new("browse-list")
                 .track_scroll(&self.scroll)
                 .flex_1()
@@ -539,7 +540,7 @@ impl Render for BrowseView {
                                     .h_0(),
                                 )
                                 .child(
-                                    div().flex().gap_4().children(row.iter().map(|card| card_element(card, column_width, *height, cx))),
+                                    div().flex().gap_4().children(row.iter().map(|card| card_element(card, column_width, *height, &image_cache, cx))),
                                 )
                                 .into_any_element()
                         })
@@ -561,7 +562,7 @@ impl Render for BrowseView {
 }
 
 /// `ServerBrowseCard`.
-fn card_element(card: &Card, width: f32, height: f32, cx: &App) -> AnyElement {
+fn card_element(card: &Card, width: f32, height: f32, image_cache: &Entity<decibell_common::BoundedImageCache>, cx: &App) -> AnyElement {
     let t = cx.theme();
     let server = card.server.clone();
     let disabled = card.connected || card.connecting;
@@ -575,7 +576,7 @@ fn card_element(card: &Card, width: f32, height: f32, cx: &App) -> AnyElement {
             .rounded_t(inner)
             .overflow_hidden()
             .children(picture.clone().map(|image| {
-                img(ImageSource::Image(image)).size_full().object_fit(ObjectFit::Cover).rounded_t(inner)
+                img(ImageSource::Image(image)).image_cache(image_cache).size_full().object_fit(ObjectFit::Cover).rounded_t(inner)
             }))
             .into_any_element(),
         None => {

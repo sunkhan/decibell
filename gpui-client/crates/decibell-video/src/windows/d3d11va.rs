@@ -192,6 +192,10 @@ impl D3d11vaDecoder {
         let mut published = 0;
         while self.decoder.receive()? {
             Counters::frame_decoded(cx.counters, cx.serial);
+            if !cx.admit(self.decoder.frame_pts()) {
+                self.decoder.unref_frame();
+                continue;
+            }
             let info = self.decoder.frame_info();
             let handed = self.hand_over(&info, cx);
             self.decoder.unref_frame();
@@ -222,5 +226,10 @@ impl PictureDecoder for D3d11vaDecoder {
         }
         self.decode_inner(packet, keyframe, pts, cx)
             .map_err(|error| classify(&self.device, error))
+    }
+
+    fn flush(&mut self) -> bool {
+        self.decoder.flush();
+        true
     }
 }

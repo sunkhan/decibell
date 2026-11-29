@@ -208,6 +208,7 @@ pub struct MessageList {
     last_key: Option<RowKey>,
     fade: Option<(RowKey, Instant)>,
     pending_jump: Option<i64>,
+    pending_slide_from: Option<f32>,
     jump_task: Option<Task<()>>,
     slide: Option<(Instant, f32)>,
     pill: bool,
@@ -360,6 +361,7 @@ impl MessageList {
             last_key: None,
             fade: None,
             pending_jump: None,
+            pending_slide_from: None,
             jump_task: None,
             slide: None,
             pill: false,
@@ -717,9 +719,11 @@ impl MessageList {
         // Outward from the anchor: below it first (the way a reader of history scrolls back down
         // matters less than the page that just arrived above, but both are a few slices).
         let mut step = 0usize;
+        let mut exhausted = false;
         while started.elapsed() < SLICE_BUDGET {
             let (below, above) = (anchor + step, anchor.checked_sub(step + 1));
             if below >= len && above.is_none() {
+                exhausted = true;
                 break;
             }
             for index in [Some(below).filter(|index| *index < len), above].into_iter().flatten() {
@@ -734,6 +738,8 @@ impl MessageList {
         }
         if measured {
             self.core.heights_changed(pinned, now);
+        } else if exhausted {
+            self.core.inexact = 0;
         }
         self.stats.between_us += started.elapsed().as_micros() as u32;
         if self.core.inexact > 0 {
@@ -996,42 +1002,39 @@ impl MessageList {
         // Travel direction: towards an older row slides down into place, a newer one up.
         let from = if anchor > 0 && id > anchor { SLIDE_PX } else { -SLIDE_PX };
         self.pending_jump = Some(id);
+        self.pending_slide_from = None;
         self.slide = None;
         self.jump_task = None;
         let source = self.source.clone();
         match source.jump_to_message(id, cx) {
             Jump::Loaded => {
                 self.placement = Placement::Center { id };
-                self.jump_dir(from);
+                self.pending_slide_from = Some(from);
                 // Its row and the ones around it are measured in the next frame, then centred.
                 self.core.center(id);
             }
             Jump::Fetching(task) => {
-                self.jump_dir(from);
+                self.pending_slide_from = Some(from);
                 self.jump_task = Some(cx.spawn(async move |this, cx| {
                     if task.await != Some(true) {
                         let _ = this.update(cx, |this, _| {
                             if this.pending_jump == Some(id) {
                                 this.pending_jump = None;
+                                this.pending_slide_from = None;
                             }
                         });
                     }
                 }));
             }
-            Jump::Waiting => self.jump_dir(from),
+            Jump::Waiting => self.pending_slide_from = Some(from),
             Jump::Refused => self.pending_jump = None,
         }
         cx.notify();
     }
 
-    fn jump_dir(&mut self, from: f32) {
-        // Kept until the landing starts the slide.
-        self.slide = Some((Instant::now() + Duration::from_secs(3600), from));
-    }
-
     fn landed(&mut self, id: i64, now: Instant, cx: &mut Context<Self>) {
         self.pending_jump = None;
-        if let Some((_, from)) = self.slide {
+        if let Some(from) = self.pending_slide_from.take() {
             self.slide = (!cx.reduce_motion()).then_some((now, from));
         }
         self.flash(id, cx);
@@ -1054,6 +1057,7 @@ impl MessageList {
     pub fn jump_to_present(&mut self, cx: &mut Context<Self>) {
         if self.windowed(cx) {
             self.pending_jump = None;
+            self.pending_slide_from = None;
             self.placement = Placement::Bottom;
             let source = self.source.clone();
             source.jump_to_present(cx);
@@ -1736,9 +1740,11 @@ impl MessageList {
                 if let Some(nth) = layout.codes.iter().position(|code| code.span == span) {
                     let entry = &mut self.core.entries[index];
                     entry.expanded ^= 1 << nth.min(63);
-                    entry.invalidate();
+                    let was_exact = entry.invalidate();
                     self.code_scroll.retain(|(row, at, ..)| !(row == &key && *at == span));
-                    self.core.inexact += 1;
+                    if was_exact {
+                        self.core.inexact += 1;
+                    }
                     cx.notify();
                 }
             }
@@ -2041,8 +2047,9 @@ impl MessageList {
             return;
         }
         for changed in [self.editing, id].into_iter().flatten() {
-            if let Some(index) = self.core.index_of_id(changed) {
-                self.core.entries[index].invalidate();
+            if let Some(index) = self.core.index_of_id(changed)
+                && self.core.entries[index].invalidate()
+            {
                 self.core.inexact += 1;
             }
         }

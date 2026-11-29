@@ -70,6 +70,12 @@ impl BarGeometry {
     }
 }
 
+/// Whether the attachment slot provider is registered (and therefore hover actions are painted
+/// after slots in `ListElement::paint` rather than inside `RowLayout::paint_bubble`).
+fn slots_filled(cx: &App) -> bool {
+    cx.try_global::<crate::media::ChatSlots>().is_some_and(|slots| slots.attachments.is_some())
+}
+
 /// The box the list reserves for the editor until the text-input crate fills the slot:
 /// `InlineEditor`'s one-line textarea (`border px-3 py-2`, the body's line) and its hint line
 /// (`mt-1 text-meta`).
@@ -167,7 +173,10 @@ impl Element for ListElement {
                     slot.paint(window, cx);
                 }
             });
-            // The hovered row's action bar over what the slots drew.
+        }
+        if slots_filled(cx) {
+            // The hovered row's action bar over what the slots drew (and for text-only viewports
+            // where `RowLayout::paint_bubble` deferred it because `slots_filled` was true).
             self.view.update(cx, |list, cx| list.paint_hover_actions(bounds, window, cx));
         }
         self.view.update(cx, |list, _| {
@@ -252,7 +261,7 @@ impl MessageList {
         let scale = style.scale;
         let width = self.width;
         let can_delete_others = self.source.can_delete_others(cx);
-        let slots_filled = cx.try_global::<crate::media::ChatSlots>().is_some_and(|slots| slots.attachments.is_some());
+        let slots_filled = slots_filled(cx);
         let has_editor = cx.try_global::<crate::media::ChatSlots>().is_some_and(|slots| slots.editor.is_some());
         let avatars = cx.try_global::<Model>().map(|model| model.live.presence.avatars.clone());
 

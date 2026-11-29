@@ -19,6 +19,8 @@ use crate::{AttachmentKey, Attachments, Error};
 
 /// Largest thumbnail body accepted (the server stores at most 512 KiB, sealed adds a tag).
 const MAX_THUMB_BYTES: usize = 512 * 1024 + TAG_BYTES as usize;
+/// Largest attachment buffered wholly in memory by [`Attachments::fetch_all`].
+pub const MAX_FETCH_ALL_BYTES: usize = 256 << 20;
 
 /// Plaintext of one attachment from `start` to `end` (inclusive) or its end. Read with
 /// [`AttachmentStream::next`]; dropping it mid-way closes the connection.
@@ -200,6 +202,20 @@ impl AttachmentStream {
         }
         Ok(())
     }
+
+    /// Everything left, appended to `out`, failing with [`Error::TooLarge`] if more than `limit`
+    /// bytes would be read.
+    pub async fn read_to_end_capped(&mut self, out: &mut Vec<u8>, limit: usize) -> Result<(), Error> {
+        let mut read = 0usize;
+        while let Some(b) = self.next().await? {
+            if b.len() > limit.saturating_sub(read) {
+                return Err(Error::TooLarge);
+            }
+            out.extend_from_slice(b);
+            read += b.len();
+        }
+        Ok(())
+    }
 }
 
 fn content_range_total(v: Option<&str>) -> Option<u64> {
@@ -252,6 +268,9 @@ impl Attachments {
         };
 
         let Some(key) = key else {
+            if end.is_some_and(|e| e < start) {
+                return Err(Error::Http(416));
+            }
             let range = match (start, end) {
                 (0, None) => None,
                 (s, None) => Some(format!("bytes={s}-")),
@@ -270,7 +289,7 @@ impl Attachments {
                     stream.total = len;
                     skip = start;
                     stream.remaining = match (end, len) {
-                        (Some(e), _) => Some(e + 1 - start),
+                        (Some(e), _) => Some(e.saturating_sub(start).saturating_add(1)),
                         (None, Some(l)) => Some(l.saturating_sub(start)),
                         (None, None) => None,
                     };
@@ -313,7 +332,7 @@ impl Attachments {
             200 => ct_start,
             s => return Err(Error::from_status(s)),
         };
-        stream.remaining = Some(end + 1 - start);
+        stream.remaining = Some(end.saturating_sub(start).saturating_add(1));
         stream.mode = Mode::Sealed(Box::new(Sealed {
             key: key.key.clone(),
             chunk: key.chunk_bytes,
@@ -337,8 +356,11 @@ impl Attachments {
     /// A whole attachment in memory (Copy image, small files), decrypted when sealed.
     pub async fn fetch_all(self: &Arc<Self>, server_id: &str, id: i64, cancel: Option<CancellationToken>) -> Result<Vec<u8>, Error> {
         let mut s = self.open(server_id, id, 0, None, cancel).await?;
-        let mut out = Vec::with_capacity(s.total().unwrap_or(0).min(256 << 20) as usize);
-        s.read_to_end(&mut out).await?;
+        if s.total().is_some_and(|t| t > MAX_FETCH_ALL_BYTES as u64) {
+            return Err(Error::TooLarge);
+        }
+        let mut out = Vec::with_capacity(s.total().unwrap_or(0).min(MAX_FETCH_ALL_BYTES as u64) as usize);
+        s.read_to_end_capped(&mut out, MAX_FETCH_ALL_BYTES).await?;
         Ok(out)
     }
 

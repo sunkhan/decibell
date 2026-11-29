@@ -220,6 +220,10 @@ impl AudioDecoder {
             if !self.resampler.is_null() {
                 ff::swr_free(&mut self.resampler);
             }
+            if format < 0 || format >= ff::AVSampleFormat::AV_SAMPLE_FMT_NB as c_int {
+                return Err(format!("resampler: unsupported sample format {format}"));
+            }
+            let sample_fmt = std::mem::transmute::<c_int, ff::AVSampleFormat>(format);
             let mut input = std::mem::zeroed::<ff::AVChannelLayout>();
             let frame_layout = std::ptr::addr_of!((*self.frame).ch_layout);
             if (*frame_layout).order == ff::AVChannelOrder::AV_CHANNEL_ORDER_UNSPEC {
@@ -236,7 +240,7 @@ impl AudioDecoder {
                 ff::AVSampleFormat::AV_SAMPLE_FMT_FLT,
                 self.out_rate as c_int,
                 &input,
-                std::mem::transmute::<c_int, ff::AVSampleFormat>(format),
+                sample_fmt,
                 rate,
                 0,
                 std::ptr::null_mut(),

@@ -309,10 +309,14 @@ pub fn install_panic_hook() {
                     log::warn!("[crash] a panic on {} is caught there ({}); the app carries on", thread_name(), catcher.as_str());
                 }
                 None => {
-                    if !REPORTING.swap(true, Ordering::SeqCst)
-                        && let Some(reporter) = REPORTER.get()
-                    {
-                        reporter.fatal(Recovered::from(info), None);
+                    if !REPORTING.swap(true, Ordering::SeqCst) {
+                        if let Some(reporter) = REPORTER.get() {
+                            reporter.fatal(Recovered::from(info), None);
+                        }
+                    } else {
+                        // Another thread is already writing and sending the crash envelope;
+                        // give it time to finish before aborting the process.
+                        std::thread::sleep(SEND_BUDGET + Duration::from_secs(1));
                     }
                     std::process::abort();
                 }
@@ -326,21 +330,23 @@ pub fn install_panic_hook() {
 /// the panic it carries (the last recovered one), then the end of the process. The app's boot
 /// calls it from a guard on the UI thread's stack.
 pub fn abort_after_unwind() -> ! {
-    if !REPORTING.swap(true, Ordering::SeqCst)
-        && let Some(reporter) = REPORTER.get()
-    {
-        let last = LAST_RECOVERED.lock().ok().and_then(|l| l.clone());
-        let (event, original) = match last {
-            Some(last) => {
-                let original = last.thread.clone();
-                (last, Some(original))
-            }
-            None => (
-                Recovered { message: "a panic reached the main thread".into(), location: None, thread: thread_name(), frames: Vec::new() },
-                None,
-            ),
-        };
-        reporter.fatal(Recovered { thread: thread_name(), ..event }, original.as_deref());
+    if !REPORTING.swap(true, Ordering::SeqCst) {
+        if let Some(reporter) = REPORTER.get() {
+            let last = LAST_RECOVERED.lock().ok().and_then(|l| l.clone());
+            let (event, original) = match last {
+                Some(last) => {
+                    let original = last.thread.clone();
+                    (last, Some(original))
+                }
+                None => (
+                    Recovered { message: "a panic reached the main thread".into(), location: None, thread: thread_name(), frames: Vec::new() },
+                    None,
+                ),
+            };
+            reporter.fatal(Recovered { thread: thread_name(), ..event }, original.as_deref());
+        }
+    } else {
+        std::thread::sleep(SEND_BUDGET + Duration::from_secs(1));
     }
     std::process::abort();
 }

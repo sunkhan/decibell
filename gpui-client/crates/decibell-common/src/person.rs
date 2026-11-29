@@ -225,12 +225,16 @@ impl RenderOnce for UserAvatar {
                 }
                 let entry = model.live.presence.avatars.read(cx).get(uid);
                 match entry.map(|e| (e.status, e.image.clone())) {
-                    Some((AvatarStatus::Loaded, Some(image))) => img(ImageSource::Image(image))
-                        .size(size)
-                        .flex_none()
-                        .object_fit(ObjectFit::Cover)
-                        .rounded(cx.theme().avatar_radius(size))
-                        .into_any_element(),
+                    Some((AvatarStatus::Loaded, Some(image))) => {
+                        let cache = crate::shared_image_cache(cx);
+                        img(ImageSource::Image(image))
+                            .image_cache(&cache)
+                            .size(size)
+                            .flex_none()
+                            .object_fit(ObjectFit::Cover)
+                            .rounded(cx.theme().avatar_radius(size))
+                            .into_any_element()
+                    }
                     status => {
                         // A version announced since the last fetch: fetch it now that it shows.
                         if matches!(status, Some((AvatarStatus::Idle, _))) {

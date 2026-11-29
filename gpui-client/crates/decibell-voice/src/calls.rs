@@ -62,8 +62,8 @@ fn ring_svg(w: f32, h: f32, radius: f32, stroke: f32) -> Vec<u8> {
 
 /// A ring that breathes (opacity 1 ↔ 0.4, ease-in-out) by re-presenting, never re-rendering.
 fn breathing_ring(w: f32, h: f32, radius: f32, stroke: f32, color: Hsla, cx: &App) -> AnyElement {
-    let data: &'static [u8] = Box::leak(ring_svg(w, h, radius, stroke).into_boxed_slice());
-    let mut sprite = svg().data(data).w(px(w)).h(px(h)).text_color(color);
+    let data = ring_svg(w, h, radius, stroke);
+    let mut sprite = svg().data(&data).w(px(w)).h(px(h)).text_color(color);
     if !cx.reduce_motion() {
         sprite = sprite.with_timed_transformation(
             TimedTransformation::new(BREATHE)
@@ -385,7 +385,11 @@ impl CallStage {
             self.tiles.clear();
             self.streams.clear();
             self.focused = None;
+            self.hide_timer = None;
             self.duration_timer = None;
+            self.stats = false;
+            self.stats_timer = None;
+            self.rates = None;
             cx.notify();
             return;
         };
@@ -470,8 +474,16 @@ impl CallStage {
             .filter(|u| (*u == peer || *u == me) && watching.is_watching(*u) && streams.iter().any(|s| s.owner_uid == *u));
         if focused != self.focused.as_ref().map(|(u, _)| *u) {
             self.focused = focused.map(|u| (u, crate::players::viewer(u, cx)));
-            self.overlay = true;
-            self.poke(cx);
+            self.sampler = decibell_video::StatsSampler::new();
+            self.rates = None;
+            if self.focused.is_some() {
+                self.overlay = true;
+                self.poke(cx);
+            } else {
+                self.hide_timer = None;
+                self.stats = false;
+                self.stats_timer = None;
+            }
         }
         if focused.is_some() {
             // The stage shows the stream alone: the stream tiles (and their viewers) go.
@@ -523,7 +535,7 @@ impl CallStage {
     fn toggle_stats(&mut self, cx: &mut Context<Self>) {
         self.stats = !self.stats;
         self.stats_timer = None;
-        if self.stats {
+        if self.stats && self.focused.is_some() {
             self.stats_timer = Some(cx.spawn(async |this, cx| {
                 loop {
                     let ok = this

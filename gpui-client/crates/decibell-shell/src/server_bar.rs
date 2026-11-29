@@ -148,6 +148,9 @@ impl Render for ServerBar {
                 .collect()
         };
 
+        self.pictures.retain(|id, _| tiles.iter().any(|(tid, _, _, _)| tid == id));
+        self.asked.retain(|id, _| tiles.iter().any(|(tid, _, _, _)| tid == id));
+
         let home_active = view == ActiveView::Home;
         let home = square("server-bar-home")
             .relative()
@@ -165,6 +168,7 @@ impl Render for ServerBar {
                     .group_hover("server-bar-home", chrome.color_on_accent),
             );
 
+        let image_cache = decibell_common::shared_image_cache(cx);
         let radius = f32::from(chrome.radius_md);
         let mut tile_elements: Vec<AnyElement> = Vec::with_capacity(tiles.len());
         for (id, name, pending, version) in tiles {
@@ -173,7 +177,7 @@ impl Render for ServerBar {
             let active = active_server == Some(id) && matches!(view, ActiveView::Server | ActiveView::Voice);
             let picture = if version.is_empty() { None } else { Some(self.picture(id, &version, cx)) };
             let glow = (active && !pending).then(|| self.glow_data(radius).to_vec());
-            tile_elements.push(tile(id, name, pending, active, picture, glow, breathing, cx));
+            tile_elements.push(tile(id, name, pending, active, picture, glow, breathing, &image_cache, cx));
         }
         let any_tiles = !tile_elements.is_empty();
 
@@ -259,6 +263,7 @@ fn tile(
     picture: Option<Option<Arc<Image>>>,
     glow: Option<Vec<u8>>,
     breathing: bool,
+    image_cache: &gpui::Entity<decibell_common::BoundedImageCache>,
     cx: &App,
 ) -> AnyElement {
     let chrome = crate::ink::chrome(cx);
@@ -290,7 +295,11 @@ fn tile(
             let mut face = div().absolute().inset_0().rounded(chrome.radius_md).overflow_hidden();
             if let Some(image) = image {
                 face = face.child(
-                    img(ImageSource::Image(image)).size_full().object_fit(ObjectFit::Cover).rounded(chrome.radius_md),
+                    img(ImageSource::Image(image))
+                        .image_cache(image_cache)
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .rounded(chrome.radius_md),
                 );
             }
             button

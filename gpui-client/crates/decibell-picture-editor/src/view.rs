@@ -138,6 +138,7 @@ impl PictureEditor {
             _work: None,
             _closing: None,
         };
+        cx.on_release(|this: &mut Self, cx| this.release_textures(cx)).detach();
         this.load(source, cx);
         this
     }
@@ -271,8 +272,10 @@ impl PictureEditor {
         .detach();
     }
 
-    fn release_textures(&mut self, cx: &mut Context<Self>) {
-        if let Phase::Ready(p) = &self.phase {
+    fn release_textures(&mut self, cx: &mut App) {
+        if matches!(self.phase, Phase::Ready(_))
+            && let Phase::Ready(p) = std::mem::replace(&mut self.phase, Phase::Loading)
+        {
             for texture in p.textures() {
                 cx.drop_image(texture, None);
             }

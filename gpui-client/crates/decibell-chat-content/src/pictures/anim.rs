@@ -47,6 +47,18 @@ pub struct FrameSource {
     pub index: usize,
 }
 
+/// Maximum animation canvas side length and total pixel count (4 bytes/pixel -> ≤ 256 MiB)
+/// so a crafted header (e.g. a 13-byte GIF declaring 65535×65535) cannot trigger an OOM allocation.
+const MAX_ANIM_SIDE: u32 = 16_384;
+const MAX_ANIM_PIXELS: u64 = 64_000_000;
+
+fn check_anim_dimensions(w: u32, h: u32) -> Result<(), String> {
+    if w > MAX_ANIM_SIDE || h > MAX_ANIM_SIDE || (w as u64) * (h as u64) > MAX_ANIM_PIXELS {
+        return Err("an animation too large to decode".into());
+    }
+    Ok(())
+}
+
 impl FrameSource {
     /// `None` for a file that is not an animation (a one-frame GIF is still an animation here:
     /// it simply has one frame).
@@ -57,6 +69,7 @@ impl FrameSource {
                 options.set_color_output(gif::ColorOutput::RGBA);
                 let decoder = options.read_info(Cursor::new(bytes.clone())).map_err(|e| e.to_string())?;
                 let (w, h) = (decoder.width() as u32, decoder.height() as u32);
+                check_anim_dimensions(w, h)?;
                 let loops = match decoder.repeat() {
                     gif::Repeat::Infinite => Loops::Forever,
                     // NETSCAPE loop count n: the animation shows n + 1 times (Chromium).
@@ -81,6 +94,7 @@ impl FrameSource {
                     return Ok(None);
                 }
                 let size = decoder.dimensions();
+                check_anim_dimensions(size.0, size.1)?;
                 let loops = match decoder.loop_count() {
                     image_webp::LoopCount::Forever => Loops::Forever,
                     image_webp::LoopCount::Times(n) => Loops::Times(n.get() as u32),
@@ -223,5 +237,22 @@ mod tests {
         let mut png = Vec::new();
         RgbaImage::from_pixel(4, 4, Rgba([1, 2, 3, 255])).write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
         assert!(FrameSource::open(Bytes::from(png)).unwrap().is_none());
+    }
+
+    #[test]
+    fn oversized_gif_canvas_rejected() {
+        // Minimal GIF89a header + logical screen descriptor claiming 65535×65535 (no GCT).
+        let mut bomb = Vec::from(&b"GIF89a"[..]);
+        bomb.extend_from_slice(&u16::MAX.to_le_bytes());
+        bomb.extend_from_slice(&u16::MAX.to_le_bytes());
+        bomb.extend_from_slice(&[0x00, 0x00, 0x00, 0x3b]);
+        assert!(FrameSource::open(Bytes::from(bomb)).is_err());
+
+        // Exceeds MAX_ANIM_SIDE (16385×1).
+        let mut wide = Vec::from(&b"GIF89a"[..]);
+        wide.extend_from_slice(&16_385u16.to_le_bytes());
+        wide.extend_from_slice(&1u16.to_le_bytes());
+        wide.extend_from_slice(&[0x00, 0x00, 0x00, 0x3b]);
+        assert!(FrameSource::open(Bytes::from(wide)).is_err());
     }
 }

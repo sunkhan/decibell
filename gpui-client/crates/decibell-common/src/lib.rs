@@ -6,10 +6,12 @@
 //! - [`StatusMessageText`], [`presence_of`], [`status_message_of`]: statuses as the renderer reads them.
 //! - [`open_user_menu`] / [`open_profile_beside`]: the user menu and profile popup requests.
 
+pub mod image_cache;
 pub mod open;
 pub mod person;
 pub mod watch;
 
+pub use image_cache::{BoundedImageCache, DEFAULT_IMAGE_CACHE_CAPACITY, shared_image_cache};
 pub use open::{BoundsCell, open_profile_at, open_profile_beside, open_user_menu};
 pub use person::{
     AvatarDot, NicknameWatch, StatusMessageText, UNKNOWN_USER, UserAvatar, display_name, dot_presence, person_name_color,

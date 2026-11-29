@@ -610,6 +610,23 @@ impl GpuDevice {
         submit: &vk::SubmitInfo<'_>,
         fence: vk::Fence,
     ) -> DecodeResult<()> {
+        let mut submitted = false;
+        // Safety: the caller's contract.
+        unsafe { self.submit_and_wait_tracked(submit, fence, &mut submitted) }
+    }
+
+    /// Like [`Self::submit_and_wait`], setting `*submitted = true` as soon as `vkQueueSubmit`
+    /// succeeds so callers with a signalled timeline semaphore keep its counter in sync even if
+    /// waiting or resetting the fence subsequently fails.
+    ///
+    /// # Safety
+    /// `submit` must be a valid submission for the aux queue family and `fence` unsignalled.
+    pub unsafe fn submit_and_wait_tracked(
+        &self,
+        submit: &vk::SubmitInfo<'_>,
+        fence: vk::Fence,
+        submitted: &mut bool,
+    ) -> DecodeResult<()> {
         // Safety: the caller's contract; the lock makes the queue ours for the call.
         unsafe {
             {
@@ -618,9 +635,27 @@ impl GpuDevice {
                     .queue_submit(self.aux_queue, std::slice::from_ref(submit), fence)
             }
             .map_err(|e| vk_error("vkQueueSubmit", e))?;
-            self.raw
-                .wait_for_fences(&[fence], true, 5_000_000_000)
-                .map_err(|e| vk_error("waiting for the GPU", e))?;
+            *submitted = true;
+            if let Err(error) = self.raw.wait_for_fences(&[fence], true, 5_000_000_000) {
+                if error != vk::Result::ERROR_DEVICE_LOST {
+                    // The submission may still be in flight on a live device; wait for the
+                    // device to go idle (or report device lost) before returning so Drop impls
+                    // never destroy in-use fences, command pools, buffers, images, or
+                    // semaphores.
+                    let idle = {
+                        let _queues = gpui_wgpu::device_queue_lock().lock();
+                        self.raw.device_wait_idle()
+                    };
+                    if idle.is_ok() {
+                        let _ = self.raw.reset_fences(&[fence]);
+                    }
+                }
+                return Err(if error == vk::Result::TIMEOUT {
+                    DecodeError::device_lost("waiting for the GPU: timed out")
+                } else {
+                    vk_error("waiting for the GPU", error)
+                });
+            }
             self.raw
                 .reset_fences(&[fence])
                 .map_err(|e| vk_error("vkResetFences", e))

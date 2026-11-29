@@ -468,6 +468,13 @@ fn corrupt(what: &'static str) -> Error {
     Error::Terminated(what.into())
 }
 
+/// Cap on a single gzip member header (FEXTRA / FNAME / FCOMMENT) so an unterminated
+/// field cannot grow `Inflate::header` without bound.
+const MAX_GZIP_HEADER: usize = 64 * 1024;
+/// Cap on consecutive gzip members that produce zero decompressed bytes so an infinite
+/// stream of empty 20-byte members cannot spin forever without reaching `out.limit`.
+const MAX_EMPTY_GZIP_MEMBERS: usize = 64;
+
 /// gzip and zlib the way Node's zlib streams them (what `createGunzip` / `createInflate` gave the
 /// TS): output in ≤ 16 KiB steps, each handed to the reader as it comes; a step that fails (bad
 /// data, a gzip CRC or length mismatch, an adler32 mismatch) loses its output, as Node never pushes
@@ -483,6 +490,12 @@ struct Inflate {
     /// The step that ended a gzip member, held until its trailer checks out.
     held: Option<Vec<u8>>,
     buf: Vec<u8>,
+    /// Whether the current gzip member has produced any decompressed bytes.
+    member_produced: bool,
+    /// Consecutive gzip members that produced zero decompressed bytes.
+    empty_members: usize,
+    /// Total compressed input bytes fed so far.
+    total_in: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -519,6 +532,9 @@ fn gzip_header_len(h: &[u8]) -> Result<Option<usize>, Error> {
             return Ok(None);
         };
         i += 2 + usize::from(u16::from_le_bytes([x[0], x[1]]));
+        if i > MAX_GZIP_HEADER {
+            return Err(corrupt("gzip header too large"));
+        }
     }
     for flag in [0x08, 0x10] {
         if flags & flag != 0 {
@@ -529,10 +545,16 @@ fn gzip_header_len(h: &[u8]) -> Result<Option<usize>, Error> {
                 return Ok(None);
             };
             i += nul + 1;
+            if i > MAX_GZIP_HEADER {
+                return Err(corrupt("gzip header too large"));
+            }
         }
     }
     if flags & 0x02 != 0 {
         i += 2;
+        if i > MAX_GZIP_HEADER {
+            return Err(corrupt("gzip header too large"));
+        }
     }
     Ok((h.len() >= i).then_some(i))
 }
@@ -552,10 +574,20 @@ impl Inflate {
             trailer: Vec::new(),
             held: None,
             buf: vec![0; DECODED_CHUNK],
+            member_produced: false,
+            empty_members: 0,
+            total_in: 0,
         }
     }
 
     fn feed(&mut self, mut input: &[u8], out: &mut Collector<'_>) -> Result<(), Error> {
+        if !out.stopped && self.state != InflateState::Padding {
+            self.total_in = self.total_in.saturating_add(input.len());
+            let max_in = out.limit.saturating_mul(2).saturating_add(256 * 1024);
+            if self.total_in > max_in {
+                return Err(corrupt("compressed input too large"));
+            }
+        }
         loop {
             if out.stopped {
                 return Ok(());
@@ -566,10 +598,21 @@ impl Inflate {
                         return Ok(());
                     }
                     let before = self.header.len();
-                    self.header.extend_from_slice(input);
+                    let take = (MAX_GZIP_HEADER + 1)
+                        .saturating_sub(before)
+                        .min(input.len());
+                    self.header.extend_from_slice(&input[..take]);
                     match gzip_header_len(&self.header)? {
-                        None => return Ok(()),
+                        None => {
+                            if self.header.len() > MAX_GZIP_HEADER {
+                                return Err(corrupt("gzip header too large"));
+                            }
+                            return Ok(());
+                        }
                         Some(n) => {
+                            if n > MAX_GZIP_HEADER {
+                                return Err(corrupt("gzip header too large"));
+                            }
                             input = &input[n - before..];
                             self.header.clear();
                             self.state = InflateState::Body;
@@ -586,6 +629,9 @@ impl Inflate {
                     let produced = (self.z.total_out() - out0) as usize;
                     input = &input[consumed..];
                     let step = &self.buf[..produced];
+                    if produced > 0 {
+                        self.member_produced = true;
+                    }
                     if self.gzip {
                         self.crc.update(step);
                     }
@@ -630,6 +676,14 @@ impl Inflate {
                     if let Some(step) = self.held.take() {
                         out.chunk(&step);
                     }
+                    if self.member_produced {
+                        self.empty_members = 0;
+                    } else {
+                        self.empty_members += 1;
+                        if self.empty_members > MAX_EMPTY_GZIP_MEMBERS {
+                            return Err(corrupt("too many empty gzip members"));
+                        }
+                    }
                     self.state = InflateState::Done;
                 }
                 InflateState::Done => {
@@ -643,6 +697,7 @@ impl Inflate {
                     // Another member.
                     self.z.reset(false);
                     self.crc = flate2::Crc::new();
+                    self.member_produced = false;
                     self.state = InflateState::Header;
                 }
                 InflateState::Padding => return Ok(()),
@@ -876,5 +931,50 @@ mod tests {
         assert!(gz.len() < 200 * 1024);
         let got = decode_all("gzip", &gz, 1 << 20).unwrap();
         assert_eq!(got.len(), 1 << 20);
+    }
+
+    #[test]
+    fn oversized_gzip_header_rejected() {
+        // Gzip header with FNAME (0x08) and > MAX_GZIP_HEADER bytes without a terminating NUL.
+        let mut hdr = vec![0x1f, 0x8b, 8, 0x08, 0, 0, 0, 0, 0, 3];
+        hdr.resize(MAX_GZIP_HEADER + 64, b'a');
+        let mut d = Decoder::for_coding("gzip");
+        let mut c = Collector::new(1 << 20, None);
+        let err = d.feed(&hdr, &mut c).unwrap_err();
+        assert!(err.to_string().contains("gzip header too large"), "unexpected error: {err}");
+
+        // Also when fed in small chunks.
+        let mut d = Decoder::for_coding("gzip");
+        let mut c = Collector::new(1 << 20, None);
+        let mut failed = None;
+        for chunk in hdr.chunks(1024) {
+            if let Err(e) = d.feed(chunk, &mut c) {
+                failed = Some(e);
+                break;
+            }
+        }
+        let err = failed.expect("chunked oversized header must fail");
+        assert!(err.to_string().contains("gzip header too large"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn empty_gzip_member_flood_rejected() {
+        use flate2::write::GzEncoder;
+        // Build one valid 20-byte empty gzip member.
+        let empty = GzEncoder::new(Vec::new(), flate2::Compression::default())
+            .finish()
+            .unwrap();
+        assert_eq!(empty.len(), 20);
+
+        // Repeat it past MAX_EMPTY_GZIP_MEMBERS without producing any output.
+        let mut stream = Vec::with_capacity(empty.len() * (MAX_EMPTY_GZIP_MEMBERS + 5));
+        for _ in 0..(MAX_EMPTY_GZIP_MEMBERS + 5) {
+            stream.extend_from_slice(&empty);
+        }
+        let err = decode_all("gzip", &stream, 1 << 20).unwrap_err();
+        assert!(
+            err.to_string().contains("too many empty gzip members"),
+            "unexpected error: {err}"
+        );
     }
 }

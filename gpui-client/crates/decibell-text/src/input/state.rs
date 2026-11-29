@@ -1004,9 +1004,13 @@ impl InputState {
     }
 
     fn byte_range(&self, range_utf16: &Range<usize>) -> Range<usize> {
-        let text = self.buffer.text();
-        utf16_to_byte(text, range_utf16.start)..utf16_to_byte(text, range_utf16.end)
+        utf16_range_to_bytes(self.buffer.text(), range_utf16)
     }
+}
+
+fn utf16_range_to_bytes(text: &str, range_utf16: &Range<usize>) -> Range<usize> {
+    let (a, b) = (range_utf16.start.min(range_utf16.end), range_utf16.start.max(range_utf16.end));
+    utf16_to_byte(text, a)..utf16_to_byte(text, b)
 }
 
 /// GPUI's IME protocol. Offsets crossing it are UTF-16 code units.
@@ -1129,5 +1133,22 @@ impl EntityInputHandler for InputState {
 impl Render for InputState {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         InputElement::new(cx.entity())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_range_normalizes_reversed_ranges() {
+        let text = "a😀b";
+        assert_eq!(utf16_range_to_bytes(text, &(1..3)), 1..5);
+        assert_eq!(utf16_range_to_bytes(text, &(3..1)), 1..5);
+        assert_eq!(utf16_range_to_bytes(text, &(4..0)), 0..6);
+        assert_eq!(utf16_range_to_bytes(text, &(10..2)), 1..6);
+        assert_eq!(utf16_range_to_bytes(text, &(10..3)), 5..6);
+        // Slicing with the normalized range never panics.
+        assert_eq!(&text[utf16_range_to_bytes(text, &(3..1))], "😀");
     }
 }

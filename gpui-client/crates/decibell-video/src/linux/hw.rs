@@ -134,6 +134,7 @@ impl VulkanDecoder {
         unsafe {
             let mut source = DbvVkFrame::default();
             dbv_vkframe_lock(frame, &mut source);
+            let mut submitted = false;
             let recorded = (|| -> DecodeResult<()> {
                 if source.nb_images != 1 || source.format != expected {
                     return Err(DecodeError::decoder(format!(
@@ -244,9 +245,10 @@ impl VulkanDecoder {
                 // The picture is complete when the copy is: the decoder thread sleeps here
                 // (decode + copy, 1-3 ms). The frame stays locked meanwhile; nobody else wants
                 // it (the next decode starts after this returns).
-                work.device.submit_and_wait(&submit, work.fence)
+                work.device
+                    .submit_and_wait_tracked(&submit, work.fence, &mut submitted)
             })();
-            dbv_vkframe_unlock(frame, recorded.is_ok() as c_int);
+            dbv_vkframe_unlock(frame, submitted as c_int);
             recorded?;
         }
 
