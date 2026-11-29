@@ -10,97 +10,89 @@ for every behaviour. Owner decision 2026-11-26: GPUI, not Qt (`qt-client/` is th
 (the stream path), `gpui-client/PARITY.md` (the checklist), `docs/FEATURES.md`, `ARCHITECTURE.md` §7.3,
 `electron-client/HANDOFF.md` §5 (native gotchas apply here too).
 
-## Resume here (state on 2026-11-28, evening: checkpoint after round 2's first slices; the owner sets the pace)
+## Resume here (state on 2026-11-29: round 2 is landed; one row is still `partial`; the combined verification and the final phase are next)
 
-**Read this section, then `PARITY.md`, then the `docs/wip-*.md` notes of the worktrees below.** Nothing else is
-needed to continue. The local stack is up unless the machine restarted (`tools/dev/local-stack.sh status` /
-`up`); a reboot also empties `/tmp` (nothing that matters lives there now).
+**Read this section, then `PARITY.md`.** Nothing else is needed to continue. The local stack is up unless the
+machine restarted (`tools/dev/local-stack.sh status` / `up`); a reboot also empties `/tmp` (nothing that matters
+lives there).
 
 ### Where everything is
 
 | What | Where | State |
 |---|---|---|
-| **The pushed head** | `gpui-client` = `origin/gpui-client` (see `git log -1`) | Everything below "merged" is on it. Windows Native Check and the Native Client Release dry run were green on `0eed848`; the later pushes (sign-in, the suite triage, Windows checkpoint 5, the Members crash fix) had their runs still going when work stopped: **read both workflows' results first.** |
-| **Voice and DMs / calls, round 1** | on the head since `2ddad7d8` | Landed after a full verification on that tree: `tools/win-check.sh --shaders` rc 0, 739 unit tests, both flavours, `check-ship.sh`, 22 of 22 release tests, 64 of 66 self-tests (every `voice-*`, `video-*`, `media-*`, `call-*`, `dm-*`, `server-settings-*`). The two failures are open items below (`search-paging`; `video-vaapi`, intermittent). `.worktrees/land4` still holds that build: **the owner uses it to try the client** (`target/release/decibell` there); rebuild the main tree's before removing it. |
-| **Communities / channels, round 1** | on the head since `14c072be` | Landed after a full verification on the stacked tree: `tools/win-check.sh --shaders` rc 0, 740 unit tests, both flavours, `check-ship.sh`, the release tests (the "starts on trial" case failed once and passed on rerun), 48 of 49 self-tests (every server, channel, role, moderation and shell test, the agent's new ones among them; `server-settings-idle` passes with the merged three-try check). Its notes are `docs/wip-fix-servers.md` (what is left: an invite card's Join *press* for 4.6; focus scrolling in overflow lists). |
-| **Round 2** (rows still `partial` after round 1), stopped about an hour in; **none of its new tests has run** | `.worktrees/r2-*`, each with `docs/wip-r2-<name>.md` (finished / half done with file and function / not started / what was learned) | `wip/r2-signin` (base `99f9645`): `35a2de07` compiles, notes `24cb55f0` (the heartbeat interval for 1.5, how the unlisted throwaway community for 1.9 works). `wip/r2-people` (same base): `f7a686a5` (a fake FileChooser portal test for the avatar buttons), `e5392db3` (the 2.8 / 2.2 tests), notes `48ca18aa`; compile-checked except a last small audit-log edit. `wip/r2-chat` (rebased onto `70ce847b`; its paging fix is landed): `1e2d9566`, the rest of round 2 as one WIP commit, unrun. `wip/r2-app` (same base): `ce302b6c` compiles (a modal keeps a dropped focus, one opener for links, once-guarded feature inits, their tests), notes `abf29a0d`; the §9 rows themselves not started. `wip/r2-voice` (base `wip/land3`): `7bdc6a62`, **labelled "does not compile" because its compile check was cancelled: unverified**, notes `467b6486`. |
-
-Agents can be resumed with their context (their ids are in the session's transcript) or replaced by fresh ones
-briefed from the audit reports (`docs/parity-audit-{a,b,c}.md`), the `PARITY.md` rows and the WIP notes.
+| **The pushed head** | `gpui-client` = `origin/gpui-client` (see `git log -1`) | Every round 1 and round 2 slice is on it. Windows Native Check green through `1be717a1`, the Native Client Release dry run green on `1d2826e2`; the runs for the two pushes after that (the chat slice with 4:2:2 / 4:4:4 video, the stream rows) were still going: **read both workflows' results first** (`gh run list --branch gpui-client`). |
+| **In flight** | `.worktrees/r2-chat`, branch `wip/r2-chat-d` | The chat agent's last step, closing row 6.7: GPUI patch `0051` (the headless renderer publishes its context as `shared_context()`, test-support only, so a capture can draw a `Still`), the playing video card's capture in seven themes, GPUI patch `0042` (inset shadows cut from the padding box, as CSS does; the whole capture set rerun after it). If the session died: its notes are `docs/wip-r2-chat.md` there. |
+| **Landed worktrees, removable** | `.worktrees/r2-app`, `r2-signin`, `r2-people`, `r2-voice`, `captures`, `land4`, the `wip/windows` one | Everything in them is on the head (`git cherry refs/heads/gpui-client <branch>` shows only `-`). Each holds a `target-nolto/` test build; remove them when disk is wanted. The owner's trial binary is the **main tree's** `target/release/decibell`: rebuild it after landings (`tools/verify-tree.sh` does). |
 
 ### What to do next, in order
 
-1. ~~Verify and land `wip/land4`~~ **done** (`2ddad7d8`). Still to read: the two workflows on that push.
-   The Windows check went red on `99f9645` / `f31e8f9` only for `chat-scroll-spec` (it counts a wheel glide's
-   frames, and the debug build on WARP drew 9 and 8): moved back to the workflow's `allowed` list in
-   `b160977`; the test should bound the glide by time and position instead. `window-state` passes on Windows
-   with GPUI patch `0022`.
-   **`video-vaapi` fails about one run in three on this machine** (NVIDIA's VA-API shim; the fallback path
-   here, the main path on AMD / Intel): "AV1 with vaapi: the picture differs from software decode's (15.20 of
-   255 per channel)", once "1080p60_hevc.dbv: the picture of frame 23 carries barcode 17". The build from
-   before the voice work fails the same way now, and it passed in three verifications earlier the same day
-   (the owner was running the client beside the last runs): find out whether it is the shim under load or our
-   reorder queue.
-2. ~~Fix the debug-build crash in selectable labels~~ **done** (`70ce847b`: the hitbox is taken in prepaint;
-   `settings-devices-signout` and `people-profile` pass on a debug build).
-3. ~~Search results can stop paging~~ **done** (`4cea5c32`, the chat agent's item 1 alone, landed): the render
-   read the position the previous frame drew, so a last move longer than the 400 px look-ahead never asked for
-   the next page; the ask now comes from the frame itself (`decibell_ui::ScrollArea::on_frame`, free when no
-   closure is set), and the member list and the GIF picker use the same check. `search-paging` 3 of 3,
-   `search-paging-fixture` 2 of 2. The rest of that agent's round 2 is one WIP commit on `wip/r2-chat`
-   (`1e2d9566`, rebased onto the head; `docs/wip-r2-chat.md` there).
-4. **Finish round 2** (the list above), two or three agents at a time, each on a bounded slice that it
-   commits row by row, landed as it hands back; then one combined verification
-   (`tools/verify-tree.sh`, then every name of `--selftest list` through `tools/selftest.sh`). Quirk numbers:
-   sign-in 51–54, people 55–58, chat 59–64, app 65–70, voice 73–76 (71 and 72 are used).
-5. **Audit again** with three fresh agents (the first audit's brief is the model: every FEATURES §1–§9 row rule
-   by rule against Electron's code, the row's self-tests run through `tools/selftest.sh`). The first audit
-   found the sign-in page untypable after every earlier check had passed: don't skip this.
-6. **The final phase, on a quiet machine** (nothing else building): Electron's full baseline
-   (`tools/perf/scenarios.sh electron all`) and the table of the ship build against it for every §3 target
-   (idle RAM first; the driver's share beside it, per `CLAUDE.md`); captures of the main screens in all seven
-   themes beside Electron's; two clean full self-test runs through `tools/selftest.sh` (every name of
-   `--selftest list` except `content-copy-image-child`, which is a child entry); Electron's bar (the core was
-   not changed today, but run it), both `cargo test`s, both workflows; then print `PARITY.md`, the table and
-   the "Needs owner" list (§6).
+1. **Land the chat agent's last step** (`tools/land.sh pick wip/r2-chat-d`, four `cargo check` configurations,
+   `tools/fetch-gpui.sh --force` in the main tree because patches come with it, push).
+2. **One combined verification of the head** (quiet machine, about two hours): `tools/verify-tree.sh <log>`, then
+   every name of `--selftest list` (except `content-copy-image-child` and `regional-read`) once through
+   `tools/selftest.sh`; rerun only failures. **This run matters more than usual:** the stream slice fixed
+   `decibell_harness::probes::probe` (a probe placed after a sibling recorded its bounds one sibling-height too
+   low), which moves every probe in the client, and only eight voice tests have run on it. Known to fail now and
+   then, all open: `video-vaapi` (about one run in three on NVIDIA's VA-API shim: "the picture differs from
+   software decode's"; find out whether it is the shim under load or our reorder queue), `dm-send-receive` and
+   `media-keys` (each failed once in the last full run and passed twice on rerun).
+3. **A second audit is the architect's call, not a rule of the goal**: the first one (three agents, every
+   FEATURES §1–§9 row rule by rule against Electron's code) found the sign-in page untypable after every earlier
+   check had passed. If the owner's usage allows, repeat it with fresh agents on the rows that changed most
+   (§6 chat, §7–§8 voice / streams, §9 settings); if not, say in the final report that it was not repeated.
+4. **The final phase, on a quiet machine: ask the owner for about fifty untouched minutes first.** Electron's
+   full baseline (`tools/perf/scenarios.sh electron all`, about 24 minutes) and the table of the ship build
+   against it for every §3 target (idle RAM first; the driver's share beside it, per `CLAUDE.md`); two clean
+   full self-test runs; Electron's bar (the core has not changed since it last passed on `bd662c6e`, but run
+   it), both `cargo test`s, both workflows; then print `PARITY.md`, the table, the captures' table
+   (`docs/captures.md`) and the "Needs owner" list (§6).
 
 ### The checklist today
 
-`PARITY.md` on the head (`02c94377`): **49 rows `done`, 17 `needs owner`, 28 `partial`** of 94 (10 / 1 / 83
-after the first audit). Still `partial`: 1.4 1.5 1.8 1.9 · 2.2 2.8 · 4.6 · 6.7 · 7.4 7.6 7.7–7.11 · 8.1–8.7 ·
-9.7–9.10 9.12 9.13.
+`PARITY.md` on the head (`cae934e9`): **67 rows `done`, 26 `needs owner`, 1 `partial`** of 94 (10 / 1 / 83 after
+the first audit; 49 / 17 / 28 a day ago). The one `partial` row is 6.7 (the playing video card's capture; in
+flight above).
 
-**Round 2 so far, landed and verified** (2026-11-28): text chat slices A and B (rows 5.4, 6.1–6.3, 6.5, 6.8,
-6.10, 6.12, 6.15, 6.16 done; 6.4, 6.6, 6.9, 6.11 need the owner; the image viewer's captures now differ from
-Electron's by 0.07–0.38 %, and two viewer bugs fixed: a press on any tool closed it, the light themes' wash
-survived a theme switch), voice slice A (7.3 done; 7.1, 7.2, 7.5 need the owner; Escape leaves fullscreen; a
-latency change renders two views instead of seven; a DM call reads "Call · name"), app / settings slice A
-(9.1–9.6 done; a modal keeps a dropped focus; every URL through one opener; feature inits run once).
+**Landed on 2026-11-29** (each branch: one no-LTO test build, its self-test list once, failures fixed and rerun
+by its agent, then four `cargo check` configurations on the stacked tree):
+- **Accounts** (1.4, 1.5, 1.8, 1.9, 4.6 done): a copied install, own-profile sync, a signed-out device dropped
+  by its community (8.6 s after the sign-out), logging out in voice and while streaming, a community's
+  certificate pin with an unlisted throwaway community (`si-<hex>`; each run leaves one row and an invite that
+  lapses after an hour at the test central).
+- **People** (2.1, 2.2, 2.8 done): the avatar buttons through a fake FileChooser portal, popouts following a
+  stream and a rename, nicknames in voice tiles, the focused stream label, the mini-player and the audit log.
+- **Voice** (7.6, 7.9, 7.10 done; 7.4, 7.7, 7.8, 7.11 need the owner's ears, a channel that denies SPEAK, the
+  GlobalShortcuts portal on KDE / GNOME): the device menus open above their buttons and scroll like Electron's.
+- **Streams** (8.5 done; 8.1–8.4, 8.6, 8.7 need a real screen capture, the other vendors' codecs, two machines
+  or Windows): STREAM gating on a throwaway channel (the @everyone role id is 1 on the stack), the fixture
+  source grid, stream audio heard only while watched with its gain, mute, separate output and server-mute rules
+  read from null sinks' monitors (headless step `stream-file-tone`), the app list of stream sound, the
+  mini-player's drag and resize.
+- **App / settings** (9.7–9.10, 9.12, 9.13 done): network caps, codecs, the windows' close and leave guards,
+  window state, attention, join links; the release tests are 24 cases now.
+- **Text chat** (6.7 still partial): `composer-echo-reconnect` was a **product bug**: an echo ask left
+  unanswered by a drop or a re-authentication read as "not stored" and withdrew the send while the community
+  was down; it is asked again once the connection is back (quirk 59: Electron withdraws there). 4:2:2 / 4:4:4
+  video plays in software (swscale on the decoder thread, about 1 ms per 1080p picture; quirk 60; a 1080p30
+  High 4:4:4 clip costs the whole client 33 % of a core against Electron's 41 %); RGB, alpha and 16-bit files
+  are still refused, named by pixel format.
+- **The main screens beside Electron's in all seven themes** (`docs/captures.md`, contact sheets in
+  `docs/captures/`, the pairs and an `index.html` under `~/.cache/decibell-dev/captures/final/`,
+  `tools/electron-captures/final-set.sh` rebuilds the set in about three minutes): 15 screens, every pair under
+  2 % of pixels differing. Server Settings → Overview was brought closer after it (a dashed picture box drawn as
+  an SVG outline, the description's gap, the console themes' owner select).
 
-**The combined verification of that head** (quiet machine): `tools/win-check.sh --shaders` rc 0, 747 unit
-tests, both flavours, `check-ship.sh`, 22 of 22 release tests, and **every self-test of the client through
-`tools/selftest.sh`: 248 of 251 passed**. The three: `dm-send-receive` and `media-keys` failed once and passed
-twice on rerun; **`composer-echo-reconnect` (new in slice B) fails two runs in three** ("the bubble went while
-the community was down"): either the watchdog withdraws a bubble while the community is still down, or the
-test's timing sits on the 30 s boundary: find out which before row 6.12 is trusted. The Windows Native Check is
-green on the last three pushes.
+**The last combined verification** was of `02c94377` (2026-11-28): `tools/win-check.sh --shaders` rc 0, 747 unit
+tests, both flavours, `check-ship.sh`, 22 of 22 release tests, 248 of 251 self-tests. Nothing landed since has
+had a full run: step 2 above.
 
-**Round 2, second batch: written and committed, NOT yet built or tested** (2026-11-28 night: the owner needed
-the machine, so every build was stopped; nothing of it is landed). Four branches, each with its rows committed
-and a notes file naming the self-tests to run: `wip/r2-voice-b` in `.worktrees/r2-voice` (7.4, 7.6, 7.7–7.11),
-`wip/r2-app-b` in `.worktrees/r2-app` (9.7–9.10, 9.12, 9.13), `wip/r2-signin` in `.worktrees/r2-signin` (1.4,
-1.5, 1.8, 1.9, 4.6), `wip/r2-people` in `.worktrees/r2-people` (2.1's file-chooser test, 2.2, 2.8). **Next, when
-the machine is free:** per branch, one test build and its self-test list once (`docs/wip-r2-*.md` there), fixes
-by the branch's agent, then land; then one combined verification. **Test builds are made without LTO** (four
-fat-LTO links at once sat on the memory ceiling for over half an hour):
+**How test builds are made** (four fat-LTO links at once sat on the memory ceiling for over half an hour):
 `CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_TARGET_DIR=target-nolto
-tools/heavy.sh cargo build --release -p decibell-app --features dev-local` (and the headless binary), then
+tools/heavy.sh cargo build --locked --release -p decibell-app -p decibell-model --features
+decibell-app/dev-local,decibell-model/local-central --bin decibell --bin decibell-headless`, then
 `tools/selftest.sh --bin target-nolto/release/decibell …`; the real release profile is built once, by
 `tools/verify-tree.sh`, at the combined verification. Tests run in batches at the end of a slice, once each,
-not after every row (owner, 2026-11-28).
-
-**Left after that batch:** 8.1–8.7 (streams: the voice agent's next slice), 6.7 (4:2:2 / 4:4:4 video is
-refused: an owner choice; the cards' captures), and `composer-echo-reconnect`.
+not after every row (owner, 2026-11-28). Quirk numbers used: 1–46, 48, 49, 59, 60, 71, 72.
 
 **Core changes described and not made** (HANDOFF §5; each needs Electron's whole bar): `password_login` makes
 the new connection usable before the login reply sets the token, so a request in that gap gets the session
@@ -293,12 +285,15 @@ linked (all git-excluded through `.git/info/exclude`).
 
 | Worktree / branch | Work |
 |---|---|
-| `.worktrees/land3`, `.worktrees/land4` / `wip/land3`, `wip/land4` | landing trees holding unpushed, stacked work: voice round 1, then DMs / calls round 1 on top ("Resume here" says what is verified) |
-| `.worktrees/fix-servers` / `wip/fix-servers` | communities / channels, round 1 of the audit's fixes: stopped mid-work, `docs/wip-fix-servers.md` there |
-| `.worktrees/r2-signin`, `r2-people`, `r2-chat`, `r2-app`, `r2-voice` / `wip/r2-*` | round 2 (the rows still `partial`): stopped about an hour in, `docs/wip-r2-<name>.md` in each |
-| `.worktrees/windows` / `wip/windows` | the Windows batch: checkpoints 1–5 merged, nothing unmerged; the agent says nothing is open on its side but `window-state`'s next result on the runner |
-| `.worktrees/fix-voice`, `.worktrees/fix-dm` / `wip/fix-voice`, `wip/fix-dm` | round 1's branches as the agents left them (their commits are stacked in `wip/land3` / `wip/land4`): remove once those have landed |
-| `.worktrees/land` / `wip/land` | the architect's landing tree, driven by `tools/land.sh` (pick an agent's commits, resolve, then fast-forward the main tree): empty of unmerged work when this was written |
+| `.worktrees/land` / `wip/land` | the architect's landing tree, driven by `tools/land.sh` (pick an agent's commits, resolve, four `cargo check` configurations, then fast-forward the main tree); reset to the head before each pick |
+| `.worktrees/r2-chat` / `wip/r2-chat-d` | the one branch in flight on 2026-11-29: row 6.7's close (GPUI patches `0042`, `0051`, the playing card's capture); `wip/r2-chat`, `wip/r2-chat-b` are superseded WIP history (landed as `wip/r2-chat-b-clean`, `wip/r2-chat-c`) |
+| `.worktrees/r2-voice` / `wip/r2-streams` | landed (voice slices B and C, the stream rows): removable |
+| `.worktrees/r2-app`, `r2-signin`, `r2-people` / `wip/r2-app-b`, `wip/r2-signin`, `wip/r2-people` | landed: removable |
+| `.worktrees/captures` / `wip/visual-fixes` | landed (the seven-theme capture set, Server Settings → Overview's fixes); holds a built capture binary: removable |
+| `.worktrees/land4`, `.worktrees/windows` / `wip/land4`, `wip/windows` | landed long ago: removable |
+
+`git cherry refs/heads/gpui-client <branch>` marks a few landed commits with `+` (a pick that merged around a
+neighbour's lines has another patch id): check by content before believing work is missing.
 
 When landing work whose files overlap other agents' uncommitted edits in the main tree: build the commit in a
 clean worktree, then move the branch with `git update-ref refs/heads/gpui-client <new> <old> && git reset -q`
