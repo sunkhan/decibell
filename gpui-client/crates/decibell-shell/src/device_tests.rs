@@ -1203,7 +1203,19 @@ impl TestCommunity {
     fn start(&mut self, secret: &str) -> Result<()> {
         let keys = dev_dir().join("run/keys");
         let log = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join("server.log"))?;
-        let child = Command::new(dev_dir().join("bin/community_server"))
+        // The server logs through std::cout, block-buffered into a file: line-buffered by stdbuf (as
+        // the stack runs it), or its registration line never reaches the log while it runs. stdbuf
+        // execs the server (the pid stays its) and adds its library to the bind shim's LD_PRELOAD.
+        let server = dev_dir().join("bin/community_server");
+        let mut command = match ["/usr/bin/stdbuf", "/bin/stdbuf"].into_iter().map(Path::new).find(|p| p.exists()) {
+            Some(stdbuf) => {
+                let mut c = Command::new(stdbuf);
+                c.args(["-oL", "-eL"]).arg(&server);
+                c
+            }
+            None => Command::new(&server),
+        };
+        let child = command
             .current_dir(&self.dir)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -1303,13 +1315,6 @@ async fn community_cert(cx: TestCx) -> Result<()> {
         let code = maker.line(&cx, "INVITE ", Duration::from_secs(60)).await?.trim_start_matches("INVITE ").trim().to_string();
         maker.done(&cx).await?;
         let link = format!("decibell://invite/{code}");
-        let sender = Headless::start(
-            "owner-dm",
-            &stack.central,
-            &["login-as", &owner, &password, "wait", "logged-in", "dm-send", &a, &link, "idle", "1", "logout", "wait", "logged-out"],
-        )?;
-        sender.done(&cx).await?;
-        cx.log(format_args!("certificate {}…; the owner's invite {code}, DMed to {a}", &first[..16]));
         let profile = Profile::new("accounts-community-cert")?;
         let env = [
             ("DECIBELL_TEST_ACCOUNT", a.clone()),
@@ -1321,6 +1326,16 @@ async fn community_cert(cx: TestCx) -> Result<()> {
             ("DECIBELL_TEST_CERT_OLD", first.clone()),
         ];
         let mut app = App1::spawn("accounts-community-cert", &stack.central, &stack, &profile.0, &env)?;
+        // The DM goes to the app's account by its uid (a throwaway name isn't one the sender knows).
+        let uid = app.wait_mark(&cx, "uid", Duration::from_secs(60)).await?;
+        let to = format!("uid:{}", uid.trim());
+        let sender = Headless::start(
+            "owner-dm",
+            &stack.central,
+            &["login-as", &owner, &password, "wait", "logged-in", "dm-send", &to, &link, "idle", "1", "logout", "wait", "logged-out"],
+        )?;
+        sender.done(&cx).await?;
+        cx.log(format_args!("certificate {}…; the owner's invite {code}, DMed to {a}", &first[..16]));
         app.wait_mark(&cx, "left", Duration::from_secs(120)).await?;
         // Restarted with a new certificate and a secret central refuses: central keeps vouching for
         // the old one.
@@ -1343,6 +1358,8 @@ async fn check_community_cert(cx: TestCx) -> Result<()> {
     let old = env("DECIBELL_TEST_CERT_OLD")?;
     let profile = PathBuf::from(env("DECIBELL_USER_DATA_DIR")?);
     sign_in(&cx, &a, &password).await?;
+    let me = cx.update(|_, cx| model(cx).auth.read(cx).uid)?;
+    mark(format_args!("uid {me}"));
     // The owner's DM, open: its invite card resolves against central.
     let o = owner.clone();
     wait_for(&cx, Duration::from_secs(30), "the owner's DM", move |cx| {
@@ -1352,7 +1369,8 @@ async fn check_community_cert(cx: TestCx) -> Result<()> {
     let peer = cx
         .update(move |_, cx| model(cx).dm.list.read(cx).conversations().find(|c| *c.username == *owner).map(|c| (c.peer, c.username.clone())))?
         .context("gone")?;
-    cx.update(move |_, cx| actions::dm::open_dm(peer.0, peer.1, cx))?;
+    let p = peer.clone();
+    cx.update(move |_, cx| actions::dm::open_dm(p.0, p.1, cx))?;
     let c = code.clone();
     wait_for(&cx, Duration::from_secs(20), "central's answer for the invite", move |cx| model(cx).invites.read(cx).get(&c).is_some_and(|e| !e.loading)).await?;
     let resolved = cx.update({
@@ -1381,6 +1399,9 @@ async fn check_community_cert(cx: TestCx) -> Result<()> {
     let t = wait_for(&cx, Duration::from_secs(30), "the card's Join to join", move |cx| after(cx)).await?;
     ensure!(cx.update(|_, cx| model(cx).overlays.read(cx).cert_mismatch.is_none())?, "a certificate prompt for the certificate central vouches for");
     cx.log(format_args!("the invite card's Join: joined {name} {} ms after the press", t.as_millis()));
+    // The join opens the community (`InviteEmbed`'s `setActiveServer`): back to the DM for its card.
+    let p = peer.clone();
+    cx.update(move |_, cx| actions::dm::open_dm(p.0, p.1, cx))?;
     let o = format!("invite-card-open:{code}");
     wait_for(&cx, Duration::from_secs(10), "the card's Open", move |_| probes::bounds(&o).is_some()).await?;
     let server = cx.update({
@@ -1389,8 +1410,10 @@ async fn check_community_cert(cx: TestCx) -> Result<()> {
     })?
     .context("gone")?;
     cx.update(move |_, cx| actions::servers::leave(server, cx))?;
-    let n = name.clone();
-    wait_for(&cx, Duration::from_secs(10), "leaving it", move |cx| !model(cx).servers.read(cx).servers().iter().any(|s| *s.name == *n)).await?;
+    let after = joined.clone();
+    wait_for(&cx, Duration::from_secs(10), "leaving it", move |cx| !after(cx)).await?;
+    let p = peer.clone();
+    cx.update(move |_, cx| actions::dm::open_dm(p.0, p.1, cx))?;
     let j = join.clone();
     wait_for(&cx, Duration::from_secs(10), "the card's Join again", move |_| probes::bounds(&j).is_some()).await?;
     cx.log("left: the card shows Join again (Joined / Open while a member)");

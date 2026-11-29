@@ -646,7 +646,7 @@ async fn check_log_out_voice(cx: TestCx) -> Result<()> {
     let mut peer = Headless::start(
         "peer",
         &["register", &peer_name, &password, "login-as", &peer_name, &password, "wait", "logged-in", "e2ee-ready", &passphrase,
-          "join", VOICE_COMMUNITY, "open-server", VOICE_COMMUNITY, "audio-devices", &sink, "mute", "deafen",
+          "join", VOICE_COMMUNITY, "wait", "connected", VOICE_COMMUNITY, "open-server", VOICE_COMMUNITY, "audio-devices", &sink, "mute", "deafen",
           "voice-join", VOICE_CHANNEL, "wait", "voice", VOICE_CHANNEL, &me, "print", "both",
           "wait", "voice-gone", VOICE_CHANNEL, &me, "print", "gone",
           "voice-leave", "leave", VOICE_COMMUNITY, "idle", "1", "logout", "wait", "logged-out"],
