@@ -34,9 +34,9 @@ them; `PARITY.md` has each row's tests and results. What is left:
   connection authenticates again, so "no reply" after a drop says nothing about what the server holds. The echo
   watchdogs ask again when the connection dropped or re-authenticated meanwhile (the resync epoch moved).
 - **Pairing one element inside a long page**: Chromium places rows at fractional y (a card's bar started at
-  2164.56), the GPUI list on whole pixels, so crop each element and search a few pixels of offset before counting
-  (`~/.cache/decibell-dev/scratch/r2-chat/cards/regions.py` did it); `_content.tsx` now reports the media cards'
-  boxes and line heights (`cards` in the page's JSON).
+  2164.56), the GPUI list on whole pixels, so crop each element from both and take the count at the best offset
+  within ±5 px (the offset is the rows above, not the element); `_content.tsx` now reports the media cards' boxes
+  and line heights (`cards` in the page's JSON).
 - **A player reports only "This video can't be decoded on this device"**: why the hub gave a decoder up is in the
   stream's stats (`fallback_reason`) and events, which the player does not expose; check reasons in the hub's units
   (`Scripted` backend), not through a player.
