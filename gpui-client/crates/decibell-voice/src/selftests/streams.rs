@@ -120,6 +120,7 @@ async fn golive_ready(cx: &TestCx) -> Result<bool> {
         ("pw-cli", &["--version"][..], "pw-cli"),
         ("dbus-daemon", &["--version"][..], "dbus-daemon"),
         ("parec", &["--version"][..], "parec"),
+        ("pw-play", &["--version"][..], "pw-play"),
     ] {
         if !have(program, args) {
             cx.log(format_args!("SKIP: {what} is missing (the fake portal, the test source or the level reads need it)"));
@@ -560,32 +561,41 @@ async fn check_stream_audio(cx: TestCx) -> Result<()> {
 
 // ── voice-stream-sound ──────────────────────────────────────────────────────────────────
 
-/// A test tone that only this test plays: `gst-launch-1.0`'s `audiotestsrc` into the test's own null
-/// sink, its PipeWire node named as an app of its own (`application.process.binary`, the identity
-/// the core's tap matches), killed by its pid.
-fn tone_player(sink: &str, identity: &str, freq: u32) -> Result<Child> {
-    Command::new("gst-launch-1.0")
-        .args([
-            "-q",
-            "audiotestsrc",
-            "is-live=true",
-            &format!("freq={freq}"),
-            "volume=0.3",
-            "!",
-            "audioconvert",
-            "!",
-            "pipewiresink",
-            &format!("target-object={sink}"),
-            &format!(
-                "stream-properties=props,application.process.binary={identity},application.name={identity},node.name=r2-{identity}-{}",
-                std::process::id()
-            ),
-        ])
+/// A test tone that only this test plays: `pw-play` of a sine (a WAV this test writes, 4 minutes)
+/// into the test's own null sink, its PipeWire node named as an app of its own
+/// (`application.process.binary`, the identity the core's tap matches), killed by its pid.
+/// (GStreamer's live `pipewiresink` was tried first: while it ran, new capture streams timed out.)
+fn tone_player(dir: &std::path::Path, sink: &str, identity: &str, freq: u32) -> Result<Child> {
+    const RATE: u32 = 16_000;
+    let wav = dir.join(format!("{identity}.wav"));
+    let samples = RATE * 240;
+    let mut bytes = Vec::with_capacity(44 + samples as usize * 2);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + samples * 2).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+    bytes.extend_from_slice(&RATE.to_le_bytes());
+    bytes.extend_from_slice(&(RATE * 2).to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&(samples * 2).to_le_bytes());
+    let step = std::f64::consts::TAU * freq as f64 / RATE as f64;
+    for i in 0..samples {
+        bytes.extend_from_slice(&((0.3 * 32767. * (step * i as f64).sin()) as i16).to_le_bytes());
+    }
+    std::fs::write(&wav, bytes)?;
+    let props = format!("{{ application.process.binary = \"{identity}\", application.name = \"{identity}\", node.name = \"r2-{identity}-{}\" }}", std::process::id());
+    Command::new("pw-play")
+        .args(["--target", sink, "-P", &props])
+        .arg(&wav)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .context("starting a test tone (gst-launch-1.0)")
+        .context("starting a test tone (pw-play)")
 }
 
 /// The module ids of the core's tap sinks (`decibell_capture`) now.
@@ -617,7 +627,7 @@ async fn parent_stream_sound(cx: TestCx) -> Result<()> {
     let before = capture_modules();
     // The tones are this process's (never the app's: the tap leaves the app's own process tree out).
     let sink = tones.name().to_string();
-    let mut alpha = Some(tone_player(&sink, TONE_A, 440)?);
+    let mut alpha = Some(tone_player(&control.0, &sink, TONE_A, 440)?);
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let keeper = {
         let (dir, sink, stop) = (control.0.clone(), sink.clone(), stop.clone());
@@ -625,7 +635,7 @@ async fn parent_stream_sound(cx: TestCx) -> Result<()> {
             let mut beta: Option<Child> = None;
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 if beta.is_none() && dir.join("start-b").exists() {
-                    beta = tone_player(&sink, TONE_B, 1000).ok();
+                    beta = tone_player(&dir, &sink, TONE_B, 1000).ok();
                 }
                 if let Some(mut a) = alpha.take_if(|_| dir.join("stop-a").exists()) {
                     let _ = a.kill();

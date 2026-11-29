@@ -156,12 +156,20 @@ pub async fn run(step: &AdminStep, model: &Model, timeout: Duration, cx: &mut As
         }
         AdminStep::ChannelEveryone { name, allow, deny } => {
             let id = channels_where(model, server, cx, |n| n == name.as_str()).into_iter().next().ok_or(format!("channel-everyone: no channel {name:?}"))?;
-            // The default role is id 0 (`src/community/db.hpp`).
+            // The default role's id, from the role list (asked for: it isn't sent at sign-in).
+            let everyone = |cx: &mut AsyncApp| {
+                cx.update(|cx| model.community(server, cx).and_then(|c| c.roles.read(cx).list().iter().find(|r| r.is_default).map(|r| r.id)))
+            };
+            if everyone(cx).is_none() {
+                community::list_roles(community::ListRolesArgs { server_id: server.wire() }).await.map_err(|e| format!("channel-everyone: {e}"))?;
+                wait_until(timeout, cx, "channel-everyone: the role list", |cx| everyone(cx).is_some()).await?;
+            }
+            let role = everyone(cx).ok_or("channel-everyone: no default role")?;
             let send = channels::set_channel_overwrite(channels::SetChannelOverwriteArgs {
                 server_id: server.wire(),
                 channel_id: id.clone(),
                 target_type: "role".into(),
-                target_id: "0".into(),
+                target_id: role.to_string(),
                 target_uid: None,
                 allow: *allow,
                 deny: *deny,
