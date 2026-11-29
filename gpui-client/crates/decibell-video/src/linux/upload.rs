@@ -442,3 +442,59 @@ impl WgpuUploader {
 fn _assert_device_is_send_sync(device: &GpuDevice) -> &(dyn Send + Sync) {
     device
 }
+
+/// A [`crate::Still`] of an R'G'B'A picture (`width × height`, rows packed): BT.709 limited range,
+/// 4:2:0 with each chroma sample the mean of its 2 × 2 block, uploaded through a [`WgpuUploader`]
+/// on the renderer's shared device. For fixtures (a playing card in a capture); `None` without a
+/// renderer device or for a short buffer.
+pub(crate) fn still_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<crate::Still> {
+    use crate::decode::{CaptureCell, ColorInfo, Matrix, Plane, Transfer};
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return None;
+    }
+    let context = gpui_wgpu::shared_context()?;
+    let rgb = |x: usize, y: usize| {
+        let p = &rgba[(y * w + x) * 4..];
+        [p[0] as f32 / 255., p[1] as f32 / 255., p[2] as f32 / 255.]
+    };
+    let luma_of = |[r, g, b]: [f32; 3]| 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let code = |value: f32| value.round().clamp(0., 255.) as u8;
+    let mut luma = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            luma[y * w + x] = code(16. + 219. * luma_of(rgb(x, y)));
+        }
+    }
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let (mut u, mut v) = (vec![0u8; cw * ch], vec![0u8; cw * ch]);
+    for cy in 0..ch {
+        for cx in 0..cw {
+            let mut sum = [0f32; 3];
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let c = rgb((cx * 2 + dx).min(w - 1), (cy * 2 + dy).min(h - 1));
+                for (sum, c) in sum.iter_mut().zip(c) {
+                    *sum += c / 4.;
+                }
+            }
+            let y = luma_of(sum);
+            u[cy * cw + cx] = code(128. + 224. * (sum[2] - y) / 1.8556);
+            v[cy * cw + cx] = code(128. + 224. * (sum[0] - y) / 1.5748);
+        }
+    }
+    let picture = SwPicture {
+        width,
+        height,
+        color: ColorInfo { matrix: Matrix::Bt709, full_range: false, chroma_centered: true, depth: 8, transfer: Transfer::Sdr },
+        high_bits: false,
+        luma: Plane { bytes: &luma, stride: w },
+        chroma: Chroma::Planar(Plane { bytes: &u, stride: cw }, Plane { bytes: &v, stride: cw }),
+    };
+    let surface = WgpuSurface::new();
+    let mut uploader = WgpuUploader::new(context, surface.clone());
+    let (counters, capture) = (crate::stats::Counters::new(), CaptureCell::default());
+    let cx = FrameCx { counters: &counters, serial: 1, capture: &capture, timing: None };
+    uploader.upload(&picture, &cx).ok()?.then_some(())?;
+    Some(crate::Still { surface, size: (width, height) })
+}
+

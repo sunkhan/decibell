@@ -125,6 +125,32 @@ export async function replayContent(fixture: ContentFixture) {
   return { ...shown, ...rows(), images, cards: cards() };
 }
 
+/// Plays the video attachment named `filename` from its card (a click on its poster), then
+/// pauses it at `seconds`: the player with its controls up, still for the shot.
+export async function playVideo(fixture: ContentFixture, filename: string, seconds: number) {
+  const shown = await replayContent(fixture);
+  const name = [...document.querySelectorAll<HTMLElement>("[title]")].find((el) => el.title === filename);
+  const card = name?.closest(".rounded-lg");
+  const button = card?.querySelector<HTMLButtonElement>("button");
+  if (!button) throw new Error(`no video card for ${filename}`);
+  button.click();
+  const deadline = Date.now() + 10_000;
+  let video: HTMLVideoElement | null = null;
+  while (Date.now() < deadline) {
+    video = document.querySelector("video");
+    if (video && video.readyState >= 2) break;
+    await sleep(50);
+  }
+  if (!video || video.readyState < 2) throw new Error(`the clip did not load (${video?.error?.message ?? "no element"})`);
+  video.pause();
+  await new Promise<void>((done) => {
+    video!.addEventListener("seeked", () => done(), { once: true });
+    video!.currentTime = seconds;
+  });
+  await frames(8);
+  return { ...shown, ...rows(), video: { currentTime: video.currentTime, duration: video.duration, paused: video.paused, width: video.videoWidth } };
+}
+
 /// The media cards' boxes and the line height their meta text gets, for the GPUI cards' capture
 /// pairs (row 6.7): the video card's bar, the grid cells' scrim, the audio card.
 function cards() {

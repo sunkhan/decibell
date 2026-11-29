@@ -10,6 +10,7 @@
 "use strict";
 const { app, BrowserWindow, ipcMain, protocol, net } = require("electron");
 const fs = require("node:fs");
+const http = require("node:http");
 const path = require("node:path");
 
 const HERE = __dirname;
@@ -76,6 +77,36 @@ function pictureResponse(name) {
   const type = bytes[0] === 0x89 ? "image/png" : bytes[0] === 0x47 ? "image/gif" : bytes[0] === 0xff ? "image/jpeg" : "application/octet-stream";
   return new Response(bytes, { status: 200, headers: { "content-type": type, "access-control-allow-origin": "*" } });
 }
+// The app's loopback media server, for the content pages' video (Chromium refuses media from the
+// custom scheme): `http://127.0.0.1:<port>/capture/attachments/<server>/<id>`, by range. Its port
+// reaches the page as the `mediaPort` query parameter (`runtime/stub.ts`).
+let mediaPort = 0;
+function startMediaServer() {
+  const server = http.createServer((req, res) => {
+    const match = /^\/capture\/attachments\/[^/]+\/(\d+)$/.exec(req.url ?? "");
+    const file = match && path.join(CONTENT, `att-${match[1]}-0`);
+    if (!file || !fs.existsSync(file)) {
+      res.writeHead(404).end();
+      return;
+    }
+    const bytes = fs.readFileSync(file);
+    const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? "");
+    if (range) {
+      const start = range[1] ? Number(range[1]) : 0;
+      const end = Math.min(range[2] ? Number(range[2]) : bytes.length - 1, bytes.length - 1);
+      res.writeHead(206, { "content-type": "video/mp4", "accept-ranges": "bytes", "content-range": `bytes ${start}-${end}/${bytes.length}`, "content-length": end - start + 1 });
+      res.end(bytes.subarray(start, end + 1));
+    } else {
+      res.writeHead(200, { "content-type": "video/mp4", "accept-ranges": "bytes", "content-length": bytes.length });
+      res.end(bytes);
+    }
+  });
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => {
+    mediaPort = server.address().port;
+    resolve();
+  }));
+}
+
 function installContentProtocols() {
   const manifest = contentManifest();
   protocol.handle("decibell-attachment", (req) => {
@@ -151,6 +182,7 @@ function nextPaint(win, ms = 500) {
 async function main() {
   await app.whenReady();
   installContentProtocols();
+  await startMediaServer();
   if (!fs.existsSync(DIST)) throw new Error(`${DIST} is missing: run build.sh first`);
   fs.mkdirSync(opts.out, { recursive: true });
 
@@ -186,7 +218,7 @@ async function main() {
       try {
         const size = await sizeOf(win, page);
         win.setContentSize(size.width, size.height);
-        await load(win, { page, theme, ...opts.query });
+        await load(win, { page, theme, mediaPort: String(mediaPort), ...opts.query });
         const report = await withTimeout(
           win.webContents.executeJavaScript(
             "window.__ready ? window.__ready.then((r) => JSON.stringify(r)) : Promise.reject(new Error('no window.__ready: the bundle did not run'))",

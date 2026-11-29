@@ -175,3 +175,32 @@ pub fn label(text: impl Into<gpui::SharedString>, style: &TextStyle, wrapping: W
 pub fn label_in(text: impl Into<gpui::SharedString>, style: &TextStyle, wrapping: Wrapping, color: Hsla) -> decibell_text::Label {
     decibell_text::Label::new(text, style.color(color)).wrapping(wrapping)
 }
+
+/// `bg-gradient-to-t from-black/85 via-black/50 to-transparent` behind a video's controls or a grid
+/// cell's name: GPUI's gradients take two stops, so the three are two layers, each half the box
+/// high (0.85 to 0.5 below, 0.5 to 0 above), drawn first under the box's content,
+/// the lower one with the box's bottom radii.
+pub fn video_scrim(bottom_left: gpui::Pixels, bottom_right: gpui::Pixels) -> [gpui::Div; 2] {
+    use gpui::{Styled as _, div, linear_color_stop, linear_gradient, relative};
+    let black = gpui::black();
+    let alpha = |a: f32| Hsla { a, ..black };
+    [
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .h(relative(0.5))
+            .rounded_bl(bottom_left)
+            .rounded_br(bottom_right)
+            .bg(linear_gradient(0., linear_color_stop(alpha(0.85), 0.), linear_color_stop(alpha(0.5), 1.))),
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top_0()
+            .h(relative(0.5))
+            .bg(linear_gradient(0., linear_color_stop(alpha(0.5), 0.), linear_color_stop(alpha(0.), 1.))),
+    ]
+}
+

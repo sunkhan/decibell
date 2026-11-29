@@ -188,7 +188,13 @@ first frame alone, so a shot never depends on when it was taken (`imageAnimation
 still showed a later frame offscreen). `setup()` waits for every `<img>` and background picture to
 decode, and reports the rows (as the chat pages) and each `<img>`'s state. The viewer pages open
 `useImageViewerStore` on the "Two side by side" message's first picture, with no origin rect (no flight),
-and `image-viewer-zoomed` then presses `1`; they are whole-window pages (`Framed`).
+and `image-viewer-zoomed` then presses `1`; they are whole-window pages (`Framed`). `content-media-playing`
+(1280 × 3368, the GPUI screen at `--size 1280x3400`) adds the app's `PersistentVideoLayer`, clicks "A clip"
+(`match-point.mp4`) and pauses it at 0:05 with the controls up: the bin writes that attachment's file as a real
+MP4 of its fixture frame (the system's `ffmpeg`, H.264 BT.709, 61 s), which `shoot.cjs` serves from a loopback media server
+by range, as the app does (Chromium refuses media from the custom scheme); the
+GPUI screen draws the same frame as a `decibell_video::Still` (GPUI patch `0051`: the headless renderer's
+device is the shared one, so a still made in a capture draws there).
 
 ```sh
 cargo run -p decibell-chat-content --features fixtures --bin decibell-content-fixture -- \

@@ -112,6 +112,9 @@ pub struct Playback {
     posters: Vec<(ChannelId, i64, decibell_video::Still)>,
     /// The channel that was left last: nothing of it is kept, whatever stops after the change.
     left: Option<ChannelId>,
+    /// A capture's playing card ([`FixtureStage`]).
+    #[cfg(feature = "fixtures")]
+    fixture_stage: Option<FixtureStage>,
     _pump: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -250,6 +253,8 @@ impl Playback {
                 output: output_device(cx),
                 posters: Vec::new(),
                 left: None,
+                #[cfg(feature = "fixtures")]
+                fixture_stage: None,
                 _pump: pump,
                 _subscriptions: subscriptions,
             }
@@ -259,6 +264,57 @@ impl Playback {
 
     pub fn global(cx: &App) -> Option<Entity<Playback>> {
         cx.try_global::<Handle>().map(|handle| handle.0.clone())
+    }
+
+    /// Shows `stage` as the playing video's stage in its card (a capture, where nothing decodes).
+    #[cfg(feature = "fixtures")]
+    pub fn show_fixture_stage(&mut self, stage: FixtureStage, cx: &mut Context<Self>) {
+        self.fixture_stage = Some(stage);
+        cx.notify();
+    }
+
+    /// Whether `attachment`'s card shows the stage: it is the playing video (or a fixture's).
+    fn has_stage(&self, attachment: i64) -> bool {
+        #[cfg(feature = "fixtures")]
+        if self.fixture_stage.as_ref().is_some_and(|stage| stage.attachment == attachment) {
+            return true;
+        }
+        self.video.as_ref().is_some_and(|video| video.media.attachment_id == attachment)
+    }
+
+    /// What the stage of `attachment` shows (`None`: it is not playing).
+    fn stage_facts(&self, attachment: i64, corners: Corners<Pixels>) -> Option<StageFacts> {
+        if let Some(video) = self.video.as_ref().filter(|video| video.media.attachment_id == attachment) {
+            let black = gpui::black();
+            return Some(StageFacts {
+                playing: self.video_playing() || (video.status.phase == Phase::Loading && video.player.is_playing()),
+                server: video.media.server,
+                filename: video.media.filename.clone(),
+                duration: video.status.duration,
+                position: video.player.position(),
+                failed: match &video.status.phase {
+                    Phase::Failed(reason) => Some(SharedString::from(reason.clone())),
+                    _ => None,
+                },
+                picture: video
+                    .player
+                    .viewer()
+                    .map(|viewer| VideoView::new(viewer).fit(decibell_video::Fit::Contain).corner_radii(corners).backdrop(black).into_any_element()),
+            });
+        }
+        #[cfg(feature = "fixtures")]
+        if let Some(stage) = self.fixture_stage.as_ref().filter(|stage| stage.attachment == attachment) {
+            return Some(StageFacts {
+                playing: false,
+                server: stage.server,
+                filename: stage.filename.clone(),
+                duration: stage.duration,
+                position: stage.position,
+                failed: None,
+                picture: Some(decibell_video::StillView::new(&stage.still).fit(decibell_video::Fit::Contain).corner_radii(corners).into_any_element()),
+            });
+        }
+        None
     }
 
     /// Fixtures and self-tests: where players read from instead of the attachment service.
@@ -987,6 +1043,29 @@ fn bar(ratio: f32, group: &'static str, cx: &App) -> gpui::Div {
         .children(crate::player::probe(group))
 }
 
+/// A playing video's stage for a capture: its picture a fixed still, paused at `position` of
+/// `duration` (microseconds), so the controls are up.
+#[cfg(feature = "fixtures")]
+pub struct FixtureStage {
+    pub attachment: i64,
+    pub server: ServerId,
+    pub filename: SharedString,
+    pub still: decibell_video::Still,
+    pub position: i64,
+    pub duration: i64,
+}
+
+/// What a stage shows, from the playing video or a [`FixtureStage`].
+struct StageFacts {
+    playing: bool,
+    server: ServerId,
+    filename: SharedString,
+    duration: i64,
+    position: i64,
+    failed: Option<SharedString>,
+    picture: Option<AnyElement>,
+}
+
 /// What the video card's surface draws while its attachment is the playing one: the picture
 /// and, over it, the controls. `None`: this attachment is not playing (the card draws its
 /// poster and play button).
@@ -1003,7 +1082,9 @@ pub fn video_stage(
     let playback = Playback::global(cx)?;
     {
         let state = playback.read(cx);
-        state.video.as_ref().filter(|video| video.media.attachment_id == attachment)?;
+        if !state.has_stage(attachment) {
+            return None;
+        }
         if state.fullscreen != fullscreen {
             // The picture is in the fullscreen layer; the card keeps its box black meanwhile.
             return Some(div().size_full().bg(gpui::black()).into_any_element());
@@ -1016,23 +1097,13 @@ pub fn video_stage(
     let shown = motion::transition_flag(window, cx, (if fullscreen { "media-controls-full" } else { "media-controls" }, attachment as u64), wanted, FADE);
     let state = playback.read(cx);
     state.controls_drawn.set(shown);
-    let video = state.video.as_ref().filter(|video| video.media.attachment_id == attachment)?;
+    let StageFacts { playing, server, filename, duration, position, failed, picture } = state.stage_facts(attachment, corners)?;
     let theme = cx.theme();
     let black = gpui::black();
-    let playing = state.video_playing() || (video.status.phase == Phase::Loading && video.player.is_playing());
-    let server = video.media.server;
-    let filename = video.media.filename.clone();
-    let duration = video.status.duration;
-    let position = video.player.position();
     let progress = if duration > 0 { position as f32 / duration as f32 } else { 0. };
     let (volume, muted, _, _) = state.volumes;
     let shown_volume = if muted { 0. } else { volume as f32 };
     let focus = state.focus.clone();
-    let failed = match &video.status.phase {
-        Phase::Failed(reason) => Some(SharedString::from(reason.clone())),
-        _ => None,
-    };
-    let picture = video.player.viewer().map(|viewer| VideoView::new(viewer).fit(decibell_video::Fit::Contain).corner_radii(corners).backdrop(black));
     let is_fullscreen = state.fullscreen;
 
     let mut stage = div()
@@ -1210,14 +1281,8 @@ pub fn video_stage(
         .px(px(14.))
         .pb(px(10.))
         .pt_10()
-        .rounded_bl(corners.bottom_left)
-        .rounded_br(corners.bottom_right)
         // `bg-gradient-to-t from-black/85 via-black/50 to-transparent`.
-        .bg(gpui::linear_gradient(
-            0.,
-            gpui::linear_color_stop(gpui::Hsla { a: 0.85, ..black }, 0.),
-            gpui::linear_color_stop(gpui::Hsla { a: 0., ..black }, 1.),
-        ))
+        .children(crate::style::video_scrim(corners.bottom_left, corners.bottom_right))
         .child(bar(progress, "media-seek-bar", cx).mb(px(10.)).child(seek))
         .child(
             div()

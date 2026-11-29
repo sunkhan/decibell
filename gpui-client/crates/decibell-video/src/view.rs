@@ -106,6 +106,21 @@ impl Still {
     pub fn size(&self) -> (u32, u32) {
         self.size
     }
+
+    /// A still of an R'G'B'A picture (`width × height`, rows packed), uploaded as BT.709 4:2:0 to
+    /// the renderer's device: for fixtures (a capture of a playing card, where nothing decodes).
+    /// `None` without a renderer device, and on Windows (no fixture draws one there).
+    pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option<Still> {
+        #[cfg(vk)]
+        {
+            crate::linux::still_from_rgba(width, height, rgba)
+        }
+        #[cfg(not(vk))]
+        {
+            let _ = (width, height, rgba);
+            None
+        }
+    }
 }
 
 /// Shows a [`Still`], filling its parent: [`VideoView`] for a picture that no longer changes.

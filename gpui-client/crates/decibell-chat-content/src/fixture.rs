@@ -26,6 +26,15 @@ pub const ATTACHMENTS: &str = "clips";
 pub const EMBEDS: &str = "off-topic";
 /// The picture-heavy channel of the scroll bench (`content-scroll-fixture`), not a screen.
 pub const GALLERY: &str = "gallery";
+/// The video `content-media-playing` plays, and where it is paused (microseconds): the bin
+/// writes it as a real clip of its fixture frame for the Electron page.
+pub const PLAYING_CLIP: &str = "match-point.mp4";
+pub const PLAYING_AT: i64 = 5_000_000;
+
+/// The server the content fixtures' channels are in.
+pub fn server() -> ServerId {
+    ServerId::from_central(shell::DAILY_GAMING)
+}
 /// 2026-11-05 21:50 UTC.
 const DAY: i64 = 1_793_915_400;
 

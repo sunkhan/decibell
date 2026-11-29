@@ -849,8 +849,6 @@ fn video_surface(
                 .left_0()
                 .right_0()
                 .bottom_0()
-                .rounded_bl(corners.bottom_left)
-                .rounded_br(corners.bottom_right)
                 .flex()
                 .items_center()
                 .justify_between()
@@ -858,11 +856,7 @@ fn video_surface(
                 .px(px(14.))
                 .pb(px(10.))
                 .pt_10()
-                .bg(gpui::linear_gradient(
-                    0.,
-                    gpui::linear_color_stop(gpui::Hsla { a: 0.85, ..black }, 0.),
-                    gpui::linear_color_stop(gpui::Hsla { a: 0., ..black }, 1.),
-                ))
+                .children(crate::style::video_scrim(corners.bottom_left, corners.bottom_right))
                 .child(div().min_w_0().child(label(a.filename.clone(), &style.scrim, decibell_text::Wrapping::TRUNCATE)))
                 .child(div().flex_none().child(crate::style::label_in(meta, &style.scrim_numbers, decibell_text::Wrapping::NOWRAP, theme.color_text_muted))),
         );

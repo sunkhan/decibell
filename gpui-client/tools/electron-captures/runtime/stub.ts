@@ -42,10 +42,14 @@ function answer(method: string, args: unknown[]): unknown {
   return typeof r === "function" ? (r as (...a: unknown[]) => unknown)(...args) : r;
 }
 
+// `shoot.cjs`'s loopback media server (the app's own shape: `/<token>/attachments/<server>/<id>`),
+// which plays a content page's video: Chromium refuses media from a custom scheme.
+const MEDIA_PORT = Number(new URLSearchParams(location.search).get("mediaPort") ?? 0) || 0;
+
 const FIELDS: Record<string, unknown> = {
   platform: "linux",
-  mediaServerPort: 0,
-  mediaServerToken: "",
+  mediaServerPort: MEDIA_PORT,
+  mediaServerToken: MEDIA_PORT ? "capture" : "",
   sentryConfig: { enabled: false, installId: "", version: "harness" },
 };
 

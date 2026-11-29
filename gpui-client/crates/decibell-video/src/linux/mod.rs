@@ -19,6 +19,7 @@ mod hw;
 mod nvdec;
 mod slots;
 mod upload;
+pub(crate) use upload::still_from_rgba;
 mod vaapi;
 
 use std::ffi::{CStr, c_char, c_int};
