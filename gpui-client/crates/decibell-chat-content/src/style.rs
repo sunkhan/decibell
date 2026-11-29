@@ -25,7 +25,9 @@ pub struct ContentStyle {
     pub audio_name: TextStyle,
     /// `font-meta text-[10.5px]` (audio meta, the video card's bar).
     pub meta_105: TextStyle,
-    /// `font-meta text-[10px]` (the audio transport time).
+    /// The same with `tabular-nums` (a video card's size or "Paused at" time).
+    pub meta_105_numbers: TextStyle,
+    /// `font-meta text-[10px] tabular-nums` (the audio transport time).
     pub meta_10: TextStyle,
     /// `text-[10px]` (an upload's status line).
     pub upload_status: TextStyle,
@@ -33,6 +35,8 @@ pub struct ContentStyle {
     pub tombstone: TextStyle,
     /// `text-[11px]` (a grid video's scrim line).
     pub scrim: TextStyle,
+    /// The same with `tabular-nums` (a grid video's size, the playing video's time).
+    pub scrim_numbers: TextStyle,
     /// `text-[11px] text-error` (an audio card's "Failed to load" line).
     pub error: TextStyle,
     /// Site card: `font-meta text-micro` (site name), `text-body font-semibold leading-body`
@@ -94,10 +98,12 @@ impl ContentStyle {
             file_meta: text(FontRole::Sans, 11., 400., theme.color_text_muted),
             audio_name: text(FontRole::Sans, scaled.text_sender, 500., theme.color_text_primary),
             meta_105: text(FontRole::Meta, 10.5, 400., theme.color_text_muted),
-            meta_10: text(FontRole::Meta, 10., 400., theme.color_text_muted),
+            meta_105_numbers: tabular(text(FontRole::Meta, 10.5, 400., theme.color_text_muted)),
+            meta_10: tabular(text(FontRole::Meta, 10., 400., theme.color_text_muted)),
             upload_status: text(FontRole::Sans, 10., 400., theme.color_text_muted),
             tombstone,
             scrim: text(FontRole::Sans, 11., 400., theme.color_text_secondary),
+            scrim_numbers: tabular(text(FontRole::Sans, 11., 400., theme.color_text_secondary)),
             error: text(FontRole::Sans, 11., 400., theme.color_error),
             site_name: text(FontRole::Meta, scaled.text_micro, 400., theme.color_text_muted),
             site_title: text(FontRole::Sans, scaled.text_body, 600., theme.color_accent).leading(leading),

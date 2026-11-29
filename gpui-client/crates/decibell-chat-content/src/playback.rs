@@ -1225,7 +1225,7 @@ pub fn video_stage(
                 .items_center()
                 .gap_2()
                 .child(icon_button("media-play", if playing { IconName::ContentPause } else { IconName::ContentPlay }, if playing { "Pause" } else { "Play" }, toggle, cx))
-                .child(label_in(time, &style.scrim, decibell_text::Wrapping::NOWRAP, theme.color_text_secondary))
+                .child(label_in(time, &style.scrim_numbers, decibell_text::Wrapping::NOWRAP, theme.color_text_secondary))
                 .child(
                     div()
                         .ml_auto()

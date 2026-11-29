@@ -122,7 +122,22 @@ export async function replayContent(fixture: ContentFixture) {
     complete: img.complete,
     naturalWidth: img.naturalWidth,
   }));
-  return { ...shown, ...rows(), images };
+  return { ...shown, ...rows(), images, cards: cards() };
+}
+
+/// The media cards' boxes and the line height their meta text gets, for the GPUI cards' capture
+/// pairs (row 6.7): the video card's bar, the grid cells' scrim, the audio card.
+function cards() {
+  const box = (el: Element | null | undefined) => {
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    const style = getComputedStyle(el);
+    return { top: r.top, height: r.height, width: r.width, lineHeight: style.lineHeight, fontSize: style.fontSize };
+  };
+  return {
+    videoBars: [...document.querySelectorAll(".video-meta-size")].map((el) => ({ bar: box(el.parentElement), meta: box(el) })),
+    audioTimes: [...document.querySelectorAll("span.tabular-nums")].map((el) => ({ text: el.textContent, ...box(el) })),
+  };
 }
 
 /// Opens the viewer on the "Two side by side" message's first picture (no origin rect: no

@@ -727,7 +727,7 @@ fn video_card(message: &Arc<Message>, server: Option<ServerId>, a: &Attachment, 
                 .px(px(11.))
                 .py_2()
                 .child(div().min_w_0().child(label(a.filename.clone(), &style.meta_105, decibell_text::Wrapping::TRUNCATE)))
-                .child(div().flex_none().child(label(bar_meta, &style.meta_105, decibell_text::Wrapping::NOWRAP))),
+                .child(div().flex_none().child(label(bar_meta, &style.meta_105_numbers, decibell_text::Wrapping::NOWRAP))),
         )
         .into_any_element()
 }
@@ -841,13 +841,16 @@ fn video_surface(
         );
     }
     if cell {
-        // Grid cells keep the scrim with the name and size.
+        // Grid cells keep the scrim with the name and size, inside the cell's rounded corners
+        // (the renderer's grid clips it).
         out = out.child(
             div()
                 .absolute()
                 .left_0()
                 .right_0()
                 .bottom_0()
+                .rounded_bl(corners.bottom_left)
+                .rounded_br(corners.bottom_right)
                 .flex()
                 .items_center()
                 .justify_between()
@@ -861,7 +864,7 @@ fn video_surface(
                     gpui::linear_color_stop(gpui::Hsla { a: 0., ..black }, 1.),
                 ))
                 .child(div().min_w_0().child(label(a.filename.clone(), &style.scrim, decibell_text::Wrapping::TRUNCATE)))
-                .child(div().flex_none().child(crate::style::label_in(meta, &style.scrim, decibell_text::Wrapping::NOWRAP, theme.color_text_muted))),
+                .child(div().flex_none().child(crate::style::label_in(meta, &style.scrim_numbers, decibell_text::Wrapping::NOWRAP, theme.color_text_muted))),
         );
     }
     out.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
