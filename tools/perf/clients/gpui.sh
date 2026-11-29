@@ -65,7 +65,7 @@ client_preflight() {
   # The saved sign-in every scenario starts from: one sign-in as perf1, then quit. A development build keeps the
   # profile's at-rest key in <profile>/dev-local.key (never the desktop keyring): a profile that was signed in by an
   # earlier build, under a keyring key, has credentials this build cannot read, so it signs in once more.
-  if [[ ! -f "$GPUI_PROFILE/dev-local.key" ]] || ! python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1])); sys.exit(0 if c.get("credentials") else 1)' \
+  if [[ ! -f "$GPUI_PROFILE/dev-local.key" ]] || ! python3 -I -c 'import json,sys; c=json.load(open(sys.argv[1])); sys.exit(0 if c.get("saved_login") or c.get("credentials") else 1)' \
       "$GPUI_PROFILE/config.json" 2>/dev/null; then
     echo "gpui: signing the profile in as $GPUI_ACCOUNT (saved sign-in)" >&2
     client_launch --login >/dev/null && client_ready && client_stop || return 1
@@ -164,7 +164,9 @@ client_voice_profile() {
   GPUI_STATE="$GPUI_DEV_DIR/gpui-run-voice"
 }
 
-# Unlock the E2EE keys and join a voice channel (muted and deafened first: nothing captured or played).
+# Unlock the E2EE keys and join a voice channel (muted and deafened first: nothing captured is sent). Muting and
+# deafening play their interface sounds natively, on the voice output device: scenarios.sh routes the client's audio,
+# playback and capture, to a null sink for the watch scenarios, so nothing is audible and no microphone is opened.
 client_voice_join() {
   _gpui_control "unlock $GPUI_VOICE_PASSPHRASE" || return 1
   sleep 2

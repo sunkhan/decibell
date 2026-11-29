@@ -6,8 +6,15 @@
 #
 #   scenarios.sh <client> <scenario|all> [--quick] [options]
 #   scenarios.sh <client> table [--quick]      rebuild the table from the newest result of each scenario
+#   scenarios.sh watch-table [--quick]         the watch runs of both clients side by side: results/watch[-quick].md
+#   scenarios.sh compare [--quick] [--ship PATH] [--driver-mb N]
+#                                              the final comparison: one row per target of gpui-client/HANDOFF.md §4,
+#                                              Electron / target / native / met, from the newest full results of both
+#                                              clients (--quick: the quick ones): results/compare[-quick].md.
+#                                              --ship: install size of the ship build (a binary: stripped copy);
+#                                              --driver-mb: the GPU driver's share, shown when the RAM row is over
 #
-#   client      clients/<client>.sh: the hooks (clients/electron.sh documents them; clients/gpui.sh is the stub)
+#   client      clients/<client>.sh: the hooks (clients/electron.sh documents them)
 #   scenarios   install-size startup idle-home idle-channel idle-channel-hidden scroll    (all: in that order)
 #               watch-1 watch-2 media-play-h264 media-play-vp9 media-play-h264444         (on their own)
 #     install-size   the installed app (measured only, never run) and this build
@@ -53,6 +60,23 @@ RESULTS="$PERF/results"
 UTIL=(python3 -B "$PERF/linux/scenario_util.py")
 die() { echo "scenarios: $*" >&2; exit 1; }
 say() { echo "[scenarios $(date +%H:%M:%S)] $*" >&2; }
+
+# The two clients side by side (no client, nothing is run): compare.py over the result directories.
+if [[ "${1:-}" == compare || "${1:-}" == watch-table ]]; then
+  cmp="$1"; shift; cq=() csfx=""
+  while (($#)); do
+    case "$1" in
+      --quick) cq+=(--quick); csfx="-quick"; shift ;;
+      --ship) [[ "$cmp" == compare ]] || die "--ship is for compare"; cq+=(--ship "$2"); shift 2 ;;
+      --driver-mb) [[ "$cmp" == compare ]] || die "--driver-mb is for compare"; cq+=(--driver-mb "$2"); shift 2 ;;
+      *) die "unknown option $1" ;;
+    esac
+  done
+  out="$RESULTS/$([[ "$cmp" == compare ]] && echo compare || echo watch)$csfx.md"
+  python3 -I "$PERF/linux/compare.py" "$cmp" --results "$RESULTS" --out "$out" "${cq[@]}"
+  say "written to $out"
+  exit 0
+fi
 
 client="${1:-}"; what="${2:-}"
 [[ -n "$client" && -n "$what" ]] || { sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2; }
@@ -115,6 +139,7 @@ finish() { meta "$1" --set "ended=$(date -Iseconds)"; }
 cleanup() {
   local rc=$?
   if has client_guard_stop; then client_guard_stop || true; fi
+  audio_watch_stop
   [[ -z "${MEDIA_GPU_PID:-}" ]] || kill "$MEDIA_GPU_PID" 2>/dev/null || true
   if [[ -f "$MH_STATE/pid" ]]; then
     say "stopping the clip's poster (its message is deleted): $(media_host_stop 2>&1 || true)"
@@ -124,6 +149,8 @@ cleanup() {
     say "failed (exit $rc): stopping the client"
     client_stop >/dev/null 2>&1 || true
   fi
+  if [[ -n "${STREAMBOT_UP:-}" ]]; then say "stopping the stream bot"; "$PERF/streambot.sh" stop >/dev/null 2>&1 || true; fi
+  if [[ -f "${PERF_SINK_STATE:-/nonexistent}" ]]; then null_sink_down; fi
   "$PERF/winctl.sh" cleanup >/dev/null 2>&1 || true
   exit $rc
 }
@@ -250,11 +277,19 @@ sc_watch() {
   ((${#accts[@]} >= count)) || die "$name needs $count streamer accounts with E2EE keys (--streamers a,b): the stack has perf3 and perf4, and perf3 is the watching client"
   if has client_voice_profile; then client_voice_profile; fi
   client_preflight
+  null_sink_up "$d"
   say "$name: streambot: ${files[*]##*/} as ${accts[*]:0:$count}"
   "$PERF/streambot.sh" start --community "$server" --channel "$voice_channel" --accounts "$(IFS=,; echo "${accts[*]:0:$count}")" \
     "${files[@]}" 2>>"$d/hooks.log" || die "streambot did not start (see $d/hooks.log)"
+  STREAMBOT_UP=1
   pid="$(client_launch 2>>"$d/hooks.log")"
   [[ "$pid" =~ ^[0-9]+$ ]] || { "$PERF/streambot.sh" stop; die "client_launch gave no pid ($pid)"; }
+  # Every audio stream the client opens while it joins and starts watching (the interface sounds, the voice engine's
+  # output and capture), with each playback stream's peak: nothing may be audible (README, "Live streams").
+  if command -v pactl >/dev/null && command -v pw-record >/dev/null; then
+    python3 -B "$PERF/linux/audio_streams.py" watch --pid "$pid" --null-sink "$PERF_SINK" --out "$d/audio-join.json" --seconds 3 2>>"$d/hooks.log" &
+    AUDIO_WATCH=$!
+  fi
   client_ready >>"$d/hooks.log" 2>&1
   client_voice_join "$server" "$voice_channel" >"$d/goto.json" 2>>"$d/hooks.log"
   local uids=() a
@@ -266,6 +301,7 @@ sc_watch() {
   local u; for u in "${uids[@]:1}"; do client_watch_too "$u" >>"$d/goto.json" 2>>"$d/hooks.log"; done
   "${UTIL[@]}" place --pid "$pid" >"$d/place.json"
   sleep 6   # the first keyframe (the streamer answers the request with its next keyframe)
+  audio_watch_stop
   "$PERF/winctl.sh" unfocus "$pid" >>"$d/hooks.log" 2>&1
   local focus="desktop focused (winctl unfocus), client visible, ${count} stream(s) watched"
   if has client_facts; then client_facts "$pid" >"$d/client-facts.json" 2>>"$d/hooks.log" || true; fi
@@ -280,27 +316,95 @@ sc_watch() {
   wait "$stats_pid" 2>/dev/null || true
   for u in "${uids[@]}"; do has client_video_stats && client_video_stats "$u" >>"$d/video-stats-end.jsonl" 2>/dev/null || true; done
   [[ -f "$d/summary.json" ]] || { cat "$d/measure.txt" >&2; client_stop; "$PERF/streambot.sh" stop; die "measure.sh wrote no summary"; }
+  if command -v pactl >/dev/null && command -v pw-record >/dev/null; then
+    python3 -B "$PERF/linux/audio_streams.py" check --pid "$pid" --null-sink "$PERF_SINK" --seconds 1 >"$d/audio-end.json" 2>>"$d/hooks.log" || true
+  fi
+  local af
+  for af in "$d/audio-join.json" "$d/audio-end.json"; do
+    [[ -s "$af" ]] || continue
+    if grep -q '"audible": true' "$af"; then
+      say "WARNING: a playback stream of the client reached a real device with sound: $af"
+      meta "$d" --note "a playback stream of the client reached a real device with sound (${af##*/})"
+    fi
+    if grep -q '"real_capture": true' "$af"; then
+      say "WARNING: the client captured from a real device: $af"
+      meta "$d" --note "the client captured from a real device (${af##*/})"
+    fi
+  done
   if [[ -s "$d/video-stats-start.jsonl" && -s "$d/video-stats-end.jsonl" ]]; then
-    python3 -I - "$d" "$duration" <<'PY' >&2
+    python3 -I - "$d" "$duration" "${uids[@]}" <<'PY' >&2
 import json, sys
-d, dur = sys.argv[1], float(sys.argv[2])
+d, dur, uids = sys.argv[1], float(sys.argv[2]), sys.argv[3:]
 a = [json.loads(l) for l in open(d + "/video-stats-start.jsonl")]
 b = [json.loads(l) for l in open(d + "/video-stats-end.jsonl")]
 rows = []
-for s, e in zip(a, b):
+for i, (s, e) in enumerate(zip(a, b)):
     secs = (e["monotonicMs"] - s["monotonicMs"]) / 1000 or dur
-    rows.append({k: round((e[k] - s[k]) / secs, 2) for k in ("received", "decoded", "presented", "replaced")} |
-                {"dropped": e["dropped"] - s["dropped"], "codec": e["codec"], "path": e["path"], "size": f'{e["width"]}x{e["height"]}', "seconds": secs})
+    # A count the client does not keep is null (Electron: presented / replaced): its rate is null too.
+    rate = lambda k: None if e.get(k) is None or s.get(k) is None else round((e[k] - s[k]) / secs, 2)
+    cnt = lambda k: None if e.get(k) is None or s.get(k) is None else e[k] - s[k]
+    rows.append({"uid": e.get("uid") or (int(uids[i]) if i < len(uids) else None), **{k: rate(k) for k in ("received", "decoded", "presented", "replaced")},
+                 "dropped": cnt("dropped"), "frames": {k: cnt(k) for k in ("received", "decoded", "presented", "replaced")},
+                 "codec": e.get("codec"), "path": e.get("path"), "size": f'{e.get("width")}x{e.get("height")}', "seconds": secs})
 json.dump(rows, open(d + "/video-rates.json", "w"), indent=2)
 for r in rows: print("[scenarios] video:", json.dumps(r))
 PY
   fi
   client_stop >>"$d/hooks.log" 2>&1
-  "$PERF/streambot.sh" stop 2>>"$d/hooks.log"
+  "$PERF/streambot.sh" stop 2>>"$d/hooks.log"; STREAMBOT_UP=""
+  null_sink_down
   meta "$d" --set "focus_mode=$focus" --json-file "placement=$d/place.json" \
     --json-file "client_facts=$d/client-facts.json" --set "settle_s=$settle" --set "duration_s=$duration" \
-    --set "dbv=${files[*]}"
+    --set "dbv=${files[*]}" --set "streamers=${accts[*]:0:$count}"
   finish "$d"; DIRS+=("$d")
+}
+
+# The watch scenarios' null sink: every audio stream of the measured client and of the stream bot, playback and
+# capture, goes there and nowhere else, so nothing is audible and no microphone is opened (the GPUI client plays its
+# interface sounds natively, on the voice output device). PipeWire's ALSA plugin (the shared core's cpal streams):
+# PIPEWIRE_NODE + node.dont-fallback (a stream that loses the sink stays unlinked, never moves to a real device);
+# PulseAudio clients (Chromium's audio service): PULSE_SINK / PULSE_SOURCE. Loading it must not move the desktop's
+# default sink or source (checked; unloaded and refused if it did); removed on every exit.
+PERF_SINK=decibell-perf-null
+PERF_SINK_STATE="${DECIBELL_DEV_DIR:-$HOME/.cache/decibell-dev}/perf-null-sink.module"
+null_sink_up() {
+  command -v pactl >/dev/null && command -v pw-record >/dev/null || die "the watch scenarios need pactl and pw-record (PipeWire)"
+  null_sink_down
+  local ds dsrc m
+  ds="$(pactl get-default-sink)"; dsrc="$(pactl get-default-source)"
+  m="$(pactl load-module module-null-sink sink_name="$PERF_SINK" \
+        sink_properties='device.description="Decibell perf (null)" priority.session=0 priority.driver=0')" \
+    || die "could not load a null sink"
+  echo "$m" >"$PERF_SINK_STATE"
+  local i
+  for i in $(seq 20); do pactl list short sinks | grep -q "[[:space:]]$PERF_SINK[[:space:]]" && break; sleep 0.1; done
+  sleep 0.5
+  if [[ "$(pactl get-default-sink)" != "$ds" || "$(pactl get-default-source)" != "$dsrc" ]]; then
+    null_sink_down
+    die "loading the null sink moved the desktop's default device ($ds / $dsrc); unloaded it"
+  fi
+  export PIPEWIRE_NODE="$PERF_SINK" PIPEWIRE_PROPS='{ node.dont-fallback = true stream.capture.sink = true }'
+  export PULSE_SINK="$PERF_SINK" PULSE_SOURCE="$PERF_SINK.monitor"
+  [[ -z "${1:-}" ]] || meta "$1" --set "audio_sink=$PERF_SINK (module $m; desktop defaults $ds / $dsrc unchanged)"
+}
+null_sink_down() {
+  local m
+  m="$(cat "$PERF_SINK_STATE" 2>/dev/null || true)"
+  [[ -z "$m" ]] || pactl unload-module "$m" 2>/dev/null || true
+  rm -f "$PERF_SINK_STATE"
+  # One left by a run that died before it could unload it (only a null sink of this name: ours).
+  for m in $(pactl list short modules 2>/dev/null | awk -v a="sink_name=$PERF_SINK" '$2 == "module-null-sink" && index($0, a) { print $1 }'); do
+    pactl unload-module "$m" 2>/dev/null || true
+  done
+  unset PIPEWIRE_NODE PIPEWIRE_PROPS PULSE_SINK PULSE_SOURCE
+}
+
+AUDIO_WATCH=""
+audio_watch_stop() {
+  [[ -n "$AUDIO_WATCH" ]] || return 0
+  kill -TERM "$AUDIO_WATCH" 2>/dev/null || true
+  wait "$AUDIO_WATCH" 2>/dev/null || true
+  AUDIO_WATCH=""
 }
 
 
@@ -407,43 +511,12 @@ table() {
   say "table written to $out"
 }
 
-# The watch scenarios' own table (the baseline table has no rows for them): $RESULTS/<client>-watch.md, one row per
-# run, every watch run in $RESULTS (each run is taken twice: both rows stay).
+# The watch scenarios' own table (the baseline table has no rows for them): $RESULTS/watch[-quick].md, every client's
+# watch runs: the newest of each client side by side per scenario, then every run (each run is taken twice: both stay).
 watch_table() {
-  local out="$RESULTS/$client-watch$suffix.md" all=()
-  mapfile -t all < <(ls -d "$RESULTS/$client-watch-"* 2>/dev/null | grep -E -- "/$client-watch-[12]-[0-9]{8}-[0-9]{6}$suffix\$" | sort)
-  python3 -I - "$out" "$client" "${all[@]}" <<'PY'
-import json, os, sys
-out, client, dirs = sys.argv[1], sys.argv[2], sys.argv[3:]
-rows = []
-for d in dirs:
-    try:
-        j = json.load(open(os.path.join(d, "summary.json"))); m = json.load(open(os.path.join(d, "scenario.json")))
-    except (OSError, ValueError):
-        continue
-    s = j["summary"]; f = lambda k, st="mean", nd=1: "%.*f" % (nd, s[k][st]) if k in s else "–"
-    try:
-        v = json.load(open(os.path.join(d, "video-rates.json")))
-    except (OSError, ValueError):
-        v = []
-    vid = "; ".join("%s %s %s: %.1f / %.1f / %.1f, %d dropped" % (r["codec"], r["size"], r["path"], r["received"],
-                    r["decoded"], r["presented"], r["dropped"]) for r in v) or "–"
-    load = (m.get("load_at_start") or {}).get("loadavg") or ["?"]
-    rows.append("| %s | %s | %s (%s); swap %s | %s / %s | %s / %s / %s | %s / %s | %s | %s | %s | %s |" % (
-        m["scenario"], ", ".join(os.path.basename(x) for x in (m.get("dbv") or "").split()) or "–",
-        f("private_mb"), f("private_mb", "p95"), f("swap_mb"), f("cpu_core_pct", "mean", 2), f("cpu_core_pct", "p95", 2),
-        f("own_wakeups_s", "p50", 0), f("driver_wakeups_s", "p50", 0), f("ctxsw_vol_s", "p50", 0),
-        f("gpu_dec_pct"), f("gpu_sm_pct"), f("frames_s", "mean", 1), vid, load[0], os.path.basename(d)))
-head = ["# %s watching live streams (Linux)" % client, "",
-        "From `tools/perf/scenarios.sh " + client + " watch-1 | watch-2` (streambot.sh streams; the client in voice, the stream(s) "
-        "watched large, the desktop focused, the client visible). Video: the client's own hub counters over the "
-        "measured window, received / decoded / presented per second.", "",
-        "| Scenario | Recording(s) | Private MB mean (p95); swapped out, mean | CPU %% core mean / p95 | Wakeups/s own / driver / all "
-        "voluntary (p50) | GPU dec %% / SM %% | Frames to the compositor /s | Video | Load avg at start | Result |"
-        .replace("%%", "%"), "|---|---|---|---|---|---|---|---|---|---|"]
-open(out, "w").write("\n".join(head + rows) + "\n")
-print("\n".join(head + rows))
-PY
+  local out="$RESULTS/watch$suffix.md" q=()
+  ((quick)) && q=(--quick)
+  python3 -I "$PERF/linux/compare.py" watch-table --results "$RESULTS" --out "$out" "${q[@]}"
   say "watch table: $out"
 }
 
