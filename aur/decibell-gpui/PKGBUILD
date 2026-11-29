@@ -1,0 +1,67 @@
+# Maintainer: sunkhan
+# The native (GPUI) Decibell client as a test package, installable NEXT TO the Electron client's
+# decibell-bin: its own command (decibell-gpui), program directory, desktop entry and icon names, so
+# no file of the two packages collides. It unpacks a release candidate's tarball
+# (gpui-client/PACKAGING.md §5 "Release candidates"); the switch-over package is
+# aur/decibell-native-bin, which replaces decibell-bin instead.
+pkgname=decibell-gpui
+_ver=0.9.4
+_rc=1
+pkgver="${_ver}rc${_rc}"
+pkgrel=1
+pkgdesc="Decentralized text, voice chat, and streaming app (native GPUI client, release candidate)"
+arch=('x86_64')
+url="https://github.com/sunkhan/decibell"
+# As decibell-bin's PKGBUILD says; the repository has no LICENSE file yet (PACKAGING.md, decisions).
+license=('MIT')
+depends=(
+    'glibc'
+    'gcc-libs'
+    'libxkbcommon'
+    'libxkbcommon-x11'
+    'libxcb'
+    'libva'
+    'libdrm'
+    'opus'
+    'libpipewire'
+    'alsa-lib'
+    'vulkan-icd-loader'
+    'hicolor-icon-theme'
+)
+optdepends=(
+    'nvidia-utils: NVENC / NVDEC hardware video (loaded at run time)'
+    'vulkan-driver: Vulkan rendering and Vulkan Video decoding'
+    'libva-mesa-driver: VA-API video on AMD'
+    'intel-media-driver: VA-API video on Intel'
+)
+options=('!strip' '!debug')
+
+source=("decibell-${pkgver}-linux-x86_64.tar.xz::https://github.com/sunkhan/decibell/releases/download/native-${_ver}-rc${_rc}/decibell-${_ver}-linux-x86_64.tar.xz")
+sha256sums=('f477f22bf64998514f922d903a20c9d33ddedea8d16dd285d38f27e5e6cfccf6')
+
+package() {
+    local src="${srcdir}/decibell-${_ver}-linux-x86_64"
+    # The program finds resources/ beside its executable (symlinks resolved).
+    install -Dm0755 "${src}/decibell" "${pkgdir}/usr/lib/${pkgname}/decibell"
+    # pacman owns these files: the updater reports "notify-only" (About links the release page).
+    install -Dm0644 /dev/stdin "${pkgdir}/usr/lib/${pkgname}/resources/install.json" <<< "{\"kind\":\"aur\",\"version\":\"${_ver}\"}"
+    for f in sentry.json gifs.json; do
+        if [ -f "${src}/resources/${f}" ]; then
+            install -Dm0644 "${src}/resources/${f}" "${pkgdir}/usr/lib/${pkgname}/resources/${f}"
+        fi
+    done
+    install -dm0755 "${pkgdir}/usr/bin"
+    ln -s "/usr/lib/${pkgname}/decibell" "${pkgdir}/usr/bin/${pkgname}"
+    # decibell-bin owns decibell.desktop and the icon name "decibell": this package uses its own.
+    # The entry still lists x-scheme-handler/decibell, so it can be chosen for invite links; it
+    # never becomes the default by itself where another handler is set.
+    sed -e '/^#/d' -e 's/^Name=.*/Name=Decibell (GPUI)/' -e "s/^Exec=.*/Exec=${pkgname} %U/" -e "s/^Icon=.*/Icon=${pkgname}/" \
+        "${src}/share/applications/decibell.desktop" |
+        install -Dm0644 /dev/stdin "${pkgdir}/usr/share/applications/${pkgname}.desktop"
+    local icon size
+    for icon in "${src}"/share/icons/hicolor/*/apps/decibell.png; do
+        size="$(basename "$(dirname "$(dirname "${icon}")")")"
+        install -Dm0644 "${icon}" "${pkgdir}/usr/share/icons/hicolor/${size}/apps/${pkgname}.png"
+    done
+    install -Dm0644 "${src}/licenses/THIRD_PARTY_LICENSES.md" "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_LICENSES.md"
+}

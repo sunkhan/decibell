@@ -225,6 +225,19 @@ gh api repos/sunkhan/decibell/releases/latest --jq .tag_name       # must still 
   line; the private bus has no secret service, so nothing reaches the keyring). The Windows installer is
   only what CI checked (install, `--version`, uninstall on a runner without a GPU).
 - To withdraw one: `gh release delete native-<VER>-rc<N> --cleanup-tag --repo sunkhan/decibell`.
+- **A pacman package of a candidate, beside the Electron one: `aur/decibell-gpui/`** (owner request and name,
+  2026-11-29). It unpacks the candidate's tarball (hash pinned) under names of its own: the command
+  `decibell-gpui`, `/usr/lib/decibell-gpui/`, `decibell-gpui.desktop` ("Decibell (GPUI)"), the icon
+  `decibell-gpui`; `install.json` says `aur` (notify-only updates). No file of it is in `decibell-bin`, which
+  owns `decibell.desktop` and the icon `decibell` (checked against the installed package), so both stay
+  installed; `aur/decibell-native-bin` is the switch-over package that replaces `decibell-bin` instead.
+  `pkgver` is `<VER>rc<N>`, which pacman sorts before `<VER>`. Build and install:
+  `cd aur/decibell-gpui && makepkg -si`. For the next candidate: `_rc`, the hash
+  (`sha256sum` of the tarball), `makepkg --printsrcinfo > .SRCINFO`. With both installed, the window's
+  `app_id` is still `decibell`, so the task manager groups it with the Electron entry (same icon), and the
+  desktop entry lists `x-scheme-handler/decibell` without becoming the default where one is set.
+  **Not on the AUR**: publishing there is the owner's call (the AUR wants `-bin` in the name of a package
+  of prebuilt files, and a package can only be deleted there by request).
 
 **`native-0.9.4-rc1`** (2026-11-29): from run 46261302011 on `05c5effc`; Windows installer, AppImage,
 tarball, `.deb`, the symbols and the FFmpeg / dav1d / SVT-AV1 sources. On this machine the tarball's binary

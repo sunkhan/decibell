@@ -31,6 +31,8 @@ lives there).
   was made, what it lacks and how to make the next one: `PACKAGING.md` §5 "Release candidates"). It runs
   against the live servers. **Expect bug reports from that testing**: fix them on the branch (the local
   stack still is the only place tests run), then publish `-rc2` the same way.
+- **`aur/decibell-gpui/`** is the candidate as a pacman package for his CachyOS machine, installable beside
+  `decibell-bin` (`makepkg -si` there; `PACKAGING.md` §5). Not pushed to the AUR: his call.
 - **The quiet-desktop run waits for his word** (step 3 below); he turns automatic locking off himself.
 - **A full audit, three fresh agents over every FEATURES §1–§9 row, when his weekly usage resets (about
   2026-12-02)**, then the fixes it finds, then the final report. Until then spend little: he was at 93 %.
