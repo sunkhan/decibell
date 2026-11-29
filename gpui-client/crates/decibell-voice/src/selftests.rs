@@ -1330,6 +1330,12 @@ async fn check_golive(cx: TestCx) -> Result<()> {
     cx.log("smooth: greyed out (software-only caps), the click did nothing");
     // Advanced's resolution writes the stream settings (1080p30 and 720p30 encode in software here).
     use decibell_model::live::voice::go_live::StreamResolution;
+    // On a narrow window Advanced is a fold under the presets (closed): open it.
+    settle_drawn(&cx).await?;
+    if probes::bounds("go-live-resolution:1").is_none() {
+        click_probe(&cx, "go-live-advanced").await?;
+        cx.sleep(Duration::from_millis(400)).await;
+    }
     for (index, want) in [(1, StreamResolution::P1080), (0, StreamResolution::P720)] {
         settle_drawn(&cx).await?;
         click_probe(&cx, &format!("go-live-resolution:{index}")).await?;

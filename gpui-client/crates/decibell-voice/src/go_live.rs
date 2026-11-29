@@ -1332,6 +1332,8 @@ fn advanced_panel(
     .join(" · ");
     let toggle = div()
         .id("go-live-advanced")
+        .relative()
+        .children(decibell_shell::probes::probe("go-live-advanced"))
         .flex()
         .w_full()
         .items_center()
