@@ -21,7 +21,6 @@ parking_lot = "0.12"
 cpal = "0.15"
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc.workspace = true
 ffmpeg-sys-next = { version = "8.1", default-features = false, features = ["avcodec", "avformat", "swresample", "static"] }
 
 [target.'cfg(not(target_os = "linux"))'.dependencies]

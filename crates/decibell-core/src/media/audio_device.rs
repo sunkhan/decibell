@@ -126,11 +126,11 @@ pub fn get_default_device(host: &cpal::Host, input: bool) -> Option<cpal::Device
     Some(picked)
 }
 
-/// Held while a stream is opened. On Linux a device is chosen through the
-/// process environment (PULSE_SINK / PULSE_SOURCE, below), and streams are
-/// opened from more than one thread (the voice pipeline, the interface
-/// sounds' stream, the microphone test): one at a time, so each opens on the
-/// device it set.
+/// Held while a stream is opened. Streams are opened from more than one thread
+/// (the voice pipeline, the interface sounds' stream, the microphone test);
+/// serialising opens keeps backend initialisation sequential across callers.
+/// On Linux a chosen device is named directly in the ALSA PCM string
+/// (`pulse:DEVICE='<node>'`, below) rather than through the process environment.
 static DEVICE_OPEN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn device_open_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -142,47 +142,57 @@ fn device_open_lock() -> std::sync::MutexGuard<'static, ()> {
 // On Linux we enumerate devices with `pactl` (api/settings.rs), so the
 // stored device name is a Pulse/PipeWire *node* name (e.g.
 // "alsa_input.pci-0000_00_1f.3.analog-stereo"). CPAL's ALSA host cannot open a
-// device by that name, so the old `find(|d| d.name() == name)` never matched and
-// device selection silently fell back to the system default.
-//
-// Fix: set PULSE_SOURCE / PULSE_SINK (honored by PulseAudio and pipewire-pulse)
-// to the chosen node, then open CPAL's "pulse" PCM, which routes through that
-// server. Falls back to "default" and then the host default if the pulse PCM
-// isn't present — so the worst case is exactly the pre-fix behaviour (no
-// regression), while the common pipewire-pulse setup now honours the selection.
+// device by that name directly, so we pass it to ALSA's `pulse` plugin via the
+// parameterized PCM name `pulse:DEVICE='<node>'` using the vendored
+// `AlsaDevice::from_pcm_name` constructor — never mutating the process
+// environment at run time. If the plugin isn't present or cannot open the PCM,
+// we fall back to the host's default device; if the named node does not exist
+// on the server, PulseAudio / pipewire-pulse lands the stream on the server's
+// default.
+#[cfg(target_os = "linux")]
+fn pulse_pcm_name(node: &str) -> Option<String> {
+    if node.is_empty()
+        || node
+            .chars()
+            .any(|c| matches!(c, '\'' | '"' | '\\') || c.is_control())
+    {
+        return None;
+    }
+    Some(format!("pulse:DEVICE='{node}'"))
+}
+
 #[cfg(target_os = "linux")]
 fn pulse_routed_device(host: &cpal::Host, node_name: &str, input: bool) -> Option<cpal::Device> {
-    // Edition 2021: set_var is safe. Streams are (re)built sequentially on the
-    // pipeline thread, so the input path has no env race; two output sinks
-    // (voice + separate stream) can still contend — documented as a known edge.
-    if input {
-        std::env::set_var("PULSE_SOURCE", node_name);
+    let dir = if input { "input" } else { "output" };
+    let Some(pcm_name) = pulse_pcm_name(node_name) else {
+        log::warn!(
+            "[pipeline] {} device {:?} has an invalid Pulse/PipeWire node name; using the default device",
+            dir, node_name
+        );
+        return get_default_device(host, input);
+    };
+    let device = cpal::Device::from(cpal::platform::AlsaDevice::from_pcm_name(pcm_name));
+    let probe = if input {
+        device.default_input_config()
     } else {
-        std::env::set_var("PULSE_SINK", node_name);
-    }
-    let devices = if input { host.input_devices() } else { host.output_devices() };
-    if let Ok(devs) = devices {
-        let mut pulse = None;
-        let mut dflt = None;
-        for d in devs {
-            match d.name().ok().as_deref() {
-                Some("pulse") => { pulse = Some(d); break; }
-                Some("default") if dflt.is_none() => { dflt = Some(d); }
-                _ => {}
-            }
+        device.default_output_config()
+    };
+    match probe {
+        Ok(_) => {
+            log::info!(
+                "[pipeline] Routing {} to Pulse/PipeWire node '{}' via pulse PCM",
+                dir, node_name
+            );
+            Some(device)
         }
-        if let Some(d) = pulse {
-            log::info!("[pipeline] Routing {} to Pulse/PipeWire node '{}' via pulse PCM",
-                if input { "input" } else { "output" }, node_name);
-            return Some(d);
-        }
-        if let Some(d) = dflt {
-            log::info!("[pipeline] Routing {} to Pulse/PipeWire node '{}' via default PCM",
-                if input { "input" } else { "output" }, node_name);
-            return Some(d);
+        Err(e) => {
+            log::warn!(
+                "[pipeline] {} device '{}' can't be opened through the pulse PCM ({}); using the default device",
+                dir, node_name, e
+            );
+            get_default_device(host, input)
         }
     }
-    get_default_device(host, input)
 }
 
 /// Resolve a stored input-device name to a CPAL capture device. On Linux this
@@ -190,8 +200,6 @@ fn pulse_routed_device(host: &cpal::Host, node_name: &str, input: bool) -> Optio
 /// elsewhere it matches CPAL's own device names directly.
 fn resolve_capture_device(host: &cpal::Host, device_name: Option<&str>) -> Option<cpal::Device> {
     let Some(name) = device_name else {
-        #[cfg(target_os = "linux")]
-        std::env::remove_var("PULSE_SOURCE");
         return get_default_device(host, true);
     };
     #[cfg(target_os = "linux")]
@@ -213,8 +221,6 @@ fn resolve_capture_device(host: &cpal::Host, device_name: Option<&str>) -> Optio
 /// CPAL's own device names directly.
 fn resolve_playback_device(host: &cpal::Host, device_name: Option<&str>) -> Option<cpal::Device> {
     let Some(name) = device_name else {
-        #[cfg(target_os = "linux")]
-        std::env::remove_var("PULSE_SINK");
         return get_default_device(host, false);
     };
     #[cfg(target_os = "linux")]
@@ -1250,5 +1256,182 @@ pub(crate) mod mix_tests {
         // callback, none after.
         use ringbuf::traits::Observer;
         assert_eq!(rig.voice.occupied_len(), 48_000 - 4_800 - 480);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pulse_pcm_name_accepts_valid_and_rejects_unsafe_chars() {
+        assert_eq!(
+            pulse_pcm_name("headphones").as_deref(),
+            Some("pulse:DEVICE='headphones'")
+        );
+        assert_eq!(
+            pulse_pcm_name("alsa_output.pci-0000_00_1f.3.analog-stereo:0").as_deref(),
+            Some("pulse:DEVICE='alsa_output.pci-0000_00_1f.3.analog-stereo:0'")
+        );
+        assert_eq!(pulse_pcm_name(""), None);
+        assert_eq!(pulse_pcm_name("bad'sink"), None);
+        assert_eq!(pulse_pcm_name("bad\"sink"), None);
+        assert_eq!(pulse_pcm_name("bad\\sink"), None);
+        for ctrl in ['\0', '\n', '\r', '\t', '\x1b', '\x7f', '\u{0085}'] {
+            let bad = format!("bad{ctrl}sink");
+            assert_eq!(pulse_pcm_name(&bad), None, "expected control char {ctrl:?} to be rejected");
+        }
+    }
+
+    /// Routes playback and capture to a fresh PipeWire / PulseAudio null sink
+    /// via `pulse:DEVICE='<node>'` without touching `PULSE_SINK` / `PULSE_SOURCE`,
+    /// and verifies a nonexistent node still opens on the server's default.
+    /// Nothing audible: silence into a null sink. Ignored by default: needs a
+    /// running PulseAudio / pipewire-pulse server and `pactl`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn pulse_pcm_routes_playback_and_capture_without_env() {
+        use std::process::Command;
+        use std::time::Duration;
+
+        struct UnloadGuard(String);
+        impl Drop for UnloadGuard {
+            fn drop(&mut self) {
+                let _ = Command::new("pactl")
+                    .args(["unload-module", &self.0])
+                    .status();
+            }
+        }
+
+        fn pactl_lines(args: &[&str]) -> Vec<String> {
+            let out = Command::new("pactl")
+                .args(args)
+                .output()
+                .expect("pactl");
+            assert!(out.status.success(), "pactl {args:?} failed");
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        fn find_index(kind: &str, wanted_name: &str) -> Option<String> {
+            pactl_lines(&["list", "short", kind]).into_iter().find_map(|line| {
+                let mut cols = line.split('\t');
+                let idx = cols.next()?;
+                let name = cols.next()?;
+                (name == wanted_name).then(|| idx.to_owned())
+            })
+        }
+
+        fn build_silent_output(
+            dev: &cpal::Device,
+            cfg: &cpal::StreamConfig,
+            fmt: cpal::SampleFormat,
+        ) -> Result<cpal::Stream, cpal::BuildStreamError> {
+            use cpal::SampleFormat as F;
+            match fmt {
+                F::I16 => dev.build_output_stream(cfg, |d: &mut [i16], _| d.fill(0), playback_stream_err, None),
+                F::U16 => dev.build_output_stream(cfg, |d: &mut [u16], _| d.fill(u16::EQUILIBRIUM), playback_stream_err, None),
+                F::I32 => dev.build_output_stream(cfg, |d: &mut [i32], _| d.fill(0), playback_stream_err, None),
+                _ => dev.build_output_stream(cfg, |d: &mut [f32], _| d.fill(0.0), playback_stream_err, None),
+            }
+        }
+
+        fn build_discard_input(
+            dev: &cpal::Device,
+            cfg: &cpal::StreamConfig,
+            fmt: cpal::SampleFormat,
+        ) -> Result<cpal::Stream, cpal::BuildStreamError> {
+            use cpal::SampleFormat as F;
+            match fmt {
+                F::I16 => dev.build_input_stream(cfg, |_: &[i16], _| {}, capture_stream_err, None),
+                F::U16 => dev.build_input_stream(cfg, |_: &[u16], _| {}, capture_stream_err, None),
+                F::I32 => dev.build_input_stream(cfg, |_: &[i32], _| {}, capture_stream_err, None),
+                _ => dev.build_input_stream(cfg, |_: &[f32], _| {}, capture_stream_err, None),
+            }
+        }
+
+        let prev_sink = std::env::var_os("PULSE_SINK");
+        let prev_source = std::env::var_os("PULSE_SOURCE");
+
+        let sink_name = format!("decibell-test-{}", std::process::id());
+        let monitor_name = format!("{sink_name}.monitor");
+        let out = Command::new("pactl")
+            .args(["load-module", "module-null-sink", &format!("sink_name={sink_name}")])
+            .output()
+            .expect("pactl load-module");
+        let module = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(out.status.success() && !module.is_empty(), "load-module failed");
+        let _guard = UnloadGuard(module);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let (sink_id, source_id) = loop {
+            if let (Some(si), Some(so)) = (
+                find_index("sinks", &sink_name),
+                find_index("sources", &monitor_name),
+            ) {
+                break (si, so);
+            }
+            assert!(Instant::now() < deadline, "null sink {sink_name} did not appear");
+            std::thread::sleep(Duration::from_millis(25));
+        };
+
+        let host = cpal::default_host();
+
+        let pb_dev = resolve_playback_device(&host, Some(&sink_name))
+            .expect("resolve_playback_device on null sink");
+        let (pb_cfg, _, pb_fmt) = output_config(&pb_dev, "Test playback");
+        let pb_stream = build_silent_output(&pb_dev, &pb_cfg, pb_fmt)
+            .expect("build_output_stream on null sink");
+        pb_stream.play().expect("start playback stream");
+
+        let cap_dev = resolve_capture_device(&host, Some(&monitor_name))
+            .expect("resolve_capture_device on null sink monitor");
+        let (cap_cfg, _, cap_fmt) = input_config(&cap_dev);
+        let cap_stream = build_discard_input(&cap_dev, &cap_cfg, cap_fmt)
+            .expect("build_input_stream on null sink monitor");
+        cap_stream.play().expect("start capture stream");
+
+        std::thread::sleep(Duration::from_millis(300));
+
+        let sink_inputs = pactl_lines(&["list", "short", "sink-inputs"]);
+        let source_outputs = pactl_lines(&["list", "short", "source-outputs"]);
+        let matched_sink_input = sink_inputs
+            .iter()
+            .find(|line| line.split('\t').nth(1) == Some(sink_id.as_str()));
+        let matched_source_output = source_outputs
+            .iter()
+            .find(|line| line.split('\t').nth(1) == Some(source_id.as_str()));
+        println!(
+            "null sink {sink_name} (sink #{sink_id}, monitor #{source_id}):\n  sink-input:    {matched_sink_input:?}\n  source-output: {matched_source_output:?}"
+        );
+        assert!(
+            matched_sink_input.is_some(),
+            "expected a sink-input on sink #{sink_id} ({sink_name}); got: {sink_inputs:?}"
+        );
+        assert!(
+            matched_source_output.is_some(),
+            "expected a source-output on source #{source_id} ({monitor_name}); got: {source_outputs:?}"
+        );
+
+        drop(cap_stream);
+        drop(pb_stream);
+
+        assert_eq!(std::env::var_os("PULSE_SINK"), prev_sink, "PULSE_SINK was modified");
+        assert_eq!(std::env::var_os("PULSE_SOURCE"), prev_source, "PULSE_SOURCE was modified");
+
+        let missing = format!("decibell-nonexistent-{}", std::process::id());
+        let missing_pb = resolve_playback_device(&host, Some(&missing))
+            .expect("nonexistent playback node should still resolve");
+        let (missing_pb_cfg, _, missing_pb_fmt) = output_config(&missing_pb, "Test missing playback");
+        let _missing_pb_stream = build_silent_output(&missing_pb, &missing_pb_cfg, missing_pb_fmt)
+            .expect("nonexistent playback node should still open");
+
+        let missing_cap = resolve_capture_device(&host, Some(&missing))
+            .expect("nonexistent capture node should still resolve");
+        let (missing_cap_cfg, _, missing_cap_fmt) = input_config(&missing_cap);
+        let _missing_cap_stream = build_discard_input(&missing_cap, &missing_cap_cfg, missing_cap_fmt)
+            .expect("nonexistent capture node should still open");
+
+        assert_eq!(std::env::var_os("PULSE_SINK"), prev_sink, "PULSE_SINK was modified on fallback");
+        assert_eq!(std::env::var_os("PULSE_SOURCE"), prev_source, "PULSE_SOURCE was modified on fallback");
     }
 }

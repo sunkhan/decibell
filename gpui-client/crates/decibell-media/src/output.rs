@@ -44,11 +44,12 @@ pub trait OutputStream {
     }
 }
 
-/// An output device by its saved name (`None`: the system's default). Resolved at every open:
-/// on Linux a named PulseAudio / PipeWire sink is opened directly through `libpulse-simple.so.0`
-/// (without mutating `PULSE_SINK` in the process environment), falling back to the server's
-/// default sink or cpal's default device if unavailable; elsewhere it is cpal's device name, and
-/// a device that is not connected falls back to the default one.
+/// An output device by its saved name (`None`: the system's default). Resolved at every open,
+/// as the core does for the voice path: on Linux the name is a PulseAudio / PipeWire sink,
+/// reached through ALSA's parameterized `pulse:DEVICE='<sink>'` PCM (without mutating the
+/// process environment), and a sink that is not there leaves the stream on the server's
+/// default; elsewhere it is cpal's device name, and a device that is not connected falls back
+/// to the default one.
 pub struct Device {
     name: Option<String>,
 }
@@ -70,9 +71,6 @@ impl Device {
         let host = cpal::default_host();
         let device = match &self.name {
             None => host.default_output_device(),
-            #[cfg(target_os = "linux")]
-            Some(_) => host.default_output_device(),
-            #[cfg(not(target_os = "linux"))]
             Some(name) => named_device(&host, name),
         }
         .ok_or_else(|| "No audio output device".to_string())?;
@@ -83,271 +81,37 @@ impl Device {
     }
 }
 
+/// Same PCM name builder as `crates/decibell-core/src/media/audio_device.rs` (`pulse_pcm_name`);
+/// repeated here because `decibell-media` does not depend on `decibell-core`.
 #[cfg(target_os = "linux")]
-mod pulse_simple {
-    use std::ffi::{CStr, CString, c_char, c_int, c_void};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, OnceLock};
-    use std::time::{Duration, Instant};
-
-    use super::{OutputStream, RendererCell};
-    use crate::render::CHANNELS;
-
-    const PA_STREAM_PLAYBACK: c_int = 1;
-    #[cfg(target_endian = "little")]
-    const PA_SAMPLE_FLOAT32NE: c_int = 5;
-    #[cfg(target_endian = "big")]
-    const PA_SAMPLE_FLOAT32NE: c_int = 6;
-
-    #[repr(C)]
-    struct PaSampleSpec {
-        format: c_int,
-        rate: u32,
-        channels: u8,
+fn pulse_pcm_name(node: &str) -> Option<String> {
+    if node.is_empty()
+        || node
+            .chars()
+            .any(|c| matches!(c, '\'' | '"' | '\\') || c.is_control())
+    {
+        return None;
     }
+    Some(format!("pulse:DEVICE='{node}'"))
+}
 
-    #[repr(C)]
-    struct PaBufferAttr {
-        maxlength: u32,
-        tlength: u32,
-        prebuf: u32,
-        minreq: u32,
-        fragsize: u32,
-    }
-
-    type PaSimpleNew = unsafe extern "C" fn(
-        server: *const c_char,
-        name: *const c_char,
-        dir: c_int,
-        dev: *const c_char,
-        stream_name: *const c_char,
-        ss: *const PaSampleSpec,
-        map: *const c_void,
-        attr: *const PaBufferAttr,
-        error: *mut c_int,
-    ) -> *mut c_void;
-
-    type PaSimpleWrite = unsafe extern "C" fn(
-        s: *mut c_void,
-        data: *const c_void,
-        bytes: usize,
-        error: *mut c_int,
-    ) -> c_int;
-
-    type PaSimpleGetLatency = unsafe extern "C" fn(s: *mut c_void, error: *mut c_int) -> u64;
-    type PaSimpleFree = unsafe extern "C" fn(s: *mut c_void);
-    type PaStrerror = unsafe extern "C" fn(error: c_int) -> *const c_char;
-
-    struct Api {
-        new: PaSimpleNew,
-        write: PaSimpleWrite,
-        get_latency: PaSimpleGetLatency,
-        free: PaSimpleFree,
-        strerror: Option<PaStrerror>,
-    }
-
-    // Safety: function pointers from a dlopen'd shared library kept loaded for the process.
-    unsafe impl Send for Api {}
-    unsafe impl Sync for Api {}
-
-    impl Api {
-        fn error_string(&self, err: c_int) -> String {
-            if let Some(strerror) = self.strerror {
-                // Safety: `pa_strerror` returns a static NUL-terminated string or null.
-                let ptr = unsafe { strerror(err) };
-                if !ptr.is_null() {
-                    return unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
-                }
-            }
-            format!("error {err}")
+#[cfg(target_os = "linux")]
+fn named_device(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
+    let Some(pcm_name) = pulse_pcm_name(name) else {
+        log::warn!(
+            "media: output device {name:?} has an invalid Pulse/PipeWire node name; using the default device"
+        );
+        return host.default_output_device();
+    };
+    let device = cpal::Device::from(cpal::platform::AlsaDevice::from_pcm_name(pcm_name));
+    match device.default_output_config() {
+        Ok(_) => Some(device),
+        Err(error) => {
+            log::warn!(
+                "media: output device '{name}' can't be opened through the pulse PCM ({error}); using the default device"
+            );
+            host.default_output_device()
         }
-    }
-
-    fn load() -> Option<&'static Api> {
-        static API: OnceLock<Option<Api>> = OnceLock::new();
-        API.get_or_init(|| {
-            // Safety: dlopen/dlsym on a standard shared library; the handle is intentionally
-            // kept for the process's lifetime so its function pointers remain valid.
-            unsafe {
-                let handle = libc::dlopen(
-                    c"libpulse-simple.so.0".as_ptr(),
-                    libc::RTLD_LAZY | libc::RTLD_LOCAL,
-                );
-                if handle.is_null() {
-                    return None;
-                }
-                let sym = |name: &CStr| -> Option<*mut c_void> {
-                    // Safety: `handle` is a live dlopen handle and `name` is NUL-terminated.
-                    let p = unsafe { libc::dlsym(handle, name.as_ptr()) };
-                    (!p.is_null()).then_some(p)
-                };
-                let new: PaSimpleNew = std::mem::transmute(sym(c"pa_simple_new")?);
-                let write: PaSimpleWrite = std::mem::transmute(sym(c"pa_simple_write")?);
-                let get_latency: PaSimpleGetLatency =
-                    std::mem::transmute(sym(c"pa_simple_get_latency")?);
-                let free: PaSimpleFree = std::mem::transmute(sym(c"pa_simple_free")?);
-                let strerror: Option<PaStrerror> =
-                    sym(c"pa_strerror").map(|p| unsafe { std::mem::transmute(p) });
-                Some(Api {
-                    new,
-                    write,
-                    get_latency,
-                    free,
-                    strerror,
-                })
-            }
-        })
-        .as_ref()
-    }
-
-    struct RawHandle {
-        api: &'static Api,
-        ptr: *mut c_void,
-    }
-
-    // Safety: a `pa_simple` handle is owned exclusively by one thread at a time.
-    unsafe impl Send for RawHandle {}
-
-    impl Drop for RawHandle {
-        fn drop(&mut self) {
-            // Safety: `self.ptr` is a live handle from `pa_simple_new`, freed once here.
-            unsafe { (self.api.free)(self.ptr) };
-        }
-    }
-
-    struct PulseStream {
-        failed: Arc<AtomicBool>,
-        stop: Arc<AtomicBool>,
-        thread: Option<std::thread::JoinHandle<()>>,
-    }
-
-    impl OutputStream for PulseStream {
-        fn failed(&self) -> bool {
-            self.failed.load(Ordering::Relaxed)
-        }
-    }
-
-    impl Drop for PulseStream {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Release);
-            if let Some(thread) = self.thread.take() {
-                let _ = thread.join();
-            }
-        }
-    }
-
-    /// Opens a stereo `f32` playback stream directly on PulseAudio / PipeWire-pulse targeting
-    /// `sink`, without mutating process environment variables (`PULSE_SINK`).
-    pub fn open(
-        sink: &str,
-        rate: u32,
-        renderer: RendererCell,
-        on_failure: Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<Box<dyn OutputStream>, String> {
-        let api = load().ok_or_else(|| "libpulse-simple.so.0 not available".to_string())?;
-        let sink_cstr = CString::new(sink).ok();
-        let ss = PaSampleSpec {
-            format: PA_SAMPLE_FLOAT32NE,
-            rate,
-            channels: CHANNELS as u8,
-        };
-        let block_frames = (rate as usize / 100).max(1);
-        let tlength = (block_frames * 4 * CHANNELS * std::mem::size_of::<f32>()) as u32;
-        let attr = PaBufferAttr {
-            maxlength: u32::MAX,
-            tlength,
-            prebuf: u32::MAX,
-            minreq: u32::MAX,
-            fragsize: u32::MAX,
-        };
-
-        let mut err: c_int = 0;
-        // Safety: all pointers are valid NUL-terminated strings or properly initialized structs.
-        let raw = unsafe {
-            let mut handle = match &sink_cstr {
-                Some(dev) => (api.new)(
-                    std::ptr::null(),
-                    c"decibell".as_ptr(),
-                    PA_STREAM_PLAYBACK,
-                    dev.as_ptr(),
-                    c"media".as_ptr(),
-                    &ss,
-                    std::ptr::null(),
-                    &attr,
-                    &mut err,
-                ),
-                None => std::ptr::null_mut(),
-            };
-            if handle.is_null() {
-                log::info!(
-                    "media: Pulse/PipeWire sink {sink:?} unavailable ({}); trying default sink",
-                    api.error_string(err)
-                );
-                err = 0;
-                handle = (api.new)(
-                    std::ptr::null(),
-                    c"decibell".as_ptr(),
-                    PA_STREAM_PLAYBACK,
-                    std::ptr::null(),
-                    c"media".as_ptr(),
-                    &ss,
-                    std::ptr::null(),
-                    &attr,
-                    &mut err,
-                );
-            }
-            handle
-        };
-        if raw.is_null() {
-            return Err(format!("pa_simple_new failed: {}", api.error_string(err)));
-        }
-
-        let handle = RawHandle { api, ptr: raw };
-        let failed = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread = std::thread::Builder::new()
-            .name("decibell-pulse".into())
-            .spawn({
-                let failed = failed.clone();
-                let stop = stop.clone();
-                move || {
-                    let handle = handle;
-                    let mut block = vec![0.0f32; block_frames * CHANNELS];
-                    while !stop.load(Ordering::Acquire) {
-                        let mut err: c_int = 0;
-                        // Safety: `handle.ptr` is exclusively owned by this thread.
-                        let usec = unsafe { (handle.api.get_latency)(handle.ptr, &mut err) };
-                        let ahead = if usec == u64::MAX {
-                            Duration::ZERO
-                        } else {
-                            Duration::from_micros(usec).min(Duration::from_millis(500))
-                        };
-                        let plays_at = Instant::now() + ahead;
-                        match renderer.try_lock() {
-                            Some(mut renderer) => renderer.render(&mut block, plays_at),
-                            None => block.fill(0.0),
-                        }
-                        let bytes = std::mem::size_of_val(block.as_slice());
-                        // Safety: `block` is a valid slice of `bytes` bytes.
-                        let wrote = unsafe {
-                            (handle.api.write)(handle.ptr, block.as_ptr().cast(), bytes, &mut err)
-                        };
-                        if wrote < 0 {
-                            log::warn!("media: audio output: {}", handle.api.error_string(err));
-                            failed.store(true, Ordering::Relaxed);
-                            on_failure();
-                            break;
-                        }
-                    }
-                }
-            })
-            .map_err(|error| error.to_string())?;
-
-        Ok(Box::new(PulseStream {
-            failed,
-            stop,
-            thread: Some(thread),
-        }))
     }
 }
 
@@ -419,10 +183,6 @@ fn plays_at(info: &cpal::OutputCallbackInfo) -> Instant {
 
 impl AudioOutput for Device {
     fn rate(&self) -> Result<u32, String> {
-        #[cfg(target_os = "linux")]
-        if self.name.is_some() {
-            return Ok(self.config().map_or(48_000, |(_, cfg)| cfg.sample_rate().0));
-        }
         Ok(self.config()?.1.sample_rate().0)
     }
 
@@ -432,17 +192,6 @@ impl AudioOutput for Device {
         rate: u32,
         on_failure: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Box<dyn OutputStream>, String> {
-        #[cfg(target_os = "linux")]
-        if let Some(name) = &self.name {
-            match pulse_simple::open(name, rate, renderer.clone(), on_failure.clone()) {
-                Ok(stream) => return Ok(stream),
-                Err(error) => {
-                    log::info!(
-                        "media: direct Pulse/PipeWire output failed ({error}); falling back to default device"
-                    );
-                }
-            }
-        }
         let (device, supported) = self.config()?;
         if supported.sample_rate().0 != rate {
             return Err(format!(
@@ -674,4 +423,33 @@ pub fn device_output(name: Option<String>) -> Arc<dyn AudioOutput> {
 /// [`device_output`] on the system's default device.
 pub fn system_output() -> Arc<dyn AudioOutput> {
     device_output(None)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::pulse_pcm_name;
+
+    #[test]
+    fn pulse_pcm_name_accepts_valid_and_rejects_unsafe_chars() {
+        assert_eq!(
+            pulse_pcm_name("headphones").as_deref(),
+            Some("pulse:DEVICE='headphones'")
+        );
+        assert_eq!(
+            pulse_pcm_name("alsa_output.pci-0000_00_1f.3.analog-stereo:0").as_deref(),
+            Some("pulse:DEVICE='alsa_output.pci-0000_00_1f.3.analog-stereo:0'")
+        );
+        assert_eq!(pulse_pcm_name(""), None);
+        assert_eq!(pulse_pcm_name("bad'sink"), None);
+        assert_eq!(pulse_pcm_name("bad\"sink"), None);
+        assert_eq!(pulse_pcm_name("bad\\sink"), None);
+        for ctrl in ['\0', '\n', '\r', '\t', '\x1b', '\x7f', '\u{0085}'] {
+            let bad = format!("bad{ctrl}sink");
+            assert_eq!(
+                pulse_pcm_name(&bad),
+                None,
+                "expected control char {ctrl:?} to be rejected"
+            );
+        }
+    }
 }

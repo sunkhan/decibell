@@ -718,6 +718,14 @@ Each of these cost a debugging round; most were recorded in the owner's Claude m
   the live pipeline (wireless headsets fire it constantly: pops). The jitter buffer ignores inter-arrival
   gaps ≥ 150 ms (keepalives) and re-buffers instead of concealing on underrun. Record a session with
   `DECIBELL_AUDIO_DUMP=<dir>` and read it with `native/scripts/analyze_audio_dump.py`.
+- **Linux audio device routing (no `PULSE_SINK` / `PULSE_SOURCE` at run time)**: chosen PulseAudio /
+  PipeWire node names are passed directly in the ALSA PCM string (`pulse:DEVICE='<node>'`) via
+  `cpal::platform::AlsaDevice::from_pcm_name`, never by calling `std::env::set_var` / `remove_var` on
+  `PULSE_SINK` / `PULSE_SOURCE` (mutating the environment while other threads run is unsound). `cpal`
+  0.15.3 is vendored at `crates/vendor/cpal/` (patched via `[patch.crates-io]` in all three Cargo roots)
+  solely for that one `from_pcm_name` constructor (`crates/vendor/cpal/README-decibell.md`). Don't
+  introduce another audio dependency or thread for device routing, and keep `decibell-media/src/output.rs`
+  in step with `crates/decibell-core/src/media/audio_device.rs`.
 - **Server-mute vs stream audio**: the relay drops AUDIO from a server-muted member but relays
   STREAM_AUDIO. Intentional (owner decision); don't "fix" it.
 

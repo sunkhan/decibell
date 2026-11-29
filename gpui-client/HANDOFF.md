@@ -1719,3 +1719,11 @@ Things only the owner can do; nothing here blocks the rest.
   ~15 % of a core on Linux while the window is visible. This client breathes it only while the window is
   focused, at a capped frame rate, presenting without re-rendering; unfocused it rests. Say if it should
   breathe unfocused too (it then draws frames at idle) or not at all.
+- **Linux ALSA `pulse:DEVICE='<node>'` audio routing (needs owner — not done until tested by ear)**: with a
+  specific device chosen in Settings → Audio (not "Default"), for both the native GPUI client and the Electron
+  client built from this commit:
+  1. a two-person voice test: both hear each other on the chosen devices, with no click when the output or the
+     microphone is switched mid-speech;
+  2. a video attachment and an audio attachment: right device, with no click at play, pause, seek and the end;
+  3. stream audio with "separate stream output" on (right device);
+  4. the interface sounds (right voice output device, never the separate stream-output device).
