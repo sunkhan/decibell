@@ -245,6 +245,12 @@ passed `check-ship.sh` and drew its first frame in 178 ms (Vulkan, Vulkan Video 
 namespace. Nobody has run the Windows build on real graphics hardware yet: the owner and friends are the
 first (`docs/windows-owner-checks.md`).
 
+**`native-0.9.4-rc2`** (2026-11-30): from run 46413226674 on `9bb797c2`; adds the Pure Black and Pure Black
+(OLED) native themes (Pure Black default, bundled IBM Plex Sans), uncapped low-power stream pacing and GPUI
+`FramePacer` timer backoff (`0052`), native GPUI `.hover()` / `.group_hover()` styles across controls and
+settings, plus the post-RC1 Linux ALSA `pulse:DEVICE` audio routing, 4K120 hardware encode ceiling, and
+correctness / leak fixes. The tarball's binary passed `check-ship.sh` (`0.9.4`).
+
 ## 6. Updates
 
 `decibell-release` (`update.rs`, `feed.rs`, `apply.rs`, `http.rs`) + `decibell-app/src/updater.rs`:
