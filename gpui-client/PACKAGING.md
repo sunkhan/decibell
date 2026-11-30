@@ -251,6 +251,13 @@ first (`docs/windows-owner-checks.md`).
 settings, plus the post-RC1 Linux ALSA `pulse:DEVICE` audio routing, 4K120 hardware encode ceiling, and
 correctness / leak fixes. The tarball's binary passed `check-ship.sh` (`0.9.4`).
 
+**`native-0.9.4-rc3`** (2026-11-30): from run 46509536538 on `e2fd1b3a`; cuts idle, attachment-channel
+scrolling, voice-join, and screen-share streaming RAM across `gpui-client` and `decibell-core` (glibc
+`mallopt` `M_MMAP_THRESHOLD=128 KiB` / `M_ARENA_MAX=4`, GPUI patch `0053`, bounded `24 MiB` sprite cache and
+two-tier `Pictures` budgets, cached voice-join encoder probe, zero-copy borrowed `AVFrame` BGRA pass-through
+into NVENC, 2-slot capture pools, clamped PipeWire SHM slots, and tuned NVENC surface counts). The tarball's
+binary and AppImage passed `check-ship.sh` and `--version` (`0.9.4`).
+
 ## 6. Updates
 
 `decibell-release` (`update.rs`, `feed.rs`, `apply.rs`, `http.rs`) + `decibell-app/src/updater.rs`:
