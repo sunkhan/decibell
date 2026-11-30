@@ -440,6 +440,9 @@ impl Render for ChannelSidebar {
             let p = cx.theme().palette;
             (p.font_weight_emphasis, p.tracking_title, p.tracking_section)
         };
+        let style = cx.theme().style;
+        let channel_rail = style.channel_active_rail;
+        let voice_guide = style.voice_tree_guide;
         let (view, server, active_channel) = self.nav.clone();
         let community = server.and_then(|id| model.community(id, cx));
         self.follow(community.as_ref(), cx);
@@ -515,8 +518,9 @@ impl Render for ChannelSidebar {
             let cx = cxr;
             let Some(server) = server else { return };
             let is_connected = connected.as_deref() == Some(&*c.id);
-            let (bg, fg, icon, weight) = if is_connected && view == ActiveView::Voice {
-                (Some(t.color_accent_soft), t.color_text_bright, t.color_accent, 600.)
+            let active_voice = is_connected && view == ActiveView::Voice;
+            let (bg, fg, icon, weight) = if active_voice {
+                (Some(if channel_rail { t.color_surface_active } else { t.color_accent_soft }), t.color_text_bright, t.color_accent, 600.)
             } else if is_connected {
                 (None, t.color_success, t.color_success, 600.)
             } else {
@@ -538,6 +542,9 @@ impl Render for ChannelSidebar {
                 .group(group.clone())
                 .when_some(bg, |this, bg| this.bg(bg))
                 .when(bg.is_none(), |this| this.hover(|s| s.bg(t.color_surface_hover)))
+                .when(active_voice && channel_rail, |this| {
+                    this.child(div().absolute().left_0().top(px(4.)).bottom(px(4.)).w(px(2.)).rounded(px(1.)).bg(t.color_accent))
+                })
                 .when(drop_open, |this| this.child(drop_pulse(t.color_accent, t.radius_sm)))
                 .children(crate::probes::probe(format!("voice:{}", c.id)))
                 .when_some(reorder.clone(), |this, reorder| {
@@ -719,7 +726,13 @@ impl Render for ChannelSidebar {
                     .flex_col()
                     .gap_0p5()
                     .pb_1()
-                    .pl_5()
+                    .map(|this| {
+                        if voice_guide {
+                            this.ml_3().pl_2().border_l_1().border_color(t.color_border_divider)
+                        } else {
+                            this.pl_5()
+                        }
+                    })
                     .on_drop::<MemberDrag>(member_drop(server, target))
                     .children(items)
                     .into_any_element(),
@@ -735,7 +748,16 @@ impl Render for ChannelSidebar {
             let manageable = row_manageable(c);
             let row = channel_row(gpui::ElementId::Name(c.id.clone()), scale, &t)
                 .group(group.clone())
-                .map(|this| if active { this.bg(t.color_accent_soft) } else { this.hover(|s| s.bg(t.color_surface_hover)) })
+                .map(|this| {
+                    if active {
+                        this.bg(if channel_rail { t.color_surface_active } else { t.color_accent_soft })
+                            .when(channel_rail, |this| {
+                                this.child(div().absolute().left_0().top(px(4.)).bottom(px(4.)).w(px(2.)).rounded(px(1.)).bg(t.color_accent))
+                            })
+                    } else {
+                        this.hover(|s| s.bg(t.color_surface_hover))
+                    }
+                })
                 .children(crate::probes::probe(format!("channel:{}", c.id)))
                 .when_some(reorder.clone(), |this, reorder| {
                     let (id, list) = (id.clone(), list_scroll.clone());

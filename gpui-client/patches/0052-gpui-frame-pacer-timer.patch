@@ -1,0 +1,114 @@
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index cc0e0ad..1c33025 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -1424,13 +1424,18 @@ struct FramePacer {
+ }
+ 
+ impl FramePacer {
+-    fn should_defer(&mut self, now: Instant, minimum_interval: Option<Duration>) -> bool {
++    fn defer_for(&mut self, now: Instant, minimum_interval: Option<Duration>) -> Option<Duration> {
+         if let Some(interval) = minimum_interval
+             && let Some(last_frame) = self.last_frame
+         {
+             let deadline = last_frame + interval;
+             if now + FRAME_INTERVAL_TOLERANCE < deadline {
+-                return true;
++                // Aim slightly inside the tolerance window so timer wakeups satisfy the
++                // deadline check on the first wake without drifting the cadence.
++                let target = deadline
++                    .checked_sub(FRAME_INTERVAL_TOLERANCE / 2)
++                    .unwrap_or(deadline);
++                return Some(target.saturating_duration_since(now));
+             }
+             // Correct small dispatch delays without shifting subsequent deadlines,
+             // but bound the correction to a quarter interval. Larger delays restart
+@@ -1443,7 +1448,12 @@ impl FramePacer {
+         } else {
+             self.last_frame = Some(now);
+         }
+-        false
++        None
++    }
++
++    #[cfg(test)]
++    fn should_defer(&mut self, now: Instant, minimum_interval: Option<Duration>) -> bool {
++        self.defer_for(now, minimum_interval).is_some()
+     }
+ }
+ 
+@@ -1986,6 +1996,7 @@ impl Window {
+             let input_rate_tracker = input_rate_tracker.clone();
+             let mut deferred_force_render = false;
+             let mut frame_pacer = FramePacer::default();
++            let mut throttle_retry: Option<(Instant, Task<()>)> = None;
+             move |request_frame_options| {
+                 #[cfg(feature = "profiler")]
+                 let (_foreground_turn, window_id) = {
+@@ -2072,32 +2083,50 @@ impl Window {
+                 let now = Instant::now();
+                 // Idle display-link ticks must neither consume a frame slot nor
+                 // wake a demand-driven frame source.
+-                if has_frame_demand && frame_pacer.should_defer(now, min_frame_interval) {
++                if has_frame_demand
++                    && let Some(wait) = frame_pacer.defer_for(now, min_frame_interval)
++                {
+                     // Don't lose a pending forced render to throttling.
+                     deferred_force_render |= force_render;
+-                    // Deferred by throttling: ask demand-driven platforms to retry.
++                    #[cfg(feature = "profiler")]
+                     handle
+                         .update(&mut cx, |_, window, _| {
+                             // Animation limits only apply without other demand,
+                             // so no input or invalidation waits on them.
+-                            #[cfg(feature = "profiler")]
+                             if animation_frame_interval.is_none()
+                                 || animation_frame_interval != min_frame_interval
+                             {
+                                 window.window_profiler.record_frame_throttled();
+                             }
+-                            window.platform_window.schedule_frame();
+                         })
+                         .with_context(|| {
+                             format!(
+-                                "rescheduling throttled frame for window {:?}",
++                                "recording throttled frame for window {:?}",
+                                 handle.window_id()
+                             )
+                         })
+                         .log_err();
+-                    // The demand is still unserved; platforms that stop
+-                    // requesting frames for idle windows need a wakeup to retry.
+-                    invalidator.wake_platform();
++                    // Deferred by throttling: sleep until the paced deadline instead of
++                    // re-arming `schedule_frame` immediately on every vblank (which spins
++                    // demand-driven refresh/vsync loops at the display's full refresh rate).
++                    // Unthrottled demand arriving meanwhile still calls `schedule_frame`
++                    // directly and wakes at once.
++                    let target = now + wait;
++                    let needs_timer = throttle_retry
++                        .as_ref()
++                        .is_none_or(|(scheduled_for, _)| *scheduled_for <= now || target < *scheduled_for);
++                    if needs_timer {
++                        let invalidator = invalidator.clone();
++                        let timer = cx.background_executor().timer(wait);
++                        let task = cx.spawn(async move |cx| {
++                            timer.await;
++                            let _ = handle.update(cx, |_, window, _| {
++                                window.platform_window.schedule_frame();
++                            });
++                            invalidator.wake_platform();
++                        });
++                        throttle_retry = Some((target, task));
++                    }
+                     #[cfg(feature = "profiler")]
+                     profiler::journal::record_frame_skipped(
+                         window_id,
+@@ -2120,6 +2149,7 @@ impl Window {
+                     );
+                     return;
+                 }
++                throttle_retry = None;
+ 
+                 let pending_next_frame_callbacks = next_frame_callbacks.take();
+                 if !pending_next_frame_callbacks.is_empty() {

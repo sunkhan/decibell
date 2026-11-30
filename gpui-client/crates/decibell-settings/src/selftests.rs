@@ -723,13 +723,13 @@ async fn check_appearance(cx: TestCx) -> Result<()> {
             (s.theme(), s.text_size_px(), s.row_scale(), (cx.theme().id, cx.theme().scaled.text_body))
         })?;
         cx.log(format_args!("after the restart: theme {theme}, text {text} px, density {density}; window {} at body {} px", applied.0, applied.1));
-        ensure!(theme == ThemeId::Graphite, "the theme didn't outlive the restart ({theme})");
-        ensure!(applied.0 == ThemeId::Graphite, "the window didn't open in the saved theme");
+        ensure!(theme == ThemeId::Nocturne, "the theme didn't outlive the restart ({theme})");
+        ensure!(applied.0 == ThemeId::Nocturne, "the window didn't open in the saved theme");
         ensure!(text == 16.0 && density == 1.15, "text size / density didn't outlive the restart");
         // The very first frame was drawn in it (the theme is applied before the window opens).
         let first = cx.update(|_, cx| cx.try_global::<decibell_ui::FirstFrameTheme>().map(|f| f.0))?;
         cx.log(format_args!("the first frame after the restart was drawn in {first:?}"));
-        ensure!(first == Some(ThemeId::Graphite), "the first frame after the restart was drawn in {first:?}, not the saved Graphite");
+        ensure!(first == Some(ThemeId::Nocturne), "the first frame after the restart was drawn in {first:?}, not the saved Nocturne");
         let format = cx.update(|_, cx| model(cx).settings.read(cx).time_format())?;
         ensure!(format == TimeFormat::H12, "the time format didn't outlive the restart ({format:?})");
         // The sliders' Reset: each puts its default back (and hides itself).
@@ -753,7 +753,7 @@ async fn check_appearance(cx: TestCx) -> Result<()> {
     // The desktop is shared: the window's activation changing or the pointer crossing it during a
     // switch redraws it too; such a switch is measured again from the theme before it.
     let desktop = |cx: &TestCx| cx.update(|window, _| (window.is_window_active(), window.mouse_position()));
-    for theme in [ThemeId::Matinee, ThemeId::GraphiteLight, ThemeId::Console] {
+    for theme in [ThemeId::PureBlackOled, ThemeId::Matinee, ThemeId::Console] {
         let panel_before = cx.update(|_, cx| model(cx).settings.read(cx).theme())?;
         let (a, b) = (panel_before.palette(), theme.palette());
         let fonts_changed = (a.font_sans, a.font_channel, a.font_meta) != (b.font_sans, b.font_channel, b.font_meta);
@@ -776,8 +776,8 @@ async fn check_appearance(cx: TestCx) -> Result<()> {
         }
     }
     // A real click on a card.
-    step(&cx, "a click on Graphite's card", async |cx| click_probe(cx, "theme-card:graphite").await, |cx| {
-        cx.theme().id == ThemeId::Graphite
+    step(&cx, "a click on Nocturne's card", async |cx| click_probe(cx, "theme-card:nocturne").await, |cx| {
+        cx.theme().id == ThemeId::Nocturne
     })
     .await?;
     roving_tab(&cx).await?;

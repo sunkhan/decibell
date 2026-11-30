@@ -1309,14 +1309,18 @@ fn rect(origin: Point<Pixels>, b: [f32; 4]) -> Bounds<Pixels> {
 }
 
 fn icon(name: IconName, bounds: Bounds<Pixels>, color: Hsla, window: &mut Window, cx: &mut App) {
-    let _ = window.paint_svg(bounds, SharedString::new_static(name.path()), None, TransformationMatrix::unit(), color, cx);
+    let path: SharedString = match cx.try_global::<decibell_ui::Theme>().and_then(|t| t.style.icon_stroke_scale) {
+        Some(scale) => format!("{}#stroke-scale={scale}", name.path()).into(),
+        None => SharedString::new_static(name.path()),
+    };
+    let _ = window.paint_svg(bounds, path, None, TransformationMatrix::unit(), color, cx);
 }
 
 fn label_options(color: Hsla, selection: Option<(u32, u32)>, style: &ChatStyle) -> PaintOptions {
     PaintOptions {
         selection,
         selection_background: style.selection,
-        selection_color: Some(style.selection_text),
+        selection_color: style.selection_text,
         underline_tag: None,
         color: Some(color),
     }
@@ -1489,7 +1493,7 @@ impl RowLayout {
                 let rich = RichPaint {
                     selection,
                     selection_background: style.selection,
-                    selection_color: Some(style.selection_text),
+                    selection_color: style.selection_text,
                     hovered_link: match paint.target {
                         Target::Link(span) => Some(span),
                         _ => None,
@@ -1547,7 +1551,7 @@ impl RowLayout {
                     Some((_, to)) if to.part == Part::Body => Some((0, u32::MAX)),
                     _ => None,
                 };
-                let options = PaintOptions { selection, selection_background: style.selection, selection_color: Some(style.selection_text), underline_tag: None, color: None };
+                let options = PaintOptions { selection, selection_background: style.selection, selection_color: style.selection_text, underline_tag: None, color: None };
                 layout.paint(body_origin, &options, window, cx);
             }
             Body::None | Body::Editor { .. } => {}
@@ -1631,12 +1635,18 @@ impl CodeBlockLayout {
         let scale = style.scale;
         let snap = |value: f32| px((value * scale).round() / scale);
         let frame = Bounds::new(point(origin.x, origin.y + px(self.margin_top)), size(px(self.width), snap(self.height - self.margin_top - CODE_MARGIN_Y)));
-        window.paint_quad(quad(frame, Corners::all(style.radius_md), style.bg_darkest, Edges::all(px(CODE_BORDER)), style.border, BorderStyle::default()));
+        window.paint_quad(quad(frame, Corners::all(style.radius_md), style.code_bg, Edges::all(px(CODE_BORDER)), style.border, BorderStyle::default()));
         let inner_x = origin.x + px(CODE_BORDER);
         let inner_width = self.width - 2. * CODE_BORDER;
 
-        // The header: the language, the copy button, a hairline.
+        // The header: optional elevated header strip, the language, the copy button, a hairline.
         let header_top = origin.y + px(self.margin_top + CODE_BORDER);
+        if let Some(header_bg) = style.code_header_bg {
+            let header_r = (style.radius_md - px(CODE_BORDER)).max(px(0.));
+            let header_corners = Corners { top_left: header_r, top_right: header_r, bottom_right: px(0.), bottom_left: px(0.) };
+            let header_bounds = Bounds::new(point(inner_x, header_top), size(px(inner_width), px(CODE_HEADER - 1.)));
+            window.paint_quad(quad(header_bounds, header_corners, header_bg, Edges::default(), transparent_black(), BorderStyle::default()));
+        }
         let label_y = header_top + px((CODE_HEADER - 1. - self.label.height()) / 2.);
         self.label.paint(point(inner_x + px(CODE_PAD_X), label_y), &label_options(style.accent_bright, None, style), window, cx);
         let copy = rect(origin, self.copy_bounds());
@@ -1664,7 +1674,7 @@ impl CodeBlockLayout {
             let options = PaintOptions {
                 selection: selected.then_some((0, u32::MAX)),
                 selection_background: style.selection,
-                selection_color: Some(style.selection_text),
+                selection_color: style.selection_text,
                 ..PaintOptions::default()
             };
             self.text.paint(text_origin, &options, window, cx);

@@ -111,14 +111,13 @@ fn card_tick(accent: gpui::Hsla, content: gpui::Hsla) -> impl IntoElement {
 
 fn theme_card(this: &AppearanceTab, id: ThemeId, window: &mut Window, cx: &mut Context<AppearanceTab>) -> AnyElement {
     let element_id: gpui::ElementId = ("theme-card", id.index()).into();
-    let hover = decibell_ui::Hover::new(window, cx, element_id.clone(), Some(decibell_ui::motion::Transition::TAILWIND));
-    let (h, listener) = (hover.progress, hover.listener());
     let selected = id == this.shown.theme;
     // A roving tab stop (`tabIndex={i === focusedIndex ? 0 : -1}`): Tab reaches the focused card,
     // else the selected one; the arrows, Home and End move between them.
     let roving = this.cards.iter().position(|f| f.is_focused(window)).unwrap_or(this.shown.theme.index());
     let focus = this.cards[id.index()].clone().tab_stop(id.index() == roving);
     let theme = cx.theme();
+    let bg_hover = theme.color_bg_lighter;
     let p = &id.scopes().theme_preview;
     let (chrome, sidebar, content, divider, accent, secondary, muted) = (
         hsla(p.color_bg_darkest),
@@ -131,10 +130,14 @@ fn theme_card(this: &AppearanceTab, id: ThemeId, window: &mut Window, cx: &mut C
     );
     let ring = theme.shadow_ring.clone();
     let focus_ring = ring.clone();
-    let mode = match id.mode() {
-        ThemeMode::Dark => "DARK",
-        ThemeMode::Light => "LIGHT",
+    let mode = match id {
+        ThemeId::PureBlackOled => "OLED",
+        _ => match id.mode() {
+            ThemeMode::Dark => "DARK",
+            ThemeMode::Light => "LIGHT",
+        },
     };
+    let native_black = matches!(id, ThemeId::PureBlack | ThemeId::PureBlackOled);
     let preview = div()
         .relative()
         .flex()
@@ -142,6 +145,7 @@ fn theme_card(this: &AppearanceTab, id: ThemeId, window: &mut Window, cx: &mut C
         .w_full()
         .overflow_hidden()
         .rounded(theme.radius_md)
+        .when(native_black, |this| this.border_1().border_color(hsla(id.palette().color_border)))
         .child(div().w(px(10.)).flex_none().bg(chrome))
         .child(div().w(px(26.)).flex_none().border_r_1().border_color(divider).bg(sidebar))
         .child(
@@ -167,12 +171,12 @@ fn theme_card(this: &AppearanceTab, id: ThemeId, window: &mut Window, cx: &mut C
         .rounded(theme.radius_lg)
         .border_1()
         .border_color(if selected { theme.color_accent } else { theme.color_border_divider })
-        .bg(decibell_ui::motion::mix(theme.color_bg_light, theme.color_bg_lighter, h))
+        .bg(theme.color_bg_light)
+        .hover(move |style| style.bg(bg_hover))
         .p_2p5()
         .cursor_pointer()
         .when(selected, |this| this.shadow(ring))
         .focus_visible(move |style| style.shadow(focus_ring))
-        .on_hover(listener)
         .relative()
         .children(decibell_shell::probes::probe(format!("theme-card:{}", id.as_str())))
         // Enter / Space on the focused card: GPUI turns them into this click.

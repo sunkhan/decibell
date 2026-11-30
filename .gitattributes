@@ -3,5 +3,6 @@
 # A Windows checkout with core.autocrlf=true otherwise turns them into CRLF and the GPUI
 # patches stop applying.
 gpui-client/** text=auto eol=lf
+gpui-client/assets/fonts/** -text
 gpui-client/patches/*.patch -text
 crates/decibell-core/tests/golden/** -text

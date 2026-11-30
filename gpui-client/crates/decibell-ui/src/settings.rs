@@ -8,13 +8,13 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Bounds, ClickEvent, Element, ElementId, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels, RenderOnce, SharedString,
+    Hsla, InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels, RenderOnce, SharedString,
     Window, canvas, div, point, prelude::*, px, size,
 };
 
 use crate::interaction::{Hover, focus_handle};
 use crate::modal::{CloseRequest, Modal};
-use crate::motion::{self, Keyframes, Transition, mix};
+use crate::motion::{self, Keyframes};
 use crate::popover::visible_window_bounds;
 use crate::tooltip::Tooltip;
 use crate::{
@@ -456,25 +456,38 @@ impl RenderOnce for SettingsPane {
 
 fn nav_item(item: NavItem, rail: bool, window: &mut Window, cx: &mut App) -> AnyElement {
     let focus = focus_handle(window, cx, (item.id.clone(), "focus"), true);
-    let hover = Hover::new(window, cx, item.id.clone(), Some(Transition::TAILWIND));
+    let rail_hover = rail.then(|| Hover::new(window, cx, item.id.clone(), None));
     let bounds = window.use_keyed_state((item.id.clone(), "bounds"), cx, |_, _| Bounds::<Pixels>::default());
     let focus_visible = focus.is_focused(window) && window.last_input_was_keyboard();
     let theme = cx.theme();
-    let h = if item.active { 0. } else { hover.progress };
-    let (text, icon, bg, weight) = if item.danger {
+    let (text, text_hover, icon, icon_hover, bg, bg_hover, weight) = if item.danger {
         (
-            mix(theme.color_text_muted, theme.color_error, h),
-            mix(theme.color_text_muted, theme.color_error, h),
-            theme.color_error.opacity(0.1 * h),
+            theme.color_text_muted,
+            theme.color_error,
+            theme.color_text_muted,
+            theme.color_error,
+            Hsla::transparent_black(),
+            theme.color_error.opacity(0.1),
             400.,
         )
     } else if item.active {
-        (theme.color_text_primary, theme.color_accent_bright, theme.color_accent_soft, 500.)
+        (
+            theme.color_text_primary,
+            theme.color_text_primary,
+            theme.color_accent_bright,
+            theme.color_accent_bright,
+            theme.color_accent_soft,
+            theme.color_accent_soft,
+            500.,
+        )
     } else {
         (
-            mix(theme.color_text_secondary, theme.color_text_primary, h),
-            mix(theme.color_text_muted, theme.color_text_secondary, h),
-            theme.color_surface_hover.opacity(h),
+            theme.color_text_secondary,
+            theme.color_text_primary,
+            theme.color_text_muted,
+            theme.color_text_secondary,
+            Hsla::transparent_black(),
+            theme.color_surface_hover,
             400.,
         )
     };
@@ -482,7 +495,7 @@ fn nav_item(item: NavItem, rail: bool, window: &mut Window, cx: &mut App) -> Any
     let accent = theme.color_accent;
     let label = item.label.clone();
     let on_click = item.on_click.clone();
-    let tooltip_shown = rail && (*hover.state.read(cx) || focus_visible);
+    let tooltip_shown = rail_hover.as_ref().is_some_and(|hover| *hover.state.read(cx) || focus_visible);
     let anchor = *bounds.read(cx);
     // The self-tests read which rail label shows (none in the full sidebar).
     if let Some(key) = item.probe.as_ref().filter(|_| decibell_harness::probes::enabled()) {
@@ -493,12 +506,14 @@ fn nav_item(item: NavItem, rail: bool, window: &mut Window, cx: &mut App) -> Any
     div()
         .id(item.id.clone())
         .track_focus(&focus)
+        .when(!item.active, |this| this.group(SharedString::new_static("nav-item")))
         .relative()
         .flex()
         .items_center()
         .gap_2p5()
         .rounded(theme.radius_md)
         .bg(bg)
+        .text_color(text)
         .cursor_pointer()
         .map(|this| {
             if rail {
@@ -508,7 +523,10 @@ fn nav_item(item: NavItem, rail: bool, window: &mut Window, cx: &mut App) -> Any
             }
         })
         .focus_visible(move |style| style.shadow(ring))
-        .on_hover(hover.listener())
+        .when(!item.active, move |this| {
+            this.hover(move |style| style.bg(bg_hover).text_color(text_hover))
+        })
+        .when_some(rail_hover, |this, hover| this.on_hover(hover.listener()))
         .when_some(on_click, |this, handler| this.on_click(move |event, window, cx| handler(event, window, cx)))
         .child({
             let bounds = bounds.clone();
@@ -517,13 +535,18 @@ fn nav_item(item: NavItem, rail: bool, window: &mut Window, cx: &mut App) -> Any
                 .inset_0()
         })
         .children(item.probe.and_then(decibell_harness::probes::probe))
-        .child(Icon::new(item.icon).size(px(16.)).color(icon))
+        .child(
+            Icon::new(item.icon)
+                .size(px(16.))
+                .color(icon)
+                .when(!item.active, |ic| ic.group_hover(SharedString::new_static("nav-item"), icon_hover)),
+        )
         .when(!rail, |this| {
             this.child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Label::new(item.label).size(14.).line_height(21.).weight(weight).color(text).truncate()),
+                    .child(Label::new(item.label).size(14.).line_height(21.).weight(weight).truncate()),
             )
         })
         .when(item.dot, |this| {

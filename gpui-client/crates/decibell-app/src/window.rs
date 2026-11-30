@@ -59,10 +59,11 @@ fn main_window_options(profile: Option<&std::path::Path>, cx: &App) -> WindowOpt
         // X11's taskbar and Alt-Tab icon (`_NET_WM_ICON`): GPUI's only icon option, X11-only.
         // Wayland and KDE / GNOME on X11 also take the icon from the installed desktop file.
         icon: x11_icon(),
-        // GPUI caps an unfocused window's frames at 30 fps by default. People watch streams
-        // in unfocused windows, so no cap. (Nothing is drawn at idle either way. The
-        // power-saver and thermal caps stay at GPUI's defaults.)
+        // GPUI caps an unfocused or low-power window's frames at 30 fps by default. People
+        // watch streams in unfocused windows and on laptops in power-saver mode, so neither
+        // caps frames. (Nothing is drawn at idle either way; the thermal cap stays.)
         inactive_frame_interval: None,
+        low_power_frame_interval: None,
         ..Default::default()
     }
 }

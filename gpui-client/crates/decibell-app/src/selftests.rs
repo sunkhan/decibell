@@ -28,7 +28,7 @@ pub fn selftests() -> Vec<SelfTest> {
         },
         SelfTest {
             name: "themes",
-            about: "each of the seven themes repaints in exactly one frame, then idles",
+            about: "every theme repaints in exactly one frame, then idles",
             run: |cx| Box::pin(themes(cx)),
         },
         crate::software_codecs::selftest(),
@@ -258,7 +258,7 @@ async fn themes(cx: TestCx) -> Result<()> {
             cx.update(|_, cx| Theme::set(cx, previous))?;
         }
     }
-    cx.log("7 switches, one frame each");
+    cx.log(format_args!("{} switches, one frame each", ThemeId::ALL.len()));
 
     // The keyboard path: F8 is bound to the next theme.
     let before = cx.settle().await?;

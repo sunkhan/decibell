@@ -121,13 +121,14 @@ pub struct AppSettings {
     /// at runtime if the saved codec isn't in the user's encodeCaps.
     pub stream_enforced_codec: Option<u8>,
 
-    /// Selected UI palette: one of `nocturne`, `matinee`, `graphite`,
-    /// `graphite-light`, `console`, `console-light`, `console-split`. Stored as a plain
-    /// string rather than an enum so an unknown value from a newer
+    /// Selected UI palette: e.g. `pure-black`, `pure-black-oled`, `nocturne`,
+    /// `matinee`, `graphite`, `graphite-light`, `console`, `console-light`,
+    /// `console-split`, or `""` for "use the client's own default". Stored as
+    /// a plain string rather than an enum so an unknown value from a newer
     /// build round-trips instead of failing the whole deserialise; the
-    /// client whitelist-checks it on load and falls back to the
-    /// default if it doesn't recognise it.
-    #[serde(default = "default_theme")]
+    /// client whitelist-checks it on load and falls back to its default if it
+    /// doesn't recognise it.
+    #[serde(default)]
     pub theme: String,
     /// Message-body font size in px, or 0 for "use the theme's own".
     /// 0 doubles as the serde default for a config written before this
@@ -225,10 +226,6 @@ fn default_true() -> bool {
 
 fn default_away_after_minutes() -> u32 {
     10
-}
-
-fn default_theme() -> String {
-    "nocturne".to_string()
 }
 
 fn default_time_format() -> String {
@@ -762,7 +759,7 @@ mod tests {
         assert!(d.crash_reporting_enabled);
         assert!(d.link_previews_enabled);
         assert_eq!(d.away_after_minutes, 10);
-        assert_eq!(d.theme, "nocturne");
+        assert_eq!(d.theme, "");
         assert_eq!(d.time_format, "auto");
         assert!(!d.aec_enabled);
         assert!(d.input_device.is_none());

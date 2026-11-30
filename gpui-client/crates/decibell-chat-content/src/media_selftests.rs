@@ -388,8 +388,9 @@ impl Stage {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     titlebar: Some(TitlebarOptions { title: Some("Decibell media self-test".into()), ..Default::default() }),
-                    // A file keeps its frame rate in an unfocused window.
+                    // A file keeps its frame rate in an unfocused or low-power window.
                     inactive_frame_interval: None,
+                    low_power_frame_interval: None,
                     ..Default::default()
                 },
                 |_, cx| cx.new(|_| StageView { viewer }),

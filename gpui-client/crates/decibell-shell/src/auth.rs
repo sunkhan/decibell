@@ -25,7 +25,7 @@ use decibell_model::{Model, actions};
 use decibell_text::input::{InputEvent, InputState, TextInput};
 use decibell_text::{Engine, FontSpec, LineHeight, TextStyle, Wrapping};
 use decibell_ui::motion::{Transition, mix};
-use decibell_ui::{ActiveTheme as _, BellMark, FontRole, Hover, Label, Spinner, TextField};
+use decibell_ui::{ActiveTheme as _, BellMark, FontRole, Label, Spinner, TextField};
 use gpui::{
     AnyElement, App, BoxShadow, ClickEvent, Context, ElementId, Entity, FocusHandle, Focusable as _, Hsla, IntoElement, PathBuilder,
     Render, SharedString, Subscription, Task, Window, WindowAppearance, canvas, div, point, prelude::*, px, rgb, rgba,
@@ -500,9 +500,9 @@ impl Render for AuthView {
         // `flex w-full items-center justify-center rounded-md bg-accent py-2.5 text-sm
         // font-semibold text-on-accent transition-colors hover:bg-accent-hover
         // active:bg-accent-pressed disabled:opacity-50`; its focus ring is the theme's.
-        let hover = Hover::new(window, cx, "auth-submit-hover", Some(Transition::TAILWIND));
         let theme = cx.theme();
         let ring = theme.shadow_ring.clone();
+        let accent_hover = theme.color_accent_hover;
         let submit = div()
             .id("auth-submit")
             .track_focus(&self.submit_focus)
@@ -513,12 +513,12 @@ impl Render for AuthView {
             .items_center()
             .justify_center()
             .rounded(theme.radius_md)
-            .bg(mix(theme.color_accent, theme.color_accent_hover, hover.progress))
-            .on_hover(hover.listener())
+            .bg(theme.color_accent)
             .focus_visible(move |s| s.shadow(ring))
             .when(!loading, |this| {
                 let pressed = theme.color_accent_pressed;
                 this.cursor_pointer()
+                    .hover(move |s| s.bg(accent_hover))
                     .active(move |s| s.bg(pressed))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.submit(window, cx)))
             })
@@ -537,10 +537,9 @@ impl Render for AuthView {
 
         // `mt-4 text-center text-sm text-text-secondary`: the question, a space, then the
         // `font-semibold text-accent hover:text-accent-bright` button.
-        let link_hover = Hover::new(window, cx, "auth-switch-hover", None);
         let theme = cx.theme();
         let ring = theme.shadow_ring.clone();
-        let link_color = if link_hover.progress >= 1. { theme.color_accent_bright } else { theme.color_accent };
+        let accent_bright = theme.color_accent_bright;
         let switch = div()
             .mt_4()
             .flex()
@@ -560,13 +559,14 @@ impl Render for AuthView {
                     .relative()
                     .flex()
                     .rounded(theme.radius_sm)
+                    .text_color(theme.color_accent)
                     .cursor_pointer()
-                    .on_hover(link_hover.listener())
+                    .hover(move |s| s.text_color(accent_bright))
                     .focus_visible(move |s| s.shadow(ring))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.set_mode(if login { AuthMode::Register } else { AuthMode::Login }, cx)
                     }))
-                    .child(Label::new(if login { "Register" } else { "Log In" }).size(14.).line_height(20.).weight(600.).color(link_color))
+                    .child(Label::new(if login { "Register" } else { "Log In" }).size(14.).line_height(20.).weight(600.))
                     .children(probes::probe("auth-switch")),
             );
 

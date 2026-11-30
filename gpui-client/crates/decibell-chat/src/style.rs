@@ -10,17 +10,12 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use decibell_text::{CodeStyle, Engine, Face, FontSpec, KeyHasher, LineHeight, MathColors, RichStyle, TextStyle};
-use decibell_ui::{ActiveTheme as _, FontRole, Theme};
+use decibell_ui::{ActiveTheme as _, FontRole, Theme, hsla};
 use gpui::{App, Hsla, Pixels, px};
 
 /// `<body>`'s `letter-spacing: var(--t-ls-body)` is an em value computed against the browser's
 /// 16 px and inherited as px by all text (as `decibell_ui::Label` does).
 const BODY_FONT_SIZE: f32 = 16.;
-
-/// Chromium's default selection colours over the app's ground (the renderer has no
-/// `::selection` rule; measured in Electron 33, `decibell-text` README).
-const SELECTION_BACKGROUND: u32 = 0x0538a4;
-const SELECTION_TEXT: u32 = 0xffffff;
 
 /// `style={{ paddingLeft: 12 }}` (ChatPanel passes 12: the avatar lines up with the composer card).
 pub const ROW_PAD_LEFT: f32 = 12.;
@@ -144,6 +139,8 @@ pub struct ChatStyle {
     pub border_divider: Hsla,
     pub bg_secondary: Hsla,
     pub bg_darkest: Hsla,
+    pub code_bg: Hsla,
+    pub code_header_bg: Option<Hsla>,
     pub bg_light: Hsla,
     pub surface_hover: Hsla,
     pub surface_active: Hsla,
@@ -151,7 +148,7 @@ pub struct ChatStyle {
     pub av_fg: Hsla,
     pub scrollbar: Hsla,
     pub selection: Hsla,
-    pub selection_text: Hsla,
+    pub selection_text: Option<Hsla>,
     pub radius_sm: Pixels,
     pub radius_md: Pixels,
     pub radius_lg: Pixels,
@@ -184,6 +181,8 @@ impl ChatStyle {
             style
         };
         let scaled = &theme.scaled;
+        let code_bg = theme.style.code_block_bg.map(hsla).unwrap_or(theme.color_bg_darkest);
+        let code_header_bg = theme.style.code_block_header_bg.map(hsla);
         let rich = RichStyle {
             family: theme.font(FontRole::Sans),
             mono_family: theme.font(FontRole::Mono),
@@ -195,7 +194,7 @@ impl ChatStyle {
             muted: theme.color_text_muted,
             meta_size: scaled.text_meta,
             error: theme.color_error,
-            code_background: theme.color_bg_darkest,
+            code_background: code_bg,
             code_radius: theme.radius_sm.into(),
         };
         let rich_pending = RichStyle {
@@ -207,16 +206,29 @@ impl ChatStyle {
             ..rich.clone()
         };
         let mono = |italic| face(FontRole::Mono, 400., italic);
-        let code = CodeStyle {
-            text: TextStyle::new(mono(false), CODE_FONT, theme.color_text_primary).leading(1.5),
-            italic: mono(true),
-            keyword: theme.color_accent_bright,
-            title: theme.color_accent,
-            string: theme.color_success,
-            number: theme.color_warning,
-            comment: theme.color_text_muted,
-            deletion: theme.color_error,
-            operator: theme.color_text_secondary,
+        let code = match theme.style.syntax {
+            Some(syn) => CodeStyle {
+                text: TextStyle::new(mono(false), CODE_FONT, theme.color_text_primary).leading(1.5),
+                italic: mono(true),
+                keyword: hsla(syn.keyword),
+                title: hsla(syn.title),
+                string: hsla(syn.string),
+                number: hsla(syn.number),
+                comment: hsla(syn.comment),
+                deletion: hsla(syn.deletion),
+                operator: hsla(syn.operator),
+            },
+            None => CodeStyle {
+                text: TextStyle::new(mono(false), CODE_FONT, theme.color_text_primary).leading(1.5),
+                italic: mono(true),
+                keyword: theme.color_accent_bright,
+                title: theme.color_accent,
+                string: theme.color_success,
+                number: theme.color_warning,
+                comment: theme.color_text_muted,
+                deletion: theme.color_error,
+                operator: theme.color_text_secondary,
+            },
         };
         let time = text(FontRole::Meta, scaled.text_meta, 400.);
         let mut hover_time = time;
@@ -249,6 +261,7 @@ impl ChatStyle {
         (theme.id.index(), scale.to_bits(), scaled.text_body.to_bits(), scaled.text_meta.to_bits()).hash(&mut hasher);
         (scaled.text_sender.to_bits(), scaled.text_reply.to_bits()).hash(&mut hasher);
 
+        let (selection, selection_text) = theme.selection_colors();
         let muted = theme.color_text_muted;
         ChatStyle {
             key: hasher.finish(),
@@ -287,6 +300,8 @@ impl ChatStyle {
             border_divider: theme.color_border_divider,
             bg_secondary: theme.color_bg_secondary,
             bg_darkest: theme.color_bg_darkest,
+            code_bg,
+            code_header_bg,
             bg_light: theme.color_bg_light,
             surface_hover: theme.color_surface_hover,
             surface_active: theme.color_surface_active,
@@ -294,8 +309,8 @@ impl ChatStyle {
             spine: Hsla { a: muted.a * 0.35, ..muted },
             av_fg: theme.color_av_fg,
             scrollbar: theme.t_scrollbar,
-            selection: gpui::rgb(SELECTION_BACKGROUND).into(),
-            selection_text: gpui::rgb(SELECTION_TEXT).into(),
+            selection,
+            selection_text,
             radius_sm: theme.radius_sm,
             radius_md: theme.radius_md,
             radius_lg: theme.radius_lg,

@@ -10,6 +10,7 @@ gets its own family name, with ordinary weight classes inside:
     Decibell Sans               Mona Sans at wdth 100                               400 500 600 700
     Decibell Sans Plus  Mona Sans at wdth 112.5 (server tiles)              400 500 600 700
     Decibell Sans Max      Mona Sans at wdth 125 (the wordmark)                600
+    Decibell Plex               IBM Plex Sans at wdth 100 (GPUI-native themes)      400 500 600 700
     Decibell Mono               JetBrains Mono (already static), renamed            400 500 600 700
 
 The two wide families are "Plus" and "Max", not "SemiExpanded" and "Expanded": DirectWrite sorts
@@ -52,6 +53,7 @@ FAMILIES = [
     ("Decibell Sans", "DecibellSans", "MonaSansVariable.ttf", {"wdth": 100}, UI_WEIGHTS),
     ("Decibell Sans Plus", "DecibellSansPlus", "MonaSansVariable.ttf", {"wdth": 112.5}, UI_WEIGHTS),
     ("Decibell Sans Max", "DecibellSansMax", "MonaSansVariable.ttf", {"wdth": 125}, (600,)),
+    ("Decibell Plex", "DecibellPlex", "IBMPlexSansVariable.ttf", {"wdth": 100}, UI_WEIGHTS),
     ("Decibell Mono", "DecibellMono", "JetBrainsMono-{style}.ttf", None, UI_WEIGHTS),
 ]
 

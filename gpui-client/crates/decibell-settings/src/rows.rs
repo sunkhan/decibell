@@ -4,8 +4,7 @@
 
 use std::rc::Rc;
 
-use decibell_ui::motion::{Transition, mix};
-use decibell_ui::{ActiveTheme as _, Hover, Label, Switch};
+use decibell_ui::{ActiveTheme as _, Label, Switch};
 use gpui::{
     App, ClickEvent, ElementId, Hsla, IntoElement, Pixels, RenderOnce, SharedString, Window, div, prelude::*, px,
 };
@@ -78,11 +77,10 @@ impl ToggleRow {
 }
 
 impl RenderOnce for ToggleRow {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let hover = Hover::new(window, cx, self.id.clone(), Some(Transition::TAILWIND));
-        let (h, listener) = (hover.progress, hover.listener());
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
-        let bg = mix(theme.color_bg_light, theme.color_bg_lighter, h);
+        let bg = theme.color_bg_light;
+        let bg_hover = theme.color_bg_lighter;
         let title = if self.disabled { theme.color_text_muted } else { theme.color_text_primary };
         let switch = {
             let switch = Switch::new((self.id.clone(), "switch"), self.on).disabled(self.disabled);
@@ -105,9 +103,9 @@ impl RenderOnce for ToggleRow {
             .border_1()
             .border_color(theme.color_border_divider)
             .bg(bg)
+            .hover(move |style| style.bg(bg_hover))
             .px_4()
             .py_3p5()
-            .on_hover(listener)
             .child(
                 div()
                     .flex_1()
@@ -206,13 +204,10 @@ impl Btn {
 
 impl RenderOnce for Btn {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let hover = Hover::new(window, cx, self.id.clone(), Some(Transition::TAILWIND));
-        let (h, listener) = (hover.progress, hover.listener());
         let focus = window
             .use_keyed_state((self.id.clone(), "focus"), cx, |_, cx| cx.focus_handle().tab_stop(!self.disabled))
             .read(cx)
             .clone();
-        let h = if self.disabled { 0. } else { h };
         let theme = cx.theme();
         let ring = theme.shadow_ring.clone();
         let look = self.look;
@@ -229,15 +224,25 @@ impl RenderOnce for Btn {
             .px(px(self.pad.0))
             .py(px(self.pad.1))
             .rounded(self.radius)
-            .bg(mix(look.bg, look.bg_hover, h))
-            .when_some(look.border, |this, (rest, hovered)| this.border_1().border_color(mix(rest, hovered, h)))
+            .bg(look.bg)
+            .text_color(look.text)
+            .when_some(look.border, |this, (rest, _)| this.border_1().border_color(rest))
             .focus_visible(move |style| style.shadow(ring))
-            .on_hover(listener)
             .map(|this| {
                 if disabled {
                     this.opacity(if self.hide_disabled { 0. } else { 0.5 }).cursor_default()
                 } else {
+                    let bg_hover = look.bg_hover;
+                    let text_hover = look.text_hover;
+                    let border = look.border;
                     this.cursor_pointer()
+                        .hover(move |style| {
+                            let style = style.bg(bg_hover).text_color(text_hover);
+                            match border {
+                                Some((_, hovered)) => style.border_color(hovered),
+                                None => style,
+                            }
+                        })
                         .when_some(self.on_click, |this, handler| this.on_click(move |e, window, cx| handler(e, window, cx)))
                 }
             })
@@ -246,7 +251,6 @@ impl RenderOnce for Btn {
                     .size(self.size)
                     .line_height(self.size * 1.5)
                     .weight(self.weight)
-                    .color(mix(look.text, look.text_hover, h))
                     .nowrap(),
             )
     }
@@ -310,16 +314,15 @@ impl TextLink {
 
 impl RenderOnce for TextLink {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let state = window.use_keyed_state((self.id.clone(), "hover"), cx, |_, _| false);
         let focus = window
             .use_keyed_state((self.id.clone(), "focus"), cx, |_, cx| cx.focus_handle().tab_stop(!self.disabled))
             .read(cx)
             .clone();
-        let hovered = *state.read(cx) && !self.disabled;
-        let color = if hovered { self.hover_color } else { self.color };
         let ring = cx.theme().shadow_ring.clone();
         let radius = cx.theme().radius_sm;
         let disabled = self.disabled;
+        let hover_color = self.hover_color;
+        let underline = self.underline;
         div()
             .id(self.id)
             .track_focus(&focus)
@@ -327,25 +330,25 @@ impl RenderOnce for TextLink {
             .children(self.probe.and_then(decibell_shell::probes::probe))
             .flex_none()
             .rounded(radius)
+            .text_color(self.color)
             .focus_visible(move |style| style.shadow(ring))
-            .on_hover(move |on, _, cx| {
-                state.update(cx, |state, cx| {
-                    if *state != *on {
-                        *state = *on;
-                        cx.notify();
-                    }
-                })
-            })
             .map(|this| {
                 if disabled {
                     this.opacity(0.5)
                 } else {
                     this.cursor_pointer()
+                        .hover(move |style| {
+                            let style = style.text_color(hover_color);
+                            if underline {
+                                style.underline().text_decoration_color(hover_color)
+                            } else {
+                                style
+                            }
+                        })
                         .when_some(self.on_click, |this, handler| this.on_click(move |e, window, cx| handler(e, window, cx)))
                 }
             })
-            .when(hovered && self.underline, |this| this.underline().text_decoration_color(color))
-            .child(Label::new(self.label).size(self.size).line_height(self.size * 1.5).weight(self.weight).color(color))
+            .child(Label::new(self.label).size(self.size).line_height(self.size * 1.5).weight(self.weight))
     }
 }
 

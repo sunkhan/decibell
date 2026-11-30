@@ -3,7 +3,7 @@
 
 use super::Face;
 
-pub static FACES: [Face; 17] = [
+pub static FACES: [Face; 21] = [
     Face {
         family: "Decibell Inter",
         weight: 400,
@@ -120,6 +120,42 @@ pub static FACES: [Face; 17] = [
         advance_m: 1068,
         ink_width_m: 973,
         bytes: include_bytes!("../../../assets/fonts/static/DecibellSansMax-SemiBold.ttf"),
+    },
+    Face {
+        family: "Decibell Plex",
+        weight: 400,
+        file: "DecibellPlex-Regular.ttf",
+        units_per_em: 1000,
+        advance_m: 873,
+        ink_width_m: 708,
+        bytes: include_bytes!("../../../assets/fonts/static/DecibellPlex-Regular.ttf"),
+    },
+    Face {
+        family: "Decibell Plex",
+        weight: 500,
+        file: "DecibellPlex-Medium.ttf",
+        units_per_em: 1000,
+        advance_m: 882,
+        ink_width_m: 731,
+        bytes: include_bytes!("../../../assets/fonts/static/DecibellPlex-Medium.ttf"),
+    },
+    Face {
+        family: "Decibell Plex",
+        weight: 600,
+        file: "DecibellPlex-SemiBold.ttf",
+        units_per_em: 1000,
+        advance_m: 888,
+        ink_width_m: 746,
+        bytes: include_bytes!("../../../assets/fonts/static/DecibellPlex-SemiBold.ttf"),
+    },
+    Face {
+        family: "Decibell Plex",
+        weight: 700,
+        file: "DecibellPlex-Bold.ttf",
+        units_per_em: 1000,
+        advance_m: 894,
+        ink_width_m: 762,
+        bytes: include_bytes!("../../../assets/fonts/static/DecibellPlex-Bold.ttf"),
     },
     Face {
         family: "Decibell Mono",

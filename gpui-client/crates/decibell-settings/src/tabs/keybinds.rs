@@ -27,9 +27,8 @@ use decibell_model::live::hotkeys::{
     HOTKEY_ACTIONS, InputMode, combo_label, key_label, modifier_of, portal_can_bind, same_combo,
 };
 use decibell_model::{Model, actions};
-use decibell_ui::motion::Transition;
 use decibell_ui::{
-    ActiveTheme as _, Button, ButtonSize, ButtonVariant, FontRole, Hover, Icon, IconName, Label, ScrollHandle, Select,
+    ActiveTheme as _, Button, ButtonSize, ButtonVariant, FontRole, Icon, IconName, Label, ScrollHandle, Select,
     SelectOption, title_tooltip,
 };
 use gpui::{
@@ -624,7 +623,7 @@ impl KeybindsTab {
         b: &HotkeyBindingSetting,
         all: &[HotkeyBindingSetting],
         status: Option<&Status>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(action) = Action::parse(&b.action) else { return div().into_any_element() };
@@ -643,8 +642,6 @@ impl KeybindsTab {
         let swallowed = problem.is_none() && is_swallowed(&b.id, &b.keys, action, status);
         let guide = self.mouse_guide.as_ref().filter(|(id, _)| *id == b.id).map(|(_, button)| button.clone());
         let record_id: gpui::ElementId = ("keybind-record", index).into();
-        let hover = Hover::new(window, cx, record_id.clone(), Some(Transition::TAILWIND));
-        let (h, listener) = (hover.progress, hover.listener());
         let theme = cx.theme();
 
         let options: Vec<SelectOption<Action>> = HOTKEY_ACTIONS
@@ -679,8 +676,9 @@ impl KeybindsTab {
         let border = if recording {
             theme.color_accent
         } else {
-            decibell_ui::motion::mix(theme.color_border, theme.color_accent.opacity(0.4), h)
+            theme.color_border
         };
+        let hover_border = theme.color_accent.opacity(0.4);
         let id_for_record = b.id.clone();
         let record = div()
             .id(record_id)
@@ -698,8 +696,10 @@ impl KeybindsTab {
             .py_1p5()
             .cursor_pointer()
             .when(recording, |this| this.shadow(theme.shadow_ring.clone()))
-            .when(!recording, |this| this.tooltip(title_tooltip("Click to change")))
-            .on_hover(listener)
+            .when(!recording, move |this| {
+                this.tooltip(title_tooltip("Click to change"))
+                    .hover(move |style| style.border_color(hover_border))
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 let next = if this.recording.as_deref() == Some(id_for_record.as_str()) { None } else { Some(id_for_record.clone()) };
                 this.start_recording(next, window, cx);
@@ -707,28 +707,28 @@ impl KeybindsTab {
             .children(decibell_shell::probes::probe(format!("keybind-record:{index}")))
             .child(content);
         let remove_id: gpui::ElementId = ("keybind-remove", index).into();
-        let remove_hover = Hover::new(window, cx, remove_id.clone(), Some(Transition::TAILWIND));
-        let (rh, remove_listener) = (remove_hover.progress, remove_hover.listener());
         let theme = cx.theme();
+        let remove_hover_bg = theme.color_surface_hover;
         let id_for_remove = b.id.clone();
         let remove = div()
             .id(remove_id)
+            .group(SharedString::new_static("keybind-remove"))
             .flex()
             .size(px(38.))
             .flex_none()
             .items_center()
             .justify_center()
             .rounded(theme.radius_md)
-            .bg(theme.color_surface_hover.opacity(rh))
             .cursor_pointer()
+            .hover(move |style| style.bg(remove_hover_bg))
             .tooltip(title_tooltip("Remove keybind"))
-            .on_hover(remove_listener)
             .on_click(cx.listener(move |this, _, _, cx| this.remove(&id_for_remove, cx)))
             .children(decibell_shell::probes::probe(format!("keybind-remove:{index}")))
             .child(
                 Icon::new(IconName::SettingsX)
                     .size(px(15.))
-                    .color(decibell_ui::motion::mix(theme.color_text_muted, theme.color_danger, rh)),
+                    .color(theme.color_text_muted)
+                    .group_hover(SharedString::new_static("keybind-remove"), theme.color_danger),
             );
 
         let backend = status.map(|s| s.backend);

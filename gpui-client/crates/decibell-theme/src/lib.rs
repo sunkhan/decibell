@@ -55,8 +55,10 @@ mod generated;
 #[cfg(test)]
 #[rustfmt::skip]
 mod generated_tests;
+mod native;
 
 pub use generated::*;
+pub use native::{PURE_BLACK, PURE_BLACK_OLED, SyntaxColors, ThemeChromeStyle};
 
 /// An sRGB colour with straight (not premultiplied) alpha, as `0xRRGGBBAA` — the layout of gpui's `rgba(u32)`.
 ///
@@ -251,43 +253,51 @@ pub enum ThemeMode {
     Light,
 }
 
-/// A theme, as `data-theme` names it and the settings file stores it (`theme: "graphite-light"`).
-/// The order is Settings → Appearance's, and indexes [`THEMES`], [`CHROME_PALETTES`], [`SCOPES`], [`THEME_MODES`].
+/// A theme, as `data-theme` names it and the settings file stores it (`theme: "pure-black"`).
+/// The order is Settings → Appearance's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ThemeId {
     #[default]
+    PureBlack,
+    PureBlackOled,
     Nocturne,
     Matinee,
-    Graphite,
-    GraphiteLight,
     Console,
-    ConsoleLight,
     ConsoleSplit,
 }
 
 impl ThemeId {
-    pub const ALL: [ThemeId; 7] = [
+    pub const ALL: [ThemeId; 6] = [
+        ThemeId::PureBlack,
+        ThemeId::PureBlackOled,
         ThemeId::Nocturne,
         ThemeId::Matinee,
-        ThemeId::Graphite,
-        ThemeId::GraphiteLight,
         ThemeId::Console,
-        ThemeId::ConsoleLight,
         ThemeId::ConsoleSplit,
     ];
 
     pub const fn index(self) -> usize {
         self as usize
     }
+
+    const fn generated_index(self) -> Option<usize> {
+        match self {
+            ThemeId::PureBlack | ThemeId::PureBlackOled => None,
+            ThemeId::Nocturne => Some(0),
+            ThemeId::Matinee => Some(1),
+            ThemeId::Console => Some(4),
+            ThemeId::ConsoleSplit => Some(6),
+        }
+    }
+
     /// The `data-theme` id, which is also the persisted setting value.
     pub const fn as_str(self) -> &'static str {
         match self {
+            ThemeId::PureBlack => "pure-black",
+            ThemeId::PureBlackOled => "pure-black-oled",
             ThemeId::Nocturne => "nocturne",
             ThemeId::Matinee => "matinee",
-            ThemeId::Graphite => "graphite",
-            ThemeId::GraphiteLight => "graphite-light",
             ThemeId::Console => "console",
-            ThemeId::ConsoleLight => "console-light",
             ThemeId::ConsoleSplit => "console-split",
         }
     }
@@ -298,23 +308,59 @@ impl ThemeId {
     }
     /// The name Settings → Appearance shows.
     pub fn display_name(self) -> &'static str {
-        THEMES[self.index()].1
+        match self.generated_index() {
+            Some(i) => THEMES[i].1,
+            None => match self {
+                ThemeId::PureBlack => "Pure Black",
+                ThemeId::PureBlackOled => "Pure Black (OLED)",
+                _ => unreachable!(),
+            },
+        }
     }
     pub fn mode(self) -> ThemeMode {
-        THEME_MODES[self.index()]
+        match self.generated_index() {
+            Some(i) => THEME_MODES[i],
+            None => ThemeMode::Dark,
+        }
     }
     pub fn palette(self) -> &'static Palette {
-        THEMES[self.index()].2
+        match self.generated_index() {
+            Some(i) => THEMES[i].2,
+            None => match self {
+                ThemeId::PureBlack => &native::PURE_BLACK,
+                ThemeId::PureBlackOled => &native::PURE_BLACK_OLED,
+                _ => unreachable!(),
+            },
+        }
     }
     pub fn chrome_palette(self) -> &'static Palette {
-        CHROME_PALETTES[self.index()]
+        match self.generated_index() {
+            Some(i) => CHROME_PALETTES[i],
+            None => self.palette(),
+        }
     }
     pub fn scopes(self) -> &'static Scopes {
-        &SCOPES[self.index()]
+        match self.generated_index() {
+            Some(i) => &SCOPES[i],
+            None => match self {
+                ThemeId::PureBlack => &native::PURE_BLACK_SCOPES,
+                ThemeId::PureBlackOled => &native::PURE_BLACK_OLED_SCOPES,
+                _ => unreachable!(),
+            },
+        }
+    }
+    /// GPUI-only styling hooks for native themes ([`ThemeChromeStyle::LEGACY`] for the seven
+    /// Electron-parity themes).
+    pub const fn chrome_style(self) -> ThemeChromeStyle {
+        match self {
+            ThemeId::PureBlack => native::PURE_BLACK_STYLE,
+            ThemeId::PureBlackOled => native::PURE_BLACK_OLED_STYLE,
+            _ => ThemeChromeStyle::LEGACY,
+        }
     }
 }
 
-/// An id that is not one of the seven themes.
+/// An id that is not one of the known themes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnknownTheme(pub String);
 
@@ -431,10 +477,13 @@ pub fn css_round(strategy: RoundingStrategy, a: f64, b: f64) -> f64 {
 mod tests {
     use super::*;
 
-    const FAMILIES: [&str; 3] = ["Inter", "Mona Sans", "JetBrains Mono"];
+    const FAMILIES: [&str; 4] = ["Inter", "Mona Sans", "IBM Plex Sans", "JetBrains Mono"];
 
     fn all_palettes() -> Vec<(&'static str, &'static Palette)> {
-        let mut v: Vec<_> = THEMES.iter().map(|t| (t.0, t.2)).collect();
+        let mut v: Vec<_> = ThemeId::ALL
+            .into_iter()
+            .map(|id| (id.as_str(), id.palette()))
+            .collect();
         v.push(("console-split (chrome)", &CONSOLE_SPLIT_CHROME));
         v
     }
@@ -480,21 +529,32 @@ mod tests {
     fn theme_ids_match_the_generated_tables() {
         for (i, id) in ThemeId::ALL.into_iter().enumerate() {
             assert_eq!(id.index(), i);
-            assert_eq!(id.as_str(), THEMES[i].0);
             assert_eq!(id.as_str().parse::<ThemeId>(), Ok(id));
-            assert!(std::ptr::eq(palette(id), THEMES[i].2));
+            if let Some(gi) = id.generated_index() {
+                assert_eq!(id.as_str(), THEMES[gi].0);
+                assert!(std::ptr::eq(palette(id), THEMES[gi].2));
+                assert_eq!(id.chrome_style(), ThemeChromeStyle::LEGACY);
+            }
         }
-        assert_eq!(ThemeId::default().as_str(), DEFAULT_THEME_ID);
+        assert_eq!(ThemeId::default(), ThemeId::PureBlack);
+        assert_eq!(ThemeId::PureBlack.display_name(), "Pure Black");
+        assert_eq!(ThemeId::PureBlackOled.display_name(), "Pure Black (OLED)");
         assert_eq!(
-            ThemeId::from_setting("console-light"),
-            ThemeId::ConsoleLight
+            ThemeId::from_setting("pure-black-oled"),
+            ThemeId::PureBlackOled
         );
-        assert_eq!(ThemeId::from_setting("solarized"), ThemeId::Nocturne);
-        assert_eq!(ThemeId::from_setting(""), ThemeId::Nocturne);
+        // Removed / unknown themes fall back to the default (Pure Black).
+        assert_eq!(ThemeId::from_setting("graphite"), ThemeId::PureBlack);
+        assert_eq!(ThemeId::from_setting("graphite-light"), ThemeId::PureBlack);
+        assert_eq!(ThemeId::from_setting("console-light"), ThemeId::PureBlack);
+        assert_eq!(ThemeId::from_setting("solarized"), ThemeId::PureBlack);
+        assert_eq!(ThemeId::from_setting(""), ThemeId::PureBlack);
         assert!("Console".parse::<ThemeId>().is_err());
-        assert_eq!(ThemeId::GraphiteLight.display_name(), "Graphite Light");
+        assert_eq!(ThemeId::ConsoleSplit.display_name(), "Console Split");
         assert_eq!(ThemeId::ConsoleSplit.mode(), ThemeMode::Light);
         assert_eq!(ThemeId::Console.mode(), ThemeMode::Dark);
+        assert_eq!(ThemeId::PureBlack.mode(), ThemeMode::Dark);
+        assert_eq!(ThemeId::PureBlackOled.mode(), ThemeMode::Dark);
         // Only console-split has a chrome palette of its own.
         for id in ThemeId::ALL {
             assert_eq!(
@@ -739,8 +799,8 @@ mod tests {
             (v.viewer_wash, v.viewer_wash_filter),
             (0.5, &[FilterFn::Blur(64.0), FilterFn::Saturate(1.35)][..])
         );
-        let v = &scopes(ThemeId::ConsoleLight).image_viewer;
-        assert_eq!(v.viewer_stage, rgb(0xe7eae8));
+        let v = &scopes(ThemeId::Matinee).image_viewer;
+        assert_eq!(v.viewer_stage, rgb(0xe7e5ed));
         assert_eq!(v.viewer_wash, 0.34);
         assert_eq!(
             v.viewer_wash_filter,
@@ -766,7 +826,7 @@ mod tests {
             (t.color_bg_darkest, t.color_bg_mid, t.color_bg_light),
             (rgb(0x07080a), rgb(0xf9faf9), rgb(0xf9faf9))
         );
-        assert_eq!(scopes(ThemeId::Graphite).dsel_menu_above.dsel_dy, 4.0);
+        assert_eq!(scopes(ThemeId::Nocturne).dsel_menu_above.dsel_dy, 4.0);
     }
 
     #[test]

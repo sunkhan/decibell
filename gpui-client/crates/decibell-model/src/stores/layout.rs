@@ -80,7 +80,7 @@ pub struct UiPrefs {
 impl Default for UiPrefs {
     fn default() -> Self {
         UiPrefs {
-            theme: "nocturne".into(),
+            theme: decibell_theme::ThemeId::default().as_str().into(),
             text_size_px: 14.5,
             row_scale: 1.0,
             sidebar_width: SIDEBAR_WIDTH_DEFAULT,

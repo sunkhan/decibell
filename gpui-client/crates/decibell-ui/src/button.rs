@@ -26,8 +26,7 @@ use gpui::{
     Window, div, prelude::*, px,
 };
 
-use crate::interaction::{Hover, focus_handle, ring};
-use crate::motion::{Transition, mix};
+use crate::interaction::{focus_handle, ring};
 use crate::{ActiveTheme as _, Icon, IconName, Label, Spinner};
 
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -66,7 +65,6 @@ struct Look {
     border: Option<(Hsla, Hsla)>,
     weight: f32,
     radius: Pixels,
-    transition: Option<Transition>,
 }
 
 impl ButtonVariant {
@@ -82,7 +80,6 @@ impl ButtonVariant {
                 border: None,
                 weight: 600.,
                 radius: t.radius_sm,
-                transition: None,
             },
             ButtonVariant::Secondary => Look {
                 bg: clear,
@@ -92,7 +89,6 @@ impl ButtonVariant {
                 border: Some((t.color_border, t.color_border)),
                 weight: 500.,
                 radius: t.radius_md,
-                transition: Some(Transition::TAILWIND),
             },
             ButtonVariant::Ghost => Look {
                 bg: clear,
@@ -102,7 +98,6 @@ impl ButtonVariant {
                 border: None,
                 weight: 600.,
                 radius: t.radius_sm,
-                transition: None,
             },
             ButtonVariant::Danger => Look {
                 bg: t.color_error,
@@ -112,7 +107,6 @@ impl ButtonVariant {
                 border: None,
                 weight: 600.,
                 radius: t.radius_md,
-                transition: Some(Transition::TAILWIND),
             },
             ButtonVariant::DangerSoft => Look {
                 bg: t.color_error.opacity(0.1),
@@ -122,7 +116,6 @@ impl ButtonVariant {
                 border: Some((t.color_error.opacity(0.2), t.color_error.opacity(0.2))),
                 weight: 500.,
                 radius: t.radius_md,
-                transition: Some(Transition::TAILWIND),
             },
             ButtonVariant::DangerOutline => Look {
                 bg: clear,
@@ -132,7 +125,6 @@ impl ButtonVariant {
                 border: Some((t.color_error.opacity(0.4), t.color_error.opacity(0.7))),
                 weight: 600.,
                 radius: t.radius_sm,
-                transition: None,
             },
             ButtonVariant::Soft => Look {
                 bg: t.color_accent_soft,
@@ -142,7 +134,6 @@ impl ButtonVariant {
                 border: None,
                 weight: 500.,
                 radius: t.radius_sm,
-                transition: Some(Transition::TAILWIND),
             },
             ButtonVariant::Outline => Look {
                 bg: clear,
@@ -152,7 +143,6 @@ impl ButtonVariant {
                 border: Some((t.color_border, t.color_accent.opacity(0.4))),
                 weight: 500.,
                 radius: t.radius_sm,
-                transition: Some(Transition::TAILWIND),
             },
             ButtonVariant::QuietOutline => Look {
                 bg: clear,
@@ -162,7 +152,6 @@ impl ButtonVariant {
                 border: Some((t.color_border, t.color_border)),
                 weight: 500.,
                 radius: t.radius_sm,
-                transition: Some(Transition::TAILWIND),
             },
         }
     }
@@ -273,19 +262,18 @@ impl RenderOnce for Button {
         let look = self.variant.look(cx);
         let disabled = self.disabled || self.loading;
         let focus = focus_handle(window, cx, (self.id.clone(), "focus"), !disabled);
-        let hover = Hover::new(window, cx, self.id.clone(), look.transition);
-        let progress = if disabled { 0. } else { hover.progress };
         let (text_size, line_height) = match self.size {
             ButtonSize::Lg | ButtonSize::Md => (13., 19.5),
             ButtonSize::Sm | ButtonSize::Xs => (12., 18.),
         };
         let radius = if self.rounded_sm { cx.theme().radius_sm } else { look.radius };
-        let text = mix(look.text, look.text_hover, progress);
+        let icon_group = !disabled && self.icon.is_some() && !self.loading && look.text != look.text_hover;
         let ring = ring(cx);
 
         div()
             .id(self.id)
             .track_focus(&focus)
+            .when(icon_group, |this| this.group(SharedString::new_static("btn")))
             .flex()
             .flex_none()
             .items_center()
@@ -300,30 +288,44 @@ impl RenderOnce for Button {
             .when(self.full_width, |this| this.w_full())
             .rounded(radius)
             .when_some(self.probe.and_then(decibell_harness::probes::probe), |this, probe| this.relative().child(probe))
-            .bg(mix(look.bg, look.bg_hover, progress))
-            .when_some(look.border, |this, (rest, hovered)| {
-                this.border_1().border_color(mix(rest, hovered, progress))
+            .bg(look.bg)
+            .text_color(look.text)
+            .when_some(look.border, |this, (rest, _)| {
+                this.border_1().border_color(rest)
             })
             .focus_visible(move |style| style.shadow(ring))
-            .on_hover(hover.listener())
             .map(|this| {
                 if disabled {
                     this.opacity(0.5).cursor_not_allowed()
                 } else {
+                    let bg_hover = look.bg_hover;
+                    let text_hover = look.text_hover;
+                    let border = look.border;
                     this.cursor_pointer()
+                        .hover(move |style| {
+                            let style = style.bg(bg_hover).text_color(text_hover);
+                            match border {
+                                Some((_, hovered)) => style.border_color(hovered),
+                                None => style,
+                            }
+                        })
                         .when_some(self.on_click, |this, handler| this.on_click(handler))
                 }
             })
-            .when(self.loading, |this| this.child(Spinner::new().size(px(14.)).color(text)))
+            .when(self.loading, |this| this.child(Spinner::new().size(px(14.)).color(look.text)))
             .when_some(self.icon.filter(|_| !self.loading), |this, icon| {
-                this.child(Icon::new(icon).size(px(14.)).color(text))
+                this.child(
+                    Icon::new(icon)
+                        .size(px(14.))
+                        .color(look.text)
+                        .when(icon_group, |icon| icon.group_hover(SharedString::new_static("btn"), look.text_hover)),
+                )
             })
             .child(
                 Label::new(self.label)
                     .size(text_size)
                     .line_height(line_height)
-                    .weight(self.weight.unwrap_or(look.weight))
-                    .color(text),
+                    .weight(self.weight.unwrap_or(look.weight)),
             )
     }
 }
@@ -401,34 +403,33 @@ impl RenderOnce for IconButton {
         let hover_bg = self.hover_bg.unwrap_or(theme.color_surface_hover);
         let radius = theme.radius_sm;
         let focus = focus_handle(window, cx, (self.id.clone(), "focus"), !self.disabled);
-        let hover = Hover::new(window, cx, self.id.clone(), Some(Transition::TAILWIND));
-        let progress = if self.disabled { 0. } else { hover.progress };
         let ring = ring(cx);
 
         div()
             .id(self.id)
             .track_focus(&focus)
+            .when(!self.disabled, |this| this.group(SharedString::new_static("icon-btn")))
             .flex()
             .flex_none()
             .size(self.box_size)
             .items_center()
             .justify_center()
             .rounded(radius)
-            .bg(mix(Hsla::transparent_black(), hover_bg, progress))
             .focus_visible(move |style| style.shadow(ring))
-            .on_hover(hover.listener())
             .map(|this| {
                 if self.disabled {
                     this.opacity(0.5).cursor_not_allowed()
                 } else {
                     this.cursor_pointer()
+                        .hover(move |style| style.bg(hover_bg))
                         .when_some(self.on_click, |this, handler| this.on_click(handler))
                 }
             })
             .child(
                 Icon::new(self.icon)
                     .size(self.icon_size)
-                    .color(mix(rest, hovered, progress)),
+                    .color(rest)
+                    .when(!self.disabled, |icon| icon.group_hover(SharedString::new_static("icon-btn"), hovered)),
             )
     }
 }
@@ -492,19 +493,8 @@ impl RenderOnce for LinkButton {
             (theme.color_accent_bright, theme.color_accent, theme.radius_sm)
         };
         let focus = focus_handle(window, cx, (self.id.clone(), "focus"), true);
-        let hover = Hover::new(
-            window,
-            cx,
-            self.id.clone(),
-            self.recolor.then_some(Transition::TAILWIND),
-        );
         let ring = ring(cx);
-        let color = if self.recolor {
-            mix(rest, hovered_color, hover.progress)
-        } else {
-            rest
-        };
-        let underline = !self.recolor && hover.progress >= 1.;
+        let recolor = self.recolor;
 
         div()
             .id(self.id)
@@ -512,18 +502,23 @@ impl RenderOnce for LinkButton {
             .flex_none()
             .cursor_pointer()
             .rounded(radius)
+            .text_color(rest)
             .focus_visible(move |style| style.shadow(ring))
-            .on_hover(hover.listener())
-            .when_some(self.on_click, |this, handler| this.on_click(handler))
             // `hover:underline` (GPUI draws it at the font's underline position; the renderer's
             // `underline-offset-2` puts it 2 px under the baseline).
-            .when(underline, |this| this.underline().text_decoration_color(color))
+            .hover(move |style| {
+                if recolor {
+                    style.text_color(hovered_color)
+                } else {
+                    style.underline().text_decoration_color(rest)
+                }
+            })
+            .when_some(self.on_click, |this, handler| this.on_click(handler))
             .child(
                 Label::new(self.label)
                     .size(self.size)
                     .line_height(self.size * 1.5)
-                    .weight(self.weight)
-                    .color(color),
+                    .weight(self.weight),
             )
     }
 }

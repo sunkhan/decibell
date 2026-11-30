@@ -31,7 +31,7 @@ fn what_opens_in_a_modal_is_drawn_above_it() {
     // A light theme: the backdrop's 65 % black is far from every popup colour there.
     cx.update(|cx| {
         cx.set_global(AssumeClientDecorations);
-        decibell_ui::init(cx, ThemeId::GraphiteLight)
+        decibell_ui::init(cx, ThemeId::Matinee)
     })
     .expect("the kit's init");
     cx.update(|cx| cx.set_reduce_motion(true));

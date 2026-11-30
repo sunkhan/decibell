@@ -210,8 +210,8 @@ def c_section_windows(installed: pathlib.Path) -> list:
 def assets_section() -> list:
     a = CLIENT / "assets"
     items = [
-        ("Inter, Mona Sans, JetBrains Mono (fonts; Decibell Inter / Sans / Mono are instances of them)", "SIL OFL 1.1",
-         [a / "fonts/OFL-Inter.txt", a / "fonts/OFL-MonaSans.txt", a / "fonts/OFL-JetBrainsMono.txt"]),
+        ("Inter, Mona Sans, IBM Plex Sans, JetBrains Mono (fonts; Decibell Inter / Sans / Plex / Mono are instances of them)", "SIL OFL 1.1",
+         [a / "fonts/OFL-Inter.txt", a / "fonts/OFL-MonaSans.txt", a / "fonts/OFL-IBMPlexSans.txt", a / "fonts/OFL-JetBrainsMono.txt"]),
         ("KaTeX fonts", "SIL OFL 1.1 / MIT", [a / "fonts/katex/LICENSE.txt"]),
         ("Twemoji 15.0.0 graphics", "CC-BY 4.0 — Twemoji by Twitter, Inc and other contributors, licensed under CC-BY 4.0 (https://creativecommons.org/licenses/by/4.0/)",
          [a / "twemoji/LICENSE-package.txt"]),

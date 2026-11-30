@@ -17,7 +17,7 @@ use gpui::{
 
 use crate::icon::icon_path;
 use crate::interaction::{focus_handle, ring};
-use crate::motion::{self, CubicBezier, Transition, mix};
+use crate::motion;
 use crate::popover::{Placed, Placement, visible_window_bounds};
 use crate::{ActiveTheme as _, FontRole, Icon, IconName, Label, ScrollAlign, ScrollArea, ScrollHandle};
 
@@ -122,13 +122,11 @@ pub enum SelectVariant {
     Sunken,
 }
 
-/// The three ways the themes dress the menu (`.dsel-*` in globals.css).
+/// The two ways the themes dress the menu (`.dsel-*` in globals.css).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Family {
-    /// nocturne, matinee: accent-soft selection with a 2 px bar, the check at the end.
+    /// pure-black, pure-black-oled, nocturne, matinee: accent-soft selection with a 2 px bar, the check at the end.
     Lacquer,
-    /// graphite, graphite-light: the active row filled with the accent, the check first.
-    Crisp,
     /// console*: monospace, a `›` marker on the active row, `▾` for the chevron, `// ` groups.
     Terminal,
 }
@@ -136,9 +134,8 @@ enum Family {
 impl Family {
     fn of(id: ThemeId) -> Self {
         match id {
-            ThemeId::Nocturne | ThemeId::Matinee => Family::Lacquer,
-            ThemeId::Graphite | ThemeId::GraphiteLight => Family::Crisp,
-            _ => Family::Terminal,
+            ThemeId::PureBlack | ThemeId::PureBlackOled | ThemeId::Nocturne | ThemeId::Matinee => Family::Lacquer,
+            ThemeId::Console | ThemeId::ConsoleSplit => Family::Terminal,
         }
     }
 }
@@ -508,9 +505,7 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Select<T> {
             SelectSize::Md => (13., 18.),
             SelectSize::Sm => (12., 16.),
         };
-        let open_t = motion::transition_flag(window, cx, (id.clone(), "open-t"), open, Transition::TAILWIND);
         let focused = focus.is_focused(window) && window.last_input_was_keyboard();
-        let hover = crate::interaction::Hover::new(window, cx, (id.clone(), "trigger"), Some(Transition::TAILWIND));
         let theme = cx.theme();
         let (bg, text) = match self.variant {
             SelectVariant::Field => (theme.color_bg_lighter, theme.color_text_primary),
@@ -520,12 +515,9 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Select<T> {
         let border = if lit {
             theme.color_accent
         } else {
-            mix(
-                theme.color_border,
-                theme.color_accent.opacity(0.4),
-                if self.disabled { 0. } else { hover.progress },
-            )
+            theme.color_border
         };
+        let hover_border = theme.color_accent.opacity(0.4);
         let shadow = if lit { ring(cx) } else { Vec::new() };
         let muted = theme.color_text_muted;
         let chevron_color = if open { theme.color_accent } else { muted };
@@ -638,7 +630,8 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Select<T> {
             Label::new("▾").font(FontRole::Meta).size(text_size).line_height(line_height).color(chevron_color).into_any_element()
         } else {
             let px_size = if size == SelectSize::Sm { 10. } else { 12. };
-            let turn = motion::transition_flag(window, cx, (id.clone(), "chevron"), open, Transition::TAILWIND);
+            let transition = cx.theme().control_transition();
+            let turn = motion::transition_flag(window, cx, (id.clone(), "chevron"), open, transition);
             svg()
                 .path(icon_path(IconName::SelectChevron, None))
                 .size(px(px_size))
@@ -647,7 +640,6 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Select<T> {
                 .with_transformation(Transformation::rotate(radians(PI * turn)))
                 .into_any_element()
         };
-        let _ = open_t;
 
         let theme = cx.theme();
         let trigger = div()
@@ -667,7 +659,9 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Select<T> {
                 SelectSize::Md => this.gap_2().px_3().py_2p5(),
                 SelectSize::Sm => this.gap_1p5().px_2p5().py_1p5(),
             })
-            .on_hover(hover.listener())
+            .when(!lit && !self.disabled, move |this| {
+                this.hover(move |style| style.border_color(hover_border))
+            })
             .map(|this| {
                 if self.disabled {
                     this.opacity(0.6).cursor_not_allowed()
@@ -1031,14 +1025,6 @@ fn render_menu<T: Clone + PartialEq + 'static>(args: MenuArgs<T>, window: &mut W
             )
             .into_any_element()
         }
-        Family::Crisp => menu
-            .with_animation(
-                anim_id,
-                Animation::new(Duration::from_millis(120))
-                    .with_easing(CubicBezier::new(0.2, 0.9, 0.3, 1.2).easing()),
-                |menu, t| menu.opacity(t.clamp(0., 1.)),
-            )
-            .into_any_element(),
         Family::Terminal => {
             // dselPrint: the menu printed in five steps, from the top (or from the bottom above).
             let from_bottom = side == MenuSide::Above;
@@ -1099,19 +1085,15 @@ fn option_row<T: Clone + PartialEq + 'static>(row: OptionRow<'_, T>, cx: &App) -
     if selected {
         text = theme.color_text_bright;
     }
-    let mut check = theme.color_accent;
-    let mut hint = theme.color_text_muted;
-    let mut label = text;
+    let check = theme.color_accent;
+    let hint = theme.color_text_muted;
+    let label;
     match family {
-        Family::Lacquer if selected => {
-            bg = if active { theme.color_accent_mid } else { theme.color_accent_soft };
-        }
-        Family::Crisp if active => {
-            bg = theme.color_accent;
-            text = theme.color_on_accent;
+        Family::Lacquer => {
+            if selected {
+                bg = if active { theme.color_accent_mid } else { theme.color_accent_soft };
+            }
             label = text;
-            check = theme.color_on_accent;
-            hint = theme.color_on_accent.opacity(0.8);
         }
         Family::Terminal => {
             if active {
@@ -1120,7 +1102,6 @@ fn option_row<T: Clone + PartialEq + 'static>(row: OptionRow<'_, T>, cx: &App) -
             }
             label = if selected { theme.color_accent_bright } else { text };
         }
-        _ => label = text,
     }
     let check_glyph = move || {
         div()
@@ -1181,7 +1162,6 @@ fn option_row<T: Clone + PartialEq + 'static>(row: OptionRow<'_, T>, cx: &App) -
                 }),
             )
         })
-        .when(family == Family::Crisp, |this| this.child(check_glyph()))
         .when_some(option.icon, |this, icon| this.child(select_icon(icon, text)))
         .child(
             div()
@@ -1194,7 +1174,7 @@ fn option_row<T: Clone + PartialEq + 'static>(row: OptionRow<'_, T>, cx: &App) -
                     this.child(Label::new(text).font(font).size(11.).color(hint).truncate())
                 }),
         )
-        .when(family != Family::Crisp, |this| this.child(check_glyph()))
+        .child(check_glyph())
         .into_any_element()
 }
 

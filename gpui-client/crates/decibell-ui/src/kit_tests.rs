@@ -327,6 +327,8 @@ async fn kit_switch(cx: TestCx) -> Result<()> {
         assert_idle(&window, Duration::from_millis(500), "kit-forms").await?;
         // kit-forms: p-6, a 18 px section title, gap-2: the first switch's 40 × 22 box at (24, 50).
         let at = content_origin(&window)? + point(px(44.), px(61.));
+        let expected_ms = window.update(|_, cx| cx.theme().control_transition().duration.as_millis() as u64)?;
+        let (min_ms, max_ms) = (expected_ms * 4 / 5, expected_ms * 2 + 20);
         for expected in [true, false] {
             let clicked = Instant::now();
             click(&window, at)?;
@@ -339,8 +341,8 @@ async fn kit_switch(cx: TestCx) -> Result<()> {
                 last.as_secs_f64() * 1e3
             ));
             ensure!(
-                (120..=320).contains(&(last.as_millis() as u64)),
-                "the transition's frames ended {:.0} ms after the click, expected ~150",
+                (min_ms..=max_ms).contains(&(last.as_millis() as u64)),
+                "the transition's frames ended {:.0} ms after the click, expected ~{expected_ms}",
                 last.as_secs_f64() * 1e3
             );
             assert_idle(&window, Duration::from_secs(1), "after the toggle").await?;

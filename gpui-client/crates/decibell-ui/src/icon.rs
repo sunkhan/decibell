@@ -66,11 +66,18 @@ pub(crate) fn icon_path(name: IconName, stroke_width: Option<f32>) -> SharedStri
 }
 
 impl RenderOnce for Icon {
-    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         // GPUI's svg paints nothing without a colour of its own.
         let color = self.color.unwrap_or_else(|| window.text_style().color);
+        let path: SharedString = match self.stroke_width {
+            Some(width) => icon_path(self.name, Some(width)),
+            None => match cx.try_global::<crate::Theme>().and_then(|theme| theme.style.icon_stroke_scale) {
+                Some(scale) => format!("{}#stroke-scale={scale}", self.name.path()).into(),
+                None => SharedString::new_static(self.name.path()),
+            },
+        };
         svg()
-            .path(icon_path(self.name, self.stroke_width))
+            .path(path)
             .size(self.size)
             .flex_none()
             .text_color(color)

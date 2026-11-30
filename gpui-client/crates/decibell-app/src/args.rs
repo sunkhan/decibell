@@ -4,8 +4,8 @@ use decibell_theme::ThemeId;
 const USAGE_COMMON: &str = "\
 usage: decibell [options]
 
-  --theme <id>          nocturne (default), matinee, graphite, graphite-light, console,
-                        console-light, console-split
+  --theme <id>          pure-black (default), pure-black-oled, nocturne, matinee,
+                        console, console-split
   --perf                print the first-frame time and frame counters on stderr
                         (also DECIBELL_PERF=1)
   --hotkey=<action>     run a keybind action in the running Decibell and exit (for desktops

@@ -8,8 +8,6 @@ use gpui::{
     Window, div, prelude::*, px,
 };
 
-use crate::interaction::Hover;
-use crate::motion::{Transition, mix};
 use crate::structure::SectionLabel;
 use crate::{ActiveTheme as _, FontRole, Icon, IconName, Label, ScrollAlign, ScrollArea, ScrollHandle};
 
@@ -263,8 +261,11 @@ impl TextField {
         text.line_height = LineHeight::Factor(leading);
         // The body's letter-spacing is inherited as px of the 16 px root size (see `Label`).
         text.letter_spacing = theme.palette.t_ls_body * 16.;
+        let (selection_background, selection_color) = theme.selection_colors();
         InputStyle {
             placeholder_color: theme.color_text_muted,
+            selection_background,
+            selection_color,
             ..InputStyle::new(text)
         }
     }
@@ -273,7 +274,6 @@ impl TextField {
 impl RenderOnce for TextField {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let variant = self.variant;
-        let hover = Hover::new(window, cx, self.id.clone(), Some(Transition::TAILWIND));
         let mut focus = self.focus;
         let mut multiline = false;
         // `text-[13px]`, line-height `normal` in the fixed-height `FIELD` (Inter's 1.21: where the
@@ -333,15 +333,10 @@ impl RenderOnce for TextField {
             theme.color_error
         } else if focused {
             theme.color_accent
-        } else if field {
-            mix(
-                theme.color_border,
-                theme.color_accent.opacity(0.4),
-                if self.disabled { 0. } else { hover.progress },
-            )
         } else {
             theme.color_border
         };
+        let hover_border = theme.color_accent.opacity(0.4);
         let line_height = (text_size * leading * 64.).round() / 64.;
         let content = match editor.or(self.input) {
             Some(input) => input,
@@ -390,7 +385,9 @@ impl RenderOnce for TextField {
             // The boxes without `disabled:` classes keep their look (a busy dialog's fields).
             .when(self.disabled && field, |this| this.opacity(0.6).cursor_not_allowed())
             .when(!self.disabled, |this| this.cursor_text())
-            .when(field, |this| this.on_hover(hover.listener()))
+            .when(field && !self.error && !focused && !self.disabled, move |this| {
+                this.hover(move |style| style.border_color(hover_border))
+            })
             .when_some(self.leading_icon, |this, icon| {
                 this.child(
                     div()

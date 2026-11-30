@@ -323,8 +323,9 @@ impl Stage {
                         title: Some("Decibell video self-test".into()),
                         ..Default::default()
                     }),
-                    // A stream keeps its frame rate in an unfocused window.
+                    // A stream keeps its frame rate in an unfocused or low-power window.
                     inactive_frame_interval: None,
+                    low_power_frame_interval: None,
                     ..Default::default()
                 },
                 |_, cx| cx.new(|_| playback),

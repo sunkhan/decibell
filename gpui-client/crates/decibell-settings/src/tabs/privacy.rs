@@ -12,9 +12,8 @@
 use decibell_common::Watch;
 use decibell_model::live::e2ee::{E2eeStatus, PassphraseMode};
 use decibell_model::{Model, actions};
-use decibell_ui::motion::Transition;
 use decibell_ui::{
-    ActiveTheme as _, Button, ButtonVariant, FontRole, Hover, Icon, IconName, Label, ScrollHandle, Select, SelectOption,
+    ActiveTheme as _, Button, ButtonVariant, FontRole, Icon, IconName, Label, ScrollHandle, Select, SelectOption,
     SelectSize,
 };
 use gpui::{AnyElement, App, Context, IntoElement, Render, SharedString, Window, div, prelude::*, px};
@@ -131,11 +130,10 @@ impl Render for PrivacyTab {
 }
 
 /// "Show me as Away": the toggle row's look with a small select (`w-36`) instead of the switch.
-fn away_row(minutes: u32, window: &mut Window, cx: &mut App) -> AnyElement {
+fn away_row(minutes: u32, _window: &mut Window, cx: &mut App) -> AnyElement {
     let id: gpui::ElementId = "privacy-away".into();
-    let hover = Hover::new(window, cx, id.clone(), Some(Transition::TAILWIND));
-    let (h, listener) = (hover.progress, hover.listener());
     let theme = cx.theme();
+    let bg_hover = theme.color_bg_lighter;
     let options: Vec<SelectOption<u32>> = AWAY_AFTER_OPTIONS
         .iter()
         .map(|m| {
@@ -151,10 +149,10 @@ fn away_row(minutes: u32, window: &mut Window, cx: &mut App) -> AnyElement {
         .rounded(theme.radius_md)
         .border_1()
         .border_color(theme.color_border_divider)
-        .bg(decibell_ui::motion::mix(theme.color_bg_light, theme.color_bg_lighter, h))
+        .bg(theme.color_bg_light)
+        .hover(move |style| style.bg(bg_hover))
         .px_4()
         .py_3p5()
-        .on_hover(listener)
         .child(
             div()
                 .flex_1()

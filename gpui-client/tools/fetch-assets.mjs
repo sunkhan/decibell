@@ -47,12 +47,14 @@ const GS = 'https://fonts.gstatic.com/s/jetbrainsmono/v24';
 const FONTS = [
   { out: 'fonts/InterVariable.ttf', url: `${GF}/inter/Inter%5Bopsz%2Cwght%5D.ttf`, sha256: '29160a80ff49ddcab2c97711247e08b1fab27a484a329ce8b813d820dc559031' },
   { out: 'fonts/MonaSansVariable.ttf', url: `${GF}/monasans/MonaSans%5Bwdth%2Cwght%5D.ttf`, sha256: 'fd6e79634b5ae804a45aac7e2e3c2a325b41291fba59034f4732b0135b8475b3' },
+  { out: 'fonts/IBMPlexSansVariable.ttf', url: `${GF}/ibmplexsans/IBMPlexSans%5Bwdth%2Cwght%5D.ttf`, sha256: '3b031aa4216174205bd8471f88a49b91f093169e9e87bd5262242bc5967fe2e3' },
   { out: 'fonts/JetBrainsMono-Regular.ttf', url: `${GS}/tDbY2o-flEEny0FZhsfKu5WU4zr3E_BX0PnT8RD8yKxjPQ.ttf`, sha256: '44ce4a84f20d60f24539bd0cef11f79c29e38609e0f8adf18551c9794a5d9dc3' },
   { out: 'fonts/JetBrainsMono-Medium.ttf', url: `${GS}/tDbY2o-flEEny0FZhsfKu5WU4zr3E_BX0PnT8RD8-qxjPQ.ttf`, sha256: '3386a05f6ece969e4537de6be894170d20558e82f7d56c8c5d332972ef172160' },
   { out: 'fonts/JetBrainsMono-SemiBold.ttf', url: `${GS}/tDbY2o-flEEny0FZhsfKu5WU4zr3E_BX0PnT8RD8FqtjPQ.ttf`, sha256: 'df54dbfafba61d4911eb3dab9bba2d20531fb009f01d64dd42fa96ab862584d8' },
   { out: 'fonts/JetBrainsMono-Bold.ttf', url: `${GS}/tDbY2o-flEEny0FZhsfKu5WU4zr3E_BX0PnT8RD8L6tjPQ.ttf`, sha256: 'a1d92abc6b02a87faed23d98067ab1027e8e95242fd7c9978a072ea383b89d1a' },
   { out: 'fonts/OFL-Inter.txt', url: `${GF}/inter/OFL.txt`, sha256: '5b9321a4298cfeb6b34354164a1c3afc3db114569984c502b9b35d988fd58c57' },
   { out: 'fonts/OFL-MonaSans.txt', url: `${GF}/monasans/OFL.txt`, sha256: '9261dcb61fb5e3c587d50d7a9fdae12bc7422d8822d7ac06b8f34550479575de' },
+  { out: 'fonts/OFL-IBMPlexSans.txt', url: `${GF}/ibmplexsans/OFL.txt`, sha256: '7e6b2818edbd8f6a01ae80641cc8f16a51080d08fb4e532be3a0b6f74adb07da' },
   { out: 'fonts/OFL-JetBrainsMono.txt', url: `${GF}/jetbrainsmono/OFL.txt`, sha256: 'b2fe5e8987594e9ffd1d2ca52a2f5d73eb8335243893c5d6254b5ad69269591d' },
 ];
 // The fontsource releases the font pins above were checked against. A renderer bump changes what it draws, so the

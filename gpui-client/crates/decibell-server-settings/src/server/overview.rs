@@ -861,7 +861,7 @@ impl Render for OverviewTab {
         let transfer = is_owner.then(|| {
             // `.dsel-trigger` in the console themes: the meta (mono) face and a typed `▾` for the chevron
             // (what `Select` does there).
-            let terminal = !matches!(theme.id, ThemeId::Nocturne | ThemeId::Matinee | ThemeId::Graphite | ThemeId::GraphiteLight);
+            let terminal = matches!(theme.id, ThemeId::Console | ThemeId::ConsoleSplit);
             let face = if terminal { FontRole::Meta } else { FontRole::Sans };
             let trigger_label: AnyElement = match &self.transfer_target {
                 Some(m) => {

@@ -6,8 +6,8 @@ use gpui::{
     App, BoxShadow, ElementId, IntoElement, RenderOnce, SharedString, Window, div, prelude::*, px,
 };
 
-use crate::interaction::{Hover, focus_handle, ring};
-use crate::motion::{self, Transition, mix};
+use crate::interaction::{focus_handle, ring};
+use crate::motion::{self, mix};
 use crate::{ActiveTheme as _, Icon, IconName, Label};
 
 type ToggleHandler = Rc<dyn Fn(&bool, &mut Window, &mut App) + 'static>;
@@ -55,12 +55,13 @@ impl Switch {
 impl RenderOnce for Switch {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let focus = focus_handle(window, cx, (self.id.clone(), "focus"), !self.disabled);
+        let transition = cx.theme().control_transition();
         let t = motion::transition_flag(
             window,
             cx,
             (self.id.clone(), "on"),
             self.checked,
-            Transition::TAILWIND,
+            transition,
         );
         let theme = cx.theme();
         let ring = ring(cx);
@@ -322,21 +323,17 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for SegmentedControl<T> {
             let disabled = self.disabled || segment.disabled;
             let is_selected = segment.value == self.selected;
             let focus = focus_handle(window, cx, (id.clone(), "focus"), !disabled);
+            let transition = cx.theme().control_transition();
             let t = motion::transition_flag(
                 window,
                 cx,
                 (id.clone(), "selected"),
                 is_selected,
-                Transition::TAILWIND,
+                transition,
             );
-            let hover = Hover::new(window, cx, id.clone(), Some(Transition::TAILWIND));
             let theme = cx.theme();
-            let rest = mix(
-                theme.color_text_muted,
-                theme.color_text_secondary,
-                if disabled { 0. } else { hover.progress },
-            );
-            let text = mix(rest, theme.color_accent_bright, t);
+            let text = mix(theme.color_text_muted, theme.color_accent_bright, t);
+            let hover_text = theme.color_text_secondary;
             let mut shadows = vec![
                 BoxShadow::new(px(0.), px(0.), theme.color_accent.opacity(0.1 * t))
                     .blur_radius(px(3.)),
@@ -365,9 +362,12 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for SegmentedControl<T> {
                     .py(px(7.))
                     .rounded(theme.radius_sm)
                     .bg(theme.color_accent_mid.opacity(t))
+                    .text_color(text)
                     .shadow(shadows)
                     .focus_visible(move |style| style.shadow(ring_shadows))
-                    .on_hover(hover.listener())
+                    .when(!disabled && !is_selected && t == 0., move |this| {
+                        this.hover(move |style| style.text_color(hover_text))
+                    })
                     .map(|this| {
                         if disabled {
                             this.cursor_not_allowed()
@@ -382,8 +382,7 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for SegmentedControl<T> {
                         Label::new(segment.label)
                             .size(11.)
                             .line_height(16.5)
-                            .weight(600.)
-                            .color(text),
+                            .weight(600.),
                     ),
             );
         }

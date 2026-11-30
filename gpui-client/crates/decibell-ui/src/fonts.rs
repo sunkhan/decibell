@@ -10,6 +10,7 @@
 //! | `Decibell Sans` | Mona Sans, width 100 | 400 500 600 700 |
 //! | `Decibell Sans Plus` | Mona Sans, width 112.5 (server tiles) | 400 500 600 700 |
 //! | `Decibell Sans Max` | Mona Sans, width 125 (the wordmark) | 600 |
+//! | `Decibell Plex` | IBM Plex Sans, width 100 | 400 500 600 700 |
 //! | `Decibell Mono` | JetBrains Mono | 400 500 600 700 |
 //!
 //! View code never names a family: it asks the theme (`cx.theme().font(FontRole::Meta)`).
@@ -62,12 +63,13 @@ pub fn register(cx: &App) -> Result<()> {
 }
 
 /// The bundled family for a theme token's family (`"Inter"`, `"Mona Sans"`,
-/// `"JetBrains Mono"`) at a CSS `font-stretch` percentage. Only Mona Sans has widths.
+/// `"IBM Plex Sans"`, `"JetBrains Mono"`) at a CSS `font-stretch` percentage. Only Mona Sans has widths.
 pub fn family(token_family: &str, stretch: f32) -> &'static str {
     match token_family {
         "Mona Sans" if stretch >= 118.75 => "Decibell Sans Max",
         "Mona Sans" if stretch >= 106.25 => "Decibell Sans Plus",
         "Mona Sans" => "Decibell Sans",
+        "IBM Plex Sans" => "Decibell Plex",
         "JetBrains Mono" => "Decibell Mono",
         other => {
             debug_assert_eq!(other, "Inter", "a theme names a family that is not bundled");
@@ -227,6 +229,7 @@ mod tests {
         assert_eq!(family("Mona Sans", 100.), "Decibell Sans");
         assert_eq!(family("Mona Sans", 112.5), "Decibell Sans Plus");
         assert_eq!(family("Mona Sans", 125.), "Decibell Sans Max");
+        assert_eq!(family("IBM Plex Sans", 100.), "Decibell Plex");
         assert_eq!(family("JetBrains Mono", 112.5), "Decibell Mono");
     }
 }

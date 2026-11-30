@@ -15,7 +15,7 @@ use std::ops::Deref;
 
 use decibell_theme::{
     Color, DEFAULT_ROW_SCALE, DEFAULT_TEXT_SIZE_PX, LengthPct, Palette, Scaled, ShadowLayer,
-    ThemeId, clamp_row_scale, clamp_text_size_px, scaled,
+    ThemeChromeStyle, ThemeId, clamp_row_scale, clamp_text_size_px, scaled,
 };
 use gpui::{App, BoxShadow, Global, Hsla, IntoElement, Pixels, Rgba, SharedString, px};
 
@@ -106,6 +106,8 @@ pub struct Theme {
     pub id: ThemeId,
     /// The raw tokens: numbers, font families, anything [`Tokens`] doesn't carry.
     pub palette: &'static Palette,
+    /// GPUI-only styling hooks for native themes (`LEGACY` for the seven Electron themes).
+    pub style: ThemeChromeStyle,
     tokens: Tokens,
     /// The tokens inside `.chrome-scope`: title bar, server bar, sidebars, image viewer.
     /// The same values as the base scope except in console-split.
@@ -148,6 +150,7 @@ impl Theme {
         Self {
             id,
             palette,
+            style: id.chrome_style(),
             tokens: Tokens::new(palette),
             chrome: Tokens::new(id.chrome_palette()),
             scaled: scaled(palette, text_size, row_scale),
@@ -213,6 +216,23 @@ impl Theme {
         match self.palette.radius_avatar {
             LengthPct::Px(radius) => px(radius),
             LengthPct::Fraction(fraction) => size * fraction,
+        }
+    }
+
+    /// Interactive control transition (toggles, segmented controls): 110 ms `POP` for native
+    /// Zed-inspired themes, Tailwind's 150 ms for the seven Electron themes.
+    pub fn control_transition(&self) -> crate::motion::Transition {
+        match self.style.control_transition_ms {
+            Some(ms) => crate::motion::Transition::new(ms, crate::motion::POP),
+            None => crate::motion::Transition::TAILWIND,
+        }
+    }
+
+    /// Text selection `(background, optional foreground)` for chat and text inputs.
+    pub fn selection_colors(&self) -> (Hsla, Option<Hsla>) {
+        match self.style.selection {
+            Some((bg, fg)) => (hsla(bg), fg.map(hsla)),
+            None => (gpui::rgb(0x0538_a4).into(), Some(gpui::rgb(0xffff_ff).into())),
         }
     }
 }

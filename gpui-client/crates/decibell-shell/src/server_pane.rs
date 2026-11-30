@@ -110,6 +110,7 @@ impl Render for ServerPane {
                 .flex_none()
                 .h_12()
                 .items_center()
+                .when(theme.style.header_uses_sidebar_bg, |this| this.bg(theme.color_bg_dark))
                 .border_b_1()
                 .border_color(theme.color_border_divider)
                 .pl_4()

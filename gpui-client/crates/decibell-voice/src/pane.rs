@@ -462,6 +462,7 @@ impl VoicePane {
             .h_12()
             .items_center()
             .gap_2p5()
+            .when(theme.style.header_uses_sidebar_bg, |this| this.bg(theme.color_bg_dark))
             .border_b_1()
             .border_color(theme.color_border_divider)
             .px_4()

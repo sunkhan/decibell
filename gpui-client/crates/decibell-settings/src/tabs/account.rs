@@ -18,8 +18,7 @@ use decibell_model::live::presence::avatars::AvatarsChanged;
 use decibell_model::stores::users::NamesChanged;
 use decibell_model::{Model, Uid, actions};
 use decibell_ui::identity::{avatar_color, person_slot};
-use decibell_ui::motion::Transition;
-use decibell_ui::{ActiveTheme as _, Button, ButtonSize, ButtonVariant, FontRole, Hover, Icon, IconName, Label, ScrollHandle};
+use decibell_ui::{ActiveTheme as _, Button, ButtonSize, ButtonVariant, FontRole, Icon, IconName, Label, ScrollHandle};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -157,25 +156,23 @@ fn banner(base: Hsla) -> gpui::Background {
 /// (`group-hover` / `group-focus-visible`), and the pencil badge at the corner.
 fn picture_button(uid: Uid, name: SharedString, saved: Option<Arc<Image>>, window: &mut Window, cx: &mut App) -> AnyElement {
     let id: gpui::ElementId = "account-picture".into();
-    let hover = Hover::new(window, cx, id.clone(), Some(Transition::TAILWIND));
     let focus = window.use_keyed_state((id.clone(), "focus"), cx, |_, cx| cx.focus_handle().tab_stop(true)).read(cx).clone();
     let focus_visible = focus.is_focused(window) && window.last_input_was_keyboard();
-    let (h, listener) = (if focus_visible { 1. } else { hover.progress }, hover.listener());
     let theme = cx.theme();
     let radius = theme.avatar_radius(px(80.));
     let ring = theme.shadow_ring.clone();
     // `bg-black/55 text-white`: the renderer's literals.
-    let scrim = gpui::black().opacity(0.55 * h);
+    let scrim = gpui::black().opacity(0.55);
     div()
         .id(id)
         .track_focus(&focus)
+        .group(SharedString::new_static("account-picture"))
         .relative()
         .flex()
         .flex_none()
         .cursor_pointer()
         .rounded(radius)
         .focus_visible(move |s| s.shadow(ring))
-        .on_hover(listener)
         .on_click(|_, _, cx| request_picture(cx))
         .tooltip(decibell_ui::title_tooltip("Change picture"))
         .child(match saved {
@@ -183,22 +180,24 @@ fn picture_button(uid: Uid, name: SharedString, saved: Option<Arc<Image>>, windo
             Some(image) => img(ImageSource::Image(image)).size_20().rounded(radius).object_fit(ObjectFit::Cover).into_any_element(),
             None => UserAvatar::new(uid, name, 80.).into_any_element(),
         })
-        .when(h > 0., |this| {
-            this.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_1()
-                    .rounded(radius)
-                    .bg(scrim)
-                    .child(Icon::new(IconName::PictureCamera).size(px(18.)).color(gpui::white().opacity(h)))
-                    .child(Label::new("Change").size(11.).weight(600.).color(gpui::white().opacity(h))),
-            )
-        })
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .rounded(radius)
+                .bg(scrim)
+                .when(!focus_visible, |this| {
+                    this.invisible()
+                        .group_hover(SharedString::new_static("account-picture"), |style| style.visible())
+                })
+                .child(Icon::new(IconName::PictureCamera).size(px(18.)).color(gpui::white()))
+                .child(Label::new("Change").size(11.).weight(600.).color(gpui::white())),
+        )
         .child(
             // `absolute -bottom-1 -right-1 size-6 rounded-full bg-accent text-on-accent ring-3
             // ring-bg-light`.

@@ -21,7 +21,7 @@ const USAGE: &str = "\
 usage: decibell-capture --screen <name> (--out <file.png> | --out-dir <dir>) [options]
 
   --screen <name>      a registered screen (--list prints them)
-  --theme <id>         default nocturne
+  --theme <id>         default pure-black
   --all-themes         one file per theme (needs --out-dir)
   --size <W>x<H>       the window's visible size in logical px, default 1280x800
   --scale <factor>     device pixels per logical px, default 1
