@@ -7,7 +7,28 @@ use std::process::ExitCode;
 
 use decibell_app::{args::Args, boot};
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+extern "C" fn configure_glibc_malloc() {
+    // Pin glibc's mmap threshold at 128 KiB (disabling dynamic growth up to 32 MiB) and cap
+    // per-thread arena count. Multi-hundred-KiB / multi-MiB image decodes, video frame buffers,
+    // and FFmpeg/CUDA host allocations then come from mmap and unmap back to the OS immediately
+    // on drop instead of lingering in 64 MiB thread arenas or inflating 2 MiB transparent huge
+    // pages on kernels with THP=always.
+    unsafe {
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
+        libc::mallopt(libc::M_ARENA_MAX, 4);
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static CONFIGURE_GLIBC_MALLOC: extern "C" fn() = configure_glibc_malloc;
+
 fn main() -> ExitCode {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    configure_glibc_malloc();
+
     // First: the panic hook that decides between "caught, carry on" and "report and end the
     // process" (the release profile unwinds so the core's guarded workers recover, as in Electron;
     // a panic nothing catches still ends the process: decibell_release::crash).

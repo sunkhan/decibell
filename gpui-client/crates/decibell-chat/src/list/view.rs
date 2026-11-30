@@ -1521,7 +1521,11 @@ impl MessageList {
         let can_delete_others = self.source.can_delete_others(cx);
         let slots_filled = cx.try_global::<crate::media::ChatSlots>().is_some_and(|slots| slots.attachments.is_some());
         let avatar = match cx.try_global::<decibell_model::Model>().map(|model| model.live.presence.avatars.clone()) {
-            Some(avatars) if !layout.grouped => avatars.read(cx).image(layout.sender()).cloned().and_then(|image| image.use_render_image(window, cx)),
+            Some(avatars) if !layout.grouped => avatars.read(cx).image(layout.sender()).cloned().and_then(|image| {
+                decibell_common::shared_image_cache(cx)
+                    .update(cx, |cache, cx| cache.load_image(&image, window, cx))
+                    .and_then(Result::ok)
+            }),
             _ => None,
         };
         let paint = crate::row::RowPaint {

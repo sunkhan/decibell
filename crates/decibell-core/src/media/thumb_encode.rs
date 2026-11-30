@@ -163,6 +163,24 @@ pub fn render_thumbnail(job: &ThumbnailJob) -> Result<Vec<u8>, String> {
     encode_jpeg_capped(&packed, tw as u16, th as u16, job.color)
 }
 
+/// Consumes `job`, freeing the full-resolution `job.pixels` buffer immediately
+/// after downscaling so neither the source frame nor the 960p intermediate
+/// stays resident across the 15-second gap between thumbnails.
+fn render_thumbnail_owned(mut job: ThumbnailJob) -> Result<Vec<u8>, String> {
+    if job.width == 0 || job.height == 0 {
+        return Err("empty thumbnail source".to_string());
+    }
+    let (tw, th) = thumbnail_target_size(job.width as u32, job.height as u32);
+    let (tw, th) = (tw as usize, th as usize);
+    if tw == job.width && th == job.height && job.stride == job.width * 4 {
+        return encode_jpeg_capped(&job.pixels, tw as u16, th as u16, job.color);
+    }
+    let mut packed = vec![0u8; tw * th * 4];
+    area_downscale_4bpp(&job.pixels, job.width, job.height, job.stride, &mut packed, tw, th);
+    drop(std::mem::take(&mut job.pixels));
+    encode_jpeg_capped(&packed, tw as u16, th as u16, job.color)
+}
+
 /// Owns the background thread that renders thumbnails and pushes the JPEGs
 /// to the network sender. Dropping it closes the job channel; the thread
 /// finishes the job in hand (if any) and exits on its own — never joined,
@@ -181,7 +199,7 @@ impl ThumbnailWorker {
             .name("decibell-thumbnail".to_string())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    match render_thumbnail(&job) {
+                    match render_thumbnail_owned(job) {
                         // try_send: the network sender may still be busy
                         // with the previous one; dropping a thumbnail beats
                         // queueing them.
@@ -272,7 +290,13 @@ mod tests {
                 seed as u8
             })
             .collect();
-        let job = ThumbnailJob { pixels, width: w, height: h, stride: w * 4, color: ColorType::Bgra };
+        let job = ThumbnailJob {
+            pixels,
+            width: w,
+            height: h,
+            stride: w * 4,
+            color: ColorType::Bgra,
+        };
         let jpeg = render_thumbnail(&job).expect("noise still fits at the lowest quality");
         assert!(jpeg.len() <= MAX_THUMBNAIL_BYTES, "{} B", jpeg.len());
         // SOF0 carries height then width.

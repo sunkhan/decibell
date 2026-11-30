@@ -203,18 +203,30 @@ impl VideoSender {
 ///
 /// `send_video_frame` runs on the Electron MAIN thread (sync napi fn
 /// behind ipcMain.handle), so it no longer seals + packetises + sendto()s
-/// there: each sink owns a `decibell-video-send` thread fed by a bounded
-/// queue. The napi fn only copies the bytes and enqueues; the single
-/// consumer keeps frame order. Native encoder threads still call
-/// `VideoSender::send_frame` directly on their own threads.
+/// there: a sink lazily spawns a `decibell-video-send` thread fed by a
+/// bounded queue on the first `submit_renderer_frame` call. Native Linux /
+/// Windows encoder threads call `VideoSender::send_frame_paced` directly on
+/// their own threads and never call `submit_renderer_frame`, so native GPUI
+/// streams never spawn `decibell-video-send`.
 struct FrameSink {
     sender: Arc<VideoSender>,
-    /// None only if the sender thread failed to spawn — frames are then
-    /// sent synchronously (the pre-queue behaviour).
-    tx: Option<SyncSender<QueuedFrame>>,
-    /// Shed bookkeeping. Only `send_video_frame` (one producer, the main
-    /// thread) touches it, so the lock is uncontended.
-    shed: Mutex<ShedState>,
+    /// Renderer-send queue and shed bookkeeping. Only `submit_renderer_frame`
+    /// (one producer, the main thread) touches it, so the lock is uncontended.
+    state: Mutex<SinkState>,
+}
+
+enum SendQueue {
+    /// Not started yet; native streams never call `submit_renderer_frame`.
+    Unstarted,
+    /// `decibell-video-send` is running and draining this channel.
+    Running(SyncSender<QueuedFrame>),
+    /// Spawning `decibell-video-send` failed; frames are sent inline.
+    InlineFallback,
+}
+
+struct SinkState {
+    queue: SendQueue,
+    shed: ShedState,
 }
 
 /// One renderer-encoded frame on its way to the sender thread. `data` is
@@ -269,15 +281,18 @@ fn spawn_send_thread(sender: Arc<VideoSender>) -> Option<SyncSender<QueuedFrame>
 }
 
 /// Install the active sender into the slot. Called from
-/// `start_screen_share` after constructing the engine.
+/// `start_screen_share` after constructing the engine. The
+/// `decibell-video-send` thread is spawned lazily on the first
+/// `submit_renderer_frame` call so native encoder streams never create it.
 pub fn set_frame_sink(sender: Arc<VideoSender>) {
-    let tx = spawn_send_thread(sender.clone());
     let sink = Arc::new(FrameSink {
         sender,
-        tx,
-        shed: Mutex::new(ShedState::default()),
+        state: Mutex::new(SinkState {
+            queue: SendQueue::Unstarted,
+            shed: ShedState::default(),
+        }),
     });
-    *frame_sink_slot().lock().expect("frame sink mutex poisoned") = Some(sink);
+    *frame_sink_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
 }
 
 /// Clear the slot — but only if it still holds `sender`. Engine teardown
@@ -334,19 +349,29 @@ pub fn submit_renderer_frame(
 ) -> Submit {
     let Some(sink) = frame_sink_slot()
         .lock()
-        .expect("frame sink mutex poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .clone()
     else {
         return Submit::NoSink;
     };
-    let Some(tx) = sink.tx.as_ref() else {
+
+    let mut guard = sink.state.lock().unwrap_or_else(|e| e.into_inner());
+    let state = &mut *guard;
+    if matches!(state.queue, SendQueue::Unstarted) {
+        state.queue = match spawn_send_thread(sink.sender.clone()) {
+            Some(tx) => SendQueue::Running(tx),
+            None => SendQueue::InlineFallback,
+        };
+    }
+
+    let SendQueue::Running(tx) = &state.queue else {
+        drop(guard);
         sink.sender.send_frame(codec, keyframe, &build());
         return Submit::Queued;
     };
 
-    let mut shed = sink.shed.lock().unwrap_or_else(|e| e.into_inner());
-    if shed.awaiting_keyframe && !keyframe {
-        maybe_request_keyframe(&mut shed);
+    if state.shed.awaiting_keyframe && !keyframe {
+        maybe_request_keyframe(&mut state.shed);
         return Submit::Shed;
     }
     match tx.try_send(QueuedFrame {
@@ -356,22 +381,23 @@ pub fn submit_renderer_frame(
     }) {
         Ok(()) => {
             if keyframe {
-                shed.awaiting_keyframe = false;
+                state.shed.awaiting_keyframe = false;
             }
             Submit::Queued
         }
         Err(TrySendError::Full(_)) => {
-            if !shed.awaiting_keyframe {
+            if !state.shed.awaiting_keyframe {
                 log::warn!("[video-send] send queue full — shedding until the next keyframe");
-                shed.awaiting_keyframe = true;
-                shed.last_keyframe_request = None;
+                state.shed.awaiting_keyframe = true;
+                state.shed.last_keyframe_request = None;
             }
-            maybe_request_keyframe(&mut shed);
+            maybe_request_keyframe(&mut state.shed);
             Submit::Shed
         }
         Err(TrySendError::Disconnected(f)) => {
             // Sender thread gone (it only exits on a panic while the sink
             // is live) — keep the stream going inline.
+            drop(guard);
             sink.sender.send_frame(f.codec, f.keyframe, &f.data);
             Submit::Queued
         }
@@ -546,7 +572,23 @@ mod tests {
             None,
         ));
         set_frame_sink(s.clone());
+        {
+            let sink = frame_sink_slot().lock().unwrap().clone().unwrap();
+            let guard = sink.state.lock().unwrap();
+            assert!(
+                matches!(guard.queue, SendQueue::Unstarted),
+                "set_frame_sink must not spawn decibell-video-send before submit_renderer_frame"
+            );
+        }
         assert_eq!(submit_renderer_frame(1, true, || vec![7u8; 100]), Submit::Queued);
+        {
+            let sink = frame_sink_slot().lock().unwrap().clone().unwrap();
+            let guard = sink.state.lock().unwrap();
+            assert!(
+                matches!(guard.queue, SendQueue::Running(_)),
+                "first submit_renderer_frame spawns decibell-video-send lazily"
+            );
+        }
         let mut buf = vec![0u8; 65536];
         let n = rx.recv(&mut buf).expect("frame never left the sender thread");
         assert!(n > 0);

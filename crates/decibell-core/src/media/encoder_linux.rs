@@ -463,6 +463,30 @@ fn swizzle_rows_rgba_to_bgra(
     }
 }
 
+/// Reusable `AVFrame` shell (no pixel allocation) used to hand a borrowed BGRA
+/// slice straight to `avcodec_send_frame` on `InputRoute::CopyBgra`.
+struct BorrowedAvFrame(*mut ffmpeg_next::sys::AVFrame);
+
+impl BorrowedAvFrame {
+    fn new() -> Result<Self, String> {
+        let ptr = unsafe { ffmpeg_next::sys::av_frame_alloc() };
+        if ptr.is_null() {
+            return Err("av_frame_alloc failed".to_string());
+        }
+        Ok(Self(ptr))
+    }
+}
+
+impl Drop for BorrowedAvFrame {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { ffmpeg_next::sys::av_frame_free(&mut self.0) };
+        }
+    }
+}
+
+unsafe extern "C" fn noop_av_buffer_free(_opaque: *mut std::ffi::c_void, _data: *mut u8) {}
+
 /// Where an encoder runs: one backend, and for VAAPI the DRM render node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EncoderTarget {
@@ -506,9 +530,10 @@ pub struct H264Encoder {
     target_width: u32,
     target_height: u32,
     /// Persistent CPU-converted input frame, reused across encode calls:
-    /// NV12 (VAAPI's CPU-convert tier), I420 for software. Unused by NVENC
-    /// and by VAAPI's GPU convert.
-    nv12_frame: ffmpeg_next::frame::Video,
+    /// NV12 (VAAPI's CPU-convert tier), I420 for software. `None` on NVENC
+    /// and on VAAPI's GPU convert so GPU-convert paths don't allocate an
+    /// unused multi-megabyte YUV frame.
+    nv12_frame: Option<ffmpeg_next::frame::Video>,
     /// The pixel format of `nv12_frame`.
     sw_format: ffmpeg_next::format::Pixel,
     /// Persistent converter / scaler into `nv12_frame`.
@@ -518,8 +543,14 @@ pub struct H264Encoder {
     /// expensive CPU-based sws_scale color conversion — and only
     /// `bgra_frame` may be sent to it (see `input_route`).
     supports_bgra_input: bool,
-    /// Persistent BGRA frame buffer for direct BGRA input path.
+    /// Persistent BGRA frame buffer for RGBA-swizzle / CPU-scaled BGRA input;
+    /// `None` on the normal `CopyBgra` route, which borrows the caller's slice.
     bgra_frame: Option<ffmpeg_next::frame::Video>,
+    /// Header-only `AVFrame` shell for zero-copy `CopyBgra` input into NVENC.
+    borrowed_bgra_frame: Option<BorrowedAvFrame>,
+    /// Packets drained early while forcing FFmpeg to consume a borrowed input
+    /// frame before `encode_bgra_frame` returns.
+    pending_packets: std::collections::VecDeque<EncodedFrame>,
     /// Persistent scaler for BGRA→BGRA scaling (used when source resolution
     /// differs from encoder resolution on the NVENC BGRA path).
     bgra_scaler: Option<SwsScaler>,
@@ -824,12 +855,18 @@ impl H264Encoder {
         log::info!("[encoder] {:?} encoder opened: {} — {}x{} @ {}fps, {}kbps, input={}",
                   target_codec, codec_name, config.width, config.height, config.fps, config.bitrate_kbps, input_fmt);
 
-        let nv12_frame = ffmpeg_next::frame::Video::new(sw_format, config.width, config.height);
+        let nv12_frame = if supports_bgra_input || vaapi.as_ref().is_some_and(|v| v.gpu_convert()) {
+            None
+        } else {
+            Some(ffmpeg_next::frame::Video::new(sw_format, config.width, config.height))
+        };
 
-        let bgra_frame = if supports_bgra_input {
-            Some(ffmpeg_next::frame::Video::new(
-                ffmpeg_next::format::Pixel::BGRA, config.width, config.height,
-            ))
+        // `bgra_frame` stays `None` until an RGBA swizzle or BGRA resize needs
+        // a scratch surface; `InputRoute::CopyBgra` hands the captured BGRA
+        // slice straight to NVENC via `borrowed_bgra_frame` without allocating
+        // or copying an intermediate `AVFrame`.
+        let borrowed_bgra_frame = if supports_bgra_input {
+            Some(BorrowedAvFrame::new()?)
         } else {
             None
         };
@@ -851,7 +888,9 @@ impl H264Encoder {
             sw_format,
             scaler: None,
             supports_bgra_input,
-            bgra_frame,
+            bgra_frame: None,
+            borrowed_bgra_frame,
+            pending_packets: std::collections::VecDeque::new(),
             bgra_scaler: None,
             vaapi: vaapi.take(),
         })
@@ -864,6 +903,15 @@ impl H264Encoder {
 
     /// Receive one encoded packet and produce a codec-appropriate EncodedFrame.
     fn receive_one_packet(&mut self) -> Option<EncodedFrame> {
+        if let Some(queued) = self.pending_packets.pop_front() {
+            return Some(queued);
+        }
+        self.receive_raw_packet()
+    }
+
+    /// Pull one packet directly from the FFmpeg encoder without consulting
+    /// `pending_packets`.
+    fn receive_raw_packet(&mut self) -> Option<EncodedFrame> {
         let mut packet = ffmpeg_next::Packet::empty();
         match self.encoder.receive_packet(&mut packet) {
             Ok(()) => {
@@ -918,7 +966,11 @@ impl H264Encoder {
         if nv12_data.len() < (width as usize * height as usize * 3) / 2 {
             return Err("short NV12 frame".to_string());
         }
-        let frame = &mut self.nv12_frame;
+        let sw_format = self.sw_format;
+        let (tw, th) = (self.target_width, self.target_height);
+        let frame = self
+            .nv12_frame
+            .get_or_insert_with(|| ffmpeg_next::frame::Video::new(sw_format, tw, th));
 
         // NV12 layout: Y plane (W×H bytes), UV plane (W×H/2 bytes, interleaved U,V)
         let y_size = (width * height) as usize;
@@ -1008,11 +1060,16 @@ impl H264Encoder {
                 self.sw_format,
             )?);
         }
+        let sw_format = self.sw_format;
+        let (tw, th) = (self.target_width, self.target_height);
+        let nv12_frame = self
+            .nv12_frame
+            .get_or_insert_with(|| ffmpeg_next::frame::Video::new(sw_format, tw, th));
         // Propagate rather than .expect(): a scaler failure on the
         // per-frame path should kill the stream cleanly (caught by the
         // encode loop), not panic the encode thread.
         match self.scaler.as_mut() {
-            Some(scaler) => scaler.convert(rgba_data, stride, &mut self.nv12_frame)?,
+            Some(scaler) => scaler.convert(rgba_data, stride, nv12_frame)?,
             None => return Err("scaler missing".to_string()),
         }
         self.prepare_and_encode()
@@ -1035,18 +1092,19 @@ impl H264Encoder {
         is_bgra: bool,
         route: InputRoute,
     ) -> Result<Option<EncodedFrame>, String> {
-        let frame = self
-            .bgra_frame
-            .as_mut()
-            .ok_or_else(|| "no BGRA input frame on this encoder".to_string())?;
+        if route == InputRoute::CopyBgra {
+            return self.encode_bgra_borrowed(data, src_w, src_h, stride);
+        }
+
+        let (tw, th) = (self.target_width, self.target_height);
         let (row_bytes, rows) = (src_w as usize * 4, src_h as usize);
 
         match route {
-            InputRoute::CopyBgra => {
-                let dst_stride = frame.stride(0);
-                copy_rows(data, stride, frame.data_mut(0), dst_stride, row_bytes, rows);
-            }
+            InputRoute::CopyBgra => unreachable!(),
             InputRoute::SwizzleToBgra => {
+                let frame = self.bgra_frame.get_or_insert_with(|| {
+                    ffmpeg_next::frame::Video::new(ffmpeg_next::format::Pixel::BGRA, tw, th)
+                });
                 let dst_stride = frame.stride(0);
                 swizzle_rows_rgba_to_bgra(data, stride, frame.data_mut(0), dst_stride, row_bytes, rows);
             }
@@ -1065,6 +1123,9 @@ impl H264Encoder {
                         ffmpeg_next::format::Pixel::BGRA,
                     )?);
                 }
+                let frame = self.bgra_frame.get_or_insert_with(|| {
+                    ffmpeg_next::frame::Video::new(ffmpeg_next::format::Pixel::BGRA, tw, th)
+                });
                 let sws = self.bgra_scaler.as_mut().unwrap();
                 let src_stride_sws = sws.src_frame.stride(0);
                 copy_rows(data, stride, sws.src_frame.data_mut(0), src_stride_sws, row_bytes, rows);
@@ -1077,6 +1138,105 @@ impl H264Encoder {
         }
 
         self.prepare_and_encode_bgra()
+    }
+
+    /// Zero-copy `CopyBgra` fast path for NVENC: wraps `data` in a read-only
+    /// `AVBufferRef` so `avcodec_send_frame` (`av_frame_ref` → `nvenc_send_frame`
+    /// → `av_image_copy`) copies straight from `data` into NVENC's pinned host
+    /// surface without allocating or memcpying through `self.bgra_frame`.
+    /// Drains any buffered packet if needed so FFmpeg drops all references to
+    /// `data` before this call returns.
+    fn encode_bgra_borrowed(
+        &mut self,
+        data: &[u8],
+        width: u32,
+        height: u32,
+        stride: usize,
+    ) -> Result<Option<EncodedFrame>, String> {
+        use ffmpeg_next::sys::{
+            av_buffer_create, av_buffer_get_ref_count, av_buffer_ref, av_buffer_unref,
+            av_frame_unref, avcodec_send_frame, AVPictureType, AVPixelFormat,
+            AV_BUFFER_FLAG_READONLY,
+        };
+        const AGAIN: i32 = -ffmpeg_next::error::EAGAIN;
+
+        let raw = self
+            .borrowed_bgra_frame
+            .as_ref()
+            .ok_or_else(|| "no borrowed BGRA frame shell on this encoder".to_string())?
+            .0;
+
+        unsafe {
+            let mut guard_buf = av_buffer_create(
+                data.as_ptr() as *mut u8,
+                data.len(),
+                Some(noop_av_buffer_free),
+                std::ptr::null_mut(),
+                AV_BUFFER_FLAG_READONLY,
+            );
+            if guard_buf.is_null() {
+                return Err("av_buffer_create failed".to_string());
+            }
+            let frame_buf = av_buffer_ref(guard_buf);
+            if frame_buf.is_null() {
+                av_buffer_unref(&mut guard_buf);
+                return Err("av_buffer_ref failed".to_string());
+            }
+
+            av_frame_unref(raw);
+            (*raw).format = AVPixelFormat::AV_PIX_FMT_BGRA as i32;
+            (*raw).width = width as i32;
+            (*raw).height = height as i32;
+            (*raw).data[0] = data.as_ptr() as *mut u8;
+            (*raw).extended_data = (*raw).data.as_mut_ptr();
+            (*raw).linesize[0] = stride as i32;
+            (*raw).buf[0] = frame_buf;
+            (*raw).pts = self.frame_count as i64;
+            if self.frame_count % self.keyframe_interval == 0 || self.force_next_keyframe {
+                (*raw).pict_type = AVPictureType::AV_PICTURE_TYPE_I;
+                self.force_next_keyframe = false;
+            } else {
+                (*raw).pict_type = AVPictureType::AV_PICTURE_TYPE_NONE;
+            }
+            self.frame_count += 1;
+
+            let ctx = self.encoder.as_mut_ptr();
+            let mut rc = avcodec_send_frame(ctx, raw);
+            if rc == AGAIN {
+                if let Some(pkt) = self.receive_raw_packet() {
+                    self.pending_packets.push_back(pkt);
+                }
+                rc = avcodec_send_frame(ctx, raw);
+            }
+            // Drop our `AVFrame`'s reference right away; only `guard_buf` (and,
+            // if `avci->buffer_pkt` happened to be occupied, `avci->buffer_frame`)
+            // can still reference the buffer.
+            av_frame_unref(raw);
+
+            if rc < 0 {
+                av_buffer_unref(&mut guard_buf);
+                return Err(format!("Send frame: {}", ffmpeg_next::Error::from(rc)));
+            }
+
+            while av_buffer_get_ref_count(guard_buf) > 1 {
+                match self.receive_raw_packet() {
+                    Some(pkt) => self.pending_packets.push_back(pkt),
+                    None => break,
+                }
+            }
+            let remaining_refs = av_buffer_get_ref_count(guard_buf);
+            av_buffer_unref(&mut guard_buf);
+            if remaining_refs != 1 {
+                return Err(format!(
+                    "encoder retained borrowed BGRA buffer across call (refs={remaining_refs})"
+                ));
+            }
+        }
+
+        if let Some(pkt) = self.receive_raw_packet() {
+            self.pending_packets.push_back(pkt);
+        }
+        Ok(self.pending_packets.pop_front())
     }
 
     /// Set PTS, keyframe flags, and send the BGRA frame to the NVENC encoder.
@@ -1154,32 +1314,46 @@ impl H264Encoder {
     fn prepare_and_encode(&mut self) -> Result<Option<EncodedFrame>, String> {
         // VAAPI's CPU tier: the converted NV12 frame is uploaded to a
         // surface, which is what the encoder takes.
-        if self.vaapi.is_some() {
-            let hw = match self.vaapi.as_mut() {
-                Some(v) => v.upload_nv12(unsafe { self.nv12_frame.as_ptr() })?,
-                None => return Err("VAAPI input missing".to_string()),
-            };
+        if let Some(v) = self.vaapi.as_mut() {
+            let nv12 = self
+                .nv12_frame
+                .as_ref()
+                .ok_or_else(|| "no CPU conversion frame on this encoder".to_string())?;
+            let hw = v.upload_nv12(unsafe { nv12.as_ptr() })?;
             return self.send_hw_frame(hw);
         }
-        self.nv12_frame.set_pts(Some(self.frame_count as i64));
+        let nv12_frame = self
+            .nv12_frame
+            .as_mut()
+            .ok_or_else(|| "no CPU conversion frame on this encoder".to_string())?;
+        nv12_frame.set_pts(Some(self.frame_count as i64));
 
         // Force keyframe at interval or on demand (PLI)
         if self.frame_count % self.keyframe_interval == 0 || self.force_next_keyframe {
-            self.nv12_frame.set_kind(ffmpeg_next::picture::Type::I);
+            nv12_frame.set_kind(ffmpeg_next::picture::Type::I);
             self.force_next_keyframe = false;
         } else {
-            self.nv12_frame.set_kind(ffmpeg_next::picture::Type::None);
+            nv12_frame.set_kind(ffmpeg_next::picture::Type::None);
         }
 
         self.frame_count += 1;
 
         // Standard FFmpeg encode pattern: send frame, then try to receive output.
         // If send returns EAGAIN, receive one packet first to free a buffer, then retry.
-        match self.encoder.send_frame(&self.nv12_frame) {
+        let nv12_ref = self
+            .nv12_frame
+            .as_ref()
+            .ok_or_else(|| "no CPU conversion frame on this encoder".to_string())?;
+        match self.encoder.send_frame(nv12_ref) {
             Ok(()) => {}
             Err(ffmpeg_next::Error::Other { errno: ffmpeg_next::error::EAGAIN }) => {
                 let _ = self.receive_one_packet();
-                self.encoder.send_frame(&self.nv12_frame)
+                let nv12_ref = self
+                    .nv12_frame
+                    .as_ref()
+                    .ok_or_else(|| "no CPU conversion frame on this encoder".to_string())?;
+                self.encoder
+                    .send_frame(nv12_ref)
                     .map_err(|e| format!("Send frame (retry): {}", e))?;
             }
             Err(e) => return Err(format!("Send frame: {}", e)),
@@ -1195,8 +1369,8 @@ impl H264Encoder {
 
     /// Flush remaining frames from the encoder.
     pub fn flush(&mut self) -> Vec<EncodedFrame> {
+        let mut frames: Vec<EncodedFrame> = self.pending_packets.drain(..).collect();
         let _ = self.encoder.send_eof();
-        let mut frames = Vec::new();
         let mut packet = ffmpeg_next::Packet::empty();
         while self.encoder.receive_packet(&mut packet).is_ok() {
             if let Some(data) = packet.data() {
@@ -1357,6 +1531,48 @@ mod tests {
         assert_eq!(input_route(true, false, true), InputRoute::SwizzleToBgra);
         assert_eq!(input_route(true, false, false), InputRoute::ScaleToBgra);
         assert_eq!(input_route(true, true, false), InputRoute::ScaleToBgra);
+    }
+
+    #[test]
+    fn nv12_frame_is_skipped_on_nvenc_and_allocated_on_software() {
+        let _one_at_a_time = crate::media::encoder_checks::encoder_lock();
+        use super::{Backend, EncoderConfig, EncoderTarget, H264Encoder};
+        use crate::media::caps::CodecKind;
+
+        let cfg = EncoderConfig {
+            width: 320,
+            height: 180,
+            fps: 30,
+            bitrate_kbps: 1000,
+            keyframe_interval_secs: 2,
+            detail: false,
+            source_size: (320, 180),
+        };
+        if let Ok(enc) = H264Encoder::open(
+            &EncoderTarget { backend: Backend::Nvenc, render_node: None },
+            CodecKind::H264Hw,
+            &cfg,
+        ) {
+            let mut enc = enc;
+            assert!(enc.supports_bgra_input);
+            assert!(enc.nv12_frame.is_none(), "NVENC must not allocate an unused nv12_frame");
+            assert!(enc.bgra_frame.is_none(), "NVENC must not pre-allocate bgra_frame");
+            let bgra = vec![0x42u8; 320 * 180 * 4];
+            enc.encode_bgra_frame(&bgra, 320, 180, 320 * 4, true)
+                .expect("zero-copy CopyBgra encode succeeds");
+            assert!(
+                enc.bgra_frame.is_none(),
+                "CopyBgra must borrow caller slice without allocating bgra_frame"
+            );
+        }
+        if let Ok(enc) = H264Encoder::open(
+            &EncoderTarget { backend: Backend::Software, render_node: None },
+            CodecKind::Av1,
+            &cfg,
+        ) {
+            assert!(!enc.supports_bgra_input);
+            assert!(enc.nv12_frame.is_some(), "Software encoder allocates its CPU YUV frame");
+        }
     }
 
     #[test]

@@ -264,6 +264,7 @@ impl MessageList {
         let slots_filled = slots_filled(cx);
         let has_editor = cx.try_global::<crate::media::ChatSlots>().is_some_and(|slots| slots.editor.is_some());
         let avatars = cx.try_global::<Model>().map(|model| model.live.presence.avatars.clone());
+        let image_cache = avatars.as_ref().map(|_| decibell_common::shared_image_cache(cx));
 
         // The cursor: what the pointer is over.
         match self.hover {
@@ -298,8 +299,12 @@ impl MessageList {
                     }
                 }
                 // A sender's picture, once the avatar store has decoded it.
-                let avatar = match (&avatars, layout.grouped) {
-                    (Some(avatars), false) => avatars.read(cx).image(layout.sender()).cloned().and_then(|image| image.use_render_image(window, cx)),
+                let avatar = match (&avatars, &image_cache, layout.grouped) {
+                    (Some(avatars), Some(image_cache), false) => avatars
+                        .read(cx)
+                        .image(layout.sender())
+                        .cloned()
+                        .and_then(|image| image_cache.update(cx, |cache, cx| cache.load_image(&image, window, cx)).and_then(Result::ok)),
                     _ => None,
                 };
                 let paint = RowPaint {

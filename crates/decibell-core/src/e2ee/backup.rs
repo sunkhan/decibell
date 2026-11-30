@@ -56,9 +56,16 @@ fn derive_kek(passphrase: &str, salt: &[u8], m_kib: u32, t: u32, p: u32) -> Resu
     let params = Params::new(m_kib, t, p, Some(32)).map_err(|e| format!("argon2 params: {e}"))?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
     let mut kek = [0u8; 32];
-    argon
+    let res = argon
         .hash_password_into(passphrase.as_bytes(), salt, &mut kek)
-        .map_err(|e| format!("argon2: {e}"))?;
+        .map_err(|e| format!("argon2: {e}"));
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        // Argon2id allocates a 64 MiB (M_KIB) block matrix on a blocking-pool
+        // worker thread, which glibc otherwise retains in that thread's arena.
+        libc::malloc_trim(0);
+    }
+    res?;
     Ok(kek)
 }
 

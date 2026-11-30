@@ -847,11 +847,16 @@ impl ImageViewer {
             Phase::Exit(start, fly) => {
                 let length = if fly.is_some() { FLY } else { Duration::from_millis(200) };
                 if now.saturating_duration_since(start) >= length {
-                    self.session = None;
+                    if let Some(old_session) = self.session.take() {
+                        drop_session_images(old_session, cx);
+                    }
                     set_hidden(None, cx);
                     if let Some(pictures) = Pictures::global(cx) {
-                        let owner = (cx.entity_id(), 9);
-                        pictures.update(cx, |p, cx| p.set_wants(owner, Vec::new(), cx));
+                        let entity_id = cx.entity_id();
+                        pictures.update(cx, |p, cx| {
+                            p.set_wants((entity_id, 9), Vec::new(), cx);
+                            p.set_wants((entity_id, 10), Vec::new(), cx);
+                        });
                     }
                     return false;
                 }
@@ -863,6 +868,28 @@ impl ImageViewer {
             window.request_animation_frame();
         }
         moving
+    }
+}
+
+fn drop_session_images(mut session: Session, cx: &mut App) {
+    session.detail_job = None;
+    session.turn_job = None;
+    let mut images = Vec::new();
+    if let Some(detail) = session.detail.take() {
+        images.push(detail.image);
+    }
+    if let Some((_, _, turned)) = session.turned.take() {
+        images.push(turned);
+    }
+    if let Some((_, _, wash)) = session.wash.take() {
+        images.push(wash);
+    }
+    if !images.is_empty() {
+        cx.defer(move |cx| {
+            for image in images {
+                cx.drop_image(image, None);
+            }
+        });
     }
 }
 
@@ -922,8 +949,23 @@ impl Render for ImageViewer {
             s.view = View { scale: initial.unwrap_or(fit), x: 0., y: 0., rot: 0 };
             s.tween = None;
             s.full = None;
-            s.detail = None;
-            s.turned = None;
+            s.detail_job = None;
+            s.detail_wanted = None;
+            s.turn_job = None;
+            let mut stale = Vec::new();
+            if let Some(old) = s.detail.take() {
+                stale.push(old.image);
+            }
+            if let Some((_, _, old)) = s.turned.take() {
+                stale.push(old);
+            }
+            if !stale.is_empty() {
+                cx.defer(move |cx| {
+                    for image in stale {
+                        cx.drop_image(image, None);
+                    }
+                });
+            }
             s.slow = false;
             s.slow_timer = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(SLOW).await;
@@ -991,13 +1033,23 @@ impl Render for ImageViewer {
             })
             .collect();
         let wash = stage::wash(&item, &self.session.as_ref().expect("checked").wash, cx);
-        if let Some(new) = &wash
-            && let Some(s) = &mut self.session
-            && !s.wash.as_ref().is_some_and(|old| Arc::ptr_eq(&old.2, &new.2))
-        {
-            // Another picture or theme: the wash it replaces leaves the atlas.
-            if let Some((_, _, old)) = s.wash.replace(new.clone()) {
-                cx.defer(move |cx| cx.drop_image(old, None));
+        match &wash {
+            Some(new) => {
+                if let Some(s) = &mut self.session
+                    && !s.wash.as_ref().is_some_and(|old| Arc::ptr_eq(&old.2, &new.2))
+                {
+                    // Another picture or theme: the wash it replaces leaves the atlas.
+                    if let Some((_, _, old)) = s.wash.replace(new.clone()) {
+                        cx.defer(move |cx| cx.drop_image(old, None));
+                    }
+                }
+            }
+            None => {
+                if let Some(s) = &mut self.session
+                    && let Some((_, _, old)) = s.wash.take()
+                {
+                    cx.defer(move |cx| cx.drop_image(old, None));
+                }
             }
         }
         self.request_turn(&level0, view.rot, cx);
@@ -1638,10 +1690,17 @@ impl ImageViewer {
     /// A quarter turn: the fit decode turned in the background (its border turns with it).
     fn request_turn(&mut self, level0: &Option<crate::pictures::Picture>, rot: i32, cx: &mut Context<Self>) {
         let rot = rot.rem_euclid(360);
-        let Some(level0) = level0 else { return };
         let Some(session) = &mut self.session else { return };
+        if rot == 0 {
+            session.turn_job = None;
+            if let Some((_, _, old)) = session.turned.take() {
+                cx.defer(move |cx| cx.drop_image(old, None));
+            }
+            return;
+        }
+        let Some(level0) = level0 else { return };
         let id = level0.image.id.0 as u64;
-        if rot == 0 || session.turned.as_ref().is_some_and(|(i, r, _)| *i == id && *r == rot) || session.turn_job.is_some() {
+        if session.turned.as_ref().is_some_and(|(i, r, _)| *i == id && *r == rot) || session.turn_job.is_some() {
             return;
         }
         let image = level0.image.clone();
@@ -1661,6 +1720,9 @@ impl ImageViewer {
             let _ = this.update(cx, |this, cx| {
                 if let Some(s) = &mut this.session {
                     s.turn_job = None;
+                    if s.view.rot.rem_euclid(360) == 0 {
+                        return;
+                    }
                     if let Some(turned) = turned {
                         if let Some((_, _, old)) = s.turned.replace((id, rot, Arc::new(turned))) {
                             cx.defer(move |cx| cx.drop_image(old, None));
@@ -1684,7 +1746,12 @@ impl ImageViewer {
         if view.scale * scale <= level0_density * 1.05 || session.tween.is_some() {
             if view.scale * scale <= level0_density * 1.05 {
                 session.full = None;
-                session.detail = None;
+                session.detail_job = None;
+                session.detail_wanted = None;
+                if let Some(old) = session.detail.take() {
+                    let old = old.image;
+                    cx.defer(move |cx| cx.drop_image(old, None));
+                }
             }
             return;
         }

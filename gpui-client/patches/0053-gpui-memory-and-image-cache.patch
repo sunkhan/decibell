@@ -1,0 +1,179 @@
+diff --git a/crates/gpui/src/elements/image_cache.rs b/crates/gpui/src/elements/image_cache.rs
+index 3d9d4ce..3134f9a 100644
+--- a/crates/gpui/src/elements/image_cache.rs
++++ b/crates/gpui/src/elements/image_cache.rs
+@@ -1,7 +1,8 @@
+ use crate::{
+     AnyElement, AnyEntity, App, AppContext, Asset, AssetLogger, Bounds, Element, ElementId, Entity,
+-    GlobalElementId, ImageAssetLoader, ImageCacheError, InspectorElementId, LayoutId,
+-    ParentElement, Pixels, RenderImage, Resource, Style, StyleRefinement, Styled, Window, hash,
++    GlobalElementId, Image, ImageAssetLoader, ImageCacheError, InspectorElementId, LayoutId,
++    ParentElement, Pixels, RenderImage, Resource, Style, StyleRefinement, Styled, Window,
++    elements::img::ImageDecoder, hash,
+ };
+ 
+ use crate::asset_cache::CachedLoad;
+@@ -29,6 +30,12 @@ pub struct AnyImageCache {
+         window: &mut Window,
+         cx: &mut App,
+     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>>,
++    load_image_fn: fn(
++        image_cache: &AnyEntity,
++        image: &Arc<Image>,
++        window: &mut Window,
++        cx: &mut App,
++    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>>,
+ }
+ 
+ impl<I: ImageCache> From<Entity<I>> for AnyImageCache {
+@@ -36,6 +43,7 @@ impl<I: ImageCache> From<Entity<I>> for AnyImageCache {
+         Self {
+             image_cache: image_cache.into_any(),
+             load_fn: any_image_cache::load::<I>,
++            load_image_fn: any_image_cache::load_image::<I>,
+         }
+     }
+ }
+@@ -51,6 +59,16 @@ impl AnyImageCache {
+     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+         (self.load_fn)(&self.image_cache, resource, window, cx)
+     }
++
++    /// Load an in-memory [`Image`] through this cache.
++    pub fn load_image(
++        &self,
++        image: &Arc<Image>,
++        window: &mut Window,
++        cx: &mut App,
++    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
++        (self.load_image_fn)(&self.image_cache, image, window, cx)
++    }
+ }
+ 
+ mod any_image_cache {
+@@ -65,6 +83,18 @@ mod any_image_cache {
+         let image_cache = image_cache.clone().downcast::<I>().unwrap();
+         image_cache.update(cx, |image_cache, cx| image_cache.load(resource, window, cx))
+     }
++
++    pub(crate) fn load_image<I: 'static + ImageCache>(
++        image_cache: &AnyEntity,
++        image: &Arc<Image>,
++        window: &mut Window,
++        cx: &mut App,
++    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
++        let image_cache = image_cache.clone().downcast::<I>().unwrap();
++        image_cache.update(cx, |image_cache, cx| {
++            image_cache.load_image(image, window, cx)
++        })
++    }
+ }
+ 
+ /// An image cache element.
+@@ -173,6 +203,13 @@ impl ImageCacheItem {
+         Self(CachedLoad::new(future, cx))
+     }
+ 
++    /// Starts decoding an in-memory [`Image`] into a new cache entry owned by this cache
++    /// (rather than `App::loading_assets`).
++    pub fn from_image(image: &Arc<Image>, cx: &mut App) -> Self {
++        let future = AssetLogger::<ImageDecoder>::load(image.clone(), cx);
++        Self(CachedLoad::new(future, cx))
++    }
++
+     /// Returns the cached result without subscribing to completion notifications.
+     pub fn get(&self) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
+         self.0.get()
+@@ -195,6 +232,16 @@ pub trait ImageCache: 'static {
+         window: &mut Window,
+         cx: &mut App,
+     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>>;
++
++    /// Load an in-memory [`Image`] given to `ImageSource::Image`.
++    fn load_image(
++        &mut self,
++        image: &Arc<Image>,
++        window: &mut Window,
++        cx: &mut App,
++    ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
++        window.use_asset::<AssetLogger<ImageDecoder>>(image, cx)
++    }
+ }
+ 
+ /// An object that can create an ImageCache during the render phase.
+diff --git a/crates/gpui/src/elements/img.rs b/crates/gpui/src/elements/img.rs
+index 6cc5db8..31ded30 100644
+--- a/crates/gpui/src/elements/img.rs
++++ b/crates/gpui/src/elements/img.rs
+@@ -537,7 +537,13 @@ impl ImageSource {
+             }
+             ImageSource::Custom(loading_fn) => loading_fn(window, cx),
+             ImageSource::Render(data) => Some(Ok(data.to_owned())),
+-            ImageSource::Image(data) => window.use_asset::<AssetLogger<ImageDecoder>>(data, cx),
++            ImageSource::Image(data) => {
++                if let Some(cache) = cache {
++                    cache.load_image(data, window, cx)
++                } else {
++                    window.use_asset::<AssetLogger<ImageDecoder>>(data, cx)
++                }
++            }
+         }
+     }
+ 
+@@ -557,7 +563,13 @@ impl ImageSource {
+             }
+             ImageSource::Custom(loading_fn) => loading_fn(window, cx),
+             ImageSource::Render(data) => Some(Ok(data.to_owned())),
+-            ImageSource::Image(data) => window.get_asset::<AssetLogger<ImageDecoder>>(data, cx),
++            ImageSource::Image(data) => {
++                if let Some(cache) = cache {
++                    cache.load_image(data, window, cx)
++                } else {
++                    window.get_asset::<AssetLogger<ImageDecoder>>(data, cx)
++                }
++            }
+         }
+     }
+ 
+@@ -585,7 +597,7 @@ impl ImageSource {
+ }
+ 
+ #[derive(Clone)]
+-enum ImageDecoder {}
++pub(crate) enum ImageDecoder {}
+ 
+ impl Asset for ImageDecoder {
+     type Source = Arc<Image>;
+diff --git a/crates/gpui_linux/src/linux/dispatcher.rs b/crates/gpui_linux/src/linux/dispatcher.rs
+index d9db805..75ceec0 100644
+--- a/crates/gpui_linux/src/linux/dispatcher.rs
++++ b/crates/gpui_linux/src/linux/dispatcher.rs
+@@ -26,12 +26,13 @@ pub(crate) struct LinuxDispatcher {
+ }
+ 
+ const MIN_THREADS: usize = 2;
++const MAX_THREADS: usize = 4;
+ 
+ impl LinuxDispatcher {
+     pub fn new(main_sender: PriorityQueueCalloopSender<RunnableVariant>) -> Self {
+         let (background_sender, background_receiver) = PriorityQueueReceiver::new();
+-        let thread_count =
+-            std::thread::available_parallelism().map_or(MIN_THREADS, |i| i.get().max(MIN_THREADS));
++        let thread_count = std::thread::available_parallelism()
++            .map_or(MIN_THREADS, |i| i.get().clamp(MIN_THREADS, MAX_THREADS));
+ 
+         let mut background_threads = (0..thread_count)
+             .map(|i| {
+diff --git a/crates/gpui_linux/src/linux/platform.rs b/crates/gpui_linux/src/linux/platform.rs
+index 4826852..d874df3 100644
+--- a/crates/gpui_linux/src/linux/platform.rs
++++ b/crates/gpui_linux/src/linux/platform.rs
+@@ -132,7 +132,7 @@ impl LinuxCommon {
+ 
+         #[cfg(any(feature = "wayland", feature = "x11"))]
+         let text_system = Arc::new(
+-            crate::linux::CosmicTextSystem::new_with_deferred_system_fonts("IBM Plex Sans"),
++            crate::linux::CosmicTextSystem::new_with_deferred_system_fonts("Decibell Inter"),
+         );
+         #[cfg(not(any(feature = "wayland", feature = "x11")))]
+         let text_system = Arc::new(gpui::NoopTextSystem::new());

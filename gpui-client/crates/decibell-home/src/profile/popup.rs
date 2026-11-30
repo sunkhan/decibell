@@ -106,6 +106,12 @@ impl ProfilePopup {
         }
         let entity = cx.entity();
         crate::hooks::remember(&entity, cx);
+        cx.on_release(|this, cx| {
+            if let Some(old) = this.thumbnail.take() {
+                decibell_common::evict_cached_image(&old, cx);
+            }
+        })
+        .detach();
         this
     }
 
@@ -113,7 +119,9 @@ impl ProfilePopup {
         self.open = next;
         self.opened += 1;
         self.sending = false;
-        self.thumbnail = None;
+        if let Some(old) = self.thumbnail.take() {
+            decibell_common::evict_cached_image(&old, cx);
+        }
         self.thumbnail_task = None;
         self.polled = None;
         self.placeholder_name = SharedString::default();
@@ -179,7 +187,8 @@ impl ProfilePopup {
         let Some((server, channel)) = model.live.voice.streams.read(cx).of_user(open.uid).map(|s| (s.server, s.channel.clone())) else {
             self.thumbnail_task = None;
             self.polled = None;
-            if self.thumbnail.take().is_some() {
+            if let Some(old) = self.thumbnail.take() {
+                decibell_common::evict_cached_image(&old, cx);
                 cx.notify();
             }
             return;
@@ -188,7 +197,10 @@ impl ProfilePopup {
         if self.thumbnail_task.is_some() && self.polled == at {
             return;
         }
-        if self.polled.is_some() && self.thumbnail.take().is_some() {
+        if self.polled.is_some()
+            && let Some(old) = self.thumbnail.take()
+        {
+            decibell_common::evict_cached_image(&old, cx);
             cx.notify();
         }
         // The self-tests read where the poster is polled from.
@@ -203,7 +215,9 @@ impl ProfilePopup {
                 if let Ok(Some(jpeg)) = rx.await {
                     let image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Jpeg, jpeg));
                     if this.update(cx, |this, cx| {
-                        this.thumbnail = Some(image);
+                        if let Some(old) = this.thumbnail.replace(image) {
+                            decibell_common::evict_cached_image(&old, cx);
+                        }
                         cx.notify();
                     })
                     .is_err()
@@ -364,9 +378,17 @@ impl ProfilePopup {
                                 })
                                 // The renderer's `CodecBadge` sits right of a zero-size box at the
                                 // preview's top-left and is clipped away: it never shows (mirrored).
-                                .children(self.thumbnail.clone().map(|image| {
-                                    img(ImageSource::Image(image)).absolute().inset_0().size_full().object_fit(ObjectFit::Cover)
-                                }))
+                                .children({
+                                    let image_cache = self.thumbnail.as_ref().map(|_| decibell_common::shared_image_cache(cx));
+                                    self.thumbnail.clone().zip(image_cache).map(|(image, cache)| {
+                                        img(ImageSource::Image(image))
+                                            .image_cache(&cache)
+                                            .absolute()
+                                            .inset_0()
+                                            .size_full()
+                                            .object_fit(ObjectFit::Cover)
+                                    })
+                                })
                                 .when(can, |this| {
                                     // Over video: literal colours in every theme (the CodecBadge / scrim rule).
                                     this.child(

@@ -197,7 +197,15 @@ pub fn rate_buffer_bits(encoder_name: &str, bitrate_kbps: u32, fps: u32) -> i32 
 ///    here.)
 pub fn nvenc_linux_opts(encoder_name: &str, width: u32, height: u32, fps: u32) -> Vec<(&'static str, &'static str)> {
     let mut opts = vec![("preset", "p5"), ("rc", nvenc_rc(encoder_name))];
-    opts.extend(nvenc_sized_opts(width, height, fps));
+    let delay = nvenc_delay(width, height, fps);
+    opts.extend([
+        ("delay", delay),
+        ("multipass", nvenc_multipass(width, height, fps)),
+        // FFmpeg's default allocates 4+ pinned host BGRA surfaces + CUDA NV12 surfaces +
+        // bitstream buffers (~50–75 MiB extra at 1080p–1440p). `delay=0` (<= 1080p60) needs
+        // 2 surfaces; `delay=2` (> 1080p60) keeps one async frame in flight with 3 surfaces.
+        ("surfaces", if delay == "0" { "2" } else { "3" }),
+    ]);
     if encoder_name == "hevc_nvenc" {
         opts.extend([("tune", "ll"), ("slices", "1")]);
     } else {
@@ -512,6 +520,10 @@ mod tests {
             let linux = nvenc_linux_opts(name, 1920, 1080, 60);
             assert!(linux.contains(&("multipass", "fullres")), "{name}");
             assert!(linux.contains(&("delay", "0")), "{name}");
+            assert!(linux.contains(&("surfaces", "2")), "{name}");
+            let linux_1440p60 = nvenc_linux_opts(name, 2560, 1440, 60);
+            assert!(linux_1440p60.contains(&("delay", "2")), "{name} 1440p60");
+            assert!(linux_1440p60.contains(&("surfaces", "3")), "{name} 1440p60");
             for (k, v) in NVENC_STREAM.into_iter().chain([("rc", nvenc_rc(name))]) {
                 assert!(has(name, k, v), "{name} on Windows: {k}={v}");
                 assert!(linux.contains(&(k, v)), "{name} on Linux: {k}={v}");
@@ -538,8 +550,18 @@ mod tests {
     fn nvenc_option_names_are_spelled_as_ffmpeg_spells_them() {
         // An unknown name is silently ignored by avcodec_open2: these are
         // the spellings in libavcodec/nvenc_{h264,hevc,av1}.c.
-        const KNOWN: [&str; 9] =
-            ["preset", "tune", "rc", "b_ref_mode", "delay", "multipass", "forced-idr", "zerolatency", "slices"];
+        const KNOWN: [&str; 10] = [
+            "preset",
+            "tune",
+            "rc",
+            "b_ref_mode",
+            "delay",
+            "multipass",
+            "surfaces",
+            "forced-idr",
+            "zerolatency",
+            "slices",
+        ];
         for name in ["h264_nvenc", "hevc_nvenc", "av1_nvenc"] {
             for (k, _) in preset_for(name).opts.iter().chain(nvenc_linux_opts(name, 1280, 720, 30).iter()) {
                 assert!(KNOWN.contains(k), "{name}: {k}");

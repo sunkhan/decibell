@@ -33,7 +33,10 @@ use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1 as wlr_frame, zwlr_screencopy_manager_v1 as wlr_mgr,
 };
 
-use super::capture::{CaptureConfig, CaptureOutput, CaptureSource, CaptureSourceType, PixelFormat, RawFrame};
+use super::capture::{
+    CaptureConfig, CaptureOutput, CaptureSource, CaptureSourceType, PixelFormat, RawFrame,
+    RawFramePool,
+};
 
 const SOURCE_PREFIX: &str = "wlr:";
 
@@ -109,7 +112,7 @@ pub async fn start_capture(
         // the capture thread needs to know what size to allocate before it
         // can request the first frame.
         let (output, output_w, output_h) = resolve_output(&conn, &output_name)?;
-        let (tx, rx) = std::sync::mpsc::sync_channel::<RawFrame>(2);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RawFrame>(1);
 
         // Decide capture dimensions. wlr-screencopy gives us the source
         // resolution as-is — any downscale to target_width/height happens
@@ -509,6 +512,7 @@ fn capture_loop(
     // resolution change.
     let mut buffers: [Option<ShmBuffer>; 2] = [None, None];
     let mut next_buf_idx: usize = 0;
+    let frame_pool = RawFramePool::new(2);
 
     // The frame we have queued with the compositor but haven't fully
     // consumed yet. After Ready we read the buffer it filled, then queue
@@ -635,7 +639,7 @@ fn capture_loop(
         // ── Process current frame's bytes (in parallel with next readback)
         let process_start = Instant::now();
         let buffer = buffers[cur_idx].as_ref().unwrap();
-        let mut data = buffer.bytes().to_vec();
+        let mut data = frame_pool.copy_slice(buffer.bytes());
         if state.y_invert {
             let stride = buffer.spec.stride as usize;
             let height = buffer.spec.height as usize;

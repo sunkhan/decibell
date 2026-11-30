@@ -11,7 +11,9 @@ pub mod open;
 pub mod person;
 pub mod watch;
 
-pub use image_cache::{BoundedImageCache, DEFAULT_IMAGE_CACHE_CAPACITY, shared_image_cache};
+pub use image_cache::{
+    BoundedImageCache, DEFAULT_IMAGE_CACHE_BYTES, DEFAULT_IMAGE_CACHE_CAPACITY, evict_cached_image, shared_image_cache,
+};
 pub use open::{BoundsCell, open_profile_at, open_profile_beside, open_user_menu};
 pub use person::{
     AvatarDot, NicknameWatch, StatusMessageText, UNKNOWN_USER, UserAvatar, display_name, dot_presence, person_name_color,

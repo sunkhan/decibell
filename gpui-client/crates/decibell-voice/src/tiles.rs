@@ -392,13 +392,14 @@ impl Render for StreamTile {
             decibell_shell::probes::text(format!("stream-tile-label:{owner}"), &label);
         }
         let thumbnail = (!d.call).then(|| model.live.voice.thumbnails.read(cx).get(owner).map(|t| t.image.clone())).flatten();
+        let poster_shown = self.viewer.is_none() && thumbnail.is_some();
+        let image_cache = poster_shown.then(|| decibell_common::shared_image_cache(cx));
         let state = StreamStates::global(cx).read(cx).get(owner);
         let (has_picture, stalled) = (state.picture.is_some(), state.stalled);
         let theme = cx.theme();
         let height = crate::layout::tile_height(d.width);
         let radius = if d.mini { theme.radius_md } else { theme.radius_lg };
         let can_watch = d.blocked.is_none();
-        let poster_shown = self.viewer.is_none() && thumbnail.is_some();
 
         let content: AnyElement = match &self.viewer {
             Some(viewer) => div()
@@ -418,8 +419,9 @@ impl Render for StreamTile {
                 })
                 .when(has_picture && stalled, |this| this.child(div().absolute().inset_0().rounded(radius).overflow_hidden().child(crate::scrim::reconnecting(cx))))
                 .into_any_element(),
-            None => match thumbnail {
-                Some(image) => img(ImageSource::Image(image))
+            None => match thumbnail.zip(image_cache) {
+                Some((image, cache)) => img(ImageSource::Image(image))
+                    .image_cache(&cache)
                     .size_full()
                     .object_fit(ObjectFit::Cover)
                     .rounded(radius)

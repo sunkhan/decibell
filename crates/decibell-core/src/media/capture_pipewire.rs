@@ -14,8 +14,13 @@ use std::time::Instant;
 use std::os::fd::FromRawFd;
 use super::capture::{
     CaptureConfig, CaptureEnd, CaptureEndSlot, CaptureOutput, CaptureSource, CaptureSourceType,
-    CaptureStopper, DmaBufFrame, RawFrame,
+    CaptureStopper, DmaBufFrame, RawFrame, RawFramePool,
 };
+
+/// Pooled CPU capture buffers per PipeWire session: 1 held in the encoder's
+/// `last_frame` and 1 reusable buffer cycling through `sync_channel(1)` so
+/// steady-state 60 fps capture never calls `malloc`/`free`.
+const RAW_FRAME_POOL_BUFFERS: usize = 2;
 
 /// "Whatever layout the driver likes": the modifier a producer that cannot
 /// allocate LINEAR is offered as the alternative.
@@ -62,11 +67,10 @@ pub async fn start_capture(
         // Step 2: Start PipeWire capture on a dedicated thread
         // The D-Bus connection is moved into the thread to keep the portal
         // session alive for the duration of the capture.
-        // Queue depth 2: one frame in flight in the encoder, one ready to
-        // hand off, drop newer SHM frames if the encoder lags. At 1080p
-        // BGRA that's ~16MB cap; at 1440p ~22MB. The send is try_send so
-        // the capture thread never blocks on a slow consumer.
-        let (tx, rx) = std::sync::mpsc::sync_channel::<RawFrame>(2);
+        // Queue depth 1: one latest frame ready to hand off while the encoder
+        // finishes the previous one, dropping stale SHM frames if the encoder
+        // lags. The send is try_send so the capture thread never blocks.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RawFrame>(1);
         // gpu_tx is preserved for symmetry with the existing pipeline
         // wiring but stays empty on Linux now that we don't advertise
         // DMA-BUF — depth=1 is plenty for an unused channel.
@@ -419,6 +423,7 @@ struct CaptureData {
     format: spa::param::video::VideoInfoRaw,
     tx: SyncSender<RawFrame>,
     gpu_tx: SyncSender<DmaBufFrame>,
+    frame_pool: RawFramePool,
     target_width: u32,
     target_height: u32,
     frame_count: u64,
@@ -780,6 +785,12 @@ fn build_param_buffers(_width: u32, _height: u32, uses_dmabuf: bool) -> Vec<u8> 
     // compressed layouts, etc.), and specifying tight minimums silently blocks
     // the producer from enqueuing buffers it's already allocated. Leaving
     // them unspecified tells the producer "any stride/size is fine".
+    //
+    // Clamp BUFFERS_buffers to 2..=4 (default 3): `process()` copies pixels out
+    // into a recycled `RawFramePool` buffer immediately and returns the `MemFd`
+    // buffer to PipeWire before returning, so 3–4 slots are plenty for producer
+    // pipelining while capping 1440p `RssShmem` at 42–56 MiB instead of
+    // 112–450 MiB (the previous default 8 / max 32).
     let obj = Object {
         type_: pw::spa::utils::SpaTypes::ObjectParamBuffers.as_raw(),
         id: pw::spa::param::ParamType::Buffers.as_raw(),
@@ -789,7 +800,7 @@ fn build_param_buffers(_width: u32, _height: u32, uses_dmabuf: bool) -> Vec<u8> 
                 flags: PropertyFlags::empty(),
                 value: Value::Choice(ChoiceValue::Int(Choice::<i32>(
                     ChoiceFlags::empty(),
-                    ChoiceEnum::<i32>::Range { default: 8, min: 2, max: 32 },
+                    ChoiceEnum::<i32>::Range { default: 2, min: 2, max: 4 },
                 ))),
             },
             Property {
@@ -924,6 +935,7 @@ fn pipewire_capture_loop(
         format: Default::default(),
         tx,
         gpu_tx,
+        frame_pool: RawFramePool::new(RAW_FRAME_POOL_BUFFERS),
         target_width,
         target_height,
         frame_count: 0,
@@ -1241,7 +1253,7 @@ fn pipewire_capture_loop(
             };
 
             let frame = RawFrame {
-                data: raw_data.to_vec(),
+                data: data.frame_pool.copy_slice(raw_data),
                 width: src_w,
                 height: src_h,
                 stride,
@@ -1397,6 +1409,34 @@ mod tests {
             capture_end_for_state(&Paused, &Unconnected),
             Some(CaptureEnd::Failed(_))
         ));
+    }
+
+    #[test]
+    fn param_buffers_clamps_shm_pool_slots() {
+        use pw::spa::pod::{deserialize::PodDeserializer, ChoiceValue, Value};
+        use pw::spa::utils::ChoiceEnum;
+
+        for uses_dmabuf in [false, true] {
+            let bytes = build_param_buffers(2560, 1440, uses_dmabuf);
+            let (_, value) = PodDeserializer::deserialize_from::<Value>(&bytes)
+                .expect("deserialize ParamBuffers pod");
+            let Value::Object(obj) = value else {
+                panic!("expected Object pod");
+            };
+            let buffers_prop = obj
+                .properties
+                .iter()
+                .find(|p| p.key == pw::spa::sys::SPA_PARAM_BUFFERS_buffers)
+                .expect("SPA_PARAM_BUFFERS_buffers property present");
+            let Value::Choice(ChoiceValue::Int(choice)) = &buffers_prop.value else {
+                panic!("expected Int Choice for SPA_PARAM_BUFFERS_buffers");
+            };
+            assert!(
+                matches!(choice.1, ChoiceEnum::Range { default: 2, min: 2, max: 4 }),
+                "unexpected buffer range: {:?}",
+                choice.1
+            );
+        }
     }
 }
 

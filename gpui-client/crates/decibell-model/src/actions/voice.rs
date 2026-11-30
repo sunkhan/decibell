@@ -1030,8 +1030,21 @@ fn cap_values(caps: &[CodecCap]) -> Vec<api::streaming::CodecCapValue> {
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux"))]
-async fn probe_encoders() -> Result<Vec<EncoderCap>, UiError> {
-    let raw = core(api::streaming::probe_native_encoders()).await?;
+async fn probe_encoders(force: bool) -> Result<Vec<EncoderCap>, UiError> {
+    let raw = if force {
+        let res = core(api::streaming::probe_native_encoders()).await;
+        #[cfg(target_os = "linux")]
+        if crate::core::is_running() {
+            // SAFETY: `malloc_trim(0)` returns unused glibc heap pages allocated during live
+            // GPU encoder probing back to the OS.
+            unsafe {
+                libc::malloc_trim(0);
+            }
+        }
+        res?
+    } else {
+        core(api::streaming::cached_native_encoders()).await?
+    };
     Ok(raw
         .into_iter()
         .map(|c| EncoderCap {
@@ -1048,12 +1061,12 @@ async fn probe_encoders() -> Result<Vec<EncoderCap>, UiError> {
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "linux")))]
-async fn probe_encoders() -> Result<Vec<EncoderCap>, UiError> {
+async fn probe_encoders(_force: bool) -> Result<Vec<EncoderCap>, UiError> {
     Ok(Vec::new())
 }
 
-/// The re-probe after a cached boot (the cache used to live forever, so a GPU swap kept
-/// offering codecs that no longer opened): once, this long after the load.
+/// Retained for API compatibility; hardware encoders are fingerprinted in
+/// `<user_data>/encoder_probe.json` by `decibell-core` so no timed live re-probe runs during calls.
 pub const ENCODER_REPROBE_DELAY: Duration = Duration::from_secs(15);
 
 /// Ask the decoder probe (the video crate's: a real probe, off the UI thread, kept per GPU
@@ -1107,21 +1120,20 @@ pub fn ship_decode_caps(cx: &mut App) {
     );
 }
 
-/// The one loader of the codec capabilities: the decode probe's answer, the encoders (the
-/// `ui.json` cache, else the core's probe, off the UI thread), the encoders we can also
-/// decode shipped to the core with the decode caps, and Settings → Codecs' toggles.
+/// The one loader of the codec capabilities: the decode probe's answer, the encoders (from
+/// `decibell-core`'s fingerprinted `encoder_probe.json` cache when `!force`, else a fresh
+/// hardware probe, off the UI thread), the encoders we can also decode shipped to the core
+/// with the decode caps, and Settings → Codecs' toggles.
 /// `force`: Settings' "Refresh codec capabilities" (both probes run again).
 ///
-/// Never at start: the encoder probe opens encoder sessions. Whoever needs the caps first
-/// calls this (the first voice session, the Go Live dialog, Settings → Codecs); callers
-/// while a load runs share it, and a forced one asked for meanwhile runs after it.
+/// Never at start: the first-ever encoder probe opens encoder sessions. Whoever needs the
+/// caps first calls this (the first voice session, the Go Live dialog, Settings → Codecs);
+/// callers while a load runs share it, and a forced one asked for meanwhile runs after it.
 pub fn init_codec_caps(force: bool, cx: &mut App) {
     let Some(model) = model(cx) else { return };
     if !model.live.voice.codecs.update(cx, |c, cx| c.begin_load(force, cx)) {
         return;
     }
-    let cached: Option<Vec<EncoderCap>> =
-        (!force).then(|| model.layout.read(cx).extra(codecs::ENCODER_CAPS_KEY)).flatten().filter(|v: &Vec<EncoderCap>| !v.is_empty());
     model.layout.update(cx, |l, cx| {
         for key in codecs::STALE_CAPS_KEYS {
             l.set_extra::<()>(key, None, cx);
@@ -1129,19 +1141,15 @@ pub fn init_codec_caps(force: bool, cx: &mut App) {
     });
     cx.spawn(async move |cx| {
         refresh_decode_caps(&model, force, cx).await;
-        let was_cached = cached.is_some();
-        let encoders = match cached {
-            Some(caps) => caps,
-            None => match probe_encoders().await {
-                Ok(caps) => {
-                    cx.update(|cx| model.layout.update(cx, |l, cx| l.set_extra(codecs::ENCODER_CAPS_KEY, Some(&caps), cx)));
-                    caps
-                }
-                Err(e) => {
-                    log::error!("[encoderProbe/native] probe failed: {e}");
-                    Vec::new()
-                }
-            },
+        let encoders = match probe_encoders(force).await {
+            Ok(caps) => {
+                cx.update(|cx| model.layout.update(cx, |l, cx| l.set_extra(codecs::ENCODER_CAPS_KEY, Some(&caps), cx)));
+                caps
+            }
+            Err(e) => {
+                log::error!("[encoderProbe/native] probe failed: {e}");
+                Vec::new()
+            }
         };
         let toggles = core(api::streaming::get_codec_settings()).await;
         let (encode, again) = cx.update(|cx| {
@@ -1156,14 +1164,6 @@ pub fn init_codec_caps(force: bool, cx: &mut App) {
         let _ = core(api::streaming::set_encoder_caps(api::streaming::SetEncoderCapsArgs { encoder_caps: cap_values(&encode) })).await;
         if again {
             cx.update(|cx| init_codec_caps(true, cx));
-            return;
-        }
-        if was_cached {
-            // This session keeps the caps it loaded; the next one gets the fresh probe.
-            cx.background_executor().timer(ENCODER_REPROBE_DELAY).await;
-            if let Ok(fresh) = probe_encoders().await {
-                cx.update(|cx| model.layout.update(cx, |l, cx| l.set_extra(codecs::ENCODER_CAPS_KEY, Some(&fresh), cx)));
-            }
         }
     })
     .detach();

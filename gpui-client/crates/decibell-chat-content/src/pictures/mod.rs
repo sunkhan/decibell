@@ -41,17 +41,22 @@ pub use fetch::{Fetcher, Source};
 
 use anim::{FrameSource, Loops};
 
-/// Encoded files kept for re-decoding. Electron kept 128 MiB of encoded thumbnails alive
-/// (`imageRetention.ts`) because Blink re-decodes from them; here decoded pictures are kept
-/// separately, so the encoded copy only saves a refetch when a picture is drawn at a new size
-/// or comes back after its decode was evicted: 24 MiB holds a few hundred thumbnails.
-pub const ENCODED_BUDGET: usize = 24 << 20;
-/// Decoded pictures no list wants any more, kept for scrolling back and returning to a
-/// channel. Each costs its pixels twice (the CPU copy GPUI keeps to upload from, the atlas
-/// tile), so this is the lean part: about two screens of thumbnails at scale 1.
-pub const DECODED_BUDGET: usize = 24 << 20;
-/// Decodes running at once (GPUI's background executor runs other work too).
-const DECODES: usize = 4;
+/// Encoded files kept for re-decoding. Decoded pictures are kept separately, so the encoded
+/// copy only saves a refetch when a picture is drawn at a new size, an animation restarts on
+/// scroll-back, or a decode was evicted: 8 MiB holds ~100+ thumbnails, while individual files
+/// larger than [`MAX_ENCODED_ITEM_BYTES`] decode directly without displacing the cache.
+pub const ENCODED_BUDGET: usize = 8 * 1024 * 1024;
+/// Largest single encoded item retained in [`Encoded`] (4 MiB).
+pub const MAX_ENCODED_ITEM_BYTES: usize = 4 * 1024 * 1024;
+/// Unpinned decoded budget while at least one owner actively wants media (12 MiB).
+pub const DECODED_BUDGET_ACTIVE: usize = 12 * 1024 * 1024;
+/// Unpinned decoded budget when no owner wants any media, e.g. after leaving a channel (4 MiB).
+pub const DECODED_BUDGET_IDLE: usize = 4 * 1024 * 1024;
+/// Decoded pictures no list wants any more (active-tier alias preserved for callers).
+pub const DECODED_BUDGET: usize = DECODED_BUDGET_ACTIVE;
+/// Decodes running at once (GPUI's background executor runs other work too; capped at 2 to
+/// halve transient full-resolution RGBA decode spikes while scrolling attachment channels).
+const DECODES: usize = 2;
 /// An animation keeps every frame when they all fit in this; else it decodes as it plays.
 pub const ANIM_KEEP_BUDGET: usize = 8 << 20;
 /// ThumbHash bitmaps kept (`thumbhash.ts` `DECODED_MAX`).
@@ -183,6 +188,8 @@ pub struct Stats {
 
 struct Anim {
     source: Option<Box<FrameSource>>,
+    /// Frame 0 and its delay (its bytes are already counted in `entry.bytes` as `still.bytes`).
+    first: (Arc<RenderImage>, Duration),
     /// Every frame so far while they fit [`ANIM_KEEP_BUDGET`]; `complete` once a loop ended
     /// with all of them kept (then nothing decodes any more).
     kept: Vec<(Arc<RenderImage>, Duration)>,
@@ -199,6 +206,9 @@ struct Anim {
     loops_done: u32,
     loops: Loops,
     finished: bool,
+    /// True once off-screen or window-hidden released `source` and extra frames.
+    suspended: bool,
+    reopening: Option<(Option<CancellationToken>, Task<()>)>,
     timer: Option<Task<()>>,
     decoding: Option<Task<()>>,
     /// Painted since the last advance (else the window doesn't show it: stop).
@@ -211,13 +221,14 @@ pub struct Pictures {
     fetcher: Rc<dyn Fetcher>,
     entries: HashMap<PicKey, Entry>,
     encoded: Encoded,
+    local_oversized: HashMap<Source, Bytes>,
     wants: HashMap<Owner, Vec<Want>>,
     /// Derived from `wants`: how many owners want each key, and the visible ones.
     pinned: HashMap<PicKey, u32>,
     visible: HashSet<PicKey>,
     jobs: HashMap<Source, Job>,
     running: HashMap<SharedString, usize>,
-    decode_queue: VecDeque<PicKey>,
+    decode_queue: VecDeque<(PicKey, Option<Bytes>)>,
     decoding: HashMap<PicKey, Task<()>>,
     anims: HashMap<PicKey, Anim>,
     clock: u64,
@@ -258,6 +269,7 @@ impl Pictures {
             fetcher,
             entries: HashMap::new(),
             encoded: Encoded::default(),
+            local_oversized: HashMap::new(),
             wants: HashMap::new(),
             pinned: HashMap::new(),
             visible: HashSet::new(),
@@ -316,10 +328,19 @@ impl Pictures {
         self.request(key, view, cx);
     }
 
-    /// Hands over bytes the app holds (see [`Source::Local`]): kept in the encoded LRU like a
-    /// fetched file. Cheap to repeat.
+    /// Hands over bytes the app holds (see [`Source::Local`]): kept in the encoded LRU when
+    /// within [`MAX_ENCODED_ITEM_BYTES`], or staged once for its pending decode. Cheap to repeat.
     pub fn provide(&mut self, source: Source, bytes: Bytes) {
-        if self.encoded.map.contains_key(&source) {
+        if self.encoded.map.contains_key(&source) || self.local_oversized.contains_key(&source) {
+            return;
+        }
+        if matches!(source, Source::Local(_)) && bytes.len() > MAX_ENCODED_ITEM_BYTES {
+            if self.local_oversized.len() >= 4
+                && let Some(oldest) = self.local_oversized.keys().next().cloned()
+            {
+                self.local_oversized.remove(&oldest);
+            }
+            self.local_oversized.insert(source, bytes);
             return;
         }
         self.encoded.insert(source, bytes);
@@ -328,6 +349,16 @@ impl Pictures {
     /// Decoded bytes held now (CPU copies), and encoded bytes.
     pub fn bytes(&self) -> (usize, usize) {
         (self.decoded_bytes, self.encoded.total)
+    }
+
+    /// Current unpinned decoded budget: [`DECODED_BUDGET_ACTIVE`] while any owner wants media,
+    /// [`DECODED_BUDGET_IDLE`] when all wanted sets are empty.
+    pub fn decoded_budget(&self) -> usize {
+        if self.wants.values().any(|keys| !keys.is_empty()) {
+            DECODED_BUDGET_ACTIVE
+        } else {
+            DECODED_BUDGET_IDLE
+        }
     }
 
     /// The keys some owner wants on screen now.
@@ -346,7 +377,7 @@ impl Pictures {
         self.visible.iter().filter_map(|k| self.entries.get(k)).filter(|e| matches!(e.state, State::Ready(_))).fold((0, 0), |(b, n), e| (b + e.bytes, n + 1))
     }
 
-    /// Decoded bytes of pictures no owner wants (what [`DECODED_BUDGET`] bounds).
+    /// Decoded bytes of pictures no owner wants (what [`Self::decoded_budget`] bounds).
     pub fn unpinned_bytes(&self) -> usize {
         self.entries.iter().filter(|(k, e)| !self.pinned.contains_key(*k) && e.waiters.is_empty()).map(|(_, e)| e.bytes).sum()
     }
@@ -376,9 +407,13 @@ impl Pictures {
     /// starting anything yet.
     fn enter(&mut self, key: &PicKey, view: Option<EntityId>) {
         self.clock += 1;
+        let already_wanted = view.is_some_and(|v| {
+            self.wants.iter().any(|((entity, _), list)| *entity == v && list.iter().any(|w| &w.key == key))
+        });
+        let waiter = if already_wanted { None } else { view };
         if let Some(entry) = self.entries.get_mut(key) {
             entry.used = self.clock;
-            if let (State::Waiting, Some(view)) = (&entry.state, view)
+            if let (State::Waiting, Some(view)) = (&entry.state, waiter)
                 && !entry.waiters.contains(&view)
             {
                 entry.waiters.push(view);
@@ -388,16 +423,15 @@ impl Pictures {
         log::debug!("[pictures] wanted {:?} at {}×{} device px", key.source, key.w, key.h);
         self.entries.insert(
             key.clone(),
-            Entry { state: State::Waiting, bytes: 0, used: self.clock, waiters: view.into_iter().collect(), started: Instant::now() },
+            Entry { state: State::Waiting, bytes: 0, used: self.clock, waiters: waiter.into_iter().collect(), started: Instant::now() },
         );
         self.queue(key);
     }
 
     /// Replaces what `owner` wants (an empty list: nothing any more).
     pub fn set_wants(&mut self, owner: Owner, wants: Vec<Want>, cx: &mut Context<Self>) {
-        if wants.is_empty() {
-            self.wants.remove(&owner);
-        } else {
+        let old_wants = self.wants.remove(&owner).unwrap_or_default();
+        if !wants.is_empty() {
             self.wants.insert(owner, wants.clone());
         }
         self.pinned.clear();
@@ -407,6 +441,30 @@ impl Pictures {
                 *self.pinned.entry(want.key.clone()).or_default() += 1;
                 if want.visible {
                     self.visible.insert(want.key.clone());
+                }
+            }
+        }
+        // Clear stale `entry.waiters` added by `Tile::paint` (`request(key, Some(view), cx)`)
+        // for keys no longer wanted by any slot of `owner.0`, or all entries when `owner.0`
+        // leaves completely.
+        {
+            let still_wanted_by_entity: HashSet<&PicKey> = self
+                .wants
+                .iter()
+                .filter(|((entity, _), _)| *entity == owner.0)
+                .flat_map(|(_, list)| list.iter().map(|w| &w.key))
+                .collect();
+            if wants.is_empty() && still_wanted_by_entity.is_empty() {
+                for entry in self.entries.values_mut() {
+                    entry.waiters.retain(|w| *w != owner.0);
+                }
+            } else {
+                for old in &old_wants {
+                    if !still_wanted_by_entity.contains(&old.key)
+                        && let Some(entry) = self.entries.get_mut(&old.key)
+                    {
+                        entry.waiters.retain(|w| *w != owner.0);
+                    }
                 }
             }
         }
@@ -444,7 +502,7 @@ impl Pictures {
             self.decoding.remove(key);
             self.stats.cancelled += 1;
         }
-        self.decode_queue.retain(|key| !gone.contains(key));
+        self.decode_queue.retain(|(key, _)| !gone.contains(key));
         let live: HashSet<&Source> = self.entries.iter().filter(|(_, e)| matches!(e.state, State::Waiting)).map(|(k, _)| &k.source).collect();
         let dead: Vec<Source> = self.jobs.keys().filter(|source| !live.contains(source)).cloned().collect();
         for source in dead {
@@ -459,16 +517,31 @@ impl Pictures {
         }
     }
 
+    fn push_decode(&mut self, key: PicKey, bytes: Option<Bytes>) {
+        if let Some(existing) = self.decode_queue.iter_mut().find(|(k, _)| *k == key) {
+            if existing.1.is_none() {
+                existing.1 = bytes;
+            }
+            return;
+        }
+        if self.decoding.contains_key(&key) {
+            return;
+        }
+        if self.visible.contains(&key) {
+            self.decode_queue.push_front((key, bytes));
+        } else {
+            self.decode_queue.push_back((key, bytes));
+        }
+    }
+
     /// A waiting key: decode from the encoded copy, or fetch (started by the next [`Self::pump`]).
     fn queue(&mut self, key: &PicKey) {
-        if self.encoded.get(&key.source).is_some() {
-            if !self.decode_queue.contains(key) && !self.decoding.contains_key(key) {
-                if self.visible.contains(key) {
-                    self.decode_queue.push_front(key.clone());
-                } else {
-                    self.decode_queue.push_back(key.clone());
-                }
-            }
+        if let Some(bytes) = self.local_oversized.remove(&key.source) {
+            self.push_decode(key.clone(), Some(bytes));
+            return;
+        }
+        if let Some(bytes) = self.encoded.get(&key.source) {
+            self.push_decode(key.clone(), Some(bytes));
             return;
         }
         if !self.jobs.contains_key(&key.source) {
@@ -483,11 +556,11 @@ impl Pictures {
     /// a decode whose file was evicted meanwhile queues a fetch).
     fn pump(&mut self, cx: &mut Context<Self>) {
         while self.decoding.len() < DECODES {
-            let Some(key) = self.decode_queue.pop_front() else { break };
+            let Some((key, queued_bytes)) = self.decode_queue.pop_front() else { break };
             if !self.wanted(&key) {
                 continue;
             }
-            let Some(bytes) = self.encoded.get(&key.source) else {
+            let Some(bytes) = queued_bytes.or_else(|| self.encoded.get(&key.source)) else {
                 // Evicted meanwhile: fetch again.
                 self.queue(&key);
                 continue;
@@ -558,16 +631,9 @@ impl Pictures {
             Ok(bytes) => {
                 self.stats.fetched += 1;
                 self.stats.fetched_bytes += bytes.len() as u64;
-                self.encoded.insert(source, bytes);
+                self.encoded.insert(source, bytes.clone());
                 for key in waiting {
-                    if !self.decode_queue.contains(&key) && !self.decoding.contains_key(&key) {
-                        // Visible first.
-                        if self.visible.contains(&key) {
-                            self.decode_queue.push_front(key);
-                        } else {
-                            self.decode_queue.push_back(key);
-                        }
-                    }
+                    self.push_decode(key, Some(bytes.clone()));
                 }
             }
             Err(error) => {
@@ -646,13 +712,14 @@ impl Pictures {
 
     /// Unwanted decoded pictures beyond the budget go, least recently wanted first.
     fn evict(&mut self, cx: &mut Context<Self>) {
+        let budget = self.decoded_budget();
         let unpinned: usize = self
             .entries
             .iter()
             .filter(|(key, entry)| !self.pinned.contains_key(*key) && entry.waiters.is_empty() && matches!(entry.state, State::Ready(_)))
             .map(|(_, entry)| entry.bytes)
             .sum();
-        if unpinned <= DECODED_BUDGET {
+        if unpinned <= budget {
             return;
         }
         let mut candidates: Vec<(u64, PicKey)> = self
@@ -662,7 +729,7 @@ impl Pictures {
             .map(|(key, entry)| (entry.used, key.clone()))
             .collect();
         candidates.sort_by_key(|(used, _)| *used);
-        let mut over = unpinned - DECODED_BUDGET;
+        let mut over = unpinned - budget;
         for (_, key) in candidates {
             if over == 0 {
                 break;
@@ -677,14 +744,29 @@ impl Pictures {
     fn release(&mut self, key: PicKey, entry: Entry, cx: &mut App) {
         self.decoded_bytes = self.decoded_bytes.saturating_sub(entry.bytes);
         self.stats.evicted += 1;
-        let mut images = Vec::new();
+        let mut images: Vec<Arc<RenderImage>> = Vec::new();
+        let mut push_unique = |img: Arc<RenderImage>| {
+            if !images.iter().any(|existing| existing.id == img.id) {
+                images.push(img);
+            }
+        };
         if let State::Ready(picture) = entry.state {
-            self.painted_ids.remove(&picture.image.id);
-            images.push(picture.image);
+            push_unique(picture.image);
         }
-        if let Some(anim) = self.anims.remove(&key) {
-            images.extend(anim.kept.into_iter().map(|(image, _)| image));
-            images.extend(anim.next.map(|(image, _)| image));
+        if let Some(mut anim) = self.anims.remove(&key) {
+            if let Some((Some(cancel), _)) = anim.reopening.take() {
+                cancel.cancel();
+            }
+            push_unique(anim.first.0);
+            for (image, _) in anim.kept {
+                push_unique(image);
+            }
+            if let Some((image, _)) = anim.next {
+                push_unique(image);
+            }
+        }
+        for image in &images {
+            self.painted_ids.remove(&image.id);
         }
         drop_images(images, cx);
     }
@@ -704,6 +786,7 @@ impl Pictures {
         self.decode_queue.clear();
         self.decoding.clear();
         self.encoded = Encoded::default();
+        self.local_oversized.clear();
         self.wants.clear();
         self.pinned.clear();
         self.visible.clear();
@@ -803,13 +886,24 @@ impl Pictures {
     }
 
     /// Starts or stops `key`'s timer: it runs only while a list shows the picture and the
-    /// window is visible.
+    /// window is visible. When off-screen or hidden, all extra animation frames and the
+    /// full-canvas [`FrameSource`] are released, leaving only frame 0 in `self.entries`.
     fn update_animations_for(&mut self, key: &PicKey, cx: &mut Context<Self>) {
         let should = self.visible.contains(key) && !self.window_hidden;
+        if !should {
+            self.suspend_anim(key, cx);
+            return;
+        }
         let Some(anim) = self.anims.get_mut(key) else { return };
-        if !should || anim.finished {
+        if anim.finished {
             anim.timer = None;
             anim.due = false;
+            return;
+        }
+        if anim.suspended {
+            if anim.reopening.is_none() {
+                self.reopen_anim(key, cx);
+            }
             return;
         }
         if anim.timer.is_some() || anim.due {
@@ -818,6 +912,151 @@ impl Pictures {
         anim.painted = true;
         self.arm(key, cx);
         self.prefetch_frame(key, cx);
+    }
+
+    fn suspend_anim(&mut self, key: &PicKey, cx: &mut Context<Self>) {
+        let Some(anim) = self.anims.get_mut(key) else { return };
+        anim.timer = None;
+        anim.due = false;
+        anim.painted = false;
+        anim.decoding = None;
+        if let Some((Some(cancel), _)) = anim.reopening.take() {
+            cancel.cancel();
+        }
+        anim.source = None;
+        let first_image = anim.first.0.clone();
+        let first_id = first_image.id;
+        let mut gone: Vec<Arc<RenderImage>> = Vec::new();
+        let push_gone = |img: Arc<RenderImage>, gone: &mut Vec<Arc<RenderImage>>| {
+            if img.id != first_id && !gone.iter().any(|g| g.id == img.id) {
+                gone.push(img);
+            }
+        };
+        if let Some((img, _)) = anim.next.take() {
+            push_gone(img, &mut gone);
+        }
+        for (img, _) in anim.kept.drain(..) {
+            push_gone(img, &mut gone);
+        }
+        let freed_bytes = std::mem::take(&mut anim.kept_bytes);
+        anim.keeping = true;
+        anim.complete = false;
+        anim.current = 0;
+        anim.current_delay = anim.first.1;
+        anim.loops_done = 0;
+        anim.finished = false;
+        anim.suspended = true;
+
+        if freed_bytes > 0 {
+            self.decoded_bytes = self.decoded_bytes.saturating_sub(freed_bytes);
+        }
+        if let Some(entry) = self.entries.get_mut(key) {
+            if freed_bytes > 0 {
+                entry.bytes = entry.bytes.saturating_sub(freed_bytes);
+            }
+            if let State::Ready(picture) = &mut entry.state {
+                let previous = std::mem::replace(&mut picture.image, first_image);
+                push_gone(previous, &mut gone);
+            }
+        }
+        for img in &gone {
+            self.painted_ids.remove(&img.id);
+        }
+        if !gone.is_empty() {
+            drop_images(gone, cx);
+        }
+    }
+
+    fn reopen_anim(&mut self, key: &PicKey, cx: &mut Context<Self>) {
+        let cached = self.encoded.get(&key.source);
+        if self.sync {
+            let bytes = cached.or_else(|| self.fetcher.fetch_sync(&key.source).and_then(Result::ok));
+            if let Some(bytes) = bytes
+                && let Ok(Some(mut source)) = FrameSource::open(bytes)
+                && source.next_frame().is_ok()
+            {
+                self.anim_reopened(key, Ok(Box::new(source)), cx);
+            }
+            return;
+        }
+        if let Some(bytes) = cached {
+            let open = cx.background_spawn(async move {
+                let mut source = FrameSource::open(bytes)?.ok_or_else(|| String::from("not an animation"))?;
+                source.next_frame()?;
+                Ok::<Box<FrameSource>, String>(Box::new(source))
+            });
+            let key_clone = key.clone();
+            let task = cx.spawn(async move |this, cx| {
+                let opened = open.await;
+                let _ = this.update(cx, |this, cx| this.anim_reopened(&key_clone, opened, cx));
+            });
+            if let Some(anim) = self.anims.get_mut(key) {
+                anim.reopening = Some((None, task));
+            }
+            return;
+        }
+        let cancel = CancellationToken::new();
+        let fetch = self.fetcher.fetch(&key.source, cancel.clone(), cx);
+        let source_key = key.source.clone();
+        let key_clone = key.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let bytes = match fetch.await {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    let _ = this.update(cx, |this, _| {
+                        if let Some(anim) = this.anims.get_mut(&key_clone) {
+                            anim.reopening = None;
+                        }
+                    });
+                    return;
+                }
+            };
+            let _ = this.update(cx, |this, _| {
+                this.stats.fetched += 1;
+                this.stats.fetched_bytes += bytes.len() as u64;
+                this.encoded.insert(source_key, bytes.clone());
+            });
+            let opened = cx
+                .background_spawn(async move {
+                    let mut source = FrameSource::open(bytes)?.ok_or_else(|| String::from("not an animation"))?;
+                    source.next_frame()?;
+                    Ok::<Box<FrameSource>, String>(Box::new(source))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| this.anim_reopened(&key_clone, opened, cx));
+        });
+        if let Some(anim) = self.anims.get_mut(key) {
+            anim.reopening = Some((Some(cancel), task));
+        }
+    }
+
+    fn anim_reopened(&mut self, key: &PicKey, opened: Result<Box<FrameSource>, String>, cx: &mut Context<Self>) {
+        let should = self.visible.contains(key) && !self.window_hidden;
+        let Some(anim) = self.anims.get_mut(key) else { return };
+        anim.reopening = None;
+        if !should {
+            return;
+        }
+        match opened {
+            Ok(source) => {
+                anim.source = Some(source);
+                anim.kept.clear();
+                anim.kept.push(anim.first.clone());
+                anim.kept_bytes = 0;
+                anim.keeping = true;
+                anim.complete = false;
+                anim.current = 0;
+                anim.current_delay = anim.first.1;
+                anim.suspended = false;
+                anim.painted = true;
+                self.arm(key, cx);
+                self.prefetch_frame(key, cx);
+                self.stats.playing = self.playing();
+            }
+            Err(_) => {
+                anim.finished = true;
+            }
+        }
     }
 
     fn arm(&mut self, key: &PicKey, cx: &mut Context<Self>) {
@@ -864,6 +1103,7 @@ impl Pictures {
         {
             anim.finished = true;
             anim.due = false;
+            anim.source = None;
             return;
         }
         let Some((image, delay)) = next else {
@@ -874,13 +1114,18 @@ impl Pictures {
         anim.due = false;
         anim.painted = false;
         anim.current_delay = delay;
+        let first_id = anim.first.0.id;
+        let keeps_previous = anim.keeping || anim.complete;
         let previous = self.entries.get_mut(key).and_then(|entry| match &mut entry.state {
             State::Ready(picture) => Some(std::mem::replace(&mut picture.image, image.clone())),
             _ => None,
         });
-        // A streamed frame leaves the atlas once the next one shows; kept frames stay.
-        let keeps_previous = anim.keeping || anim.complete;
-        if let (Some(previous), false) = (previous, keeps_previous) {
+        // A streamed frame leaves the atlas once the next one shows; kept frames and frame 0 stay.
+        if let (Some(previous), false) = (previous, keeps_previous)
+            && previous.id != first_id
+            && previous.id != image.id
+        {
+            self.painted_ids.remove(&previous.id);
             cx.defer(move |cx| drop_images(vec![previous], cx));
         }
         self.stats.frames += 1;
@@ -893,7 +1138,7 @@ impl Pictures {
     /// or one is already on its way).
     fn prefetch_frame(&mut self, key: &PicKey, cx: &mut Context<Self>) {
         let Some(anim) = self.anims.get_mut(key) else { return };
-        if anim.complete || anim.next.is_some() || anim.decoding.is_some() || anim.finished {
+        if anim.complete || anim.suspended || anim.next.is_some() || anim.decoding.is_some() || anim.finished {
             return;
         }
         let Some(mut source) = anim.source.take() else { return };
@@ -932,8 +1177,12 @@ impl Pictures {
         looped: bool,
         cx: &mut Context<Self>,
     ) {
+        let should = self.visible.contains(key) && !self.window_hidden;
         let Some(anim) = self.anims.get_mut(key) else { return };
         anim.decoding = None;
+        if !should || anim.suspended {
+            return;
+        }
         anim.source = Some(source);
         self.stats.anim_decoded += 1;
         let (image, delay, bytes) = match frame {
@@ -942,6 +1191,7 @@ impl Pictures {
             _ => {
                 anim.finished = true;
                 anim.timer = None;
+                anim.source = None;
                 return;
             }
         };
@@ -952,7 +1202,7 @@ impl Pictures {
                 // The whole loop fitted: play it from memory from now on.
                 anim.complete = true;
                 anim.source = None;
-                anim.current = anim.kept.len() - 1;
+                anim.current = anim.kept.len().saturating_sub(1);
                 // The frame just decoded is frame 0 again, which is kept already.
                 cx.defer(move |cx| drop_images(vec![image], cx));
                 self.advance(key, cx);
@@ -966,18 +1216,26 @@ impl Pictures {
             } else {
                 // Too long to keep: from now on frames are decoded as they play.
                 anim.keeping = false;
-                let current = self.entries.get(key).and_then(|entry| match &entry.state {
-                    State::Ready(picture) => Some(picture.image.clone()),
+                let first_id = anim.first.0.id;
+                let current_id = self.entries.get(key).and_then(|entry| match &entry.state {
+                    State::Ready(picture) => Some(picture.image.id),
                     _ => None,
                 });
-                let gone: Vec<Arc<RenderImage>> =
-                    anim.kept.drain(..).map(|(image, _)| image).filter(|image| Some(image.id) != current.as_ref().map(|c| c.id)).collect();
+                let mut gone: Vec<Arc<RenderImage>> = Vec::new();
+                for (img, _) in anim.kept.drain(..) {
+                    if img.id != first_id && Some(img.id) != current_id && !gone.iter().any(|g| g.id == img.id) {
+                        self.painted_ids.remove(&img.id);
+                        gone.push(img);
+                    }
+                }
                 self.decoded_bytes = self.decoded_bytes.saturating_sub(anim.kept_bytes);
                 if let Some(entry) = self.entries.get_mut(key) {
                     entry.bytes = entry.bytes.saturating_sub(anim.kept_bytes);
                 }
                 anim.kept_bytes = 0;
-                cx.defer(move |cx| drop_images(gone, cx));
+                if !gone.is_empty() {
+                    cx.defer(move |cx| drop_images(gone, cx));
+                }
             }
         }
         if let Some(anim) = self.anims.get_mut(key) {
@@ -996,9 +1254,11 @@ impl Pictures {
 impl Anim {
     fn new(source: Box<FrameSource>, first: Picture, first_delay: Duration) -> Anim {
         let loops = source.loops;
+        let first_pair = (first.image.clone(), first_delay);
         Anim {
             source: Some(source),
-            kept: vec![(first.image.clone(), first_delay)],
+            first: first_pair.clone(),
+            kept: vec![first_pair],
             kept_bytes: 0,
             keeping: true,
             complete: false,
@@ -1009,6 +1269,8 @@ impl Anim {
             loops_done: 0,
             loops,
             finished: false,
+            suspended: false,
+            reopening: None,
             timer: None,
             decoding: None,
             painted: false,
@@ -1045,13 +1307,17 @@ pub fn data_url_key(data: &str, w: f32, h: f32, scale: f32, cx: &mut App) -> Opt
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     data.hash(&mut hasher);
     let source = Source::Local(hasher.finish());
-    let needs = !pictures.read(cx).encoded.map.contains_key(&source);
+    let key = PicKey::new(source.clone(), Spec { width: w, height: h, scale, fit: Fit::Cover, upscale: true });
+    let needs = {
+        let p = pictures.read(cx);
+        !p.entries.contains_key(&key) && !p.encoded.map.contains_key(&source) && !p.local_oversized.contains_key(&source)
+    };
     if needs {
         let payload = data.split_once(',').map(|(_, p)| p)?;
         let bytes = base64::engine::general_purpose::STANDARD.decode(payload).ok()?;
-        pictures.update(cx, |p, _| p.provide(source.clone(), Bytes::from(bytes)));
+        pictures.update(cx, |p, _| p.provide(source, Bytes::from(bytes)));
     }
-    Some(PicKey::new(source, Spec { width: w, height: h, scale, fit: Fit::Cover, upscale: true }))
+    Some(key)
 }
 
 fn decode_any(bytes: Bytes, spec: Spec) -> Result<Decoded, String> {
@@ -1061,18 +1327,16 @@ fn decode_any(bytes: Bytes, spec: Spec) -> Result<Decoded, String> {
         let (first, delay) = source.next_frame()?.ok_or("an animation without frames")?;
         let placement = decode::place(spec, source.size);
         let fitted = decode::fit_pixels(&first, &placement);
+        drop(first);
         let still = decode::Still {
             bytes: ((fitted.width() + 2) * (fitted.height() + 2) * 4) as usize,
             image: decode::render_image(&fitted),
             placement,
             natural: source.size,
         };
-        // One frame: a still after all.
-        let animated = {
-            let mut probe = FrameSource::open(bytes)?.ok_or("not an animation")?;
-            probe.next_frame()?;
-            probe.next_frame()?.is_some()
-        };
+        drop(fitted);
+        // One frame: a still after all (peeked on the single open decoder).
+        let animated = source.has_second_frame()?;
         return Ok(Decoded { still, anim: animated.then(|| Box::new(source)), first_delay: delay });
     }
     Ok(Decoded { still: decode::decode_still(&bytes, spec)?, anim: None, first_delay: Duration::ZERO })
@@ -1103,12 +1367,14 @@ impl Encoded {
             self.order.remove(&tick);
             self.total -= old.len();
         }
+        if bytes.len() > MAX_ENCODED_ITEM_BYTES {
+            return;
+        }
         self.tick += 1;
         self.total += bytes.len();
         self.order.insert(self.tick, source.clone());
         self.map.insert(source, (bytes, self.tick));
-        // The newest always stays (a GIF bigger than the budget plays from it).
-        while self.total > ENCODED_BUDGET && self.map.len() > 1 {
+        while self.total > ENCODED_BUDGET {
             let Some((_, oldest)) = self.order.pop_first() else { break };
             if let Some((bytes, _)) = self.map.remove(&oldest) {
                 self.total -= bytes.len();

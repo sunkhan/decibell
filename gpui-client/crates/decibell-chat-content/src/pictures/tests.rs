@@ -12,7 +12,6 @@ use super::*;
 struct Fake {
     files: RefCell<HashMap<Source, Bytes>>,
     asked: RefCell<Vec<Source>>,
-    cancelled: RefCell<Vec<Source>>,
     hold: RefCell<bool>,
     held: RefCell<Vec<(Source, futures::channel::oneshot::Sender<Result<Bytes, SharedString>>, CancellationToken)>>,
 }
@@ -121,7 +120,7 @@ fn at_most_six_fetches_per_community_visible_first(cx: &mut TestAppContext) {
 #[gpui::test]
 fn unwanted_pictures_are_evicted_past_the_budget(cx: &mut TestAppContext) {
     let (fake, pictures) = setup(cx);
-    // Each decode is 1002 × 502 × 4 ≈ 2 MB: thirteen go past the 24 MiB budget.
+    // Each decode is 1002 × 502 × 4 ≈ 2 MB: past both the 12 MiB active and 4 MiB idle budgets.
     for id in 1..=20 {
         fake.files.borrow_mut().insert(attachment(id), png(1000, 500, [id as u8, 0, 0, 255]));
     }
@@ -132,6 +131,7 @@ fn unwanted_pictures_are_evicted_past_the_budget(cx: &mut TestAppContext) {
     }
     pictures.update(cx, |p, cx| p.set_wants(list, Vec::new(), cx));
     let (decoded, _) = pictures.read_with(cx, |p, _| p.bytes());
+    assert!(decoded <= DECODED_BUDGET_IDLE, "{decoded}");
     assert!(decoded <= DECODED_BUDGET, "{decoded}");
     // The most recently wanted stays; the oldest went.
     assert!(matches!(pictures.read_with(cx, |p, _| p.look(&key(20, 1000.))), Look::Ready(_)));
@@ -217,4 +217,212 @@ fn placeholders_decode_once_and_carry_a_border(cx: &mut TestAppContext) {
     assert_eq!(image.id, again.id);
     assert!(cx.update(|cx| pictures.update(cx, |p, cx| p.placeholder("", cx))).is_none());
     assert!(cx.update(|cx| pictures.update(cx, |p, cx| p.placeholder("!!", cx))).is_none());
+}
+
+fn padded_bytes(base: Bytes, target_len: usize) -> Bytes {
+    let mut buf = base.to_vec();
+    if buf.len() < target_len {
+        buf.resize(target_len, 0);
+    }
+    Bytes::from(buf)
+}
+
+#[gpui::test]
+fn single_frame_vs_multi_frame_gif_peek(cx: &mut TestAppContext) {
+    let (fake, pictures) = setup(cx);
+    let s1 = Source::Attachment { server: "1".into(), id: 101, thumb: 0 };
+    let s2 = Source::Attachment { server: "1".into(), id: 102, thumb: 0 };
+    fake.files.borrow_mut().insert(s1.clone(), gif(1));
+    fake.files.borrow_mut().insert(s2.clone(), gif(3));
+    let list = owner(cx);
+    let k1 = PicKey::new(s1, Spec { width: 80., height: 40., scale: 1., fit: Fit::Contain, upscale: true });
+    let k2 = PicKey::new(s2, Spec { width: 80., height: 40., scale: 1., fit: Fit::Contain, upscale: true });
+    pictures.update(cx, |p, cx| {
+        p.set_wants(list, vec![Want { key: k1.clone(), visible: true }, Want { key: k2.clone(), visible: true }], cx)
+    });
+    cx.run_until_parked();
+    pictures.read_with(cx, |p, _| {
+        assert!(matches!(p.look(&k1), Look::Ready(_)));
+        assert!(matches!(p.look(&k2), Look::Ready(_)));
+        assert!(!p.anims.contains_key(&k1), "1-frame GIF is treated as a still");
+        assert!(p.anims.contains_key(&k2), "multi-frame GIF creates an Anim");
+    });
+}
+
+#[gpui::test]
+fn off_screen_gif_releases_source_and_kept_frames_and_restarts(cx: &mut TestAppContext) {
+    let (fake, pictures) = setup(cx);
+    let source = Source::Attachment { server: "1".into(), id: 201, thumb: 0 };
+    fake.files.borrow_mut().insert(source.clone(), gif(4));
+    let list = owner(cx);
+    let k = PicKey::new(source, Spec { width: 80., height: 40., scale: 1., fit: Fit::Contain, upscale: true });
+    let still_bytes = 82 * 42 * 4;
+
+    // Visible: plays and keeps frames beyond frame 0.
+    pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: k.clone(), visible: true }], cx));
+    cx.run_until_parked();
+    let frame0_id = match pictures.read_with(cx, |p, _| p.look(&k)) {
+        Look::Ready(pic) => pic.image.id,
+        _ => panic!("expected ready"),
+    };
+    cx.executor().advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+    pictures.read_with(cx, |p, _| {
+        let anim = p.anims.get(&k).expect("anim");
+        assert!(!anim.suspended);
+        assert!(anim.kept.len() > 1);
+        assert!(anim.kept_bytes > 0);
+        assert_eq!(p.bytes().0, still_bytes + anim.kept_bytes);
+        assert_eq!(p.ready_bytes().0, p.bytes().0);
+    });
+
+    // Scroll off-screen: FrameSource and kept frames are immediately freed, frame 0 stays ready.
+    pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: k.clone(), visible: false }], cx));
+    pictures.read_with(cx, |p, _| {
+        assert_eq!(p.playing(), 0);
+        let anim = p.anims.get(&k).expect("anim");
+        assert!(anim.suspended);
+        assert!(anim.source.is_none());
+        assert!(anim.kept.is_empty());
+        assert_eq!(anim.kept_bytes, 0);
+        assert!(anim.next.is_none());
+        assert_eq!(p.bytes().0, still_bytes);
+        assert_eq!(p.ready_bytes().0, still_bytes);
+        match p.look(&k) {
+            Look::Ready(pic) => assert_eq!(pic.image.id, frame0_id, "restored to frame 0 without flicker"),
+            _ => panic!("expected ready"),
+        }
+    });
+
+    // Scroll back into view: reopens from `encoded` without re-fetching and advances again.
+    pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: k.clone(), visible: true }], cx));
+    cx.run_until_parked();
+    assert_eq!(fake.asked.borrow().len(), 1, "reopened from encoded cache");
+    assert_eq!(pictures.read_with(cx, |p, _| p.playing()), 1);
+    cx.executor().advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+    let resumed_id = match pictures.read_with(cx, |p, _| p.look(&k)) {
+        Look::Ready(pic) => pic.image.id,
+        _ => panic!("expected ready"),
+    };
+    assert_ne!(resumed_id, frame0_id, "restarted animation advances past frame 0");
+
+    // Oversized GIF (> MAX_ENCODED_ITEM_BYTES): not retained in `encoded`, still restarts cleanly via refetch.
+    let big_source = Source::Attachment { server: "1".into(), id: 202, thumb: 0 };
+    fake.files.borrow_mut().insert(big_source.clone(), padded_bytes(gif(3), MAX_ENCODED_ITEM_BYTES + 1024));
+    let big_k = PicKey::new(big_source, Spec { width: 80., height: 40., scale: 1., fit: Fit::Contain, upscale: true });
+    pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: big_k.clone(), visible: true }], cx));
+    cx.run_until_parked();
+    assert!(!pictures.read_with(cx, |p, _| p.encoded.map.contains_key(&big_k.source)));
+    pictures.update(cx, |p, cx| p.set_wants(list, Vec::new(), cx));
+    pictures.read_with(cx, |p, _| {
+        let anim = p.anims.get(&big_k).expect("anim");
+        assert!(anim.source.is_none());
+        assert!(anim.kept.is_empty());
+    });
+    let asks_before = fake.asked.borrow().len();
+    pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: big_k.clone(), visible: true }], cx));
+    // Frame 0 remains visible while reopening.
+    assert!(matches!(pictures.read_with(cx, |p, _| p.look(&big_k)), Look::Ready(_)));
+    cx.run_until_parked();
+    assert_eq!(fake.asked.borrow().len(), asks_before + 1, "refetched evicted oversized GIF");
+    assert_eq!(pictures.read_with(cx, |p, _| p.playing()), 1);
+}
+
+#[gpui::test]
+fn two_tier_decoded_and_encoded_budgets_have_no_large_item_bypass(cx: &mut TestAppContext) {
+    let (fake, pictures) = setup(cx);
+    let list = owner(cx);
+
+    // 1. Single oversized file (> MAX_ENCODED_ITEM_BYTES = 4 MiB) must not sit in `Encoded`.
+    let huge = padded_bytes(png(100, 50, [10, 20, 30, 255]), MAX_ENCODED_ITEM_BYTES + 512 * 1024);
+    fake.files.borrow_mut().insert(attachment(500), huge.clone());
+    pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: key(500, 100.), visible: true }], cx));
+    cx.run_until_parked();
+    assert!(matches!(pictures.read_with(cx, |p, _| p.look(&key(500, 100.))), Look::Ready(_)));
+    assert_eq!(pictures.read_with(cx, |p, _| p.bytes().1), 0, "oversized item never enters Encoded");
+
+    // Oversized `Source::Local` handed over via `provide` before `request` still decodes cleanly
+    // without remaining in `Encoded`.
+    let local_src = Source::Local(999);
+    let local_k = PicKey::new(local_src.clone(), Spec { width: 100., height: 50., scale: 1., fit: Fit::Cover, upscale: true });
+    pictures.update(cx, |p, cx| {
+        p.provide(local_src, huge);
+        p.request(&local_k, Some(list.0), cx);
+    });
+    cx.run_until_parked();
+    assert!(matches!(pictures.read_with(cx, |p, _| p.look(&local_k)), Look::Ready(_)));
+    assert_eq!(pictures.read_with(cx, |p, _| p.bytes().1), 0, "oversized Source::Local never sits in Encoded");
+
+    // 2. Multiple 3 MiB encoded files never exceed ENCODED_BUDGET (8 MiB).
+    for id in 501..=504 {
+        fake.files.borrow_mut().insert(attachment(id), padded_bytes(png(64, 32, [id as u8, 1, 2, 255]), 3 * 1024 * 1024));
+        pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: key(id, 64.), visible: true }], cx));
+        cx.run_until_parked();
+        let (_, encoded) = pictures.read_with(cx, |p, _| p.bytes());
+        assert!(encoded <= ENCODED_BUDGET, "encoded {encoded} exceeded {ENCODED_BUDGET}");
+    }
+
+    // 3. Two-tier DECODED_BUDGET: 12 MiB while wants is non-empty, 4 MiB once wants becomes empty.
+    // Each 1000 × 500 decode is 1002 × 502 × 4 = 2,012,016 bytes (~1.92 MiB).
+    for id in 1..=10 {
+        fake.files.borrow_mut().insert(attachment(id), png(1000, 500, [id as u8, 40, 80, 255]));
+        pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: key(id, 1000.), visible: true }], cx));
+        cx.run_until_parked();
+    }
+    let (active_unpinned, active_budget) = pictures.read_with(cx, |p, _| (p.unpinned_bytes(), p.decoded_budget()));
+    assert_eq!(active_budget, DECODED_BUDGET_ACTIVE);
+    assert!(active_unpinned <= DECODED_BUDGET_ACTIVE, "{active_unpinned}");
+    assert!(active_unpinned > DECODED_BUDGET_IDLE, "kept > 4 MiB while actively viewing media: {active_unpinned}");
+
+    // Leave channel (`wants` empty): immediately drops unpinned cache down to <= 4 MiB.
+    pictures.update(cx, |p, cx| p.set_wants(list, Vec::new(), cx));
+    let (idle_unpinned, idle_decoded, idle_budget) = pictures.read_with(cx, |p, _| (p.unpinned_bytes(), p.bytes().0, p.decoded_budget()));
+    assert_eq!(idle_budget, DECODED_BUDGET_IDLE);
+    assert!(idle_unpinned <= DECODED_BUDGET_IDLE, "{idle_unpinned}");
+    assert_eq!(idle_decoded, idle_unpinned);
+}
+
+#[gpui::test]
+fn scroll_out_clears_tile_waiters_and_cancels_inflight_fetches(cx: &mut TestAppContext) {
+    let (fake, pictures) = setup(cx);
+    *fake.hold.borrow_mut() = true;
+    for id in 1..=4 {
+        fake.files.borrow_mut().insert(attachment(id), png(64, 32, [id as u8, 0, 0, 255]));
+    }
+    let list = owner(cx);
+    let viewer = owner(cx);
+    let (k1, k2, k3, k4) = (key(1, 64.), key(2, 64.), key(3, 64.), key(4, 64.));
+
+    // k1: Tile::paint calls `request` BEFORE `set_wants`; k2: `set_wants` runs then Tile::paint calls `request`.
+    pictures.update(cx, |p, cx| p.request(&k1, Some(list.0), cx));
+    pictures.update(cx, |p, cx| {
+        p.set_wants(list, vec![Want { key: k1.clone(), visible: true }, Want { key: k2.clone(), visible: true }], cx);
+        p.request(&k2, Some(list.0), cx);
+    });
+    // Independent caller (e.g. ImageViewer retry / standalone request) with its own EntityId.
+    pictures.update(cx, |p, cx| p.request(&k4, Some(viewer.0), cx));
+    cx.run_until_parked();
+    assert_eq!(fake.held.borrow().len(), 3);
+
+    // Scroll past k1 and k2 to k3: k1 and k2 must be cancelled immediately, while k4 stays live!
+    pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: k3.clone(), visible: true }], cx));
+    cx.run_until_parked();
+    {
+        let held = fake.held.borrow();
+        let status_of = |src: Source| held.iter().find(|(s, _, _)| *s == src).map(|(_, _, c)| c.is_cancelled()).unwrap();
+        assert!(status_of(attachment(1)), "k1 scrolled out -> cancelled");
+        assert!(status_of(attachment(2)), "k2 scrolled out -> cancelled");
+        assert!(!status_of(attachment(3)), "k3 currently wanted -> still running");
+        assert!(!status_of(attachment(4)), "k4 requested by independent viewer -> still running");
+    }
+
+    // Channel leave (`Vec::new()`): k3 is cancelled too, k4 remains untouched.
+    pictures.update(cx, |p, cx| p.set_wants(list, Vec::new(), cx));
+    {
+        let held = fake.held.borrow();
+        let status_of = |src: Source| held.iter().find(|(s, _, _)| *s == src).map(|(_, _, c)| c.is_cancelled()).unwrap();
+        assert!(status_of(attachment(3)), "k3 cancelled on channel leave");
+        assert!(!status_of(attachment(4)), "k4 still untouched");
+    }
 }

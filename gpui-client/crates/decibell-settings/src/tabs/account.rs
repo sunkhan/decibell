@@ -79,11 +79,16 @@ impl AccountTab {
         let pictures = SettingsHooks::get(cx).pictures.clone();
         let pictures = cx.subscribe(&pictures, |this: &mut AccountTab, _, event: &PictureEvent, cx| {
             if let PictureEvent::AvatarSaved { jpeg, before } = event {
-                this.just_saved = Some((Arc::new(Image::from_bytes(ImageFormat::Jpeg, (**jpeg).clone())), before.clone()));
+                let image = Arc::new(Image::from_bytes(ImageFormat::Jpeg, (**jpeg).clone()));
+                if let Some((old, _)) = this.just_saved.replace((image, before.clone())) {
+                    decibell_common::evict_cached_image(&old, cx);
+                }
                 this._just_saved_expiry = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(Duration::from_secs(10)).await;
                     let _ = this.update(cx, |this, cx| {
-                        this.just_saved = None;
+                        if let Some((old, _)) = this.just_saved.take() {
+                            decibell_common::evict_cached_image(&old, cx);
+                        }
                         this._just_saved_expiry = None;
                         cx.notify();
                     });
@@ -91,6 +96,12 @@ impl AccountTab {
                 cx.notify();
             }
         });
+        cx.on_release(|this, cx| {
+            if let Some((old, _)) = this.just_saved.take() {
+                decibell_common::evict_cached_image(&old, cx);
+            }
+        })
+        .detach();
         Self {
             scroll: ScrollHandle::new(),
             close,
@@ -158,6 +169,7 @@ fn picture_button(uid: Uid, name: SharedString, saved: Option<Arc<Image>>, windo
     let id: gpui::ElementId = "account-picture".into();
     let focus = window.use_keyed_state((id.clone(), "focus"), cx, |_, cx| cx.focus_handle().tab_stop(true)).read(cx).clone();
     let focus_visible = focus.is_focused(window) && window.last_input_was_keyboard();
+    let image_cache = saved.as_ref().map(|_| decibell_common::shared_image_cache(cx));
     let theme = cx.theme();
     let radius = theme.avatar_radius(px(80.));
     let ring = theme.shadow_ring.clone();
@@ -175,9 +187,14 @@ fn picture_button(uid: Uid, name: SharedString, saved: Option<Arc<Image>>, windo
         .focus_visible(move |s| s.shadow(ring))
         .on_click(|_, _, cx| request_picture(cx))
         .tooltip(decibell_ui::title_tooltip("Change picture"))
-        .child(match saved {
+        .child(match saved.zip(image_cache) {
             // `<img src={justSaved.url} className="size-20 object-cover" style={{ borderRadius }}>`.
-            Some(image) => img(ImageSource::Image(image)).size_20().rounded(radius).object_fit(ObjectFit::Cover).into_any_element(),
+            Some((image, cache)) => img(ImageSource::Image(image))
+                .image_cache(&cache)
+                .size_20()
+                .rounded(radius)
+                .object_fit(ObjectFit::Cover)
+                .into_any_element(),
             None => UserAvatar::new(uid, name, 80.).into_any_element(),
         })
         .child(

@@ -157,6 +157,15 @@ impl OverviewTab {
                 cx.notify();
             }
         }));
+        cx.on_release(|this, cx| {
+            if let Some((_, Some(old))) = this.picture.take() {
+                decibell_common::evict_cached_image(&old, cx);
+            }
+            if let Some((old, _)) = this.just_saved.take() {
+                decibell_common::evict_cached_image(&old, cx);
+            }
+        })
+        .detach();
         OverviewTab {
             ctx,
             name,
@@ -342,6 +351,9 @@ impl OverviewTab {
         let server = self.ctx.server;
         let version: SharedString = model.servers.read(cx).picture_version(server).to_string().into();
         if version.is_empty() {
+            if let Some((_, Some(old))) = self.picture.take() {
+                decibell_common::evict_cached_image(&old, cx);
+            }
             return (false, None);
         }
         let data = model.servers.read(cx).picture(server).cloned();
@@ -358,7 +370,9 @@ impl OverviewTab {
             return (true, image.clone());
         }
         let image = decode_data_url(&data).map(Arc::new);
-        self.picture = Some((version, image.clone()));
+        if let Some((_, Some(old))) = self.picture.replace((version, image.clone())) {
+            decibell_common::evict_cached_image(&old, cx);
+        }
         (true, image)
     }
 
@@ -394,7 +408,9 @@ impl OverviewTab {
                 if let Some(jpeg) = saved {
                     let data = Model::global(cx).servers.read(cx).picture(this.ctx.server).cloned();
                     let image = Arc::new(Image::from_bytes(ImageFormat::Jpeg, (**jpeg).clone()));
-                    this.just_saved = Some((image, data));
+                    if let Some((old, _)) = this.just_saved.replace((image, data)) {
+                        decibell_common::evict_cached_image(&old, cx);
+                    }
                 }
                 this.editor = None;
                 this._editor_events = None;
@@ -579,8 +595,9 @@ impl Render for OverviewTab {
         // The saved picture shows until the tile's copy (a newer data URL) arrives.
         if let Some((_, before)) = &self.just_saved
             && model.servers.read(cx).picture(server).is_some_and(|now| Some(now) != before.as_ref())
+            && let Some((old, _)) = self.just_saved.take()
         {
-            self.just_saved = None;
+            decibell_common::evict_cached_image(&old, cx);
         }
         let shown_image = self.just_saved.as_ref().map(|(i, _)| i.clone()).or(if has_picture { picture } else { None });
         let meta_dirty = self.meta_dirty(cx);
@@ -604,6 +621,7 @@ impl Render for OverviewTab {
             self.transfer_confirm.update(cx, |s, cx| s.set_placeholder(placeholder, cx));
         }
         let confirm_text = self.transfer_confirm.read(cx).value().to_string();
+        let image_cache = shown_image.as_ref().map(|_| decibell_common::shared_image_cache(cx));
         let theme = cx.theme();
 
         // ── identity ──
@@ -706,8 +724,9 @@ impl Render for OverviewTab {
 
         // ── picture ──
         let radius = preview_radius(cx);
-        let preview: AnyElement = match shown_image {
-            Some(image) => img(ImageSource::Image(image))
+        let preview: AnyElement = match shown_image.zip(image_cache) {
+            Some((image, cache)) => img(ImageSource::Image(image))
+                .image_cache(&cache)
                 .w(px(256.))
                 .h(px(88.))
                 .object_fit(ObjectFit::Cover)

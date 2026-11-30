@@ -1315,6 +1315,12 @@ impl VideoEngine {
             h.abort();
         }
         self.lin_force_keyframe = None;
+        #[cfg(target_env = "gnu")]
+        unsafe {
+            // Return free pages from C malloc arenas (FFmpeg, NVENC, VAAPI,
+            // SVT-AV1, PipeWire) and dropped frame pools back to the OS.
+            libc::malloc_trim(0);
+        }
     }
 
     /// Linux-only: nudge the encode thread to emit a keyframe.

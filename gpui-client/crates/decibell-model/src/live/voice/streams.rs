@@ -208,6 +208,22 @@ pub struct Thumbnail {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThumbnailChanged(pub Uid);
 
+/// Callback registered by the UI's shared bounded image cache (`decibell-common`) so replaced
+/// or cleared stream posters immediately release both their decoded `RenderImage` and their
+/// GPU sprite atlas tile without `decibell-model` depending on `decibell-common`.
+#[derive(Clone, Copy)]
+pub struct ImageEvictor(pub fn(&Arc<gpui::Image>, &mut gpui::App));
+
+impl gpui::Global for ImageEvictor {}
+
+fn drop_thumbnail_image(image: Arc<gpui::Image>, cx: &mut gpui::App) {
+    if let Some(ImageEvictor(evict)) = cx.try_global::<ImageEvictor>().copied() {
+        evict(&image, cx);
+    } else {
+        image.remove_asset(cx);
+    }
+}
+
 #[derive(Default)]
 pub struct Thumbnails {
     by_uid: HashMap<Uid, Thumbnail>,
@@ -256,7 +272,9 @@ impl Thumbnails {
     pub fn set(&mut self, uid: Uid, jpeg: Vec<u8>, cx: &mut Context<Self>) {
         self.next_version += 1;
         let image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Jpeg, jpeg));
-        self.by_uid.insert(uid, Thumbnail { image, version: self.next_version });
+        if let Some(old) = self.by_uid.insert(uid, Thumbnail { image, version: self.next_version }) {
+            drop_thumbnail_image(old.image, cx);
+        }
         cx.emit(ThumbnailChanged(uid));
         cx.notify();
     }
@@ -267,7 +285,8 @@ impl Thumbnails {
         if self.by_uid.is_empty() {
             return;
         }
-        for uid in std::mem::take(&mut self.by_uid).into_keys() {
+        for (uid, old) in std::mem::take(&mut self.by_uid) {
+            drop_thumbnail_image(old.image, cx);
             cx.emit(ThumbnailChanged(uid));
         }
         cx.notify();
@@ -518,6 +537,44 @@ mod tests {
         t.release();
         assert!(t.requested.is_empty());
         assert!(!t.wanted());
+    }
+
+    #[gpui::test]
+    fn setting_and_clearing_posters_evicts_previous_images(cx: &mut TestAppContext) {
+        #[derive(Default)]
+        struct Evicted(Vec<u64>);
+        impl gpui::Global for Evicted {}
+
+        fn record(image: &Arc<gpui::Image>, cx: &mut gpui::App) {
+            image.clone().remove_asset(cx);
+            cx.global_mut::<Evicted>().0.push(image.id());
+        }
+
+        cx.update(|cx| {
+            cx.set_global(Evicted::default());
+            cx.set_global(ImageEvictor(record));
+        });
+        let thumbs = cx.new(|_| Thumbnails::default());
+        let id1 = thumbs.update(cx, |t, cx| {
+            t.set(10, vec![1, 2, 3], cx);
+            t.get(10).unwrap().image.id()
+        });
+        let id2 = thumbs.update(cx, |t, cx| {
+            t.set(10, vec![4, 5, 6], cx);
+            t.set(11, vec![7, 8, 9], cx);
+            (t.get(10).unwrap().image.id(), t.get(11).unwrap().image.id())
+        });
+        cx.read(|app| assert_eq!(app.global::<Evicted>().0, vec![id1], "replacing uid 10 must evict id1 immediately"));
+
+        thumbs.update(cx, |t, cx| t.clear(cx));
+        cx.read(|app| {
+            let mut evicted = app.global::<Evicted>().0.clone();
+            assert_eq!(evicted[0], id1);
+            evicted[1..].sort_unstable();
+            let mut expected = [id2.0, id2.1];
+            expected.sort_unstable();
+            assert_eq!(&evicted[1..], &expected, "clearing must evict all remaining posters immediately");
+        });
     }
 
     fn info(owner: Uid) -> StreamInfo {

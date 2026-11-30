@@ -41,16 +41,17 @@ enum Decoder {
 pub struct FrameSource {
     bytes: Bytes,
     decoder: Decoder,
+    peeked: Option<(RgbaImage, Duration)>,
     pub size: (u32, u32),
     pub loops: Loops,
     /// Frames handed out since the last restart.
     pub index: usize,
 }
 
-/// Maximum animation canvas side length and total pixel count (4 bytes/pixel -> ≤ 256 MiB)
+/// Maximum animation canvas side length and total pixel count (4 bytes/pixel -> ≤ 64 MiB)
 /// so a crafted header (e.g. a 13-byte GIF declaring 65535×65535) cannot trigger an OOM allocation.
 const MAX_ANIM_SIDE: u32 = 16_384;
-const MAX_ANIM_PIXELS: u64 = 64_000_000;
+const MAX_ANIM_PIXELS: u64 = 16_000_000;
 
 fn check_anim_dimensions(w: u32, h: u32) -> Result<(), String> {
     if w > MAX_ANIM_SIDE || h > MAX_ANIM_SIDE || (w as u64) * (h as u64) > MAX_ANIM_PIXELS {
@@ -82,6 +83,7 @@ impl FrameSource {
                         saved: None,
                         dispose: None,
                     },
+                    peeked: None,
                     bytes,
                     size: (w.max(1), h.max(1)),
                     loops,
@@ -103,6 +105,7 @@ impl FrameSource {
                 let len = decoder.output_buffer_size().ok_or("an animation too large to decode")?;
                 Ok(Some(FrameSource {
                     decoder: Decoder::WebP { decoder: Box::new(decoder), buffer: vec![0; len], alpha },
+                    peeked: None,
                     bytes,
                     size,
                     loops,
@@ -120,9 +123,29 @@ impl FrameSource {
         Ok(())
     }
 
+    /// Peeks whether another frame follows the first, keeping that decoded frame buffered for the
+    /// next [`Self::next_frame`] call so probing multi-frame GIFs never opens a second decoder.
+    pub fn has_second_frame(&mut self) -> Result<bool, String> {
+        if self.peeked.is_some() {
+            return Ok(true);
+        }
+        match self.next_frame()? {
+            Some(frame) => {
+                self.index = self.index.saturating_sub(1);
+                self.peeked = Some(frame);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     /// The next whole frame and how long it shows (Chromium's minimum applied). `None` at the
     /// end of the file.
     pub fn next_frame(&mut self) -> Result<Option<(RgbaImage, Duration)>, String> {
+        if let Some(frame) = self.peeked.take() {
+            self.index += 1;
+            return Ok(Some(frame));
+        }
         let frame = match &mut self.decoder {
             Decoder::Gif { decoder, canvas, saved, dispose } => {
                 // Undo what the previous frame asked to be undone.
@@ -240,6 +263,41 @@ mod tests {
     }
 
     #[test]
+    fn has_second_frame_peeks_without_losing_order() {
+        // 1-frame GIF: not animated past frame 0.
+        let mut one = Vec::new();
+        {
+            use image::codecs::gif::GifEncoder;
+            use image::{Delay, Frame};
+            let mut enc = GifEncoder::new(&mut one);
+            enc.encode_frame(Frame::from_parts(RgbaImage::from_pixel(8, 8, Rgba([200, 10, 20, 255])), 0, 0, Delay::from_numer_denom_ms(50, 1))).unwrap();
+        }
+        let mut single = FrameSource::open(Bytes::from(one)).unwrap().expect("gif");
+        let (f0, _) = single.next_frame().unwrap().unwrap();
+        assert!(f0.get_pixel(0, 0)[0] > 180);
+        assert_eq!(single.index, 1);
+        assert!(!single.has_second_frame().unwrap());
+        assert!(single.next_frame().unwrap().is_none());
+
+        // 3-frame GIF (red, green, blue): peek buffers green and hands it out next.
+        let mut multi = FrameSource::open(Bytes::from(three_frames())).unwrap().expect("gif");
+        let (first, _) = multi.next_frame().unwrap().unwrap();
+        assert!(first.get_pixel(5, 5)[0] > 200);
+        assert_eq!(multi.index, 1);
+        assert!(multi.has_second_frame().unwrap());
+        assert!(multi.has_second_frame().unwrap());
+        assert_eq!(multi.index, 1);
+        let (second, delay) = multi.next_frame().unwrap().unwrap();
+        assert_eq!(multi.index, 2);
+        assert!(second.get_pixel(5, 5)[1] > 200);
+        assert_eq!(delay, Duration::from_millis(50));
+        let (third, _) = multi.next_frame().unwrap().unwrap();
+        assert_eq!(multi.index, 3);
+        assert!(third.get_pixel(5, 5)[2] > 200);
+        assert!(multi.next_frame().unwrap().is_none());
+    }
+
+    #[test]
     fn oversized_gif_canvas_rejected() {
         // Minimal GIF89a header + logical screen descriptor claiming 65535×65535 (no GCT).
         let mut bomb = Vec::from(&b"GIF89a"[..]);
@@ -254,5 +312,12 @@ mod tests {
         wide.extend_from_slice(&1u16.to_le_bytes());
         wide.extend_from_slice(&[0x00, 0x00, 0x00, 0x3b]);
         assert!(FrameSource::open(Bytes::from(wide)).is_err());
+
+        // Within MAX_ANIM_SIDE, but exceeds MAX_ANIM_PIXELS (4001 × 4000 = 16,004,000 > 16,000,000).
+        let mut pixels_over = Vec::from(&b"GIF89a"[..]);
+        pixels_over.extend_from_slice(&4_001u16.to_le_bytes());
+        pixels_over.extend_from_slice(&4_000u16.to_le_bytes());
+        pixels_over.extend_from_slice(&[0x00, 0x00, 0x00, 0x3b]);
+        assert!(FrameSource::open(Bytes::from(pixels_over)).is_err());
     }
 }

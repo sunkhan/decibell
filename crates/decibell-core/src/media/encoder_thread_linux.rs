@@ -528,7 +528,8 @@ fn run_encode_loop<E: FrameEncoder>(
         last_frame_time = Instant::now();
 
         // Thumbnail. Only the copy of the frame happens here; the
-        // downscale + JPEG encode run on the thumbnail worker.
+        // downscale + JPEG encode run on the thumbnail worker, which drops
+        // the temporary buffer immediately after downscaling.
         let now = Instant::now();
         if thumb_schedule.due(now) {
             if let Some(job) = last_frame.as_ref().and_then(thumbnail_job) {
@@ -629,8 +630,9 @@ fn run_encode_loop<E: FrameEncoder>(
 }
 
 /// Copy a captured CPU frame out for the thumbnail worker (which does the
-/// downscale + JPEG). jpeg-encoder takes BGRA/RGBA directly, so no colour
-/// conversion; NV12 would need a YUV→RGB pass we don't bother with here.
+/// downscale + JPEG and immediately frees the source buffer). jpeg-encoder
+/// takes BGRA/RGBA directly, so no colour conversion; NV12 would need a
+/// YUV→RGB pass we don't bother with here.
 fn thumbnail_job(frame: &RawFrame) -> Option<ThumbnailJob> {
     let color = match frame.pixel_format {
         PixelFormat::BGRA => ColorType::Bgra,
@@ -642,7 +644,7 @@ fn thumbnail_job(frame: &RawFrame) -> Option<ThumbnailJob> {
         return None;
     }
     Some(ThumbnailJob {
-        pixels: frame.data.clone(),
+        pixels: frame.data.to_vec(),
         width: w,
         height: h,
         stride: frame.stride,
@@ -805,7 +807,7 @@ mod tests {
         for n in 0..frames {
             frame_tx
                 .send(RawFrame {
-                    data: vec![n as u8; 64 * 64 * 4],
+                    data: vec![n as u8; 64 * 64 * 4].into(),
                     width: 64,
                     height: 64,
                     stride: 64 * 4,
@@ -904,7 +906,7 @@ mod tests {
         let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<RawFrame>(64);
         for _ in 0..12 {
             frame_tx
-                .send(RawFrame { data: vec![0; 64 * 64 * 4], width: 64, height: 64, stride: 256, pixel_format: PixelFormat::BGRA, timestamp_us: 0 })
+                .send(RawFrame { data: vec![0; 64 * 64 * 4].into(), width: 64, height: 64, stride: 256, pixel_format: PixelFormat::BGRA, timestamp_us: 0 })
                 .unwrap();
         }
         drop(frame_tx);
@@ -1012,7 +1014,7 @@ mod tests {
                 px.copy_from_slice(&[v, v ^ 0x55, n as u8 * 8, 255]);
             }
             frame_tx
-                .send(RawFrame { data, width: W, height: H, stride, pixel_format: PixelFormat::BGRA, timestamp_us: n as u64 * 33_333 })
+                .send(RawFrame { data: data.into(), width: W, height: H, stride, pixel_format: PixelFormat::BGRA, timestamp_us: n as u64 * 33_333 })
                 .expect("the encode thread takes frames");
         }
         // Frames reach the relay: the first is a keyframe, all carry the
