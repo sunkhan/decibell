@@ -258,6 +258,13 @@ two-tier `Pictures` budgets, cached voice-join encoder probe, zero-copy borrowed
 into NVENC, 2-slot capture pools, clamped PipeWire SHM slots, and tuned NVENC surface counts). The tarball's
 binary and AppImage passed `check-ship.sh` and `--version` (`0.9.4`).
 
+**`native-0.9.4-rc4`** (2026-12-01): from run 46542473641 on `a1ee793e`; adds zero-allocation send-side XOR
+FEC (`FEC_GROUP_SIZE = 5`) on outgoing multi-packet video frames, bounded high-fps sub-frame burst pacing
+(Windows `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` + wall-clock deadline), resilient `VideoReceiver` PLI
+recovery across lost PLIs / incomplete recovery IDRs with superseded-assembly pruning (`DELIVERY_HOLD = 25 ms`,
+`280 ms` PLI retry), and direct lock-free `force_keyframe` signalling from `decibell-video-recv`. The tarball's
+binary and AppImage passed `check-ship.sh` and `--version` (`0.9.4`).
+
 ## 6. Updates
 
 `decibell-release` (`update.rs`, `feed.rs`, `apply.rs`, `http.rs`) + `decibell-app/src/updater.rs`:
