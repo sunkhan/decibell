@@ -209,23 +209,22 @@ impl UdpVideoPacket {
         }
     }
 
+    /// Borrow the compact wire representation: header (45 bytes) + actual
+    /// payload bytes in place, with zero heap allocation.
+    pub fn wire_bytes(&self) -> &[u8] {
+        let ps = ({ self.payload_size } as usize).min(UDP_MAX_PAYLOAD);
+        let total = VIDEO_HEADER_SIZE + ps;
+        // SAFETY: `Self` is `#[repr(C, packed)]` with no padding bytes, every
+        // field is initialized, and `payload` immediately follows the 45-byte
+        // header up to `UDP_MAX_PAYLOAD`.
+        unsafe { std::slice::from_raw_parts(self as *const Self as *const u8, total) }
+    }
+
     /// Serialize to a compact byte vector: header (45 bytes) + actual payload only.
     /// This saves hundreds of bytes per packet vs the old fixed 1445-byte format.
     /// The C++ server broadcasts `bytes_recvd` so compact packets relay correctly.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let ps = { self.payload_size } as usize;
-        let header_size = std::mem::size_of::<Self>() - UDP_MAX_PAYLOAD; // 45 bytes
-        let total = header_size + ps;
-        let mut buf = vec![0u8; total];
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                self as *const Self as *const u8,
-                buf.as_mut_ptr(),
-                header_size,
-            );
-        }
-        buf[header_size..header_size + ps].copy_from_slice(&self.payload[..ps]);
-        buf
+        self.wire_bytes().to_vec()
     }
 
     /// Deserialize from bytes. Accepts both compact (header + payload) and full-size buffers.
@@ -368,20 +367,21 @@ impl UdpFecPacket {
         }
     }
 
+    /// Borrow the full wire representation in place without allocating.
+    /// FEC payloads are always `UDP_MAX_PAYLOAD` (XOR of zero-padded payloads),
+    /// so the wire form is the full struct size (1243 bytes).
+    pub fn wire_bytes(&self) -> &[u8] {
+        let total = std::mem::size_of::<Self>();
+        // SAFETY: `Self` is `#[repr(C, packed)]` with no padding bytes and all
+        // fields initialized.
+        unsafe { std::slice::from_raw_parts(self as *const Self as *const u8, total) }
+    }
+
     /// Serialize to compact bytes: header + actual max payload.
     /// FEC payloads are always UDP_MAX_PAYLOAD (XOR of zero-padded payloads),
     /// so the compact form is the full struct size.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let total = std::mem::size_of::<Self>();
-        let mut buf = vec![0u8; total];
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                self as *const Self as *const u8,
-                buf.as_mut_ptr(),
-                total,
-            );
-        }
-        buf
+        self.wire_bytes().to_vec()
     }
 }
 

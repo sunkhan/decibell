@@ -1,13 +1,11 @@
-//! Video send pipeline (PR8 — minimal, post-FFmpeg-removal).
+//! Video send pipeline.
 //!
-//! The renderer's `WebCodecs.VideoEncoder` produces encoded chunks and
-//! ships them to native via the `send_video_frame` command. This module
-//! owns the per-stream send-side state (frame id counter) and
-//! packetises chunks onto the media UDP socket using
-//! `video_packet::UdpVideoPacket`. No FEC and no NACK on the send side
-//! yet — those land in a follow-up if loss-resilience becomes a problem
-//! in practice; receiver-side FEC + NACK request still works for the
-//! incoming path (see `video_receiver.rs`).
+//! Packetises encoded frames onto the media UDP socket using
+//! `video_packet::UdpVideoPacket`, protects multi-packet frames with
+//! per-group XOR Forward Error Correction (`UdpFecPacket`), and paces
+//! multi-burst frames across a bounded fraction of the frame interval so
+//! 60/120 fps keyframes and high-bitrate frames do not overflow router
+//! uplink queues or the community relay's socket receive buffer.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
@@ -17,7 +15,9 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 
 use super::media_socket::MediaSocket;
-use super::video_packet::{UdpVideoPacket, PACKET_TYPE_VIDEO, UDP_MAX_PAYLOAD};
+use super::video_packet::{
+    UdpFecPacket, UdpVideoPacket, FEC_GROUP_SIZE, PACKET_TYPE_VIDEO, UDP_MAX_PAYLOAD,
+};
 
 /// Where a stream's frames go: the media socket and, in a community channel,
 /// the MLS epoch keys that seal them (None on the P2P path, where the socket
@@ -48,24 +48,128 @@ pub struct VideoSender {
     frame_interval_us: AtomicU32,
 }
 
-/// Packets `send_frame_paced` sends together before it pauses.
-const PACE_BURST: usize = 32;
-/// Pacing only applies to frame intervals at least this long (20 fps and
-/// below). Faster streams have small frames and no time to spare, and a
-/// Windows sleep can last 15 ms.
-const PACE_MIN_INTERVAL_US: u32 = 50_000;
+/// Wire datagrams (video + FEC) `send_frame_paced` emits per burst before
+/// pausing (~29 KB at 1200 B payload — comfortably inside residential router
+/// queues and <14% of an untuned 212 KB Linux SO_RCVBUF).
+const PACE_BURST: usize = 24;
+/// Threshold between slow streams (≤20 fps, which can spread a huge frame
+/// across 50% of the interval) and high-rate streams (30/60/120 fps, which
+/// cap pacing to 40% of the interval so the encoder thread always keeps
+/// ≥60% headroom for capture + GPU encode).
+const SLOW_STREAM_INTERVAL_US: u32 = 50_000;
+/// Minimum inter-burst sleep target (~0.45 ms, matching Windows
+/// `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` ~0.5 ms wake granularity). When a
+/// giant frame at 60/120 fps has too many packets for `PACE_BURST` at this
+/// step, `pace_plan` widens the burst size rather than requesting shorter
+/// sleeps.
+const PACE_MIN_GAP_US: u64 = 450;
 
-/// The pause between groups of `PACE_BURST` packets that spreads a frame of
-/// `total` packets over half the frame interval, or None to send it at once.
-/// At 5 fps and 12 Mbps a frame is ~250 packets and a keyframe can pass
-/// 1000; sent at line rate, a burst that size overflows the queue of a home
-/// router or uplink, and there is no retransmission to recover the loss.
-fn pace_gap(total: usize, interval_us: u32) -> Option<Duration> {
-    if interval_us < PACE_MIN_INTERVAL_US || total <= PACE_BURST {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PacePlan {
+    burst: usize,
+    gap: Duration,
+    budget: Duration,
+}
+
+/// Compute the burst size, inter-burst step, and hard wall-clock budget for
+/// a frame of `total_datagrams` wire packets, or `None` to send at once.
+fn pace_plan(total_datagrams: usize, interval_us: u32) -> Option<PacePlan> {
+    if interval_us == 0 || total_datagrams <= PACE_BURST {
         return None;
     }
-    let groups = total.div_ceil(PACE_BURST) as u64;
-    Some(Duration::from_micros(interval_us as u64 / 2 / groups))
+    let budget_us = if interval_us >= SLOW_STREAM_INTERVAL_US {
+        interval_us as u64 / 2
+    } else {
+        interval_us as u64 * 2 / 5
+    };
+    let max_groups = budget_us / PACE_MIN_GAP_US;
+    if max_groups < 2 {
+        return None;
+    }
+    let mut burst = PACE_BURST;
+    let mut groups = total_datagrams.div_ceil(burst) as u64;
+    if groups > max_groups {
+        burst = total_datagrams.div_ceil(max_groups as usize).max(1);
+        groups = total_datagrams.div_ceil(burst) as u64;
+    }
+    if groups < 2 {
+        return None;
+    }
+    Some(PacePlan {
+        burst,
+        gap: Duration::from_micros(budget_us / groups),
+        budget: Duration::from_micros(budget_us),
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn short_sleep(d: Duration) {
+    use std::cell::OnceCell;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::System::Threading::{
+        CreateWaitableTimerExW, SetWaitableTimer, WaitForSingleObject,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
+    };
+
+    struct HighResTimer(Option<HANDLE>);
+
+    impl HighResTimer {
+        fn new() -> Self {
+            // Win10 1803+ / Win11: ~0.5 ms kernel wake resolution without
+            // raising process-wide timer interrupts via timeBeginPeriod(1).
+            let handle = unsafe {
+                CreateWaitableTimerExW(
+                    None,
+                    windows_core::PCWSTR::null(),
+                    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                    TIMER_ALL_ACCESS.0,
+                )
+            }
+            .ok();
+            Self(handle)
+        }
+
+        fn sleep(&self, d: Duration) -> bool {
+            let Some(h) = self.0 else {
+                return false;
+            };
+            let ticks_100ns = (d.as_nanos() / 100).min(i64::MAX as u128) as i64;
+            if ticks_100ns <= 0 {
+                return true;
+            }
+            let due = -ticks_100ns;
+            if unsafe { SetWaitableTimer(h, &due, 0, None, None, false) }.is_err() {
+                return false;
+            }
+            unsafe {
+                let _ = WaitForSingleObject(h, INFINITE);
+            }
+            true
+        }
+    }
+
+    impl Drop for HighResTimer {
+        fn drop(&mut self) {
+            if let Some(h) = self.0.take() {
+                unsafe {
+                    let _ = CloseHandle(h);
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static TIMER: OnceCell<HighResTimer> = const { OnceCell::new() };
+    }
+
+    if !TIMER.with(|cell| cell.get_or_init(HighResTimer::new).sleep(d)) {
+        std::thread::sleep(d);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn short_sleep(d: Duration) {
+    std::thread::sleep(d);
 }
 
 impl VideoSender {
@@ -107,9 +211,9 @@ impl VideoSender {
         self.send(codec_byte, is_keyframe, data, None)
     }
 
-    /// `send_frame`, spreading a large frame of a slow stream over half its
-    /// interval (see `pace_gap`). Sleeps, so only for threads that own the
-    /// stream's sending: the encoder threads and the renderer path's sender.
+    /// `send_frame`, spreading multi-burst frames across a bounded window of
+    /// the frame interval (see `pace_plan`). Sleeps, so only for threads that
+    /// own the stream's sending: the encoder threads and `decibell-video-send`.
     pub fn send_frame_paced(
         &self,
         codec_byte: u8,
@@ -152,25 +256,62 @@ impl VideoSender {
             }
             None => (data, PACKET_TYPE_VIDEO),
         };
-        let chunks: Vec<&[u8]> = data.chunks(UDP_MAX_PAYLOAD).collect();
-        let total = chunks.len() as u16;
-        let gap = pace_interval_us.and_then(|interval| pace_gap(chunks.len(), interval));
+        if data.is_empty() {
+            return (0, 0);
+        }
+        let group_cap = FEC_GROUP_SIZE as usize;
+        let total_chunks = data.len().div_ceil(UDP_MAX_PAYLOAD);
+        let emit_fec = total_chunks >= 2;
+        let fec_packets = if emit_fec {
+            total_chunks.div_ceil(group_cap)
+        } else {
+            0
+        };
+        let total_datagrams = total_chunks + fec_packets;
+        let total = total_chunks as u16;
+        let plan = pace_interval_us.and_then(|interval| pace_plan(total_datagrams, interval));
         let started = Instant::now();
+        let deadline = plan.map(|p| started + p.budget);
+        let mut datagram_idx = 0usize;
         let mut ok = 0u32;
         let mut err = 0u32;
-        for (i, chunk) in chunks.iter().enumerate() {
-            // Group k goes out no earlier than k gaps after the first packet:
-            // a sleep that overruns (Windows timer steps) makes the next
-            // groups go together, never the frame later than its window.
-            if let Some(gap) = gap {
-                if i > 0 && i % PACE_BURST == 0 {
-                    let due = started + gap * (i / PACE_BURST) as u32;
+
+        let pace_next = |idx: usize| {
+            if let (Some(p), Some(limit)) = (plan, deadline) {
+                if idx > 0 && idx % p.burst == 0 {
                     let now = Instant::now();
-                    if due > now {
-                        std::thread::sleep(due - now);
+                    if now < limit {
+                        let due = (started + p.gap * (idx / p.burst) as u32).min(limit);
+                        if due > now {
+                            short_sleep(due - now);
+                        }
                     }
                 }
             }
+        };
+
+        let mut xor_payload = [0u8; UDP_MAX_PAYLOAD];
+        let mut group_start = 0usize;
+        let mut group_count = 0u16;
+        let mut size_xor = 0u16;
+
+        for (i, chunk) in data.chunks(UDP_MAX_PAYLOAD).enumerate() {
+            if emit_fec {
+                if group_count == 0 {
+                    group_start = i;
+                    xor_payload.fill(0);
+                    size_xor = 0;
+                }
+                for (dst, &src) in xor_payload[..chunk.len()].iter_mut().zip(chunk) {
+                    *dst ^= src;
+                }
+                size_xor ^= chunk.len() as u16;
+                group_count += 1;
+            }
+
+            pace_next(datagram_idx);
+            datagram_idx += 1;
+
             let mut pkt = UdpVideoPacket::new_with_codec(
                 &self.sender_id,
                 frame_id,
@@ -181,9 +322,27 @@ impl VideoSender {
                 chunk,
             );
             pkt.packet_type = packet_type;
-            match route.socket.send(&pkt.to_bytes()) {
+            match route.socket.send(pkt.wire_bytes()) {
                 Ok(_) => ok += 1,
                 Err(_) => err += 1,
+            }
+
+            if emit_fec && (group_count as usize == group_cap || i + 1 == total_chunks) {
+                pace_next(datagram_idx);
+                datagram_idx += 1;
+                let fec = UdpFecPacket::new(
+                    &self.sender_id,
+                    frame_id,
+                    group_start as u16,
+                    group_count,
+                    size_xor,
+                    &xor_payload,
+                );
+                match route.socket.send(fec.wire_bytes()) {
+                    Ok(_) => ok += 1,
+                    Err(_) => err += 1,
+                }
+                group_count = 0;
             }
         }
         (ok, err)
@@ -431,17 +590,142 @@ mod tests {
     }
 
     #[test]
-    fn pacing_only_for_big_frames_of_slow_streams() {
-        // 60 / 30 / 25 fps: never paced.
-        assert_eq!(pace_gap(500, 16_666), None);
-        assert_eq!(pace_gap(500, 33_333), None);
-        assert_eq!(pace_gap(500, 40_000), None);
-        // A small frame at 5 fps goes in one burst.
-        assert_eq!(pace_gap(PACE_BURST, 200_000), None);
-        // 5 fps, ~250 packets: 8 groups over 100 ms.
-        assert_eq!(pace_gap(250, 200_000), Some(Duration::from_micros(12_500)));
-        // 15 fps keyframe of 170 packets: 6 groups over 33 ms.
-        assert_eq!(pace_gap(170, 66_666), Some(Duration::from_micros(5_555)));
+    fn pace_plan_covers_high_fps_keyframes_and_slow_streams() {
+        // Unknown fps or single-burst frames: sent at once.
+        assert_eq!(pace_plan(200, 0), None);
+        assert_eq!(pace_plan(PACE_BURST, 16_666), None);
+        assert_eq!(pace_plan(PACE_BURST, 200_000), None);
+
+        // 60 fps (16_666 us) 180-datagram keyframe (~220 KB): 8 bursts of 24
+        // spread across 40% of the frame interval (6_666 us).
+        let p60 = pace_plan(180, 16_666).expect("60 fps keyframe is paced");
+        assert_eq!(p60.burst, PACE_BURST);
+        assert_eq!(p60.budget, Duration::from_micros(6_666));
+        assert_eq!(p60.gap, Duration::from_micros(6_666 / 8));
+
+        // 120 fps (8_333 us) 350-datagram giant keyframe: widens burst size so
+        // inter-burst sleep never drops below PACE_MIN_GAP_US (450 us).
+        let p120 = pace_plan(350, 8_333).expect("120 fps keyframe is paced");
+        assert!(p120.burst > PACE_BURST);
+        assert!(p120.gap >= Duration::from_micros(PACE_MIN_GAP_US));
+        assert_eq!(p120.budget, Duration::from_micros(3_333));
+
+        // 5 fps (200_000 us), 240 datagrams: 10 bursts of 24 over 100 ms.
+        let p5 = pace_plan(240, 200_000).expect("5 fps large frame is paced");
+        assert_eq!(p5.burst, PACE_BURST);
+        assert_eq!(p5.gap, Duration::from_micros(10_000));
+    }
+
+    #[test]
+    fn high_fps_paced_keyframe_stays_bounded_within_frame_budget() {
+        let s = sender();
+        s.set_frame_rate(60);
+        // 150 video chunks + 30 FEC packets = 180 datagrams (~220 KB IDR).
+        let frame = vec![0x5Au8; UDP_MAX_PAYLOAD * 150];
+        let t0 = Instant::now();
+        let (ok, err) = s.send_frame_paced(4, true, &frame);
+        let took = t0.elapsed();
+        assert_eq!((ok, err), (180, 0));
+        assert!(took >= Duration::from_millis(4), "expected sub-frame pacing, took {took:?}");
+        assert!(took < Duration::from_millis(16), "must stay inside 60 fps frame interval, took {took:?}");
+    }
+
+    #[test]
+    fn sender_fec_recovers_single_packet_loss_per_group_end_to_end() {
+        use super::super::frame_crypto::{EpochKeys, KeyRing};
+        use super::super::frame_pool::FramePool;
+        use super::super::video_packet::{PACKET_TYPE_FEC, WIRE_DESCRIPTION_MAGIC};
+        use super::super::video_recv::{Control, VideoRecvPath};
+        use crate::events;
+
+        const KEY: &str = "7777";
+        events::testing::install_recording_sink();
+        crate::media::watch_stream_add(KEY);
+        events::set_stream_frame_sink(KEY, true);
+
+        let keys = EpochKeys::derive(1, &[0x42; 32], &[KEY.to_string(), "viewer".to_string()]);
+        let tx_ring = Arc::new(ArcSwap::from_pointee(KeyRing::empty(KEY).rotated(keys.clone())));
+        let rx_ring = Arc::new(ArcSwap::from_pointee(KeyRing::empty("viewer").rotated(keys)));
+
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let s = VideoSender::new(socket_to(&rx), KEY.into(), Some(tx_ring));
+
+        let pool: &'static FramePool = Box::leak(Box::new(FramePool::new(8, 2 << 20)));
+        let mut recv_path = VideoRecvPath::new(Some(rx_ring), Instant::now(), pool);
+        let mut delivered = Vec::new();
+
+        // Frame 0: 1440p AV1 keyframe with wire description + short tail
+        // (13 chunks -> groups of 5, 5, 3 + 3 FEC packets = 16 datagrams).
+        // Frame 1..6: multi-group P-frames of varying tail lengths.
+        let desc = vec![0xAB; 24];
+        let mut idr_body = WIRE_DESCRIPTION_MAGIC.to_vec();
+        idr_body.extend_from_slice(&(desc.len() as u32).to_be_bytes());
+        idr_body.extend_from_slice(&desc);
+        let raw_idr: Vec<u8> = (0..14_537).map(|i| (i * 13 + 7) as u8).collect();
+        idr_body.extend_from_slice(&raw_idr);
+
+        let mut expected_payloads = vec![(true, Some(desc), raw_idr)];
+        for f in 1..=6usize {
+            let payload: Vec<u8> = (0..(2_500 + f * 1_913)).map(|i| (i ^ (f * 29)) as u8).collect();
+            expected_payloads.push((false, None, payload));
+        }
+
+        let mut wire_frames = Vec::new();
+        for (idx, (is_key, maybe_desc, payload)) in expected_payloads.iter().enumerate() {
+            let send_bytes = if idx == 0 {
+                assert!(maybe_desc.is_some());
+                &idr_body
+            } else {
+                payload
+            };
+            let (ok, err) = s.send_frame(4, *is_key, send_bytes);
+            assert_eq!(err, 0);
+            let mut dgrams = Vec::new();
+            for _ in 0..ok {
+                let mut buf = vec![0u8; 2048];
+                let n = rx.recv(&mut buf).expect("datagram on socket");
+                buf.truncate(n);
+                dgrams.push(buf);
+            }
+            wire_frames.push(dgrams);
+        }
+
+        // Drop 1 video packet inside EVERY FEC group of EVERY frame (including
+        // the short tail packet of the last group) and feed the rest into VideoRecvPath.
+        for (f_idx, dgrams) in wire_frames.iter().enumerate() {
+            let mut group_video_indices: Vec<usize> = Vec::new();
+            for (d_idx, d) in dgrams.iter().enumerate() {
+                if d[0] == PACKET_TYPE_FEC {
+                    let drop_pos = f_idx % group_video_indices.len();
+                    let dropped_dgram_idx = group_video_indices[drop_pos];
+                    for &keep_idx in &group_video_indices {
+                        if keep_idx != dropped_dgram_idx {
+                            assert_eq!(
+                                recv_path.on_datagram(dgrams[keep_idx].as_slice(), &mut |sf| delivered.push(sf)),
+                                Control::None
+                            );
+                        }
+                    }
+                    assert_eq!(
+                        recv_path.on_datagram(d, &mut |sf| delivered.push(sf)),
+                        Control::None
+                    );
+                    group_video_indices.clear();
+                } else {
+                    group_video_indices.push(d_idx);
+                }
+            }
+            let (nacks, plis) = recv_path.receiver().check_missing();
+            assert!(nacks.is_empty() && plis.is_empty(), "FEC must recover cleanly with 0 NACK/PLI");
+        }
+
+        assert_eq!(delivered.len(), expected_payloads.len(), "every frame recovered via FEC");
+        for (got, (want_key, want_desc, want_data)) in delivered.iter().zip(&expected_payloads) {
+            assert_eq!(got.keyframe, *want_key);
+            assert_eq!(got.description.as_ref(), want_desc.as_ref());
+            assert_eq!(&got.data[..], &want_data[..]);
+        }
     }
 
     #[test]

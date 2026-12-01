@@ -844,6 +844,10 @@ mod tests {
         let mut codecs = Vec::new();
         let mut buf = vec![0u8; 65536];
         while let Ok(n) = relay.recv(&mut buf) {
+            if buf.first().copied() == Some(crate::media::video_packet::PACKET_TYPE_FEC) {
+                assert!(crate::media::video_packet::FecFragment::parse(&buf[..n]).is_some());
+                continue;
+            }
             codecs.push(UdpVideoPacket::from_bytes(&buf[..n]).expect("a video packet").codec);
         }
         (exit, codecs)
@@ -1024,6 +1028,10 @@ mod tests {
         let mut first = true;
         while frames_seen.len() < 10 {
             let n = relay.recv(&mut buf).expect("encoded frames on the wire within 5 s");
+            if buf.first().copied() == Some(crate::media::video_packet::PACKET_TYPE_FEC) {
+                assert!(crate::media::video_packet::FecFragment::parse(&buf[..n]).is_some());
+                continue;
+            }
             let packet = UdpVideoPacket::from_bytes(&buf[..n]).expect("a video packet");
             assert_eq!(packet.codec, started.codec as u8);
             if first {

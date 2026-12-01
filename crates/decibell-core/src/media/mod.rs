@@ -621,6 +621,42 @@ impl Drop for VoiceEngine {
     }
 }
 
+/// Lock-free direct handle to the active native encoder's `force_keyframe`
+/// flag (`EncoderThread` on Windows, `LinuxEncoderThread` on Linux).
+/// Allowing `decibell-video-recv` to set this directly on an incoming
+/// `PACKET_TYPE_KEYFRAME_REQUEST` avoids detouring through `event_tx` →
+/// UI main-thread event pump → async `AppState` mutex lock, cutting
+/// PLI-to-encoder wakeup latency from tens of ms under GPU/UI load to ~10 ns
+/// (and preventing duplicate back-to-back IDRs).
+static ACTIVE_FORCE_KEYFRAME: std::sync::OnceLock<arc_swap::ArcSwapOption<AtomicBool>> =
+    std::sync::OnceLock::new();
+
+fn active_force_keyframe_slot() -> &'static arc_swap::ArcSwapOption<AtomicBool> {
+    ACTIVE_FORCE_KEYFRAME.get_or_init(arc_swap::ArcSwapOption::empty)
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn set_active_force_keyframe(flag: Arc<AtomicBool>) {
+    active_force_keyframe_slot().store(Some(flag));
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn clear_active_force_keyframe_if(flag: &Arc<AtomicBool>) {
+    active_force_keyframe_slot().rcu(|cur| match cur {
+        Some(existing) if Arc::ptr_eq(existing, flag) => None,
+        other => other.clone(),
+    });
+}
+
+fn trigger_active_keyframe() -> bool {
+    if let Some(flag) = active_force_keyframe_slot().load().as_ref() {
+        flag.store(true, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
 /// Dedicated thread for video packet reassembly + NACK/PLI bookkeeping.
 /// Reads directly from the media UDP socket — VIDEO, FEC,
 /// KEYFRAME_REQUEST, NACK. Whole frames go straight to the event sink
@@ -747,8 +783,14 @@ fn run_video_recv_thread(
                 recv_errors.ok();
                 match path.on_datagram(&recv_buf[inner], &mut deliver) {
                     video_recv::Control::KeyframeRequested => {
-                        log::debug!("[video-recv] Keyframe request received, signaling encoder");
-                        let _ = event_tx.send(pipeline::VoiceEvent::KeyframeRequested);
+                        let direct = trigger_active_keyframe();
+                        log::debug!(
+                            "[video-recv] Keyframe request received, signaling encoder (direct={})",
+                            direct
+                        );
+                        if !direct {
+                            let _ = event_tx.send(pipeline::VoiceEvent::KeyframeRequested);
+                        }
                     }
                     // Our PING's echo: the relay only echoes to a bound
                     // endpoint, so from here on the 3 s cadence will do.
@@ -1013,6 +1055,7 @@ impl VideoEngine {
         detail: bool,
         include_cursor: bool,
     ) -> Result<(u32, u32, encoder_backend::StartedEncoder), String> {
+        self.sender.set_frame_rate(fps);
         let target = source_id::parse(source_id)
             .map_err(|e| format!("source id '{}': {:?}", source_id, e))?;
         let mut errors: Vec<String> = Vec::new();
@@ -1178,7 +1221,9 @@ impl VideoEngine {
                 return Err(WinStartError::Encoder(e));
             }
         };
-        self.win_force_keyframe = Some(encoder_thread.force_keyframe_handle());
+        let kf_flag = encoder_thread.force_keyframe_handle();
+        set_active_force_keyframe(kf_flag.clone());
+        self.win_force_keyframe = Some(kf_flag);
         self.win_capture = Some(capture);
         self.win_encoder_thread = Some(encoder_thread);
         self.win_thumbnail_task = Some(thumb_task);
@@ -1209,7 +1254,9 @@ impl VideoEngine {
         if let Some(h) = self.win_thumbnail_task.take() {
             h.abort();
         }
-        self.win_force_keyframe = None;
+        if let Some(flag) = self.win_force_keyframe.take() {
+            clear_active_force_keyframe_if(&flag);
+        }
     }
 
     /// Windows-only: nudge the encoder thread to emit a keyframe on the
@@ -1244,6 +1291,7 @@ impl VideoEngine {
         detail: bool,
         include_cursor: bool,
     ) -> Result<(u32, u32, encoder_backend::StartedEncoder), String> {
+        self.sender.set_frame_rate(fps);
         let config = capture::CaptureConfig {
             target_fps: fps,
             target_width: width,
@@ -1294,7 +1342,9 @@ impl VideoEngine {
         )?;
 
         let started = thread.started().clone();
-        self.lin_force_keyframe = Some(thread.force_keyframe_handle());
+        let kf_flag = thread.force_keyframe_handle();
+        set_active_force_keyframe(kf_flag.clone());
+        self.lin_force_keyframe = Some(kf_flag);
         self.lin_encoder_thread = Some(thread);
         self.lin_thumbnail_task = Some(thumb_task);
         Ok((width, height, started))
@@ -1314,7 +1364,9 @@ impl VideoEngine {
         if let Some(h) = self.lin_thumbnail_task.take() {
             h.abort();
         }
-        self.lin_force_keyframe = None;
+        if let Some(flag) = self.lin_force_keyframe.take() {
+            clear_active_force_keyframe_if(&flag);
+        }
         #[cfg(target_env = "gnu")]
         unsafe {
             // Return free pages from C malloc arenas (FFmpeg, NVENC, VAAPI,
@@ -1630,7 +1682,10 @@ mod media_key_tests {
 #[cfg(test)]
 mod video_recv_tests {
     use super::*;
+    use std::sync::Mutex;
     use std::time::{Duration, Instant};
+
+    static KF_HOOK_LOCK: Mutex<()> = Mutex::new(());
 
     /// The media socket across a relay restart: its PINGs to the closed port
     /// come back as ECONNREFUSED (Linux), which used to end the loop and
@@ -1639,6 +1694,7 @@ mod video_recv_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn video_recv_survives_connection_refused() {
+        let _guard = KF_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
         let relay_addr = relay.local_addr().unwrap();
         let client = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -1678,5 +1734,26 @@ mod video_recv_tests {
         stop.store(true, Ordering::Relaxed);
         waker.wake();
         handle.join().unwrap();
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn direct_keyframe_hook_sets_atomic_and_scopes_clear() {
+        let _guard = KF_HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let old_flag = Arc::new(AtomicBool::new(false));
+        let new_flag = Arc::new(AtomicBool::new(false));
+
+        set_active_force_keyframe(old_flag.clone());
+        assert!(trigger_active_keyframe());
+        assert!(old_flag.load(Ordering::Relaxed));
+
+        // A newer stream installs its handle before the old engine's teardown runs.
+        set_active_force_keyframe(new_flag.clone());
+        clear_active_force_keyframe_if(&old_flag);
+        assert!(trigger_active_keyframe(), "stale teardown must not clear live handle");
+        assert!(new_flag.load(Ordering::Relaxed));
+
+        clear_active_force_keyframe_if(&new_flag);
+        assert!(!trigger_active_keyframe());
     }
 }

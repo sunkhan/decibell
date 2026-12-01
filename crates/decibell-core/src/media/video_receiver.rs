@@ -32,10 +32,11 @@ const STALE_FRAME_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_FRAME_AGE: Duration = Duration::from_secs(2);
 
 /// How long a completed-but-out-of-order frame may wait for its
-/// predecessor (in flight via NACK/FEC) before the gap is declared lost.
-/// Comfortably covers one NACK round trip; short enough that a real loss
-/// converges on a PLI quickly.
-const DELIVERY_HOLD: Duration = Duration::from_millis(80);
+/// predecessor (in flight via FEC or slight UDP reordering) before the gap
+/// is declared lost. Sender NACK retransmission is not used; in-group XOR
+/// FEC parity arrives within a few packets (< 5 ms), so 25 ms comfortably
+/// covers reordering + FEC while converging on a PLI quickly on real loss.
+const DELIVERY_HOLD: Duration = Duration::from_millis(25);
 const MAX_PENDING_DELIVERY: usize = 32;
 
 /// A keyframe behind the delivery cursor by less than this is a late
@@ -449,14 +450,20 @@ impl SenderState {
             self.pending_delivery.retain(|&k, _| seq_before(fid, k));
             self.next_delivery = Some(fid.wrapping_add(1));
             self.has_keyframe = true;
+            self.want_pli = false;
             out.push(frame);
             self.flush_pending(out);
             return;
         }
         match self.next_delivery {
             // No keyframe yet (or the chain was abandoned after a lost
-            // gap): a delta has nothing to predict from.
-            None => {}
+            // gap, and the first PLI or its recovery IDR may itself have
+            // been dropped): a delta has nothing to predict from, so keep
+            // requesting a keyframe (throttled in check_missing) until one
+            // restores the chain.
+            None => {
+                self.want_pli = true;
+            }
             Some(next) => {
                 if fid == next {
                     self.next_delivery = Some(fid.wrapping_add(1));
@@ -487,25 +494,45 @@ impl SenderState {
         }
     }
 
+    /// Prune incomplete non-keyframe assemblies strictly older than `before`:
+    /// once the delivery cursor (or a given-up gap) has moved past them they
+    /// can never be delivered, and leaving them around holds pooled buffers
+    /// and fires dead NACKs / late spurious PLIs after recovery.
+    fn prune_obsolete_assemblies(&mut self, before: u32, spare: &mut Vec<AssemblyScratch>) {
+        self.frames_in_progress.retain(|&fid, asm| {
+            if !asm.is_keyframe && seq_before(fid, before) {
+                spare_put(spare, asm.take_scratch());
+                false
+            } else {
+                true
+            }
+        });
+        let frames = &self.frames_in_progress;
+        self.nack_tracking
+            .retain(|&(fid, _), _| frames.contains_key(&fid));
+    }
+
     /// Give up on delivery gaps older than DELIVERY_HOLD. Once the gap
     /// frame is declared lost every held delta after it is undecodable,
     /// so the whole pending set is dropped and the chain re-arms on the
     /// next keyframe (via want_pli → PLI → IDR).
-    fn expire_pending(&mut self, now: Instant) {
-        let expired = self
+    fn expire_pending(&mut self, now: Instant, spare: &mut Vec<AssemblyScratch>) {
+        let first_expired = self
             .pending_delivery
-            .values()
+            .iter()
             .next()
-            .map(|(held_at, _)| now.duration_since(*held_at) > DELIVERY_HOLD)
-            .unwrap_or(false);
-        if expired {
+            .and_then(|(&fid, (held_at, _))| {
+                (now.duration_since(*held_at) > DELIVERY_HOLD).then_some(fid)
+            });
+        if let Some(first_held_fid) = first_expired {
             log::debug!(
-                "[video-recv] '{}': gap before frame {:?} not recovered in {:?} — dropping {} held frames, requesting keyframe",
+                "[video-recv] '{}': gap before frame {} not recovered in {:?} — dropping {} held frames, requesting keyframe",
                 self.id,
-                self.pending_delivery.keys().next(),
+                first_held_fid,
                 DELIVERY_HOLD,
                 self.pending_delivery.len(),
             );
+            self.prune_obsolete_assemblies(first_held_fid, spare);
             self.pending_delivery.clear();
             self.next_delivery = None;
             self.want_pli = true;
@@ -549,12 +576,15 @@ impl VideoReceiver {
             senders: HashMap::new(),
             pool,
             spare: Vec::with_capacity(MAX_SPARE_SCRATCH),
-            nack_timeout: Duration::from_millis(50),
+            nack_timeout: Duration::from_millis(40),
             stale_timeout: STALE_FRAME_TIMEOUT,
             max_frame_age: MAX_FRAME_AGE,
-            max_nack_retries: 3,
-            pli_interval_cold: Duration::from_millis(500),
-            pli_interval_warm: Duration::from_secs(1),
+            max_nack_retries: 2,
+            // Slightly above the community relay's 250 ms per-streamer PLI
+            // rate limit so a retry after a dropped PLI or broken recovery
+            // IDR never collides with the relay's throttle window.
+            pli_interval_cold: Duration::from_millis(280),
+            pli_interval_warm: Duration::from_millis(280),
         }
     }
 
@@ -720,6 +750,9 @@ impl VideoReceiver {
             data,
         };
         sender.accept_completed(reassembled, now, after_silence, out);
+        if let Some(next) = sender.next_delivery {
+            sender.prune_obsolete_assemblies(next, spare);
+        }
     }
 
     /// Periodic maintenance: expire delivery holds, compute NACK
@@ -730,10 +763,10 @@ impl VideoReceiver {
         let now = Instant::now();
         let mut nacks: Vec<NackRequest> = Vec::new();
         let mut plis: Vec<String> = Vec::new();
+        let spare = &mut self.spare;
 
         for sender in self.senders.values_mut() {
-            sender.expire_pending(now);
-            let mut need_pli = sender.want_pli;
+            sender.expire_pending(now, spare);
 
             for (&frame_id, assembly) in &sender.frames_in_progress {
                 // Find missing packet indices once the frame has had a
@@ -758,7 +791,7 @@ impl VideoReceiver {
                                 0,
                             ));
                             if entry.1 >= self.max_nack_retries {
-                                need_pli = true;
+                                sender.want_pli = true;
                             } else if now.duration_since(entry.0) > self.nack_timeout {
                                 missing.push(i);
                                 entry.0 = now;
@@ -776,7 +809,7 @@ impl VideoReceiver {
                 }
             }
 
-            if need_pli {
+            if sender.want_pli {
                 let interval = if sender.has_keyframe {
                     self.pli_interval_warm
                 } else {
@@ -824,17 +857,25 @@ impl VideoReceiver {
         let (stale_timeout, max_frame_age) = (self.stale_timeout, self.max_frame_age);
         let spare = &mut self.spare;
         for sender in self.senders.values_mut() {
+            let unchained = sender.next_delivery.is_none();
+            let mut need_pli = false;
             sender.frames_in_progress.retain(|_frame_id, assembly| {
                 if assembly.last_packet_at.elapsed() >= stale_timeout
                     || assembly.created_at.elapsed() >= max_frame_age
                 {
                     dropped += 1;
+                    if assembly.is_keyframe || unchained {
+                        need_pli = true;
+                    }
                     spare_put(spare, assembly.take_scratch());
                     false
                 } else {
                     true
                 }
             });
+            if need_pli {
+                sender.want_pli = true;
+            }
             let frames = &sender.frames_in_progress;
             sender
                 .nack_tracking
@@ -1497,5 +1538,103 @@ mod tests {
         assert_eq!(&frame.data[..UDP_MAX_PAYLOAD], data0.as_slice());
         assert_eq!(&frame.data[UDP_MAX_PAYLOAD..UDP_MAX_PAYLOAD * 2], data1.as_slice());
         assert_eq!(&frame.data[UDP_MAX_PAYLOAD * 2..], data2.as_slice());
+    }
+
+    #[test]
+    fn lost_pli_or_broken_recovery_idr_keeps_re_requesting_keyframe() {
+        // Reproduces the 3 s freeze lockup: frame 1 is lost, frame 2's
+        // delivery hold expires and emits PLI #1, then PLI #1 (or its
+        // recovery IDR) is dropped while deltas keep arriving. The receiver
+        // must re-arm want_pli and emit PLI #2 on cooldown instead of
+        // silently dropping all frames forever.
+        let mut receiver = VideoReceiver::new();
+        receiver.pli_interval_warm = Duration::from_millis(10);
+        seed_keyframe(&mut receiver, "streamer1");
+
+        // Frame 1 loses packet 1; frame 2 completes and is held.
+        assert!(receiver.process_packet(&make_packet(1, 0, 2, false, b"f1a")).is_empty());
+        assert!(receiver.process_packet(&make_packet(2, 0, 1, false, b"f2")).is_empty());
+
+        std::thread::sleep(DELIVERY_HOLD + Duration::from_millis(3));
+        let (_nacks, plis) = receiver.check_missing();
+        assert_eq!(plis, vec!["streamer1".to_string()], "PLI #1 on hold expiry");
+
+        // PLI #1 was dropped in transit; streamer keeps sending deltas 3, 4.
+        assert!(receiver.process_packet(&make_packet(3, 0, 1, false, b"f3")).is_empty());
+        assert!(receiver.has_pending(), "unchained receiver with incoming deltas stays pending");
+
+        // Before pli_interval_warm elapses, PLI #2 stays throttled but armed.
+        let (_nacks, plis_early) = receiver.check_missing();
+        assert!(plis_early.is_empty());
+        assert!(receiver.has_pending(), "throttled PLI must remain armed");
+
+        // Once pli_interval_warm elapses, PLI #2 fires automatically.
+        std::thread::sleep(Duration::from_millis(12));
+        let (_nacks, plis2) = receiver.check_missing();
+        assert_eq!(plis2, vec!["streamer1".to_string()], "PLI #2 re-requested");
+
+        // Suppose recovery IDR 5 arrives incomplete and goes stale: cleanup
+        // must also re-arm want_pli even if no delta followed it yet.
+        receiver.stale_timeout = Duration::from_millis(5);
+        assert!(receiver.process_packet(&make_packet(5, 0, 2, true, b"idr5a")).is_empty());
+        std::thread::sleep(Duration::from_millis(12));
+        receiver.cleanup_stale();
+        assert!(receiver.has_pending(), "dropped incomplete IDR re-arms PLI");
+        let (_nacks, plis3) = receiver.check_missing();
+        assert_eq!(plis3, vec!["streamer1".to_string()], "PLI #3 after stale IDR");
+
+        // Complete IDR 6 restores the chain and cancels any pending PLI.
+        assert!(receiver.process_packet(&make_packet(4, 0, 1, false, b"late")).is_empty());
+        let out = receiver.process_packet(&make_packet(6, 0, 1, true, b"idr6"));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].frame_id, 6);
+        std::thread::sleep(Duration::from_millis(12));
+        let (_nacks, plis_after) = receiver.check_missing();
+        assert!(plis_after.is_empty(), "healthy recovered chain emits no further PLI");
+        assert!(!receiver.has_pending());
+    }
+
+    #[test]
+    fn recovery_keyframe_prunes_older_incomplete_deltas_without_spurious_pli() {
+        let mut receiver = VideoReceiver::new();
+        receiver.nack_timeout = Duration::from_millis(2);
+        receiver.pli_interval_warm = Duration::from_millis(5);
+        seed_keyframe(&mut receiver, "streamer1");
+
+        // Frame 1 loses packet 1; recovery keyframe 2 immediately supersedes it.
+        assert!(receiver.process_packet(&make_packet(1, 0, 2, false, b"f1a")).is_empty());
+        let out = receiver.process_packet(&make_packet(2, 0, 1, true, b"idr2"));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].frame_id, 2);
+
+        // Superseded frame 1 must be gone: no NACKs and no delayed PLI.
+        assert!(!receiver.has_pending());
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(4));
+            let (nacks, plis) = receiver.check_missing();
+            assert!(nacks.is_empty(), "zombie frame NACKed: {:?}", nacks.len());
+            assert!(plis.is_empty(), "zombie frame fired spurious PLI: {plis:?}");
+        }
+    }
+
+    #[test]
+    fn cold_deltas_without_keyframe_request_pli_until_idr_arrives() {
+        let mut receiver = VideoReceiver::new();
+        receiver.pli_interval_cold = Duration::from_millis(10);
+
+        // Watcher joins mid-GOP and receives intact deltas 40, 41.
+        assert!(receiver.process_packet(&make_packet(40, 0, 1, false, b"d40")).is_empty());
+        assert!(receiver.has_pending());
+        let (_nacks, plis) = receiver.check_missing();
+        assert_eq!(plis, vec!["streamer1".to_string()]);
+
+        // Delta 41 arrives while IDR is in flight, then IDR 42 lands before cooldown:
+        // IDR 42 must disarm want_pli so no duplicate PLI goes out.
+        assert!(receiver.process_packet(&make_packet(41, 0, 1, false, b"d41")).is_empty());
+        let out = receiver.process_packet(&make_packet(42, 0, 1, true, b"idr42"));
+        assert_eq!(out.len(), 1);
+        std::thread::sleep(Duration::from_millis(12));
+        let (_nacks, plis_after) = receiver.check_missing();
+        assert!(plis_after.is_empty());
     }
 }

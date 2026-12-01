@@ -144,6 +144,7 @@ windows = { version = "0.61", features = [
     "Win32_System_Variant",
     # OVERLAPPED + LPWSAOVERLAPPED_COMPLETION_ROUTINE for WSAIoctl.
     "Win32_System_IO",
+    "Win32_Security",
     "Win32_System_Threading",
     # Toolhelp process snapshot — parent-PID map so the stream-audio
     # mixer can dedupe an app's child processes against its tree root
