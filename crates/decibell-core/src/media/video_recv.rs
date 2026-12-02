@@ -385,10 +385,10 @@ mod tests {
         static OFF: FramePool = FramePool::disabled();
         let frames = stream();
         let want = expected(&frames);
-        let (sender_ring, watcher_ring) = rings(KEY);
+        let (sender_ring, _) = rings(KEY);
         for (label, sealed, fec) in [("plain", false, false), ("sealed", true, false), ("plain+fec", false, true), ("sealed+fec", true, true)] {
             let (dgrams, starts) = datagrams(KEY, &frames, 1, sealed.then_some(&sender_ring), fec);
-            let ring = || sealed.then(|| watcher_ring.clone());
+            let ring = || sealed.then(|| rings(KEY).1);
             let pool: &'static FramePool = Box::leak(Box::new(FramePool::new(16, 4 << 20)));
 
             let on = run(&dgrams, &starts, ring(), pool);
@@ -429,12 +429,12 @@ mod tests {
         wire.extend_from_slice(&desc);
         wire.extend_from_slice(&bitstream);
         let frames = vec![(true, wire)];
-        let (sender_ring, watcher_ring) = rings(KEY);
+        let (sender_ring, _) = rings(KEY);
         for sealed in [false, true] {
             let (dgrams, _) = datagrams(KEY, &frames, 3, sealed.then_some(&sender_ring), false);
             let pool: &'static FramePool = Box::leak(Box::new(FramePool::new(4, 1 << 20)));
             for p in [pool, &OFF] {
-                let mut path = VideoRecvPath::new(sealed.then(|| watcher_ring.clone()), Instant::now(), p);
+                let mut path = VideoRecvPath::new(sealed.then(|| rings(KEY).1), Instant::now(), p);
                 let mut got = Vec::new();
                 for d in &dgrams {
                     path.on_datagram(d, &mut |f: StreamFrame| got.push(f));

@@ -601,6 +601,129 @@ pub async fn set_agc_enabled(args: SetAgcEnabledArgs) -> Result<(), CoreError> {
 }
 
 #[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct SetAutoSensitivityArgs {
+    pub enabled: bool,
+}
+
+pub async fn set_auto_sensitivity(args: SetAutoSensitivityArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let state_arc = state::shared();
+        let s = state_arc.lock().await;
+        if let Some(ref engine) = s.voice_engine {
+            engine.set_auto_sensitivity(args.enabled);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct SetStudioModeArgs {
+    pub enabled: bool,
+}
+
+pub async fn set_studio_mode(args: SetStudioModeArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let state_arc = state::shared();
+        let s = state_arc.lock().await;
+        if let Some(ref engine) = s.voice_engine {
+            engine.set_studio_mode(args.enabled);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct SetSpatialAudioEnabledArgs {
+    pub enabled: bool,
+}
+
+pub async fn set_spatial_audio_enabled(args: SetSpatialAudioEnabledArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let state_arc = state::shared();
+        let s = state_arc.lock().await;
+        if let Some(ref engine) = s.voice_engine {
+            engine.set_spatial_audio_enabled(args.enabled);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct SetUserSpatialPositionArgs {
+    pub uid: i64,
+    pub x: f32,
+    pub y: f32,
+}
+
+pub async fn set_user_spatial_position(args: SetUserSpatialPositionArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let state_arc = state::shared();
+        let s = state_arc.lock().await;
+        if let Some(ref engine) = s.voice_engine {
+            let [x, y] = crate::media::spatial::clamp_position(args.x, args.y);
+            engine.set_user_spatial_position(args.uid.to_string(), x, y);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct SetInputVolumeArgs {
+    pub gain: f64,
+}
+
+pub async fn set_input_volume(args: SetInputVolumeArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let state_arc = state::shared();
+        let s = state_arc.lock().await;
+        if let Some(ref engine) = s.voice_engine {
+            engine.set_input_volume((args.gain as f32).clamp(0.0, 2.0));
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct SetOutputVolumeArgs {
+    pub gain: f64,
+}
+
+pub async fn set_output_volume(args: SetOutputVolumeArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let state_arc = state::shared();
+        let s = state_arc.lock().await;
+        if let Some(ref engine) = s.voice_engine {
+            engine.set_output_volume((args.gain as f32).clamp(0.0, 2.0));
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct SetStreamDuckingArgs {
+    pub enabled: bool,
+    pub amount: u8,
+}
+
+pub async fn set_stream_ducking(args: SetStreamDuckingArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let state_arc = state::shared();
+        let s = state_arc.lock().await;
+        if let Some(ref engine) = s.voice_engine {
+            engine.set_stream_ducking(args.enabled, args.amount.min(100));
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
 pub struct SetInputDeviceArgs {
     /// `None` falls back to the system default.
     pub name: Option<String>,

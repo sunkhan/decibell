@@ -1,0 +1,873 @@
+//! System-wide speaker loopback capture for WebRTC AEC3.
+//!
+//! Captures the full OS output mix (games, browser video, music, *and*
+//! Decibell's own audio) directly from the active speaker device into a
+//! lock-free SPSC ring buffer (`HeapCons<f32>`), so AEC3 can cancel speaker
+//! bleed from every application—not just Decibell.
+//!
+//! Backends:
+//!  - **Linux**: PipeWire capture stream with `stream.capture.sink = true`
+//!    attached to the active output sink (or the system default sink).
+//!  - **Windows**: WASAPI shared-mode device loopback
+//!    (`AUDCLNT_STREAMFLAGS_LOOPBACK`) on the active `eRender` endpoint.
+//!
+//! Startup is non-blocking: the pipeline keeps its in-app `OutputMix` tap
+//! active until `is_ready()` becomes true, and automatically falls back to
+//! `OutputMix` if loopback fails to open or exits unexpectedly.
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use ringbuf::{
+    traits::{Producer, Split},
+    HeapCons, HeapProd, HeapRb,
+};
+
+use super::codec::SAMPLE_RATE;
+
+/// ~500 ms at 48 kHz mono — plenty of headroom while `CaptureChain::feed_render`
+/// caps stale backlog at 200 ms.
+const LOOPBACK_RING_CAP: usize = (SAMPLE_RATE as usize) / 2;
+
+/// Resolved AEC loopback targets: `(primary, secondary)`.
+/// `secondary` is `Some(...)` ONLY when two distinct physical output devices
+/// are active (e.g. voice on headset + separate stream output or OS default
+/// speakers for games/media), so single-device users run one AEC3 instance at
+/// zero extra cost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AecTargets {
+    /// Device target for primary AEC3 (`None` = OS default output).
+    pub primary: Option<String>,
+    /// Distinct second output device for cascaded secondary AEC3, if any.
+    pub secondary: Option<String>,
+}
+
+/// Pure planner for primary + optional cascaded secondary AEC3 render targets.
+pub(crate) fn plan_aec_targets(
+    voice_device: Option<&str>,
+    separate_stream: bool,
+    stream_device: Option<&str>,
+    default_console: Option<&str>,
+    default_comms: Option<&str>,
+) -> AecTargets {
+    fn clean(opt: Option<&str>) -> Option<&str> {
+        opt.map(str::trim).filter(|s| !s.is_empty())
+    }
+    let voice = clean(voice_device);
+    let stream = clean(stream_device);
+    let console = clean(default_console);
+    let comms = clean(default_comms);
+
+    // Effective physical device where Decibell's voice chat plays.
+    let eff_voice = voice.or(comms).or(console);
+
+    // Primary target: explicit voice device, else Windows comms default when it
+    // differs from console default (so primary covers headset and secondary
+    // covers speakers), else None (follow OS default).
+    let primary = match voice {
+        Some(v) => Some(v.to_string()),
+        None => match (comms, console) {
+            (Some(cm), Some(cn)) if cm != cn => Some(cm.to_string()),
+            _ => None,
+        },
+    };
+
+    // Secondary candidate: separate stream output device (or OS console default
+    // speakers) whenever it differs from the voice device.
+    let candidate = if separate_stream {
+        stream.or(console)
+    } else {
+        console
+    };
+
+    let secondary = match (candidate, eff_voice) {
+        (Some(cand), Some(ev)) if cand != ev => Some(cand.to_string()),
+        (Some(cand), None) if separate_stream && Some(cand) != voice => Some(cand.to_string()),
+        _ => None,
+    };
+
+    AecTargets { primary, secondary }
+}
+
+/// Query OS default render endpoints `(default_console, default_comms)` and
+/// resolve primary + optional cascaded secondary AEC targets.
+/// Fast-paths without spawning any OS query on Linux when `voice_device` is
+/// `None` and `separate_stream` is `false` (single default sink).
+pub(crate) fn resolve_aec_targets(
+    voice_device: Option<&str>,
+    separate_stream: bool,
+    stream_device: Option<&str>,
+) -> AecTargets {
+    #[cfg(target_os = "linux")]
+    if voice_device.is_none() && !separate_stream {
+        return AecTargets { primary: None, secondary: None };
+    }
+
+    let (default_console, default_comms) = query_default_outputs();
+    plan_aec_targets(
+        voice_device,
+        separate_stream,
+        stream_device,
+        default_console.as_deref(),
+        default_comms.as_deref(),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn query_default_outputs() -> (Option<String>, Option<String>) {
+    let console = std::process::Command::new("pactl")
+        .arg("get-default-sink")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+    (console, None)
+}
+
+#[cfg(target_os = "windows")]
+fn query_default_outputs() -> (Option<String>, Option<String>) {
+    windows_wasapi::query_default_render_names()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
+fn query_default_outputs() -> (Option<String>, Option<String>) {
+    (None, None)
+}
+
+/// Handle to a running system-wide AEC loopback capture.
+/// Dropping stops the background capture thread and closes the OS audio stream.
+pub(crate) struct AecLoopback {
+    cons: HeapCons<f32>,
+    ready: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+    sample_rate: Arc<AtomicU32>,
+    stop: StopHandle,
+    thread: Option<JoinHandle<()>>,
+}
+
+enum StopHandle {
+    #[cfg(target_os = "linux")]
+    PipeWire(pipewire::channel::Sender<()>),
+    #[cfg(target_os = "windows")]
+    Flag(Arc<AtomicBool>),
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    None,
+}
+
+impl AecLoopback {
+    /// Start capturing the system output mix for `target_device` (`None` = system
+    /// default output). Returns `None` on unsupported platforms or if spawning
+    /// the capture thread fails.
+    pub fn start(target_device: Option<&str>) -> Option<Self> {
+        let (prod, cons) = HeapRb::<f32>::new(LOOPBACK_RING_CAP).split();
+        let ready = Arc::new(AtomicBool::new(false));
+        let failed = Arc::new(AtomicBool::new(false));
+        let sample_rate = Arc::new(AtomicU32::new(SAMPLE_RATE));
+
+        #[cfg(target_os = "linux")]
+        {
+            let target = target_device.map(|s| s.to_string());
+            let (quit_tx, quit_rx) = pipewire::channel::channel::<()>();
+            let r = Arc::clone(&ready);
+            let f = Arc::clone(&failed);
+            let sr = Arc::clone(&sample_rate);
+            let thread = std::thread::Builder::new()
+                .name("decibell-aec-loopback".into())
+                .spawn(move || {
+                    if let Err(e) = linux::run_pipewire(target, prod, quit_rx, Arc::clone(&r), sr) {
+                        log::warn!("[aec-loopback] PipeWire loopback stopped: {}", e);
+                    }
+                    f.store(true, Ordering::Release);
+                })
+                .ok()?;
+            Some(Self {
+                cons,
+                ready,
+                failed,
+                sample_rate,
+                stop: StopHandle::PipeWire(quit_tx),
+                thread: Some(thread),
+            })
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let target = target_device.map(|s| s.to_string());
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let s = Arc::clone(&stop_flag);
+            let r = Arc::clone(&ready);
+            let f = Arc::clone(&failed);
+            let sr = Arc::clone(&sample_rate);
+            let thread = std::thread::Builder::new()
+                .name("decibell-aec-loopback".into())
+                .spawn(move || {
+                    if let Err(e) = windows_wasapi::run_wasapi(target, prod, s, Arc::clone(&r), sr) {
+                        log::warn!("[aec-loopback] WASAPI loopback stopped: {}", e);
+                    }
+                    f.store(true, Ordering::Release);
+                })
+                .ok()?;
+            Some(Self {
+                cons,
+                ready,
+                failed,
+                sample_rate,
+                stop: StopHandle::Flag(stop_flag),
+                thread: Some(thread),
+            })
+        }
+
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        {
+            let _ = (target_device, prod, cons, ready, failed, sample_rate);
+            None
+        }
+    }
+
+    /// True once the OS loopback stream is actively delivering samples.
+    pub fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire) && !self.failed.load(Ordering::Acquire)
+    }
+
+    /// True if the loopback stream failed or exited unexpectedly.
+    pub fn is_failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+
+    /// Negotiated sample rate of the loopback stream (Hz).
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate.load(Ordering::Acquire).max(8_000)
+    }
+
+    /// Consumer end of the lock-free mono `f32` render-reference ring.
+    pub fn consumer_mut(&mut self) -> &mut HeapCons<f32> {
+        &mut self.cons
+    }
+}
+
+impl Drop for AecLoopback {
+    fn drop(&mut self) {
+        match &self.stop {
+            #[cfg(target_os = "linux")]
+            StopHandle::PipeWire(tx) => {
+                let _ = tx.send(());
+            }
+            #[cfg(target_os = "windows")]
+            StopHandle::Flag(flag) => {
+                flag.store(true, Ordering::Release);
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            StopHandle::None => {}
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+// ── Zero-allocation mono downmix helpers ─────────────────────────────────────
+
+#[inline]
+fn sanitize(v: f32) -> f32 {
+    if v.is_finite() { v } else { 0.0 }
+}
+
+/// Downmix interleaved 32-bit little-endian float PCM to mono `f32` into `prod`.
+pub(crate) fn push_f32le_mono(raw: &[u8], channels: usize, prod: &mut HeapProd<f32>) -> usize {
+    let ch = channels.max(1);
+    let stride = ch * 4;
+    let mut pushed = 0usize;
+    let inv = 1.0 / ch as f32;
+    for frame in raw.chunks_exact(stride) {
+        let mut sum = 0.0f32;
+        for c in 0..ch {
+            let off = c * 4;
+            let s = f32::from_le_bytes([frame[off], frame[off + 1], frame[off + 2], frame[off + 3]]);
+            sum += sanitize(s);
+        }
+        let _ = prod.try_push(sum * inv);
+        pushed += 1;
+    }
+    pushed
+}
+
+/// Downmix interleaved 16-bit little-endian signed PCM to mono `f32` into `prod`.
+pub(crate) fn push_s16le_mono(raw: &[u8], channels: usize, prod: &mut HeapProd<f32>) -> usize {
+    let ch = channels.max(1);
+    let stride = ch * 2;
+    let mut pushed = 0usize;
+    let inv = 1.0 / (ch as f32 * 32768.0);
+    for frame in raw.chunks_exact(stride) {
+        let mut sum = 0.0f32;
+        for c in 0..ch {
+            let off = c * 2;
+            let s = i16::from_le_bytes([frame[off], frame[off + 1]]) as f32;
+            sum += s;
+        }
+        let _ = prod.try_push(sum * inv);
+        pushed += 1;
+    }
+    pushed
+}
+
+/// Downmix interleaved 32-bit little-endian signed PCM to mono `f32` into `prod`.
+pub(crate) fn push_s32le_mono(raw: &[u8], channels: usize, prod: &mut HeapProd<f32>) -> usize {
+    let ch = channels.max(1);
+    let stride = ch * 4;
+    let mut pushed = 0usize;
+    let inv = 1.0 / (ch as f32 * 2_147_483_648.0);
+    for frame in raw.chunks_exact(stride) {
+        let mut sum = 0.0f32;
+        for c in 0..ch {
+            let off = c * 4;
+            let s = i32::from_le_bytes([frame[off], frame[off + 1], frame[off + 2], frame[off + 3]]) as f32;
+            sum += s;
+        }
+        let _ = prod.try_push(sum * inv);
+        pushed += 1;
+    }
+    pushed
+}
+
+// ── Linux: PipeWire sink monitor capture ─────────────────────────────────────
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use pipewire as pw;
+    use pw::spa;
+    use pw::spa::pod::Pod;
+
+    struct PwLoopbackData {
+        prod: HeapProd<f32>,
+        format: spa::param::audio::AudioInfoRaw,
+        channels: u32,
+        sample_rate_out: Arc<AtomicU32>,
+        ready: Arc<AtomicBool>,
+        logged_unsupported: bool,
+    }
+
+    pub fn run_pipewire(
+        target_device: Option<String>,
+        prod: HeapProd<f32>,
+        quit_rx: pw::channel::Receiver<()>,
+        ready: Arc<AtomicBool>,
+        sample_rate_out: Arc<AtomicU32>,
+    ) -> Result<(), String> {
+        pw::init();
+        let mainloop = pw::main_loop::MainLoopRc::new(None)
+            .map_err(|e| format!("MainLoop: {:?}", e))?;
+        let context = pw::context::ContextRc::new(&mainloop, None)
+            .map_err(|e| format!("Context: {:?}", e))?;
+        let core = context
+            .connect_rc(None)
+            .map_err(|e| format!("Core connect: {:?}", e))?;
+
+        let _quit = quit_rx.attach(mainloop.loop_(), {
+            let ml = mainloop.downgrade();
+            move |()| {
+                if let Some(ml) = ml.upgrade() {
+                    ml.quit();
+                }
+            }
+        });
+
+        let mut props = pw::properties::properties! {
+            *pw::keys::MEDIA_TYPE => "Audio",
+            *pw::keys::MEDIA_CATEGORY => "Capture",
+            *pw::keys::MEDIA_ROLE => "Communication",
+            *pw::keys::NODE_NAME => "decibell-aec-loopback",
+            *pw::keys::NODE_DESCRIPTION => "Decibell Echo Cancellation Reference",
+            "stream.capture.sink" => "true",
+            *pw::keys::NODE_LATENCY => "480/48000",
+        };
+        if let Some(ref target) = target_device {
+            if !target.is_empty() {
+                props.insert("target.object", target.as_str());
+            }
+        }
+
+        let stream = pw::stream::StreamRc::new(core, "decibell-aec-loopback", props)
+            .map_err(|e| format!("Stream: {:?}", e))?;
+
+        let data = PwLoopbackData {
+            prod,
+            format: Default::default(),
+            channels: 0,
+            sample_rate_out: Arc::clone(&sample_rate_out),
+            ready: Arc::clone(&ready),
+            logged_unsupported: false,
+        };
+
+        let ml_weak = mainloop.downgrade();
+        let _listener = stream
+            .add_local_listener_with_user_data(data)
+            .state_changed(move |_stream, data, old, new| {
+                log::debug!("[aec-loopback] PipeWire stream: {:?} -> {:?}", old, new);
+                match &new {
+                    pw::stream::StreamState::Error(msg) => {
+                        log::warn!("[aec-loopback] PipeWire stream error: {}", msg);
+                        data.ready.store(false, Ordering::Release);
+                        if let Some(ml) = ml_weak.upgrade() {
+                            ml.quit();
+                        }
+                    }
+                    pw::stream::StreamState::Streaming => {
+                        if data.channels > 0 {
+                            data.ready.store(true, Ordering::Release);
+                        }
+                    }
+                    _ => {}
+                }
+            })
+            .param_changed(|_stream, data, id, param| {
+                let Some(param) = param else { return };
+                if id != spa::param::ParamType::Format.as_raw() {
+                    return;
+                }
+                let Ok((media_type, media_subtype)) = spa::param::format_utils::parse_format(param) else {
+                    return;
+                };
+                if media_type != spa::param::format::MediaType::Audio
+                    || media_subtype != spa::param::format::MediaSubtype::Raw
+                {
+                    return;
+                }
+                if let Err(e) = data.format.parse(param) {
+                    log::warn!("[aec-loopback] failed to parse AudioInfoRaw: {:?}", e);
+                    return;
+                }
+                let ch = data.format.channels();
+                let rate = data.format.rate();
+                if ch > 0 && rate > 0 {
+                    data.channels = ch;
+                    data.sample_rate_out.store(rate, Ordering::Release);
+                    log::info!(
+                        "[aec-loopback] PipeWire sink loopback negotiated: {:?} {}ch @ {}Hz",
+                        data.format.format(),
+                        ch,
+                        rate
+                    );
+                }
+            })
+            .process(|stream, data| {
+                let Some(mut buffer) = stream.dequeue_buffer() else {
+                    return;
+                };
+                let datas = buffer.datas_mut();
+                if datas.is_empty() {
+                    return;
+                }
+                let d = &mut datas[0];
+                let chunk_size = d.chunk().size() as usize;
+                let chunk_offset = d.chunk().offset() as usize;
+                if chunk_size == 0 {
+                    return;
+                }
+                let Some(raw_data) = d.data() else { return };
+                let Some(end) = chunk_offset.checked_add(chunk_size).filter(|&e| e <= raw_data.len()) else {
+                    return;
+                };
+                let raw = &raw_data[chunk_offset..end];
+                let ch = data.channels.max(1) as usize;
+                match data.format.format() {
+                    spa::param::audio::AudioFormat::F32LE => {
+                        push_f32le_mono(raw, ch, &mut data.prod);
+                    }
+                    spa::param::audio::AudioFormat::S16LE => {
+                        push_s16le_mono(raw, ch, &mut data.prod);
+                    }
+                    spa::param::audio::AudioFormat::S32LE => {
+                        push_s32le_mono(raw, ch, &mut data.prod);
+                    }
+                    other => {
+                        if !data.logged_unsupported {
+                            log::warn!("[aec-loopback] Unsupported PipeWire format: {:?}", other);
+                            data.logged_unsupported = true;
+                        }
+                        return;
+                    }
+                }
+                if !data.ready.load(Ordering::Relaxed) {
+                    data.ready.store(true, Ordering::Release);
+                }
+            })
+            .register()
+            .map_err(|e| format!("Stream listener: {:?}", e))?;
+
+        let format_obj = spa::pod::object!(
+            spa::utils::SpaTypes::ObjectParamFormat,
+            spa::param::ParamType::EnumFormat,
+            spa::pod::property!(
+                spa::param::format::FormatProperties::MediaType,
+                Id,
+                spa::param::format::MediaType::Audio
+            ),
+            spa::pod::property!(
+                spa::param::format::FormatProperties::MediaSubtype,
+                Id,
+                spa::param::format::MediaSubtype::Raw
+            ),
+            spa::pod::property!(
+                spa::param::format::FormatProperties::AudioFormat,
+                Choice,
+                Enum,
+                Id,
+                spa::param::audio::AudioFormat::F32LE,
+                spa::param::audio::AudioFormat::F32LE,
+                spa::param::audio::AudioFormat::S16LE,
+                spa::param::audio::AudioFormat::S32LE
+            ),
+        );
+
+        let pod_bytes: Vec<u8> = spa::pod::serialize::PodSerializer::serialize(
+            std::io::Cursor::new(Vec::new()),
+            &spa::pod::Value::Object(format_obj),
+        )
+        .map_err(|e| format!("PodSerializer: {:?}", e))?
+        .0
+        .into_inner();
+        let pod = Pod::from_bytes(&pod_bytes).ok_or_else(|| "Pod::from_bytes failed".to_string())?;
+        let mut params = [pod];
+
+        stream
+            .connect(
+                spa::utils::Direction::Input,
+                None,
+                pw::stream::StreamFlags::AUTOCONNECT | pw::stream::StreamFlags::MAP_BUFFERS,
+                &mut params,
+            )
+            .map_err(|e| format!("Stream connect: {:?}", e))?;
+
+        log::info!(
+            "[aec-loopback] PipeWire system sink loopback started (target={:?})",
+            target_device
+        );
+        mainloop.run();
+        log::info!("[aec-loopback] PipeWire system sink loopback stopped");
+        Ok(())
+    }
+}
+
+// ── Windows: WASAPI render-endpoint loopback capture ─────────────────────────
+
+#[cfg(target_os = "windows")]
+mod windows_wasapi {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+    use windows::Win32::Media::Audio::*;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+        COINIT_MULTITHREADED, STGM,
+    };
+
+    const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
+    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_GUID: windows::core::GUID =
+        windows::core::GUID::from_values(
+            0x00000003,
+            0x0000,
+            0x0010,
+            [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71],
+        );
+
+    /// 20 ms in 100 ns units.
+    const BUFFER_DURATION_100NS: i64 = 200_000;
+
+    /// Query `(default_console_name, default_comms_name)` for active Windows
+    /// render endpoints so dual-output setups (headset comms + speaker console)
+    /// are detected automatically.
+    pub fn query_default_render_names() -> (Option<String>, Option<String>) {
+        unsafe {
+            let init_ok = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            let res = (|| {
+                let enumerator: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+                let read_role = |role: ERole| -> Option<String> {
+                    let dev = enumerator.GetDefaultAudioEndpoint(eRender, role).ok()?;
+                    let store = dev.OpenPropertyStore(STGM(0)).ok()?;
+                    let prop = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
+                    let name = prop.to_string();
+                    (!name.is_empty()).then_some(name)
+                };
+                Some((read_role(eConsole), read_role(eCommunications)))
+            })();
+            if init_ok {
+                CoUninitialize();
+            }
+            res.unwrap_or((None, None))
+        }
+    }
+
+    unsafe fn resolve_render_device(
+        enumerator: &IMMDeviceEnumerator,
+        target_name: Option<&str>,
+    ) -> Result<IMMDevice, String> {
+        if let Some(wanted) = target_name.filter(|s| !s.is_empty()) {
+            if let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
+                let count = collection.GetCount().unwrap_or(0);
+                for i in 0..count {
+                    let Ok(dev) = collection.Item(i) else { continue };
+                    let Ok(store) = dev.OpenPropertyStore(STGM(0)) else { continue };
+                    let Ok(prop) = store.GetValue(&PKEY_Device_FriendlyName) else { continue };
+                    if prop.to_string() == wanted {
+                        return Ok(dev);
+                    }
+                }
+            }
+            log::info!(
+                "[aec-loopback] Windows render device {:?} not found; falling back to default console endpoint",
+                wanted
+            );
+        }
+        enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .map_err(|e| format!("GetDefaultAudioEndpoint(eRender, eConsole): {}", e))
+    }
+
+    pub fn run_wasapi(
+        target_device: Option<String>,
+        mut prod: HeapProd<f32>,
+        stop: Arc<AtomicBool>,
+        ready: Arc<AtomicBool>,
+        sample_rate_out: Arc<AtomicU32>,
+    ) -> Result<(), String> {
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED)
+                .ok()
+                .map_err(|e| format!("CoInitializeEx: {}", e))?;
+
+            let result = (|| -> Result<(), String> {
+                let enumerator: IMMDeviceEnumerator =
+                    CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                        .map_err(|e| format!("MMDeviceEnumerator: {}", e))?;
+                let device = resolve_render_device(&enumerator, target_device.as_deref())?;
+                let audio_client: IAudioClient = device
+                    .Activate(CLSCTX_ALL, None)
+                    .map_err(|e| format!("IAudioClient Activate: {}", e))?;
+
+                let mix_ptr = audio_client
+                    .GetMixFormat()
+                    .map_err(|e| format!("GetMixFormat: {}", e))?;
+                let mix = &*mix_ptr;
+                let channels = mix.nChannels as usize;
+                let rate = mix.nSamplesPerSec;
+                let bits = mix.wBitsPerSample;
+                let block_align = mix.nBlockAlign as usize;
+                let is_float = if mix.wFormatTag == WAVE_FORMAT_EXTENSIBLE_TAG {
+                    let ext = &*(mix_ptr as *const WAVEFORMATEXTENSIBLE);
+                    let sub = std::ptr::addr_of!(ext.SubFormat).read_unaligned();
+                    sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT_GUID
+                } else {
+                    mix.wFormatTag == 3
+                };
+
+                let init_res = audio_client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK,
+                    BUFFER_DURATION_100NS,
+                    0,
+                    mix_ptr,
+                    None,
+                );
+                CoTaskMemFree(Some(mix_ptr as *const _));
+                init_res.map_err(|e| format!("IAudioClient::Initialize(LOOPBACK): {}", e))?;
+
+                if channels == 0 || rate == 0 || block_align == 0 {
+                    return Err("WASAPI render endpoint returned empty mix format".to_string());
+                }
+
+                let capture_client: IAudioCaptureClient = audio_client
+                    .GetService()
+                    .map_err(|e| format!("GetService(IAudioCaptureClient): {}", e))?;
+
+                audio_client
+                    .Start()
+                    .map_err(|e| format!("IAudioClient::Start: {}", e))?;
+
+                sample_rate_out.store(rate, Ordering::Release);
+                ready.store(true, Ordering::Release);
+                log::info!(
+                    "[aec-loopback] WASAPI system loopback started: {}ch @ {}Hz ({}bit{}, target={:?})",
+                    channels,
+                    rate,
+                    bits,
+                    if is_float { " float" } else { "" },
+                    target_device
+                );
+
+                // WASAPI loopback stops delivering packets when the endpoint is
+                // completely idle. Pad 10 ms of zeros whenever >15 ms elapses
+                // without a packet so AEC3's render clock stays 1:1 with capture.
+                let pad_frames = (rate as usize) / 100; // 10 ms
+                let mut last_audio = Instant::now();
+
+                while !stop.load(Ordering::Relaxed) {
+                    let mut got_packet = false;
+                    loop {
+                        let next_frames = capture_client
+                            .GetNextPacketSize()
+                            .map_err(|e| format!("GetNextPacketSize: {}", e))?;
+                        if next_frames == 0 {
+                            break;
+                        }
+                        let mut data_ptr = std::ptr::null_mut();
+                        let mut num_frames = 0u32;
+                        let mut flags = 0u32;
+                        capture_client
+                            .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+                            .map_err(|e| format!("GetBuffer: {}", e))?;
+
+                        if num_frames > 0 {
+                            got_packet = true;
+                            let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0;
+                            if is_silent || data_ptr.is_null() {
+                                for _ in 0..num_frames {
+                                    let _ = prod.try_push(0.0);
+                                }
+                            } else {
+                                let bytes = (num_frames as usize) * block_align;
+                                let raw = std::slice::from_raw_parts(data_ptr, bytes);
+                                if is_float && bits == 32 {
+                                    push_f32le_mono(raw, channels, &mut prod);
+                                } else if !is_float && bits == 16 {
+                                    push_s16le_mono(raw, channels, &mut prod);
+                                } else if !is_float && bits == 32 {
+                                    push_s32le_mono(raw, channels, &mut prod);
+                                } else {
+                                    for _ in 0..num_frames {
+                                        let _ = prod.try_push(0.0);
+                                    }
+                                }
+                            }
+                        }
+
+                        capture_client
+                            .ReleaseBuffer(num_frames)
+                            .map_err(|e| format!("ReleaseBuffer: {}", e))?;
+                    }
+
+                    if got_packet {
+                        last_audio = Instant::now();
+                    } else if last_audio.elapsed() >= Duration::from_millis(15) {
+                        for _ in 0..pad_frames {
+                            let _ = prod.try_push(0.0);
+                        }
+                        last_audio = Instant::now();
+                    }
+
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+
+                let _ = audio_client.Stop();
+                log::info!("[aec-loopback] WASAPI system loopback stopped");
+                Ok(())
+            })();
+
+            CoUninitialize();
+            result
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ringbuf::traits::{Consumer, Observer};
+
+    #[test]
+    fn downmix_helpers_convert_f32_s16_and_s32_to_mono() {
+        let (mut prod, mut cons) = HeapRb::<f32>::new(64).split();
+
+        // Stereo f32: [0.5, -0.25] -> 0.125; [NaN, 0.5] -> 0.25
+        let mut raw_f32 = Vec::new();
+        for s in [0.5f32, -0.25, f32::NAN, 0.5] {
+            raw_f32.extend_from_slice(&s.to_le_bytes());
+        }
+        assert_eq!(push_f32le_mono(&raw_f32, 2, &mut prod), 2);
+        assert!((cons.try_pop().unwrap() - 0.125).abs() < 1e-6);
+        assert!((cons.try_pop().unwrap() - 0.25).abs() < 1e-6);
+
+        // Stereo s16: [16384, -8192] -> (0.5 - 0.25) / 2 = 0.125
+        let mut raw_s16 = Vec::new();
+        for s in [16384i16, -8192] {
+            raw_s16.extend_from_slice(&s.to_le_bytes());
+        }
+        assert_eq!(push_s16le_mono(&raw_s16, 2, &mut prod), 1);
+        assert!((cons.try_pop().unwrap() - 0.125).abs() < 1e-5);
+
+        // Quad s32: [i32::MAX/2, 0, 0, 0] -> ~0.125
+        let mut raw_s32 = Vec::new();
+        for s in [1_073_741_824i32, 0, 0, 0] {
+            raw_s32.extend_from_slice(&s.to_le_bytes());
+        }
+        assert_eq!(push_s32le_mono(&raw_s32, 4, &mut prod), 1);
+        assert!((cons.try_pop().unwrap() - 0.125).abs() < 1e-5);
+        assert_eq!(cons.occupied_len(), 0);
+    }
+
+    #[test]
+    fn plan_aec_targets_only_enables_secondary_for_two_distinct_outputs() {
+        // 1. Linux single default device -> 1 AEC3.
+        assert_eq!(
+            plan_aec_targets(None, false, None, Some("speakers"), None),
+            AecTargets { primary: None, secondary: None }
+        );
+        // 2. Explicit voice device == OS default -> 1 AEC3 (no duplicate).
+        assert_eq!(
+            plan_aec_targets(Some("speakers"), false, None, Some("speakers"), None),
+            AecTargets { primary: Some("speakers".into()), secondary: None }
+        );
+        // 3. Voice on headset, OS default is speakers -> cascaded dual AEC3.
+        assert_eq!(
+            plan_aec_targets(Some("headset"), false, None, Some("speakers"), None),
+            AecTargets { primary: Some("headset".into()), secondary: Some("speakers".into()) }
+        );
+        // 4. Separate stream output on speakers while voice is on headset -> dual AEC3.
+        assert_eq!(
+            plan_aec_targets(Some("headset"), true, Some("speakers"), Some("speakers"), None),
+            AecTargets { primary: Some("headset".into()), secondary: Some("speakers".into()) }
+        );
+        // 5. Separate stream output with same device as voice -> deduplicated to 1 AEC3.
+        assert_eq!(
+            plan_aec_targets(Some("speakers"), true, Some("speakers"), Some("speakers"), None),
+            AecTargets { primary: Some("speakers".into()), secondary: None }
+        );
+        // 6. Windows default: comms = Headset, console = Speakers -> dual AEC3.
+        assert_eq!(
+            plan_aec_targets(None, false, None, Some("Speakers"), Some("Headset")),
+            AecTargets { primary: Some("Headset".into()), secondary: Some("Speakers".into()) }
+        );
+        // 7. Windows default: comms == console -> 1 AEC3.
+        assert_eq!(
+            plan_aec_targets(None, false, None, Some("Speakers"), Some("Speakers")),
+            AecTargets { primary: None, secondary: None }
+        );
+        // 8. Separate stream output on speakers when voice follows default (headset).
+        assert_eq!(
+            plan_aec_targets(None, true, Some("speakers"), Some("headset"), None),
+            AecTargets { primary: None, secondary: Some("speakers".into()) }
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pipewire_loopback_starts_and_stops_cleanly() {
+        // In environments with a live PipeWire daemon, verify clean start + drop
+        // without blocking or leaking; in headless/sandbox environments without
+        // PipeWire, verify clean failure flagging for automatic OutputMix fallback.
+        let lb = AecLoopback::start(None).expect("spawn loopback thread");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        while !lb.is_ready() && !lb.is_failed() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let t0 = std::time::Instant::now();
+        drop(lb);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "dropping AecLoopback must stop cleanly and promptly"
+        );
+    }
+}

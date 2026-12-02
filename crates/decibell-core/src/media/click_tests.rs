@@ -276,8 +276,10 @@ impl Rx {
                 low_water,
                 prime: low_water.div_ceil(FRAME_SIZE) + 1,
                 deafened: false,
-                aec_enabled: false,
+                output_volume: 1.0,
                 user_volumes: &self.user_volumes,
+                spatial_enabled: false,
+                spatial_positions: None,
                 event_tx: &self.event_tx,
                 dump: None,
             });
@@ -339,8 +341,10 @@ impl Rx {
                 low_water,
                 prime: low_water.div_ceil(FRAME_SIZE) + 1,
                 deafened: self.deafened,
-                aec_enabled: false,
+                output_volume: 1.0,
                 user_volumes: &self.user_volumes,
+                spatial_enabled: false,
+                spatial_positions: None,
                 event_tx: &self.event_tx,
                 dump: None,
             });
@@ -538,7 +542,6 @@ struct StreamRx {
     rx: Rx,
     enc: super::codec::StereoOpusEncoder,
     out: super::pipeline::StreamOut,
-    render_fifo: std::collections::VecDeque<[f32; FRAME_SIZE]>,
     /// Packets held back by the network, delivered together later.
     held: Vec<Vec<u8>>,
 }
@@ -552,7 +555,6 @@ impl StreamRx {
             rx: Rx::new(),
             enc: super::codec::StereoOpusEncoder::new(128_000).unwrap(),
             out: super::pipeline::StreamOut::new(48_000),
-            render_fifo: Default::default(),
             held: Vec::new(),
         }
     }
@@ -593,10 +595,10 @@ impl StreamRx {
                 prime: low_water.div_ceil(FRAME_SIZE) + 1,
                 stereo: false,
                 volume: 1.0,
-                aec_enabled: false,
+                any_remote_speaking: false,
+                ducker: &mut super::pipeline::StreamDucker::new(),
                 prod: &rx.stream_prod,
                 out: &mut self.out,
-                render_fifo: &mut self.render_fifo,
             });
         }
         rx.device.callback();
@@ -887,12 +889,17 @@ fn muting_mid_word_fades_the_processed_signal() {
 /// gain it had settled on), where it used to jump.
 #[test]
 fn toggling_the_voice_processing_mid_word_is_a_crossfade() {
-    let toggles: [(&str, fn(&mut CaptureChain), fn(&mut CaptureChain)); 5] = [
-        ("gain control off", |c| drop(c.set_agc(true)), |c| drop(c.set_agc(false))),
-        ("gain control on", |_| {}, |c| drop(c.set_agc(true))),
-        ("echo cancellation off, gain control on", |c| drop((c.set_aec(true), c.set_agc(true))), |c| drop(c.set_aec(false))),
-        ("noise suppression off", |c| drop(c.set_ns_level(2)), |c| drop(c.set_ns_level(0))),
-        ("noise suppression on", |_| {}, |c| drop(c.set_ns_level(2))),
+    let toggles: [(&str, fn(&mut CaptureChain), fn(&mut CaptureChain)); 10] = [
+        ("gain control off", |c| { let _ = c.set_agc(true); }, |c| { let _ = c.set_agc(false); }),
+        ("gain control on", |_| {}, |c| { let _ = c.set_agc(true); }),
+        ("echo cancellation off, gain control on", |c| { let _ = c.set_aec(true); let _ = c.set_agc(true); }, |c| { let _ = c.set_aec(false); }),
+        ("secondary aec on", |c| { let _ = c.set_aec(true); }, |c| { c.set_secondary_aec(true); }),
+        ("secondary aec off", |c| { let _ = c.set_aec(true); c.set_secondary_aec(true); }, |c| { c.set_secondary_aec(false); }),
+        ("standard noise suppression off", |c| { let _ = c.set_ns_level(1); }, |c| { let _ = c.set_ns_level(0); }),
+        ("standard noise suppression on", |_| {}, |c| { let _ = c.set_ns_level(1); }),
+        ("enhanced noise suppression off", |c| { let _ = c.set_ns_level(2); }, |c| { let _ = c.set_ns_level(0); }),
+        ("enhanced noise suppression on", |_| {}, |c| { let _ = c.set_ns_level(2); }),
+        ("standard to enhanced noise suppression", |c| { let _ = c.set_ns_level(1); }, |c| { let _ = c.set_ns_level(2); }),
     ];
     for (what, before, toggle) in toggles {
         for at in [150usize, 151, 152] {
@@ -914,16 +921,15 @@ fn toggling_the_voice_processing_mid_word_is_a_crossfade() {
     }
 }
 
-/// Changing the noise-suppression level between two "on" levels changes
-/// nothing in the path (the level only says on or off): the samples sent are
-/// the same as without the change. It used to rebuild the suppressor and the
-/// echo canceller / gain control with it, restarting all three mid-word.
+/// Changing between two noise-suppression levels mapped to the same backend
+/// (e.g. 2 → 3, both Enhanced / DeepFilterNet3) changes nothing in the path:
+/// the samples sent are the same as without the change.
 #[test]
 fn a_noise_suppression_level_change_restarts_nothing() {
     let run = |change: bool| {
         let mut rx = Rx::new();
         let mut tx = Tx::new(mic_quiet);
-        tx.chain.set_ns_level(1);
+        tx.chain.set_ns_level(2);
         tx.chain.set_agc(true);
         tx.run(&mut rx, 120);
         if change {

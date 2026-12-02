@@ -43,12 +43,50 @@ use crate::state::AppState;
 
 const CIPHERSUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
 const EXPORT_LABEL: &str = "decibell-media-v1";
+const PRIVACY_CODE_DOMAIN: &[u8] = b"decibell-voice-privacy-v1";
 /// A member missing from the roster is removed after this long (a quick
 /// reconnect rejoins with a fresh leaf anyway).
 const GHOST_GRACE: Duration = Duration::from_secs(3);
+/// Base interval for intra-session forward secrecy: even when nobody joins or
+/// leaves a long call, each member periodically commits an MLS `self_update`
+/// to rotate their leaf HPKE keypair, path secrets, and the channel's media
+/// exporter secret. Staggered per uid so members don't collide on one tick.
+const SELF_UPDATE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const TICK: Duration = Duration::from_millis(500);
 const MAX_JOIN_ATTEMPTS: u32 = 6;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(6);
+
+fn self_update_interval(uid: i64) -> Duration {
+    SELF_UPDATE_INTERVAL + Duration::from_secs((uid.unsigned_abs() % 60) * 2)
+}
+
+/// Derive a 20-digit spoken Voice Privacy Code (`"04821 91034 55280 77319"`,
+/// ~66.4 bits of entropy) from the MLS group's `epoch_authenticator` and
+/// `channel_id`. Every member in the same verified MLS group state sees the
+/// exact same digits; a split group (MITM) produces unrelated codes.
+pub fn voice_privacy_code(channel_id: &str, epoch_authenticator: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    if epoch_authenticator.is_empty() {
+        return String::new();
+    }
+    let mut h = Sha256::new();
+    h.update(PRIVACY_CODE_DOMAIN);
+    h.update([0u8]);
+    h.update(channel_id.as_bytes());
+    h.update([0u8]);
+    h.update(epoch_authenticator);
+    let digest = h.finalize();
+    let mut out = String::with_capacity(23);
+    for (i, chunk) in digest.chunks_exact(8).enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        let v = u64::from_le_bytes(chunk.try_into().unwrap()) % 100_000;
+        let _ = write!(out, "{v:05}");
+    }
+    out
+}
 
 pub enum GroupCmd {
     /// The channel roster (uids) from VOICE_PRESENCE_UPDATE.
@@ -109,9 +147,13 @@ struct Driver {
     group: Option<MlsGroup>,
     phase: Phase,
     pending: Pending,
+    /// True while our in-flight `Pending::Own` commit is a periodic `self_update`.
+    pending_self_update: bool,
     /// Epoch our pending commit creates (for logging / sanity).
     pending_epoch: u64,
     sent_at: Instant,
+    last_self_update: Instant,
+    self_update_every: Duration,
     join_attempts: u32,
     roster: HashSet<i64>,
     /// uid → signature key verified against central this session.
@@ -172,8 +214,11 @@ pub fn start(
         group: None,
         phase: Phase::FetchingInfo,
         pending: Pending::None,
+        pending_self_update: false,
         pending_epoch: 0,
         sent_at: Instant::now(),
+        last_self_update: Instant::now(),
+        self_update_every: self_update_interval(uid),
         join_attempts: 0,
         roster: HashSet::new(),
         verified: HashMap::new(),
@@ -295,6 +340,7 @@ impl Driver {
     fn begin_fetch(&mut self) {
         self.phase = Phase::FetchingInfo;
         self.pending = Pending::None;
+        self.pending_self_update = false;
         self.sent_at = Instant::now();
         self.emit("joining");
     }
@@ -302,7 +348,15 @@ impl Driver {
     fn emit(&mut self, state: &str) {
         let epoch = self.group.as_ref().map(|g| g.epoch().as_u64()).unwrap_or(0);
         let members = self.group.as_ref().map(|g| g.members().count() as u32).unwrap_or(0);
-        let key = format!("{state}:{epoch}:{members}:{}", self.unverified.join(","));
+        let privacy_code = if state == "ready" {
+            self.group
+                .as_ref()
+                .map(|g| voice_privacy_code(&self.channel_id, g.epoch_authenticator().as_slice()))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let key = format!("{state}:{epoch}:{members}:{}:{privacy_code}", self.unverified.join(","));
         if key == self.last_state {
             return;
         }
@@ -314,6 +368,7 @@ impl Driver {
             epoch,
             members,
             unverified: self.unverified.clone(),
+            privacy_code,
         });
     }
 
@@ -430,10 +485,12 @@ impl Driver {
         match self.pending {
             Pending::Create => {
                 self.pending = Pending::None;
+                self.pending_self_update = false;
                 if success {
                     log::info!("[mls] {} created group (epoch 0)", self.channel_id);
                     self.phase = Phase::Operational;
                     self.join_attempts = 0;
+                    self.last_self_update = Instant::now();
                     self.after_merge().await;
                 } else {
                     // Someone created it first — join theirs.
@@ -444,6 +501,7 @@ impl Driver {
             }
             Pending::Join => {
                 self.pending = Pending::None;
+                self.pending_self_update = false;
                 if success {
                     let merged = self
                         .group
@@ -455,6 +513,7 @@ impl Driver {
                             log::info!("[mls] {} joined at epoch {epoch}", self.channel_id);
                             self.phase = Phase::Operational;
                             self.join_attempts = 0;
+                            self.last_self_update = Instant::now();
                             self.after_merge().await;
                         }
                         Err(e) => {
@@ -474,6 +533,7 @@ impl Driver {
                 }
             }
             Pending::Own => {
+                let was_self_update = std::mem::take(&mut self.pending_self_update);
                 self.pending = Pending::None;
                 let Some(group) = self.group.as_mut() else { return };
                 if success {
@@ -481,6 +541,9 @@ impl Driver {
                         log::warn!("[mls] {} merge own commit failed: {e:?}", self.channel_id);
                         self.resync().await;
                         return;
+                    }
+                    if was_self_update {
+                        self.last_self_update = Instant::now();
                     }
                     self.after_merge().await;
                 } else {
@@ -509,6 +572,7 @@ impl Driver {
             // Someone else's commit won this epoch; ours is dead.
             let _ = group.clear_pending_commit(self.provider.storage());
             self.pending = Pending::None;
+            self.pending_self_update = false;
         }
         let our_epoch = group.epoch().as_u64();
         if epoch <= our_epoch {
@@ -658,9 +722,52 @@ impl Driver {
         let gi = gi.and_then(|g| MlsMessageOut::from(g).to_bytes().ok()).unwrap_or_default();
         let new_epoch = group.epoch().as_u64() + 1;
         self.pending = Pending::Own;
+        self.pending_self_update = false;
         self.pending_epoch = new_epoch;
         self.sent_at = Instant::now();
         log::info!("[mls] {} removing {} leaf/leaves → epoch {new_epoch}", self.channel_id, leaves.len());
+        self.send(
+            packet::Type::MlsCommitReq,
+            packet::Payload::MlsCommitReq(MlsCommitReq {
+                channel_id: self.channel_id.clone(),
+                epoch: new_epoch,
+                commit,
+                group_info: gi,
+            }),
+        )
+        .await;
+    }
+
+    /// Periodic leaf-key rotation (`self_update`) for intra-session forward
+    /// secrecy on long static calls. Replaces our leaf HPKE keypair and path
+    /// secrets and advances the epoch; the 2 s `PREVIOUS_EPOCH_GRACE` in
+    /// `KeyRing` keeps in-flight audio/video packets uninterrupted.
+    async fn commit_self_update(&mut self) {
+        if self.pending != Pending::None || self.phase != Phase::Operational || !self.unverified.is_empty() {
+            return;
+        }
+        let Some(group) = self.group.as_mut() else { return };
+        let bundle = match group.self_update(&self.provider, &self.signer, LeafNodeParameters::default()) {
+            Ok(b) => b,
+            Err(e) => {
+                log::warn!("[mls] {} self_update: {e:?}", self.channel_id);
+                return;
+            }
+        };
+        let Ok(commit) = bundle.commit().to_bytes() else {
+            let _ = group.clear_pending_commit(self.provider.storage());
+            return;
+        };
+        let gi = bundle
+            .group_info()
+            .and_then(|g| MlsMessageOut::from(g.clone()).to_bytes().ok())
+            .unwrap_or_default();
+        let new_epoch = group.epoch().as_u64() + 1;
+        self.pending = Pending::Own;
+        self.pending_self_update = true;
+        self.pending_epoch = new_epoch;
+        self.sent_at = Instant::now();
+        log::info!("[mls] {} rotating leaf key (self_update) → epoch {new_epoch}", self.channel_id);
         self.send(
             packet::Type::MlsCommitReq,
             packet::Payload::MlsCommitReq(MlsCommitReq {
@@ -771,8 +878,15 @@ impl Driver {
                         let _ = g.clear_pending_commit(self.provider.storage());
                     }
                     self.pending = Pending::None;
+                    self.pending_self_update = false;
                 }
                 self.reconcile_roster().await;
+                if self.pending == Pending::None
+                    && self.unverified.is_empty()
+                    && self.last_self_update.elapsed() >= self.self_update_every
+                {
+                    self.commit_self_update().await;
+                }
             }
         }
     }
@@ -961,5 +1075,67 @@ mod tests {
         let g = alice.group.as_mut().unwrap();
         let pm = MlsMessageIn::tls_deserialize_exact(&c_stale).unwrap().try_into_protocol_message().unwrap();
         assert!(g.process_message(&alice.provider, pm).is_err());
+    }
+
+    #[test]
+    fn self_update_rotates_epoch_keys_and_privacy_code_matches_across_members() {
+        let mut alice = peer("alice");
+        let g = MlsGroup::new(&alice.provider, &alice.signer, &create_config(), alice.cred.clone()).unwrap();
+        let info = g.export_group_info(alice.provider.crypto(), &alice.signer, true).unwrap().to_bytes().unwrap();
+        alice.group = Some(g);
+        let mut ds = Ds { epoch: 0, info };
+
+        let mut bob = peer("bob");
+        let c1 = join(&mut bob, &mut ds);
+        apply(&mut alice, &c1);
+
+        let code_of = |p: &Peer, ch: &str| {
+            voice_privacy_code(ch, p.group.as_ref().unwrap().epoch_authenticator().as_slice())
+        };
+        let code_e1 = code_of(&alice, "voice-lounge");
+        assert_eq!(code_e1.len(), 23, "4 groups of 5 digits: {code_e1}");
+        assert_eq!(code_e1, code_of(&bob, "voice-lounge"), "identical across members");
+        assert_ne!(code_e1, code_of(&alice, "other-channel"), "channel-bound");
+        let secret_e1 = export(&alice);
+
+        // Split group (simulated MITM creating an independent MLS group) must
+        // never match the real group's privacy code.
+        let mut mallory = peer("carol");
+        mallory.group = Some(
+            MlsGroup::new(&mallory.provider, &mallory.signer, &create_config(), mallory.cred.clone()).unwrap(),
+        );
+        assert_ne!(code_e1, code_of(&mallory, "voice-lounge"));
+
+        // Alice performs a periodic self_update: epoch advances 1 → 2, media
+        // exporter secret and privacy code both rotate, Bob merges cleanly,
+        // and Carol can still join externally against the updated GroupInfo.
+        let bundle = alice
+            .group
+            .as_mut()
+            .unwrap()
+            .self_update(&alice.provider, &alice.signer, LeafNodeParameters::default())
+            .unwrap();
+        let c2 = bundle.commit().to_bytes().unwrap();
+        let gi2 = MlsMessageOut::from(bundle.group_info().expect("ratchet-tree GroupInfo").clone())
+            .to_bytes()
+            .unwrap();
+        ds.epoch += 1;
+        ds.info = gi2;
+        alice.group.as_mut().unwrap().merge_pending_commit(&alice.provider).unwrap();
+        apply(&mut bob, &c2);
+
+        assert_eq!(alice.group.as_ref().unwrap().epoch().as_u64(), 2);
+        assert_eq!(export(&alice), export(&bob));
+        assert_ne!(export(&alice), secret_e1, "self_update rotates media keys (forward secrecy)");
+        let code_e2 = code_of(&alice, "voice-lounge");
+        assert_eq!(code_e2, code_of(&bob, "voice-lounge"));
+        assert_ne!(code_e2, code_e1, "privacy code rotates with epoch");
+
+        let mut carol = peer("carol");
+        let c3 = join(&mut carol, &mut ds);
+        apply(&mut alice, &c3);
+        apply(&mut bob, &c3);
+        assert_eq!(export(&alice), export(&carol));
+        assert_eq!(code_of(&alice, "voice-lounge"), code_of(&carol, "voice-lounge"));
     }
 }

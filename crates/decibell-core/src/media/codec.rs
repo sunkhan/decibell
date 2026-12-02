@@ -44,9 +44,11 @@ impl OpusEncoder {
         let _ = encoder.set_complexity(5);
         // DTX — encoder emits near-zero bytes during silence, saving CPU + bandwidth.
         let _ = encoder.set_dtx(true);
-        // In-band FEC so the decoder can recover from packet loss.
+        // In-band FEC so the decoder can recover from packet loss. Start at a
+        // light 2% baseline (keeps LBRR armed without wasting bits on clean
+        // links); `AdaptiveFec` in pipeline.rs adjusts this live from 1–20%.
         let _ = encoder.set_inband_fec(true);
-        let _ = encoder.set_packet_loss_perc(10);
+        let _ = encoder.set_packet_loss_perc(2);
         Ok(OpusEncoder { encoder })
     }
 
@@ -76,6 +78,12 @@ impl OpusEncoder {
             .encoder
             .set_bitrate(audiopus::Bitrate::BitsPerSecond(clamp_bitrate(bitrate_bps)));
     }
+
+    /// Live expected packet-loss percentage (OPUS_SET_PACKET_LOSS_PERC, 0–100).
+    /// Controls how much bitrate Opus reserves for in-band LBRR FEC.
+    pub fn set_packet_loss_perc(&mut self, perc: u8) {
+        let _ = self.encoder.set_packet_loss_perc(perc.min(100));
+    }
 }
 
 pub struct StereoOpusEncoder {
@@ -93,6 +101,33 @@ impl StereoOpusEncoder {
         let _ = encoder.set_inband_fec(true);
         let _ = encoder.set_packet_loss_perc(10);
         Ok(StereoOpusEncoder { encoder })
+    }
+
+    /// Music / Studio Mode stereo voice encoder: full-band `Application::Audio`,
+    /// maximum psychoacoustic complexity (10), DTX disabled so quiet acoustic
+    /// passages and reverb tails are never dropped, and adaptive in-band FEC.
+    pub fn new_studio(bitrate_bps: i32) -> Result<Self, String> {
+        let mut encoder =
+            Encoder::new(SampleRate::Hz48000, Channels::Stereo, Application::Audio)
+                .map_err(|e| format!("Failed to create studio stereo Opus encoder: {}", e))?;
+        encoder
+            .set_bitrate(audiopus::Bitrate::BitsPerSecond(clamp_bitrate(bitrate_bps)))
+            .map_err(|e| format!("Failed to set studio bitrate: {}", e))?;
+        let _ = encoder.set_complexity(10);
+        let _ = encoder.set_dtx(false);
+        let _ = encoder.set_inband_fec(true);
+        let _ = encoder.set_packet_loss_perc(2);
+        Ok(StereoOpusEncoder { encoder })
+    }
+
+    pub fn set_bitrate(&mut self, bitrate_bps: i32) {
+        let _ = self
+            .encoder
+            .set_bitrate(audiopus::Bitrate::BitsPerSecond(clamp_bitrate(bitrate_bps)));
+    }
+
+    pub fn set_packet_loss_perc(&mut self, perc: u8) {
+        let _ = self.encoder.set_packet_loss_perc(perc.min(100));
     }
 
     pub fn encode(
@@ -145,6 +180,24 @@ impl StereoOpusDecoder {
         self.decoder
             .decode(packet, mut_signals, false)
             .map_err(|e| format!("Stereo Opus decode error: {}", e))
+    }
+
+    /// Decode in-band FEC recovery audio from the *following* stereo packet.
+    pub fn decode_fec(
+        &mut self,
+        next_opus_data: &[u8],
+        output: &mut [i16; STEREO_FRAME_SAMPLES],
+    ) -> Result<usize, String> {
+        if next_opus_data.is_empty() {
+            return self.decode(&[], output);
+        }
+        let packet = Packet::try_from(next_opus_data)
+            .map_err(|e| format!("Invalid stereo FEC Opus packet: {}", e))?;
+        let mut_signals = MutSignals::try_from(output.as_mut_slice())
+            .map_err(|e| format!("MutSignals error: {}", e))?;
+        self.decoder
+            .decode(Some(packet), mut_signals, true)
+            .map_err(|e| format!("Stereo Opus FEC decode error: {}", e))
     }
 }
 

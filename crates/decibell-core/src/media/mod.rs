@@ -21,6 +21,7 @@
 //! AV1 encode (and HEVC where Chromium supports it) without us having
 //! to maintain platform capture backends.
 
+pub(crate) mod aec_loopback;
 pub mod audio_device;
 pub mod audio_stream_pipeline;
 pub(crate) mod capture_chain;
@@ -42,6 +43,7 @@ pub mod jitter;
 pub mod media_socket;
 pub mod mic_test;
 pub mod packet;
+pub mod spatial;
 pub mod peer;
 pub mod source_id;
 pub mod stream_audio_filter;
@@ -430,13 +432,16 @@ impl VoiceEngine {
                             events::emit_voice_user_speaking(uid, speaking);
                         }
                     }
+                    VoiceEvent::MutedSpeaking(speaking) => {
+                        events::emit_voice_muted_speaking(speaking);
+                    }
                     VoiceEvent::UserStateChanged(key, is_muted, is_deafened) => {
                         if let Some(uid) = media_uid(&key) {
                             events::emit_voice_user_state_changed(uid, is_muted, is_deafened);
                         }
                     }
-                    VoiceEvent::InputLevel(db) => {
-                        events::emit_voice_input_level(db);
+                    VoiceEvent::InputLevel(db, clipping) => {
+                        events::emit_voice_input_level(db, clipping);
                     }
                     VoiceEvent::PingMeasured(ms) => {
                         events::emit_voice_ping_updated(ms);
@@ -518,6 +523,22 @@ impl VoiceEngine {
         let _ = self.control_tx.send(ControlMessage::SetVoiceThreshold(db));
     }
 
+    pub fn set_auto_sensitivity(&self, enabled: bool) {
+        let _ = self.control_tx.send(ControlMessage::SetAutoSensitivity(enabled));
+    }
+
+    pub fn set_input_volume(&self, gain: f32) {
+        let _ = self.control_tx.send(ControlMessage::SetInputVolume(gain));
+    }
+
+    pub fn set_output_volume(&self, gain: f32) {
+        let _ = self.control_tx.send(ControlMessage::SetOutputVolume(gain));
+    }
+
+    pub fn set_stream_ducking(&self, enabled: bool, amount: u8) {
+        let _ = self.control_tx.send(ControlMessage::SetStreamDucking(enabled, amount));
+    }
+
     /// Live Opus bitrate change (bps) on the running pipeline.
     pub fn set_voice_bitrate(&self, bps: i32) {
         let _ = self.control_tx.send(ControlMessage::SetVoiceBitrate(bps));
@@ -564,6 +585,18 @@ impl VoiceEngine {
 
     pub fn set_agc_enabled(&self, enabled: bool) {
         let _ = self.control_tx.send(ControlMessage::SetAgcEnabled(enabled));
+    }
+
+    pub fn set_studio_mode(&self, enabled: bool) {
+        let _ = self.control_tx.send(ControlMessage::SetStudioMode(enabled));
+    }
+
+    pub fn set_spatial_audio_enabled(&self, enabled: bool) {
+        let _ = self.control_tx.send(ControlMessage::SetSpatialAudioEnabled(enabled));
+    }
+
+    pub fn set_user_spatial_position(&self, username: String, x: f32, y: f32) {
+        let _ = self.control_tx.send(ControlMessage::SetUserSpatialPosition(username, x, y));
     }
 
     pub fn is_muted(&self) -> bool {

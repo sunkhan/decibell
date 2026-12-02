@@ -1100,6 +1100,12 @@
     }
   },
   {
+    "name": "voice_muted_speaking",
+    "payload": {
+      "speaking": true
+    }
+  },
+  {
     "name": "voice_user_state_changed",
     "payload": {
       "isDeafened": true,
@@ -1346,6 +1352,7 @@
       "channelId": "13",
       "epoch": 18446744073709551614,
       "members": 2,
+      "privacyCode": "04821 91034 55280 77319",
       "serverId": "7",
       "state": "ready",
       "unverified": [

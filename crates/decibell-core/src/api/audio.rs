@@ -67,6 +67,16 @@ pub fn mic_test_running() -> bool {
     crate::media::mic_test::is_running()
 }
 
+/// Whether the running mic test's transmit gate is currently open (transmitting).
+pub fn mic_test_gate_open() -> bool {
+    crate::media::mic_test::gate_open()
+}
+
+/// Whether the running mic test's microphone input is currently clipping at 0 dBFS.
+pub fn mic_test_clipping() -> bool {
+    crate::media::mic_test::clipping()
+}
+
 // ── Device changes ──────────────────────────────────────────────────────────
 
 /// Start (true) or stop (false) watching the audio devices: while watched,

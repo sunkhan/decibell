@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 use ringbuf::{HeapRb, traits::{Consumer, Producer, Split, Observer}};
 use rubato::Resampler;
 
+use super::aec_loopback::{resolve_aec_targets, AecLoopback};
 use super::audio_device::{
-    make_sinc_resampler, build_input_stream, build_output_stream,
+    make_sinc_resampler, build_input_stream_with_mode, build_input_stream_with_stats, build_output_stream,
     build_stream_output_stream, OutputHandle, OutputPullStats, PeerList, DEVICE_BUFFER_MS,
 };
 use super::cue;
@@ -14,7 +15,7 @@ use super::jitter::Frame;
 use super::media_socket::MediaSocket;
 use super::debug_dump::AudioDump;
 use super::codec::{
-    OpusEncoder, FRAME_SIZE, MAX_OPUS_FRAME_SIZE,
+    OpusEncoder, StereoOpusEncoder, FRAME_SIZE, MAX_OPUS_FRAME_SIZE,
     SAMPLE_RATE, STEREO_FRAME_SAMPLES, STEREO_FRAME_SIZE,
 };
 use super::peer::{PeerAudio, PeerOutput};
@@ -30,7 +31,9 @@ use super::udp_recv::READ_GUARD;
 use super::udp_recv::{is_oversized, RecvErrors, Waker, RECV_BUF_SIZE};
 use super::speaking::SpeakingDetector;
 use super::voice_gate::Gate as VoiceGate;
-use super::capture_chain::{self, CaptureChain, TxGate};
+use super::capture_chain::{
+    self, CaptureChain, ClipDetector, MutedSpeechDetector, StereoCaptureChain, StereoTxGate, TxGate,
+};
 
 // ── Control / Event messages ──────────────────────────────────────────────────
 
@@ -55,6 +58,15 @@ pub enum ControlMessage {
     /// 0=off, 1=light(6dB), 2=moderate(12dB), 3=aggressive(18dB), 4=very aggressive(21dB)
     SetNoiseSuppressionLevel(u8),
     SetAgcEnabled(bool),
+    SetAutoSensitivity(bool),
+    /// Music / Studio Mode: unprocessed full-range stereo voice (Opus Audio, complexity 10, no DTX).
+    SetStudioMode(bool),
+    /// Binaural 2D Spatial Audio toggle and per-peer 2D coordinates `(x, y)` in unit disc.
+    SetSpatialAudioEnabled(bool),
+    SetUserSpatialPosition(String, f32, f32),
+    SetInputVolume(f32),
+    SetOutputVolume(f32),
+    SetStreamDucking(bool, u8),
     /// The OS default capture / render device became a different device
     /// (default_device_watch.rs). Followed only by what's on "Default".
     /// Never sent on Linux, where PipeWire / PulseAudio follow by themselves.
@@ -67,9 +79,11 @@ pub enum ControlMessage {
 
 pub enum VoiceEvent {
     SpeakingChanged(String, bool),
+    /// Speech detected locally while mic is muted (and not deafened).
+    MutedSpeaking(bool),
     UserStateChanged(String, bool, bool), // username, muted, deafened
-    /// Local microphone input level in dB (emitted ~every 50ms for the UI meter)
-    InputLevel(f32),
+    /// Local microphone input level in dB + clipping flag (emitted ~every 60ms for the UI meter).
+    InputLevel(f32, bool),
     PingMeasured(u32),
     /// Periodic connection health snapshot for the user-panel telemetry
     /// popover. Emitted every 2s with the latest RTT and the audio packet
@@ -84,7 +98,91 @@ pub enum VoiceEvent {
 /// post-stall catch-up); keeps one tick short even with many peers.
 const MAX_FRAMES_PER_TICK: usize = 8;
 /// Decoded frames queued per peer for the AEC render reference.
-const RENDER_FIFO_MAX: usize = 32;
+/// Estimate the system capture + output buffer latency (ms) passed to AEC3's
+/// `set_audio_buffer_delay`. Gives the delay estimator an accurate starting
+/// window instead of searching blind.
+pub(crate) fn estimate_aec_delay_ms(
+    out_pull_frames: usize,
+    out_rate: u32,
+    cap_pull_frames: usize,
+    cap_rate: u32,
+    cap_ring_samples: usize,
+) -> i32 {
+    let out_ms = if out_pull_frames > 0 && out_rate > 0 {
+        (out_pull_frames as u64 * 1000 / out_rate as u64).max(5)
+    } else {
+        DEVICE_BUFFER_MS as u64
+    };
+    let cap_ms = if cap_pull_frames > 0 && cap_rate > 0 {
+        (cap_pull_frames as u64 * 1000 / cap_rate as u64).max(5)
+    } else {
+        DEVICE_BUFFER_MS as u64
+    };
+    let ring_ms = if cap_rate > 0 {
+        (cap_ring_samples as u64 * 1000 / cap_rate as u64).min(60)
+    } else {
+        0
+    };
+    (out_ms + cap_ms + ring_ms).clamp(10, 250) as i32
+}
+
+/// Adapts Opus `OPUS_SET_PACKET_LOSS_PERC` (`1..=20%`) from observed link loss
+/// (RX jitter PLC ratio + missed periodic UDP PING echoes).
+///
+/// Fast attack when loss spikes so in-band LBRR FEC engages immediately; slow
+/// decay once the connection cleans up so bursty Wi-Fi doesn't flap FEC on/off.
+pub(crate) struct AdaptiveFec {
+    smoothed_pct: f32,
+    current_perc: u8,
+}
+
+impl AdaptiveFec {
+    pub const MIN_PERC: u8 = 1;
+    pub const MAX_PERC: u8 = 20;
+    pub const INITIAL_PERC: u8 = 2;
+
+    pub fn new() -> Self {
+        Self {
+            smoothed_pct: Self::INITIAL_PERC as f32,
+            current_perc: Self::INITIAL_PERC,
+        }
+    }
+
+    /// Feed one stats window. `rx_loss_pct` is `Some(0.0..=100.0)` when remote
+    /// voice frames were decoded/concealed in the window, or `None` when idle.
+    /// `ping_missed` is true if a periodic PING went unanswered in the window.
+    /// Returns `Some(new_perc)` only when the integer encoder setting changed.
+    pub fn update(&mut self, rx_loss_pct: Option<f32>, ping_missed: bool) -> Option<u8> {
+        let obs = if ping_missed {
+            rx_loss_pct.unwrap_or(0.0).max(10.0)
+        } else if let Some(loss) = rx_loss_pct {
+            loss.clamp(0.0, 100.0)
+        } else {
+            // No remote audio & PINGs healthy: gently settle toward baseline.
+            Self::INITIAL_PERC as f32
+        };
+
+        let alpha = if obs > self.smoothed_pct { 0.65 } else { 0.25 };
+        self.smoothed_pct += (obs - self.smoothed_pct) * alpha;
+
+        let target = if self.smoothed_pct < 0.5 {
+            Self::MIN_PERC
+        } else {
+            ((self.smoothed_pct * 1.25 + 1.0).round() as u8).clamp(Self::MIN_PERC, Self::MAX_PERC)
+        };
+        if target != self.current_perc {
+            self.current_perc = target;
+            Some(target)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(test)]
+    pub fn current(&self) -> u8 {
+        self.current_perc
+    }
+}
 
 // Flags byte prepended to audio payload
 const FLAG_MUTED: u8 = 0x01;
@@ -94,6 +192,8 @@ const FLAG_DEAFENED: u8 = 0x02;
 /// to keep keepalive cadence out of their jitter estimate. Older clients
 /// ignore the bit (they only test the two above) — wire-compatible.
 pub const FLAG_SILENCE: u8 = 0x04;
+/// Voice frame is encoded as stereo Opus (Music / Studio Mode).
+pub const FLAG_STEREO: u8 = 0x08;
 
 /// The main output was replaced (or first built, or lost): interface sounds
 /// go to the new one's mix. `old` is the replaced output's bus; with no new
@@ -193,6 +293,8 @@ pub fn run_audio_pipeline(
     // The audio loop uses channel-based recv (non-blocking try_recv).
 
     // ── Opus encoder ──────────────────────────────────────────────────────────
+    let mut current_voice_bitrate_bps = voice_bitrate_bps;
+    let mut current_fec_perc: u8 = 2;
     let mut encoder = match OpusEncoder::new(voice_bitrate_bps) {
         Ok(e) => e,
         Err(e) => {
@@ -203,6 +305,7 @@ pub fn run_audio_pipeline(
             return;
         }
     };
+    let mut stereo_encoder: Option<StereoOpusEncoder> = None;
 
     // ── CPAL host + devices ───────────────────────────────────────────────────
     let host = cpal::default_host();
@@ -211,7 +314,7 @@ pub fn run_audio_pipeline(
     // SPSC ring buffers eliminate try_lock failures that caused silence pops.
     const BUF_CAP: usize = FRAME_SIZE * 48; // ~1s at 48kHz
 
-    let capture_rb = HeapRb::<i16>::new(BUF_CAP);
+    let capture_rb = HeapRb::<i16>::new(BUF_CAP * 2);
     let (capture_prod, capture_cons) = capture_rb.split();
     let capture_prod = Arc::new(std::sync::Mutex::new(capture_prod));
     let capture_cons = Arc::new(std::sync::Mutex::new(capture_cons));
@@ -226,9 +329,10 @@ pub fn run_audio_pipeline(
     let stream_cons = Arc::new(std::sync::Mutex::new(stream_cons));
 
     // ── AEC render reference ring buffer ─────────────────────────────────────
-    // Mono f32 at 48kHz — fed from the voice decode path in the main loop,
-    // consumed by VoipAec3::handle_render_frame() before capture processing.
-    let render_ref_rb = HeapRb::<f32>::new(BUF_CAP);
+    // Post-mixer mono f32 tapped straight from the main output callback at the
+    // output device's native sample rate; resampled (if != 48 kHz) and fed into
+    // VoipAec3::handle_render_frame() before capture processing.
+    let render_ref_rb = HeapRb::<f32>::new(BUF_CAP * 2);
     let (render_ref_prod, render_ref_cons) = render_ref_rb.split();
     let render_ref_prod = Arc::new(std::sync::Mutex::new(render_ref_prod));
     let render_ref_cons = Arc::new(std::sync::Mutex::new(render_ref_cons));
@@ -243,8 +347,8 @@ pub fn run_audio_pipeline(
     let stream_stereo = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     // Per-output-stream pull telemetry (see OutputPullStats). `main_pull`
-    // serves the voice (or voice+stream) output, `stream_pull` the separate
-    // stream-audio output when that mode is on.
+    // serves the voice (or voice+stream) output and carries the post-mixer AEC
+    // render tap; `stream_pull` serves the separate stream-audio output.
     // Opt-in raw audio capture (DECIBELL_AUDIO_DUMP=dir). The output tap is
     // an SPSC ring the callback pushes the device mix into; drained to the
     // WAV file from this thread each tick.
@@ -256,7 +360,7 @@ pub fn run_audio_pipeline(
     } else {
         (None, None)
     };
-    let main_pull = Arc::new(OutputPullStats::new(tap_prod));
+    let main_pull = Arc::new(OutputPullStats::with_aec_render(tap_prod, Some(Arc::clone(&render_ref_prod))));
     let stream_pull = Arc::new(OutputPullStats::new(None));
 
     let (mut output_stream, mut output_sample_rate) = match build_output_stream(
@@ -293,11 +397,13 @@ pub fn run_audio_pipeline(
     main_output_changed(None, &output_stream);
 
     // ── Build input (capture) stream ──────────────────────────────────────────
-    let (mut input_stream_opt, input_sample_rate): (Option<cpal::Stream>, u32) = match build_input_stream(
+    let capture_pull_frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (mut input_stream_opt, mut input_sample_rate): (Option<cpal::Stream>, u32) = match build_input_stream_with_stats(
         &host,
         initial_input_device.as_deref(),
         Arc::clone(&capture_prod),
         None,
+        Some(Arc::clone(&capture_pull_frames)),
     ) {
         Some((s, rate)) => (Some(s), rate),
         None => {
@@ -311,6 +417,20 @@ pub fn run_audio_pipeline(
     // ── Capture chain (all DSP off the audio callback threads) ────────────────
     // input_device_rate → 48kHz, 20 ms frames, AEC / AGC / noise suppression.
     let mut chain = CaptureChain::new(input_sample_rate);
+    let mut aec_render_rate: u32 = output_sample_rate;
+    chain.set_render_rate(aec_render_rate);
+    // System-wide speaker loopback (PipeWire sink monitor on Linux, WASAPI
+    // loopback on Windows), started on demand while AEC is enabled so AEC3
+    // cancels games, browser video, and music too. Falls back automatically to
+    // `OutputMix`'s in-app `render_ref_cons` tap if unavailable.
+    // When two distinct output devices are active (e.g. headset voice + desk
+    // speaker music/games/stream), a secondary loopback + cascaded AEC3 stage
+    // cancels the second output with its own independent delay estimator.
+    let mut aec_loopback: Option<AecLoopback> = None;
+    let mut aec_using_system_loopback = false;
+    let mut aec_secondary_loopback: Option<AecLoopback> = None;
+    let mut aec_secondary_active = false;
+    let mut aec_secondary_render_rate: u32 = SAMPLE_RATE;
 
     // Voice resampling is per-peer now — each PeerAudio owns its own resampler
     // to output_sample_rate. Updated on device hot-swap via set_output_rate().
@@ -333,11 +453,21 @@ pub fn run_audio_pipeline(
     let mut deafened = false;
     let mut was_muted_before_deafen = false;
     let mut voice_threshold_db: f32 = -50.0; // dB threshold; below this, send silence
+    let mut auto_sensitivity = false;
+    let mut studio_mode = false;
+    let mut spatial_audio_enabled = false;
+    let mut spatial_positions: HashMap<String, [f32; 2]> = HashMap::new();
+    let mut output_volume: f32 = 1.0; // 0.0–2.0 master voice output volume
     let mut stream_volume: f32 = 1.0; // 0.0–1.0 viewer-side stream audio volume
+    let mut stream_ducker = StreamDucker::new();
     let mut user_volumes: HashMap<String, f32> = HashMap::new(); // media id (uid) → linear gain
 
     // The transmit gate (hysteresis, hang, fade tail, pre-roll): capture_chain.rs.
     let mut tx_gate = TxGate::new();
+    let mut stereo_chain = StereoCaptureChain::new(input_sample_rate, 1.0);
+    let mut stereo_tx_gate = StereoTxGate::new();
+    let mut clip_detector = ClipDetector::new();
+    let mut muted_speech = MutedSpeechDetector::new();
 
     let mut sequence: u16 = 0;
     // Silence-transmission keepalive. When we are not actively transmitting
@@ -371,15 +501,18 @@ pub fn run_audio_pipeline(
     let mut last_ping_time: Option<Instant> = None;
     let ping_interval = Duration::from_secs(3);
     const PING_INTERVAL_UNANSWERED: Duration = Duration::from_millis(500);
+    let mut ping_awaiting_reply = false;
+    let mut ping_missed_since_stats = false;
 
-    // Connection-stats emission (powers the user-panel telemetry popover).
-    // Sampled every 2s so the graph has reasonable temporal resolution
-    // without flooding the IPC channel.
+    // Connection-stats emission (powers the user-panel telemetry popover) and
+    // adaptive Opus in-band FEC controller. Sampled every 2s so the graph has
+    // reasonable temporal resolution without flooding the IPC channel.
     let mut last_stats_time = Instant::now();
     let stats_interval = Duration::from_secs(2);
     let mut last_plc_total: u64 = 0;
     let mut last_decoded_total: u64 = 0;
     let mut last_latency_ms: Option<u32> = None;
+    let mut adaptive_fec = AdaptiveFec::new();
 
     // ── Playback-ring pacing ────────────────────────────────────────────
     // Frames are decoded into each peer's ring when the ring drops below a
@@ -404,22 +537,6 @@ pub fn run_audio_pipeline(
         let frame = ((FRAME_SIZE as u64 * rate as u64 / SAMPLE_RATE as u64) as usize * channels).max(1);
         (low_water + frame - 1) / frame + 1
     }
-
-    // AEC render reference accumulator: ONE 20ms playback frame (mono, 48kHz),
-    // summed across all peers + stream audio and flushed to `render_ref_prod`
-    // at a fixed 20ms cadence (`render_flush_interval`, section 4c). Fixing the
-    // flush rate is the whole point: the old code pushed a frame per peer PER
-    // LOOP ITERATION, so with 2+ peers decoding on different ~5ms iterations the
-    // render reference was fed 2–3× faster than the mic capture, wrecking AEC3's
-    // render/capture delay alignment — echo cancellation broke in 3+ person
-    // calls. Now it is exactly one 960-sample frame per 20ms, whatever the peer
-    // count.
-    let mut render_sum = [0.0f32; FRAME_SIZE];
-    let mut last_render_flush = Instant::now();
-    let render_flush_interval = Duration::from_millis(20);
-    // Decoded stream-audio frames (mono 48kHz, volume applied) awaiting the
-    // render flush — same role as PeerAudio::render_fifo for voice.
-    let mut stream_render_fifo: std::collections::VecDeque<[f32; FRAME_SIZE]> = std::collections::VecDeque::new();
 
 
     // ── Dedicated voice UDP recv thread ─────────────────────────────────────
@@ -546,7 +663,11 @@ pub fn run_audio_pipeline(
                 }
                 Ok(ControlMessage::SetVoiceBitrate(bps)) => {
                     log::info!("[pipeline] Live voice bitrate change: {} bps", bps);
+                    current_voice_bitrate_bps = bps;
                     encoder.set_bitrate(bps);
+                    if let Some(ref mut se) = stereo_encoder {
+                        se.set_bitrate(bps);
+                    }
                 }
                 Ok(ControlMessage::SetStreamVolume(v)) => {
                     stream_volume = v.clamp(0.0, 1.0);
@@ -582,12 +703,23 @@ pub fn run_audio_pipeline(
                     }
                     input_device_name = name.clone();
                     input_stream_opt = None; // drop old stream
+                    capture_pull_frames.store(0, Ordering::Relaxed);
                     { let mut g = capture_cons.lock().unwrap(); while g.try_pop().is_some() {} }
                     chain.clear_capture();
-                    match build_input_stream(&host, name.as_deref(), Arc::clone(&capture_prod), None) {
+                    stereo_chain.clear_capture();
+                    match build_input_stream_with_mode(
+                        &host,
+                        name.as_deref(),
+                        Arc::clone(&capture_prod),
+                        None,
+                        Some(Arc::clone(&capture_pull_frames)),
+                        studio_mode,
+                    ) {
                         Some((stream, rate)) => {
                             input_stream_opt = Some(stream);
+                            input_sample_rate = rate;
                             chain.set_input_rate(rate);
+                            stereo_chain.set_input_rate(rate);
                         }
                         None => {
                             input_stream_opt = None;
@@ -625,6 +757,25 @@ pub fn run_audio_pipeline(
                     }
                     main_output_changed(old_cues, &output_stream);
                     output_device_changed(&mut main_pull_frames, &main_pull);
+                    aec_render_rate = output_sample_rate;
+                    chain.set_render_rate(aec_render_rate);
+                    if let Ok(mut c) = render_ref_cons.lock() { while c.try_pop().is_some() {} }
+                    if chain.aec_enabled() && !studio_mode {
+                        aec_using_system_loopback = false;
+                        aec_secondary_active = false;
+                        chain.set_secondary_aec(false);
+                        main_pull.set_aec_active(true);
+                        let targets = resolve_aec_targets(
+                            output_device_name.as_deref(),
+                            separate_stream_enabled,
+                            stream_output_device_name.as_deref(),
+                        );
+                        aec_loopback = AecLoopback::start(targets.primary.as_deref());
+                        aec_secondary_loopback = targets
+                            .secondary
+                            .as_deref()
+                            .and_then(|d| AecLoopback::start(Some(d)));
+                    }
                     // Update every peer's resampler for the new output rate.
                     for peer in remote_peers.values_mut() {
                         peer.set_output_rate(output_sample_rate);
@@ -678,6 +829,25 @@ pub fn run_audio_pipeline(
                     main_output_changed(old_cues, &output_stream);
                     output_device_changed(&mut main_pull_frames, &main_pull);
                     output_device_changed(&mut stream_pull_frames, &stream_pull);
+                    aec_render_rate = output_sample_rate;
+                    chain.set_render_rate(aec_render_rate);
+                    if let Ok(mut c) = render_ref_cons.lock() { while c.try_pop().is_some() {} }
+                    if chain.aec_enabled() && !studio_mode {
+                        aec_using_system_loopback = false;
+                        aec_secondary_active = false;
+                        chain.set_secondary_aec(false);
+                        main_pull.set_aec_active(true);
+                        let targets = resolve_aec_targets(
+                            output_device_name.as_deref(),
+                            separate_stream_enabled,
+                            stream_output_device_name.as_deref(),
+                        );
+                        aec_loopback = AecLoopback::start(targets.primary.as_deref());
+                        aec_secondary_loopback = targets
+                            .secondary
+                            .as_deref()
+                            .and_then(|d| AecLoopback::start(Some(d)));
+                    }
                     // Update every peer's resampler for the new voice output rate.
                     for peer in remote_peers.values_mut() {
                         peer.set_output_rate(output_sample_rate);
@@ -701,12 +871,46 @@ pub fn run_audio_pipeline(
                             stream_output = Some(out);
                             output_device_changed(&mut stream_pull_frames, &stream_pull);
                         }
+                        if chain.aec_enabled() && !studio_mode {
+                            aec_secondary_active = false;
+                            chain.set_secondary_aec(false);
+                            let targets = resolve_aec_targets(
+                                output_device_name.as_deref(),
+                                separate_stream_enabled,
+                                stream_output_device_name.as_deref(),
+                            );
+                            aec_secondary_loopback = targets
+                                .secondary
+                                .as_deref()
+                                .and_then(|d| AecLoopback::start(Some(d)));
+                        }
                     }
                 }
                 Ok(ControlMessage::SetAecEnabled(enabled)) => {
                     log::info!("[pipeline] AEC enabled={}", enabled);
                     if chain.set_aec(enabled) {
                         if let Ok(mut c) = render_ref_cons.lock() { while c.try_pop().is_some() {} }
+                        if enabled && !studio_mode {
+                            aec_using_system_loopback = false;
+                            aec_secondary_active = false;
+                            main_pull.set_aec_active(true);
+                            let targets = resolve_aec_targets(
+                                output_device_name.as_deref(),
+                                separate_stream_enabled,
+                                stream_output_device_name.as_deref(),
+                            );
+                            aec_loopback = AecLoopback::start(targets.primary.as_deref());
+                            aec_secondary_loopback = targets
+                                .secondary
+                                .as_deref()
+                                .and_then(|d| AecLoopback::start(Some(d)));
+                        } else {
+                            aec_loopback = None;
+                            aec_using_system_loopback = false;
+                            aec_secondary_loopback = None;
+                            aec_secondary_active = false;
+                            main_pull.set_aec_active(false);
+                        }
                     }
                 }
                 Ok(ControlMessage::SetNoiseSuppressionLevel(level)) => {
@@ -720,6 +924,104 @@ pub fn run_audio_pipeline(
                     if chain.set_agc(enabled) {
                         if let Ok(mut c) = render_ref_cons.lock() { while c.try_pop().is_some() {} }
                     }
+                }
+                Ok(ControlMessage::SetAutoSensitivity(enabled)) => {
+                    log::info!("[pipeline] Auto sensitivity={}", enabled);
+                    auto_sensitivity = enabled;
+                }
+                Ok(ControlMessage::SetStudioMode(enabled)) => {
+                    if enabled != studio_mode {
+                        log::info!("[pipeline] Music / Studio Mode={}", enabled);
+                        studio_mode = enabled;
+                        tx_gate.cut();
+                        stereo_tx_gate.reset();
+                        drop(input_stream_opt.take()); // drop old capture stream before mode switch
+                        capture_pull_frames.store(0, Ordering::Relaxed);
+                        { let mut g = capture_cons.lock().unwrap(); while g.try_pop().is_some() {} }
+                        chain.clear_capture();
+                        stereo_chain.clear_capture();
+                        match build_input_stream_with_mode(
+                            &host,
+                            input_device_name.as_deref(),
+                            Arc::clone(&capture_prod),
+                            None,
+                            Some(Arc::clone(&capture_pull_frames)),
+                            studio_mode,
+                        ) {
+                            Some((stream, rate)) => {
+                                input_stream_opt = Some(stream);
+                                input_sample_rate = rate;
+                                chain.set_input_rate(rate);
+                                stereo_chain.set_input_rate(rate);
+                            }
+                            None => {
+                                input_stream_opt = None;
+                                log::info!("[pipeline] Warning: no input device after Studio Mode toggle");
+                            }
+                        }
+                        if studio_mode {
+                            // Studio Mode bypasses AEC completely: tear down loopbacks to save CPU.
+                            aec_loopback = None;
+                            aec_using_system_loopback = false;
+                            aec_secondary_loopback = None;
+                            aec_secondary_active = false;
+                            chain.set_secondary_aec(false);
+                            main_pull.set_aec_active(false);
+                            match StereoOpusEncoder::new_studio(current_voice_bitrate_bps) {
+                                Ok(mut se) => {
+                                    se.set_packet_loss_perc(current_fec_perc);
+                                    stereo_encoder = Some(se);
+                                }
+                                Err(e) => {
+                                    log::error!("[pipeline] Failed to init studio stereo Opus encoder: {}", e);
+                                    studio_mode = false;
+                                }
+                            }
+                        } else {
+                            stereo_encoder = None;
+                            if chain.aec_enabled() {
+                                if let Ok(mut c) = render_ref_cons.lock() { while c.try_pop().is_some() {} }
+                                aec_using_system_loopback = false;
+                                aec_secondary_active = false;
+                                chain.set_secondary_aec(false);
+                                main_pull.set_aec_active(true);
+                                let targets = resolve_aec_targets(
+                                    output_device_name.as_deref(),
+                                    separate_stream_enabled,
+                                    stream_output_device_name.as_deref(),
+                                );
+                                aec_loopback = AecLoopback::start(targets.primary.as_deref());
+                                aec_secondary_loopback = targets
+                                    .secondary
+                                    .as_deref()
+                                    .and_then(|d| AecLoopback::start(Some(d)));
+                            }
+                        }
+                    }
+                }
+                Ok(ControlMessage::SetInputVolume(gain)) => {
+                    chain.set_input_gain(gain);
+                    stereo_chain.set_input_gain(gain);
+                }
+                Ok(ControlMessage::SetSpatialAudioEnabled(enabled)) => {
+                    if enabled != spatial_audio_enabled {
+                        log::info!("[pipeline] Spatial audio enabled={}", enabled);
+                        spatial_audio_enabled = enabled;
+                        for peer in remote_peers.values_mut() {
+                            peer.set_output_stereo(peer.is_wire_stereo() || spatial_audio_enabled);
+                        }
+                    }
+                }
+                Ok(ControlMessage::SetUserSpatialPosition(username, x, y)) => {
+                    let pos = super::spatial::clamp_position(x, y);
+                    spatial_positions.insert(username, pos);
+                }
+                Ok(ControlMessage::SetOutputVolume(gain)) => {
+                    output_volume = gain.clamp(0.0, 2.0);
+                }
+                Ok(ControlMessage::SetStreamDucking(enabled, amount)) => {
+                    log::info!("[pipeline] Stream ducking enabled={} amount={}%", enabled, amount);
+                    stream_ducker.set(enabled, amount);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break 'main,
@@ -736,11 +1038,82 @@ pub fn run_audio_pipeline(
         // fade-out has been played.
         reap_retired(&mut retiring);
 
-        // 1b. Feed AEC render reference from decoded voice audio ──────────────
-        // Drain the render ref ring buffer and process 10ms chunks through AEC.
-        if chain.has_processor() {
-            if let Ok(mut rr_cons) = render_ref_cons.lock() {
-                chain.feed_render(&mut rr_cons);
+        // 1b. Feed AEC render reference ────────────────────────────────────────
+        // Prefer the system-wide speaker loopback (cancels games, browser,
+        // music, and Decibell); fall back cleanly to OutputMix's in-app tap
+        // while loopback starts up or if it is unavailable.
+        if chain.aec_enabled() && !studio_mode {
+            let mut fed_from_system = false;
+            if let Some(ref mut lb) = aec_loopback {
+                if lb.is_failed() {
+                    log::info!("[pipeline] System AEC loopback unavailable — using in-app OutputMix render reference");
+                    aec_loopback = None;
+                    if aec_using_system_loopback {
+                        aec_using_system_loopback = false;
+                        main_pull.set_aec_active(true);
+                        if let Ok(mut c) = render_ref_cons.lock() { while c.try_pop().is_some() {} }
+                        if aec_render_rate != output_sample_rate {
+                            aec_render_rate = output_sample_rate;
+                            chain.set_render_rate(aec_render_rate);
+                        } else {
+                            chain.clear_render();
+                        }
+                    }
+                } else if lb.is_ready() {
+                    let rate = lb.sample_rate();
+                    if !aec_using_system_loopback {
+                        aec_using_system_loopback = true;
+                        main_pull.set_aec_active(false);
+                        if let Ok(mut c) = render_ref_cons.lock() { while c.try_pop().is_some() {} }
+                        if rate != aec_render_rate {
+                            aec_render_rate = rate;
+                            chain.set_render_rate(rate);
+                        } else {
+                            chain.clear_render();
+                        }
+                        log::info!("[pipeline] AEC3 switched to system-wide speaker loopback ({}Hz)", rate);
+                    } else if rate != aec_render_rate {
+                        aec_render_rate = rate;
+                        chain.set_render_rate(rate);
+                    }
+                    chain.feed_render(lb.consumer_mut());
+                    fed_from_system = true;
+                }
+            }
+            if !fed_from_system {
+                if aec_render_rate != output_sample_rate {
+                    aec_render_rate = output_sample_rate;
+                    chain.set_render_rate(aec_render_rate);
+                }
+                if let Ok(mut rr_cons) = render_ref_cons.lock() {
+                    chain.feed_render(&mut rr_cons);
+                }
+            }
+
+            // Secondary cascaded AEC3 stage (only active when two distinct
+            // output devices are in play, e.g. headset voice + desk speakers).
+            if let Some(ref mut lb2) = aec_secondary_loopback {
+                if lb2.is_failed() {
+                    log::info!("[pipeline] Secondary AEC loopback unavailable — disabling cascaded AEC3 stage");
+                    aec_secondary_loopback = None;
+                    if aec_secondary_active {
+                        aec_secondary_active = false;
+                        chain.set_secondary_aec(false);
+                    }
+                } else if lb2.is_ready() {
+                    let rate = lb2.sample_rate();
+                    if !aec_secondary_active {
+                        aec_secondary_active = true;
+                        aec_secondary_render_rate = rate;
+                        chain.set_secondary_render_rate(rate);
+                        chain.set_secondary_aec(true);
+                        log::info!("[pipeline] Cascaded secondary AEC3 active ({}Hz)", rate);
+                    } else if rate != aec_secondary_render_rate {
+                        aec_secondary_render_rate = rate;
+                        chain.set_secondary_render_rate(rate);
+                    }
+                    chain.feed_secondary_render(lb2.consumer_mut());
+                }
             }
         }
 
@@ -749,7 +1122,123 @@ pub fn run_audio_pipeline(
         // The capture ring buffer carries i16 at the input device's native rate.
         // We drain available samples, resample to 48kHz if needed, and accumulate
         // in capture_48k_buf. When we have a full 960-sample frame, encode + send.
-        {
+        if studio_mode {
+            {
+                let mut cons = capture_cons.lock().unwrap();
+                stereo_chain.pull(&mut cons);
+            }
+            if let Some(mut frame) = stereo_chain.next_frame() {
+                let gain = stereo_chain.input_gain();
+                let mic_clipping = if !muted {
+                    clip_detector.step_slice(&frame, gain)
+                } else {
+                    clip_detector.reset();
+                    false
+                };
+                if muted && !deafened {
+                    if let Some(state) = muted_speech.step_stereo(&frame, gain) {
+                        let _ = event_tx.send(VoiceEvent::MutedSpeaking(state));
+                    }
+                } else if let Some(state) = muted_speech.reset() {
+                    let _ = event_tx.send(VoiceEvent::MutedSpeaking(state));
+                }
+
+                // Studio Mode: raw full-range stereo (gain + safety limiter only;
+                // bypasses HPF, AEC, NS, AGC, and neural auto sensitivity).
+                stereo_chain.process_raw(&mut frame);
+                let rms_db = capture_chain::rms_db(&frame);
+                let hotkey_gate = crate::media::voice_gate::gate();
+                let tx = stereo_tx_gate.step(
+                    &mut frame,
+                    rms_db,
+                    voice_threshold_db,
+                    muted,
+                    hotkey_gate,
+                );
+                let transmit_voice = tx.transmit_voice;
+                let tail_index = tx.tail_index;
+                let pre_roll_frame = tx.pre_roll;
+
+                input_level_counter += 1;
+                if input_level_counter >= 3 {
+                    input_level_counter = 0;
+                    if crate::events::input_level_reporting_enabled() {
+                        let _ = event_tx.send(VoiceEvent::InputLevel(rms_db, mic_clipping));
+                    }
+                }
+
+                let local_voice = match hotkey_gate {
+                    VoiceGate::Vad => rms_db >= voice_threshold_db,
+                    VoiceGate::Open => rms_db >= -50.0,
+                    VoiceGate::Closed => false,
+                };
+                if let Some(state) = local_speaking.process_threshold(!muted && local_voice) {
+                    let _ = event_tx.send(VoiceEvent::SpeakingChanged("__local__".to_string(), state));
+                }
+
+                let should_send = if transmit_voice || tail_index.is_some() {
+                    last_voice_send = loop_start;
+                    true
+                } else if last_voice_send.elapsed() >= KEEPALIVE_INTERVAL {
+                    last_voice_send = loop_start;
+                    true
+                } else {
+                    false
+                };
+
+                if should_send {
+                    if let Some(ref se) = stereo_encoder {
+                        let flags = FLAG_STEREO
+                            | if muted { FLAG_MUTED } else { 0 }
+                            | if deafened { FLAG_DEAFENED } else { 0 }
+                            | if transmit_voice { 0 } else { FLAG_SILENCE };
+                        let frames_to_send: [Option<(&[i16; STEREO_FRAME_SAMPLES], bool)>; 2] = [
+                            pre_roll_frame.as_ref().map(|f| (f, true)),
+                            Some((&frame, transmit_voice || tail_index.is_some())),
+                        ];
+                        for (f, carries_audio) in frames_to_send.into_iter().flatten() {
+                            let mut opus_out = [0u8; MAX_OPUS_FRAME_SIZE];
+                            let encode_result = if carries_audio {
+                                se.encode(f, &mut opus_out)
+                            } else {
+                                se.encode_silence(&mut opus_out)
+                            };
+                            match encode_result {
+                                Ok(len) => {
+                                    let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
+                                    flagged[0] = flags;
+                                    flagged[1..1 + len].copy_from_slice(&opus_out[..len]);
+                                    if let Some(packet) = make_audio_packet(sequence, &flagged[..1 + len]) {
+                                        let _ = socket.send(&packet.to_bytes());
+                                    }
+                                    sequence = sequence.wrapping_add(1);
+                                }
+                                Err(e) => {
+                                    let _ = event_tx.send(VoiceEvent::Error(format!("Stereo encode error: {}", e)));
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if input_stream_opt.is_none() {
+                if last_voice_send.elapsed() >= KEEPALIVE_INTERVAL {
+                    last_voice_send = loop_start;
+                    if let Some(ref se) = stereo_encoder {
+                        let mut opus_out = [0u8; MAX_OPUS_FRAME_SIZE];
+                        if let Ok(len) = se.encode_silence(&mut opus_out) {
+                            let flags = FLAG_STEREO | FLAG_MUTED | FLAG_SILENCE;
+                            let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
+                            flagged[0] = flags;
+                            flagged[1..1 + len].copy_from_slice(&opus_out[..len]);
+                            if let Some(packet) = make_audio_packet(sequence, &flagged[..1 + len]) {
+                                let _ = socket.send(&packet.to_bytes());
+                            }
+                            sequence = sequence.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+        } else {
             // Drain all available samples from the capture ring buffer and
             // resample them to 48kHz (capture_chain.rs).
             {
@@ -759,6 +1248,22 @@ pub fn run_audio_pipeline(
 
             // A full Opus frame (960 samples at 48kHz = 20ms), when captured.
             if let Some(mut frame) = chain.next_frame() {
+                // Detect raw/pre-limiter mic clipping and speaking-while-muted
+                // before DSP modifies the frame.
+                let mic_clipping = if !muted {
+                    clip_detector.step(&frame, chain.input_gain())
+                } else {
+                    clip_detector.reset();
+                    false
+                };
+                if muted && !deafened {
+                    if let Some(state) = muted_speech.step(&frame, chain.input_gain()) {
+                        let _ = event_tx.send(VoiceEvent::MutedSpeaking(state));
+                    }
+                } else if let Some(state) = muted_speech.reset() {
+                    let _ = event_tx.send(VoiceEvent::MutedSpeaking(state));
+                }
+
                 // ── Voice processing (AEC / NS / AGC) ────────────────────────
                 // Process BEFORE threshold check so AGC-boosted levels are what
                 // the threshold sees. Previous order caused AGC to boost quiet
@@ -768,35 +1273,42 @@ pub fn run_audio_pipeline(
                     chain.process(&mut frame);
                 }
 
-                // RMS in dB on the PROCESSED frame (post-AGC/NS)
+                // RMS in dB on the PROCESSED frame (post-NS/AGC)
                 let rms_db = capture_chain::rms_db(&frame);
-                let open_threshold = voice_threshold_db;
+                let vad_prob = chain.last_vad_prob();
                 // Push-to-talk / push-to-mute (global hotkeys) force the gate
                 // either way (capture_chain.rs `TxGate`, with the edge shaping).
                 let hotkey_gate = crate::media::voice_gate::gate();
-                let tx = tx_gate.step(&mut frame, rms_db, voice_threshold_db, muted, hotkey_gate);
+                let tx = tx_gate.step_with_vad(
+                    &mut frame,
+                    rms_db,
+                    voice_threshold_db,
+                    auto_sensitivity,
+                    vad_prob,
+                    muted,
+                    hotkey_gate,
+                );
                 let transmit_voice = tx.transmit_voice;
                 let tail_index = tx.tail_index;
                 let gate_opened = tx.opened;
                 let pre_roll_frame = tx.pre_roll;
 
-                // Emit input level for the UI meter (~every 60ms) — only
-                // while Settings → Audio's meter has reporting switched on
+                // Emit input level + clipping for the UI meter (~every 60ms) —
+                // only while Settings → Audio's meter has reporting switched on
                 // (set_input_level_reporting); nothing else listens.
                 input_level_counter += 1;
                 if input_level_counter >= 3 {
                     input_level_counter = 0;
                     if crate::events::input_level_reporting_enabled() {
-                        let _ = event_tx.send(VoiceEvent::InputLevel(rms_db));
+                        let _ = event_tx.send(VoiceEvent::InputLevel(rms_db, mic_clipping));
                     }
                 }
 
-                // Speaking detection based on threshold (no hysteresis — this is
-                // just for the UI speaking ring, user wants it to react immediately)
-                // Under push-to-talk the threshold slider is out of play; use
-                // the same -50 dB the remote side judges our audio by.
+                // Speaking detection for the UI speaking ring: follows auto-sensitivity
+                // gate when enabled, otherwise reacts immediately to the threshold.
                 let local_voice = match hotkey_gate {
-                    VoiceGate::Vad => rms_db >= open_threshold,
+                    VoiceGate::Vad if auto_sensitivity => transmit_voice,
+                    VoiceGate::Vad => rms_db >= voice_threshold_db,
                     VoiceGate::Open => rms_db >= -50.0,
                     VoiceGate::Closed => false,
                 };
@@ -906,6 +1418,9 @@ pub fn run_audio_pipeline(
             }
         };
         if ping_due {
+            if last_latency_ms.is_some() && ping_awaiting_reply {
+                ping_missed_since_stats = true;
+            }
             let ts_ns = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -913,6 +1428,9 @@ pub fn run_audio_pipeline(
             let ping_pkt = UdpAudioPacket::new_ping(&sender_id, ts_ns);
             let _ = socket.send(&ping_pkt.to_bytes());
             last_ping_time = Some(Instant::now());
+            if last_latency_ms.is_some() {
+                ping_awaiting_reply = true;
+            }
         }
 
         // 4. Drain audio packets from recv thread ─────────────────────────────
@@ -935,7 +1453,10 @@ pub fn run_audio_pipeline(
             while let Some(n) = pop_datagram(&mut audio_pkt_rx, &mut rx_dgram) {
                 pkt_count_this_iter += 1;
                 match on_voice_datagram(&mut rx_dgram[..n], &rx, &mut remote_peers, &Instant::now) {
-                    Datagram::Ping(rtt_ms) => last_latency_ms = Some(rtt_ms),
+                    Datagram::Ping(rtt_ms) => {
+                        last_latency_ms = Some(rtt_ms);
+                        ping_awaiting_reply = false;
+                    }
                     Datagram::NewPeer => peers_changed = true,
                     Datagram::Other => {}
                 }
@@ -973,6 +1494,31 @@ pub fn run_audio_pipeline(
                 log::info!("[pipeline] Stream output pull size: {} frames @ {}Hz", m, stream_output_sample_rate);
                 stream_pull_frames = m;
             }
+            let cap_pull = capture_pull_frames.load(Ordering::Relaxed);
+            let cap_ring = capture_cons.lock().map(|c| c.occupied_len()).unwrap_or(0);
+            let aec_delay_ms = estimate_aec_delay_ms(
+                main_pull_frames,
+                output_sample_rate,
+                cap_pull,
+                input_sample_rate,
+                cap_ring,
+            );
+            chain.set_aec_delay_ms(aec_delay_ms);
+            if aec_secondary_active {
+                let (sec_pull, sec_rate) = if separate_stream_enabled {
+                    (stream_pull_frames, stream_output_sample_rate)
+                } else {
+                    (0, aec_secondary_render_rate)
+                };
+                let sec_delay_ms = estimate_aec_delay_ms(
+                    sec_pull,
+                    sec_rate,
+                    cap_pull,
+                    input_sample_rate,
+                    cap_ring,
+                );
+                chain.set_secondary_aec_delay_ms(sec_delay_ms);
+            }
         }
 
         // Voice rings are paced by their consumer when there is one and we're
@@ -992,14 +1538,12 @@ pub fn run_audio_pipeline(
         );
         let stream_prime = prime_frames(stream_low_water, stream_output_sample_rate, stream_channels);
 
+        // Drain voice for every peer first so speaking states are current before
+        // stream ducking decides whether to attenuate stream audio this tick.
         for peer in remote_peers.values_mut() {
             if drain_now.duration_since(peer.voice_drain_time) > max_behind {
                 peer.voice_drain_time = drain_now - max_behind;
             }
-            if drain_now.duration_since(peer.stream_drain_time) > max_behind {
-                peer.stream_drain_time = drain_now - max_behind;
-            }
-
             // ── Voice jitter buffer ──
             drain_peer_voice(peer, &mut VoiceDrain {
                 now: drain_now,
@@ -1007,12 +1551,24 @@ pub fn run_audio_pipeline(
                 low_water: voice_low_water,
                 prime: voice_prime,
                 deafened,
-                aec_enabled: chain.aec_enabled(),
+                output_volume,
                 user_volumes: &user_volumes,
+                spatial_enabled: spatial_audio_enabled,
+                spatial_positions: Some(&spatial_positions),
                 event_tx: &event_tx,
                 dump: audio_dump.as_mut(),
             });
+        }
 
+        let any_remote_speaking = !deafened && remote_peers.values().any(|peer| {
+            peer.speaking.is_speaking()
+                && user_volumes.get(peer.name.as_str()).copied().unwrap_or(1.0) > 0.0
+        });
+
+        for peer in remote_peers.values_mut() {
+            if drain_now.duration_since(peer.stream_drain_time) > max_behind {
+                peer.stream_drain_time = drain_now - max_behind;
+            }
             // ── Stream audio jitter buffer ──
             drain_peer_stream(peer, &mut StreamDrain {
                 now: drain_now,
@@ -1021,10 +1577,10 @@ pub fn run_audio_pipeline(
                 prime: stream_prime,
                 stereo: stream_is_stereo,
                 volume: stream_volume,
-                aec_enabled: chain.aec_enabled(),
+                any_remote_speaking,
+                ducker: &mut stream_ducker,
                 prod: &stream_prod,
                 out: &mut stream_out,
-                render_fifo: &mut stream_render_fifo,
             });
         }
 
@@ -1042,40 +1598,6 @@ pub fn run_audio_pipeline(
                     d.event(&format!("{} RING DRY while audio expected (jb={})", peer.name, peer.voice_jitter.len()));
                 }
             }
-        }
-
-        // 4c. Flush the AEC render reference at the playback frame rate. ────
-        // Exactly one 960-sample (20ms) mono frame per render_flush_interval:
-        // the sum of the oldest queued frame of every peer plus stream audio.
-        // Decoding is paced by the playback ring and bursts at talkspurt
-        // starts, so frames are queued (render_fifo) and released here at
-        // frame cadence rather than summed as they're decoded. The while loop
-        // catches up if the loop fell behind; the 100ms guard caps a burst
-        // after a long stall. Keeps render:capture at 1:1 whatever the peer
-        // count — the fix for AEC breaking with 3+ people in the channel.
-        if chain.aec_enabled() {
-            if last_render_flush.elapsed() > Duration::from_millis(100) {
-                last_render_flush = drain_now;
-            }
-            while last_render_flush.elapsed() >= render_flush_interval {
-                last_render_flush += render_flush_interval;
-                render_sum.fill(0.0);
-                for peer in remote_peers.values_mut() {
-                    if let Some(f) = peer.render_fifo.pop_front() {
-                        for (dst, &s) in render_sum.iter_mut().zip(f.iter()) { *dst += s; }
-                    }
-                }
-                if let Some(f) = stream_render_fifo.pop_front() {
-                    for (dst, &s) in render_sum.iter_mut().zip(f.iter()) { *dst += s; }
-                }
-                if let Ok(mut rr_prod) = render_ref_prod.lock() {
-                    for &s in render_sum.iter() {
-                        let _ = rr_prod.try_push(s);
-                    }
-                }
-            }
-        } else if !stream_render_fifo.is_empty() {
-            stream_render_fifo.clear();
         }
 
         // 5. Clean up stale remote peers (no packet for > 5s) ─────────────────
@@ -1125,6 +1647,21 @@ pub fn run_audio_pipeline(
                 latency_ms: last_latency_ms,
                 packet_loss_pct,
             });
+            let rx_loss = (total_delta > 0).then_some(packet_loss_pct);
+            let ping_missed = std::mem::take(&mut ping_missed_since_stats);
+            if let Some(new_perc) = adaptive_fec.update(rx_loss, ping_missed) {
+                current_fec_perc = new_perc;
+                encoder.set_packet_loss_perc(new_perc);
+                if let Some(ref mut se) = stereo_encoder {
+                    se.set_packet_loss_perc(new_perc);
+                }
+                log::info!(
+                    "[pipeline] Adaptive Opus FEC: packet_loss_perc={}% (rx_loss={:.1}%, ping_missed={})",
+                    new_perc,
+                    packet_loss_pct,
+                    ping_missed
+                );
+            }
             last_plc_total = plc_total;
             last_decoded_total = decoded_total;
             last_stats_time = Instant::now();
@@ -1386,6 +1923,8 @@ pub(crate) fn on_voice_datagram(
             let _ = rx.event_tx.send(VoiceEvent::UserStateChanged(peer.name.clone(), peer_muted, peer_deafened));
         }
         let is_silence = flags & FLAG_SILENCE != 0;
+        let peer_stereo = flags & FLAG_STEREO != 0;
+        peer.set_wire_stereo(peer_stereo);
         peer.voice_jitter.push_slice_at(sequence, opus_data, clock(), is_silence);
         peer.voice_underrun_logged = false;
     } else {
@@ -1417,8 +1956,13 @@ pub(crate) struct VoiceDrain<'a> {
     pub low_water: usize,
     pub prime: usize,
     pub deafened: bool,
-    pub aec_enabled: bool,
+    /// Master voice output volume (0.0..=2.0, default 1.0).
+    pub output_volume: f32,
     pub user_volumes: &'a HashMap<String, f32>,
+    /// Binaural 2D spatial audio enabled on the listener side.
+    pub spatial_enabled: bool,
+    /// Per-peer 2D coordinates `[x, y]` in unit disc (keyed by peer uid string).
+    pub spatial_positions: Option<&'a HashMap<String, [f32; 2]>>,
     pub event_tx: &'a std::sync::mpsc::Sender<VoiceEvent>,
     pub dump: Option<&'a mut AudioDump>,
 }
@@ -1426,6 +1970,11 @@ pub(crate) struct VoiceDrain<'a> {
 /// Decode a peer's due voice frames into its ring (section 4b). Allocates
 /// nothing in steady state: payload buffers go back to the jitter buffer.
 pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
+    peer.set_output_stereo(peer.is_wire_stereo() || cx.spatial_enabled);
+    let spatial_target = cx
+        .spatial_positions
+        .and_then(|m| m.get(peer.name.as_str()).copied())
+        .unwrap_or([0.0, 0.52]);
     let drain_now = cx.now;
     let frame_dur = Duration::from_millis(20);
     let voice_ring_paced = cx.ring_paced;
@@ -1434,7 +1983,7 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
     let mut produced = 0usize;
     loop {
         let due = if voice_ring_paced {
-            peer.ring_len() < voice_low_water
+            peer.ring_frames() < voice_low_water
         } else {
             drain_now.duration_since(peer.voice_drain_time) >= frame_dur
         };
@@ -1479,6 +2028,127 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
             break;
         }
         produced += 1;
+        if peer.is_wire_stereo() {
+            let Some(ref mut stereo_dec) = peer.stereo_decoder else {
+                if let Frame::Packet(data) = frame {
+                    peer.voice_jitter.recycle(data);
+                }
+                continue;
+            };
+            let mut pcm = [0i16; STEREO_FRAME_SAMPLES];
+            let decode_ok = match &frame {
+                Frame::Packet(data) => stereo_dec.decode(data, &mut pcm).is_ok(),
+                Frame::Lost => {
+                    if let Some(next_data) = peer.voice_jitter.peek_next() {
+                        stereo_dec.decode_fec(next_data, &mut pcm).is_ok()
+                    } else {
+                        stereo_dec.decode(&[], &mut pcm).is_ok()
+                    }
+                }
+                Frame::Expand => stereo_dec.decode(&[], &mut pcm).is_ok(),
+                Frame::Idle => unreachable!(),
+            };
+            let was_packet = matches!(frame, Frame::Packet(_));
+            let was_expand = frame == Frame::Expand;
+            if let Frame::Packet(data) = frame {
+                peer.voice_jitter.recycle(data);
+            }
+            if !decode_ok {
+                continue;
+            }
+            if was_packet
+                && !peer.voice_jitter.last_was_silence()
+                && peer.voice_jitter.next_is_silence() == Some(true)
+            {
+                let n = FRAME_SIZE as f32;
+                for (i, pair) in pcm.chunks_exact_mut(2).enumerate() {
+                    let g = 1.0 - i as f32 / n;
+                    pair[0] = (pair[0] as f32 * g) as i16;
+                    pair[1] = (pair[1] as f32 * g) as i16;
+                }
+                peer.talkspurt_faded = true;
+            } else if was_packet && peer.voice_jitter.last_was_silence() {
+                if peer.talkspurt_faded {
+                    pcm = [0i16; STEREO_FRAME_SAMPLES];
+                }
+            } else if was_packet {
+                peer.talkspurt_faded = false;
+            }
+            if was_expand {
+                let level = |k: f32| (1.0 - k / (super::jitter::MAX_EXPAND_FRAMES as f32 + 1.0)).powi(2);
+                let k = peer.voice_jitter.expand_index() as f32;
+                let (from, to) = (level(k - 1.0), level(k));
+                let n = FRAME_SIZE as f32;
+                for (i, pair) in pcm.chunks_exact_mut(2).enumerate() {
+                    let g = from + (to - from) * ((i + 1) as f32 / n);
+                    pair[0] = (pair[0] as f32 * g) as i16;
+                    pair[1] = (pair[1] as f32 * g) as i16;
+                }
+                peer.concealed_level = to;
+            } else if peer.concealed_level < 1.0 {
+                let from = peer.concealed_level;
+                peer.concealed_level = 1.0;
+                let n = FRAME_SIZE as f32;
+                for (i, pair) in pcm.chunks_exact_mut(2).enumerate() {
+                    let g = from + (1.0 - from) * ((i + 1) as f32 / n);
+                    pair[0] = (pair[0] as f32 * g) as i16;
+                    pair[1] = (pair[1] as f32 * g) as i16;
+                }
+            }
+            let rms_db = capture_chain::rms_db(&pcm);
+            if let Some(state) = peer.speaking.process_threshold(rms_db >= -50.0) {
+                let _ = cx.event_tx.send(VoiceEvent::SpeakingChanged(peer.name.clone(), state));
+            }
+            if peer.voice_jitter.should_drop_excess(rms_db < -45.0) {
+                if !peer.voice_cut_held {
+                    peer.voice_cut_stereo = pcm;
+                    peer.voice_cut_held = true;
+                }
+                if !voice_ring_paced {
+                    peer.voice_drain_time -= frame_dur;
+                }
+                continue;
+            }
+            if !cx.deafened {
+                if peer.voice_cut_held && !(peer.onset_pending && peer.ring_len() == 0) {
+                    crossfade_in(&peer.voice_cut_stereo, &mut pcm, 2);
+                }
+                peer.voice_cut_held = false;
+                let gain = cx.user_volumes.get(peer.name.as_str()).copied().unwrap_or(1.0) * cx.output_volume;
+                let mut f32_frame = [0.0f32; STEREO_FRAME_SAMPLES];
+                let from = peer.played_gain.unwrap_or(gain);
+                peer.played_gain = Some(gain);
+                if from == gain {
+                    for (i, &s) in pcm.iter().enumerate() {
+                        f32_frame[i] = (s as f32 / 32768.0) * gain;
+                    }
+                } else {
+                    let n = FRAME_SIZE as f32;
+                    for (i, (dst, src)) in f32_frame.chunks_exact_mut(2).zip(pcm.chunks_exact(2)).enumerate() {
+                        let g = from + (gain - from) * ((i + 1) as f32 / n);
+                        dst[0] = (src[0] as f32 / 32768.0) * g;
+                        dst[1] = (src[1] as f32 / 32768.0) * g;
+                    }
+                }
+                if peer.onset_pending && peer.ring_len() == 0 {
+                    const FADE: usize = 960;
+                    for (i, pair) in f32_frame.chunks_exact_mut(2).take(FADE).enumerate() {
+                        let g = i as f32 / FADE as f32;
+                        pair[0] *= g;
+                        pair[1] *= g;
+                    }
+                }
+                peer.onset_pending = false;
+                if cx.spatial_enabled {
+                    peer.spatial.process_stereo_in_place(&mut f32_frame, spatial_target);
+                }
+                peer.push_stereo_voice_frame(&f32_frame);
+            } else {
+                peer.onset_pending = true;
+                peer.voice_cut_held = false;
+            }
+            continue;
+        }
         let mut pcm = [0i16; FRAME_SIZE];
         let decode_ok = match &frame {
             Frame::Packet(data) => peer.decoder.decode(data, &mut pcm).is_ok(),
@@ -1597,7 +2267,7 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
                 crossfade_in(&peer.voice_cut, &mut pcm, 1);
             }
             peer.voice_cut_held = false;
-            let gain = cx.user_volumes.get(peer.name.as_str()).copied().unwrap_or(1.0);
+            let gain = cx.user_volumes.get(peer.name.as_str()).copied().unwrap_or(1.0) * cx.output_volume;
             let mut f32_frame = [0.0f32; FRAME_SIZE];
             // A changed volume ramps across this frame from the gain the
             // last one was played at: a step at the frame boundary is a click
@@ -1635,13 +2305,13 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
             if let Some(d) = cx.dump.as_deref_mut() {
                 d.peer_frame(&peer.name, &f32_frame);
             }
-            // Queue for the AEC render reference (mono, pre-resample);
-            // section 4c sums one frame per peer per 20ms.
-            if cx.aec_enabled {
-                if peer.render_fifo.len() >= RENDER_FIFO_MAX { peer.render_fifo.pop_front(); }
-                peer.render_fifo.push_back(f32_frame);
+            if cx.spatial_enabled {
+                let mut stereo_frame = [0.0f32; STEREO_FRAME_SAMPLES];
+                peer.spatial.process_mono_to_stereo(&f32_frame, spatial_target, &mut stereo_frame);
+                peer.push_stereo_voice_frame(&stereo_frame);
+            } else {
+                peer.push_voice_frame(&f32_frame);
             }
-            peer.push_voice_frame(&f32_frame);
         } else {
             // Nothing is played while deafened: the first frame after it
             // starts playback again and fades in like a talkspurt's first
@@ -1705,6 +2375,64 @@ impl StreamOut {
     }
 }
 
+/// Smooth stream-audio ducking envelope: lowers watched stream volume while
+/// remote voice peers are speaking, holds briefly, then swells smoothly back up.
+pub(crate) struct StreamDucker {
+    enabled: bool,
+    /// Damping percentage 0..=100 (0 = no attenuation, 100 = full mute while ducked).
+    amount: u8,
+    /// Current multiplier (0.0..=1.0).
+    gain: f32,
+    /// Remaining 20 ms hold frames before starting release.
+    hold_remaining: u32,
+}
+
+impl StreamDucker {
+    /// Hold ducked for 500 ms (25 × 20 ms) after the last speaker stops.
+    const HOLD_FRAMES: u32 = 25;
+    /// Full-range drop in ~60 ms (3 frames).
+    const ATTACK_STEP: f32 = 1.0 / 3.0;
+    /// Full-range recovery in ~320 ms (16 frames).
+    const RELEASE_STEP: f32 = 1.0 / 16.0;
+
+    pub fn new() -> Self {
+        Self { enabled: false, amount: 50, gain: 1.0, hold_remaining: 0 }
+    }
+
+    pub fn set(&mut self, enabled: bool, amount: u8) {
+        self.enabled = enabled;
+        self.amount = amount.min(100);
+        if !enabled {
+            self.hold_remaining = 0;
+        }
+    }
+
+    /// Advance one 20 ms stream frame. Returns `(from_gain, to_gain)` to ramp
+    /// smoothly across the frame's samples.
+    pub fn step(&mut self, speaking: bool) -> (f32, f32) {
+        let prev = self.gain;
+        let floor = 1.0 - (self.amount as f32 / 100.0);
+        let target = if !self.enabled || self.amount == 0 {
+            self.hold_remaining = 0;
+            1.0
+        } else if speaking {
+            self.hold_remaining = Self::HOLD_FRAMES;
+            floor
+        } else if self.hold_remaining > 0 {
+            self.hold_remaining -= 1;
+            floor
+        } else {
+            1.0
+        };
+        if target < self.gain {
+            self.gain = (self.gain - Self::ATTACK_STEP).max(target);
+        } else if target > self.gain {
+            self.gain = (self.gain + Self::RELEASE_STEP).min(target);
+        }
+        (prev, self.gain)
+    }
+}
+
 /// What `drain_peer_stream` needs from the pipeline (section 4b).
 pub(crate) struct StreamDrain<'a> {
     pub now: Instant,
@@ -1715,10 +2443,11 @@ pub(crate) struct StreamDrain<'a> {
     pub stereo: bool,
     /// 0.0–1.0, the viewer's stream volume.
     pub volume: f32,
-    pub aec_enabled: bool,
+    /// Whether any audible remote peer is currently speaking (drives stream ducking).
+    pub any_remote_speaking: bool,
+    pub ducker: &'a mut StreamDucker,
     pub prod: &'a std::sync::Mutex<ringbuf::HeapProd<i16>>,
     pub out: &'a mut StreamOut,
-    pub render_fifo: &'a mut std::collections::VecDeque<[f32; FRAME_SIZE]>,
 }
 
 /// Decode a peer's due stream-audio frames into the stream ring (section 4b).
@@ -1823,20 +2552,32 @@ pub(crate) fn drain_peer_stream(peer: &mut PeerAudio, cx: &mut StreamDrain<'_>) 
             peer.stream_cut_held = false;
             peer.stream_onset_pending = false;
             cx.out.restart = false;
+            let (duck_from, duck_to) = cx.ducker.step(cx.any_remote_speaking);
+            let gain_from = stream_volume * duck_from;
+            let gain_to = stream_volume * duck_to;
+            let frame_n = STEREO_FRAME_SIZE as f32;
+            let sample_gain = |i: usize| -> f32 {
+                if (gain_from - gain_to).abs() <= 1e-6 {
+                    gain_to
+                } else {
+                    gain_from + (gain_to - gain_from) * ((i + 1) as f32 / frame_n)
+                }
+            };
             if cx.out.resampler.is_none() {
                 // Output device is 48kHz — push directly
                 if let Ok(mut prod) = stream_prod.lock() {
                     for i in 0..STEREO_FRAME_SIZE {
+                        let g = sample_gain(i);
                         let l = pcm[i * 2] as i32;
                         let r = pcm[i * 2 + 1] as i32;
                         if stream_is_stereo {
-                            let sl = ((l as f32) * stream_volume) as i32;
-                            let sr = ((r as f32) * stream_volume) as i32;
+                            let sl = ((l as f32) * g) as i32;
+                            let sr = ((r as f32) * g) as i32;
                             let _ = prod.try_push(sl.clamp(-32768, 32767) as i16);
                             let _ = prod.try_push(sr.clamp(-32768, 32767) as i16);
                         } else {
                             let mono = (l + r) / 2;
-                            let scaled = ((mono as f32) * stream_volume) as i32;
+                            let scaled = ((mono as f32) * g) as i32;
                             let _ = prod.try_push(scaled.clamp(-32768, 32767) as i16);
                         }
                     }
@@ -1844,8 +2585,9 @@ pub(crate) fn drain_peer_stream(peer: &mut PeerAudio, cx: &mut StreamDrain<'_>) 
             } else if let Some(ref mut resampler) = cx.out.resampler {
                 // Resample stereo 48kHz → output device rate, then push
                 for i in 0..STEREO_FRAME_SIZE {
-                    let l = pcm[i * 2] as f32 * stream_volume / 32768.0;
-                    let r = pcm[i * 2 + 1] as f32 * stream_volume / 32768.0;
+                    let g = sample_gain(i);
+                    let l = pcm[i * 2] as f32 * g / 32768.0;
+                    let r = pcm[i * 2 + 1] as f32 * g / 32768.0;
                     cx.out.accum_l.push(l as f64);
                     cx.out.accum_r.push(r as f64);
                 }
@@ -1871,18 +2613,6 @@ pub(crate) fn drain_peer_stream(peer: &mut PeerAudio, cx: &mut StreamDrain<'_>) 
                     }
                     needed = resampler.input_frames_next();
                 }
-            }
-            // Queue stream audio for the AEC render reference (mono,
-            // volume applied); summed with voice in 4c.
-            if cx.aec_enabled {
-                let mut mono = [0.0f32; FRAME_SIZE];
-                for i in 0..STEREO_FRAME_SIZE {
-                    let l = pcm[i * 2] as f32;
-                    let r = pcm[i * 2 + 1] as f32;
-                    mono[i] = ((l + r) / 2.0) * stream_volume / 32768.0;
-                }
-                if cx.render_fifo.len() >= RENDER_FIFO_MAX { cx.render_fifo.pop_front(); }
-                cx.render_fifo.push_back(mono);
             }
         }
     }
@@ -2419,8 +3149,10 @@ mod rx_tests {
                     low_water,
                     prime,
                     deafened: false,
-                    aec_enabled: false,
+                    output_volume: 1.0,
                     user_volumes: &user_volumes,
+                    spatial_enabled: false,
+                    spatial_positions: None,
                     event_tx: &event_tx,
                     dump: None,
                 });
@@ -2525,5 +3257,98 @@ mod rx_tests {
 
     fn on_voice_datagram_at(d: &mut [u8], rx: &VoiceRx<'_>, peers: &mut HashMap<PeerKey, PeerAudio>, now: Instant) -> Datagram {
         on_voice_datagram(d, rx, peers, &move || now)
+    }
+
+    #[test]
+    fn stream_ducker_attacks_holds_and_releases_smoothly() {
+        let mut d = StreamDucker::new();
+        // Disabled by default: stays at 1.0 even while speaking.
+        assert_eq!(d.step(true), (1.0, 1.0));
+
+        // Enabled at 60% damping -> target floor = 0.4.
+        d.set(true, 60);
+        let (f0, t0) = d.step(true);
+        assert_eq!(f0, 1.0);
+        assert!(t0 < 1.0 && t0 > 0.4, "smooth first attack step: {t0}");
+        let mut last = t0;
+        for _ in 0..4 {
+            last = d.step(true).1;
+        }
+        assert!((last - 0.4).abs() < 1e-5, "settles at 0.4: {last}");
+
+        // Holds at 0.4 across the 500 ms hold window after speech stops.
+        for _ in 0..StreamDucker::HOLD_FRAMES {
+            assert!((d.step(false).1 - 0.4).abs() < 1e-5);
+        }
+        // Releases smoothly back to 1.0 after hold expires.
+        let (rf, rt) = d.step(false);
+        assert!((rf - 0.4).abs() < 1e-5 && rt > 0.4 && rt < 1.0);
+        for _ in 0..20 {
+            last = d.step(false).1;
+        }
+        assert!((last - 1.0).abs() < 1e-5);
+
+        // 100% damping reaches full mute (0.0); 0% damping stays at 1.0.
+        d.set(true, 100);
+        for _ in 0..5 {
+            last = d.step(true).1;
+        }
+        assert_eq!(last, 0.0);
+        d.set(true, 0);
+        for _ in 0..20 {
+            last = d.step(true).1;
+        }
+        assert_eq!(last, 1.0);
+    }
+
+    #[test]
+    fn estimate_aec_delay_ms_combines_output_capture_and_ring_latency() {
+        // Before pulls are observed: DEVICE_BUFFER_MS output + DEVICE_BUFFER_MS capture.
+        assert_eq!(estimate_aec_delay_ms(0, 48_000, 0, 48_000, 0), (DEVICE_BUFFER_MS * 2) as i32);
+        // 480-frame (10 ms) pulls + 10 ms capture ring = 30 ms.
+        assert_eq!(estimate_aec_delay_ms(480, 48_000, 480, 48_000, 480), 30);
+        // Clamped cleanly on extreme values.
+        assert_eq!(estimate_aec_delay_ms(96_000, 48_000, 96_000, 48_000, 96_000), 250);
+    }
+
+    #[test]
+    fn adaptive_fec_attacks_fast_on_loss_and_decays_slowly() {
+        let mut fec = AdaptiveFec::new();
+        assert_eq!(fec.current(), AdaptiveFec::INITIAL_PERC);
+
+        // Clean 0% loss decays smoothly to MIN_PERC (1%, keeping LBRR armed).
+        for _ in 0..8 {
+            let _ = fec.update(Some(0.0), false);
+        }
+        assert_eq!(fec.current(), AdaptiveFec::MIN_PERC);
+
+        // Sudden 12% packet loss attacks immediately on the very first window.
+        let jumped = fec.update(Some(12.0), false);
+        assert!(jumped.is_some_and(|p| p >= 10), "expected fast FEC jump, got {jumped:?}");
+
+        // Severe loss caps at MAX_PERC (20%).
+        for _ in 0..5 {
+            let _ = fec.update(Some(35.0), false);
+        }
+        assert_eq!(fec.current(), AdaptiveFec::MAX_PERC);
+
+        // Clean link decays gradually rather than dropping to 1% in one tick.
+        let first_decay = fec.update(Some(0.0), false);
+        assert!(first_decay.is_none() || first_decay.unwrap() >= 15, "decay should be gradual: {first_decay:?}");
+        for _ in 0..20 {
+            let _ = fec.update(Some(0.0), false);
+        }
+        assert_eq!(fec.current(), AdaptiveFec::MIN_PERC);
+
+        // Missed PING triggers FEC bump even with no remote voice traffic.
+        let ping_bump = fec.update(None, true);
+        assert!(ping_bump.is_some_and(|p| p >= 8), "missed PING should bump FEC, got {ping_bump:?}");
+
+        // Live OpusEncoder accepts dynamic packet_loss_perc updates cleanly.
+        let mut enc = OpusEncoder::new(64_000).unwrap();
+        enc.set_packet_loss_perc(fec.current());
+        let mut out = [0u8; MAX_OPUS_FRAME_SIZE];
+        let n = enc.encode(&[0i16; FRAME_SIZE], &mut out).unwrap();
+        assert!(n > 0);
     }
 }

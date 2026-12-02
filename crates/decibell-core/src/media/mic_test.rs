@@ -15,21 +15,56 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use ringbuf::{traits::Split, HeapProd, HeapRb};
+use ringbuf::{traits::{Observer, Producer, Split}, HeapProd, HeapRb};
+use rubato::{Resampler, SincFixedOut};
 
-use super::capture_chain::{rms_db, CaptureChain};
-use super::codec::FRAME_SIZE;
+use super::aec_loopback::AecLoopback;
+use super::audio_device::make_sinc_resampler;
+use super::capture_chain::{rms_db, CaptureChain, ClipDetector, TxGate};
+use super::codec::{FRAME_SIZE, SAMPLE_RATE};
+use super::voice_gate::Gate as VoiceGate;
 
 /// Where the level goes: dB, from the test's thread.
 pub type LevelSink = Arc<dyn Fn(f32) + Send + Sync>;
 
-/// The voice processing to meter through (the user's Audio settings).
-#[derive(Debug, Clone, Copy, Default)]
+/// The voice processing to meter (and optionally loop back) through (the user's Audio settings).
+#[derive(Debug, Clone)]
 pub struct Processing {
     pub echo_cancellation: bool,
     /// 0 = off … 4, as `set_noise_suppression_level`.
     pub noise_suppression_level: u8,
     pub auto_gain: bool,
+    /// Software pre-DSP microphone gain (0.0..=2.0, default 1.0).
+    pub input_gain: f32,
+    /// Master output volume (0.0..=2.0, default 1.0) applied to loopback playback.
+    pub output_volume: f32,
+    /// Play the processed (and gated) mic audio back to `output_device` ("Hear myself").
+    pub loopback: bool,
+    /// Output device for loopback when `loopback` is true (`None` = OS default).
+    pub output_device: Option<String>,
+    /// Optional VAD threshold (dBFS) to apply to loopback playback (`None` = always open).
+    pub threshold_db: Option<f32>,
+    /// Auto sensitivity (neural VAD + adaptive floor) for loopback gating.
+    pub auto_sensitivity: bool,
+    /// Music / Studio Mode: bypass AEC, NS, AGC, HPF, and auto sensitivity.
+    pub studio_mode: bool,
+}
+
+impl Default for Processing {
+    fn default() -> Self {
+        Self {
+            echo_cancellation: false,
+            noise_suppression_level: 0,
+            auto_gain: false,
+            input_gain: 1.0,
+            output_volume: 1.0,
+            loopback: false,
+            output_device: None,
+            threshold_db: None,
+            auto_sensitivity: false,
+            studio_mode: false,
+        }
+    }
 }
 
 struct Running {
@@ -40,6 +75,20 @@ struct Running {
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 /// Voice engines alive (a channel session or a call): they hold the mic.
 static VOICE_SESSIONS: AtomicUsize = AtomicUsize::new(0);
+/// Whether the mic test's transmit gate is currently open (transmitting speech).
+static GATE_OPEN: AtomicBool = AtomicBool::new(false);
+/// Whether raw/pre-limiter mic input recently clipped at 0 dBFS.
+static MIC_CLIPPING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the running mic test's transmit gate (manual or auto sensitivity) is open.
+pub fn gate_open() -> bool {
+    GATE_OPEN.load(Ordering::Acquire)
+}
+
+/// Whether the running mic test's microphone input is currently clipping at 0 dBFS.
+pub fn clipping() -> bool {
+    MIC_CLIPPING.load(Ordering::Acquire)
+}
 
 /// A voice session or call is starting: it takes the microphone, so a
 /// running test ends (its meter is the session's from here).
@@ -93,6 +142,8 @@ pub fn stop() {
     if let Some(old) = old {
         end(old);
     }
+    GATE_OPEN.store(false, Ordering::Release);
+    MIC_CLIPPING.store(false, Ordering::Release);
 }
 
 fn end(r: Running) {
@@ -122,6 +173,65 @@ fn opener() -> Opener {
     tests::TEST_OPENER.lock().unwrap().unwrap_or(open_device)
 }
 
+struct LoopbackOut {
+    _stream: cpal::Stream,
+    prod: HeapProd<i16>,
+    resampler: Option<SincFixedOut<f64>>,
+    accum: Vec<f64>,
+    scratch: Vec<f64>,
+    resamp_out: Vec<Vec<f64>>,
+    gain: f32,
+}
+
+impl LoopbackOut {
+    fn open(device: Option<&str>, gain: f32) -> Option<Self> {
+        let (prod, cons) = HeapRb::<i16>::new(FRAME_SIZE * 12).split();
+        let cons = Arc::new(Mutex::new(cons));
+        let host = cpal::default_host();
+        let (stream, rate) = super::audio_device::build_loopback_output_stream(&host, device, cons)?;
+        let resampler = (rate != SAMPLE_RATE).then(|| make_sinc_resampler(SAMPLE_RATE, rate, 480, 1));
+        let resamp_out = resampler.as_ref().map(|r| r.output_buffer_allocate(true)).unwrap_or_default();
+        Some(Self {
+            _stream: stream,
+            prod,
+            resampler,
+            accum: Vec::with_capacity(FRAME_SIZE * 2),
+            scratch: Vec::with_capacity(1024),
+            resamp_out,
+            gain: gain.clamp(0.0, 2.0),
+        })
+    }
+
+    fn push_frame(&mut self, frame: &[i16; FRAME_SIZE]) {
+        // Keep loopback latency bounded (~120 ms max) if playback stalls briefly.
+        if self.prod.vacant_len() < FRAME_SIZE * 2 {
+            return;
+        }
+        let g = self.gain;
+        if let Some(ref mut resampler) = self.resampler {
+            for &s in frame {
+                self.accum.push((s as f64 * g as f64) / 32768.0);
+            }
+            let mut needed = resampler.input_frames_next();
+            while self.accum.len() >= needed {
+                self.scratch.clear();
+                self.scratch.extend(self.accum.drain(..needed));
+                if let Ok((_, frames)) = resampler.process_into_buffer(&[&self.scratch], &mut self.resamp_out, None) {
+                    for &s in &self.resamp_out[0][..frames] {
+                        let _ = self.prod.try_push((s * 32768.0).clamp(-32768.0, 32767.0) as i16);
+                    }
+                }
+                needed = resampler.input_frames_next();
+            }
+        } else {
+            for &s in frame {
+                let scaled = (s as f32 * g).clamp(-32768.0, 32767.0) as i16;
+                let _ = self.prod.try_push(scaled);
+            }
+        }
+    }
+}
+
 fn run(device: Option<String>, processing: Processing, level: LevelSink, stop: Arc<AtomicBool>) {
     // As the voice pipeline: ~1 s of capture ring at 48 kHz.
     let (prod, mut cons) = HeapRb::<i16>::new(FRAME_SIZE * 48).split();
@@ -130,31 +240,96 @@ fn run(device: Option<String>, processing: Processing, level: LevelSink, stop: A
         log::warn!("[mic-test] couldn't open the input device ({:?})", device);
         return;
     };
+    let mut loopback = processing
+        .loopback
+        .then(|| LoopbackOut::open(processing.output_device.as_deref(), processing.output_volume))
+        .flatten();
     let mut chain = CaptureChain::new(rate);
-    if processing.echo_cancellation {
+    chain.set_input_gain(processing.input_gain);
+    let mut aec_loopback = if !processing.studio_mode && processing.echo_cancellation {
         chain.set_aec(true);
-    }
-    if processing.noise_suppression_level > 0 {
+        AecLoopback::start(processing.output_device.as_deref())
+    } else {
+        None
+    };
+    let mut aec_render_rate = SAMPLE_RATE;
+    if !processing.studio_mode && processing.noise_suppression_level > 0 {
         chain.set_ns_level(processing.noise_suppression_level);
     }
-    if processing.auto_gain {
+    if !processing.studio_mode && processing.auto_gain {
         chain.set_agc(true);
     }
+    let mut gate = TxGate::new();
+    let mut clip_detector = ClipDetector::new();
+    let silence = [0i16; FRAME_SIZE];
+    GATE_OPEN.store(false, Ordering::Release);
+    MIC_CLIPPING.store(false, Ordering::Release);
     // The voice pipeline's cadence: every third frame's level.
     let mut frames = 0u32;
     while !stop.load(Ordering::Acquire) {
+        if let Some(ref mut lb) = aec_loopback {
+            if lb.is_failed() {
+                aec_loopback = None;
+            } else if lb.is_ready() {
+                let lb_rate = lb.sample_rate();
+                if lb_rate != aec_render_rate {
+                    aec_render_rate = lb_rate;
+                    chain.set_render_rate(lb_rate);
+                }
+                chain.feed_render(lb.consumer_mut());
+            }
+        }
         chain.pull(&mut cons);
         while let Some(mut frame) = chain.next_frame() {
-            chain.process(&mut frame);
+            let is_clipping = clip_detector.step(&frame, chain.input_gain());
+            MIC_CLIPPING.store(is_clipping, Ordering::Release);
+            if processing.studio_mode {
+                let g = chain.input_gain();
+                if (g - 1.0).abs() >= 1e-4 {
+                    for s in frame.iter_mut() {
+                        let scaled = (*s as f32 / 32768.0) * g;
+                        *s = (super::capture_chain::soft_input_limit(scaled) * 32767.0)
+                            .clamp(-32768.0, 32767.0) as i16;
+                    }
+                }
+            } else {
+                chain.process(&mut frame);
+            }
+            let db = rms_db(&frame);
+            let vad = if processing.studio_mode { None } else { chain.last_vad_prob() };
+            let threshold = processing.threshold_db.unwrap_or(-96.0);
+            let tx = gate.step_with_vad(
+                &mut frame,
+                db,
+                threshold,
+                !processing.studio_mode && processing.auto_sensitivity,
+                vad,
+                false,
+                VoiceGate::Vad,
+            );
+            GATE_OPEN.store(tx.transmit_voice, Ordering::Release);
+            if let Some(ref mut out) = loopback {
+                if let Some(ref pre) = tx.pre_roll {
+                    out.push_frame(pre);
+                }
+                if tx.transmit_voice || tx.tail_index.is_some() {
+                    out.push_frame(&frame);
+                } else {
+                    out.push_frame(&silence);
+                }
+            }
             frames += 1;
             if frames >= 3 {
                 frames = 0;
-                level(rms_db(&frame));
+                level(db);
             }
         }
         // Until the capture callback queues more, or `stop`.
         std::thread::park();
     }
+    GATE_OPEN.store(false, Ordering::Release);
+    MIC_CLIPPING.store(false, Ordering::Release);
+    drop(loopback);
     drop(stream);
     // The meter rests (the renderer's test set -96 as it ended).
     level(-96.0);

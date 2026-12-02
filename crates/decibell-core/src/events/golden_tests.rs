@@ -615,8 +615,9 @@ fn emit_samples() {
     emit_hotkey_action(Action::PushToTalk, true);
     emit_hotkeys_status(&hotkeys_status());
     emit_voice_user_speaking(0, true);
+    emit_voice_muted_speaking(true);
     emit_voice_user_state_changed(1002, false, true);
-    emit_voice_input_level(-42.7);
+    emit_voice_input_level(-42.7, false);
     emit_system_idle_changed(true, 600);
     emit_audio_devices_changed();
     emit_voice_ping_updated(23);
@@ -755,6 +756,7 @@ fn emit_samples() {
         epoch: u64::MAX - 1,
         members: 2,
         unverified: vec!["1002".into()],
+        privacy_code: "04821 91034 55280 77319".into(),
     });
     emit_channel_message_edit_responded(ChannelMessageEditRespondedPayload {
         success: true,
@@ -895,6 +897,8 @@ const NOT_LISTENED: &[&str] = &[
     // Only after `api::audio::watch_devices`, which the native client
     // calls; Electron's renderer has Chromium's `devicechange`.
     "audio_devices_changed",
+    // Native-client speaking-while-muted indicator above the mute button.
+    "voice_muted_speaking",
 ];
 
 /// The renderer's listeners (the committed list) against the core's event

@@ -285,10 +285,22 @@ pub struct OutputPullStats {
     base: Instant,
     /// Optional tap of the mono mix handed to the device (debug dump).
     tap: Option<Arc<std::sync::Mutex<HeapProd<i16>>>>,
+    /// Optional post-mixer mono f32 tap for AEC3 render reference, pushed at
+    /// the output device's native sample rate on the playback callback clock.
+    aec_render: Option<Arc<std::sync::Mutex<HeapProd<f32>>>>,
+    /// Gates `aec_render` pushes so disabling AEC costs a single Relaxed load.
+    aec_active: std::sync::atomic::AtomicBool,
 }
 
 impl OutputPullStats {
     pub fn new(tap: Option<Arc<std::sync::Mutex<HeapProd<i16>>>>) -> Self {
+        Self::with_aec_render(tap, None)
+    }
+
+    pub fn with_aec_render(
+        tap: Option<Arc<std::sync::Mutex<HeapProd<i16>>>>,
+        aec_render: Option<Arc<std::sync::Mutex<HeapProd<f32>>>>,
+    ) -> Self {
         Self {
             recent_max_frames: std::sync::atomic::AtomicUsize::new(0),
             callbacks: std::sync::atomic::AtomicU64::new(0),
@@ -297,18 +309,32 @@ impl OutputPullStats {
             last_cb_ns: std::sync::atomic::AtomicU64::new(0),
             base: Instant::now(),
             tap,
+            aec_render,
+            aec_active: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    pub fn set_aec_active(&self, active: bool) {
+        self.aec_active.store(active, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn try_lock_aec(&self) -> Option<std::sync::MutexGuard<'_, HeapProd<f32>>> {
+        if !self.aec_active.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        self.aec_render.as_ref()?.try_lock().ok()
     }
     #[inline]
     fn record(&self, frames: usize) {
         use std::sync::atomic::Ordering::Relaxed;
         let now_ns = self.base.elapsed().as_nanos() as u64;
-        let prev = self.last_cb_ns.swap(now_ns, Relaxed);
+        let prev = self.last_cb_ns.fetch_max(now_ns, Relaxed);
         if self.callbacks.fetch_add(1, Relaxed) == 0 {
             return; // initial device-buffer fill, not the steady-state pull
         }
         self.recent_max_frames.fetch_max(frames, Relaxed);
-        if prev > 0 {
+        if prev > 0 && now_ns > prev {
             self.max_gap_us.fetch_max((now_ns - prev) / 1000, Relaxed);
         }
     }
@@ -453,13 +479,16 @@ macro_rules! build_with_buffer_fallback {
 
 // ── Generic capture callback ─────────────────────────────────────────────────
 
-/// Build the capture callback for sample type `T`. Downmixes to mono and
-/// converts to i16 (the pipeline's internal capture format). `in_ch.max(1)`
-/// guards against a 0-channel device slipping past `input_config`.
+/// Build the capture callback for sample type `T`. Converts to i16 at the
+/// device's native sample rate: downmixes to mono when `stereo == false`, or
+/// preserves interleaved `(L, R)` pairs when `stereo == true` (duplicating
+/// mono mics as `(s, s)`). `in_ch.max(1)` guards against a 0-channel device.
 fn input_capture_cb<T>(
     in_ch: u16,
+    stereo: bool,
     cap_prod: Arc<std::sync::Mutex<HeapProd<i16>>>,
     wake: Option<std::thread::Thread>,
+    pull_frames: Option<Arc<std::sync::atomic::AtomicUsize>>,
 ) -> impl FnMut(&[T], &cpal::InputCallbackInfo)
 where
     T: SizedSample,
@@ -467,8 +496,33 @@ where
 {
     let n = in_ch.max(1) as usize;
     move |data: &[T], _: &cpal::InputCallbackInfo| {
+        if let Some(ref pf) = pull_frames {
+            let frames = data.len() / n;
+            if frames > 0 {
+                pf.store(frames, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let Ok(mut prod) = cap_prod.try_lock() else { return };
-        if n == 1 {
+        if stereo {
+            if n == 1 {
+                for &s in data {
+                    let q = (f32::from_sample(s) * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                    if prod.vacant_len() >= 2 {
+                        let _ = prod.try_push(q);
+                        let _ = prod.try_push(q);
+                    }
+                }
+            } else {
+                for frame in data.chunks_exact(n) {
+                    let ql = (f32::from_sample(frame[0]) * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                    let qr = (f32::from_sample(frame[1]) * 32767.0).clamp(-32768.0, 32767.0) as i16;
+                    if prod.vacant_len() >= 2 {
+                        let _ = prod.try_push(ql);
+                        let _ = prod.try_push(qr);
+                    }
+                }
+            }
+        } else if n == 1 {
             for &s in data {
                 let f = f32::from_sample(s);
                 let _ = prod.try_push((f * 32767.0).clamp(-32768.0, 32767.0) as i16);
@@ -497,17 +551,19 @@ fn build_input_stream_fmt(
     cfg: &cpal::StreamConfig,
     fmt: cpal::SampleFormat,
     in_ch: u16,
+    stereo: bool,
     cap_prod: Arc<std::sync::Mutex<HeapProd<i16>>>,
     wake: Option<std::thread::Thread>,
+    pull_frames: Option<Arc<std::sync::atomic::AtomicUsize>>,
 ) -> Result<cpal::Stream, cpal::BuildStreamError> {
     use cpal::SampleFormat as F;
     match fmt {
-        F::I16 => device.build_input_stream(cfg, input_capture_cb::<i16>(in_ch, cap_prod, wake), capture_stream_err, None),
-        F::U16 => device.build_input_stream(cfg, input_capture_cb::<u16>(in_ch, cap_prod, wake), capture_stream_err, None),
-        F::I32 => device.build_input_stream(cfg, input_capture_cb::<i32>(in_ch, cap_prod, wake), capture_stream_err, None),
+        F::I16 => device.build_input_stream(cfg, input_capture_cb::<i16>(in_ch, stereo, cap_prod, wake, pull_frames), capture_stream_err, None),
+        F::U16 => device.build_input_stream(cfg, input_capture_cb::<u16>(in_ch, stereo, cap_prod, wake, pull_frames), capture_stream_err, None),
+        F::I32 => device.build_input_stream(cfg, input_capture_cb::<i32>(in_ch, stereo, cap_prod, wake, pull_frames), capture_stream_err, None),
         // F32 and any other format: use the f32 path (the common case, and the
         // safest best-effort fallback for exotic formats).
-        _ => device.build_input_stream(cfg, input_capture_cb::<f32>(in_ch, cap_prod, wake), capture_stream_err, None),
+        _ => device.build_input_stream(cfg, input_capture_cb::<f32>(in_ch, stereo, cap_prod, wake, pull_frames), capture_stream_err, None),
     }
 }
 
@@ -527,20 +583,51 @@ pub fn build_input_stream(
     capture_prod: Arc<std::sync::Mutex<HeapProd<i16>>>,
     wake: Option<std::thread::Thread>,
 ) -> Option<(cpal::Stream, u32)> {
+    build_input_stream_with_mode(host, device_name, capture_prod, wake, None, false)
+}
+
+/// Like [`build_input_stream`], also recording the capture callback's frame
+/// count into `pull_frames` (used to estimate AEC3 capture buffer delay).
+pub fn build_input_stream_with_stats(
+    host: &cpal::Host,
+    device_name: Option<&str>,
+    capture_prod: Arc<std::sync::Mutex<HeapProd<i16>>>,
+    wake: Option<std::thread::Thread>,
+    pull_frames: Option<Arc<std::sync::atomic::AtomicUsize>>,
+) -> Option<(cpal::Stream, u32)> {
+    build_input_stream_with_mode(host, device_name, capture_prod, wake, pull_frames, false)
+}
+
+/// Like [`build_input_stream_with_stats`], optionally preserving interleaved
+/// stereo `(L, R)` capture for Music / Studio Mode (`stereo = true`).
+pub fn build_input_stream_with_mode(
+    host: &cpal::Host,
+    device_name: Option<&str>,
+    capture_prod: Arc<std::sync::Mutex<HeapProd<i16>>>,
+    wake: Option<std::thread::Thread>,
+    pull_frames: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    stereo: bool,
+) -> Option<(cpal::Stream, u32)> {
     let _open = device_open_lock();
     let input_device = resolve_capture_device(host, device_name)?;
     let (input_cfg, in_ch, fmt) = input_config(&input_device);
     let input_sample_rate = input_cfg.sample_rate.0;
 
     let built = build_with_buffer_fallback!(input_cfg, "Capture",
-        build_input_stream_fmt(&input_device, input_cfg, fmt, in_ch, Arc::clone(&capture_prod), wake.clone()));
+        build_input_stream_fmt(&input_device, input_cfg, fmt, in_ch, stereo, Arc::clone(&capture_prod), wake.clone(), pull_frames.clone()));
     match built {
         Ok(stream) => {
             if let Err(e) = stream.play() {
                 log::warn!("[pipeline] failed to start capture stream: {}", e);
                 None
             } else {
-                log::info!("[pipeline] Capture stream started: mono @ {}Hz ({:?} device)", input_sample_rate, fmt);
+                log::info!(
+                    "[pipeline] Capture stream started: {} ({}ch dev) @ {}Hz ({:?} device)",
+                    if stereo { "stereo" } else { "mono" },
+                    in_ch,
+                    input_sample_rate,
+                    fmt
+                );
                 Some((stream, input_sample_rate))
             }
         }
@@ -557,14 +644,23 @@ pub fn build_input_stream(
 // soft-clipped, then converted to the device's format via `T::from_sample`.
 // `out_ch.max(1)` guards against a 0-channel device reaching `chunks_exact_mut`.
 
-fn pop_voice_sum(guards: &mut [std::sync::MutexGuard<HeapCons<i16>>]) -> i32 {
-    let mut sum: i32 = 0;
-    for g in guards.iter_mut() {
-        if let Some(s) = g.try_pop() {
-            sum += s as i32;
+fn pop_voice_sum_stereo(guards: &mut [(std::sync::MutexGuard<HeapCons<i16>>, bool)]) -> (i32, i32) {
+    let mut sum_l: i32 = 0;
+    let mut sum_r: i32 = 0;
+    for (g, stereo) in guards.iter_mut() {
+        if *stereo {
+            if let Some(l) = g.try_pop() {
+                let r = g.try_pop().unwrap_or(l);
+                sum_l += l as i32;
+                sum_r += r as i32;
+            }
+        } else if let Some(s) = g.try_pop() {
+            let v = s as i32;
+            sum_l += v;
+            sum_r += v;
         }
     }
-    sum
+    (sum_l, sum_r)
 }
 
 /// What the pipeline tells a live output stream's callback, and what the
@@ -732,11 +828,14 @@ impl OutputMix {
         let n = self.n;
         let pull_stats = &self.pull_stats;
         let frames = data.len() / n;
-        pull_stats.record(frames);
+        let live = self.ctl.live.load(Acquire);
+        if live {
+            pull_stats.record(frames);
+        }
         self.cues.begin();
         let target_voice = if self.ctl.voice_on.load(Acquire) { 1.0 } else { 0.0 };
         let target_program = if self.ctl.program_on.load(Acquire) { 1.0 } else { 0.0 };
-        let target_master = if self.ctl.live.load(Acquire) { 1.0 } else { 0.0 };
+        let target_master = if live { 1.0 } else { 0.0 };
         if self.gains.master == 0.0 && target_master == 0.0 {
             // Faded out and about to be closed: silence, rings untouched.
             let silence = T::from_sample(0.0f32);
@@ -748,15 +847,24 @@ impl OutputMix {
         let peer_snapshot = self.peers.load();
         // Stack-inline for the typical ≤8-peer channel so the real-time output
         // callback does no heap allocation (only a >8-peer channel spills to the
-        // heap). Guards live only for this callback, so `pop_voice_sum` still
-        // takes it as a `&mut [_]` slice via Deref.
-        let mut voice_guards: SmallVec<[std::sync::MutexGuard<HeapCons<i16>>; 8]> = peer_snapshot
+        // heap). Read each peer's stereo flag while holding its consumer lock so
+        // a mono↔stereo transition never misaligns the ring.
+        let mut voice_guards: SmallVec<[(std::sync::MutexGuard<HeapCons<i16>>, bool); 8]> = peer_snapshot
             .iter()
-            .filter_map(|p| p.cons.try_lock().ok())
+            .filter_map(|p| {
+                let g = p.cons.try_lock().ok()?;
+                let s = p.stereo.load(Acquire);
+                Some((g, s))
+            })
             .collect();
-        if voice_guards.iter().any(|g| { let a = g.occupied_len(); a > 0 && a < frames }) {
+        if voice_guards.iter().any(|(g, s)| {
+            let need = if *s { frames * 2 } else { frames };
+            let a = g.occupied_len();
+            a > 0 && a < need
+        }) {
             pull_stats.note_short();
         }
+        let any_peer_stereo = voice_guards.iter().any(|(_, s)| *s);
 
         // The stream-audio ring's lock is the pipeline's for an instant now
         // and then (it empties the ring on a device switch): stream audio
@@ -766,47 +874,66 @@ impl OutputMix {
             None => None,
             Some((stream_cons_out, _)) => stream_cons_out.try_lock().ok(),
         };
-        let stereo = n >= 2
+        let stream_stereo = n >= 2
             && self.stream.as_ref().is_some_and(|(_, flag)| flag.load(std::sync::atomic::Ordering::Relaxed));
+        let render_stereo = n >= 2 && (stream_stereo || any_peer_stereo);
 
+        let mut aec_guard = pull_stats.try_lock_aec();
         let step = self.gains.step;
         for frame in data.chunks_exact_mut(n) {
             Gains::approach(&mut self.gains.voice, target_voice, step);
             Gains::approach(&mut self.gains.program, target_program, step);
             Gains::approach(&mut self.gains.master, target_master, step);
             let (gp, gm) = (self.gains.program, self.gains.master);
-            let v = scaled(pop_voice_sum(&mut voice_guards), self.gains.voice * gp);
+            let (raw_vl, raw_vr) = pop_voice_sum_stereo(&mut voice_guards);
+            let vg = self.gains.voice * gp;
+            let vl = scaled(raw_vl, vg);
+            let vr = scaled(raw_vr, vg);
             let c = self.cues.sample();
-            match (&mut stream_guard, stereo) {
-                (Some(g), true) => {
-                    let sl = scaled(g.try_pop().unwrap_or(0) as i32, gp);
-                    let sr = scaled(g.try_pop().unwrap_or(0) as i32, gp);
-                    let mut ml = soft_clip((v + sl + c) as f32 / 32768.0);
-                    let mut mr = soft_clip((v + sr + c) as f32 / 32768.0);
-                    if gm != 1.0 {
-                        ml *= gm;
-                        mr *= gm;
+            if render_stereo {
+                let (sl, sr) = match (&mut stream_guard, stream_stereo) {
+                    (Some(g), true) => (
+                        scaled(g.try_pop().unwrap_or(0) as i32, gp),
+                        scaled(g.try_pop().unwrap_or(0) as i32, gp),
+                    ),
+                    (Some(g), false) => {
+                        let s = scaled(g.try_pop().unwrap_or(0) as i32, gp);
+                        (s, s)
                     }
-                    pull_stats.tap_push((ml + mr) * 0.5);
-                    let left = T::from_sample(ml);
-                    let right = T::from_sample(mr);
-                    frame[0] = left;
-                    frame[1] = right;
-                    for ch in &mut frame[2..] { *ch = left; }
+                    (None, _) => (0, 0),
+                };
+                let mut ml = soft_clip((vl + sl + c) as f32 / 32768.0);
+                let mut mr = soft_clip((vr + sr + c) as f32 / 32768.0);
+                if gm != 1.0 {
+                    ml *= gm;
+                    mr *= gm;
                 }
-                (g, _) => {
-                    let s = match g {
-                        Some(g) => scaled(g.try_pop().unwrap_or(0) as i32, gp),
-                        None => 0,
-                    };
-                    let mut m = soft_clip((v + s + c) as f32 / 32768.0);
-                    if gm != 1.0 {
-                        m *= gm;
-                    }
-                    pull_stats.tap_push(m);
-                    let mixed = T::from_sample(m);
-                    for ch in frame.iter_mut() { *ch = mixed; }
+                let mono = (ml + mr) * 0.5;
+                pull_stats.tap_push(mono);
+                if let Some(ref mut aec) = aec_guard {
+                    let _ = aec.try_push(mono);
                 }
+                let left = T::from_sample(ml);
+                let right = T::from_sample(mr);
+                frame[0] = left;
+                frame[1] = right;
+                for ch in &mut frame[2..] { *ch = left; }
+            } else {
+                let v = if any_peer_stereo { (vl + vr) / 2 } else { vl };
+                let s = match &mut stream_guard {
+                    Some(g) => scaled(g.try_pop().unwrap_or(0) as i32, gp),
+                    None => 0,
+                };
+                let mut m = soft_clip((v + s + c) as f32 / 32768.0);
+                if gm != 1.0 {
+                    m *= gm;
+                }
+                pull_stats.tap_push(m);
+                if let Some(ref mut aec) = aec_guard {
+                    let _ = aec.try_push(m);
+                }
+                let mixed = T::from_sample(m);
+                for ch in frame.iter_mut() { *ch = mixed; }
             }
         }
         self.cues.end(frames);
@@ -849,10 +976,13 @@ impl StreamMix {
         T: SizedSample + FromSample<f32>,
     {
         let n = self.n;
-        self.pull_stats.record(data.len() / n);
+        let live = self.ctl.live.load(std::sync::atomic::Ordering::Acquire);
+        if live {
+            self.pull_stats.record(data.len() / n);
+        }
         // The stream is being closed (a device switch, the session's end):
         // a 5 ms fade, then silence with the ring left alone.
-        let target_master = if self.ctl.live.load(std::sync::atomic::Ordering::Acquire) { 1.0 } else { 0.0 };
+        let target_master = if live { 1.0 } else { 0.0 };
         if self.gains.master == 0.0 && target_master == 0.0 {
             let silence = T::from_sample(0.0f32);
             for sample in data.iter_mut() { *sample = silence; }
@@ -1073,6 +1203,69 @@ where
     move |data: &mut [T], _: &cpal::OutputCallbackInfo| mix.render(data)
 }
 
+/// Minimal mono-ring playback mix for Settings → Audio's "Hear myself" mic test.
+pub(crate) struct LoopbackMix {
+    n: usize,
+    cons: Arc<std::sync::Mutex<HeapCons<i16>>>,
+}
+
+impl LoopbackMix {
+    fn render<T>(&mut self, data: &mut [T])
+    where
+        T: SizedSample + FromSample<f32>,
+    {
+        let Ok(mut guard) = self.cons.try_lock() else {
+            let silence = T::from_sample(0.0f32);
+            for s in data.iter_mut() { *s = silence; }
+            return;
+        };
+        for frame in data.chunks_exact_mut(self.n) {
+            let v = soft_clip(guard.try_pop().unwrap_or(0) as f32 / 32768.0);
+            let sample = T::from_sample(v);
+            for ch in frame.iter_mut() { *ch = sample; }
+        }
+    }
+}
+
+fn loopback_cb<T>(mix: &SharedMix<LoopbackMix>) -> impl FnMut(&mut [T], &cpal::OutputCallbackInfo)
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let mut mix = mix.take();
+    move |data: &mut [T], _: &cpal::OutputCallbackInfo| mix.render(data)
+}
+
+/// Mono playback stream for the microphone test's "Hear myself" loopback.
+/// Returns the running stream and the device's native sample rate.
+pub(crate) fn build_loopback_output_stream(
+    host: &cpal::Host,
+    device_name: Option<&str>,
+    cons: Arc<std::sync::Mutex<HeapCons<i16>>>,
+) -> Option<(cpal::Stream, u32)> {
+    let _open = device_open_lock();
+    let output_device = resolve_playback_device(host, device_name)?;
+    let (stream_config, out_ch, fmt) = output_config(&output_device, "Mic test loopback");
+    let rate = stream_config.sample_rate.0;
+    let mix = SharedMix::new(LoopbackMix { n: out_ch.max(1) as usize, cons });
+    let built = build_with_buffer_fallback!(stream_config, "Mic test loopback", build_output_dispatch!(
+        &output_device, stream_config, fmt,
+        loopback_cb(&mix)
+    ));
+    match built {
+        Ok(stream) => match stream.play() {
+            Ok(()) => Some((stream, rate)),
+            Err(e) => {
+                log::warn!("[mic-test] failed to start loopback output: {}", e);
+                None
+            }
+        },
+        Err(e) => {
+            log::warn!("[mic-test] failed to build loopback output: {}", e);
+            None
+        }
+    }
+}
+
 /// The interface sounds' own stream, for when no voice output is live
 /// (cue.rs). `make(rate, channels)` builds its mix.
 pub(crate) fn build_cue_output_stream(
@@ -1130,6 +1323,7 @@ pub(crate) mod mix_tests {
         let peers: PeerList = Arc::new(ArcSwap::from_pointee(vec![PeerOutput {
             username: "101".into(),
             cons: Arc::new(std::sync::Mutex::new(vcons)),
+            stereo: Arc::new(AtomicBool::new(false)),
         }]));
         let stream_cons = Arc::new(std::sync::Mutex::new(scons));
         let stereo = Arc::new(AtomicBool::new(false));
@@ -1256,6 +1450,112 @@ pub(crate) mod mix_tests {
         // callback, none after.
         use ringbuf::traits::Observer;
         assert_eq!(rig.voice.occupied_len(), 48_000 - 4_800 - 480);
+    }
+
+    #[test]
+    fn aec_render_tap_captures_post_mixer_mono_only_when_active() {
+        use ringbuf::traits::{Consumer, Observer, Producer};
+        let (voice_prod, vcons) = HeapRb::<i16>::new(4800).split();
+        let mut voice = voice_prod;
+        let (aec_prod, mut aec_cons) = HeapRb::<f32>::new(4800).split();
+        let peers: PeerList = Arc::new(ArcSwap::from_pointee(vec![PeerOutput {
+            username: "101".into(),
+            cons: Arc::new(std::sync::Mutex::new(vcons)),
+            stereo: Arc::new(AtomicBool::new(false)),
+        }]));
+        let ctl = OutputCtl::new(48_000);
+        let (_cues, voices) = CueBus::new(48_000, std::thread::current(), u64::MAX);
+        let pull = Arc::new(OutputPullStats::with_aec_render(
+            None,
+            Some(Arc::new(std::sync::Mutex::new(aec_prod))),
+        ));
+        let mut mix = OutputMix::new(2, peers, None, Arc::clone(&pull), Arc::clone(&ctl), voices);
+
+        for i in 0..960 {
+            let _ = voice.try_push(((i as f32 * 0.05).sin() * 12000.0) as i16);
+        }
+
+        // Inactive by default: nothing pushed to AEC ring.
+        let _ = render(&mut mix, 2, 480);
+        assert_eq!(aec_cons.occupied_len(), 0);
+
+        // Active: pushes exact post-mixer mono samples matching rendered output.
+        pull.set_aec_active(true);
+        let (left, right) = render(&mut mix, 2, 480);
+        assert_eq!(aec_cons.occupied_len(), 480);
+        for i in 0..480 {
+            let tapped = aec_cons.try_pop().unwrap();
+            let expected = (left[i] + right[i]) * 0.5;
+            assert!((tapped - expected).abs() < 1e-6, "sample {i}: tapped {tapped} != {expected}");
+        }
+    }
+
+    #[test]
+    fn pull_stats_concurrent_record_never_underflows_and_retired_mix_does_not_record() {
+        let stats = Arc::new(OutputPullStats::new(None));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let s = Arc::clone(&stats);
+                std::thread::spawn(move || {
+                    for _ in 0..5_000 {
+                        s.record(480);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().expect("concurrent OutputPullStats::record must not panic");
+        }
+        assert_eq!(stats.callbacks(), 20_000);
+
+        // A retired stream draining silence must not touch the shared OutputPullStats
+        // after reset (it would otherwise race with / pollute the replacement stream).
+        let mut rig = rig(2, false);
+        rig.ctl.fade_out();
+        rig.pull.reset();
+        let mut buf = vec![0.0f32; 960];
+        rig.mix.render(&mut buf);
+        rig.mix.render(&mut buf);
+        assert_eq!(rig.pull.callbacks(), 0);
+        assert_eq!(rig.pull.take_recent_max(), 0);
+    }
+
+    #[test]
+    fn stereo_peer_voice_preserves_lr_separation_and_mixes_with_mono_peer() {
+        use ringbuf::traits::Producer;
+        let (mut st_prod, st_cons) = HeapRb::<i16>::new(4800).split();
+        let (mut mo_prod, mo_cons) = HeapRb::<i16>::new(4800).split();
+        // Stereo peer: +16000 on Left, -8000 on Right.
+        for _ in 0..240 {
+            let _ = st_prod.try_push(16_000);
+            let _ = st_prod.try_push(-8_000);
+            // Mono peer: +4000 on both L & R.
+            let _ = mo_prod.try_push(4_000);
+        }
+        let peers: PeerList = Arc::new(ArcSwap::from_pointee(vec![
+            PeerOutput {
+                username: "studio".into(),
+                cons: Arc::new(std::sync::Mutex::new(st_cons)),
+                stereo: Arc::new(AtomicBool::new(true)),
+            },
+            PeerOutput {
+                username: "mono".into(),
+                cons: Arc::new(std::sync::Mutex::new(mo_cons)),
+                stereo: Arc::new(AtomicBool::new(false)),
+            },
+        ]));
+        let ctl = OutputCtl::new(48_000);
+        let (_cues, voices) = CueBus::new(48_000, std::thread::current(), u64::MAX);
+        let pull = Arc::new(OutputPullStats::new(None));
+        let mut mix = OutputMix::new(2, peers, None, pull, ctl, voices);
+        let mut out = vec![0.0f32; 480];
+        mix.render(&mut out);
+
+        // Expected: L = (16000 + 4000) / 32768 = +0.610, R = (-8000 + 4000) / 32768 = -0.122
+        let l = out[200];
+        let r = out[201];
+        assert!((l - (20_000.0 / 32768.0)).abs() < 0.01, "expected L≈0.610, got {l}");
+        assert!((r - (-4_000.0 / 32768.0)).abs() < 0.01, "expected R≈-0.122, got {r}");
     }
 
     #[cfg(target_os = "linux")]

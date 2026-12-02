@@ -44,6 +44,7 @@ ringbuf = "0.4"
 smallvec = "1"
 aec3 = "0.1"
 nnnoiseless = { version = "0.5.2", default-features = false }
+dfn3_rs = "0.1.2"
 arc-swap = "1"
 # P2P DM calls: X25519 + HKDF for the per-call media keys (ring is already
 # in the tree through rustls), and local interface enumeration for host
@@ -237,3 +238,13 @@ local-central = []
 
 [patch.crates-io]
 cpal = { path = "../vendor/cpal" }
+
+# Keep DeepFilterNet3 inference at full SIMD speed during `cargo test --lib`.
+[profile.dev.package.dfn3_rs]
+opt-level = 3
+
+[profile.dev.package.realfft]
+opt-level = 3
+
+[profile.dev.package.rustfft]
+opt-level = 3

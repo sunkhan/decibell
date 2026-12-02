@@ -57,13 +57,45 @@ pub struct AppSettings {
     /// Voice activation threshold in dB (-60 to 0). Below this, mic input is silenced.
     /// None means use default (-50 dB).
     pub voice_threshold_db: Option<f64>,
-    /// Echo cancellation (AEC3) — removes speaker audio bleeding into the mic
+    /// Automatically determine input sensitivity using neural VAD + adaptive noise floor.
+    /// Default on; a config that already carries the field keeps whatever it says.
+    #[serde(default = "default_true")]
+    pub auto_sensitivity: bool,
+    /// Play subtle audio cues on Push-to-Talk and Push-to-Mute press/release.
+    /// Default on; a config that already carries the field keeps whatever it says.
+    #[serde(default = "default_true")]
+    pub ptt_sounds_enabled: bool,
+    /// Music / Studio Mode: unprocessed full-range stereo voice (bypasses AEC,
+    /// NS, AGC, HPF, and auto sensitivity; uses Opus Audio, complexity 10, no DTX).
     #[serde(default)]
+    pub studio_mode: bool,
+    /// Binaural 2D Spatial Audio: place peers around the listener in 2D space.
+    #[serde(default)]
+    pub spatial_audio_enabled: bool,
+    /// Saved 2D spatial audio coordinates `[x, y]` (unit disc: `x` left/right,
+    /// `y` back/front) keyed by account uid (decimal).
+    #[serde(default)]
+    pub spatial_positions_by_uid: std::collections::HashMap<String, [f32; 2]>,
+    /// Software pre-DSP microphone gain (0.0..=2.0, default 1.0 = 100%).
+    #[serde(default = "default_one")]
+    pub input_volume: f64,
+    /// Master voice output volume (0.0..=2.0, default 1.0 = 100%).
+    #[serde(default = "default_one")]
+    pub output_volume: f64,
+    /// Automatically lower watched stream volume when others speak in voice.
+    #[serde(default)]
+    pub stream_ducking_enabled: bool,
+    /// Stream audio ducking damping percentage (0..=100, default 50).
+    #[serde(default = "default_stream_ducking_amount")]
+    pub stream_ducking_amount: u8,
+    /// Echo cancellation (AEC3) — removes speaker audio bleeding into the mic.
+    /// Default on; a config that already carries the field keeps whatever it says.
+    #[serde(default = "default_true")]
     pub aec_enabled: bool,
-    /// Noise suppression level: 0=off, 1=light(6dB), 2=moderate(12dB), 3=aggressive(18dB), 4=very aggressive(21dB)
-    #[serde(default)]
+    /// Noise suppression mode: 0 = off, 1 = standard (RNNoise, default), 2+ = enhanced (DeepFilterNet3).
+    #[serde(default = "default_one_u8")]
     pub noise_suppression_level: u8,
-    /// Automatic gain control (AGC2) — normalizes mic volume. Default on;
+    /// Automatic gain control — normalizes mic volume. Default on;
     /// a config that already carries the field keeps whatever it says.
     #[serde(default = "default_true")]
     pub agc_enabled: bool,
@@ -222,6 +254,18 @@ impl Default for AppSettings {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_one() -> f64 {
+    1.0
+}
+
+fn default_one_u8() -> u8 {
+    1
+}
+
+fn default_stream_ducking_amount() -> u8 {
+    50
 }
 
 fn default_away_after_minutes() -> u32 {
@@ -754,6 +798,13 @@ mod tests {
     #[test]
     fn default_settings_are_the_serde_defaults() {
         let d = AppSettings::default();
+        assert!(d.auto_sensitivity);
+        assert!(d.ptt_sounds_enabled);
+        assert!(!d.studio_mode);
+        assert!(!d.spatial_audio_enabled);
+        assert!(d.spatial_positions_by_uid.is_empty());
+        assert!(d.aec_enabled);
+        assert_eq!(d.noise_suppression_level, 1);
         assert!(d.agc_enabled);
         assert!(d.use_av1 && d.use_h265);
         assert!(d.crash_reporting_enabled);
@@ -761,17 +812,25 @@ mod tests {
         assert_eq!(d.away_after_minutes, 10);
         assert_eq!(d.theme, "");
         assert_eq!(d.time_format, "auto");
-        assert!(!d.aec_enabled);
         assert!(d.input_device.is_none());
     }
 
-    /// A config written before AGC defaulted on keeps what it says; one
-    /// without the field gets the new default.
+    /// A config written before audio processing defaulted on keeps what it says;
+    /// one without those fields gets the new defaults.
     #[test]
     fn agc_default_respects_an_existing_value() {
-        let s: AppSettings = serde_json::from_str(r#"{"agc_enabled": false}"#).unwrap();
+        let s: AppSettings = serde_json::from_str(
+            r#"{"auto_sensitivity": false, "aec_enabled": false, "noise_suppression_level": 0, "agc_enabled": false}"#,
+        )
+        .unwrap();
+        assert!(!s.auto_sensitivity);
+        assert!(!s.aec_enabled);
+        assert_eq!(s.noise_suppression_level, 0);
         assert!(!s.agc_enabled);
         let s: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(s.auto_sensitivity);
+        assert!(s.aec_enabled);
+        assert_eq!(s.noise_suppression_level, 1);
         assert!(s.agc_enabled);
     }
 

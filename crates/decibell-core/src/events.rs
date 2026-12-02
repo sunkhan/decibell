@@ -292,6 +292,7 @@ pub const VOICE_STATE_CHANGED: &str = "voice_state_changed";
 pub const HOTKEY_ACTION: &str = "hotkey_action";
 pub const HOTKEYS_STATUS: &str = "hotkeys_status";
 pub const VOICE_USER_SPEAKING: &str = "voice_user_speaking";
+pub const VOICE_MUTED_SPEAKING: &str = "voice_muted_speaking";
 pub const VOICE_USER_STATE_CHANGED: &str = "voice_user_state_changed";
 pub const VOICE_INPUT_LEVEL: &str = "voice_input_level";
 pub const VOICE_PING_UPDATED: &str = "voice_ping_updated";
@@ -1500,8 +1501,15 @@ pub struct VoiceUserStateChangedPayload {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct VoiceMutedSpeakingPayload {
+    pub speaking: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct VoiceInputLevelPayload {
     pub db: f32,
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub clipping: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1557,6 +1565,12 @@ pub fn emit_voice_user_speaking(uid: i64, speaking: bool) {
     ));
 }
 
+pub fn emit_voice_muted_speaking(speaking: bool) {
+    emit(CoreEvent::VoiceMutedSpeaking(
+        VoiceMutedSpeakingPayload { speaking },
+    ));
+}
+
 pub fn emit_voice_user_state_changed(uid: i64, is_muted: bool, is_deafened: bool) {
     emit(CoreEvent::VoiceUserStateChanged(
         VoiceUserStateChangedPayload {
@@ -1583,8 +1597,8 @@ pub fn emit_audio_devices_changed() {
     emit(CoreEvent::AudioDevicesChanged);
 }
 
-pub fn emit_voice_input_level(db: f32) {
-    emit(CoreEvent::VoiceInputLevel(VoiceInputLevelPayload { db }));
+pub fn emit_voice_input_level(db: f32, clipping: bool) {
+    emit(CoreEvent::VoiceInputLevel(VoiceInputLevelPayload { db, clipping }));
 }
 
 pub fn emit_voice_ping_updated(latency_ms: u32) {
@@ -1940,6 +1954,9 @@ pub struct VoiceE2eeStatePayload {
     pub members: u32,
     /// Members whose leaf identity did not verify against central.
     pub unverified: Vec<String>,
+    /// 20-digit spoken Voice Privacy Code derived from `MlsGroup::epoch_authenticator`
+    /// while `state == "ready"` (empty otherwise).
+    pub privacy_code: String,
 }
 
 pub fn emit_voice_e2ee_state(payload: VoiceE2eeStatePayload) {

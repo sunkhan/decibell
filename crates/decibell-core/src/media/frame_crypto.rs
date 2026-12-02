@@ -37,7 +37,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use aes_gcm::aead::{Aead, AeadInPlace, KeyInit, Payload};
@@ -80,6 +80,124 @@ impl Kind {
             Kind::Video => PACKET_TYPE_VIDEO_SEALED,
         }
     }
+    fn index(self) -> usize {
+        match self {
+            Kind::Voice => 0,
+            Kind::StreamAudio => 1,
+            Kind::Video => 2,
+        }
+    }
+}
+
+/// 2048-entry wrap-aware sliding anti-replay window (256 B, zero heap allocs).
+///
+/// Audio keys on the 64-bit packet counter (`next_audio_counter`); video keys
+/// on `(stream_salt as u64) << 32 | (frame_id as u64)` so:
+///   - out-of-order packets/frames within 2048 steps (~34 s at 60 fps, ~40 s
+///     of Opus) still open once and reject duplicates;
+///   - stopping and restarting a screen share inside the same MLS epoch
+///     (`next_stream_salt()` increments `stream_salt` by +1 while `frame_id`
+///     resets to 0) advances the 64-bit sequence forward cleanly and
+///     permanently invalidates replays of the stopped stream's frames
+///     (including keyframe 0);
+///   - 64-bit / 32-bit counter wraparound works seamlessly via modular deltas.
+const REPLAY_WINDOW: u64 = 2048;
+const REPLAY_WORDS: usize = (REPLAY_WINDOW / 64) as usize;
+
+struct ReplayWindow {
+    seen_any: bool,
+    highest: u64,
+    /// bit `i` == counter `highest.wrapping_sub(i)` was already opened.
+    bits: [u64; REPLAY_WORDS],
+}
+
+impl ReplayWindow {
+    const fn new() -> Self {
+        Self {
+            seen_any: false,
+            highest: 0,
+            bits: [0; REPLAY_WORDS],
+        }
+    }
+
+    #[inline]
+    fn get(&self, i: u64) -> bool {
+        let i = i as usize;
+        (self.bits[i / 64] >> (i % 64)) & 1 == 1
+    }
+
+    #[inline]
+    fn set(&mut self, i: u64) {
+        let i = i as usize;
+        self.bits[i / 64] |= 1u64 << (i % 64);
+    }
+
+    fn shift_up(&mut self, n: u64) {
+        if n >= REPLAY_WINDOW {
+            self.bits = [0; REPLAY_WORDS];
+            return;
+        }
+        let n = n as usize;
+        let ws = n / 64;
+        let bs = n % 64;
+        let mut out = [0u64; REPLAY_WORDS];
+        for w in (ws..REPLAY_WORDS).rev() {
+            let src = w - ws;
+            let mut v = self.bits[src] << bs;
+            if bs > 0 && src >= 1 {
+                v |= self.bits[src - 1] >> (64 - bs);
+            }
+            out[w] = v;
+        }
+        self.bits = out;
+    }
+
+    /// Cheap read-only pre-check before running AES-256-GCM so duplicate or
+    /// too-old replays are dropped in ~4 ns without spending cipher CPU or
+    /// mutating the caller's in-place buffer.
+    #[inline]
+    fn would_accept(&self, ctr: u64) -> bool {
+        if !self.seen_any {
+            return true;
+        }
+        let ahead = ctr.wrapping_sub(self.highest);
+        if ahead > 0 && ahead < (1u64 << 63) {
+            return true;
+        }
+        let behind = self.highest.wrapping_sub(ctr);
+        behind < REPLAY_WINDOW && !self.get(behind)
+    }
+
+    /// Record `ctr` after AES-256-GCM authentication succeeded. Never call
+    /// before tag verification, or forged packets could advance `highest`.
+    #[inline]
+    fn accept(&mut self, ctr: u64) -> bool {
+        if !self.seen_any {
+            self.seen_any = true;
+            self.highest = ctr;
+            self.bits = [0; REPLAY_WORDS];
+            self.set(0);
+            return true;
+        }
+        let ahead = ctr.wrapping_sub(self.highest);
+        if ahead > 0 && ahead < (1u64 << 63) {
+            self.shift_up(ahead);
+            self.highest = ctr;
+            self.set(0);
+            return true;
+        }
+        let behind = self.highest.wrapping_sub(ctr);
+        if behind >= REPLAY_WINDOW || self.get(behind) {
+            return false;
+        }
+        self.set(behind);
+        true
+    }
+}
+
+#[inline]
+fn video_replay_seq(salt: u32, frame_id: u32) -> u64 {
+    ((salt as u64) << 32) | (frame_id as u64)
 }
 
 struct Len32;
@@ -89,12 +207,15 @@ impl hkdf::KeyType for Len32 {
     }
 }
 
-/// One member's keys for one epoch.
+/// One member's keys and per-kind replay filters for one epoch.
+/// `replays` is `Arc`-shared across `KeyRing::rotated` so an epoch moving into
+/// the 2 s `previous` grace slot retains its exact seen-counter bitmap.
 #[derive(Clone)]
 pub struct MemberKeys {
     voice: [u8; 32],
     stream_audio: [u8; 32],
     video: [u8; 32],
+    replays: Arc<[Mutex<ReplayWindow>; 3]>,
 }
 
 impl MemberKeys {
@@ -113,7 +234,16 @@ impl MemberKeys {
                 .expect("HKDF expand of a 32-byte key cannot fail");
             out
         };
-        MemberKeys { voice: one(Kind::Voice), stream_audio: one(Kind::StreamAudio), video: one(Kind::Video) }
+        MemberKeys {
+            voice: one(Kind::Voice),
+            stream_audio: one(Kind::StreamAudio),
+            video: one(Kind::Video),
+            replays: Arc::new([
+                Mutex::new(ReplayWindow::new()),
+                Mutex::new(ReplayWindow::new()),
+                Mutex::new(ReplayWindow::new()),
+            ]),
+        }
     }
     fn key(&self, kind: Kind) -> &[u8; 32] {
         match kind {
@@ -121,6 +251,10 @@ impl MemberKeys {
             Kind::StreamAudio => &self.stream_audio,
             Kind::Video => &self.video,
         }
+    }
+    #[inline]
+    fn replay(&self, kind: Kind) -> &Mutex<ReplayWindow> {
+        &self.replays[kind.index()]
     }
 }
 
@@ -193,15 +327,15 @@ impl KeyRing {
         Some((cur.epoch, cur.members.get(&self.username)?.key(kind)))
     }
 
-    fn peer_key(&self, username: &str, epoch: u32, kind: Kind) -> Option<&[u8; 32]> {
+    fn peer_member(&self, username: &str, epoch: u32) -> Option<&MemberKeys> {
         if let Some(cur) = &self.current {
             if cur.epoch == epoch {
-                return cur.members.get(username).map(|m| m.key(kind));
+                return cur.members.get(username);
             }
         }
         if let Some((prev, since)) = &self.previous {
             if prev.epoch == epoch && since.elapsed() <= PREVIOUS_EPOCH_GRACE {
-                return prev.members.get(username).map(|m| m.key(kind));
+                return prev.members.get(username);
             }
         }
         None
@@ -292,19 +426,27 @@ impl AudioSealer {
 }
 
 /// Open a sealed audio payload from `sender`. `None` = wrong/unknown epoch or
-/// member, or tampered.
+/// member, replayed, or tampered.
 pub fn open_audio(ring: &KeyRing, kind: Kind, sender: &str, sequence: u16, sealed: &[u8]) -> Option<Vec<u8>> {
     if sealed.len() < AUDIO_SEAL_OVERHEAD {
         return None;
     }
     let epoch = u32::from_le_bytes(sealed[0..4].try_into().ok()?);
     let counter = u64::from_le_bytes(sealed[4..12].try_into().ok()?);
-    let key = ring.peer_key(sender, epoch, kind)?;
+    let member = ring.peer_member(sender, epoch)?;
+    let replay = member.replay(kind);
+    if !replay.lock().unwrap_or_else(|e| e.into_inner()).would_accept(counter) {
+        return None;
+    }
     let mut nonce = [0u8; 12];
     nonce[4..].copy_from_slice(&counter.to_le_bytes());
-    let cipher = Aes256Gcm::new_from_slice(key).ok()?;
+    let cipher = Aes256Gcm::new_from_slice(member.key(kind)).ok()?;
     let aad = audio_aad(kind, sender, sequence);
-    cipher.decrypt(Nonce::from_slice(&nonce), Payload { msg: &sealed[12..], aad: &aad }).ok()
+    let plain = cipher.decrypt(Nonce::from_slice(&nonce), Payload { msg: &sealed[12..], aad: &aad }).ok()?;
+    if !replay.lock().unwrap_or_else(|e| e.into_inner()).accept(counter) {
+        return None;
+    }
+    Some(plain)
 }
 
 /// [`open_audio`] where the payload lies: on success the plaintext is
@@ -323,15 +465,22 @@ pub fn open_audio_in_place(
     }
     let epoch = u32::from_le_bytes(sealed[0..4].try_into().ok()?);
     let counter = u64::from_le_bytes(sealed[4..12].try_into().ok()?);
-    let key = ring.peer_key(sender, epoch, kind)?;
+    let member = ring.peer_member(sender, epoch)?;
+    let replay = member.replay(kind);
+    if !replay.lock().unwrap_or_else(|e| e.into_inner()).would_accept(counter) {
+        return None;
+    }
     let mut nonce = [0u8; 12];
     nonce[4..].copy_from_slice(&counter.to_le_bytes());
-    let cipher = Aes256Gcm::new_from_slice(key).ok()?;
+    let cipher = Aes256Gcm::new_from_slice(member.key(kind)).ok()?;
     let aad = audio_aad(kind, sender, sequence);
     let tag = *Tag::<aes_gcm::aead::consts::U16>::from_slice(&sealed[n - 16..]);
     cipher
         .decrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut sealed[12..n - 16], &tag)
         .ok()?;
+    if !replay.lock().unwrap_or_else(|e| e.into_inner()).accept(counter) {
+        return None;
+    }
     Some(12..n - 16)
 }
 
@@ -373,13 +522,22 @@ pub fn open_video_frame(
     }
     let epoch = u32::from_le_bytes(sealed[0..4].try_into().ok()?);
     let salt = u32::from_le_bytes(sealed[4..8].try_into().ok()?);
-    let key = ring.peer_key(sender, epoch, Kind::Video)?;
+    let seq = video_replay_seq(salt, frame_id);
+    let member = ring.peer_member(sender, epoch)?;
+    let replay = member.replay(Kind::Video);
+    if !replay.lock().unwrap_or_else(|e| e.into_inner()).would_accept(seq) {
+        return None;
+    }
     let mut nonce = [0u8; 12];
     nonce[..4].copy_from_slice(&salt.to_le_bytes());
     nonce[4..8].copy_from_slice(&frame_id.to_le_bytes());
-    let cipher = Aes256Gcm::new_from_slice(key).ok()?;
+    let cipher = Aes256Gcm::new_from_slice(member.key(Kind::Video)).ok()?;
     let aad = video_aad(sender, frame_id, is_keyframe, codec);
-    cipher.decrypt(Nonce::from_slice(&nonce), Payload { msg: &sealed[8..], aad: &aad }).ok()
+    let plain = cipher.decrypt(Nonce::from_slice(&nonce), Payload { msg: &sealed[8..], aad: &aad }).ok()?;
+    if !replay.lock().unwrap_or_else(|e| e.into_inner()).accept(seq) {
+        return None;
+    }
+    Some(plain)
 }
 
 /// Open a reassembled sealed frame from `sender` where it lies: on success
@@ -388,8 +546,8 @@ pub fn open_video_frame(
 /// Electron addon, moves the plaintext down eight bytes, so it still starts
 /// its allocation and `into_vec` stays free). A padded buffer keeps its
 /// zeroed padding after the plaintext. The plaintext is exactly
-/// [`open_video_frame`]'s. False = wrong/unknown epoch or member, or
-/// tampered (drop the frame).
+/// [`open_video_frame`]'s. False = wrong/unknown epoch or member, replayed,
+/// or tampered (drop the frame).
 pub fn open_video_frame_buf(
     ring: &KeyRing,
     sender: &str,
@@ -406,13 +564,18 @@ pub fn open_video_frame_buf(
         return false;
     };
     let (epoch, salt) = (u32::from_le_bytes(epoch), u32::from_le_bytes(salt));
-    let Some(key) = ring.peer_key(sender, epoch, Kind::Video) else {
+    let seq = video_replay_seq(salt, frame_id);
+    let Some(member) = ring.peer_member(sender, epoch) else {
         return false;
     };
+    let replay = member.replay(Kind::Video);
+    if !replay.lock().unwrap_or_else(|e| e.into_inner()).would_accept(seq) {
+        return false;
+    }
     let mut nonce = [0u8; 12];
     nonce[..4].copy_from_slice(&salt.to_le_bytes());
     nonce[4..8].copy_from_slice(&frame_id.to_le_bytes());
-    let Ok(cipher) = Aes256Gcm::new_from_slice(key) else {
+    let Ok(cipher) = Aes256Gcm::new_from_slice(member.key(Kind::Video)) else {
         return false;
     };
     let aad = video_aad(sender, frame_id, is_keyframe, codec);
@@ -421,6 +584,9 @@ pub fn open_video_frame_buf(
         .decrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut frame[8..n - 16], &tag)
         .is_err()
     {
+        return false;
+    }
+    if !replay.lock().unwrap_or_else(|e| e.into_inner()).accept(seq) {
         return false;
     }
     frame.truncate(n - 16);
@@ -491,11 +657,20 @@ mod tests {
     #[test]
     fn audio_opens_in_place_like_open_audio() {
         let ex = [9u8; 32];
-        let (alice, bob) = (ring_for("alice", 3, &ex), ring_for("bob", 3, &ex));
+        let (alice, bob_inplace, bob_alloc) = (
+            ring_for("alice", 3, &ex),
+            ring_for("bob", 3, &ex),
+            ring_for("bob", 3, &ex),
+        );
         let sealed = AudioSealer::new(Kind::Voice).seal(&alice, 17, b"\x00opus-frame").unwrap();
         let mut buf = sealed.clone();
-        let r = open_audio_in_place(&bob, Kind::Voice, "alice", 17, &mut buf).unwrap();
-        assert_eq!(&buf[r], &open_audio(&bob, Kind::Voice, "alice", 17, &sealed).unwrap()[..]);
+        let r = open_audio_in_place(&bob_inplace, Kind::Voice, "alice", 17, &mut buf).unwrap();
+        assert_eq!(&buf[r], &open_audio(&bob_alloc, Kind::Voice, "alice", 17, &sealed).unwrap()[..]);
+        // Replaying the same packet on either ring is rejected.
+        assert!(open_audio_in_place(&bob_inplace, Kind::Voice, "alice", 17, &mut sealed.clone()).is_none());
+        assert!(open_audio(&bob_alloc, Kind::Voice, "alice", 17, &sealed).is_none());
+
+        let bob_fresh = ring_for("bob", 3, &ex);
         let mut tampered = sealed.clone();
         tampered[14] ^= 1;
         for (kind, sender, seq, bytes) in [
@@ -504,10 +679,12 @@ mod tests {
             (Kind::Voice, "bob", 17, &sealed),
             (Kind::Voice, "alice", 17, &tampered),
         ] {
-            assert!(open_audio(&bob, kind, sender, seq, bytes).is_none());
-            assert!(open_audio_in_place(&bob, kind, sender, seq, &mut bytes.clone()).is_none());
+            assert!(open_audio(&bob_fresh, kind, sender, seq, bytes).is_none());
+            assert!(open_audio_in_place(&bob_fresh, kind, sender, seq, &mut bytes.clone()).is_none());
         }
-        assert!(open_audio_in_place(&bob, Kind::Voice, "alice", 17, &mut sealed[..AUDIO_SEAL_OVERHEAD - 1].to_vec()).is_none());
+        assert!(open_audio_in_place(&bob_fresh, Kind::Voice, "alice", 17, &mut sealed[..AUDIO_SEAL_OVERHEAD - 1].to_vec()).is_none());
+        // None of the failed attempts above consumed or advanced bob_fresh's window.
+        assert!(open_audio(&bob_fresh, Kind::Voice, "alice", 17, &sealed).is_some());
     }
 
     #[test]
@@ -554,30 +731,35 @@ mod tests {
         assert!(open_video_frame_buf(&bob, "alice", 9, false, 1, &mut pooled));
         assert_eq!(pooled, frame);
         assert_eq!(pooled.as_ptr(), unsafe { base.add(8) }, "decrypted where it lay");
+        // Replaying the same frame onto `bob` is rejected.
+        assert!(!open_video_frame_buf(&bob, "alice", 9, false, 1, &mut pool.take_copy(&sealed)));
 
+        let bob_plain = ring_for("bob", 1, &ex);
         let mut plain = FrameBuf::from(sealed.clone());
-        assert!(open_video_frame_buf(&bob, "alice", 9, false, 1, &mut plain));
+        assert!(open_video_frame_buf(&bob_plain, "alice", 9, false, 1, &mut plain));
         assert_eq!(plain, frame);
         assert!(!plain.is_pooled());
 
+        let bob_bad = ring_for("bob", 1, &ex);
         for mut bad in [pool.take_copy(&sealed), FrameBuf::from(sealed.clone())] {
             let last = bad.len() - 1;
             bad[last] ^= 1;
-            assert!(!open_video_frame_buf(&bob, "alice", 9, false, 1, &mut bad));
+            assert!(!open_video_frame_buf(&bob_bad, "alice", 9, false, 1, &mut bad));
         }
         for mut wrong in [pool.take_copy(&sealed), FrameBuf::from(sealed.clone())] {
-            assert!(!open_video_frame_buf(&bob, "alice", 10, false, 1, &mut wrong));
+            assert!(!open_video_frame_buf(&bob_bad, "alice", 10, false, 1, &mut wrong));
         }
         let mut short = pool.take_copy(&sealed[..VIDEO_SEAL_OVERHEAD - 1]);
-        assert!(!open_video_frame_buf(&bob, "alice", 9, false, 1, &mut short));
+        assert!(!open_video_frame_buf(&bob_bad, "alice", 9, false, 1, &mut short));
 
         // Taken buffers (pooled or not) keep their zeroed padding after the
         // plaintext; an unpooled one still starts its allocation.
         static OFF: super::super::frame_pool::FramePool = super::super::frame_pool::FramePool::disabled();
         for src in [pool, &OFF] {
+            let bob_src = ring_for("bob", 1, &ex);
             let mut b = src.take_copy(&sealed);
             let base = b.as_ptr();
-            assert!(open_video_frame_buf(&bob, "alice", 9, false, 1, &mut b));
+            assert!(open_video_frame_buf(&bob_src, "alice", 9, false, 1, &mut b));
             assert_eq!(b, frame);
             assert!(b.has_padding());
             assert!(b.with_padding().unwrap()[frame.len()..].iter().all(|&x| x == 0));
@@ -644,5 +826,57 @@ mod tests {
         assert_ne!(a.voice, a.video);
         assert_ne!(a.voice, a.stream_audio);
         assert_ne!(a.voice, a2.voice);
+    }
+
+    #[test]
+    fn intra_epoch_replays_are_rejected_including_across_epoch_grace_and_stream_restarts() {
+        let ex3 = [0x33; 32];
+        let ex4 = [0x44; 32];
+        let alice = ring_for("alice", 3, &ex3);
+        let bob = ring_for("bob", 3, &ex3);
+
+        // Out-of-order audio packets within REPLAY_WINDOW open once, never twice.
+        let sealer = AudioSealer::new(Kind::Voice);
+        let p0 = sealer.seal(&alice, 10, b"pkt0").unwrap();
+        let p1 = sealer.seal(&alice, 11, b"pkt1").unwrap();
+        let p2 = sealer.seal(&alice, 12, b"pkt2").unwrap();
+        assert_eq!(open_audio(&bob, Kind::Voice, "alice", 12, &p2).unwrap(), b"pkt2");
+        assert_eq!(open_audio(&bob, Kind::Voice, "alice", 10, &p0).unwrap(), b"pkt0");
+        assert!(open_audio(&bob, Kind::Voice, "alice", 10, &p0).is_none(), "exact replay rejected");
+        assert!(open_audio(&bob, Kind::Voice, "alice", 12, &p2).is_none(), "highest replay rejected");
+
+        // Epoch rotates 3 → 4: epoch 3's replay bitmap carries into `previous`,
+        // so p0/p2 stay rejected during the 2 s grace window while unseen p1 opens once.
+        let bob34 = bob.rotated(EpochKeys::derive(4, &ex4, &["alice".into(), "bob".into()]));
+        assert!(open_audio(&bob34, Kind::Voice, "alice", 10, &p0).is_none(), "replay across rotation rejected");
+        assert_eq!(open_audio(&bob34, Kind::Voice, "alice", 11, &p1).unwrap(), b"pkt1");
+        assert!(open_audio(&bob34, Kind::Voice, "alice", 11, &p1).is_none());
+
+        // Video stream restart in the same epoch (salt = u32::MAX → 0 wraparound!):
+        // stream 1 sends frames 0..=5 under salt = u32::MAX; stream 2 restarts at
+        // frame_id = 0 under salt = 0. Stream 2 opens cleanly, and replaying
+        // stream 1's keyframe 0 afterwards is rejected.
+        let s1_salt = u32::MAX;
+        let s2_salt = s1_salt.wrapping_add(1);
+        let s1_kf0 = seal_video_frame(&alice, s1_salt, 0, true, 4, b"idr-old").unwrap();
+        let s1_f5 = seal_video_frame(&alice, s1_salt, 5, false, 4, b"delta-old").unwrap();
+        assert_eq!(open_video_frame(&bob, "alice", 0, true, 4, &s1_kf0).unwrap(), b"idr-old");
+        assert_eq!(open_video_frame(&bob, "alice", 5, false, 4, &s1_f5).unwrap(), b"delta-old");
+        assert!(open_video_frame(&bob, "alice", 0, true, 4, &s1_kf0).is_none(), "keyframe 0 replay rejected");
+
+        let s2_kf0 = seal_video_frame(&alice, s2_salt, 0, true, 4, b"idr-new").unwrap();
+        assert_eq!(open_video_frame(&bob, "alice", 0, true, 4, &s2_kf0).unwrap(), b"idr-new");
+        // Stopped stream's unseen frame 3 (from salt = u32::MAX) is now far behind stream 2 and rejected.
+        let s1_f3 = seal_video_frame(&alice, s1_salt, 3, false, 4, b"stale-stream").unwrap();
+        assert!(open_video_frame(&bob, "alice", 3, false, 4, &s1_f3).is_none());
+
+        // ReplayWindow wrap-around at u64::MAX → 0.
+        let mut w = ReplayWindow::new();
+        assert!(w.accept(u64::MAX - 1));
+        assert!(w.accept(u64::MAX));
+        assert!(w.accept(0));
+        assert!(w.accept(1));
+        assert!(!w.accept(u64::MAX));
+        assert!(!w.accept(0));
     }
 }
