@@ -18,9 +18,17 @@ deeper docs are linked at the bottom.
 | Central e2e + load harness | `src/server/tests/` | Standalone build against a bundled PostgreSQL 16 + Python tests, `load.py` (see its README) |
 
 `tauri-client/` and `src/client/` are the retired Tauri-era client — don't build on them.
+**The Electron client is abandoned** (owner, 2026-12-02: "We are abandoning Electron, it not building correctly
+is not an issue"). The native client in `gpui-client/` is the client. On `gpui-client` the Electron steps of the
+verification bar (renderer typecheck, `npx napi build`, the smoke load, the addon's tests) no longer gate a
+change, including changes to `crates/decibell-core`, and the addon is not kept building against the core (on
+2026-12-02 it did not: a stale lock and an `f32` in a napi value, `api/voice.rs`). `electron-client/` and the
+sections of this file about its renderer stay as the record of how each ported feature behaved, and the released
+Electron 0.9.4 stays the baseline the resource targets are measured against. Not decided here: what happens to
+Electron releases from `main` and how its users move over (`gpui-client/PACKAGING.md`).
 **The native client is GPUI, not Qt** (owner, 2026-11-26): `gpui-client/`, built on the `gpui-client`
-branch for full parity with the Electron client, which keeps shipping and stays the reference for every
-behaviour until then. Read `gpui-client/HANDOFF.md` when resuming it; the design record is
+branch. It was built for full parity with the Electron client (`gpui-client/PARITY.md`); since 2026-12-02 it
+also has features Electron never had (below, and `docs/FEATURES.md` rows marked native only). Read `gpui-client/HANDOFF.md` when resuming it; the design record is
 `docs/superpowers/specs/2026-11-26-gpui-native-client-design.md`, the parity checklist
 `gpui-client/PARITY.md` (one row per `docs/FEATURES.md` row). `qt-client/` is the set-aside Qt spike:
 its measurements, tools (`tools/perf/`) and the toolkit-neutral parts of its design (targets, core
@@ -156,8 +164,8 @@ push, wait for it to go green, then tag (HANDOFF §5.15).
   the row is judged on what is ours, as the wakeup target already does with driver threads. Never drop
   hardware rendering or decode to save that memory. GPUI is pinned to one Zed commit (`gpui-client/GPUI_PIN`, patches in `gpui-client/patches/`):
   read its source instead of trusting memory, and never copy from Zed's other crates (mostly GPL).
-  Protocol, media and crypto stay in `crates/decibell-core`, shared with the Electron addon; anything
-  touching it must pass Electron's whole bar too. The client is tested against the local stack
+  Protocol, media and crypto stay in `crates/decibell-core`. (Until 2026-12-02 anything touching it had to pass
+  Electron's whole bar too; Electron is abandoned, so it must pass the core's own tests and the native client's.) The client is tested against the local stack
   (`tools/dev/local-stack.sh`) with test accounts, never the owner's account or the live servers.
 - **Audio and video quality outrank resource savings in the media path** (owner, 2026-11-26: "absolutely no
   audio popping; top-notch audio and video quality"). Never stop, pause or restart capture, processing
@@ -189,6 +197,17 @@ push, wait for it to go green, then tag (HANDOFF §5.15).
   depends on the picture's size: on an RTX 4080 1080p120 and 1440p120 do, 4K120 doesn't quite. Capturing without
   those copies (DMA-BUF straight to the encoder) is possible future work and **not to be attempted now** (owner:
   earlier attempts kept running into GPU driver problems).
+- **Native client: four themes, Pure Black the default** (owner, 2026-11-30 and 2026-12-02): Pure Black, Pure Black
+  (OLED), Nocturne, Matinee; IBM Plex Sans ("Decibell Plex") is bundled for the Pure Black pair. Graphite,
+  Graphite Light and the three Console themes were removed from the native client: don't bring them back. The
+  two Pure Black themes have no Electron counterpart, so captures beside Electron's exist only for Nocturne and
+  Matinee.
+- **Native-only voice features are the owner's own design** (2026-12-02; `docs/FEATURES.md` 7.12 to 7.17, 8.9,
+  8.10): Music / Studio Mode (stereo Opus, speech processing bypassed), 2D spatial audio with a draggable stage,
+  DeepFilterNet3 noise suppression beside RNNoise, the "You're muted" bubble, the clipping indicator,
+  push-to-talk cues, the spoken voice privacy code, stream ducking, video error correction. There is no Electron
+  behaviour to match for them; the audio rule above (a sample-exact test and the owner's listening test) applies
+  to every one that changes what is heard.
 - **Native client: dates, times and numbers follow the system's regional formats** (owner, 2026-11-26:
   "the date system is hardcoded to the US system; it should follow the system's setting"). The UI language
   stays English; the short-date order and separator, 12- / 24-hour time, the first day of the week and

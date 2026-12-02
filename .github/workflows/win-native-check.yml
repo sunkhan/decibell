@@ -77,19 +77,18 @@ jobs:
           # cmake_minimum_required(VERSION 3.1); CMake 4.x on the runner
           # refuses that without this shim (same as electron-release.yml).
           CMAKE_POLICY_VERSION_MINIMUM: "3.5"
-        # Two checks, one log. The addon: `--all-targets` reaches only its
-        # own package, so decibell-core (a path dependency) is checked
-        # there as a plain lib. Then decibell-core on its own, tests
-        # included (its cfg(windows) test code lives there now), against
-        # its own Cargo.lock but the addon's target dir, so the
-        # dependencies built by the first check are reused.
+        # The Electron client was abandoned on 2026-12-02 (CLAUDE.md), so its
+        # addon is no longer checked here: it does not build against the core
+        # any more and is not meant to. What stays is decibell-core on its own,
+        # tests included (its cfg(windows) test code lives there), against its
+        # own Cargo.lock. The gpui-client job below checks the core again as
+        # the native client builds it.
         run: |
           set -o pipefail
           status=0
-          cargo check --locked --all-targets 2>&1 | tee cargo-check.log || status=1
           ( cd ../../crates/decibell-core \
             && CARGO_TARGET_DIR=../../electron-client/native/target cargo check --locked --all-targets ) \
-            2>&1 | tee -a cargo-check.log || status=1
+            2>&1 | tee cargo-check.log || status=1
           exit $status
 
       - name: Upload compiler output
