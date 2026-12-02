@@ -109,3 +109,13 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 opt-level = 1
+
+# Keep DeepFilterNet3 neural noise suppression at full SIMD speed in debug builds.
+[profile.dev.package.dfn3_rs]
+opt-level = 3
+
+[profile.dev.package.realfft]
+opt-level = 3
+
+[profile.dev.package.rustfft]
+opt-level = 3

@@ -1711,9 +1711,11 @@ async fn check_two_streams(cx: TestCx) -> Result<()> {
         cx.update(move |_, cx| count(cx, a))?,
         cx.update(move |_, cx| count(cx, b))?
     ));
-    // Stop perf5's, then Switch to it: only perf5's stays, focused.
-    hover_click(&cx, &format!("stream-tile:{b}"), &format!("stream-stop:{b}")).await?;
-    wait_for(&cx, Duration::from_secs(5), "Stop", move |cx| watching(cx).0 == vec![a]).await?;
+    // Focus perf5's tile, stop watching from the dock, then Switch to it: only perf5's stays, focused.
+    click_probe(&cx, &format!("stream-tile:{b}")).await?;
+    wait_for(&cx, Duration::from_secs(5), "focus perf5", move |cx| watching(cx).1 == Some(b)).await?;
+    click_probe(&cx, "dock-stop-watching").await?;
+    wait_for(&cx, Duration::from_secs(5), "Stop", move |cx| watching(cx).0 == vec![a] && watching(cx).1.is_none()).await?;
     cx.sleep(Duration::from_millis(400)).await;
     hover_click(&cx, &format!("stream-tile:{b}"), &format!("stream-switch:{b}")).await?;
     wait_for(&cx, Duration::from_secs(5), "Switch", move |cx| watching(cx).0 == vec![b] && watching(cx).1 == Some(b)).await?;

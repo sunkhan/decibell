@@ -51,6 +51,9 @@ pub struct VoiceE2ee {
     pub members: u32,
     /// Members whose leaf identity did not verify (uids).
     pub unverified: Vec<Uid>,
+    /// Spoken 20-digit MLS group verification code (`epoch_authenticator`),
+    /// identical on every member's screen while `phase == Ready`.
+    pub privacy_code: SharedString,
 }
 
 impl From<&VoiceE2eeStatePayload> for VoiceE2ee {
@@ -60,6 +63,7 @@ impl From<&VoiceE2eeStatePayload> for VoiceE2ee {
             epoch: p.epoch,
             members: p.members,
             unverified: p.unverified.iter().filter_map(|u| u.parse().ok()).collect(),
+            privacy_code: p.privacy_code.clone().into(),
         }
     }
 }
@@ -74,6 +78,8 @@ pub struct VoiceSession {
     pub e2ee: Option<VoiceE2ee>,
     pub muted: bool,
     pub deafened: bool,
+    /// Local speech detected while muted (drives the "You're muted" speech bubble).
+    pub muted_speaking: bool,
     pub error: Option<SharedString>,
     /// Who the join / leave sounds compare against (`prevParticipants`), re-seeded
     /// whenever the connected channel changes.
@@ -100,9 +106,19 @@ impl VoiceSession {
     /// Our engine's mute / deafen (`voice_state_changed`). Deafening mutes too.
     pub fn set_self_state(&mut self, muted: bool, deafened: bool, cx: &mut Context<Self>) {
         let muted = muted || deafened;
-        if (self.muted, self.deafened) != (muted, deafened) {
+        let muted_speaking = if muted && !deafened { self.muted_speaking } else { false };
+        if (self.muted, self.deafened, self.muted_speaking) != (muted, deafened, muted_speaking) {
             self.muted = muted;
             self.deafened = deafened;
+            self.muted_speaking = muted_speaking;
+            cx.notify();
+        }
+    }
+
+    pub fn set_muted_speaking(&mut self, speaking: bool, cx: &mut Context<Self>) {
+        let speaking = speaking && self.muted && !self.deafened && self.media_session_active();
+        if self.muted_speaking != speaking {
+            self.muted_speaking = speaking;
             cx.notify();
         }
     }
@@ -152,6 +168,7 @@ impl VoiceSession {
         self.channel = None;
         self.call_peer = None;
         self.e2ee = None;
+        self.muted_speaking = false;
         self.error = None;
         self.prev_participants = None;
         self.prev_stream_owners = None;

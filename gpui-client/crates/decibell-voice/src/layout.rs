@@ -14,19 +14,8 @@ pub const TILE_ASPECT: f32 = 16. / 9.;
 pub const TILE_GAP: f32 = 12.;
 /// Smallest grid tile before people start collapsing into "+N more".
 pub const MIN_TILE_W: f32 = 200.;
-/// Biggest a participant tile grows (two people in a wide window).
+/// Biggest a grid tile grows (two tiles in a wide window).
 pub const MAX_TILE_W: f32 = 560.;
-/// The compact people row under live streams.
-pub const ROW_TILE_W: f32 = 176.;
-/// Filmstrip tiles under a focused stream.
-pub const STRIP_TILE_W: f32 = 128.;
-pub const STRIP_GAP: f32 = 8.;
-/// Gap between the streams block and the people row under it (`VoicePanel.tsx`).
-pub const SECTION_GAP: f32 = 16.;
-/// Live streams can grow bigger than people: they're the content.
-pub const MAX_STREAM_W: f32 = 960.;
-/// Below this the streams block stops shrinking and the stage scrolls.
-pub const MIN_STREAMS_H: f32 = 180.;
 
 /// A hidden speaker must talk this long before swapping into view (a cough doesn't reshuffle).
 pub const SPEAK_MIN: Duration = Duration::from_millis(600);
@@ -39,26 +28,47 @@ pub fn tile_height(width: f32) -> f32 {
     (width / TILE_ASPECT).round()
 }
 
-/// Best-fit tile width for `n` tiles in a `width` × `height` box (`fitGrid`): every column count
-/// is tried, the widest tile wins; `cols` caps the row width so a height-bound grid doesn't pack
-/// an extra tile per row.
+/// Minimum tile width at which 3 cards prefer a single horizontal row before wrapping to 2 rows.
+const SINGLE_ROW_MIN_W: f32 = 300.;
+
+/// Best-fit tile width for `n` tiles in a `width` × `height` box (`fitGrid`), Discord-style:
+/// tiles line up left-to-right first (2 cards side-by-side whenever 2 fit at [`MIN_TILE_W`]; 3
+/// cards in one row while each stays at least [`SINGLE_ROW_MIN_W`] wide) and wrap into multiple
+/// balanced rows once there are too many cards. Ties at `max_w` favour fewer rows (horizontal).
 pub fn fit_grid(n: usize, width: f32, height: f32, gap: f32, max_w: f32) -> Grid {
     if n == 0 || width <= 0. || height <= 0. {
         return Grid { cols: 1, tile_w: 0. };
     }
-    let mut best = 0f32;
-    let mut best_cols = 1;
-    for cols in 1..=n {
+    let max_cols = (((width + gap) / (MIN_TILE_W + gap)).floor() as usize).max(1);
+    let min_cols = if n >= 2 && max_cols >= 2 { 2 } else { 1 };
+    if n <= 3 && n <= max_cols {
+        let by_w = (width - gap * (n as f32 - 1.)) / n as f32;
+        let by_h = height * TILE_ASPECT;
+        let w = by_w.min(by_h).min(max_w).floor().max(0.);
+        if n == 2 || w >= SINGLE_ROW_MIN_W {
+            return Grid { cols: n, tile_w: w };
+        }
+    }
+    let mut best_w = -1f32;
+    let mut best_rows = usize::MAX;
+    let mut best_cols = min_cols;
+    for cols in min_cols..=n {
         let rows = n.div_ceil(cols);
+        // Skip wider column counts that don't reduce the row count (e.g. 3 cols for 4 tiles is
+        // 3+1 instead of balanced 2×2).
+        if cols > min_cols && n.div_ceil(cols - 1) == rows {
+            continue;
+        }
         let by_w = (width - gap * (cols as f32 - 1.)) / cols as f32;
         let by_h = ((height - gap * (rows as f32 - 1.)) / rows as f32) * TILE_ASPECT;
-        let w = by_w.min(by_h).min(max_w);
-        if w > best {
-            best = w;
+        let w = by_w.min(by_h).min(max_w).floor().max(0.);
+        if w > best_w || (w == best_w && rows < best_rows) {
+            best_w = w;
+            best_rows = rows;
             best_cols = cols;
         }
     }
-    Grid { cols: best_cols, tile_w: best.floor().max(0.) }
+    Grid { cols: best_cols, tile_w: best_w.max(0.) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,16 +83,6 @@ pub fn grid_capacity(width: f32, height: f32, gap: f32, min_w: f32) -> usize {
     let cols = (((width + gap) / (min_w + gap)).floor() as usize).max(1);
     let rows = (((height + gap) / (min_h + gap)).floor() as usize).max(1);
     cols * rows
-}
-
-/// How many `tile_w` tiles fit side by side (`rowCapacity`, ≥ 1).
-pub fn row_capacity(width: f32, tile_w: f32, gap: f32) -> usize {
-    (((width + gap) / (tile_w + gap)).floor() as usize).max(1)
-}
-
-/// The width a row of `cols` tiles may take (the flex-wrap container's `maxWidth`).
-pub fn row_max(cols: usize, w: f32, gap: f32) -> f32 {
-    cols as f32 * w + (cols.max(1) as f32 - 1.) * gap
 }
 
 /// Avatar size for a tile height (`avatarFor`): ~38 % of it, on an 8 px step, 32–96.
@@ -100,71 +100,48 @@ pub fn alone_tile_w(width: f32, height: f32) -> f32 {
 pub enum Mode {
     /// Not measured yet: nothing.
     Unmeasured,
-    /// Only us (or nobody listed yet): our tile, large, and the invite / share prompt.
+    /// Only us (or nobody listed yet) with no streams: our tile, large, and the invite / share prompt.
     Alone { tile_w: f32 },
-    /// Everyone as tiles, best-fit.
+    /// Streams first, then participants, all equal-sized 16:9 tiles in one best-fit grid.
     Grid,
-    /// Live streams large on top, people in one compact row below.
-    Streams { cols: usize, tile_w: f32 },
 }
 
 /// The stage for `people` participants and `streams` live streams in a `width` × `height` content
-/// box: the mode, the people slots (fewer than `people` → the "+N more" tile), their tile width
-/// and the row's column cap.
+/// box: the mode, how many streams and people fit (fewer people than `people` → the "+N more"
+/// tile), the shared tile width, and the row's column cap.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Stage {
     pub mode: Mode,
+    pub stream_slots: usize,
     pub slots: usize,
-    pub people_w: f32,
-    pub people_cols: usize,
+    pub tile_w: f32,
+    pub cols: usize,
 }
 
 pub fn stage(people: usize, streams: usize, width: f32, height: f32) -> Stage {
     let measured = width > 0. && height > 0.;
-    let mut stage = Stage { mode: Mode::Unmeasured, slots: people, people_w: MIN_TILE_W, people_cols: 1 };
+    let mut stage = Stage { mode: Mode::Unmeasured, stream_slots: streams, slots: people, tile_w: MIN_TILE_W, cols: 1 };
     if !measured {
         return stage;
     }
-    if streams > 0 {
-        let row_cap = row_capacity(width, ROW_TILE_W, TILE_GAP);
-        if people > row_cap {
-            stage.slots = row_cap - 1;
-        }
-        stage.people_w = ROW_TILE_W;
-        stage.people_cols = row_cap;
-        let streams_h = MIN_STREAMS_H.max(height - ROW_TILE_W / TILE_ASPECT - SECTION_GAP);
-        let grid = fit_grid(streams, width, streams_h, TILE_GAP, MAX_STREAM_W);
-        stage.mode = Mode::Streams { cols: grid.cols, tile_w: grid.tile_w };
-    } else if people > 1 {
+    if streams > 0 || people > 1 {
         let cap = grid_capacity(width, height, TILE_GAP, MIN_TILE_W);
-        if people > cap {
-            stage.slots = cap - 1;
-        }
-        let fit = fit_grid(people.min(cap), width, height, TILE_GAP, MAX_TILE_W);
-        stage.people_w = fit.tile_w;
-        stage.people_cols = fit.cols;
+        let stream_slots = streams.min(cap);
+        let people_cap = cap - stream_slots;
+        let overflow = people > people_cap && people_cap > 0;
+        let slots = if people > people_cap { people_cap.saturating_sub(1) } else { people };
+        let total = (stream_slots + slots + usize::from(overflow)).max(1);
+        let fit = fit_grid(total, width, height, TILE_GAP, MAX_TILE_W);
+        stage.stream_slots = stream_slots;
+        stage.slots = slots;
+        stage.tile_w = fit.tile_w;
+        stage.cols = fit.cols;
         stage.mode = Mode::Grid;
     } else {
+        stage.stream_slots = 0;
         stage.mode = Mode::Alone { tile_w: alone_tile_w(width, height) };
     }
     stage
-}
-
-/// The filmstrip under a focused stream (`Filmstrip`): the other streams first, then people,
-/// capped to one row with the same "+N more".
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Strip {
-    pub stream_slots: usize,
-    pub slots: usize,
-    pub overflow: bool,
-}
-
-pub fn strip(width: f32, other_streams: usize, people: usize) -> Strip {
-    let cap = if width > 0. { row_capacity(width, STRIP_TILE_W, STRIP_GAP) } else { other_streams + people };
-    let stream_slots = other_streams.min(cap);
-    let people_cap = cap - stream_slots;
-    let slots = if people > people_cap { people_cap.saturating_sub(1) } else { people };
-    Strip { stream_slots, slots, overflow: slots < people && people_cap > 0 }
 }
 
 /// Which participants get a tile when there are more people than slots
@@ -324,10 +301,22 @@ mod tests {
 
     #[test]
     fn fit_grid_prefers_the_widest_tile() {
-        // Four tiles in a wide box: 2 × 2, not 3 + 1.
+        // Two tiles line up left-to-right even on tall/large stages where 1×2 also hits MAX_TILE_W.
+        let g = fit_grid(2, 1620., 810., TILE_GAP, MAX_TILE_W);
+        assert_eq!(g, Grid { cols: 2, tile_w: 560. });
+        let g = fit_grid(2, 660., 770., TILE_GAP, MAX_TILE_W);
+        assert_eq!(g, Grid { cols: 2, tile_w: 324. });
+        // Three tiles line up in one row when wide enough, wrapping to 2+1 when narrow.
+        assert_eq!(fit_grid(3, 1000., 550., TILE_GAP, MAX_TILE_W).cols, 3);
+        assert_eq!(fit_grid(3, 1620., 810., TILE_GAP, MAX_TILE_W).cols, 3);
+        assert_eq!(fit_grid(3, 660., 770., TILE_GAP, MAX_TILE_W).cols, 2);
+        // Four tiles in a wide box: balanced 2 × 2, not 3 + 1.
         let g = fit_grid(4, 1200., 700., TILE_GAP, MAX_TILE_W);
         assert_eq!(g.cols, 2);
         assert_eq!(g.tile_w, 560., "capped at MAX_TILE_W");
+        // Five/six tiles on a 1440p stage: 3 × 2 horizontal rather than 2 × 3 vertical.
+        assert_eq!(fit_grid(5, 2260., 1170., TILE_GAP, MAX_TILE_W).cols, 3);
+        assert_eq!(fit_grid(6, 2260., 1170., TILE_GAP, MAX_TILE_W).cols, 3);
         let g = fit_grid(9, 1100., 600., TILE_GAP, MAX_TILE_W);
         assert_eq!(g.cols, 3);
         assert_eq!(g.tile_w, ((600. - 24.) / 3. * TILE_ASPECT).floor());
@@ -339,9 +328,6 @@ mod tests {
         // 4 columns of 200 (+ gaps) in 1000; rows of 112.5 (+ gaps) in 600: 4.
         assert_eq!(grid_capacity(1000., 600., 12., 200.), 4 * 4);
         assert_eq!(grid_capacity(10., 10., 12., 200.), 1);
-        assert_eq!(row_capacity(1000., 176., 12.), 5);
-        assert_eq!(row_capacity(100., 176., 12.), 1);
-        assert_eq!(row_max(3, 176., 12.), 552.);
     }
 
     #[test]
@@ -358,25 +344,23 @@ mod tests {
     fn stage_modes() {
         assert_eq!(stage(1, 0, 0., 0.).mode, Mode::Unmeasured);
         assert!(matches!(stage(1, 0, 900., 500.).mode, Mode::Alone { .. }));
+        // Alone while streaming enters the unified grid (own stream + own tile).
+        let s = stage(1, 1, 900., 500.);
+        assert_eq!((s.mode, s.stream_slots, s.slots, s.cols), (Mode::Grid, 1, 1, 2));
         let s = stage(4, 0, 900., 500.);
-        assert_eq!((s.mode, s.slots), (Mode::Grid, 4));
+        assert_eq!((s.mode, s.stream_slots, s.slots), (Mode::Grid, 0, 4));
         // 25 people in a box that holds 4 × 3 at the floor: 11 tiles + "+14 more".
         let s = stage(25, 0, 900., 400.);
         assert_eq!(grid_capacity(900., 400., 12., 200.), 12);
         assert_eq!(s.slots, 11);
-        let s = stage(9, 1, 900., 500.);
-        assert_eq!(s.people_w, ROW_TILE_W);
-        assert_eq!(s.people_cols, 4);
-        assert_eq!(s.slots, 3, "one row: 3 people + the overflow tile");
-        assert!(matches!(s.mode, Mode::Streams { cols: 1, .. }));
-    }
-
-    #[test]
-    fn the_strip_fills_one_row() {
-        let s = strip(700., 1, 9);
-        assert_eq!(row_capacity(700., STRIP_TILE_W, STRIP_GAP), 5);
-        assert_eq!(s, Strip { stream_slots: 1, slots: 3, overflow: true });
-        assert_eq!(strip(700., 0, 3), Strip { stream_slots: 0, slots: 3, overflow: false });
+        // Streams share the unified grid with participants at the same tile size, streams first.
+        let s = stage(4, 2, 900., 500.);
+        let expected = fit_grid(6, 900., 500., TILE_GAP, MAX_TILE_W);
+        assert_eq!((s.mode, s.stream_slots, s.slots, s.tile_w, s.cols), (Mode::Grid, 2, 4, expected.tile_w, expected.cols));
+        // Tight 2×2 capacity with 2 streams and 3 people: 2 streams + 1 person + "+2 more".
+        let s = stage(3, 2, 512., 336.);
+        assert_eq!(grid_capacity(512., 336., 12., 200.), 4);
+        assert_eq!((s.mode, s.stream_slots, s.slots), (Mode::Grid, 2, 1));
     }
 
     fn pins(list: &[Uid]) -> HashSet<Uid> {

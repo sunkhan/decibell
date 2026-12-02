@@ -55,7 +55,7 @@ impl TitleBar {
 
 impl RenderOnce for TitleBar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let chrome = &cx.theme().chrome;
+        let theme = cx.theme();
         // Windows always has our title bar (and reports no client decorations); on Linux the
         // buttons exist only when no server-side title bar already has them.
         let own_controls = cfg!(target_os = "windows")
@@ -73,9 +73,9 @@ impl RenderOnce for TitleBar {
             .items_center()
             .justify_center()
             .rounded_t(corner_radius)
-            .bg(chrome.color_bg_titlebar)
+            .bg(theme.color_bg_titlebar)
             .border_b_1()
-            .border_color(chrome.color_border)
+            .border_color(theme.color_border)
             .window_control_area(WindowControlArea::Drag)
             // On Windows the drag area is the system's caption (`HTCAPTION`): moving, the
             // double-click that maximises and restores, snapping and the right-click window
@@ -97,7 +97,7 @@ impl RenderOnce for TitleBar {
                     .font(FontRole::Channel)
                     .size(12.)
                     .weight(500.)
-                    .color(chrome.color_text_secondary),
+                    .color(theme.color_text_secondary),
             )
             .child(
                 div()
@@ -109,14 +109,14 @@ impl RenderOnce for TitleBar {
                     .children(self.actions)
                     .when(own_controls, |group| {
                         group
-                            .child(div().my_2().w(px(1.)).bg(chrome.color_border))
+                            .child(div().my_2().w(px(1.)).bg(theme.color_border))
                             .when(controls.minimize, |group| {
                                 group.child(title_button(
                                     "minimize",
                                     IconName::WindowMinimize,
                                     WindowControlArea::Min,
-                                    chrome.color_surface_active,
-                                    chrome.color_text_primary,
+                                    theme.color_surface_active,
+                                    theme.color_text_primary,
                                     cx,
                                     |_, window, _| window.minimize_window(),
                                 ))
@@ -130,8 +130,8 @@ impl RenderOnce for TitleBar {
                                         IconName::WindowMaximize
                                     },
                                     WindowControlArea::Max,
-                                    chrome.color_surface_active,
-                                    chrome.color_text_primary,
+                                    theme.color_surface_active,
+                                    theme.color_text_primary,
                                     cx,
                                     |_, window, _| window.zoom_window(),
                                 ))
@@ -141,7 +141,7 @@ impl RenderOnce for TitleBar {
                                     "close",
                                     IconName::WindowClose,
                                     WindowControlArea::Close,
-                                    chrome.color_error,
+                                    theme.color_error,
                                     gpui::white(),
                                     cx,
                                     |_, window, cx| request_window_close(window, cx),
@@ -195,7 +195,7 @@ fn title_button(
         .child(
             Icon::new(icon)
                 .size(px(14.))
-                .color(cx.theme().chrome.color_text_secondary)
+                .color(cx.theme().color_text_secondary)
                 .group_hover(id, hover_icon),
         )
 }

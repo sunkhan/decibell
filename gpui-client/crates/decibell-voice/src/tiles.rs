@@ -68,8 +68,6 @@ pub struct PersonData {
     pub streaming: bool,
     pub locally_muted: bool,
     pub width: f32,
-    /// Filmstrip size: tighter chip, no "you" tag, no LIVE pill.
-    pub mini: bool,
 }
 
 pub struct ParticipantTile {
@@ -126,14 +124,14 @@ impl Render for ParticipantTile {
         }
         let theme = cx.theme();
         let height = crate::layout::tile_height(d.width);
-        let icon = if d.mini { 11. } else { 14. };
-        let radius = if d.mini { theme.radius_md } else { theme.radius_lg };
+        let icon = 14.;
+        let radius = theme.radius_lg;
         // `color-mix(in srgb, <avatar colour> var(--tile-tint), var(--color-bg-light))`.
         let tint = mix(theme.color_bg_light, avatar_color(theme, person_slot(d.uid, &username)), theme.palette.tile_tint);
         let avatar = avatar_for(height);
-        let lift = if height < 140. { if d.mini { 14. } else { 20. } } else { 0. };
+        let lift = if height < 140. { 20. } else { 0. };
         let (success, error, accent, on_error) = (theme.color_success, theme.color_error, theme.color_accent, theme.color_on_error);
-        let (meta, micro) = (theme.scaled.text_meta, theme.scaled.text_micro);
+        let meta = theme.scaled.text_meta;
         let avatar_radius = theme.avatar_radius(px(avatar));
 
         let badge = (d.server_muted || d.server_deafened || d.suppressed).then(|| {
@@ -170,28 +168,27 @@ impl Render for ParticipantTile {
         };
         let chip = div()
             .absolute()
+            .bottom_2()
+            .left_2()
             .flex()
+            .h(px(26.))
+            .max_w(px(d.width - 16.))
             .items_center()
+            .gap_1p5()
             .rounded(theme.radius_sm)
             .bg(theme.color_bg_mid.opacity(0.8))
-            .map(|this| {
-                if d.mini {
-                    this.bottom_1().left_1().h(px(18.)).max_w(px(d.width - 8.)).gap_1().px_1p5()
-                } else {
-                    this.bottom_2().left_2().h(px(26.)).max_w(px(d.width - 16.)).gap_1p5().px_2()
-                }
-            })
+            .px_2()
             .child(
                 div().min_w_0().child(
                     Label::new(shown.clone())
                         .font(FontRole::Channel)
-                        .size(if d.mini { micro } else { meta })
+                        .size(meta)
                         .weight(500.)
                         .color(theme.color_text_primary)
                         .truncate(),
                 ),
             )
-            .when(d.local && !d.mini, |this| {
+            .when(d.local, |this| {
                 this.child(
                     Label::new("you").font(FontRole::Channel).size(meta).color(theme.color_text_muted).nowrap(),
                 )
@@ -254,7 +251,7 @@ impl Render for ParticipantTile {
                     .when(speaking, |this| this.shadow(ring(success.opacity(0.25), 4.)))
                     .child(UserAvatar::new(uid, username, avatar)),
             )
-            .when(d.streaming && !d.mini, |this| this.child(div().absolute().left_2().top_2().child(scrim::live_pill(LiveSize::Md, cx))))
+            .when(d.streaming, |this| this.child(div().absolute().left_2().top_2().child(scrim::live_pill(LiveSize::Md, cx))))
             .child(chip)
             .when(speaking, |this| this.child(inset_outline(success, radius)))
     }
@@ -274,8 +271,6 @@ pub struct StreamData {
     /// Why it can't be played here (codec), if it can't.
     pub blocked: Option<SharedString>,
     pub width: f32,
-    /// Filmstrip size: no hover actions (a click focuses), small pills.
-    pub mini: bool,
     /// A DM call's stream tile (`CallStreamTile`): no thumbnails, call watch actions.
     pub call: bool,
 }
@@ -398,7 +393,7 @@ impl Render for StreamTile {
         let (has_picture, stalled) = (state.picture.is_some(), state.stalled);
         let theme = cx.theme();
         let height = crate::layout::tile_height(d.width);
-        let radius = if d.mini { theme.radius_md } else { theme.radius_lg };
+        let radius = theme.radius_lg;
         let can_watch = d.blocked.is_none();
 
         let content: AnyElement = match &self.viewer {
@@ -431,7 +426,7 @@ impl Render for StreamTile {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(UserAvatar::new(owner, owner_name.clone(), if d.mini { 28. } else { 56. }))
+                    .child(UserAvatar::new(owner, owner_name.clone(), 56.))
                     .into_any_element(),
             },
         };
@@ -442,8 +437,7 @@ impl Render for StreamTile {
             } else {
                 d.info.current_codec
             });
-            let text: SharedString =
-                if d.mini { "Unsupported".into() } else { format!("Can't play {}", codec.unwrap_or("this codec")).into() };
+            let text: SharedString = format!("Can't play {}", codec.unwrap_or("this codec")).into();
             Some(
                 div()
                     .absolute()
@@ -460,45 +454,23 @@ impl Render for StreamTile {
                     )
                     .into_any_element(),
             )
-        } else if d.mini {
+        } else if d.watching {
+            // Watched tiles have no hover darkening or Focus/Stop buttons: clicking the tile
+            // directly focuses the stream.
             None
         } else {
             let buttons: Vec<AnyElement> = if d.call {
-                if d.watching {
-                    vec![
-                        action_button(owner, "focus", true, Some((IconName::StageExpand, 14., false)), "Focus", None, cx, move |cx| {
-                            focus_call_stream(owner, cx)
-                        })
-                        .into_any_element(),
-                        action_button(owner, "stop", false, Some((IconName::StageClose, 14., true)), "Stop", None, cx, move |cx| {
-                            actions::calls::unwatch_call_stream(owner, cx)
-                        })
-                        .into_any_element(),
-                    ]
-                } else {
-                    vec![
-                        action_button(
-                            owner,
-                            "watch",
-                            true,
-                            Some((IconName::StagePlay, 12., false)),
-                            if d.own { "Preview" } else { "Watch stream" },
-                            None,
-                            cx,
-                            move |cx| actions::calls::watch_call_stream(owner, cx),
-                        )
-                        .into_any_element(),
-                    ]
-                }
-            } else if d.watching {
                 vec![
-                    action_button(owner, "focus", true, Some((IconName::StageExpand, 14., false)), "Focus", None, cx, move |cx| {
-                        actions::voice::focus_stream(owner, cx)
-                    })
-                    .into_any_element(),
-                    action_button(owner, "stop", false, Some((IconName::StageClose, 14., true)), "Stop", None, cx, move |cx| {
-                        actions::voice::stop_watching_stream(owner, cx)
-                    })
+                    action_button(
+                        owner,
+                        "watch",
+                        true,
+                        Some((IconName::StagePlay, 12., false)),
+                        if d.own { "Preview" } else { "Watch stream" },
+                        None,
+                        cx,
+                        move |cx| actions::calls::watch_call_stream(owner, cx),
+                    )
                     .into_any_element(),
                 ]
             } else if d.own {
@@ -547,9 +519,12 @@ impl Render for StreamTile {
                     .inset_0()
                     .rounded(radius)
                     .flex()
+                    .flex_wrap()
+                    .content_center()
                     .items_center()
                     .justify_center()
                     .gap_2()
+                    .px_2()
                     .bg(black(0.45))
                     .opacity(0.)
                     .group_hover("stream-tile", |s| s.opacity(1.))
@@ -561,13 +536,16 @@ impl Render for StreamTile {
         let micro = theme.scaled.text_micro;
         let pills = div()
             .absolute()
+            .left_2()
+            .top_2()
             .flex()
             .gap_1p5()
-            .map(|this| if d.mini { this.left_1().top_1() } else { this.left_2().top_2() })
-            .child(scrim::live_pill(if d.mini { LiveSize::Sm } else { LiveSize::Md }, cx))
-            .when(d.watching && !d.mini, |this| {
+            .child(scrim::live_pill(LiveSize::Md, cx))
+            .when(d.watching, |this| {
+                let compact = d.width < 280.;
                 this.child(
                     div()
+                        .id("stream-watching-pill")
                         .flex()
                         .h_5()
                         .items_center()
@@ -575,71 +553,57 @@ impl Render for StreamTile {
                         .rounded(theme.radius_sm)
                         .bg(theme.color_accent)
                         .px_1p5()
+                        .when(compact, |this| this.tooltip(title_tooltip("Watching")))
                         .child(Icon::new(IconName::StageEye).size(px(12.)).stroke_width(2.5).color(theme.color_on_accent))
-                        .child(
-                            Label::new("Watching")
-                                .font(FontRole::Meta)
-                                .size(micro)
-                                .weight(600.)
-                                .line_height(micro)
-                                .color(theme.color_on_accent)
-                                .nowrap(),
-                        ),
+                        .when(!compact, |this| {
+                            this.child(
+                                Label::new("Watching")
+                                    .font(FontRole::Meta)
+                                    .size(micro)
+                                    .weight(600.)
+                                    .line_height(micro)
+                                    .color(theme.color_on_accent)
+                                    .nowrap(),
+                            )
+                        }),
                 )
             });
 
-        let footer: AnyElement = if d.mini {
-            div()
-                .absolute()
-                .bottom_1()
-                .left_1()
-                .flex()
-                .h(px(18.))
-                .max_w(px(d.width - 8.))
-                .items_center()
-                .rounded(theme.radius_sm)
-                .bg(black(0.7))
-                .px_1p5()
-                .child(Label::new(label.clone()).font(FontRole::Channel).size(micro).weight(500.).color(white(1.)).truncate())
-                .into_any_element()
-        } else {
-            div()
-                .absolute()
-                .inset_0()
-                .child(div().absolute().right_2().top_2().children(scrim::quality_pill(&d.info, false, cx)))
-                .child(
-                    div().absolute().bottom_2().left_2().flex().max_w(px(d.width - if d.call { 16. } else { 72. })).child(
+        let footer = div()
+            .absolute()
+            .inset_0()
+            .child(div().absolute().right_2().top_2().children(scrim::quality_pill(&d.info, false, cx)))
+            .child(
+                div().absolute().bottom_2().left_2().flex().max_w(px(d.width - if d.call { 16. } else { 72. })).child(
+                    scrim::scrim(cx)
+                        .min_w_0()
+                        .child(UserAvatar::new(owner, owner_name.clone(), 16.))
+                        .child(div().min_w_0().child(scrim::scrim_text(label.clone(), white(1.), cx).truncate()))
+                        .when(d.info.has_audio && !d.call, |this| {
+                            this.child(
+                                div()
+                                    .id("has-audio")
+                                    .tooltip(title_tooltip("Has audio"))
+                                    .child(Icon::new(IconName::StageSpeaker).size(px(13.)).color(white(0.7))),
+                            )
+                        }),
+                ),
+            )
+            .when(d.info.watcher_count > 0 && !d.call, |this| {
+                let count = decibell_model::regional::Regional::get().group(d.info.watcher_count as u64);
+                this.child(
+                    div().absolute().bottom_2().right_2().child(
                         scrim::scrim(cx)
-                            .min_w_0()
-                            .child(UserAvatar::new(owner, owner_name.clone(), 16.))
-                            .child(div().min_w_0().child(scrim::scrim_text(label.clone(), white(1.), cx).truncate()))
-                            .when(d.info.has_audio && !d.call, |this| {
-                                this.child(
-                                    div()
-                                        .id("has-audio")
-                                        .tooltip(title_tooltip("Has audio"))
-                                        .child(Icon::new(IconName::StageSpeaker).size(px(13.)).color(white(0.7))),
-                                )
-                            }),
+                            .id("watching")
+                            .tooltip(title_tooltip(SharedString::from(format!("{count} watching"))))
+                            .child(Icon::new(IconName::StageEye).size(px(13.)).color(white(1.)))
+                            .child(scrim::scrim_text(count, white(1.), cx)),
                     ),
                 )
-                .when(d.info.watcher_count > 0 && !d.call, |this| {
-                    let count = decibell_model::regional::Regional::get().group(d.info.watcher_count as u64);
-                    this.child(
-                        div().absolute().bottom_2().right_2().child(
-                            scrim::scrim(cx)
-                                .id("watching")
-                                .tooltip(title_tooltip(SharedString::from(format!("{count} watching"))))
-                                .child(Icon::new(IconName::StageEye).size(px(13.)).color(white(1.)))
-                                .child(scrim::scrim_text(count, white(1.), cx)),
-                        ),
-                    )
-                })
-                .into_any_element()
-        };
+            });
 
         let call = d.call;
-        let (mini, watching, own, watching_others) = (d.mini, d.watching, d.own, d.watching_others);
+        let (watching, own, watching_others) = (d.watching, d.own, d.watching_others);
         div()
             .id(("stream-tile", owner as u64))
             .group("stream-tile")
@@ -657,26 +621,31 @@ impl Render for StreamTile {
             .when(can_watch, |this| this.cursor_pointer())
             .when(!can_watch, |this| this.cursor_not_allowed())
             .tooltip(title_tooltip(d.blocked.clone().unwrap_or_else(|| label.clone())))
+            .when(watching, |this| {
+                this.on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    crate::state::open_stream_menu(owner, e.position, cx);
+                })
+            })
             .on_click(move |_: &ClickEvent, _, cx| {
                 if !can_watch {
                     return;
                 }
-                // A click on the tile runs its first hover action; in the filmstrip a focus.
+                // A click on the tile runs its first hover action.
                 if call {
                     if watching { focus_call_stream(owner, cx) } else { actions::calls::watch_call_stream(owner, cx) }
-                } else if mini || watching || own || !watching_others {
+                } else if watching || own || !watching_others {
                     actions::voice::focus_stream(owner, cx)
                 } else {
                     actions::voice::switch_to_stream(owner, cx)
                 }
             })
-            .children(decibell_shell::probes::probe(format!("stream-tile:{owner}{}", if mini { ":mini" } else { "" })))
+            .children(decibell_shell::probes::probe(format!("stream-tile:{owner}")))
             .when(poster_shown, |this| this.children(decibell_shell::probes::probe(format!("stream-poster:{owner}"))))
             .child(div().absolute().inset_0().flex().items_center().justify_center().child(content))
             .children(actions)
             .child(pills)
             .child(footer)
-            .when(watching, |this| this.child(inset_outline(theme.color_accent, radius)))
     }
 }
 
@@ -695,7 +664,6 @@ pub struct OverflowData {
     /// The roster's names of the first three (the stack's letters).
     pub names: Vec<SharedString>,
     pub width: f32,
-    pub mini: bool,
     pub server: Option<ServerId>,
     pub channel_name: SharedString,
 }
@@ -794,8 +762,8 @@ impl Render for OverflowTile {
         });
         let theme = cx.theme();
         let height = crate::layout::tile_height(d.width);
-        let stack = if d.mini { 20. } else if height < 110. { 24. } else { 28. };
-        let radius = if d.mini { theme.radius_md } else { theme.radius_lg };
+        let stack = if height < 110. { 24. } else { 28. };
+        let radius = theme.radius_lg;
         let outline = if self.open {
             Some(theme.color_accent)
         } else if any_speaking {
@@ -862,13 +830,11 @@ impl Render for OverflowTile {
                     .child(
                         Label::new(SharedString::from(format!("+{}", decibell_model::regional::Regional::get().group(count as u64))))
                             .font(FontRole::Channel)
-                            .size(if d.mini { theme.scaled.text_micro } else { theme.scaled.text_member })
+                            .size(theme.scaled.text_member)
                             .weight(theme.palette.font_weight_emphasis)
                             .color(theme.color_text_bright),
                     )
-                    .when(!d.mini, |this| {
-                        this.child(Label::new("more").font(FontRole::Meta).size(theme.scaled.text_micro).color(theme.color_text_muted))
-                    }),
+                    .child(Label::new("more").font(FontRole::Meta).size(theme.scaled.text_micro).color(theme.color_text_muted)),
             )
             .when_some(outline, |this, color| this.child(inset_outline(color, radius)))
             .children(popover)

@@ -56,7 +56,7 @@ pub use slots::{
     register_user_panel_action, registered_counts,
 };
 pub use requests::SidebarMenu;
-pub use user_panel::{PanelHeight, UserPanel};
+pub use user_panel::{PanelHeight, UserPanel, muted_speech_bubble};
 
 /// Once, after `Model::init`, before the first window: the model's toasts show in the kit's stack.
 pub fn init(cx: &mut gpui::App) {

@@ -1056,8 +1056,8 @@ impl Render for ImageViewer {
         let detail_image = self.session.as_ref().and_then(|s| s.detail.as_ref()).map(|d| (d.image.clone(), d.region, d.rot));
         self.request_detail(view, nat, window, cx);
         let theme = cx.theme();
-        let card_bg = Hsla { a: 0.9, ..theme.chrome.color_bg_light };
-        let (card_border, shadow) = (theme.chrome.color_border, theme.shadow_float.clone());
+        let card_bg = Hsla { a: 0.9, ..theme.color_bg_light };
+        let (card_border, shadow) = (theme.color_border, theme.shadow_float.clone());
         let entity = cx.entity();
         let wash_opacity = stage::wash_opacity(cx) * shown_amount;
         let wash_layer = wash.clone().map(|(_, _, image)| {
@@ -1187,10 +1187,10 @@ impl Render for ImageViewer {
                 .items_center()
                 .justify_center()
                 .rounded(theme.radius_md)
-                .when(!disabled, |d| d.cursor_pointer().hover(|s| s.bg(theme.chrome.color_surface_hover)))
+                .when(!disabled, |d| d.cursor_pointer().hover(|s| s.bg(theme.color_surface_hover)))
                 .when(disabled, |d| d.opacity(0.35))
                 .tooltip(title_tooltip(title))
-                .child(Icon::new(icon).size(px(18.)).color(theme.chrome.color_text_secondary))
+                .child(Icon::new(icon).size(px(18.)).color(theme.color_text_secondary))
                 .when(decibell_harness::probes::enabled(), |d| d.relative().children(decibell_harness::probes::probe(id)))
         };
         let card = |d: gpui::Div| d.rounded(theme.radius_lg).border_1().border_color(card_border).bg(card_bg).shadow(shadow.clone());
@@ -1218,9 +1218,9 @@ impl Render for ImageViewer {
                     .justify_center()
                     .rounded(theme.radius_md)
                     .cursor_pointer()
-                    .hover(|s| s.bg(theme.chrome.color_surface_hover))
+                    .hover(|s| s.bg(theme.color_surface_hover))
                     .tooltip(title_tooltip(if at_fit { "Actual size (1)" } else { "Fit to screen (0)" }))
-                    .child(label_in(percent, &style.viewer_zoom, Wrapping::NOWRAP, theme.chrome.color_text_secondary))
+                    .child(label_in(percent, &style.viewer_zoom, Wrapping::NOWRAP, theme.color_text_secondary))
                     .on_click(cx.listener(|this, _, _, cx| if this.chrome_live() { this.toggle_zoom((0., 0.), cx) })),
             )
             .child(tool("viewer-zoom-in", IconName::ViewerZoomIn, "Zoom in (+)", view.scale >= MAX_SCALE).on_click(cx.listener(move |this, _, _, cx| {
@@ -1270,7 +1270,7 @@ impl Render for ImageViewer {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::live_press))
             .cursor_pointer()
             .tooltip(title_tooltip("Close (Esc)"))
-            .child(Icon::new(IconName::ViewerClose).size(px(18.)).color(theme.chrome.color_text_secondary))
+            .child(Icon::new(IconName::ViewerClose).size(px(18.)).color(theme.color_text_secondary))
             .on_click(cx.listener(|this, _, _, cx| if this.chrome_live() { this.close(cx) }));
         let stage_bounds = self.session.as_ref().map_or(Bounds::default(), |s| s.stage);
         let center_y = self.area().top + self.area().h / 2.;
@@ -1291,7 +1291,7 @@ impl Render for ImageViewer {
                     .cursor_pointer()
                     .on_mouse_down(MouseButton::Left, cx.listener(Self::live_press))
                     .tooltip(title_tooltip(if side == "left" { "Previous (←)" } else { "Next (→)" }))
-                    .child(Icon::new(if side == "left" { IconName::ViewerChevronLeft } else { IconName::ViewerChevronRight }).size(px(20.)).color(theme.chrome.color_text_secondary))
+                    .child(Icon::new(if side == "left" { IconName::ViewerChevronLeft } else { IconName::ViewerChevronRight }).size(px(20.)).color(theme.color_text_secondary))
                     .on_click(cx.listener(move |this, _, _, cx| if this.chrome_live() { this.go(target as usize, cx) }));
                 out.push(button);
             }
@@ -1375,8 +1375,7 @@ struct Ink {
 
 impl Ink {
     fn of(cx: &App) -> Ink {
-        let theme = cx.theme();
-        let c = &theme.chrome;
+        let c = cx.theme();
         Ink {
             color_bg_lighter: c.color_bg_lighter,
             color_bg_light: c.color_bg_light,
@@ -1386,8 +1385,8 @@ impl Ink {
             color_accent: c.color_accent,
             color_error: c.color_error,
             color_border: c.color_border,
-            radius_md: theme.radius_md,
-            radius_lg: theme.radius_lg,
+            radius_md: c.radius_md,
+            radius_lg: c.radius_lg,
         }
     }
 }
@@ -1460,7 +1459,7 @@ impl ImageViewer {
         let size_text = item.size_bytes.filter(|b| *b > 0).map(crate::attachments::format_file_size);
         let meta = [dims, size_text].into_iter().flatten().collect::<Vec<_>>().join(" · ");
         let avatar: gpui::AnyElement = if has_sender {
-            UserAvatar::new(uid, item.sender.clone().unwrap_or_default(), 36.).chrome().into_any_element()
+            UserAvatar::new(uid, item.sender.clone().unwrap_or_default(), 36.).into_any_element()
         } else {
             div()
                 .size_9()

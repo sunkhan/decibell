@@ -70,18 +70,25 @@ pub type LevelReporting = Rc<dyn Fn(bool)>;
 pub struct InputLevel {
     /// The last level, dB (−96 = silence).
     pub db: f32,
+    /// Whether raw/pre-limiter mic input recently clipped at 0 dBFS.
+    pub clipping: bool,
     meters: usize,
     reporting: LevelReporting,
 }
 
 impl InputLevel {
     pub fn new(reporting: LevelReporting) -> Self {
-        InputLevel { db: -96.0, meters: 0, reporting }
+        InputLevel { db: -96.0, clipping: false, meters: 0, reporting }
     }
 
     pub fn set(&mut self, db: f32, cx: &mut Context<Self>) {
-        if self.db != db {
+        self.set_sample(db, false, cx);
+    }
+
+    pub fn set_sample(&mut self, db: f32, clipping: bool, cx: &mut Context<Self>) {
+        if self.db != db || self.clipping != clipping {
             self.db = db;
+            self.clipping = clipping;
             cx.notify();
         }
     }

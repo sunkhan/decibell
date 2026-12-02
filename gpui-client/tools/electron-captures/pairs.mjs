@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const GPUI_ROOT = path.resolve(HERE, "../..");
-const THEMES = ["nocturne", "matinee", "graphite", "graphite-light", "console", "console-light", "console-split"];
+const THEMES = ["nocturne", "matinee"];
 
 const opts = {
   gpui: path.join(GPUI_ROOT, "target-kit/captures"),

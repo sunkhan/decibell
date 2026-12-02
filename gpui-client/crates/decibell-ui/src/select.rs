@@ -122,24 +122,6 @@ pub enum SelectVariant {
     Sunken,
 }
 
-/// The two ways the themes dress the menu (`.dsel-*` in globals.css).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Family {
-    /// pure-black, pure-black-oled, nocturne, matinee: accent-soft selection with a 2 px bar, the check at the end.
-    Lacquer,
-    /// console*: monospace, a `›` marker on the active row, `▾` for the chevron, `// ` groups.
-    Terminal,
-}
-
-impl Family {
-    fn of(id: ThemeId) -> Self {
-        match id {
-            ThemeId::PureBlack | ThemeId::PureBlackOled | ThemeId::Nocturne | ThemeId::Matinee => Family::Lacquer,
-            ThemeId::Console | ThemeId::ConsoleSplit => Family::Terminal,
-        }
-    }
-}
-
 /// Where the menu went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MenuSide {
@@ -493,13 +475,6 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Select<T> {
                 .find(|option| &option.value == value)
                 .cloned()
         });
-        let theme = cx.theme();
-        let family = Family::of(theme.id);
-        let font = if family == Family::Terminal {
-            FontRole::Meta
-        } else {
-            FontRole::Sans
-        };
         let size = self.size;
         let (text_size, line_height) = match size {
             SelectSize::Md => (13., 18.),
@@ -623,12 +598,10 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Select<T> {
         }
 
         let trigger_label = match &selected {
-            Some(option) => Label::new(option.label.clone()).font(font).size(text_size).line_height(line_height).color(text).truncate(),
-            None => Label::new(self.placeholder.clone()).font(font).size(text_size).line_height(line_height).color(muted).truncate(),
+            Some(option) => Label::new(option.label.clone()).font(FontRole::Sans).size(text_size).line_height(line_height).color(text).truncate(),
+            None => Label::new(self.placeholder.clone()).font(FontRole::Sans).size(text_size).line_height(line_height).color(muted).truncate(),
         };
-        let chevron = if family == Family::Terminal {
-            Label::new("▾").font(FontRole::Meta).size(text_size).line_height(line_height).color(chevron_color).into_any_element()
-        } else {
+        let chevron = {
             let px_size = if size == SelectSize::Sm { 10. } else { 12. };
             let transition = cx.theme().control_transition();
             let turn = motion::transition_flag(window, cx, (id.clone(), "chevron"), open, transition);
@@ -694,8 +667,6 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Select<T> {
                 value: self.value.clone(),
                 on_change,
                 size,
-                family,
-                font,
                 searchable,
                 filter: filter.clone(),
                 menu_min_width: self.menu_min_width,
@@ -780,8 +751,6 @@ struct MenuArgs<T: Clone + PartialEq + 'static> {
     value: Option<T>,
     on_change: Option<ChangeHandler<T>>,
     size: SelectSize,
-    family: Family,
-    font: FontRole,
     searchable: bool,
     filter: Option<Entity<InputState>>,
     menu_min_width: Option<Pixels>,
@@ -798,7 +767,7 @@ fn option_height(size: SelectSize, hint: bool) -> f32 {
 }
 
 fn render_menu<T: Clone + PartialEq + 'static>(args: MenuArgs<T>, window: &mut Window, cx: &mut App) -> AnyElement {
-    let MenuArgs { id, state, groups, shown, flat, value, on_change, size, family, font, searchable, filter, menu_min_width, priority } = args;
+    let MenuArgs { id, state, groups, shown, flat, value, on_change, size, searchable, filter, menu_min_width, priority } = args;
 
     // Geometry: every row's height is fixed by its classes, so the menu's natural height (and
     // where the active row is) is known before layout.
@@ -865,9 +834,6 @@ fn render_menu<T: Clone + PartialEq + 'static>(args: MenuArgs<T>, window: &mut W
                     .px_2p5()
                     .pt_2()
                     .pb_1()
-                    .when(family == Family::Terminal, |this| {
-                        this.child(Label::new("// ").font(FontRole::Section).size(11.).weight(600.).color(theme.color_accent))
-                    })
                     .child(Label::new(label).font(FontRole::Section).size(11.).weight(600.).color(theme.color_text_muted))
                     .into_any_element(),
             );
@@ -885,8 +851,6 @@ fn render_menu<T: Clone + PartialEq + 'static>(args: MenuArgs<T>, window: &mut W
                 active: is_active,
                 selected: is_selected,
                 size,
-                family,
-                font,
                 state: state.clone(),
                 groups: groups.clone(),
                 flat: flat.clone(),
@@ -900,12 +864,12 @@ fn render_menu<T: Clone + PartialEq + 'static>(args: MenuArgs<T>, window: &mut W
             div()
                 .px_2p5()
                 .py_2()
-                .child(Label::new("No matches").font(font).size(12.).color(theme.color_text_muted))
+                .child(Label::new("No matches").font(FontRole::Sans).size(12.).color(theme.color_text_muted))
                 .into_any_element(),
         );
     }
 
-    let filter_style = crate::TextField::input_style(font, 13., 1.2109, cx);
+    let filter_style = crate::TextField::input_style(FontRole::Sans, 13., 1.2109, cx);
     let theme = cx.theme();
     let search = filter.map(|filter| {
         div()
@@ -1015,39 +979,12 @@ fn render_menu<T: Clone + PartialEq + 'static>(args: MenuArgs<T>, window: &mut W
         above: side == MenuSide::Above,
         gap: px(GAP),
     });
-    let animated: AnyElement = match family {
-        Family::Lacquer => {
-            let dy = if side == MenuSide::Above { 4. } else { -4. };
-            menu.with_animation(
-                anim_id,
-                Animation::new(Duration::from_millis(140)).with_easing(motion::POP.easing()),
-                move |menu, t| menu.opacity(t).top(px(dy * (1. - t))),
-            )
-            .into_any_element()
-        }
-        Family::Terminal => {
-            // dselPrint: the menu printed in five steps, from the top (or from the bottom above).
-            let from_bottom = side == MenuSide::Above;
-            div()
-                .map(|clip| if known { clip.w(px(width)) } else { clip.min_w(gpui::relative(1.)) })
-                .h(px(height))
-                .child(menu)
-                .with_animation(
-                    anim_id,
-                    Animation::new(Duration::from_millis(120)).with_steps(5),
-                    move |clip, t| {
-                        let shown = height * t;
-                        let clip = clip.overflow_hidden().h(px(shown));
-                        if from_bottom {
-                            clip.top(px(height - shown)).pt(px(0.)).flex().flex_col().justify_end()
-                        } else {
-                            clip
-                        }
-                    },
-                )
-                .into_any_element()
-        }
-    };
+    let dy = if side == MenuSide::Above { 4. } else { -4. };
+    let animated = menu.with_animation(
+        anim_id,
+        Animation::new(Duration::from_millis(140)).with_easing(motion::POP.easing()),
+        move |menu, t| menu.opacity(t).top(px(dy * (1. - t))),
+    );
     // Above whatever layer the select is in (a modal: `crate::layer`).
     crate::layer::layer(priority, placed.child(animated)).into_any_element()
 }
@@ -1059,8 +996,6 @@ struct OptionRow<'a, T: Clone + PartialEq + 'static> {
     active: bool,
     selected: bool,
     size: SelectSize,
-    family: Family,
-    font: FontRole,
     state: Entity<SelectState>,
     groups: Rc<Vec<SelectGroup<T>>>,
     flat: Rc<Vec<(usize, usize)>>,
@@ -1070,12 +1005,11 @@ struct OptionRow<'a, T: Clone + PartialEq + 'static> {
 
 fn option_row<T: Clone + PartialEq + 'static>(row: OptionRow<'_, T>, cx: &App) -> AnyElement {
     let theme = cx.theme();
-    let OptionRow { id, option, index, active, selected, size, family, font, state, groups, flat, value, on_change } = row;
+    let OptionRow { id, option, index, active, selected, size, state, groups, flat, value, on_change } = row;
     let (text_size, line_height) = match size {
         SelectSize::Md => (13., 19.5),
         SelectSize::Sm => (12., 18.),
     };
-    // `.dsel-option` colours, family by family.
     let mut text = theme.color_text_secondary;
     let mut bg = Hsla::transparent_black();
     if active {
@@ -1083,26 +1017,11 @@ fn option_row<T: Clone + PartialEq + 'static>(row: OptionRow<'_, T>, cx: &App) -
         text = theme.color_text_primary;
     }
     if selected {
+        bg = if active { theme.color_accent_mid } else { theme.color_accent_soft };
         text = theme.color_text_bright;
     }
     let check = theme.color_accent;
     let hint = theme.color_text_muted;
-    let label;
-    match family {
-        Family::Lacquer => {
-            if selected {
-                bg = if active { theme.color_accent_mid } else { theme.color_accent_soft };
-            }
-            label = text;
-        }
-        Family::Terminal => {
-            if active {
-                bg = theme.color_accent_soft;
-                text = theme.color_text_bright;
-            }
-            label = if selected { theme.color_accent_bright } else { text };
-        }
-    }
     let check_glyph = move || {
         div()
             .flex_none()
@@ -1142,8 +1061,8 @@ fn option_row<T: Clone + PartialEq + 'static>(row: OptionRow<'_, T>, cx: &App) -
                     choose(&click_state, &groups, &flat, index, value.as_ref(), on_change.as_ref(), window, cx)
                 })
         })
-        // nocturne / matinee: the selected row's 2 px bar.
-        .when(family == Family::Lacquer && selected, |this| {
+        // Selected row's 2 px accent bar.
+        .when(selected, |this| {
             this.child(
                 div()
                     .absolute()
@@ -1155,13 +1074,6 @@ fn option_row<T: Clone + PartialEq + 'static>(row: OptionRow<'_, T>, cx: &App) -
                     .bg(theme.color_accent),
             )
         })
-        .when(family == Family::Terminal, |this| {
-            this.child(
-                div().flex_none().w(px(text_size * 0.6)).when(active, |this| {
-                    this.child(Label::new("›").font(FontRole::Meta).size(text_size).line_height(line_height).color(theme.color_accent))
-                }),
-            )
-        })
         .when_some(option.icon, |this, icon| this.child(select_icon(icon, text)))
         .child(
             div()
@@ -1169,9 +1081,9 @@ fn option_row<T: Clone + PartialEq + 'static>(row: OptionRow<'_, T>, cx: &App) -
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .child(Label::new(option.label.clone()).font(font).size(text_size).line_height(line_height).color(label).truncate())
+                .child(Label::new(option.label.clone()).font(FontRole::Sans).size(text_size).line_height(line_height).color(text).truncate())
                 .when_some(option.hint.clone(), |this, text| {
-                    this.child(Label::new(text).font(font).size(11.).color(hint).truncate())
+                    this.child(Label::new(text).font(FontRole::Sans).size(11.).color(hint).truncate())
                 }),
         )
         .child(check_glyph())

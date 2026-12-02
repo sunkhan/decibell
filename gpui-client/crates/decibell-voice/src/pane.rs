@@ -1,11 +1,11 @@
-//! The community voice view (`VoicePanel.tsx`; design: `2026-10-04-voice-view-redesign.md`):
+//! The community voice view:
 //!
 //! ```text
 //!   alone    → our tile, large, with an invite / share prompt
-//!   grid     → everyone as a 16:9 tile, best-fit to the stage; past the tile-size floor the
-//!              tail collapses into "+N more" and hidden speakers swap into view
-//!   streams  → live streams large on top, people in one compact row below
-//!   focused  → the stream takes the stage, a filmstrip below (crate::focus)
+//!   grid     → streams first, then participants, all equal-sized 16:9 tiles best-fit to the
+//!              stage; past the tile-size floor the tail collapses into "+N more" and hidden
+//!              speakers swap into view
+//!   focused  → the watched stream covers the stage with only the bottom dock remaining
 //! ```
 //!
 //! The dock floats over the bottom of every mode except window fullscreen. The pane computes its
@@ -18,7 +18,7 @@ use std::cell::Cell;
 
 use decibell_common::{NicknameWatch, Watch};
 use decibell_model::live::voice::codecs::can_watch;
-use decibell_model::live::voice::session::{Participant, VoiceE2eePhase};
+use decibell_model::live::voice::session::{Participant, VoiceE2ee, VoiceE2eePhase};
 use decibell_model::live::voice::speaking::SpeakingChanged;
 use decibell_model::live::voice::streams::StreamInfo;
 use decibell_model::stores::overlays::modal;
@@ -26,8 +26,8 @@ use decibell_model::stores::permissions::perm;
 use decibell_model::{Model, ServerId, Uid};
 use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, ScrollArea, ScrollHandle, title_tooltip};
 use gpui::{
-    AnyElement, AppContext as _, ClickEvent, Context, Entity, IntoElement, Render, SharedString,
-    StyleRefinement, Subscription, Window, anchored, canvas, div, prelude::*, px,
+    AnyElement, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, IntoElement, Render,
+    SharedString, StyleRefinement, Subscription, Window, anchored, canvas, div, prelude::*, px,
 };
 
 use crate::dock::{Dock, HeaderStats};
@@ -47,8 +47,6 @@ struct Shown {
     stage: Stage,
     people: Vec<Uid>,
     streams: Vec<Uid>,
-    stream_w: f32,
-    stream_cols: usize,
     channel_name: SharedString,
     focused: Option<Uid>,
     fullscreen: bool,
@@ -56,7 +54,7 @@ struct Shown {
     can_invite: bool,
     server_name: SharedString,
     alone: Option<Uid>,
-    e2ee: Option<(VoiceE2eePhase, u64, u32, Vec<Uid>)>,
+    e2ee: Option<VoiceE2ee>,
     connected: bool,
 }
 
@@ -121,8 +119,6 @@ impl VoicePane {
                 stage: layout::stage(0, 0, 0., 0.),
                 people: Vec::new(),
                 streams: Vec::new(),
-                stream_w: 0.,
-                stream_cols: 1,
                 channel_name: "Voice".into(),
                 focused: None,
                 fullscreen: false,
@@ -133,7 +129,7 @@ impl VoicePane {
                 e2ee: None,
                 connected: false,
             },
-            people: People::new(false),
+            people: People::new(),
             stream_tiles: HashMap::new(),
             stats,
             dock,
@@ -188,7 +184,7 @@ impl VoicePane {
         let stage = layout::stage(n, streams.len(), w, h);
         let tile_w = match stage.mode {
             Mode::Alone { tile_w } => tile_w,
-            _ => stage.people_w,
+            _ => stage.tile_w,
         };
         let tcx = TileContext {
             me,
@@ -221,46 +217,40 @@ impl VoicePane {
                 streaming: false,
                 locally_muted: false,
                 width: tile_w,
-                mini: false,
             };
             let tile = cx.new(|cx| crate::tiles::ParticipantTile::new(data, cx));
             self.people.tiles.insert(uid, tile);
         }
 
-        // Stream tiles.
-        let (stream_cols, stream_w) = match stage.mode {
-            Mode::Streams { cols, tile_w } => (cols, tile_w),
-            _ => (1, 0.),
-        };
-        for info in &streams {
-            let owner = info.owner_uid;
-            let own = owner == me;
-            let data = StreamData {
-                info: info.clone(),
-                server: tcx.server,
-                watching: watching.is_watching(owner),
-                own,
-                watching_others: watching.list().iter().any(|u| *u != owner),
-                blocked: if own { None } else { can_watch(info, &decode).err() },
-                width: stream_w,
-                mini: false,
-                call: false,
-            };
-            match self.stream_tiles.get(&owner) {
-                Some(tile) => tile.update(cx, |t, cx| t.set(data, cx)),
-                None => {
-                    let tile = cx.new(|cx| StreamTile::new(data, cx));
-                    self.stream_tiles.insert(owner, tile);
-                }
-            }
-        }
         // While a stream is focused the stage is not drawn: its tiles go (a watched tile would
         // otherwise keep a viewer, i.e. a decoder, for a picture nobody sees).
         let focused = watching.focused.filter(|u| streamers.contains(u));
+        let visible_streams: Vec<Uid> = streams.iter().take(stage.stream_slots).map(|s| s.owner_uid).collect();
         if focused.is_some() {
             self.stream_tiles.clear();
         } else {
-            self.stream_tiles.retain(|uid, _| streamers.contains(uid));
+            for info in streams.iter().take(stage.stream_slots) {
+                let owner = info.owner_uid;
+                let own = owner == me;
+                let data = StreamData {
+                    info: info.clone(),
+                    server: tcx.server,
+                    watching: watching.is_watching(owner),
+                    own,
+                    watching_others: watching.list().iter().any(|u| *u != owner),
+                    blocked: if own { None } else { can_watch(info, &decode).err() },
+                    width: tile_w,
+                    call: false,
+                };
+                match self.stream_tiles.get(&owner) {
+                    Some(tile) => tile.update(cx, |t, cx| t.set(data, cx)),
+                    None => {
+                        let tile = cx.new(|cx| StreamTile::new(data, cx));
+                        self.stream_tiles.insert(owner, tile);
+                    }
+                }
+            }
+            self.stream_tiles.retain(|uid, _| visible_streams.contains(uid));
         }
         // The focused view lives while any stream is watched (its volume and stats toggle are
         // kept across focus changes, as the renderer kept the hidden panel mounted).
@@ -269,15 +259,15 @@ impl VoicePane {
         } else if self.focus.is_none() {
             self.focus = Some(cx.new(FocusView::new));
         }
-        let dock_can_stream = can_stream;
-        self.dock.update(cx, |d, cx| d.set_can_stream(dock_can_stream, cx));
+        self.dock.update(cx, |d, cx| {
+            d.set_can_stream(can_stream, cx);
+            d.set_focused(focused, cx);
+        });
 
         let shown = Shown {
             stage,
             people: placed.shown,
-            streams: streams.iter().map(|s| s.owner_uid).collect(),
-            stream_w,
-            stream_cols,
+            streams: visible_streams,
             channel_name,
             focused,
             fullscreen: watching.fullscreen && focused.is_some(),
@@ -285,7 +275,7 @@ impl VoicePane {
             can_invite,
             server_name,
             alone,
-            e2ee: e2ee.map(|e| (e.phase, e.epoch, e.members, e.unverified)),
+            e2ee,
             connected: connected.is_some(),
         };
         let server = Model::global(cx).live.voice.session.read(cx).server;
@@ -476,7 +466,7 @@ impl VoicePane {
 
     /// The stage body for the current mode.
     fn stage(&self, s: &Shown, cx: &mut Context<Self>) -> AnyElement {
-        let (w, h) = self.size;
+        let (_, h) = self.size;
         match s.stage.mode {
             Mode::Unmeasured => div().into_any_element(),
             Mode::Alone { tile_w } => self.alone(s, tile_w, h, cx).into_any_element(),
@@ -485,48 +475,32 @@ impl VoicePane {
                 .min_h(px(h))
                 .items_center()
                 .justify_center()
-                .child(self.people_rows(s, cx))
+                .child(self.grid_rows(s, cx))
                 .into_any_element(),
-            Mode::Streams { .. } => {
-                let tiles: Vec<AnyElement> = s
-                    .streams
-                    .iter()
-                    .filter_map(|uid| self.stream_tiles.get(uid))
-                    .map(|t| {
-                        let height = layout::tile_height(s.stream_w);
-                        t.clone().cached(StyleRefinement::default().w(px(s.stream_w)).h(px(height))).into_any_element()
-                    })
-                    .collect();
-                let _ = w;
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_h(px(h))
-                    .items_center()
-                    .justify_center()
-                    .gap_4()
-                    .child(rows(tiles, s.stream_cols))
-                    .child(self.people_rows(s, cx))
-                    .into_any_element()
-            }
         }
     }
 
-    /// The people tiles (and "+N more") in rows of the layout's column count, each row centred
-    /// (`flex-wrap justify-center gap-3` under a `maxWidth` of that many tiles).
-    fn people_rows(&self, s: &Shown, _cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let w = s.stage.people_w;
+    /// Streams first, then participants (and "+N more"), all equal-sized in rows of the layout's
+    /// column count, each row centred (`gap-3` both ways).
+    fn grid_rows(&self, s: &Shown, _cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let w = s.stage.tile_w;
         let height = layout::tile_height(w);
         let mut tiles: Vec<AnyElement> = s
-            .people
+            .streams
             .iter()
-            .filter_map(|uid| self.people.tiles.get(uid))
+            .filter_map(|uid| self.stream_tiles.get(uid))
             .map(|t| t.clone().cached(StyleRefinement::default().w(px(w)).h(px(height))).into_any_element())
             .collect();
+        tiles.extend(
+            s.people
+                .iter()
+                .filter_map(|uid| self.people.tiles.get(uid))
+                .map(|t| t.clone().cached(StyleRefinement::default().w(px(w)).h(px(height))).into_any_element()),
+        );
         if let Some(overflow) = &self.people.overflow {
             tiles.push(overflow.clone().cached(StyleRefinement::default().w(px(w)).h(px(height))).into_any_element());
         }
-        rows(tiles, s.stage.people_cols)
+        rows(tiles, s.stage.cols)
     }
 
     /// `AloneStage`: our tile, large, then "It's just you in …" and the invite / share buttons.
@@ -620,19 +594,28 @@ pub fn rows(tiles: Vec<AnyElement>, cols: usize) -> impl IntoElement {
     div().flex().flex_col().items_center().gap(px(TILE_GAP)).children(rows)
 }
 
-/// `VoiceEncryptionBadge`: the connected channel's MLS state.
+/// `VoiceEncryptionBadge`: the connected channel's MLS state and spoken Voice Privacy Code.
 /// The header's MLS badge (`VoiceE2eeBadge`): its label and title for the group's phase.
-fn badge_words(e2ee: &Option<(VoiceE2eePhase, u64, u32, Vec<Uid>)>, name: impl Fn(Uid) -> String) -> (&'static str, SharedString) {
-    match e2ee.as_ref().map(|e| e.0).unwrap_or(VoiceE2eePhase::Joining) {
+fn badge_words(e2ee: &Option<VoiceE2ee>, name: impl Fn(Uid) -> String) -> (&'static str, SharedString) {
+    match e2ee.as_ref().map(|e| e.phase).unwrap_or(VoiceE2eePhase::Joining) {
         VoiceE2eePhase::Ready => {
-            let (epoch, members) = e2ee.as_ref().map(|e| (e.1, e.2)).unwrap_or((0, 0));
-            (
-                "Encrypted",
-                format!("End-to-end encrypted (MLS epoch {epoch}, {} members)", decibell_model::regional::Regional::get().group(members as u64)).into(),
-            )
+            let (epoch, members, code) = e2ee
+                .as_ref()
+                .map(|e| (e.epoch, e.members, e.privacy_code.as_ref()))
+                .unwrap_or((0, 0, ""));
+            let grouped = decibell_model::regional::Regional::get().group(members as u64);
+            let title = if code.is_empty() {
+                format!("End-to-end encrypted (MLS epoch {epoch}, {grouped} members)")
+            } else {
+                format!("End-to-end encrypted (MLS epoch {epoch}, {grouped} members) · Privacy code: {code} — click to copy")
+            };
+            ("Encrypted", title.into())
         }
         VoiceE2eePhase::Quarantine => {
-            let names: Vec<String> = e2ee.as_ref().map(|e| e.3.iter().map(|uid| name(*uid)).collect()).unwrap_or_default();
+            let names: Vec<String> = e2ee
+                .as_ref()
+                .map(|e| e.unverified.iter().map(|uid| name(*uid)).collect())
+                .unwrap_or_default();
             ("Unverified member", format!("Not sending: {} could not be verified", names.join(", ")).into())
         }
         VoiceE2eePhase::Failed => ("Encryption failed", "Leave and rejoin the channel".into()),
@@ -640,18 +623,23 @@ fn badge_words(e2ee: &Option<(VoiceE2eePhase, u64, u32, Vec<Uid>)>, name: impl F
     }
 }
 
-fn encryption_badge(e2ee: &Option<(VoiceE2eePhase, u64, u32, Vec<Uid>)>, cx: &mut Context<VoicePane>) -> impl IntoElement + use<> {
+fn encryption_badge(e2ee: &Option<VoiceE2ee>, cx: &mut Context<VoicePane>) -> impl IntoElement + use<> {
     let model = Model::global(cx).clone();
     let (label, title) = badge_words(e2ee, |uid| model.name_of(uid, &"Unknown user".into(), cx).to_string());
     decibell_shell::probes::text("voice-e2ee", &SharedString::from(label));
     let theme = cx.theme();
-    let tone = match e2ee.as_ref().map(|e| e.0).unwrap_or(VoiceE2eePhase::Joining) {
+    let phase = e2ee.as_ref().map(|e| e.phase).unwrap_or(VoiceE2eePhase::Joining);
+    let tone = match phase {
         VoiceE2eePhase::Ready => theme.color_success,
         VoiceE2eePhase::Quarantine => theme.color_warning,
         VoiceE2eePhase::Failed => theme.color_error,
         _ => theme.color_text_muted,
     };
-    let (bg, fg) = (tone.opacity(0.15), tone);
+    let (bg, hover_bg, fg) = (tone.opacity(0.15), tone.opacity(0.24), tone);
+    let copy_code = (phase == VoiceE2eePhase::Ready)
+        .then(|| e2ee.as_ref().map(|e| e.privacy_code.clone()))
+        .flatten()
+        .filter(|c| !c.is_empty());
     div()
         .id("voice-e2ee")
         .flex()
@@ -662,6 +650,16 @@ fn encryption_badge(e2ee: &Option<(VoiceE2eePhase, u64, u32, Vec<Uid>)>, cx: &mu
         .rounded(theme.radius_sm)
         .bg(bg)
         .px_2()
+        .when_some(copy_code, |this, code| {
+            this.cursor_pointer()
+                .hover(move |st| st.bg(hover_bg))
+                .on_click(move |_: &ClickEvent, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
+                    let toasts = Model::global(cx).toasts.clone();
+                    let detail = SharedString::from(format!("Compare {code} with everyone in the channel."));
+                    toasts.update(cx, |t, cx| t.success("Voice privacy code copied", Some(detail), cx));
+                })
+        })
         .tooltip(title_tooltip(title))
         .child(Icon::new(IconName::ChatLock).size(px(11.)).color(fg))
         .child(Label::new(label).font(FontRole::Meta).size(theme.scaled.text_micro).weight(500.).color(fg).nowrap())
@@ -674,15 +672,27 @@ mod badge_tests {
     #[test]
     fn the_mls_badge_reads_the_groups_phase() {
         let name = |uid: Uid| format!("u{uid}");
-        let state = |phase| Some((phase, 7u64, 3u32, vec![42 as Uid, 43]));
+        let state = |phase, code: &'static str| {
+            Some(VoiceE2ee {
+                phase,
+                epoch: 7,
+                members: 3,
+                unverified: vec![42 as Uid, 43],
+                privacy_code: code.into(),
+            })
+        };
         assert_eq!(badge_words(&None, name).0, "Securing…");
-        assert_eq!(badge_words(&state(VoiceE2eePhase::Joining), name).0, "Securing…");
-        assert_eq!(badge_words(&state(VoiceE2eePhase::Resyncing), name).0, "Securing…");
-        let (label, title) = badge_words(&state(VoiceE2eePhase::Ready), name);
+        assert_eq!(badge_words(&state(VoiceE2eePhase::Joining, ""), name).0, "Securing…");
+        assert_eq!(badge_words(&state(VoiceE2eePhase::Resyncing, ""), name).0, "Securing…");
+        let (label, title) = badge_words(&state(VoiceE2eePhase::Ready, "04821 91034 55280 77319"), name);
         assert_eq!(label, "Encrypted");
-        assert!(title.starts_with("End-to-end encrypted (MLS epoch 7, 3 members"), "{title}");
-        let (label, title) = badge_words(&state(VoiceE2eePhase::Quarantine), name);
+        assert!(title.starts_with("End-to-end encrypted (MLS epoch 7, 3 members)"), "{title}");
+        assert!(title.contains("Privacy code: 04821 91034 55280 77319"), "{title}");
+        let (label_plain, title_plain) = badge_words(&state(VoiceE2eePhase::Ready, ""), name);
+        assert_eq!(label_plain, "Encrypted");
+        assert!(!title_plain.contains("Privacy code"), "{title_plain}");
+        let (label, title) = badge_words(&state(VoiceE2eePhase::Quarantine, ""), name);
         assert_eq!((label, title.as_ref()), ("Unverified member", "Not sending: u42, u43 could not be verified"));
-        assert_eq!(badge_words(&state(VoiceE2eePhase::Failed), name), ("Encryption failed", "Leave and rejoin the channel".into()));
+        assert_eq!(badge_words(&state(VoiceE2eePhase::Failed, ""), name), ("Encryption failed", "Leave and rejoin the channel".into()));
     }
 }

@@ -1894,6 +1894,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "cpal",
+ "dfn3_rs",
  "ed25519-dalek",
  "ffmpeg-next",
  "futures-util",
@@ -2400,6 +2401,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.117",
+]
+
+[[package]]
+name = "dfn3_rs"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ccc5b8ba365194ed3cc4d74bc13946fb964f930808fccd692df99e48c4b1172"
+dependencies = [
+ "realfft",
 ]
 
 [[package]]

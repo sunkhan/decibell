@@ -4,7 +4,7 @@
 
 use decibell_common::{BoundsCell, Watch};
 use decibell_model::live::voice::go_live::StreamSettings;
-use decibell_model::{Model, actions};
+use decibell_model::{Model, Uid, actions};
 use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, title_tooltip};
 use gpui::{App, ClickEvent, Context, Hsla, IntoElement, MouseButton, Render, SharedString, Window, div, prelude::*, px};
 
@@ -96,9 +96,14 @@ pub fn stream_audio_button(id: &'static str, over_video: bool, bounds: &BoundsCe
 pub struct Dock {
     /// STREAM in the connected channel (permissions v2: resolved per channel by the server).
     can_stream: bool,
+    /// Focused stream covering the voice stage, if any (adds "Stop watching").
+    focused: Option<Uid>,
     /// "Share sound" at the last settings change.
     share_audio: bool,
+    /// Spatial audio enabled at the last settings change.
+    spatial_audio: bool,
     audio_bounds: BoundsCell,
+    spatial_bounds: BoundsCell,
     _watch: Watch,
 }
 
@@ -109,18 +114,42 @@ impl Dock {
         watch
             .store(&model.live.voice.session, cx)
             .store(&model.live.voice.own_stream, cx)
-            // The stream-audio button follows "share sound" (and the dock's size with it).
+            // The stream-audio button follows "share sound" (and the dock's size with it);
+            // the spatial button highlights when spatial audio is enabled.
             .store_if(&model.settings, cx, |this: &mut Self, s, _| {
-                let share = StreamSettings::of(s.get()).share_audio;
-                std::mem::replace(&mut this.share_audio, share) != share
+                let cfg = s.get();
+                let share = StreamSettings::of(cfg).share_audio;
+                let spatial = cfg.spatial_audio_enabled;
+                let changed = (this.share_audio, this.spatial_audio) != (share, spatial);
+                this.share_audio = share;
+                this.spatial_audio = spatial;
+                changed
             });
-        let share_audio = StreamSettings::of(model.settings.read(cx).get()).share_audio;
-        Self { can_stream, share_audio, audio_bounds: BoundsCell::new(), _watch: watch }
+        let (share_audio, spatial_audio) = {
+            let cfg = model.settings.read(cx).get();
+            (StreamSettings::of(cfg).share_audio, cfg.spatial_audio_enabled)
+        };
+        Self {
+            can_stream,
+            focused: None,
+            share_audio,
+            spatial_audio,
+            audio_bounds: BoundsCell::new(),
+            spatial_bounds: BoundsCell::new(),
+            _watch: watch,
+        }
     }
 
     pub fn set_can_stream(&mut self, can: bool, cx: &mut Context<Self>) {
         if self.can_stream != can {
             self.can_stream = can;
+            cx.notify();
+        }
+    }
+
+    pub fn set_focused(&mut self, focused: Option<Uid>, cx: &mut Context<Self>) {
+        if self.focused != focused {
+            self.focused = focused;
             cx.notify();
         }
     }
@@ -137,10 +166,18 @@ impl Dock {
         const LEAVE: f32 = 56.;
         let model = Model::global(cx);
         let streaming = model.live.voice.own_stream.read(cx).is_live();
-        let mut items: Vec<f32> = vec![BUTTON, BUTTON];
-        if self.can_stream || streaming {
-            items.extend([DIVIDER, BUTTON]);
-            if streaming_audio_button_shown(cx) {
+        let show_share = self.can_stream || streaming;
+        let show_stop_watching = self.focused.is_some();
+        let mut items: Vec<f32> = vec![BUTTON, BUTTON, BUTTON];
+        if show_share || show_stop_watching {
+            items.push(DIVIDER);
+            if show_share {
+                items.push(BUTTON);
+                if streaming_audio_button_shown(cx) {
+                    items.push(BUTTON);
+                }
+            }
+            if show_stop_watching {
                 items.push(BUTTON);
             }
         }
@@ -167,6 +204,8 @@ impl Render for Dock {
             (s.muted, s.deafened)
         };
         let streaming = model.live.voice.own_stream.read(cx).is_live();
+        let show_share = self.can_stream || streaming;
+        let focused = self.focused;
         let audio = stream_audio_button("dock-stream-audio", false, &self.audio_bounds, cx);
         let theme = cx.theme();
         div()
@@ -201,24 +240,53 @@ impl Render for Dock {
                 cx,
                 |_, _, cx| actions::voice::toggle_deafen(cx),
             ))
-            .when(self.can_stream || streaming, |this| {
+            .child({
+                let spatial_bounds = self.spatial_bounds.clone();
+                dock_button(
+                    "dock-spatial",
+                    "Spatial Audio",
+                    IconName::StageSpatial,
+                    if self.spatial_audio { Tone::On } else { Tone::Soft },
+                    false,
+                    cx,
+                    move |_, _, cx| {
+                        let ui = VoiceUi::global(cx);
+                        ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::SpatialAudio(spatial_bounds.get()), cx));
+                    },
+                )
+                .child(self.spatial_bounds.probe())
+            })
+            .when(show_share || focused.is_some(), |this| {
                 this.child(dock_divider(false, cx))
-                    .child(dock_button(
-                        "dock-share",
-                        if streaming { "Stop sharing" } else { "Share your screen" },
-                        if streaming { IconName::StageStopShare } else { IconName::StageScreen },
-                        if streaming { Tone::On } else { Tone::Soft },
-                        false,
-                        cx,
-                        move |_, _, cx| {
-                            if streaming {
-                                actions::voice::stop_stream(cx);
-                            } else {
-                                crate::state::open_go_live(cx);
-                            }
-                        },
-                    ))
-                    .children(audio)
+                    .when(show_share, |this| {
+                        this.child(dock_button(
+                            "dock-share",
+                            if streaming { "Stop sharing" } else { "Share your screen" },
+                            if streaming { IconName::StageStopShare } else { IconName::StageScreen },
+                            if streaming { Tone::On } else { Tone::Soft },
+                            false,
+                            cx,
+                            move |_, _, cx| {
+                                if streaming {
+                                    actions::voice::stop_stream(cx);
+                                } else {
+                                    crate::state::open_go_live(cx);
+                                }
+                            },
+                        ))
+                        .children(audio)
+                    })
+                    .when_some(focused, |this, uid| {
+                        this.child(dock_button(
+                            "dock-stop-watching",
+                            "Stop watching",
+                            IconName::StageEyeOff,
+                            Tone::Danger,
+                            false,
+                            cx,
+                            move |_, _, cx| crate::focus::stop_watching(uid, cx),
+                        ))
+                    })
             })
             .child(dock_divider(false, cx))
             .child(

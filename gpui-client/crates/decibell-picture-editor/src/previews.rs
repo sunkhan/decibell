@@ -259,7 +259,7 @@ pub(crate) fn avatar_previews(state: &CropState, uid: i64, name: &SharedString, 
 /// rests at full strength here (the server bar's breathes; a still preview needs no frames).
 pub(crate) fn server_previews(state: &CropState, name: &SharedString, members: &Option<SharedString>, cx: &App) -> AnyElement {
     let theme = cx.theme();
-    let chrome = &theme.chrome;
+    let chrome = theme;
     let tile = |active: bool| {
         let radius = theme.radius_md;
         div()

@@ -95,7 +95,7 @@ pub fn window_frame(content: impl IntoElement, window: &mut Window, cx: &App) ->
                 .bg(theme.color_bg_primary)
                 .rounded_t(radius)
                 .when(!tiling.is_tiled(), |window| {
-                    window.shadow(window_shadow(theme.chrome.color_border))
+                    window.shadow(window_shadow(theme.color_border))
                 })
                 .child(content),
         )

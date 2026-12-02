@@ -38,13 +38,37 @@ impl std::fmt::Display for MicTestError {
     }
 }
 
-/// The voice processing the test meters through (Settings → Audio's own switches).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// The voice processing the test meters (and optionally loops back) through.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Processing {
     pub echo_cancellation: bool,
     /// 0 = off … 4 (`noise_suppression_level`).
     pub noise_suppression_level: u8,
     pub auto_gain: bool,
+    pub input_gain: f32,
+    pub output_volume: f32,
+    pub loopback: bool,
+    pub output_device: Option<String>,
+    pub threshold_db: Option<f32>,
+    pub auto_sensitivity: bool,
+    pub studio_mode: bool,
+}
+
+impl Default for Processing {
+    fn default() -> Self {
+        Self {
+            echo_cancellation: false,
+            noise_suppression_level: 0,
+            auto_gain: false,
+            input_gain: 1.0,
+            output_volume: 1.0,
+            loopback: false,
+            output_device: None,
+            threshold_db: None,
+            auto_sensitivity: false,
+            studio_mode: false,
+        }
+    }
 }
 
 /// Opens the mic for the Audio tab's meter while no voice session does.
@@ -54,6 +78,14 @@ pub trait MicTest: 'static {
     fn start(&self, device: Option<&str>, processing: Processing, level: LevelSink) -> Result<(), MicTestError>;
     /// Close the device. Idempotent.
     fn stop(&self);
+    /// Whether the running mic test's transmit gate (manual or auto sensitivity) is open.
+    fn gate_open(&self) -> bool {
+        false
+    }
+    /// Whether the running mic test recently detected microphone clipping at 0 dBFS.
+    fn clipping(&self) -> bool {
+        false
+    }
 }
 
 /// No mic test (no core: a screen drawn from fixtures, a self-test without a test input). The
@@ -79,6 +111,13 @@ impl MicTest for CoreMicTest {
             echo_cancellation: processing.echo_cancellation,
             noise_suppression_level: processing.noise_suppression_level,
             auto_gain: processing.auto_gain,
+            input_gain: processing.input_gain,
+            output_volume: processing.output_volume,
+            loopback: processing.loopback,
+            output_device: processing.output_device,
+            threshold_db: processing.threshold_db,
+            auto_sensitivity: processing.auto_sensitivity,
+            studio_mode: processing.studio_mode,
         };
         // Refused while a voice session or call holds the microphone. A device that can't be
         // opened is not an error here: it opens on the test's thread and is only logged.
@@ -87,6 +126,14 @@ impl MicTest for CoreMicTest {
 
     fn stop(&self) {
         decibell_core::api::audio::stop_mic_test();
+    }
+
+    fn gate_open(&self) -> bool {
+        decibell_core::api::audio::mic_test_gate_open()
+    }
+
+    fn clipping(&self) -> bool {
+        decibell_core::api::audio::mic_test_clipping()
     }
 }
 

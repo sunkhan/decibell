@@ -72,7 +72,7 @@ pub use spinner::Spinner;
 pub use toggles::{Checkbox, Segment, SegmentedControl, Switch};
 pub use icon::{Icon, IconName};
 pub use text::Label;
-pub use theme::{ActiveTheme, ChromeScope, FontRole, Theme, Tokens, box_shadows, chrome_scope, hsla};
+pub use theme::{ActiveTheme, FontRole, Theme, Tokens, box_shadows, hsla};
 pub use runs::{Runs, run_style};
 pub use titlebar::{CloseHandler, TITLEBAR_HEIGHT, TitleBar, request_window_close};
 pub use window_frame::{

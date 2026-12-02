@@ -111,7 +111,7 @@ impl Render for MainView {
         let sidebar_width = Model::global(cx).layout.read(cx).prefs().sidebar_width as f32;
         let panel_height = self.panel.read(cx).0;
         let ink = crate::ink::base(cx);
-        let chrome = crate::ink::chrome(cx);
+        let chrome = crate::ink::base(cx);
         // Inside the workspace's 1 px border: corners that paint must be rounded themselves
         // (GPUI clips to the rectangle, not the rounded border).
         let inner = ink.radius_lg - px(1.);

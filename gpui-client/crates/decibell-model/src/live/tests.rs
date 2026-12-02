@@ -503,6 +503,7 @@ fn mls_quarantine_and_failure_are_toasted_once(cx: &mut TestAppContext) {
             epoch: 3,
             members: 2,
             unverified: unverified.iter().map(|u| u.to_string()).collect(),
+            privacy_code: if state == "ready" { "04821 91034 55280 77319".into() } else { String::new() },
         })
     };
     deliver(&model, cx, [state("lounge", "ready", &[]), state("squad", "failed", &[])]);
@@ -854,6 +855,104 @@ fn hotkey_actions_route(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(fake.sent.borrow().last().unwrap(), &("REJECT", "c1".into(), 9));
     assert_eq!(status(&model, cx), CallStatus::Idle);
+}
+
+#[gpui::test]
+fn ptt_and_ptm_play_cues_when_active_unmuted_and_enabled(cx: &mut TestAppContext) {
+    let model = signed_in(cx);
+    let cues = cues(&model, cx);
+    let hk = |action, pressed| CoreEvent::HotkeyAction(HotkeyActionPayload { action, pressed });
+
+    // Enter a voice channel in PTT mode with sounds enabled (default).
+    cx.update(|cx| {
+        crate::actions::voice::enter_channel(&model, key("lounge"), false, false, cx);
+        model.settings.update(cx, |s, cx| {
+            s.change(
+                |cfg| {
+                    cfg.input_mode = Some("push_to_talk".into());
+                    cfg.ptt_sounds_enabled = true;
+                },
+                cx,
+            );
+        });
+    });
+    cues.borrow_mut().clear();
+
+    // PTT press -> activate, release -> deactivate.
+    deliver(&model, cx, [hk(Action::PushToTalk, true), hk(Action::PushToTalk, false)]);
+    assert_eq!(*cues.borrow(), vec![Cue::Play(Sound::PttActivate), Cue::Play(Sound::PttDeactivate)]);
+    cues.borrow_mut().clear();
+
+    // PTM press -> deactivate (mic muted while held), release -> activate.
+    deliver(&model, cx, [hk(Action::PushToMute, true), hk(Action::PushToMute, false)]);
+    assert_eq!(*cues.borrow(), vec![Cue::Play(Sound::PttDeactivate), Cue::Play(Sound::PttActivate)]);
+    cues.borrow_mut().clear();
+
+    // Disabling ptt_sounds_enabled silences both PTT and PTM cues.
+    cx.update(|cx| {
+        model.settings.update(cx, |s, cx| {
+            s.change(|cfg| cfg.ptt_sounds_enabled = false, cx);
+        });
+    });
+    deliver(
+        &model,
+        cx,
+        [hk(Action::PushToTalk, true), hk(Action::PushToTalk, false), hk(Action::PushToMute, true)],
+    );
+    assert!(cues.borrow().is_empty());
+
+    // Re-enable sounds, then mute locally: PTT/PTM cues stay silent while muted.
+    cx.update(|cx| {
+        model.settings.update(cx, |s, cx| {
+            s.change(|cfg| cfg.ptt_sounds_enabled = true, cx);
+        });
+    });
+    deliver(
+        &model,
+        cx,
+        [
+            CoreEvent::VoiceStateChanged(VoiceStateChangedPayload { is_muted: true, is_deafened: false }),
+            hk(Action::PushToTalk, true),
+            hk(Action::PushToMute, true),
+        ],
+    );
+    assert!(cues.borrow().is_empty());
+}
+
+#[gpui::test]
+fn muted_speaking_and_clipping_update_live_voice_state(cx: &mut TestAppContext) {
+    let model = signed_in(cx);
+    // Ignored outside an active voice session.
+    deliver(
+        &model,
+        cx,
+        [
+            CoreEvent::VoiceStateChanged(VoiceStateChangedPayload { is_muted: true, is_deafened: false }),
+            CoreEvent::VoiceMutedSpeaking(VoiceMutedSpeakingPayload { speaking: true }),
+        ],
+    );
+    assert!(!model.live.voice.session.read_with(cx, |s, _| s.muted_speaking));
+
+    // Active inside a voice channel while muted (not deafened).
+    cx.update(|cx| crate::actions::voice::enter_channel(&model, key("lounge"), true, false, cx));
+    deliver(&model, cx, [CoreEvent::VoiceMutedSpeaking(VoiceMutedSpeakingPayload { speaking: true })]);
+    assert!(model.live.voice.session.read_with(cx, |s, _| s.muted_speaking));
+
+    // Unmuting immediately clears muted_speaking without waiting for another event.
+    deliver(&model, cx, [CoreEvent::VoiceStateChanged(VoiceStateChangedPayload { is_muted: false, is_deafened: false })]);
+    assert!(!model.live.voice.session.read_with(cx, |s, _| s.muted_speaking));
+
+    // Clipping flag propagates with input level and clears when clipping ends.
+    deliver(&model, cx, [CoreEvent::VoiceInputLevel(VoiceInputLevelPayload { db: -1.5, clipping: true })]);
+    model.live.voice.input_level.read_with(cx, |l, _| {
+        assert_eq!(l.db, -1.5);
+        assert!(l.clipping);
+    });
+    deliver(&model, cx, [CoreEvent::VoiceInputLevel(VoiceInputLevelPayload { db: -42.0, clipping: false })]);
+    model.live.voice.input_level.read_with(cx, |l, _| {
+        assert_eq!(l.db, -42.0);
+        assert!(!l.clipping);
+    });
 }
 
 #[gpui::test]

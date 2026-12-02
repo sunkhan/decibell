@@ -102,6 +102,8 @@ pub enum PanelAction {
     GoLive,
     /// The stream-audio button beside Stop.
     StreamAudio,
+    /// The spatial audio button on the voice session row.
+    SpatialAudio,
     /// A right click on mute: the input devices.
     InputDevices,
     /// A right click on deafen: the output devices.

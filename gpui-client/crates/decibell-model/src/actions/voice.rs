@@ -417,6 +417,39 @@ pub fn apply_voice_prefs(model: &Model, cx: &mut App) {
         cx,
     );
     fire("set_agc_enabled", api::voice::set_agc_enabled(api::voice::SetAgcEnabledArgs { enabled: s.agc_enabled }), cx);
+    fire(
+        "set_auto_sensitivity",
+        api::voice::set_auto_sensitivity(api::voice::SetAutoSensitivityArgs { enabled: s.auto_sensitivity }),
+        cx,
+    );
+    fire(
+        "set_studio_mode",
+        api::voice::set_studio_mode(api::voice::SetStudioModeArgs { enabled: s.studio_mode }),
+        cx,
+    );
+    fire(
+        "set_spatial_audio_enabled",
+        api::voice::set_spatial_audio_enabled(api::voice::SetSpatialAudioEnabledArgs { enabled: s.spatial_audio_enabled }),
+        cx,
+    );
+    fire(
+        "set_input_volume",
+        api::voice::set_input_volume(api::voice::SetInputVolumeArgs { gain: s.input_volume.clamp(0.0, 2.0) }),
+        cx,
+    );
+    fire(
+        "set_output_volume",
+        api::voice::set_output_volume(api::voice::SetOutputVolumeArgs { gain: s.output_volume.clamp(0.0, 2.0) }),
+        cx,
+    );
+    fire(
+        "set_stream_ducking",
+        api::voice::set_stream_ducking(api::voice::SetStreamDuckingArgs {
+            enabled: s.stream_ducking_enabled,
+            amount: s.stream_ducking_amount.min(100),
+        }),
+        cx,
+    );
 }
 
 // ── Mic, headphones, leaving ────────────────────────────────────────────────
@@ -542,16 +575,111 @@ pub fn push_user_gain(model: &Model, uid: Uid, cx: &mut App) {
     fire("set_user_volume", api::voice::set_user_volume(api::voice::SetUserVolumeArgs { uid, gain: g }), cx);
 }
 
-/// Replay saved volume / local mute for every listed user that has one (a roster change,
-/// a call connecting): someone muted earlier stays muted.
+/// Replay saved volume / local mute and spatial audio positions for every listed user
+/// (a roster change, a call connecting): someone muted or positioned earlier stays that way.
 pub fn apply_saved_gains(model: &Model, uids: impl IntoIterator<Item = Uid>, cx: &mut App) {
+    let all: Vec<Uid> = uids.into_iter().collect();
     let saved: Vec<Uid> = {
         let s = model.settings.read(cx).get();
-        uids.into_iter().filter(|u| gain::has_saved_gain(s, *u)).collect()
+        all.iter().copied().filter(|u| gain::has_saved_gain(s, *u)).collect()
     };
     for uid in saved {
         push_user_gain(model, uid, cx);
     }
+    apply_spatial_positions(model, &all, cx);
+}
+
+/// Resolve a peer's effective 2D spatial position `[x, y]` in the unit disc:
+/// their saved coordinate if present, otherwise an evenly spaced default on the
+/// front-to-side arc based on the ordered list of other participants.
+pub fn spatial_position_of(
+    settings: &decibell_core::config::AppSettings,
+    uid: Uid,
+    other_uids: &[Uid],
+) -> [f32; 2] {
+    if let Some(&pos) = settings.spatial_positions_by_uid.get(&uid.to_string()) {
+        return decibell_core::media::spatial::clamp_position(pos[0], pos[1]);
+    }
+    let idx = other_uids.iter().position(|&u| u == uid).unwrap_or(0);
+    decibell_core::media::spatial::default_position(idx, other_uids.len().max(1))
+}
+
+/// Push effective spatial positions (saved or default arc) for all remote peers
+/// in the current voice session to the core engine.
+pub fn apply_spatial_positions(model: &Model, uids: &[Uid], cx: &mut App) {
+    if !model.live.voice.session.read(cx).media_session_active() {
+        return;
+    }
+    let me = model.auth.read(cx).uid;
+    let mut others: Vec<Uid> = uids.iter().copied().filter(|&u| u > 0 && u != me).collect();
+    others.sort_unstable();
+    others.dedup();
+    let positions: Vec<(Uid, [f32; 2])> = {
+        let s = model.settings.read(cx).get();
+        others.iter().map(|&uid| (uid, spatial_position_of(s, uid, &others))).collect()
+    };
+    for (uid, [x, y]) in positions {
+        fire(
+            "set_user_spatial_position",
+            api::voice::set_user_spatial_position(api::voice::SetUserSpatialPositionArgs { uid, x, y }),
+            cx,
+        );
+    }
+}
+
+/// Toggle binaural 2D Spatial Audio (saved across restarts).
+pub fn set_spatial_audio_enabled(enabled: bool, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    change(&model, |s| s.spatial_audio_enabled = enabled, cx);
+    fire(
+        "set_spatial_audio_enabled",
+        api::voice::set_spatial_audio_enabled(api::voice::SetSpatialAudioEnabledArgs { enabled }),
+        cx,
+    );
+    if enabled {
+        let uids = current_session_peer_uids(&model, cx);
+        apply_spatial_positions(&model, &uids, cx);
+    }
+}
+
+/// Move a peer to `[x, y]` in the 2D spatial stage (clamped to unit disc,
+/// applied immediately to the audio engine, and saved per friend UID).
+pub fn set_user_spatial_position(uid: Uid, x: f32, y: f32, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    if uid <= 0 {
+        return;
+    }
+    let [x, y] = decibell_core::media::spatial::clamp_position(x, y);
+    change(&model, |s| {
+        s.spatial_positions_by_uid.insert(uid.to_string(), [x, y]);
+    }, cx);
+    if model.live.voice.session.read(cx).media_session_active() {
+        fire(
+            "set_user_spatial_position",
+            api::voice::set_user_spatial_position(api::voice::SetUserSpatialPositionArgs { uid, x, y }),
+            cx,
+        );
+    }
+}
+
+/// Reset one peer (or all given peers) back to their default arc positions.
+pub fn reset_spatial_positions(uids: &[Uid], cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    change(&model, |s| {
+        for &uid in uids {
+            s.spatial_positions_by_uid.remove(&uid.to_string());
+        }
+    }, cx);
+    let session_uids = current_session_peer_uids(&model, cx);
+    apply_spatial_positions(&model, &session_uids, cx);
+}
+
+fn current_session_peer_uids(model: &Model, cx: &App) -> Vec<Uid> {
+    let session = model.live.voice.session.read(cx);
+    if let Some(peer) = session.call_peer {
+        return vec![peer];
+    }
+    model.live.voice.participants.read(cx).list().iter().map(|p| p.uid).collect()
 }
 
 /// The user context menu's volume slider (dB, saved).
@@ -633,6 +761,64 @@ pub fn set_agc_enabled(enabled: bool, cx: &mut App) {
     let Some(model) = model(cx) else { return };
     change(&model, |s| s.agc_enabled = enabled, cx);
     fire("set_agc_enabled", api::voice::set_agc_enabled(api::voice::SetAgcEnabledArgs { enabled }), cx);
+}
+
+pub fn set_auto_sensitivity(enabled: bool, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    change(&model, |s| s.auto_sensitivity = enabled, cx);
+    fire("set_auto_sensitivity", api::voice::set_auto_sensitivity(api::voice::SetAutoSensitivityArgs { enabled }), cx);
+}
+
+pub fn set_studio_mode(enabled: bool, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    change(&model, |s| s.studio_mode = enabled, cx);
+    fire("set_studio_mode", api::voice::set_studio_mode(api::voice::SetStudioModeArgs { enabled }), cx);
+}
+
+pub fn set_ptt_sounds_enabled(enabled: bool, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    change(&model, |s| s.ptt_sounds_enabled = enabled, cx);
+}
+
+/// Software pre-DSP microphone gain (0.0..=2.0, saved in 1% steps).
+pub fn set_input_volume(gain: f64, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    let gain = (gain.clamp(0.0, 2.0) * 100.0).round() / 100.0;
+    change(&model, |s| s.input_volume = gain, cx);
+    fire("set_input_volume", api::voice::set_input_volume(api::voice::SetInputVolumeArgs { gain }), cx);
+}
+
+/// Master voice output volume (0.0..=2.0, saved in 1% steps).
+pub fn set_output_volume(gain: f64, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    let gain = (gain.clamp(0.0, 2.0) * 100.0).round() / 100.0;
+    change(&model, |s| s.output_volume = gain, cx);
+    fire("set_output_volume", api::voice::set_output_volume(api::voice::SetOutputVolumeArgs { gain }), cx);
+}
+
+/// Toggle global stream audio ducking when others speak in voice.
+pub fn set_stream_ducking_enabled(enabled: bool, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    change(&model, |s| s.stream_ducking_enabled = enabled, cx);
+    let amount = model.settings.read(cx).get().stream_ducking_amount.min(100);
+    fire(
+        "set_stream_ducking",
+        api::voice::set_stream_ducking(api::voice::SetStreamDuckingArgs { enabled, amount }),
+        cx,
+    );
+}
+
+/// Adjust global stream audio ducking damping percentage (0..=100).
+pub fn set_stream_ducking_amount(amount: u8, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    let amount = amount.min(100);
+    change(&model, |s| s.stream_ducking_amount = amount, cx);
+    let enabled = model.settings.read(cx).get().stream_ducking_enabled;
+    fire(
+        "set_stream_ducking",
+        api::voice::set_stream_ducking(api::voice::SetStreamDuckingArgs { enabled, amount }),
+        cx,
+    );
 }
 
 /// The threshold slider (dB, −60..0, half-dB steps). The core takes −96 for the floor

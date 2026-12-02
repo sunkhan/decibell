@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet};
 use decibell_core::events::{
     NativeStreamFailedPayload, StreamCodecChangedPayload, StreamGpuFallbackPayload, StreamPresenceUpdatedPayload,
     StreamThumbnail, VoiceConnectionStatsPayload, VoiceE2eeStatePayload, VoiceErrorPayload, VoiceForceNotifyPayload,
-    VoiceInputLevelPayload, VoicePingUpdatedPayload, VoicePresenceUpdatedPayload, VoiceStateChangedPayload,
+    VoiceInputLevelPayload, VoiceMutedSpeakingPayload, VoicePingUpdatedPayload, VoicePresenceUpdatedPayload,
+    VoiceStateChangedPayload,
     VoiceUserSpeakingPayload, VoiceUserStateChangedPayload,
 };
 use gpui::{App, SharedString};
@@ -80,8 +81,12 @@ pub fn voice_user_state_changed(model: &Model, p: &VoiceUserStateChangedPayload,
     }
 }
 
+pub fn voice_muted_speaking(model: &Model, p: &VoiceMutedSpeakingPayload, cx: &mut App) {
+    model.live.voice.session.update(cx, |s, cx| s.set_muted_speaking(p.speaking, cx));
+}
+
 pub fn voice_input_level(model: &Model, p: &VoiceInputLevelPayload, cx: &mut App) {
-    model.live.voice.input_level.update(cx, |l, cx| l.set(p.db, cx));
+    model.live.voice.input_level.update(cx, |l, cx| l.set_sample(p.db, p.clipping, cx));
 }
 
 /// `audio_devices_changed`: a capture or playback device appeared or went, or a default

@@ -1,7 +1,8 @@
-//! The focused stream (`StreamViewPanel.tsx`): the stream takes the stage, overlays fade in with
-//! the pointer and out 2.5 s after it rests, a filmstrip of the other streams and the people runs
-//! below; window fullscreen puts it over the whole window with its own dock. A click on the video
-//! goes back to the grid (Esc too); in fullscreen a double click or Esc leaves fullscreen.
+//! The focused stream (`StreamViewPanel.tsx`): the watched stream fills almost the whole voice
+//! view (only the bottom control dock remains); overlays fade in with the pointer and out 2.5 s
+//! after it rests; window fullscreen puts it over the whole window with its own dock. A click on
+//! the video goes back to the grid (Esc too); in fullscreen a double click or Esc leaves
+//! fullscreen.
 //!
 //! The overlays' hide timer exists only while they show; the stats overlay refreshes twice a
 //! second only while it is open (its numbers are on screen). The video itself costs one present
@@ -13,31 +14,25 @@
 //! when the pointer next moves, which is also what brings the overlays back.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
 use decibell_common::{NicknameWatch, UserAvatar, Watch, display_name, user_name};
 use decibell_core::api;
-use decibell_model::live::voice::codecs::can_watch;
-use decibell_model::live::voice::session::Participant;
-use decibell_model::live::voice::speaking::SpeakingChanged;
 use decibell_model::live::voice::streams::StreamInfo;
 use decibell_model::{Model, Uid, actions};
 use decibell_ui::motion::{self, Transition};
 use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, title_tooltip};
 use decibell_video::{Fit, StatsSampler, StreamRates, VideoHub, VideoView, Viewer};
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, IntoElement, MouseButton, Render,
-    SharedString, StyleRefinement, Subscription, Task, Window, canvas, div, prelude::*, px,
+    App, Context, IntoElement, MouseButton, Render, SharedString, Subscription, Task, Window,
+    ClickEvent, canvas, div, prelude::*, px,
 };
 
 use crate::dock::{Tone, dock_button, dock_divider};
-use crate::layout::{self, STRIP_GAP, STRIP_TILE_W};
-use crate::people::{People, PeopleHost, TileContext};
 use crate::scrim::{self, LiveSize, black, white};
 use crate::state::VoiceUi;
-use crate::tiles::{StreamData, StreamTile};
 use crate::video_events::{StreamStateChanged, StreamStates};
 use crate::volume::VolumeControl;
 
@@ -53,16 +48,15 @@ pub struct FocusView {
     fullscreen: bool,
     overlay: bool,
     hide_timer: Option<Task<()>>,
-    /// The stream-audio gain: the slider, and our own preview's mute (we'd hear ourselves).
-    gain: StreamGain,
-    prev_volume: u8,
     stats: bool,
     stats_timer: Option<Task<()>>,
     sampler: StatsSampler,
     rates: Option<StreamRates>,
-    filmstrip: Entity<Filmstrip>,
     /// The owner's nickname in the voice session's community (the label).
     nickname: NicknameWatch,
+    /// The available non-fullscreen stage area (inside padding), as last laid out.
+    stage_size: (f32, f32),
+    measured: Rc<Cell<(f32, f32)>>,
     /// Growing the video back out of the mini-player (returning to the voice view out of it).
     grow: Option<Grow>,
     _subs: Vec<Subscription>,
@@ -89,10 +83,19 @@ impl FocusView {
         let model = Model::global(cx).clone();
         let voice = model.live.voice.clone();
         let states = StreamStates::global(cx);
+        let ui = VoiceUi::global(cx);
+        let mut last_vol = ui.read(cx).stream_gain.volume;
         let subs = vec![
             cx.observe(&voice.watching, |this, _, cx| this.follow(cx)),
             cx.observe(&voice.streams, |this, _, cx| this.follow(cx)),
             cx.observe(&voice.session, |_, _, cx| cx.notify()),
+            cx.observe(&ui, move |_, ui, cx| {
+                let vol = ui.read(cx).stream_gain.volume;
+                if vol != last_vol {
+                    last_vol = vol;
+                    cx.notify();
+                }
+            }),
         ];
         let mut watch = Watch::new();
         watch
@@ -103,14 +106,13 @@ impl FocusView {
             fullscreen: false,
             overlay: false,
             hide_timer: None,
-            gain: StreamGain::new(),
-            prev_volume: 100,
             stats: false,
             stats_timer: None,
             sampler: StatsSampler::new(),
             rates: None,
-            filmstrip: cx.new(Filmstrip::new),
             nickname: NicknameWatch::default(),
+            stage_size: (0., 0.),
+            measured: Rc::new(Cell::new((0., 0.))),
             grow: None,
             _subs: subs,
             _watch: watch,
@@ -118,9 +120,9 @@ impl FocusView {
         // Dropped while our own preview has the gain at 0 (the watch list emptied: Stop watching,
         // Stop sharing, leaving): put the slider's value back, as the renderer's unmount cleanup
         // does, or every stream watched later is silent while its slider shows 100 %.
-        cx.on_release(|this, cx| {
-            if let Some(gain) = this.gain.release() {
-                set_stream_volume(gain, cx);
+        cx.on_release(|_, cx| {
+            if let Some(ui) = VoiceUi::try_global(cx) {
+                ui.update(cx, |u, cx| u.release_preview_mute(cx));
             }
         })
         .detach();
@@ -171,9 +173,7 @@ impl FocusView {
             // Our own preview: the (global) stream-audio gain is muted while it shows, restored
             // when it goes (switching to someone else's, or leaving).
             let own = focused == Some(me) && me > 0;
-            if let Some(gain) = self.gain.preview(own) {
-                set_stream_volume(gain, cx);
-            }
+            VoiceUi::global(cx).update(cx, |u, cx| u.set_preview_mute(own, cx));
             cx.notify();
         }
     }
@@ -232,21 +232,58 @@ impl FocusView {
     }
 
     fn set_volume(&mut self, volume: u8, cx: &mut Context<Self>) {
-        if let Some(gain) = self.gain.set(volume) {
-            set_stream_volume(gain, cx);
-            cx.notify();
-        }
+        VoiceUi::global(cx).update(cx, |u, cx| u.set_stream_volume(volume, cx));
     }
 
     fn toggle_volume_mute(&mut self, cx: &mut Context<Self>) {
-        if self.gain.volume > 0 {
-            self.prev_volume = self.gain.volume;
-            self.set_volume(0, cx);
-        } else {
-            let back = if self.prev_volume > 0 { self.prev_volume } else { 100 };
-            self.set_volume(back, cx);
+        VoiceUi::global(cx).update(cx, |u, cx| u.toggle_stream_mute(cx));
+    }
+
+    fn set_stage_size(&mut self, size: (f32, f32), cx: &mut Context<Self>) {
+        if self.stage_size != size {
+            self.stage_size = size;
+            cx.notify();
         }
     }
+}
+
+/// The footage's dimensions in pixels: the live decoded picture first (exact even after a
+/// mid-stream resize), falling back to the stream's announced resolution while the first frame is
+/// loading, and finally `16:9` if neither is known yet.
+fn stream_dimensions(picture: Option<(u32, u32)>, stats: (u32, u32), info: &StreamInfo) -> (u32, u32) {
+    if let Some((w, h)) = picture.filter(|&(w, h)| w > 0 && h > 0) {
+        return (w, h);
+    }
+    if stats.0 > 0 && stats.1 > 0 {
+        return stats;
+    }
+    if info.width > 0 && info.height > 0 {
+        return (info.width, info.height);
+    }
+    (16, 9)
+}
+
+/// The non-fullscreen focused card's outer size (px): aspect-matched to the stream's footage
+/// `picture` inside the available stage box `avail`, accounting for the card's `border` (1 px on
+/// each side) so the inner video area matches the footage aspect ratio with no letterbox or
+/// pillarbox bars.
+///
+/// Returns `None` before the stage has been measured.
+pub(crate) fn fit_card(avail: (f32, f32), picture: (u32, u32), border: f32) -> Option<(f32, f32)> {
+    let (avail_w, avail_h) = avail;
+    if avail_w <= 0. || avail_h <= 0. {
+        return None;
+    }
+    let (pw, ph) = match picture {
+        (w, h) if w > 0 && h > 0 => (w as f32, h as f32),
+        _ => (16., 9.),
+    };
+    let max_inner_w = (avail_w - 2. * border).max(1.);
+    let max_inner_h = (avail_h - 2. * border).max(1.);
+    let scale = (max_inner_w / pw).min(max_inner_h / ph);
+    let inner_w = (pw * scale).round().clamp(1., max_inner_w);
+    let inner_h = (ph * scale).round().clamp(1., max_inner_h);
+    Some(((inner_w + 2. * border).min(avail_w), (inner_h + 2. * border).min(avail_h)))
 }
 
 /// The pointer has rested over a stream for [`OVERLAY_HIDE`] and the overlays went: while the
@@ -463,9 +500,9 @@ impl Render for FocusView {
         let model = Model::global(cx).clone();
         let me = model.auth.read(cx).uid;
         let fullscreen = model.live.voice.watching.read(cx).fullscreen;
-        let (connected, in_call, muted, deafened) = {
+        let (connected, in_call, muted, deafened, muted_speaking) = {
             let s = model.live.voice.session.read(cx);
-            (s.connected(), s.call_peer.is_some(), s.muted, s.deafened)
+            (s.connected(), s.call_peer.is_some(), s.muted, s.deafened, s.muted_speaking)
         };
         let Some((uid, viewer)) = self.shown.clone() else { return div().size_full().into_any_element() };
         let Some(info) = model.live.voice.streams.read(cx).session(connected.as_ref(), in_call).into_iter().find(|s| s.owner_uid == uid)
@@ -480,6 +517,10 @@ impl Render for FocusView {
         decibell_shell::probes::text("focus-label", &label);
         let state = StreamStates::global(cx).read(cx).get(uid);
         let (has_picture, stalled) = (state.picture.is_some(), state.stalled);
+        let stats = viewer.stream().stats();
+        let picture_size = stream_dimensions(state.picture, (stats.width, stats.height), &info);
+        let fitted = (!fullscreen).then(|| fit_card(self.stage_size, picture_size, 1.)).flatten();
+        let video_fit = if !fullscreen && fitted.is_some() && has_picture { Fit::Cover } else { Fit::Contain };
         let encoder = own.then(|| model.live.voice.own_stream.read(cx).live().map(|l| l.encoder.clone())).flatten();
         let show_volume = !own && info.has_audio;
         // The overlays fade in 150 ms (`transition-opacity duration-150`): frames only while
@@ -491,8 +532,12 @@ impl Render for FocusView {
         // Where the video sits, for the mini-player's shrink (and the grow out of it).
         let ui = VoiceUi::try_global(cx);
         let grow_to = self.grow.as_ref().map(|g| g.to.clone());
+        let rect_ready = fullscreen || fitted.is_some();
         let record = canvas(
             move |bounds, window, cx| {
+                if !rect_ready {
+                    return;
+                }
                 if let Some(ui) = &ui {
                     ui.update(cx, |u, _| u.record_full_rect(bounds));
                 }
@@ -552,9 +597,11 @@ impl Render for FocusView {
             .id("focus-video")
             .relative()
             .flex()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
+            .map(|this| match fitted {
+                Some((w, h)) => this.flex_none().w(px(w)).h(px(h)),
+                None if fullscreen => this.flex_1().min_h_0().min_w_0(),
+                None => this.size_full(),
+            })
             .items_center()
             .justify_center()
             .overflow_hidden()
@@ -585,7 +632,7 @@ impl Render for FocusView {
             .children(decibell_shell::probes::probe("focus-video"))
             .child(record)
             .child(div().size_full().when(!growing, |this| {
-                this.child(VideoView::new(&viewer).fit(Fit::Contain).when(!fullscreen, |v| v.rounded(radius - px(1.))))
+                this.child(VideoView::new(&viewer).fit(video_fit).when(!fullscreen, |v| v.rounded(radius - px(1.))))
             }))
             .children(grow_layer)
             .when(!has_picture, |this| {
@@ -656,9 +703,10 @@ impl Render for FocusView {
             .when(!fullscreen && show_volume, |this| {
                 let me = cx.entity().downgrade();
                 let me2 = me.clone();
+                let volume = VoiceUi::try_global(cx).map_or(100, |ui| ui.read(cx).stream_gain.volume);
                 this.child(
                     div().absolute().left_3().bottom_3().opacity(t).when(t == 0., |this| this.invisible()).child(
-                        VolumeControl::new("focus-volume", self.gain.volume)
+                        VolumeControl::new("focus-volume", volume)
                             .probe("focus-volume")
                             .on_change(move |v, _, cx| {
                                 let _ = me.update(cx, |this, cx| this.set_volume(v, cx));
@@ -672,7 +720,7 @@ impl Render for FocusView {
             .when(fullscreen, |this| {
                 let me = cx.entity().downgrade();
                 let me2 = me.clone();
-                let volume = self.gain.volume;
+                let volume = VoiceUi::try_global(cx).map_or(100, |ui| ui.read(cx).stream_gain.volume);
                 this.child(
                     div()
                         .absolute()
@@ -695,15 +743,20 @@ impl Render for FocusView {
                                 .bg(black(0.7))
                                 .p_1p5()
                                 .shadow(theme.shadow_float.clone())
-                                .child(dock_button(
-                                    "fs-mute",
-                                    if muted { "Unmute" } else { "Mute" },
-                                    if muted { IconName::StageMicOff } else { IconName::StageMic },
-                                    if muted { Tone::Danger } else { Tone::Soft },
-                                    true,
-                                    cx,
-                                    |_, _, cx| actions::voice::toggle_mute(cx),
-                                ))
+                                .child(
+                                    dock_button(
+                                        "fs-mute",
+                                        if muted { "Unmute" } else { "Mute" },
+                                        if muted { IconName::StageMicOff } else { IconName::StageMic },
+                                        if muted { Tone::Danger } else { Tone::Soft },
+                                        true,
+                                        cx,
+                                        |_, _, cx| actions::voice::toggle_mute(cx),
+                                    )
+                                    .when(muted_speaking && t > 0., |this| {
+                                        this.child(decibell_shell::muted_speech_bubble("fs-muted-speaking", cx))
+                                    }),
+                                )
                                 .child(dock_button(
                                     "fs-deafen",
                                     if deafened { "Undeafen" } else { "Deafen" },
@@ -726,6 +779,15 @@ impl Render for FocusView {
                                 })
                                 .child(dock_divider(true, cx))
                                 .child(dock_button(
+                                    "fs-stop-watching",
+                                    "Stop watching",
+                                    IconName::StageEyeOff,
+                                    Tone::Danger,
+                                    true,
+                                    cx,
+                                    move |_, _, cx| stop_watching(uid, cx),
+                                ))
+                                .child(dock_button(
                                     "fs-exit",
                                     "Exit fullscreen",
                                     IconName::StageCollapse,
@@ -741,16 +803,39 @@ impl Render for FocusView {
         if fullscreen {
             return div().size_full().flex().flex_col().bg(black(1.)).child(video_box).into_any_element();
         }
+        let measured = self.measured.clone();
+        let this = cx.entity().downgrade();
+        let stage_probe = canvas(
+            move |bounds, window, cx| {
+                let w = f32::from(bounds.size.width).floor().max(0.);
+                let h = f32::from(bounds.size.height).floor().max(0.);
+                if measured.get() != (w, h) {
+                    measured.set((w, h));
+                    let this = this.clone();
+                    window.defer(cx, move |_, cx| {
+                        let _ = this.update(cx, |this, cx| this.set_stage_size((w, h), cx));
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
         div()
             .size_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .px_4()
-            .pt_4()
-            .pb(px(84.))
-            .child(video_box)
-            .child(div().h(px(72.)).flex_none().child(self.filmstrip.clone().cached(StyleRefinement::default().w_full().h(px(72.)))))
+            .px_3()
+            .pt_3()
+            .pb(px(82.))
+            .child(
+                div()
+                    .relative()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(stage_probe)
+                    .child(video_box),
+            )
             .into_any_element()
     }
 }
@@ -776,169 +861,6 @@ pub fn stop_watching(uid: Uid, cx: &mut App) {
     }
 }
 
-// ── the filmstrip ───────────────────────────────────────────────────────────────────────
-
-/// The row under a focused stream (`Filmstrip`): the other live streams first (watched ones keep
-/// playing; a click focuses), then people as mini tiles in one row with the same "+N more" and
-/// hidden-speaker swap as the grid.
-pub struct Filmstrip {
-    width: f32,
-    measured: Rc<Cell<f32>>,
-    people: People,
-    streams: HashMap<Uid, Entity<StreamTile>>,
-    order: Vec<Uid>,
-    shown: Vec<Uid>,
-    _subs: Vec<Subscription>,
-}
-
-impl PeopleHost for Filmstrip {
-    fn people(&mut self) -> &mut People {
-        &mut self.people
-    }
-
-    fn relayout(&mut self, cx: &mut Context<Self>) {
-        Filmstrip::relayout(self, cx)
-    }
-}
-
-impl Filmstrip {
-    pub fn new(cx: &mut Context<Self>) -> Self {
-        let model = Model::global(cx).clone();
-        let voice = model.live.voice.clone();
-        let subs = vec![
-            cx.observe(&voice.session, |this, _, cx| this.relayout(cx)),
-            cx.observe(&voice.participants, |this, _, cx| this.relayout(cx)),
-            cx.observe(&voice.streams, |this, _, cx| this.relayout(cx)),
-            cx.observe(&voice.watching, |this, _, cx| this.relayout(cx)),
-            cx.observe(&model.settings, |this, _, cx| this.relayout(cx)),
-            cx.subscribe(&voice.speaking, |this, _, e: &SpeakingChanged, cx| this.people.speaking(e.uid, e.speaking, cx)),
-        ];
-        let mut this = Self {
-            width: 0.,
-            measured: Rc::new(Cell::new(0.)),
-            people: People::new(true),
-            streams: HashMap::new(),
-            order: Vec::new(),
-            shown: Vec::new(),
-            _subs: subs,
-        };
-        this.relayout(cx);
-        this
-    }
-
-    pub fn relayout(&mut self, cx: &mut Context<Self>) {
-        let model = Model::global(cx).clone();
-        let voice = model.live.voice.clone();
-        let me = model.auth.read(cx).uid;
-        let (connected, muted, deafened) = {
-            let s = voice.session.read(cx);
-            (s.connected(), s.muted, s.deafened)
-        };
-        let watching = voice.watching.read(cx).clone();
-        let streams: Vec<StreamInfo> = voice.streams.read(cx).session(connected.as_ref(), false);
-        let decode = voice.codecs.read(cx).decode.clone();
-        let participants: Vec<Participant> = voice.participants.read(cx).list().to_vec();
-        let focused = watching.focused;
-        let others: Vec<StreamInfo> = streams.iter().filter(|s| Some(s.owner_uid) != focused).cloned().collect();
-        let streamers: HashSet<Uid> = streams.iter().map(|s| s.owner_uid).collect();
-        let mut pinned = streamers.clone();
-        if me > 0 {
-            pinned.insert(me);
-        }
-        let strip = layout::strip(self.width, others.len(), participants.len());
-        let channel_name = connected
-            .as_ref()
-            .and_then(|(server, channel)| model.community(*server, cx).and_then(|c| c.channels.read(cx).get(channel).map(|c| c.name.clone())))
-            .unwrap_or_else(|| "Voice".into());
-        let tcx = TileContext {
-            me,
-            server: connected.as_ref().map(|k| k.0),
-            channel_name,
-            participants: &participants,
-            self_muted: muted,
-            self_deafened: deafened,
-            streamers: &streamers,
-            width: STRIP_TILE_W,
-        };
-        let placed = self.people.place(strip.slots, pinned, &tcx, cx);
-        if !strip.overflow {
-            self.people.overflow = None;
-        }
-        let order: Vec<Uid> = others.iter().take(strip.stream_slots).map(|s| s.owner_uid).collect();
-        for info in others.iter().take(strip.stream_slots) {
-            let owner = info.owner_uid;
-            let data = StreamData {
-                info: info.clone(),
-                server: tcx.server,
-                watching: watching.is_watching(owner),
-                own: owner == me,
-                watching_others: true,
-                blocked: if owner == me { None } else { can_watch(info, &decode).err() },
-                width: STRIP_TILE_W,
-                mini: true,
-                call: false,
-            };
-            match self.streams.get(&owner) {
-                Some(tile) => tile.update(cx, |t, cx| t.set(data, cx)),
-                None => {
-                    let tile = cx.new(|cx| StreamTile::new(data, cx));
-                    self.streams.insert(owner, tile);
-                }
-            }
-        }
-        self.streams.retain(|uid, _| order.contains(uid));
-        if (order.as_slice(), placed.shown.as_slice()) != (self.order.as_slice(), self.shown.as_slice()) {
-            self.order = order;
-            self.shown = placed.shown;
-            cx.notify();
-        }
-    }
-}
-
-impl Render for Filmstrip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        crate::trace("Filmstrip");
-        let measured = self.measured.clone();
-        let this = cx.entity().downgrade();
-        let probe = canvas(
-            move |bounds, window, cx| {
-                let w = f32::from(bounds.size.width).floor();
-                if measured.get() != w {
-                    measured.set(w);
-                    let this = this.clone();
-                    window.defer(cx, move |_, cx| {
-                        let _ = this.update(cx, |f, cx| {
-                            f.width = w;
-                            f.relayout(cx);
-                        });
-                    });
-                }
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .size_full();
-        let h = layout::tile_height(STRIP_TILE_W);
-        let tile = |e: AnyElement| e;
-        let mut children: Vec<AnyElement> = self
-            .order
-            .iter()
-            .filter_map(|uid| self.streams.get(uid))
-            .map(|t| tile(t.clone().cached(StyleRefinement::default().w(px(STRIP_TILE_W)).h(px(h))).into_any_element()))
-            .collect();
-        children.extend(
-            self.shown
-                .iter()
-                .filter_map(|uid| self.people.tiles.get(uid))
-                .map(|t| t.clone().cached(StyleRefinement::default().w(px(STRIP_TILE_W)).h(px(h))).into_any_element()),
-        );
-        if let Some(overflow) = &self.people.overflow {
-            children.push(overflow.clone().cached(StyleRefinement::default().w(px(STRIP_TILE_W)).h(px(h))).into_any_element());
-        }
-        div().relative().size_full().flex().justify_center().gap(px(STRIP_GAP)).child(probe).children(children)
-    }
-}
-
 /// The renderer's `VideoHub` handle for tests.
 pub fn hub(cx: &mut App) -> VideoHub {
     VideoHub::global(cx)
@@ -946,7 +868,42 @@ pub fn hub(cx: &mut App) -> VideoHub {
 
 #[cfg(test)]
 mod tests {
-    use super::StreamGain;
+    use super::{StreamGain, fit_card};
+
+    #[test]
+    fn focused_card_matches_stream_footage_aspect_ratio() {
+        // Unmeasured stage returns None (falls back to filling until measured).
+        assert_eq!(fit_card((0., 640.), (1920, 1080), 1.), None);
+        assert_eq!(fit_card((1000., 0.), (1920, 1080), 1.), None);
+
+        // Wide stage with 16:9 stream: height-constrained, hugs footage width with no side bars.
+        let (w, h) = fit_card((1600., 646.), (1920, 1080), 1.).unwrap();
+        assert_eq!((w, h), (1147., 646.));
+        assert!(((w - 2.) / (h - 2.) - 16. / 9.).abs() < 0.005);
+
+        // Tall/narrow stage with 16:9 stream: width-constrained, hugs footage height with no top/bottom bars.
+        let (w, h) = fit_card((1036., 646.), (1920, 1080), 1.).unwrap();
+        assert_eq!((w, h), (1036., 584.));
+        assert!(((w - 2.) / (h - 2.) - 16. / 9.).abs() < 0.005);
+
+        // 16:10 laptop stream (e.g. 2304x1440 / 2560x1600): hugs 16:10 exactly.
+        let (w, h) = fit_card((1036., 646.), (2304, 1440), 1.).unwrap();
+        assert_eq!((w, h), (1032., 646.));
+        assert!(((w - 2.) / (h - 2.) - 1.6).abs() < 0.005);
+
+        // Portrait stream: tall narrow card centered in the stage.
+        let (w, h) = fit_card((1036., 646.), (1080, 1920), 1.).unwrap();
+        assert_eq!((w, h), (364., 646.));
+        assert!(((w - 2.) / (h - 2.) - 9. / 16.).abs() < 0.005);
+
+        // Ultrawide 21:9 stream: wide short card.
+        let (w, h) = fit_card((1036., 646.), (3440, 1440), 1.).unwrap();
+        assert_eq!((w, h), (1036., 435.));
+        assert!(((w - 2.) / (h - 2.) - 3440. / 1440.).abs() < 0.005);
+
+        // Unknown dimensions (0x0) default to 16:9.
+        assert_eq!(fit_card((1036., 646.), (0, 0), 1.), Some((1036., 584.)));
+    }
 
     #[test]
     fn our_own_preview_mutes_the_stream_gain_and_releasing_the_view_restores_it_exactly() {

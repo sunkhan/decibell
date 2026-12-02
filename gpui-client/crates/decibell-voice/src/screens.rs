@@ -66,17 +66,42 @@ macro_rules! screen {
     };
 }
 
+fn spatial_stage_screen(cx: &mut App) -> AnyView {
+    let view = shell(Scene::Stage { people: 4, streams: 0, watched: 0 }, cx);
+    let model = decibell_model::Model::global(cx).clone();
+    model.settings.update(cx, |s, cx| {
+        s.change(
+            |cfg| {
+                cfg.spatial_audio_enabled = true;
+                cfg.spatial_positions_by_uid.insert("1".into(), [-0.72, 0.52]);
+                cfg.spatial_positions_by_uid.insert("2".into(), [-0.46, -0.36]);
+                cfg.spatial_positions_by_uid.insert("3".into(), [0.42, -0.68]);
+            },
+            cx,
+        );
+    });
+    let ui = crate::state::VoiceUi::global(cx);
+    let anchor = gpui::Bounds::new(gpui::point(gpui::px(560.), gpui::px(740.)), gpui::size(gpui::px(40.), gpui::px(40.)));
+    ui.update(cx, |u, cx| u.toggle_popover(crate::state::PanelPopover::SpatialAudio(anchor), cx));
+    view
+}
+
 pub fn screens() -> Vec<Screen> {
     vec![
         screen!("voice-stage-1", "Voice: alone in Lounge (your tile, the invite / share prompt)", Scene::Stage { people: 1, streams: 0, watched: 0 }),
         screen!("voice-stage-4", "Voice: four people in Lounge, alice speaking", Scene::Stage { people: 4, streams: 0, watched: 0 }),
+        Screen {
+            name: "voice-spatial",
+            about: "Voice: four people in Lounge with the 2D Spatial Audio stage open",
+            build: |_, cx| spatial_stage_screen(cx),
+        },
         screen!("voice-stage-9", "Voice: nine people, the best-fit grid", Scene::Stage { people: 9, streams: 0, watched: 0 }),
         screen!("voice-stage-12", "Voice: twelve people (the `render-cost` self-test's stage)", Scene::Stage { people: 12, streams: 0, watched: 0 }),
         screen!("voice-stage-25", "Voice: 25 people: the size floor and \"+N more\"", Scene::Stage { people: 25, streams: 0, watched: 0 }),
-        screen!("voice-stage-live", "Voice: two live streams nobody watches (posters) over the people row", Scene::Stage { people: 4, streams: 2, watched: 0 }),
+        screen!("voice-stage-live", "Voice: two live streams nobody watches (posters) in the unified grid with four people", Scene::Stage { people: 4, streams: 2, watched: 0 }),
         screen!("voice-stage-stream", "Voice: one stream watched in its tile, four people", Scene::Stage { people: 4, streams: 1, watched: 1 }),
         screen!("voice-stage-streams", "Voice: two streams watched (Watch too), nine people", Scene::Stage { people: 9, streams: 2, watched: 2 }),
-        screen!("voice-focus", "Voice: carol's stream focused, the filmstrip below", Scene::Focus),
+        screen!("voice-focus", "Voice: carol's stream focused over the voice view with bottom dock", Scene::Focus),
         screen!("voice-mini", "The mini-player over #general (carol's stream loaded)", Scene::Mini),
         screen!("go-live", "Go Live: Smooth, hardware encoders (NVENC)", Scene::GoLive { preset: "smooth", advanced: false, software: false }),
         screen!("go-live-sharp", "Go Live: Sharp", Scene::GoLive { preset: "sharp", advanced: false, software: false }),

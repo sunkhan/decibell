@@ -179,12 +179,11 @@ impl CreateChannelOverlay {
         };
         self.name.update(cx, |n, cx| n.set_placeholder(placeholder, cx));
         let can_create = self.can_create(cx);
-        let t = &cx.theme().chrome;
-        // Inside the channel sidebar (`.chrome-scope`): the chrome palette (console-split's dark one).
-        let look = InputLook::new(t.color_bg_light, cx.theme().radius_md).plain_placeholder().chrome();
+        let t = cx.theme();
+        let look = InputLook::new(t.color_bg_light, t.radius_md).plain_placeholder();
         let name_box = ui::input_box("create-channel-name", &self.name, look, window, cx);
-        let radius_sm = cx.theme().radius_sm;
-        let t = &cx.theme().chrome;
+        let t = cx.theme();
+        let radius_sm = t.radius_sm;
         let (bg_light, bg_lighter, accent, accent_hover, on_accent, accent_soft, accent_bright, muted, secondary, primary) = (
             t.color_bg_light,
             t.color_bg_lighter,
@@ -230,7 +229,7 @@ impl CreateChannelOverlay {
                 .child(choice(ChannelKind::Text, "Text", cx))
                 .child(choice(ChannelKind::Voice, "Voice", cx))
         });
-        let t = &cx.theme().chrome;
+        let t = cx.theme();
         let encrypted = (kind == ChannelKind::Text).then(|| {
             div()
                 .id("create-channel-encrypted")
@@ -271,7 +270,7 @@ impl CreateChannelOverlay {
                 // The label's click toggles it (a handler here too would toggle twice).
                 .child(Switch::new("create-channel-encrypted-switch", self.encrypted))
         });
-        let t = &cx.theme().chrome;
+        let t = cx.theme();
         div()
             .id("create-channel-card")
             .occlude()

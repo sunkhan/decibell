@@ -546,7 +546,7 @@ const DEFAULT_THEME = uiStore.match(/export const DEFAULT_THEME: ThemeId = "([a-
 if (!THEME_IDS.includes(DEFAULT_THEME)) fail(`DEFAULT_THEME ${DEFAULT_THEME} is not in THEME_IDS`);
 
 const appearance = read(IN.appearance);
-const THEME_INFO = (() => {
+const ALL_THEME_INFO = (() => {
   const start = appearance.indexOf('const THEMES: ThemeOption[] = [');
   if (start < 0) fail(`${rel(IN.appearance)}: THEMES not found`);
   const open = appearance.indexOf('[', start + 'const THEMES: ThemeOption[] ='.length);
@@ -566,8 +566,12 @@ const THEME_INFO = (() => {
     return { id: str('id'), name: str('name'), mode: str('mode'), preview };
   });
 })();
-const THEMES = THEME_IDS;
-if (JSON.stringify(THEME_INFO.map((t) => t.id)) !== JSON.stringify(THEMES)) fail(`AppearanceTab THEMES order (${THEME_INFO.map((t) => t.id)}) differs from uiStore THEME_IDS (${THEMES})`);
+if (JSON.stringify(ALL_THEME_INFO.map((t) => t.id)) !== JSON.stringify(THEME_IDS)) fail(`AppearanceTab THEMES order (${ALL_THEME_INFO.map((t) => t.id)}) differs from uiStore THEME_IDS (${THEME_IDS})`);
+// Only the Electron themes the GPUI client still ships alongside its native themes.
+const GPUI_THEMES = ['nocturne', 'matinee'];
+for (const id of GPUI_THEMES) if (!THEME_IDS.includes(id)) fail(`GPUI theme "${id}" is not in uiStore THEME_IDS`);
+const THEMES = GPUI_THEMES;
+const THEME_INFO = GPUI_THEMES.map((id) => ALL_THEME_INFO.find((t) => t.id === id));
 for (const t of THEME_INFO) if (t.mode !== 'Dark' && t.mode !== 'Light') fail(`${t.id}: mode "${t.mode}"`);
 // The --p-* custom properties each preview card sets inline, from `"--p-x": option.preview.y`.
 const PREVIEW_VARS = Object.fromEntries([...appearance.matchAll(/"(--p-[a-z-]+)": option\.preview\.(\w+)/g)].map((m) => [m[1], m[2]]));
@@ -626,6 +630,8 @@ for (const theme of THEMES) {
 
 // Kind unification across themes.
 function unify(name, perTheme) {
+  // GPUI's native themes use a fixed px avatar radius while Nocturne / Matinee use a fraction.
+  if (name === '--radius-avatar') return 'lengthpct';
   const kinds = new Set(perTheme.map((t) => t.kind));
   if (kinds.size === 1) return [...kinds][0];
   const k = [...kinds].sort().join('+');
@@ -820,15 +826,12 @@ function paletteLit(theme, map, chrome) {
   return s + '};\n\n';
 }
 for (const theme of THEMES) {
+  if (!same(PALETTES[theme], CHROME[theme])) fail(`${theme}: chrome palette differs from base palette`);
   rs += paletteLit(theme, PALETTES[theme], false);
-  if (!same(PALETTES[theme], CHROME[theme])) rs += paletteLit(theme, CHROME[theme], true);
 }
 rs += `/// The themes in Settings → Appearance order: (\`data-theme\` id = the persisted setting, display name, palette).
 pub static THEMES: [(&str, &str, &Palette); ${THEMES.length}] = [\n`;
 for (const t of THEME_INFO) rs += `    (${JSON.stringify(t.id)}, ${JSON.stringify(t.name)}, &${staticName(t.id, false)}),\n`;
-rs += '];\n\n';
-rs += `/// Each theme's palette inside \`.chrome-scope\`, indexed like [\`THEMES\`]; the base palette where nothing differs.\npub static CHROME_PALETTES: [&Palette; ${THEMES.length}] = [\n`;
-for (const t of THEMES) rs += `    &${staticName(t, !same(PALETTES[t], CHROME[t]))},\n`;
 rs += '];\n\n';
 rs += `/// Dark or Light, as the theme picker labels each theme, indexed like [\`THEMES\`].\npub static THEME_MODES: [ThemeMode; ${THEMES.length}] = [\n${THEME_INFO.map((t) => `    ThemeMode::${t.mode},\n`).join('')}];\n\n`;
 rs += `/// uiStore's \`DEFAULT_THEME\`.\npub const DEFAULT_THEME_ID: &str = ${JSON.stringify(DEFAULT_THEME)};\n\n`;

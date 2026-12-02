@@ -122,6 +122,7 @@ pub fn directory(model: &Model, event: &CoreEvent, cx: &mut App) {
         | E::HotkeyAction(_)
         | E::HotkeysStatus(_)
         | E::VoiceUserSpeaking(_)
+        | E::VoiceMutedSpeaking(_)
         | E::VoiceUserStateChanged(_)
         | E::VoiceInputLevel(_)
         | E::AudioDevicesChanged

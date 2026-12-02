@@ -2,8 +2,11 @@
 //! component state and module variables: the Go Live dialog's `showPicker`, the user panel's
 //! popovers, `streamPipHost`'s last rects). One entity, a global; views observe it.
 
+use decibell_model::{Model, Uid};
 use decibell_shell::PanelAction;
-use gpui::{App, AppContext as _, Bounds, Context, Entity, Global, Pixels};
+use gpui::{App, AppContext as _, Bounds, Context, Entity, Global, Pixels, Point};
+
+use crate::focus::StreamGain;
 
 /// A popover the user panel's voice controls opened.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -12,15 +15,24 @@ pub enum PanelPopover {
     Stats(Bounds<Pixels>),
     /// The stream-audio app picker over its button.
     StreamAudio(Bounds<Pixels>),
+    /// The 2D spatial audio stage over the Spatial Audio button.
+    SpatialAudio(Bounds<Pixels>),
     /// The device menu on a right click of mute (input) or deafen (output).
     Devices { input: bool, anchor: Bounds<Pixels> },
+    /// Right-click context menu on a watched stream tile.
+    StreamMenu { owner: Uid, anchor: Point<Pixels>, seq: u64 },
 }
 
-#[derive(Default)]
 pub struct VoiceUi {
     /// The Go Live dialog (`CaptureSourcePicker`) is open.
     pub go_live: bool,
     pub popover: Option<PanelPopover>,
+    /// Monotonic counter so each right-click stream menu gets fresh popover placement.
+    menu_seq: u64,
+    /// Shared stream-audio gain (0–100 + own-preview mute), kept in sync across the focused view
+    /// and the stream tile right-click menu.
+    pub(crate) stream_gain: StreamGain,
+    prev_stream_volume: u8,
     /// Where the focused stream's video last sat (window coordinates): the mini-player shrinks out
     /// of it (`recordFullViewRect`).
     pub full_rect: Option<Bounds<Pixels>>,
@@ -31,6 +43,22 @@ pub struct VoiceUi {
     pub mini_left: Option<std::time::Instant>,
     /// Open Advanced with the dialog regardless of the preset (screens and self-tests).
     pub advanced_on_open: Option<bool>,
+}
+
+impl Default for VoiceUi {
+    fn default() -> Self {
+        Self {
+            go_live: false,
+            popover: None,
+            menu_seq: 0,
+            stream_gain: StreamGain::new(),
+            prev_stream_volume: 100,
+            full_rect: None,
+            mini_rect: None,
+            mini_left: None,
+            advanced_on_open: None,
+        }
+    }
 }
 
 struct Handle(Entity<VoiceUi>);
@@ -72,22 +100,67 @@ impl VoiceUi {
             (self.popover, popover),
             (Some(PanelPopover::Stats(_)), PanelPopover::Stats(_))
                 | (Some(PanelPopover::StreamAudio(_)), PanelPopover::StreamAudio(_))
+                | (Some(PanelPopover::SpatialAudio(_)), PanelPopover::SpatialAudio(_))
         ) || self.popover == Some(popover);
         self.popover = if same { None } else { Some(popover) };
         cx.notify();
     }
 
     /// The voice session ended: the popovers of the session's controls (connection stats, stream
-    /// audio) and the Go Live dialog close, as the renderer unmounts them with its in-session
-    /// block. A device menu stays (mute and deafen exist outside voice too).
+    /// audio, stream tile menu) and the Go Live dialog close, as the renderer unmounts them with
+    /// its in-session block. A device menu stays (mute and deafen exist outside voice too).
     pub fn session_ended(&mut self, cx: &mut Context<Self>) {
-        let session_popover = matches!(self.popover, Some(PanelPopover::Stats(_) | PanelPopover::StreamAudio(_)));
+        let session_popover = matches!(
+            self.popover,
+            Some(
+                PanelPopover::Stats(_)
+                    | PanelPopover::StreamAudio(_)
+                    | PanelPopover::SpatialAudio(_)
+                    | PanelPopover::StreamMenu { .. }
+            )
+        );
         if session_popover {
             self.popover = None;
         }
         if session_popover || self.go_live {
             self.go_live = false;
             cx.notify();
+        }
+    }
+
+    pub fn open_stream_menu(&mut self, owner: Uid, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        self.menu_seq = self.menu_seq.wrapping_add(1);
+        self.popover = Some(PanelPopover::StreamMenu { owner, anchor, seq: self.menu_seq });
+        cx.notify();
+    }
+
+    pub fn set_stream_volume(&mut self, volume: u8, cx: &mut Context<Self>) {
+        let volume = volume.min(100);
+        if let Some(gain) = self.stream_gain.set(volume) {
+            crate::focus::set_stream_volume(gain, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_stream_mute(&mut self, cx: &mut Context<Self>) {
+        if self.stream_gain.volume > 0 {
+            self.prev_stream_volume = self.stream_gain.volume;
+            self.set_stream_volume(0, cx);
+        } else {
+            let back = if self.prev_stream_volume > 0 { self.prev_stream_volume } else { 100 };
+            self.set_stream_volume(back, cx);
+        }
+    }
+
+    pub fn set_preview_mute(&mut self, own: bool, cx: &mut Context<Self>) {
+        if let Some(gain) = self.stream_gain.preview(own) {
+            crate::focus::set_stream_volume(gain, cx);
+        }
+    }
+
+    pub fn release_preview_mute(&mut self, cx: &mut Context<Self>) {
+        if let Some(gain) = self.stream_gain.release() {
+            crate::focus::set_stream_volume(gain, cx);
         }
     }
 
@@ -136,6 +209,14 @@ pub fn open_go_live(cx: &mut App) {
     VoiceUi::global(cx).update(cx, |u, cx| u.open_go_live(cx));
 }
 
+/// Open the right-click context menu for a watched stream tile, closing any open user menu.
+pub fn open_stream_menu(owner: Uid, anchor: Point<Pixels>, cx: &mut App) {
+    if let Some(model) = cx.try_global::<Model>().cloned() {
+        model.overlays.update(cx, |o, cx| o.close_context_menu(cx));
+    }
+    VoiceUi::global(cx).update(cx, |u, cx| u.open_stream_menu(owner, anchor, cx));
+}
+
 /// The user panel's voice controls (registered with the shell in [`crate::init`]).
 pub fn panel_action(action: PanelAction, anchor: Bounds<Pixels>, cx: &mut App) {
     let ui = VoiceUi::global(cx);
@@ -143,6 +224,7 @@ pub fn panel_action(action: PanelAction, anchor: Bounds<Pixels>, cx: &mut App) {
         PanelAction::GoLive => open_go_live(cx),
         PanelAction::Latency => ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::Stats(anchor), cx)),
         PanelAction::StreamAudio => ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::StreamAudio(anchor), cx)),
+        PanelAction::SpatialAudio => ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::SpatialAudio(anchor), cx)),
         PanelAction::InputDevices | PanelAction::OutputDevices => {
             // The menu holds a watch on the device lists while it is open (`menus::PanelPopovers`):
             // they are read again as it opens and follow the devices meanwhile.
@@ -208,5 +290,22 @@ mod tests {
         ui.update(cx, |u, cx| u.toggle_popover(menu, cx));
         ui.update(cx, |u, cx| u.session_ended(cx));
         ui.read_with(cx, |u, _| assert_eq!(u.popover, Some(menu)));
+
+        ui.update(cx, |u, cx| u.open_stream_menu(3, point(px(100.), px(200.)), cx));
+        ui.read_with(cx, |u, _| assert!(matches!(u.popover, Some(PanelPopover::StreamMenu { owner: 3, .. }))));
+        ui.update(cx, |u, cx| u.session_ended(cx));
+        ui.read_with(cx, |u, _| assert!(u.popover.is_none(), "StreamMenu outlived the session"));
+    }
+
+    #[gpui::test]
+    fn stream_volume_and_mute_toggle_restores_previous_level(cx: &mut TestAppContext) {
+        let ui = cx.new(|_| VoiceUi::default());
+        ui.read_with(cx, |u, _| assert_eq!(u.stream_gain.volume, 100));
+        ui.update(cx, |u, cx| u.set_stream_volume(45, cx));
+        ui.read_with(cx, |u, _| assert_eq!(u.stream_gain.volume, 45));
+        ui.update(cx, |u, cx| u.toggle_stream_mute(cx));
+        ui.read_with(cx, |u, _| assert_eq!(u.stream_gain.volume, 0));
+        ui.update(cx, |u, cx| u.toggle_stream_mute(cx));
+        ui.read_with(cx, |u, _| assert_eq!(u.stream_gain.volume, 45));
     }
 }

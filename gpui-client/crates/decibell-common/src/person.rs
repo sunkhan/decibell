@@ -183,7 +183,6 @@ pub struct UserAvatar {
     size: f32,
     dot: Option<AvatarDot>,
     dimmed: bool,
-    chrome: bool,
 }
 
 impl UserAvatar {
@@ -191,14 +190,7 @@ impl UserAvatar {
     /// current one). `size` in px: multiply by the list density where the renderer's row
     /// publishes `--avatar-scale`.
     pub fn new(uid: Uid, name: impl Into<SharedString>, size: f32) -> Self {
-        Self { uid, name: name.into(), size, dot: None, dimmed: false, chrome: false }
-    }
-
-    /// Inside the chrome (server bar, sidebars, user panel: `.chrome-scope`): the letter's colours
-    /// come from the chrome palette, which differs from the base one in console-split.
-    pub fn chrome(mut self) -> Self {
-        self.chrome = true;
-        self
+        Self { uid, name: name.into(), size, dot: None, dimmed: false }
     }
 
     pub fn dot(mut self, dot: AvatarDot) -> Self {
@@ -240,11 +232,11 @@ impl RenderOnce for UserAvatar {
                         if matches!(status, Some((AvatarStatus::Idle, _))) {
                             cx.defer(move |cx| fetch_if_idle(uid, cx));
                         }
-                        letter(uid, shown, self.size, self.chrome, cx)
+                        LetterAvatar::new(uid, shown, self.size).into_any_element()
                     }
                 }
             }
-            None => letter(uid, self.name, self.size, self.chrome, cx),
+            None => LetterAvatar::new(uid, self.name, self.size).into_any_element(),
         };
         let Some(dot) = self.dot else {
             return div().flex_none().when(self.dimmed, |this| this.opacity(0.62)).child(face);
@@ -261,36 +253,6 @@ impl RenderOnce for UserAvatar {
                 ),
             )
     }
-}
-
-/// The letter avatar: the kit's `LetterAvatar`, or the same drawn from the chrome palette (the kit's
-/// reads the base scope only).
-fn letter(uid: Uid, name: SharedString, size: f32, chrome: bool, cx: &App) -> gpui::AnyElement {
-    if !chrome {
-        return LetterAvatar::new(uid, name, size).into_any_element();
-    }
-    let theme = cx.theme();
-    let t = &theme.chrome;
-    let base = [t.color_av_1, t.color_av_2, t.color_av_3, t.color_av_4, t.color_av_5, t.color_av_6, t.color_av_7, t.color_av_8]
-        [person_slot(uid, &name).clamp(1, 8) - 1];
-    // `color-mix(in srgb, c 72%, #000)`.
-    let mut dark: gpui::Rgba = base.into();
-    dark.r *= 0.72;
-    dark.g *= 0.72;
-    dark.b *= 0.72;
-    let initial: SharedString =
-        name.chars().next().map(|c| c.to_uppercase().collect::<String>()).unwrap_or_else(|| "?".into()).into();
-    let font_size = (size * 0.42).floor().max(10.);
-    div()
-        .flex()
-        .flex_none()
-        .size(px(size))
-        .items_center()
-        .justify_center()
-        .rounded(theme.avatar_radius(px(size)))
-        .bg(gpui::linear_gradient(135., gpui::linear_color_stop(base, 0.), gpui::linear_color_stop(dark, 1.)))
-        .child(Label::new(initial).size(font_size).line_height(font_size * 1.5).weight(600.).color(t.color_av_fg))
-        .into_any_element()
 }
 
 /// A custom status message (`StatusMessageText`): its emoji, then its text, every emoji drawn as

@@ -753,7 +753,7 @@ async fn check_appearance(cx: TestCx) -> Result<()> {
     // The desktop is shared: the window's activation changing or the pointer crossing it during a
     // switch redraws it too; such a switch is measured again from the theme before it.
     let desktop = |cx: &TestCx| cx.update(|window, _| (window.is_window_active(), window.mouse_position()));
-    for theme in [ThemeId::PureBlackOled, ThemeId::Matinee, ThemeId::Console] {
+    for theme in [ThemeId::PureBlackOled, ThemeId::Matinee, ThemeId::PureBlack] {
         let panel_before = cx.update(|_, cx| model(cx).settings.read(cx).theme())?;
         let (a, b) = (panel_before.palette(), theme.palette());
         let fonts_changed = (a.font_sans, a.font_channel, a.font_meta) != (b.font_sans, b.font_channel, b.font_meta);
@@ -1167,6 +1167,10 @@ async fn check_audio(cx: TestCx) -> Result<()> {
 async fn audio_processing(cx: &TestCx) -> Result<()> {
     let s = |cx: &App| model(cx).settings.read(cx).get().clone();
     let before = cx.update(|_, cx| s(cx))?;
+    if before.auto_sensitivity {
+        click_probe(cx, "audio-auto-sensitivity").await?;
+        wait_for(cx, Duration::from_secs(3), "auto sensitivity turned off", move |cx| !s(cx).auto_sensitivity).await?;
+    }
     let bar = wait_probe(cx, "audio-threshold-bar").await?;
     let at = point(bar.left() + bar.size.width * 0.25, bar.center().y);
     cx.mouse_down(at, 1, Modifiers::default())?;
@@ -1178,7 +1182,8 @@ async fn audio_processing(cx: &TestCx) -> Result<()> {
     let db = cx.update(|_, cx| s(cx).voice_threshold_db)?;
     cx.log(format_args!("a click a quarter along the bar: threshold {db:?} dB (was {:?})", before.voice_threshold_db));
     ensure!(db.is_some_and(|db| (-46.5..=-43.5).contains(&db)), "a click a quarter along the −60..0 dB bar set {db:?}");
-    for (key, what) in [("audio-aec", "echo cancellation"), ("audio-ns", "noise suppression"), ("audio-agc", "gain control")] {
+    let ns_probe = if before.noise_suppression_level > 0 { "audio-ns:0" } else { "audio-ns:1" };
+    for (key, what) in [("audio-aec", "echo cancellation"), (ns_probe, "noise suppression"), ("audio-agc", "gain control")] {
         let was = cx.update(|_, cx| {
             let v = s(cx);
             (v.aec_enabled, v.noise_suppression_level, v.agc_enabled)

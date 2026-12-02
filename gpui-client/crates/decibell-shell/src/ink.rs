@@ -42,14 +42,7 @@ ink! {
     color_av_fg
 }
 
-/// The chrome scope's ink (title bar, server bar, sidebar group).
-pub fn chrome(cx: &gpui::App) -> Ink {
-    use decibell_ui::ActiveTheme as _;
-    let theme = cx.theme();
-    Ink::of(&theme.chrome, theme)
-}
-
-/// The base scope's ink (the panes).
+/// The active theme's ink.
 pub fn base(cx: &gpui::App) -> Ink {
     use decibell_ui::ActiveTheme as _;
     let theme = cx.theme();

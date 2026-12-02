@@ -35,7 +35,7 @@ impl Render for ConversationSidebar {
         let rows = |_: &mut Window, cx: &mut gpui::App| -> AnyView { cx.new(crate::dm_rows::DmRows::new).into() };
         let list: AnyView = self.list.view(Slot::DmList, window, cx, Some(&rows));
         let theme = cx.theme();
-        let t = crate::ink::chrome(cx);
+        let t = crate::ink::base(cx);
         sidebar_frame("dm-sidebar", self.resize.width(), self.panel.read(cx).list_padding(), &t)
             .on_drag_move(cx.listener(|this, e: &DragMoveEvent<SidebarResize>, window, cx| this.resize.drag_to(e, window, cx)))
             .child(

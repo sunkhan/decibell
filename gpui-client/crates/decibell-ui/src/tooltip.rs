@@ -74,7 +74,8 @@ impl RenderOnce for Tooltip {
                         Label::new(self.label)
                             .size(13.)
                             .weight(500.)
-                            .color(theme.color_text_primary),
+                            .color(theme.color_text_primary)
+                            .nowrap(),
                     ),
             ),
         )
@@ -82,13 +83,27 @@ impl RenderOnce for Tooltip {
     }
 }
 
+/// Maximum inner text width of a [`TitleTooltip`] before long text wraps.
+const MAX_TEXT_WIDTH: f32 = 340.;
+
 /// The view behind [`title_tooltip`].
 pub struct TitleTooltip {
     text: SharedString,
 }
 
 impl Render for TitleTooltip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = Label::new(self.text.clone()).size(12.).color(cx.theme().color_text_primary);
+        // GPUI lays out tooltips with `AvailableSpace::min_size()` (MinContent), which would
+        // collapse wrapping text to a single word per line. Measure the natural width and keep
+        // normal tooltips on one line while wrapping genuinely long text at `MAX_TEXT_WIDTH`.
+        let natural = label.measure_unwrapped_width(window, cx);
+        let content = if !self.text.contains('\n') && natural <= MAX_TEXT_WIDTH {
+            label.nowrap().into_any_element()
+        } else {
+            let width = natural.ceil().min(MAX_TEXT_WIDTH).max(1.);
+            div().w(px(width)).child(label.pre_wrap()).into_any_element()
+        };
         let theme = cx.theme();
         div()
             .rounded(theme.radius_sm)
@@ -98,7 +113,7 @@ impl Render for TitleTooltip {
             .px_2()
             .py_1()
             .shadow(theme.shadow_float.clone())
-            .child(Label::new(self.text.clone()).size(12.).color(theme.color_text_primary))
+            .child(content)
     }
 }
 

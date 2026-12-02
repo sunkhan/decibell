@@ -13,7 +13,6 @@ use decibell_core::events::CoreEvent;
 use decibell_model::regional::Regional;
 use decibell_model::save_echo::EchoSave;
 use decibell_model::stores::community::Member;
-use decibell_theme::ThemeId;
 use decibell_model::stores::permissions::perm;
 use decibell_model::{Model, actions};
 use decibell_picture_editor::{EditorOptions, PictureEditor, PictureEditorEvent, PictureSource};
@@ -878,10 +877,6 @@ impl Render for OverviewTab {
 
         // ── ownership ──
         let transfer = is_owner.then(|| {
-            // `.dsel-trigger` in the console themes: the meta (mono) face and a typed `▾` for the chevron
-            // (what `Select` does there).
-            let terminal = matches!(theme.id, ThemeId::Console | ThemeId::ConsoleSplit);
-            let face = if terminal { FontRole::Meta } else { FontRole::Sans };
             let trigger_label: AnyElement = match &self.transfer_target {
                 Some(m) => {
                     let label: SharedString =
@@ -893,13 +888,13 @@ impl Render for OverviewTab {
                         .items_center()
                         .gap_2()
                         .child(UserAvatar::new(m.uid, target_name.clone(), 18.))
-                        .child(div().min_w_0().flex_1().child(Label::new(label).font(face).size(13.).color(theme.color_text_primary).truncate()))
+                        .child(div().min_w_0().flex_1().child(Label::new(label).font(FontRole::Sans).size(13.).color(theme.color_text_primary).truncate()))
                         .into_any_element()
                 }
                 None => div()
                     .min_w_0()
                     .flex_1()
-                    .child(Label::new("Choose a member…").font(face).size(13.).color(theme.color_text_muted).truncate())
+                    .child(Label::new("Choose a member…").font(FontRole::Sans).size(13.).color(theme.color_text_muted).truncate())
                     .into_any_element(),
             };
             let open = self.owner_picker.is_some();
@@ -927,15 +922,7 @@ impl Render for OverviewTab {
                 .child(self.picker_trigger.probe())
                 .children(decibell_harness::probes::probe("owner-picker-trigger"))
                 .child(trigger_label)
-                .child(if terminal {
-                    Label::new("▾")
-                        .font(FontRole::Meta)
-                        .size(13.)
-                        .color(if open { theme.color_accent } else { theme.color_text_muted })
-                        .into_any_element()
-                } else {
-                    Icon::new(IconName::SelectChevron).size(px(14.)).color(theme.color_text_muted).into_any_element()
-                })
+                .child(Icon::new(IconName::SelectChevron).size(px(14.)).color(theme.color_text_muted))
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_owner_picker(window, cx)));
             let can_run = !target_name.is_empty() && confirm_text == target_name.as_ref() && !self.transferring;
             div()

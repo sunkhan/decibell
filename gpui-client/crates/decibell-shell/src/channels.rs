@@ -415,7 +415,7 @@ struct DragGhost {
 
 impl Render for DragGhost {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = crate::ink::chrome(cx);
+        let t = crate::ink::base(cx);
         div()
             .rounded(t.radius_sm)
             .bg(t.color_bg_light)
@@ -423,7 +423,7 @@ impl Render for DragGhost {
             .border_color(t.color_border)
             .px_2()
             .py_1()
-            .shadow(cx.theme().chrome.shadow_float.clone())
+            .shadow(cx.theme().shadow_float.clone())
             .child(Label::new(self.name.clone()).size(cx.theme().scaled.text_member).color(t.color_text_primary))
     }
 }
@@ -431,7 +431,7 @@ impl Render for DragGhost {
 impl Render for ChannelSidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = self.model.clone();
-        let t = crate::ink::chrome(cx);
+        let t = crate::ink::base(cx);
         let (scale, text_channel, text_member, text_section, text_title, text_micro) = {
             let s = &cx.theme().scaled;
             (s.list_row_avatar_scale, s.text_channel, s.text_member, s.text_section, s.text_title, s.text_micro)
@@ -701,7 +701,7 @@ impl Render for ChannelSidebar {
                                 ])
                             })
                             // Not a `.list-row`: the avatar keeps its size at every list density.
-                            .child(UserAvatar::new(uid, username.clone(), 22.).chrome()),
+                            .child(UserAvatar::new(uid, username.clone(), 22.)),
                     )
                     .child(
                         div()
@@ -1128,7 +1128,7 @@ fn settings_gear(row_group: &SharedString, channel: ChannelId, t: &Ink) -> impl 
 /// The server menu under the header (`ServerActionsDropdown`): Server Settings, Invites (with
 /// CREATE_INVITE or MANAGE_INVITES), Leave Server.
 fn server_menu(server: ServerId, can_invite: bool, header: BoundsCell, cx: &Context<ChannelSidebar>) -> impl IntoElement + use<> {
-    let t = crate::ink::chrome(cx);
+    let t = crate::ink::base(cx);
     let item = |id: &'static str, icon: IconName, label: &'static str, danger: bool| {
         let (fg, fg_hover, bg_hover, icon_color) = if danger {
             (t.color_text_muted, t.color_error, t.color_error.opacity(0.1), t.color_text_muted)
@@ -1179,7 +1179,7 @@ fn server_menu(server: ServerId, can_invite: bool, header: BoundsCell, cx: &Cont
             .border_color(t.color_border)
             .bg(t.color_bg_light)
             .p(px(5.))
-            .shadow(cx.theme().chrome.shadow_float.clone())
+            .shadow(cx.theme().shadow_float.clone())
             .child(item("server-menu-settings", IconName::ShellServerSettings, "Server Settings", false).on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
                     close(this, cx);
@@ -1258,7 +1258,7 @@ fn channel_context_menu(
     for extension in extensions {
         extra.extend(extension(&target, cx));
     }
-    decibell_ui::chrome_scope(menu.entries(extra))
+    menu.entries(extra)
 }
 
 #[cfg(test)]

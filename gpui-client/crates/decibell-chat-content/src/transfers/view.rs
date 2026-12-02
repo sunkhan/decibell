@@ -850,7 +850,7 @@ impl Render for TransfersButton {
             self.closed(cx);
         }
         self.was_open = open;
-        let chrome = &cx.theme().chrome;
+        let chrome = cx.theme();
         let running = progress.active + progress.paused;
         let label = format::button_label(progress.active, progress.paused);
         let ring_color = if progress.active > 0 { chrome.color_accent } else { chrome.color_text_muted };

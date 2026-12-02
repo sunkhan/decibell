@@ -406,7 +406,7 @@ pub fn commit(server: ServerId, ids: Vec<ChannelId>, sync: Option<(ChannelId, Ch
 
 /// `DropLine`: 2 px of accent, `inset-x-1.5 -top-[1px] rounded-full`.
 fn drop_line(cx: &App) -> AnyElement {
-    div().absolute().left(px(6.)).right(px(6.)).top(px(-1.)).h(px(2.)).rounded_full().bg(cx.theme().chrome.color_accent).into_any_element()
+    div().absolute().left(px(6.)).right(px(6.)).top(px(-1.)).h(px(2.)).rounded_full().bg(cx.theme().color_accent).into_any_element()
 }
 
 impl ChannelReorder for Reorder {
@@ -503,7 +503,7 @@ impl ChannelReorder for Reorder {
 /// looked, hovered, at 75 %).
 fn ghost(press: &Press, pointer: Point<Pixels>, origin: Point<Pixels>, cx: &App) -> Option<AnyElement> {
     let channel = channels(press.server, cx).into_iter().find(|c| c.id == press.channel)?;
-    let t = &cx.theme().chrome;
+    let t = cx.theme();
     let scaled = &cx.theme().scaled;
     let scale = scaled.list_row_avatar_scale;
     let text = scaled.text_channel;
@@ -631,11 +631,8 @@ impl Render for SyncPromptOverlay {
             }
             None => ("this channel".into(), "this category".into(), false),
         };
-        // `ConfirmModal` as the channel sidebar renders it: inside `.chrome-scope`, so in the
-        // chrome palette (console-split's dark one), which the kit's dialog doesn't take.
-        let theme = cx.theme();
-        let (radius_sm, radius_md, radius_xl) = (theme.radius_sm, theme.radius_md, theme.radius_xl);
-        let t = &theme.chrome;
+        let t = cx.theme();
+        let (radius_sm, radius_md, radius_xl) = (t.radius_sm, t.radius_md, t.radius_xl);
         let (primary, secondary, muted, border, surface_hover, accent, accent_hover, on_accent) = (
             t.color_text_primary,
             t.color_text_secondary,

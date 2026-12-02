@@ -32,6 +32,7 @@ pub mod pane;
 pub mod people;
 pub mod players;
 pub mod scrim;
+pub mod spatial;
 #[cfg(feature = "fixtures")]
 mod screens;
 mod selftests;

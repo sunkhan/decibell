@@ -112,6 +112,9 @@ pub enum Placement {
     /// Under (or over) the box `Placed` is laid out in (it fills its parent: the trigger),
     /// `gap` away, left-aligned and kept `MENU_MARGIN` inside the window (the Select's menu).
     Attached { above: bool, gap: Pixels },
+    /// Above the box `Placed` is laid out in (fills its parent), `gap` away, horizontally
+    /// centered on the parent and kept `MENU_MARGIN` inside the window (speech-bubble callouts).
+    AboveCentered { gap: Pixels },
     /// Beside a box in window coordinates (`EmojiInfoPopover`): `gap` right of it, else `gap` left
     /// of it when the right side would pass the window's edge less `MENU_MARGIN`, never closer
     /// than `MENU_MARGIN` to the left edge; centred on the box vertically, kept `MENU_MARGIN`
@@ -175,7 +178,7 @@ impl Element for Placed {
             display: Display::Flex,
             ..Style::default()
         };
-        if matches!(self.placement, Placement::Attached { .. }) {
+        if matches!(self.placement, Placement::Attached { .. } | Placement::AboveCentered { .. }) {
             // Fill the parent, so the element's bounds are the anchor's.
             style.inset = gpui::Edges::all(px(0.).into());
         }
@@ -233,6 +236,16 @@ impl Element for Placed {
                 } else {
                     bounds.bottom() + gap
                 };
+                point(left, top)
+            }
+            Placement::AboveCentered { gap } => {
+                let window_bounds = visible_window_bounds(window, cx);
+                let centered_left = bounds.center().x - child_bounds.size.width / 2.;
+                let left = centered_left
+                    .max(window_bounds.left() + MENU_MARGIN)
+                    .min(window_bounds.right() - child_bounds.size.width - MENU_MARGIN);
+                let top = (bounds.top() - gap - child_bounds.size.height)
+                    .max(window_bounds.top() + MENU_MARGIN);
                 point(left, top)
             }
         };

@@ -29,7 +29,7 @@ export const SCREENS = [
   "profile-popup",
   "image-viewer",
 ];
-const THEMES = ["nocturne", "matinee", "graphite", "graphite-light", "console", "console-light", "console-split"];
+const THEMES = ["nocturne", "matinee"];
 
 const opts = { native: null, electron: null, out: null, sheets: null, fuzz: "2%" };
 const argv = process.argv.slice(2);

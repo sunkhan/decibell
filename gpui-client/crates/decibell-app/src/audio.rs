@@ -89,13 +89,37 @@ impl CueOutput {
     }
 }
 
-const SOUNDS: usize = 12;
+const SOUNDS: usize = 14;
 
-/// The renderer's file for a sound (`Sound::asset()` names the same file under `assets/`).
-fn wav(sound: Sound) -> &'static [u8] {
+/// Synthesize a subtle, crisp ~34 ms Hann-windowed chirp for Push-to-Talk /
+/// Push-to-Mute press & release at 48 kHz mono (ready immediately, zero resampling).
+fn synthesize_ptt_cue(activate: bool) -> audio::Sound {
+    let rate = USUAL_DEVICE_RATE;
+    let len = (rate as usize * 34) / 1000; // 34 ms
+    let (f0, f1, amp) = if activate {
+        (680.0_f64, 960.0_f64, 0.16_f64)
+    } else {
+        (880.0_f64, 580.0_f64, 0.13_f64)
+    };
+    let mut pcm = Vec::with_capacity(len);
+    let mut phase = 0.0_f64;
+    for i in 0..len {
+        let u = i as f64 / (len - 1).max(1) as f64;
+        let freq = f0 + (f1 - f0) * u;
+        phase += 2.0 * std::f64::consts::PI * freq / rate as f64;
+        // Smooth raised-cosine envelope (fast 4 ms attack, gentle tail).
+        let env = 0.5 * (1.0 - (2.0 * std::f64::consts::PI * u).cos());
+        let sample = (phase.sin() * 0.8 + (phase * 2.0).sin() * 0.2) * env * amp;
+        pcm.push((sample * 32767.0).clamp(-32768.0, 32767.0) as i16);
+    }
+    audio::Sound::from_pcm(pcm, rate)
+}
+
+/// Embedded WAV bytes for file-backed UI sounds (`None` for synthesized cues).
+fn wav_bytes(sound: Sound) -> Option<&'static [u8]> {
     macro_rules! file {
         ($name:literal) => {
-            include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/sounds/", $name, ".wav"))
+            Some(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/sounds/", $name, ".wav")))
         };
     }
     match sound {
@@ -111,6 +135,16 @@ fn wav(sound: Sound) -> &'static [u8] {
         Sound::Disconnect => file!("disconnect"),
         Sound::CallRing => file!("call_ring"),
         Sound::CallEnd => file!("call_end"),
+        Sound::PttActivate | Sound::PttDeactivate => None,
+    }
+}
+
+/// Load a UI sound (WAV asset or synthesized PTT/PTM cue).
+fn load_ui_sound(sound: Sound) -> Result<audio::Sound, String> {
+    match sound {
+        Sound::PttActivate => Ok(synthesize_ptt_cue(true)),
+        Sound::PttDeactivate => Ok(synthesize_ptt_cue(false)),
+        _ => audio::load_sound(wav_bytes(sound).expect("file-backed sound")).map_err(|e| e.to_string()),
     }
 }
 
@@ -164,7 +198,7 @@ impl Player {
             return;
         };
         let device = device.map(str::to_string);
-        let slot = self.sounds[sound as usize].get_or_insert_with(|| match audio::load_sound(wav(sound)) {
+        let slot = self.sounds[sound as usize].get_or_insert_with(|| match load_ui_sound(sound) {
             Ok(pcm) => Loaded::Ready { prepared: Rc::new(Cell::new(pcm.rate() == USUAL_DEVICE_RATE)), pcm },
             Err(e) => {
                 log::error!("[cues] {} did not load: {e}", sound.asset());
@@ -251,6 +285,8 @@ mod tests {
         Sound::Disconnect,
         Sound::CallRing,
         Sound::CallEnd,
+        Sound::PttActivate,
+        Sound::PttDeactivate,
     ];
 
     #[test]
@@ -258,11 +294,13 @@ mod tests {
         let mut seen = [false; SOUNDS];
         for sound in ALL {
             assert!(!std::mem::replace(&mut seen[sound as usize], true), "{sound:?} shares an index");
-            // The embedded bytes are the file `Sound::asset()` names.
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets").join(sound.asset());
-            assert_eq!(std::fs::read(&path).unwrap(), wav(sound), "{}", path.display());
-            let pcm = audio::load_sound(wav(sound)).unwrap_or_else(|e| panic!("{}: {e}", sound.asset()));
-            assert!(!pcm.is_empty() && matches!(pcm.rate(), 44_100 | 48_000), "{}", sound.asset());
+            if let Some(bytes) = wav_bytes(sound) {
+                // The embedded bytes are the file `Sound::asset()` names.
+                let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets").join(sound.asset());
+                assert_eq!(std::fs::read(&path).unwrap(), bytes, "{}", path.display());
+            }
+            let pcm = load_ui_sound(sound).unwrap_or_else(|e| panic!("{sound:?}: {e}"));
+            assert!(!pcm.is_empty() && matches!(pcm.rate(), 44_100 | 48_000), "{sound:?}");
         }
     }
 

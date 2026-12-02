@@ -134,11 +134,8 @@ impl Label {
         self.emoji = Some(size);
         self
     }
-}
 
-impl RenderOnce for Label {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let engine = Engine::global(cx);
+    fn text_style(&self, engine: &Engine, cx: &App) -> TextStyle {
         let theme = cx.theme();
         let size = self.size.unwrap_or(theme.scaled.text_body);
         let face = engine.face(&FontSpec {
@@ -155,6 +152,24 @@ impl RenderOnce for Label {
             Some(em) => em * size,
             None => theme.palette.t_ls_body * BODY_FONT_SIZE,
         };
+        style
+    }
+
+    /// Natural width of this label's widest line when not wrapped at spaces (explicit `\n` still
+    /// breaks lines). Used where a GPUI root lays out with `AvailableSpace::MinContent` (such as
+    /// tooltips) so multi-word text doesn't collapse to one word per line.
+    pub(crate) fn measure_unwrapped_width(&self, window: &Window, cx: &mut App) -> f32 {
+        let engine = Engine::global(cx);
+        let style = self.text_style(&engine, cx);
+        let scale = window.scale_factor();
+        engine.label_layout(&self.text, &style, Wrapping::PRE, f32::INFINITY, scale).width()
+    }
+}
+
+impl RenderOnce for Label {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let engine = Engine::global(cx);
+        let style = self.text_style(&engine, cx);
         let mut label = decibell_text::Label::new(self.text, style).wrapping(self.wrapping);
         if let Some(id) = self.selectable {
             let selection = window.use_keyed_state(id, cx, |_, _| decibell_text::TextSelection::default());

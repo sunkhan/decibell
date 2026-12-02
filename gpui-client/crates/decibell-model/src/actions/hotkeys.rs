@@ -56,13 +56,42 @@ pub(crate) fn backend() -> HotkeyBackend {
     }
 }
 
-/// A press action fired (`hotkey_action`; `runAction`). Hold actions and releases never
-/// run anything here: the core gates the mic itself.
+/// A press or release action fired (`hotkey_action`; `runAction`).
+/// Hold actions (PTT/PTM) are gated directly in the core; here we optionally
+/// play their subtle activate/deactivate audio cues when in a live voice session.
 pub fn run_action(action: Action, pressed: bool, cx: &mut App) {
-    if !pressed || action.is_hold() {
+    let Some(model) = model(cx) else { return };
+    if action.is_hold() {
+        let settings = model.settings.read(cx).get();
+        if !settings.ptt_sounds_enabled {
+            return;
+        }
+        let ptt_mode = settings.input_mode.as_deref() == Some("push_to_talk");
+        let session = model.live.voice.session.read(cx);
+        if !session.media_session_active() || session.muted || session.deafened {
+            return;
+        }
+        let sound = match action {
+            Action::PushToTalk if ptt_mode => Some(if pressed {
+                crate::live::Sound::PttActivate
+            } else {
+                crate::live::Sound::PttDeactivate
+            }),
+            Action::PushToMute => Some(if pressed {
+                crate::live::Sound::PttDeactivate
+            } else {
+                crate::live::Sound::PttActivate
+            }),
+            _ => None,
+        };
+        if let Some(sound) = sound {
+            model.live.cues.update(cx, |c, cx| c.play(sound, cx));
+        }
         return;
     }
-    let Some(model) = model(cx) else { return };
+    if !pressed {
+        return;
+    }
     let incoming = model.live.calls.read(cx).status == CallStatus::Incoming;
     match action {
         Action::ToggleMute => super::voice::toggle_mute(cx),

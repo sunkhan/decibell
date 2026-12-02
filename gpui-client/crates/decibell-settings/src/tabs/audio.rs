@@ -28,7 +28,7 @@ use decibell_model::live::voice::devices::AudioDevice;
 use decibell_model::{Model, actions};
 use decibell_ui::{
     ActiveTheme as _, Badge, BadgeTone, Button, ButtonSize, ButtonVariant, Icon, IconName, Label, ScrollHandle, Segment,
-    SegmentedControl, Select, SelectOption, Slider,
+    SegmentedControl, Select, SelectOption, Slider, title_tooltip,
 };
 use gpui::{
     AnyElement, App, Bounds, Context, DispatchPhase, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels,
@@ -51,22 +51,47 @@ const DEFAULT_THRESHOLD_DB: f64 = -50.;
 struct Shown {
     input_device: Option<String>,
     output_device: Option<String>,
+    input_volume: f64,
+    output_volume: f64,
     stream_output_device: Option<String>,
     separate_stream_output: bool,
     stream_stereo: bool,
+    stream_ducking_enabled: bool,
+    stream_ducking_amount: u8,
     aec: bool,
     ns: u8,
     agc: bool,
+    studio_mode: bool,
+    spatial_audio: bool,
+    auto_sensitivity: bool,
     threshold: f64,
     input_mode: InputMode,
     release_delay: u32,
+    ptt_sounds_enabled: bool,
     ptt_keys: Vec<(String, Vec<String>)>,
 }
 
 impl Shown {
-    /// What the mic test meters through: the switches a voice session would use.
-    fn processing(&self) -> Processing {
-        Processing { echo_cancellation: self.aec, noise_suppression_level: self.ns, auto_gain: self.agc }
+    /// What the mic test meters (and optionally loops back) through: the exact
+    /// switches a voice session would use.
+    fn processing(&self, loopback: bool) -> Processing {
+        let threshold_db = if self.input_mode == InputMode::VoiceActivity {
+            Some(if self.threshold <= MIN_THRESHOLD_DB as f64 { -96.0 } else { self.threshold as f32 })
+        } else {
+            None
+        };
+        Processing {
+            echo_cancellation: self.aec,
+            noise_suppression_level: self.ns,
+            auto_gain: self.agc,
+            input_gain: self.input_volume.clamp(0.0, 2.0) as f32,
+            output_volume: self.output_volume.clamp(0.0, 2.0) as f32,
+            loopback,
+            output_device: (loopback || (self.aec && !self.studio_mode)).then(|| self.output_device.clone()).flatten(),
+            threshold_db,
+            auto_sensitivity: self.auto_sensitivity,
+            studio_mode: self.studio_mode,
+        }
     }
 }
 
@@ -74,15 +99,23 @@ fn shown(s: &AppSettings) -> Shown {
     Shown {
         input_device: s.input_device.clone(),
         output_device: s.output_device.clone(),
+        input_volume: s.input_volume.clamp(0.0, 2.0),
+        output_volume: s.output_volume.clamp(0.0, 2.0),
         stream_output_device: s.stream_output_device.clone(),
         separate_stream_output: s.separate_stream_output,
         stream_stereo: s.stream_stereo,
+        stream_ducking_enabled: s.stream_ducking_enabled,
+        stream_ducking_amount: s.stream_ducking_amount.min(100),
         aec: s.aec_enabled,
         ns: s.noise_suppression_level,
         agc: s.agc_enabled,
+        studio_mode: s.studio_mode,
+        spatial_audio: s.spatial_audio_enabled,
+        auto_sensitivity: s.auto_sensitivity,
         threshold: s.voice_threshold_db.unwrap_or(DEFAULT_THRESHOLD_DB),
         input_mode: InputMode::of(s),
         release_delay: ptt_release_delay_ms(s),
+        ptt_sounds_enabled: s.ptt_sounds_enabled,
         ptt_keys: s
             .hotkeys
             .iter()
@@ -104,10 +137,17 @@ pub struct AudioTab {
     connected: bool,
     /// The meter's smoothed level, dB.
     level: f32,
+    /// Whether the transmit gate is currently open (transmitting speech) — used to highlight
+    /// when Auto Input Sensitivity activates during mic test or in a voice session.
+    gate_open: bool,
+    /// Whether raw/pre-limiter microphone clipping at 0 dBFS was recently detected.
+    clipping: bool,
     /// The model's input-level reporting is held (the threshold bar is shown).
     meter_held: bool,
     /// "Test mic" pressed (the renderer's `micTestActive`), and the test running.
     test_active: bool,
+    /// "Hear myself" loopback active during the mic test.
+    loopback: bool,
     test: Option<MicTestRun>,
     /// The threshold drag: the bar's bounds as last laid out, and whether a drag runs.
     bar: Rc<std::cell::Cell<Bounds<Pixels>>>,
@@ -135,12 +175,14 @@ impl AudioTab {
             cx.observe(&model.settings, |this, settings, cx| {
                 let next = shown(settings.read(cx).get());
                 if next != this.shown {
-                    let metered = (this.shown.input_device.clone(), this.shown.processing());
+                    let metered = (this.shown.input_device.clone(), this.shown.processing(this.loopback));
                     this.shown = next;
                     this.hold_meter(cx);
-                    // A running test meters what was chosen now.
-                    if this.test.is_some() && metered != (this.shown.input_device.clone(), this.shown.processing()) {
+                    // A running test meters/plays what was chosen now.
+                    if this.test.is_some() && metered != (this.shown.input_device.clone(), this.shown.processing(this.loopback)) {
+                        let loopback = this.loopback;
                         this.stop_test(cx);
+                        this.loopback = loopback;
                         this.start_test(cx);
                     }
                     cx.notify();
@@ -156,13 +198,31 @@ impl AudioTab {
                         this.stop_test(cx);
                     }
                     this.level = -96.;
+                    this.gate_open = false;
+                    this.clipping = false;
                     cx.notify();
                 }
             }),
             cx.observe(&model.live.voice.input_level, |this, level, cx| {
                 if this.connected && this.meter_held {
-                    let db = level.read(cx).db;
-                    this.set_level(db, cx);
+                    let (db, clipping) = {
+                        let l = level.read(cx);
+                        (l.db, l.clipping)
+                    };
+                    let model = Model::global(cx);
+                    let me = model.auth.read(cx).uid;
+                    let gate_open = model.live.voice.speaking.read(cx).is_speaking(me);
+                    this.set_level(db, gate_open, clipping, cx);
+                }
+            }),
+            cx.observe(&model.live.voice.speaking, |this, speaking, cx| {
+                if this.connected && this.meter_held && this.shown.auto_sensitivity {
+                    let me = Model::global(cx).auth.read(cx).uid;
+                    let gate_open = speaking.read(cx).is_speaking(me);
+                    if gate_open != this.gate_open {
+                        this.gate_open = gate_open;
+                        cx.notify();
+                    }
                 }
             }),
             cx.on_release(|this: &mut AudioTab, cx| {
@@ -186,8 +246,11 @@ impl AudioTab {
             shown: shown(model.settings.read(cx).get()),
             connected: model.live.voice.session.read(cx).media_session_active(),
             level: SettingsHooks::get(cx).staged.meter_level.unwrap_or(-96.),
+            gate_open: false,
+            clipping: false,
             meter_held: false,
             test_active: false,
+            loopback: false,
             test: None,
             bar: Rc::default(),
             dragging: false,
@@ -228,10 +291,12 @@ impl AudioTab {
         self.test.is_some()
     }
 
-    fn set_level(&mut self, db: f32, cx: &mut Context<Self>) {
+    fn set_level(&mut self, db: f32, gate_open: bool, clipping: bool, cx: &mut Context<Self>) {
         let next = smooth(self.level, db);
-        if next != self.level {
+        if next != self.level || gate_open != self.gate_open || clipping != self.clipping {
             self.level = next;
+            self.gate_open = gate_open;
+            self.clipping = clipping;
             cx.notify();
         }
     }
@@ -246,6 +311,21 @@ impl AudioTab {
         cx.notify();
     }
 
+    /// "Hear myself" loopback toggle: starts the mic test with loopback if not running,
+    /// or toggles loopback while keeping the meter running.
+    pub fn toggle_loopback(&mut self, cx: &mut Context<Self>) {
+        let want = !self.loopback;
+        if self.test_active {
+            self.stop_test(cx);
+            self.loopback = want;
+            self.start_test(cx);
+        } else {
+            self.loopback = true;
+            self.start_test(cx);
+        }
+        cx.notify();
+    }
+
     fn start_test(&mut self, cx: &mut Context<Self>) {
         self.test_active = true;
         let test = SettingsHooks::get(cx).mic_test.clone();
@@ -253,7 +333,7 @@ impl AudioTab {
         let sink: LevelSink = std::sync::Arc::new(move |db| {
             let _ = tx.unbounded_send(db);
         });
-        if let Err(e) = test.start(self.shown.input_device.as_deref(), self.shown.processing(), sink) {
+        if let Err(e) = test.start(self.shown.input_device.as_deref(), self.shown.processing(self.loopback), sink) {
             // The renderer only logged a failed getUserMedia; the button still reads "Stop test".
             log::warn!("[AudioTab] mic test setup failed: {e}");
             return;
@@ -265,7 +345,15 @@ impl AudioTab {
                 while let Ok(more) = rx.try_recv() {
                     db = more;
                 }
-                if this.update(cx, |this, cx| this.set_level(db, cx)).is_err() {
+                if this
+                    .update(cx, |this, cx| {
+                        let mic = &SettingsHooks::get(cx).mic_test;
+                        let gate_open = mic.gate_open();
+                        let clipping = mic.clipping();
+                        this.set_level(db, gate_open, clipping, cx);
+                    })
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -277,6 +365,9 @@ impl AudioTab {
         if self.test.take().is_some() {
             SettingsHooks::get(cx).mic_test.clone().stop();
         }
+        self.loopback = false;
+        self.gate_open = false;
+        self.clipping = false;
         if self.test_active {
             self.test_active = false;
             self.level = -96.;
@@ -307,7 +398,147 @@ fn percent(db: f32) -> f32 {
     (db.clamp(MIN_THRESHOLD_DB, MAX_THRESHOLD_DB) - MIN_THRESHOLD_DB) / (MAX_THRESHOLD_DB - MIN_THRESHOLD_DB)
 }
 
+/// A compact volume / percentage slider card (`0%–max%`).
+fn percent_slider_card(
+    id: &'static str,
+    title: &'static str,
+    description: Option<&'static str>,
+    pct: u32,
+    max_pct: u32,
+    default_pct: Option<u32>,
+    cx: &App,
+    on_change: impl Fn(u32, &mut App) + 'static,
+) -> AnyElement {
+    let theme = cx.theme();
+    let on_reset = default_pct.filter(|&d| d != pct);
+    let on_change = Rc::new(on_change);
+    let on_change_reset = on_change.clone();
+    let (accent, accent_bright) = (theme.color_accent, theme.color_accent_bright);
+    let mut slider = Slider::new(id, pct as f32, 0., max_pct as f32).step(1.).fill().on_change(move |v: &f32, _, cx| {
+        on_change(v.round().clamp(0., max_pct as f32) as u32, cx);
+    });
+    if let Some(tick) = default_pct.filter(|&t| t > 0 && t < max_pct) {
+        slider = slider.ticks([tick as f32]);
+    }
+    div()
+        .rounded(theme.radius_md)
+        .border_1()
+        .border_color(theme.color_border_divider)
+        .bg(theme.color_bg_light)
+        .p_4()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(Label::new(title).size(13.).weight(500.).color(theme.color_text_primary))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .when_some(on_reset, |this, def| {
+                            this.child(
+                                div()
+                                    .id(SharedString::from(format!("{id}-reset")))
+                                    .cursor_pointer()
+                                    .text_color(accent_bright)
+                                    .hover(move |s| s.text_color(accent))
+                                    .on_click(move |_, _, cx| on_change_reset(def, cx))
+                                    .child(Label::new("Reset").size(11.).weight(500.)),
+                            )
+                        })
+                        .child(Badge::new(format!("{pct}%")).tone(BadgeTone::Value)),
+                ),
+        )
+        .when_some(description, |this, desc| {
+            this.child(
+                div().mt_1().child(
+                    Label::new(desc).size(12.).line_height(12. * 1.5).color(theme.color_text_muted),
+                ),
+            )
+        })
+        .child(div().mt_2p5().py(px(5.)).child(slider))
+        .into_any_element()
+}
+
 /// `DeviceSelector`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NsMode {
+    Off,
+    Standard,
+    Enhanced,
+}
+
+impl NsMode {
+    fn from_level(level: u8) -> Self {
+        match level {
+            0 => Self::Off,
+            1 => Self::Standard,
+            _ => Self::Enhanced,
+        }
+    }
+
+    fn level(self) -> u8 {
+        match self {
+            Self::Off => 0,
+            Self::Standard => 1,
+            Self::Enhanced => 2,
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::Off => "No background noise filtering — raw microphone signal",
+            Self::Standard => "RNNoise — ultra-lightweight filtering with minimal CPU and lowest latency",
+            Self::Enhanced => "DeepFilterNet3 — strongest AI removal for keyboards, fans, and room noise",
+        }
+    }
+}
+
+fn noise_suppression_card(level: u8, cx: &mut App) -> AnyElement {
+    let theme = cx.theme();
+    let mode = NsMode::from_level(level);
+    div()
+        .rounded(theme.radius_md)
+        .border_1()
+        .border_color(theme.color_border_divider)
+        .bg(theme.color_bg_light)
+        .px_4()
+        .py_3p5()
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .child(Label::new("Noise Suppression").size(14.).weight(500.).color(theme.color_text_primary))
+                .child(
+                    div().mt_1().child(
+                        Label::new(mode.description())
+                            .size(12.)
+                            .line_height(12. * 1.55)
+                            .color(theme.color_text_muted),
+                    ),
+                ),
+        )
+        .child(
+            SegmentedControl::new(
+                "audio-ns",
+                vec![
+                    Segment::new(NsMode::Off, "Off").title("Disable background noise suppression"),
+                    Segment::new(NsMode::Standard, "Standard").title("RNNoise — ultra-lightweight (~0.3% CPU, 10 ms latency)"),
+                    Segment::new(NsMode::Enhanced, "Enhanced")
+                        .title("DeepFilterNet3 — strongest suppression for keyboards, fans, and background noise (~1–2% CPU, 30 ms latency)"),
+                ],
+                mode,
+            )
+            .probe("audio-ns")
+            .on_change(|next: &NsMode, _, cx| actions::voice::set_noise_suppression_level(next.level(), cx)),
+        )
+        .into_any_element()
+}
+
 fn device_selector(
     id: &'static str,
     label: &'static str,
@@ -468,13 +699,53 @@ impl AudioTab {
 
     fn threshold_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
+        let auto = self.shown.auto_sensitivity && !self.shown.studio_mode;
         let threshold = self.shown.threshold as f32;
         let open_mic = threshold <= MIN_THRESHOLD_DB;
-        let above = open_mic || self.level >= threshold;
+        let above = if auto { self.gate_open } else { open_mic || self.level >= threshold };
         let level_pct = percent(self.level);
         let threshold_pct = percent(threshold);
-        let badge = if open_mic { "Off".to_string() } else { format!("{} dB", js_round(f64::from(threshold)) as i64) };
         let accent = theme.color_accent;
+        let success = theme.color_success;
+        let danger = theme.color_danger;
+        let clipping_badge = self.clipping.then(|| {
+            div()
+                .id("audio-mic-clipping")
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .rounded(theme.radius_sm)
+                .bg(danger.opacity(0.16))
+                .px_2()
+                .py_0p5()
+                .tooltip(title_tooltip(
+                    "Microphone input is clipping at 0 dBFS — lower Input Volume or your mic gain",
+                ))
+                .child(div().size(px(6.)).rounded_full().bg(danger))
+                .child(Label::new("Clipping").size(12.).weight(600.).color(danger).nowrap())
+        });
+        let status_badge: AnyElement = if auto && self.gate_open {
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .rounded(theme.radius_sm)
+                .bg(success.opacity(0.16))
+                .px_2()
+                .py_0p5()
+                .child(div().size(px(6.)).rounded_full().bg(success))
+                .child(Label::new("Active").size(12.).weight(500.).color(success).nowrap())
+                .into_any_element()
+        } else {
+            let label = if auto {
+                "Auto".to_string()
+            } else if open_mic {
+                "Off".to_string()
+            } else {
+                format!("{} dB", js_round(f64::from(threshold)) as i64)
+            };
+            Badge::new(label).tone(BadgeTone::Value).into_any_element()
+        };
 
         let bar_bounds = self.bar.clone();
         let mut bar = div()
@@ -485,16 +756,17 @@ impl AudioTab {
             .w_full()
             .rounded_full()
             .bg(theme.color_bg_lighter)
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
-                    let db = this.threshold_at(event.position.x);
-                    this.dragging = true;
-                    actions::voice::set_voice_threshold(db, cx);
-                    cx.notify();
-                }),
-            )
+            .when(!auto, |this| {
+                this.cursor_pointer().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                        let db = this.threshold_at(event.position.x);
+                        this.dragging = true;
+                        actions::voice::set_voice_threshold(db, cx);
+                        cx.notify();
+                    }),
+                )
+            })
             .child(canvas(move |b, _, _| bar_bounds.set(b), |_, _, _, _| {}).absolute().size_full())
             .children(decibell_shell::probes::probe("audio-threshold-bar"))
             .child(
@@ -505,23 +777,31 @@ impl AudioTab {
                     .left_0()
                     .w(relative(level_pct))
                     .rounded_full()
-                    .bg(if above { theme.color_success.opacity(0.5) } else { theme.color_text_muted.opacity(0.25) }),
+                    .bg(if self.clipping {
+                        theme.color_danger.opacity(0.75)
+                    } else if above {
+                        theme.color_success.opacity(0.5)
+                    } else {
+                        theme.color_text_muted.opacity(0.25)
+                    }),
             )
-            .child(
+            .when(!auto, |this| {
                 // The thumb, centred on the threshold: `h-[18px] w-[18px] rounded-full border-2
                 // border-accent bg-bg-mid shadow-[0_0_8px_color-mix(accent 35%)]`.
-                div()
-                    .absolute()
-                    .top(px(-6.))
-                    .left(relative(threshold_pct))
-                    .ml(px(-9.))
-                    .size(px(18.))
-                    .rounded_full()
-                    .border_2()
-                    .border_color(accent)
-                    .bg(theme.color_bg_mid)
-                    .shadow(vec![gpui::BoxShadow::new(px(0.), px(0.), accent.opacity(0.35)).blur_radius(px(4.))]),
-            );
+                this.child(
+                    div()
+                        .absolute()
+                        .top(px(-6.))
+                        .left(relative(threshold_pct))
+                        .ml(px(-9.))
+                        .size(px(18.))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(accent)
+                        .bg(theme.color_bg_mid)
+                        .shadow(vec![gpui::BoxShadow::new(px(0.), px(0.), accent.opacity(0.35)).blur_radius(px(4.))]),
+                )
+            });
         if self.dragging {
             // Follow the pointer anywhere in the window until the button is released.
             let entity = cx.entity();
@@ -567,13 +847,20 @@ impl AudioTab {
             .child(div().flex_1())
             .when(!self.connected, |this| {
                 this.child(
+                    Button::new("audio-hear-myself", if self.loopback { "Hearing mic" } else { "Hear myself" })
+                        .variant(if self.loopback { ButtonVariant::Primary } else { ButtonVariant::Outline })
+                        .size(ButtonSize::Xs)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_loopback(cx))),
+                )
+                .child(
                     Button::new("audio-test-mic", if self.test_active { "Stop test" } else { "Test mic" })
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Xs)
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_test(cx))),
                 )
             })
-            .child(Badge::new(badge).tone(BadgeTone::Value));
+            .children(clipping_badge)
+            .child(status_badge);
         let theme = cx.theme();
         div()
             .rounded(theme.radius_md)
@@ -583,15 +870,26 @@ impl AudioTab {
             .p_4()
             .child(header)
             .child(bar)
-            .child(
-                div()
-                    .mt_2p5()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(Label::new("Sensitive").size(11.).color(theme.color_text_muted))
-                    .child(Label::new("Aggressive").size(11.).color(theme.color_text_muted)),
-            )
+            .when(!auto, |this| {
+                this.child(
+                    div()
+                        .mt_2p5()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(Label::new("Sensitive").size(11.).color(theme.color_text_muted))
+                        .child(Label::new("Aggressive").size(11.).color(theme.color_text_muted)),
+                )
+            })
+            .when(auto, |this| {
+                this.child(
+                    div().mt_2p5().child(
+                        Label::new("Bar turns green when speech opens your mic")
+                            .size(11.)
+                            .color(theme.color_text_muted),
+                    ),
+                )
+            })
             .into_any_element()
     }
 }
@@ -603,6 +901,8 @@ impl Render for AudioTab {
         let (inputs, outputs) = (devices.inputs.clone(), devices.outputs.clone());
         let s = self.shown.clone();
 
+        let input_pct = (s.input_volume * 100.0).round() as u32;
+        let output_pct = (s.output_volume * 100.0).round() as u32;
         let device_section = div()
             .child(section_label("Devices", true, cx))
             .child(
@@ -619,6 +919,16 @@ impl Render for AudioTab {
                         actions::voice::set_input_device,
                         cx,
                     ))
+                    .child(percent_slider_card(
+                        "audio-input-volume",
+                        "Input Volume",
+                        None,
+                        input_pct,
+                        200,
+                        Some(100),
+                        cx,
+                        |pct, cx| actions::voice::set_input_volume(pct as f64 / 100.0, cx),
+                    ))
                     .child(device_selector(
                         "audio-output-device",
                         "Output Device",
@@ -627,39 +937,116 @@ impl Render for AudioTab {
                         s.output_device.as_deref(),
                         actions::voice::set_output_device,
                         cx,
+                    ))
+                    .child(percent_slider_card(
+                        "audio-output-volume",
+                        "Output Volume",
+                        None,
+                        output_pct,
+                        200,
+                        Some(100),
+                        cx,
+                        |pct, cx| actions::voice::set_output_volume(pct as f64 / 100.0, cx),
                     )),
             );
-        let mode_section = div().child(section_label("Input Mode", true, cx)).child(self.input_mode_card(cx));
-        let sensitivity = (s.input_mode == InputMode::VoiceActivity)
-            .then(|| div().child(section_label("Input Sensitivity", true, cx)).child(self.threshold_bar(window, cx)));
+        let ptt_sounds = s.ptt_sounds_enabled;
+        let mode_section = div()
+            .child(section_label("Input Mode", true, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(self.input_mode_card(cx))
+                    .child(
+                        ToggleRow::new(
+                            "audio-ptt-sounds",
+                            "Push-to-talk & push-to-mute sounds",
+                            "Play subtle audio cues when pressing and releasing PTT or PTM keys",
+                            ptt_sounds,
+                        )
+                        .probe("audio-ptt-sounds")
+                        .on_toggle(move |_, _, cx| actions::voice::set_ptt_sounds_enabled(!ptt_sounds, cx)),
+                    ),
+            );
+        let auto_sens = s.auto_sensitivity;
+        let studio = s.studio_mode;
+        let spatial = s.spatial_audio;
+        let sensitivity = (s.input_mode == InputMode::VoiceActivity).then(|| {
+            div()
+                .child(section_label("Input Sensitivity", true, cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .child(
+                            div().when(studio, |this| this.opacity(0.45)).child(
+                                ToggleRow::new(
+                                    "audio-auto-sensitivity",
+                                    "Automatically determine input sensitivity",
+                                    if studio {
+                                        "Bypassed while Music / Studio Mode is active — using manual threshold below"
+                                    } else {
+                                        "Adapt to background noise and use speech detection to ignore clicks and bumps"
+                                    },
+                                    auto_sens && !studio,
+                                )
+                                .probe("audio-auto-sensitivity")
+                                .on_toggle(move |_, _, cx| actions::voice::set_auto_sensitivity(!auto_sens, cx)),
+                            ),
+                        )
+                        .child(self.threshold_bar(window, cx)),
+                )
+        });
         let processing = div().child(section_label("Voice Processing", true, cx)).child(
             div()
                 .flex()
                 .flex_col()
                 .gap_2p5()
                 .child(
-                    ToggleRow::new("audio-aec", "Echo Cancellation", "Remove speaker audio bleeding into your microphone", s.aec)
-                        .probe("audio-aec")
-                        .on_toggle(move |_, _, cx| actions::voice::set_aec_enabled(!s.aec, cx)),
+                    ToggleRow::new(
+                        "audio-studio-mode",
+                        "Music / Studio Mode",
+                        "Unprocessed full-range stereo audio (Opus Audio, complexity 10, no DTX) for music, instruments, and studio mics — use headphones to prevent echo",
+                        studio,
+                    )
+                    .probe("audio-studio-mode")
+                    .on_toggle(move |_, _, cx| actions::voice::set_studio_mode(!studio, cx)),
                 )
                 .child(
                     ToggleRow::new(
-                        "audio-ns",
-                        "Noise Suppression",
-                        "AI-powered noise removal for fans, keyboards, and background noise",
-                        s.ns > 0,
+                        "audio-spatial-audio",
+                        "Spatial Audio",
+                        "Position people in 2D space around you for binaural headphone audio — arrange seats from the Spatial Audio button while in voice",
+                        spatial,
                     )
-                    .probe("audio-ns")
-                    .on_toggle(move |_, _, cx| actions::voice::set_noise_suppression_level(if s.ns > 0 { 0 } else { 1 }, cx)),
+                    .probe("audio-spatial-audio")
+                    .on_toggle(move |_, _, cx| actions::voice::set_spatial_audio_enabled(!spatial, cx)),
                 )
                 .child(
-                    ToggleRow::new("audio-agc", "Automatic Gain Control", "Normalize your microphone volume for consistent levels", s.agc)
-                        .probe("audio-agc")
-                        .on_toggle(move |_, _, cx| actions::voice::set_agc_enabled(!s.agc, cx)),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2p5()
+                        .when(studio, |this| this.opacity(0.45))
+                        .child(
+                            ToggleRow::new("audio-aec", "Echo Cancellation", "Remove speaker audio bleeding into your microphone", s.aec)
+                                .probe("audio-aec")
+                                .on_toggle(move |_, _, cx| actions::voice::set_aec_enabled(!s.aec, cx)),
+                        )
+                        .child(noise_suppression_card(s.ns, cx))
+                        .child(
+                            ToggleRow::new("audio-agc", "Automatic Gain Control", "Normalize your microphone volume for consistent levels", s.agc)
+                                .probe("audio-agc")
+                                .on_toggle(move |_, _, cx| actions::voice::set_agc_enabled(!s.agc, cx)),
+                        ),
                 ),
         );
         let separate = s.separate_stream_output;
         let stereo = s.stream_stereo;
+        let ducking = s.stream_ducking_enabled;
+        let ducking_amount = s.stream_ducking_amount as u32;
         let stream = div().child(section_label("Stream Audio", true, cx)).child(
             div()
                 .flex()
@@ -694,7 +1081,29 @@ impl Render for AudioTab {
                         stereo,
                     )
                     .on_toggle(move |_, _, cx| actions::voice::set_stream_stereo(!stereo, cx)),
-                ),
+                )
+                .child(
+                    ToggleRow::new(
+                        "audio-stream-ducking",
+                        "Stream audio ducking",
+                        "Automatically lower watched stream volume when others speak in voice",
+                        ducking,
+                    )
+                    .probe("audio-stream-ducking")
+                    .on_toggle(move |_, _, cx| actions::voice::set_stream_ducking_enabled(!ducking, cx)),
+                )
+                .when(ducking, |this| {
+                    this.child(percent_slider_card(
+                        "audio-stream-ducking-amount",
+                        "Ducking amount",
+                        Some("How much to dampen stream audio while people are talking"),
+                        ducking_amount,
+                        100,
+                        Some(50),
+                        cx,
+                        |pct, cx| actions::voice::set_stream_ducking_amount(pct as u8, cx),
+                    ))
+                }),
         );
 
         let body = div()

@@ -18,11 +18,12 @@ use decibell_model::stores::overlays::modal;
 use decibell_model::stores::permissions::perm;
 use decibell_model::stores::update::{UpdateMode, UpdateStatus};
 use decibell_model::{Model, actions};
-use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, Placed, Placement, Side, StatusDot, title_tooltip};
+use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, Placed, Placement, Side, StatusDot, motion, title_tooltip};
 use gpui::{
-    App, ClickEvent, Context, Entity, IntoElement, MouseButton, Pixels, Point, Render, SharedString, Window,
-    canvas, div, point, prelude::*, px,
+    Animation, AnimationExt as _, App, ClickEvent, Context, ElementId, Entity, IntoElement, MouseButton, PathBuilder, Pixels, Point,
+    Render, SharedString, Window, canvas, div, point, prelude::*, px,
 };
+use std::time::Duration;
 
 gpui::actions!(
     decibell_shell,
@@ -52,12 +53,17 @@ pub struct UserPanel {
     identity_bounds: BoundsCell,
     /// The voice controls' bounds, for what they open ([`PanelAction`]).
     latency_bounds: BoundsCell,
+    spatial_bounds: BoundsCell,
     stream_bounds: BoundsCell,
     audio_bounds: BoundsCell,
     mute_bounds: BoundsCell,
     deafen_bounds: BoundsCell,
     /// What the panel shows of the voice stats: only the latency.
     latency: Option<u32>,
+    /// Whether Music / Studio Mode is active (shows a compact STUDIO badge in voice).
+    studio_mode: bool,
+    /// Whether Spatial Audio is enabled (highlights the Spatial button in voice).
+    spatial_audio: bool,
     /// The DM call's peer at the last render (their name is drawn: renames redraw).
     call_peer: Option<Uid>,
     _watch: Watch,
@@ -76,6 +82,13 @@ impl UserPanel {
             .store(&voice.streams, cx)
             .store(&model.live.calls, cx)
             .store(&model.update, cx)
+            .store_if(&model.settings, cx, |this, s, _| {
+                let cfg = s.get();
+                let changed = (this.studio_mode, this.spatial_audio) != (cfg.studio_mode, cfg.spatial_audio_enabled);
+                this.studio_mode = cfg.studio_mode;
+                this.spatial_audio = cfg.spatial_audio_enabled;
+                changed
+            })
             .store_if(&voice.stats, cx, |this, stats, _| std::mem::replace(&mut this.latency, stats.latency_ms) != stats.latency_ms)
             .event(&voice.speaking, cx, move |_, e: &decibell_model::live::voice::speaking::SpeakingChanged| e.uid == me || e.uid == 0)
             // Us, and the DM call's peer (named, never a uid: "Call · <name>").
@@ -83,16 +96,23 @@ impl UserPanel {
             // The connected channel's name and our SPEAK there.
             .store(&model.communities, cx);
         let latency = voice.stats.read(cx).latency_ms;
+        let (studio_mode, spatial_audio) = {
+            let cfg = model.settings.read(cx).get();
+            (cfg.studio_mode, cfg.spatial_audio_enabled)
+        };
         Self {
             height,
             status_menu: None,
             identity_bounds: BoundsCell::new(),
             latency_bounds: BoundsCell::new(),
+            spatial_bounds: BoundsCell::new(),
             stream_bounds: BoundsCell::new(),
             audio_bounds: BoundsCell::new(),
             mute_bounds: BoundsCell::new(),
             deafen_bounds: BoundsCell::new(),
             latency,
+            studio_mode,
+            spatial_audio,
             call_peer: None,
             _watch: watch,
         }
@@ -117,6 +137,92 @@ fn as_button(el: gpui::Stateful<gpui::Div>, ring: &[gpui::BoxShadow]) -> gpui::S
     el.tab_index(0).focus_visible(move |s| s.shadow(ring))
 }
 
+/// Discord-style `"You're muted"` speech bubble anchored directly above a mic mute button.
+/// Clicking it unmutes the microphone. Must be placed as a child of a `.relative()` button so
+/// [`Placement::AboveCentered`] measures the button's exact window bounds on frame 0.
+pub fn muted_speech_bubble(id: &'static str, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let bg = theme.color_bg_secondary;
+    let border = theme.color_error.opacity(0.65);
+    let border_hover = theme.color_error;
+    let error = theme.color_error;
+    let text = theme.color_text_bright;
+    let radius = theme.radius_md;
+    let shadow = theme.shadow_float.clone();
+
+    let pill = div()
+        .id(id)
+        .relative()
+        .children(crate::probes::probe(id))
+        .occlude()
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .rounded(radius)
+        .border_1()
+        .border_color(border)
+        .hover(move |s| s.border_color(border_hover))
+        .bg(bg)
+        .px_2p5()
+        .py_1p5()
+        .shadow(shadow)
+        .cursor_pointer()
+        .tooltip(title_tooltip("Click to unmute"))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| actions::voice::toggle_mute(cx))
+        .child(Icon::new(IconName::VoiceMute).size(px(13.)).color(error))
+        .child(Label::new("You're muted").size(12.).weight(600.).color(text).nowrap());
+
+    // Downward triangular speech-bubble caret, overlapping the pill's 1 px bottom border so the
+    // interior joins seamlessly and the 45° diagonals have a crisp 1 px border.
+    let tail = canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let left = bounds.left();
+            let right = bounds.right();
+            let top = bounds.top();
+            let cx_mid = bounds.center().x;
+
+            let mut outer = PathBuilder::fill();
+            outer.move_to(point(left, top + px(1.)));
+            outer.line_to(point(right, top + px(1.)));
+            outer.line_to(point(cx_mid, top + px(7.)));
+            outer.close();
+            if let Ok(path) = outer.build() {
+                window.paint_path(path, border);
+            }
+
+            let mut inner = PathBuilder::fill();
+            inner.move_to(point(left + px(1.), top));
+            inner.line_to(point(right - px(1.), top));
+            inner.line_to(point(right - px(1.), top + px(1.)));
+            inner.line_to(point(cx_mid, top + px(6.)));
+            inner.line_to(point(left + px(1.), top + px(1.)));
+            inner.close();
+            if let Ok(path) = inner.build() {
+                window.paint_path(path, bg);
+            }
+        },
+    )
+    .w(px(12.))
+    .h(px(7.))
+    .mt(px(-1.));
+
+    let bubble = div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .child(pill)
+        .child(tail)
+        .with_animation(
+            ElementId::Name(SharedString::from(format!("{id}-pop"))),
+            Animation::new(Duration::from_millis(140)).with_easing(motion::POP.easing()),
+            |el, t| el.opacity(t).top(px(4. * (1. - t))),
+        );
+
+    decibell_ui::layer(2, Placed::new(Placement::AboveCentered { gap: px(4.) }).child(bubble))
+}
+
 /// `PanelButton`: 32 × 32 `rounded-sm`, danger `bg-error/15 text-error hover:bg-error/25`, active
 /// `bg-accent-soft text-accent-bright`, else `text-text-secondary hover:bg-surface-hover
 /// hover:text-text-primary`.
@@ -131,7 +237,7 @@ fn panel_button<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(
     ring: &[gpui::BoxShadow],
     right_click: Option<(PanelAction, BoundsCell)>,
     on_click: F,
-) -> impl IntoElement + use<F> {
+) -> gpui::Stateful<gpui::Div> {
     let (bg, bg_hover, fg, fg_hover) = if danger {
         (t.color_error.opacity(0.15), t.color_error.opacity(0.25), t.color_error, t.color_error)
     } else if active {
@@ -169,19 +275,26 @@ fn panel_button<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(
 impl Render for UserPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = Model::global(cx).clone();
-        let t = crate::ink::chrome(cx);
-        let ring = cx.theme().chrome.shadow_ring.clone();
+        let t = crate::ink::base(cx);
+        let ring = cx.theme().shadow_ring.clone();
         let auth = model.auth.read(cx);
         let (me, username) = (auth.uid, auth.username.clone().unwrap_or_default());
         let voice = &model.live.voice;
         let session = voice.session.read(cx);
-        let (connected, call_peer, muted, deafened, error) =
-            (session.connected(), session.call_peer, session.muted, session.deafened, session.error.clone());
+        let (connected, call_peer, muted, deafened, muted_speaking, error) = (
+            session.connected(),
+            session.call_peer,
+            session.muted,
+            session.deafened,
+            session.muted_speaking,
+            session.error.clone(),
+        );
         let in_session = connected.is_some() || call_peer.is_some();
         // No SPEAK in the connected channel (permissions v3): the mic reads as muted.
         let speak_blocked =
             connected.as_ref().is_some_and(|(server, channel)| !model.channel_permission(*server, channel, perm::SPEAK, cx));
         let mic_off = muted || speak_blocked;
+        let show_muted_speaking = muted_speaking && !speak_blocked;
         let streaming = voice.own_stream.read(cx).is_live();
         // The stream-audio button shows while streaming with audio where apps can be picked.
         let audio_button = streaming
@@ -276,6 +389,25 @@ impl Render for UserPanel {
                         .weight(cx.theme().palette.font_weight_emphasis)
                         .color(t.color_text_primary),
                 )
+                .when(self.studio_mode, |this| {
+                    this.child(
+                        div()
+                            .id("user-panel-studio-badge")
+                            .rounded(t.radius_sm)
+                            .bg(t.color_accent.opacity(0.14))
+                            .px_1p5()
+                            .py_0p5()
+                            .tooltip(title_tooltip("Music / Studio Mode — unprocessed stereo audio"))
+                            .child(
+                                Label::new("STUDIO")
+                                    .font(FontRole::Meta)
+                                    .size(9.5)
+                                    .weight(700.)
+                                    .tracking(0.06)
+                                    .color(t.color_accent_bright),
+                            ),
+                    )
+                })
                 .when(stream_count > 0, |this| {
                     this.child(
                         div().rounded(t.radius_sm).bg(t.color_accent.opacity(0.12)).px_1p5().py_0p5().child(
@@ -289,12 +421,39 @@ impl Render for UserPanel {
                         ),
                     )
                 })
+                .child({
+                    let spatial_bounds = self.spatial_bounds.clone();
+                    let on = self.spatial_audio;
+                    div()
+                        .id("user-panel-spatial")
+                        .relative()
+                        .ml_auto()
+                        .flex()
+                        .size_6()
+                        .items_center()
+                        .justify_center()
+                        .rounded(t.radius_sm)
+                        .when(on, |this| this.bg(t.color_accent.opacity(0.16)))
+                        .hover(|s| s.bg(if on { t.color_accent.opacity(0.24) } else { t.color_surface_hover }))
+                        .map(|this| as_button(this, &ring))
+                        .cursor_pointer()
+                        .tooltip(title_tooltip("Spatial Audio"))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            user_panel_action(PanelAction::SpatialAudio, spatial_bounds.get(), window, cx)
+                        })
+                        .child(self.spatial_bounds.probe())
+                        .child(
+                            Icon::new(IconName::StageSpatial)
+                                .size(px(13.))
+                                .color(if on { t.color_accent_bright } else { t.color_text_muted }),
+                        )
+                })
                 .child(
                     // The connection-stats popover opens here (voice feature).
                     div()
                         .id("user-panel-latency")
                         .relative()
-                        .ml_auto()
                         .map(|this| as_button(this, &ring))
                         .cursor_pointer()
                         .tooltip(title_tooltip("Click for connection stats"))
@@ -411,7 +570,7 @@ impl Render for UserPanel {
                 spread_radius: px(2.),
                 inset: false,
             }]))
-            .child(UserAvatar::new(me, username.clone(), 36.).chrome())
+            .child(UserAvatar::new(me, username.clone(), 36.))
             .when(supported, |this| {
                 this.child(
                     div().absolute().bottom(px(-1.)).right(px(-1.)).child(
@@ -510,23 +669,28 @@ impl Render for UserPanel {
                     },
                 ))
             })
-            .child(panel_button(
-                "user-panel-mute",
-                if mic_off { IconName::VoiceMute } else { IconName::StageMic },
-                if speak_blocked {
-                    "You can't speak in this channel"
-                } else if muted {
-                    "Unmute"
-                } else {
-                    "Mute"
-                },
-                mic_off,
-                mic_off,
-                &t,
-                &ring,
-                Some((PanelAction::InputDevices, self.mute_bounds.clone())),
-                |_, _, cx| actions::voice::toggle_mute(cx),
-            ))
+            .child(
+                panel_button(
+                    "user-panel-mute",
+                    if mic_off { IconName::VoiceMute } else { IconName::StageMic },
+                    if speak_blocked {
+                        "You can't speak in this channel"
+                    } else if muted {
+                        "Unmute"
+                    } else {
+                        "Mute"
+                    },
+                    mic_off,
+                    mic_off,
+                    &t,
+                    &ring,
+                    Some((PanelAction::InputDevices, self.mute_bounds.clone())),
+                    |_, _, cx| actions::voice::toggle_mute(cx),
+                )
+                .when(show_muted_speaking, |this| {
+                    this.child(muted_speech_bubble("user-panel-muted-speaking", cx))
+                }),
+            )
             .child(panel_button(
                 "user-panel-deafen",
                 if deafened { IconName::StageHeadphonesOff } else { IconName::StageHeadphones },
@@ -555,7 +719,7 @@ impl Render for UserPanel {
             .bg(t.color_bg_light)
             .px_3()
             .py_2p5()
-            .shadow(cx.theme().chrome.shadow_float.clone())
+            .shadow(cx.theme().shadow_float.clone())
             // Publish the panel's height for the lists above it (one extra frame when it changes).
             .child(
                 canvas(
@@ -599,7 +763,7 @@ fn status_menu(
     message: Option<decibell_model::live::presence::StatusMessage>,
     cx: &Context<UserPanel>,
 ) -> impl IntoElement + use<> {
-    let t = crate::ink::chrome(cx);
+    let t = crate::ink::base(cx);
     let close = cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| this.close_status_menu(cx));
     let row = |id: &'static str| {
         div()
@@ -721,7 +885,7 @@ fn status_menu(
         .border_color(t.color_border)
         .bg(t.color_bg_secondary)
         .p_1()
-        .shadow(cx.theme().chrome.shadow_modal.clone())
+        .shadow(cx.theme().shadow_modal.clone())
         .on_mouse_down_out(close)
         .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
             if event.keystroke.key == "escape" {

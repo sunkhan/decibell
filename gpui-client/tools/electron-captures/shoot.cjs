@@ -16,7 +16,7 @@ const path = require("node:path");
 const HERE = __dirname;
 const WORK = path.join(HERE, ".work");
 const DIST = path.join(WORK, "dist", "index.html");
-const THEMES = ["nocturne", "matinee", "graphite", "graphite-light", "console", "console-light", "console-split"];
+const THEMES = ["nocturne", "matinee"];
 const DEFAULT_OUT = path.resolve(HERE, "../../target/electron-captures");
 
 function parseArgs(argv) {

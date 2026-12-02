@@ -100,9 +100,9 @@ impl DmRows {
 impl Render for DmRows {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = Model::global(cx).clone();
-        let ink = crate::ink::chrome(cx);
+        let ink = crate::ink::base(cx);
         let (scale, text_member) = (cx.theme().scaled.list_row_avatar_scale, cx.theme().scaled.text_member);
-        let dmbar = cx.theme().chrome.color_bg_dmbar;
+        let dmbar = cx.theme().color_bg_dmbar;
         let in_dm = model.nav.read(cx).active_view == ActiveView::Dm;
         let list = model.dm.list.read(cx);
         let active = list.active_peer.filter(|_| in_dm);
@@ -155,7 +155,6 @@ impl Render for DmRows {
                             .child(
                                 // The dot's ring is `--color-bg-dmbar` (the chrome ground), as the renderer's.
                                 UserAvatar::new(peer, name.clone(), 34. * scale)
-                                    .chrome()
                                     .dot(AvatarDot::new(status, dmbar, 12. * scale).ring_width(2.)),
                             )
                             .when(unread > 0, |this| {
@@ -249,7 +248,7 @@ impl UnreadDmTiles {
 impl Render for UnreadDmTiles {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = Model::global(cx).clone();
-        let ink = crate::ink::chrome(cx);
+        let ink = crate::ink::base(cx);
         let list = model.dm.list.read(cx);
         let unread: Vec<(Uid, SharedString, i64)> = list
             .sorted()
@@ -276,7 +275,7 @@ impl Render for UnreadDmTiles {
                     .cursor_pointer()
                     .tooltip(title_tooltip(title))
                     .on_click(move |_: &ClickEvent, _, cx| actions::dm::open_dm(peer, open_name.clone(), cx))
-                    .child(UserAvatar::new(peer, name, TILE_HEIGHT).chrome())
+                    .child(UserAvatar::new(peer, name, TILE_HEIGHT))
                     .child(unread_badge(count, ink.color_bg_darkest, &ink, true))
             }))
             .child(div().mx_1().flex_none().h_6().w(px(1.)).bg(ink.color_border_divider))

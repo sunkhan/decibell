@@ -10,10 +10,6 @@
 //!   Both layers are there: the `--t-*` raw palette and the `--color-*` / `--radius-*` / `--font-*` names the
 //!   Tailwind utilities read (`bg-bg-mid` → `color_bg_mid`, `rounded-md` → `radius_md`, `font-meta` → `font_meta`,
 //!   `shadow-float` → `shadow_float`, `tracking-section` → `tracking_section`, `leading-body` → `leading_body`).
-//! - [`chrome_palette`]: the palette inside `.chrome-scope` (title bar, server bar, sidebars, image viewer). The same
-//!   `&'static Palette` as [`palette`] except in console-split, whose chrome is console's dark ramp around a light
-//!   canvas. As in CSS, only `--color-*` (and `--t-shadow-*` / `shadow_*`) are re-pointed there: `t_chrome`,
-//!   `t_scrollbar`, radii, fonts keep the base theme's values.
 //! - [`scaled`]: the type scale at the user's text size and list density (Settings → Appearance).
 //! - [`scopes`]: component-local tokens (`.image-viewer`, `.picture-editor`, `.dsel-menu`, `.theme-preview`).
 //! - [`tailwind`]: Tailwind's default theme for the utilities that aren't themed (`px-4` = 4 × `SPACING`, `text-sm`,
@@ -195,8 +191,8 @@ pub struct ShadowLayer {
     pub inset: bool,
 }
 
-/// A length that is px in some themes and a percentage of the box in others (`--radius-avatar`: 26% in the Mona
-/// Sans themes, `var(--t-radius-md)` = 4px in console).
+/// A length that is px in some themes and a percentage of the box in others (`--radius-avatar`: 26% in Nocturne
+/// and Matinee, 6px in the Pure Black native themes).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LengthPct {
     Px(f32),
@@ -262,18 +258,14 @@ pub enum ThemeId {
     PureBlackOled,
     Nocturne,
     Matinee,
-    Console,
-    ConsoleSplit,
 }
 
 impl ThemeId {
-    pub const ALL: [ThemeId; 6] = [
+    pub const ALL: [ThemeId; 4] = [
         ThemeId::PureBlack,
         ThemeId::PureBlackOled,
         ThemeId::Nocturne,
         ThemeId::Matinee,
-        ThemeId::Console,
-        ThemeId::ConsoleSplit,
     ];
 
     pub const fn index(self) -> usize {
@@ -285,8 +277,6 @@ impl ThemeId {
             ThemeId::PureBlack | ThemeId::PureBlackOled => None,
             ThemeId::Nocturne => Some(0),
             ThemeId::Matinee => Some(1),
-            ThemeId::Console => Some(4),
-            ThemeId::ConsoleSplit => Some(6),
         }
     }
 
@@ -297,8 +287,6 @@ impl ThemeId {
             ThemeId::PureBlackOled => "pure-black-oled",
             ThemeId::Nocturne => "nocturne",
             ThemeId::Matinee => "matinee",
-            ThemeId::Console => "console",
-            ThemeId::ConsoleSplit => "console-split",
         }
     }
     /// A persisted setting value; anything unknown falls back to the default theme, as the renderer's
@@ -333,12 +321,6 @@ impl ThemeId {
             },
         }
     }
-    pub fn chrome_palette(self) -> &'static Palette {
-        match self.generated_index() {
-            Some(i) => CHROME_PALETTES[i],
-            None => self.palette(),
-        }
-    }
     pub fn scopes(self) -> &'static Scopes {
         match self.generated_index() {
             Some(i) => &SCOPES[i],
@@ -349,7 +331,7 @@ impl ThemeId {
             },
         }
     }
-    /// GPUI-only styling hooks for native themes ([`ThemeChromeStyle::LEGACY`] for the seven
+    /// GPUI-only styling hooks for native themes ([`ThemeChromeStyle::LEGACY`] for the
     /// Electron-parity themes).
     pub const fn chrome_style(self) -> ThemeChromeStyle {
         match self {
@@ -391,11 +373,6 @@ impl fmt::Display for ThemeId {
 /// The theme's palette (`<html data-theme=…>`).
 pub fn palette(id: ThemeId) -> &'static Palette {
     id.palette()
-}
-
-/// The theme's palette inside `.chrome-scope`.
-pub fn chrome_palette(id: ThemeId) -> &'static Palette {
-    id.chrome_palette()
 }
 
 /// The theme's component-local scopes.
@@ -480,12 +457,10 @@ mod tests {
     const FAMILIES: [&str; 4] = ["Inter", "Mona Sans", "IBM Plex Sans", "JetBrains Mono"];
 
     fn all_palettes() -> Vec<(&'static str, &'static Palette)> {
-        let mut v: Vec<_> = ThemeId::ALL
+        ThemeId::ALL
             .into_iter()
             .map(|id| (id.as_str(), id.palette()))
-            .collect();
-        v.push(("console-split (chrome)", &CONSOLE_SPLIT_CHROME));
-        v
+            .collect()
     }
 
     #[test]
@@ -544,25 +519,24 @@ mod tests {
             ThemeId::PureBlackOled
         );
         // Removed / unknown themes fall back to the default (Pure Black).
-        assert_eq!(ThemeId::from_setting("graphite"), ThemeId::PureBlack);
-        assert_eq!(ThemeId::from_setting("graphite-light"), ThemeId::PureBlack);
-        assert_eq!(ThemeId::from_setting("console-light"), ThemeId::PureBlack);
-        assert_eq!(ThemeId::from_setting("solarized"), ThemeId::PureBlack);
-        assert_eq!(ThemeId::from_setting(""), ThemeId::PureBlack);
-        assert!("Console".parse::<ThemeId>().is_err());
-        assert_eq!(ThemeId::ConsoleSplit.display_name(), "Console Split");
-        assert_eq!(ThemeId::ConsoleSplit.mode(), ThemeMode::Light);
-        assert_eq!(ThemeId::Console.mode(), ThemeMode::Dark);
+        for removed in [
+            "graphite",
+            "graphite-light",
+            "console",
+            "console-light",
+            "console-split",
+            "solarized",
+            "",
+        ] {
+            assert_eq!(ThemeId::from_setting(removed), ThemeId::PureBlack, "{removed}");
+            assert!(removed.parse::<ThemeId>().is_err(), "{removed}");
+        }
+        assert_eq!(ThemeId::Nocturne.display_name(), "Nocturne");
+        assert_eq!(ThemeId::Nocturne.mode(), ThemeMode::Dark);
+        assert_eq!(ThemeId::Matinee.display_name(), "Matinee");
+        assert_eq!(ThemeId::Matinee.mode(), ThemeMode::Light);
         assert_eq!(ThemeId::PureBlack.mode(), ThemeMode::Dark);
         assert_eq!(ThemeId::PureBlackOled.mode(), ThemeMode::Dark);
-        // Only console-split has a chrome palette of its own.
-        for id in ThemeId::ALL {
-            assert_eq!(
-                std::ptr::eq(chrome_palette(id), palette(id)),
-                id != ThemeId::ConsoleSplit,
-                "{id}"
-            );
-        }
     }
 
     #[test]
@@ -658,143 +632,9 @@ mod tests {
     }
 
     #[test]
-    fn graphite_spot_checks() {
-        // `:root, :root[data-theme="graphite"]` + the graphite/graphite-light shared block.
-        let p = &GRAPHITE;
-        assert_eq!(p.color_accent, rgb(0x4f8cff));
-        assert_eq!(p.color_accent_soft, Color(0x4f8c_ff21)); // rgba(79, 140, 255, 0.13)
-                                                             // --t-shadow-ring: 0 0 0 2px var(--color-accent-soft) → @theme → --t-accent-soft.
-        assert_eq!(
-            p.shadow_ring,
-            &[layer(0.0, 0.0, 0.0, 2.0, 0x4f8c_ff21, false)]
-        );
-        assert_eq!(
-            p.shadow_raised,
-            &[layer(0.0, 1.0, 2.0, 0.0, 0x0000_0066, false)]
-        );
-        // The shared block (0,2,0) beats the bare-:root default (0,1,0).
-        assert_eq!(p.font_tile, "Mona Sans");
-        assert_eq!(p.t_tile_stretch, 112.5);
-        assert_eq!(p.t_ls_body, 0.0);
-        assert_eq!(p.font_section, "Inter");
-        assert_eq!(p.radius_xl, 20.0);
-        assert_eq!(p.radius_avatar, LengthPct::Fraction(0.26));
-        assert_eq!((p.font_display, p.font_meta), ("Inter", "Mona Sans"));
-        assert_eq!(p.t_scrollbar, Color(0xffff_ff14));
-    }
-
-    #[test]
-    fn graphite_light_spot_checks() {
-        let p = &GRAPHITE_LIGHT;
-        assert_eq!(p.color_bg_mid, rgb(0xfbfbfd));
-        assert_eq!(
-            p.shadow_ring,
-            &[layer(0.0, 0.0, 0.0, 2.0, 0x2f6f_e038, false)]
-        ); // its own, not accent-soft
-        assert_eq!(
-            p.shadow_glow,
-            &[layer(0.0, 0.0, 0.0, 3.0, 0x2f6f_e02e, false)]
-        );
-        assert_eq!(p.font_tile, "Mona Sans");
-        assert_eq!(p.t_ls_body, 0.0);
-        assert_eq!(p.radius_xl, 20.0);
-        assert_eq!(p.color_text_faint, rgb(0x5f6877));
-        assert_eq!(p.tile_tint, 0.13);
-        assert_eq!(p.color_name_4, rgb(0x256b42));
-    }
-
-    #[test]
-    fn console_spot_checks() {
-        let p = &CONSOLE;
-        assert_eq!(p.color_bg_darkest, rgb(0x07080a));
-        assert_eq!(
-            (p.color_on_accent, p.color_on_error),
-            (rgb(0x07120c), rgb(0x1a0b09))
-        );
-        assert_eq!(
-            (p.radius_sm, p.radius_md, p.radius_lg, p.radius_xl),
-            (3.0, 4.0, 4.0, 8.0)
-        ); // flattened
-        assert_eq!(p.radius_avatar, LengthPct::Px(4.0)); // var(--t-radius-md)
-        assert_eq!(
-            p.shadow_ring,
-            &[layer(0.0, 0.0, 0.0, 2.0, 0x7ef0_a840, false)]
-        ); // var(--color-accent-mid)
-        assert_eq!(
-            p.shadow_glow,
-            &[layer(0.0, 0.0, 8.0, 0.0, 0x7ef0_a8ff, false)]
-        );
-        // The bare-:root typography defaults are console's.
-        assert_eq!(p.font_tile, "JetBrains Mono");
-        assert_eq!((p.t_tile_stretch, p.t_wordmark_stretch), (100.0, 100.0));
-        assert_eq!(p.t_ls_body, -0.01);
-        assert_eq!(p.font_section, "JetBrains Mono"); // var(--t-font-meta)
-        assert_eq!((p.font_sans, p.font_display), ("Inter", "JetBrains Mono"));
-        assert_eq!(
-            (p.font_weight_emphasis, p.t_fs_body_n, p.tracking_section),
-            (700.0, 13.0, 0.16)
-        );
-        assert_eq!(p.tile_tint, 0.22);
-    }
-
-    #[test]
-    fn console_light_spot_checks() {
-        let p = &CONSOLE_LIGHT;
-        assert_eq!(p.color_bg_mid, rgb(0xf9faf9));
-        assert_eq!(p.color_accent, rgb(0x0f7a45));
-        assert_eq!(p.color_text_faint, rgb(0x616d67));
-        assert_eq!(p.radius_avatar, LengthPct::Px(4.0));
-        assert_eq!(
-            p.shadow_glow,
-            &[layer(0.0, 0.0, 0.0, 3.0, 0x0f7a_4529, false)]
-        );
-        assert_eq!(p.font_tile, "JetBrains Mono");
-        assert_eq!(p.t_ls_body, -0.01);
-        assert_eq!(p.tile_tint, 0.12);
-        assert_eq!(p.font_section, "JetBrains Mono");
-        assert_eq!(p.radius_xl, 8.0);
-    }
-
-    #[test]
-    fn console_split_spot_checks() {
-        // The canvas is console-light (shared block); the --tc-* ramp only reaches the chrome palette.
-        assert_eq!(CONSOLE_SPLIT, CONSOLE_LIGHT);
-        let c = chrome_palette(ThemeId::ConsoleSplit);
-        assert_eq!(c.color_bg_darkest, rgb(0x07080a));
-        assert_eq!(c.color_bg_dark, rgb(0x0c0e11));
-        assert_eq!(c.color_text_primary, rgb(0xdfe4e2));
-        assert_eq!(c.color_accent, rgb(0x7ef0a8));
-        assert_eq!(c.color_accent_mid, Color(0x7ef0_a840));
-        // Not re-pointed by .chrome-scope: inherited from the light root.
-        assert_eq!(c.t_chrome, rgb(0xe7eae8));
-        assert_eq!(c.t_scrollbar, Color(0x0a19_1229));
-        assert_eq!(c.color_live, rgb(0xd1362e));
-        assert_eq!(c.radius_sm, 3.0);
-        // Shadows: --t-shadow-raised/float/ring/glow are swapped, modal is not; shadow-* follows --t-shadow-*.
-        let dark_raised = [layer(0.0, 1.0, 2.0, 0.0, 0x0000_0080, false)];
-        assert_eq!(
-            (c.shadow_raised, c.t_shadow_raised),
-            (&dark_raised[..], &dark_raised[..])
-        );
-        assert_eq!(
-            c.shadow_ring,
-            &[layer(0.0, 0.0, 0.0, 2.0, 0x7ef0_a840, false)]
-        );
-        assert_eq!(
-            c.shadow_modal,
-            &[
-                layer(0.0, 24.0, 64.0, 0.0, 0x0a19_1238, false),
-                layer(0.0, 0.0, 0.0, 1.0, 0x0a19_121c, false)
-            ]
-        );
-        assert_eq!(c.shadow_modal, CONSOLE_LIGHT.shadow_modal);
-    }
-
-    #[test]
     fn scope_spot_checks() {
-        // The image viewer carries .chrome-scope on the same element: console-split's stage is the dark chrome.
-        let v = &scopes(ThemeId::ConsoleSplit).image_viewer;
-        assert_eq!(v.viewer_stage, rgb(0x07080a));
+        let v = &scopes(ThemeId::Nocturne).image_viewer;
+        assert_eq!(v.viewer_stage, rgb(0x0f0d13));
         assert_eq!(
             (v.viewer_wash, v.viewer_wash_filter),
             (0.5, &[FilterFn::Blur(64.0), FilterFn::Saturate(1.35)][..])
@@ -810,21 +650,15 @@ mod tests {
                 FilterFn::Brightness(1.2)
             ]
         );
-        // The picture editor is portaled to <body>: console-split's veil is the light chrome.
         let e = &scopes(ThemeId::Nocturne).picture_editor;
         assert_eq!(
             (e.crop_veil, e.crop_edge),
             (Color(0x0f0d_13c7), Color(0xe8e7_eccc))
         );
-        assert_eq!(
-            scopes(ThemeId::ConsoleSplit).picture_editor.crop_veil,
-            Color(0xe7ea_e8c7)
-        );
-        // The theme card of console-split: console chrome around the console-light canvas.
-        let t = &scopes(ThemeId::ConsoleSplit).theme_preview;
+        let t = &scopes(ThemeId::Matinee).theme_preview;
         assert_eq!(
             (t.color_bg_darkest, t.color_bg_mid, t.color_bg_light),
-            (rgb(0x07080a), rgb(0xf9faf9), rgb(0xf9faf9))
+            (rgb(0xe7e5ed), rgb(0xfaf9fc), rgb(0xfaf9fc))
         );
         assert_eq!(scopes(ThemeId::Nocturne).dsel_menu_above.dsel_dy, 4.0);
     }
@@ -882,23 +716,6 @@ mod tests {
                 && close(s.text_title, 15.0 * 17.0 / 14.5)
         );
         assert_eq!(s.text_reply_line_height, 22.0); // 21.0375 → 22
-                                                    // Console: natural body 13, so the default 14.5 already scales by 14.5 / 13.
-        let s = scaled(&CONSOLE, 14.5, 1.0);
-        assert!(
-            close(s.ui_text_scale, 14.5 / 13.0)
-                && close(s.text_body, 14.5)
-                && close(s.text_title, 14.5)
-        );
-        assert!(
-            close(s.text_section, 9.5 * 14.5 / 13.0) && close(s.text_sender, 12.5 * 14.5 / 13.0)
-        );
-        assert_eq!(s.text_reply_line_height, 18.0);
-        let s = scaled(&CONSOLE_SPLIT, 11.0, 1.0);
-        assert!(close(s.text_member, 12.0 * 11.0 / 13.0) && close(s.text_reply, 9.9));
-        assert_eq!(s.text_reply_line_height, 14.0);
-        let s = scaled(&CONSOLE_LIGHT, 17.0, 1.0);
-        assert!(close(s.text_micro, 9.5 * 17.0 / 13.0));
-        assert_eq!(s.text_reply_line_height, 22.0);
         // 16.5 px: 14.85 × 1.375 = 20.41875 → 21 in every theme.
         for id in ThemeId::ALL {
             assert_eq!(

@@ -4,8 +4,7 @@ use decibell_theme::ThemeId;
 const USAGE_COMMON: &str = "\
 usage: decibell [options]
 
-  --theme <id>          pure-black (default), pure-black-oled, nocturne, matinee,
-                        console, console-split
+  --theme <id>          pure-black (default), pure-black-oled, nocturne, matinee
   --perf                print the first-frame time and frame counters on stderr
                         (also DECIBELL_PERF=1)
   --hotkey=<action>     run a keybind action in the running Decibell and exit (for desktops
@@ -159,13 +158,13 @@ mod tests {
     fn parses_options() {
         let args = parse(&[
             "--theme",
-            "console-split",
+            "pure-black-oled",
             "--selftest",
             "boot,themes",
             "--perf",
         ])
         .unwrap();
-        assert_eq!(args.theme, Some(ThemeId::ConsoleSplit));
+        assert_eq!(args.theme, Some(ThemeId::PureBlackOled));
         assert_eq!(args.selftest.as_deref(), Some("boot,themes"));
         assert!(args.perf && !args.help && args.screen.is_none());
     }

@@ -190,16 +190,6 @@ fn surfaces(cx: &App) -> impl IntoElement {
             ],
             cx,
         ))
-        .child(swatches(
-            vec![
-                ("chrome titlebar", t.chrome.color_bg_titlebar),
-                ("chrome darkest", t.chrome.color_bg_darkest),
-                ("chrome tertiary", t.chrome.color_bg_tertiary),
-                ("chrome border", t.chrome.color_border),
-                ("chrome text", t.chrome.color_text_primary),
-            ],
-            cx,
-        ))
 }
 
 fn colors(cx: &App) -> impl IntoElement {

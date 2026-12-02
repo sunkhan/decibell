@@ -432,7 +432,6 @@ impl CallStage {
                 streaming: streams.iter().any(|s| s.owner_uid == uid),
                 locally_muted: decibell_model::live::voice::gain::locally_muted(&settings, uid),
                 width: tile_w,
-                mini: false,
             };
             let tile = match self.tiles.iter().find(|(u, _)| *u == uid) {
                 Some((_, t)) => {
@@ -456,7 +455,6 @@ impl CallStage {
                 watching_others: false,
                 blocked: None,
                 width: tile_w,
-                mini: false,
                 call: true,
             };
             let tile = match self.streams.iter().find(|(u, _)| *u == owner) {

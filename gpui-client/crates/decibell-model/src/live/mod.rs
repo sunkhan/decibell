@@ -44,6 +44,8 @@ pub enum Sound {
     Disconnect,
     CallRing,
     CallEnd,
+    PttActivate,
+    PttDeactivate,
 }
 
 impl Sound {
@@ -61,6 +63,8 @@ impl Sound {
             Sound::Disconnect => "sounds/disconnect.wav",
             Sound::CallRing => "sounds/call_ring.wav",
             Sound::CallEnd => "sounds/call_end.wav",
+            Sound::PttActivate => "sounds/ptt_activate",
+            Sound::PttDeactivate => "sounds/ptt_deactivate",
         }
     }
 }

@@ -28,6 +28,7 @@ use gpui::{
     prelude::*, px,
 };
 
+use crate::spatial::SpatialStage;
 use crate::state::{PanelPopover, VoiceUi};
 
 // ── the user context menu's voice sections ─────────────────────────────────────────────
@@ -305,6 +306,7 @@ pub fn voice_moderation(server: ServerId, uid: Uid, cx: &App) -> Option<VoiceMod
 
 pub struct PanelPopovers {
     ui: Entity<VoiceUi>,
+    spatial: Entity<SpatialStage>,
     apps_timer: Option<Task<()>>,
     /// The device menu is open: the model's device lists are watched (read again as it opens,
     /// then on every device change the core reports; nothing while it is closed).
@@ -317,12 +319,15 @@ impl PanelPopovers {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let model = Model::global(cx).clone();
         let ui = VoiceUi::global(cx);
+        let spatial = cx.new(SpatialStage::new);
         let mut watch = Watch::new();
         watch
             .store(&ui, cx)
             .store_if(&model.live.voice.stats, cx, |this: &mut Self, _, cx| matches!(this.ui.read(cx).popover, Some(PanelPopover::Stats(_))))
             .store_if(&model.live.voice.devices, cx, |this: &mut Self, _, cx| matches!(this.ui.read(cx).popover, Some(PanelPopover::Devices { .. })))
             .store_if(&model.settings, cx, |this: &mut Self, _, cx| this.ui.read(cx).popover.is_some())
+            .store_if(&model.live.voice.streams, cx, |this: &mut Self, _, cx| matches!(this.ui.read(cx).popover, Some(PanelPopover::StreamMenu { .. })))
+            .store_if(&model.live.voice.watching, cx, |this: &mut Self, _, cx| matches!(this.ui.read(cx).popover, Some(PanelPopover::StreamMenu { .. })))
             .store_if(&model.live.voice.stream_audio_apps, cx, |this: &mut Self, _, cx| {
                 matches!(this.ui.read(cx).popover, Some(PanelPopover::StreamAudio(_)))
             })
@@ -339,9 +344,16 @@ impl PanelPopovers {
                 let open = matches!(ui.read(cx).popover, Some(PanelPopover::Devices { .. }));
                 this.watch_devices(open, cx);
             }),
+            cx.observe(&model.overlays, |this: &mut Self, overlays, cx| {
+                if overlays.read(cx).context_menu.is_some()
+                    && matches!(this.ui.read(cx).popover, Some(PanelPopover::StreamMenu { .. }))
+                {
+                    this.ui.update(cx, |u, cx| u.close_popover(cx));
+                }
+            }),
             cx.on_release(|this: &mut Self, cx| this.watch_devices(false, cx)),
         ];
-        let mut this = Self { ui, apps_timer: None, devices_watched: false, _watch: watch, _subscriptions: subscriptions };
+        let mut this = Self { ui, spatial, apps_timer: None, devices_watched: false, _watch: watch, _subscriptions: subscriptions };
         let open = matches!(this.ui.read(cx).popover, Some(PanelPopover::Devices { .. }));
         this.watch_devices(open, cx);
         this
@@ -399,6 +411,14 @@ impl Render for PanelPopovers {
             Some(PanelPopover::Devices { input, anchor }) => Some(device_menu(input, anchor, cx).into_any_element()),
             Some(PanelPopover::StreamAudio(anchor)) if live => Some(stream_audio_popover(anchor, window, cx).into_any_element()),
             Some(PanelPopover::StreamAudio(_)) => None,
+            Some(PanelPopover::SpatialAudio(anchor)) => Some(
+                Popover::new("spatial-audio", point(anchor.left(), anchor.top() - px(8.)))
+                    .prefer(Side::Above)
+                    .on_dismiss(|_: &DismissEvent, _, cx| close_popover(cx))
+                    .child(self.spatial.clone())
+                    .into_any_element(),
+            ),
+            Some(PanelPopover::StreamMenu { owner, anchor, seq }) => stream_menu(owner, anchor, seq, cx),
         };
         // The window is the floating cards' containing box: an absolute `Placed` inside a box of
         // no height had none to lay out in, so the device list (a scroll box, which may shrink to
@@ -737,4 +757,220 @@ fn stream_audio_popover(anchor: Bounds<Pixels>, window: &mut Window, cx: &mut Co
         .into_any_element();
     let at = if above { point(anchor.left(), anchor.top() - px(8.)) } else { point(anchor.left(), anchor.bottom() + px(8.)) };
     floating("stream-audio", at, if above { Side::Above } else { Side::Below }, content, cx)
+}
+
+/// Right-click context menu on a watched stream tile: stream mute + volume slider (when the stream
+/// has audio and isn't our own preview) and Stop watching.
+fn stream_menu(owner: Uid, anchor: gpui::Point<Pixels>, seq: u64, cx: &mut Context<PanelPopovers>) -> Option<AnyElement> {
+    let model = Model::global(cx).clone();
+    let me = model.auth.read(cx).uid;
+    let (connected, in_call) = {
+        let s = model.live.voice.session.read(cx);
+        (s.connected(), s.call_peer.is_some())
+    };
+    if !model.live.voice.watching.read(cx).list().contains(&owner) {
+        return None;
+    }
+    let info = model.live.voice.streams.read(cx).session(connected.as_ref(), in_call).into_iter().find(|s| s.owner_uid == owner)?;
+    let show_audio = owner != me && info.has_audio;
+    let volume = VoiceUi::global(cx).read(cx).stream_gain.volume;
+    let muted = volume == 0;
+    let theme = cx.theme();
+    let (accent, accent_bright, divider, error, hover_bg, primary, secondary, muted_fg, radius) = (
+        theme.color_accent,
+        theme.color_accent_bright,
+        theme.color_border_divider,
+        theme.color_error,
+        theme.color_surface_hover,
+        theme.color_text_primary,
+        theme.color_text_secondary,
+        theme.color_text_muted,
+        theme.radius_md,
+    );
+
+    let mut content = div().id("stream-menu-body").w(px(220.));
+    if show_audio {
+        let (fg, bg) = if muted { (error, error.opacity(0.1)) } else { (secondary, gpui::transparent_black()) };
+        let mute_row = div()
+            .id("stream-menu-mute")
+            .relative()
+            .children(decibell_shell::probes::probe("stream-menu:mute"))
+            .flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .rounded(radius)
+            .bg(bg)
+            .px_2p5()
+            .py_2()
+            .when(!muted, |this| this.hover(move |s| s.bg(hover_bg).text_color(primary)))
+            .text_color(fg)
+            .cursor_pointer()
+            .on_click(|_: &ClickEvent, _, cx| {
+                VoiceUi::global(cx).update(cx, |u, cx| u.toggle_stream_mute(cx));
+            })
+            .child(
+                Icon::new(if muted { IconName::StageSpeaker } else { IconName::StageSpeakerMuted })
+                    .size(px(16.))
+                    .color(if muted { error } else { muted_fg }),
+            )
+            .child(Label::new(if muted { "Unmute stream" } else { "Mute stream" }).size(13.).weight(500.));
+
+        let volume_section = div()
+            .px_3p5()
+            .py_3()
+            .child(
+                div()
+                    .mb_2p5()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(Label::new("STREAM VOLUME").size(11.).weight(600.).tracking(0.07).color(muted_fg))
+                    .child(
+                        div()
+                            .id("stream-menu-volume-reset")
+                            .cursor_pointer()
+                            .text_color(accent_bright)
+                            .hover(move |s| s.text_color(accent))
+                            .tooltip(decibell_ui::title_tooltip("Reset to 100%"))
+                            .on_click(|_: &ClickEvent, _, cx| {
+                                VoiceUi::global(cx).update(cx, |u, cx| u.set_stream_volume(100, cx));
+                            })
+                            .child(Label::new("Reset").size(11.).weight(500.)),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .children(decibell_shell::probes::probe("stream-menu:volume"))
+                    .mb_2()
+                    .py(px(5.))
+                    .child(Slider::new("stream-menu-volume", volume as f32, 0., 100.).step(1.).fill().on_change(
+                        |v, _, cx| {
+                            VoiceUi::global(cx).update(cx, |u, cx| u.set_stream_volume(v.round() as u8, cx));
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(Label::new(SharedString::from(format!("{volume}%"))).size(11.).weight(500.).color(muted_fg)),
+            );
+
+        let (ducking_enabled, ducking_amount) = {
+            let s = model.settings.read(cx).get();
+            (s.stream_ducking_enabled, s.stream_ducking_amount.min(100))
+        };
+        let (on_accent, surface_alt) = (theme.color_on_accent, theme.color_bg_lighter);
+        let duck_row = div()
+            .id("stream-menu-ducking")
+            .relative()
+            .children(decibell_shell::probes::probe("stream-menu:ducking"))
+            .flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .rounded(radius)
+            .px_2p5()
+            .py_2()
+            .text_color(if ducking_enabled { primary } else { secondary })
+            .hover(move |s| s.bg(hover_bg).text_color(primary))
+            .cursor_pointer()
+            .on_click(move |_: &ClickEvent, _, cx| {
+                actions::voice::set_stream_ducking_enabled(!ducking_enabled, cx);
+            })
+            .child(Label::new("Duck when others speak").size(13.).weight(500.))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .size_4()
+                    .items_center()
+                    .justify_center()
+                    .rounded(theme.radius_sm)
+                    .border_1()
+                    .border_color(if ducking_enabled { accent } else { divider })
+                    .bg(if ducking_enabled { accent } else { surface_alt })
+                    .when(ducking_enabled, |this| {
+                        this.child(Icon::new(IconName::SettingsCheck).size(px(10.)).stroke_width(3.).color(on_accent))
+                    }),
+            );
+
+        content = content
+            .child(div().px(px(5.)).py_1().child(mute_row))
+            .child(div().mx_2p5().h(px(1.)).bg(divider))
+            .child(volume_section)
+            .child(div().mx_2p5().h(px(1.)).bg(divider))
+            .child(div().px(px(5.)).py_1().child(duck_row))
+            .when(ducking_enabled, |this| {
+                this.child(
+                    div()
+                        .px_3p5()
+                        .pb_3()
+                        .pt_1()
+                        .child(
+                            div()
+                                .mb_2()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(Label::new("DUCKING AMOUNT").size(11.).weight(600.).tracking(0.07).color(muted_fg))
+                                .child(Label::new(SharedString::from(format!("{ducking_amount}%"))).size(11.).weight(500.).color(primary)),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .children(decibell_shell::probes::probe("stream-menu:ducking-amount"))
+                                .py(px(5.))
+                                .child(
+                                    Slider::new("stream-menu-ducking-amount", ducking_amount as f32, 0., 100.)
+                                        .step(1.)
+                                        .fill()
+                                        .on_change(|v, _, cx| {
+                                            actions::voice::set_stream_ducking_amount(v.round() as u8, cx);
+                                        }),
+                                ),
+                        ),
+                )
+            });
+    }
+
+    let stop_row = div()
+        .id("stream-menu-stop")
+        .relative()
+        .children(decibell_shell::probes::probe("stream-menu:stop"))
+        .flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .rounded(radius)
+        .px_2p5()
+        .py_2()
+        .text_color(error)
+        .hover(move |s| s.bg(error.opacity(0.1)))
+        .cursor_pointer()
+        .on_click(move |_: &ClickEvent, _, cx| {
+            crate::focus::stop_watching(owner, cx);
+            close_popover(cx);
+        })
+        .child(Icon::new(IconName::StageEyeOff).size(px(16.)).color(error))
+        .child(Label::new("Stop watching").size(13.).weight(500.));
+
+    content = content.child(
+        div()
+            .when(show_audio, |this| this.border_t_1().border_color(divider))
+            .px(px(5.))
+            .py_1()
+            .child(stop_row),
+    );
+
+    Some(
+        Popover::new(("stream-menu", seq), anchor)
+            .on_dismiss(|_: &DismissEvent, _, cx| close_popover(cx))
+            .child(content)
+            .into_any_element(),
+    )
 }

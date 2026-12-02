@@ -163,6 +163,7 @@ pub fn events(scene: Scene) -> Vec<CoreEvent> {
             epoch: 4,
             members: n as u32,
             unverified: Vec::new(),
+            privacy_code: "04821 91034 55280 77319".into(),
         }),
     ];
     // Somebody visible is talking (alice; with one person, nobody).

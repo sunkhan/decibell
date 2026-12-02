@@ -131,7 +131,7 @@ fn square(id: &'static str) -> gpui::Stateful<gpui::Div> {
 impl Render for ServerBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = Model::global(cx).clone();
-        let chrome = crate::ink::chrome(cx);
+        let chrome = crate::ink::base(cx);
         let (view, active_server) = self.nav;
         let breathing = window.is_window_active();
         log::debug!("[server bar] render, window active: {breathing}");
@@ -298,7 +298,7 @@ fn tile(
     image_cache: &gpui::Entity<decibell_common::BoundedImageCache>,
     cx: &App,
 ) -> AnyElement {
-    let chrome = crate::ink::chrome(cx);
+    let chrome = crate::ink::base(cx);
     let style = cx.theme().style;
     let zed_tiles = style.zed_server_tiles;
     let group: SharedString = format!("server-tile-{}", id.get()).into();
@@ -393,7 +393,7 @@ fn tile(
                 (chrome.color_surface_active, chrome.color_text_secondary)
             };
             let base = {
-                let t = &cx.theme().chrome;
+                let t = cx.theme();
                 [t.color_av_1, t.color_av_2, t.color_av_3, t.color_av_4, t.color_av_5, t.color_av_6, t.color_av_7, t.color_av_8]
                     [ramp_index(&name).clamp(1, 8) - 1]
             };

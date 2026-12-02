@@ -29,7 +29,6 @@ pub struct People {
     pub visible: Visible,
     pub tiles: HashMap<Uid, Entity<ParticipantTile>>,
     pub overflow: Option<Entity<OverflowTile>>,
-    mini: bool,
     timer: Option<Task<()>>,
     /// The inputs of the last [`People::place`] (the swap check needs them).
     roster: Vec<Uid>,
@@ -57,12 +56,11 @@ pub struct TileContext<'a> {
 }
 
 impl People {
-    pub fn new(mini: bool) -> Self {
+    pub fn new() -> Self {
         Self {
             visible: Visible::default(),
             tiles: HashMap::new(),
             overflow: None,
-            mini,
             timer: None,
             roster: Vec::new(),
             slots: 0,
@@ -97,7 +95,6 @@ impl People {
                 streaming: tcx.streamers.contains(uid),
                 locally_muted: gain::locally_muted(&settings, *uid),
                 width: tcx.width,
-                mini: self.mini,
             };
             match self.tiles.get(uid) {
                 Some(tile) => tile.update(cx, |t, cx| t.set(data, cx)),
@@ -114,7 +111,6 @@ impl People {
                 names: hidden.iter().map(|u| by_uid.get(u).map(|p| p.name.clone()).unwrap_or_default()).collect(),
                 hidden: hidden.clone(),
                 width: tcx.width,
-                mini: self.mini,
                 server: tcx.server,
                 channel_name: tcx.channel_name.clone(),
             };

@@ -156,8 +156,7 @@ impl ContextMenu {
     /// The channel list's menu (`ServerChannelsSidebar`'s context menu and its `ContextMenuItem`
     /// rows): `rounded-md p-[5px]`, rows `rounded-sm px-2.5 py-[8px] text-[13px]` in
     /// `text-text-secondary` (danger: `text-text-muted`, `hover:text-error hover:bg-error/10`),
-    /// no icons. Drawn in the sidebar's DOM, it takes the chrome's palette: build it inside
-    /// [`crate::chrome_scope`].
+    /// no icons.
     pub fn sidebar(mut self) -> Self {
         self.sidebar = true;
         self
