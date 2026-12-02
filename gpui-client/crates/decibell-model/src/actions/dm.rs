@@ -10,10 +10,10 @@ use futures::FutureExt as _;
 use gpui::{App, SharedString, Task};
 
 use crate::Model;
-use crate::actions::chat::{ECHO_TIMEOUT, SendOutcome, ask_server, new_nonce, request_history, DELETE_WATCHDOG};
+use crate::actions::chat::{Asked, DELETE_WATCHDOG, ECHO_TIMEOUT, SendOutcome, ask_server, new_nonce, request_history};
 use crate::call::call;
 use crate::chat::drafts::DraftKey;
-use crate::chat::history::{AROUND_LIMIT, HistoryRequest, LATEST_ATTEMPTS, LatestLoad, PAGE_LIMIT, RETRY_DELAY, WaitKey};
+use crate::chat::history::{AROUND_LIMIT, HistoryRequest, LATEST_ATTEMPTS, LatestLoad, PAGE_LIMIT, REPLY_TIMEOUT, RETRY_DELAY, WaitKey};
 use crate::chat::message::Message;
 use crate::chat::slice::MessageSlice;
 use crate::ids::Uid;
@@ -412,11 +412,18 @@ pub fn watch_echo(peer: Uid, nonce: SharedString, cx: &mut App) {
                 }
                 let Some(sent) = pending(cx) else { return };
                 let epoch = cx.update(|cx| model.dm.list.read(cx).resync_epoch());
-                let answered = ask_server(cx, WaitKey::Dm(peer), sent.sent_after_id, &|cx| pending(cx).is_none()).await;
+                let asked = ask_server(cx, WaitKey::Dm(peer), sent.sent_after_id, &|cx| pending(cx).is_none()).await;
                 // Unanswered because central dropped meanwhile: ask again once it is back
                 // (quirk #59); a live but silent central still withdraws.
-                let dropped = !signed_in(cx) || cx.update(|cx| model.dm.list.read(cx).resync_epoch()) != epoch;
-                if answered || !dropped {
+                let dropped = |cx: &mut gpui::AsyncApp| !signed_in(cx) || cx.update(|cx| model.dm.list.read(cx).resync_epoch()) != epoch;
+                if asked == Asked::NotSent && !dropped(cx) {
+                    // Never left: the connection is closing before the model heard of it. Wait
+                    // for the next sign-in, or as long as a sent ask would have, then judge.
+                    let back = cx.update(|cx| model.dm.list.update(cx, |l, _| l.wait_for_resync()));
+                    let timeout = cx.background_executor().timer(REPLY_TIMEOUT);
+                    futures::future::select(back, timeout).await;
+                }
+                if asked == Asked::Answered || !dropped(cx) {
                     break;
                 }
             }

@@ -532,6 +532,61 @@ fn an_echo_check_a_drop_leaves_unanswered_asks_again(cx: &mut TestAppContext) {
     assert!(toasts(&model, cx).iter().any(|(t, _)| t == "Message not sent"));
 }
 
+/// An echo ask the core can't send (its connection is closing and the model hasn't heard of the
+/// drop yet: the community still shows connected) withdraws nothing: the check waits for the next
+/// authentication and asks again there. Only a connection that stays as it was for as long as an
+/// answer is waited for (`REPLY_TIMEOUT`) withdraws it, as a silent one does.
+#[gpui::test]
+fn an_echo_ask_that_never_left_is_asked_again(cx: &mut TestAppContext) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let model = signed_in(cx, vec![channel("general", 0, SEND)]);
+    deliver(&model, cx, [history(1..=10, 0, false)]);
+    let slice = general(&model, cx).unwrap();
+    // The first two asks are refused by the core; the others leave and wait for their answer.
+    let asked: Rc<RefCell<Vec<HistoryRequest>>> = Rc::default();
+    let record = asked.clone();
+    model.chat.history.update(cx, |h, _| h.set_sender(Rc::new(move |_, request, cx, sent| {
+        record.borrow_mut().push(request);
+        let n = record.borrow().len();
+        sent(n > 2, cx)
+    })));
+    let pending = |nonce: &str, cx: &mut TestAppContext| slice.read_with(cx, |s, _| s.bubble(nonce).is_some_and(|m| m.pending));
+    let watch = |nonce: &'static str, cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let mut bubble = crate::chat::Message::optimistic("perf2".into(), ME, nonce.into(), 1_764_000_100, nonce.into(), 0, 10);
+            bubble.channel = "general".into();
+            slice.update(cx, |s, cx| s.push_bubble(std::sync::Arc::new(bubble), cx));
+            crate::actions::chat::watch_echo(gaming(), "general".into(), nonce.into(), cx);
+        });
+    };
+    watch("n-1", cx);
+    cx.executor().advance_clock(crate::actions::chat::ECHO_TIMEOUT);
+    cx.run_until_parked();
+    assert_eq!(asked.borrow().len(), 1, "connected at 30 s: the server is asked");
+    assert!(pending("n-1", cx), "an ask that never left withdrew the send while the community still showed connected");
+    // The drop reaches the model, then the community authenticates again: asked again there.
+    deliver(
+        &model,
+        cx,
+        [
+            CoreEvent::ConnectionLost(ConnectionEventPayload { server_type: "community".into(), server_id: Some("1".into()) }),
+            auth_ok(vec![channel("general", 0, SEND)]),
+        ],
+    );
+    assert!(pending("n-1", cx));
+    assert_eq!(asked.borrow().len(), 2, "asked again on the new connection");
+    // That one is refused too, and the connection stays as it was: after REPLY_TIMEOUT it
+    // counts as a silent live connection, and the send is withdrawn.
+    cx.executor().advance_clock(crate::chat::history::REPLY_TIMEOUT - std::time::Duration::from_millis(1));
+    cx.run_until_parked();
+    assert!(pending("n-1", cx), "withdrawn before an answer would have been given up on");
+    cx.executor().advance_clock(std::time::Duration::from_millis(1));
+    cx.run_until_parked();
+    assert!(!pending("n-1", cx), "a connection that refuses the ask for REPLY_TIMEOUT withdraws it");
+    assert!(toasts(&model, cx).iter().any(|(t, _)| t == "Message not sent"));
+}
+
 /// The DM twin (`checkDmEcho`): an ask that central's drop leaves unanswered is asked again once
 /// central has signed us in again; only its answer withdraws the send.
 #[gpui::test]

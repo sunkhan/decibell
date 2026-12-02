@@ -18,7 +18,9 @@ use gpui::{App, Entity, SharedString, Task};
 use crate::Model;
 use crate::call::call;
 use crate::chat::drafts::DraftKey;
-use crate::chat::history::{AROUND_LIMIT, ECHO_PAGE_LIMIT, HistoryReply, HistoryRequest, LATEST_ATTEMPTS, LatestLoad, PAGE_LIMIT, RETRY_DELAY, WaitKey};
+use crate::chat::history::{
+    AROUND_LIMIT, ECHO_PAGE_LIMIT, HistoryReply, HistoryRequest, LATEST_ATTEMPTS, LatestLoad, Outcome, PAGE_LIMIT, REPLY_TIMEOUT, RETRY_DELAY, Unanswered, WaitKey,
+};
 use crate::chat::message::{Attachment, Message};
 use crate::chat::pacing::pace;
 use crate::chat::search::SearchArgs;
@@ -158,6 +160,14 @@ pub fn request_history(key: WaitKey, req: HistoryRequest, cx: &mut App) -> impl 
     match model(cx) {
         Some(m) => m.chat.history.update(cx, |h, cx| h.request(key, req, cx)).left_future(),
         None => futures::future::ready(None).right_future(),
+    }
+}
+
+/// [`request_history`], saying why no reply came.
+fn request_history_outcome(key: WaitKey, req: HistoryRequest, cx: &mut App) -> impl Future<Output = Outcome> + 'static + use<> {
+    match model(cx) {
+        Some(m) => m.chat.history.update(cx, |h, cx| h.request_outcome(key, req, cx)).left_future(),
+        None => futures::future::ready(Err(Unanswered::NotSent)).right_future(),
     }
 }
 
@@ -692,13 +702,21 @@ pub fn watch_echo(server: ServerId, channel: ChannelId, nonce: SharedString, cx:
                 let Some(sent) = pending(cx) else { return };
                 let key = WaitKey::Channel(server, channel.clone());
                 let epoch = cx.update(|cx| model.chat.channels.read(cx).resync_epoch(server));
-                let answered = ask_server(cx, key, sent.sent_after_id, &|cx| pending(cx).is_none()).await;
+                let asked = ask_server(cx, key, sent.sent_after_id, &|cx| pending(cx).is_none()).await;
                 // Unanswered because the community dropped meanwhile (its requests are abandoned
                 // when it authenticates again): what it holds is still unknown, so ask again once
                 // it is back, never withdraw on a guess (Electron withdraws here: quirk #59). A
                 // live connection that stays silent still withdraws, as before.
-                let dropped = !connected(cx) || cx.update(|cx| model.chat.channels.read(cx).resync_epoch(server)) != epoch;
-                if answered || !dropped {
+                let dropped = |cx: &mut gpui::AsyncApp| !connected(cx) || cx.update(|cx| model.chat.channels.read(cx).resync_epoch(server)) != epoch;
+                if asked == Asked::NotSent && !dropped(cx) {
+                    // The ask never left: the core refused it because the connection is closing,
+                    // before the model heard of the drop. Wait for the next authentication, or
+                    // as long as a sent ask would have waited, then judge as above.
+                    let back = cx.update(|cx| model.chat.channels.update(cx, |c, _| c.wait_for_reconnect(server)));
+                    let timeout = cx.background_executor().timer(REPLY_TIMEOUT);
+                    futures::future::select(back, timeout).await;
+                }
+                if asked == Asked::Answered || !dropped(cx) {
                     break;
                 }
             }
@@ -721,29 +739,43 @@ pub fn watch_echo(server: ServerId, channel: ChannelId, nonce: SharedString, cx:
     slice.update(cx, |s, _| s.set_echo_watchdog(nonce, task));
 }
 
+/// What an echo check's question to the server came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// The server answered (or the bubble settled meanwhile).
+    Answered,
+    /// A page went out and got no answer: the connection dropped under it, or the wait ran out.
+    Unanswered,
+    /// A page never left: the core refused it (the connection is gone or closing).
+    NotSent,
+}
+
 /// Page through what was stored after `sent_after_id` until the bubble is settled, the
-/// server has nothing newer, or no answer comes (`askServer`). Whether the server answered:
-/// `false` when a page got no answer (the connection dropped under it, or the wait ran out).
+/// server has nothing newer, or no answer comes (`askServer`).
 pub(crate) async fn ask_server(
     cx: &mut gpui::AsyncApp,
     key: WaitKey,
     sent_after_id: i64,
     settled: &dyn Fn(&mut gpui::AsyncApp) -> bool,
-) -> bool {
+) -> Asked {
     let mut after = sent_after_id;
     for _ in 0..ECHO_CHECK_PAGES {
         let req = if after > 0 { HistoryRequest::after(after, ECHO_PAGE_LIMIT) } else { HistoryRequest::latest(ECHO_PAGE_LIMIT) };
-        let reply = cx.update(|cx| request_history(key.clone(), req, cx)).await;
+        let reply = cx.update(|cx| request_history_outcome(key.clone(), req, cx)).await;
         if settled(cx) {
-            return true;
+            return Asked::Answered;
         }
-        let Some(reply) = reply else { return false };
+        let reply = match reply {
+            Ok(reply) => reply,
+            Err(Unanswered::NotSent) => return Asked::NotSent,
+            Err(Unanswered::TimedOut | Unanswered::Abandoned) => return Asked::Unanswered,
+        };
         if after == 0 || !reply.has_more_after || reply.newest_id <= after {
-            return true;
+            return Asked::Answered;
         }
         after = reply.newest_id;
     }
-    true
+    Asked::Answered
 }
 
 /// `encryptedAttachmentArgs`: an edit re-seals the whole body, so the message's sealed

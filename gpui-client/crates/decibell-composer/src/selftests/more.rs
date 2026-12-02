@@ -458,31 +458,76 @@ pub(super) async fn check_echo_reconnect(cx: TestCx) -> Result<()> {
         .update(|_, cx| model(cx).servers.read(cx).get(daily_gaming()).map(|s| (s.host.to_string(), s.port as u16)))?
         .context("Daily Gaming's endpoint")?;
     // The watchdog's asks (pages of ECHO_PAGE_LIMIT after the bubble) for #off-topic: when, and
-    // whether the community was connected then. They go out as before.
+    // whether the community was connected then. They go out as before, except that one made
+    // while the community is being held down goes out over a connection shut just before it:
+    // a reconnect authenticates, is asked and answers within a few ms on the local stack (an
+    // answer came 1 ms after its ask), so between two passes of the loop below a connection
+    // that came back for a moment could answer it, and the bubble went on that real answer
+    // while "down" (the flaky failure of 2026-12-02). Shut first, the ask is never answered.
+    let down = std::rc::Rc::new(std::cell::Cell::new(false));
     let history = cx.update(|_, cx| model(cx).chat.history.clone())?;
     let real = cx.update(|_, cx| history.read(cx).sender())?;
     let asks: std::rc::Rc<std::cell::RefCell<Vec<(Instant, bool)>>> = std::rc::Rc::default();
+    // What happened when, for the failure's message: the community's connected flag as it
+    // changed, each ask (connected, re-sync epoch, whether it left), the bubble going.
+    let timeline: std::rc::Rc<std::cell::RefCell<Vec<(Instant, String)>>> = std::rc::Rc::default();
     let recording: HistorySender = {
-        let (asks, real) = (asks.clone(), real.clone());
-        std::rc::Rc::new(move |key: WaitKey, request, cx: &mut App, sent| {
+        let (asks, real, timeline, down, host) = (asks.clone(), real.clone(), timeline.clone(), down.clone(), host.clone());
+        std::rc::Rc::new(move |key: WaitKey, request, cx: &mut App, sent: decibell_model::chat::history::SentCallback| {
             if request.limit == ECHO_PAGE_LIMIT && matches!(&key, WaitKey::Channel(s, c) if *s == daily_gaming() && &**c == OFF_TOPIC) {
                 let connected = model(cx).connections.read(cx).is_connected(daily_gaming());
+                let epoch = model(cx).chat.channels.read(cx).resync_epoch(daily_gaming());
+                let shut = if down.get() { sever(&host, port) } else { 0 };
                 asks.borrow_mut().push((Instant::now(), connected));
+                timeline.borrow_mut().push((Instant::now(), format!("ask (connected {connected}, epoch {epoch}, {shut} socket(s) shut first)")));
+                let timeline = timeline.clone();
+                let sent: decibell_model::chat::history::SentCallback = Box::new(move |ok, cx| {
+                    timeline.borrow_mut().push((Instant::now(), format!("the ask {}", if ok { "left" } else { "was not sent" })));
+                    sent(ok, cx)
+                });
+                return real(key, request, cx, sent);
             }
             real(key, request, cx, sent)
         })
     };
     cx.update(|_, cx| history.update(cx, |h, _| h.set_sender(recording)))?;
+    let _connections = cx.update(|_, cx| {
+        let timeline = timeline.clone();
+        let mut was = model(cx).connections.read(cx).is_connected(daily_gaming());
+        cx.observe(&model(cx).connections, move |c, cx| {
+            let now = c.read(cx).is_connected(daily_gaming());
+            if now != was {
+                was = now;
+                let epoch = model(cx).chat.channels.read(cx).resync_epoch(daily_gaming());
+                timeline.borrow_mut().push((Instant::now(), format!("{} (epoch {epoch})", if now { "connected" } else { "disconnected" })));
+            }
+        })
+    })?;
     let text = format!("never sent {}", tag());
     let result = async {
         let nonce = super::unsent_bubble(&cx, &text)?;
         let started = Instant::now();
         let pending = |cx: &App| model(cx).chat.channels.read(cx).get(daily_gaming(), OFF_TOPIC).is_some_and(|s| s.read(cx).bubble(&nonce).is_some_and(|m| m.pending));
+        let _gone = cx.update(|_, cx| {
+            let (timeline, nonce) = (timeline.clone(), nonce.clone());
+            let slice = model(cx).chat.channels.read(cx).get(daily_gaming(), OFF_TOPIC).cloned().context("no #off-topic slice")?;
+            let mut there = true;
+            anyhow::Ok(cx.observe(&slice, move |s, cx| {
+                if there && s.read(cx).bubble(&nonce).is_none() {
+                    there = false;
+                    timeline.borrow_mut().push((Instant::now(), "the bubble went".into()));
+                }
+            }))
+        })??;
+        let told = |at: Instant| -> String {
+            timeline.borrow().iter().map(|(t, what)| format!("{:.3} s {what}", t.saturating_duration_since(at).as_secs_f64())).collect::<Vec<_>>().join("; ")
+        };
         // Down from 29 s to 31 s: every connection the core makes meanwhile is shut at once.
         while started.elapsed() < Duration::from_secs(29) {
             cx.sleep(Duration::from_millis(200)).await;
         }
         let (mut shut, mut down_at) = (0, None);
+        down.set(true);
         while started.elapsed() < Duration::from_secs(31) {
             shut += sever(&host, port);
             if down_at.is_none() && !cx.update(|_, cx| model(cx).connections.read(cx).is_connected(daily_gaming()))? {
@@ -490,14 +535,15 @@ pub(super) async fn check_echo_reconnect(cx: TestCx) -> Result<()> {
             }
             cx.sleep(Duration::from_millis(5)).await;
         }
+        down.set(false);
         let down_at = down_at.context("the community never showed as disconnected")?;
         cx.log(format_args!("dropped at {:.2} s ({shut} socket(s) shut by 31 s)", down_at.as_secs_f64()));
-        ensure!(cx.update(|_, cx| pending(cx))?, "the bubble went while the community was down");
+        ensure!(cx.update(|_, cx| pending(cx))?, "the bubble went while the community was down: {}", told(started));
         // An ask may go out over a connection that came back for a moment between two
         // shut-downs; the drop then leaves it unanswered and the watchdog waits again (the bubble
         // stayed, above). It never asks over no connection.
         let early: Vec<_> = asks.borrow().iter().map(|(at, connected)| (at.duration_since(started), *connected)).collect();
-        ensure!(early.iter().all(|(_, connected)| *connected), "the watchdog asked while the community was down: {early:?}");
+        ensure!(early.iter().all(|(_, connected)| *connected), "the watchdog asked while the community was down: {early:?}; {}", told(started));
         cx.log(format_args!("asks while it flapped (each over a connection that came back for a moment): {}", early.len()));
         let back = wait_for(&cx, Duration::from_secs(30), "the community to come back", |cx| model(cx).connections.read(cx).is_connected(daily_gaming())).await?;
         let back_at = Duration::from_secs(31) + back;
@@ -517,7 +563,7 @@ pub(super) async fn check_echo_reconnect(cx: TestCx) -> Result<()> {
         ));
         let last_ask = asks.borrow().last().map(|(at, connected)| (at.duration_since(started), *connected)).context("no ask")?;
         ensure!(asks.borrow().iter().all(|(_, connected)| *connected), "an ask went out with the community down");
-        ensure!(last_ask.0 >= Duration::from_secs(31), "the ask that withdrew it went out at {:?}, while the community flapped", last_ask.0);
+        ensure!(last_ask.0 >= Duration::from_secs(31), "the ask that withdrew it went out at {:?}, while the community flapped: {}", last_ask.0, told(started));
         let toast = cx.update(|_, cx| {
             model(cx).toasts.read(cx).toasts().iter().any(|t| &*t.title == "Message not sent" && t.body.as_deref() == Some("The server didn't confirm it. Your text is back in the message box."))
         })?;
@@ -526,6 +572,7 @@ pub(super) async fn check_echo_reconnect(cx: TestCx) -> Result<()> {
         let composer = cx.update(|_, cx| composer_of(OFF_TOPIC, cx))?.context("no composer")?;
         ensure!(value(&cx, &composer)? == text, "the box holds {:?}", value(&cx, &composer)?);
         cx.log("the toast shown, the text back in the box");
+        cx.log(format_args!("timeline: {}", told(started)));
         set_value(&cx, &composer, "")?;
         anyhow::Ok(())
     }

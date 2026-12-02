@@ -5,7 +5,8 @@
 //! connection (a reconnect), or without it (the core skips a frame over 2 MiB). Every
 //! request made here is tracked until its reply arrives or [`REPLY_TIMEOUT`] passes, and
 //! the future says which: the reply's summary, or `None` (timed out, not sent, or abandoned
-//! because the connection went away). Callers retry or reset on `None`.
+//! because the connection went away). Callers retry or reset on `None`; one that must tell
+//! those apart (the echo check) asks with [`HistoryRequests::request_outcome`].
 //!
 //! Replies are matched by the mode the server echoes: an around reply by its `around_id`,
 //! an after reply by its `after_id`, and a newest / older page (neither echoed) by order,
@@ -100,6 +101,21 @@ pub struct HistoryReply {
     pub has_more_after: bool,
 }
 
+/// Why a request got no reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unanswered {
+    /// [`REPLY_TIMEOUT`] passed with the request out.
+    TimedOut,
+    /// It never left: the core refused it (no connection, or the one it had is closing, which
+    /// the model may not have heard yet).
+    NotSent,
+    /// Its connection went away or was replaced ([`HistoryRequests::abandon`], a sign-out).
+    Abandoned,
+}
+
+/// What a request came to.
+pub type Outcome = Result<HistoryReply, Unanswered>;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Before,
@@ -112,7 +128,7 @@ struct Waiter {
     scope: Scope,
     mode: Mode,
     cursor: i64,
-    done: oneshot::Sender<Option<HistoryReply>>,
+    done: oneshot::Sender<Outcome>,
     _timeout: Task<()>,
 }
 
@@ -145,6 +161,16 @@ impl HistoryRequests {
         request: HistoryRequest,
         cx: &mut Context<Self>,
     ) -> impl std::future::Future<Output = Option<HistoryReply>> + 'static + use<> {
+        self.request_outcome(key, request, cx).map(Result::ok)
+    }
+
+    /// [`Self::request`], saying why no reply came.
+    pub fn request_outcome(
+        &mut self,
+        key: WaitKey,
+        request: HistoryRequest,
+        cx: &mut Context<Self>,
+    ) -> impl std::future::Future<Output = Outcome> + 'static + use<> {
         let (mode, cursor) = request.mode();
         let (tx, rx) = oneshot::channel();
         self.next_id += 1;
@@ -153,7 +179,7 @@ impl HistoryRequests {
             let key = key.clone();
             async move |this, cx| {
                 cx.background_executor().timer(REPLY_TIMEOUT).await;
-                let _ = this.update(cx, |this, _| this.finish(&key, id, None));
+                let _ = this.update(cx, |this, _| this.finish(&key, id, Err(Unanswered::TimedOut)));
             }
         });
         self.waiters.entry(key.clone()).or_default().push(Waiter {
@@ -174,15 +200,16 @@ impl HistoryRequests {
                 cx,
                 Box::new(move |sent, cx| {
                     if !sent {
-                        let _ = this.update(cx, |this, _| this.finish(&key, id, None));
+                        let _ = this.update(cx, |this, _| this.finish(&key, id, Err(Unanswered::NotSent)));
                     }
                 }),
             )
         });
-        rx.map(|r| r.ok().flatten())
+        // A waiter dropped unanswered (a sign-out clears them) is abandoned.
+        rx.map(|r| r.unwrap_or(Err(Unanswered::Abandoned)))
     }
 
-    fn finish(&mut self, key: &WaitKey, id: u64, reply: Option<HistoryReply>) {
+    fn finish(&mut self, key: &WaitKey, id: u64, reply: Outcome) {
         let Some(list) = self.waiters.get_mut(key) else { return };
         let Some(i) = list.iter().position(|w| w.id == id) else { return };
         let waiter = list.remove(i);
@@ -213,7 +240,7 @@ impl HistoryRequests {
             list.iter().find(|w| w.mode == Mode::Before)
         };
         if let Some(id) = found.map(|w| w.id) {
-            self.finish(key, id, Some(reply));
+            self.finish(key, id, Ok(reply));
         }
     }
 
@@ -233,7 +260,7 @@ impl HistoryRequests {
             done.extend(list.iter().filter(|w| w.scope == scope).map(|w| (key.clone(), w.id)));
         }
         for (key, id) in done {
-            self.finish(&key, id, None);
+            self.finish(&key, id, Err(Unanswered::Abandoned));
         }
     }
 
