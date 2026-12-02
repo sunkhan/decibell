@@ -82,7 +82,7 @@ pub fn selftests() -> Vec<SelfTest> {
         },
         SelfTest {
             name: "settings-audio-meter",
-            about: "device lists load and follow a device appearing / going (no poll); the meter holds the input-level reporting only while shown; on a null sink: the mic test meters a cue and the looping ring and rests at -96, no thread stays; the sensitivity bar and the processing switches clicked; the input mode, release delay, threshold and processing outlive a restart",
+            about: "device lists load and follow a device appearing / going (no poll); the meter holds the input-level reporting only while shown; on a null sink: the mic test meters a sound from elsewhere through the default processing, then (echo cancellation off: they are our own output) a cue and the looping ring, and rests at -96, no thread stays; auto sensitivity switched off, the sensitivity bar and the processing switches clicked; the input mode, release delay, threshold and processing outlive a restart",
             run: |cx| Box::pin(perf1(cx, "settings-audio-meter", Phases::Restart)),
         },
         SelfTest {
@@ -594,6 +594,13 @@ fn park(cx: &TestCx) -> Result<()> {
 /// Click a probed element, scrolling the pane under the pointer until it is in view (a probe
 /// records where its element is laid out, scrolled out of the pane or not).
 async fn click_probe(cx: &TestCx, key: &str) -> Result<()> {
+    let bounds = scroll_into_view(cx, key).await?;
+    cx.click(bounds.center())?;
+    park(cx)
+}
+
+/// Scroll the pane under the pointer until a probed element is in view; where it is then.
+async fn scroll_into_view(cx: &TestCx, key: &str) -> Result<Bounds<Pixels>> {
     let mut bounds = wait_probe(cx, key).await?;
     let v = visible(cx)?;
     let (top, bottom) = (v.top() + px(120.), v.bottom() - px(80.));
@@ -620,8 +627,7 @@ async fn click_probe(cx: &TestCx, key: &str) -> Result<()> {
         cx.sleep(Duration::from_millis(120)).await;
         bounds = probes::bounds(key).context("probe vanished")?;
     }
-    cx.click(bounds.center())?;
-    park(cx)
+    Ok(bounds)
 }
 
 /// Closes every toast as its ✕ does (the kit's `Toasts::dismiss`) and draws the frame without
@@ -1200,8 +1206,12 @@ async fn audio_processing(cx: &TestCx) -> Result<()> {
     if before.auto_sensitivity {
         click_probe(cx, "audio-auto-sensitivity").await?;
         wait_for(cx, Duration::from_secs(3), "auto sensitivity turned off", move |cx| !s(cx).auto_sensitivity).await?;
+        // The bar takes a press only without auto sensitivity: the frame that has its handler
+        // first, or the press reaches the last one's.
+        draw_pending(cx)?;
     }
-    let bar = wait_probe(cx, "audio-threshold-bar").await?;
+    // Below the auto sensitivity switch, which may be all `click_probe` brought into view.
+    let bar = scroll_into_view(cx, "audio-threshold-bar").await?;
     let at = point(bar.left() + bar.size.width * 0.25, bar.center().y);
     cx.mouse_down(at, 1, Modifiers::default())?;
     // The drag's release listener is registered by the frame after the press.
@@ -1369,14 +1379,57 @@ async fn audio_sound(cx: &TestCx) -> Result<()> {
     let rest = cx.update(|_, cx| level(cx))?;
     ensure!(rest == -96., "the meter reads {rest} dB on a silent input");
 
+    let peak_while = async |cx: &TestCx, d: Duration| -> Result<f32> {
+        let mut peak = -96f32;
+        let started = Instant::now();
+        while started.elapsed() < d {
+            peak = peak.max(cx.update(|_, cx| level(cx))?);
+            cx.sleep(Duration::from_millis(20)).await;
+        }
+        Ok(peak)
+    };
+
+    // A new profile's processing (the owner's defaults since 2e4afc77: echo cancellation, noise
+    // suppression and gain control on), as a person speaking would meter: a sound that reaches the
+    // input from elsewhere. The output device goes to another null sink for it, so nothing the
+    // input hears is ours.
+    let processing_now = |cx: &App| {
+        let s = model(cx).settings.read(cx).get().clone();
+        (s.aec_enabled, s.noise_suppression_level, s.agc_enabled)
+    };
+    let defaults = cx.update(move |_, cx| processing_now(cx))?;
+    let elsewhere = test_audio::NullSink::load("-out")?;
+    let join = std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets").join(Sound::UserJoin.asset()))?;
+    let join = audio::load_sound(&join).map_err(|e| anyhow::anyhow!("user_join.wav: {e:?}"))?;
+    {
+        let out = elsewhere.name().to_string();
+        cx.update(move |_, cx| actions::voice::set_output_device(Some(out), cx))?;
+    }
+    // The test starts over with the new output (its echo canceller listens there).
+    cx.sleep(Duration::from_millis(900)).await;
+    audio::play_sound(&join, Some(&sink));
+    let peak = peak_while(cx, Duration::from_millis(1500)).await?;
+    {
+        let sink = sink.clone();
+        cx.update(move |_, cx| actions::voice::set_output_device(Some(sink), cx))?;
+    }
+    cx.sleep(Duration::from_millis(300)).await;
+    elsewhere.unload()?;
+    ensure!(peak > -60., "with the default processing {defaults:?} (echo cancellation, noise suppression, gain control) a sound into the input from elsewhere never rose above -60 dB (peak {peak:.1})");
+    cx.log(format_args!("the default processing {defaults:?}: user_join into the input, the output elsewhere: the meter peaked at {peak:.1} dB"));
+    // The test's own sounds below play on the output device, and with echo cancellation on that
+    // is exactly the echo it takes out of the input: the mic test's canceller listens to the
+    // output device (2026-12-02: user_join there peaked at -96 dB with it on, -14 dB with it off;
+    // noise suppression on or off made no difference). They are metered with it off, the old
+    // default; the processing switches and the restart check below work from whatever is set.
+    cx.update(|_, cx| actions::voice::set_aec_enabled(false, cx))?;
+    cx.sleep(Duration::from_millis(900)).await;
+    let rest = cx.update(|_, cx| level(cx))?;
+    ensure!(rest == -96., "the meter reads {rest} dB on a silent input (echo cancellation off)");
+
     // A sound, as the model asks for one: the app's player → the core → the sink → the meter.
     cx.update(|_, cx| model(cx).live.cues.update(cx, |c, cx| c.play(Sound::UserJoin, cx)))?;
-    let mut peak = -96f32;
-    let started = Instant::now();
-    while started.elapsed() < Duration::from_millis(1500) {
-        peak = peak.max(cx.update(|_, cx| level(cx))?);
-        cx.sleep(Duration::from_millis(20)).await;
-    }
+    let peak = peak_while(cx, Duration::from_millis(1500)).await?;
     on_sink("a sound plays")?;
     ensure!(peak > -60., "the meter never rose above -60 dB while user_join played (peak {peak:.1})");
     let t = {
