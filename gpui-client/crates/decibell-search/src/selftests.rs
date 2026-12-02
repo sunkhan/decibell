@@ -1081,11 +1081,24 @@ async fn check_ui(cx: TestCx) -> Result<()> {
     let first = chrono::NaiveDate::from_ymd_opt(2026, 11, 1).context("a date")?;
     let d = box_draft(&cx)?;
     ensure!(d.filters.contains(&F::After(first)), "a typed date: {d:?}");
-    // A click on a day (the menu drawn again first: a probe keeps the last bounds it saw).
+    // A click on a day (the menu drawn again first: a probe keeps the last bounds it saw). The
+    // grid is the month of the day the box highlights, here the one typed last (November 2026),
+    // not today's: the day clicked is taken from that grid, so the check holds on any date (it
+    // picked today − 2 days, which on the 1st or 2nd of a month is a cell of the month before's
+    // grid only by luck). A day of the month before when the grid starts with some: hovering
+    // one must not turn the grid over under the pointer (quirk #73).
     cx.type_text("during:")?;
     wait_for(&cx, Duration::from_secs(3), "the date picker", |cx| crate::shown_box(cx).is_some_and(|b| b.read(cx).picker_day().is_some())).await?;
     refresh_probes(&cx).await?;
-    let pick = if chrono::Datelike::day(&today) > 2 { today - Days::new(2) } else { today };
+    let shown = cx.update(|_, cx| crate::shown_box(cx).and_then(|b| b.read(cx).picker_day()))?.context("no day")?;
+    let grid = crate::calendar::cells(shown, decibell_model::regional::Regional::get().first_weekday());
+    let pick = match grid.iter().find(|c| !c.in_month && c.day < shown) {
+        Some(c) => c.day,
+        None => {
+            let other = if chrono::Datelike::day(&shown) > 2 { shown - Days::new(2) } else { shown + Days::new(2) };
+            if other <= today { other } else { shown }
+        }
+    };
     let cell = wait_probe(&cx, &format!("search-day:{pick}")).await?;
     cx.mouse_move(cell.center())?;
     cx.sleep(Duration::from_millis(100)).await;

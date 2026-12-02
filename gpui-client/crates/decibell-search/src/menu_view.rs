@@ -290,7 +290,8 @@ impl SearchBox {
     }
 
     /// `DatePicker`: the month of the highlighted day, the system's first weekday first; the
-    /// pointer moves the highlight, a click picks; days after today are off.
+    /// pointer moves the highlight within the month, a click picks (a neighbour month's day
+    /// too); days after today are off.
     fn calendar(&self, ink: Ink, radius_sm: gpui::Pixels, cx: &Context<Self>) -> AnyElement {
         let regional = Regional::get();
         let first = regional.first_weekday();
@@ -354,7 +355,11 @@ impl SearchBox {
                 .when(!on && !future, |this| this.hover(|s| s.bg(ink.hover)))
                 .when(!future, |this| {
                     this.cursor_pointer()
-                        .on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| this.set_cal_day(day, cx)))
+                        // Only this month's days take the highlight from the pointer: the grid is
+                        // the highlighted day's month, so a neighbour month's day highlighted by
+                        // hovering turned the grid over under the pointer and the click picked
+                        // another day, or none (quirk #73). The keys still move into the next month.
+                        .when(cell.in_month, |this| this.on_mouse_move(cx.listener(move |this, _: &MouseMoveEvent, _, cx| this.set_cal_day(day, cx))))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.pick_day(day, window, cx)))
                 })
                 .child(Label::new(number).size(13.).weight(if on { 600. } else { 400. }).color(color).nowrap())
