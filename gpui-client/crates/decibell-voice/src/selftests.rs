@@ -67,7 +67,7 @@ const TESTS: &[(&str, &str)] = &[
     ("voice-member-drag-refused", "as perf3 (a Member, no MOVE_MEMBERS), out of voice: perf4's sidebar row can't be dragged onto Squad: no drag, perf4 stays, no toast"),
     ("voice-devices", "in Lounge with two null sinks of the test's (the desktop's devices untouched): a right click on Deafen / Mute opens the output / input device menu, whole above the button; a click on the new sink's row in the output menu (scrolled into the list's view) picks it and moves the voice output there at once; an input picked in the session moves the capture there at once; the separate stream output opens a stream output on the first sink beside the voice output, and off again leaves only the voice output"),
     ("voice-processing", "echo cancellation, noise suppression and gain control as saved (off, level 1, off) reach the engine when a channel session starts (the core's log, read by the parent), a change in the session reaches it at once, and a DM call's engine gets the saved values when it connects; the user panel reads \"Call · perf4\" in the call"),
-    ("voice-audio-tab", "Settings → Audio: dragging the sensitivity bar sets the threshold under the pointer, live during the drag; push to talk without a key shows the \"No push to talk key\" hint; in a DM call with perf4 the tab's meter follows the call's input (a sound played on the test sink, heard through its monitor)"),
+    ("voice-audio-tab", "Settings → Audio: with auto sensitivity switched off, dragging the sensitivity bar sets the threshold under the pointer, live during the drag; push to talk without a key shows the \"No push to talk key\" hint; in a DM call with perf4 the tab's meter follows the call's input (a sound played on the test sink, heard through its monitor)"),
     ("voice-bitrate", "in Squad: an admin (alice, headless) changes Squad's bitrate to 96 kbps and the running encoder is retuned to 96 000 bps (the core's log, read by the parent); then put back"),
     ("voice-hotkey-actions", "the press actions as the core reports a bound hotkey: Leave takes us out of Lounge with the Disconnect sound; with perf4 calling, Answer connects the call; perf4 calling again, Decline ends it on both sides"),
     ("voice-user-gain", "perf4 in Lounge: the user menu's Mute saves the local mute and the engine gets gain 0 for perf4 (the core's log, read by the parent); perf4 leaving and rejoining gets it again (replayed on the roster change); Unmute gives gain 1"),
@@ -469,6 +469,41 @@ async fn click_probe(cx: &TestCx, key: &str) -> Result<()> {
     let bounds = wait_probe(cx, key).await?;
     cx.click(bounds.center())?;
     park_pointer(cx)
+}
+
+/// Wheels the pane under the window's middle until `key`'s element is in view, clear of the
+/// window's top 120 px and bottom 80 px (a probe records where its element is laid out, scrolled
+/// out of view or not), and returns where it is then.
+async fn scroll_into_view(cx: &TestCx, key: &str) -> Result<Bounds<Pixels>> {
+    let mut bounds = wait_probe(cx, key).await?;
+    let first = bounds;
+    let v = cx.update(|window, cx| decibell_ui::visible_window_bounds(window, cx))?;
+    let (top, bottom) = (v.top() + gpui::px(120.), v.bottom() - gpui::px(80.));
+    let mut notches = 0;
+    while bounds.top() < top || bounds.bottom() > bottom {
+        ensure!(notches < 40, "{key} at {bounds:?} never scrolled into view ({v:?})");
+        let dy = if bounds.bottom() > bottom { gpui::px(-160.) } else { gpui::px(160.) };
+        let at = v.center();
+        cx.update(move |window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                    position: at,
+                    delta: gpui::ScrollDelta::Pixels(point(gpui::px(0.), dy)),
+                    modifiers: gpui::Modifiers::default(),
+                    touch_phase: gpui::TouchPhase::Moved,
+                    source: Default::default(),
+                }),
+                cx,
+            )
+        })?;
+        settle_drawn(cx).await?;
+        bounds = probes::bounds(key).context("the probe vanished")?;
+        notches += 1;
+    }
+    if notches > 0 {
+        cx.log(format_args!("{key}: laid out at {first:?}, outside {v:?}; in view after {notches} wheel step(s), at {bounds:?}"));
+    }
+    Ok(bounds)
 }
 
 /// Draws what is pending now (a key event draws a pending frame before it is dispatched, and a
@@ -1877,10 +1912,25 @@ async fn check_audio_tab(cx: TestCx) -> Result<()> {
     };
     ready(&cx).await?;
     open_audio_tab(&cx).await?;
+    // The tab gained rows above the sensitivity bar (volumes, push-to-talk sounds, auto
+    // sensitivity): it is below the pane's fold in this window now, so it is wheeled into view.
+    let bar = scroll_into_view(&cx, "audio-threshold-bar").await?;
+    // Auto sensitivity is on in a new profile (the owner's default since 2e4afc77): the gate then
+    // sets itself and the bar has no handle to drag. The manual threshold is what the bar sets, so
+    // its switch (just above the bar) turns auto off first, as a user would.
+    let auto = |cx: &mut App| model(cx).settings.read(cx).get().auto_sensitivity;
+    if cx.update(|_, cx| auto(cx))? {
+        let switch = scroll_into_view(&cx, "audio-auto-sensitivity").await?;
+        cx.click(switch.center())?;
+        park_pointer(&cx)?;
+        wait_for(&cx, Duration::from_secs(3), "auto sensitivity turned off", move |cx| !auto(cx)).await?;
+        settle_drawn(&cx).await?;
+        cx.log(format_args!("auto sensitivity (on in a new profile) switched off by its switch at {switch:?}; the bar at {bar:?}"));
+    }
     // The sensitivity bar: a drag from a quarter to three quarters sets what is under the pointer
     // (−60 … 0 dB, halves), saved while it moves.
     let threshold = |cx: &mut App| model(cx).settings.read(cx).get().voice_threshold_db;
-    let bar = wait_probe(&cx, "audio-threshold-bar").await?;
+    let bar = scroll_into_view(&cx, "audio-threshold-bar").await?;
     let at = |f: f32| point(bar.left() + bar.size.width * f, bar.center().y);
     cx.mouse_down(at(0.25), 1, gpui::Modifiers::default())?;
     let mut seen: Vec<f64> = Vec::new();
