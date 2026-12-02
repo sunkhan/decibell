@@ -1600,10 +1600,16 @@ async fn check_focus_view(cx: TestCx) -> Result<()> {
 
 // ── voice-two-streams ───────────────────────────────────────────────────────────────────
 
+/// Hovers a stream tile and clicks one of its hover actions. Each step after a change draws what
+/// is pending first: a mouse event reaches the frame last drawn (CONVENTIONS, GPUI gotcha 14), and
+/// a tile's probe keeps the bounds of its last drawing (the stage rebuilds its tiles when a focus
+/// ends).
 async fn hover_click(cx: &TestCx, tile: &str, button: &str) -> Result<()> {
+    draw_pending(cx)?;
     let tile = wait_probe(cx, tile).await?;
     cx.mouse_move(tile.center())?;
     cx.sleep(Duration::from_millis(300)).await;
+    draw_pending(cx)?;
     click_probe(cx, button).await
 }
 
@@ -1712,8 +1718,18 @@ async fn check_two_streams(cx: TestCx) -> Result<()> {
         cx.update(move |_, cx| count(cx, b))?
     ));
     // Focus perf5's tile, stop watching from the dock, then Switch to it: only perf5's stays, focused.
+    // (The unified grid has no Stop on a watched tile: its click focuses, and "Stop watching" is the
+    // dock's while a stream is focused.) A click right after a change reaches the frame last drawn
+    // (CONVENTIONS, GPUI gotcha 14), so each of these clicks is made on a drawn frame of the state
+    // it acts on. Measured at 800 × 600: a frame still drawing perf5's tile unwatched has its Watch
+    // too button under the tile's centre (no focus: the old step timed out on "focus perf5"), and
+    // the dock's Stop watching, drawn only while a stream is focused, sits where the grid's dock has
+    // Leave (its probe still held where an earlier focus drew it: the old step timed out on "Stop").
+    probes::forget("dock-stop-watching");
+    draw_pending(&cx)?;
     click_probe(&cx, &format!("stream-tile:{b}")).await?;
     wait_for(&cx, Duration::from_secs(5), "focus perf5", move |cx| watching(cx).1 == Some(b)).await?;
+    draw_pending(&cx)?;
     click_probe(&cx, "dock-stop-watching").await?;
     wait_for(&cx, Duration::from_secs(5), "Stop", move |cx| watching(cx).0 == vec![a] && watching(cx).1.is_none()).await?;
     cx.sleep(Duration::from_millis(400)).await;
