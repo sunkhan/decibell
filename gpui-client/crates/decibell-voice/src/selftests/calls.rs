@@ -498,27 +498,57 @@ pub(super) async fn check_share(cx: TestCx) -> Result<()> {
     // control: pictures cost presents; the overlays go 2.5 s after the last move either way (the
     // renderer's mousemove re-arms its timer after a control's mouseenter), and nothing draws
     // after.
+    // The desktop's pointer is the window's too: when it enters or leaves the window (the session
+    // locked or unlocked, another window over this one) GPUI hands the window a "pointer left", or
+    // a move to where the pointer really is (Wayland's enter), and the overlays go at once, as they
+    // must when the pointer leaves the video (2026-12-02: the session unlocked during the try, and
+    // the overlays were down 2 s after the move). A try during which the focus changed hands or the
+    // pointer moved by itself is made again, as above (three tries, then inconclusive).
     for key in ["call-video", "call-stats"] {
-        let b = probes::bounds(key).with_context(|| key.to_string())?;
-        cx.mouse_move(b.center() + point(gpui::px(3.), gpui::px(0.)))?;
-        cx.sleep(Duration::from_millis(300)).await;
-        cx.mouse_move(b.center())?;
-        let moved = Instant::now();
-        let from = cx.frames()?;
-        cx.sleep(Duration::from_millis(2000)).await;
-        let up = cx.frames()?.since(from);
-        let shown = probes::flag_set("call-overlay");
-        cx.sleep(crate::focus::OVERLAY_HIDE.saturating_sub(moved.elapsed()) + Duration::from_millis(500)).await;
-        let from = cx.frames()?;
-        cx.sleep(Duration::from_millis(2000)).await;
-        let after = cx.frames()?.since(from);
-        let hidden = !probes::flag_set("call-overlay");
-        cx.log(format_args!(
-            "the pointer still on {key}: overlays up {shown}, {} drawn / {} presented in 2 s; hidden after 2.5 s {hidden}, then {} drawn in 2 s",
-            up.drawn, up.presented, after.drawn
-        ));
-        ensure!(shown && hidden, "{key}: the overlays up {shown} after the move, hidden {hidden} 3 s after it");
-        ensure!(up.drawn <= 12 && after.drawn <= 8, "{key}: {} frames drawn with the overlays up, {} after they went", up.drawn, after.drawn);
+        let mut last = String::new();
+        let mut measured = false;
+        for attempt in 1..=3 {
+            if attempt > 1 {
+                // Off the stage as the first try started (after the title bar's tries, or the
+                // video's for the stats button): the overlays go at once, their fade over.
+                cx.mouse_move(title_bar + point(gpui::px(1.), gpui::px(0.)))?;
+                cx.sleep(Duration::from_millis(800)).await;
+            }
+            let b = probes::bounds(key).with_context(|| key.to_string())?;
+            let focus = FocusWatch::start(&cx)?;
+            cx.mouse_move(b.center() + point(gpui::px(3.), gpui::px(0.)))?;
+            cx.sleep(Duration::from_millis(300)).await;
+            cx.mouse_move(b.center())?;
+            let moved = Instant::now();
+            let from = cx.frames()?;
+            cx.sleep(Duration::from_millis(2000)).await;
+            let up = cx.frames()?.since(from);
+            let shown = probes::flag_set("call-overlay");
+            cx.sleep(crate::focus::OVERLAY_HIDE.saturating_sub(moved.elapsed()) + Duration::from_millis(500)).await;
+            let from = cx.frames()?;
+            cx.sleep(Duration::from_millis(2000)).await;
+            let after = cx.frames()?.since(from);
+            let hidden = !probes::flag_set("call-overlay");
+            let disturbed = focus.disturbed(&cx, b.center())?;
+            last = format!(
+                "overlays up {shown}, {} drawn / {} presented in 2 s; hidden after 2.5 s {hidden}, then {} drawn in 2 s{}",
+                up.drawn,
+                up.presented,
+                after.drawn,
+                disturbed.as_ref().map(|d| format!(" (disturbed: {d})")).unwrap_or_default()
+            );
+            cx.log(format_args!("the pointer still on {key}: {last}"));
+            if disturbed.is_some() {
+                continue;
+            }
+            ensure!(shown && hidden, "{key}: the overlays up {shown} after the move, hidden {hidden} 3 s after it");
+            ensure!(up.drawn <= 12 && after.drawn <= 8, "{key}: {} frames drawn with the overlays up, {} after they went", up.drawn, after.drawn);
+            measured = true;
+            break;
+        }
+        if !measured {
+            return Err(decibell_harness::inconclusive(format_args!("the pointer still on {key}: no undisturbed try in three ({last})")));
+        }
     }
 
     // A click on the video: back to the tiles, still watched (the tile plays it); its click: focus.
