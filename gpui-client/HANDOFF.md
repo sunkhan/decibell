@@ -16,6 +16,55 @@ for every behaviour. Owner decision 2026-11-26: GPUI, not Qt (`qt-client/` is th
 machine restarted (`tools/dev/local-stack.sh status` / `up`); a reboot also empties `/tmp` (nothing that matters
 lives there).
 
+### State on 2026-12-02: read this first (what follows it is from 2026-11-29, ten of the owner's commits ago)
+
+The owner worked on the branch himself (with another tool) from 2026-11-30 to 2026-12-02 and published release
+candidates `native-0.9.4-rc2` to `rc5` (pre-releases; `releases/latest` is still `ev0.9.4`). Head `1acfc293`.
+None of `HANDOFF.md`, `PARITY.md`, `docs/FEATURES.md`, `CLAUDE.md` or `docs/captures.md` was updated with it,
+so every statement below about themes, the voice stage, toasts, image caches and the audio path may be stale.
+
+**What was added** (commit messages have the detail: `9bb797c2`, `e2fd1b3a`, `a1ee793e`, `2e4afc77`,
+`844df37e`, `d20ecf33`):
+- **Themes: four now**, Pure Black (default), Pure Black (OLED), Nocturne, Matinee. Graphite, Graphite Light
+  and the three Console themes are gone; the two Pure Black themes do not exist in Electron (the core's
+  `AppSettings::theme` defaults to "" so each client picks its own). IBM Plex Sans is bundled for them.
+- **Core, shared with Electron** (+6,500 lines): DeepFilterNet3 noise suppression beside RNNoise, an AEC
+  loopback path, adaptive Opus FEC, Music / Studio Mode (stereo Opus, voice-packet flag `FLAG_STEREO` 0x08),
+  2D binaural spatial audio, muted-speech and clipping detectors, push-to-talk cue setting; MLS periodic
+  self-updates, a spoken Voice Privacy Code, a wider anti-replay window; XOR FEC per group of five video
+  packets, burst pacing above 20 fps, PLI recovery fixes; glibc malloc tuning and smaller capture / encoder
+  buffers.
+- **Client**: the 2D spatial stage, Studio Mode and the new audio settings, a "You're muted" bubble, PTT cues,
+  one unified voice grid with "Stop watching", Discord-style toasts, hover states as plain GPUI styles, a
+  24 MiB bounded image cache for avatars, posters and previews (the leaks the 2026-11-29 review left open),
+  tighter picture caches. GPUI patches `0052` (frame-pacer timer) and `0053` (image cache, four dispatcher
+  threads, bundled fallback font).
+
+**Checked on 2026-12-02** (the tree as found, with the uncommitted edits below): four `cargo check --locked`
+configurations compile; 774 unit tests pass; `releases/latest` is `ev0.9.4`; rc5's unpacked tarball is
+98.7 MB (rc4: 92.8; limit 104.2).
+
+**Broken or unknown:**
+- **Electron's bar fails, and CI's Windows Native Check is red on `d20ecf33` and `1acfc293` (job `check`).**
+  (1) `electron-client/native/Cargo.lock` was not updated for the core's new dependency (`dfn3_rs`), so
+  `--locked` refuses. (2) With the lock resolved, **the core does not compile for the addon**:
+  `crates/decibell-core/src/api/voice.rs:654`, "the trait bound `f32: FromNapiValue` is not satisfied" (a
+  `#[napi]` value of type `f32`; napi takes `f64`). The Electron client cannot be built from this branch until
+  both are fixed, and the Electron renderer knows none of the new settings.
+- **The self-tests have not had a full run since `b254150c`** and barely changed (50 lines) while themes, toasts,
+  hover handling and the voice stage did: expect failures; nobody knows which.
+- **Uncommitted work in the tree, not ours**: `crates/decibell-voice/src/calls.rs` and `focus.rs` (the call
+  stage's stream volume moved to `VoiceUi`). Leave it; commit by path only.
+- Untracked build products in `aur/decibell-gpui/` (rc2 to rc5 tarballs and packages): not for the repository.
+
+**What this does to the goal's evidence** (owner decisions needed): "all seven themes beside Electron's" no
+longer exists as a set (four themes, two of them native-only); the client now has features Electron lacks
+(Studio Mode, spatial audio, DeepFilterNet), which `FEATURES.md` and `PARITY.md` do not list; every new
+audio feature falls under CLAUDE.md's audio rule (sample-exact test and the owner's listening test).
+
+**Still pending from before:** the quiet-desktop run (`tools/final-quiet.sh`), the full audit (three fresh
+agents), the listening test of the ALSA device routing.
+
 ### Where everything is
 
 | What | Where | State |
