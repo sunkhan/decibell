@@ -34,9 +34,10 @@ use gpui::{
 };
 
 use crate::dock::{Tone, dock_button, dock_divider, latency_tone};
-use crate::focus::{overlay_button, set_stream_volume, stats_overlay};
+use crate::focus::{overlay_button, stats_overlay};
 use crate::layout::{MAX_TILE_W, TILE_ASPECT, TILE_GAP, fit_grid, tile_height};
 use crate::scrim::{self, LiveSize, black, on_video_green, white};
+use crate::state::VoiceUi;
 use crate::tiles::{ParticipantTile, PersonData, StreamData, StreamTile};
 use crate::volume::VolumeControl;
 
@@ -310,7 +311,6 @@ pub struct CallStage {
     stats_timer: Option<Task<()>>,
     sampler: decibell_video::StatsSampler,
     rates: Option<decibell_video::StreamRates>,
-    volume: u8,
     resizing: Option<(f32, f32, f32)>,
     _subs: Vec<Subscription>,
     _watch: Watch,
@@ -320,7 +320,7 @@ impl CallStage {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let model = Model::global(cx).clone();
         let voice = model.live.voice.clone();
-        let subs = vec![
+        let mut subs = vec![
             cx.observe(&model.live.calls, |this, _, cx| this.sync(cx)),
             cx.observe(&voice.participants, |this, _, cx| this.sync(cx)),
             cx.observe(&voice.streams, |this, _, cx| this.sync(cx)),
@@ -329,6 +329,16 @@ impl CallStage {
             cx.observe(&voice.own_stream, |this, _, cx| this.sync(cx)),
             cx.observe(&model.dm.list, |this, _, cx| this.sync(cx)),
         ];
+        if let Some(ui) = VoiceUi::try_global(cx) {
+            let mut last_vol = ui.read(cx).stream_gain.volume;
+            subs.push(cx.observe(&ui, move |_, ui, cx| {
+                let vol = ui.read(cx).stream_gain.volume;
+                if vol != last_vol {
+                    last_vol = vol;
+                    cx.notify();
+                }
+            }));
+        }
         let mut watch = Watch::new();
         watch
             .store_if(&voice.stats, cx, |this: &mut Self, _, _| this.tiles.len() == 2)
@@ -356,7 +366,6 @@ impl CallStage {
             stats_timer: None,
             sampler: decibell_video::StatsSampler::new(),
             rates: None,
-            volume: 100,
             resizing: None,
             _subs: subs,
             _watch: watch,
@@ -736,23 +745,17 @@ impl Render for CallStage {
             }
             let me_entity = cx.entity().downgrade();
             let volume = (!own).then(|| {
-                let a = me_entity.clone();
-                let b = me_entity.clone();
-                let volume = self.volume;
+                let volume = VoiceUi::try_global(cx).map_or(100, |ui| ui.read(cx).stream_gain.volume);
                 VolumeControl::new("call-volume", volume)
                     .on_change(move |v, _, cx| {
-                        let _ = a.update(cx, |s, cx| {
-                            s.volume = v;
-                            set_stream_volume(v as f64 / 100., cx);
-                            cx.notify();
-                        });
+                        if let Some(ui) = VoiceUi::try_global(cx) {
+                            ui.update(cx, |u, cx| u.set_stream_volume(v, cx));
+                        }
                     })
                     .on_toggle_mute(move |_, cx| {
-                        let _ = b.update(cx, |s, cx| {
-                            s.volume = if s.volume > 0 { 0 } else { 100 };
-                            set_stream_volume(s.volume as f64 / 100., cx);
-                            cx.notify();
-                        });
+                        if let Some(ui) = VoiceUi::try_global(cx) {
+                            ui.update(cx, |u, cx| u.toggle_stream_mute(cx));
+                        }
                     })
                     .into_any_element()
             });
@@ -802,11 +805,18 @@ impl Render for CallStage {
                 .justify_center()
                 .overflow_hidden()
                 .bg(black(1.))
-                .when(!fullscreen, |this| this.cursor_pointer().on_click(|e: &ClickEvent, _, cx| {
-                    if e.click_count() == 1 {
-                        back_to_tiles(cx)
-                    }
-                }))
+                .when(!fullscreen, |this| {
+                    this.cursor_pointer()
+                        .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            crate::state::open_stream_menu(uid, e.position, cx);
+                        })
+                        .on_click(|e: &ClickEvent, _, cx| {
+                            if e.click_count() == 1 {
+                                back_to_tiles(cx)
+                            }
+                        })
+                })
                 .when(fullscreen, |this| this.on_click(|e: &ClickEvent, _, cx| {
                     if e.click_count() == 2 {
                         let model = Model::global(cx).clone();

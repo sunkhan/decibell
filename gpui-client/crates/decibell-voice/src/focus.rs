@@ -26,8 +26,8 @@ use decibell_ui::motion::{self, Transition};
 use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, title_tooltip};
 use decibell_video::{Fit, StatsSampler, StreamRates, VideoHub, VideoView, Viewer};
 use gpui::{
-    App, Context, IntoElement, MouseButton, Render, SharedString, Subscription, Task, Window,
-    ClickEvent, canvas, div, prelude::*, px,
+    App, ClickEvent, Context, IntoElement, MouseButton, MouseDownEvent, Render, SharedString, Subscription, Task,
+    Window, canvas, div, prelude::*, px,
 };
 
 use crate::dock::{Tone, dock_button, dock_divider};
@@ -607,13 +607,19 @@ impl Render for FocusView {
             .overflow_hidden()
             .bg(black(1.))
             .when(!fullscreen, |this| {
-                this.cursor_pointer().rounded(radius).border_1().border_color(theme.color_border).on_click(
-                    |e: &ClickEvent, _, cx| {
+                this.cursor_pointer()
+                    .rounded(radius)
+                    .border_1()
+                    .border_color(theme.color_border)
+                    .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        crate::state::open_stream_menu(uid, e.position, cx);
+                    })
+                    .on_click(|e: &ClickEvent, _, cx| {
                         if e.click_count() == 1 {
                             back_to_grid(cx)
                         }
-                    },
-                )
+                    })
             })
             .when(fullscreen, |this| {
                 // `cursor-none` while the overlays are hidden: `rest_cursor`, from the hide timer.
@@ -705,7 +711,7 @@ impl Render for FocusView {
                 let me2 = me.clone();
                 let volume = VoiceUi::try_global(cx).map_or(100, |ui| ui.read(cx).stream_gain.volume);
                 this.child(
-                    div().absolute().left_3().bottom_3().opacity(t).when(t == 0., |this| this.invisible()).child(
+                    div().absolute().right_3().bottom_3().opacity(t).when(t == 0., |this| this.invisible()).child(
                         VolumeControl::new("focus-volume", volume)
                             .probe("focus-volume")
                             .on_change(move |v, _, cx| {
