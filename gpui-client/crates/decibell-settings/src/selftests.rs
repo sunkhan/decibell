@@ -624,6 +624,35 @@ async fn click_probe(cx: &TestCx, key: &str) -> Result<()> {
     park(cx)
 }
 
+/// Closes every toast as its ✕ does (the kit's `Toasts::dismiss`) and draws the frame without
+/// them. Since 844df37e (the owner's Discord-style toasts) the stack sits 158 px below the
+/// window's top, over the Settings window's upper part: a toast the flow itself raises ("New
+/// sign-in to your account" for 20 s after another device signs in by password, "Username
+/// changed" for 5 s after a rename) covers the Account card's "Change username · Change password"
+/// for its lifetime, and a click there lands on the toast. A person closes it (or waits) before
+/// reaching what is under it; so does the test.
+fn close_toasts(cx: &TestCx) -> Result<()> {
+    let closed = cx.update(|_, cx| {
+        let titles: Vec<String> = model(cx).toasts.read(cx).toasts().iter().map(|t| t.title.to_string()).collect();
+        decibell_ui::Toasts::dismiss_all(cx);
+        titles
+    })?;
+    draw_pending(cx)?;
+    if !closed.is_empty() {
+        cx.log(format_args!("closed the toast(s) over the Account card: {closed:?}"));
+    }
+    Ok(())
+}
+
+/// The account's other device signed in by password: the warning it raises here comes first
+/// (`settings-new-sign-in-toast` checks it), then [`close_toasts`].
+async fn close_new_sign_in_toast(cx: &TestCx) -> Result<()> {
+    wait_for(cx, Duration::from_secs(20), "the new sign-in toast", |cx| {
+        model(cx).toasts.read(cx).toasts().iter().any(|t| &*t.title == "New sign-in to your account")
+    })
+    .await?;
+    close_toasts(cx)
+}
 
 /// Replace what the focused field holds: select all, then type.
 fn retype(cx: &TestCx, text: &str) -> Result<()> {
@@ -904,6 +933,7 @@ async fn check_password(cx: TestCx) -> Result<()> {
     .await?;
     cx.log("the second device is signed in: changing the password");
     open_on(&cx, TabId::Account).await?;
+    close_new_sign_in_toast(&cx).await?;
     click_probe(&cx, "account-password").await?;
     wait_for(&cx, Duration::from_secs(5), "the password dialog", |cx| model(cx).live.devices.read(cx).password.is_some()).await?;
     // The current password has the focus (the renderer's autoFocus): type, Tab, type, Enter.

@@ -304,6 +304,7 @@ async fn check_password_wrong(cx: TestCx) -> Result<()> {
     let mut other = other_device("other", &name, &password, &stop)?;
     other.line(&cx, "MARK up", Duration::from_secs(60)).await?;
     open_on(&cx, TabId::Account).await?;
+    close_new_sign_in_toast(&cx).await?;
     click_probe(&cx, "account-password").await?;
     wait_for(&cx, Duration::from_secs(5), "the password dialog", |cx| model(cx).live.devices.read(cx).password.is_some()).await?;
     let error = |cx: &App| model(cx).live.devices.read(cx).password.clone().and_then(|p| if p.busy { None } else { p.error });
@@ -357,9 +358,10 @@ fn community_name(cx: &App) -> Option<String> {
 /// Rename through the dialog: `name` and the password, Enter; the outcome (`Ok(new name)` or the
 /// dialog's error).
 async fn rename_to(cx: &TestCx, name: &str, password: &str) -> Result<std::result::Result<(), String>> {
-    // A dialog that just closed takes every click for its 300 ms fade-out.
+    // A dialog that just closed takes every click for its 300 ms fade-out; the last rename's
+    // "Username changed" toasts lie over the link (see `close_toasts`).
     cx.sleep(Duration::from_millis(400)).await;
-    draw_pending(cx)?;
+    close_toasts(cx)?;
     click_probe(cx, "account-rename").await?;
     wait_for(cx, Duration::from_secs(5), "the rename dialog", |cx| account_tab(cx).is_some_and(|a| a.read(cx).rename.open)).await?;
     cx.type_text(name)?;
