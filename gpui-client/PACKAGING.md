@@ -265,6 +265,14 @@ recovery across lost PLIs / incomplete recovery IDRs with superseded-assembly pr
 `280 ms` PLI retry), and direct lock-free `force_keyframe` signalling from `decibell-video-recv`. The tarball's
 binary and AppImage passed `check-ship.sh` and `--version` (`0.9.4`).
 
+**`native-0.9.4-rc5`** (2026-12-02): from run 46927568735 on `d20ecf33`; adds voice E2EE hardening (2,048-entry
+wrap-aware sliding anti-replay filter in `frame_crypto.rs`, staggered periodic MLS `self_update` forward-secrecy
+rotation, and 20-digit spoken Voice Privacy Code from `epoch_authenticator` on `#voice-e2ee`), DeepFilterNet3
+neural noise suppression, cascaded dual-output AEC3 loopback, stereo 48 kHz Music / Studio Mode, interactive 2D
+binaural Spatial Audio stage, `"You're muted"` / PTT cues / clipping indicators, unified 16:9 voice grid,
+Discord-style toasts, and `Console` / `ConsoleSplit` theme cleanup. The tarball's binary and AppImage passed
+`check-ship.sh` and `--version` (`0.9.4`).
+
 ## 6. Updates
 
 `decibell-release` (`update.rs`, `feed.rs`, `apply.rs`, `http.rs`) + `decibell-app/src/updater.rs`:
