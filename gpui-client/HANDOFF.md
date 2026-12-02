@@ -44,6 +44,13 @@ so every statement below about themes, the voice stage, toasts, image caches and
 configurations compile; 774 unit tests pass; `releases/latest` is `ev0.9.4`; rc5's unpacked tarball is
 98.7 MB (rc4: 92.8; limit 104.2).
 
+**Owner, 2026-12-02: "We are abandoning Electron, it not building correctly is not an issue."** So Electron's
+bar is no longer a gate for this branch or for changes to `crates/decibell-core`; the item below is recorded,
+not to be fixed. (To do with the docs: say so in `CLAUDE.md`, and take the addon out of the Windows Native
+Check's `check` job so that workflow is green when the native client is.) **His order of work from here:**
+(1) one full self-test run of the head, then fix or update what his changes broke; (2) bring `FEATURES.md`,
+`PARITY.md`, `CLAUDE.md` and the captures in line with the client as it is now; (3) the full audit.
+
 **Broken or unknown:**
 - **Electron's bar fails, and CI's Windows Native Check is red on `d20ecf33` and `1acfc293` (job `check`).**
   (1) `electron-client/native/Cargo.lock` was not updated for the core's new dependency (`dfn3_rs`), so
