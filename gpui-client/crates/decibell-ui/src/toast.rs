@@ -194,11 +194,14 @@ impl ToastStore {
     }
 }
 
-/// The toast stack: `fixed inset-x-0 top-6 flex flex-col items-center gap-2 px-4`, each card
-/// `max-w-md rounded-lg border bg-bg-light px-4 py-3 shadow-float` with the severity's tinted
-/// border and icon disc, entering with `toastIn` (0.25 s `ease`, from 8 px up and transparent).
-/// A toast leaves at once when dismissed or timed out (the renderer has no exit animation).
-/// Draw one in the root view; it reads the store, so pushing a toast redraws it.
+/// Top inset placing toasts cleanly at the top of the main canvas area
+/// (TitleBar 32 px + ServerBar 64 px + channel header 48 px + 14 px breathing room).
+const TOAST_TOP_OFFSET: gpui::Pixels = px(158.);
+
+/// The toast stack: centered near the top of the main canvas area (`TOAST_TOP_OFFSET` below
+/// the visible window's top edge). Each toast is a compact, Discord-style rounded dark card with
+/// a crisp status-colored outline and a filled circular status icon, entering with a short pop-down
+/// animation. Draw one in the root view; it reads the store, so pushing a toast redraws it.
 ///
 /// ```ignore
 /// div().size_full().child(content).child(ToastStack::new())
@@ -231,7 +234,7 @@ impl RenderOnce for ToastStack {
             .collect();
         crate::layer::layer(
             crate::layer::TOAST_PRIORITY,
-            Placed::new(Placement::At(bounds.origin + gpui::point(px(0.), px(24.)))).child(
+            Placed::new(Placement::At(bounds.origin + gpui::point(px(0.), TOAST_TOP_OFFSET))).child(
                 div()
                     .w(bounds.size.width)
                     .flex()
@@ -246,6 +249,51 @@ impl RenderOnce for ToastStack {
     }
 }
 
+/// Filled 20 px circular status disc with a crisp cutout glyph inside (Discord toast style):
+/// checkmark for success, X for error, `!` for warning, `i` for info.
+fn toast_badge(severity: ToastSeverity, tone: gpui::Hsla, cutout: gpui::Hsla) -> gpui::Div {
+    let disc = div()
+        .flex()
+        .flex_none()
+        .size(px(20.))
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(tone);
+    match severity {
+        ToastSeverity::Success => disc.child(
+            crate::Icon::new(IconName::Checkmark)
+                .size(px(12.))
+                .stroke_width(3.2)
+                .color(cutout),
+        ),
+        ToastSeverity::Error => disc.child(
+            crate::Icon::new(IconName::Close)
+                .size(px(11.5))
+                .stroke_width(3.2)
+                .color(cutout),
+        ),
+        ToastSeverity::Warning => disc.child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(2.))
+                .child(div().w(px(2.2)).h(px(6.)).rounded_full().bg(cutout))
+                .child(div().size(px(2.4)).rounded_full().bg(cutout)),
+        ),
+        ToastSeverity::Info => disc.child(
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(2.))
+                .child(div().size(px(2.4)).rounded_full().bg(cutout))
+                .child(div().w(px(2.2)).h(px(6.)).rounded_full().bg(cutout)),
+        ),
+    }
+}
+
 fn toast_card(id: ToastId, toast: Toast, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     let tone = match toast.severity {
@@ -254,90 +302,105 @@ fn toast_card(id: ToastId, toast: Toast, cx: &App) -> impl IntoElement {
         ToastSeverity::Info => theme.color_accent_bright,
         ToastSeverity::Success => theme.color_success,
     };
-    let icon = match toast.severity {
-        ToastSeverity::Error | ToastSeverity::Warning => IconName::AlertCircle,
-        ToastSeverity::Info => IconName::Info,
-        ToastSeverity::Success => IconName::Checkmark,
+    let cutout = if theme.color_bg_primary.l < 0.5 {
+        theme.color_bg_primary
+    } else {
+        theme.color_on_error
     };
+    // Subtle dark tinted fill + crisp status outline, matching Discord's toast style.
+    let fill = motion::mix(theme.color_bg_secondary, tone, 0.06);
+    let outline = tone.opacity(match toast.severity {
+        ToastSeverity::Error => 0.75,
+        ToastSeverity::Success | ToastSeverity::Warning => 0.68,
+        ToastSeverity::Info => 0.58,
+    });
+    let compact = toast.body.is_none() && toast.action.is_none();
     let element_id = ElementId::Integer(id.0);
-    div()
+
+    let card = div()
         .id(element_id.clone())
         .occlude()
         .flex()
-        .w_full()
-        .max_w(px(448.))
-        .items_start()
-        .gap_3()
-        .rounded(theme.radius_lg)
+        .max_w(px(440.))
+        .rounded(px(12.))
         .border_1()
-        .border_color(tone.opacity(0.15))
-        .bg(theme.color_bg_light)
-        .px_4()
-        .py_3()
-        .shadow(theme.shadow_float.clone())
-        .child(
-            div()
-                .mt_0p5()
-                .flex()
-                .flex_none()
-                .size_8()
-                .items_center()
-                .justify_center()
-                .rounded_full()
-                .bg(tone.opacity(0.1))
-                .child(crate::Icon::new(icon).size(px(16.)).color(tone)),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .child(
-                    Label::new(toast.title)
-                        .size(13.)
-                        .weight(500.)
-                        .color(theme.color_text_primary),
-                )
-                .when_some(toast.body, |this, body| {
-                    this.child(
-                        div().mt_0p5().child(
-                            Label::new(body)
-                                .size(11.)
-                                .line_height(11. * 1.55)
-                                .color(theme.color_text_muted),
-                        ),
+        .border_color(outline)
+        .bg(fill)
+        .shadow(theme.shadow_float.clone());
+
+    let card = if compact {
+        card.items_center()
+            .gap_2p5()
+            .px_4()
+            .py_2p5()
+            .cursor_pointer()
+            .on_click(move |_, _, cx| Toasts::dismiss(cx, id))
+            .child(toast_badge(toast.severity, tone, cutout))
+            .child(
+                Label::new(toast.title)
+                    .size(14.)
+                    .weight(500.)
+                    .color(theme.color_text_bright),
+            )
+    } else {
+        card.items_start()
+            .gap_2p5()
+            .pl_4()
+            .pr_3()
+            .py_3()
+            .child(div().mt(px(1.)).child(toast_badge(toast.severity, tone, cutout)))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .child(
+                        Label::new(toast.title)
+                            .size(13.5)
+                            .weight(500.)
+                            .color(theme.color_text_bright),
                     )
-                })
-                .when_some(toast.action, |this, action| {
-                    let probe = decibell_harness::probes::probe(SharedString::from(format!("toast-action:{}", action.label)));
-                    this.child(
-                        div().mt_1p5().flex().child(
-                            // A flex box: the probe's canvas (absolute, no insets) sits on the link.
-                            div()
-                                .relative()
-                                .flex()
-                                .child(LinkButton::new((element_id.clone(), "action"), action.label).on_click(
-                                    move |_, window, cx| {
-                                        Toasts::dismiss(cx, id);
-                                        (action.run)(window, cx);
-                                    },
-                                ))
-                                .children(probe),
-                        ),
-                    )
-                }),
-        )
-        .child(
-            div().mt_0p5().child(
-                IconButton::new((element_id.clone(), "dismiss"), IconName::Close)
-                    .small()
-                    .on_click(move |_, _, cx| Toasts::dismiss(cx, id)),
-            ),
-        )
-        .with_animation(
-            (element_id, "toast-in"),
-            Animation::new(Duration::from_millis(250)).with_easing(motion::EASE.easing()),
-            |card, t| card.opacity(t).top(px(-8. * (1. - t))),
-        )
+                    .when_some(toast.body, |this, body| {
+                        this.child(
+                            div().mt_0p5().child(
+                                Label::new(body)
+                                    .size(12.)
+                                    .line_height(12. * 1.45)
+                                    .color(theme.color_text_secondary),
+                            ),
+                        )
+                    })
+                    .when_some(toast.action, |this, action| {
+                        let probe = decibell_harness::probes::probe(SharedString::from(format!("toast-action:{}", action.label)));
+                        this.child(
+                            div().mt_1p5().flex().child(
+                                // A flex box: the probe's canvas (absolute, no insets) sits on the link.
+                                div()
+                                    .relative()
+                                    .flex()
+                                    .child(LinkButton::new((element_id.clone(), "action"), action.label).on_click(
+                                        move |_, window, cx| {
+                                            Toasts::dismiss(cx, id);
+                                            (action.run)(window, cx);
+                                        },
+                                    ))
+                                    .children(probe),
+                            ),
+                        )
+                    }),
+            )
+            .child(
+                div().ml_1().child(
+                    IconButton::new((element_id.clone(), "dismiss"), IconName::Close)
+                        .small()
+                        .on_click(move |_, _, cx| Toasts::dismiss(cx, id)),
+                ),
+            )
+    };
+
+    card.with_animation(
+        (element_id, "toast-in"),
+        Animation::new(Duration::from_millis(200)).with_easing(motion::EASE.easing()),
+        |card, t| card.opacity(t).top(px(-8. * (1. - t))),
+    )
 }
