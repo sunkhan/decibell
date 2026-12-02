@@ -825,7 +825,7 @@ impl MessageList {
 
         let edges = self.core.edges(now);
         let position = self.core.scroller.position(now);
-        let snapped = (position * scale as f64).round() / scale as f64;
+        let snapped = self.core.snap(position, scale as f64);
         let range = self.core.rows_between(snapped, snapped + height);
         let slide = match self.slide {
             Some((start, from)) => {

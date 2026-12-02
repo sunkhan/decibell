@@ -296,7 +296,9 @@ in short:
   nothing, lays nothing out and shapes nothing.
 - **Coordinates and the anchor.** Every row has a top in content coordinates (an f64 that is never
   renormalised) and the scroll position is a number in the same space; a row is drawn at
-  `round(top × scale) − round(position × scale)`. Whenever rows or heights change, tops are recomputed outward
+  `round(top × scale) − round(position × scale)`, except that at the bottom the position is rounded so the last
+  row ends on the viewport's bottom (`ListCore::snap`: heights keep their 1/64 px, so rounding the end alone left
+  the newest row up to a device pixel off it). Whenever rows or heights change, tops are recomputed outward
   from the first row in the viewport, whose own top is kept: a page spliced in above gets tops below the old
   minimum and changes neither the anchor's top nor the position, so nothing on screen can move. Don't add a
   "scroll correction" anywhere: change what `ListCore::apply` / `heights_changed` anchor on instead.

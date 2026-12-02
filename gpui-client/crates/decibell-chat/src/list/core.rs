@@ -4,7 +4,8 @@
 //! **Coordinates.** Every row has a top in *content coordinates*, an f64 that never gets
 //! renormalised: a row keeps its number for as long as nothing changes between it and the
 //! anchor. The scroll position is a number in the same space. A row is drawn at
-//! `round(top × scale) − round(scroll × scale)` device pixels.
+//! `round(top × scale) − round(scroll × scale)` device pixels; at the bottom the scroll is
+//! rounded so that the last row ends on the viewport's bottom instead ([`ListCore::snap`]).
 //!
 //! **Anchor.** Whenever heights or rows change, tops are recomputed *outward from the anchor
 //! row* (the first row in the viewport), whose own top is kept. A history page spliced in above
@@ -449,13 +450,38 @@ impl ListCore {
         if self.grew_head { tail.or(head) } else { head.or(tail) }
     }
 
+    /// `position` on whole device pixels (`scale` device px per px), as the rows are drawn: row
+    /// `i` at `round(top(i) × scale) − snap × scale`.
+    ///
+    /// At the end of the range (the live bottom, or rows shorter than the viewport, which sit
+    /// against its bottom) the snap follows the last row's *drawn* bottom instead of the
+    /// content's end: a row's top is rounded to a device pixel but its height keeps its 1/64 px,
+    /// so rounding the end on its own put the newest row's bottom up to a device pixel off the
+    /// viewport's (`chat-history`: 0.84 px above it with Pure Black's 20.578125 px lines, while
+    /// Nocturne's 21.015625 px ones happened to land within half a pixel on the same fixture).
+    /// Here it is within half a device pixel whatever the theme, text size or scale, as Blink
+    /// ends the last box on the viewport's bottom. Anywhere else the position is rounded alone,
+    /// so scrolling stays continuous.
+    pub fn snap(&self, position: f64, scale: f64) -> f64 {
+        let (_, max) = self.scroller.range();
+        if position >= max
+            && let Some(last) = self.entries.len().checked_sub(1)
+            && let Some(top) = self.tops.get(last)
+        {
+            let bottom = (top * scale).round() + self.entries[last].height as f64 * scale;
+            return (bottom - self.viewport_height * scale).round() / scale;
+        }
+        (position * scale).round() / scale
+    }
+
     /// The saved position: the first row in the viewport and where its top sits relative to
     /// the viewport's top (`ListPosition`).
     ///
     /// The position is taken on a whole device pixel (`scale` device px per px), as it is
-    /// drawn: see [`Self::restore`].
+    /// drawn ([`Self::snap`]): see [`Self::restore`].
     pub fn position(&mut self, now: Instant, scale: f64) -> (bool, i64, f32) {
-        let position = (self.scroller.position(now) * scale).round() / scale;
+        let position = self.scroller.position(now);
+        let position = self.snap(position, scale);
         let (_, max) = self.scroller.range();
         let at_bottom = max - position <= AT_BOTTOM_PX;
         if self.entries.is_empty() {
@@ -536,6 +562,37 @@ mod tests {
         let (_, max) = core.scroller.range();
         assert_eq!(core.scroller.position(now), max);
         assert_eq!(core.bottom() - core.scroller.position(now), 600.);
+    }
+
+    /// Rows drawn at rounded tops with 1/64 px heights: at the bottom the newest row's drawn
+    /// bottom is the viewport's (within half a device pixel), whatever the phase of the content's
+    /// end and the scale; off the bottom the position is rounded alone.
+    #[test]
+    fn the_newest_row_ends_on_the_viewport_bottom() {
+        let now = Instant::now();
+        for scale in [1., 1.25, 1.5, 2.] {
+            let (mut core, mut rows) = open(100..150, now);
+            for id in 150..230 {
+                rows.push(message(id));
+                core.apply(&rows, &facts(&rows), Some(&[RowOp::Splice { at: rows.len() as u32 - 1, removed: 0, inserted: 1 }]), &Placement::Hold, true, now);
+                // Pure Black's lines (20.578125 px) and a few odd 1/64 phases.
+                for entry in &mut core.entries {
+                    entry.height = 2. + (entry.message.id % 3 + 1) as f32 * 20.578125 + (entry.message.id % 5) as f32 * 0.171875;
+                    entry.exact = true;
+                }
+                core.heights_changed(true, now);
+                let position = core.scroller.position(now);
+                assert_eq!(position, core.scroller.range().1, "pinned to the bottom");
+                let snapped = core.snap(position, scale);
+                assert!(((snapped * scale) - (snapped * scale).round()).abs() < 1e-9, "a whole device pixel");
+                let last = core.len() - 1;
+                let bottom = (core.top(last) * scale).round() + core.entries[last].height as f64 * scale - snapped * scale;
+                assert!((bottom - 600. * scale).abs() <= 0.5, "row {id} at scale {scale}: its bottom at {bottom}, the viewport's at {}", 600. * scale);
+                // Above the bottom: the position alone, rounded.
+                let above = position - 123.4;
+                assert_eq!(core.snap(above, scale), (above * scale).round() / scale);
+            }
+        }
     }
 
     #[test]
