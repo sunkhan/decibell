@@ -135,6 +135,8 @@ mod voice_test_support;
 mod studio_path_tests;
 #[cfg(test)]
 mod spatial_path_tests;
+#[cfg(test)]
+mod epoch_path_tests;
 pub mod video_packet;
 pub mod video_pipeline;
 pub mod video_receiver;

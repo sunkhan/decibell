@@ -36,7 +36,7 @@ use tokio::sync::{mpsc, Mutex};
 use super::identity::IdentityKeys;
 use super::session as e2ee;
 use crate::events;
-use crate::media::frame_crypto::{EpochKeys, SharedKeyRing};
+use crate::media::frame_crypto::{EpochKeys, KeyRing, SharedKeyRing, OWN_COMMIT_SEAL_GRACE};
 use crate::net::connection::build_packet;
 use crate::net::proto::{packet, MlsCommitReq, MlsGroupCreateReq, MlsGroupInfoReq};
 use crate::state::AppState;
@@ -276,6 +276,27 @@ impl Leaf {
     }
 }
 
+/// When a merged epoch's keys start sealing what we send.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sealing {
+    /// At once: anyone else's commit, our join or create, our removal (the
+    /// removed member must not read on).
+    AtOnce,
+    /// Our own commit that removed nobody (the periodic self-update): the
+    /// server answered us before it broadcast the commit, so we merged before
+    /// the others; we keep sealing with the epoch before it for
+    /// `OWN_COMMIT_SEAL_GRACE` while they merge (audit 2, C-40).
+    AfterOwnCommitGrace,
+}
+
+/// The key ring once `keys` (the merged epoch's) are in.
+fn next_ring(ring: &KeyRing, keys: EpochKeys, sealing: Sealing, now: Instant) -> KeyRing {
+    match sealing {
+        Sealing::AtOnce => ring.rotated(keys),
+        Sealing::AfterOwnCommitGrace => ring.rotated_sealing_previous(keys, now + OWN_COMMIT_SEAL_GRACE),
+    }
+}
+
 fn leaves(group: &MlsGroup) -> Vec<Leaf> {
     group
         .members()
@@ -491,7 +512,7 @@ impl Driver {
                     self.phase = Phase::Operational;
                     self.join_attempts = 0;
                     self.last_self_update = Instant::now();
-                    self.after_merge().await;
+                    self.after_merge(Sealing::AtOnce).await;
                 } else {
                     // Someone created it first — join theirs.
                     log::info!("[mls] {} create refused ({message}); joining instead", self.channel_id);
@@ -514,7 +535,7 @@ impl Driver {
                             self.phase = Phase::Operational;
                             self.join_attempts = 0;
                             self.last_self_update = Instant::now();
-                            self.after_merge().await;
+                            self.after_merge(Sealing::AtOnce).await;
                         }
                         Err(e) => {
                             log::warn!("[mls] {} merge after join failed: {e}", self.channel_id);
@@ -542,10 +563,16 @@ impl Driver {
                         self.resync().await;
                         return;
                     }
-                    if was_self_update {
+                    // A self-update removes nobody: keep sealing with the
+                    // epoch before it while the others merge. A removal
+                    // switches at once.
+                    let sealing = if was_self_update {
                         self.last_self_update = Instant::now();
-                    }
-                    self.after_merge().await;
+                        Sealing::AfterOwnCommitGrace
+                    } else {
+                        Sealing::AtOnce
+                    };
+                    self.after_merge(sealing).await;
                 } else {
                     // Lost the race for this epoch: drop ours; the winner's
                     // broadcast follows (or already did — see on_commit_broadcast).
@@ -600,7 +627,7 @@ impl Driver {
                         self.resync().await;
                         return;
                     }
-                    self.after_merge().await;
+                    self.after_merge(Sealing::AtOnce).await;
                 }
                 _ => log::debug!("[mls] {} ignoring non-commit message from {sender}", self.channel_id),
             },
@@ -621,7 +648,8 @@ impl Driver {
 
     // ── After every merge: verify leaves, export keys ───────────
 
-    async fn after_merge(&mut self) {
+    /// `sealing`: when the new epoch starts sealing what we send.
+    async fn after_merge(&mut self, sealing: Sealing) {
         let Some(group) = self.group.as_ref() else { return };
         let members = leaves(group);
         // Verify identities against central (cached per session).
@@ -683,9 +711,15 @@ impl Driver {
         // Per-sender keys derive from media keys (uids), as the relay names senders.
         let names: Vec<String> = members.iter().map(|l| l.media_key()).collect();
         let keys = EpochKeys::derive(group.epoch().as_u64(), &exporter, &names);
-        let next = self.ring.load().rotated(keys);
+        let next = next_ring(&self.ring.load(), keys, sealing, Instant::now());
         self.ring.store(Arc::new(next));
-        log::info!("[mls] {} epoch {} keys ready ({} members)", self.channel_id, group.epoch().as_u64(), names.len());
+        log::info!(
+            "[mls] {} epoch {} keys ready ({} members){}",
+            self.channel_id,
+            group.epoch().as_u64(),
+            names.len(),
+            if sealing == Sealing::AfterOwnCommitGrace { "; sealing with the previous epoch for the grace" } else { "" }
+        );
         self.emit("ready");
         self.reconcile_roster().await;
     }
@@ -740,8 +774,11 @@ impl Driver {
 
     /// Periodic leaf-key rotation (`self_update`) for intra-session forward
     /// secrecy on long static calls. Replaces our leaf HPKE keypair and path
-    /// secrets and advances the epoch; the 2 s `PREVIOUS_EPOCH_GRACE` in
-    /// `KeyRing` keeps in-flight audio/video packets uninterrupted.
+    /// secrets and advances the epoch. In-flight packets open through the 2 s
+    /// `PREVIOUS_EPOCH_GRACE` in every member's `KeyRing`; ours keep being
+    /// sealed with the epoch before it for `OWN_COMMIT_SEAL_GRACE` after we
+    /// merge (`Sealing::AfterOwnCommitGrace`), since we merge before the
+    /// others do.
     async fn commit_self_update(&mut self) {
         if self.pending != Pending::None || self.phase != Phase::Operational || !self.unverified.is_empty() {
             return;
@@ -1139,3 +1176,8 @@ mod tests {
         assert_eq!(code_of(&alice, "voice-lounge"), code_of(&carol, "voice-lounge"));
     }
 }
+
+/// Media across an epoch change, through the driver (audit 2, C-40).
+#[cfg(test)]
+#[path = "group_epoch_tests.rs"]
+mod epoch_media_tests;

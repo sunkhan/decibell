@@ -66,6 +66,26 @@ kinds: "voice" | "stream-audio" | "video"
 Every member derives every sender's keys locally; nothing is distributed. Keys
 for the previous epoch are kept for 2 s so in-flight packets still open.
 
+**2026-12-03: the committer keeps sealing with the previous epoch for 500 ms after a
+self-update** (audit 2, C-40). The server answers a committer before it broadcasts the
+commit, so the committer merges first; it used to seal with the new epoch at once, and a
+member opens only the epochs it has merged (its current and its previous), so every packet
+that reached a member before that member merged was dropped: a gap in the committer's voice,
+and since the periodic self-update (every 15–17 minutes per member) a recurring one. Now,
+after a commit of its own that removes nobody (the self-update), a member seals with the
+epoch before it until a one-shot deadline (`OWN_COMMIT_SEAL_GRACE`, 500 ms, read where it
+seals; `KeyRing::rotated_sealing_previous`, `Sealing::AfterOwnCommitGrace` in the driver),
+then with the new one. Receivers need nothing new: they open the previous epoch for 2 s
+after their own merge. A commit that removes someone still switches at once (the removed
+member must not read on), and any later epoch change ends the grace (nobody seals with an
+epoch two behind). Not covered, by the direction decided: members other than the committer
+still switch at their own merge, so at a self-update or a join a member that merges after
+another loses the other's packets until it merges; and a joiner, who holds no earlier epoch,
+is not heard until each member has merged its join. No wire change. Tests:
+`e2ee/group_epoch_tests.rs` (the real driver, packet-exact; the ignored
+`no_member_loses_anyones_packets_when_merges_differ` measures what is not covered) and
+`media/epoch_path_tests.rs` (the receive path, sample-exact).
+
 Sealed packet types (`udp_packet.hpp`, relayed exactly like their plaintext twins):
 
 | Type | Plain twin | Payload |

@@ -29,7 +29,9 @@
 //! a nonce inside this process. The receiver only reads the transmitted
 //! counter / salt, so neither choice is on the wire. The previous epoch's
 //! keys are kept for a grace period so in-flight packets still open across a
-//! rotation.
+//! rotation, and after a commit of our own that removes nobody we keep
+//! sealing with the previous epoch for `OWN_COMMIT_SEAL_GRACE`, so members
+//! who merge the commit after us still open our packets.
 //!
 //! The `KeyRing` is shared with the audio pipeline, the stream-audio
 //! pipeline, the video sender and the video receive thread through an
@@ -56,6 +58,18 @@ pub const AUDIO_SEAL_OVERHEAD: usize = 4 + 8 + 16;
 pub const VIDEO_SEAL_OVERHEAD: usize = 4 + 4 + 16;
 /// How long the previous epoch's keys stay usable after a rotation.
 pub const PREVIOUS_EPOCH_GRACE: Duration = Duration::from_secs(2);
+/// After a commit of our own that removes nobody (the periodic self-update),
+/// how long we keep sealing with the epoch before it. The server answers the
+/// committer before it broadcasts the commit, so the committer merges first;
+/// sealing with the new epoch at once dropped every packet that reached a
+/// member before that member merged (audit 2, C-40). Every member opens the
+/// previous epoch for `PREVIOUS_EPOCH_GRACE` after its own merge, so packets
+/// sealed with it during this grace open whether or not the commit has
+/// reached them yet. Covers the spread between members' merges: network
+/// latency differences plus a TCP retransmission (Linux's minimum RTO is
+/// 200 ms); in-process the merge itself takes about a millisecond.
+pub const OWN_COMMIT_SEAL_GRACE: Duration = Duration::from_millis(500);
+const _: () = assert!(OWN_COMMIT_SEAL_GRACE.as_millis() * 3 <= PREVIOUS_EPOCH_GRACE.as_millis());
 const KEY_DOMAIN: &[u8] = b"decibell-media-key";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -284,21 +298,46 @@ pub struct KeyRing {
     previous: Option<(EpochKeys, Instant)>,
     /// True while an unverified leaf sits in the group: nothing is sealed.
     pub quarantined: bool,
+    /// Until this instant we seal with `previous` (`rotated_sealing_previous`:
+    /// our own commit that removed nobody). A one-shot deadline read where we
+    /// seal; any later rotation drops it.
+    seal_previous_until: Option<Instant>,
 }
 
 impl KeyRing {
     pub fn empty(username: &str) -> KeyRing {
-        KeyRing { username: username.to_string(), current: None, previous: None, quarantined: false }
+        KeyRing {
+            username: username.to_string(),
+            current: None,
+            previous: None,
+            quarantined: false,
+            seal_previous_until: None,
+        }
     }
 
     /// Install a new epoch; the old current becomes the grace-period previous.
+    /// We seal with the new epoch at once (as after anyone else's commit, or
+    /// our own that removed someone: the removed member must not read on).
     pub fn rotated(&self, next: EpochKeys) -> KeyRing {
         KeyRing {
             username: self.username.clone(),
             previous: self.current.clone().map(|c| (c, Instant::now())),
             current: Some(next),
             quarantined: false,
+            seal_previous_until: None,
         }
+    }
+
+    /// [`rotated`](Self::rotated) for a commit of our own that removed nobody:
+    /// we go on sealing with the epoch before it until `until`, while the
+    /// other members merge the commit (`OWN_COMMIT_SEAL_GRACE`). Receiving is
+    /// as after `rotated`.
+    pub fn rotated_sealing_previous(&self, next: EpochKeys, until: Instant) -> KeyRing {
+        let mut ring = self.rotated(next);
+        if ring.previous.is_some() {
+            ring.seal_previous_until = Some(until);
+        }
+        ring
     }
 
     pub fn quarantine(&self) -> KeyRing {
@@ -307,6 +346,31 @@ impl KeyRing {
             current: self.current.clone(),
             previous: self.previous.clone(),
             quarantined: true,
+            seal_previous_until: self.seal_previous_until,
+        }
+    }
+
+    /// The epoch we seal with at `now` (None when we can't send).
+    #[cfg(test)]
+    pub(crate) fn sealing_epoch_at(&self, now: Instant) -> Option<u32> {
+        self.own_key_at(Kind::Voice, || now).map(|(epoch, _)| epoch)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seal_previous_until(&self) -> Option<Instant> {
+        self.seal_previous_until
+    }
+
+    /// This ring as `rotated` left it before the sealing grace existed (the
+    /// new epoch seals at once): what the tests compare the grace against.
+    #[cfg(test)]
+    pub(crate) fn without_seal_grace(&self) -> KeyRing {
+        KeyRing {
+            username: self.username.clone(),
+            current: self.current.clone(),
+            previous: self.previous.clone(),
+            quarantined: self.quarantined,
+            seal_previous_until: None,
         }
     }
 
@@ -319,9 +383,18 @@ impl KeyRing {
         self.current.is_some() && !self.quarantined
     }
 
-    fn own_key(&self, kind: Kind) -> Option<(u32, &[u8; 32])> {
+    /// Our key for `kind` and its epoch. The clock is read only while a
+    /// sealing grace is set.
+    fn own_key_at(&self, kind: Kind, now: impl FnOnce() -> Instant) -> Option<(u32, &[u8; 32])> {
         if self.quarantined {
             return None;
+        }
+        if let (Some(until), Some((prev, _))) = (self.seal_previous_until, &self.previous) {
+            if now() < until {
+                if let Some(own) = prev.members.get(&self.username) {
+                    return Some((prev.epoch, own.key(kind)));
+                }
+            }
         }
         let cur = self.current.as_ref()?;
         Some((cur.epoch, cur.members.get(&self.username)?.key(kind)))
@@ -410,7 +483,24 @@ impl AudioSealer {
     /// Seal one Opus payload. `None` when the ring can't send (no epoch yet,
     /// or quarantined) — the caller skips the packet.
     pub fn seal(&self, ring: &KeyRing, sequence: u16, plain: &[u8]) -> Option<Vec<u8>> {
-        let (epoch, key) = ring.own_key(self.kind)?;
+        self.seal_with_clock(ring, sequence, plain, Instant::now)
+    }
+
+    /// [`seal`](Self::seal) as at `now`: which epoch seals depends on the time
+    /// only during a sealing grace (`KeyRing::rotated_sealing_previous`).
+    #[cfg(test)]
+    pub(crate) fn seal_at(&self, ring: &KeyRing, sequence: u16, plain: &[u8], now: Instant) -> Option<Vec<u8>> {
+        self.seal_with_clock(ring, sequence, plain, || now)
+    }
+
+    fn seal_with_clock(
+        &self,
+        ring: &KeyRing,
+        sequence: u16,
+        plain: &[u8],
+        now: impl FnOnce() -> Instant,
+    ) -> Option<Vec<u8>> {
+        let (epoch, key) = ring.own_key_at(self.kind, now)?;
         let counter = next_audio_counter();
         let mut nonce = [0u8; 12];
         nonce[4..].copy_from_slice(&counter.to_le_bytes());
@@ -494,7 +584,7 @@ pub fn seal_video_frame(
     codec: u8,
     frame: &[u8],
 ) -> Option<Vec<u8>> {
-    let (epoch, key) = ring.own_key(Kind::Video)?;
+    let (epoch, key) = ring.own_key_at(Kind::Video, Instant::now)?;
     let mut nonce = [0u8; 12];
     nonce[..4].copy_from_slice(&stream_salt.to_le_bytes());
     nonce[4..8].copy_from_slice(&frame_id.to_le_bytes());
