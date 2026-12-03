@@ -880,3 +880,8 @@ mod tests {
         assert!(!w.accept(0));
     }
 }
+
+/// The replay window's edges against a reference model (audit 2, C-18).
+#[cfg(test)]
+#[path = "frame_crypto_replay_tests.rs"]
+mod replay_edge_tests;
