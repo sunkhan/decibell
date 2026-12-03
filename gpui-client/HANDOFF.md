@@ -78,7 +78,10 @@ they cannot all pass; a clean run needs the quiet desktop.
 - The fullscreen bar's "You're muted" bubble skips the no-Speak check the user panel's has.
 - In Studio Mode the speech-processing controls are drawn faded but stay clickable.
 
-**Step (3), the audit, is running since 2026-12-03 14:20: four auditors, reports only, nothing fixed.**
+**Step (3), the audit: started 2026-12-03 14:20 and STOPPED about 25 minutes in, at the owner's request (he
+needed the machine). Nothing of it was written or committed: restart it from scratch on his word, with fresh
+agents and the same briefs** (stack up first: `tools/dev/local-stack.sh up`; rebuild the frozen binary if the
+head moved). What follows describes how it was set up: four auditors, reports only, nothing fixed.
 Briefs: `~/.cache/decibell-dev/scratch/audit2/brief-{a,b,c,d}.md` (the method is the same; A = §1–§4 in
 `.worktrees/r2-signin`, B = §5–§6 in `.worktrees/r2-chat`, C = §7 with the core's audio code in
 `.worktrees/r2-voice`, D = §8–§9 with the core's video transport in `.worktrees/r2-app`; branches
