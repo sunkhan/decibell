@@ -81,13 +81,14 @@ they cannot all pass; a clean run needs the quiet desktop.
 **Step (3), the audit (restarted from scratch on the owner's word, 2026-12-03): the reports are in the tree
 as they land; the fixes are running.** Four auditors, reports only (`docs/audit2-{a,b,c,d}.md`: findings with
 id, kind, severity S1–S4, evidence, fix size) and their rows of `PARITY.md` corrected to what they could
-verify, which is why the count fell (49 done / 14 needs owner / 40 partial with A, C and D in; it was
-64 / 24 / 15): a row whose rule has no test that was run is `partial` again.
+verify, which is why the count fell (43 done / 13 needs owner / 47 partial with all four in, 106 findings; it
+was 64 / 24 / 15): a row whose rule has no test that was run is `partial` again.
 - **A (§1–§4): landed, 20 findings.** One S1: A-20, a silent resume at central reconnects every community and
   throws the user out of voice (read, not reproduced; the core's, so Electron 0.9.4 has it too). S2: A-6 (the
   image cache frees tiles other panes draw), A-1, A-13, A-15, A-16.
-- **B (§5–§6): still running** (worktree `.worktrees/r2-chat`, branch `wip/audit2-b`; it saves its report as
-  it goes).
+- **B (§5–§6): landed, 19 findings**, none above S3: B-10 (the image cache again), B-2 (an invisible modal
+  when a channel goes while its settings are open), B-15 / B-16 (picture decodes: the cap of two doesn't hold
+  while scrolling; no size limit on network pictures), B-4 (online members wait minutes for a rotated key).
 - **C (§7 voice): landed, 41 findings**, no S1; the four S2 are the owner's new audio features without the
   sample-exact tests CLAUDE.md's audio rule asks for (Studio Mode, spatial audio, the system echo reference,
   automatic sensitivity).
@@ -103,11 +104,13 @@ each; at most four agents at a time, each alone in a worktree on `wip/fix2-<name
 | `brief-voice-core.md` | C-15 (tests record the desktop's real sink monitor: first), C-4 … C-7, C-21 … C-24, C-28, C-10, C-11, part of C-8 | `r2-voice` | running |
 | `brief-voice-tests.md` | C-20, C-27, C-3, C-12, C-18, C-40 (sample-exact tests; a grace before a committer seals with the new epoch) | `r2-people` | running |
 | `brief-conn.md` | A-20, A-13, A-1, A-5, A-18, A-8, A-4 | `r2-signin` | running |
-| `brief-streams-core.md` | D-15, D-8, D-10, D-11, D-2, D-9, D-4, D-12, D-3, D-13, D-26 | `r2-app` | waiting for a slot |
-| `brief-app.md` | D-25 + A-6 + A-7 (image cache), D-22 … D-24 (toasts' tests), D-17 a / b (theme checks) | to assign | waiting |
+| `brief-streams-core.md` | D-15, D-8, D-10, D-11, D-2, D-9, D-4, D-12, D-3, D-13, D-26 | `r2-app` | running |
+| `brief-app.md` | D-25 + A-6 + A-7 + B-10 (image cache), D-22 … D-24 (toasts' tests), D-17 a / b (theme checks) | to assign | waiting |
 | `brief-shell.md` | A-15, A-16, A-9, A-11, A-19, A-3, A-10, A-14, A-17 | to assign | waiting |
 | `brief-voice-ui.md` | C-25 / D-18, C-29 … C-32, C-41, D-20 and the self-tests of every new voice feature (C-2, C-14, C-16, C-17, C-19, C-26, C-34, C-36, C-38, C-39, D-19); split in two if it is too much for one | to assign | waiting (after C-15 lands) |
-| not written yet | the stream menu / fullscreen bar / Go Live self-tests (D-1, D-5, D-7, D-16, A-12); the capture set for the four themes (D-17 c); everything of B | | |
+| `brief-chat.md` | B-2, B-16, B-15, B-17, B-4, B-13, B-11, B-3 and the missing tests B-8, B-9, B-14, B-12, B-7, B-5, B-1 | to assign (`r2-chat` is free) | waiting |
+| `brief-streams-ui.md` | D-1, D-5, D-7, D-16, A-12 (the stream menu, the fullscreen bar, ducking seen working) | to assign | waiting (after D-15 lands) |
+| not written yet | the capture set for the four themes (D-17 c) | | |
 
 Questions the audits raised that are **the owner's to answer** (nobody changes these): where toasts sit
 (A-2 / D-21); people hidden when streams fill the voice grid (C-1); whether the whole-system echo reference
@@ -120,7 +123,7 @@ that couldn't reach central (A-4).
 Landing: each branch with `tools/land.sh pick wip/fix2-<name>` in `.worktrees/land` (reset it to the head
 first), the four `cargo check` configurations, fast-forward, push. **The frozen test binary of the audit is
 `.worktrees/land/gpui-client/target-nolto/release/decibell` (head `52052311`): don't rebuild `target-nolto`
-there while auditor B runs.** After the fixes: a full self-test run, then the quiet-desktop run. Still open in
+there while a fix agent might still be using it (none should: each builds its own).** After the fixes: a full self-test run, then the quiet-desktop run. Still open in
 step (2): the capture set for the four themes (Nocturne and Matinee beside Electron's, the Pure Black pair
 alone). A locked screen makes every drawing self-test fail (not INCONCLUSIVE): the owner's session locked
 itself 15:40–16:03 during the audit and each auditor reran what failed.
