@@ -90,28 +90,65 @@ pub(crate) fn plan_aec_targets(
     AecTargets { primary, secondary }
 }
 
+/// What stands in for "the OS default output" while it is set: self-tests and
+/// development builds only (`api::audio::set_default_output_override`, set by
+/// a client from its test sink). The second stage's reference is the OS
+/// default output (the owner's design: games and media on the desktop's
+/// speakers while voice plays on a headset), so a test whose voice output is
+/// pinned to its null sink captured the monitor of the desktop's real output
+/// device (audit 2, C-15). With the override every loopback targets either a
+/// device the user (the test) chose or this sink, never the desktop's default.
+static DEFAULT_OUTPUT_OVERRIDE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub(crate) fn set_default_output_override(sink: Option<String>) {
+    let sink = sink.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    *DEFAULT_OUTPUT_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = sink;
+}
+
+pub(crate) fn default_output_override() -> Option<String> {
+    DEFAULT_OUTPUT_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Query OS default render endpoints `(default_console, default_comms)` and
 /// resolve primary + optional cascaded secondary AEC targets.
 /// Fast-paths without spawning any OS query on Linux when `voice_device` is
-/// `None` and `separate_stream` is `false` (single default sink).
+/// `None` and `separate_stream` is `false` (single default sink). Blocks for
+/// the OS query (`pactl` on Linux, COM on Windows): never call it on the
+/// voice pipeline's thread (`aec_reference.rs` runs it on a helper).
 pub(crate) fn resolve_aec_targets(
     voice_device: Option<&str>,
     separate_stream: bool,
     stream_device: Option<&str>,
 ) -> AecTargets {
+    let pinned = default_output_override();
     #[cfg(target_os = "linux")]
-    if voice_device.is_none() && !separate_stream {
+    if voice_device.is_none() && !separate_stream && pinned.is_none() {
         return AecTargets { primary: None, secondary: None };
     }
 
-    let (default_console, default_comms) = query_default_outputs();
-    plan_aec_targets(
-        voice_device,
-        separate_stream,
-        stream_device,
-        default_console.as_deref(),
-        default_comms.as_deref(),
+    let (default_console, default_comms) = match &pinned {
+        Some(sink) => (Some(sink.clone()), None),
+        None => query_default_outputs(),
+    };
+    pin_to_override(
+        plan_aec_targets(
+            voice_device,
+            separate_stream,
+            stream_device,
+            default_console.as_deref(),
+            default_comms.as_deref(),
+        ),
+        pinned.as_deref(),
     )
+}
+
+/// With the override set, a primary that would follow the OS default
+/// (`None`) targets the override instead.
+pub(crate) fn pin_to_override(mut targets: AecTargets, pinned: Option<&str>) -> AecTargets {
+    if let Some(sink) = pinned {
+        targets.primary.get_or_insert_with(|| sink.to_string());
+    }
+    targets
 }
 
 #[cfg(target_os = "linux")]
@@ -136,15 +173,82 @@ fn query_default_outputs() -> (Option<String>, Option<String>) {
     (None, None)
 }
 
+/// What a unit test hands a loopback (Linux: extra stream properties and a
+/// log of its states); nothing outside tests.
+#[cfg(test)]
+type TestHooks = Option<Arc<tests::Hooks>>;
+#[cfg(not(test))]
+type TestHooks = ();
+
 /// Handle to a running system-wide AEC loopback capture.
-/// Dropping stops the background capture thread and closes the OS audio stream.
+/// Dropping stops the background capture thread and closes the OS audio stream
+/// (and waits for the thread: [`Self::stop_detached`] doesn't).
 pub(crate) struct AecLoopback {
     cons: HeapCons<f32>,
     ready: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
     sample_rate: Arc<AtomicU32>,
+    default_report: Arc<DefaultReport>,
     stop: StopHandle,
     thread: Option<JoinHandle<()>>,
+}
+
+/// The OS default output as the loopback's PipeWire connection hears it named
+/// (`default.audio.sink` of PipeWire's `default` metadata: an event, no
+/// polling), for the second stage to follow it (audit 2, C-6). Linux only;
+/// never reported elsewhere (Windows has `DefaultOutputChanged`).
+#[derive(Default)]
+pub(crate) struct DefaultReport {
+    /// Bumped on each report.
+    generation: std::sync::atomic::AtomicU64,
+    sink: std::sync::Mutex<Option<String>>,
+}
+
+impl DefaultReport {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn report(&self, sink: Option<String>) {
+        *self.sink.lock().unwrap_or_else(|e| e.into_inner()) = sink;
+        self.generation.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// What a PipeWire stream state means for the reference (audit 2, C-5). A
+/// loopback is only ever "ready" while samples flow; anything that stops them
+/// without an error used to leave it ready, the in-app reference switched off
+/// and echo cancellation fed from an empty ring.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StateAction {
+    /// Nothing changes.
+    Keep,
+    /// Samples stopped for now (unlinked: its sink went and nothing took its
+    /// place yet, or the graph paused it): not ready until they flow again.
+    NotReady,
+    /// The stream is over (an error, or disconnected: the sink's node was
+    /// destroyed, PipeWire went away): stop, report failed, the pipeline
+    /// falls back to its in-app reference and tries again later.
+    Stop,
+}
+
+/// The pure part of the Linux loopback's state listener: `streamed` is
+/// whether this stream has been streaming before (its first `Paused` is
+/// part of connecting, not a stop).
+pub(crate) fn loopback_state_action(new: LoopbackStreamState, streamed: bool) -> StateAction {
+    match new {
+        LoopbackStreamState::Error | LoopbackStreamState::Unconnected => StateAction::Stop,
+        LoopbackStreamState::Paused if streamed => StateAction::NotReady,
+        LoopbackStreamState::Paused | LoopbackStreamState::Connecting | LoopbackStreamState::Streaming => StateAction::Keep,
+    }
+}
+
+/// `pipewire::stream::StreamState` without the PipeWire types (testable on
+/// every platform).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoopbackStreamState {
+    Error,
+    Unconnected,
+    Connecting,
+    Paused,
+    Streaming,
 }
 
 enum StopHandle {
@@ -158,27 +262,50 @@ enum StopHandle {
 
 impl AecLoopback {
     /// Start capturing the system output mix for `target_device` (`None` = system
-    /// default output). Returns `None` on unsupported platforms or if spawning
-    /// the capture thread fails.
+    /// default output, or the test override's sink while one is set: never the
+    /// desktop's default in a test). Returns `None` on unsupported platforms or
+    /// if spawning the capture thread fails.
     pub fn start(target_device: Option<&str>) -> Option<Self> {
+        Self::start_with(target_device, false)
+    }
+
+    /// [`Self::start`]; with `watch_default`, the loopback's PipeWire
+    /// connection also reports the OS default output whenever it is named
+    /// (Linux; [`Self::default_output_report`]).
+    pub fn start_with(target_device: Option<&str>, watch_default: bool) -> Option<Self> {
+        Self::spawn(target_device, watch_default, TestHooks::default())
+    }
+
+    fn spawn(target_device: Option<&str>, watch_default: bool, hooks: TestHooks) -> Option<Self> {
+        #[cfg(not(all(test, target_os = "linux")))]
+        let _ = &hooks;
         let (prod, cons) = HeapRb::<f32>::new(LOOPBACK_RING_CAP).split();
         let ready = Arc::new(AtomicBool::new(false));
         let failed = Arc::new(AtomicBool::new(false));
         let sample_rate = Arc::new(AtomicU32::new(SAMPLE_RATE));
+        let default_report = Arc::new(DefaultReport::default());
+        let target_device = target_device.map(str::to_string).or_else(default_output_override);
 
         #[cfg(target_os = "linux")]
         {
-            let target = target_device.map(|s| s.to_string());
+            let target = target_device;
             let (quit_tx, quit_rx) = pipewire::channel::channel::<()>();
-            let r = Arc::clone(&ready);
+            let shared = linux::Shared {
+                ready: Arc::clone(&ready),
+                sample_rate: Arc::clone(&sample_rate),
+                default_report: watch_default.then(|| Arc::clone(&default_report)),
+                #[cfg(test)]
+                test: hooks,
+            };
             let f = Arc::clone(&failed);
-            let sr = Arc::clone(&sample_rate);
+            let r = Arc::clone(&ready);
             let thread = std::thread::Builder::new()
                 .name("decibell-aec-loopback".into())
                 .spawn(move || {
-                    if let Err(e) = linux::run_pipewire(target, prod, quit_rx, Arc::clone(&r), sr) {
+                    if let Err(e) = linux::run_pipewire(target, prod, quit_rx, shared) {
                         log::warn!("[aec-loopback] PipeWire loopback stopped: {}", e);
                     }
+                    r.store(false, Ordering::Release);
                     f.store(true, Ordering::Release);
                 })
                 .ok()?;
@@ -187,6 +314,7 @@ impl AecLoopback {
                 ready,
                 failed,
                 sample_rate,
+                default_report,
                 stop: StopHandle::PipeWire(quit_tx),
                 thread: Some(thread),
             })
@@ -194,7 +322,8 @@ impl AecLoopback {
 
         #[cfg(target_os = "windows")]
         {
-            let target = target_device.map(|s| s.to_string());
+            let _ = watch_default;
+            let target = target_device;
             let stop_flag = Arc::new(AtomicBool::new(false));
             let s = Arc::clone(&stop_flag);
             let r = Arc::clone(&ready);
@@ -206,6 +335,7 @@ impl AecLoopback {
                     if let Err(e) = windows_wasapi::run_wasapi(target, prod, s, Arc::clone(&r), sr) {
                         log::warn!("[aec-loopback] WASAPI loopback stopped: {}", e);
                     }
+                    r.store(false, Ordering::Release);
                     f.store(true, Ordering::Release);
                 })
                 .ok()?;
@@ -214,6 +344,7 @@ impl AecLoopback {
                 ready,
                 failed,
                 sample_rate,
+                default_report,
                 stop: StopHandle::Flag(stop_flag),
                 thread: Some(thread),
             })
@@ -221,8 +352,48 @@ impl AecLoopback {
 
         #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         {
-            let _ = (target_device, prod, cons, ready, failed, sample_rate);
+            let _ = (target_device, watch_default, prod, cons, ready, failed, sample_rate, default_report);
             None
+        }
+    }
+
+    /// The OS default output's name as last reported, when it was reported
+    /// since `seen` (which is moved on): `Some(None)` = no default output.
+    /// Never on Windows / macOS, or without `watch_default`.
+    pub fn default_output_report(&self, seen: &mut u64) -> Option<Option<String>> {
+        let generation = self.default_report.generation.load(Ordering::Acquire);
+        if generation == *seen {
+            return None;
+        }
+        *seen = generation;
+        Some(self.default_report.sink.lock().unwrap_or_else(|e| e.into_inner()).clone())
+    }
+
+    /// Stop it without waiting: the capture thread is told to end and is
+    /// joined by a thread that exists only for that, so the caller (the voice
+    /// pipeline, which refills the playback rings) never waits on PipeWire or
+    /// WASAPI (audit 2, C-4).
+    pub fn stop_detached(mut self) {
+        self.signal_stop();
+        if let Some(t) = self.thread.take() {
+            let _ = std::thread::Builder::new().name("decibell-aec-reap".into()).spawn(move || {
+                let _ = t.join();
+            });
+        }
+    }
+
+    fn signal_stop(&self) {
+        match &self.stop {
+            #[cfg(target_os = "linux")]
+            StopHandle::PipeWire(tx) => {
+                let _ = tx.send(());
+            }
+            #[cfg(target_os = "windows")]
+            StopHandle::Flag(flag) => {
+                flag.store(true, Ordering::Release);
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+            StopHandle::None => {}
         }
     }
 
@@ -249,18 +420,7 @@ impl AecLoopback {
 
 impl Drop for AecLoopback {
     fn drop(&mut self) {
-        match &self.stop {
-            #[cfg(target_os = "linux")]
-            StopHandle::PipeWire(tx) => {
-                let _ = tx.send(());
-            }
-            #[cfg(target_os = "windows")]
-            StopHandle::Flag(flag) => {
-                flag.store(true, Ordering::Release);
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-            StopHandle::None => {}
-        }
+        self.signal_stop();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -339,6 +499,22 @@ mod linux {
     use pipewire as pw;
     use pw::spa;
     use pw::spa::pod::Pod;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// What the capture thread shares with the handle.
+    pub(super) struct Shared {
+        pub ready: Arc<AtomicBool>,
+        pub sample_rate: Arc<AtomicU32>,
+        /// Set: also watch PipeWire's `default` metadata and report the OS
+        /// default output into it.
+        pub default_report: Option<Arc<DefaultReport>>,
+        /// Tests: extra stream properties (`node.dont-fallback`, so a test's
+        /// loopback can never be moved onto the desktop's default sink) and a
+        /// log of the stream's state changes.
+        #[cfg(test)]
+        pub test: Option<Arc<super::tests::Hooks>>,
+    }
 
     struct PwLoopbackData {
         prod: HeapProd<f32>,
@@ -347,14 +523,33 @@ mod linux {
         sample_rate_out: Arc<AtomicU32>,
         ready: Arc<AtomicBool>,
         logged_unsupported: bool,
+        /// The stream has been streaming (a later pause is a stop of the samples).
+        streamed: bool,
+        #[cfg(test)]
+        test: Option<Arc<super::tests::Hooks>>,
     }
 
-    pub fn run_pipewire(
+    fn state_of(s: &pw::stream::StreamState) -> LoopbackStreamState {
+        match s {
+            pw::stream::StreamState::Error(_) => LoopbackStreamState::Error,
+            pw::stream::StreamState::Unconnected => LoopbackStreamState::Unconnected,
+            pw::stream::StreamState::Connecting => LoopbackStreamState::Connecting,
+            pw::stream::StreamState::Paused => LoopbackStreamState::Paused,
+            pw::stream::StreamState::Streaming => LoopbackStreamState::Streaming,
+        }
+    }
+
+    /// The sink named in a `default.audio.sink` value (`{"name":"<node>"}`).
+    pub(crate) fn default_sink_name(value: &str) -> Option<String> {
+        let v: serde_json::Value = serde_json::from_str(value).ok()?;
+        v.get("name")?.as_str().map(str::to_string).filter(|s| !s.is_empty())
+    }
+
+    pub(super) fn run_pipewire(
         target_device: Option<String>,
         prod: HeapProd<f32>,
         quit_rx: pw::channel::Receiver<()>,
-        ready: Arc<AtomicBool>,
-        sample_rate_out: Arc<AtomicU32>,
+        shared: Shared,
     ) -> Result<(), String> {
         pw::init();
         let mainloop = pw::main_loop::MainLoopRc::new(None)
@@ -374,6 +569,58 @@ mod linux {
             }
         });
 
+        // PipeWire itself going away (a restart, a crash) is an error on the
+        // core, not always a stream state: the loopback is over then (C-5).
+        let _core_listener = core
+            .add_listener_local()
+            .error({
+                let ml = mainloop.downgrade();
+                let ready = Arc::clone(&shared.ready);
+                move |id, _seq, res, message| {
+                    if id == pw::core::PW_ID_CORE {
+                        log::warn!("[aec-loopback] PipeWire connection error {res}: {message}");
+                        ready.store(false, Ordering::Release);
+                        if let Some(ml) = ml.upgrade() {
+                            ml.quit();
+                        }
+                    }
+                }
+            })
+            .register();
+
+        // The OS default output, from PipeWire's `default` metadata: its
+        // `default.audio.sink` is announced when bound and on every change.
+        let registry = core.get_registry_rc().map_err(|e| format!("registry: {e:?}"))?;
+        let metadata: Rc<RefCell<Option<(pw::metadata::Metadata, pw::metadata::MetadataListener)>>> = Rc::new(RefCell::new(None));
+        let _registry_listener = shared.default_report.clone().map(|report| {
+            let (registry_bind, metadata) = (registry.clone(), metadata.clone());
+            registry
+                .add_listener_local()
+                .global(move |global| {
+                    if global.type_ != pw::types::ObjectType::Metadata
+                        || metadata.borrow().is_some()
+                        || global.props.and_then(|p| p.get("metadata.name")) != Some("default")
+                    {
+                        return;
+                    }
+                    let Ok(bound) = registry_bind.bind::<pw::metadata::Metadata, _>(global) else { return };
+                    let report = Arc::clone(&report);
+                    let listener = bound
+                        .add_listener_local()
+                        .property(move |subject, key, _type, value| {
+                            if subject == pw::core::PW_ID_CORE && key == Some("default.audio.sink") {
+                                let sink = value.and_then(default_sink_name);
+                                log::info!("[aec-loopback] OS default output: {:?}", sink);
+                                report.report(sink);
+                            }
+                            0
+                        })
+                        .register();
+                    *metadata.borrow_mut() = Some((bound, listener));
+                })
+                .register()
+        });
+
         let mut props = pw::properties::properties! {
             *pw::keys::MEDIA_TYPE => "Audio",
             *pw::keys::MEDIA_CATEGORY => "Capture",
@@ -388,6 +635,12 @@ mod linux {
                 props.insert("target.object", target.as_str());
             }
         }
+        #[cfg(test)]
+        if let Some(hooks) = &shared.test {
+            for (k, v) in &hooks.props {
+                props.insert(*k, *v);
+            }
+        }
 
         let stream = pw::stream::StreamRc::new(core, "decibell-aec-loopback", props)
             .map_err(|e| format!("Stream: {:?}", e))?;
@@ -396,9 +649,12 @@ mod linux {
             prod,
             format: Default::default(),
             channels: 0,
-            sample_rate_out: Arc::clone(&sample_rate_out),
-            ready: Arc::clone(&ready),
+            sample_rate_out: Arc::clone(&shared.sample_rate),
+            ready: Arc::clone(&shared.ready),
             logged_unsupported: false,
+            streamed: false,
+            #[cfg(test)]
+            test: shared.test.clone(),
         };
 
         let ml_weak = mainloop.downgrade();
@@ -406,20 +662,30 @@ mod linux {
             .add_local_listener_with_user_data(data)
             .state_changed(move |_stream, data, old, new| {
                 log::debug!("[aec-loopback] PipeWire stream: {:?} -> {:?}", old, new);
-                match &new {
-                    pw::stream::StreamState::Error(msg) => {
-                        log::warn!("[aec-loopback] PipeWire stream error: {}", msg);
+                #[cfg(test)]
+                if let Some(hooks) = &data.test {
+                    hooks.transitions.lock().unwrap().push(format!("{:?} -> {:?}", old, new));
+                }
+                match loopback_state_action(state_of(&new), data.streamed) {
+                    StateAction::Stop => {
+                        log::warn!("[aec-loopback] PipeWire stream ended: {:?} -> {:?}", old, new);
                         data.ready.store(false, Ordering::Release);
                         if let Some(ml) = ml_weak.upgrade() {
                             ml.quit();
                         }
                     }
-                    pw::stream::StreamState::Streaming => {
-                        if data.channels > 0 {
-                            data.ready.store(true, Ordering::Release);
+                    StateAction::NotReady => {
+                        log::info!("[aec-loopback] PipeWire stream paused: no samples until it streams again");
+                        data.ready.store(false, Ordering::Release);
+                    }
+                    StateAction::Keep => {
+                        if matches!(new, pw::stream::StreamState::Streaming) {
+                            data.streamed = true;
+                            if data.channels > 0 {
+                                data.ready.store(true, Ordering::Release);
+                            }
                         }
                     }
-                    _ => {}
                 }
             })
             .param_changed(|_stream, data, id, param| {
@@ -546,6 +812,8 @@ mod linux {
             target_device
         );
         mainloop.run();
+        // The metadata proxy before the registry and core it came from.
+        metadata.borrow_mut().take();
         log::info!("[aec-loopback] PipeWire system sink loopback stopped");
         Ok(())
     }
@@ -773,7 +1041,7 @@ mod windows_wasapi {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ringbuf::traits::{Consumer, Observer};
 
@@ -852,22 +1120,118 @@ mod tests {
         );
     }
 
+    /// What a test hands a loopback.
+    #[derive(Default)]
+    pub(crate) struct Hooks {
+        pub props: Vec<(&'static str, &'static str)>,
+        pub transitions: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl AecLoopback {
+        /// A loopback on a test's own sink that can never be moved onto the
+        /// desktop's default sink: `node.dont-fallback` (WirePlumber 0.5's
+        /// `find-defined-target.lua`: a missing defined target is an error,
+        /// never the default).
+        pub(crate) fn start_pinned_for_test(sink: &str, watch_default: bool) -> (AecLoopback, Arc<Hooks>) {
+            let hooks = Arc::new(Hooks { props: vec![("node.dont-fallback", "true"), ("node.dont-reconnect", "true")], ..Hooks::default() });
+            let lb = AecLoopback::spawn(Some(sink), watch_default, Some(Arc::clone(&hooks))).expect("spawn the loopback thread");
+            (lb, hooks)
+        }
+
+        /// As the PipeWire connection reports the OS default output.
+        pub(crate) fn report_default_for_test(&self, sink: Option<&str>) {
+            self.default_report.report(sink.map(str::to_string));
+        }
+    }
+
+    /// `aec_reference::Starter` for tests: only ever a test's own null sink
+    /// (`decibell-core-test-*`), pinned there, never watching the desktop's
+    /// default output (a test injects the reports it wants).
+    pub(crate) fn test_starter(target: Option<&str>, _watch_default: bool) -> Option<AecLoopback> {
+        let target = target.expect("a test's loopback names its own sink, never the OS default");
+        assert!(target.starts_with("decibell-core-test-"), "a test's loopback on {target}");
+        Some(AecLoopback::start_pinned_for_test(target, false).0)
+    }
+
+    fn wait(what: &str, limit: std::time::Duration, mut done: impl FnMut() -> bool) {
+        let deadline = std::time::Instant::now() + limit;
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Starts on a null sink of the test's own (never the desktop's default
+    /// sink: it used to start on `None`, the OS default, and record the
+    /// desktop's output for the test), streams, and stops promptly.
     #[cfg(target_os = "linux")]
     #[test]
     fn pipewire_loopback_starts_and_stops_cleanly() {
-        // In environments with a live PipeWire daemon, verify clean start + drop
-        // without blocking or leaking; in headless/sandbox environments without
-        // PipeWire, verify clean failure flagging for automatic OutputMix fallback.
-        let lb = AecLoopback::start(None).expect("spawn loopback thread");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-        while !lb.is_ready() && !lb.is_failed() && std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        let Some(sink) = crate::media::test_sink::TestSink::load("aec-start") else { return };
+        let (lb, _hooks) = AecLoopback::start_pinned_for_test(sink.name(), false);
+        wait("the loopback to stream", std::time::Duration::from_secs(3), || lb.is_ready() || lb.is_failed());
+        assert!(lb.is_ready(), "the loopback on the test sink failed");
+        let ours: Vec<_> = crate::media::test_sink::own_capture_sources()
+            .into_iter()
+            .filter(|(node, _)| node == "decibell-aec-loopback")
+            .collect();
+        assert!(
+            !ours.is_empty() && ours.iter().all(|(_, source)| *source == format!("{}.monitor", sink.name()) || source.starts_with("decibell-core-test-")),
+            "the loopback records only the test's sinks: {ours:?}"
+        );
         let t0 = std::time::Instant::now();
         drop(lb);
         assert!(
             t0.elapsed() < std::time::Duration::from_secs(2),
             "dropping AecLoopback must stop cleanly and promptly"
         );
+    }
+
+    /// Audit 2, C-5: the loopback's sink goes away. PipeWire (WirePlumber
+    /// 0.5) moves an ordinary pinned stream onto the default sink, which a
+    /// test can't allow, so this one is `node.dont-fallback`: its node is
+    /// destroyed with an error. Whatever the stream reports, the loopback
+    /// must stop being "ready" (the pipeline then falls back to its in-app
+    /// reference) and say it failed (the pipeline tries it again later).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_loopback_whose_sink_goes_away_stops_being_ready() {
+        let Some(mut sink) = crate::media::test_sink::TestSink::load("aec-gone") else { return };
+        let (lb, hooks) = AecLoopback::start_pinned_for_test(sink.name(), false);
+        wait("the loopback to stream", std::time::Duration::from_secs(3), || lb.is_ready() || lb.is_failed());
+        assert!(lb.is_ready());
+        let before = hooks.transitions.lock().unwrap().len();
+        let t0 = std::time::Instant::now();
+        sink.unload();
+        wait("the loopback to stop being ready", std::time::Duration::from_secs(3), || !lb.is_ready());
+        let not_ready_after = t0.elapsed();
+        wait("the loopback to report it failed", std::time::Duration::from_secs(3), || lb.is_failed());
+        let after: Vec<String> = hooks.transitions.lock().unwrap()[before..].to_vec();
+        println!("sink unloaded: not ready after {not_ready_after:?}; the stream reported {after:?}");
+    }
+
+    #[test]
+    fn stream_states_that_stop_the_samples_end_ready() {
+        use LoopbackStreamState::*;
+        // Connecting is Connecting → Paused → Streaming: that first pause is no stop.
+        assert_eq!(loopback_state_action(Connecting, false), StateAction::Keep);
+        assert_eq!(loopback_state_action(Paused, false), StateAction::Keep);
+        assert_eq!(loopback_state_action(Streaming, false), StateAction::Keep);
+        // Unlinked after streaming (its sink went, WirePlumber found nothing to move it to).
+        assert_eq!(loopback_state_action(Paused, true), StateAction::NotReady);
+        assert_eq!(loopback_state_action(Streaming, true), StateAction::Keep);
+        // Its node destroyed, PipeWire gone: over, whether or not it streamed.
+        for streamed in [false, true] {
+            assert_eq!(loopback_state_action(Unconnected, streamed), StateAction::Stop);
+            assert_eq!(loopback_state_action(Error, streamed), StateAction::Stop);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_default_sink_is_read_from_its_metadata_value() {
+        assert_eq!(linux::default_sink_name(r#"{"name":"alsa_output.usb-HP_x.analog-stereo"}"#).as_deref(), Some("alsa_output.usb-HP_x.analog-stereo"));
+        assert_eq!(linux::default_sink_name(r#"{"name":""}"#), None);
+        assert_eq!(linux::default_sink_name("not json"), None);
     }
 }

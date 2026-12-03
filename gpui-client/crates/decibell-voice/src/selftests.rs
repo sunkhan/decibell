@@ -17,9 +17,14 @@
 //! `pactl`) the app's player hands the core no sound at all (`decibell-app/src/audio.rs`), the
 //! sound checks skip and the session uses the desktop's devices, muted and deafened, as before.
 //! The app is muted and deafened before it joins (the engine keeps the state for the session),
-//! the peer joins muted and deafened and plays no sounds (the headless client has no player),
-//! the streamer sends video only. Every process the checks start is killed when the check ends,
-//! pass or fail.
+//! the peer joins muted and deafened on the same sink (`audio-devices`) and plays no sounds (the
+//! headless client has no player), the streamer sends video only. The sink also stands in for the
+//! OS default output in the echo canceller's system-wide reference of both (`DECIBELL_CUE_SINK`
+//! → `set_default_output_override`). **The parent guards it**: while the app runs, a thread
+//! looks every 200 ms at where every audio stream of the app and of the processes it started sits
+//! (`test_audio::StreamGuard`, read-only `pactl`) and the test fails if one was ever on a device
+//! that isn't this test's (audit 2, C-15). Every process the checks start is killed when the check
+//! ends, pass or fail.
 
 use std::io::BufRead as _;
 use std::path::PathBuf;
@@ -294,6 +299,13 @@ async fn parent_env_log(
         .stderr(Stdio::piped());
     let started = Instant::now();
     let mut child = command.spawn().context("starting the app")?;
+    // Every audio stream of the app and of the peers it starts sits on this test's sinks (their
+    // monitors for capture) or on the core's own stream-audio tap, for the whole run: never on
+    // the desktop's devices (audit 2, C-15: the echo canceller recorded the desktop's output).
+    let guard = sink.as_ref().map(|_| {
+        let ours = format!("decibell-selftest-{}", std::process::id());
+        test_audio::StreamGuard::start(child.id(), move |s| s.device.starts_with(&ours) || s.device.starts_with("decibell_capture"))
+    });
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
     let (status, out, err) = cx
@@ -316,6 +328,7 @@ async fn parent_env_log(
         let _ = std::fs::write(&path, err.join("\n"));
     }
     // The child has ended: its streams are closed.
+    let guarded = guard.map(test_audio::StreamGuard::finish);
     let unloaded = sink.map(test_audio::NullSink::unload);
     for line in out.iter().filter(|l| !l.starts_with("selftest:")) {
         cx.log(format_args!("│ {line}"));
@@ -324,11 +337,39 @@ async fn parent_env_log(
         cx.log("SKIP: this binary has no --login (build with --features dev-local)");
         return Ok(());
     }
+    if let Some(report) = &guarded {
+        for v in &report.violations {
+            cx.log(format_args!(
+                "audio guard: pid {} ({}) {} {}, not a device of this test",
+                v.pid,
+                v.node,
+                if v.capture { "recorded" } else { "played on" },
+                v.device
+            ));
+        }
+    }
     if !status.success() {
         for line in err.iter().rev().take(16).rev() {
             cx.log(format_args!("│ stderr: {line}"));
         }
         bail!("{name} failed in the app ({status}, after {:.1} s)", started.elapsed().as_secs_f64());
+    }
+    if let Some(report) = guarded {
+        if let Some(e) = report.error {
+            bail!("the audio guard couldn't look at the streams: {e}");
+        }
+        ensure!(
+            report.violations.is_empty(),
+            "{} audio stream(s) of the app or its peers sat on a device that isn't this test's (above)",
+            report.violations.len()
+        );
+        let captures = report.streams.iter().filter(|s| s.capture).count();
+        cx.log(format_args!(
+            "audio guard: {} looks; {} capture and {} playback stream(s) of the app and its peers, all on this test's sinks",
+            report.looks,
+            captures,
+            report.streams.len() - captures
+        ));
     }
     if let Some(unloaded) = unloaded {
         unloaded?;
@@ -835,6 +876,12 @@ impl Peer {
         args.extend(
             ["login", account, "wait", "connected", COMMUNITY, "open-server", COMMUNITY].map(String::from),
         );
+        // The peer's voice and call devices: the test's null sink, never the desktop's microphone
+        // and output (audit 2, C-15: peers in a channel opened the desktop's devices). The peer
+        // also inherits `DECIBELL_CUE_SINK`, which keeps its echo canceller's reference there.
+        if let Some(sink) = test_sink() {
+            args.extend(["audio-devices".to_string(), sink]);
+        }
         args.extend(steps.iter().map(|s| s.replace("@cue:", &format!("{}/", cues.display()))));
         let mut child = Command::new(exe)
             .args(&args)

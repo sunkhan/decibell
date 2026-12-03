@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use ringbuf::{HeapRb, traits::{Consumer, Producer, Split, Observer}};
 use rubato::Resampler;
 
-use super::aec_loopback::{resolve_aec_targets, AecLoopback};
+use super::aec_reference::{AecCx, AecWant, EchoReference, Restart};
 use super::audio_device::{
     make_sinc_resampler, build_input_stream_with_mode, build_input_stream_with_stats, build_output_stream,
     build_stream_output_stream, OutputHandle, OutputPullStats, PeerList, DEVICE_BUFFER_MS,
@@ -426,11 +426,9 @@ pub fn run_audio_pipeline(
     // When two distinct output devices are active (e.g. headset voice + desk
     // speaker music/games/stream), a secondary loopback + cascaded AEC3 stage
     // cancels the second output with its own independent delay estimator.
-    let mut aec_loopback: Option<AecLoopback> = None;
-    let mut aec_using_system_loopback = false;
-    let mut aec_secondary_loopback: Option<AecLoopback> = None;
-    let mut aec_secondary_active = false;
-    let mut aec_secondary_render_rate: u32 = SAMPLE_RATE;
+    // Planned and started off this thread, which refills the playback rings
+    // (aec_reference.rs: the OS lookup on a helper, joins on their own threads).
+    let mut aec = EchoReference::new();
 
     // Voice resampling is per-peer now — each PeerAudio owns its own resampler
     // to output_sample_rate. Updated on device hot-swap via set_output_rate().
@@ -608,6 +606,28 @@ pub fn run_audio_pipeline(
     // One datagram at a time, copied out of the byte ring.
     let mut rx_dgram = [0u8; RECV_BUF_SIZE];
 
+    // The reference's view of this pipeline's state, and what it plans from.
+    macro_rules! aec_cx {
+        () => {
+            AecCx {
+                chain: &mut chain,
+                main_pull: &main_pull,
+                render_ref_cons: &render_ref_cons,
+                render_rate: &mut aec_render_rate,
+                output_rate: output_sample_rate,
+            }
+        };
+    }
+    macro_rules! aec_want {
+        () => {
+            AecWant {
+                voice: output_device_name.clone(),
+                separate: separate_stream_enabled,
+                stream: stream_output_device_name.clone(),
+            }
+        };
+    }
+
     // ── Main loop ─────────────────────────────────────────────────────────────
     'main: loop {
         let loop_start = Instant::now();
@@ -632,6 +652,10 @@ pub fn run_audio_pipeline(
                     if output_device_name.is_none() {
                         log::info!("[pipeline] System default output changed — following it");
                         follow_default.push_back(ControlMessage::SetOutputDevice(None));
+                    } else if chain.aec_enabled() && !studio_mode {
+                        // Voice stays on its device; the echo canceller's
+                        // second stage follows the default (audit 2, C-6).
+                        aec.default_output_changed(&mut aec_cx!());
                     }
                     if separate_stream_enabled && stream_output_device_name.is_none() {
                         follow_default.push_back(ControlMessage::SetStreamOutputDevice(None));
@@ -761,20 +785,7 @@ pub fn run_audio_pipeline(
                     chain.set_render_rate(aec_render_rate);
                     if let Ok(mut c) = render_ref_cons.lock() { while c.try_pop().is_some() {} }
                     if chain.aec_enabled() && !studio_mode {
-                        aec_using_system_loopback = false;
-                        aec_secondary_active = false;
-                        chain.set_secondary_aec(false);
-                        main_pull.set_aec_active(true);
-                        let targets = resolve_aec_targets(
-                            output_device_name.as_deref(),
-                            separate_stream_enabled,
-                            stream_output_device_name.as_deref(),
-                        );
-                        aec_loopback = AecLoopback::start(targets.primary.as_deref());
-                        aec_secondary_loopback = targets
-                            .secondary
-                            .as_deref()
-                            .and_then(|d| AecLoopback::start(Some(d)));
+                        aec.request(aec_want!(), Restart::All, &mut aec_cx!());
                     }
                     // Update every peer's resampler for the new output rate.
                     for peer in remote_peers.values_mut() {
@@ -833,20 +844,7 @@ pub fn run_audio_pipeline(
                     chain.set_render_rate(aec_render_rate);
                     if let Ok(mut c) = render_ref_cons.lock() { while c.try_pop().is_some() {} }
                     if chain.aec_enabled() && !studio_mode {
-                        aec_using_system_loopback = false;
-                        aec_secondary_active = false;
-                        chain.set_secondary_aec(false);
-                        main_pull.set_aec_active(true);
-                        let targets = resolve_aec_targets(
-                            output_device_name.as_deref(),
-                            separate_stream_enabled,
-                            stream_output_device_name.as_deref(),
-                        );
-                        aec_loopback = AecLoopback::start(targets.primary.as_deref());
-                        aec_secondary_loopback = targets
-                            .secondary
-                            .as_deref()
-                            .and_then(|d| AecLoopback::start(Some(d)));
+                        aec.request(aec_want!(), Restart::All, &mut aec_cx!());
                     }
                     // Update every peer's resampler for the new voice output rate.
                     for peer in remote_peers.values_mut() {
@@ -872,17 +870,7 @@ pub fn run_audio_pipeline(
                             output_device_changed(&mut stream_pull_frames, &stream_pull);
                         }
                         if chain.aec_enabled() && !studio_mode {
-                            aec_secondary_active = false;
-                            chain.set_secondary_aec(false);
-                            let targets = resolve_aec_targets(
-                                output_device_name.as_deref(),
-                                separate_stream_enabled,
-                                stream_output_device_name.as_deref(),
-                            );
-                            aec_secondary_loopback = targets
-                                .secondary
-                                .as_deref()
-                                .and_then(|d| AecLoopback::start(Some(d)));
+                            aec.request(aec_want!(), Restart::Secondary, &mut aec_cx!());
                         }
                     }
                 }
@@ -891,24 +879,10 @@ pub fn run_audio_pipeline(
                     if chain.set_aec(enabled) {
                         if let Ok(mut c) = render_ref_cons.lock() { while c.try_pop().is_some() {} }
                         if enabled && !studio_mode {
-                            aec_using_system_loopback = false;
-                            aec_secondary_active = false;
                             main_pull.set_aec_active(true);
-                            let targets = resolve_aec_targets(
-                                output_device_name.as_deref(),
-                                separate_stream_enabled,
-                                stream_output_device_name.as_deref(),
-                            );
-                            aec_loopback = AecLoopback::start(targets.primary.as_deref());
-                            aec_secondary_loopback = targets
-                                .secondary
-                                .as_deref()
-                                .and_then(|d| AecLoopback::start(Some(d)));
+                            aec.request(aec_want!(), Restart::All, &mut aec_cx!());
                         } else {
-                            aec_loopback = None;
-                            aec_using_system_loopback = false;
-                            aec_secondary_loopback = None;
-                            aec_secondary_active = false;
+                            aec.cancel();
                             main_pull.set_aec_active(false);
                         }
                     }
@@ -961,10 +935,7 @@ pub fn run_audio_pipeline(
                         }
                         if studio_mode {
                             // Studio Mode bypasses AEC completely: tear down loopbacks to save CPU.
-                            aec_loopback = None;
-                            aec_using_system_loopback = false;
-                            aec_secondary_loopback = None;
-                            aec_secondary_active = false;
+                            aec.cancel();
                             chain.set_secondary_aec(false);
                             main_pull.set_aec_active(false);
                             match StereoOpusEncoder::new_studio(current_voice_bitrate_bps) {
@@ -981,20 +952,9 @@ pub fn run_audio_pipeline(
                             stereo_encoder = None;
                             if chain.aec_enabled() {
                                 if let Ok(mut c) = render_ref_cons.lock() { while c.try_pop().is_some() {} }
-                                aec_using_system_loopback = false;
-                                aec_secondary_active = false;
                                 chain.set_secondary_aec(false);
                                 main_pull.set_aec_active(true);
-                                let targets = resolve_aec_targets(
-                                    output_device_name.as_deref(),
-                                    separate_stream_enabled,
-                                    stream_output_device_name.as_deref(),
-                                );
-                                aec_loopback = AecLoopback::start(targets.primary.as_deref());
-                                aec_secondary_loopback = targets
-                                    .secondary
-                                    .as_deref()
-                                    .and_then(|d| AecLoopback::start(Some(d)));
+                                aec.request(aec_want!(), Restart::All, &mut aec_cx!());
                             }
                         }
                     }
@@ -1041,22 +1001,10 @@ pub fn run_audio_pipeline(
         // 1b. Feed AEC render reference ────────────────────────────────────────
         // Prefer the system-wide speaker loopback (cancels games, browser,
         // music, and Decibell); fall back cleanly to OutputMix's in-app tap
-        // while loopback starts up or if it is unavailable.
+        // while loopback starts up, stops streaming or is unavailable, and
+        // follow the OS default output (aec_reference.rs).
         if chain.aec_enabled() && !studio_mode {
-            super::aec_reference::feed_aec_reference(
-                &mut chain,
-                super::aec_reference::AecReference {
-                    loopback: &mut aec_loopback,
-                    using_system_loopback: &mut aec_using_system_loopback,
-                    render_rate: &mut aec_render_rate,
-                    secondary_loopback: &mut aec_secondary_loopback,
-                    secondary_active: &mut aec_secondary_active,
-                    secondary_render_rate: &mut aec_secondary_render_rate,
-                },
-                &main_pull,
-                &render_ref_cons,
-                output_sample_rate,
-            );
+            aec.tick(loop_start, &mut aec_cx!());
         }
 
         // 2. Capture & encode → send UDP ──────────────────────────────────────
@@ -1446,11 +1394,11 @@ pub fn run_audio_pipeline(
                 cap_ring,
             );
             chain.set_aec_delay_ms(aec_delay_ms);
-            if aec_secondary_active {
+            if aec.secondary_active() {
                 let (sec_pull, sec_rate) = if separate_stream_enabled {
                     (stream_pull_frames, stream_output_sample_rate)
                 } else {
-                    (0, aec_secondary_render_rate)
+                    (0, aec.secondary_render_rate())
                 };
                 let sec_delay_ms = estimate_aec_delay_ms(
                     sec_pull,

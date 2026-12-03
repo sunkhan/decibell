@@ -25,8 +25,11 @@
 //! null sink, names it in `DECIBELL_CUE_SINK` and saves it as the output device: sounds then
 //! play only while the saved output device is that sink (in voice the core plays them on the
 //! voice output, which is the saved one), and the microphone test opens only that sink's
-//! monitor. Development builds (`dev-local`, debug) honour the variable outside tests too
-//! (`off`: no sounds, for measurements); a shipped build ignores it.
+//! monitor. The same sink stands in for the OS default output in the echo canceller's
+//! system-wide reference (`audio::set_default_output_override`), so a voice session in a test
+//! never records the desktop's real output device. Development builds (`dev-local`, debug)
+//! honour the variable outside tests too (`off`: no sounds, for measurements); a shipped build
+//! ignores it.
 //!
 //! **The microphone test** of Settings → Audio is `decibell_settings::CoreMicTest`, installed
 //! here once the core runs.
@@ -258,7 +261,13 @@ impl MicTest for TestInputMicTest {
 pub fn install(model: &Model, output: CueOutput, cx: &mut App) {
     match &output {
         CueOutput::System => SettingsHooks::set_mic_test(Rc::new(CoreMicTest), cx),
-        CueOutput::Sink(sink) => SettingsHooks::set_mic_test(Rc::new(TestInputMicTest { input: format!("{sink}.monitor") }), cx),
+        CueOutput::Sink(sink) => {
+            // Echo cancellation's system-wide reference captures the OS default output (a
+            // second stage does whenever voice plays elsewhere): here that is the test's sink,
+            // never the desktop's real output device (audit 2, C-15).
+            audio::set_default_output_override(Some(sink.clone()));
+            SettingsHooks::set_mic_test(Rc::new(TestInputMicTest { input: format!("{sink}.monitor") }), cx)
+        }
         // No sound in or out: the tab keeps `UnavailableMicTest`.
         CueOutput::Silent => {}
     }

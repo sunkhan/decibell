@@ -704,6 +704,12 @@ fn main() -> ExitCode {
     };
     init_logging();
     say(format!("CENTRAL {central}"));
+    // A self-test's peer: the test names its null sink in `DECIBELL_CUE_SINK` (inherited from
+    // the app it started us from). The echo canceller's system-wide reference then records that
+    // sink where it would record the OS default output, never the desktop's (audit 2, C-15).
+    if let Some(sink) = std::env::var("DECIBELL_CUE_SINK").ok().filter(|s| !s.is_empty() && s != "off") {
+        decibell_core::api::audio::set_default_output_override(Some(sink));
+    }
 
     let exit = Arc::new(AtomicU8::new(0));
     // The platform with no windowing.

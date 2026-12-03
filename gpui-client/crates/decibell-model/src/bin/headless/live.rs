@@ -31,7 +31,8 @@ Live steps (voice, people, calls):
   e2ee-reset <passphrase>         Reset keys: a new identity under a new passphrase (the account's
                                   other devices lock; a pinned peer sees a key change)
   audio-devices <sink>            the voice / call devices: <sink> for output, its monitor for
-                                  input (a test's null sink: nothing heard, no real microphone)
+                                  input (a test's null sink: nothing heard, no real microphone);
+                                  echo cancellation's OS-default reference is <sink> too
   channel-bitrate <channel> <kbps>
                                   an admin's edit of a voice channel of the open community: its
                                   Opus bitrate (0 = the client default), waited for until echoed
@@ -390,6 +391,8 @@ pub async fn run(step: &LiveStep, model: &Model, timeout: Duration, cx: &mut Asy
         LiveStep::AudioDevices(sink) => cx.update(|cx| {
             actions::voice::set_input_device(Some(format!("{sink}.monitor")), cx);
             actions::voice::set_output_device(Some(sink.clone()), cx);
+            // And where the echo canceller would record the OS default output (audit 2, C-15).
+            decibell_core::api::audio::set_default_output_override(Some(sink.clone()));
         }),
         LiveStep::ChannelBitrate(name, kbps) => {
             let (server, channel) = cx.update(|cx| {

@@ -39,6 +39,20 @@ pub fn stop_ring() {
     cue::stop_ring();
 }
 
+// ── Self-tests ──────────────────────────────────────────────────────────────
+
+/// Self-tests and development builds only: make `sink` (a PipeWire / PulseAudio
+/// null sink the test made) stand in for "the OS default output" wherever the
+/// echo canceller would capture it. Echo cancellation's system-wide reference
+/// captures the OS default output (and, with voice on another device, a second
+/// stage does), so a test whose voice output is pinned to its null sink would
+/// otherwise record the desktop's real output device. Set before any voice
+/// session or mic test starts; `None` restores the OS default. A shipped client
+/// never calls this.
+pub fn set_default_output_override(sink: Option<String>) {
+    crate::media::aec_loopback::set_default_output_override(sink);
+}
+
 // ── The microphone test outside voice ───────────────────────────────────────
 
 pub use crate::media::mic_test::{LevelSink as MicLevelSink, Processing as MicProcessing};

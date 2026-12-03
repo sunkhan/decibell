@@ -142,6 +142,10 @@ mod epoch_path_tests;
 mod aec_tests;
 #[cfg(test)]
 mod auto_sensitivity_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod test_sink;
+#[cfg(all(test, target_os = "linux"))]
+mod aec_reference_tests;
 pub mod video_packet;
 pub mod video_pipeline;
 pub mod video_receiver;
