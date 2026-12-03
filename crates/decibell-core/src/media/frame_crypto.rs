@@ -594,7 +594,8 @@ pub fn open_audio_in_place(
 }
 
 /// Seal one encoded video frame (before chunking). `stream_salt` is fixed
-/// for the life of one stream. `None` when the ring can't send.
+/// for the life of one stream. `None` when the ring can't send. A sender
+/// seals into a buffer it keeps instead (`seal_video_frame_into`).
 pub fn seal_video_frame(
     ring: &KeyRing,
     stream_salt: u32,
@@ -630,18 +631,66 @@ fn seal_video_frame_with_clock(
     frame: &[u8],
     now: impl FnOnce() -> Instant,
 ) -> Option<Vec<u8>> {
-    let (epoch, key) = ring.own_key_at(Kind::Video, now)?;
+    let mut out = Vec::new();
+    seal_video_frame_into_with_clock(ring, stream_salt, frame_id, is_keyframe, codec, frame, &mut out, now)
+        .then_some(out)
+}
+
+/// [`seal_video_frame`] into `out`, whose allocation is reused (it is
+/// cleared first): the frame is copied in once, after the 8-byte header, and
+/// encrypted where it lies, then the tag appended. The bytes are exactly
+/// `seal_video_frame`'s. It used to encrypt into a new `Vec` and copy that
+/// into a second one with the header: two allocations and two copies of
+/// every frame sent (audit 2, D-9). False (and `out` empty) when the ring
+/// can't send.
+pub fn seal_video_frame_into(
+    ring: &KeyRing,
+    stream_salt: u32,
+    frame_id: u32,
+    is_keyframe: bool,
+    codec: u8,
+    frame: &[u8],
+    out: &mut Vec<u8>,
+) -> bool {
+    seal_video_frame_into_with_clock(ring, stream_salt, frame_id, is_keyframe, codec, frame, out, Instant::now)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seal_video_frame_into_with_clock(
+    ring: &KeyRing,
+    stream_salt: u32,
+    frame_id: u32,
+    is_keyframe: bool,
+    codec: u8,
+    frame: &[u8],
+    out: &mut Vec<u8>,
+    now: impl FnOnce() -> Instant,
+) -> bool {
+    out.clear();
+    let Some((epoch, key)) = ring.own_key_at(Kind::Video, now) else {
+        return false;
+    };
+    let Ok(cipher) = Aes256Gcm::new_from_slice(key) else {
+        return false;
+    };
     let mut nonce = [0u8; 12];
     nonce[..4].copy_from_slice(&stream_salt.to_le_bytes());
     nonce[4..8].copy_from_slice(&frame_id.to_le_bytes());
-    let cipher = Aes256Gcm::new_from_slice(key).ok()?;
     let aad = video_aad(&ring.username, frame_id, is_keyframe, codec);
-    let ct = cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: frame, aad: &aad }).ok()?;
-    let mut out = Vec::with_capacity(8 + ct.len());
+    out.reserve(VIDEO_SEAL_OVERHEAD + frame.len());
     out.extend_from_slice(&epoch.to_le_bytes());
     out.extend_from_slice(&stream_salt.to_le_bytes());
-    out.extend_from_slice(&ct);
-    Some(out)
+    out.extend_from_slice(frame);
+    match cipher.encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut out[8..]) {
+        Ok(tag) => {
+            out.extend_from_slice(&tag);
+            true
+        }
+        Err(_) => {
+            out.clear();
+            false
+        }
+    }
 }
 
 /// Open a reassembled sealed frame from `sender`.

@@ -46,6 +46,10 @@ pub struct VideoSender {
     stream_salt: u32,
     /// The stream's frame interval (0 = not known), for `send_frame_paced`.
     frame_interval_us: AtomicU32,
+    /// What each frame is sealed into in an encrypted channel, kept from one
+    /// frame to the next (it grows to the stream's largest frame, a
+    /// keyframe): sealing allocates nothing in a steady stream (D-9).
+    seal_buf: Mutex<Vec<u8>>,
 }
 
 /// Wire datagrams (video + FEC) `send_frame_paced` emits per burst before
@@ -184,6 +188,7 @@ impl VideoSender {
             next_frame_id: AtomicU32::new(0),
             stream_salt: super::frame_crypto::next_stream_salt(),
             frame_interval_us: AtomicU32::new(0),
+            seal_buf: Mutex::new(Vec::new()),
         }
     }
 
@@ -234,28 +239,52 @@ impl VideoSender {
         // One route snapshot per frame (an atomic load), so a frame is never
         // sealed for one channel and sent on the other's socket.
         let route = self.route.load();
-        // Encrypted channel: seal the whole frame first. No epoch keys yet
-        // (or quarantined) → the frame is dropped, never sent in the clear.
-        let sealed;
-        let (data, packet_type): (&[u8], u8) = match &route.ring {
-            Some(r) => {
-                match super::frame_crypto::seal_video_frame(
-                    &r.load(),
-                    self.stream_salt,
-                    frame_id,
-                    is_keyframe,
-                    codec_byte,
-                    data,
-                ) {
-                    Some(s) => {
-                        sealed = s;
-                        (&sealed, super::frame_crypto::PACKET_TYPE_VIDEO_SEALED)
-                    }
-                    None => return (0, 1),
-                }
-            }
-            None => (data, PACKET_TYPE_VIDEO),
+        // Encrypted channel: seal the whole frame first, into the sender's
+        // own buffer (taken out for the frame, so no lock is held while the
+        // frame is paced). No epoch keys yet (or quarantined) → the frame is
+        // dropped, never sent in the clear.
+        let Some(r) = &route.ring else {
+            return self.send_wire(&route, frame_id, codec_byte, is_keyframe, data, PACKET_TYPE_VIDEO, pace_interval_us);
         };
+        let mut sealed = std::mem::take(&mut *self.seal_buf.lock().unwrap_or_else(|e| e.into_inner()));
+        let sent = if super::frame_crypto::seal_video_frame_into(
+            &r.load(),
+            self.stream_salt,
+            frame_id,
+            is_keyframe,
+            codec_byte,
+            data,
+            &mut sealed,
+        ) {
+            self.send_wire(
+                &route,
+                frame_id,
+                codec_byte,
+                is_keyframe,
+                &sealed,
+                super::frame_crypto::PACKET_TYPE_VIDEO_SEALED,
+                pace_interval_us,
+            )
+        } else {
+            (0, 1)
+        };
+        *self.seal_buf.lock().unwrap_or_else(|e| e.into_inner()) = sealed;
+        sent
+    }
+
+    /// Chunk `data` (the frame, sealed or not) into `packet_type` datagrams
+    /// with their parity, paced by `pace_interval_us`.
+    #[allow(clippy::too_many_arguments)]
+    fn send_wire(
+        &self,
+        route: &SendRoute,
+        frame_id: u32,
+        codec_byte: u8,
+        is_keyframe: bool,
+        data: &[u8],
+        packet_type: u8,
+        pace_interval_us: Option<u32>,
+    ) -> (u32, u32) {
         if data.is_empty() {
             return (0, 0);
         }
@@ -576,6 +605,10 @@ fn maybe_request_keyframe(shed: &mut ShedState) {
     // StreamCapture.forceKeyframe() on this (renderer-encode) path.
     crate::events::emit_keyframe_requested();
 }
+
+#[cfg(test)]
+#[path = "video_send_tests.rs"]
+mod send_tests;
 
 #[cfg(test)]
 mod tests {
