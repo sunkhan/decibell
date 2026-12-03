@@ -417,3 +417,89 @@ pub(crate) fn rich(n: usize, seed: u32) -> i16 {
     (x * 32767.0) as i16
 }
 
+// ── Synthetic speech and non-speech ─────────────────────────────────────────
+
+/// Speech-like material at 48 kHz (the repository has no speech fixture): a
+/// glottal pulse train whose pitch follows an intonation contour (about
+/// 105–185 Hz), its spectral tilt, three formant resonators gliding between
+/// vowels every 150 ms, a syllable envelope (about four a second) and a
+/// breath of aspiration noise; pauses where `pauses` says. Peak-normalised
+/// so voiced speech sits near `level_dbfs` rms.
+pub(crate) fn speech(len: usize, seed: u32, level_dbfs: f64, pauses: &dyn Fn(f64) -> bool) -> Vec<f32> {
+    const FS: f64 = 48_000.0;
+    const VOWELS: [(f64, f64, f64); 6] = [
+        (730.0, 1_090.0, 2_440.0),
+        (270.0, 2_290.0, 3_010.0),
+        (530.0, 1_840.0, 2_480.0),
+        (300.0, 870.0, 2_240.0),
+        (660.0, 1_720.0, 2_410.0),
+        (440.0, 1_020.0, 2_240.0),
+    ];
+    let tau = 2.0 * std::f64::consts::PI;
+    let mut rng = seed.wrapping_mul(0x9E37_79B9) | 1;
+    let mut noise = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        rng as f64 / u32::MAX as f64 * 2.0 - 1.0
+    };
+    let mut phase = 0.0f64;
+    let (mut tilt1, mut tilt2) = (0.0f64, 0.0f64);
+    let mut res = [[0.0f64; 2]; 3];
+    let mut out = Vec::with_capacity(len);
+    for n in 0..len {
+        let t = n as f64 / FS;
+        let f0 = 145.0 + 30.0 * (tau * 0.7 * t + seed as f64).sin() + 10.0 * (tau * 2.3 * t).sin();
+        phase += f0 / FS;
+        let mut x = 0.0;
+        if phase >= 1.0 {
+            phase -= 1.0;
+            x = 1.0;
+        }
+        // Spectral tilt of the glottal source (two one-pole low-passes).
+        tilt1 += 0.15 * (x - tilt1);
+        tilt2 += 0.15 * (tilt1 - tilt2);
+        let src = tilt2 * 6.0 + 0.004 * noise();
+        // The vowel: which one, and a 30 ms glide into it.
+        let slot = (t / 0.15) as usize + seed as usize;
+        let into = ((t % 0.15) / 0.03).min(1.0);
+        let (a, b) = (VOWELS[(slot + 5) % 6], VOWELS[slot % 6]);
+        let formants = [a.0 + (b.0 - a.0) * into, a.1 + (b.1 - a.1) * into, a.2 + (b.2 - a.2) * into];
+        let mut y = src;
+        for (k, f) in formants.iter().enumerate() {
+            let bw = [90.0, 110.0, 160.0][k];
+            let r = (-std::f64::consts::PI * bw / FS).exp();
+            let a1 = 2.0 * r * (tau * f / FS).cos();
+            let a2 = -r * r;
+            let v = (1.0 - r) * y + a1 * res[k][0] + a2 * res[k][1];
+            res[k][1] = res[k][0];
+            res[k][0] = v;
+            y = v;
+        }
+        let syllable = (tau * 3.7 * t).sin().abs().powf(0.6);
+        let env = if pauses(t) { 0.0 } else { 0.25 + 0.75 * syllable };
+        out.push(y * env);
+    }
+    // To the requested level (rms over the voiced samples).
+    let voiced: Vec<f64> = out.iter().copied().filter(|v| v.abs() > 1e-9).collect();
+    let rms = (voiced.iter().map(|v| v * v).sum::<f64>() / voiced.len().max(1) as f64).sqrt();
+    let g = 10f64.powf(level_dbfs / 20.0) / rms.max(1e-12);
+    out.into_iter().map(|v| (v * g) as f32).collect()
+}
+
+/// Deterministic white noise in [-1, 1).
+pub(crate) fn white(len: usize, seed: u32) -> Vec<f32> {
+    let mut s = seed.wrapping_mul(0x85EB_CA6B) | 1;
+    (0..len)
+        .map(|_| {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            (s as f64 / u32::MAX as f64 * 2.0 - 1.0) as f32
+        })
+        .collect()
+}
+
+pub(crate) fn to_i16(x: &[f32]) -> Vec<i16> {
+    x.iter().map(|&v| (v.clamp(-1.0, 1.0) * 32767.0) as i16).collect()
+}

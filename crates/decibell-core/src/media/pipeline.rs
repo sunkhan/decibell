@@ -1043,78 +1043,20 @@ pub fn run_audio_pipeline(
         // music, and Decibell); fall back cleanly to OutputMix's in-app tap
         // while loopback starts up or if it is unavailable.
         if chain.aec_enabled() && !studio_mode {
-            let mut fed_from_system = false;
-            if let Some(ref mut lb) = aec_loopback {
-                if lb.is_failed() {
-                    log::info!("[pipeline] System AEC loopback unavailable — using in-app OutputMix render reference");
-                    aec_loopback = None;
-                    if aec_using_system_loopback {
-                        aec_using_system_loopback = false;
-                        main_pull.set_aec_active(true);
-                        if let Ok(mut c) = render_ref_cons.lock() { while c.try_pop().is_some() {} }
-                        if aec_render_rate != output_sample_rate {
-                            aec_render_rate = output_sample_rate;
-                            chain.set_render_rate(aec_render_rate);
-                        } else {
-                            chain.clear_render();
-                        }
-                    }
-                } else if lb.is_ready() {
-                    let rate = lb.sample_rate();
-                    if !aec_using_system_loopback {
-                        aec_using_system_loopback = true;
-                        main_pull.set_aec_active(false);
-                        if let Ok(mut c) = render_ref_cons.lock() { while c.try_pop().is_some() {} }
-                        if rate != aec_render_rate {
-                            aec_render_rate = rate;
-                            chain.set_render_rate(rate);
-                        } else {
-                            chain.clear_render();
-                        }
-                        log::info!("[pipeline] AEC3 switched to system-wide speaker loopback ({}Hz)", rate);
-                    } else if rate != aec_render_rate {
-                        aec_render_rate = rate;
-                        chain.set_render_rate(rate);
-                    }
-                    chain.feed_render(lb.consumer_mut());
-                    fed_from_system = true;
-                }
-            }
-            if !fed_from_system {
-                if aec_render_rate != output_sample_rate {
-                    aec_render_rate = output_sample_rate;
-                    chain.set_render_rate(aec_render_rate);
-                }
-                if let Ok(mut rr_cons) = render_ref_cons.lock() {
-                    chain.feed_render(&mut rr_cons);
-                }
-            }
-
-            // Secondary cascaded AEC3 stage (only active when two distinct
-            // output devices are in play, e.g. headset voice + desk speakers).
-            if let Some(ref mut lb2) = aec_secondary_loopback {
-                if lb2.is_failed() {
-                    log::info!("[pipeline] Secondary AEC loopback unavailable — disabling cascaded AEC3 stage");
-                    aec_secondary_loopback = None;
-                    if aec_secondary_active {
-                        aec_secondary_active = false;
-                        chain.set_secondary_aec(false);
-                    }
-                } else if lb2.is_ready() {
-                    let rate = lb2.sample_rate();
-                    if !aec_secondary_active {
-                        aec_secondary_active = true;
-                        aec_secondary_render_rate = rate;
-                        chain.set_secondary_render_rate(rate);
-                        chain.set_secondary_aec(true);
-                        log::info!("[pipeline] Cascaded secondary AEC3 active ({}Hz)", rate);
-                    } else if rate != aec_secondary_render_rate {
-                        aec_secondary_render_rate = rate;
-                        chain.set_secondary_render_rate(rate);
-                    }
-                    chain.feed_secondary_render(lb2.consumer_mut());
-                }
-            }
+            super::aec_reference::feed_aec_reference(
+                &mut chain,
+                super::aec_reference::AecReference {
+                    loopback: &mut aec_loopback,
+                    using_system_loopback: &mut aec_using_system_loopback,
+                    render_rate: &mut aec_render_rate,
+                    secondary_loopback: &mut aec_secondary_loopback,
+                    secondary_active: &mut aec_secondary_active,
+                    secondary_render_rate: &mut aec_secondary_render_rate,
+                },
+                &main_pull,
+                &render_ref_cons,
+                output_sample_rate,
+            );
         }
 
         // 2. Capture & encode → send UDP ──────────────────────────────────────

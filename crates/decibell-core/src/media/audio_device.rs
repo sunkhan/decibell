@@ -318,6 +318,11 @@ impl OutputPullStats {
         self.aec_active.store(active, std::sync::atomic::Ordering::Relaxed);
     }
 
+    #[cfg(test)]
+    pub(crate) fn aec_active(&self) -> bool {
+        self.aec_active.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     #[inline]
     fn try_lock_aec(&self) -> Option<std::sync::MutexGuard<'_, HeapProd<f32>>> {
         if !self.aec_active.load(std::sync::atomic::Ordering::Relaxed) {

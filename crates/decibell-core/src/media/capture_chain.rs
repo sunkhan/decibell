@@ -539,6 +539,22 @@ impl CaptureChain {
         self.aec_secondary.is_some()
     }
 
+    /// The noise suppressor built: "rnnoise", "deepfilternet3" or "off".
+    #[cfg(test)]
+    pub fn ns_backend(&self) -> &'static str {
+        match self.ns.as_ref().map(NoiseSuppressor::kind) {
+            Some(NsKind::Rnnoise) => "rnnoise",
+            Some(NsKind::DeepFilter) => "deepfilternet3",
+            Some(NsKind::Off) | None => "off",
+        }
+    }
+
+    /// The rates the primary and the secondary stage's references are taken at.
+    #[cfg(test)]
+    pub fn render_rates(&self) -> (u32, Option<u32>) {
+        (self.render_rate, self.aec_secondary.as_ref().map(|s| s.render_rate))
+    }
+
     pub fn last_vad_prob(&self) -> Option<f32> {
         self.last_vad_prob
     }

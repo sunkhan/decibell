@@ -22,6 +22,7 @@
 //! to maintain platform capture backends.
 
 pub(crate) mod aec_loopback;
+pub(crate) mod aec_reference;
 pub mod audio_device;
 pub mod audio_stream_pipeline;
 pub(crate) mod capture_chain;
@@ -137,6 +138,8 @@ mod studio_path_tests;
 mod spatial_path_tests;
 #[cfg(test)]
 mod epoch_path_tests;
+#[cfg(test)]
+mod aec_tests;
 pub mod video_packet;
 pub mod video_pipeline;
 pub mod video_receiver;
