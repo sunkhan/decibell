@@ -128,6 +128,13 @@ pub mod udp_recv;
 pub mod voice_sim_tests;
 #[cfg(test)]
 mod click_tests;
+// Sample-exact tests of the voice engine (audit 2, part C).
+#[cfg(test)]
+mod voice_test_support;
+#[cfg(test)]
+mod studio_path_tests;
+#[cfg(test)]
+mod spatial_path_tests;
 pub mod video_packet;
 pub mod video_pipeline;
 pub mod video_receiver;
