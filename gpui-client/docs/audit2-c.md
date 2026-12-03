@@ -1,0 +1,275 @@
+# Audit 2, part C: §7 Voice channels (2026-12-03)
+
+Auditor C. Scope: `docs/FEATURES.md` §7 (rows 7.1 to 7.17) in the native client (`gpui-client/`) and the shared
+core's audio and MLS code (`crates/decibell-core/src/media/`, `crates/decibell-core/src/e2ee/`). Read only: nothing
+fixed, nothing built (so no unit test was run here: unit tests named below were read, not run). Self-tests ran on
+the frozen build `.worktrees/land/gpui-client/target-nolto/release/decibell` (head `52052311`; the branch head
+`7c2ed173` differs from it only in `HANDOFF.md`) through `tools/selftest.sh`, against the local stack, with the
+owner at the desktop.
+
+Paths: `K/` = `crates/decibell-core/src/`, `G/` = `gpui-client/crates/`, `C/` = `src/community/`.
+
+## Summary
+
+**41 findings.** By kind: 11 bug, 16 untested, 6 question, 4 missing, 4 differs. By severity: S1 0, S2 4, S3 20,
+S4 17. The four S2 are untested audio that every new profile runs or that changes what is heard, under CLAUDE.md's
+audio rule (a sample-exact test and the owner's listening test), which none of the owner's new audio features meets.
+
+**PARITY after this audit:** 0 `done`, 4 `needs owner` (7.1, 7.2, 7.7, 7.11), 13 `partial` (7.3 to 7.6, 7.8 to
+7.10, 7.12 to 7.17). 7.6, 7.9 and 7.10 were `done` and 7.8 `needs owner`: each has a rule without a self-test that one could make here
+(stereo stream audio; no keys → no voice and plaintext dropped; the popover's drawn ping / loss; the no-SPEAK mic),
+so by the brief's definition they are `partial`.
+
+**The ten that matter most**
+1. C-20 (S2, untested): Studio Mode's path (stereo capture → gate → stereo Opus → `FLAG_STEREO` → stereo decode →
+   mix) has no sample-exact test and no self-test; the existing tests compare samples where the code does nothing.
+2. C-27 (S2, untested): spatial audio has no sample-exact test, no receive test with it on, no self-test of the popover.
+3. C-3 (S2, untested): the system-wide echo reference, its second stage and Enhanced suppression have no test that
+   sees them run or measures echo removal; every new profile has echo cancellation on with that reference.
+4. C-12 (S2, untested): automatic sensitivity, on by default, never runs in a self-test (the tests switch it off).
+5. C-4 (S3, bug): `pactl` and PipeWire thread joins run synchronously on the voice thread at device / AEC / Studio
+   changes, where the voice rings hold one device pull plus 10 ms.
+6. C-21 (S3, bug): switching Studio Mode while talking leaves the talkspurt open on the wire, reopens the mic, and
+   empties each listener's ring for that person without a fade (a click).
+7. C-28 (S3, bug): switching Spatial Audio in a session empties every peer's ring without a fade (a click in everyone
+   talking).
+8. C-15 (S3, bug): voice self-tests (AEC left at its new default, devices pinned to the test sink) start the cascaded
+   loopback on the desktop's real default sink: observed 352 times on the owner's headset monitor during this run.
+9. C-24 (S3, question): in a channel, sealed Opus frames of 1,172–1,199 bytes are dropped without a log; Studio Mode
+   at 320 kbps is where frames get that large (not measured).
+10. C-25 (S3, bug): in Studio Mode the dimmed auto-sensitivity switch reads off but a click flips the hidden setting,
+    with nothing visible changing.
+
+Also worth the owner's eye: C-1 (streams filling the grid hide every person, us included, with no "+N more"),
+C-40 (what listeners hear at the now-periodic MLS epoch changes), C-5 / C-6 (the Linux loopback's `ready` flag, the
+second stage not following a new OS default), C-9 (whether the whole-system reference dulls a headphone user's own
+speech).
+
+**Self-tests run** (frozen build `52052311`, `tools/selftest.sh`, logs kept under
+`~/.cache/decibell-dev/scratch/audit2-c/logs{1,2,3}/`). 31 distinct tests; **every one passed** when the desktop
+was unlocked. 16 of them first failed while the owner's session was locked (`loginctl` `LockedHint=yes` seen from
+15:41 to 16:02; the failures are "timed out … waiting for server-tile:1 on screen", "… for Settings → Audio" and
+`voice-watch`'s "received 24.8 frames/s of a 60 fps stream", logged with "platform session locked"); all 16 were run
+again at 16:03 with the session unlocked and passed (`voice-watch`: 60.0 received / decoded / presented per s).
+
+| self-test | rows | result |
+|---|---|---|
+| voice-join | 7.1, 7.3, 7.9, 7.10 | PASS |
+| voice-switch, voice-cues, call-ring, call-voice-exclusive | 7.1 | PASS |
+| settings-log-out-voice | 7.1 | FAIL (locked), PASS on rerun |
+| voice-member-drag, voice-member-drag-refused | 7.2, 7.8 | PASS |
+| voice-two-streams, voice-focus-view | 7.3, 7.8 | PASS |
+| voice-speaking-idle | 7.3 | PASS (first try) |
+| voice-watch, people-voice-nickname | 7.3 | FAIL (locked), PASS on rerun |
+| voice-processing, voice-bitrate | 7.4 | FAIL (locked), PASS on rerun |
+| voice-audio-tab, settings-audio-meter | 7.5, 7.6 | FAIL (locked), PASS on rerun |
+| hotkeys-focused, hotkey-cli, join-type-to-focus-hotkeys | 7.5, 7.11 | PASS |
+| voice-devices | 7.6 | FAIL (locked), PASS on rerun |
+| voice-user-gain, user-menu-moderation | 7.7 | FAIL (locked), PASS on rerun |
+| voice-mute, voice-stream-audio | 7.8 | FAIL (locked), PASS on rerun |
+| settings-audio-in-voice, settings-audio-in-call | 7.15 (the meter only) | FAIL (locked), PASS on rerun |
+| hotkeys-layout, settings-keybinds-record | 7.11 | PASS |
+| voice-hotkey-actions, settings-keybind-mouse-guide | 7.11 | FAIL (locked), PASS on rerun |
+
+No self-test exists for 7.12 to 7.17's own rules (C-26, C-27, C-34, C-36, C-38, C-39).
+
+**Not checked, and why:** anything by ear (the owner's listening tests: Studio, spatial, Enhanced, echo with the
+system reference, the chirps); unit tests (building is not allowed here, so none was run: each named below was read);
+Windows code paths (C-8 read only); what PipeWire reports when a loopback's sink goes away (C-5); how long `pactl` and
+the loopback joins stall the voice thread (C-4); Opus frame sizes in Studio Mode (C-24); two-machine behaviour (the
+privacy code read on two machines, C-39 / C-40).
+
+## 7.1 Join / leave / switch
+
+Verdict: holds. `voice-join`, `voice-switch`, `voice-cues`, `call-ring` and `call-voice-exclusive` pass (the
+switch shows us in Squad 6 ms after the click; Connect / Disconnect sounds recorded); the owner's commits didn't
+change the join path except that every join now also replays spatial positions (C-31) and, with Studio Mode on,
+opens the mic twice (C-22). Left for the owner: the sounds by ear.
+
+## 7.2 Sidebar rosters
+
+Verdict: holds. `voice-member-drag` (drag onto Squad and back, the pulse, the user menu's moderation) and
+`voice-member-drag-refused` pass. Left for the owner: whether the renderer's 3 % swell is wanted (quirk #72).
+
+## 7.3 Voice view
+
+Verdict: the unified grid, the dock (mute, deafen, Spatial Audio, share / stop sharing, stream sound, Stop watching
+while a stream is focused, Disconnect) and the full-stage focus match the row; `voice-two-streams` and
+`voice-focus-view` pass (results at the top), but nothing reads the grid's order or sizes, and the layout's
+capacity rules hide people (and us) without a trace when streams fill the stage.
+
+| id | kind | sev | what | evidence | fix |
+|---|---|---|---|---|---|
+| C-1 | question | S3 | When streams fill the grid's capacity no person gets a tile and no "+N more" appears (the overflow tile needs `people_cap > 0`), and the person list is cut to zero even for pinned users, ourselves included; streams past the capacity get no tile at all. At 800 × 600 the capacity is a handful of tiles. Intended? | `G/decibell-voice/src/layout.rs:123-137`, `:186-212` (`truncate(slots)` at `:210`); `G/decibell-voice/src/pane.rs:184`, `:228-253` | S |
+| C-2 | untested | S3 | No self-test draws streams and people in one grid and reads their order (streams first) and equal sizes, and none clicks the fullscreen bar's mute, deafen, volume, Stop watching or exit; the layout's unit tests check the numbers, not what is drawn. (`voice-watch`, cited by PARITY for this row, failed once while the desktop was locked and passed on the rerun: 60.0 received / decoded / presented per s.) | `G/decibell-voice/src/selftests.rs:1667-1828`; `G/decibell-voice/src/layout.rs:343-364` | M |
+
+## 7.4 Audio processing
+
+Verdict: the chain is in the order the row gives (input gain, 80 Hz high-pass, AEC3, optional second AEC3,
+RNNoise or DeepFilterNet3, AGC, soft limiter), the defaults of a profile without the fields are on / Standard / on
+and a saved value is kept, adaptive FEC follows the loss seen, and the capture path allocates nothing per frame
+except inside the `aec3` crate. DeepFilterNet3 runs inline on the voice pipeline thread (no thread of its own) and
+allocates nothing per frame (asserted). What is new since `2e4afc77` (the system-wide echo reference and its
+second stage, Enhanced, the new defaults) has unit tests only; the loopback has blocking work on the voice thread
+and edge cases where the echo reference goes wrong. (The note of the stopped audit, `partial-aec-loopback.md`, was
+checked lead by lead: what is confirmed is below; its item 10, the defaults reaching only new profiles, is what the
+row itself says, so it isn't a finding.) `voice-processing` (AEC off, NS 1, AGC off at the channel's start, NS 3 on
+the change, the same at a call's start, from the engine's log) and `voice-bitrate` pass.
+
+| id | kind | sev | what | evidence | fix |
+|---|---|---|---|---|---|
+| C-3 | untested | S2 | No test measures echo removal, the choice between Decibell's own mix and the system loopback, the fallback, or the second stage starting; no self-test reads the "AEC3 switched to system-wide speaker loopback" / "Cascaded secondary AEC3 active" logs or reads the defaults back from a fresh profile. `voice-processing` changes the session to level 3 (which the core maps to DeepFilterNet3) but asserts only the "NS level=3" line, not that Enhanced was built. Fresh profiles start with AEC on and the whole system as reference: the audio rule applies. | `K/media/pipeline.rs:1074`, `:1110`; `G/decibell-voice/src/selftests.rs:1836-1838`, `:1877`; `K/media/capture_chain.rs:1806-1836` (asserts only `!= i16::MIN`) | M |
+| C-4 | bug | S3 | Blocking work on the voice pipeline thread: `pactl get-default-sink` runs synchronously with no timeout (when a voice output is pinned or the stream output is separate), and replacing or dropping a loopback joins its PipeWire thread inline; both happen on an output-device change, the separate-stream switch, a stream-output change, the echo-cancellation toggle and Studio Mode off. That loop refills the voice rings, which hold one device pull plus 10 ms, so a stall longer than that is a gap in every voice. Stall length not measured. | `K/media/aec_loopback.rs:97-127`, `:250-267`; `K/media/pipeline.rs:768`, `:840`, `:877`, `:897`, `:988`; `:215-218` | M |
+| C-5 | bug | S3 | (Linux) The loopback's `ready` is cleared only by a stream `Error`; while it is set the in-app reference is switched off. A loopback stream that stops delivering without an error (sink removed, a PipeWire restart: not checked what PipeWire reports there) leaves AEC3 fed from an empty ring and no fallback. | `K/media/aec_loopback.rs:407-424`, `:493-495`; `K/media/pipeline.rs:1062-1081` | S |
+| C-6 | missing | S3 | (Linux) The second stage's reference is the OS default sink as `pactl` named it when the stage started (`target.object` pinned); a later change of the OS default isn't followed (the default-change messages are never sent on Linux), so echo from the new default device isn't cancelled until a device or switch change restarts the loopbacks. | `K/media/aec_loopback.rs:118-127`, `:386-389`; `K/media/pipeline.rs:70-76`, `:631-639` | S |
+| C-7 | missing | S4 | A loopback that fails mid-session falls back to Decibell's own mix and is never tried again. | `K/media/pipeline.rs:1047-1061` | S |
+| C-8 | differs | S4 | (Windows) The WASAPI loopback polls with a 5 ms sleep (up to two threads, about 200 wake-ups a second each, all session: not the device clock); on an idle endpoint it pads 10 ms of zeros per ≥ 15 ms, so AEC3 gets less render than capture; a mix format other than f32 / s16 / s32 is fed as zeros while marked ready. | `K/media/aec_loopback.rs:701-761`, `:739-743` | M |
+| C-9 | question | S3 | (ears) With the whole system as the reference, a user on headphones playing a loud game feeds AEC3 a far end that never reaches the mic; whether AEC3's suppressor then dulls or ducks their own speech during double talk, with two AEC3 stages in series where two outputs are in use, can only be heard. On by default for new profiles. | `K/media/capture_chain.rs:701-880`; `K/config.rs:91-101` | — |
+| C-10 | bug | S4 | Switching noise suppression mid-session crossfades over one 20 ms frame between signals with different delays: DeepFilterNet3's output is 1,440 samples (30 ms) late, the unprocessed path isn't, so Off ↔ Enhanced blends audio 30 ms apart (a repeated or skipped 30 ms at the switch; Standard ↔ Enhanced likewise by the difference). The click test of these toggles bounds the largest sample step only, which a time shift crossfaded over a frame doesn't produce (`K/media/click_tests.rs:891-922`). | `dfn3_rs-0.1.2/src/lib.rs:36`, `:158`; `K/media/capture_chain.rs:752-776`, `:777-796`, `:841-861` | M |
+| C-11 | bug | S4 | The output device callback allocates on every call when more than 8 peers are listed (the guards' `SmallVec<[_; 8]>` spills to the heap); a peer stays listed 5 s after its last packet, silent ones included. (Older than the owner's commits.) | `K/media/audio_device.rs:847-859`; `K/media/pipeline.rs:1604-1610` | S |
+
+## 7.5 Input modes
+
+Verdict: voice activity (manual threshold or automatic), push to talk with the release delay, push to mute and
+Studio Mode's manual threshold are wired as the row says; `voice-audio-tab` (auto sensitivity switched off first,
+then the drag saves −15 dB; the "No push to talk key yet" hint; the meter in a call), `settings-audio-meter`,
+`hotkeys-focused`, `hotkey-cli` and `join-type-to-focus-hotkeys` pass. Automatic sensitivity, on by default, never
+runs in a self-test.
+
+| id | kind | sev | what | evidence | fix |
+|---|---|---|---|---|---|
+| C-12 | untested | S2 | No self-test runs a session or the mic test with automatic sensitivity on (the default): the gate opening on speech and not on clicks, the Auto / Active badge. The core's unit test steps the gate twice (one click frame, one speech frame) with made-up VAD values; `voice-audio-tab` and `settings-audio-meter` switch it off first. | `K/media/capture_chain.rs:1749-1760`; `G/decibell-voice/src/selftests.rs:1937-1945`; `G/decibell-settings/src/tabs/audio.rs:727-748` | M |
+| C-13 | question | S4 | With noise suppression Off there is no speech probability, so "automatic" becomes an adaptive RMS gate (the floor + 12 dB, clamped −50 … −24) whose noise floor creeps up toward speech level while the gate is closed; the switch's text still promises speech detection. | `K/media/capture_chain.rs:1049-1084`; `G/decibell-settings/src/tabs/audio.rs:988-992` | S |
+
+## 7.6 Devices
+
+Verdict: pickers, hot-plug, the separate stream output and Studio Mode's stereo capture (`build_input_stream_with_mode`)
+are wired, and `voice-devices` and `settings-audio-meter` pass (the menus whole above the buttons, the output and the
+input moved in the session, the separate stream output on and off, the lists following a device); "Default follows
+the OS default" is the desktop's (Linux) or `default_device_watch` (Windows), which no test here may change;
+stereo stream audio has no self-test.
+
+| id | kind | sev | what | evidence | fix |
+|---|---|---|---|---|---|
+| C-14 | untested | S3 | "Stereo stream audio" has no self-test (no self-test file mentions stereo); `voice-stream-audio` measures levels on one channel's worth, not L against R. Two channels of a null sink's monitor would show it. | `grep -i stereo` over every `selftests*.rs`: nothing | M |
+| C-15 | bug | S3 | Every voice self-test that leaves echo cancellation at its new default pins the voice output to the test's null sink, so on Linux the core asks `pactl` for the desktop's default sink and starts the cascaded loopback on it: the test client captures the monitor of the owner's real output device, against the tests' own rule ("the parent's null sink and its monitor, never the desktop's", `selftests.rs:608`). Product-wise it is the designed second stage: on Linux, whenever echo cancellation is on and the voice output is pinned to a device other than the default, the client captures the default sink's audio for the whole session. | `G/decibell-voice/src/selftests.rs:608-614` (devices pinned, AEC untouched); `K/media/aec_loopback.rs:97-127`, `:78-88`; `K/media/pipeline.rs:889-906`. Observed (read-only `pactl list source-outputs` every second during this audit's run): 352 one-second samples of a `decibell-aec-loopback` stream on that source between 15:48 and 16:05, from this audit's and the other auditors' test clients; e.g. the client of `people-voice-nickname` (pid 34541, `--check home-people-voice-nickname`) held two `decibell-aec-loopback` capture streams, one on source 60 = `alsa_output.usb-HP__Inc_HyperX_Cloud_Alpha_2_Wireless_…analog-stereo.monitor` (the desktop's default sink), one on the test sink's monitor; other auditors' test clients did the same | S |
+
+## 7.7 Per-user controls
+
+Verdict: holds. `voice-user-gain` (the engine's gain 0 on the local mute, again on perf4's rejoin, 1 on unmute)
+and `user-menu-moderation` pass; the owner's commits only added the spatial replay beside it (C-31). Left for the
+owner: hearing the volume and the mute.
+
+## 7.8 Self / server state
+
+Verdict: mute / deafen and the moderator actions pass (`voice-member-drag`, `voice-mute`, `voice-two-streams`);
+the by-decision rule passes too: in `voice-stream-audio` "perf4 server-muted by alice: its stream's sound plays on".
+The relay drops a server-muted member's voice, Studio packets included, by packet type (`C/main.cpp:7523-7537`).
+The no-SPEAK drawing has no self-test, though one could be made here.
+
+| id | kind | sev | what | evidence | fix |
+|---|---|---|---|---|---|
+| C-16 | untested | S3 | The panel's blocked mic ("You can't speak in this channel") has no self-test; a throwaway channel whose @everyone overwrite denies SPEAK (as `voice-stream-gate` does for STREAM) would show it. Unit `joining_without_speak_shows_us_suppressed` covers the model only. | `G/decibell-shell/src/user_panel.rs:293-297`, `:676-682` | M |
+
+## 7.9 Encryption
+
+Verdict: MLS per session, strict sealing, plaintext dropped in a channel: as before, with the owner's wider
+anti-replay window (2,048 counters, wrap-aware) correct by reading. Two rules have unit tests only.
+
+| id | kind | sev | what | evidence | fix |
+|---|---|---|---|---|---|
+| C-17 | untested | S3 | "No keys → no voice" (a join with a locked or missing identity opens the passphrase prompt and joins nothing) and "plaintext media is ignored" have no self-test, only unit tests (`no_keys_no_voice`, `locked_keys_open_the_unlock_prompt_instead_of_voice`, `frame_crypto` tests). | `G/decibell-model/src/actions/voice.rs:260-293`; `K/media/pipeline.rs:1876-1882` | M |
+| C-18 | untested | S4 | The replay window's edges aren't tested: a counter exactly 2,047 and 2,048 behind, a shift that crosses a 64-bit word, a jump ≥ 2,048 that clears the bitmap. The implementation reads correct. | `K/media/frame_crypto.rs:104-196`; test `:832-881` | S |
+
+## 7.10 Connection stats
+
+Verdict: holds in the code; `voice-join` opens the popover (as model state) and sees it close with the session,
+but no test reads the ping and loss history it draws.
+
+| id | kind | sev | what | evidence | fix |
+|---|---|---|---|---|---|
+| C-19 | untested | S4 | Nothing reads the popover's drawn ping and packet-loss history; `voice-join` checks only that the popover state is set and cleared. | `G/decibell-voice/src/selftests.rs` (check_join: "the latency readout opened the connection-stats popover") | S |
+
+## 7.11 Global hotkeys
+
+Verdict: holds. `voice-hotkey-actions`, `hotkeys-focused`, `hotkeys-layout`, `hotkey-cli`, `settings-keybinds-record`,
+`settings-keybind-mouse-guide` and `join-type-to-focus-hotkeys` pass; the owner's change to `run_action` (the PTT
+cues, 7.16) keeps the press actions as they were and the core still emits only transitions
+(`K/hotkeys/mod.rs:172-203`). Left for the owner: the GlobalShortcuts portal on KDE and GNOME Wayland with another
+app focused, and Windows.
+
+## 7.12 Music / Studio Mode
+
+Verdict: built as the row says (stereo capture, `StereoCaptureChain`, `StereoTxGate`, `new_studio` encoder,
+`FLAG_STEREO`, stereo receive and mix, badge, dimmed controls), but nothing of it runs in a self-test, the only
+stereo-path tests are a chain test at unity gain and a mix test on pre-filled rings, and a toggle mid-talk cuts the
+audio at every listener.
+
+| id | kind | sev | what | evidence | fix |
+|---|---|---|---|---|---|
+| C-20 | untested | S2 | No sample-exact test of the Studio path end to end (stereo capture → `StereoCaptureChain` → `StereoTxGate` → `StereoOpusEncoder` → `FLAG_STEREO` packet → `on_voice_datagram` → stereo decoder → `push_stereo_voice_frame` → `OutputMix`). The chain test compares samples at gain 1.0, where `process_raw` returns before touching them; the mix test feeds rings by hand and allows 0.01 of error; no test sets `FLAG_STEREO` on a datagram or drives `drain_peer_voice`'s stereo branch. CLAUDE.md's audio rule (sample-exact test and the owner's listening test) is unmet. | `K/media/capture_chain.rs:1457-1461` (early return), `:1942-1993`; `K/media/audio_device.rs:1523-1559`; `K/media/pipeline.rs:2031-2151` (stereo receive branch; the receive tests use mono only, `:3154`) | M |
+| C-21 | bug | S3 | Studio Mode switched while talking: the talkspurt isn't closed on the wire (`tx_gate.cut()`'s result is ignored, where an input-device change sends the closing silence frame), the capture device is closed and reopened, and at every listener without spatial audio the first packet with the other flag empties that peer's playback ring under its lock with no fade-out (then fades the next frame in): a cut, audible as a click, at the toggle. (With spatial audio on the ring is stereo either way and isn't emptied; the decoder still changes mid-stream to a fresh one.) | `K/media/pipeline.rs:936` vs `:688-703`; `:938-961`; `K/media/pipeline.rs:1927`, `:1973` → `K/media/peer.rs:210-235` (ring drained `:227-229`) | M |
+| C-22 | bug | S4 | With Studio Mode saved on, every session opens the microphone twice: the engine starts mono (it doesn't read the setting), then `apply_voice_prefs`' `set_studio_mode` closes and reopens the device as stereo a moment later. | `K/media/pipeline.rs:401-415` (first open, mono), `:932-961`; `G/decibell-model/src/actions/voice.rs:425-429` | M |
+| C-23 | bug | S4 | If `StereoOpusEncoder::new_studio` fails, the capture stream has already been reopened in stereo, `studio_mode` goes back to false and the mono chain then reads interleaved L/R pairs as mono samples (garbled, double length); the user panel still shows STUDIO (it shows the setting, not the engine). Unlikely (only a libopus init failure). | `K/media/pipeline.rs:943-979`; `G/decibell-shell/src/user_panel.rs:392-410` | S |
+| C-24 | question | S3 | In a voice channel every packet is sealed: 28 bytes of seal plus the flags byte must fit the 1,200-byte payload, so Opus frames of 1,172 to 1,199 bytes (the encoder's buffer allows 1,199) are dropped without a log. Studio Mode at 320 kbps averages 800 B a frame with unconstrained VBR at complexity 10 in `Application::Audio`; whether its peak frames reach 1,172 B was not measured and nothing tests it. | `K/media/codec.rs:14`, `:109-120`; `K/media/packet.rs:18`, `:61-67`; `K/media/frame_crypto.rs:55`, `:412-426`; `K/media/pipeline.rs:1211`, `:1370-1381` | S |
+| C-25 | bug | S3 | In Studio Mode the auto-sensitivity switch is drawn dimmed and reads off, but it still takes clicks: each click flips the hidden saved value and the switch stays off (no visible change). The echo-cancellation, noise-suppression and gain-control controls are dimmed and stay live too (the row says only "drawn dimmed"): question for the owner whether they should be disabled. | `G/decibell-settings/src/tabs/audio.rs:984-996`, `:1027-1044` | S |
+| C-26 | untested | S3 | No self-test for any rule of the row: the switch reaching the engine at once in a session, packets flagged stereo, another client hearing L/R, the bypasses, the STUDIO badge, the dimmed controls. (No self-test file mentions studio, spatial, clipping, muted speech, PTT cues or the privacy code: `grep` over every `selftests*.rs`.) | `G/decibell-voice/src/selftests.rs`, `G/decibell-settings/src/selftests.rs` | M |
+
+## 7.13 Spatial audio
+
+Verdict: the spatializer, the popover, the saved positions and the default arc are built as described (the model
+sends the arc positions to the core, so what is heard matches the stage); nothing of it has a self-test or a
+sample-exact test, and turning it on or off in a session cuts every voice.
+
+| id | kind | sev | what | evidence | fix |
+|---|---|---|---|---|---|
+| C-27 | untested | S2 | No sample-exact test of the spatial path (`process_mono_to_stereo` and `process_stereo_in_place` inside `drain_peer_voice`, then the stereo ring and the mix); the only receive tests run with `spatial_enabled: false`; the spatializer's unit test checks level ratios (L > 2.5 × R, near > 1.5 × far, front > 1.25 × back at 6 kHz), not samples, ITD or the 26 ms glide. No self-test opens the popover, drags, double-clicks, resets or flips either switch. Audio rule unmet. | `K/media/spatial.rs:238-273`; `K/media/pipeline.rs:2142-2144`, `:2308-2314`, `:3154-3155` | M |
+| C-28 | bug | S3 | Turning Spatial Audio on or off in a session switches every peer's ring between mono and stereo by emptying it under its lock with no fade-out: a cut (click) in everyone who is talking at that moment. | `K/media/pipeline.rs:1006-1013` → `K/media/peer.rs:210-235` | M |
+| C-29 | bug | S4 | A plain click on a node (no drag) moves that person so the node's centre lands under the pointer (up to 15 px, 0.14 of the radius) and saves a position, which then shows Reset; the first click of a double click does the same before the second resets it. | `G/decibell-voice/src/spatial.rs:304-317` | S |
+| C-30 | differs | S4 | Every mouse move of a drag writes the settings (observers app-wide notified) and spawns a core call that becomes a control message and a `String` allocation on the voice thread: one per pointer-move event GPUI delivers (not measured how many a second; nothing throttles them). (The disk write is debounced.) | `G/decibell-voice/src/spatial.rs:346-353` → `G/decibell-model/src/actions/voice.rs:647-663`; `K/media/pipeline.rs:1015-1018` | S |
+| C-31 | differs | S4 | Every roster event of the connected channel sends one `set_user_spatial_position` per participant, also while Spatial Audio is off. | `G/decibell-model/src/events/voice.rs:63` → `G/decibell-model/src/actions/voice.rs:580-628` | S |
+| C-32 | missing | S4 | The stage has no keyboard access: the nodes take no focus, so nobody can place a person without a pointer. | `G/decibell-voice/src/spatial.rs:274-319` | M |
+| C-33 | question | S4 | A stereo (Studio) sender placed to one side: each ear's processing is applied to the matching input channel, so the far ear gets the source's other channel delayed and attenuated, and most of that channel is lost at hard pan rather than the stereo image being moved. Intended? | `K/media/spatial.rs:115-170`, `:183-189` | S |
+
+## 7.14 "You're muted"
+
+Verdict: the detector (4 of 6 frames ≥ −36 dBFS after the 80 Hz filter, 3 s shown, 60 s quiet, reset on unmute,
+deafen and leave) and the bubble (user panel, fullscreen bar, click unmutes) match the row; the UI has no
+self-test.
+
+| id | kind | sev | what | evidence | fix |
+|---|---|---|---|---|---|
+| C-34 | untested | S3 | No self-test of the bubble: shown over the user panel's mute button when muted speech is heard, gone after 3 s, not again for 60 s, cleared by unmute / deafen / leave, a click unmuting, hidden without SPEAK. A tone played into a null-sink microphone while muted would drive the real detector. Unit tests cover the detector and the model's flag only. | `K/media/capture_chain.rs:1863-1940`; `G/decibell-model/src/live/tests.rs:922-956` | M |
+| C-35 | question | S4 | The fullscreen stream bar shows the bubble without the no-SPEAK check the user panel makes (recorded in FEATURES as fact, not as a decision). | `G/decibell-voice/src/focus.rs:762-763` vs `G/decibell-shell/src/user_panel.rs:294-297` | S |
+
+## 7.15 Clipping indicator
+
+Verdict: the detector (≥ 3 samples of a 20 ms frame at full scale, 1.5 s hold, nothing while muted) and the red
+meter and badge in Settings → Audio match the row; no self-test shows them.
+
+| id | kind | sev | what | evidence | fix |
+|---|---|---|---|---|---|
+| C-36 | untested | S3 | No self-test draws the red meter or the Clipping badge (a full-scale tone into a null-sink microphone, during the mic test and in a session, would), nor checks that nothing shows while muted. | `G/decibell-settings/src/tabs/audio.rs:711-726`, `:780-786`; unit tests `K/media/capture_chain.rs:1838-1861`, `G/decibell-model/src/live/tests.rs:945-955` | M |
+| C-37 | differs | S4 | A raw sample ≥ 32,700 counts as clipping whatever the Input Volume (the gain is taken as at least 1.0), while the row says "reach full scale after Input Volume". Arguably right (the converter clipped), but the row and the badge's advice ("lower Input Volume") don't fit that case. In Studio Mode the three samples are counted over 1,920 interleaved samples, in voice over 960. | `K/media/capture_chain.rs:1203-1222`; `K/media/pipeline.rs:1132-1133` | S |
+
+## 7.16 Push-to-talk sounds
+
+Verdict: the chirps (34 ms, rising 680 → 960 Hz, falling 880 → 580 Hz), the switch (on by default) and the rules
+(push to talk only in push-to-talk mode, push to mute either way round, not muted / deafened / outside a session,
+at the key's transition, not after the release delay) match the row; no self-test.
+
+| id | kind | sev | what | evidence | fix |
+|---|---|---|---|---|---|
+| C-38 | untested | S3 | No self-test: the Settings switch, a bound key in a live session playing the chirp into the session's output (`voice-cues` records cues and could). The unit test covers the switch off and muted only; deafened, outside a session and push to talk in voice-activity mode are not tested (PARITY's evidence cell claimed them). | `G/decibell-model/src/live/tests.rs:860-920`; rules at `G/decibell-model/src/actions/hotkeys.rs:61-91` | S |
+
+## 7.17 Voice privacy code
+
+Verdict: the code (SHA-256 over the channel id and MLS `epoch_authenticator`, four groups of five digits) is
+correct by reading and equal across members in the core test; the badge's tooltip, copy and toast match the row;
+the periodic self-update runs every 15:00 + (uid mod 60) × 2 s. Nothing of it is in a self-test.
+
+| id | kind | sev | what | evidence | fix |
+|---|---|---|---|---|---|
+| C-39 | untested | S3 | No self-test: the tooltip's code once ready, a click copying it and the toast, two members of a session showing the same code, a join or leave changing it, the periodic update. | `G/decibell-voice/src/pane.rs:597-666`; core test `K/e2ee/group.rs:1081` (read, not run) | M |
+| C-40 | untested | S3 | What listeners hear at an epoch change, now also every 15–17 minutes per member in a static call: the committer gets its success reply before the server broadcasts the commit and seals with the new epoch at once, while a receiver drops every packet of an epoch it has not merged yet (only the current and the previous epoch open). Not measured; nothing tests the media across an epoch change. | `C/main.cpp:1750-1759`; `K/e2ee/group.rs:686-687`, `:880-889`; `K/media/frame_crypto.rs:330-342` | M |
+| C-41 | missing | S4 | The badge's copy is mouse-only: the badge takes no keyboard focus. | `G/decibell-voice/src/pane.rs:643-665` | S |
