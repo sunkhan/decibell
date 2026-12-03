@@ -901,26 +901,80 @@ async fn kit_toast(cx: TestCx) -> Result<()> {
         window.sleep(Duration::from_millis(800)).await;
         let left = window.update(|_, cx| Toasts::count(cx))?;
         ensure!(left == 0, "the timer did not dismiss it");
-        // No toast, so no timer: the main thread sleeps and nothing draws.
-        let before = window.settle().await?;
-        let wakeups_before = perf::thread_wakeups();
-        window.sleep(Duration::from_secs(2)).await;
-        let frames = window.frames()?.since(before);
-        let wakeups = perf::thread_wakeups().zip(wakeups_before).map(|(a, b)| a - b);
-        window.log(format_args!(
-            "dismissed by its timer; then {} drawn, {} presented, {} main-thread wakeups in 2 s",
-            frames.drawn,
-            frames.presented,
-            wakeups.map_or("?".into(), |count| count.to_string())
-        ));
-        ensure!(frames.drawn == 0 && frames.presented == 0, "drawing after the toast left");
-        ensure!(wakeups.is_none_or(|count| count <= 5), "the main thread kept waking ({wakeups:?})");
-        Ok(())
+        // No toast, so no timer: the main thread sleeps and nothing draws. The desktop is shared:
+        // the pointer moving over the window (a person at the machine) wakes the main thread with
+        // every event and redraws what its hover changes, and a focus change redraws the window.
+        // A try the desktop disturbed (watched without waking the thread: the activation's
+        // observer, the pointer's position after) is taken again; three disturbed tries are
+        // inconclusive. An undisturbed try asserts as before.
+        let mut last = String::new();
+        for _ in 0..3 {
+            let before = window.settle().await?;
+            let watch = DesktopWatch::start(&window)?;
+            let wakeups_before = perf::thread_wakeups();
+            window.sleep(Duration::from_secs(2)).await;
+            let frames = window.frames()?.since(before);
+            let wakeups = perf::thread_wakeups().zip(wakeups_before).map(|(a, b)| a - b);
+            let disturbed = watch.disturbed(&window)?;
+            last = format!(
+                "{} drawn, {} presented, {} main-thread wakeups in 2 s{}",
+                frames.drawn,
+                frames.presented,
+                wakeups.map_or("?".into(), |count| count.to_string()),
+                disturbed.as_ref().map(|d| format!(" (disturbed: {d})")).unwrap_or_default()
+            );
+            window.log(format_args!("dismissed by its timer; then {last}"));
+            let quiet = frames.drawn == 0 && frames.presented == 0 && wakeups.is_none_or(|count| count <= 5);
+            if quiet {
+                return Ok(());
+            }
+            if disturbed.is_none() {
+                ensure!(frames.drawn == 0 && frames.presented == 0, "drawing after the toast left");
+                ensure!(wakeups.is_none_or(|count| count <= 5), "the main thread kept waking ({wakeups:?})");
+            }
+        }
+        Err(decibell_harness::inconclusive(format_args!("after the toast left: every try disturbed by the desktop ({last})")))
     }
     .await;
     close(&window);
     cx.update(|_, cx| Toasts::dismiss_all(cx))?;
     result
+}
+
+/// What the desktop did to the window during a measurement, watched without waking the main
+/// thread (no polling): the window's activation changing hands (an observer), the pointer moving
+/// over it (its position, which only the desktop's pointer moves in a test that sends none).
+struct DesktopWatch {
+    flips: std::rc::Rc<std::cell::Cell<usize>>,
+    active: bool,
+    pointer: Point<Pixels>,
+    _watcher: Entity<Watcher>,
+    _subscription: gpui::Subscription,
+}
+
+struct Watcher;
+
+impl DesktopWatch {
+    fn start(cx: &TestCx) -> Result<Self> {
+        let flips = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let counter = flips.clone();
+        let (watcher, subscription, active, pointer) = cx.update(move |window, cx| {
+            let watcher = cx.new(|_| Watcher);
+            let subscription = watcher.update(cx, |_, cx| cx.observe_window_activation(window, move |_, _, _| counter.set(counter.get() + 1)));
+            (watcher, subscription, window.is_window_active(), window.mouse_position())
+        })?;
+        Ok(Self { flips, active, pointer, _watcher: watcher, _subscription: subscription })
+    }
+
+    /// What disturbed the window since [`DesktopWatch::start`]; `None`.
+    fn disturbed(&self, cx: &TestCx) -> Result<Option<String>> {
+        let (active, pointer) = cx.update(|window, _| (window.is_window_active(), window.mouse_position()))?;
+        let flips = self.flips.get().max(usize::from(active != self.active));
+        let moved = pointer != self.pointer;
+        Ok((flips > 0 || moved).then(|| {
+            format!("{flips} focus changes{}", if moved { ", the pointer moved over the window" } else { "" })
+        }))
+    }
 }
 
 // ── kit-layers ──────────────────────────────────────────────────────────────────────────────
