@@ -51,6 +51,33 @@ Check's `check` job so that workflow is green when the native client is.) **His 
 (1) one full self-test run of the head, then fix or update what his changes broke; (2) bring `FEATURES.md`,
 `PARITY.md`, `CLAUDE.md` and the captures in line with the client as it is now; (3) the full audit.
 
+**Step (1) is done (2026-12-03).** Every self-test once on `7b45c6b0`: **264 of 269 passed**; of the five,
+`video-vaapi` (the known intermittent), `media-idle` and `attention` passed on a rerun, and
+`voice-golive-software` and `kit-toast` were test problems, fixed in `dcb3266d`'s three commits. The run before
+it (`21bd717b`, 259 of 269) had ten failures: eight outdated or racy tests and two flakes. What the owner's
+changes actually broke in the product was small, and it is fixed:
+- at the bottom of a channel the newest row could end up to 1 px off the viewport's bottom in any theme (the
+  last row's top and the content's end were rounded separately; `ListCore::snap`);
+- the search date picker flipped its month under the pointer when a neighbouring month's day was hovered, so a
+  click there picked another day (`decibell-search/src/menu_view.rs`; quirk 73: Electron does the same);
+- an echo ask the core could not send, while the model still showed the community connected, withdrew the
+  pending bubble on a guess (`decibell-model` `chat/history.rs`, `actions/chat.rs`, `actions/dm.rs`).
+Everything else was the tests catching up with intended changes: toasts now sit 158 px down and cover a
+dialog's ✕ or an Account link (the tests close them first), echo cancellation is on by default and removes
+the test's own cue, auto sensitivity is on by default and the bar takes no drag while it is, the unified voice
+grid moved the watch controls. **Tests that count frames or wake-ups at rest now retry a try the desktop
+disturbed and report INCONCLUSIVE after three** (`kit-toast`, `call-share`): with the owner at the machine
+they cannot all pass; a clean run needs the quiet desktop.
+
+**For the owner, found on the way (product behaviour, his call):**
+- A toast can sit over the top of a centred dialog for its whole 5 to 20 s, and the first click only dismisses
+  the toast: the "New sign-in" toast covers Settings → Account's "Change password", the very thing it asks for;
+  the "Encryption unlocked" toast covers the Go Live dialog's ✕.
+- The unified voice grid can fill with streams and leave people with no tile and no "+N more" (the layout code
+  does this; unclear whether intended).
+- The fullscreen bar's "You're muted" bubble skips the no-Speak check the user panel's has.
+- In Studio Mode the speech-processing controls are drawn faded but stay clickable.
+
 **Broken or unknown:**
 - **Electron's bar fails, and CI's Windows Native Check is red on `d20ecf33` and `1acfc293` (job `check`).**
   (1) `electron-client/native/Cargo.lock` was not updated for the core's new dependency (`dfn3_rs`), so
