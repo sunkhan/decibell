@@ -919,6 +919,24 @@ fn ptt_and_ptm_play_cues_when_active_unmuted_and_enabled(cx: &mut TestAppContext
     assert!(cues.borrow().is_empty());
 }
 
+/// Audit 2, C-23: the STUDIO badge (the user panel reads `studio_active`) says what the engine
+/// runs, whatever the setting: its stereo encoder may fail, and the session is mono then.
+#[gpui::test]
+fn the_studio_badge_follows_the_engine_not_the_setting(cx: &mut TestAppContext) {
+    let model = signed_in(cx);
+    cx.update(|cx| model.settings.update(cx, |s, cx| s.change(|c| c.studio_mode = true, cx)));
+    cx.update(|cx| crate::actions::voice::enter_channel(&model, key("lounge"), false, false, cx));
+    assert!(!model.live.voice.session.read_with(cx, |s, _| s.studio_active), "no engine report yet");
+    deliver(&model, cx, [CoreEvent::VoiceStudioMode(VoiceStudioModePayload { active: true })]);
+    assert!(model.live.voice.session.read_with(cx, |s, _| s.studio_active));
+    // A switch the engine couldn't make: the setting stays on, the badge goes.
+    deliver(&model, cx, [CoreEvent::VoiceStudioMode(VoiceStudioModePayload { active: false })]);
+    assert!(!model.live.voice.session.read_with(cx, |s, _| s.studio_active));
+    deliver(&model, cx, [CoreEvent::VoiceStudioMode(VoiceStudioModePayload { active: true })]);
+    cx.update(|cx| model.live.voice.session.update(cx, |s, cx| s.disconnect(cx)));
+    assert!(!model.live.voice.session.read_with(cx, |s, _| s.studio_active), "leaving clears it");
+}
+
 #[gpui::test]
 fn muted_speaking_and_clipping_update_live_voice_state(cx: &mut TestAppContext) {
     let model = signed_in(cx);

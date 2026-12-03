@@ -123,6 +123,7 @@ pub fn directory(model: &Model, event: &CoreEvent, cx: &mut App) {
         | E::HotkeysStatus(_)
         | E::VoiceUserSpeaking(_)
         | E::VoiceMutedSpeaking(_)
+        | E::VoiceStudioMode(_)
         | E::VoiceUserStateChanged(_)
         | E::VoiceInputLevel(_)
         | E::AudioDevicesChanged

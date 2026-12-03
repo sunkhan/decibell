@@ -1106,6 +1106,12 @@
     }
   },
   {
+    "name": "voice_studio_mode",
+    "payload": {
+      "active": true
+    }
+  },
+  {
     "name": "voice_user_state_changed",
     "payload": {
       "isDeafened": true,

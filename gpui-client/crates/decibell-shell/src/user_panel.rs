@@ -60,8 +60,6 @@ pub struct UserPanel {
     deafen_bounds: BoundsCell,
     /// What the panel shows of the voice stats: only the latency.
     latency: Option<u32>,
-    /// Whether Music / Studio Mode is active (shows a compact STUDIO badge in voice).
-    studio_mode: bool,
     /// Whether Spatial Audio is enabled (highlights the Spatial button in voice).
     spatial_audio: bool,
     /// The DM call's peer at the last render (their name is drawn: renames redraw).
@@ -84,10 +82,7 @@ impl UserPanel {
             .store(&model.update, cx)
             .store_if(&model.settings, cx, |this, s, _| {
                 let cfg = s.get();
-                let changed = (this.studio_mode, this.spatial_audio) != (cfg.studio_mode, cfg.spatial_audio_enabled);
-                this.studio_mode = cfg.studio_mode;
-                this.spatial_audio = cfg.spatial_audio_enabled;
-                changed
+                std::mem::replace(&mut this.spatial_audio, cfg.spatial_audio_enabled) != cfg.spatial_audio_enabled
             })
             .store_if(&voice.stats, cx, |this, stats, _| std::mem::replace(&mut this.latency, stats.latency_ms) != stats.latency_ms)
             .event(&voice.speaking, cx, move |_, e: &decibell_model::live::voice::speaking::SpeakingChanged| e.uid == me || e.uid == 0)
@@ -96,10 +91,7 @@ impl UserPanel {
             // The connected channel's name and our SPEAK there.
             .store(&model.communities, cx);
         let latency = voice.stats.read(cx).latency_ms;
-        let (studio_mode, spatial_audio) = {
-            let cfg = model.settings.read(cx).get();
-            (cfg.studio_mode, cfg.spatial_audio_enabled)
-        };
+        let spatial_audio = model.settings.read(cx).get().spatial_audio_enabled;
         Self {
             height,
             status_menu: None,
@@ -111,7 +103,6 @@ impl UserPanel {
             mute_bounds: BoundsCell::new(),
             deafen_bounds: BoundsCell::new(),
             latency,
-            studio_mode,
             spatial_audio,
             call_peer: None,
             _watch: watch,
@@ -289,6 +280,9 @@ impl Render for UserPanel {
             session.muted_speaking,
             session.error.clone(),
         );
+        // The STUDIO badge says what the engine runs, not what the setting asks (audit 2, C-23:
+        // a stereo encoder that couldn't be made left the session mono under the badge).
+        let studio_running = session.studio_active;
         let in_session = connected.is_some() || call_peer.is_some();
         // No SPEAK in the connected channel (permissions v3): the mic reads as muted.
         let speak_blocked =
@@ -389,7 +383,7 @@ impl Render for UserPanel {
                         .weight(cx.theme().palette.font_weight_emphasis)
                         .color(t.color_text_primary),
                 )
-                .when(self.studio_mode, |this| {
+                .when(studio_running, |this| {
                     this.child(
                         div()
                             .id("user-panel-studio-badge")

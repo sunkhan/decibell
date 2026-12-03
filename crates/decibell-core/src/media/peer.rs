@@ -31,6 +31,24 @@ pub const PEER_RING_CAP: usize = FRAME_SIZE * 48 * 2;
 /// Consumer handle exposed to the output callback. Shared via ArcSwap list.
 pub type PeerCons = Arc<std::sync::Mutex<HeapCons<i16>>>;
 
+/// How long a layout change waits for what the ring holds to play out before
+/// it is made anyway (a device whose callback stopped).
+const LAYOUT_WAIT_LIMIT: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// What the drain does about a change of how a peer is played (audit 2, C-21,
+/// C-28): the wire format (Studio Mode, the talker's), Spatial Audio (the
+/// listener's), and with them the ring's layout (mono / interleaved stereo).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LayoutStep {
+    /// Played as wanted: decode and push.
+    Ready,
+    /// Mid-talkspurt: the next frame is the last one played the old way,
+    /// faded out across it; nothing more goes in until it has played.
+    FadeOutNext,
+    /// The faded frame (or a talkspurt's own end) is still in the ring.
+    Wait,
+}
+
 /// Lightweight snapshot entry for the output callback. Contains just what the
 /// callback needs: the ring-buffer consumer and whether the ring carries
 /// interleaved stereo (L, R) samples. (Username kept for diagnostics.)
@@ -105,6 +123,17 @@ pub struct PeerAudio {
     wire_stereo: bool,
     /// True when `prod`/`cons` currently carries interleaved stereo (wire_stereo || spatial).
     output_stereo: bool,
+    /// The decoder frames go through (the stereo one for Studio Mode), and
+    /// whether they are spatialized: what the ring's audio was made with.
+    /// They change at the packet where the talker's format changes, in play
+    /// order (each packet keeps its flags in the jitter buffer), and for
+    /// Spatial Audio, only once what the ring holds has played out
+    /// (`layout_step`): a decoder swapped mid-stream, or an image jump
+    /// mid-wave, would be a step.
+    decoder_stereo: bool,
+    ring_spatial: bool,
+    /// Waiting for the ring to play out before a change, since.
+    layout_wait_since: Option<Instant>,
 
     /// 48kHz → output device rate (mono). None when rates already match.
     resampler: Option<SincFixedOut<f64>>,
@@ -167,6 +196,9 @@ impl PeerAudio {
             voice_stereo,
             wire_stereo: false,
             output_stereo: false,
+            decoder_stereo: false,
+            ring_spatial: false,
+            layout_wait_since: None,
             resampler,
             resamp_accum: Vec::with_capacity(1024),
             resamp_scratch: Vec::with_capacity(1024),
@@ -191,8 +223,73 @@ impl PeerAudio {
         self.wire_stereo
     }
 
-    /// Record whether this peer's incoming wire frames are stereo Opus
-    /// (Studio Mode) and ensure the stereo decoder is allocated when needed.
+    /// Frames are decoded as stereo (Studio Mode) now: `wire_stereo` once the
+    /// ring has switched to it.
+    pub fn decoder_stereo(&self) -> bool {
+        self.decoder_stereo
+    }
+
+    /// Frames are spatialized now (Spatial Audio, once the ring switched).
+    pub fn ring_spatial(&self) -> bool {
+        self.ring_spatial
+    }
+
+    /// The ring carries interleaved stereo now.
+    #[cfg(test)]
+    pub fn ring_is_stereo(&self) -> bool {
+        self.output_stereo
+    }
+
+    /// The drain's first question each tick: is this peer played as wanted
+    /// (`next_stereo`: the format of the next packet to play, None when none
+    /// is buffered; `spatial` from the listener)? A change
+    /// empties and re-lays the ring, and a fresh decoder or spatializer starts;
+    /// mid-wave that was a click in everyone listening (Studio Mode switched by
+    /// the talker, Spatial Audio by the listener: audit 2, C-21, C-28). So:
+    /// mid-talkspurt the next frame is played the old way and faded out
+    /// (`FadeOutNext`); once the ring has played everything out (`Wait`
+    /// meanwhile), the change is made on an empty ring and the next frame fades
+    /// in. With nothing playing (`can_fade` false: no device pulls the ring, or
+    /// deafened) it is made at once.
+    pub(crate) fn layout_step(&mut self, next_stereo: Option<bool>, spatial: bool, can_fade: bool, now: Instant) -> LayoutStep {
+        let wire_stereo = next_stereo.unwrap_or(self.decoder_stereo);
+        if self.decoder_stereo == wire_stereo && self.ring_spatial == spatial {
+            self.layout_wait_since = None;
+            return LayoutStep::Ready;
+        }
+        let since = *self.layout_wait_since.get_or_insert(now);
+        let waited_too_long = now.duration_since(since) >= LAYOUT_WAIT_LIMIT;
+        // The ring ends in silence: a talkspurt's end (its last frame faded out
+        // here, or the sender's tail) or a frame faded out for this change.
+        let ends_quiet = self.onset_pending || self.talkspurt_faded;
+        if !can_fade || waited_too_long || (ends_quiet && self.ring_len() == 0) {
+            self.apply_layout(wire_stereo, spatial);
+            return LayoutStep::Ready;
+        }
+        if ends_quiet {
+            LayoutStep::Wait
+        } else {
+            LayoutStep::FadeOutNext
+        }
+    }
+
+    fn apply_layout(&mut self, wire_stereo: bool, spatial: bool) {
+        self.layout_wait_since = None;
+        if self.ring_spatial && !spatial {
+            self.spatial.reset();
+        }
+        self.decoder_stereo = wire_stereo;
+        self.ring_spatial = spatial;
+        self.set_output_stereo(wire_stereo || spatial);
+        // The next frame starts playback again: faded in.
+        self.onset_pending = true;
+        self.talkspurt_faded = false;
+        self.voice_cut_held = false;
+    }
+
+    /// Record whether this peer's newest wire frames are stereo Opus (Studio
+    /// Mode) and make the stereo decoder before it is needed (the drain
+    /// switches to it at the first stereo packet in play order).
     pub fn set_wire_stereo(&mut self, stereo: bool) {
         if self.wire_stereo == stereo {
             return;
@@ -206,8 +303,9 @@ impl PeerAudio {
 
     /// Switch this peer's voice output ring between mono and interleaved stereo
     /// (`wire_stereo || spatial_enabled`). Drains the ring while holding its
-    /// consumer lock so the output callback never reads misaligned frames.
-    pub fn set_output_stereo(&mut self, stereo: bool) {
+    /// consumer lock so the output callback never reads misaligned frames: a
+    /// cut, unless what it held has played out ([`Self::layout_step`]).
+    fn set_output_stereo(&mut self, stereo: bool) {
         if self.output_stereo == stereo {
             return;
         }

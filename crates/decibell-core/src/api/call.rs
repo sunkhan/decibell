@@ -505,12 +505,13 @@ pub async fn call_connect(args: CallConnectArgs) -> Result<(), CoreError> {
         let remote_media = parse_remote(&args.remote_candidates, "MEDIA");
 
         // Saved device prefs, same as join_voice_channel.
-        let (saved_input, saved_output) = match crate::config::load() {
+        let (saved_input, saved_output, saved_studio) = match crate::config::load() {
             Ok(loaded) => (
                 loaded.settings.input_device.clone(),
                 loaded.settings.output_device.clone(),
+                loaded.settings.studio_mode,
             ),
-            Err(_) => (None, None),
+            Err(_) => (None, None, false),
         };
 
         let call_id = args.call_id;
@@ -579,6 +580,7 @@ pub async fn call_connect(args: CallConnectArgs) -> Result<(), CoreError> {
                 bitrate_bps,
                 saved_input,
                 saved_output,
+                saved_studio,
             ) {
                 Ok(e) => e,
                 Err(e) => {

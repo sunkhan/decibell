@@ -143,7 +143,11 @@ mod aec_tests;
 #[cfg(test)]
 mod auto_sensitivity_tests;
 #[cfg(test)]
+mod layout_click_tests;
+#[cfg(test)]
 mod mix_peers_tests;
+#[cfg(test)]
+mod studio_size_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod test_sink;
 #[cfg(all(test, target_os = "linux"))]
@@ -283,6 +287,7 @@ impl VoiceEngine {
         voice_bitrate_bps: i32,
         initial_input_device: Option<String>,
         initial_output_device: Option<String>,
+        initial_studio_mode: bool,
         ring: frame_crypto::SharedKeyRing,
     ) -> Result<Self, String> {
         // Voice UDP port is server_port + 1, media UDP port is server_port + 2.
@@ -325,6 +330,7 @@ impl VoiceEngine {
             voice_bitrate_bps,
             initial_input_device,
             initial_output_device,
+            initial_studio_mode,
             Some(ring),
         )
     }
@@ -340,6 +346,7 @@ impl VoiceEngine {
         voice_bitrate_bps: i32,
         initial_input_device: Option<String>,
         initial_output_device: Option<String>,
+        initial_studio_mode: bool,
     ) -> Result<Self, String> {
         Self::start_with_sockets(
             voice_socket,
@@ -348,6 +355,7 @@ impl VoiceEngine {
             voice_bitrate_bps,
             initial_input_device,
             initial_output_device,
+            initial_studio_mode,
             None,
         )
     }
@@ -361,6 +369,7 @@ impl VoiceEngine {
         voice_bitrate_bps: i32,
         initial_input_device: Option<String>,
         initial_output_device: Option<String>,
+        initial_studio_mode: bool,
         ring: Option<frame_crypto::SharedKeyRing>,
     ) -> Result<Self, String> {
         // This session takes the microphone: a mic test outside voice ends
@@ -397,6 +406,7 @@ impl VoiceEngine {
                         voice_bitrate_bps,
                         initial_input_device,
                         initial_output_device,
+                        initial_studio_mode,
                         control_rx,
                         event_tx,
                         ring_audio,
@@ -478,6 +488,9 @@ impl VoiceEngine {
                         // listener calls VideoEncoder.encode(frame, {keyFrame: true})
                         // on the next capture frame.
                         events::emit_keyframe_requested();
+                    }
+                    VoiceEvent::StudioMode(active) => {
+                        events::emit_voice_studio_mode(active);
                     }
                     VoiceEvent::Error(msg) => {
                         events::emit_voice_error(msg);

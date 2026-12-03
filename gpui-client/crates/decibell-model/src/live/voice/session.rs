@@ -80,6 +80,9 @@ pub struct VoiceSession {
     pub deafened: bool,
     /// Local speech detected while muted (drives the "You're muted" speech bubble).
     pub muted_speaking: bool,
+    /// The engine runs Music / Studio Mode (`voice_studio_mode`): what the user panel's STUDIO
+    /// badge shows, whatever the setting says.
+    pub studio_active: bool,
     pub error: Option<SharedString>,
     /// Who the join / leave sounds compare against (`prevParticipants`), re-seeded
     /// whenever the connected channel changes.
@@ -119,6 +122,13 @@ impl VoiceSession {
         let speaking = speaking && self.muted && !self.deafened && self.media_session_active();
         if self.muted_speaking != speaking {
             self.muted_speaking = speaking;
+            cx.notify();
+        }
+    }
+
+    pub fn set_studio_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.studio_active != active {
+            self.studio_active = active;
             cx.notify();
         }
     }
@@ -169,6 +179,7 @@ impl VoiceSession {
         self.call_peer = None;
         self.e2ee = None;
         self.muted_speaking = false;
+        self.studio_active = false;
         self.error = None;
         self.prev_participants = None;
         self.prev_stream_owners = None;

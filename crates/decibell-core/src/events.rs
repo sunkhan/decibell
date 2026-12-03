@@ -293,6 +293,7 @@ pub const HOTKEY_ACTION: &str = "hotkey_action";
 pub const HOTKEYS_STATUS: &str = "hotkeys_status";
 pub const VOICE_USER_SPEAKING: &str = "voice_user_speaking";
 pub const VOICE_MUTED_SPEAKING: &str = "voice_muted_speaking";
+pub const VOICE_STUDIO_MODE: &str = "voice_studio_mode";
 pub const VOICE_USER_STATE_CHANGED: &str = "voice_user_state_changed";
 pub const VOICE_INPUT_LEVEL: &str = "voice_input_level";
 pub const VOICE_PING_UPDATED: &str = "voice_ping_updated";
@@ -1506,6 +1507,11 @@ pub struct VoiceMutedSpeakingPayload {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct VoiceStudioModePayload {
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct VoiceInputLevelPayload {
     pub db: f32,
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
@@ -1569,6 +1575,10 @@ pub fn emit_voice_muted_speaking(speaking: bool) {
     emit(CoreEvent::VoiceMutedSpeaking(
         VoiceMutedSpeakingPayload { speaking },
     ));
+}
+
+pub fn emit_voice_studio_mode(active: bool) {
+    emit(CoreEvent::VoiceStudioMode(VoiceStudioModePayload { active }));
 }
 
 pub fn emit_voice_user_state_changed(uid: i64, is_muted: bool, is_deafened: bool) {

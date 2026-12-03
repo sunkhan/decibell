@@ -7,7 +7,7 @@ use rubato::Resampler;
 
 use super::aec_reference::{AecCx, AecWant, EchoReference, Restart};
 use super::audio_device::{
-    make_sinc_resampler, build_input_stream_with_mode, build_input_stream_with_stats, build_output_stream,
+    make_sinc_resampler, build_input_stream_with_mode, build_output_stream,
     build_stream_output_stream, OutputHandle, OutputPullStats, PeerList, DEVICE_BUFFER_MS,
 };
 use super::cue;
@@ -18,7 +18,7 @@ use super::codec::{
     OpusEncoder, StereoOpusEncoder, FRAME_SIZE, MAX_OPUS_FRAME_SIZE,
     SAMPLE_RATE, STEREO_FRAME_SAMPLES, STEREO_FRAME_SIZE,
 };
-use super::peer::{PeerAudio, PeerOutput};
+use super::peer::{LayoutStep, PeerAudio, PeerOutput};
 use arc_swap::ArcSwap;
 use super::packet::{
     UdpAudioPacket, AUDIO_HEADER_SIZE, MAX_PAYLOAD_SIZE, PACKET_TYPE_AUDIO, PACKET_TYPE_PING,
@@ -91,6 +91,9 @@ pub enum VoiceEvent {
     /// until the first PING reply lands.
     ConnectionStats { latency_ms: Option<u32>, packet_loss_pct: f32 },
     KeyframeRequested,
+    /// Music / Studio Mode as the engine runs it (the setting asks; a stereo
+    /// encoder that can't be made leaves it off: audit 2, C-23).
+    StudioMode(bool),
     Error(String),
 }
 
@@ -195,6 +198,90 @@ pub const FLAG_SILENCE: u8 = 0x04;
 /// Voice frame is encoded as stereo Opus (Music / Studio Mode).
 pub const FLAG_STEREO: u8 = 0x08;
 
+/// The largest Opus frame a sealed voice packet holds: the payload less the
+/// seal (epoch, counter, tag) and the flags byte. The encoders' buffer allows
+/// 1,199 bytes, so a frame of 1,172 to 1,199 bytes can't be sent in a channel
+/// session. Measured (`studio_size_tests.rs`, audit 2 C-24): Studio Mode at
+/// 320 kbps on white noise and dense multitones peaks near 1,000 bytes, so the
+/// encoders are not bounded (a bound moves libopus's rate control for every
+/// frame); a frame that doesn't fit is counted and logged
+/// ([`OversizeDrops`]).
+pub const MAX_SEALED_OPUS_FRAME_SIZE: usize =
+    MAX_PAYLOAD_SIZE - crate::media::frame_crypto::AUDIO_SEAL_OVERHEAD - 1;
+
+/// Voice frames dropped for being too large for their packet: counted, and
+/// logged at most once every 10 s with the count and the largest (nothing is
+/// formatted or allocated per frame; they used to be dropped without a word
+/// in a channel session).
+pub(crate) struct OversizeDrops {
+    dropped: u64,
+    largest: usize,
+    logged_at: Option<Instant>,
+}
+
+impl OversizeDrops {
+    pub(crate) const LOG_EVERY: Duration = Duration::from_secs(10);
+
+    pub(crate) fn new() -> Self {
+        OversizeDrops { dropped: 0, largest: 0, logged_at: None }
+    }
+
+    /// A frame of `bytes` (flags and Opus) didn't fit. True when it was logged.
+    pub(crate) fn note(&mut self, bytes: usize, sealed: bool, now: Instant) -> bool {
+        self.dropped += 1;
+        self.largest = self.largest.max(bytes);
+        if self.logged_at.is_some_and(|at| now.duration_since(at) < Self::LOG_EVERY) {
+            return false;
+        }
+        self.logged_at = Some(now);
+        log::warn!(
+            "[pipeline] dropped {} oversize voice frame(s) so far, the largest {} B ({} holds {} B of Opus)",
+            self.dropped,
+            self.largest,
+            if sealed { "a sealed packet" } else { "a packet" },
+            if sealed { MAX_SEALED_OPUS_FRAME_SIZE } else { MAX_OPUS_FRAME_SIZE }
+        );
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn dropped(&self) -> u64 {
+        self.dropped
+    }
+}
+
+/// The flagged frame is too large for the packet it goes in: the payload
+/// cap, less the seal in a channel session.
+#[inline]
+pub(crate) fn frame_oversize(flagged_len: usize, sealed: bool) -> bool {
+    let seal = if sealed { crate::media::frame_crypto::AUDIO_SEAL_OVERHEAD } else { 0 };
+    flagged_len + seal > MAX_PAYLOAD_SIZE
+}
+
+/// The frame that ends a talkspurt on the wire before the capture changes
+/// under it (another input device, or Studio Mode switched mid-word):
+/// encoded silence, silence-flagged, in the format the listeners are decoding
+/// (`stereo`: Studio Mode's encoder, with FLAG_STEREO). The flag makes a
+/// listener fade out the last voice frame it holds; the new capture's first
+/// frame then opens a new talkspurt, faded in. The flagged payload goes into
+/// `out`; its length is returned.
+pub(crate) fn talkspurt_end_frame(
+    mono: &OpusEncoder,
+    stereo: Option<&StereoOpusEncoder>,
+    muted: bool,
+    deafened: bool,
+    out: &mut [u8; MAX_OPUS_FRAME_SIZE + 1],
+) -> Option<usize> {
+    let mut opus_out = [0u8; MAX_OPUS_FRAME_SIZE];
+    let (len, format) = match stereo {
+        Some(se) => (se.encode_silence(&mut opus_out).ok()?, FLAG_STEREO),
+        None => (mono.encode_silence(&mut opus_out).ok()?, 0),
+    };
+    out[0] = format | FLAG_SILENCE | if muted { FLAG_MUTED } else { 0 } | if deafened { FLAG_DEAFENED } else { 0 };
+    out[1..1 + len].copy_from_slice(&opus_out[..len]);
+    Some(1 + len)
+}
+
 /// The main output was replaced (or first built, or lost): interface sounds
 /// go to the new one's mix. `old` is the replaced output's bus; with no new
 /// output they play on a stream of their own again.
@@ -270,6 +357,7 @@ pub fn run_audio_pipeline(
     voice_bitrate_bps: i32,
     initial_input_device: Option<String>,
     initial_output_device: Option<String>,
+    initial_studio_mode: bool,
     control_rx: std::sync::mpsc::Receiver<ControlMessage>,
     event_tx: std::sync::mpsc::Sender<VoiceEvent>,
     ring: Option<crate::media::frame_crypto::SharedKeyRing>,
@@ -305,7 +393,23 @@ pub fn run_audio_pipeline(
             return;
         }
     };
-    let mut stereo_encoder: Option<StereoOpusEncoder> = None;
+    // Music / Studio Mode as saved, read before the microphone opens so it
+    // opens once, in the format it will run in (audit 2, C-22: it opened mono,
+    // then the client's settings reopened it in stereo a moment later). The
+    // stereo encoder first: if it can't be made, the session runs mono.
+    let mut stereo_encoder: Option<StereoOpusEncoder> = if initial_studio_mode {
+        match StereoOpusEncoder::new_studio(voice_bitrate_bps) {
+            Ok(se) => Some(se),
+            Err(e) => {
+                log::error!("[pipeline] Failed to init studio stereo Opus encoder: {}", e);
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut studio_mode = stereo_encoder.is_some();
+    let _ = event_tx.send(VoiceEvent::StudioMode(studio_mode));
 
     // ── CPAL host + devices ───────────────────────────────────────────────────
     let host = cpal::default_host();
@@ -398,12 +502,13 @@ pub fn run_audio_pipeline(
 
     // ── Build input (capture) stream ──────────────────────────────────────────
     let capture_pull_frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let (mut input_stream_opt, mut input_sample_rate): (Option<cpal::Stream>, u32) = match build_input_stream_with_stats(
+    let (mut input_stream_opt, mut input_sample_rate): (Option<cpal::Stream>, u32) = match build_input_stream_with_mode(
         &host,
         initial_input_device.as_deref(),
         Arc::clone(&capture_prod),
         None,
         Some(Arc::clone(&capture_pull_frames)),
+        studio_mode,
     ) {
         Some((s, rate)) => (Some(s), rate),
         None => {
@@ -452,7 +557,6 @@ pub fn run_audio_pipeline(
     let mut was_muted_before_deafen = false;
     let mut voice_threshold_db: f32 = -50.0; // dB threshold; below this, send silence
     let mut auto_sensitivity = false;
-    let mut studio_mode = false;
     let mut spatial_audio_enabled = false;
     let mut spatial_positions: HashMap<String, [f32; 2]> = HashMap::new();
     let mut output_volume: f32 = 1.0; // 0.0–2.0 master voice output volume
@@ -468,6 +572,7 @@ pub fn run_audio_pipeline(
     let mut muted_speech = MutedSpeechDetector::new();
 
     let mut sequence: u16 = 0;
+    let mut oversize = OversizeDrops::new();
     // Silence-transmission keepalive. When we are not actively transmitting
     // voice (muted, VAD gate closed, or no microphone) we drop from 50 pps to
     // one packet per KEEPALIVE_INTERVAL — just enough to keep the server's UDP
@@ -709,16 +814,12 @@ pub fn run_audio_pipeline(
                     // device closes. The flagged frame makes the listener fade
                     // out the last voice frame it holds; the new device's
                     // first frame then opens a new talkspurt (faded in).
-                    if tx_gate.cut() {
-                        let mut opus_out = [0u8; MAX_OPUS_FRAME_SIZE];
-                        if let Ok(len) = encoder.encode_silence(&mut opus_out) {
-                            let flags = if muted { FLAG_MUTED } else { 0 }
-                                | if deafened { FLAG_DEAFENED } else { 0 }
-                                | FLAG_SILENCE;
-                            let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
-                            flagged[0] = flags;
-                            flagged[1..1 + len].copy_from_slice(&opus_out[..len]);
-                            if let Some(packet) = make_audio_packet(sequence, &flagged[..1 + len]) {
+                    let sending = if studio_mode { stereo_tx_gate.cut() } else { tx_gate.cut() };
+                    if sending {
+                        let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
+                        let stereo = stereo_encoder.as_ref().filter(|_| studio_mode);
+                        if let Some(len) = talkspurt_end_frame(&encoder, stereo, muted, deafened, &mut flagged) {
+                            if let Some(packet) = make_audio_packet(sequence, &flagged[..len]) {
                                 let _ = socket.send(&packet.to_bytes());
                             }
                             sequence = sequence.wrapping_add(1);
@@ -904,8 +1005,43 @@ pub fn run_audio_pipeline(
                     auto_sensitivity = enabled;
                 }
                 Ok(ControlMessage::SetStudioMode(enabled)) => {
-                    if enabled != studio_mode {
+                    // The stereo encoder first (audit 2, C-23): one that can't
+                    // be made leaves the session as it is (mono, its capture
+                    // untouched) instead of a stereo capture read as mono.
+                    let new_encoder = if enabled && !studio_mode {
+                        match StereoOpusEncoder::new_studio(current_voice_bitrate_bps) {
+                            Ok(mut se) => {
+                                se.set_packet_loss_perc(current_fec_perc);
+                                Some(se)
+                            }
+                            Err(e) => {
+                                log::error!("[pipeline] Failed to init studio stereo Opus encoder: {}", e);
+                                let _ = event_tx.send(VoiceEvent::StudioMode(false));
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if enabled != studio_mode && (!enabled || new_encoder.is_some()) {
                         log::info!("[pipeline] Music / Studio Mode={}", enabled);
+                        // Mid-word: the talkspurt ends on the wire, in the
+                        // format the listeners are decoding, before the
+                        // capture is reopened in the other one (audit 2, C-21:
+                        // it was left open, as an input-device change no
+                        // longer does).
+                        let sending = if studio_mode { stereo_tx_gate.cut() } else { tx_gate.cut() };
+                        if sending {
+                            let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
+                            let stereo = stereo_encoder.as_ref().filter(|_| studio_mode);
+                            if let Some(len) = talkspurt_end_frame(&encoder, stereo, muted, deafened, &mut flagged) {
+                                if let Some(packet) = make_audio_packet(sequence, &flagged[..len]) {
+                                    let _ = socket.send(&packet.to_bytes());
+                                }
+                                sequence = sequence.wrapping_add(1);
+                                last_voice_send = loop_start;
+                            }
+                        }
                         studio_mode = enabled;
                         tx_gate.cut();
                         stereo_tx_gate.reset();
@@ -938,16 +1074,7 @@ pub fn run_audio_pipeline(
                             aec.cancel();
                             chain.set_secondary_aec(false);
                             main_pull.set_aec_active(false);
-                            match StereoOpusEncoder::new_studio(current_voice_bitrate_bps) {
-                                Ok(mut se) => {
-                                    se.set_packet_loss_perc(current_fec_perc);
-                                    stereo_encoder = Some(se);
-                                }
-                                Err(e) => {
-                                    log::error!("[pipeline] Failed to init studio stereo Opus encoder: {}", e);
-                                    studio_mode = false;
-                                }
-                            }
+                            stereo_encoder = new_encoder;
                         } else {
                             stereo_encoder = None;
                             if chain.aec_enabled() {
@@ -957,6 +1084,7 @@ pub fn run_audio_pipeline(
                                 aec.request(aec_want!(), Restart::All, &mut aec_cx!());
                             }
                         }
+                        let _ = event_tx.send(VoiceEvent::StudioMode(studio_mode));
                     }
                 }
                 Ok(ControlMessage::SetInputVolume(gain)) => {
@@ -966,10 +1094,9 @@ pub fn run_audio_pipeline(
                 Ok(ControlMessage::SetSpatialAudioEnabled(enabled)) => {
                     if enabled != spatial_audio_enabled {
                         log::info!("[pipeline] Spatial audio enabled={}", enabled);
+                        // Each peer's ring changes layout in its next drain,
+                        // once what it holds has faded out (audit 2, C-28).
                         spatial_audio_enabled = enabled;
-                        for peer in remote_peers.values_mut() {
-                            peer.set_output_stereo(peer.is_wire_stereo() || spatial_audio_enabled);
-                        }
                     }
                 }
                 Ok(ControlMessage::SetUserSpatialPosition(username, x, y)) => {
@@ -1098,7 +1225,9 @@ pub fn run_audio_pipeline(
                                     let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
                                     flagged[0] = flags;
                                     flagged[1..1 + len].copy_from_slice(&opus_out[..len]);
-                                    if let Some(packet) = make_audio_packet(sequence, &flagged[..1 + len]) {
+                                    if frame_oversize(1 + len, ring.is_some()) {
+                                        oversize.note(1 + len, ring.is_some(), loop_start);
+                                    } else if let Some(packet) = make_audio_packet(sequence, &flagged[..1 + len]) {
                                         let _ = socket.send(&packet.to_bytes());
                                     }
                                     sequence = sequence.wrapping_add(1);
@@ -1257,19 +1386,15 @@ pub fn run_audio_pipeline(
                                 let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
                                 flagged[0] = flags;
                                 flagged[1..1 + len].copy_from_slice(&opus_out[..len]);
-                                match make_audio_packet(sequence, &flagged[..1 + len]) {
-                                    Some(packet) => {
-                                        let _ = socket.send(&packet.to_bytes());
-                                    }
+                                if frame_oversize(1 + len, ring.is_some()) {
                                     // Plain path: unreachable with MAX_OPUS_FRAME_SIZE = cap - 1
                                     // (kept as the explicit no-truncation guard). Sealed path:
-                                    // no epoch keys yet / quarantined — skip the frame.
-                                    None => {
-                                        if ring.is_none() {
-                                            log::warn!("[pipeline] dropped oversize voice frame ({} B)", 1 + len);
-                                        }
-                                    }
+                                    // 1,172 to 1,199 bytes can't take the seal.
+                                    oversize.note(1 + len, ring.is_some(), loop_start);
+                                } else if let Some(packet) = make_audio_packet(sequence, &flagged[..1 + len]) {
+                                    let _ = socket.send(&packet.to_bytes());
                                 }
+                                // (None: no epoch keys yet / quarantined — the frame is skipped.)
                                 sequence = sequence.wrapping_add(1);
                             }
                             Err(e) => {
@@ -1815,7 +1940,16 @@ pub(crate) fn on_voice_datagram(
         let is_silence = flags & FLAG_SILENCE != 0;
         let peer_stereo = flags & FLAG_STEREO != 0;
         peer.set_wire_stereo(peer_stereo);
-        peer.voice_jitter.push_slice_at(sequence, opus_data, clock(), is_silence);
+        // The flags byte stays with the Opus payload in the jitter buffer: the
+        // drain decodes each packet with the decoder of its own format, in play
+        // order (Studio Mode switched mid-stream: audit 2, C-21).
+        if opened.len() > 1 {
+            peer.voice_jitter.push_slice_at(sequence, opened, clock(), is_silence);
+        } else {
+            let mut flagged = [0u8; 2];
+            flagged[1..1 + opus_data.len()].copy_from_slice(opus_data);
+            peer.voice_jitter.push_slice_at(sequence, &flagged[..1 + opus_data.len()], clock(), is_silence);
+        }
         peer.voice_underrun_logged = false;
     } else {
         if peer.stream_audio_decoder.is_none() {
@@ -1860,7 +1994,21 @@ pub(crate) struct VoiceDrain<'a> {
 /// Decode a peer's due voice frames into its ring (section 4b). Allocates
 /// nothing in steady state: payload buffers go back to the jitter buffer.
 pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
-    peer.set_output_stereo(peer.is_wire_stereo() || cx.spatial_enabled);
+    // Studio Mode (the talker's) or Spatial Audio (ours) switched: the next
+    // frame is played the old way and faded out, the change is made once the
+    // ring has played it, and the frame after it fades in (peer.rs
+    // `layout_step`; audit 2, C-21, C-28).
+    let next_stereo = peer.voice_jitter.peek_next().map(|d| packet_stereo(d));
+    let layout = peer.layout_step(next_stereo, cx.spatial_enabled, cx.ring_paced, cx.now);
+    if layout == LayoutStep::Wait {
+        return;
+    }
+    let fade_out = layout == LayoutStep::FadeOutNext;
+    // The talker's format changes at the next packet, and the frame before it
+    // went out unfaded: the old decoder's concealment, faded out, ends the old
+    // stream (the packet stays for the new decoder).
+    let conceal_out = fade_out && next_stereo.is_some_and(|s| s != peer.decoder_stereo());
+    let spatial = peer.ring_spatial();
     let spatial_target = cx
         .spatial_positions
         .and_then(|m| m.get(peer.name.as_str()).copied())
@@ -1880,7 +2028,7 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
         if !due || produced >= MAX_FRAMES_PER_TICK { break; }
         if !voice_ring_paced { peer.voice_drain_time += frame_dur; }
 
-        let frame = peer.voice_jitter.drain();
+        let frame = if conceal_out { Frame::Expand } else { peer.voice_jitter.drain() };
         if let Some(d) = cx.dump.as_deref_mut() {
             match &frame {
                 Frame::Expand => d.event(&format!("{} EXPAND (plc) ring={} tgt={}", peer.name, peer.ring_len(), peer.voice_jitter.target())),
@@ -1918,7 +2066,7 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
             break;
         }
         produced += 1;
-        if peer.is_wire_stereo() {
+        if peer.decoder_stereo() {
             let Some(ref mut stereo_dec) = peer.stereo_decoder else {
                 if let Frame::Packet(data) = frame {
                     peer.voice_jitter.recycle(data);
@@ -1927,10 +2075,10 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
             };
             let mut pcm = [0i16; STEREO_FRAME_SAMPLES];
             let decode_ok = match &frame {
-                Frame::Packet(data) => stereo_dec.decode(data, &mut pcm).is_ok(),
+                Frame::Packet(data) => stereo_dec.decode(opus_of(data), &mut pcm).is_ok(),
                 Frame::Lost => {
                     if let Some(next_data) = peer.voice_jitter.peek_next() {
-                        stereo_dec.decode_fec(next_data, &mut pcm).is_ok()
+                        stereo_dec.decode_fec(opus_of(next_data), &mut pcm).is_ok()
                     } else {
                         stereo_dec.decode(&[], &mut pcm).is_ok()
                     }
@@ -1939,13 +2087,15 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
                 Frame::Idle => unreachable!(),
             };
             let was_packet = matches!(frame, Frame::Packet(_));
-            let was_expand = frame == Frame::Expand;
+            let was_expand = frame == Frame::Expand && !conceal_out;
             if let Frame::Packet(data) = frame {
                 peer.voice_jitter.recycle(data);
             }
             if !decode_ok {
                 continue;
             }
+            // The last packet of this format: the next one is the other's.
+            let fade_this = fade_out || (was_packet && format_ends(peer));
             if was_packet
                 && !peer.voice_jitter.last_was_silence()
                 && peer.voice_jitter.next_is_silence() == Some(true)
@@ -1975,7 +2125,7 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
                     pair[1] = (pair[1] as f32 * g) as i16;
                 }
                 peer.concealed_level = to;
-            } else if peer.concealed_level < 1.0 {
+            } else if !conceal_out && peer.concealed_level < 1.0 {
                 let from = peer.concealed_level;
                 peer.concealed_level = 1.0;
                 let n = FRAME_SIZE as f32;
@@ -1989,7 +2139,7 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
             if let Some(state) = peer.speaking.process_threshold(rms_db >= -50.0) {
                 let _ = cx.event_tx.send(VoiceEvent::SpeakingChanged(peer.name.clone(), state));
             }
-            if peer.voice_jitter.should_drop_excess(rms_db < -45.0) {
+            if !fade_this && peer.voice_jitter.should_drop_excess(rms_db < -45.0) {
                 if !peer.voice_cut_held {
                     peer.voice_cut_stereo = pcm;
                     peer.voice_cut_held = true;
@@ -2029,10 +2179,18 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
                     }
                 }
                 peer.onset_pending = false;
-                if cx.spatial_enabled {
+                if fade_this {
+                    fade_out_frame(&mut f32_frame, 2);
+                }
+                if spatial {
                     peer.spatial.process_stereo_in_place(&mut f32_frame, spatial_target);
                 }
                 peer.push_stereo_voice_frame(&f32_frame);
+                if fade_this {
+                    // Played out the old way: the change waits for it.
+                    peer.onset_pending = true;
+                    break;
+                }
             } else {
                 peer.onset_pending = true;
                 peer.voice_cut_held = false;
@@ -2041,12 +2199,12 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
         }
         let mut pcm = [0i16; FRAME_SIZE];
         let decode_ok = match &frame {
-            Frame::Packet(data) => peer.decoder.decode(data, &mut pcm).is_ok(),
+            Frame::Packet(data) => peer.decoder.decode(opus_of(data), &mut pcm).is_ok(),
             Frame::Lost => {
                 // Packet lost with later frames buffered — try FEC
                 // from the next packet, else plain PLC.
                 if let Some(next_data) = peer.voice_jitter.peek_next() {
-                    peer.decoder.decode_fec(next_data, &mut pcm).is_ok()
+                    peer.decoder.decode_fec(opus_of(next_data), &mut pcm).is_ok()
                 } else {
                     peer.decoder.decode(&[], &mut pcm).is_ok()
                 }
@@ -2057,11 +2215,13 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
             Frame::Idle => unreachable!(),
         };
         let was_packet = matches!(frame, Frame::Packet(_));
-        let was_expand = frame == Frame::Expand;
+        let was_expand = frame == Frame::Expand && !conceal_out;
         if let Frame::Packet(data) = frame {
             peer.voice_jitter.recycle(data);
         }
         if !decode_ok { continue; }
+        // The last packet of this format: the next one is the other's.
+        let fade_this = fade_out || (was_packet && format_ends(peer));
         // Last voice frame before the sender's gate closed (the next
         // buffered packet is a flagged tail frame): fade it out over
         // the frame. Senders from 0.7.5 fade their own tail, but a
@@ -2112,7 +2272,7 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
                 *s = (*s as f32 * g) as i16;
             }
             peer.concealed_level = to;
-        } else if peer.concealed_level < 1.0 {
+        } else if !conceal_out && peer.concealed_level < 1.0 {
             // The late packet came: playback resumes from the level the
             // concealment had faded to, back up across this frame. At full
             // level straight after a faded frame it stepped by the
@@ -2136,7 +2296,7 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
         }
         // Latency trim: over target, drop quiet frames (decoded, so
         // the decoder state stays continuous) instead of playing them.
-        if peer.voice_jitter.should_drop_excess(rms_db < -45.0) {
+        if !fade_this && peer.voice_jitter.should_drop_excess(rms_db < -45.0) {
             if let Some(d) = cx.dump.as_deref_mut() {
                 d.event(&format!("{} DROP excess={} rms={:.0}dB", peer.name, peer.voice_jitter.excess(), rms_db));
             }
@@ -2192,15 +2352,23 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
                 }
             }
             peer.onset_pending = false;
+            if fade_this {
+                fade_out_frame(&mut f32_frame, 1);
+            }
             if let Some(d) = cx.dump.as_deref_mut() {
                 d.peer_frame(&peer.name, &f32_frame);
             }
-            if cx.spatial_enabled {
+            if spatial {
                 let mut stereo_frame = [0.0f32; STEREO_FRAME_SAMPLES];
                 peer.spatial.process_mono_to_stereo(&f32_frame, spatial_target, &mut stereo_frame);
                 peer.push_stereo_voice_frame(&stereo_frame);
             } else {
                 peer.push_voice_frame(&f32_frame);
+            }
+            if fade_this {
+                // Played out the old way: the change waits for it.
+                peer.onset_pending = true;
+                break;
             }
         } else {
             // Nothing is played while deafened: the first frame after it
@@ -2208,6 +2376,36 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
             // (the peer may be mid-word).
             peer.onset_pending = true;
             peer.voice_cut_held = false;
+        }
+    }
+}
+
+/// A voice packet as the jitter buffer holds it: the flags byte, then Opus.
+#[inline]
+fn opus_of(stored: &[u8]) -> &[u8] {
+    stored.get(1..).unwrap_or(&[])
+}
+
+/// The stored packet is Studio Mode's stereo Opus.
+#[inline]
+fn packet_stereo(stored: &[u8]) -> bool {
+    stored.first().is_some_and(|f| f & FLAG_STEREO != 0)
+}
+
+/// The packet just decoded was the last of its format: the next one buffered
+/// is the other's (the talker switched Studio Mode).
+fn format_ends(peer: &PeerAudio) -> bool {
+    peer.voice_jitter.peek_next().is_some_and(|d| packet_stereo(d) != peer.decoder_stereo())
+}
+
+/// `frame` (interleaved, `channels` per frame) faded out across it, to silence
+/// at its end: the last frame played before a peer's layout changes.
+pub(crate) fn fade_out_frame(frame: &mut [f32], channels: usize) {
+    let n = (frame.len() / channels) as f32;
+    for (i, f) in frame.chunks_exact_mut(channels).enumerate() {
+        let g = 1.0 - (i + 1) as f32 / n;
+        for s in f.iter_mut() {
+            *s *= g;
         }
     }
 }
@@ -3023,7 +3221,9 @@ mod rx_tests {
                     };
                     let peer = peers.entry(peer_key(&name)).or_insert_with(|| PeerAudio::new(name.clone(), output_rate, now));
                     peer.last_packet_time = now;
-                    peer.voice_jitter.push_at(pkt.sequence, opened[1..].to_vec(), now, false);
+                    // Stored with its flags byte, as the receive path keeps it (the
+                    // drain decodes each packet in its own format: audit 2, C-21).
+                    peer.voice_jitter.push_at(pkt.sequence, opened.to_vec(), now, false);
                 } else {
                     on_voice_datagram_at(&mut dgram[..n], &rx, &mut peers, now);
                 }

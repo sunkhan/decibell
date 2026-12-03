@@ -207,6 +207,9 @@ core_events! {
     VoiceUserSpeaking(VoiceUserSpeakingPayload) => VOICE_USER_SPEAKING;
     /// Local speech detected while the mic is muted (drives the "You're muted" indicator).
     VoiceMutedSpeaking(VoiceMutedSpeakingPayload) => VOICE_MUTED_SPEAKING;
+    /// Music / Studio Mode as the voice engine runs it (on at a session's start or a switch;
+    /// off when its stereo encoder couldn't be made, whatever the setting says).
+    VoiceStudioMode(VoiceStudioModePayload) => VOICE_STUDIO_MODE;
     /// A voice participant's self mute / deafen, from the media plane.
     VoiceUserStateChanged(VoiceUserStateChangedPayload) => VOICE_USER_STATE_CHANGED;
     /// Our mic level, ~16 a second, only while input-level reporting is on (Settings → Audio's meter).

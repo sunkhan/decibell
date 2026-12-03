@@ -616,6 +616,7 @@ fn emit_samples() {
     emit_hotkeys_status(&hotkeys_status());
     emit_voice_user_speaking(0, true);
     emit_voice_muted_speaking(true);
+    emit_voice_studio_mode(true);
     emit_voice_user_state_changed(1002, false, true);
     emit_voice_input_level(-42.7, false);
     emit_system_idle_changed(true, 600);
@@ -899,6 +900,8 @@ const NOT_LISTENED: &[&str] = &[
     "audio_devices_changed",
     // Native-client speaking-while-muted indicator above the mute button.
     "voice_muted_speaking",
+    // Native-client Studio Mode as the engine runs it (the user panel's STUDIO badge).
+    "voice_studio_mode",
 ];
 
 /// The renderer's listeners (the committed list) against the core's event

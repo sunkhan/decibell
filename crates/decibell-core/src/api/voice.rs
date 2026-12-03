@@ -250,6 +250,7 @@ pub async fn join_voice_channel(args: JoinVoiceChannelArgs) -> Result<(), CoreEr
                 bitrate_bps,
                 settings.input_device.clone(),
                 settings.output_device.clone(),
+                settings.studio_mode,
                 ring,
             )
             .map(|engine| (handle, engine))

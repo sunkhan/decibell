@@ -1515,6 +1515,15 @@ impl StereoTxGate {
         self.pre_roll = None;
     }
 
+    /// As [`TxGate::cut`]: what was being sent ends here, with no fade tail
+    /// and no pre-roll; true when a talkspurt was under way (the caller then
+    /// sends one silence-flagged frame).
+    pub fn cut(&mut self) -> bool {
+        let sending = self.open || self.tail_remaining > 0;
+        self.reset();
+        sending
+    }
+
     pub fn step(
         &mut self,
         frame: &mut [i16; STEREO_FRAME_SAMPLES],
