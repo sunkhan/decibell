@@ -1580,24 +1580,19 @@ pub fn run_audio_pipeline(
                 && user_volumes.get(peer.name.as_str()).copied().unwrap_or(1.0) > 0.0
         });
 
-        for peer in remote_peers.values_mut() {
-            if drain_now.duration_since(peer.stream_drain_time) > max_behind {
-                peer.stream_drain_time = drain_now - max_behind;
-            }
-            // ── Stream audio jitter buffer ──
-            drain_peer_stream(peer, &mut StreamDrain {
-                now: drain_now,
-                ring_paced: stream_ring_paced,
-                low_water: stream_low_water,
-                prime: stream_prime,
-                stereo: stream_is_stereo,
-                volume: stream_volume,
-                any_remote_speaking,
-                ducker: &mut stream_ducker,
-                prod: &stream_prod,
-                out: &mut stream_out,
-            });
-        }
+        // ── Stream audio: every watched stream's, mixed into the stream ring ──
+        drain_streams(&mut remote_peers, &mut StreamDrain {
+            now: drain_now,
+            ring_paced: stream_ring_paced,
+            low_water: stream_low_water,
+            prime: stream_prime,
+            stereo: stream_is_stereo,
+            volume: stream_volume,
+            any_remote_speaking,
+            ducker: &mut stream_ducker,
+            prod: &stream_prod,
+            out: &mut stream_out,
+        });
 
         // 4b'. Debug dump: device output tap + ring-dry detection ─────────
         if let Some(d) = audio_dump.as_mut() {
@@ -2437,11 +2432,23 @@ pub(crate) struct StreamOut {
     /// The stream ring was emptied (a device switch): the next frame played
     /// starts playback again and fades in.
     restart: bool,
+    /// The 20 ms clock the mix is made on when nothing pulls the stream ring
+    /// (no device plays stream audio): one clock for every watched stream,
+    /// as there is one ring.
+    drain_time: Instant,
 }
 
 impl StreamOut {
     pub fn new(rate: u32) -> Self {
-        let mut s = StreamOut { resampler: None, accum_l: Vec::new(), accum_r: Vec::new(), scratch_l: Vec::new(), scratch_r: Vec::new(), restart: false };
+        let mut s = StreamOut {
+            resampler: None,
+            accum_l: Vec::new(),
+            accum_r: Vec::new(),
+            scratch_l: Vec::new(),
+            scratch_r: Vec::new(),
+            restart: false,
+            drain_time: Instant::now(),
+        };
         if rate != SAMPLE_RATE {
             log::info!("[pipeline] Playback stream resampler: {}Hz → {}Hz (stereo)", SAMPLE_RATE, rate);
         }
@@ -2521,10 +2528,11 @@ impl StreamDucker {
     }
 }
 
-/// What `drain_peer_stream` needs from the pipeline (section 4b).
+/// What `drain_streams` needs from the pipeline (section 4b).
 pub(crate) struct StreamDrain<'a> {
     pub now: Instant,
-    /// Decode when the stream ring is below `low_water`; else on the 20 ms clock.
+    /// Make a slot when the stream ring is below `low_water`; else on the
+    /// 20 ms clock (`StreamOut::drain_time`).
     pub ring_paced: bool,
     pub low_water: usize,
     pub prime: usize,
@@ -2538,173 +2546,294 @@ pub(crate) struct StreamDrain<'a> {
     pub out: &'a mut StreamOut,
 }
 
-/// Decode a peer's due stream-audio frames into the stream ring (section 4b).
-pub(crate) fn drain_peer_stream(peer: &mut PeerAudio, cx: &mut StreamDrain<'_>) {
-    let drain_now = cx.now;
-    let frame_dur = Duration::from_millis(20);
-    let stream_ring_paced = cx.ring_paced;
-    let stream_is_stereo = cx.stereo;
-    let stream_volume = cx.volume;
-    let stream_prod = cx.prod;
-    if let Some(ref mut decoder) = peer.stream_audio_decoder {
-        peer.stream_jitter.set_prime_frames(if stream_ring_paced { cx.prime } else { 0 });
-        let mut produced = 0usize;
-        loop {
-            let due = if stream_ring_paced {
-                let len = stream_prod.lock().map(|p| p.occupied_len()).unwrap_or(usize::MAX);
-                len < cx.low_water
-            } else {
-                drain_now.duration_since(peer.stream_drain_time) >= frame_dur
-            };
-            if !due || produced >= MAX_FRAMES_PER_TICK { break; }
-            if !stream_ring_paced { peer.stream_drain_time += frame_dur; }
+/// How far the clock-paced stream mix may fall behind (as voice's drain).
+const STREAM_MAX_BEHIND: Duration = Duration::from_millis(100);
 
-            let frame = peer.stream_jitter.drain();
-            if frame == Frame::Idle {
-                // Nothing to play: what comes next starts from silence.
-                peer.stream_onset_pending = true;
-                peer.stream_concealed_level = 1.0;
-                if !stream_ring_paced { peer.stream_drain_time = drain_now; }
-                break;
-            }
-            produced += 1;
-            let mut pcm = [0i16; STEREO_FRAME_SAMPLES];
-            let decode_ok = match &frame {
-                Frame::Packet(data) => decoder.decode(data, &mut pcm).is_ok(),
-                Frame::Lost | Frame::Expand => decoder.decode(&[], &mut pcm).is_ok(), // PLC
-                Frame::Idle => unreachable!(),
-            };
-            let was_expand = frame == Frame::Expand;
-            if let Frame::Packet(data) = frame {
-                peer.stream_jitter.recycle(data);
-            }
-            if !decode_ok { continue; }
-            // The stream's packets stopped (a stall, or the stream ended
-            // without a word): the concealment fades to silence across the
-            // episode, as voice's does, instead of repeating at level until
-            // it is cut off.
-            if was_expand {
-                let level = |k: f32| (1.0 - k / (super::jitter::MAX_EXPAND_FRAMES as f32 + 1.0)).powi(2);
-                let k = peer.stream_jitter.expand_index() as f32;
-                let (from, to) = (level(k - 1.0), level(k));
-                let n = STEREO_FRAME_SIZE as f32;
-                for (i, lr) in pcm.chunks_exact_mut(2).enumerate() {
-                    let g = from + (to - from) * ((i + 1) as f32 / n);
-                    lr[0] = (lr[0] as f32 * g) as i16;
-                    lr[1] = (lr[1] as f32 * g) as i16;
-                }
-                peer.stream_concealed_level = to;
-            } else if peer.stream_concealed_level < 1.0 {
-                // Resumed: back up from the concealment's level (see voice).
-                let from = peer.stream_concealed_level;
-                peer.stream_concealed_level = 1.0;
-                let n = STEREO_FRAME_SIZE as f32;
-                for (i, lr) in pcm.chunks_exact_mut(2).enumerate() {
-                    let g = from + (1.0 - from) * ((i + 1) as f32 / n);
-                    lr[0] = (lr[0] as f32 * g) as i16;
-                    lr[1] = (lr[1] as f32 * g) as i16;
-                }
-            }
-            let quiet = {
-                let sum_sq: f64 = pcm.iter().map(|&s| (s as f64) * (s as f64)).sum();
-                let rms = (sum_sq / pcm.len() as f64).sqrt() as f32;
-                rms < 32768.0 * 0.0056 // ≈ -45 dBFS
-            };
-            if peer.stream_jitter.should_drop_excess(quiet) {
-                // Cut to catch up. Kept (the first of a run: it is what the
-                // last played frame runs into) so the next played frame can
-                // start as a crossfade out of it; butting that frame against
-                // the last played one is a step in the wave.
-                if !peer.stream_cut_held {
-                    peer.stream_cut = pcm;
-                    peer.stream_cut_held = true;
-                }
-                if !stream_ring_paced { peer.stream_drain_time -= frame_dur; }
+/// Mix every watched stream's due audio into the stream ring (section 4b).
+///
+/// The ring holds one stream of audio, so the streams are mixed into it 20 ms
+/// at a time: a *slot* takes the next frame of every stream that has one, sums
+/// them, and pushes the sum once. Before this every peer pushed its own frames
+/// into the shared ring in turn: with two watched streams that have sound,
+/// the first filled the ring and the second was never heard (or, with no
+/// device, the two were played one after the other), and the ducker was
+/// stepped once per frame of each stream (audit 2, D-15). Now the ducker
+/// steps once per slot, which is 20 ms of the mix whatever the number of
+/// streams, and its ramp runs across the mix, so every stream's gain is
+/// continuous from one of its frames to the next.
+///
+/// With one stream a slot is that stream's frame, and what reaches the ring is
+/// exactly what the per-peer drain pushed (`stream_mix_tests`, against a
+/// frozen copy of it): the same frames, decoded, faded, dropped and ducked the
+/// same way, at the same moments.
+pub(crate) fn drain_streams(peers: &mut HashMap<PeerKey, PeerAudio>, cx: &mut StreamDrain<'_>) {
+    let frame_dur = Duration::from_millis(20);
+    let now = cx.now;
+    let mut any = false;
+    for peer in peers.values_mut() {
+        if peer.stream_audio_decoder.is_some() {
+            peer.stream_jitter.set_prime_frames(if cx.ring_paced { cx.prime } else { 0 });
+            peer.stream_tick_drained = 0;
+            any = true;
+        }
+    }
+    if !any {
+        return;
+    }
+    if !cx.ring_paced && now.duration_since(cx.out.drain_time) > STREAM_MAX_BEHIND {
+        cx.out.drain_time = now - STREAM_MAX_BEHIND;
+    }
+    let mut mix = [0i32; STEREO_FRAME_SAMPLES];
+    let mut pcm = [0i16; STEREO_FRAME_SAMPLES];
+    loop {
+        let due = if cx.ring_paced {
+            let len = cx.prod.lock().map(|p| p.occupied_len()).unwrap_or(usize::MAX);
+            len < cx.low_water
+        } else {
+            now.duration_since(cx.out.drain_time) >= frame_dur
+        };
+        // A stream may decode MAX_FRAMES_PER_TICK frames per tick (kept and
+        // dropped ones alike), as when each stream drained on its own.
+        let budget = peers
+            .values()
+            .any(|p| p.stream_audio_decoder.is_some() && p.stream_tick_drained < MAX_FRAMES_PER_TICK);
+        if !due || !budget {
+            break;
+        }
+        if !cx.ring_paced {
+            cx.out.drain_time += frame_dur;
+        }
+        let mut slot = Slot { ring_empty: None, restart: cx.out.restart };
+        let mut contributors = 0usize;
+        for peer in peers.values_mut() {
+            if !pull_stream_frame(peer, &mut slot, cx.prod, &mut pcm) {
                 continue;
             }
-            let ring_empty = stream_prod.lock().map(|p| p.occupied_len() == 0).unwrap_or(false);
-            if (peer.stream_onset_pending && ring_empty) || cx.out.restart {
-                // Playback starts (the stream's first audio, after a pause,
-                // on a new device): the whole first frame fades in, as a
-                // talkspurt's does. A stream's audio starts wherever its
-                // wave happens to be.
-                let n = STEREO_FRAME_SIZE as f32;
-                for (i, lr) in pcm.chunks_exact_mut(2).enumerate() {
-                    let g = i as f32 / n;
-                    lr[0] = (lr[0] as f32 * g) as i16;
-                    lr[1] = (lr[1] as f32 * g) as i16;
+            if contributors == 0 {
+                for (m, &s) in mix.iter_mut().zip(pcm.iter()) {
+                    *m = s as i32;
                 }
-            } else if peer.stream_cut_held {
-                crossfade_in(&peer.stream_cut, &mut pcm, 2);
+            } else {
+                for (m, &s) in mix.iter_mut().zip(pcm.iter()) {
+                    *m += s as i32;
+                }
             }
-            peer.stream_cut_held = false;
-            peer.stream_onset_pending = false;
-            cx.out.restart = false;
-            let (duck_from, duck_to) = cx.ducker.step(cx.any_remote_speaking);
-            let gain_from = stream_volume * duck_from;
-            let gain_to = stream_volume * duck_to;
-            let frame_n = STEREO_FRAME_SIZE as f32;
-            let sample_gain = |i: usize| -> f32 {
-                if (gain_from - gain_to).abs() <= 1e-6 {
-                    gain_to
+            contributors += 1;
+        }
+        if contributors == 0 {
+            // Every stream is idle: what comes next starts from silence.
+            if !cx.ring_paced {
+                cx.out.drain_time = now;
+            }
+            break;
+        }
+        // A stream that had nothing for this slot has a hole in its sound:
+        // its next frame starts again from silence, as a stream's first does.
+        for peer in peers.values_mut() {
+            if peer.stream_audio_decoder.is_some() && !peer.stream_in_slot {
+                peer.stream_onset_pending = true;
+                peer.stream_gap = true;
+            }
+        }
+        cx.out.restart = false;
+        let (duck_from, duck_to) = cx.ducker.step(cx.any_remote_speaking);
+        push_stream_mix(&mix, cx.volume * duck_from, cx.volume * duck_to, cx.stereo, cx.prod, cx.out);
+    }
+}
+
+/// One slot of the stream mix, as `pull_stream_frame` sees it.
+struct Slot {
+    /// Whether the stream ring was empty, read once per slot by the first
+    /// stream that asks (at the moment the per-peer drain read it).
+    ring_empty: Option<bool>,
+    /// The ring was emptied under us (`StreamOut::restart`): every frame of
+    /// this slot fades in.
+    restart: bool,
+}
+
+/// The next playable frame of `peer`'s stream audio, into `pcm` (20 ms of
+/// 48 kHz stereo): decoded (or concealed), with its own concealment fade,
+/// catch-up drops, onset fade-in and splice crossfade. False when it has none
+/// for this slot: idle (nothing buffered) or out of this tick's budget.
+fn pull_stream_frame(
+    peer: &mut PeerAudio,
+    slot: &mut Slot,
+    prod: &std::sync::Mutex<ringbuf::HeapProd<i16>>,
+    pcm: &mut [i16; STEREO_FRAME_SAMPLES],
+) -> bool {
+    peer.stream_in_slot = false;
+    let Some(decoder) = peer.stream_audio_decoder.as_mut() else {
+        return false;
+    };
+    loop {
+        if peer.stream_tick_drained >= MAX_FRAMES_PER_TICK {
+            return false;
+        }
+        let frame = peer.stream_jitter.drain();
+        if frame == Frame::Idle {
+            // Nothing to play: what comes next starts from silence. Done for
+            // this tick.
+            peer.stream_onset_pending = true;
+            peer.stream_concealed_level = 1.0;
+            peer.stream_tick_drained = MAX_FRAMES_PER_TICK;
+            return false;
+        }
+        peer.stream_tick_drained += 1;
+        *pcm = [0i16; STEREO_FRAME_SAMPLES];
+        let decode_ok = match &frame {
+            Frame::Packet(data) => decoder.decode(data, pcm).is_ok(),
+            Frame::Lost | Frame::Expand => decoder.decode(&[], pcm).is_ok(), // PLC
+            Frame::Idle => unreachable!(),
+        };
+        let was_expand = frame == Frame::Expand;
+        if let Frame::Packet(data) = frame {
+            peer.stream_jitter.recycle(data);
+        }
+        if !decode_ok {
+            continue;
+        }
+        // The stream's packets stopped (a stall, or the stream ended
+        // without a word): the concealment fades to silence across the
+        // episode, as voice's does, instead of repeating at level until
+        // it is cut off.
+        if was_expand {
+            let level = |k: f32| (1.0 - k / (super::jitter::MAX_EXPAND_FRAMES as f32 + 1.0)).powi(2);
+            let k = peer.stream_jitter.expand_index() as f32;
+            let (from, to) = (level(k - 1.0), level(k));
+            let n = STEREO_FRAME_SIZE as f32;
+            for (i, lr) in pcm.chunks_exact_mut(2).enumerate() {
+                let g = from + (to - from) * ((i + 1) as f32 / n);
+                lr[0] = (lr[0] as f32 * g) as i16;
+                lr[1] = (lr[1] as f32 * g) as i16;
+            }
+            peer.stream_concealed_level = to;
+        } else if peer.stream_concealed_level < 1.0 {
+            // Resumed: back up from the concealment's level (see voice).
+            let from = peer.stream_concealed_level;
+            peer.stream_concealed_level = 1.0;
+            let n = STEREO_FRAME_SIZE as f32;
+            for (i, lr) in pcm.chunks_exact_mut(2).enumerate() {
+                let g = from + (1.0 - from) * ((i + 1) as f32 / n);
+                lr[0] = (lr[0] as f32 * g) as i16;
+                lr[1] = (lr[1] as f32 * g) as i16;
+            }
+        }
+        let quiet = {
+            let sum_sq: f64 = pcm.iter().map(|&s| (s as f64) * (s as f64)).sum();
+            let rms = (sum_sq / pcm.len() as f64).sqrt() as f32;
+            rms < 32768.0 * 0.0056 // ≈ -45 dBFS
+        };
+        if peer.stream_jitter.should_drop_excess(quiet) {
+            // Cut to catch up. Kept (the first of a run: it is what the
+            // last played frame runs into) so the next played frame can
+            // start as a crossfade out of it; butting that frame against
+            // the last played one is a step in the wave.
+            if !peer.stream_cut_held {
+                peer.stream_cut = *pcm;
+                peer.stream_cut_held = true;
+            }
+            continue;
+        }
+        let ring_empty = *slot
+            .ring_empty
+            .get_or_insert_with(|| prod.lock().map(|p| p.occupied_len() == 0).unwrap_or(false));
+        if (peer.stream_onset_pending && (ring_empty || peer.stream_gap)) || slot.restart {
+            // Playback starts (the stream's first audio, after a pause or a
+            // hole in the mix, on a new device): the whole first frame fades
+            // in, as a talkspurt's does. A stream's audio starts wherever its
+            // wave happens to be.
+            let n = STEREO_FRAME_SIZE as f32;
+            for (i, lr) in pcm.chunks_exact_mut(2).enumerate() {
+                let g = i as f32 / n;
+                lr[0] = (lr[0] as f32 * g) as i16;
+                lr[1] = (lr[1] as f32 * g) as i16;
+            }
+        } else if peer.stream_cut_held {
+            crossfade_in(&peer.stream_cut, pcm, 2);
+        }
+        peer.stream_cut_held = false;
+        peer.stream_onset_pending = false;
+        peer.stream_gap = false;
+        peer.stream_in_slot = true;
+        return true;
+    }
+}
+
+/// Push one slot of the mix (the streams' frames summed, interleaved 48 kHz
+/// stereo) into the stream ring, its gain ramped from `gain_from` to
+/// `gain_to` across the slot, resampled to the device's rate if it needs it.
+fn push_stream_mix(
+    mix: &[i32; STEREO_FRAME_SAMPLES],
+    gain_from: f32,
+    gain_to: f32,
+    stereo: bool,
+    prod: &std::sync::Mutex<ringbuf::HeapProd<i16>>,
+    out: &mut StreamOut,
+) {
+    let frame_n = STEREO_FRAME_SIZE as f32;
+    let sample_gain = |i: usize| -> f32 {
+        if (gain_from - gain_to).abs() <= 1e-6 {
+            gain_to
+        } else {
+            gain_from + (gain_to - gain_from) * ((i + 1) as f32 / frame_n)
+        }
+    };
+    if out.resampler.is_none() {
+        // Output device is 48kHz — push directly
+        if let Ok(mut prod) = prod.lock() {
+            for i in 0..STEREO_FRAME_SIZE {
+                let g = sample_gain(i);
+                let l = mix[i * 2];
+                let r = mix[i * 2 + 1];
+                if stereo {
+                    let sl = ((l as f32) * g) as i32;
+                    let sr = ((r as f32) * g) as i32;
+                    let _ = prod.try_push(sl.clamp(-32768, 32767) as i16);
+                    let _ = prod.try_push(sr.clamp(-32768, 32767) as i16);
                 } else {
-                    gain_from + (gain_to - gain_from) * ((i + 1) as f32 / frame_n)
-                }
-            };
-            if cx.out.resampler.is_none() {
-                // Output device is 48kHz — push directly
-                if let Ok(mut prod) = stream_prod.lock() {
-                    for i in 0..STEREO_FRAME_SIZE {
-                        let g = sample_gain(i);
-                        let l = pcm[i * 2] as i32;
-                        let r = pcm[i * 2 + 1] as i32;
-                        if stream_is_stereo {
-                            let sl = ((l as f32) * g) as i32;
-                            let sr = ((r as f32) * g) as i32;
-                            let _ = prod.try_push(sl.clamp(-32768, 32767) as i16);
-                            let _ = prod.try_push(sr.clamp(-32768, 32767) as i16);
-                        } else {
-                            let mono = (l + r) / 2;
-                            let scaled = ((mono as f32) * g) as i32;
-                            let _ = prod.try_push(scaled.clamp(-32768, 32767) as i16);
-                        }
-                    }
-                }
-            } else if let Some(ref mut resampler) = cx.out.resampler {
-                // Resample stereo 48kHz → output device rate, then push
-                for i in 0..STEREO_FRAME_SIZE {
-                    let g = sample_gain(i);
-                    let l = pcm[i * 2] as f32 * g / 32768.0;
-                    let r = pcm[i * 2 + 1] as f32 * g / 32768.0;
-                    cx.out.accum_l.push(l as f64);
-                    cx.out.accum_r.push(r as f64);
-                }
-                let mut needed = resampler.input_frames_next();
-                while cx.out.accum_l.len() >= needed && cx.out.accum_r.len() >= needed {
-                    cx.out.scratch_l.clear();
-                    cx.out.scratch_l.extend(cx.out.accum_l.drain(..needed));
-                    cx.out.scratch_r.clear();
-                    cx.out.scratch_r.extend(cx.out.accum_r.drain(..needed));
-                    if let Ok(out) = resampler.process(&[&cx.out.scratch_l, &cx.out.scratch_r], None) {
-                        if let Ok(mut prod) = stream_prod.lock() {
-                            let len = out[0].len().min(out[1].len());
-                            for i in 0..len {
-                                if stream_is_stereo {
-                                    let _ = prod.try_push((out[0][i] * 32768.0).clamp(-32768.0, 32767.0) as i16);
-                                    let _ = prod.try_push((out[1][i] * 32768.0).clamp(-32768.0, 32767.0) as i16);
-                                } else {
-                                    let mono = (out[0][i] + out[1][i]) / 2.0;
-                                    let _ = prod.try_push((mono * 32768.0).clamp(-32768.0, 32767.0) as i16);
-                                }
-                            }
-                        }
-                    }
-                    needed = resampler.input_frames_next();
+                    let mono = (l + r) / 2;
+                    let scaled = ((mono as f32) * g) as i32;
+                    let _ = prod.try_push(scaled.clamp(-32768, 32767) as i16);
                 }
             }
         }
+    } else if let Some(ref mut resampler) = out.resampler {
+        // Resample stereo 48kHz → output device rate, then push
+        for i in 0..STEREO_FRAME_SIZE {
+            let g = sample_gain(i);
+            let l = mix[i * 2] as f32 * g / 32768.0;
+            let r = mix[i * 2 + 1] as f32 * g / 32768.0;
+            out.accum_l.push(l as f64);
+            out.accum_r.push(r as f64);
+        }
+        let mut needed = resampler.input_frames_next();
+        while out.accum_l.len() >= needed && out.accum_r.len() >= needed {
+            out.scratch_l.clear();
+            out.scratch_l.extend(out.accum_l.drain(..needed));
+            out.scratch_r.clear();
+            out.scratch_r.extend(out.accum_r.drain(..needed));
+            if let Ok(res) = resampler.process(&[&out.scratch_l, &out.scratch_r], None) {
+                if let Ok(mut prod) = prod.lock() {
+                    let len = res[0].len().min(res[1].len());
+                    for i in 0..len {
+                        if stereo {
+                            let _ = prod.try_push((res[0][i] * 32768.0).clamp(-32768.0, 32767.0) as i16);
+                            let _ = prod.try_push((res[1][i] * 32768.0).clamp(-32768.0, 32767.0) as i16);
+                        } else {
+                            let mono = (res[0][i] + res[1][i]) / 2.0;
+                            let _ = prod.try_push((mono * 32768.0).clamp(-32768.0, 32767.0) as i16);
+                        }
+                    }
+                }
+            }
+            needed = resampler.input_frames_next();
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "stream_mix_tests.rs"]
+mod stream_mix_tests;
 
 // ── Dedicated voice UDP receive thread ──────────────────────────────────────
 //

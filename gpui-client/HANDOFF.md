@@ -1924,3 +1924,15 @@ Things only the owner can do; nothing here blocks the rest.
   2. a video attachment and an audio attachment: right device, with no click at play, pause, seek and the end;
   3. stream audio with "separate stream output" on (right device);
   4. the interface sounds (right voice output device, never the separate stream-output device).
+- **Listen: two watched streams with sound while someone talks** (audit 2 D-15, `wip/fix2-streams-core`). The
+  core now mixes every watched stream's sound into the stream output (`pipeline::drain_streams`): before, the
+  streams took turns at one ring, so with two streams that have sound only the first was heard. One stream is
+  unchanged sample for sample (`stream_mix_tests`, against a frozen copy of the old drain); two and three streams
+  are sample-exact against a reference in the test, but nobody has heard them. Three people: B and C each Go Live
+  with sound (different music, or a tone each), A watches both with Settings → Audio → stream ducking on (50 %)
+  and D or B talks in bursts. A should hear both streams at once, each at its usual level; at each word both
+  dip together within about 60 ms, stay down half a second after the word, and come back over about a third of a
+  second, with no click, zipper or pumping at any point; stop watching one stream mid-sound, and start watching it
+  again: it leaves and comes back without a click (it fades in). With one watched stream nothing should differ
+  from before. Two loud streams together can reach full scale and clip (the sum is clamped as one stream was, not
+  soft-limited like voices: say if it should be).

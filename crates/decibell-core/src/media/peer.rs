@@ -105,7 +105,14 @@ pub struct PeerAudio {
     // Stream audio (screen-share audio) — unchanged location for now.
     pub stream_audio_decoder: Option<StereoOpusDecoder>,
     pub stream_jitter: JitterBuffer,
-    pub stream_drain_time: Instant,
+    /// Frames this stream decoded in the current tick of the stream mix
+    /// (`pipeline::drain_streams`); MAX_FRAMES_PER_TICK once it went idle.
+    pub stream_tick_drained: usize,
+    /// It gave a frame to the slot of the mix being made.
+    pub stream_in_slot: bool,
+    /// A slot of the mix was made without it (other streams played on): its
+    /// next frame fades in whatever the ring holds.
+    pub stream_gap: bool,
     /// The stream's audio is not playing (not started, or its jitter buffer
     /// went idle): the next frame into an empty ring fades in.
     pub stream_onset_pending: bool,
@@ -187,7 +194,9 @@ impl PeerAudio {
             last_reported_state: None,
             stream_audio_decoder: None,
             stream_jitter: JitterBuffer::new(),
-            stream_drain_time: now,
+            stream_tick_drained: 0,
+            stream_in_slot: false,
+            stream_gap: false,
             stream_onset_pending: true,
             stream_cut: [0; STEREO_FRAME_SAMPLES],
             stream_cut_held: false,

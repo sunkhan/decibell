@@ -587,20 +587,18 @@ impl StreamRx {
             on_voice_datagram(&mut pkt, &vrx, &mut rx.peers, &move || now);
         }
         let low_water = 480 + 480;
-        for peer in rx.peers.values_mut() {
-            super::pipeline::drain_peer_stream(peer, &mut super::pipeline::StreamDrain {
-                now,
-                ring_paced: true,
-                low_water,
-                prime: low_water.div_ceil(FRAME_SIZE) + 1,
-                stereo: false,
-                volume: 1.0,
-                any_remote_speaking: false,
-                ducker: &mut super::pipeline::StreamDucker::new(),
-                prod: &rx.stream_prod,
-                out: &mut self.out,
-            });
-        }
+        super::pipeline::drain_streams(&mut rx.peers, &mut super::pipeline::StreamDrain {
+            now,
+            ring_paced: true,
+            low_water,
+            prime: low_water.div_ceil(FRAME_SIZE) + 1,
+            stereo: false,
+            volume: 1.0,
+            any_remote_speaking: false,
+            ducker: &mut super::pipeline::StreamDucker::new(),
+            prod: &rx.stream_prod,
+            out: &mut self.out,
+        });
         rx.device.callback();
         rx.device.callback();
         rx.step += 1;
