@@ -78,8 +78,8 @@ they cannot all pass; a clean run needs the quiet desktop.
 - The fullscreen bar's "You're muted" bubble skips the no-Speak check the user panel's has.
 - In Studio Mode the speech-processing controls are drawn faded but stay clickable.
 
-**Step (3), the audit (restarted from scratch on the owner's word, 2026-12-03): the reports are in the tree
-as they land; the fixes are running.** Four auditors, reports only (`docs/audit2-{a,b,c,d}.md`: findings with
+**Step (3), the audit (restarted from scratch on the owner's word, 2026-12-03): all four reports are in the
+tree; the fixes were started and are paused (below).** Four auditors, reports only (`docs/audit2-{a,b,c,d}.md`: findings with
 id, kind, severity S1–S4, evidence, fix size) and their rows of `PARITY.md` corrected to what they could
 verify, which is why the count fell (43 done / 13 needs owner / 47 partial with all four in, 106 findings; it
 was 64 / 24 / 15): a row whose rule has no test that was run is `partial` again.
@@ -96,21 +96,37 @@ was 64 / 24 / 15): a row whose rule has no test that was run is `partial` again.
   cache's decode loop: same cause as A-6), D-8 (a video frame under an epoch the viewer lacks smears until the
   next keyframe), D-21 (toasts over dialog controls: the owner's design, his decision).
 
-**The fixes** (briefs in `~/.cache/decibell-dev/scratch/fix2/`: `common.md` binds every agent, then one brief
-each; at most four agents at a time, each alone in a worktree on `wip/fix2-<name>`, no agents of their own):
+**The fixes: PAUSED on 2026-12-03 at the owner's request (he needed the machine). Four agents were asked to
+stop at a clean point and did: every branch is committed (nothing uncommitted in any worktree), nothing is
+landed, nothing was running afterwards, the stack is down. Resume on his word.** Briefs in
+`~/.cache/decibell-dev/scratch/fix2/`: `common.md` binds every agent, then one brief each; at most four agents
+at a time, each alone in a worktree on `wip/fix2-<name>`, no agents of their own. To resume a started branch,
+start a fresh agent on the same brief and worktree with "continue from the branch as it is: read its commits
+and its last WIP commit's body, do what is listed below, then the checks in `common.md`" (don't re-create the
+branch). `tools/dev/local-stack.sh up` first.
 
-| brief | findings | worktree | state |
+| brief | findings | worktree, branch | state when paused |
 |---|---|---|---|
-| `brief-voice-core.md` | C-15 (tests record the desktop's real sink monitor: first), C-4 … C-7, C-21 … C-24, C-28, C-10, C-11, part of C-8 | `r2-voice` | running |
-| `brief-voice-tests.md` | C-20, C-27, C-3, C-12, C-18, C-40 (sample-exact tests; a grace before a committer seals with the new epoch) | `r2-people` | running |
-| `brief-conn.md` | A-20, A-13, A-1, A-5, A-18, A-8, A-4 | `r2-signin` | running |
-| `brief-streams-core.md` | D-15, D-8, D-10, D-11, D-2, D-9, D-4, D-12, D-3, D-13, D-26 | `r2-app` | running |
-| `brief-app.md` | D-25 + A-6 + A-7 + B-10 (image cache), D-22 … D-24 (toasts' tests), D-17 a / b (theme checks) | to assign | waiting |
-| `brief-shell.md` | A-15, A-16, A-9, A-11, A-19, A-3, A-10, A-14, A-17 | to assign | waiting |
-| `brief-voice-ui.md` | C-25 / D-18, C-29 … C-32, C-41, D-20 and the self-tests of every new voice feature (C-2, C-14, C-16, C-17, C-19, C-26, C-34, C-36, C-38, C-39, D-19); split in two if it is too much for one | to assign | waiting (after C-15 lands) |
-| `brief-chat.md` | B-2, B-16, B-15, B-17, B-4, B-13, B-11, B-3 and the missing tests B-8, B-9, B-14, B-12, B-7, B-5, B-1 | to assign (`r2-chat` is free) | waiting |
-| `brief-streams-ui.md` | D-1, D-5, D-7, D-16, A-12 (the stream menu, the fullscreen bar, ducking seen working) | to assign | waiting (after D-15 lands) |
+| `brief-voice-core.md` | C-15, C-4 … C-7, C-21 … C-24, C-28, C-10, C-11, part of C-8 | `r2-voice`, `wip/fix2-voice-core` (6 commits) | Code done and unit-tested (core 521 passed; the click tests for C-21 / C-28 fail with the fixes reverted); four `cargo check` configurations passed. C-15: the voice self-tests ran with the new guard for 17 of 36, all PASS, every stream on the test's own sinks. C-24: largest Studio frame measured 1,014 B against 1,171 B, so the encoder was not bounded (bounding changed every frame's encoding); oversize frames are logged. C-10 not fixed (known limitation in FEATURES 7.4). **Left:** the rest of the voice group from `call-share` on, `settings-audio-in-voice`, `settings-audio-in-call`, `settings-audio-meter`, `people-voice-nickname`, each new self-test three times, `cargo test --workspace`, `tools/win-check.sh` (C-8), then drop "WIP" from the docs commit. Workspace clippy already failed in `decibell-ui` before this branch |
+| `brief-voice-tests.md` | C-20, C-27, C-3, C-12, C-18, C-40 | `r2-people`, `wip/fix2-voice-tests` (6 commits) | All six done in the core (`cargo test --locked --lib`: 530 passed, 14 ignored). C-20 / C-27 sample-exact against libopus's decode, plain and sealed. C-40 fixed: a member that merged N packets after the committer lost exactly N, now none for N = 0 … 10 (500 ms grace after our own self-update; a removal still switches at once). C-3: echo down 64.9 dB with one stage, 53.8 dB cascaded; Enhanced exactly 1,440 samples late. **Two new findings kept as ignored tests:** with Standard noise suppression (the default) a slammed door and loud typing open the automatic gate (56 and 179 of 300 frames sent; Enhanced keeps both out); after someone else's commit, later mergers still lose the earlier merger's packets, and a joiner's packets are lost until each member merges. **Left:** the four `cargo check` configurations, clippy, `cargo test --workspace`, `tools/win-check.sh` (this worktree's GPUI copy lacked patch 0053: rebuilt with `tools/fetch-gpui.sh`, nothing rerun since), `voice-join` and `voice-processing` on a no-LTO build; the 500 ms grace measured on the stack. Core tests there need `PKG_CONFIG_PATH=/home/sun/Desktop/decibell/electron-client/native/vendor/ffmpeg/lib/pkgconfig`. Product lines touched: `pipeline.rs` section 1b moved unchanged into the new `media/aec_reference.rs`; `frame_crypto.rs` (`KeyRing`, `AudioSealer::seal`, `seal_video_frame`); `e2ee/group.rs` (`Sealing`, `after_merge`) |
+| `brief-conn.md` | A-20, A-13, A-1, A-5, A-18, A-8, A-4 | `r2-signin`, `wip/fix2-conn` (one WIP commit: its body lists everything) | **A-20 reproduced**: `voice-central-resume` failed on the unchanged code (the model still showed us in Lounge, the server's roster no longer had us, the community signed in again, the watched stream got 0 frames in 2 s, no sound, no toast). Fixed: a central sign-in hands the fresh token to communities that have a client (`SESSION_TOKEN_UPDATE`) and connects only those without one; the test passes, and `call-central-resume` (a DM call survives central's link dropping) too. Code written for all seven; each new self-test passed once (`accounts-community-unreachable`, `accounts-logout-offline`, `accounts-central-cert`, `accounts-resume-presence`). **Left:** in `crates/decibell-core`: `DECIBELL_BLESS_GOLDEN=1 cargo test --locked --lib every_event_matches_the_golden_wire_shape` (it was stopped mid-run), then the full `cargo test --lib`; the `rejoin_locked` refactor in `api/servers.rs` and the new test in `api/tests.rs` have **never been compiled**; A-18's unit test not run; all of `common.md`'s checks; three passes of each new self-test; PARITY / FEATURES / the report's lines; split the one commit by finding. `electron-client/native/vendor` is symlinked there to the main tree's (git-excluded) |
+| `brief-streams-core.md` | D-15, D-8, D-10, D-11, D-2, D-9, D-4, D-12, D-3, D-13, D-26 | `r2-app`, `wip/fix2-streams-core` (4 commits) | D-15, D-8, D-10, D-11, D-9 done and unit-tested (each test fails with its fix removed). **D-15 was worse than read: every watched stream pushed into one ring, so of two streams with sound only the first was ever heard**; streams are now mixed and the mix ducked once per 20 ms (one stream sample-identical to before). Two loud streams summed are hard-clamped, not soft-limited like voices: noted for the owner. **Left:** D-2 / D-4 (a draft of `capture.rs` saved as `gpui-client/docs/wip-fix2-streams-core-d2-d4.patch`, never compiled: finish it, then delete the patch file), D-12's impairment seam and self-test, D-3, D-13, D-26, the report's "Fixed" marks, all of `common.md`'s checks. Core tests there: `PKG_CONFIG_PATH=<worktree>/gpui-client/vendor/ffmpeg/lib/pkgconfig`. `peer.rs` lost `stream_drain_time` and gained three stream-mix fields: expect a conflict with the two voice branches when stacking |
+| `brief-app.md` | D-25 + A-6 + A-7 + B-10 (the image cache, found by three auditors), D-22 … D-24 (toasts' tests), D-17 a / b (theme checks) | to assign | not started |
+| `brief-shell.md` | A-15, A-16, A-9, A-11, A-19, A-3, A-10, A-14, A-17 | to assign | not started |
+| `brief-chat.md` | B-2, B-16, B-15, B-17, B-4, B-13, B-11, B-3 and the missing tests B-8, B-9, B-14, B-12, B-7, B-5, B-1 | to assign (`r2-chat` is free) | not started |
+| `brief-voice-ui.md` | C-25 / D-18, C-29 … C-32, C-41, D-20 and the self-tests of every new voice feature (C-2, C-14, C-16, C-17, C-19, C-26, C-34, C-36, C-38, C-39, D-19); split in two if it is too much for one | to assign | not started (after `wip/fix2-voice-core` lands) |
+| `brief-streams-ui.md` | D-1, D-5, D-7, D-16, A-12 (the stream menu, the fullscreen bar, ducking seen working) | to assign | not started (after `wip/fix2-streams-core` lands) |
 | not written yet | the capture set for the four themes (D-17 c) | | |
+
+Stacking order when the four started branches are finished: `wip/fix2-voice-tests` (it moved a block of
+`pipeline.rs` into a new file), then `wip/fix2-voice-core`, then `wip/fix2-streams-core` (`peer.rs`), then
+`wip/fix2-conn` (no overlap with the other three).
+
+**The owner's desktop and the tests, still to close:** until `wip/fix2-voice-core` lands, every voice self-test
+on the branch head starts the system echo reference on the desktop's default sink and so records the monitor of
+his headset (nothing is played, nothing leaves the process; C-15). Seen by that agent and not yet looked into:
+the stream tap's "All apps" mode links every app's audio, his included, into `decibell_capture` during tests.
+Both are to be fixed before another full self-test run.
 
 Questions the audits raised that are **the owner's to answer** (nobody changes these): where toasts sit
 (A-2 / D-21); people hidden when streams fill the voice grid (C-1); whether the whole-system echo reference
