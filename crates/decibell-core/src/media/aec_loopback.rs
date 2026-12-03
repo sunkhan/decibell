@@ -429,6 +429,14 @@ impl Drop for AecLoopback {
 
 // ── Zero-allocation mono downmix helpers ─────────────────────────────────────
 
+/// The loopback mix formats the downmix reads: 32-bit float, 16- and 32-bit
+/// signed integer (WASAPI's shared-mode mix format is 32-bit float almost
+/// always).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn loopback_format_readable(is_float: bool, bits: u16) -> bool {
+    matches!((is_float, bits), (true, 32) | (false, 16) | (false, 32))
+}
+
 #[inline]
 fn sanitize(v: f32) -> f32 {
     if v.is_finite() { v } else { 0.0 }
@@ -931,6 +939,20 @@ mod windows_wasapi {
                 } else {
                     mix.wFormatTag == 3
                 };
+                // A mix format the downmix can't read (24-bit packed, 64-bit
+                // float, ...) is not a reference: it was marked ready and fed
+                // AEC3 zeros (audit 2, C-8). Fail instead: the pipeline keeps
+                // its in-app reference and tries again later.
+                if !loopback_format_readable(is_float, bits) {
+                    CoTaskMemFree(Some(mix_ptr as *const _));
+                    return Err(format!(
+                        "WASAPI loopback mix format not supported: {}-bit {} ({}ch @ {}Hz)",
+                        bits,
+                        if is_float { "float" } else { "integer" },
+                        channels,
+                        rate
+                    ));
+                }
 
                 let init_res = audio_client.Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
@@ -998,16 +1020,12 @@ mod windows_wasapi {
                             } else {
                                 let bytes = (num_frames as usize) * block_align;
                                 let raw = std::slice::from_raw_parts(data_ptr, bytes);
-                                if is_float && bits == 32 {
+                                if is_float {
                                     push_f32le_mono(raw, channels, &mut prod);
-                                } else if !is_float && bits == 16 {
+                                } else if bits == 16 {
                                     push_s16le_mono(raw, channels, &mut prod);
-                                } else if !is_float && bits == 32 {
-                                    push_s32le_mono(raw, channels, &mut prod);
                                 } else {
-                                    for _ in 0..num_frames {
-                                        let _ = prod.try_push(0.0);
-                                    }
+                                    push_s32le_mono(raw, channels, &mut prod);
                                 }
                             }
                         }
@@ -1174,6 +1192,8 @@ pub(crate) mod tests {
         let ours: Vec<_> = crate::media::test_sink::own_capture_sources()
             .into_iter()
             .filter(|(node, _)| node == "decibell-aec-loopback")
+            // Another test's loopback being linked this instant records nothing yet.
+            .filter(|(_, source)| source != "#4294967295")
             .collect();
         assert!(
             !ours.is_empty() && ours.iter().all(|(_, source)| *source == format!("{}.monitor", sink.name()) || source.starts_with("decibell-core-test-")),
@@ -1208,6 +1228,19 @@ pub(crate) mod tests {
         wait("the loopback to report it failed", std::time::Duration::from_secs(3), || lb.is_failed());
         let after: Vec<String> = hooks.transitions.lock().unwrap()[before..].to_vec();
         println!("sink unloaded: not ready after {not_ready_after:?}; the stream reported {after:?}");
+    }
+
+    /// Audit 2, C-8: a mix format the downmix can't read is refused (the
+    /// WASAPI loopback fails before it is marked ready) instead of feeding
+    /// AEC3 zeros as a live reference.
+    #[test]
+    fn only_readable_mix_formats_make_a_loopback() {
+        assert!(loopback_format_readable(true, 32));
+        assert!(loopback_format_readable(false, 16));
+        assert!(loopback_format_readable(false, 32));
+        for (float, bits) in [(false, 24), (false, 8), (true, 64), (true, 16), (false, 20)] {
+            assert!(!loopback_format_readable(float, bits), "{bits}-bit float={float}");
+        }
     }
 
     #[test]
