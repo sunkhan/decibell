@@ -515,6 +515,22 @@ fn draw_pending(cx: &TestCx) -> Result<()> {
     })
 }
 
+/// Closes every toast as its ✕ does (the kit's `Toasts::dismiss_all`) and draws the frame without
+/// them: since 844df37e the stack sits 158 px below the window's top, centred, over the upper part
+/// of a centred dialog, and a click there lands on the toast (`.occlude()`), which it dismisses.
+fn close_toasts(cx: &TestCx) -> Result<()> {
+    let closed = cx.update(|_, cx| {
+        let titles: Vec<String> = model(cx).toasts.read(cx).toasts().iter().map(|t| t.title.to_string()).collect();
+        decibell_ui::Toasts::dismiss_all(cx);
+        titles
+    })?;
+    draw_pending(cx)?;
+    if !closed.is_empty() {
+        cx.log(format_args!("closed the toast(s) first: {closed:?}"));
+    }
+    Ok(())
+}
+
 /// Waits until nothing has been drawn for 1 s and returns the counters.
 async fn settle_drawn(cx: &TestCx) -> Result<Frames> {
     let started = Instant::now();
@@ -2915,6 +2931,12 @@ async fn check_golive_software(cx: TestCx) -> Result<()> {
     cx.log(format_args!("the picker refused: \"{error}\" in the dialog"));
     ensure!(!error.contains("not available") && !error.contains("No hardware encoder"), "the start failed on the encoder, not at the picker: {error}");
     std::fs::remove_file(portal_control("refuse")?)?;
+    // The test's own E2EE unlock (`ready`) raised "Encryption unlocked" (5 s), and since the
+    // owner's toasts (844df37e) sit 158 px below the window's top, centred, it lies over this
+    // dialog's ✕ once the refusal's error line has grown the dialog (its header 23 px higher: a
+    // probe run read the ✕ at y 188–220 with the toast still up, and the click dismissed the
+    // toast). A person closes the toast first; so does the test, on a frame drawn with the error.
+    close_toasts(&cx)?;
     click_probe(&cx, "go-live-close").await?;
     wait_for(&cx, Duration::from_secs(5), "the dialog to close", |_| !probes::flag_set("go-live-open")).await?;
     cx.sleep(Duration::from_millis(400)).await;
