@@ -78,6 +78,18 @@ they cannot all pass; a clean run needs the quiet desktop.
 - The fullscreen bar's "You're muted" bubble skips the no-Speak check the user panel's has.
 - In Studio Mode the speech-processing controls are drawn faded but stay clickable.
 
+**Step (3), the audit, is running since 2026-12-03 14:20: four auditors, reports only, nothing fixed.**
+Briefs: `~/.cache/decibell-dev/scratch/audit2/brief-{a,b,c,d}.md` (the method is the same; A = §1–§4 in
+`.worktrees/r2-signin`, B = §5–§6 in `.worktrees/r2-chat`, C = §7 with the core's audio code in
+`.worktrees/r2-voice`, D = §8–§9 with the core's video transport in `.worktrees/r2-app`; branches
+`wip/audit2-<x>`). Each writes `docs/audit2-<x>.md` (findings with ids, kind, severity S1–S4, evidence, fix
+size) and corrects its rows of `PARITY.md`. They run self-tests against a frozen build:
+`.worktrees/land/gpui-client/target-nolto/release/decibell` (head `52052311`): **do not rebuild
+`target-nolto` in the landing tree while they run** (`cargo check` there uses `target/` and is fine).
+After they report: land the four reports and the PARITY rows (`land-parity.py`), then fix by severity with
+agents per area, then a full self-test run, then the quiet-desktop run. Still open in step (2): the capture
+set for the four themes (Nocturne and Matinee beside Electron's, the Pure Black pair alone).
+
 **Broken or unknown:**
 - **Electron's bar fails, and CI's Windows Native Check is red on `d20ecf33` and `1acfc293` (job `check`).**
   (1) `electron-client/native/Cargo.lock` was not updated for the core's new dependency (`dfn3_rs`), so
