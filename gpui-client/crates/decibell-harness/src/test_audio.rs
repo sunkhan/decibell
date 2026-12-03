@@ -170,13 +170,15 @@ fn split_unlinked(all: Vec<String>) -> (Vec<String>, usize) {
     (linked, pending.len())
 }
 
-/// The streams of process `pid` as the sound server has them now.
+/// The streams of process `pid` as the sound server has them now: its pulse clients' (the
+/// session's output and microphone, sounds, attachment playback), by the process id they name.
+/// The echo canceller's PipeWire-native loopback names only its client and isn't among them: the
+/// voice tests' parents watch every stream, those included, with [`StreamGuard`].
 pub fn streams_of(pid: u32) -> Result<Streams> {
     let sinks = pactl(&["-f", "json", "list", "sink-inputs"])?;
     let sources = pactl(&["-f", "json", "list", "source-outputs"])?;
-    let clients = client_pids()?;
-    let (sinks, pending_out) = split_unlinked(targets(&sinks, "sink", pid, &names("sinks")?, &clients));
-    let (sources, pending_in) = split_unlinked(targets(&sources, "source", pid, &names("sources")?, &clients));
+    let (sinks, pending_out) = split_unlinked(targets(&sinks, "sink", pid, &names("sinks")?, &[]));
+    let (sources, pending_in) = split_unlinked(targets(&sources, "source", pid, &names("sources")?, &[]));
     Ok(Streams { sinks, sources, unlinked: pending_out + pending_in })
 }
 
