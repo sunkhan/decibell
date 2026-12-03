@@ -308,16 +308,33 @@ async fn at_rest(cx: &TestCx, what: &str) -> Result<()> {
         let v = decibell_ui::visible_window_bounds(window, cx);
         point(v.left() + v.size.width * 0.4, v.top() + gpui::px(12.))
     })?;
-    cx.mouse_move(at)?;
-    cx.sleep(Duration::from_millis(600)).await;
-    let (stores, _subs) = Changes::watch_all(cx)?;
-    let before = cx.frames()?;
-    let disturbed = cx.watched_sleep(Duration::from_secs(3)).await?;
-    let frames = cx.frames()?.since(before);
-    let notified: Vec<String> = stores.borrow().iter().map(|(k, n)| format!("{k} {n}")).collect();
-    cx.log(format_args!("{what} at rest: {} drawn / {} presented in 3 s; stores that notified: [{}]{}", frames.drawn, frames.presented, notified.join(", "), disturbed.map(|d| format!(" (disturbed: {d})")).unwrap_or_default()));
-    ensure!(frames.drawn <= 12, "{what} drew {} frames in 3 s at rest (stores that notified: [{}])", frames.drawn, notified.join(", "));
-    Ok(())
+    // A try during which the desktop disturbed the window (its focus changed hands, a pointer that
+    // isn't the test's moved over it: 2026-12-03, 87 frames drawn in theater with the owner's pointer
+    // over the window) and that drew too much is made again, as the measurements in `check_share`
+    // are (three tries, then inconclusive); an undisturbed try asserts as before.
+    let mut last = String::new();
+    for _ in 0..3 {
+        cx.mouse_move(at)?;
+        cx.sleep(Duration::from_millis(600)).await;
+        let (stores, _subs) = Changes::watch_all(cx)?;
+        let before = cx.frames()?;
+        let disturbed = cx.watched_sleep(Duration::from_secs(3)).await?;
+        let frames = cx.frames()?.since(before);
+        let notified: Vec<String> = stores.borrow().iter().map(|(k, n)| format!("{k} {n}")).collect();
+        last = format!(
+            "{} drawn / {} presented in 3 s; stores that notified: [{}]{}",
+            frames.drawn,
+            frames.presented,
+            notified.join(", "),
+            disturbed.as_ref().map(|d| format!(" (disturbed: {d})")).unwrap_or_default()
+        );
+        cx.log(format_args!("{what} at rest: {last}"));
+        if frames.drawn <= 12 {
+            return Ok(());
+        }
+        ensure!(disturbed.is_some(), "{what} drew {} frames in 3 s at rest (stores that notified: [{}])", frames.drawn, notified.join(", "));
+    }
+    Err(decibell_harness::inconclusive(format_args!("{what} at rest: no undisturbed try in three ({last})")))
 }
 
 /// Until 300 ms pass without a draw, at most 3 s (a playing stream presents all the time, so
