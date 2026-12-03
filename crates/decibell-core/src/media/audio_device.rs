@@ -1,6 +1,5 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SizedSample};
-use smallvec::SmallVec;
 use std::time::Instant;
 use std::sync::Arc;
 use arc_swap::ArcSwap;
@@ -649,23 +648,32 @@ pub fn build_input_stream_with_mode(
 // soft-clipped, then converted to the device's format via `T::from_sample`.
 // `out_ch.max(1)` guards against a 0-channel device reaching `chunks_exact_mut`.
 
-fn pop_voice_sum_stereo(guards: &mut [(std::sync::MutexGuard<HeapCons<i16>>, bool)]) -> (i32, i32) {
-    let mut sum_l: i32 = 0;
-    let mut sum_r: i32 = 0;
-    for (g, stereo) in guards.iter_mut() {
-        if *stereo {
-            if let Some(l) = g.try_pop() {
-                let r = g.try_pop().unwrap_or(l);
-                sum_l += l as i32;
-                sum_r += r as i32;
+/// Frames mixed at a time: a device period longer than this is mixed in
+/// passes. The voices' sums for a pass are kept in `OutputMix::voice_acc`,
+/// allocated with the mix, so the callback allocates nothing however many
+/// peers are listed (audit 2, C-11: their guards were collected into a
+/// `SmallVec<[_; 8]>`, which spilled to the heap on every callback past 8).
+pub(crate) const MIX_CHUNK: usize = 1024;
+
+/// Add one peer's next `acc.len()` frames to `acc` (an i16-scale sum per
+/// channel), as the device plays them: a stereo ring's samples as (L, R)
+/// pairs, a mono ring's to both. A peer whose ring runs short adds nothing
+/// for the frames it lacks. The integer sum, as when every peer was popped
+/// frame by frame together: the mix is the same sample for sample.
+#[inline]
+fn add_peer_voice(acc: &mut [(i32, i32)], cons: &mut HeapCons<i16>, stereo: bool) {
+    for a in acc.iter_mut() {
+        if stereo {
+            if let Some(l) = cons.try_pop() {
+                let r = cons.try_pop().unwrap_or(l);
+                a.0 += l as i32;
+                a.1 += r as i32;
             }
-        } else if let Some(s) = g.try_pop() {
-            let v = s as i32;
-            sum_l += v;
-            sum_r += v;
+        } else if let Some(v) = cons.try_pop() {
+            a.0 += v as i32;
+            a.1 += v as i32;
         }
     }
-    (sum_l, sum_r)
 }
 
 /// What the pipeline tells a live output stream's callback, and what the
@@ -809,6 +817,8 @@ pub(crate) struct OutputMix {
     ctl: Arc<OutputCtl>,
     gains: Gains,
     cues: CueVoices,
+    /// The voices' sum for one pass of at most `MIX_CHUNK` frames.
+    voice_acc: Box<[(i32, i32)]>,
 }
 
 impl OutputMix {
@@ -822,7 +832,8 @@ impl OutputMix {
     ) -> Self {
         // `max(1)` guards against a 0-channel device reaching `chunks_exact_mut`.
         let gains = Gains::new(ctl.rate);
-        OutputMix { n: out_ch.max(1) as usize, peers, stream, pull_stats, ctl, gains, cues }
+        let voice_acc = vec![(0, 0); MIX_CHUNK].into_boxed_slice();
+        OutputMix { n: out_ch.max(1) as usize, peers, stream, pull_stats, ctl, gains, cues, voice_acc }
     }
 
     pub(crate) fn render<T>(&mut self, data: &mut [T])
@@ -850,26 +861,9 @@ impl OutputMix {
             return;
         }
         let peer_snapshot = self.peers.load();
-        // Stack-inline for the typical ≤8-peer channel so the real-time output
-        // callback does no heap allocation (only a >8-peer channel spills to the
-        // heap). Read each peer's stereo flag while holding its consumer lock so
-        // a mono↔stereo transition never misaligns the ring.
-        let mut voice_guards: SmallVec<[(std::sync::MutexGuard<HeapCons<i16>>, bool); 8]> = peer_snapshot
-            .iter()
-            .filter_map(|p| {
-                let g = p.cons.try_lock().ok()?;
-                let s = p.stereo.load(Acquire);
-                Some((g, s))
-            })
-            .collect();
-        if voice_guards.iter().any(|(g, s)| {
-            let need = if *s { frames * 2 } else { frames };
-            let a = g.occupied_len();
-            a > 0 && a < need
-        }) {
-            pull_stats.note_short();
-        }
-        let any_peer_stereo = voice_guards.iter().any(|(_, s)| *s);
+        // A peer whose ring holds audio, but less than this period: zeros
+        // get spliced into its voice. Read under its lock, as its samples are.
+        let mut short = false;
 
         // The stream-audio ring's lock is the pipeline's for an instant now
         // and then (it empties the ring on a device switch): stream audio
@@ -881,65 +875,89 @@ impl OutputMix {
         };
         let stream_stereo = n >= 2
             && self.stream.as_ref().is_some_and(|(_, flag)| flag.load(std::sync::atomic::Ordering::Relaxed));
-        let render_stereo = n >= 2 && (stream_stereo || any_peer_stereo);
 
         let mut aec_guard = pull_stats.try_lock_aec();
         let step = self.gains.step;
-        for frame in data.chunks_exact_mut(n) {
-            Gains::approach(&mut self.gains.voice, target_voice, step);
-            Gains::approach(&mut self.gains.program, target_program, step);
-            Gains::approach(&mut self.gains.master, target_master, step);
-            let (gp, gm) = (self.gains.program, self.gains.master);
-            let (raw_vl, raw_vr) = pop_voice_sum_stereo(&mut voice_guards);
-            let vg = self.gains.voice * gp;
-            let vl = scaled(raw_vl, vg);
-            let vr = scaled(raw_vr, vg);
-            let c = self.cues.sample();
-            if render_stereo {
-                let (sl, sr) = match (&mut stream_guard, stream_stereo) {
-                    (Some(g), true) => (
-                        scaled(g.try_pop().unwrap_or(0) as i32, gp),
-                        scaled(g.try_pop().unwrap_or(0) as i32, gp),
-                    ),
-                    (Some(g), false) => {
-                        let s = scaled(g.try_pop().unwrap_or(0) as i32, gp);
-                        (s, s)
-                    }
-                    (None, _) => (0, 0),
-                };
-                let mut ml = soft_clip((vl + sl + c) as f32 / 32768.0);
-                let mut mr = soft_clip((vr + sr + c) as f32 / 32768.0);
-                if gm != 1.0 {
-                    ml *= gm;
-                    mr *= gm;
+        for (pass, chunk) in data.chunks_mut(MIX_CHUNK * n).enumerate() {
+            let pass_frames = chunk.len() / n;
+            let acc = &mut self.voice_acc[..pass_frames];
+            acc.fill((0, 0));
+            // Each peer's frames for this pass, one peer at a time under its
+            // own lock (a peer whose lock the pipeline holds this instant sits
+            // the pass out). Read the stereo flag under the lock, so a
+            // mono↔stereo switch never misaligns the ring.
+            let mut any_peer_stereo = false;
+            for p in peer_snapshot.iter() {
+                let Ok(mut g) = p.cons.try_lock() else { continue };
+                let stereo = p.stereo.load(Acquire);
+                if pass == 0 {
+                    let need = if stereo { frames * 2 } else { frames };
+                    let a = g.occupied_len();
+                    short |= a > 0 && a < need;
                 }
-                let mono = (ml + mr) * 0.5;
-                pull_stats.tap_push(mono);
-                if let Some(ref mut aec) = aec_guard {
-                    let _ = aec.try_push(mono);
-                }
-                let left = T::from_sample(ml);
-                let right = T::from_sample(mr);
-                frame[0] = left;
-                frame[1] = right;
-                for ch in &mut frame[2..] { *ch = left; }
-            } else {
-                let v = if any_peer_stereo { (vl + vr) / 2 } else { vl };
-                let s = match &mut stream_guard {
-                    Some(g) => scaled(g.try_pop().unwrap_or(0) as i32, gp),
-                    None => 0,
-                };
-                let mut m = soft_clip((v + s + c) as f32 / 32768.0);
-                if gm != 1.0 {
-                    m *= gm;
-                }
-                pull_stats.tap_push(m);
-                if let Some(ref mut aec) = aec_guard {
-                    let _ = aec.try_push(m);
-                }
-                let mixed = T::from_sample(m);
-                for ch in frame.iter_mut() { *ch = mixed; }
+                any_peer_stereo |= stereo;
+                add_peer_voice(acc, &mut g, stereo);
             }
+            let render_stereo = n >= 2 && (stream_stereo || any_peer_stereo);
+
+            for (frame, &(raw_vl, raw_vr)) in chunk.chunks_exact_mut(n).zip(self.voice_acc[..pass_frames].iter()) {
+                Gains::approach(&mut self.gains.voice, target_voice, step);
+                Gains::approach(&mut self.gains.program, target_program, step);
+                Gains::approach(&mut self.gains.master, target_master, step);
+                let (gp, gm) = (self.gains.program, self.gains.master);
+                let vg = self.gains.voice * gp;
+                let vl = scaled(raw_vl, vg);
+                let vr = scaled(raw_vr, vg);
+                let c = self.cues.sample();
+                if render_stereo {
+                    let (sl, sr) = match (&mut stream_guard, stream_stereo) {
+                        (Some(g), true) => (
+                            scaled(g.try_pop().unwrap_or(0) as i32, gp),
+                            scaled(g.try_pop().unwrap_or(0) as i32, gp),
+                        ),
+                        (Some(g), false) => {
+                            let s = scaled(g.try_pop().unwrap_or(0) as i32, gp);
+                            (s, s)
+                        }
+                        (None, _) => (0, 0),
+                    };
+                    let mut ml = soft_clip((vl + sl + c) as f32 / 32768.0);
+                    let mut mr = soft_clip((vr + sr + c) as f32 / 32768.0);
+                    if gm != 1.0 {
+                        ml *= gm;
+                        mr *= gm;
+                    }
+                    let mono = (ml + mr) * 0.5;
+                    pull_stats.tap_push(mono);
+                    if let Some(ref mut aec) = aec_guard {
+                        let _ = aec.try_push(mono);
+                    }
+                    let left = T::from_sample(ml);
+                    let right = T::from_sample(mr);
+                    frame[0] = left;
+                    frame[1] = right;
+                    for ch in &mut frame[2..] { *ch = left; }
+                } else {
+                    let v = if any_peer_stereo { (vl + vr) / 2 } else { vl };
+                    let s = match &mut stream_guard {
+                        Some(g) => scaled(g.try_pop().unwrap_or(0) as i32, gp),
+                        None => 0,
+                    };
+                    let mut m = soft_clip((v + s + c) as f32 / 32768.0);
+                    if gm != 1.0 {
+                        m *= gm;
+                    }
+                    pull_stats.tap_push(m);
+                    if let Some(ref mut aec) = aec_guard {
+                        let _ = aec.try_push(m);
+                    }
+                    let mixed = T::from_sample(m);
+                    for ch in frame.iter_mut() { *ch = mixed; }
+                }
+            }
+        }
+        if short {
+            pull_stats.note_short();
         }
         self.cues.end(frames);
     }
@@ -1542,12 +1560,12 @@ pub(crate) mod mix_tests {
                 username: "studio".into(),
                 cons: Arc::new(std::sync::Mutex::new(st_cons)),
                 stereo: Arc::new(AtomicBool::new(true)),
-            },
+                },
             PeerOutput {
                 username: "mono".into(),
                 cons: Arc::new(std::sync::Mutex::new(mo_cons)),
                 stereo: Arc::new(AtomicBool::new(false)),
-            },
+                },
         ]));
         let ctl = OutputCtl::new(48_000);
         let (_cues, voices) = CueBus::new(48_000, std::thread::current(), u64::MAX);

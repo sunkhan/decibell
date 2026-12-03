@@ -142,6 +142,8 @@ mod epoch_path_tests;
 mod aec_tests;
 #[cfg(test)]
 mod auto_sensitivity_tests;
+#[cfg(test)]
+mod mix_peers_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod test_sink;
 #[cfg(all(test, target_os = "linux"))]
