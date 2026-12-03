@@ -140,6 +140,8 @@ mod spatial_path_tests;
 mod epoch_path_tests;
 #[cfg(test)]
 mod aec_tests;
+#[cfg(test)]
+mod auto_sensitivity_tests;
 pub mod video_packet;
 pub mod video_pipeline;
 pub mod video_receiver;
