@@ -57,6 +57,19 @@ const MAX_FEC_GROUPS: usize = (MAX_PACKETS_PER_FRAME as usize / FEC_GROUP_SIZE a
 /// Senders with no packets for this long are forgotten entirely.
 const SENDER_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// A fragment of the keyframe a sender's chain last started from, arriving
+/// again within this long and this many frames of it, is that keyframe's
+/// (its late original after FEC rebuilt it, or a network duplicate), not a
+/// restarted stream's keyframe 0: no stream restarts that fast.
+const RECENT_KEYFRAME_WINDOW: Duration = Duration::from_millis(250);
+const RECENT_KEYFRAME_FRAMES: u32 = 32;
+
+/// Parity packets kept per sender for frames none of whose fragments has
+/// arrived yet (a reordering put the parity first). Each holds a payload
+/// (1.2 KB); the oldest goes when a new one needs the room, so garbage can't
+/// grow it.
+const MAX_EARLY_FEC: usize = 4;
+
 /// Finished assemblies' bookkeeping (slot sizes, FEC groups) kept for the
 /// next frames, so a steady stream doesn't allocate it per frame. A FEC
 /// store that grew past `MAX_SPARE_FEC_GROUPS` (1.2 KB a group) is freed
@@ -86,6 +99,11 @@ pub struct ReassembledFrame {
     /// non-keyframes and on H.264, where the receiver builds the
     /// description by parsing inline SPS/PPS NALs.
     pub description: Option<Vec<u8>>,
+    /// The streamer's chain broke since the last frame delivered (a gap
+    /// declared lost, a frame that did not open): this frame starts again
+    /// after a loss. It is a keyframe (nothing else is delivered after a
+    /// loss); the flag tells the decoder side that what it had is gone.
+    pub discontinuity: bool,
 }
 
 /// A batch of retransmit requests for one frame of one streamer.
@@ -104,6 +122,13 @@ struct FecGroup {
     /// Set once this group has reconstructed its missing packet, so a
     /// duplicate FEC packet can't recover twice.
     used: bool,
+}
+
+/// A parity packet that came before any fragment of its frame.
+struct EarlyFec {
+    frame_id: u32,
+    at: Instant,
+    group: FecGroup,
 }
 
 /// An assembly's bookkeeping vectors, recycled between frames.
@@ -200,11 +225,20 @@ impl FrameAssembly {
     /// fragments have all arrived can never recover anything, so its
     /// payload isn't stored (a lossless stream copies no FEC payloads).
     fn add_fec_group(&mut self, fec: &FecFragment<'_>) {
-        let group_end = fec
-            .group_start
-            .saturating_add(fec.group_count)
+        self.add_fec_parts(fec.group_start, fec.group_count, fec.payload_size_xor, fec.payload);
+    }
+
+    fn add_fec_parts(
+        &mut self,
+        group_start: u16,
+        group_count: u16,
+        payload_size_xor: u16,
+        payload: &[u8; UDP_MAX_PAYLOAD],
+    ) {
+        let group_end = group_start
+            .saturating_add(group_count)
             .min(self.total_packets);
-        if (fec.group_start..group_end).all(|i| self.sizes[i as usize].is_some()) {
+        if (group_start..group_end).all(|i| self.sizes[i as usize].is_some()) {
             return;
         }
         if self.fec_groups.len() >= MAX_FEC_GROUPS {
@@ -213,15 +247,15 @@ impl FrameAssembly {
         if self
             .fec_groups
             .iter()
-            .any(|g| g.group_start == fec.group_start)
+            .any(|g| g.group_start == group_start)
         {
             return;
         }
         self.fec_groups.push(FecGroup {
-            group_start: fec.group_start,
-            group_count: fec.group_count,
-            payload_size_xor: fec.payload_size_xor,
-            payload: *fec.payload,
+            group_start,
+            group_count,
+            payload_size_xor,
+            payload: *payload,
             used: false,
         });
     }
@@ -402,6 +436,14 @@ struct SenderState {
     /// Sticky PLI request raised by delivery-order give-ups; consumed
     /// by check_missing.
     want_pli: bool,
+    /// The chain was abandoned since the last frame delivered: the next
+    /// one delivered carries `discontinuity`.
+    lost_since_delivery: bool,
+    /// The keyframe the chain last started from, and when.
+    last_keyframe: Option<(u32, Instant)>,
+    /// Parity that arrived before any fragment of its frame (D-11), for
+    /// that frame's assembly; at most MAX_EARLY_FEC, allocated on first use.
+    early_fec: Vec<EarlyFec>,
 }
 
 impl SenderState {
@@ -416,6 +458,62 @@ impl SenderState {
             last_pli: None,
             last_activity: now,
             want_pli: false,
+            lost_since_delivery: false,
+            last_keyframe: None,
+            early_fec: Vec::new(),
+        }
+    }
+
+    /// A fragment of keyframe `fid` that can never be delivered: behind the
+    /// cursor and not a restarted stream (what `accept_completed` would drop
+    /// once it completed), or the keyframe the chain just started from
+    /// arriving again. Assembling it would only hold a buffer, NACK the rest
+    /// of a frame already delivered and, once stale, ask for keyframes
+    /// nobody needs (audit 2, D-10).
+    fn keyframe_is_obsolete(&self, fid: u32, next: u32, after_silence: bool, now: Instant) -> bool {
+        if !seq_before(fid, next) {
+            return false;
+        }
+        let behind = next.wrapping_sub(fid);
+        let restarted = fid == 0 || after_silence || behind >= RESTART_THRESHOLD;
+        if !restarted {
+            return true;
+        }
+        !after_silence
+            && behind <= RECENT_KEYFRAME_FRAMES
+            && self
+                .last_keyframe
+                .is_some_and(|(k, at)| k == fid && now.duration_since(at) < RECENT_KEYFRAME_WINDOW)
+    }
+
+    /// Keep a parity packet that came before any fragment of its frame
+    /// (D-11). Parity for a frame the cursor has passed is late, not early.
+    fn keep_early_fec(&mut self, fec: &FecFragment<'_>, now: Instant) {
+        if self.next_delivery.is_some_and(|next| seq_before(fec.frame_id, next)) {
+            return;
+        }
+        if self
+            .early_fec
+            .iter()
+            .any(|e| e.frame_id == fec.frame_id && e.group.group_start == fec.group_start)
+        {
+            return;
+        }
+        let group = FecGroup {
+            group_start: fec.group_start,
+            group_count: fec.group_count,
+            payload_size_xor: fec.payload_size_xor,
+            payload: *fec.payload,
+            used: false,
+        };
+        let entry = EarlyFec { frame_id: fec.frame_id, at: now, group };
+        if self.early_fec.len() < MAX_EARLY_FEC {
+            if self.early_fec.capacity() == 0 {
+                self.early_fec.reserve_exact(MAX_EARLY_FEC);
+            }
+            self.early_fec.push(entry);
+        } else if let Some(oldest) = self.early_fec.iter_mut().min_by_key(|e| e.at) {
+            *oldest = entry;
         }
     }
 
@@ -451,6 +549,9 @@ impl SenderState {
             self.next_delivery = Some(fid.wrapping_add(1));
             self.has_keyframe = true;
             self.want_pli = false;
+            self.last_keyframe = Some((fid, now));
+            let mut frame = frame;
+            frame.discontinuity = std::mem::take(&mut self.lost_since_delivery);
             out.push(frame);
             self.flush_pending(out);
             return;
@@ -536,7 +637,33 @@ impl SenderState {
             self.pending_delivery.clear();
             self.next_delivery = None;
             self.want_pli = true;
+            self.lost_since_delivery = true;
         }
+    }
+
+    /// A delivered frame turned out to be unusable (its sealed bytes did not
+    /// open: an epoch this viewer doesn't hold yet, or one whose grace ran
+    /// out): it is lost like a frame that never arrived. Every delta after
+    /// it predicts from it, so the chain waits for a keyframe (nothing but a
+    /// keyframe is delivered until one) and one is asked for now, through
+    /// check_missing and its throttle.
+    fn frame_lost(&mut self, spare: &mut Vec<AssemblyScratch>) {
+        // Deltas held or in reassembly can no longer be delivered: let their
+        // buffers go now.
+        self.pending_delivery.clear();
+        self.frames_in_progress.retain(|_, asm| {
+            if asm.is_keyframe {
+                true
+            } else {
+                spare_put(spare, asm.take_scratch());
+                false
+            }
+        });
+        let frames = &self.frames_in_progress;
+        self.nack_tracking.retain(|&(fid, _), _| frames.contains_key(&fid));
+        self.next_delivery = None;
+        self.want_pli = true;
+        self.lost_since_delivery = true;
     }
 }
 
@@ -653,6 +780,10 @@ impl VideoReceiver {
             if !is_keyframe && seq_before(frame_id, next) {
                 return;
             }
+            // The same for a keyframe that completed already (D-10).
+            if is_keyframe && sender.keyframe_is_obsolete(frame_id, next, after_silence, now) {
+                return;
+            }
         }
 
         // Bound concurrent partial frames: evict the oldest so a peer
@@ -675,6 +806,7 @@ impl VideoReceiver {
 
         // The frame's size is known from its fragment count: its buffer is
         // taken once, here, and every fragment is copied straight into it.
+        let created = !sender.frames_in_progress.contains_key(&frame_id);
         let frame = sender.frames_in_progress.entry(frame_id).or_insert_with(|| {
             FrameAssembly::new(
                 total_packets,
@@ -685,6 +817,17 @@ impl VideoReceiver {
                 spare.pop().unwrap_or_default(),
             )
         });
+        if created && !sender.early_fec.is_empty() {
+            // Parity that came ahead of every fragment of this frame (D-11).
+            sender.early_fec.retain(|e| {
+                if e.frame_id != frame_id {
+                    return true;
+                }
+                let g = &e.group;
+                frame.add_fec_parts(g.group_start, g.group_count, g.payload_size_xor, &g.payload);
+                false
+            });
+        }
 
         frame.insert(packet_index, frag.payload);
 
@@ -714,6 +857,8 @@ impl VideoReceiver {
         };
         sender.last_activity = now;
         let Some(frame) = sender.frames_in_progress.get_mut(&fec.frame_id) else {
+            // Ahead of every fragment of its frame: kept for it (D-11).
+            sender.keep_early_fec(fec, now);
             return;
         };
 
@@ -748,6 +893,7 @@ impl VideoReceiver {
             codec,
             description: None,
             data,
+            discontinuity: false,
         };
         sender.accept_completed(reassembled, now, after_silence, out);
         if let Some(next) = sender.next_delivery {
@@ -830,6 +976,24 @@ impl VideoReceiver {
         (nacks, plis)
     }
 
+    /// Tests elsewhere in the crate: the keyframe-request spacing.
+    #[cfg(test)]
+    pub(crate) fn set_pli_interval(&mut self, interval: Duration) {
+        self.pli_interval_cold = interval;
+        self.pli_interval_warm = interval;
+    }
+
+    /// A frame of `streamer` this receiver delivered could not be used (it
+    /// did not open): drop the chain until a keyframe and ask for one (see
+    /// `SenderState::frame_lost`). Frames of the same delivery batch after it
+    /// are the caller's to drop.
+    pub fn frame_lost(&mut self, streamer: &str) {
+        let spare = &mut self.spare;
+        if let Some(sender) = self.senders.values_mut().find(|s| &*s.id == streamer) {
+            sender.frame_lost(spare);
+        }
+    }
+
     /// Whether the periodic maintenance (`check_missing`, `cleanup_stale`)
     /// has anything to act on: a frame still being reassembled (NACKs, stale
     /// drop), a completed frame held for its predecessor (delivery hold), or
@@ -876,6 +1040,7 @@ impl VideoReceiver {
             if need_pli {
                 sender.want_pli = true;
             }
+            sender.early_fec.retain(|e| e.at.elapsed() < stale_timeout);
             let frames = &sender.frames_in_progress;
             sender
                 .nack_tracking
@@ -888,6 +1053,10 @@ impl VideoReceiver {
             .retain(|_, s| s.last_activity.elapsed() < SENDER_IDLE_TIMEOUT);
     }
 }
+
+#[cfg(test)]
+#[path = "video_receiver_loss_tests.rs"]
+mod loss_tests;
 
 #[cfg(test)]
 mod tests {

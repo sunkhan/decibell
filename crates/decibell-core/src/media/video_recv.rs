@@ -44,6 +44,8 @@ pub(crate) struct VideoRecvPath {
     /// allocate.
     ready: Vec<ReassembledFrame>,
     frames_received: u64,
+    /// Reassembled frames that did not open (`emit`).
+    frames_not_opened: u64,
     /// Presentation timestamps: microseconds on a monotonic clock from the
     /// engine's start. The old `frame_id * 33_333` hardcoded a 30fps clock:
     /// 60fps streams advanced at half real rate, and a stream restart
@@ -67,6 +69,7 @@ impl VideoRecvPath {
             accepted_video_type,
             ready: Vec::new(),
             frames_received: 0,
+            frames_not_opened: 0,
             ts_epoch,
         }
     }
@@ -109,8 +112,15 @@ impl VideoRecvPath {
     fn deliver_ready(&mut self, via_fec: bool, deliver: &mut impl FnMut(StreamFrame)) {
         // Out while `emit` borrows self; the capacity comes back.
         let mut ready = std::mem::take(&mut self.ready);
+        // A batch is what one datagram completed: one streamer's frame and
+        // the held frames it released, in decode order.
+        let mut broken = false;
         for frame in ready.drain(..) {
             self.frames_received += 1;
+            if broken && !frame.is_keyframe {
+                // It predicts from a frame that didn't open: never decoded.
+                continue;
+            }
             if via_fec {
                 log::debug!(
                     "[video-recv] Frame {} from '{}' completed via FEC: {} bytes, keyframe={}",
@@ -129,27 +139,44 @@ impl VideoRecvPath {
                     self.frames_received
                 );
             }
-            self.emit(frame, deliver);
+            if let Some(streamer) = self.emit(frame, deliver) {
+                // A frame that doesn't open is a lost frame (audit 2, D-8):
+                // the deltas after it would decode against a picture the
+                // decoder never got, a smear until the next periodic
+                // keyframe (10 s). Nothing more of this streamer reaches the
+                // decoder until a keyframe, and one is asked for now.
+                broken = true;
+                self.frames_not_opened += 1;
+                log::debug!("[video-recv] {} frame(s) have not opened so far", self.frames_not_opened);
+                self.receiver.frame_lost(&streamer);
+            }
         }
         self.ready = ready;
     }
 
-    fn emit(&self, mut frame: ReassembledFrame, deliver: &mut impl FnMut(StreamFrame)) {
+    /// Frames that were reassembled but did not open (since this path began).
+    #[cfg(test)]
+    pub(crate) fn frames_not_opened(&self) -> u64 {
+        self.frames_not_opened
+    }
+
+    /// Deliver one frame. `Some(streamer)` when it did not open.
+    fn emit(&self, mut frame: ReassembledFrame, deliver: &mut impl FnMut(StreamFrame)) -> Option<std::sync::Arc<str>> {
         // Only forward frames for streams we're actually watching. See
         // WATCHED_STREAMS: defense against spoofed/over-relayed senders, and
         // it drops the IPC/renderer work for frames nobody subscribed to.
         if !super::is_watched(&frame.streamer_id) {
-            return;
+            return None;
         }
         // Watched but not on screen (no UI subscriber — e.g. the focused
         // view hides the grid's other watched streams): skip the decrypt.
         // send_stream_frame re-checks; the player asks for a keyframe when
         // it subscribes again.
         if !events::is_stream_frame_sink(&frame.streamer_id) {
-            return;
+            return None;
         }
         // Encrypted channel: the reassembled bytes are one sealed frame —
-        // open it under the streamer's epoch key (drop it if that fails).
+        // open it under the streamer's epoch key.
         if let Some(r) = &self.ring {
             if !frame_crypto::open_video_frame_buf(
                 &r.load(),
@@ -159,12 +186,12 @@ impl VideoRecvPath {
                 frame.codec,
                 &mut frame.data,
             ) {
-                log::debug!(
-                    "[video-recv] frame {} from '{}' did not open (epoch/key)",
+                log::info!(
+                    "[video-recv] frame {} from '{}' did not open (epoch/key): lost, asking for a keyframe",
                     frame.frame_id,
                     frame.streamer_id
                 );
-                return;
+                return Some(frame.streamer_id);
             }
         }
         strip_keyframe_description(&mut frame);
@@ -175,8 +202,9 @@ impl VideoRecvPath {
             timestamp: self.ts_epoch.elapsed().as_micros() as i64,
             data: frame.data,
             description: frame.description,
-            discontinuity: false,
+            discontinuity: frame.discontinuity,
         });
+        None
     }
 }
 
@@ -207,6 +235,10 @@ fn strip_keyframe_description(frame: &mut ReassembledFrame) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "video_recv_loss_tests.rs"]
+mod loss_tests;
 
 #[cfg(test)]
 mod tests {
