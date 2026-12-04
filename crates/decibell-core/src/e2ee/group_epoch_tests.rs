@@ -197,11 +197,11 @@ fn traffic(from: &[&Member], to: &[&Member], k: usize, t: Instant, lost: &mut Ha
         let plain = payload(&name, seq);
         let voice = AudioSealer::new(Kind::Voice).seal_at(&ring, seq, &plain, t);
         let frame = vec![(k % 251) as u8; 900];
-        let video = seal_video_frame_at(&ring, f.salt, k as u32, k % 30 == 0, 3, &frame, t);
+        let video = seal_video_frame_at(&ring, f.salt, k as u32, k.is_multiple_of(30), 3, &frame, t);
         for r in to.iter().filter(|r| r.name() != name) {
             let rr = r.ring();
             let v = voice.as_ref().and_then(|s| open_audio(&rr, Kind::Voice, &name, seq, s));
-            let w = video.as_ref().and_then(|s| open_video_frame(&rr, &name, k as u32, k % 30 == 0, 3, s));
+            let w = video.as_ref().and_then(|s| open_video_frame(&rr, &name, k as u32, k.is_multiple_of(30), 3, s));
             if let Some(v) = &v {
                 assert_eq!(v, &plain);
             }

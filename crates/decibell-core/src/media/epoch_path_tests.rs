@@ -26,11 +26,14 @@ fn epoch(n: u64) -> EpochKeys {
     EpochKeys::derive(n, &[n as u8; 32], &[TALKER.to_string(), ME.to_string()])
 }
 
+/// What the listener played (None where its ring gave nothing).
+type Played = Vec<Option<(i16, i16)>>;
+
 /// The talker's packets, sealed as its ring says at each send; the listener
 /// merging `merge_after` packets after the talker's commit. What the listener
 /// played (None where its ring gave nothing), what was sent, and how many
 /// packets went out under the new epoch.
-fn run(grace: bool, merge_after: usize) -> (Vec<Option<(i16, i16)>>, Vec<Sent>, usize) {
+fn run(grace: bool, merge_after: usize) -> (Played, Vec<Sent>, usize) {
     let enc = OpusEncoder::new(64_000).unwrap();
     let sealer = AudioSealer::new(Kind::Voice);
     let mut talker = KeyRing::empty(TALKER).rotated(epoch(1));

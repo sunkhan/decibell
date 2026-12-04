@@ -43,7 +43,7 @@ fn room(len: usize) -> Vec<f32> {
 /// chain is fed from them as the loop does. The processed microphone.
 fn run_chain(chain: &mut CaptureChain, mic: &[i16], mut refs: impl FnMut(usize, &mut CaptureChain)) -> Vec<i16> {
     let mut out = Vec::with_capacity(mic.len());
-    for (k, frame) in mic.chunks_exact(FRAME_SIZE).enumerate() {
+    for (k, frame) in mic.as_chunks::<FRAME_SIZE>().0.iter().enumerate() {
         refs(k, chain);
         let mut f = [0i16; FRAME_SIZE];
         f.copy_from_slice(frame);
@@ -320,7 +320,7 @@ fn the_system_reference_cancels_what_only_it_carries_until_it_fails() {
     let mut l = Loop::new(48_000, None);
     let (ready_at, fail_at) = (50usize, 500usize); // 1 s, 10 s
     let mut out = Vec::with_capacity(len);
-    for (k, frame) in mic.chunks_exact(FRAME_SIZE).enumerate() {
+    for (k, frame) in mic.as_chunks::<FRAME_SIZE>().0.iter().enumerate() {
         if k == ready_at {
             l.loopback.as_mut().unwrap().ready = true;
         }

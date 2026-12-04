@@ -77,7 +77,7 @@ fn gate_run(ns_level: u8, x: &[f32]) -> Vec<(bool, Option<f32>, f32)> {
     chain.set_agc(true);
     let mut gate = TxGate::new();
     let pcm = to_i16(x);
-    pcm.chunks_exact(FRAME_SIZE)
+    pcm.as_chunks::<FRAME_SIZE>().0.iter()
         .map(|f| {
             let mut frame = [0i16; FRAME_SIZE];
             frame.copy_from_slice(f);

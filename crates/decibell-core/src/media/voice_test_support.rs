@@ -205,7 +205,7 @@ impl Listener {
         let (event_tx, event_rx) = mpsc::channel();
         // What the pipeline computes from the device's observed pull.
         let low_water = low_water_samples(PULL, 48_000, 1);
-        let prime = (low_water + FRAME_SIZE - 1) / FRAME_SIZE + 1;
+        let prime = low_water.div_ceil(FRAME_SIZE) + 1;
         Listener {
             peers: HashMap::new(),
             list,
@@ -311,7 +311,7 @@ impl Listener {
             }
         }
         // The mix: the rings' sum through the limiter, every frame exactly.
-        for (f, (frame, sum)) in buf.chunks_exact(2).zip(&sums).enumerate() {
+        for (f, (frame, sum)) in buf.as_chunks::<2>().0.iter().zip(&sums).enumerate() {
             let want = (soft_clip_ref(sum.0 as f32 / 32768.0), soft_clip_ref(sum.1 as f32 / 32768.0));
             assert_eq!((frame[0], frame[1]), want, "output frame {} (callback frame {f})", self.out.len());
             self.out.push((frame[0], frame[1]));
@@ -362,7 +362,7 @@ pub(crate) fn encode_talkspurt(stereo: bool, voice_frames: usize, sample: impl F
         let n = if stereo {
             let mut pcm = [0i16; STEREO_FRAME_SAMPLES];
             if !tail {
-                for (i, pair) in pcm.chunks_exact_mut(2).enumerate() {
+                for (i, pair) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                     let (l, r) = sample(f * FRAME_SIZE + i);
                     pair[0] = l;
                     pair[1] = r;

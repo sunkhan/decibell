@@ -58,7 +58,7 @@ fn material(n: usize, loud: bool) -> (i16, i16) {
 fn captured_frame(f: usize) -> [i16; STEREO_FRAME_SAMPLES] {
     let loud = (OPEN..QUIET).contains(&f);
     let mut out = [0i16; STEREO_FRAME_SAMPLES];
-    for (i, pair) in out.chunks_exact_mut(2).enumerate() {
+    for (i, pair) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
         let (l, r) = material(f * FRAME_SIZE + i, loud);
         pair[0] = l;
         pair[1] = r;
@@ -90,7 +90,7 @@ fn encoder_input_ref(gain: f32) -> Vec<([i16; STEREO_FRAME_SAMPLES], u8)> {
     let p = |f: usize| processed_ref(&captured_frame(f), gain);
     let mut out = Vec::new();
     let mut pre = p(OPEN - 1);
-    for (i, pair) in pre.chunks_exact_mut(2).take(480).enumerate() {
+    for (i, pair) in pre.as_chunks_mut::<2>().0.iter_mut().take(480).enumerate() {
         let g = i as f32 / 480.0;
         pair[0] = (pair[0] as f32 * g) as i16;
         pair[1] = (pair[1] as f32 * g) as i16;
@@ -102,7 +102,7 @@ fn encoder_input_ref(gain: f32) -> Vec<([i16; STEREO_FRAME_SAMPLES], u8)> {
     for t in 0..3 {
         let mut fr = p(QUIET + 10 + t);
         let (g0, g1) = (1.0 - t as f32 / 3.0, 1.0 - (t + 1) as f32 / 3.0);
-        for (i, pair) in fr.chunks_exact_mut(2).enumerate() {
+        for (i, pair) in fr.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let g = g0 + (g1 - g0) * (i as f32 / FRAME_SIZE as f32);
             pair[0] = (pair[0] as f32 * g) as i16;
             pair[1] = (pair[1] as f32 * g) as i16;

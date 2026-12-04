@@ -25,6 +25,8 @@ use std::sync::Arc;
 
 /// Interaural delay at full pan: 0.65 ms at 48 kHz.
 const MAX_ITD: f32 = 0.00065 * 48_000.0;
+// Never more than 0.65 ms between the ears.
+const _: () = assert!(MAX_ITD * 1_000.0 / 48_000.0 <= 0.65 + 1e-6);
 /// The glide: each sample moves 1/1250 of the way (26 ms at 48 kHz).
 const GLIDE: f32 = 1.0 / 1250.0;
 const ILD_FLOOR: f32 = 0.14;
@@ -132,10 +134,10 @@ fn spatializer_matches_the_reference_sample_for_sample() {
         // Mono in, stereo out: frame by frame, the state carried over.
         let mut sp = PeerSpatializer::new();
         let mut rf = RefSpatial::new();
-        for (fi, frame) in mono.chunks_exact(FRAME_SIZE).enumerate() {
+        for (fi, frame) in mono.as_chunks::<FRAME_SIZE>().0.iter().enumerate() {
             let mut out = [0.0f32; 2 * FRAME_SIZE];
             sp.process_mono_to_stereo(frame, at, &mut out);
-            for (i, (&s, pair)) in frame.iter().zip(out.chunks_exact(2)).enumerate() {
+            for (i, (&s, pair)) in frame.iter().zip(out.as_chunks::<2>().0.iter()).enumerate() {
                 let want = rf.step(s, s, at);
                 assert_eq!((pair[0], pair[1]), want, "{name}: mono frame {fi} sample {i}");
             }
@@ -143,10 +145,10 @@ fn spatializer_matches_the_reference_sample_for_sample() {
         // Stereo in place (a Studio sender), different material per channel.
         let mut sp = PeerSpatializer::new();
         let mut rf = RefSpatial::new();
-        for (fi, (l, r)) in mono.chunks_exact(FRAME_SIZE).zip(other.chunks_exact(FRAME_SIZE)).enumerate() {
+        for (fi, (l, r)) in mono.as_chunks::<FRAME_SIZE>().0.iter().zip(other.as_chunks::<FRAME_SIZE>().0.iter()).enumerate() {
             let mut buf: Vec<f32> = l.iter().zip(r).flat_map(|(&a, &b)| [a, b]).collect();
             sp.process_stereo_in_place(&mut buf, at);
-            for (i, pair) in buf.chunks_exact(2).enumerate() {
+            for (i, pair) in buf.as_chunks::<2>().0.iter().enumerate() {
                 let want = rf.step(l[i], r[i], at);
                 assert_eq!((pair[0], pair[1]), want, "{name}: stereo frame {fi} sample {i}");
             }
@@ -168,14 +170,14 @@ fn a_move_glides_like_the_reference_and_reset_starts_over() {
         11..=24 => [0.0, -0.8],
         _ => [0.6, 0.6],
     };
-    for (fi, frame) in x.chunks_exact(FRAME_SIZE).enumerate() {
+    for (fi, frame) in x.as_chunks::<FRAME_SIZE>().0.iter().enumerate() {
         if fi == 30 {
             sp.reset();
             rf = RefSpatial::new();
         }
         let mut out = [0.0f32; 2 * FRAME_SIZE];
         sp.process_mono_to_stereo(frame, at(fi), &mut out);
-        for (i, pair) in out.chunks_exact(2).enumerate() {
+        for (i, pair) in out.as_chunks::<2>().0.iter().enumerate() {
             assert_eq!((pair[0], pair[1]), rf.step(frame[i], frame[i], at(fi)), "frame {fi} sample {i}");
         }
     }
@@ -203,7 +205,6 @@ fn the_reference_has_the_described_cues() {
     let itd = (1.0f32 / 1.14) * MAX_ITD;
     assert!((27.0..28.0).contains(&itd));
     assert_eq!(first(&r), 50 + itd as usize, "the right ear starts {itd:.2} samples late");
-    assert!(MAX_ITD * 1_000.0 / 48_000.0 <= 0.65 + 1e-6, "never more than 0.65 ms");
 
     // Steady levels of a 1 kHz tone at the centre, ahead and at the edge.
     let level = |at: [f32; 2]| -> (f64, f64) {
