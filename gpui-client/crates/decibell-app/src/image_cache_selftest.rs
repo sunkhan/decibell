@@ -43,7 +43,7 @@ pub fn selftests() -> Vec<SelfTest> {
 /// A distinct 256 x 256 PNG (an avatar's decoded size: 256 KiB).
 fn picture_png(seed: u32) -> Arc<Image> {
     let pixels = image::RgbaImage::from_fn(256, 256, |x, y| {
-        image::Rgba([(x as u32 + seed * 7) as u8, (y as u32 + seed * 13) as u8, (seed * 29) as u8, 0xff])
+        image::Rgba([(x + seed * 7) as u8, (y + seed * 13) as u8, (seed * 29) as u8, 0xff])
     });
     let mut bytes = Vec::new();
     image::DynamicImage::ImageRgba8(pixels)

@@ -58,13 +58,9 @@ fn chunk(out: &mut Vec<u8>, kind: [u8; 4], data: &[u8]) {
 
 /// An uncompressed RGBA PNG of one colour.
 fn solid_png(rgb: [u8; 3]) -> Vec<u8> {
-    let mut raw = Vec::new();
-    for _ in 0..SIDE {
-        raw.push(0);
-        for _ in 0..SIDE {
-            raw.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 0xff]);
-        }
-    }
+    // Each row: filter type 0 (none), then the pixels.
+    let row: Vec<u8> = std::iter::once(0).chain((0..SIDE).flat_map(|_| [rgb[0], rgb[1], rgb[2], 0xff])).collect();
+    let raw = row.repeat(SIDE as usize);
     let len = raw.len() as u16;
     let mut zlib = vec![0x78, 0x01, 0x01];
     zlib.extend_from_slice(&len.to_le_bytes());
