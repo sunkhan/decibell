@@ -36,6 +36,10 @@ static DEVICE_LIMIT_NOTIFIED: AtomicBool = AtomicBool::new(false);
 /// unless built with the `local-central` feature (optimised test and
 /// measurement builds against the local stack; never a shipped build).
 fn central_addr() -> (String, u16) {
+    #[cfg(test)]
+    if let Some(addr) = TEST_CENTRAL.lock().unwrap().clone() {
+        return addr;
+    }
     #[cfg(any(debug_assertions, feature = "local-central"))]
     if let Some((host, port)) = std::env::var("DECIBELL_CENTRAL")
         .ok()
@@ -45,6 +49,10 @@ fn central_addr() -> (String, u16) {
     }
     (CENTRAL_HOST.to_string(), CENTRAL_PORT)
 }
+
+/// Unit tests: where central is (a stand-in of the test's), instead of the environment.
+#[cfg(test)]
+static TEST_CENTRAL: std::sync::Mutex<Option<(String, u16)>> = std::sync::Mutex::new(None);
 
 /// What every LoginRequest says about this install (docs/superpowers/specs/
 /// 2026-10-19-devices-and-password-design.md): its device id, and for the
@@ -1293,18 +1301,110 @@ mod tests {
     }
 }
 
-/// Audit 2 (A-20): the sign-in answer's switch (`token::adopt`, then `rejoin_membership_in`) on
-/// a private AppState, against community stand-ins on loopback.
+/// Audit 2 (A-5, A-20): central's reconnect loop against stand-ins on loopback, and the sign-in
+/// answer's switch (`token::adopt`, then `rejoin_membership_in`) on a private AppState.
 #[cfg(test)]
 mod connection_tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::CentralClient;
-    use crate::events::testing;
+    use super::{CentralClient, TEST_CENTRAL};
+    use crate::events::{testing, CoreEvent};
     use crate::net::community::CommunityClient;
     use crate::net::proto::{packet, CommunityServerInfo, LoginResponse, Packet};
     use crate::net::test_support::{eventually, state_with_token, token, FakeCommunity};
+
+    fn idle_client() -> CentralClient {
+        CentralClient {
+            connection: None,
+            router_task: None,
+            reconnect_task: None,
+            ping_task: None,
+            refresh_task: None,
+            retry: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    fn central_failures(port: u16) -> Vec<(String, Option<f64>)> {
+        let mark = format!(":{port}:");
+        testing::take_events(|e| matches!(e, CoreEvent::ConnectFailed(p) if p.server_type == "central" && p.message.contains(&mark)))
+            .into_iter()
+            .filter_map(|e| match e {
+                CoreEvent::ConnectFailed(p) => Some((p.message, p.retry_in_ms)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A-5's core half: central presenting a certificate other than its pin stops the reconnect
+    /// loop (`connect_failed` with no next try: the UI asks the user) instead of retrying for
+    /// ever; Trust (the pin forgotten) and `retry_now` reconnect. A server that is merely down
+    /// keeps being tried.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_changed_certificate_stops_centrals_reconnect_and_a_down_server_does_not() {
+        testing::install_recording_sink();
+        let central = FakeCommunity::accepting().await;
+        crate::net::pins::record_seen("127.0.0.1", central.port, &"ab".repeat(32));
+        *TEST_CENTRAL.lock().unwrap() = Some(("127.0.0.1".into(), central.port));
+        let state = state_with_token(&token(3600, "c"));
+        let mut client = idle_client();
+        client.start_reconnect(state.clone());
+        let mut failures = Vec::new();
+        assert!(
+            eventually(Duration::from_secs(5), || {
+                failures.extend(central_failures(central.port));
+                let done = !failures.is_empty();
+                async move { done }
+            })
+            .await,
+            "no connect_failed for the changed certificate"
+        );
+        assert!(failures[0].0.starts_with("CERT_MISMATCH:") && failures[0].1.is_none(), "{failures:?}");
+        assert!(client.reconnect_task.as_ref().is_some_and(|t| t.is_finished()) || {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            client.reconnect_task.as_ref().is_some_and(|t| t.is_finished())
+        }, "the loop goes on after a changed certificate");
+        let tries = central.seen().tcp;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(central.seen().tcp, tries, "tried again behind the banner");
+
+        // Trusted: the pin forgotten, a retry starts the loop again and the handshake goes
+        // through. (What follows it, the sign-in, reads this install's config, which a unit test
+        // has none of: `accounts-central-cert` runs it whole.)
+        assert_eq!(central.seen().connections, 0, "a handshake with the changed certificate completed");
+        crate::net::pins::retrust("127.0.0.1", central.port);
+        client.retry_now(state.clone());
+        assert!(central.wait(Duration::from_secs(5), |s| s.connections == 1).await, "Trust didn't reconnect: {:?}", central.seen());
+        client.disconnect();
+
+        // Down (TCP accepted and dropped: no certificate at all): tried again and again.
+        let down = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let down_port = down.local_addr().unwrap().port();
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = down.accept().await {
+                count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                drop(tcp);
+            }
+        });
+        *TEST_CENTRAL.lock().unwrap() = Some(("127.0.0.1".into(), down_port));
+        let mut client = idle_client();
+        client.start_reconnect(state.clone());
+        let tried = accepted.clone();
+        assert!(
+            eventually(Duration::from_secs(7), move || {
+                let n = tried.load(std::sync::atomic::Ordering::SeqCst);
+                async move { n >= 2 }
+            })
+            .await,
+            "a server that is down wasn't tried again"
+        );
+        assert!(client.reconnect_task.as_ref().is_some_and(|t| !t.is_finished()), "the loop stopped for a server that is down");
+        assert!(central_failures(down_port).is_empty());
+        client.disconnect();
+        *TEST_CENTRAL.lock().unwrap() = None;
+    }
 
     fn membership(id: i32, port: u16) -> CommunityServerInfo {
         CommunityServerInfo { id, name: format!("c{id}"), host_ip: "127.0.0.1".into(), port: port as i32, ..Default::default() }
