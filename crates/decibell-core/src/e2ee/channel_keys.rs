@@ -21,6 +21,13 @@
 //! needs N identity bundles. A channel of any size is covered: a new epoch
 //! goes out with one publish's worth of blobs, and the filler the server
 //! names walks every page of viewers who lack it (review B12).
+//!
+//! Who goes first (audit 2, B-4): whoever posted in the channel lately or was
+//! replied to (they are reading it now), then viewers known to have keys,
+//! then the rest; viewers this session found without keys go last. A fill
+//! publishes as soon as those first ones are sealed, and every couple of
+//! seconds after, so a page of viewers without keys (each a lookup at 4 a
+//! second) no longer holds their blobs back for most of a minute.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -58,6 +65,17 @@ const CREATE_LOOKUPS: usize = 16;
 const FILL_FLUSH_MEMBERS: usize = 32;
 /// Needs pages a fill walks at most (200 viewers each).
 const MAX_NEEDS_PAGES: usize = 1000;
+/// A fill publishes what it has sealed at least this often (B-4): sealing to
+/// viewers without keys costs a lookup each and seals nothing, which used to
+/// hold the blobs of those sealed before for the rest of the page.
+const FILL_FLUSH_AFTER: Duration = Duration::from_secs(2);
+/// Members remembered per channel as having posted or been replied to lately.
+const RECENT_MEMBERS: usize = 64;
+/// How long such a member counts as recent.
+const RECENT_FOR: Duration = Duration::from_secs(15 * 60);
+/// Recent members a fill seals the current epoch to before it walks, when the
+/// first needs page doesn't list them (they may be pages away).
+const AHEAD_MAX: usize = 16;
 
 /// Everything we know about one encrypted channel.
 #[derive(Clone, Default)]
@@ -93,6 +111,95 @@ pub struct LoadSlot {
     /// One publish in flight per channel: the reply slot is per channel, so
     /// two at once could swap replies (a creation taking a fill's success).
     publishing: Mutex<()>,
+    /// Who posted here lately (a message received live: they are here now) or
+    /// was replied to, most recent first: (uid, name, the epoch they posted
+    /// under; None for someone replied to), when. Sealed to first (B-4).
+    recent: std::sync::Mutex<Vec<(i64, String, Option<u32>, Instant)>>,
+}
+
+impl LoadSlot {
+    /// `uid` posted (`epoch`: under which epoch) or was replied to just now.
+    fn note_recent(&self, uid: i64, name: &str, epoch: Option<u32>) {
+        if uid <= 0 {
+            return;
+        }
+        let mut recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = recent.iter().position(|r| r.0 == uid).map(|i| recent.remove(i));
+        // A reply names no epoch: what we knew of their own post stands.
+        let epoch = epoch.or(kept.and_then(|r| r.2));
+        recent.insert(0, (uid, name.to_string(), epoch, Instant::now()));
+        recent.truncate(RECENT_MEMBERS);
+    }
+
+    /// The recent members but `me`, most recent first.
+    fn recent(&self, me: i64) -> Vec<Recent> {
+        let recent = self.recent.lock().unwrap_or_else(|e| e.into_inner());
+        recent
+            .iter()
+            .filter(|r| r.0 != me && r.3.elapsed() < RECENT_FOR)
+            .map(|(uid, name, epoch, _)| Recent { uid: *uid, name: name.clone(), posted_under: *epoch })
+            .collect()
+    }
+}
+
+/// A member who posted in a channel lately or was replied to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Recent {
+    uid: i64,
+    name: String,
+    /// The epoch their last post was sealed under (they hold it).
+    posted_under: Option<u32>,
+}
+
+/// What this session knows of a viewer's encryption keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Known {
+    /// Pinned, or their current bundle is cached.
+    Keys,
+    Unknown,
+    /// Looked up this session: they have none (sealing to them seals nothing).
+    NoKeys,
+}
+
+/// Where a viewer goes in the sealing order: recent members first (most
+/// recent first), then by what is known of their keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    Recent(usize),
+    Known(Known),
+}
+
+impl Rank {
+    /// Sealed to before the first publish of a fill.
+    fn first(self) -> bool {
+        matches!(self, Rank::Recent(_) | Rank::Known(Known::Keys))
+    }
+}
+
+fn rank(recent: &[Recent], known: Known, uid: i64) -> Rank {
+    match recent.iter().position(|r| r.uid == uid) {
+        Some(i) => Rank::Recent(i),
+        None => Rank::Known(known),
+    }
+}
+
+async fn known(state: &Arc<Mutex<AppState>>, uid: i64) -> Known {
+    let s = state.lock().await;
+    let e = &s.e2ee;
+    let cached = e.current_ids.get(&uid).is_some_and(|kid| e.cache.contains_key(&(uid, *kid)));
+    if cached || e.store.as_ref().is_some_and(|st| st.is_pinned(uid)) {
+        Known::Keys
+    } else if e.fresh.contains(&uid) {
+        Known::NoKeys
+    } else {
+        Known::Unknown
+    }
+}
+
+async fn recent_of(state: &Arc<Mutex<AppState>>, server_id: &str, channel_id: &str) -> Vec<Recent> {
+    let mut s = state.lock().await;
+    let me = s.uid;
+    load_slot(&mut s, server_id, channel_id).recent(me)
 }
 
 /// Within this long of the last load, a message under an epoch we don't hold
@@ -590,24 +697,49 @@ pub async fn refresh(state: &Arc<Mutex<AppState>>, server_id: &str, channel_id: 
 }
 
 /// Who a new epoch's own publish is sealed to: ourselves first (a holder can
-/// fill the rest, and our other devices read with it), then viewers whose
-/// keys this session has (no lookup), then up to `lookups` who need one —
-/// at most `max` in all, one publish's worth. Everyone else gets the key
-/// from the filler the server names once the epoch exists, which walks every
-/// page of viewers who lack it (review B12: the epoch used to be sealed to
-/// the whole first page of viewers in one publish, which the server refuses
-/// past 500, and nobody past the page's 1000 was ever sealed to).
+/// fill the rest, and our other devices read with it), then the viewers who
+/// posted here lately or were replied to (B-4: they are reading now), then
+/// viewers known to have keys, then the rest — those whose keys this session
+/// has (no lookup) always, the others while `lookups` last, never one this
+/// session found without keys — at most `max` in all, one publish's worth.
+/// Everyone else gets the key from the filler the server names once the
+/// epoch exists, which walks every page of viewers who lack it (review B12:
+/// the epoch used to be sealed to the whole first page of viewers in one
+/// publish, which the server refuses past 500, and nobody past the page's
+/// 1000 was ever sealed to). The viewer list comes in the order members
+/// joined, so before B-4 a channel whose oldest members have no keys spent
+/// every lookup on them and reached nobody who could read.
 fn creation_recipients(
     me: (&str, i64),
     members: &[(String, i64)],
     cached: &HashSet<i64>,
+    known: &HashMap<i64, Known>,
+    recent: &[Recent],
     lookups: usize,
     max: usize,
 ) -> Vec<(String, i64)> {
-    let others = || members.iter().filter(|(_, uid)| *uid > 0 && *uid != me.1);
+    let mut others: Vec<(Rank, &(String, i64))> = members
+        .iter()
+        .filter(|(_, uid)| *uid > 0 && *uid != me.1)
+        // A bundle this session holds is someone with keys, whatever else is known.
+        .map(|m| {
+            let k = known.get(&m.1).copied().unwrap_or(if cached.contains(&m.1) { Known::Keys } else { Known::Unknown });
+            (rank(recent, k, m.1), m)
+        })
+        .filter(|(r, _)| *r != Rank::Known(Known::NoKeys))
+        .collect();
+    // Stable: within a rank, the server's order.
+    others.sort_by_key(|(r, _)| *r);
     let mut out = vec![(me.0.to_string(), me.1)];
-    out.extend(others().filter(|(_, uid)| cached.contains(uid)).cloned());
-    out.extend(others().filter(|(_, uid)| !cached.contains(uid)).take(lookups).cloned());
+    let mut lookups_left = lookups;
+    for (_, m) in others {
+        if cached.contains(&m.1) {
+            out.push(m.clone());
+        } else if lookups_left > 0 {
+            lookups_left -= 1;
+            out.push(m.clone());
+        }
+    }
     out.truncate(max);
     out
 }
@@ -628,12 +760,15 @@ async fn create_epoch(
         (s.username.clone().unwrap_or_default(), s.uid)
     };
     let mut cached = HashSet::new();
+    let mut knowledge = HashMap::new();
     for (_, uid) in members {
         if !e2ee::needs_lookup(state, *uid).await {
             cached.insert(*uid);
         }
+        knowledge.insert(*uid, known(state, *uid).await);
     }
-    let recipients = creation_recipients((&me.0, me.1), members, &cached, CREATE_LOOKUPS, MAX_PUBLISH_BLOBS);
+    let recent = recent_of(state, server_id, channel_id).await;
+    let recipients = creation_recipients((&me.0, me.1), members, &cached, &knowledge, &recent, CREATE_LOOKUPS, MAX_PUBLISH_BLOBS);
     let mut blobs = Vec::new();
     let mut skipped = Vec::new();
     for (name, uid) in &recipients {
@@ -691,7 +826,9 @@ pub async fn fill_gaps(state: &Arc<Mutex<AppState>>, server_id: &str, channel_id
         s.channel_keys.get(&key_id(server_id, channel_id)).cloned().unwrap_or_default()
     };
     let mut io = NetFill { state, server_id, channel_id, pace: Pacer(0) };
-    let report = walk_fill(&mut io, channel_id, ring.keys, ring.needs, ring.more_needs).await?;
+    let recent = recent_of(state, server_id, channel_id).await;
+    let first = FirstTo { recent, current: ring.current_epoch };
+    let report = walk_fill(&mut io, channel_id, ring.keys, ring.needs, ring.more_needs, &first).await?;
     if report.sealed > 0 || report.unsealed > 0 || report.failed_publishes > 0 {
         log::info!(
             "[chkeys] #{channel_id}: filled {} member(s) ({} blob(s)) over {} page(s); {} couldn't be sealed to, {} publish(es) failed",
@@ -715,6 +852,15 @@ trait FillIo {
     /// `keys` sealed to one viewer; None when they have no identity.
     async fn seal(&mut self, user: &str, uid: i64, keys: &[(u32, [u8; KEY_LEN])]) -> Result<Option<Vec<ChannelKeyBlob>>, String>;
     async fn publish(&mut self, epoch: u32, blobs: Vec<ChannelKeyBlob>) -> Result<ChannelKeysPublishRes, String>;
+    /// What this session knows of `uid`'s keys.
+    async fn known(&mut self, uid: i64) -> Known;
+}
+
+/// Who a fill seals to first (B-4): the channel's recent members, and the
+/// epoch they all need.
+struct FirstTo {
+    recent: Vec<Recent>,
+    current: u32,
 }
 
 struct NetFill<'a> {
@@ -744,6 +890,10 @@ impl FillIo for NetFill<'_> {
         self.pace.tick().await;
         publish(self.state, self.server_id, self.channel_id, epoch, blobs, Vec::new()).await
     }
+
+    async fn known(&mut self, uid: i64) -> Known {
+        known(self.state, uid).await
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -768,50 +918,102 @@ const MAX_FAILED_PUBLISHES_IN_A_ROW: usize = 3;
 /// it, so a big rotation never reached everyone. Err only when a page can't
 /// be had (after one retry) or publishes keep failing; the rest wait for the
 /// next fill.
+///
+/// The order (B-4, no change on the wire: the pages still come by uid): the
+/// recent members the first page doesn't list get the current epoch before
+/// the walk (a blob someone already holds is ignored by the community); on
+/// each page the recent members, then viewers known to have keys, then the
+/// rest, those known to have none last; a publish as soon as the first of
+/// those are sealed, then at least every [`FILL_FLUSH_AFTER`].
 async fn walk_fill(
     io: &mut impl FillIo,
     channel_id: &str,
     mut keys: HashMap<u32, [u8; KEY_LEN]>,
     first: Vec<Need>,
     more: bool,
+    first_to: &FirstTo,
 ) -> Result<FillReport, String> {
     let mut report = FillReport::default();
-    let (mut needs, mut more) = (first, more);
     let mut pending: BTreeMap<u32, Vec<ChannelKeyBlob>> = BTreeMap::new();
     let mut since_flush = 0;
     let mut failed_in_a_row = 0;
     let mut after = 0i64;
-    loop {
-        report.pages += 1;
-        for (user, uid, epochs) in &needs {
-            let have: Vec<(u32, [u8; KEY_LEN])> = epochs.iter().filter_map(|e| keys.get(e).map(|k| (*e, *k))).collect();
-            if have.is_empty() {
-                continue;
-            }
-            match io.seal(user, *uid, &have).await {
+    // (uid, epoch) sealed already: a member sealed ahead isn't sealed again on their page.
+    let mut done: HashSet<(i64, u32)> = HashSet::new();
+    let ahead: Vec<&Recent> = first_to
+        .recent
+        .iter()
+        .filter(|r| r.posted_under != Some(first_to.current) && !first.iter().any(|n| n.1 == r.uid))
+        .take(AHEAD_MAX)
+        .collect();
+    if let Some(key) = keys.get(&first_to.current).copied() {
+        for r in ahead {
+            match io.seal(&r.name, r.uid, &[(first_to.current, key)]).await {
                 Ok(Some(blobs)) => {
                     report.sealed += 1;
+                    done.insert((r.uid, first_to.current));
                     for b in blobs {
                         pending.entry(b.epoch).or_default().push(b);
                     }
-                    since_flush += 1;
                 }
-                Ok(None) => {
-                    report.unsealed += 1;
-                    log::info!("[chkeys] #{channel_id}: {user} has no encryption keys; can't fill");
-                }
+                Ok(None) => report.unsealed += 1,
                 Err(e) => {
                     report.unsealed += 1;
-                    log::warn!("[chkeys] #{channel_id}: sealing for {user} failed: {e}");
+                    log::warn!("[chkeys] #{channel_id}: sealing for {} failed: {e}", r.name);
                 }
             }
-            if since_flush >= FILL_FLUSH_MEMBERS || pending.values().map(Vec::len).sum::<usize>() >= MAX_PUBLISH_BLOBS {
+        }
+        publish_pending(io, channel_id, &mut pending, &mut keys, &mut report, &mut failed_in_a_row).await?;
+    }
+    let mut last_flush = tokio::time::Instant::now();
+    let (mut needs, mut more) = (first, more);
+    loop {
+        report.pages += 1;
+        let mut ranked: Vec<(Rank, &Need)> = Vec::with_capacity(needs.len());
+        for need in &needs {
+            let known = io.known(need.1).await;
+            ranked.push((rank(&first_to.recent, known, need.1), need));
+        }
+        // Stable: within a rank, the page's order (by uid).
+        ranked.sort_by_key(|(r, _)| *r);
+        let firsts = ranked.iter().filter(|(r, _)| r.first()).count();
+        for (i, (_, (user, uid, epochs))) in ranked.iter().enumerate() {
+            let have: Vec<(u32, [u8; KEY_LEN])> =
+                epochs.iter().filter(|e| !done.contains(&(*uid, **e))).filter_map(|e| keys.get(e).map(|k| (*e, *k))).collect();
+            if !have.is_empty() {
+                match io.seal(user, *uid, &have).await {
+                    Ok(Some(blobs)) => {
+                        report.sealed += 1;
+                        for b in blobs {
+                            pending.entry(b.epoch).or_default().push(b);
+                        }
+                        since_flush += 1;
+                    }
+                    Ok(None) => {
+                        report.unsealed += 1;
+                        log::info!("[chkeys] #{channel_id}: {user} has no encryption keys; can't fill");
+                    }
+                    Err(e) => {
+                        report.unsealed += 1;
+                        log::warn!("[chkeys] #{channel_id}: sealing for {user} failed: {e}");
+                    }
+                }
+            }
+            let first_done = i + 1 == firsts;
+            if !pending.is_empty()
+                && (first_done
+                    || since_flush >= FILL_FLUSH_MEMBERS
+                    || pending.values().map(Vec::len).sum::<usize>() >= MAX_PUBLISH_BLOBS
+                    || last_flush.elapsed() >= FILL_FLUSH_AFTER)
+            {
                 publish_pending(io, channel_id, &mut pending, &mut keys, &mut report, &mut failed_in_a_row).await?;
                 since_flush = 0;
+                last_flush = tokio::time::Instant::now();
             }
         }
         publish_pending(io, channel_id, &mut pending, &mut keys, &mut report, &mut failed_in_a_row).await?;
         since_flush = 0;
+        last_flush = tokio::time::Instant::now();
         let next = match needs.last() {
             Some((_, uid, _)) if more && report.pages < MAX_NEEDS_PAGES => *uid,
             _ => break,
@@ -1184,6 +1386,15 @@ async fn render(
 }
 
 async fn handle_msg(state: &Arc<Mutex<AppState>>, server_id: &str, msg: ChannelMessage) {
+    if !msg.envelope.is_empty() {
+        // Someone posting here now, and whom they answer: the first to be
+        // sealed to when this client mints or fills an epoch (B-4).
+        let mut s = state.lock().await;
+        let slot = load_slot(&mut s, server_id, &msg.channel_id);
+        drop(s);
+        slot.note_recent(msg.reply_to_sender_uid, &msg.reply_to_sender, None);
+        slot.note_recent(msg.sender_uid, &msg.sender, channel_envelope::parse_epoch(&msg.envelope).ok());
+    }
     let by = sender(msg.sender_uid, &msg.sealed_sender, &msg.sender);
     let (content, encrypted, err, metas) =
         render(state, server_id, &msg.channel_id, &by, msg.content, &msg.envelope).await;
@@ -1504,18 +1715,56 @@ mod tests {
     fn a_creation_carries_one_publish_worth() {
         let list = members([-3, ME, 1, 2, 3, 4, 5, 6]);
         let cached: HashSet<i64> = [4, 6].into();
-        let got: Vec<i64> = creation_recipients(("me", ME), &list, &cached, 2, 400).iter().map(|m| m.1).collect();
+        let none = HashMap::new();
+        let got: Vec<i64> = creation_recipients(("me", ME), &list, &cached, &none, &[], 2, 400).iter().map(|m| m.1).collect();
         assert_eq!(got, vec![ME, 4, 6, 1, 2], "self, cached, then lookups; no placeholder, no second self");
 
         let crowd = members(1..=1100);
         let cached: HashSet<i64> = (1..=600).collect();
-        let got = creation_recipients(("me", ME), &crowd, &cached, CREATE_LOOKUPS, MAX_PUBLISH_BLOBS);
+        let got = creation_recipients(("me", ME), &crowd, &cached, &none, &[], CREATE_LOOKUPS, MAX_PUBLISH_BLOBS);
         assert_eq!(got.len(), MAX_PUBLISH_BLOBS);
         assert_eq!(got[0].1, ME);
         assert!(got[1..].iter().all(|m| cached.contains(&m.1)));
 
-        let cold = creation_recipients(("me", ME), &crowd, &HashSet::new(), CREATE_LOOKUPS, MAX_PUBLISH_BLOBS);
+        let cold = creation_recipients(("me", ME), &crowd, &HashSet::new(), &none, &[], CREATE_LOOKUPS, MAX_PUBLISH_BLOBS);
         assert_eq!(cold.len(), 1 + CREATE_LOOKUPS, "a cold cache waits for one burst of lookups, no more");
+    }
+
+    fn recent(entries: &[(i64, Option<u32>)]) -> Vec<Recent> {
+        entries.iter().map(|(uid, epoch)| Recent { uid: *uid, name: format!("m{uid}"), posted_under: *epoch }).collect()
+    }
+
+    /// Audit 2, B-4, as on the stack's Daily Gaming: the viewer list comes in
+    /// the order members joined, three hundred old members without keys
+    /// first. A rotation minted on a fresh session used to spend its sixteen
+    /// lookups on them and seal to nobody but itself; now the one who just
+    /// posted, the one they answered and those known to have keys come first,
+    /// and nobody this session found without keys is looked up again.
+    #[test]
+    fn a_creation_seals_first_to_who_is_reading() {
+        let mut list = members(100_001..=100_300);
+        list.extend(members([1, 2, 3, 4, 5, 6, 7, 9, 38, 976]));
+        list.push(("me".into(), ME));
+        let before: Vec<i64> =
+            creation_recipients(("me", ME), &list, &HashSet::new(), &HashMap::new(), &[], CREATE_LOOKUPS, MAX_PUBLISH_BLOBS).iter().map(|m| m.1).collect();
+        assert_eq!(before[1..], (100_001..=100_016).collect::<Vec<_>>()[..], "nobody known: the server's order, as before");
+
+        // perf4 (9) just posted, answering perf5 (38); alice (1) is pinned; the first old member was looked up: no keys.
+        let known: HashMap<i64, Known> = [(1, Known::Keys), (100_001, Known::NoKeys)].into();
+        let reading = recent(&[(9, Some(23)), (38, None)]);
+        let got: Vec<i64> = creation_recipients(("me", ME), &list, &HashSet::new(), &known, &reading, CREATE_LOOKUPS, MAX_PUBLISH_BLOBS)
+            .iter()
+            .map(|m| m.1)
+            .collect();
+        assert_eq!(got[..4], [ME, 9, 38, 1], "us, who posted, whom they answered, who has keys");
+        assert_eq!(got.len(), 1 + CREATE_LOOKUPS, "still one burst of lookups");
+        assert!(!got.contains(&100_001), "never looked up again");
+        assert_eq!(got[4..], (100_002..=100_014).collect::<Vec<_>>()[..], "then the server's order");
+        // Cached ones cost no lookup, whoever they are; the recent ones stay ahead of them.
+        let cached: HashSet<i64> = [976].into();
+        let got: Vec<i64> =
+            creation_recipients(("me", ME), &list, &cached, &known, &reading, 2, MAX_PUBLISH_BLOBS).iter().map(|m| m.1).collect();
+        assert_eq!(got, [ME, 9, 38, 976]);
     }
 
     /// Lookups for sealing run a little under central's key bucket: a
@@ -1560,6 +1809,16 @@ mod tests {
         sealed: Vec<i64>,
         /// Per publish call: epoch, recipients, landed.
         published: Vec<(u32, Vec<i64>, bool)>,
+        /// When each publish call was made.
+        published_at: Vec<tokio::time::Instant>,
+        /// What the session knows of each viewer's keys (else unknown).
+        known: HashMap<i64, Known>,
+        /// How long one seal takes (a lookup: 250 ms at central's rate).
+        seal_takes: Duration,
+        /// When each viewer was sealed to.
+        sealed_at: Vec<(i64, tokio::time::Instant)>,
+        /// Viewers asked for who had no keys, in order.
+        no_keys_asked: Vec<i64>,
     }
 
     impl FillIo for FakeFill {
@@ -1572,17 +1831,27 @@ mod tests {
         }
 
         async fn seal(&mut self, _user: &str, uid: i64, keys: &[(u32, [u8; KEY_LEN])]) -> Result<Option<Vec<ChannelKeyBlob>>, String> {
+            if !self.seal_takes.is_zero() {
+                tokio::time::sleep(self.seal_takes).await;
+            }
             if self.seal_fails.contains(&uid) {
                 return Err("key lookup timed out".into());
             }
             if self.no_keys.contains(&uid) {
+                self.no_keys_asked.push(uid);
                 return Ok(None);
             }
             self.sealed.push(uid);
+            self.sealed_at.push((uid, tokio::time::Instant::now()));
             Ok(Some(keys.iter().map(|(epoch, _)| ChannelKeyBlob { epoch: *epoch, recipient_uid: uid, ..Default::default() }).collect()))
         }
 
+        async fn known(&mut self, uid: i64) -> Known {
+            self.known.get(&uid).copied().unwrap_or(Known::Unknown)
+        }
+
         async fn publish(&mut self, epoch: u32, blobs: Vec<ChannelKeyBlob>) -> Result<ChannelKeysPublishRes, String> {
+            self.published_at.push(tokio::time::Instant::now());
             let call = self.published.len();
             let uids: Vec<i64> = blobs.iter().map(|b| b.recipient_uid).collect();
             assert!(uids.len() <= MAX_PUBLISH_BLOBS, "one publish carries at most {MAX_PUBLISH_BLOBS} blobs");
@@ -1608,6 +1877,73 @@ mod tests {
         epochs.iter().map(|e| (*e, [*e as u8; KEY_LEN])).collect()
     }
 
+    fn nobody_first() -> FirstTo {
+        FirstTo { recent: Vec::new(), current: 2 }
+    }
+
+    /// Audit 2, B-4, as composer-vault met it: epoch 24 of #vault, filled by
+    /// perf3 for a page of two hundred viewers sorted by uid, of whom only
+    /// perf4 (9) and perf5 (38) have keys, each seal a lookup (250 ms). perf4
+    /// had to wait for the page's end (the publish came after 32 members
+    /// sealed or the last of the page: ~50 s); now the one who posted and the
+    /// one known to have keys are sealed first and published at once, and a
+    /// recent member pages away gets the current epoch before the walk.
+    #[tokio::test(start_paused = true)]
+    async fn a_fill_reaches_who_is_reading_first() {
+        let mut io = FakeFill { seal_takes: Duration::from_millis(250), ..Default::default() };
+        let mut first = need_page(1..=8, &[24]);
+        first.extend(need_page([9, 38], &[24]));
+        first.extend(need_page(976..=1165, &[24]));
+        io.no_keys = (1..=8).chain(976..=1165).collect();
+        io.known.insert(38, Known::Keys);
+        io.known.insert(1000, Known::NoKeys);
+        // A second page holds someone who posted lately (20,000) and the rest.
+        io.pages.insert(1165, (need_page([20_000, 20_001], &[24]), false));
+        // perf4 posted under 23; 20,000 too, two pages away; 30,000 under 24 (they hold it).
+        let first_to = FirstTo { recent: recent(&[(9, Some(23)), (20_000, Some(23)), (30_000, Some(24))]), current: 24 };
+        let t0 = tokio::time::Instant::now();
+        let report = walk_fill(&mut io, CH, keys_for(&[24]), first, true, &first_to).await.unwrap();
+
+        // Before the walk: 20,000 (not on the first page; posted under an older
+        // epoch). Nothing ahead for 30,000.
+        assert_eq!(io.published[0].1, [20_000]);
+        assert!(!io.sealed.contains(&30_000));
+        // Then perf4 (posted) and perf5 (known keys), in one publish, before anyone without keys.
+        assert_eq!(io.published[1].1, [9, 38]);
+        let took = io.published_at[1] - t0;
+        assert!(took <= Duration::from_millis(800), "perf4 and perf5 waited {took:?}");
+        assert_eq!(io.sealed[..3], [20_000, 9, 38]);
+        // 1000, known without keys, comes last on its page.
+        assert_eq!(io.fetched, vec![1165]);
+        // 20,000 isn't sealed again on its page; 20,001 is.
+        assert_eq!(io.sealed.iter().filter(|u| **u == 20_000).count(), 1);
+        assert!(io.sealed.contains(&20_001));
+        assert_eq!(report.sealed, 4);
+        assert_eq!(*io.no_keys_asked.last().unwrap(), 1000, "known without keys: last on its page");
+    }
+
+    /// Viewers with keys spread over a page of those without: a publish at
+    /// least every [`FILL_FLUSH_AFTER`] while anything is sealed.
+    #[tokio::test(start_paused = true)]
+    async fn a_fill_publishes_at_least_every_two_seconds() {
+        let mut io = FakeFill { seal_takes: Duration::from_millis(250), ..Default::default() };
+        // Every tenth viewer has keys.
+        io.no_keys = (1..=200).filter(|u| u % 10 != 0).collect();
+        let t0 = tokio::time::Instant::now();
+        walk_fill(&mut io, CH, keys_for(&[2]), need_page(1..=200, &[2]), false, &nobody_first()).await.unwrap();
+        let recipients: usize = io.published.iter().map(|p| p.1.len()).sum();
+        assert_eq!(recipients, 20);
+        // Each viewer sealed is published within the interval plus one seal
+        // (before B-4 all twenty waited for the page's end, 50 s in).
+        for (at, (_, uids, _)) in io.published_at.iter().zip(&io.published) {
+            for uid in uids {
+                let sealed = io.sealed_at.iter().find(|(u, _)| u == uid).unwrap().1;
+                assert!(*at - sealed <= FILL_FLUSH_AFTER + Duration::from_millis(250), "{uid} waited {:?}", *at - sealed);
+            }
+        }
+        assert!(io.published_at[0] - t0 <= Duration::from_secs(3), "the first publish came {:?} in", io.published_at[0] - t0);
+    }
+
     /// Review B12 / §3: a fill reaches every page of a 1,100-viewer channel,
     /// and a viewer it can't seal to, a publish that fails, or a page that
     /// times out once costs only itself.
@@ -1622,7 +1958,7 @@ mod tests {
         io.no_keys.insert(300);
         io.publish_fails.insert(1);
         // We hold epochs 1 and 2 only: epoch 3 is sealed to nobody.
-        let report = walk_fill(&mut io, CH, keys_for(&[1, 2]), first, true).await.unwrap();
+        let report = walk_fill(&mut io, CH, keys_for(&[1, 2]), first, true, &nobody_first()).await.unwrap();
 
         assert_eq!(io.fetched, vec![200, 400, 400], "every page, the flaky one asked twice");
         assert_eq!(report.pages, 3);
@@ -1649,7 +1985,7 @@ mod tests {
         let mut io = FakeFill::default();
         io.not_held.insert(2);
         io.pages.insert(40, (need_page([10, 20, 40], &[1, 2]), true));
-        let report = walk_fill(&mut io, CH, keys_for(&[1, 2]), need_page(1..=40, &[1, 2]), true).await.unwrap();
+        let report = walk_fill(&mut io, CH, keys_for(&[1, 2]), need_page(1..=40, &[1, 2]), true, &nobody_first()).await.unwrap();
         assert_eq!(io.fetched, vec![40], "a page that doesn't get past 40 ends the walk");
         let epoch2_calls = io.published.iter().filter(|(e, _, _)| *e == 2).count();
         assert_eq!(epoch2_calls, 1, "after not_a_holder, epoch 2 is sealed to nobody else");
@@ -1657,7 +1993,7 @@ mod tests {
         // A page that can't be had twice is an error; what came before stays done.
         let mut io = FakeFill::default();
         io.flaky.insert(5);
-        let r = walk_fill(&mut io, CH, keys_for(&[1]), need_page(1..=5, &[1]), true).await;
+        let r = walk_fill(&mut io, CH, keys_for(&[1]), need_page(1..=5, &[1]), true, &nobody_first()).await;
         assert!(r.is_err());
         assert_eq!(io.sealed, vec![1, 2, 3, 4, 5]);
         assert!(io.published.iter().all(|p| p.2));
@@ -1666,7 +2002,7 @@ mod tests {
         let mut io = FakeFill::default();
         io.publish_fails = (0..100).collect();
         io.pages.insert(400, (need_page(401..=600, &[1]), false));
-        let r = walk_fill(&mut io, CH, keys_for(&[1]), need_page(1..=400, &[1]), true).await;
+        let r = walk_fill(&mut io, CH, keys_for(&[1]), need_page(1..=400, &[1]), true, &nobody_first()).await;
         assert!(r.is_err());
         assert_eq!(io.published.len(), MAX_FAILED_PUBLISHES_IN_A_ROW);
         assert_eq!(io.sealed.len(), MAX_FAILED_PUBLISHES_IN_A_ROW * FILL_FLUSH_MEMBERS);
