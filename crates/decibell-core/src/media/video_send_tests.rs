@@ -16,6 +16,7 @@ const KEY: &str = "4260";
 /// `seal_video_frame` as it was before D-9 (frame_crypto.rs at `a012709a`),
 /// kept as the reference: the ciphertext in a new `Vec`, then a second one
 /// with the header. `key` and `epoch` are what `KeyRing::own_key` gave it.
+#[allow(clippy::too_many_arguments)]
 fn old_seal_video_frame(
     key: &[u8; 32],
     epoch: u32,
@@ -141,7 +142,7 @@ fn a_steady_sealed_stream_allocates_nothing_to_seal() {
     }
     assert_eq!(steady, 0, "sealing and sending 60 frames after the first GOP allocated {steady} times");
     let kept = sender.seal_buf.lock().unwrap().capacity();
-    assert!(kept >= 60_000 + 24 && kept < 2 * (60_000 + 24), "the buffer holds the largest frame: {kept} bytes");
+    assert!((60_000 + 24..2 * (60_000 + 24)).contains(&kept), "the buffer holds the largest frame: {kept} bytes");
 }
 
 /// D-12, unit level: a 120 fps stream on a real loopback socket. A keyframe

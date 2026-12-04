@@ -17,6 +17,9 @@
 //! arrived, runs the drain as the pipeline's loop does, and pulls what the
 //! device would.
 
+// A tick's index is its time and its packet's place in several arrays at once.
+#![allow(clippy::needless_range_loop)]
+
 use super::*;
 use crate::media::codec::{StereoOpusDecoder, StereoOpusEncoder};
 use crate::test_alloc::allocations_on_this_thread;
@@ -147,6 +150,7 @@ fn pacing(pull: usize, rate: u32, channels: usize) -> (usize, usize) {
 /// The per-peer stream drain as it was before the mix (pipeline.rs at
 /// `a012709a`), frozen as the reference for one stream; the only change is its
 /// clock, which lived in `PeerAudio::stream_drain_time` and is a parameter here.
+#[allow(clippy::chunks_exact_to_as_chunks)] // frozen as it was
 fn old_drain_peer_stream(peer: &mut PeerAudio, drain_time: &mut Instant, cx: &mut StreamDrain<'_>) {
     let drain_now = cx.now;
     let frame_dur = Duration::from_millis(20);
@@ -674,7 +678,7 @@ fn without_a_device_the_mix_runs_on_one_clock_for_every_stream() {
     let decoded: Vec<u64> = (0..2).map(|k| peers[&peer_key(&name(k))].stream_jitter.decoded_frames).collect();
     assert_eq!(decoded[0], decoded[1], "one frame of each stream per slot");
     assert_eq!(pushed as u64, decoded[0], "one slot per frame");
-    assert!(pushed >= TICKS - 4 && pushed <= TICKS, "{pushed} slots in {TICKS} × 20 ms");
+    assert!((TICKS - 4..=TICKS).contains(&pushed), "{pushed} slots in {TICKS} × 20 ms");
 }
 
 /// The output mix's soft limiter (`audio_device::soft_clip`) written out from

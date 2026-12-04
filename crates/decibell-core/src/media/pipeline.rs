@@ -2712,7 +2712,7 @@ fn pull_stream_frame(
             let k = peer.stream_jitter.expand_index() as f32;
             let (from, to) = (level(k - 1.0), level(k));
             let n = STEREO_FRAME_SIZE as f32;
-            for (i, lr) in pcm.chunks_exact_mut(2).enumerate() {
+            for (i, lr) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 let g = from + (to - from) * ((i + 1) as f32 / n);
                 lr[0] = (lr[0] as f32 * g) as i16;
                 lr[1] = (lr[1] as f32 * g) as i16;
@@ -2723,7 +2723,7 @@ fn pull_stream_frame(
             let from = peer.stream_concealed_level;
             peer.stream_concealed_level = 1.0;
             let n = STEREO_FRAME_SIZE as f32;
-            for (i, lr) in pcm.chunks_exact_mut(2).enumerate() {
+            for (i, lr) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 let g = from + (1.0 - from) * ((i + 1) as f32 / n);
                 lr[0] = (lr[0] as f32 * g) as i16;
                 lr[1] = (lr[1] as f32 * g) as i16;
@@ -2754,7 +2754,7 @@ fn pull_stream_frame(
             // in, as a talkspurt's does. A stream's audio starts wherever its
             // wave happens to be.
             let n = STEREO_FRAME_SIZE as f32;
-            for (i, lr) in pcm.chunks_exact_mut(2).enumerate() {
+            for (i, lr) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 let g = i as f32 / n;
                 lr[0] = (lr[0] as f32 * g) as i16;
                 lr[1] = (lr[1] as f32 * g) as i16;
