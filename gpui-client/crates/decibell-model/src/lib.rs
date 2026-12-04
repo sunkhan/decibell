@@ -99,6 +99,8 @@ impl Model {
         live::install(&model, cx);
         // The seams between the chat half and the live half.
         bridge::install(&model, cx);
+        // Modals about a community or a channel close when it goes.
+        stores::overlays::follow_targets(&model, cx);
         // Quit: what is still inside a debounce is written now.
         cx.on_app_quit(|cx| {
             Model::flush(cx);

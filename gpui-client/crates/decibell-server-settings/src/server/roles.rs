@@ -316,6 +316,10 @@ impl RolesTab {
     /// else the top one), settle a save, keep an unedited name field in step.
     fn on_roles(&mut self, cx: &mut Context<Self>) {
         let roles = self.roles(cx);
+        // Someone else deleted the role we were asked to confirm deleting: nothing left to ask.
+        if self.confirm_delete.as_ref().is_some_and(|r| !roles.iter().any(|x| x.id == r.id)) {
+            self.confirm_delete = None;
+        }
         let valid = match self.selected {
             Some(Selected::New) => true,
             Some(Selected::Role(id)) => roles.iter().any(|r| r.id == id),

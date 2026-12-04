@@ -111,6 +111,13 @@ pub fn selftests() -> Vec<SelfTest> {
             run: |cx| Box::pin(parent(cx, "category-sync", true)),
         },
         SelfTest {
+            name: "channel-settings-gone",
+            about: "(stack) a channel st-<pid>-gone deleted by bob (a decibell-headless second client) while alice has its settings \
+                    open with an unsaved edit: the window closes by itself, quietly (no shake, no toast), and no modal is left \
+                    holding the keyboard (audit 2, B-2)",
+            run: |cx| Box::pin(parent(cx, "channel-settings-gone", true)),
+        },
+        SelfTest {
             name: "picture-editor",
             about: "the picture editor: a PNG and a sideways (EXIF 6) JPEG load upright, zoom and pan stop at their limits, Save gives the output size",
             run: |cx| Box::pin(picture_editor(cx)),
@@ -577,6 +584,7 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "bans-live", about: "(in the app) ban and unban the throwaway", run: |cx| Box::pin(check_bans(cx)) },
         SelfTest { name: "channel-settings-echo", about: "(in the app) the channel settings round trips", run: |cx| Box::pin(check_channel(cx)) },
         SelfTest { name: "category-sync", about: "(in the app) category following", run: |cx| Box::pin(check_category(cx)) },
+        SelfTest { name: "channel-settings-gone", about: "(in the app) the channel deleted under its open settings", run: |cx| Box::pin(check_channel_gone(cx)) },
         SelfTest { name: "settings-throwaway", about: "(in the app) the throwaway account: join, or send", run: |cx| Box::pin(check_throwaway(cx)) },
         SelfTest { name: "settings-cleanup", about: "(in the app) delete what the settings tests created", run: |cx| Box::pin(check_cleanup(cx)) },
         SelfTest { name: "members-nickname-own", about: "(in the app) alice's own nickname", run: |cx| Box::pin(check_nickname_own(cx)) },
@@ -1225,6 +1233,117 @@ async fn channel_finish(cx: &TestCx, state_file: &Path) -> Result<()> {
     .await?;
     cx.log("deleted through the confirmation; the window closed");
     let _ = std::fs::remove_file(state_file);
+    Ok(())
+}
+
+/// A second client: `decibell-headless` (built beside the app) running one script; its stdout
+/// lines arrive on a channel. Killed when dropped.
+struct Peer {
+    process: std::process::Child,
+    lines: std::sync::mpsc::Receiver<String>,
+    seen: Vec<String>,
+    _profile: TempDir,
+}
+
+impl Peer {
+    fn start(label: &str, steps: &[&str]) -> Result<Option<Peer>> {
+        let Some(exe) = std::env::current_exe()?.parent().map(|d| d.join("decibell-headless")).filter(|p| p.exists()) else {
+            return Ok(None);
+        };
+        let profile = TempDir::new(&format!("{label}-peer"))?;
+        let central = std::env::var("DECIBELL_CENTRAL").context("DECIBELL_CENTRAL is not set")?;
+        let mut process = Command::new(exe)
+            .arg("--user-data-dir")
+            .arg(&profile.0)
+            .args(["--timeout", "60"])
+            .args(steps)
+            .env("DECIBELL_CENTRAL", central)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("starting decibell-headless")?;
+        let stdout = process.stdout.take().expect("piped");
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::Builder::new().name(format!("{label}-peer")).spawn(move || {
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        })?;
+        Ok(Some(Peer { process, lines, seen: Vec::new(), _profile: profile }))
+    }
+
+    /// Until the line `MARK <name>` (a FAILED line fails).
+    async fn mark(&mut self, cx: &TestCx, name: &str, limit: Duration) -> Result<()> {
+        let started = Instant::now();
+        let want = format!("MARK {name}");
+        loop {
+            while let Ok(line) = self.lines.try_recv() {
+                self.seen.push(line.clone());
+                ensure!(!line.starts_with("FAILED"), "the second client: {line}");
+                if line == want {
+                    return Ok(());
+                }
+            }
+            ensure!(started.elapsed() < limit, "the second client never printed {want:?} (it printed {:?})", self.seen);
+            cx.sleep(Duration::from_millis(30)).await;
+        }
+    }
+}
+
+impl Drop for Peer {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+/// B-2: Channel Settings open on a channel, with an unsaved edit, when someone else deletes it. The
+/// window used to draw nothing while the open modal id stayed: no Escape reached it and the
+/// composer's type-to-focus stayed off ("a modal owns the keyboard").
+async fn check_channel_gone(cx: TestCx) -> Result<()> {
+    signed_in(&cx).await?;
+    let name = format!("{}-gone", tag());
+    let channel = create_channel(&cx, &name, "text", None).await?;
+    let window = open_channel_settings(&cx, &channel).await?;
+    cx.update(|_, cx| window.update(cx, |w, cx| w.topic.update(cx, |s, cx| s.set_value("an edit nobody saves", cx))))?;
+    wait_for(&cx, Duration::from_secs(5), "the unsaved edit", |cx| window.read(cx).dirty(cx)).await?;
+    let (nudges, toasts) = cx.update(|_, cx| (window.read(cx).nudges(), model(cx).toasts.read(cx).toasts().len()))?;
+    ensure!(cx.update(|_, cx| model(cx).overlays.read(cx).active_modal.is_some())?, "no modal open");
+    cx.log(format_args!("#{name} open in Channel Settings with an unsaved topic"));
+
+    // bob (Admin) deletes it from his own client.
+    let prefix = name.clone();
+    let Some(mut peer) = Peer::start(
+        "gone",
+        &[
+            "login", "bob", "wait", "connected", "Daily Gaming", "open-server", "Daily Gaming", "print", "ready",
+            "channel-delete-prefix", &prefix, "print", "deleted", "logout", "wait", "logged-out", "print", "out",
+        ],
+    )?
+    else {
+        cx.log("SKIP: decibell-headless is not built next to this binary (cargo build --release -p decibell-model --features local-central --bin decibell-headless)");
+        return Ok(());
+    };
+    peer.mark(&cx, "ready", Duration::from_secs(60)).await?;
+    peer.mark(&cx, "deleted", Duration::from_secs(60)).await?;
+    let t = wait_for(&cx, Duration::from_secs(10), "the channel gone and the window closed", |cx| {
+        channel_of(cx, &channel).is_none() && !model(cx).overlays.read(cx).is_open(modal::CHANNEL_SETTINGS)
+    })
+    .await?;
+    cx.log(format_args!("bob deleted it; the window closed {} ms after the deletion reached us", t.as_millis()));
+    // Quiet: nothing shook, nothing toasted, and no modal id is left over a window that draws nothing.
+    let (after_nudges, after_toasts, modal_left) =
+        cx.update(|_, cx| (window.read(cx).nudges(), model(cx).toasts.read(cx).toasts().len(), model(cx).overlays.read(cx).active_modal.clone()))?;
+    ensure!(after_nudges == nudges, "the save bar shook ({nudges} → {after_nudges}): nothing is left to save");
+    ensure!(after_toasts == toasts, "a toast came with the close ({toasts} → {after_toasts})");
+    ensure!(modal_left.is_none(), "a modal is still open: {modal_left:?} (type-to-focus stays off)");
+    // The window fades out (300 ms) and is dropped with its draft.
+    wait_for(&cx, Duration::from_secs(3), "the window to be dropped after its fade", |cx| host::channel_window(cx).is_none()).await?;
+    cx.log("no shake, no toast, no modal left; the window dropped after its fade");
+    // bob signs out (central forgets the device) before the peer is dropped.
+    peer.mark(&cx, "out", Duration::from_secs(30)).await?;
     Ok(())
 }
 

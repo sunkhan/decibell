@@ -166,4 +166,62 @@ impl Overlays {
         self.context_menu = None;
         cx.notify();
     }
+
+    /// Close the modal if it is one of `ids` (a quiet close: no toast, nothing shakes).
+    fn close_if(&mut self, ids: &[&str], cx: &mut Context<Self>) {
+        if self.active_modal.as_deref().is_some_and(|open| ids.contains(&open)) {
+            self.close_modal(cx);
+        }
+    }
+}
+
+/// The modals drawn for the community on screen, which `nav.active_server` names: their windows
+/// are built for that community (Server Settings, Channel Settings) or follow it (the two invite
+/// dialogs, as the renderer's `useEffect([open, serverId])`).
+const COMMUNITY_MODALS: [&str; 2] = [modal::SERVER_SETTINGS, modal::CHANNEL_SETTINGS];
+const FOLLOWING_MODALS: [&str; 2] = [modal::INVITE_MANAGE, modal::INVITE_FRIENDS];
+
+/// A modal about a community or a channel closes, quietly, when what it is about goes (audit 2,
+/// B-2). Its window draws nothing then, and an open modal id with nothing drawn is a modal that
+/// owns the keyboard (type-to-focus stays off) and that no Escape reaches. Unsaved edits can't be
+/// kept: what they were for is gone, so nothing shakes.
+///
+/// - The community stops being the one on screen (kicked or banned: `membership_revoked` takes
+///   the view home; an invite join re-keying it; any switch): Server Settings and Channel Settings
+///   close, and with no community at all the two invite dialogs too (on a switch to another one
+///   they follow it, as the renderer's do).
+/// - The channel leaves the community's list (deleted, or hidden from us: the community sends
+///   each session only the channels it may view): Channel Settings closes ([`channel_list_replaced`]).
+pub(crate) fn follow_targets(model: &crate::Model, cx: &mut App) {
+    let overlays = model.overlays.clone();
+    let mut shown = model.nav.read(cx).active_server;
+    cx.observe(&model.nav, move |nav, cx| {
+        let now = nav.read(cx).active_server;
+        if now == shown {
+            return;
+        }
+        shown = now;
+        overlays.update(cx, |o, cx| {
+            o.close_if(&COMMUNITY_MODALS, cx);
+            if now.is_none() {
+                o.close_if(&FOLLOWING_MODALS, cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// `server`'s channel list was replaced (a list push, or the answer to our authentication): if
+/// Channel Settings is open on one of its channels that is no longer listed, it closes.
+pub(crate) fn channel_list_replaced(model: &crate::Model, server: ServerId, cx: &mut App) {
+    let overlays = model.overlays.read(cx);
+    if !overlays.is_open(modal::CHANNEL_SETTINGS) || model.nav.read(cx).active_server != Some(server) {
+        return;
+    }
+    let listed = overlays.channel_settings_channel.as_ref().is_some_and(|channel| {
+        model.community(server, cx).is_some_and(|c| c.channels.read(cx).contains(channel))
+    });
+    if !listed {
+        model.overlays.update(cx, |o, cx| o.close_modal(cx));
+    }
 }

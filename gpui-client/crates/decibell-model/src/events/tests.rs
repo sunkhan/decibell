@@ -587,6 +587,97 @@ fn refused_joins_revocations_and_leaving(cx: &mut TestAppContext) {
     assert_eq!(toasts(&model, cx).last().unwrap().1, "You can't kick someone above you");
 }
 
+/// Audit 2, B-2: a modal whose community or channel goes closes (its window would draw nothing
+/// while the open modal id kept the keyboard: type-to-focus off, no Escape).
+#[gpui::test]
+fn modals_about_a_community_or_channel_close_when_it_goes(cx: &mut TestAppContext) {
+    use crate::stores::overlays::modal;
+    let model = signed_in_perf2(cx);
+    cx.update(|cx| crate::actions::servers::open_server(gaming(), cx));
+    deliver(&model, cx, [auth_ok("1", "1", "Daily Gaming", 1, daily_gaming_channels())]);
+    let open = |cx: &mut TestAppContext| model.overlays.read_with(cx, |o, _| o.active_modal.as_ref().map(|m| m.to_string()));
+    let list = |channels: Vec<ChannelInfoPayload>| CoreEvent::ChannelListUpdated(ChannelListUpdatedPayload { server_id: "1".into(), channels });
+
+    // Channel Settings on #general: another channel going, or a list that still has it, keep it.
+    model.overlays.update(cx, |o, cx| o.open_channel_settings("general".into(), cx));
+    let mut without_lounge = daily_gaming_channels();
+    without_lounge.retain(|c| c.id != "lounge");
+    deliver(&model, cx, [list(without_lounge.clone())]);
+    assert_eq!(open(cx).as_deref(), Some(modal::CHANNEL_SETTINGS));
+    // Another community's list without a channel of that name changes nothing either.
+    deliver(&model, cx, [auth_ok("2", "2", "Rustaceans", 2, vec![channel("help", "text", MEMBER_CHANNEL)])]);
+    assert_eq!(open(cx).as_deref(), Some(modal::CHANNEL_SETTINGS));
+    // #general deleted (or hidden: the community lists only what we may view): closed.
+    let mut without_general = without_lounge.clone();
+    without_general.retain(|c| c.id != "general");
+    deliver(&model, cx, [list(without_general)]);
+    assert_eq!(open(cx), None);
+    // The same when it went while we were away: the answer to our authentication omits it.
+    model.overlays.update(cx, |o, cx| o.open_channel_settings("announcements".into(), cx));
+    deliver(&model, cx, [auth_ok("1", "1", "Daily Gaming", 1, vec![channel("general", "text", MEMBER_CHANNEL)])]);
+    assert_eq!(open(cx), None);
+    // Another modal is never closed by a channel going.
+    model.overlays.update(cx, |o, cx| o.open_modal(modal::SETTINGS, cx));
+    deliver(&model, cx, [list(vec![])]);
+    assert_eq!(open(cx).as_deref(), Some(modal::SETTINGS));
+
+    // A switch to another community closes the settings windows built for this one; the invite
+    // dialogs follow the switch, as the renderer's do.
+    deliver(&model, cx, [auth_ok("1", "1", "Daily Gaming", 1, daily_gaming_channels())]);
+    for (id, after_switch) in [
+        (modal::SERVER_SETTINGS, None),
+        (modal::CHANNEL_SETTINGS, None),
+        (modal::INVITE_MANAGE, Some(modal::INVITE_MANAGE)),
+        (modal::INVITE_FRIENDS, Some(modal::INVITE_FRIENDS)),
+    ] {
+        cx.update(|cx| crate::actions::servers::open_server(gaming(), cx));
+        model.overlays.update(cx, |o, cx| {
+            if id == modal::CHANNEL_SETTINGS {
+                o.open_channel_settings("general".into(), cx)
+            } else {
+                o.open_modal(id, cx)
+            }
+        });
+        cx.update(|cx| crate::actions::servers::open_server(ServerId::from_central(2), cx));
+        cx.run_until_parked();
+        assert_eq!(open(cx).as_deref(), after_switch, "{id} on a switch");
+    }
+
+    // Kicked while each is open: none survives (with no community on screen the invite dialogs
+    // draw nothing either).
+    for id in [modal::SERVER_SETTINGS, modal::CHANNEL_SETTINGS, modal::INVITE_MANAGE, modal::INVITE_FRIENDS] {
+        cx.update(|cx| crate::actions::servers::open_server(gaming(), cx));
+        deliver(&model, cx, [auth_ok("1", "1", "Daily Gaming", 1, daily_gaming_channels())]);
+        model.overlays.update(cx, |o, cx| {
+            if id == modal::CHANNEL_SETTINGS {
+                o.open_channel_settings("general".into(), cx)
+            } else {
+                o.open_modal(id, cx)
+            }
+        });
+        deliver(
+            &model,
+            cx,
+            [CoreEvent::MembershipRevoked(MembershipRevokedPayload {
+                server_id: "1".into(),
+                action: "kick".into(),
+                reason: String::new(),
+                actor: "alice".into(),
+                actor_uid: 1,
+                expires_at: 0,
+            })],
+        );
+        assert_eq!(open(cx), None, "{id} after a kick");
+        // User Settings is about nobody's community: it stays through the same.
+        model.overlays.update(cx, |o, cx| o.open_modal(modal::SETTINGS, cx));
+        cx.update(|cx| crate::actions::servers::open_server(gaming(), cx));
+        cx.update(|cx| crate::actions::servers::go_home(cx));
+        cx.run_until_parked();
+        assert_eq!(open(cx).as_deref(), Some(modal::SETTINGS));
+        model.overlays.update(cx, |o, cx| o.close_modal(cx));
+    }
+}
+
 #[gpui::test]
 fn an_invite_join_is_re_keyed_onto_centrals_id(cx: &mut TestAppContext) {
     let model = signed_in_perf2(cx);

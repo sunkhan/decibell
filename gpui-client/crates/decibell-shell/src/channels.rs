@@ -462,7 +462,12 @@ impl Render for ChannelSidebar {
         let public = server.is_some_and(|id| model.servers.read(cx).get(id).is_some());
 
         let channels: Vec<Channel> = community.as_ref().map(|c| c.channels.read(cx).list().to_vec()).unwrap_or_default();
-        let context_menu = self.context_menu.clone().map(|(at, target)| channel_context_menu(at, target, &channels, cx));
+        // The channel a delete confirmation asks about went (deleted by someone else, hidden, or the
+        // view left its community): there is nothing left to ask about.
+        if self.delete.as_ref().is_some_and(|(id, ..)| !channels.iter().any(|c| c.id == *id)) {
+            self.delete = None;
+        }
+        let context_menu =self.context_menu.clone().map(|(at, target)| channel_context_menu(at, target, &channels, cx));
         let mut wanted: Vec<(ServerId, Uid)> = Vec::new();
         // Drag to reorder: rows are draggable for MANAGE_CHANNELS holders (`onListDragStart`).
         let reorder = self.reorder.clone().filter(|_| self.shown.manage_channels && server.is_some());

@@ -161,6 +161,7 @@ pub fn community_auth_responded(model: &Model, p: &CommunityAuthRespondedPayload
             .flatten()
     };
     community.channels.update(cx, |c, cx| c.set_all(channels, cx));
+    crate::stores::overlays::channel_list_replaced(model, server, cx);
     community.meta.update(cx, |m, cx| {
         m.set_identity(&p.server_name, &p.server_description, p.owner_uid, p.public_listing, cx);
         m.set_attachment_config(p.attachment_port, p.max_attachment_bytes, cx);
@@ -323,6 +324,7 @@ pub fn channel_list_updated(model: &Model, p: &ChannelListUpdatedPayload, cx: &m
             .then(|| channels.iter().find(|c| c.kind == ChannelKind::Text).map(|c| c.id.clone()))
     };
     community.channels.update(cx, |c, cx| c.set_all(channels, cx));
+    crate::stores::overlays::channel_list_replaced(model, server, cx);
     if let Some(channel) = reselect {
         model.nav.update(cx, |nav, cx| nav.set_active_channel(channel, cx));
     }
