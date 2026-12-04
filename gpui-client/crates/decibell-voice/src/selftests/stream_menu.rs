@@ -91,23 +91,10 @@ pub(super) fn engine_log_follows(lines: &[String]) -> Result<usize> {
     Ok(checked)
 }
 
-/// Muted and no longer deafened: a listener. [`ready`] mutes and deafens and the core takes the
-/// two without being waited for, so the undeafen waits until both have landed (one sent beside
-/// them can land first and be undone), then until it has landed itself; the undeafen brings back
-/// the mute from before the deafen, which is none when the deafen landed first: muted again then.
+/// Muted and no longer deafened: a listener (undeafened first, then muted if that unmuted us, each
+/// waited for: `set_voice_state`).
 pub(super) async fn listen_only(cx: &TestCx) -> Result<()> {
-    let state = |cx: &mut App| {
-        let s = model(cx).live.voice.session.read(cx);
-        (s.muted, s.deafened)
-    };
-    wait_for(cx, Duration::from_secs(5), "ready's mute and deafen", move |cx| state(cx) == (true, true)).await?;
-    cx.update(|_, cx| actions::voice::set_deafen(false, cx))?;
-    wait_for(cx, Duration::from_secs(5), "no longer deafened", move |cx| !state(cx).1).await?;
-    if !cx.update(move |_, cx| state(cx).0)? {
-        cx.update(|_, cx| actions::voice::set_mute(true, cx))?;
-    }
-    wait_for(cx, Duration::from_secs(5), "muted, not deafened", move |cx| state(cx) == (true, false)).await?;
-    Ok(())
+    super::set_voice_state(cx, true, false).await
 }
 
 /// The stream ducking as saved, logged as the line the engine prints when it gets it.
