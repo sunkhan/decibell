@@ -1934,5 +1934,7 @@ Things only the owner can do; nothing here blocks the rest.
   dip together within about 60 ms, stay down half a second after the word, and come back over about a third of a
   second, with no click, zipper or pumping at any point; stop watching one stream mid-sound, and start watching it
   again: it leaves and comes back without a click (it fades in). With one watched stream nothing should differ
-  from before. Two loud streams together can reach full scale and clip (the sum is clamped as one stream was, not
-  soft-limited like voices: say if it should be).
+  from before. Two loud streams together go through the voices' soft limiter (`audio_device::soft_clip`, in while
+  two or more sound, ramped in and out over 20 ms; one stream alone never meets it): with two loud streams (games,
+  music mastered hot) listen for pumping or a dulled loud passage when the second starts or stops, and say whether
+  it is better than the hard clip it replaces.

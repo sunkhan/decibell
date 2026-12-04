@@ -2436,6 +2436,10 @@ pub(crate) struct StreamOut {
     /// (no device plays stream audio): one clock for every watched stream,
     /// as there is one ring.
     drain_time: Instant,
+    /// How far the soft limiter is in (0 = off, 1 = on) at the end of the
+    /// last slot: on while two or more streams sound together, ramped in
+    /// and out across a slot (`push_stream_mix`).
+    limit: f32,
 }
 
 impl StreamOut {
@@ -2448,6 +2452,7 @@ impl StreamOut {
             scratch_r: Vec::new(),
             restart: false,
             drain_time: Instant::now(),
+            limit: 0.0,
         };
         if rate != SAMPLE_RATE {
             log::info!("[pipeline] Playback stream resampler: {}Hz → {}Hz (stereo)", SAMPLE_RATE, rate);
@@ -2637,7 +2642,13 @@ pub(crate) fn drain_streams(peers: &mut HashMap<PeerKey, PeerAudio>, cx: &mut St
         }
         cx.out.restart = false;
         let (duck_from, duck_to) = cx.ducker.step(cx.any_remote_speaking);
-        push_stream_mix(&mix, cx.volume * duck_from, cx.volume * duck_to, cx.stereo, cx.prod, cx.out);
+        // Two streams can sum past full scale: while they sound together
+        // the mix goes through the soft limiter the output mix gives voices
+        // (`audio_device::soft_clip`) instead of the ring's hard clamp. One
+        // stream alone never meets it: its samples are pushed as before.
+        let limit = (cx.out.limit, if contributors >= 2 { 1.0 } else { 0.0 });
+        cx.out.limit = limit.1;
+        push_stream_mix(&mix, (cx.volume * duck_from, cx.volume * duck_to), limit, cx.stereo, cx.prod, cx.out);
     }
 }
 
@@ -2760,16 +2771,20 @@ fn pull_stream_frame(
 }
 
 /// Push one slot of the mix (the streams' frames summed, interleaved 48 kHz
-/// stereo) into the stream ring, its gain ramped from `gain_from` to
-/// `gain_to` across the slot, resampled to the device's rate if it needs it.
+/// stereo) into the stream ring, its gain ramped from `gain.0` to `gain.1`
+/// across the slot, resampled to the device's rate if it needs it. `limit`
+/// is how far the soft limiter is in at the slot's start and end (ramped
+/// across it); while both are 0 the samples are exactly what one stream's
+/// were before the mix.
 fn push_stream_mix(
     mix: &[i32; STEREO_FRAME_SAMPLES],
-    gain_from: f32,
-    gain_to: f32,
+    gain: (f32, f32),
+    limit: (f32, f32),
     stereo: bool,
     prod: &std::sync::Mutex<ringbuf::HeapProd<i16>>,
     out: &mut StreamOut,
 ) {
+    let (gain_from, gain_to) = gain;
     let frame_n = STEREO_FRAME_SIZE as f32;
     let sample_gain = |i: usize| -> f32 {
         if (gain_from - gain_to).abs() <= 1e-6 {
@@ -2778,7 +2793,28 @@ fn push_stream_mix(
             gain_from + (gain_to - gain_from) * ((i + 1) as f32 / frame_n)
         }
     };
-    if out.resampler.is_none() {
+    let limiting = limit.0 > 0.0 || limit.1 > 0.0;
+    // How far the limiter is in on sample `i`.
+    let limit_at = |i: usize| limit.0 + (limit.1 - limit.0) * ((i + 1) as f32 / frame_n);
+    // A sample in full-scale units (±1.0), limited by `w`: the hard path's
+    // value blended with the soft limiter's.
+    let shape = |x: f32, w: f32| (1.0 - w) * x + w * super::audio_device::soft_clip(x);
+    if out.resampler.is_none() && limiting {
+        if let Ok(mut prod) = prod.lock() {
+            for i in 0..STEREO_FRAME_SIZE {
+                let (g, w) = (sample_gain(i), limit_at(i));
+                let to_ring = |x: f32| (shape(x, w) * 32768.0).clamp(-32768.0, 32767.0) as i16;
+                let (l, r) = (mix[i * 2], mix[i * 2 + 1]);
+                if stereo {
+                    let _ = prod.try_push(to_ring(l as f32 * g / 32768.0));
+                    let _ = prod.try_push(to_ring(r as f32 * g / 32768.0));
+                } else {
+                    let mono = (l + r) / 2;
+                    let _ = prod.try_push(to_ring(mono as f32 * g / 32768.0));
+                }
+            }
+        }
+    } else if out.resampler.is_none() {
         // Output device is 48kHz — push directly
         if let Ok(mut prod) = prod.lock() {
             for i in 0..STEREO_FRAME_SIZE {
@@ -2801,8 +2837,12 @@ fn push_stream_mix(
         // Resample stereo 48kHz → output device rate, then push
         for i in 0..STEREO_FRAME_SIZE {
             let g = sample_gain(i);
-            let l = mix[i * 2] as f32 * g / 32768.0;
-            let r = mix[i * 2 + 1] as f32 * g / 32768.0;
+            let mut l = mix[i * 2] as f32 * g / 32768.0;
+            let mut r = mix[i * 2 + 1] as f32 * g / 32768.0;
+            if limiting {
+                let w = limit_at(i);
+                (l, r) = (shape(l, w), shape(r, w));
+            }
             out.accum_l.push(l as f64);
             out.accum_r.push(r as f64);
         }

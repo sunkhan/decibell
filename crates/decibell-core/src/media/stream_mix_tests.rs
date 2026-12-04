@@ -562,7 +562,16 @@ fn streams_mix_and_duck_sample_exact_against_an_independent_reference() {
                         }
                         sum += x as i32;
                     }
-                    let want = (((sum as f32) * g) as i32).clamp(-32768, 32767) as i16;
+                    let want = if streams == 1 {
+                        (((sum as f32) * g) as i32).clamp(-32768, 32767) as i16
+                    } else {
+                        // Two or more: through the soft limiter, ramped in
+                        // across the first slot (unity at these levels, but
+                        // computed on its own path).
+                        let w = if s == 0 { (i + 1) as f32 / STEREO_FRAME_SIZE as f32 } else { 1.0 };
+                        let x = sum as f32 * g / 32768.0;
+                        (((1.0 - w) * x + w * reference_soft_clip(x)) * 32768.0).clamp(-32768.0, 32767.0) as i16
+                    };
                     let got = played[s * SLOT + i * 2 + c];
                     assert_eq!(got, want, "{streams} stream(s): slot {s}, sample {i}, channel {c} (gain {g})");
                 }
@@ -666,4 +675,156 @@ fn without_a_device_the_mix_runs_on_one_clock_for_every_stream() {
     assert_eq!(decoded[0], decoded[1], "one frame of each stream per slot");
     assert_eq!(pushed as u64, decoded[0], "one slot per frame");
     assert!(pushed >= TICKS - 4 && pushed <= TICKS, "{pushed} slots in {TICKS} × 20 ms");
+}
+
+/// The output mix's soft limiter (`audio_device::soft_clip`) written out from
+/// its definition: unity up to the knee at 0.75 of full scale, then a curve
+/// that approaches full scale and never reaches it.
+fn reference_soft_clip(x: f32) -> f32 {
+    let (knee, headroom) = (0.75f32, 0.25f32);
+    if x.abs() <= knee {
+        x
+    } else {
+        let over = x.abs() - knee;
+        x.signum() * (knee + headroom * (over / (over + headroom)))
+    }
+}
+
+/// A slot's sample with the limiter `w` in (0 = the hard path, 1 = limited).
+fn reference_limited(sum: i32, w: f32) -> i16 {
+    let x = sum as f32 * 1.0 / 32768.0;
+    (((1.0 - w) * x + w * reference_soft_clip(x)) * 32768.0).clamp(-32768.0, 32767.0) as i16
+}
+
+/// Decode `packets` in order with a decoder of their own.
+fn decode_all(packets: &[Vec<u8>]) -> Vec<[i16; SLOT]> {
+    let mut d = StereoOpusDecoder::new().unwrap();
+    packets
+        .iter()
+        .map(|p| {
+            let mut pcm = [0i16; SLOT];
+            d.decode(p, &mut pcm).unwrap();
+            pcm
+        })
+        .collect()
+}
+
+/// Two loud streams: their sum passes full scale, and instead of the ring's
+/// hard clamp it goes through the soft limiter the voices get, ramped in
+/// across the first slot they share. Sample-exact against the limiter's
+/// definition; no sample reaches full scale although the sum does.
+#[test]
+fn two_loud_streams_are_soft_limited_not_clipped() {
+    const TICKS: usize = 80;
+    let t0 = Instant::now();
+    let packets: Vec<Vec<Vec<u8>>> =
+        (0..2).map(|k| opus_packets(TICKS, 200.0 + 50.0 * k as f32, 22_000.0, |_| false)).collect();
+    let decoded: Vec<Vec<[i16; SLOT]>> = packets.iter().map(|p| decode_all(p)).collect();
+    let keys: Vec<PeerKey> = (0..2).map(|k| peer_key(&name(k))).collect();
+    let mut peers: HashMap<PeerKey, PeerAudio> = HashMap::new();
+    for (k, key) in keys.iter().enumerate() {
+        peers.insert(*key, stream_peer(&name(k), t0));
+    }
+    let mut rig = Rig::new(SAMPLE_RATE);
+    let (low_water, prime) = pacing(STEREO_FRAME_SIZE, SAMPLE_RATE, 2);
+    for t in 0..TICKS {
+        let now = t0 + TICK * t as u32;
+        for (k, key) in keys.iter().enumerate() {
+            peers.get_mut(key).unwrap().stream_jitter.push_slice_at(t as u16, &packets[k][t], now, false);
+        }
+        drain_streams(&mut peers, &mut rig.drain(now, false, true, low_water, prime));
+        rig.pull(SLOT);
+    }
+    let played = rig.finish();
+    let slots = played.len() / SLOT;
+    let (mut over_full_scale, mut loudest) = (0usize, 0i32);
+    for s in 0..slots {
+        for i in 0..STEREO_FRAME_SIZE {
+            // The limiter ramps in across the first slot, then stays in.
+            let w = if s == 0 { (i + 1) as f32 / STEREO_FRAME_SIZE as f32 } else { 1.0 };
+            for c in 0..2 {
+                let mut sum = 0i32;
+                for frames in &decoded {
+                    let mut x = frames[s][i * 2 + c];
+                    if s == 0 {
+                        x = (x as f32 * (i as f32 / STEREO_FRAME_SIZE as f32)) as i16;
+                    }
+                    sum += x as i32;
+                }
+                if sum.abs() > 32767 {
+                    over_full_scale += 1;
+                }
+                let got = played[s * SLOT + i * 2 + c];
+                assert_eq!(got, reference_limited(sum, w), "slot {s}, sample {i}, channel {c}: sum {sum}");
+                loudest = loudest.max((got as i32).abs());
+            }
+        }
+    }
+    assert!(over_full_scale > 1000, "the test's streams must pass full scale together ({over_full_scale} samples did)");
+    assert!(loudest < 32_000, "limited below full scale: the loudest sample is {loudest}");
+    println!("two loud streams: {slots} slots exact; {over_full_scale} summed samples past full scale, loudest played {loudest}");
+}
+
+/// A second stream joins a loud first one and later stops. Until it joins
+/// the ring gets exactly what the first alone gets (a run with it alone is the
+/// reference); its first slot is the first's frame plus its own faded in,
+/// with the limiter ramping in (sample-exact); once it has stopped and the
+/// limiter has ramped out (one slot), the ring is again exactly the first
+/// stream's alone.
+#[test]
+fn the_limiter_comes_in_with_a_second_stream_and_goes_with_it() {
+    const TICKS: usize = 140;
+    let t0 = Instant::now();
+    let a = opus_packets(TICKS, 220.0, 26_000.0, |_| false);
+    let b = opus_packets(TICKS, 300.0, 20_000.0, |_| false);
+    let (b_from, b_until) = (30usize, 80usize); // b sends in these ticks
+    let decoded_a = decode_all(&a);
+    let decoded_b = decode_all(&b);
+    let run = |with_b: bool| -> (Vec<i16>, Vec<bool>) {
+        let mut peers: HashMap<PeerKey, PeerAudio> = HashMap::new();
+        peers.insert(peer_key("1"), stream_peer("1", t0));
+        let mut rig = Rig::new(SAMPLE_RATE);
+        let (low_water, prime) = pacing(STEREO_FRAME_SIZE, SAMPLE_RATE, 2);
+        let mut b_in_slot = Vec::new();
+        for t in 0..TICKS {
+            let now = t0 + TICK * t as u32;
+            peers.get_mut(&peer_key("1")).unwrap().stream_jitter.push_slice_at(t as u16, &a[t], now, false);
+            if with_b && (b_from..b_until).contains(&t) {
+                let peer = peers.entry(peer_key("2")).or_insert_with(|| stream_peer("2", now));
+                let seq = t - b_from;
+                peer.stream_jitter.push_slice_at(seq as u16, &b[seq], now, false);
+            }
+            let before = (rig.played.len() + rig.occupied()) / SLOT;
+            drain_streams(&mut peers, &mut rig.drain(now, false, true, low_water, prime));
+            let after = (rig.played.len() + rig.occupied()) / SLOT;
+            let b_now = peers.get(&peer_key("2")).is_some_and(|p| p.stream_in_slot);
+            for s in before..after {
+                // Only the tick's last slot says; a tick makes one slot after the start.
+                b_in_slot.push(b_now && s + 1 == after);
+            }
+            rig.pull(SLOT);
+        }
+        (rig.finish(), b_in_slot)
+    };
+    let (both, b_in_slot) = run(true);
+    let (alone, _) = run(false);
+    assert_eq!(both.len(), alone.len());
+    let first = b_in_slot.iter().position(|&x| x).expect("the second stream joins");
+    let last = b_in_slot.iter().rposition(|&x| x).unwrap();
+    assert!(b_in_slot[first..=last].iter().all(|&x| x), "it plays from {first} to {last} without a hole");
+    // Before: the first stream alone.
+    assert_eq!(&both[..first * SLOT], &alone[..first * SLOT], "before the second stream joins");
+    // Its first slot: the sum, the second faded in, the limiter ramping in.
+    for i in 0..STEREO_FRAME_SIZE {
+        let w = (i + 1) as f32 / STEREO_FRAME_SIZE as f32;
+        for c in 0..2 {
+            let x_b = (decoded_b[0][i * 2 + c] as f32 * (i as f32 / STEREO_FRAME_SIZE as f32)) as i16;
+            let sum = decoded_a[first][i * 2 + c] as i32 + x_b as i32;
+            assert_eq!(both[first * SLOT + i * 2 + c], reference_limited(sum, w), "join slot, sample {i}, channel {c}");
+        }
+    }
+    // After it stopped and the limiter ramped out: the first stream alone.
+    let back = (last + 2) * SLOT;
+    assert_eq!(&both[back..], &alone[back..], "after the second stream and the limiter are gone");
+    println!("second stream: slots {first}–{last}; limited between, identical to the first alone before and from slot {}", last + 2);
 }
