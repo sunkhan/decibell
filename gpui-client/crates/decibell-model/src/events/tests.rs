@@ -643,6 +643,18 @@ fn modals_about_a_community_or_channel_close_when_it_goes(cx: &mut TestAppContex
         assert_eq!(open(cx).as_deref(), after_switch, "{id} on a switch");
     }
 
+    // Opening a community and its settings in one go (the welcome banner, a test): the window is
+    // for the community switched to and stays.
+    cx.update(|cx| {
+        crate::actions::servers::open_server(gaming(), cx);
+        model.overlays.update(cx, |o, cx| o.open_channel_settings("general".into(), cx));
+    });
+    cx.run_until_parked();
+    assert_eq!(open(cx).as_deref(), Some(modal::CHANNEL_SETTINGS), "opened with the switch");
+    model.overlays.update(cx, |o, cx| o.close_modal(cx));
+    cx.update(|cx| crate::actions::servers::go_home(cx));
+    cx.run_until_parked();
+
     // Kicked while each is open: none survives (with no community on screen the invite dialogs
     // draw nothing either).
     for id in [modal::SERVER_SETTINGS, modal::CHANNEL_SETTINGS, modal::INVITE_MANAGE, modal::INVITE_FRIENDS] {

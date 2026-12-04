@@ -166,13 +166,6 @@ impl Overlays {
         self.context_menu = None;
         cx.notify();
     }
-
-    /// Close the modal if it is one of `ids` (a quiet close: no toast, nothing shakes).
-    fn close_if(&mut self, ids: &[&str], cx: &mut Context<Self>) {
-        if self.active_modal.as_deref().is_some_and(|open| ids.contains(&open)) {
-            self.close_modal(cx);
-        }
-    }
 }
 
 /// The modals drawn for the community on screen, which `nav.active_server` names: their windows
@@ -192,21 +185,47 @@ const FOLLOWING_MODALS: [&str; 2] = [modal::INVITE_MANAGE, modal::INVITE_FRIENDS
 ///   they follow it, as the renderer's do).
 /// - The channel leaves the community's list (deleted, or hidden from us: the community sends
 ///   each session only the channels it may view): Channel Settings closes ([`channel_list_replaced`]).
+/// The open modal when it is one about the community on screen.
+fn community_modal(o: &Overlays) -> Option<&'static str> {
+    let open = o.active_modal.as_deref()?;
+    COMMUNITY_MODALS.iter().chain(FOLLOWING_MODALS.iter()).copied().find(|id| *id == open)
+}
+
 pub(crate) fn follow_targets(model: &crate::Model, cx: &mut App) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    // The community modal open and the community it was opened on (`None`: no such modal open).
+    // A modal opened in the same update as a switch (open the community, then its settings) is
+    // for the community switched to: recorded by whichever observer runs first.
+    let opened_on: Rc<Cell<Option<(&'static str, Option<ServerId>)>>> = Rc::default();
+    {
+        let (nav, opened_on) = (model.nav.clone(), opened_on.clone());
+        cx.observe(&model.overlays, move |overlays, cx| {
+            let open = community_modal(overlays.read(cx));
+            if open != opened_on.get().map(|(id, _)| id) {
+                opened_on.set(open.map(|id| (id, nav.read(cx).active_server)));
+            }
+        })
+        .detach();
+    }
     let overlays = model.overlays.clone();
-    let mut shown = model.nav.read(cx).active_server;
     cx.observe(&model.nav, move |nav, cx| {
         let now = nav.read(cx).active_server;
-        if now == shown {
-            return;
-        }
-        shown = now;
-        overlays.update(cx, |o, cx| {
-            o.close_if(&COMMUNITY_MODALS, cx);
-            if now.is_none() {
-                o.close_if(&FOLLOWING_MODALS, cx);
+        let Some(open) = community_modal(overlays.read(cx)) else { return };
+        match opened_on.get() {
+            Some((id, on)) if id == open && on != now => {
+                if COMMUNITY_MODALS.contains(&open) || now.is_none() {
+                    opened_on.set(None);
+                    overlays.update(cx, |o, cx| o.close_modal(cx));
+                } else {
+                    // The invite dialogs follow a switch to another community.
+                    opened_on.set(Some((open, now)));
+                }
             }
-        });
+            Some((id, _)) if id == open => {}
+            // Opened in this same update: for where we are now.
+            _ => opened_on.set(Some((open, now))),
+        }
     })
     .detach();
 }
