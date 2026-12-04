@@ -36,7 +36,7 @@ use tokio::sync::{mpsc, Mutex};
 use super::identity::IdentityKeys;
 use super::session as e2ee;
 use crate::events;
-use crate::media::frame_crypto::{EpochKeys, KeyRing, SharedKeyRing, OWN_COMMIT_SEAL_GRACE};
+use crate::media::frame_crypto::{EpochKeys, KeyRing, SharedKeyRing, SEALING_GRACE};
 use crate::net::connection::build_packet;
 use crate::net::proto::{packet, MlsCommitReq, MlsGroupCreateReq, MlsGroupInfoReq};
 use crate::state::AppState;
@@ -164,6 +164,9 @@ struct Driver {
     last_state: String,
     /// Key-directory lookups started from the roster (`prefetch_identities`).
     prefetches: HashMap<i64, tokio::task::JoinHandle<()>>,
+    /// Tests: the instant a merge happens at (their packets' clock).
+    #[cfg(test)]
+    clock: Option<Instant>,
 }
 
 /// The GroupInfo request a driver opens with. A join sends it itself, right
@@ -226,6 +229,8 @@ pub fn start(
         ghost_since: HashMap::new(),
         last_state: String::new(),
         prefetches: HashMap::new(),
+        #[cfg(test)]
+        clock: None,
     };
     let task = crate::rt::spawn(driver.run(rx, info_requested));
     Ok(GroupHandle { tx, ring, server_id, channel_id, task })
@@ -279,22 +284,35 @@ impl Leaf {
 /// When a merged epoch's keys start sealing what we send.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sealing {
-    /// At once: anyone else's commit, our join or create, our removal (the
-    /// removed member must not read on).
+    /// At once: a commit that removed someone (the removed member must not
+    /// read on), our own join or create (we hold no earlier epoch of this
+    /// group that the others still open).
     AtOnce,
-    /// Our own commit that removed nobody (the periodic self-update): the
-    /// server answered us before it broadcast the commit, so we merged before
-    /// the others; we keep sealing with the epoch before it for
-    /// `OWN_COMMIT_SEAL_GRACE` while they merge (audit 2, C-40).
-    AfterOwnCommitGrace,
+    /// Any other commit (a self-update, ours or anyone's; someone's join):
+    /// members merge it at different moments (the committer first: the
+    /// server answers it before it broadcasts the commit), so each keeps
+    /// sealing with the epoch it had for `SEALING_GRACE` while the others
+    /// merge (audit 2, C-40).
+    AfterGrace,
 }
 
 /// The key ring once `keys` (the merged epoch's) are in.
 fn next_ring(ring: &KeyRing, keys: EpochKeys, sealing: Sealing, now: Instant) -> KeyRing {
     match sealing {
         Sealing::AtOnce => ring.rotated(keys),
-        Sealing::AfterOwnCommitGrace => ring.rotated_sealing_previous(keys, now + OWN_COMMIT_SEAL_GRACE),
+        Sealing::AfterGrace => ring.rotated_sealing_previous(keys, now + SEALING_GRACE),
     }
+}
+
+/// Who is in the group: each leaf's place, uid and signature key.
+fn membership(group: &MlsGroup) -> HashSet<(u32, i64, Vec<u8>)> {
+    leaves(group).into_iter().map(|l| (l.index.u32(), l.uid, l.key)).collect()
+}
+
+/// How a merged commit seals: at once when it took anyone out of `before`.
+fn sealing_after(before: &HashSet<(u32, i64, Vec<u8>)>, group: &MlsGroup) -> Sealing {
+    let after = membership(group);
+    if before.iter().all(|m| after.contains(m)) { Sealing::AfterGrace } else { Sealing::AtOnce }
 }
 
 fn leaves(group: &MlsGroup) -> Vec<Leaf> {
@@ -309,6 +327,15 @@ fn leaves(group: &MlsGroup) -> Vec<Leaf> {
 }
 
 impl Driver {
+    /// When a merge happens (the sealing grace runs from it).
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(t) = self.clock {
+            return t;
+        }
+        Instant::now()
+    }
+
     async fn run(mut self, mut rx: mpsc::UnboundedReceiver<GroupCmd>, info_requested: bool) {
         if info_requested {
             self.begin_fetch();
@@ -558,6 +585,7 @@ impl Driver {
                 self.pending = Pending::None;
                 let Some(group) = self.group.as_mut() else { return };
                 if success {
+                    let before = membership(group);
                     if let Err(e) = group.merge_pending_commit(&self.provider) {
                         log::warn!("[mls] {} merge own commit failed: {e:?}", self.channel_id);
                         self.resync().await;
@@ -566,12 +594,10 @@ impl Driver {
                     // A self-update removes nobody: keep sealing with the
                     // epoch before it while the others merge. A removal
                     // switches at once.
-                    let sealing = if was_self_update {
+                    let sealing = sealing_after(&before, group);
+                    if was_self_update {
                         self.last_self_update = Instant::now();
-                        Sealing::AfterOwnCommitGrace
-                    } else {
-                        Sealing::AtOnce
-                    };
+                    }
                     self.after_merge(sealing).await;
                 } else {
                     // Lost the race for this epoch: drop ours; the winner's
@@ -617,6 +643,7 @@ impl Driver {
         match processed {
             Ok(p) => match p.into_content() {
                 ProcessedMessageContent::StagedCommitMessage(staged) => {
+                    let before = membership(group);
                     if let Err(e) = group.merge_staged_commit(&self.provider, *staged) {
                         log::warn!("[mls] {} merge commit from {sender} failed: {e:?}", self.channel_id);
                         self.resync().await;
@@ -627,7 +654,10 @@ impl Driver {
                         self.resync().await;
                         return;
                     }
-                    self.after_merge(Sealing::AtOnce).await;
+                    // Someone's self-update or join: keep sealing with the
+                    // epoch we had while the others merge; a removal: at once.
+                    let sealing = sealing_after(&before, group);
+                    self.after_merge(sealing).await;
                 }
                 _ => log::debug!("[mls] {} ignoring non-commit message from {sender}", self.channel_id),
             },
@@ -711,14 +741,14 @@ impl Driver {
         // Per-sender keys derive from media keys (uids), as the relay names senders.
         let names: Vec<String> = members.iter().map(|l| l.media_key()).collect();
         let keys = EpochKeys::derive(group.epoch().as_u64(), &exporter, &names);
-        let next = next_ring(&self.ring.load(), keys, sealing, Instant::now());
+        let next = next_ring(&self.ring.load(), keys, sealing, self.now());
         self.ring.store(Arc::new(next));
         log::info!(
             "[mls] {} epoch {} keys ready ({} members){}",
             self.channel_id,
             group.epoch().as_u64(),
             names.len(),
-            if sealing == Sealing::AfterOwnCommitGrace { "; sealing with the previous epoch for the grace" } else { "" }
+            if sealing == Sealing::AfterGrace { "; sealing with the previous epoch for the grace" } else { "" }
         );
         self.emit("ready");
         self.reconcile_roster().await;
@@ -775,10 +805,9 @@ impl Driver {
     /// Periodic leaf-key rotation (`self_update`) for intra-session forward
     /// secrecy on long static calls. Replaces our leaf HPKE keypair and path
     /// secrets and advances the epoch. In-flight packets open through the 2 s
-    /// `PREVIOUS_EPOCH_GRACE` in every member's `KeyRing`; ours keep being
-    /// sealed with the epoch before it for `OWN_COMMIT_SEAL_GRACE` after we
-    /// merge (`Sealing::AfterOwnCommitGrace`), since we merge before the
-    /// others do.
+    /// `PREVIOUS_EPOCH_GRACE` in every member's `KeyRing`; every member (we
+    /// first, since we merge first) keeps sealing with the epoch before it for
+    /// `SEALING_GRACE` after its merge (`Sealing::AfterGrace`).
     async fn commit_self_update(&mut self) {
         if self.pending != Pending::None || self.phase != Phase::Operational || !self.unverified.is_empty() {
             return;

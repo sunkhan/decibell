@@ -29,9 +29,10 @@
 //! a nonce inside this process. The receiver only reads the transmitted
 //! counter / salt, so neither choice is on the wire. The previous epoch's
 //! keys are kept for a grace period so in-flight packets still open across a
-//! rotation, and after a commit of our own that removes nobody we keep
-//! sealing with the previous epoch for `OWN_COMMIT_SEAL_GRACE`, so members
-//! who merge the commit after us still open our packets.
+//! rotation (two of them when commits come in quick succession), and after
+//! merging a commit that removes nobody we keep sealing with the epoch before
+//! it for `SEALING_GRACE`, so members who merge the commit after us still
+//! open our packets.
 //!
 //! The `KeyRing` is shared with the audio pipeline, the stream-audio
 //! pipeline, the video sender and the video receive thread through an
@@ -56,20 +57,25 @@ pub const PACKET_TYPE_VIDEO_SEALED: u8 = 9;
 
 pub const AUDIO_SEAL_OVERHEAD: usize = 4 + 8 + 16;
 pub const VIDEO_SEAL_OVERHEAD: usize = 4 + 4 + 16;
-/// How long the previous epoch's keys stay usable after a rotation.
+/// How long an epoch's keys stay usable after it stopped being the current
+/// one (the previous epoch's, and the one before it when two commits came
+/// within this time).
 pub const PREVIOUS_EPOCH_GRACE: Duration = Duration::from_secs(2);
-/// After a commit of our own that removes nobody (the periodic self-update),
-/// how long we keep sealing with the epoch before it. The server answers the
-/// committer before it broadcasts the commit, so the committer merges first;
-/// sealing with the new epoch at once dropped every packet that reached a
-/// member before that member merged (audit 2, C-40). Every member opens the
-/// previous epoch for `PREVIOUS_EPOCH_GRACE` after its own merge, so packets
-/// sealed with it during this grace open whether or not the commit has
-/// reached them yet. Covers the spread between members' merges: network
-/// latency differences plus a TCP retransmission (Linux's minimum RTO is
-/// 200 ms); in-process the merge itself takes about a millisecond.
-pub const OWN_COMMIT_SEAL_GRACE: Duration = Duration::from_millis(500);
-const _: () = assert!(OWN_COMMIT_SEAL_GRACE.as_millis() * 3 <= PREVIOUS_EPOCH_GRACE.as_millis());
+/// After merging a commit that removes nobody (anyone's self-update, anyone's
+/// join), how long a member keeps sealing with the epoch it had. Members merge
+/// a commit at different moments (the committer first: the server answers it
+/// before it broadcasts the commit), and a member opens only epochs it has
+/// merged; sealing with the new epoch at once dropped every packet that
+/// reached a member before that member merged (audit 2, C-40). Every member
+/// opens the epoch before its current one for `PREVIOUS_EPOCH_GRACE` after
+/// its own merge, so packets sealed with it during this grace open whether or
+/// not the commit has reached them yet. A commit that removes someone switches
+/// at once (the removed member must not read on). Covers the spread between
+/// members' merges (on the local stack: the MLS spec's note of 2026-12-04),
+/// with room for internet latency differences and a TCP retransmission
+/// (Linux's minimum RTO is 200 ms).
+pub const SEALING_GRACE: Duration = Duration::from_millis(500);
+const _: () = assert!(SEALING_GRACE.as_millis() * 3 <= PREVIOUS_EPOCH_GRACE.as_millis());
 const KEY_DOMAIN: &[u8] = b"decibell-media-key";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -295,12 +301,17 @@ impl EpochKeys {
 pub struct KeyRing {
     pub username: String,
     current: Option<EpochKeys>,
+    /// The epoch before `current`, and when it stopped being current.
     previous: Option<(EpochKeys, Instant)>,
+    /// The one before that, kept while it is younger than the grace too: a
+    /// member still sealing with it during its sealing grace when a second
+    /// commit came is still heard by members already past that commit.
+    older: Option<(EpochKeys, Instant)>,
     /// True while an unverified leaf sits in the group: nothing is sealed.
     pub quarantined: bool,
     /// Until this instant we seal with `previous` (`rotated_sealing_previous`:
-    /// our own commit that removed nobody). A one-shot deadline read where we
-    /// seal; any later rotation drops it.
+    /// a commit that removed nobody). A one-shot deadline read where we seal;
+    /// any later rotation replaces it.
     seal_previous_until: Option<Instant>,
 }
 
@@ -310,17 +321,20 @@ impl KeyRing {
             username: username.to_string(),
             current: None,
             previous: None,
+            older: None,
             quarantined: false,
             seal_previous_until: None,
         }
     }
 
-    /// Install a new epoch; the old current becomes the grace-period previous.
-    /// We seal with the new epoch at once (as after anyone else's commit, or
-    /// our own that removed someone: the removed member must not read on).
+    /// Install a new epoch; the old current becomes the grace-period previous
+    /// (and the old previous the older one, its age kept). We seal with the
+    /// new epoch at once (after a commit that removed someone: the removed
+    /// member must not read on; after our own join or create).
     pub fn rotated(&self, next: EpochKeys) -> KeyRing {
         KeyRing {
             username: self.username.clone(),
+            older: self.previous.clone(),
             previous: self.current.clone().map(|c| (c, Instant::now())),
             current: Some(next),
             quarantined: false,
@@ -328,13 +342,16 @@ impl KeyRing {
         }
     }
 
-    /// [`rotated`](Self::rotated) for a commit of our own that removed nobody:
-    /// we go on sealing with the epoch before it until `until`, while the
-    /// other members merge the commit (`OWN_COMMIT_SEAL_GRACE`). Receiving is
-    /// as after `rotated`.
+    /// [`rotated`](Self::rotated) for a commit that removed nobody: we go on
+    /// sealing with the epoch we had until `until` (`SEALING_GRACE` on), while
+    /// the other members merge the commit. Only when that epoch is the one
+    /// right before `next` (never one the members of `next` can't open: a
+    /// quarantined epoch skipped, a rejoined group). Receiving is as after
+    /// `rotated`.
     pub fn rotated_sealing_previous(&self, next: EpochKeys, until: Instant) -> KeyRing {
         let mut ring = self.rotated(next);
-        if ring.previous.is_some() {
+        let follows = matches!((&ring.previous, &ring.current), (Some((p, _)), Some(c)) if p.epoch.wrapping_add(1) == c.epoch);
+        if follows {
             ring.seal_previous_until = Some(until);
         }
         ring
@@ -345,6 +362,7 @@ impl KeyRing {
             username: self.username.clone(),
             current: self.current.clone(),
             previous: self.previous.clone(),
+            older: self.older.clone(),
             quarantined: true,
             seal_previous_until: self.seal_previous_until,
         }
@@ -369,6 +387,7 @@ impl KeyRing {
             username: self.username.clone(),
             current: self.current.clone(),
             previous: self.previous.clone(),
+            older: self.older.clone(),
             quarantined: self.quarantined,
             seal_previous_until: None,
         }
@@ -406,9 +425,9 @@ impl KeyRing {
                 return cur.members.get(username);
             }
         }
-        if let Some((prev, since)) = &self.previous {
-            if prev.epoch == epoch && since.elapsed() <= PREVIOUS_EPOCH_GRACE {
-                return prev.members.get(username);
+        for (old, since) in [&self.previous, &self.older].into_iter().flatten() {
+            if old.epoch == epoch && since.elapsed() <= PREVIOUS_EPOCH_GRACE {
+                return old.members.get(username);
             }
         }
         None
@@ -584,7 +603,34 @@ pub fn seal_video_frame(
     codec: u8,
     frame: &[u8],
 ) -> Option<Vec<u8>> {
-    let (epoch, key) = ring.own_key_at(Kind::Video, Instant::now)?;
+    seal_video_frame_with_clock(ring, stream_salt, frame_id, is_keyframe, codec, frame, Instant::now)
+}
+
+/// [`seal_video_frame`] as at `now` (which epoch seals depends on the time
+/// only during a sealing grace).
+#[cfg(test)]
+pub(crate) fn seal_video_frame_at(
+    ring: &KeyRing,
+    stream_salt: u32,
+    frame_id: u32,
+    is_keyframe: bool,
+    codec: u8,
+    frame: &[u8],
+    now: Instant,
+) -> Option<Vec<u8>> {
+    seal_video_frame_with_clock(ring, stream_salt, frame_id, is_keyframe, codec, frame, || now)
+}
+
+fn seal_video_frame_with_clock(
+    ring: &KeyRing,
+    stream_salt: u32,
+    frame_id: u32,
+    is_keyframe: bool,
+    codec: u8,
+    frame: &[u8],
+    now: impl FnOnce() -> Instant,
+) -> Option<Vec<u8>> {
+    let (epoch, key) = ring.own_key_at(Kind::Video, now)?;
     let mut nonce = [0u8; 12];
     nonce[..4].copy_from_slice(&stream_salt.to_le_bytes());
     nonce[4..8].copy_from_slice(&frame_id.to_le_bytes());

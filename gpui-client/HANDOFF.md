@@ -1826,9 +1826,9 @@ Things only the owner can do; nothing here blocks the rest.
   self-update comes every 15 min + (B's uid mod 60) × 2 s; anyone else's lands sooner), A listening on
   headphones. The voice privacy code in the header's tooltip changes at each update. A pass: nothing at all
   at the moment it changes. A failure: a gap, a burst of concealment ("warble") or a click there. Since the fix
-  the committer keeps sealing with the old epoch for 500 ms while the others merge; members other than the
-  committer still switch when they merge (not covered, see the spec's 2026-12-03 note), so listen to the
-  other talkers at that moment too and say if any of them drops.
+  every member keeps sealing with the old epoch for 500 ms after it merges a commit that removes nobody, so
+  listen to every talker at that moment. Also: someone joins while B talks (no gap in B for A; the joiner
+  hears B about half a second after joining, as decided), and two people join within half a second.
 - **The listening test for the click fixes** (`wip/core-audio`; two clients A and B in one voice channel, B
   talking or playing steady speech / music into its microphone, A listening on headphones; the Electron client
   built from this branch works as A or B, the fixes are in the shared core). A failure is a tick, a pop or a

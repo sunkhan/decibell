@@ -4,13 +4,15 @@
 //! commit, as `src/community/main.cpp` does), every member's media sealed and
 //! opened with the key ring the driver keeps, one voice packet per 20 ms.
 //!
-//! What is counted: packets a member sends that another member can't open
-//! (wrong epoch: dropped before the jitter buffer, a gap in that voice).
-//! "Merges N packets later": the commit reaches that member after the
-//! committer has sent N packets since its own merge.
+//! What is counted: packets (voice, and video frames) a member sends that
+//! another member can't open (wrong epoch: dropped before the jitter buffer,
+//! a gap in that voice or a lost frame). "Merges N packets later": the commit
+//! reaches that member N packets (20 ms each) after the committer merged it.
+//! Every merge happens at its packet's simulated time (`Driver::clock`), so
+//! the sealing grace runs on the same clock as the packets.
 
 use super::*;
-use crate::media::frame_crypto::{new_shared, open_audio, AudioSealer, Kind};
+use crate::media::frame_crypto::{new_shared, next_stream_salt, open_audio, open_video_frame, seal_video_frame_at, AudioSealer, Kind};
 use crate::net::proto::Packet;
 use prost::Message as _;
 
@@ -20,6 +22,8 @@ const FRAME: Duration = Duration::from_millis(20);
 struct Member {
     d: Driver,
     out: mpsc::Receiver<Vec<u8>>,
+    /// Its screen share's stream salt (video frames).
+    salt: u32,
 }
 
 impl Member {
@@ -60,8 +64,9 @@ impl Member {
             ghost_since: HashMap::new(),
             last_state: String::new(),
             prefetches: HashMap::new(),
+            clock: None,
         };
-        Member { d, out }
+        Member { d, out, salt: next_stream_salt() }
     }
 
     fn name(&self) -> String {
@@ -146,6 +151,12 @@ async fn group_of(uids: &[i64]) -> (Vec<Member>, Ds) {
         let mut refs: Vec<&mut Member> = members.iter_mut().collect();
         trust_all(&mut refs);
     }
+    // The joins that build the group happened long enough ago that their
+    // sealing graces are over.
+    let long_ago = Instant::now().checked_sub(SEALING_GRACE * 2).expect("the clock is past the grace");
+    for m in members.iter_mut() {
+        m.d.clock = Some(long_ago);
+    }
     let mut ds = create(&mut members[0]).await;
     for i in 1..members.len() {
         let c = join(&mut members[i], &mut ds).await;
@@ -169,236 +180,301 @@ fn payload(from: &str, seq: u16) -> Vec<u8> {
     p
 }
 
-/// `from` sends packet `seq` at `t`: sealed with its ring as the driver left
-/// it (`sealing` overrides it), opened by each of `to`. True = opened, and
-/// to exactly what was sent.
-fn speak(from: &Member, sealing: Option<&KeyRing>, seq: u16, t: Instant, to: &[&Member]) -> Vec<bool> {
-    let ring = from.ring();
-    let ring = sealing.unwrap_or(&ring);
-    let plain = payload(&from.name(), seq);
-    let sealed = AudioSealer::new(Kind::Voice).seal_at(ring, seq, &plain, t).expect("can send");
-    to.iter()
-        .map(|r| match open_audio(&r.ring(), Kind::Voice, &from.name(), seq, &sealed) {
-            Some(opened) => {
-                assert_eq!(opened, plain, "opened to something else");
-                true
+/// The steps' clock.
+fn at(t0: Instant, k: usize) -> Instant {
+    t0 + FRAME * k as u32
+}
+
+/// Every member in `from` sends a voice packet and a video frame at step
+/// `k`, sealed with its ring as the driver left it; every member in `to`
+/// (but the sender) opens both. Adds what didn't open to `lost`, per
+/// (sender, receiver).
+fn traffic(from: &[&Member], to: &[&Member], k: usize, t: Instant, lost: &mut HashMap<(String, String), usize>) {
+    for f in from {
+        let name = f.name();
+        let seq = k as u16;
+        let ring = f.ring();
+        let plain = payload(&name, seq);
+        let voice = AudioSealer::new(Kind::Voice).seal_at(&ring, seq, &plain, t);
+        let frame = vec![(k % 251) as u8; 900];
+        let video = seal_video_frame_at(&ring, f.salt, k as u32, k % 30 == 0, 3, &frame, t);
+        for r in to.iter().filter(|r| r.name() != name) {
+            let rr = r.ring();
+            let v = voice.as_ref().and_then(|s| open_audio(&rr, Kind::Voice, &name, seq, s));
+            let w = video.as_ref().and_then(|s| open_video_frame(&rr, &name, k as u32, k % 30 == 0, 3, s));
+            if let Some(v) = &v {
+                assert_eq!(v, &plain);
             }
-            None => false,
-        })
-        .collect()
+            if let Some(w) = &w {
+                assert_eq!(w, &frame);
+            }
+            let missed = (v.is_none() as usize) + (w.is_none() as usize);
+            *lost.entry((name.clone(), r.name())).or_default() += missed;
+        }
+    }
+}
+
+fn total(lost: &HashMap<(String, String), usize>) -> usize {
+    lost.values().sum()
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Policy {
-    /// The committer seals with the new epoch as soon as it has merged
+    /// Every member seals with the new epoch as soon as it has merged
     /// (`KeyRing::rotated`: the code before this fix).
     AtOnce,
-    /// As the driver now does after its own self-update.
+    /// As the driver now does.
     Driver,
 }
 
-/// alice self-updates; each other member merges the broadcast `merge_at[i]`
-/// packets after alice merged. The number of alice's packets each other
-/// member could not open, out of 40 (800 ms).
-async fn committer_drops(uids: &[i64], merge_at: &[usize], policy: Policy) -> Vec<usize> {
+/// alice self-updates at step 0; bob merges the broadcast at `merge_at[0]`,
+/// carol (if there) at `merge_at[1]`. Every member talks and shares its
+/// screen all along (40 steps, 800 ms); what each lost of each.
+async fn self_update_losses(uids: &[i64], merge_at: &[usize], policy: Policy) -> HashMap<(String, String), usize> {
     let (mut members, mut ds) = group_of(uids).await;
     let e0 = ds.epoch;
-    members[0].d.commit_self_update().await;
-    let before = members[0].ring();
     let t0 = Instant::now();
-    let (first, rest) = members.split_at_mut(1);
-    let alice = &mut first[0];
-    let c = accept_commit(alice, &mut ds).await;
-    assert_eq!(alice.epoch(), e0 + 1);
-    let at_once = alice.ring().without_seal_grace();
-    match policy {
-        Policy::Driver => {
-            let until = alice.ring().seal_previous_until().expect("a self-update keeps sealing the previous epoch");
-            assert!(until >= t0 + OWN_COMMIT_SEAL_GRACE && until <= Instant::now() + OWN_COMMIT_SEAL_GRACE);
-            assert_eq!(alice.ring().sealing_epoch_at(t0), Some(e0 as u32), "the old epoch at first");
-            assert_eq!(alice.ring().sealing_epoch_at(until), Some((e0 + 1) as u32), "the new one at the deadline");
-        }
-        Policy::AtOnce => assert_eq!(at_once.sealing_epoch_at(t0), Some((e0 + 1) as u32)),
-    }
-    assert_eq!(before.sealing_epoch_at(t0), Some(e0 as u32));
-    let mut drops = vec![0usize; rest.len()];
+    members[0].d.commit_self_update().await;
+    members[0].d.clock = Some(t0);
+    let c = accept_commit(&mut members[0], &mut ds).await;
+    assert_eq!(members[0].epoch(), e0 + 1);
+    let mut lost = HashMap::new();
     for k in 0..40usize {
-        for (i, m) in rest.iter_mut().enumerate() {
+        let t = at(t0, k);
+        for (i, m) in members[1..].iter_mut().enumerate() {
             if merge_at[i] == k {
+                m.d.clock = Some(t);
                 broadcast(m, &c).await;
                 assert_eq!(m.epoch(), e0 + 1);
             }
         }
-        let receivers: Vec<&Member> = rest.iter().collect();
-        let t = t0 + FRAME * k as u32;
-        let sealing = (policy == Policy::AtOnce).then_some(&at_once);
-        for (i, ok) in speak(alice, sealing, 1_000 + k as u16, t, &receivers).into_iter().enumerate() {
-            if !ok {
-                drops[i] += 1;
+        if policy == Policy::AtOnce {
+            // Before the fix: whoever has merged seals with the new epoch.
+            for m in members.iter() {
+                let r = m.ring().without_seal_grace();
+                m.d.ring.store(Arc::new(r));
             }
         }
+        let all: Vec<&Member> = members.iter().collect();
+        traffic(&all, &all, k, t, &mut lost);
     }
-    drops
+    lost
 }
 
-/// The committer's packets across its own periodic self-update, two members
-/// then three, the others merging 0 to 10 packets (0–200 ms) after the
-/// committer. Before the fix (sealing with the new epoch at once) each
-/// member lost exactly the packets sent before it merged; with the driver's
-/// grace none is lost.
+fn lost_of(lost: &HashMap<(String, String), usize>, from: i64, to: i64) -> usize {
+    lost.get(&(from.to_string(), to.to_string())).copied().unwrap_or(0)
+}
+
+/// A self-update with two members, then three, the others merging 0 to 10
+/// packets (0–200 ms) after the committer and after each other, voice and
+/// video. Before the fix (sealing with the new epoch at merge) a member lost
+/// every packet of the committer sent before it merged, and the packets of
+/// any member that merged before it; with the grace nobody loses anything.
 #[tokio::test]
-async fn a_self_update_loses_none_of_the_committers_packets() {
+async fn a_self_update_loses_no_packet_of_anyones() {
     let mut table = String::new();
     for n in 0..=10usize {
-        let two_at_once = committer_drops(&[10, 20], &[n], Policy::AtOnce).await;
-        let two = committer_drops(&[10, 20], &[n], Policy::Driver).await;
-        let three_at_once = committer_drops(&[10, 20, 30], &[n, 10 - n], Policy::AtOnce).await;
-        let three = committer_drops(&[10, 20, 30], &[n, 10 - n], Policy::Driver).await;
+        let two_at_once = self_update_losses(&[10, 20], &[n], Policy::AtOnce).await;
+        let two = self_update_losses(&[10, 20], &[n], Policy::Driver).await;
+        let three_at_once = self_update_losses(&[10, 20, 30], &[n, 10 - n], Policy::AtOnce).await;
+        let three = self_update_losses(&[10, 20, 30], &[n, 10 - n], Policy::Driver).await;
         table.push_str(&format!(
-            "  N={n:>2}: two members: at once {two_at_once:?}, driver {two:?}; three (bob at N, carol at 10-N): at once {three_at_once:?}, driver {three:?}\n"
+            "  N={n:>2}: two members, alice's lost by bob: at once {}, driver {}; three (bob at N, carol at 10-N): at once alice's by bob {} / by carol {}, bob's by carol {}, carol's by bob {}; driver: {} in all\n",
+            lost_of(&two_at_once, 10, 20), lost_of(&two, 10, 20),
+            lost_of(&three_at_once, 10, 20), lost_of(&three_at_once, 10, 30),
+            lost_of(&three_at_once, 20, 30), lost_of(&three_at_once, 30, 20),
+            total(&three)
         ));
-        assert_eq!(two_at_once, vec![n], "before the fix: every packet before the merge is lost");
-        assert_eq!(three_at_once, vec![n, 10 - n]);
-        assert_eq!(two, vec![0], "N={n}");
-        assert_eq!(three, vec![0, 0], "N={n}");
+        // Before the fix: two items (voice, video) per packet sent before the merge.
+        assert_eq!(lost_of(&two_at_once, 10, 20), 2 * n);
+        assert_eq!(lost_of(&three_at_once, 10, 30), 2 * (10 - n));
+        let (early, late) = if n <= 10 - n { (20, 30) } else { (30, 20) };
+        assert_eq!(lost_of(&three_at_once, early, late), 2 * n.abs_diff(10 - n), "N={n}");
+        assert_eq!(total(&two), 0, "N={n}: {two:?}");
+        assert_eq!(total(&three), 0, "N={n}: {three:?}");
     }
-    println!("committer's packets the others could not open, of 40:\n{table}");
+    println!("packets and frames lost (each step: one voice packet and one video frame per member), of 40 steps:\n{table}");
 }
 
-/// A commit that removes someone switches at once: the removed member opens
-/// nothing the remover sends after its merge, and no grace is set.
+/// After the grace each member seals with the new epoch.
 #[tokio::test]
-async fn a_removal_switches_sealing_at_once() {
+async fn the_grace_ends_on_the_new_epoch() {
     let (mut members, mut ds) = group_of(&[10, 20, 30]).await;
-    let e0 = ds.epoch;
-    let carol_leaf = leaves(members[0].d.group.as_ref().unwrap())
-        .into_iter()
-        .find(|l| l.uid == 30)
-        .unwrap()
-        .index;
-    members[0].d.commit_remove(vec![carol_leaf]).await;
+    let e0 = ds.epoch as u32;
     let t0 = Instant::now();
+    members[0].d.commit_self_update().await;
+    members[0].d.clock = Some(t0);
     let c = accept_commit(&mut members[0], &mut ds).await;
-    let alice_ring = members[0].ring();
-    assert_eq!(alice_ring.seal_previous_until(), None, "no grace after a removal");
-    assert_eq!(alice_ring.sealing_epoch_at(t0), Some((e0 + 1) as u32), "the new epoch at once");
-    // Bob merges at once; carol learns of her removal 3 packets later.
-    broadcast(&mut members[1], &c).await;
-    for k in 0..20usize {
-        if k == 3 {
-            broadcast(&mut members[2], &c).await;
-        }
-        let (a, rest) = members.split_at(1);
-        let heard = speak(&a[0], None, 2_000 + k as u16, t0 + FRAME * k as u32, &[&rest[0], &rest[1]]);
-        assert_eq!(heard, vec![true, false], "packet {k}: bob hears alice, carol never");
+    for (k, m) in members[1..].iter_mut().enumerate() {
+        m.d.clock = Some(at(t0, 3 * (k + 1)));
+        broadcast(m, &c).await;
+    }
+    for (k, m) in members.iter().enumerate() {
+        let merged = at(t0, 3 * k);
+        let ring = m.ring();
+        assert_eq!(ring.seal_previous_until(), Some(merged + SEALING_GRACE), "member {k}");
+        assert_eq!(ring.sealing_epoch_at(merged), Some(e0));
+        assert_eq!(ring.sealing_epoch_at(merged + SEALING_GRACE - Duration::from_millis(1)), Some(e0));
+        assert_eq!(ring.sealing_epoch_at(merged + SEALING_GRACE), Some(e0 + 1));
     }
 }
 
-/// A member who joins while someone is in a self-update's grace hears that
-/// member as soon as both are in the join's epoch: the join ends the grace
-/// (any later rotation does), so nobody seals with an epoch two behind.
+/// A commit that removes someone switches at once, also inside a grace: the
+/// removed member opens nothing the others send once they merged.
 #[tokio::test]
-async fn a_join_during_a_grace_is_heard_and_heard_from_by_its_end() {
-    let (mut members, mut ds) = group_of(&[10, 20]).await;
-    let e0 = ds.epoch;
-    members[0].d.commit_self_update().await;
-    let t0 = Instant::now();
-    let update = accept_commit(&mut members[0], &mut ds).await;
-    let until = members[0].ring().seal_previous_until().unwrap();
-    // Bob merges the update 2 packets later; dave joins at packet 5 (on the
-    // GroupInfo of the update's epoch) and both merge his commit at 7.
-    let mut dave = Member::new(40);
-    {
-        let (a, b) = members.split_at_mut(1);
-        trust_all(&mut [&mut a[0], &mut b[0], &mut dave]);
+async fn a_removal_switches_sealing_at_once_even_inside_a_grace() {
+    for inside_a_grace in [false, true] {
+        let (mut members, mut ds) = group_of(&[10, 20, 30]).await;
+        let t0 = Instant::now();
+        if inside_a_grace {
+            // bob's self-update, merged by everyone at step 0: everyone in a grace.
+            members[1].d.commit_self_update().await;
+            members[1].d.clock = Some(t0);
+            let c = accept_commit(&mut members[1], &mut ds).await;
+            for i in [0, 2] {
+                members[i].d.clock = Some(t0);
+                broadcast(&mut members[i], &c).await;
+            }
+            assert!(members[0].ring().seal_previous_until().is_some());
+        }
+        let e1 = ds.epoch as u32;
+        let carol_leaf = leaves(members[0].d.group.as_ref().unwrap()).into_iter().find(|l| l.uid == 30).unwrap().index;
+        members[0].d.commit_remove(vec![carol_leaf]).await;
+        members[0].d.clock = Some(at(t0, 2));
+        let c = accept_commit(&mut members[0], &mut ds).await;
+        let alice_ring = members[0].ring();
+        assert_eq!(alice_ring.seal_previous_until(), None, "no grace after a removal");
+        assert_eq!(alice_ring.sealing_epoch_at(at(t0, 2)), Some(e1 + 1), "the new epoch at once");
+        // Bob merges 1 packet later, carol learns of her removal 3 packets later.
+        let mut lost = HashMap::new();
+        for k in 2..20usize {
+            let t = at(t0, k);
+            if k == 3 {
+                members[1].d.clock = Some(t);
+                broadcast(&mut members[1], &c).await;
+                assert_eq!(members[1].ring().seal_previous_until(), None);
+            }
+            if k == 5 {
+                broadcast(&mut members[2], &c).await;
+            }
+            let (a, rest) = members.split_at(1);
+            let senders: Vec<&Member> = if k >= 3 { vec![&a[0], &rest[0]] } else { vec![&a[0]] };
+            traffic(&senders, &[&rest[1]], k, t, &mut lost);
+        }
+        assert_eq!(lost_of(&lost, 10, 30), 2 * 18, "carol opens nothing of alice's after alice's merge");
+        assert_eq!(lost_of(&lost, 20, 30), 2 * 17, "nor of bob's after bob's");
     }
-    let mut join_commit = None;
-    let mut alice_heard_by_dave = Vec::new();
-    for k in 0..30usize {
-        let t = t0 + FRAME * k as u32;
-        if k == 2 {
-            broadcast(&mut members[1], &update).await;
-        }
-        if k == 5 {
-            join_commit = Some(join(&mut dave, &mut ds).await);
-            assert_eq!(dave.epoch(), e0 + 2);
-        }
-        if k == 7 {
-            let c = join_commit.as_ref().unwrap();
-            broadcast(&mut members[0], c).await;
-            broadcast(&mut members[1], c).await;
-            let ring = members[0].ring();
-            assert_eq!(ring.seal_previous_until(), None, "the join ended alice's grace");
-            assert!(t < until, "still inside the grace's time");
-            assert_eq!(ring.sealing_epoch_at(t), Some((e0 + 2) as u32));
-        }
-        let heard = speak(&members[0], None, 3_000 + k as u16, t, &[&members[1], &dave]);
-        assert!(heard[0], "packet {k}: bob always hears alice");
-        alice_heard_by_dave.push(heard[1]);
-        // From dave's join on, bob hears dave and dave hears bob once both
-        // are in dave's epoch (bob merged at 7).
-        if k >= 7 {
-            let from_bob = speak(&members[1], None, 4_000 + k as u16, t, &[&dave]);
-            assert!(from_bob[0], "packet {k}: dave hears bob");
-        }
-    }
-    let first = alice_heard_by_dave.iter().position(|&h| h).unwrap();
-    assert_eq!(first, 7, "dave hears alice from her merge of his join");
-    assert!(alice_heard_by_dave[first..].iter().all(|&h| h));
-    assert!(t0 + FRAME * first as u32 <= until, "no later than the grace's end");
 }
 
-/// Members other than the committer: each seals with the new epoch as soon
-/// as it merges, so a member that merges the broadcast later than another
-/// loses the other's packets in between. Holds today for a self-update by
-/// someone else and for any join (`Sealing::AtOnce`); the grace covers only
-/// the committer's own packets (the direction decided for C-40).
+/// Two commits inside one grace: alice self-updates at step 0 (bob merges at
+/// 3, carol at 6), bob self-updates at 8 (alice merges at 10, carol at 14).
+/// After merging the second, a member seals with the epoch before the newest,
+/// never two behind; carol, still in her first grace between 8 and 14, seals
+/// with the oldest, which members already on the newest epoch still open (an
+/// epoch stays openable for 2 s after it stopped being current, two of them
+/// when commits come this close). Nobody loses anything, voice or video.
 #[tokio::test]
-#[ignore = "C-40 follow-up (finding): at a self-update or a join a member that merges the broadcast after another loses the other's packets until it merges; the grace covers only the committer's own packets"]
-async fn no_member_loses_anyones_packets_when_merges_differ() {
-    // A self-update by alice: bob merges at 2, carol at 6.
+async fn two_commits_inside_one_grace_lose_nothing() {
     let (mut members, mut ds) = group_of(&[10, 20, 30]).await;
-    members[0].d.commit_self_update().await;
+    let e0 = ds.epoch as u32;
     let t0 = Instant::now();
-    let update = accept_commit(&mut members[0], &mut ds).await;
-    let mut bob_lost_by_carol = 0;
-    for k in 0..20usize {
-        if k == 2 {
-            broadcast(&mut members[1], &update).await;
+    members[0].d.commit_self_update().await;
+    members[0].d.clock = Some(t0);
+    let c1 = accept_commit(&mut members[0], &mut ds).await;
+    let mut c2 = None;
+    let mut lost = HashMap::new();
+    for k in 0..60usize {
+        let t = at(t0, k);
+        match k {
+            3 => {
+                members[1].d.clock = Some(t);
+                broadcast(&mut members[1], &c1).await;
+            }
+            6 => {
+                members[2].d.clock = Some(t);
+                broadcast(&mut members[2], &c1).await;
+            }
+            8 => {
+                members[1].d.commit_self_update().await;
+                members[1].d.clock = Some(t);
+                c2 = Some(accept_commit(&mut members[1], &mut ds).await);
+                let ring = members[1].ring();
+                assert_eq!(ring.sealing_epoch_at(t), Some(e0 + 1), "bob: the epoch before the newest, not {e0}");
+            }
+            10 => {
+                members[0].d.clock = Some(t);
+                broadcast(&mut members[0], c2.as_ref().unwrap()).await;
+                assert_eq!(members[0].ring().sealing_epoch_at(t), Some(e0 + 1), "alice: the epoch before the newest");
+            }
+            14 => {
+                assert_eq!(members[2].ring().sealing_epoch_at(t), Some(e0), "carol: still in her first grace");
+                members[2].d.clock = Some(t);
+                broadcast(&mut members[2], c2.as_ref().unwrap()).await;
+                assert_eq!(members[2].ring().sealing_epoch_at(t), Some(e0 + 1));
+            }
+            _ => {}
         }
-        if k == 6 {
-            broadcast(&mut members[2], &update).await;
-        }
-        let heard = speak(&members[1], None, 5_000 + k as u16, t0 + FRAME * k as u32, &[&members[0], &members[2]]);
-        bob_lost_by_carol += (!heard[1]) as usize;
+        let all: Vec<&Member> = members.iter().collect();
+        traffic(&all, &all, k, t, &mut lost);
     }
-    // A join: dave's packets until each merges, and alice's (merged at 1)
-    // until bob merges at 5.
-    let mut dave = Member::new(40);
-    {
-        let (a, b) = members.split_at_mut(1);
-        let (b, c) = b.split_at_mut(1);
-        trust_all(&mut [&mut a[0], &mut b[0], &mut c[0], &mut dave]);
+    assert_eq!(total(&lost), 0, "{lost:?}");
+    for m in &members {
+        assert_eq!(m.ring().sealing_epoch_at(at(t0, 59)), Some(e0 + 2), "{}: on the newest epoch after the graces", m.name());
     }
-    let c = join(&mut dave, &mut ds).await;
-    let t1 = Instant::now();
-    let (mut dave_lost, mut alice_lost_by_bob) = (0, 0);
-    for k in 0..20usize {
-        if k == 1 {
-            broadcast(&mut members[0], &c).await;
-            broadcast(&mut members[2], &c).await;
+}
+
+/// A join: dave's external commit adds him and removes nobody, so the
+/// members keep sealing with the epoch they had for the grace (dave holds
+/// only the new one: he hears each member from its merge + the grace), and
+/// merging up to 10 packets apart they lose none of each other's packets.
+/// Dave's own first packets are lost by each member until it merges his
+/// commit (he holds no earlier epoch to seal with): as before the fix.
+#[tokio::test]
+async fn a_join_loses_none_of_the_members_packets() {
+    let grace_steps = (SEALING_GRACE.as_millis() / FRAME.as_millis()) as usize;
+    for spread in [0usize, 4, 10] {
+        let (mut members, mut ds) = group_of(&[10, 20, 30]).await;
+        let mut dave = Member::new(40);
+        {
+            let (a, b) = members.split_at_mut(1);
+            let (b, c) = b.split_at_mut(1);
+            trust_all(&mut [&mut a[0], &mut b[0], &mut c[0], &mut dave]);
         }
-        if k == 5 {
-            broadcast(&mut members[1], &c).await;
+        let t0 = Instant::now();
+        dave.d.clock = Some(t0);
+        let c = join(&mut dave, &mut ds).await;
+        // alice merges at once, bob at spread / 2, carol at spread.
+        let merge_at = [0, spread / 2, spread];
+        let mut lost = HashMap::new();
+        for k in 0..60usize {
+            let t = at(t0, k);
+            for (i, m) in members.iter_mut().enumerate() {
+                if merge_at[i] == k {
+                    m.d.clock = Some(t);
+                    broadcast(m, &c).await;
+                    assert!(m.ring().seal_previous_until().is_some(), "a join removes nobody: the grace");
+                }
+            }
+            let olds: Vec<&Member> = members.iter().collect();
+            traffic(&olds, &olds, k, t, &mut lost);
+            traffic(&[&dave], &olds, k, t, &mut lost);
+            traffic(&olds, &[&dave], k, t, &mut lost);
         }
-        let t = t1 + FRAME * k as u32;
-        let from_dave = speak(&dave, None, 6_000 + k as u16, t, &[&members[0], &members[1], &members[2]]);
-        dave_lost += from_dave.iter().filter(|h| !**h).count();
-        let from_alice = speak(&members[0], None, 7_000 + k as u16, t, &[&members[1]]);
-        alice_lost_by_bob += (!from_alice[0]) as usize;
+        let among_members: usize = [10, 20, 30]
+            .iter()
+            .flat_map(|&a| [10, 20, 30].map(move |b| (a, b)))
+            .filter(|(a, b)| a != b)
+            .map(|(a, b)| lost_of(&lost, a, b))
+            .sum();
+        let dave_lost: Vec<usize> = [10, 20, 30].iter().map(|&m| lost_of(&lost, 40, m)).collect();
+        let dave_missed: Vec<usize> = [10, 20, 30].iter().map(|&m| lost_of(&lost, m, 40)).collect();
+        println!("join, members merging {merge_at:?}: among members {among_members} lost; dave's lost by each {dave_lost:?}; each one's lost by dave {dave_missed:?}");
+        assert_eq!(among_members, 0, "spread {spread}");
+        // Dave's packets before each member's merge (voice + video each).
+        assert_eq!(dave_lost, merge_at.map(|m| 2 * m).to_vec());
+        // Dave hears each member from its merge + the grace.
+        assert_eq!(dave_missed, merge_at.map(|m| 2 * (m + grace_steps)).to_vec());
     }
-    println!("lost: bob's by carol {bob_lost_by_carol}, dave's {dave_lost}, alice's by bob {alice_lost_by_bob}");
-    assert_eq!((bob_lost_by_carol, dave_lost, alice_lost_by_bob), (0, 0, 0));
 }
 
 /// The cost the grace has to cover, in process: a member's merge of a
@@ -426,6 +502,6 @@ async fn merge_times_in_process() {
     }
     let own = own / ROUNDS;
     let theirs = theirs / (2 * ROUNDS);
-    println!("merge of our own commit: {own:?}; of a broadcast one: {theirs:?} (debug build)");
-    assert!(theirs < OWN_COMMIT_SEAL_GRACE / 4, "merging takes a fraction of the grace");
+    println!("merge of our own commit: {own:?}; of a broadcast one: {theirs:?}");
+    assert!(theirs < SEALING_GRACE / 4, "merging takes a fraction of the grace");
 }

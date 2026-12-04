@@ -11,7 +11,7 @@
 //! the listener merged: concealment where the voice was.
 
 use super::codec::{OpusEncoder, FRAME_SIZE, MAX_OPUS_FRAME_SIZE};
-use super::frame_crypto::{AudioSealer, EpochKeys, KeyRing, Kind, SharedKeyRing, OWN_COMMIT_SEAL_GRACE, PACKET_TYPE_AUDIO_SEALED};
+use super::frame_crypto::{AudioSealer, EpochKeys, KeyRing, Kind, SharedKeyRing, SEALING_GRACE, PACKET_TYPE_AUDIO_SEALED};
 use super::packet::UdpAudioPacket;
 use super::voice_test_support::*;
 use std::sync::Arc;
@@ -42,7 +42,7 @@ fn run(grace: bool, merge_after: usize) -> (Vec<Option<(i16, i16)>>, Vec<Sent>, 
     for k in 0..FRAMES + 3 + 20 {
         let t = t0 + Duration::from_millis(20) * k as u32;
         if k == COMMIT_AT {
-            talker = if grace { talker.rotated_sealing_previous(epoch(2), t + OWN_COMMIT_SEAL_GRACE) } else { talker.rotated(epoch(2)) };
+            talker = if grace { talker.rotated_sealing_previous(epoch(2), t + SEALING_GRACE) } else { talker.rotated(epoch(2)) };
         }
         if k == COMMIT_AT + merge_after {
             ring.store(Arc::new(ring.load().rotated(epoch(2))));
@@ -94,7 +94,7 @@ fn the_voice_is_whole_across_the_talkers_own_epoch_change() {
         let played: Vec<(i16, i16)> = played.into_iter().flatten().collect();
         assert_frames_eq(&format!("grace, listener merges {n} packets later"), &played, &reference(&sent));
         // The grace ended inside the talkspurt: the rest went out under the new epoch.
-        let grace_frames = (OWN_COMMIT_SEAL_GRACE.as_millis() / 20) as usize;
+        let grace_frames = (SEALING_GRACE.as_millis() / 20) as usize;
         assert_eq!(new_epoch, FRAMES + 3 - COMMIT_AT - grace_frames, "listener merges {n} later");
     }
 }

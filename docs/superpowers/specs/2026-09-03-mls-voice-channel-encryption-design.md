@@ -86,6 +86,31 @@ is not heard until each member has merged its join. No wire change. Tests:
 `no_member_loses_anyones_packets_when_merges_differ` measures what is not covered) and
 `media/epoch_path_tests.rs` (the receive path, sample-exact).
 
+**2026-12-04: the grace applies to every member's merge of a commit that removes nobody**
+(owner's direction via the coordinator, closing the gap above). After merging any commit that
+takes no one out of the group (anyone's self-update, anyone's join), a member keeps sealing
+with the epoch it had for the grace (`SEALING_GRACE`, 500 ms, renamed from
+`OWN_COMMIT_SEAL_GRACE`), then switches; a commit that removes anyone still switches at once,
+and our own join or create too (we hold no earlier epoch of the group). Whether a commit
+removed anyone is read from the membership before and after the merge (each leaf's place, uid
+and signature key), so an external commit that drops a rejoiner's old leaf counts as a
+removal. The sealed epoch must be the one right before the new one (a quarantined epoch
+skipped or a rejoined group: at once). Two commits inside one grace: after merging the second
+a member seals with the epoch before the newest (never two behind), but a member that has not
+merged the second yet is still in its first grace and seals two behind the newest; receivers
+therefore keep **two** past epochs, each for 2 s after it stopped being current
+(`KeyRing::older`; before, a second rotation inside the 2 s cut the first one's grace short).
+No wire change. Measured through the real driver (three members, voice and video, merging up
+to 10 packets apart): before, a member lost the committer's packets and every earlier
+merger's until it merged (2 per packet per pair); now nothing, also across two commits inside
+one grace. What a join costs: the joiner holds only the new epoch, so it hears each member
+only from that member's merge + 500 ms (it heard them at once before), and the joiner's own
+first packets are lost by each member until that member merges the join (unchanged: it can
+seal for no earlier epoch). Tests: `e2ee/group_epoch_tests.rs`
+(`a_self_update_loses_no_packet_of_anyones`, `two_commits_inside_one_grace_lose_nothing`,
+`a_join_loses_none_of_the_members_packets`, `a_removal_switches_sealing_at_once_even_inside_a_grace`,
+`the_grace_ends_on_the_new_epoch`).
+
 Sealed packet types (`udp_packet.hpp`, relayed exactly like their plaintext twins):
 
 | Type | Plain twin | Payload |
