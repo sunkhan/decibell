@@ -199,6 +199,13 @@ impl StereoOpusDecoder {
             .decode(Some(packet), mut_signals, true)
             .map_err(|e| format!("Stereo Opus FEC decode error: {}", e))
     }
+
+    /// Back to the state of a new decoder (`OPUS_RESET_STATE`): a stream
+    /// from a new encoder starts here. Allocates nothing.
+    pub fn reset(&mut self) {
+        use audiopus::coder::GenericCtl;
+        let _ = self.decoder.reset_state();
+    }
 }
 
 pub struct OpusDecoder {

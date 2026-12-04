@@ -4,8 +4,10 @@
 //! peer's playback ring under its lock mid-wave, and Studio Mode left the
 //! talkspurt open on the wire. Built on `click_tests.rs`' receiver (the real
 //! `on_voice_datagram`, `drain_peer_voice`, `OutputMix` on a device thread),
-//! with a sender that runs the pipeline's own capture, gate and encoders and
-//! its `talkspurt_end_frame` at the switch. The measure is the largest step
+//! with a sender that runs the pipeline's own capture, gate and encoders and,
+//! at a Studio Mode switch, the loop's own `studio_switch`. The talker also
+//! talks to the any-rate listener of `layout_rate_tests.rs` (`Ear`). The
+//! measure is the largest step
 //! between neighbouring samples the device was handed (channel 0), against
 //! the largest the steady signal makes on each side of the switch.
 
@@ -20,12 +22,28 @@ use super::click_tests::{max_step, talker, Rx};
 use super::codec::{OpusEncoder, StereoOpusEncoder, FRAME_SIZE, MAX_OPUS_FRAME_SIZE, STEREO_FRAME_SAMPLES};
 use super::packet::UdpAudioPacket;
 use super::pipeline::{
-    drain_peer_voice, low_water_samples, on_voice_datagram, peer_key, talkspurt_end_frame, Datagram, VoiceDrain, VoiceRx,
-    FLAG_SILENCE, FLAG_STEREO,
+    drain_peer_voice, low_water_samples, on_voice_datagram, peer_key, studio_switch, Datagram, StudioSend, VoiceDrain,
+    VoiceRx, FLAG_SILENCE, FLAG_STEREO,
 };
 use super::voice_gate::Gate as VoiceGate;
 
-const PEER: &str = "202";
+pub(crate) const PEER: &str = "202";
+
+/// A listener the talker below talks to: a packet arrives, and the
+/// listener's half of a 20 ms step (Spatial Audio on or off).
+pub(crate) trait Ear {
+    fn deliver(&mut self, seq: u16, flagged: &[u8]);
+    fn play(&mut self, spatial: bool);
+}
+
+impl Ear for Rx {
+    fn deliver(&mut self, seq: u16, flagged: &[u8]) {
+        deliver(self, seq, flagged);
+    }
+    fn play(&mut self, spatial: bool) {
+        play_step(self, spatial);
+    }
+}
 
 /// A packet from the talker arrives now.
 fn deliver(rx: &mut Rx, seq: u16, flagged: &[u8]) {
@@ -68,15 +86,28 @@ fn play_step(rx: &mut Rx, spatial: bool) {
 /// talker's level eased to nothing over 20 ms, and back: a source that stops
 /// dead would be a step of its own).
 #[derive(Clone, Copy, PartialEq)]
-enum Mic {
+pub(crate) enum Mic {
     Talking,
     Silent,
+}
+
+/// What becomes of the frame that closes the talkspurt at a Studio Mode
+/// switch (`studio_switch`'s closing frame).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum Closing {
+    /// Sent and received.
+    Arrives,
+    /// Sent and lost on the way (its sequence number is missing).
+    Lost,
+    /// Never sent: a talker from before the closing frame (C-21's fix): the
+    /// format just changes from one packet to the next.
+    NotSent,
 }
 
 /// The talker's pipeline: the mono path (capture chain, transmit gate, voice
 /// encoder) or Studio Mode's (stereo chain, stereo gate, studio encoder), as
 /// `run_audio_pipeline` sends them, and its Studio Mode switch.
-struct Talker {
+pub(crate) struct Talker {
     studio: bool,
     chain: CaptureChain,
     gate: TxGate,
@@ -85,16 +116,24 @@ struct Talker {
     mono: OpusEncoder,
     stereo: Option<StereoOpusEncoder>,
     prod: HeapProd<i16>,
-    cons: HeapCons<i16>,
+    cons: std::sync::Mutex<HeapCons<i16>>,
     mic: Mic,
     /// The level the microphone eases from, and the sample it started at.
     level_from: (f32, usize),
-    at: usize,
+    pub at: usize,
     seq: u16,
+    /// The microphone's signal at a sample (before the level).
+    signal: fn(usize) -> i16,
+    /// What happens to the closing frame of the next Studio Mode switch.
+    pub closing: Closing,
 }
 
 impl Talker {
-    fn new(studio: bool) -> Talker {
+    pub(crate) fn new(studio: bool) -> Talker {
+        Talker::with_signal(studio, |i| talker(i as f64 / 48_000.0))
+    }
+
+    pub(crate) fn with_signal(studio: bool, signal: fn(usize) -> i16) -> Talker {
         let (prod, cons) = HeapRb::<i16>::new(FRAME_SIZE * 96).split();
         Talker {
             studio,
@@ -105,11 +144,13 @@ impl Talker {
             mono: OpusEncoder::new(64_000).unwrap(),
             stereo: studio.then(|| StereoOpusEncoder::new_studio(128_000).unwrap()),
             prod,
-            cons,
+            cons: std::sync::Mutex::new(cons),
             mic: Mic::Talking,
             level_from: (1.0, 0),
             at: 0,
             seq: 0,
+            signal,
+            closing: Closing::Arrives,
         }
     }
 
@@ -120,24 +161,24 @@ impl Talker {
         from + (target - from) * w
     }
 
-    fn set_mic(&mut self, mic: Mic) {
+    pub(crate) fn set_mic(&mut self, mic: Mic) {
         self.level_from = (self.level(self.at), self.at);
         self.mic = mic;
     }
 
     fn sample(&self, i: usize) -> i16 {
-        (talker(i as f64 / 48_000.0) as f32 * self.level(i)) as i16
+        ((self.signal)(i) as f32 * self.level(i)) as i16
     }
 
-    fn send(&mut self, rx: &mut Rx, payloads: Vec<Vec<u8>>) {
+    fn send(&mut self, rx: &mut dyn Ear, payloads: Vec<Vec<u8>>) {
         for flagged in payloads {
-            deliver(rx, self.seq, &flagged);
+            rx.deliver(self.seq, &flagged);
             self.seq = self.seq.wrapping_add(1);
         }
     }
 
     /// 20 ms at the microphone, sent as the pipeline sends it, and the listener's step.
-    fn step(&mut self, rx: &mut Rx, spatial: bool) {
+    pub(crate) fn step(&mut self, rx: &mut dyn Ear, spatial: bool) {
         let mut opus = [0u8; MAX_OPUS_FRAME_SIZE];
         let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
         if self.studio {
@@ -148,7 +189,7 @@ impl Talker {
                 let _ = self.prod.try_push((s as f32 * 0.8) as i16);
                 self.at += 1;
             }
-            self.stereo_chain.pull(&mut self.cons);
+            self.stereo_chain.pull(&mut self.cons.lock().unwrap());
             while let Some(mut frame) = self.stereo_chain.next_frame() {
                 self.stereo_chain.process_raw(&mut frame);
                 let level = rms_db(&frame);
@@ -172,7 +213,7 @@ impl Talker {
                 let _ = self.prod.try_push(s);
                 self.at += 1;
             }
-            self.chain.pull(&mut self.cons);
+            self.chain.pull(&mut self.cons.lock().unwrap());
             while let Some(mut frame) = self.chain.next_frame() {
                 if self.gate.wants_processing(false) {
                     self.chain.process(&mut frame);
@@ -192,38 +233,64 @@ impl Talker {
                 self.send(rx, payloads);
             }
         }
-        play_step(rx, spatial);
+        rx.play(spatial);
     }
 
-    fn run(&mut self, rx: &mut Rx, steps: usize, spatial: bool) {
+    pub(crate) fn run(&mut self, rx: &mut dyn Ear, steps: usize, spatial: bool) {
         for _ in 0..steps {
             self.step(rx, spatial);
         }
     }
 
-    /// The pipeline's `SetStudioMode`: the talkspurt under way ends on the
-    /// wire in the format being sent, the capture is reopened in the other
-    /// one (`gap` steps in which nothing is captured), then the new path.
-    fn switch_studio(&mut self, rx: &mut Rx, studio: bool, gap: usize) {
-        let sending = if self.studio { self.stereo_gate.cut() } else { self.gate.cut() };
-        if sending {
-            let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
-            let stereo = self.stereo.as_ref().filter(|_| self.studio);
-            let n = talkspurt_end_frame(&self.mono, stereo, false, false, &mut flagged).unwrap();
-            self.send(rx, vec![flagged[..n].to_vec()]);
+    /// The pipeline's `SetStudioMode` (`studio_switch`, the loop's own): the
+    /// talkspurt under way ends on the wire in the format being sent (its
+    /// closing frame as `self.closing` says), the capture is reopened in the
+    /// other one (`gap` steps in which nothing is captured), then the new path.
+    pub(crate) fn switch_studio(&mut self, rx: &mut dyn Ear, studio: bool, gap: usize) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = Vec::new();
+        let new_encoder = studio.then(|| StereoOpusEncoder::new_studio(128_000).unwrap());
+        let switched = studio_switch(
+            studio,
+            new_encoder,
+            StudioSend {
+                studio_mode: &mut self.studio,
+                tx_gate: &mut self.gate,
+                stereo_tx_gate: &mut self.stereo_gate,
+                encoder: &self.mono,
+                stereo_encoder: &mut self.stereo,
+                muted: false,
+                deafened: false,
+                capture_cons: &self.cons,
+                chain: &mut self.chain,
+                stereo_chain: &mut self.stereo_chain,
+            },
+            &mut |flagged| out.push(flagged.to_vec()),
+            // The microphone's samples written meanwhile are dropped with the ring.
+            &mut || {},
+        );
+        assert!(switched, "Studio Mode switched");
+        for flagged in out.clone() {
+            match self.closing {
+                Closing::Arrives => self.send(rx, vec![flagged]),
+                Closing::Lost => self.seq = self.seq.wrapping_add(1),
+                Closing::NotSent => {}
+            }
         }
-        self.gate.cut();
-        self.stereo_gate.reset();
-        self.studio = studio;
-        self.stereo = studio.then(|| StereoOpusEncoder::new_studio(128_000).unwrap());
-        use ringbuf::traits::Consumer;
-        while self.cons.try_pop().is_some() {}
-        self.chain.clear_capture();
-        self.stereo_chain.clear_capture();
         for _ in 0..gap {
-            play_step(rx, false);
+            rx.play(false);
             self.at += FRAME_SIZE;
         }
+        out
+    }
+
+    /// What a switch leaves of the talker's sending: the capture ring empty,
+    /// both gates shut (cutting them again finds nothing open), and whether
+    /// it has a Studio Mode encoder.
+    pub(crate) fn after_switch(&mut self) -> (bool, bool, bool) {
+        use ringbuf::traits::Observer;
+        let empty = self.cons.lock().unwrap().occupied_len() == 0;
+        let shut = !self.gate.cut() && !self.stereo_gate.cut();
+        (empty, shut, self.stereo.is_some())
     }
 }
 

@@ -287,11 +287,38 @@ impl PeerAudio {
         if self.ring_spatial && !spatial {
             self.spatial.reset();
         }
+        // The talker makes a new Studio Mode encoder each time it switches it
+        // on: its stream starts here, and the stereo decoder starts with it
+        // (one left as an earlier Studio period ended decoded the new stream's
+        // first frames against that period's state). The mono encoder runs on
+        // across a Studio period at the talker, and so does its decoder here.
+        if wire_stereo && !self.decoder_stereo {
+            if let Some(dec) = self.stereo_decoder.as_mut() {
+                dec.reset();
+            }
+        }
         self.decoder_stereo = wire_stereo;
         self.ring_spatial = spatial;
         self.set_output_stereo(wire_stereo || spatial);
-        // The next frame starts playback again: faded in.
-        self.onset_pending = true;
+        // Playback starts over in the new layout as on a path that started in
+        // it: the resampler it goes through starts afresh. It held the end of
+        // what it last carried (seconds ago, before an earlier switch, or the
+        // fade's padding), which came out first now, and a phase of its own
+        // (audit 2, C-45).
+        self.resamp_accum.clear();
+        self.resamp_accum_stereo[0].clear();
+        self.resamp_accum_stereo[1].clear();
+        if self.output_stereo {
+            if let Some(r) = self.resampler_stereo.as_mut() {
+                r.reset();
+            }
+        } else if let Some(r) = self.resampler.as_mut() {
+            r.reset();
+        }
+        // A concealment that was running ended with the old layout's last
+        // frame: the next frame starts playback again, faded in from silence
+        // (`set_output_stereo`).
+        self.voice_jitter.end_concealment();
         self.talkspurt_faded = false;
         self.voice_cut_held = false;
     }
@@ -310,26 +337,27 @@ impl PeerAudio {
         }
     }
 
-    /// Switch this peer's voice output ring between mono and interleaved stereo
-    /// (`wire_stereo || spatial_enabled`). Drains the ring while holding its
-    /// consumer lock so the output callback never reads misaligned frames: a
-    /// cut, unless what it held has played out ([`Self::layout_step`]).
+    /// Lay this peer's voice output ring out in mono or interleaved stereo
+    /// (`wire_stereo || spatial_enabled`), emptied: what it holds was made in
+    /// the old layout. Emptied, and its flag set, under the consumer's lock,
+    /// so the output callback never reads one layout's samples as the
+    /// other's; and the next frame fades in from silence. A cut, unless what
+    /// it held has played out ([`Self::layout_step`]: the ring is empty then,
+    /// or nothing plays it). Emptied even when the layout stays stereo (Spatial
+    /// Audio switched for a Studio Mode talker): kept, as it was, the next
+    /// frame never faded in after it (audit 2, C-28).
     fn set_output_stereo(&mut self, stereo: bool) {
-        if self.output_stereo == stereo {
-            return;
-        }
-        self.output_stereo = stereo;
-        self.resamp_accum.clear();
-        self.resamp_accum_stereo[0].clear();
-        self.resamp_accum_stereo[1].clear();
-        if stereo {
-            if self.output_rate != SAMPLE_RATE && self.resampler_stereo.is_none() {
-                let r = make_sinc_resampler(SAMPLE_RATE, self.output_rate, 480, 2);
-                self.resamp_out_stereo = r.output_buffer_allocate(true);
-                self.resampler_stereo = Some(r);
+        if self.output_stereo != stereo {
+            self.output_stereo = stereo;
+            if stereo {
+                if self.output_rate != SAMPLE_RATE && self.resampler_stereo.is_none() {
+                    let r = make_sinc_resampler(SAMPLE_RATE, self.output_rate, 480, 2);
+                    self.resamp_out_stereo = r.output_buffer_allocate(true);
+                    self.resampler_stereo = Some(r);
+                }
+            } else {
+                self.spatial.reset();
             }
-        } else {
-            self.spatial.reset();
         }
         if let Ok(mut cons) = self.cons.lock() {
             use ringbuf::traits::Consumer;
@@ -519,6 +547,20 @@ impl PeerAudio {
                 let _ = self.prod.try_push(q);
             }
         }
+    }
+
+    /// The frame just pushed was faded out to end playback before a layout
+    /// change (`LayoutStep::FadeOutNext`, or the last frame of a format): it
+    /// goes into the ring whole, the resampler's remainder pushed through
+    /// (zero-padded to a chunk, as at a talkspurt's end: the change then waits
+    /// for up to one chunk, 11 ms, of silence more). Left in the accumulator,
+    /// as it was, the change emptied it: on a device that isn't at 48 kHz the
+    /// ring ended up to half a frame before the fade's end, at up to half the
+    /// level, mid-wave (audit 2, C-45). At 48 kHz there is no resampler:
+    /// nothing changes.
+    pub(crate) fn end_faded(&mut self) {
+        self.flush_tail();
+        self.onset_pending = true;
     }
 
     /// Drop any queued-but-not-yet-played samples (a device hot-swap: the

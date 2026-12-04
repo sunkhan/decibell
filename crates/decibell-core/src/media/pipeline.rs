@@ -282,6 +282,62 @@ pub(crate) fn talkspurt_end_frame(
     Some(1 + len)
 }
 
+/// What a Studio Mode switch changes in the talker's sending (`studio_switch`).
+pub(crate) struct StudioSend<'a> {
+    pub studio_mode: &'a mut bool,
+    pub tx_gate: &'a mut TxGate,
+    pub stereo_tx_gate: &'a mut StereoTxGate,
+    pub encoder: &'a OpusEncoder,
+    pub stereo_encoder: &'a mut Option<StereoOpusEncoder>,
+    pub muted: bool,
+    pub deafened: bool,
+    /// The capture ring and the two chains that frame it.
+    pub capture_cons: &'a std::sync::Mutex<ringbuf::HeapCons<i16>>,
+    pub chain: &'a mut CaptureChain,
+    pub stereo_chain: &'a mut StereoCaptureChain,
+}
+
+/// The loop's `SetStudioMode`, all but the devices (audit 2, C-21): switched
+/// to `enabled` (`new_encoder`: Studio Mode's, made by the caller; without it
+/// the switch on doesn't happen and the session stays as it is, C-23). Mid-word,
+/// the talkspurt ends on the wire in the format the listeners are decoding
+/// (`send` gets the closing frame, flags byte first) before the capture is
+/// closed (`close_capture`: the caller drops its stream); both gates start
+/// over, what the capture had buffered is dropped, and the encoder the new
+/// format needs is put in place. True when the mode changed: the caller then
+/// reopens the capture in the new format and the echo reference.
+pub(crate) fn studio_switch(
+    enabled: bool,
+    new_encoder: Option<StereoOpusEncoder>,
+    tx: StudioSend<'_>,
+    send: &mut dyn FnMut(&[u8]),
+    close_capture: &mut dyn FnMut(),
+) -> bool {
+    if enabled == *tx.studio_mode || (enabled && new_encoder.is_none()) {
+        return false;
+    }
+    let sending = if *tx.studio_mode { tx.stereo_tx_gate.cut() } else { tx.tx_gate.cut() };
+    if sending {
+        let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
+        let stereo = tx.stereo_encoder.as_ref().filter(|_| *tx.studio_mode);
+        if let Some(len) = talkspurt_end_frame(tx.encoder, stereo, tx.muted, tx.deafened, &mut flagged) {
+            send(&flagged[..len]);
+        }
+    }
+    *tx.studio_mode = enabled;
+    tx.tx_gate.cut();
+    tx.stereo_tx_gate.reset();
+    close_capture();
+    {
+        let mut g = tx.capture_cons.lock().unwrap();
+        while g.try_pop().is_some() {}
+    }
+    tx.chain.clear_capture();
+    tx.stereo_chain.clear_capture();
+    *tx.stereo_encoder = if enabled { new_encoder } else { None };
+    true
+}
+
 /// The main output was replaced (or first built, or lost): interface sounds
 /// go to the new one's mix. `old` is the replaced output's bus; with no new
 /// output they play on a stream of their own again.
@@ -1023,33 +1079,40 @@ pub fn run_audio_pipeline(
                     } else {
                         None
                     };
-                    if enabled != studio_mode && (!enabled || new_encoder.is_some()) {
-                        log::info!("[pipeline] Music / Studio Mode={}", enabled);
-                        // Mid-word: the talkspurt ends on the wire, in the
-                        // format the listeners are decoding, before the
-                        // capture is reopened in the other one (audit 2, C-21:
-                        // it was left open, as an input-device change no
-                        // longer does).
-                        let sending = if studio_mode { stereo_tx_gate.cut() } else { tx_gate.cut() };
-                        if sending {
-                            let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
-                            let stereo = stereo_encoder.as_ref().filter(|_| studio_mode);
-                            if let Some(len) = talkspurt_end_frame(&encoder, stereo, muted, deafened, &mut flagged) {
-                                if let Some(packet) = make_audio_packet(sequence, &flagged[..len]) {
-                                    let _ = socket.send(&packet.to_bytes());
-                                }
-                                sequence = sequence.wrapping_add(1);
-                                last_voice_send = loop_start;
+                    // Mid-word: the talkspurt ends on the wire, in the format
+                    // the listeners are decoding, before the capture is
+                    // reopened in the other one (audit 2, C-21: it was left
+                    // open, as an input-device change no longer does).
+                    let switched = studio_switch(
+                        enabled,
+                        new_encoder,
+                        StudioSend {
+                            studio_mode: &mut studio_mode,
+                            tx_gate: &mut tx_gate,
+                            stereo_tx_gate: &mut stereo_tx_gate,
+                            encoder: &encoder,
+                            stereo_encoder: &mut stereo_encoder,
+                            muted,
+                            deafened,
+                            capture_cons: &capture_cons,
+                            chain: &mut chain,
+                            stereo_chain: &mut stereo_chain,
+                        },
+                        &mut |flagged| {
+                            if let Some(packet) = make_audio_packet(sequence, flagged) {
+                                let _ = socket.send(&packet.to_bytes());
                             }
-                        }
-                        studio_mode = enabled;
-                        tx_gate.cut();
-                        stereo_tx_gate.reset();
-                        drop(input_stream_opt.take()); // drop old capture stream before mode switch
-                        capture_pull_frames.store(0, Ordering::Relaxed);
-                        { let mut g = capture_cons.lock().unwrap(); while g.try_pop().is_some() {} }
-                        chain.clear_capture();
-                        stereo_chain.clear_capture();
+                            sequence = sequence.wrapping_add(1);
+                            last_voice_send = loop_start;
+                        },
+                        // The old capture stream goes before the ring it fed is emptied.
+                        &mut || {
+                            drop(input_stream_opt.take());
+                            capture_pull_frames.store(0, Ordering::Relaxed);
+                        },
+                    );
+                    if switched {
+                        log::info!("[pipeline] Music / Studio Mode={}", enabled);
                         match build_input_stream_with_mode(
                             &host,
                             input_device_name.as_deref(),
@@ -1074,15 +1137,11 @@ pub fn run_audio_pipeline(
                             aec.cancel();
                             chain.set_secondary_aec(false);
                             main_pull.set_aec_active(false);
-                            stereo_encoder = new_encoder;
-                        } else {
-                            stereo_encoder = None;
-                            if chain.aec_enabled() {
-                                if let Ok(mut c) = render_ref_cons.lock() { while c.try_pop().is_some() {} }
-                                chain.set_secondary_aec(false);
-                                main_pull.set_aec_active(true);
-                                aec.request(aec_want!(), Restart::All, &mut aec_cx!());
-                            }
+                        } else if chain.aec_enabled() {
+                            if let Ok(mut c) = render_ref_cons.lock() { while c.try_pop().is_some() {} }
+                            chain.set_secondary_aec(false);
+                            main_pull.set_aec_active(true);
+                            aec.request(aec_want!(), Restart::All, &mut aec_cx!());
                         }
                         let _ = event_tx.send(VoiceEvent::StudioMode(studio_mode));
                     }
@@ -2129,6 +2188,13 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
                     pair[0] = (pair[0] as f32 * g) as i16;
                     pair[1] = (pair[1] as f32 * g) as i16;
                 }
+            } else if conceal_out && peer.concealed_level < 1.0 {
+                // A concealment was running: the frame that ends this format
+                // goes on from the level it had reached (then fades out).
+                let g = peer.concealed_level;
+                for s in pcm.iter_mut() {
+                    *s = (*s as f32 * g) as i16;
+                }
             }
             let rms_db = capture_chain::rms_db(&pcm);
             if let Some(state) = peer.speaking.process_threshold(rms_db >= -50.0) {
@@ -2183,7 +2249,7 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
                 peer.push_stereo_voice_frame(&f32_frame);
                 if fade_this {
                     // Played out the old way: the change waits for it.
-                    peer.onset_pending = true;
+                    peer.end_faded();
                     break;
                 }
             } else {
@@ -2279,6 +2345,16 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
                 let g = from + (1.0 - from) * ((i + 1) as f32 / n);
                 *s = (*s as f32 * g) as i16;
             }
+        } else if conceal_out && peer.concealed_level < 1.0 {
+            // A concealment was running when the talker's format changed
+            // (their packets stopped for a moment, and the first to come is
+            // in the other format): the frame that ends the old format goes
+            // on from the level the concealment had reached, then fades out.
+            // From full level it stepped up by the difference (audit 2, C-21).
+            let g = peer.concealed_level;
+            for s in pcm.iter_mut() {
+                *s = (*s as f32 * g) as i16;
+            }
         }
 
         let rms = {
@@ -2362,7 +2438,7 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
             }
             if fade_this {
                 // Played out the old way: the change waits for it.
-                peer.onset_pending = true;
+                peer.end_faded();
                 break;
             }
         } else {

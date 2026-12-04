@@ -479,6 +479,21 @@ impl JitterBuffer {
         }
     }
 
+    /// The concealment under way is over: its stream ended (the talker's
+    /// format changed under it and the old decoder's concealment was faded
+    /// out: `PeerAudio::apply_layout`). As when an expansion runs out, what
+    /// comes next starts as after a pause: the buffer primes, the first frame
+    /// fades in. Expanded on, the new decoder's concealment (silence) counted
+    /// as playing and its first real frame started unfaded (audit 2, C-21).
+    pub fn end_concealment(&mut self) {
+        if self.expanding > 0 {
+            self.expanding = 0;
+            self.late_noted = false;
+            self.last_dequeued_silence = true;
+            self.frames_since_resume = u32::MAX;
+        }
+    }
+
     /// Caller-side latency trim: after decoding a frame, ask whether to
     /// discard it instead of playing it. Quiet frames go first; past
     /// SHRINK_HARD_EXCESS even speech is spliced. Counts the drop.

@@ -2001,6 +2001,18 @@ Things only the owner can do; nothing here blocks the rest.
      changes what is heard, so it waits for your word).
   4. Studio Mode (C-26): B plays music with Studio Mode on: A hears it in stereo (measured: each channel ~70 dB
      apart from the other, at the level sent).
+- **The listening test for audit 2's voice fixes, part 2** (`wip/fix2-voice-core-2`; two clients A and B in one
+  voice channel, headphones; best with A's output device at 44.1 kHz, e.g. a USB headset that offers only that).
+  Measured sample for sample in `crates/decibell-core/src/media/layout_rate_tests.rs`, never heard:
+  1. A switches Spatial Audio on and off while B talks, a few times, and listens for half a minute after each
+     (C-45): B sounds as before, same pitch and level. (The self-test's "tone gone" was the test's steady tone,
+     which the voice encoder codes as background noise after a second: a held note or a hum in normal voice mode
+     turns into comfort noise the same way, Opus's DTX, unchanged; music belongs in Studio Mode.) At 44.1 kHz the
+     fade-out before the switch now plays whole (it was cut half way: a soft tick), and the gap is up to 11 ms
+     longer.
+  2. B switches Studio Mode on, off and on again while talking (C-21): every time a fade-out, a short gap and a
+     fade-in, never a tick; the second "on" sounds like the first. A switches Spatial Audio while B is in Studio
+     Mode: the same.
 - **Interface sounds, side by side with Electron** (native client and Electron on the same account settings,
   same headphones): join and leave a voice channel, have someone else join and leave, mute / unmute, deafen /
   undeafen, start and stop a stream, call and be called (ring until answered, declined, timed out; with Do Not
