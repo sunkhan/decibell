@@ -175,13 +175,16 @@ impl Connections {
         }
     }
 
-    /// Sign-out: the community sets go. The banner's state is left as it is, as the
-    /// renderer's `resetForLogout` leaves `uiStore.connectionStatus`.
+    /// Sign-out: the community sets go, and central's banner with them (A-1: a sign-out
+    /// while the link was down left "Reconnecting..." up through the next sign-in; the
+    /// renderer's `resetForLogout` has the same hole). The next sign-in starts connected.
     pub fn reset_for_logout(&mut self, cx: &mut Context<Self>) {
         self.connected.clear();
         self.pending.clear();
         self.reconnecting.clear();
         self.failing.clear();
+        self.central = CentralStatus::Connected;
+        self.central_trouble = None;
         cx.notify();
     }
 }

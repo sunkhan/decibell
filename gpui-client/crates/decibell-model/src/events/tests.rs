@@ -1040,6 +1040,38 @@ fn a_community_whose_link_drops_keeps_its_tile(cx: &mut TestAppContext) {
     });
 }
 
+/// Audit 2, A-1: Log Out while central's link is down, then sign in: no banner (a sign-out
+/// resets it, a completed sign-in sets it).
+#[gpui::test]
+fn a_sign_out_while_reconnecting_leaves_no_banner(cx: &mut TestAppContext) {
+    let model = signed_in_perf2(cx);
+    deliver(&model, cx, [CoreEvent::ConnectionLost(connection("central", None))]);
+    cx.read(|cx| assert_eq!(model.connections.read(cx).central, CentralStatus::Reconnecting));
+    deliver(&model, cx, [CoreEvent::LoggedOut(LoggedOutPayload { reason: None })]);
+    cx.read(|cx| assert_eq!(model.connections.read(cx).central, CentralStatus::Connected));
+    // A banner still up at a sign-in (whatever left it) goes with it.
+    model.connections.update(cx, |c, cx| c.set_central(CentralStatus::Reconnecting, cx));
+    deliver(&model, cx, [login("perf2", 7)]);
+    cx.read(|cx| assert_eq!(model.connections.read(cx).central, CentralStatus::Connected));
+}
+
+/// Audit 2, A-4: Log Out while central is unreachable can't make central forget this
+/// device: the sign-in page says, once, that it stays on the account's list; the next
+/// sign-in clears it.
+#[gpui::test]
+fn a_log_out_central_never_heard_says_the_device_stays_listed(cx: &mut TestAppContext) {
+    let model = signed_in_perf2(cx);
+    deliver(&model, cx, [CoreEvent::LoggedOut(LoggedOutPayload { reason: Some("device_kept".into()) })]);
+    cx.read(|cx| {
+        let auth = model.auth.read(cx);
+        assert!(!auth.is_authenticated);
+        assert_eq!(auth.login_notice.as_deref(), Some(super::auth::DEVICE_KEPT));
+        assert!(auth.login_notice.as_deref().is_some_and(|n| n.contains("another device") && n.contains("90 days")));
+    });
+    deliver(&model, cx, [login("perf2", 7)]);
+    cx.read(|cx| assert_eq!(model.auth.read(cx).login_notice, None));
+}
+
 /// Audit 2, A-5: central's reconnect meets a changed certificate: the core stops, the banner
 /// says why and the re-trust prompt opens (its Trust reconnects); another failure changes
 /// nothing; the restored link clears it.

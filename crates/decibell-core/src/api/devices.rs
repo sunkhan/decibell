@@ -155,8 +155,12 @@ pub async fn sign_out_devices(args: SignOutDevicesArgs) -> Result<SignOutDevices
 
 /// Logging out: central forgets this device, so its saved password can't
 /// sign it back in and communities drop its sessions. Best effort and
-/// bounded: an offline device logs out all the same.
-pub(crate) async fn forget_this_device() {
+/// bounded: an offline device logs out all the same. False when central
+/// couldn't be asked or didn't answer: the device then stays on the
+/// account's list (until another device signs it out, or 90 days of
+/// disuse), and the sign-in page says so (A-4). Nothing is kept on disk to
+/// ask again later: whether to is the owner's question.
+pub(crate) async fn forget_this_device() -> bool {
     let asked = ask_central(
         packet::Type::DeviceSignOutReq,
         packet::Payload::DeviceSignOutReq(DeviceSignOutRequest {
@@ -168,8 +172,12 @@ pub(crate) async fn forget_this_device() {
         Duration::from_secs(3),
     )
     .await;
-    if let Err(e) = asked {
-        log::info!("[auth] central didn't confirm forgetting this device: {}", e.message());
+    match asked {
+        Ok(_) => true,
+        Err(e) => {
+            log::info!("[auth] central didn't confirm forgetting this device: {}", e.message());
+            false
+        }
     }
 }
 

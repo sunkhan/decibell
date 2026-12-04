@@ -24,6 +24,13 @@ pub fn login_succeeded(model: &Model, p: &LoginSucceededPayload, cx: &mut App) {
     model
         .auth
         .update(cx, |a, cx| a.login(p.username.clone().into(), p.renames, uid, p.devices, cx));
+    // Central's link is up: whatever the banner said (a reconnect, a sign-out while it was
+    // down: A-1) is over. A password sign-in builds a new link and never hears
+    // `connection_restored`.
+    model.connections.update(cx, |c, cx| {
+        c.set_central(crate::stores::connections::CentralStatus::Connected, cx);
+        c.set_central_trouble(None, cx);
+    });
     // Others' pictures come with their presence; nothing sends our own.
     todo::m3::seed_own_avatar(model, uid, cx);
     // The public directory, so the server bar and the browse view have data.
@@ -57,6 +64,9 @@ pub fn user_renamed(model: &Model, p: &UserRenamedPayload, cx: &mut App) {
     }
 }
 
+/// The sign-in page's notice after a Log Out that couldn't reach central (audit 2, A-4).
+pub const DEVICE_KEPT: &str = "Signed out, but the server couldn't be reached: this device stays on your account's device list until you sign it out from another device, or for 90 days.";
+
 /// This device is signed out: our own Log out (`reason` none), another device signing it
 /// out, or a password change. Nothing carries over to the next account.
 pub fn logged_out(model: &Model, p: &LoggedOutPayload, cx: &mut App) {
@@ -70,6 +80,9 @@ pub fn logged_out(model: &Model, p: &LoggedOutPayload, cx: &mut App) {
             Some("Your password was changed on another device. Sign in with the new one.")
         }
         Some("signed_out") => Some("You were signed out on this device. Sign in again to keep using it here."),
+        // Our own Log out while central was unreachable (A-4): it couldn't forget this
+        // device, so the account's device list keeps showing it. Said once, here.
+        Some("device_kept") => Some(DEVICE_KEPT),
         _ => None,
     };
     model.auth.update(cx, |a, cx| {

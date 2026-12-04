@@ -12,7 +12,8 @@
 //!      RegisterReq. Response goes through `register_responded`.
 //!   3. logout(args) asks central to forget this device (devices design),
 //!      tears down all connections, clears in-memory and on-disk
-//!      credentials, and emits `logged_out`. A device signed out from
+//!      credentials, and emits `logged_out` (reason "device_kept" when
+//!      central couldn't be told: the device stays on the account's list). A device signed out from
 //!      elsewhere goes the same way (core `api::auth::signed_out_elsewhere`),
 //!      with the reason in the event (`signed_out_elsewhere` below, which
 //!      central's router calls).
@@ -266,9 +267,11 @@ pub async fn retry_central() -> Result<(), CoreError> {
 
 pub async fn logout() -> Result<(), CoreError> {
     crate::rt::run(async move {
-        // Central forgets this device first, while the connection is up.
-        crate::api::devices::forget_this_device().await;
-        crate::api::auth::sign_out_locally(None).await;
+        // Central forgets this device first, while the connection is up. When
+        // it can't (offline), the device stays on the account's list: the
+        // sign-in page says so (`logged_out` with reason "device_kept").
+        let forgotten = crate::api::devices::forget_this_device().await;
+        crate::api::auth::sign_out_locally((!forgotten).then_some("device_kept")).await;
         Ok(())
     })
     .await

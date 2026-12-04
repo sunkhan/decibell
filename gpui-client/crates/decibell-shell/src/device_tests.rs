@@ -43,6 +43,10 @@
 //!   stack's central): the reconnect meets another certificate, the re-trust prompt opens and the
 //!   banner says why, and the core stops trying (the proxy sees no new connection); Cancel keeps
 //!   the banner, its Review opens the prompt again; Trust reconnects and signs in.
+//! - `accounts-logout-offline` (audit 2, A-1, A-4): Log Out while the proxy has central cut off
+//!   ("Reconnecting..." showing): the sign-in page says the device stays on the account's list, and
+//!   another device sees it there; back online, the next sign-in shows no banner and a DM
+//!   conversation's history loads.
 //! - `accounts-community-unreachable` (audit 2, A-13): the test's own community, down when the app
 //!   signs in: its tile says it can't reach it and the core keeps trying; back up, a click on the
 //!   tile gets in at once; restarted with a certificate central doesn't vouch for, the next sign-in
@@ -126,6 +130,11 @@ pub fn selftests() -> Vec<SelfTest> {
             run: |cx| Box::pin(central_cert(cx)),
         },
         SelfTest {
+            name: "accounts-logout-offline",
+            about: "(audit 2, A-1, A-4) Log Out while central's link is cut (\"Reconnecting...\" showing): the sign-in page says this device stays on the account's list (another device sees it there); back online, the next sign-in shows no banner and a DM conversation's history loads",
+            run: |cx| Box::pin(logout_offline(cx)),
+        },
+        SelfTest {
             name: "accounts-community-unreachable",
             about: "(audit 2, A-13) a community of the test's own, down when the account signs in: its tile says it can't reach it and keeps trying; back up, a click on the tile gets in at once; restarted with a certificate central doesn't vouch for, the next sign-in opens \"Certificate changed\": Cancel leaves the tile saying so, its click asks again, Trust gets in",
             run: |cx| Box::pin(community_unreachable(cx)),
@@ -147,6 +156,7 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "accounts-own-profile-sync", about: "(in the app) own rename and picture", run: |cx| Box::pin(check_own_profile_sync(cx)) },
         SelfTest { name: "accounts-revoked-community", about: "(in the app) revoked at the community", run: |cx| Box::pin(check_revoked_community(cx)) },
         SelfTest { name: "accounts-community-cert", about: "(in the app) a community's certificate", run: |cx| Box::pin(check_community_cert(cx)) },
+        SelfTest { name: "accounts-logout-offline", about: "(in the app) Log Out while central is cut off", run: |cx| Box::pin(check_logout_offline(cx)) },
         SelfTest { name: "accounts-central-cert", about: "(in the app) central's certificate changes while signed in", run: |cx| Box::pin(check_central_cert(cx)) },
         SelfTest {
             name: "accounts-resume-communities",
@@ -1617,6 +1627,97 @@ async fn check_community_unreachable(cx: TestCx) -> Result<()> {
     let pins = std::fs::read_to_string(profile.join("cert_pins.json")).unwrap_or_default();
     ensure!(pins.contains(&format!("\"{endpoint}\": \"{new}\"")), "cert_pins.json doesn't pin the new certificate: {pins}");
     cx.log(format_args!("Trust new certificate: connected; {endpoint} pinned to the new certificate"));
+    log_out(&cx).await
+}
+
+// ── accounts-logout-offline (audit 2, A-1, A-4; 1.3, 1.8, 3.1) ────────────────────────────────
+
+async fn logout_offline(cx: TestCx) -> Result<()> {
+    let stack = skip_unless_ready!(cx);
+    let (a, password) = throwaway("lo");
+    let b = format!("lp{}", &a[2..]);
+    cx.log(format_args!("throwaway accounts {a} (the app) and {b} (the peer)"));
+    register(&cx, &stack.central, &a, &password).await?;
+    register(&cx, &stack.central, &b, &password).await?;
+    let proxy = Proxy::start(&stack.central)?;
+    let profile = Profile::new("accounts-logout-offline")?;
+    let env = [("DECIBELL_TEST_ACCOUNT", a.clone()), ("DECIBELL_TEST_PEER", b.clone()), ("DECIBELL_TEST_PASSWORD", password.clone())];
+    let mut app = App1::spawn("accounts-logout-offline", &proxy.addr, &stack, &profile.0, &env)?;
+    let uid = app.wait_mark(&cx, "uid", Duration::from_secs(60)).await?;
+    let before = format!("before-{}", random_hex(6));
+    let peer = Headless::start("peer", &stack.central, &["login-as", &b, &password, "wait", "logged-in", "dm-send", &format!("uid:{uid}"), &before, "idle", "1", "logout", "wait", "logged-out"])?;
+    peer.done(&cx).await?;
+    let device = app.wait_mark(&cx, "ready", Duration::from_secs(60)).await?;
+    proxy.cut();
+    cx.log("central cut off from the app by the proxy");
+    app.wait_mark(&cx, "logged-out", Duration::from_secs(90)).await?;
+    proxy.restore();
+    // Another device of the account: the app's device is still on the list.
+    let other = Headless::start(
+        "other",
+        &stack.central,
+        &["login-as", &a, &password, "wait", "logged-in", "devices", "wait", "devices", "dump", "devices", "logout", "wait", "logged-out"],
+    )?;
+    let seen = other.done(&cx).await?;
+    let list = seen.iter().find(|l| l.starts_with("DUMP devices")).cloned().unwrap_or_default();
+    ensure!(list.contains(&format!("\"id\":{}", device.trim())), "the app's device {device} isn't on the account's list after its offline Log Out: {list}");
+    cx.log(format_args!("another device of {a} still lists the app's device {} (central never heard the Log Out)", device.trim()));
+    std::fs::write(profile.0.join("go"), b"")?;
+    app.finish(&cx).await
+}
+
+async fn check_logout_offline(cx: TestCx) -> Result<()> {
+    local_only()?;
+    let (a, b, password) = (env("DECIBELL_TEST_ACCOUNT")?, env("DECIBELL_TEST_PEER")?, env("DECIBELL_TEST_PASSWORD")?);
+    sign_in(&cx, &a, &password).await?;
+    let (device, _) = this_device(&cx).await?;
+    let uid = cx.update(|_, cx| model(cx).auth.read(cx).uid)?;
+    mark(format_args!("uid {uid}"));
+    let b_name: SharedString = b.clone().into();
+    wait_for(&cx, Duration::from_secs(60), "the peer's DM", move |cx| model(cx).dm.list.read(cx).conversations().any(|c| c.username == b_name)).await?;
+    let peer = cx.update({
+        let b = b.clone();
+        move |_, cx| model(cx).dm.list.read(cx).conversations().find(|c| *c.username == *b).map(|c| c.peer)
+    })?
+    .context("gone")?;
+    mark(format_args!("ready {device}"));
+    wait_for(&cx, Duration::from_secs(60), "the \"Reconnecting\" banner", |cx| {
+        model(cx).connections.read(cx).central == decibell_model::stores::connections::CentralStatus::Reconnecting
+    })
+    .await?;
+    wait_for(&cx, Duration::from_secs(5), "the banner drawn", |_| probes::flag_set("central-banner")).await?;
+    cx.log("central's link is cut: \"Connection lost. Reconnecting...\" shows; Log Out now");
+    log_out(&cx).await?;
+    let notice = decibell_model::events::auth::DEVICE_KEPT;
+    wait_for(&cx, Duration::from_secs(10), "the sign-in page's notice", move |cx| model(cx).auth.read(cx).login_notice.as_deref() == Some(notice)).await?;
+    wait_for(&cx, Duration::from_secs(5), "the notice drawn", move |_| probes::flag_set("page-sign-in") && probes::text_of("auth-notice").as_deref() == Some(notice)).await?;
+    let status = cx.update(|_, cx| model(cx).connections.read(cx).central)?;
+    ensure!(status == decibell_model::stores::connections::CentralStatus::Connected, "signed out, the banner's state is still {status:?}");
+    cx.log(format_args!("logged out offline: the sign-in page says {notice:?}"));
+    mark("logged-out");
+    let go = PathBuf::from(env("DECIBELL_USER_DATA_DIR")?).join("go");
+    let started = Instant::now();
+    while !go.exists() {
+        ensure!(started.elapsed() < Duration::from_secs(90), "no go from the test");
+        cx.sleep(Duration::from_millis(100)).await;
+    }
+    sign_in(&cx, &a, &password).await?;
+    let status = cx.update(|_, cx| model(cx).connections.read(cx).central)?;
+    ensure!(status == decibell_model::stores::connections::CentralStatus::Connected, "signed in again, central's state is {status:?}");
+    draw(&cx)?;
+    wait_for(&cx, Duration::from_secs(10), "the main view", |_| !probes::flag_set("page-sign-in") && probes::bounds("home").is_some()).await?;
+    draw(&cx)?;
+    cx.sleep(Duration::from_millis(300)).await;
+    ensure!(!probes::flag_set("central-banner") && !probes::flag_set("central-cert-banner"), "the main view shows central's banner after the sign-in");
+    ensure!(cx.update(|_, cx| model(cx).auth.read(cx).login_notice.is_none())?, "the notice outlived the sign-in");
+    let name: SharedString = b.clone().into();
+    cx.update(move |_, cx| {
+        actions::dm::open_dm(peer, name, cx);
+        actions::dm::open_history(peer, cx);
+    })?;
+    wait_for(&cx, Duration::from_secs(20), "the conversation's history", move |cx| rows_of(cx, peer).iter().any(|t| t.starts_with("before-")))
+        .await?;
+    cx.log("signed in again: no banner, the notice gone, and the conversation's history loaded");
     log_out(&cx).await
 }
 

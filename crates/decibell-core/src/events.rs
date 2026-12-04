@@ -799,7 +799,9 @@ pub fn emit_register_responded(success: bool, message: String) {
 #[derive(Debug, Clone, Serialize)]
 pub struct LoggedOutPayload {
     /// Why, when it wasn't this device's own Log out: "signed_out" (another
-    /// device signed this one out) or "password_changed".
+    /// device signed this one out) or "password_changed". "device_kept": our
+    /// own Log out, but central couldn't be told to forget this device (it
+    /// was unreachable), so the account's device list keeps it.
     pub reason: Option<String>,
 }
 

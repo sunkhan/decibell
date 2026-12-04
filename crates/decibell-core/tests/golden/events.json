@@ -82,6 +82,12 @@
     }
   },
   {
+    "name": "logged_out",
+    "payload": {
+      "reason": "device_kept"
+    }
+  },
+  {
     "name": "devices_changed",
     "payload": {
       "newDevice": {

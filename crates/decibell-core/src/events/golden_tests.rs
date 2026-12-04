@@ -235,6 +235,7 @@ fn emit_samples() {
     emit_register_responded(false, "Username taken".into());
     emit_logged_out(Some("signed_out"));
     emit_logged_out(None);
+    emit_logged_out(Some("device_kept"));
     emit_devices_changed(Some(device(31, false)));
     emit_devices_changed(None);
     emit_session_token_updated();
