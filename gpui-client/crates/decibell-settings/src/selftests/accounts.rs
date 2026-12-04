@@ -114,7 +114,7 @@ fn headless_exe() -> Result<PathBuf> {
 
 /// A headless client running a script (the account's other device, a peer); its profile lives
 /// as long as it.
-struct Headless {
+pub(super) struct Headless {
     label: String,
     child: std::process::Child,
     lines: mpsc::Receiver<String>,
@@ -123,7 +123,7 @@ struct Headless {
 }
 
 impl Headless {
-    fn start(label: &str, steps: &[&str]) -> Result<Headless> {
+    pub(super) fn start(label: &str, steps: &[&str]) -> Result<Headless> {
         let profile = Profile::new(&format!("{label}-{}", random_hex(6)))?;
         let mut child = Command::new(headless_exe()?)
             .arg("--user-data-dir")
@@ -160,7 +160,7 @@ impl Headless {
     }
 
     /// Until a line starting with `prefix`; returns it.
-    async fn line(&mut self, cx: &TestCx, prefix: &str, limit: Duration) -> Result<String> {
+    pub(super) async fn line(&mut self, cx: &TestCx, prefix: &str, limit: Duration) -> Result<String> {
         let started = Instant::now();
         loop {
             self.take()?;

@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use decibell_harness::{Frames, SelfTest, TestCx, test_audio};
+use decibell_model::live::devices::Confirming;
 use decibell_model::live::e2ee::E2eeStatus;
 use decibell_model::live::hotkeys::InputMode;
 use decibell_model::stores::settings::TimeFormat;
@@ -58,7 +59,12 @@ pub fn selftests() -> Vec<SelfTest> {
         SelfTest {
             name: "settings-devices-signout",
             about: "a second perf1 device appears in Devices; signing it out removes it and closes that client",
-            run: |cx| Box::pin(devices(cx)),
+            run: |cx| Box::pin(devices(cx, "settings-devices-signout")),
+        },
+        SelfTest {
+            name: "settings-devices-gone",
+            about: "(audit 2, A-3) \"Sign out this device?\" open for a second perf1 device that is signed out from elsewhere meanwhile: the dialog closes by itself and says the device is signed out already; nothing else is signed out",
+            run: |cx| Box::pin(devices(cx, "settings-devices-gone")),
         },
         SelfTest {
             name: "settings-password",
@@ -423,12 +429,13 @@ async fn throwaway(cx: TestCx, check: &'static str, phases: u32) -> Result<()> {
     Ok(())
 }
 
-/// Devices: perf1 here, and a second perf1 device (another child) that this one signs out.
-async fn devices(cx: TestCx) -> Result<()> {
+/// Devices: perf1 here, and a second perf1 device (another child) that this one signs out
+/// (`check`: through the dialog, or from elsewhere while the dialog is open).
+async fn devices(cx: TestCx, check: &'static str) -> Result<()> {
     let stack = skip_without_stack!(cx);
-    let main_profile = Profile::new("settings-devices-signout")?;
-    let peer_profile = Profile::new("settings-devices-signout-peer")?;
-    let mut main = spawn("settings-devices-signout", Some("perf1"), &stack, &main_profile.0, &[], &[])?;
+    let main_profile = Profile::new(check)?;
+    let peer_profile = Profile::new(&format!("{check}-peer"))?;
+    let mut main = spawn(check, Some("perf1"), &stack, &main_profile.0, &[], &[])?;
     match main.wait_mark(&cx, "ready", Duration::from_secs(60)).await {
         Ok(()) => {}
         Err(e) if main.no_dev_login() => {
@@ -483,6 +490,7 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "settings-open", about: "(in the app) open, switch tabs, close", run: |cx| Box::pin(check_open(cx)) },
         SelfTest { name: "settings-appearance-apply", about: "(in the app) themes, text size, density", run: |cx| Box::pin(check_appearance(cx)) },
         SelfTest { name: "settings-devices-signout", about: "(in the app) a second device, signed out", run: |cx| Box::pin(check_devices(cx)) },
+        SelfTest { name: "settings-devices-gone", about: "(in the app) a device gone while its dialog is open", run: |cx| Box::pin(check_devices_gone(cx)) },
         SelfTest { name: "settings-peer", about: "(in the app) a second device of the account until signed out", run: |cx| Box::pin(check_peer(cx)) },
         SelfTest { name: "settings-password", about: "(in the app) change the password", run: |cx| Box::pin(check_password(cx)) },
         SelfTest { name: "settings-rename", about: "(in the app) rename", run: |cx| Box::pin(check_rename(cx)) },
@@ -926,6 +934,49 @@ async fn check_devices(cx: TestCx) -> Result<()> {
     })
     .await?;
     cx.log("signed out: it left the list");
+    log_out(&cx).await
+}
+
+/// Audit 2, A-3: the confirmation for the second device is open when a third device of the account
+/// (a headless client) signs it out: central's `devices_changed` reloads the list without it, the
+/// dialog closes by itself and a toast says it is signed out already.
+async fn check_devices_gone(cx: TestCx) -> Result<()> {
+    signed_in(&cx).await?;
+    open_on(&cx, TabId::Devices).await?;
+    wait_for(&cx, Duration::from_secs(10), "the device list", |cx| device_ids(cx).is_some()).await?;
+    let known: Vec<i64> = cx.update(|_, cx| device_ids(cx))?.unwrap_or_default().iter().map(|d| d.0).collect();
+    mark("ready");
+    wait_for(&cx, Duration::from_secs(60), "the second device in the list", {
+        let known = known.clone();
+        move |cx| device_ids(cx).is_some_and(|l| l.iter().any(|d| !known.contains(&d.0)))
+    })
+    .await?;
+    let new = cx.update(move |_, cx| device_ids(cx).and_then(|l| l.into_iter().find(|d| !known.contains(&d.0)).map(|d| d.0)))?
+        .context("the new device vanished")?;
+    let title = cx.update(move |_, cx| {
+        model(cx).live.devices.read(cx).list.as_ref().and_then(|l| l.iter().find(|d| d.id == new).map(|d| decibell_model::live::devices::device_title(&d.name, &d.platform).to_string()))
+    })?
+    .context("its row")?;
+    click_probe(&cx, &format!("device-sign-out:{new}")).await?;
+    wait_for(&cx, Duration::from_secs(5), "the confirmation", move |cx| model(cx).live.devices.read(cx).confirming == Some(Confirming::One(new))).await?;
+    cx.settle().await?;
+    cx.log(format_args!("\"Sign out this device?\" is open for {title} (id {new}): signing it out from elsewhere"));
+    let id = new.to_string();
+    let mut third = accounts::Headless::start(
+        "third-device",
+        &["login", "perf1", "wait", "logged-in", "device-sign-out", &id, "idle", "3", "logout", "wait", "logged-out"],
+    )?;
+    wait_for(&cx, Duration::from_secs(30), "the device to leave the list", move |cx| device_ids(cx).is_some_and(|l| !l.iter().any(|d| d.0 == new))).await?;
+    wait_for(&cx, Duration::from_secs(5), "the dialog to close", |cx| model(cx).live.devices.read(cx).confirming.is_none()).await?;
+    let want = format!("{title} is signed out already");
+    let toasted = {
+        let want = want.clone();
+        cx.update(move |_, cx| model(cx).toasts.read(cx).toasts().iter().any(|t| *t.title == *want))?
+    };
+    ensure!(toasted, "no \"{want}\" toast");
+    ensure!(cx.update(|_, cx| model(cx).auth.read(cx).is_authenticated)?, "this device was signed out");
+    cx.log(format_args!("another device signed it out: the dialog closed by itself, the toast says \"{want}\""));
+    third.line(&cx, "DONE", Duration::from_secs(30)).await?;
     log_out(&cx).await
 }
 

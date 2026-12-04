@@ -16,7 +16,10 @@ pub fn load(cx: &mut App) {
     let Some(model) = model(cx) else { return };
     call(cx, api::devices::list_devices(), move |result, cx| {
         let result = result.map(|list| list.into_iter().map(Device::from).collect()).map_err(|e| e.plain());
-        model.live.devices.update(cx, |d, cx| d.set_list(result, cx));
+        // A-3: a confirmation for a device signed out from elsewhere meanwhile closes; say so.
+        if let Some(gone) = model.live.devices.update(cx, |d, cx| d.set_list(result, cx)) {
+            model.toasts.update(cx, |t, cx| t.info(SharedString::from(format!("{gone} is signed out already")), None, cx));
+        }
     });
 }
 
@@ -42,6 +45,12 @@ pub fn watch(on: bool, cx: &mut App) {
 /// reloads the list.
 pub fn sign_out(ids: Vec<i64>, all_others: bool, cx: &mut App) {
     let Some(model) = model(cx) else { return };
+    // A device no longer listed (A-3: signed out elsewhere) is not asked for again.
+    let listed = |id: &i64| model.live.devices.read(cx).list.as_ref().is_none_or(|l| l.iter().any(|d| d.id == *id));
+    if !all_others && !ids.iter().all(listed) {
+        model.live.devices.update(cx, |d, cx| d.confirm(None, cx));
+        return;
+    }
     model.live.devices.update(cx, |d, cx| d.set_busy(true, cx));
     let args = api::devices::SignOutDevicesArgs { ids, all_others: Some(all_others) };
     call(cx, api::devices::sign_out_devices(args), move |result, cx| {

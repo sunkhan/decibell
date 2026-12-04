@@ -140,15 +140,37 @@ impl Devices {
     }
 
     /// The loaded list, or why it could not be loaded (the core's answer; screens seed it).
-    pub fn set_list(&mut self, result: Result<Vec<Device>, SharedString>, cx: &mut Context<Self>) {
+    ///
+    /// A confirmation open for a device the new list no longer has (signed out from elsewhere
+    /// while it was open) closes: it would name nobody and sign out an id that is gone (audit 2,
+    /// A-3). Returns that device's title (from the list it was in) for the caller to say so. One
+    /// for every other device follows the new count, and closes when none is left. Not while a
+    /// sign-out of ours is out: its own answer ends the confirmation.
+    pub fn set_list(&mut self, result: Result<Vec<Device>, SharedString>, cx: &mut Context<Self>) -> Option<SharedString> {
+        let mut gone = None;
         match result {
             Ok(list) => {
+                if !self.busy {
+                    match self.confirming.clone() {
+                        Some(Confirming::One(id)) if !list.iter().any(|d| d.id == id) => {
+                            let was = self.list.iter().flatten().find(|d| d.id == id);
+                            gone = Some(was.map_or_else(|| SharedString::new_static("That device"), |d| device_title(&d.name, &d.platform)));
+                            self.confirming = None;
+                        }
+                        Some(Confirming::AllOthers { .. }) => {
+                            let count = list.iter().filter(|d| !d.current).count();
+                            self.confirming = (count > 0).then_some(Confirming::AllOthers { count });
+                        }
+                        _ => {}
+                    }
+                }
                 self.list = Some(list);
                 self.error = None;
             }
             Err(e) => self.error = Some(e),
         }
         cx.notify();
+        gone
     }
 
     pub fn confirm(&mut self, confirming: Option<Confirming>, cx: &mut Context<Self>) {
@@ -194,6 +216,52 @@ impl Devices {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::AppContext as _;
+
+    fn device(id: i64, name: &str, current: bool) -> Device {
+        Device {
+            id,
+            name: name.to_string().into(),
+            platform: "linux".into(),
+            app_version: "0.9.4".into(),
+            address: "".into(),
+            signed_in_at: 0,
+            last_active_at: 0,
+            online: true,
+            current,
+        }
+    }
+
+    /// A-3: the confirmation for a device that left the list meanwhile closes (and names it);
+    /// one for a device still listed stays; "every other device" follows the count.
+    #[gpui::test]
+    fn a_confirmation_for_a_device_gone_meanwhile_closes(cx: &mut gpui::TestAppContext) {
+        let devices = cx.new(|_| Devices::default());
+        let gone = devices.update(cx, |d: &mut Devices, cx| {
+            d.set_list(Ok(vec![device(1, "This PC", true), device(2, "Fedora Linux 41", false), device(3, "", false)]), cx);
+            d.confirm(Some(Confirming::One(2)), cx);
+            // Reloaded with device 2 still there: nothing changes.
+            assert_eq!(d.set_list(Ok(vec![device(1, "This PC", true), device(2, "Fedora Linux 41", false), device(3, "", false)]), cx), None);
+            assert_eq!(d.confirming, Some(Confirming::One(2)));
+            // Signed out elsewhere: the list comes without it.
+            d.set_list(Ok(vec![device(1, "This PC", true), device(3, "", false)]), cx)
+        });
+        assert_eq!(gone.as_deref(), Some("Fedora Linux 41"));
+        devices.read_with(cx, |d, _| assert_eq!(d.confirming, None));
+        devices.update(cx, |d, cx| {
+            d.confirm(Some(Confirming::AllOthers { count: 2 }), cx);
+            d.set_list(Ok(vec![device(1, "This PC", true), device(3, "", false)]), cx);
+            assert_eq!(d.confirming, Some(Confirming::AllOthers { count: 1 }));
+            d.set_list(Ok(vec![device(1, "This PC", true)]), cx);
+            assert_eq!(d.confirming, None);
+            // Our own sign-out in flight: its answer ends the confirmation, not the reload.
+            d.set_list(Ok(vec![device(1, "This PC", true), device(4, "", false)]), cx);
+            d.confirm(Some(Confirming::One(4)), cx);
+            d.set_busy(true, cx);
+            assert_eq!(d.set_list(Ok(vec![device(1, "This PC", true)]), cx), None);
+            assert_eq!(d.confirming, Some(Confirming::One(4)));
+        });
+    }
 
     #[test]
     fn titles_and_password_checks() {
