@@ -1397,6 +1397,75 @@ Release build, RTX 4080 (NVIDIA 595), KDE Wayland; other agents' builds ran besi
 | `tools/perf` `media-play-h264` (1080p60), main window, focused / unfocused | GPUI: Vulkan Video, 60.0 pictures / s of 60, 0 late, 0 dropped, 0 window frames drawn, 4.0 / 4.9 % of a core, 575 / 525 own wakeups / s, GPU decoder 10 %, 181.5 MB private (107.3 after). Electron: 59.97 of 60, 49.4 / 53.1 % of a core, 6696 / 6728 wakeups / s, GPU decoder 0 % (software decode), 460 / 466 MB |
 | `media-play-vp9` (1080p30) | GPUI: Vulkan Video, 29.98 of 30, 0 late, 3.1 / 2.8 % of a core, 374 / 328 wakeups / s, 116.8 MB. Electron: 29.99 of 30, 40.1 / 37.5 % of a core, 6927 / 6908 wakeups / s, 406.9 MB |
 
+### Screen share encode and the malloc pin (audit 2 D-13, D-26, D-14; `wip/fix2-streams-core`, 2026-12-04)
+
+No-LTO release build of the branch, RTX 4080 (NVIDIA 620.85), KDE Wayland. **Not a quiet machine**: other agents'
+builds ran beside every row, and the owner was playing a game (Wow.exe at 230 % of a core, Discord at 77 %:
+load average 8 to 11). Read the CPU columns as rough; the frame counts are what the encoder thread did.
+
+**Encode, `quality_bench`** (NVENC, the presets' bitrates, 6 s of each kind of content, `DECIBELL_BENCH_RATE_ONLY=1`):
+the time an encode call holds the encoder thread, p50 / p99 ms, which includes NVENC's copy of the capture buffer
+into its input surface (read in place since D-2).
+
+| Size, rate, kbps | H.264 game / text | HEVC game / text | AV1 game / text |
+|---|---|---|---|
+| 1920×1080 120, 10 000 | 2.79 / 6.60 · 2.69 / 8.74 | 2.81 / 5.20 · 2.72 / 8.27 | 2.39 / 5.40 · 2.69 / 6.88 |
+| 2560×1440 120, 20 000 | 3.77 / 7.73 · 4.16 / 12.89 | 3.76 / 8.49 · 3.83 / 10.91 | 3.77 / 8.93 · 2.41 / 4.36 |
+| 3840×2160 60, 20 000 | 13.12 / 28.66 · 5.48 / 7.86 | 8.58 / 22.67 · 6.93 / 14.75 | 8.21 / 17.74 · 7.32 / 13.67 |
+| 3840×2160 120, 20 000 | 8.11 / 15.92 · 5.40 / 9.41 | 8.70 / 17.73 · 5.24 / 10.01 | 8.38 / 20.41 · 4.62 / 7.08 |
+
+**Through the whole stream path, `voice-golive-nvenc`'s measurement mode** (`DECIBELL_GOLIVE_SOURCE=WxH@fps
+DECIBELL_GOLIVE_MEASURE=kbps`: the fake portal's test pattern, the real PipeWire capture, NVENC, the sender with
+its pacing; 10 s counted after 3 s; `stream_counters`):
+
+| Source, kbps | Captured / s (skipped at the queue) | Encoded / sent / s | Encode, mean ms | Send, ms a frame | Pacing sleep, ms a frame (frames paced) |
+|---|---|---|---|---|---|
+| 1280×720 60, 6 000 (the self-test itself) | 60.0 (0) | 60.0 / 60.0 | 2.4 to 3.3 | 0.03 to 0.04 | 0 (0 of 360) |
+| 1920×1080 120, 20 000 | 120.0 (0) | 120.0 / 120.0 | 1.54 | 0.05 | 0 (0 of 1200) |
+| 2560×1440 120, 20 000 | 120.0 (0) | 120.0 / 120.0 | 2.74 | 0.05 | 0 (0 of 1200) |
+| 2560×1440 60, 20 000 | 60.0 (0) | 60.0 / 60.0 | 2.4 to 5.2 | 0.05 | 0 |
+| 3840×2160 60, 20 000 | 60.0 (0) | 60.0 / 60.0 | 6.19 | 0.05 | 0 (0 of 600) |
+| 3840×2160 120, 20 000 | not measured: the test source delivered 3 frames and stopped (twice) | | 5.2 to 11.4 on the repeats | | |
+
+So after the pacing change (D-13), at the presets' bitrates the encoder thread does not pace at all: a frame of
+10 to 20 Mbit/s at 60 or 120 fps is under the 24 datagrams a burst holds (20 Mbit/s at 120 fps is ~21 KB, ~17
+datagrams + 4 parity), so `send_frame_paced` sends it at once; only keyframes and frames above ~24 Mbit/s at 120 fps
+are paced. The unit test `a_120_fps_stream_is_paced_inside_its_frame_budget_on_a_real_socket` (debug build, 30 KB
+deltas, every one paced) measured 1.8 ms p50 / 2.2 ms p99 of sending per delta and a 360-datagram keyframe sent in
+4.2 ms of the 8.3 ms interval: what a stream above ~24 Mbit/s at 120 fps costs its encoder thread. CLAUDE.md's
+sentence holds as it is: 1080p120 and 1440p120 hold, 4K60 holds, 4K120 doesn't (its encode call alone is ~8 ms at
+p50, the whole interval). **No change to pacing proposed.**
+
+**The test source stalls** (not diagnosed; for the next agent or the owner): GStreamer's `pipewiresink` in provide
+mode, behind the fake portal, sometimes stops delivering to our capture after one to three frames (4K120 twice,
+at 1440p60 fully or partway in five of twelve runs, 1080p120 once, and always on a second capture session of
+the same node), while the
+PipeWire stream stays Streaming and our `process()` is no longer called. It also can't renegotiate a new size once
+connected (its pipeline stops), which is why no self-test resizes the source mid-stream. Whether a compositor's
+node ever leaves our capture in that state is the owner's to see (PARITY 8.2's owner check).
+
+**The glibc malloc pin (D-26)**: `decibell-app/src/main.rs` pins `M_MMAP_THRESHOLD` at 128 KiB and `M_ARENA_MAX`
+at 4; development builds skip it with `DECIBELL_MALLOC_DEFAULTS=1`. The app process alone (`measure.sh`'s
+per-process row; 20 s windows):
+
+| Scenario | Pinned: CPU % of a core, ctx switches / s, private MB | glibc's defaults |
+|---|---|---|
+| 1440p60 share, 20 Mbit/s, NVENC (no preview), pair 1 | 28.6, 3 935, 319 | 28.9, 3 862, 363 |
+| the same, pair 2 (a rebase ran beside it) | 43.6, 2 909, 319 | 32.9, 3 496, 360 |
+| Scroll #clips at 1000 px/s (`scenarios.sh gpui scroll --channel clips`), frame interval p50 / p95 / p99 ms | 6.17 / 7.86 / 8.59; 3.85 / 7.49 / 8.13 | 5.89 / 7.85 / 9.29; 3.67 / 7.22 / 7.84 |
+| the same, the app's CPU and private memory (one usable window each) | 40.1 %, 146 MB | 52.9 %, 156 MB |
+
+The pin saves ~40 MB of private memory during a share; its CPU cost is not measurable above this machine's noise
+(the pairs disagree in sign). The scroll windows could not be aligned cleanly with the scroll (the owner was at the
+desktop: the scenario's window activation was stopped after two pairs). **For the owner**: on a quiet desktop,
+`DECIBELL_MALLOC_DEFAULTS=1` against the default for a 1440p60 share and a 30 s #clips scroll (CPU, wakeups,
+private memory) before deciding whether the pin stays.
+
+**NACKs (D-14)**: a viewer sends no NACK datagrams in a clean session (`voice-watch`, 10 s: 0 NACK datagrams, 0 keyframe requests), and none
+with 2 % loss either (`voice-watch-lossy`, 20 s: 0 NACKs, 18 keyframe requests): `DELIVERY_HOLD` (25 ms) gives a
+gap up and asks for a keyframe before a NACK's 40 ms timeout comes round, so the NACK path the audit read is
+effectively unused (it costs nothing upstream; whether to delete it is the owner's D-14).
+
 ## 5. Open items
 
 - **Core change described, not made: "Connection closed" right after a sign-out and sign-in in one process**
