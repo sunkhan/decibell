@@ -112,7 +112,7 @@ pub fn selftests() -> Vec<SelfTest> {
         },
         SelfTest {
             name: "roles-manage-each-other",
-            about: "(stack) a role st-<pid>-peers made by alice with nickname, voice, kick, ban, timeout and role rights and its \"Members with this role can manage each other\" switch clicked on, given to dave and erin above Member: dave changes erin's nickname from the Members tab and server-mutes / unmutes her, while a kick, a timeout and a role change on her are refused by the community (audit 2, B-7)",
+            about: "(stack) a role st-<pid>-peers made by alice with nickname, voice, kick, ban, timeout and role rights and its \"Members with this role can manage each other\" switch clicked on, given to dave and erin above Member: dave changes erin's nickname from the Members tab and server-mutes / unmutes her, while a kick, a timeout and the removal of the role they share are refused by the community; the roles editor on her offers only roles below his highest, and taking Member from her and giving it back goes through (audit 2, B-7)",
             run: |cx| Box::pin(parent_peers(cx)),
         },
         SelfTest {
@@ -1519,6 +1519,41 @@ async fn check_peers(cx: TestCx) -> Result<()> {
             }
             let still = find_member(&cx, "erin").await?;
             ensure!(still.role_ids.contains(&role) && still.timed_out_until <= now, "erin was changed: roles {:?}, timed out until {}", still.role_ids, still.timed_out_until);
+            // The roles editor on a peer: offered, with only the roles strictly below dave's
+            // highest, so never the role they share (the refused change above); and the community
+            // takes a change of those on a peer, since it gates the roles a request changes, never
+            // the member's rank (MEMBER_ROLES_UPDATE): the editor offers nothing it refuses.
+            ensure!(acts.roles, "no roles editor on a peer");
+            let peers_level = cx.update(|_, cx| role_named(cx).map(|r| r.position))?.context("the role vanished")?;
+            let offered: Vec<(i64, String, i32)> = cx.update(|_, cx| {
+                crate::server::members::Gates::read(daily_gaming(), cx).assignable().iter().map(|r| (r.id, r.name.to_string(), r.position)).collect()
+            })?;
+            cx.log(format_args!("the roles editor on erin offers {:?}", offered.iter().map(|(_, name, _)| name.as_str()).collect::<Vec<_>>()));
+            ensure!(offered.iter().all(|(id, _, position)| *id != role && *position < peers_level), "the editor offers a role at or above dave's highest: {offered:?}");
+            let member_role = cx
+                .update(|_, cx| model(cx).community(daily_gaming(), cx).and_then(|c| c.roles.read(cx).list().iter().find(|r| r.name == "Member").map(|r| r.id)))?
+                .context("no Member role")?;
+            ensure!(
+                offered.iter().any(|(id, ..)| *id == member_role) && still.role_ids.contains(&member_role),
+                "Member (below the shared role, held by erin) isn't offered"
+            );
+            let held: Vec<i64> = still.role_ids.iter().copied().collect();
+            let without: Vec<i64> = held.iter().copied().filter(|id| *id != member_role).collect();
+            for (what, ids, holds) in [("Member taken from erin", without, false), ("Member given back", held, true)] {
+                let since = answers.seen.borrow().len();
+                send(&cx, Request::SetMemberRoles { server: daily_gaming(), username: "erin".into(), uid: erin.uid, role_ids: ids }).await?;
+                let (action, ok, message) = next_answer(&cx, &answers, since, &["assign", "roles"], what).await?;
+                ensure!(ok, "{what}: refused on a peer ({action}: {message})");
+                let uid = erin.uid;
+                wait_for(&cx, Duration::from_secs(10), what, move |cx| {
+                    model(cx)
+                        .community(daily_gaming(), cx)
+                        .and_then(|c| c.roster.read(cx).members().get(&uid).map(|m| m.role_ids.contains(&member_role) == holds))
+                        .unwrap_or(false)
+                })
+                .await?;
+                cx.log(format_args!("{what}: done by her peer"));
+            }
             Ok(())
         }
         other => bail!("unknown phase {other:?}"),

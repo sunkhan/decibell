@@ -150,6 +150,12 @@ impl Gates {
         }
     }
 
+    /// The roles the editor offers (the self-tests read them).
+    #[cfg(feature = "fixtures")]
+    pub(crate) fn assignable(&self) -> &[Role] {
+        &self.assignable
+    }
+
     /// `canManageRecord` (`Hierarchy::can_manage_record`): from the record itself, since an
     /// offline member found by search may not be in the roster.
     fn manages(&self, m: &Member) -> bool {
