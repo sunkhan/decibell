@@ -859,7 +859,10 @@ async fn check_popout_stream(cx: TestCx) -> Result<()> {
     let moved = streamer_profile.0.join("move");
     let dg = "Daily Gaming";
     let recording = file.display().to_string();
+    // The peer's devices: the test's null sink, never the desktop's output and microphone (the
+    // runner's audio guard found it on both, 2026-12-04).
     let steps = steps(&[
+        "audio-devices", &sink,
         "login", STREAMER, "wait", "connected", dg, "open-server", dg, "e2ee-ready", VOICE_PASSPHRASE, "mute", "deafen",
         "voice-join", "Lounge", "wait", "mls", "ready", "stream-file", &recording, "print", "streaming",
         // The stream moves: stopped in Lounge, started again in Squad.
@@ -929,7 +932,9 @@ async fn check_voice_nickname(cx: TestCx) -> Result<()> {
     let cue = |name: &str| profile.0.join(name).display().to_string();
     let nickname = format!("perf4 nick {}", std::process::id());
     let dg = "Daily Gaming";
+    // The peer's devices: the test's null sink, never the desktop's (as above).
     let peer_steps = steps(&[
+        "audio-devices", &sink,
         "login", STREAMER, "wait", "connected", dg, "open-server", dg, "e2ee-ready", VOICE_PASSPHRASE, "mute", "deafen",
         "voice-join", "Lounge", "wait", "mls", "ready", "stream-file", &file.display().to_string(), "print", "streaming",
         "wait-file", &cue("nick"), "nickname", dg, &nickname, "print", "nicked",
