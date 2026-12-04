@@ -36,8 +36,13 @@ pub fn encryption_badge(f: &HeaderFacts, cx: &App) -> Option<AnyElement> {
         return None;
     }
     let on = f.status == E2eeStatus::Ready && f.info.as_ref().is_some_and(|i| i.has_keys);
+    // A-11: a pinned peer whose keys are gone stays an encrypted conversation the core won't send
+    // in, never "Unencrypted".
+    let missing = f.status == E2eeStatus::Ready && f.info.as_ref().is_some_and(|i| !i.has_keys && i.pinned);
     let title: SharedString = if on {
         "End-to-end encrypted. Only you and this person can read these messages".into()
+    } else if missing {
+        format!("{}'s encryption keys are missing from the server. Messages can't be sent until they're back", f.name).into()
     } else {
         match f.status {
             E2eeStatus::Locked => "Encryption is locked on this device. Enter your passphrase in Settings → Privacy".into(),
@@ -46,7 +51,15 @@ pub fn encryption_badge(f: &HeaderFacts, cx: &App) -> Option<AnyElement> {
         }
     };
     let t = cx.theme();
-    let color = if on { t.color_success } else { t.color_text_muted };
+    let color = if on {
+        t.color_success
+    } else if missing {
+        t.color_warning
+    } else {
+        t.color_text_muted
+    };
+    let label = encryption_label(on, missing);
+    decibell_shell::probes::text("dm-encryption-badge", &SharedString::new_static(label));
     Some(
         div()
             .id("dm-encryption-badge")
@@ -59,14 +72,23 @@ pub fn encryption_badge(f: &HeaderFacts, cx: &App) -> Option<AnyElement> {
             .py_0p5()
             .bg(color.opacity(0.15))
             .tooltip(title_tooltip(title))
-            .child(if on {
+            .child(if on || missing {
                 lock_glyph(11., color)
             } else {
                 Icon::new(IconName::HomeLockOpen).size(px(11.)).color(color)
             })
-            .child(Label::new(if on { "Encrypted" } else { "Unencrypted" }).font(FontRole::Channel).size(11.).weight(500.).color(color))
+            .child(Label::new(label).font(FontRole::Channel).size(11.).weight(500.).color(color))
             .into_any_element(),
     )
+}
+
+/// The chip's words: sealed, the pinned peer's keys missing (A-11), or plaintext.
+pub fn encryption_label(on: bool, missing: bool) -> &'static str {
+    match (on, missing) {
+        (true, _) => "Encrypted",
+        (false, true) => "Keys missing",
+        (false, false) => "Unencrypted",
+    }
 }
 
 /// One of the header's 32 px buttons: `h-8 w-8 rounded-sm text-text-muted hover:bg-surface-hover

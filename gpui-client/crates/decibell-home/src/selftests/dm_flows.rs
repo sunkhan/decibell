@@ -970,6 +970,14 @@ pub(super) async fn check_e2ee_keys(cx: TestCx) -> Result<()> {
     let shown = wait_for(&cx, Duration::from_secs(10), "the conversation's answer", move |cx| peer_info(peer, cx).is_some()).await;
     let view = cx.update(move |_, cx| (peer_info(peer, cx).map(|i| (i.has_keys, i.pinned)), shown_notice(peer, cx)))?;
     cx.log(format_args!("B's keys removed from central: the core answers no keys, pinned; the conversation shows {view:?}{}", if shown.is_err() { " (no answer reached it: see the report)" } else { "" }));
+    // A-11: the notice and the chip say what is true (the keys are missing, nothing goes out),
+    // never "haven't set up encryption" / "Unencrypted".
+    shown?;
+    ensure!(view.1 == Some(crate::dm::Notice::PeerKeysMissing), "a pinned peer without keys: the notice is {:?}", view.1);
+    cx.settle().await?;
+    let chip = probes::text_of("dm-encryption-badge").map(|t| t.to_string());
+    ensure!(chip.as_deref() == Some("Keys missing"), "a pinned peer without keys: the chip reads {chip:?}");
+    cx.log("the notice says B's keys are missing from the server and nothing is sent; the chip reads \"Keys missing\"");
     clear_composer(&cx).await?;
     cx.type_text(&gone_text)?;
     cx.keystroke("enter")?;

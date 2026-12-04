@@ -1,7 +1,8 @@
 //! The strip under the DM header (`DmEncryptionBanner.tsx`) for the states that need attention,
-//! in priority order: this device is locked (Unlock); the peer's keys changed (Dismiss); encryption
-//! isn't set up yet (Not now / Set up); the peer has no keys. Nothing when everything is sealed or
-//! central can't do encryption.
+//! in priority order: this device is locked (Unlock); the peer's keys are missing from the server
+//! while we hold their pin (every send is refused, never sent in plaintext: audit 2, A-11); the
+//! peer's keys changed (Dismiss); encryption isn't set up yet (Not now / Set up); the peer never
+//! set up encryption. Nothing when everything is sealed or central can't do encryption.
 
 use decibell_model::live::e2ee::{E2eeStatus, PassphraseMode};
 use decibell_model::{Model, Uid};
@@ -22,6 +23,9 @@ pub enum Tone {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
     Locked,
+    /// A pinned peer (we've talked to their identity before) with no keys on the server: the core
+    /// refuses every send rather than downgrade the conversation (A-11).
+    PeerKeysMissing,
     KeysChanged,
     SetUp,
     PeerHasNoKeys,
@@ -32,6 +36,7 @@ pub fn notice(status: E2eeStatus, changed_at: i64, nudge_dismissed: bool, info: 
     match status {
         E2eeStatus::Unavailable => None,
         E2eeStatus::Locked => Some(Notice::Locked),
+        E2eeStatus::Ready if info.is_some_and(|i| !i.has_keys && i.pinned) => Some(Notice::PeerKeysMissing),
         _ if changed_at > 0 => Some(Notice::KeysChanged),
         E2eeStatus::NotSetUp => (!nudge_dismissed).then_some(Notice::SetUp),
         E2eeStatus::Ready if info.is_some_and(|i| !i.has_keys) => Some(Notice::PeerHasNoKeys),
@@ -119,6 +124,14 @@ pub fn banner(peer: Uid, name: &SharedString, info: Option<&PeerInfo>, cx: &App)
                 action_button("e2ee-set-up", "Set up", true, open(PassphraseMode::Setup), cx),
             ],
         ),
+        Notice::PeerKeysMissing => (
+            Tone::Warning,
+            format!(
+                "{name}'s encryption keys are missing from the server, so messages can't be sent until they're back. Nothing is sent unencrypted."
+            )
+            .into(),
+            Vec::new(),
+        ),
         Notice::PeerHasNoKeys => {
             (Tone::Muted, format!("Messages with {name} aren't encrypted yet, they haven't set up encryption.").into(), Vec::new())
         }
@@ -155,6 +168,10 @@ mod tests {
         PeerInfo { has_keys: keys, fingerprint: "".into(), safety_number: "".into(), changed_at: 0, pinned: false }
     }
 
+    fn pinned(keys: bool) -> PeerInfo {
+        PeerInfo { pinned: true, ..info(keys) }
+    }
+
     #[test]
     fn the_notices_in_the_renderers_order() {
         assert_eq!(notice(E2eeStatus::Unavailable, 5, false, None), None);
@@ -166,5 +183,16 @@ mod tests {
         assert_eq!(notice(E2eeStatus::Ready, 0, false, Some(&info(false))), Some(Notice::PeerHasNoKeys));
         assert_eq!(notice(E2eeStatus::Ready, 0, false, Some(&info(true))), None, "sealed: nothing");
         assert_eq!(notice(E2eeStatus::Ready, 0, false, None), None, "still looking the peer up");
+    }
+
+    /// A-11: a peer we hold a pin for whose keys are gone is not "unencrypted": every send is
+    /// refused, and the notice says so (over a key change, under a locked device).
+    #[test]
+    fn a_pinned_peer_without_keys_is_not_unencrypted() {
+        assert_eq!(notice(E2eeStatus::Ready, 0, false, Some(&pinned(false))), Some(Notice::PeerKeysMissing));
+        assert_eq!(notice(E2eeStatus::Ready, 5, false, Some(&pinned(false))), Some(Notice::PeerKeysMissing));
+        assert_eq!(notice(E2eeStatus::Locked, 0, false, Some(&pinned(false))), Some(Notice::Locked));
+        assert_eq!(notice(E2eeStatus::Ready, 0, false, Some(&pinned(true))), None, "pinned with keys: sealed");
+        assert_eq!(notice(E2eeStatus::Ready, 0, false, Some(&info(false))), Some(Notice::PeerHasNoKeys), "never pinned: not set up");
     }
 }
