@@ -213,17 +213,17 @@ impl ProfilePopup {
                 cx.update(|cx| actions::voice::fetch_stream_thumbnail(server, uid, cx, move |jpeg, _| drop(tx.send(jpeg))));
                 // Empty: the placeholder stays; the next tick tries again.
                 // Over the caps (audit 2, B-16): as an empty answer.
-                if let Ok(Some(image)) = rx.await.map(|jpeg| jpeg.and_then(|jpeg| decibell_model::network_picture::image(gpui::ImageFormat::Jpeg, jpeg))) {
-                    if this.update(cx, |this, cx| {
-                        if let Some(old) = this.thumbnail.replace(image) {
-                            decibell_common::evict_cached_image(&old, cx);
-                        }
-                        cx.notify();
-                    })
-                    .is_err()
-                    {
-                        return;
-                    }
+                if let Ok(Some(image)) = rx.await.map(|jpeg| jpeg.and_then(|jpeg| decibell_model::network_picture::image(gpui::ImageFormat::Jpeg, jpeg)))
+                    && this
+                        .update(cx, |this, cx| {
+                            if let Some(old) = this.thumbnail.replace(image) {
+                                decibell_common::evict_cached_image(&old, cx);
+                            }
+                            cx.notify();
+                        })
+                        .is_err()
+                {
+                    return;
                 }
                 cx.background_executor().timer(THUMBNAIL_INTERVAL).await;
             }

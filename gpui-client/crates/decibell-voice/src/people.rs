@@ -55,6 +55,12 @@ pub struct TileContext<'a> {
     pub width: f32,
 }
 
+impl Default for People {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl People {
     pub fn new() -> Self {
         Self {

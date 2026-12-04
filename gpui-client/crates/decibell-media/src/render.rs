@@ -797,9 +797,9 @@ mod tests {
         assert!(!shared.sync_pending());
         // Past the ramp, every sample is the one that would have played had nothing happened.
         let opened = closed;
-        for i in opened + 960..rig.out.len() {
+        for (i, &sample) in rig.out.iter().enumerate().skip(opened + 960) {
             let frame = f0 + (i - i0) as u64 + gap as u64;
-            assert_eq!(rig.out[i], index(frame), "output sample {i} is frame {frame} of the file");
+            assert_eq!(sample, index(frame), "output sample {i} is frame {frame} of the file");
         }
         // And the way there is the ramp: the index source moves by 1e-6 a sample by itself.
         let step = rig.out[..].windows(2).map(|pair| (pair[1] - pair[0]).abs()).fold(0.0, f32::max);

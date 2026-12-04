@@ -48,9 +48,9 @@ fn body() {
                 Rendered::Error { .. } => "error",
                 Rendered::Internal { .. } => "internal",
             };
-            assert_eq!(got, *want, "{:?}… (display {}): {:?}", &tex.chars().take(40).collect::<String>(), display, r);
+            assert_eq!(got, *want, "{:?}… (display {}): {:?}", tex.chars().take(40).collect::<String>(), display, r);
             // Debug build; release is ~20× faster.
-            assert!(secs < 2.0, "{:?}… took {:.3} s", &tex.chars().take(40).collect::<String>(), secs);
+            assert!(secs < 2.0, "{:?}… took {:.3} s", tex.chars().take(40).collect::<String>(), secs);
         }
     }
     // maxSize clamps a huge rule to 16em.

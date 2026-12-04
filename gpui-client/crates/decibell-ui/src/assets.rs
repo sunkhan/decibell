@@ -24,6 +24,7 @@ impl AssetSource for Assets {
     /// `icons/lucide/settings.svg`, or with an adjusted stroke:
     /// - `icons/lucide/settings.svg#stroke-width=1.5` (explicit width from [`crate::Icon::stroke_width`])
     /// - `icons/lucide/settings.svg#stroke-scale=0.75` (proportional theme scaling across viewBoxes)
+    ///
     /// GPUI caches the rasterised icon by this path and its size.
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
         let (file, stroke) = if let Some((file, width)) = path.split_once("#stroke-width=") {

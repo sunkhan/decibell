@@ -411,6 +411,9 @@ fn percent(db: f32) -> f32 {
 }
 
 /// A compact volume / percentage slider card (`0%–max%`).
+// Each argument is a part of the card its callers spell out at the call (the card's label, value,
+// range, default and handler): a struct for them would only move the list.
+#[allow(clippy::too_many_arguments)]
 fn percent_slider_card(
     id: &'static str,
     title: &'static str,

@@ -7,13 +7,16 @@ use image::{Rgba, RgbaImage};
 
 use super::*;
 
+/// An answer held back: what was asked, where the answer goes, and the request's cancellation.
+type HeldAnswer = (Source, futures::channel::oneshot::Sender<Result<Bytes, SharedString>>, CancellationToken);
+
 /// A fetcher from memory that records what was asked and can hold answers back.
 #[derive(Default)]
 struct Fake {
     files: RefCell<HashMap<Source, Bytes>>,
     asked: RefCell<Vec<Source>>,
     hold: RefCell<bool>,
-    held: RefCell<Vec<(Source, futures::channel::oneshot::Sender<Result<Bytes, SharedString>>, CancellationToken)>>,
+    held: RefCell<Vec<HeldAnswer>>,
 }
 
 struct FakeFetcher(Rc<Fake>);

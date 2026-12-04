@@ -224,7 +224,7 @@ impl Theme {
     pub fn selection_colors(&self) -> (Hsla, Option<Hsla>) {
         match self.style.selection {
             Some((bg, fg)) => (hsla(bg), fg.map(hsla)),
-            None => (gpui::rgb(0x0538_a4).into(), Some(gpui::rgb(0xffff_ff).into())),
+            None => (gpui::rgb(0x0538a4).into(), Some(gpui::rgb(0xffffff).into())),
         }
     }
 }

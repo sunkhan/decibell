@@ -658,7 +658,7 @@ async fn check_pending_faded(cx: TestCx) -> Result<()> {
         // Ten minutes after the last row, from another sender: a header of its own (name and time).
         let last = w.update(|_, cx| list.read(cx).row_ids().into_iter().filter(|id| *id > 0).max())?.context("no rows")?;
         let at = w.update(|_, cx| list.read(cx).row(last).and_then(|(m, _)| m.timestamp))?.context("the last row has no time")? + 600;
-        let bubble = decibell_model::chat::Message::optimistic(me.into(), uid, text.into(), at, "st-pending".into(), 0, 0);
+        let bubble = decibell_model::chat::Message::optimistic(me, uid, text.into(), at, "st-pending".into(), 0, 0);
         let settled = decibell_model::chat::Message { pending: false, ..bubble.clone() };
         let read = |what: &str| -> Result<[f32; 3]> {
             let shown = decibell_harness::probes::text_of("row-paint:st-pending").with_context(|| format!("the {what} row wasn't painted"))?;

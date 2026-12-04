@@ -107,7 +107,7 @@ impl Render for TitleTooltip {
         let content = if !self.text.contains('\n') && natural <= MAX_TEXT_WIDTH {
             label.nowrap().into_any_element()
         } else {
-            let width = natural.ceil().min(MAX_TEXT_WIDTH).max(1.);
+            let width = natural.ceil().clamp(1., MAX_TEXT_WIDTH);
             div().w(px(width)).child(label.pre_wrap()).into_any_element()
         };
         let theme = cx.theme();
