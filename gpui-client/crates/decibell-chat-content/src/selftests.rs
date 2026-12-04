@@ -678,7 +678,11 @@ async fn check_pending_faded(cx: TestCx) -> Result<()> {
         let slice = w.update(|_, cx| model(cx).chat.channels.read(cx).get(server, &channel).cloned())?.context("no slice for the fixture channel")?;
         let (me, uid) = w.update(|_, cx| {
             let auth = model(cx).auth.read(cx);
-            (auth.username.clone().unwrap_or_default(), auth.uid)
+            match auth.username.clone().filter(|n| !n.is_empty()) {
+                Some(name) => (name, auth.uid),
+                // The fixture signs nobody in: any sender draws the same.
+                None => ("perf2".into(), 7),
+            }
         })?;
         let text = "A pending message: every word of it drawn at half strength";
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
@@ -687,17 +691,23 @@ async fn check_pending_faded(cx: TestCx) -> Result<()> {
         w.update(|_, cx| slice.update(cx, |s, cx| s.push_bubble(std::sync::Arc::new(bubble), cx)))?;
         rest(&w, &list).await?;
         let scale = w.update(|window, _| window.scale_factor())?;
-        // The row (id 0 while pending): its content column, from the name's left to the list's right.
+        // The row (id 0 while pending): its content column, from the names' left (any header row's)
+        // to the list's right.
         let region = w.update(|_, cx| {
             let l = list.read(cx);
-            let top = l.row_screen_y(0)?;
-            let height = l.row_height(0)?;
-            let name = l.name_bounds(0, false)?;
+            let top = l.row_screen_y(0);
+            let height = l.row_height(0);
+            let left = l.visible_ids().into_iter().find_map(|id| l.name_bounds(id, false)).map(|b| f32::from(b.left()));
             let bounds = l.bounds();
-            let y0 = f32::from(bounds.top()) + top;
-            Some((f32::from(name.left()), y0, f32::from(bounds.right()) - 24., y0 + height, f32::from(bounds.left())))
+            match (top, height, left) {
+                (Some(top), Some(height), Some(left)) => {
+                    let y0 = f32::from(bounds.top()) + top;
+                    Ok((left, y0, f32::from(bounds.right()) - 24., y0 + height, f32::from(bounds.left())))
+                }
+                _ => Err(format!("rows {:?}, the pending one at {top:?} × {height:?}, names from {left:?}", l.row_ids())),
+            }
         })?
-        .context("the pending row isn't drawn")?;
+        .map_err(|e| anyhow::anyhow!("the pending row isn't drawn: {e}"))?;
         let device = |v: f32| (v * scale).round().max(0.) as u32;
         let column = (device(region.0), device(region.1 + 2.), device(region.2), device(region.3 - 2.));
         // The background: the list's own, at its right edge on that row (nothing drawn there).

@@ -111,6 +111,11 @@ pub fn selftests() -> Vec<SelfTest> {
             run: |cx| Box::pin(parent(cx, "category-sync", true)),
         },
         SelfTest {
+            name: "roles-manage-each-other",
+            about: "(stack) a role st-<pid>-peers made by alice with nickname, voice, kick, ban, timeout and role rights and its \"Members with this role can manage each other\" switch clicked on, given to dave and erin above Member: dave changes erin's nickname from the Members tab and server-mutes / unmutes her, while a kick, a timeout and a role change on her are refused by the community (audit 2, B-7)",
+            run: |cx| Box::pin(parent_peers(cx)),
+        },
+        SelfTest {
             name: "channel-permission-bits",
             about: "(stack, read only) Daily Gaming's Permissions tab lists exactly the overwrite bits of the channel's type: #general (general and text), Lounge (general and voice), the Staff category its channels follow (all of them) (audit 2, B-1)",
             run: |cx| Box::pin(parent(cx, "channel-permission-bits", false)),
@@ -591,6 +596,7 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "category-sync", about: "(in the app) category following", run: |cx| Box::pin(check_category(cx)) },
         SelfTest { name: "channel-settings-gone", about: "(in the app) the channel deleted under its open settings", run: |cx| Box::pin(check_channel_gone(cx)) },
         SelfTest { name: "channel-permission-bits", about: "(in the app) the Permissions tab's bits per channel type", run: |cx| Box::pin(check_permission_bits(cx)) },
+        SelfTest { name: "roles-peers", about: "(in the app) manage each other: alice sets it up, dave acts", run: |cx| Box::pin(check_peers(cx)) },
         SelfTest { name: "settings-throwaway", about: "(in the app) the throwaway account: join, or send", run: |cx| Box::pin(check_throwaway(cx)) },
         SelfTest { name: "settings-cleanup", about: "(in the app) delete what the settings tests created", run: |cx| Box::pin(check_cleanup(cx)) },
         SelfTest { name: "members-nickname-own", about: "(in the app) alice's own nickname", run: |cx| Box::pin(check_nickname_own(cx)) },
@@ -1351,6 +1357,170 @@ async fn check_channel_gone(cx: TestCx) -> Result<()> {
     // bob signs out (central forgets the device) before the peer is dropped.
     peer.mark(&cx, "out", Duration::from_secs(30)).await?;
     Ok(())
+}
+
+async fn parent_peers(cx: TestCx) -> Result<()> {
+    let Some(stack) = stack()? else {
+        skip_down(&cx);
+        return Ok(());
+    };
+    let state = TempDir::new("settings-peers-state")?;
+    let file = state.0.join("state.json");
+    let env = |phase: &str| vec![("DECIBELL_ST_PHASE", phase.to_string()), ("DECIBELL_ST_STATE", file.display().to_string())];
+    let result = async {
+        if let Child::NoDevLogin = run_child(&cx, "roles-peers", Some(stack.owner.as_str()), &stack, &env("setup")).await? {
+            return Ok(Child::NoDevLogin);
+        }
+        run_child(&cx, "roles-peers", Some("dave"), &stack, &env("act")).await
+    }
+    .await;
+    if !matches!(result, Ok(Child::NoDevLogin)) {
+        clean_up(&cx, &stack, None).await;
+    }
+    match result? {
+        Child::Passed => Ok(()),
+        Child::NoDevLogin => {
+            skip_no_login(&cx);
+            Ok(())
+        }
+    }
+}
+
+/// The next answer to a moderation or role request after `since` answers whose action is one of
+/// `actions` (the community's names: `voice_mod`, `kick`, `timeout`, a role change's `assign`):
+/// (action, success, message).
+async fn next_answer(cx: &TestCx, answers: &Answers, since: usize, actions: &[&str], what: &str) -> Result<(String, bool, String)> {
+    let started = Instant::now();
+    loop {
+        if let Some(found) = answers.seen.borrow().iter().skip(since).find_map(|e| match e {
+            CoreEvent::ModActionResponded(p) if actions.contains(&p.action.as_str()) => Some((p.action.clone(), p.success, p.message.clone())),
+            CoreEvent::RoleActionResponded(p) if actions.contains(&p.action.as_str()) => Some((p.action.clone(), p.success, p.message.clone())),
+            _ => None,
+        }) {
+            return Ok(found);
+        }
+        ensure!(started.elapsed() < Duration::from_secs(10), "no answer to {what}");
+        cx.sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// B-7, "Members with this role can manage each other" (permissions v3: nicknames and voice
+/// moderation only, never kick / ban / timeout / roles). `setup` (alice): the role, its switch
+/// clicked on in the Roles tab, given to dave and erin above Member. `act` (dave): erin as his peer.
+async fn check_peers(cx: TestCx) -> Result<()> {
+    use decibell_model::stores::permissions::perm;
+    signed_in(&cx).await?;
+    let state = PathBuf::from(std::env::var("DECIBELL_ST_STATE").context("DECIBELL_ST_STATE")?);
+    let name = format!("{}-peers", tag());
+    let role_named = |cx: &App| model(cx).community(daily_gaming(), cx).and_then(|c| c.roles.read(cx).list().iter().find(|r| r.name == name.as_str()).cloned());
+    match std::env::var("DECIBELL_ST_PHASE").unwrap_or_default().as_str() {
+        "setup" => {
+            let (_, tab) = open_settings(&cx, TabId::Roles).await?;
+            let Tab::Roles(roles) = tab else { bail!("not the Roles tab") };
+            let bits = perm::MANAGE_NICKNAMES | perm::KICK_MEMBERS | perm::BAN_MEMBERS | perm::MODERATE_MEMBERS | perm::MUTE_MEMBERS | perm::DEAFEN_MEMBERS | perm::MOVE_MEMBERS | perm::MANAGE_ROLES;
+            cx.update(|w, cx| roles.update(cx, |t, cx| t.start_create(w, cx)))?;
+            let n = name.clone();
+            cx.update(|_, cx| {
+                roles.update(cx, |t, cx| {
+                    t.set_name_field(&n, cx);
+                    t.change(cx, |f| {
+                        f.name = n.clone();
+                        f.permissions |= bits;
+                    })
+                })
+            })?;
+            // The switch, by a click on its row.
+            decibell_harness::probes::forget("roles-manage-each-other");
+            cx.settle().await?;
+            let at = wait_for(&cx, Duration::from_secs(5), "the manage-each-other switch", |_| decibell_harness::probes::bounds("roles-manage-each-other").is_some()).await;
+            at?;
+            let bounds = decibell_harness::probes::bounds("roles-manage-each-other").context("no switch")?;
+            cx.click(bounds.center())?;
+            cx.settle().await?;
+            ensure!(cx.update(|_, cx| roles.read(cx).fields(cx).manage_each_other)?, "the click didn't turn the switch on");
+            cx.update(|_, cx| roles.update(cx, |t, cx| t.save(cx)))?;
+            wait_for(&cx, Duration::from_secs(10), "the role's echo", |cx| role_named(cx).is_some_and(|r| r.manage_each_other && r.permissions & bits == bits)).await?;
+            let role = cx.update(|_, cx| role_named(cx))?.context("the role vanished")?;
+            // Above Member, so it is dave's and erin's highest.
+            let member = cx
+                .update(|_, cx| model(cx).community(daily_gaming(), cx).and_then(|c| c.roles.read(cx).list().iter().find(|r| r.name == "Member").cloned()))?
+                .context("no Member role")?;
+            if role.position <= member.position {
+                let target = member.position;
+                cx.update(|_, cx| roles.update(cx, |t, cx| t.move_to(&role, target, cx)))?;
+                wait_for(&cx, Duration::from_secs(10), "the role above Member", |cx| {
+                    let list = model(cx).community(daily_gaming(), cx).map(|c| c.roles.read(cx).list().to_vec()).unwrap_or_default();
+                    let pos = |n: &str| list.iter().find(|r| r.name == n).map_or(0, |r| r.position);
+                    pos(&name) > pos("Member")
+                })
+                .await?;
+            }
+            for user in ["dave", "erin"] {
+                let m = find_member(&cx, user).await?;
+                let mut ids: Vec<i64> = m.role_ids.iter().copied().filter(|id| *id != role.id).collect();
+                ids.push(role.id);
+                send(&cx, Request::SetMemberRoles { server: daily_gaming(), username: user.into(), uid: m.uid, role_ids: ids }).await?;
+            }
+            for user in ["dave", "erin"] {
+                let (u, r) = (user.to_string(), role.id);
+                wait_for(&cx, Duration::from_secs(10), &format!("{user} holding the role"), move |cx| {
+                    let search = model(cx).community(daily_gaming(), cx).and_then(|c| c.roster.read(cx).members().values().find(|m| m.username == u.as_str()).map(|m| m.role_ids.contains(&r)));
+                    search.unwrap_or(false)
+                })
+                .await
+                .or_else(|_| anyhow::Ok(Duration::ZERO))?;
+            }
+            std::fs::write(&state, serde_json::json!({ "role": role.id }).to_string())?;
+            cx.log(format_args!("{name} (id {}) made with the switch clicked on, above Member, given to dave and erin", role.id));
+            Ok(())
+        }
+        "act" => {
+            let role: i64 = serde_json::from_slice::<serde_json::Value>(&std::fs::read(&state)?)?["role"].as_i64().context("no role in the state")?;
+            wait_for(&cx, Duration::from_secs(15), "the peers role", |cx| role_named(cx).is_some_and(|r| r.id == role)).await?;
+            let (_, tab) = open_settings(&cx, TabId::Members).await?;
+            let Tab::Members(members) = tab else { bail!("not the Members tab") };
+            let erin = search_in_tab(&cx, &members, "erin").await?;
+            ensure!(erin.role_ids.contains(&role), "erin doesn't hold the role");
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+            let acts = cx.update(|_, cx| crate::server::members::Gates::read(daily_gaming(), cx).acts(&erin, now))?;
+            cx.log(format_args!("dave's row actions on erin: nickname {}, kick {}, ban {}, timeout {}, roles {}", acts.nick, acts.kick, acts.ban, acts.timeout, acts.roles));
+            ensure!(acts.nick, "no nickname action on a peer");
+            ensure!(!acts.kick && !acts.ban && !acts.timeout, "kick / ban / timeout offered on a peer");
+            // Nicknames: allowed, from the tab, typed.
+            let original = erin.nickname.to_string();
+            let nick = format!("peer {}", tag());
+            set_nickname_in_tab(&cx, &members, &erin, &nick).await?;
+            set_nickname_in_tab(&cx, &members, &erin, &original).await?;
+            cx.log(format_args!("erin's nickname set to {nick:?} by her peer and put back"));
+            let answers = Answers::record(&cx)?;
+            // Voice moderation: allowed.
+            for action in ["server_mute", "server_unmute"] {
+                let since = answers.seen.borrow().len();
+                let uid = erin.uid;
+                cx.update(move |_, cx| decibell_model::actions::voice::voice_mod(daily_gaming(), uid, action, None, cx))?;
+                let (what, ok, message) = next_answer(&cx, &answers, since, &["voice_mod"], action).await?;
+                ensure!(ok, "{action} on a peer refused ({what}: {message})");
+                cx.log(format_args!("{action} on erin: done"));
+            }
+            // Kick, timeout and roles: refused by the community, whatever dave's role allows.
+            let asks: [(&str, &[&str], Request); 3] = [
+                ("kick", &["kick"], Request::KickMember { server: daily_gaming(), username: "erin".into(), uid: erin.uid, reason: "peer test".into() }),
+                ("timeout", &["timeout"], Request::TimeoutMember { server: daily_gaming(), username: "erin".into(), uid: erin.uid, until: now + 60, reason: "peer test".into() }),
+                ("roles", &["assign", "roles"], Request::SetMemberRoles { server: daily_gaming(), username: "erin".into(), uid: erin.uid, role_ids: erin.role_ids.iter().copied().filter(|id| *id != role).collect() }),
+            ];
+            for (what, actions, request) in asks {
+                let since = answers.seen.borrow().len();
+                send(&cx, request).await?;
+                let (action, ok, message) = next_answer(&cx, &answers, since, actions, what).await?;
+                ensure!(!ok, "a {what} on a peer went through ({action})");
+                cx.log(format_args!("{what} on erin: refused ({action}: {message})"));
+            }
+            let still = find_member(&cx, "erin").await?;
+            ensure!(still.role_ids.contains(&role) && still.timed_out_until <= now, "erin was changed: roles {:?}, timed out until {}", still.role_ids, still.timed_out_until);
+            Ok(())
+        }
+        other => bail!("unknown phase {other:?}"),
+    }
 }
 
 /// B-1: a channel's Permissions tab lists only the overwrite bits of its type (`groups_for`), a

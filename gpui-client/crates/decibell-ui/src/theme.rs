@@ -162,6 +162,16 @@ impl Theme {
         cx.set_global(Theme::new(id, DEFAULT_TEXT_SIZE_PX, DEFAULT_ROW_SCALE));
     }
 
+    /// The message text size in px (Settings → Appearance).
+    pub fn text_size(&self) -> f32 {
+        self.text_size
+    }
+
+    /// The list density multiplier (Settings → Appearance).
+    pub fn row_scale(&self) -> f32 {
+        self.row_scale
+    }
+
     /// Switches theme and repaints every window.
     pub fn set(cx: &mut App, id: ThemeId) {
         let (text_size, row_scale) = (cx.theme().text_size, cx.theme().row_scale);

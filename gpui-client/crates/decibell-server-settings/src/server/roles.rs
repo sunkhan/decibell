@@ -1348,7 +1348,9 @@ impl RolesTab {
                             }
                         },
                         cx,
-                    )),
+                    )
+                    .relative()
+                    .children(decibell_harness::probes::probe("roles-manage-each-other"))),
                 ),
             );
         }

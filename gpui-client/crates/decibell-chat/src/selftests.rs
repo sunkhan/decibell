@@ -30,6 +30,12 @@ pub fn selftests() -> Vec<SelfTest> {
         SelfTest { name: "chat-rows", about: "every row's top and height on both fixture channels (written to $DECIBELL_CHAT_ROWS_DIR for the Electron comparison)", run: |cx| Box::pin(rows(cx)) },
         SelfTest { name: "chat-idle", about: "a channel open and at rest draws no frame for 10 s", run: |cx| Box::pin(idle(cx)) },
         SelfTest {
+            name: "chat-geometry",
+            about: "the list's geometry in all four themes: at each text size (11–17 px) and at scale factors 1, 1.25, 1.5 and 2 (X11 children with GPUI_X11_SCALE_FACTOR), a live message moves the row being read 0 px and a new last row ends flush with the viewport to the device pixel (B-9); every row's top and height on both fixture channels equal the stored expectation at the default text size, scales 1 and 2 (B-8; DECIBELL_BLESS_ROWS=1 writes it)",
+            run: |cx| Box::pin(geometry(cx)),
+        },
+        SelfTest { name: "chat-geometry-child", about: "(chat-geometry's child, at the scale its environment sets)", run: |cx| Box::pin(geometry_child(cx)) },
+        SelfTest {
             name: "regional",
             about: "dates, times and counts follow the system's regional settings: the app as children under LC_TIME=de_DE / C, LC_ALL=en_US and the owner's mix, a header time, a day divider and the member count read back",
             run: |cx| Box::pin(regional(cx)),
@@ -774,6 +780,235 @@ async fn rows_in(cx: &TestCx) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// ── Geometry across themes, text sizes and scales (audit 2, B-8 and B-9) ──────────────────────
+
+/// Where the stored row geometry lives (read at run time from the source tree, written by a
+/// blessing run).
+fn geometry_file() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/row-geometry.json")
+}
+
+/// The scale factors the children run at: GPUI's X11 backend takes `GPUI_X11_SCALE_FACTOR`.
+const GEOMETRY_SCALES: [&str; 4] = ["1", "1.25", "1.5", "2"];
+
+async fn geometry(cx: TestCx) -> Result<()> {
+    if !cfg!(target_os = "linux") {
+        cx.log("SKIP: the scale factor is set through GPUI's X11 backend (Linux)");
+        return Ok(());
+    }
+    if std::env::var_os("DISPLAY").is_none_or(|d| d.is_empty()) {
+        cx.log("SKIP: no X display (an X server or XWayland sets the scale factor the children run at)");
+        return Ok(());
+    }
+    let exe = std::env::current_exe()?;
+    for scale in GEOMETRY_SCALES {
+        let profile = std::env::temp_dir().join(format!("decibell-geometry-{}-{scale}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&profile);
+        std::fs::create_dir_all(&profile)?;
+        let mut command = std::process::Command::new(&exe);
+        command
+            .args(["--selftest", "chat-geometry-child"])
+            .env("WAYLAND_DISPLAY", "")
+            .env("GPUI_X11_SCALE_FACTOR", scale)
+            .env("DECIBELL_USER_DATA_DIR", &profile)
+            .env_remove("DECIBELL_PERF");
+        let started = Instant::now();
+        let output = cx.app().background_executor().spawn(async move { command.output() }).await.context("starting the app")?;
+        let _ = std::fs::remove_dir_all(&profile);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines().filter(|l| !l.starts_with("selftest:")) {
+            cx.log(format_args!("│ {line}"));
+        }
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            for line in stderr.lines().rev().take(12).collect::<Vec<_>>().into_iter().rev() {
+                cx.log(format_args!("│ stderr: {line}"));
+            }
+            anyhow::bail!("scale {scale}: the child failed ({}, after {:.1} s)", output.status, started.elapsed().as_secs_f64());
+        }
+        cx.log(format_args!("scale {scale}: passed in {:.1} s", started.elapsed().as_secs_f64()));
+    }
+    Ok(())
+}
+
+/// A row's kind, for the stored expectations and the report: what decides its height.
+fn row_kind(message: &decibell_model::chat::Message, grouped: bool) -> String {
+    let mut kind = vec![if grouped { "grouped" } else { "header" }];
+    if message.reply.is_some() {
+        kind.push("reply");
+    }
+    let content: &str = &message.content;
+    if content.contains("```") {
+        kind.push("code");
+    }
+    if content.contains("$$") || content.contains("\\(") {
+        kind.push("math");
+    }
+    if content.contains('\n') {
+        kind.push("multiline");
+    }
+    if !message.attachments.is_empty() {
+        kind.push("attachments");
+    }
+    if content.is_empty() {
+        kind.push("empty");
+    }
+    kind.join("+")
+}
+
+async fn geometry_child(cx: TestCx) -> Result<()> {
+    let want: f32 = std::env::var("GPUI_X11_SCALE_FACTOR").ok().and_then(|s| s.parse().ok()).unwrap_or(1.);
+    let bless = std::env::var_os("DECIBELL_BLESS_ROWS").is_some();
+    let stored: serde_json::Value = match std::fs::read(geometry_file()) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(_) if bless => serde_json::json!({}),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", geometry_file().display())),
+    };
+    let original = cx.update(|_, cx| (cx.theme().id, cx.theme().text_size(), cx.theme().row_scale()))?;
+    let result = geometry_in(&cx, want, bless, stored).await;
+    cx.update(|_, cx| {
+        decibell_ui::Theme::set(cx, original.0);
+        decibell_ui::Theme::set_scale(cx, original.1, original.2);
+    })?;
+    let blessed = result?;
+    if let Some(blessed) = blessed {
+        let path = geometry_file();
+        // Children of other scales add theirs: merge into what is there.
+        let mut all: serde_json::Value = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_else(|| serde_json::json!({}));
+        for (key, value) in blessed.as_object().into_iter().flatten() {
+            all[key] = value.clone();
+        }
+        std::fs::create_dir_all(path.parent().context("a directory")?)?;
+        std::fs::write(&path, serde_json::to_vec_pretty(&all)?)?;
+        cx.log(format_args!("wrote {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Runs both checks at the window's scale; returns what a blessing run measured.
+async fn geometry_in(cx: &TestCx, want: f32, bless: bool, stored: serde_json::Value) -> Result<Option<serde_json::Value>> {
+    use decibell_theme::ThemeId;
+    use decibell_ui::Theme;
+    let sizes: Vec<f32> = (0..=12).map(|i| 11. + 0.5 * i as f32).collect();
+    let default_size = decibell_theme::DEFAULT_TEXT_SIZE_PX;
+    let row_scale = cx.update(|_, cx| cx.theme().row_scale())?;
+    let mut failures: Vec<String> = Vec::new();
+    let mut blessed = serde_json::json!({});
+    let mut checked_rows = 0usize;
+
+    // B-8: every row's top and height, fresh lists (no live message), default text size.
+    let integer = want.fract() == 0.;
+    if integer {
+        for (fixture, which) in [("chat-fixture", Which::General), ("chat-features", Which::Features)] {
+            let h = Harness::open_pages(cx.app(), which, 3)?;
+            let run = async {
+                let scale = h.cx.update(|window, _| window.scale_factor())?;
+                ensure!(scale == want, "the window's scale factor is {scale}, GPUI_X11_SCALE_FACTOR asked for {want}");
+                for theme in ThemeId::ALL {
+                    h.cx.update(|_, cx| {
+                        Theme::set(cx, theme);
+                        Theme::set_scale(cx, default_size, row_scale);
+                    })?;
+                    h.rest().await?;
+                    let rows = h.with(|list, cx| {
+                        let tops = list.row_tops(cx);
+                        tops.into_iter()
+                            .map(|(id, top, height)| {
+                                let kind = list.row(id).map(|(m, f)| row_kind(&m, f.grouped)).unwrap_or_default();
+                                (id, top, height, kind)
+                            })
+                            .collect::<Vec<_>>()
+                    })?;
+                    let key = format!("{fixture}/{}/scale-{want}", theme.as_str());
+                    if bless {
+                        blessed[&key] = serde_json::json!(rows.iter().map(|(id, top, height, kind)| serde_json::json!({ "id": id, "top": top, "height": height, "kind": kind })).collect::<Vec<_>>());
+                        continue;
+                    }
+                    let Some(expected) = stored[&key].as_array() else {
+                        failures.push(format!("{key}: no stored expectation (bless with DECIBELL_BLESS_ROWS=1)"));
+                        continue;
+                    };
+                    if expected.len() != rows.len() {
+                        failures.push(format!("{key}: {} rows, {} expected", rows.len(), expected.len()));
+                    }
+                    for ((id, top, height, kind), e) in rows.iter().zip(expected) {
+                        let (eid, etop, eheight) = (e["id"].as_i64().unwrap_or(-1), e["top"].as_f64().unwrap_or(f64::NAN), e["height"].as_f64().unwrap_or(f64::NAN));
+                        if *id != eid || *top != etop || *height as f64 != eheight {
+                            failures.push(format!("{key}: row {id} ({kind}) top {top} height {height}, expected row {eid} top {etop} height {eheight}"));
+                        }
+                        checked_rows += 1;
+                    }
+                }
+                anyhow::Ok(())
+            }
+            .await;
+            h.close();
+            run?;
+        }
+    }
+
+    // B-9: the 0 px rule and the flush bottom, every theme and text size.
+    let mut combos = 0usize;
+    let h = Harness::open_pages(cx.app(), Which::General, 3)?;
+    let run = async {
+        let scale = h.cx.update(|window, _| window.scale_factor())?;
+        ensure!(scale == want, "the window's scale factor is {scale}, GPUI_X11_SCALE_FACTOR asked for {want}");
+        let mut next = 40_000i64;
+        for theme in ThemeId::ALL {
+            for size in &sizes {
+                h.cx.update(|_, cx| {
+                    Theme::set(cx, theme);
+                    Theme::set_scale(cx, *size, row_scale);
+                })?;
+                h.rest().await?;
+                let name = format!("{} {size} px at {want}", theme.as_str());
+                // A live message 800 px below the row being read moves it 0 px.
+                h.read_above_bottom(800.)?;
+                h.rest().await?;
+                let (reading, before) = h.reading()?;
+                next += 1;
+                h.live(next, "geometry: a live message below the row being read")?;
+                h.rest().await?;
+                let after = h.y_of(reading)?;
+                if after != before {
+                    failures.push(format!("{name}: a live message moved row {reading} by {} px", after - before));
+                }
+                // At the bottom, a new last row (two lines) ends on the viewport's last device pixel.
+                h.with(|list, cx| list.jump_to_present(cx))?;
+                h.rest().await?;
+                next += 1;
+                let id = next;
+                h.live(id, "geometry: a live message at the bottom\nwith a second line")?;
+                h.rest().await?;
+                let (at_bottom, top, height, view) = h.with(|list, _| (list.at_bottom(), list.row_screen_y(id), list.row_height(id), f32::from(list.bounds().size.height)))?;
+                match (top, height) {
+                    (Some(top), Some(height)) => {
+                        let gap = (top + height - view) * scale;
+                        if !at_bottom || gap.abs() > 0.5 {
+                            failures.push(format!("{name}: the new last row ends {gap:+.3} device px from the viewport's bottom (at bottom: {at_bottom})"));
+                        }
+                    }
+                    _ => failures.push(format!("{name}: the new last row isn't drawn")),
+                }
+                combos += 1;
+            }
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    h.close();
+    run?;
+    cx.log(format_args!(
+        "scale {want}: 0 px rule and flush bottom in {combos} theme × text-size cases{}",
+        if integer { format!("; {checked_rows} row geometries against the stored ones") } else { String::new() }
+    ));
+    for failure in failures.iter().take(40) {
+        cx.log(format_args!("  {failure}"));
+    }
+    ensure!(failures.is_empty(), "{} geometry failures at scale {want}", failures.len());
+    Ok(bless.then_some(blessed))
 }
 
 // ── Regional formats ─────────────────────────────────────────────────────────────────────────
