@@ -2108,9 +2108,9 @@ pub fn bytes_to_data_url(bytes: &[u8]) -> String {
     if bytes.is_empty() {
         return String::new();
     }
-    let mime = if bytes.len() >= 4 && &bytes[..4] == [0x89, 0x50, 0x4E, 0x47] {
+    let mime = if bytes.len() >= 4 && bytes[..4] == [0x89, 0x50, 0x4E, 0x47] {
         "image/png"
-    } else if bytes.len() >= 3 && &bytes[..3] == [0xFF, 0xD8, 0xFF] {
+    } else if bytes.len() >= 3 && bytes[..3] == [0xFF, 0xD8, 0xFF] {
         "image/jpeg"
     } else {
         "image/jpeg"

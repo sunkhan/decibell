@@ -108,9 +108,9 @@ pub async fn list_audio_devices() -> Result<AudioDeviceList, CoreError> {
             // pactl enumeration spawns two blocking child processes; run it on the
             // blocking pool so it never stalls a tokio worker (hit at login and on
             // every Settings → Audio open).
-            return crate::rt::spawn_blocking(list_audio_devices_pactl)
+            crate::rt::spawn_blocking(list_audio_devices_pactl)
                 .await
-                .map_err(|e| CoreError::other(format!("device enumeration failed: {}", e)));
+                .map_err(|e| CoreError::other(format!("device enumeration failed: {}", e)))
         }
 
         #[cfg(not(target_os = "linux"))]

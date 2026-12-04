@@ -11,7 +11,6 @@ use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::time::Instant;
 
-use std::os::fd::FromRawFd;
 use super::capture::{
     CaptureConfig, CaptureEnd, CaptureEndSlot, CaptureOutput, CaptureSource, CaptureSourceType,
     CaptureStopper, DmaBufFrame, RawFrame, RawFramePool,
@@ -691,7 +690,7 @@ fn pick_modifier(alternatives: &[u64], default: u64) -> u64 {
     if alternatives.is_empty() {
         return default;
     }
-    if alternatives.iter().any(|&m| m == MOD_INVALID) {
+    if alternatives.contains(&MOD_INVALID) {
         return MOD_INVALID;
     }
     if let Some(&m) = alternatives.iter().find(|&&m| m != MOD_LINEAR) {

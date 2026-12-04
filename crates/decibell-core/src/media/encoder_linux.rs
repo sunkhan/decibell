@@ -177,7 +177,7 @@ fn build_hevc_hvcc(annexb_extradata: &[u8]) -> Option<Vec<u8>> {
     hvcc.push(0xF8);                              // reserved(5)=11111, bit_depth_chroma_minus8=0
     hvcc.extend_from_slice(&[0x00, 0x00]);        // avgFrameRate=0
     // constantFrameRate(2)=0 | numTemporalLayers(3) | temporalIdNested(1) | lengthSizeMinusOne(2)=3
-    let num_temporal_layers = (max_sub_layers_minus1 as u8 + 1) & 0x07;
+    let num_temporal_layers = (max_sub_layers_minus1 + 1) & 0x07;
     hvcc.push(((num_temporal_layers) << 3) | (temporal_id_nesting << 2) | 0x03);
     hvcc.push(0x03);                              // numOfArrays = 3 (VPS, SPS, PPS)
 
@@ -378,7 +378,7 @@ impl YuvScaler {
             // otherwise, and the stream is flagged BT.709 limited range (as
             // NVENC's own conversion produces). Full-range RGB in, BT.709
             // studio range out; swscale passes this on to its slice threads.
-            let bt709 = sws_getCoefficients(SWS_CS_ITU709 as i32);
+            let bt709 = sws_getCoefficients(SWS_CS_ITU709);
             sws_setColorspaceDetails(ctx, bt709, 1, bt709, 0, 0, 1 << 16, 1 << 16);
             let src_frame = ffmpeg_next::frame::Video::new(src_fmt, src_w, src_h);
             Ok(Self { ctx, src_frame, src_w, src_h, src_fmt })

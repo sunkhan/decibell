@@ -96,7 +96,7 @@ unsafe impl Send for SoftwareEncoder {}
 
 impl SoftwareEncoder {
     pub fn open(width: u32, height: u32, fps: u32, bitrate_kbps: u32, gop: u32, detail: bool) -> Result<Self, String> {
-        if width < 64 || height < 64 || width % 2 != 0 || height % 2 != 0 {
+        if width < 64 || height < 64 || !width.is_multiple_of(2) || !height.is_multiple_of(2) {
             return Err(format!("software encode needs an even size of at least 64x64, got {width}x{height}"));
         }
         let context = software_context(width, height, fps, bitrate_kbps, gop, detail)?;

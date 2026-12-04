@@ -195,7 +195,7 @@ impl SealState {
         }
         let ctr = self.tx_ctr.fetch_add(1, Ordering::Relaxed);
         if ctr >= TX_COUNTER_LIMIT {
-            return Err(io::Error::new(io::ErrorKind::Other, "sealed counter exhausted"));
+            return Err(io::Error::other("sealed counter exhausted"));
         }
         out[0] = OUTER_TYPE_SEALED;
         out[1..9].copy_from_slice(&ctr.to_le_bytes());
@@ -206,7 +206,7 @@ impl SealState {
         let tag = self
             .tx
             .encrypt_in_place_detached(&Self::nonce(&self.tx_salt, ctr), &aad, &mut out[OUTER_HEADER..body_end])
-            .map_err(|_| io::Error::new(io::ErrorKind::Other, "seal failed"))?;
+            .map_err(|_| io::Error::other("seal failed"))?;
         out[body_end..body_end + TAG_LEN].copy_from_slice(tag.as_slice());
         Ok(body_end + TAG_LEN)
     }

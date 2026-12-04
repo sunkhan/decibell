@@ -141,9 +141,9 @@ fn document(w: usize, h: usize) -> Vec<u8> {
         let small = line % 7 == 6;
         let scale = if small { 1 } else { 2 };
         // Paragraphs end short.
-        let end = if hash(line, 77) % 4 == 0 { w / 2 } else { w.saturating_sub(24) };
+        let end = if hash(line, 77).is_multiple_of(4) { w / 2 } else { w.saturating_sub(24) };
         words(&mut page, w * 4, w, h, 24, end, y, scale, line, &|word| {
-            if hash(line, word) % 19 == 0 {
+            if hash(line, word).is_multiple_of(19) {
                 [0xC0, 0x30, 0x10]
             } else {
                 [0x20, 0x20, 0x20]
@@ -175,7 +175,7 @@ impl Content {
                     let length = 240 + (hash(line, 2) as usize % (pw.saturating_sub(400)).max(1));
                     let comment = line % 8 == 7;
                     // A blank line now and then, as code has.
-                    if hash(line, 3) % 9 != 0 {
+                    if !hash(line, 3).is_multiple_of(9) {
                         words(&mut page, pw * 4, pw, ph, 76 + indent, (76 + indent + length).min(pw - 8), y, 2, line, &|word| {
                             if comment {
                                 SYNTAX[4]
@@ -283,7 +283,7 @@ impl Content {
                 for i in 0..typed {
                     glyph(out, stride, w, h, 108 + i * 12, h - 106, 2, (hash(7, i as u32) >> 8) as usize, [0x20, 0x20, 0x20]);
                 }
-                if (ms / 500) % 2 == 0 {
+                if (ms / 500).is_multiple_of(2) {
                     rect(out, stride, w, h, 108 + typed * 12, h - 110, 2, 22, [0x20, 0x20, 0x20]);
                 }
                 // The pointer: a small arrow drifting over the page.

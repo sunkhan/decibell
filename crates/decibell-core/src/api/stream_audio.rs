@@ -53,7 +53,7 @@ pub async fn list_stream_audio_apps(args: ListStreamAudioAppsArgs) -> Result<Str
                 .await
                 .map_err(|e| CoreError::other(format!("app enumeration failed: {}", e)))?
                 .map_err(CoreError::other)?;
-            return Ok(StreamAudioAppList {
+            Ok(StreamAudioAppList {
                 supported: true,
                 apps: apps
                     .into_iter()
@@ -65,7 +65,7 @@ pub async fn list_stream_audio_apps(args: ListStreamAudioAppsArgs) -> Result<Str
                         owns_window_source: false,
                     })
                     .collect(),
-            });
+            })
         }
         #[cfg(target_os = "windows")]
         {

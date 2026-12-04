@@ -145,7 +145,7 @@ pub async fn join_voice_channel(args: JoinVoiceChannelArgs) -> Result<(), CoreEr
         // hot-swapping; unset, `build_*_stream` tries the OS default, and
         // `get_default_device` falls back to the first device there is.
         let settings = config::load()
-            .map_err(|e| CoreError::other(e))?
+            .map_err(CoreError::other)?
             .settings;
         // Plan C: ship encode + decode caps with the join request so the
         // server can drive watch-button gating and the LCD picker. Both

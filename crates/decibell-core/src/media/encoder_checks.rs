@@ -116,8 +116,8 @@ impl Screen {
             while x + advance < text_w.saturating_sub(16) {
                 let r = hash(line, col);
                 // Word gaps, and a short last word on some lines.
-                if r % 7 != 0 && !(col > 40 && hash(line, 9999) % 3 == 0 && col as usize * advance > text_w / 2) {
-                    let ink = if r % 23 == 0 { [0xC0, 0x30, 0x10] } else { [0x18, 0x18, 0x18] };
+                if !r.is_multiple_of(7) && !(col > 40 && hash(line, 9999).is_multiple_of(3) && col as usize * advance > text_w / 2) {
+                    let ink = if r.is_multiple_of(23) { [0xC0, 0x30, 0x10] } else { [0x18, 0x18, 0x18] };
                     glyph(&mut page, page_stride, text_w, page_h, x, y, scale, (r >> 8) as usize, ink);
                 }
                 x += advance;
@@ -502,7 +502,7 @@ where
     }
     // Fail on a damaged stream instead of concealing it.
     unsafe {
-        (*context.as_mut_ptr()).err_recognition |= ff::sys::AV_EF_EXPLODE as i32;
+        (*context.as_mut_ptr()).err_recognition |= ff::sys::AV_EF_EXPLODE;
     }
     let mut decoder = context.decoder().video().map_err(|e| DecodeError::Failed(format!("open {name}: {e}")))?;
     let mut count = 0usize;

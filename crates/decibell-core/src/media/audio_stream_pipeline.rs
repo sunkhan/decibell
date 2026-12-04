@@ -180,7 +180,7 @@ pub fn run_audio_stream_pipeline(
                     sequence = sequence.wrapping_add(1);
                     frame_count += 1;
 
-                    if frame_count == 1 || frame_count % 500 == 0 {
+                    if frame_count == 1 || frame_count.is_multiple_of(500) {
                         log::debug!(
                             "[stream-audio] Encoded frame {}, {} Opus bytes, seq={}",
                             frame_count, len, sequence

@@ -76,7 +76,7 @@ impl PeerRecord {
             return true;
         }
         let b64 = base64::engine::general_purpose::STANDARD.encode(sign_pub);
-        self.previous.iter().any(|p| *p == b64)
+        self.previous.contains(&b64)
     }
 
     /// A key change: `sign_pub` becomes the pin and the old identity moves

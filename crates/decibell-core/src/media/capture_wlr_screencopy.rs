@@ -23,7 +23,7 @@
 //! linux-native-ffmpeg-encoder-design.md).
 #![cfg(target_os = "linux")]
 
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
