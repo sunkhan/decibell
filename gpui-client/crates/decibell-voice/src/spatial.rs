@@ -130,6 +130,28 @@ impl SpatialStage {
             .store(&voice.participants, cx)
             .event(&voice.speaking, cx, |_, _: &decibell_model::live::voice::speaking::SpeakingChanged| true)
             .people(cx, |_, _| true);
+        // The nodes carry server nicknames, as the tiles do (audit2-themes T-3): a nickname that
+        // arrives or changes for someone in the channel redraws the stage, nothing else the
+        // roster does.
+        if let Some((server, _)) = voice.session.read(cx).connected()
+            && let Some(community) = model.community(server, cx)
+        {
+            let mut shown: Vec<(Uid, Option<SharedString>)> = Vec::new();
+            watch.store_if(&community.roster, cx, move |_, roster, cx| {
+                let now: Vec<(Uid, Option<SharedString>)> = Model::global(cx)
+                    .live
+                    .voice
+                    .participants
+                    .read(cx)
+                    .list()
+                    .iter()
+                    .map(|p| (p.uid, roster.nickname(p.uid).cloned()))
+                    .collect();
+                let changed = now != shown;
+                shown = now;
+                changed
+            });
+        }
         // The stage closing during a drag (Esc, the popover's toggle) keeps where the node was put.
         cx.on_release(|this: &mut Self, cx| {
             if let Some(drag) = this.press.take()
@@ -203,6 +225,9 @@ impl SpatialStage {
             let name = decibell_common::user_name(peer, &SharedString::default(), cx);
             vec![(peer, name)]
         } else {
+            // In a community channel each person is named as everywhere in it: their server
+            // nickname, else their name (`useDisplayName`).
+            let server = session.connected().map(|(server, _)| server);
             model
                 .live
                 .voice
@@ -211,7 +236,10 @@ impl SpatialStage {
                 .list()
                 .iter()
                 .filter(|p| p.uid > 0 && p.uid != me)
-                .map(|p| (p.uid, decibell_common::user_name(p.uid, &p.name, cx)))
+                .map(|p| {
+                    let name = decibell_common::user_name(p.uid, &p.name, cx);
+                    (p.uid, decibell_common::display_name(server, p.uid, &name, cx))
+                })
                 .collect()
         };
         raw.sort_by_key(|(uid, _)| *uid);
@@ -423,6 +451,10 @@ impl Render for SpatialStage {
             }];
             let focused_ring: Vec<gpui::BoxShadow> = ring.iter().chain(focus_ring.iter()).cloned().collect();
             let name = peer.name.clone();
+            // The name as drawn (a nickname reaching the stage: `tests/theme_screens.rs`).
+            if decibell_shell::probes::enabled() {
+                decibell_shell::probes::text(format!("spatial-node-name:{uid}"), &name);
+            }
             let drawn_at = peer.pos;
             let focus = self.focus.get(&uid).cloned();
 
