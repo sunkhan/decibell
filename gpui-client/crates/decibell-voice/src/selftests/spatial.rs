@@ -137,7 +137,14 @@ async fn balance(cx: &TestCx, sink: &str) -> Result<f32> {
         at(&rec.left, 250.),
         at(&rec.left, 1000.)
     );
-    ensure!(l.max(r) > -45., "perf4's tone isn't heard (left {l:.1}, right {r:.1} dBFS)");
+    if l.max(r) <= -45. {
+        // Where did it go? The strongest frequency in 300 … 800 Hz (2 Hz steps), and how the
+        // level moves over the recording (four windows).
+        let ch = if l >= r { &rec.left } else { &rec.right };
+        let (peak_hz, peak_db) = (150..=400).map(|k| (k as f32 * 2., at(ch, k as f32 * 2.))).fold((0., -200.), |b, x| if x.1 > b.1 { x } else { b });
+        let quarters: Vec<String> = ch.chunks(ch.len() / 4).map(|w| format!("{:.1}", test_signals::Recording::rms_db(w))).collect();
+        bail!("perf4's tone isn't heard (left {l:.1}, right {r:.1} dBFS at {TONE_HZ} Hz; the loudest in 300 … 800 Hz: {peak_hz} Hz at {peak_db:.1} dBFS; rms by quarter [{}])", quarters.join(", "));
+    }
     Ok(l - r)
 }
 
@@ -212,9 +219,11 @@ async fn tab_to(cx: &TestCx, what: &str, focused: impl Fn(&gpui::Window) -> bool
 async fn talker(cx: &TestCx, talk: &str) -> Result<(Peer, Player)> {
     // perf4's microphone is the talk sink's monitor; its output and its echo reference stay on the
     // test sink (`Peer`'s `audio-devices`), so nothing could take the tone out as perf4's own echo.
+    // Never muted or deafened (a fresh profile is neither): `mute` / `deafen` then `undeafen` /
+    // `unmute` race in the core, and undeafening can restore the mute.
     let mic = format!("{talk}.monitor");
-    let peer = Peer::start(&steps(&[
-        "audio-input", &mic, "audio-raw", "voice-join", "Lounge", "wait", "mls", "ready", "undeafen", "unmute", "print", "joined",
+    let peer = Peer::start_plain(PEER, &steps(&[
+        "e2ee-ready", PASSPHRASE, "audio-input", &mic, "audio-raw", "voice-join", "Lounge", "wait", "mls", "ready", "print", "joined",
         "wait-file", "@cue:quit", "voice-leave", "logout",
     ]))?;
     peer.wait_line(cx, "MARK joined", Duration::from_secs(60)).await?;
@@ -248,10 +257,10 @@ async fn check_spatial(cx: TestCx) -> Result<()> {
         return Ok(());
     };
     ready(&cx).await?;
-    // Listening (muted): perf4's voice in our ears.
-    cx.update(|_, cx| actions::voice::set_deafen(false, cx))?;
     ensure!(!cx.update(|_, cx| model(cx).settings.read(cx).get().spatial_audio_enabled)?, "a new profile starts with Spatial Audio on");
     join(&cx, LOUNGE).await?;
+    // Listening, muted (never sending what we play back to perf4): perf4's voice in our ears.
+    super::tones::muted_not_deafened(&cx).await?;
     let (peer, _tone) = talker(&cx, &talk).await?;
     let uid = account_uid(PEER)?;
     cx.sleep(Duration::from_millis(800)).await;
@@ -418,11 +427,11 @@ async fn check_spatial_restart(cx: TestCx) -> Result<()> {
     let kept: Vec<f32> = text.split_whitespace().map(str::parse).collect::<Result<_, _>>()?;
     let kept = [kept[0], kept[1]];
     ready(&cx).await?;
-    cx.update(|_, cx| actions::voice::set_deafen(false, cx))?;
     let uid = account_uid(PEER)?;
     ensure!(cx.update(|_, cx| model(cx).settings.read(cx).get().spatial_audio_enabled)?, "Spatial Audio didn't outlive the restart");
     ensure!(saved(&cx, uid)? == Some(kept), "perf4's place didn't outlive the restart: {:?}, saved {kept:?}", saved(&cx, uid)?);
     join(&cx, LOUNGE).await?;
+    super::tones::muted_not_deafened(&cx).await?;
     let (peer, _tone) = talker(&cx, &talk).await?;
     ensure!(sent(&cx, uid)? == Some(kept), "the new session's engine has {:?} for perf4, saved {kept:?}", sent(&cx, uid)?);
     open_popover(&cx).await?;

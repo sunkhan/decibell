@@ -112,6 +112,20 @@ pub(super) async fn scroll_into_view_live(cx: &TestCx, key: &str) -> Result<Boun
     Ok(bounds)
 }
 
+/// Unmuted and not deafened, set one after the other and each waited for: `ready` fires its mute and
+/// deafen together, and undeafening restores whatever mute the core kept from before the deafen.
+pub(super) async fn unmuted_not_deafened(cx: &TestCx) -> Result<()> {
+    cx.update(|_, cx| actions::voice::set_deafen(false, cx))?;
+    wait_for(cx, Duration::from_secs(5), "undeafened", |cx| !model(cx).live.voice.session.read(cx).deafened).await?;
+    cx.update(|_, cx| actions::voice::set_mute(false, cx))?;
+    wait_for(cx, Duration::from_secs(5), "unmuted, not deafened", |cx| {
+        let s = model(cx).live.voice.session.read(cx);
+        !s.muted && !s.deafened
+    })
+    .await?;
+    Ok(())
+}
+
 /// Each ear's level of the two tones, dBFS: `[[left 440, left 660], [right 440, right 660]]`.
 pub(super) fn ears(rec: &Recording) -> [[f32; 2]; 2] {
     [&rec.left, &rec.right].map(|ch| [test_signals::db(tone_power(ch, LEFT_HZ)), test_signals::db(tone_power(ch, RIGHT_HZ))])
@@ -235,10 +249,7 @@ async fn check_studio(cx: TestCx) -> Result<()> {
     let peer_uid = account_uid(PEER)?;
     wait_for(&cx, Duration::from_secs(10), "perf4 in Lounge", move |cx| in_channel(cx, LOUNGE, peer_uid)).await?;
     // We talk (perf4 is muted: nothing comes back).
-    cx.update(|_, cx| {
-        actions::voice::set_deafen(false, cx);
-        actions::voice::set_mute(false, cx);
-    })?;
+    unmuted_not_deafened(&cx).await?;
     let loops = wait_loopbacks(&cx, "echo cancellation on (the default)", |l| !l.is_empty()).await?;
     cx.log(format_args!("echo cancellation's system loopback records {loops:?} (the test's sinks)"));
     let wav = lr_tones(120.)?;
@@ -349,10 +360,10 @@ async fn check_stream_stereo(cx: TestCx) -> Result<()> {
         return Ok(());
     };
     ready(&cx).await?;
-    // Muted, not deafened: a viewer as anyone.
-    cx.update(|_, cx| actions::voice::set_deafen(false, cx))?;
     ensure!(!cx.update(|_, cx| model(cx).settings.read(cx).get().stream_stereo)?, "a new profile starts with stereo stream audio on");
     join(&cx, LOUNGE).await?;
+    // Muted, not deafened: a viewer as anyone.
+    super::tones::muted_not_deafened(&cx).await?;
     let peer_uid = account_uid(PEER)?;
     let path = file.display().to_string();
     let tones = format!("{LEFT_HZ}/{RIGHT_HZ}");

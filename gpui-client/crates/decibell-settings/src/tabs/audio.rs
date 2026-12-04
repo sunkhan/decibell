@@ -759,6 +759,11 @@ impl AudioTab {
             Badge::new(status_text).tone(BadgeTone::Value).into_any_element()
         };
 
+        // What the meter's fill is drawn in, for the self-tests: red while clipping (C-36).
+        decibell_shell::probes::text(
+            "audio-meter-fill",
+            &SharedString::new_static(if self.clipping { "clipping" } else if above { "above" } else { "below" }),
+        );
         let bar_bounds = self.bar.clone();
         let mut bar = div()
             .id("audio-threshold-bar")

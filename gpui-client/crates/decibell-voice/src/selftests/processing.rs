@@ -142,10 +142,7 @@ async fn check_sensitivity(cx: TestCx) -> Result<()> {
         cx.update(move |_, cx| actions::voice::set_input_device(Some(format!("{mic}.monitor")), cx))?;
     }
     super::studio_flows::join_on_own_mic(&cx, LOUNGE).await?;
-    cx.update(|_, cx| {
-        actions::voice::set_deafen(false, cx);
-        actions::voice::set_mute(false, cx);
-    })?;
+    super::studio_flows::unmuted_not_deafened(&cx).await?;
     open_audio_tab(&cx).await?;
     scroll_into_view(&cx, "audio-threshold-bar").await?;
     ensure!(probes::text_of("audio-sensitivity-badge").as_deref() == Some("Auto"), "the badge reads {:?}, not Auto", probes::text_of("audio-sensitivity-badge"));
@@ -247,7 +244,7 @@ async fn check_echo(cx: TestCx) -> Result<()> {
         wait_loopbacks(&cx, "the system loopback in the session", move |l| l == [monitor.clone()]).await?
     };
     cx.log(format_args!("in Lounge the echo canceller's reference records {loops:?}: the voice output (the test sink stands in for the OS default)"));
-    cx.update(|_, cx| actions::voice::set_deafen(false, cx))?;
+    super::tones::muted_not_deafened(&cx).await?;
     open_audio_tab(&cx).await?;
     cx.sleep(Duration::from_millis(1500)).await;
     // With it on (the canceller converges over the first one or two), then off.

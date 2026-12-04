@@ -11,10 +11,11 @@
 //! - in Lounge (unmuted) the same full-scale tone shows it on the session's meter; muted, nothing is
 //!   measured and nothing shows.
 //!
+//! The meter's fill is read as drawn too (the `audio-meter-fill` probe, `tabs/audio.rs`'s
+//! `threshold_bar`): red while the badge shows, never while muted or at half scale.
+//!
 //! The parent guards every stream of the app and of what it starts (no capture from, and no link
-//! to, anything this test doesn't own), as the voice tests' parents do. The meter's red fill is
-//! drawn from the same flag as the badge (`tabs/audio.rs`, `threshold_bar`); with no probe on the
-//! fill (that file is another agent's while audit 2 is fixed) only the badge is read as drawn.
+//! to, anything this test doesn't own), as the voice tests' parents do.
 
 use std::process::{Child, Command, Stdio};
 
@@ -31,7 +32,7 @@ const CLIPPING_TIP: &str = "Microphone input is clipping at 0 dBFS — lower Inp
 pub fn selftests() -> Vec<SelfTest> {
     vec![SelfTest {
         name: "settings-audio-clipping",
-        about: "(PARITY 7.15) Settings → Audio, a null-sink microphone: a full-scale tone shows the Clipping badge in the mic test (held 1.5 s after it), a loud tone below full scale doesn't; in Lounge the badge shows on the session's meter, and muted nothing does",
+        about: "(PARITY 7.15) Settings → Audio, a null-sink microphone: a full-scale tone shows the Clipping badge and the meter's red fill in the mic test (held 1.5 s after it), a loud tone below full scale shows neither; in Lounge both show on the session's meter, and muted nothing does",
         run: |cx| Box::pin(parent(cx)),
     }]
 }
@@ -171,6 +172,18 @@ async fn no_clipping_badge(cx: &TestCx, at: gpui::Point<Pixels>, what: &str) -> 
     Ok(())
 }
 
+/// The meter's fill was last drawn red (clipping).
+fn fill_red() -> bool {
+    probes::text_of("audio-meter-fill").as_deref() == Some("clipping")
+}
+
+/// The meter's fill drawn red within `limit`.
+async fn fill_turns_red(cx: &TestCx, what: &str) -> Result<()> {
+    draw_pending(cx)?;
+    wait_for(cx, Duration::from_secs(2), &format!("{what}: the meter's fill drawn red"), |_| fill_red()).await?;
+    Ok(())
+}
+
 /// Plays `tone` and watches `clipping` for `limit`: whether it was ever on.
 async fn ever(cx: &TestCx, limit: Duration, clipping: impl Fn(&mut App) -> bool) -> Result<bool> {
     let started = Instant::now();
@@ -241,6 +254,8 @@ async fn check(cx: TestCx) -> Result<()> {
     ensure!(!audio::mic_test_clipping(), "the mic test reports clipping on a silent microphone");
     let tone = Tone::play(&mic, 1.6, 6.)?;
     let t = wait_for(&cx, Duration::from_secs(3), "the mic test to report clipping", |_| audio::mic_test_clipping()).await?;
+    fill_turns_red(&cx, "the mic test").await?;
+    cx.log("the mic test: the meter's fill is drawn red");
     let found = clipping_badge(&cx, None).await?.map_err(|why| anyhow::anyhow!("a full-scale tone in the mic test: no Clipping badge drawn (its tooltip never came along the header; {why})"))?;
     cx.log(format_args!("the mic test: a full-scale tone reports clipping after {} ms; the Clipping badge is drawn (its tooltip at {found:?})", t.as_millis()));
     drop(tone);
@@ -249,10 +264,12 @@ async fn check(cx: TestCx) -> Result<()> {
     let held = ended.elapsed();
     ensure!((1.2..=2.4).contains(&held.as_secs_f64()), "clipping cleared {} ms after the tone, not 1.5 s", held.as_millis());
     no_clipping_badge(&cx, found, "after the hold").await?;
+    draw_pending(&cx)?;
+    ensure!(!fill_red(), "after the hold the meter's fill is still drawn red");
     cx.log(format_args!("the tone stopped: clipping cleared {} ms later (held 1.5 s), the badge gone", held.as_millis()));
     // Loud, not full scale (−6 dBFS peaks): never.
     let tone = Tone::play(&mic, 0.5, 2.5)?;
-    let clipped = ever(&cx, Duration::from_millis(2000), |_| audio::mic_test_clipping()).await?;
+    let clipped = ever(&cx, Duration::from_millis(2000), |_| audio::mic_test_clipping() || fill_red()).await?;
     no_clipping_badge(&cx, found, "a tone at half scale").await?;
     drop(tone);
     ensure!(!clipped, "a tone at half scale counts as clipping");
@@ -290,6 +307,8 @@ async fn check(cx: TestCx) -> Result<()> {
     ensure!(!cx.update(|_, cx| session_clipping(cx))?, "the session reports clipping on a silent microphone");
     let tone = Tone::play(&mic, 1.6, 6.)?;
     let t = wait_for(&cx, Duration::from_secs(3), "the session to report clipping", session_clipping).await?;
+    fill_turns_red(&cx, "in Lounge").await?;
+    cx.log("in Lounge: the meter's fill is drawn red");
     let found = clipping_badge(&cx, Some(found)).await?.map_err(|why| anyhow::anyhow!("a full-scale tone in Lounge: no Clipping badge drawn ({why})"))?;
     drop(tone);
     cx.log(format_args!("in Lounge, unmuted: clipping after {} ms on the session's meter, the badge drawn (at {found:?})", t.as_millis()));
@@ -299,11 +318,11 @@ async fn check(cx: TestCx) -> Result<()> {
     wait_for(&cx, Duration::from_secs(5), "muted", |cx| model(cx).live.voice.session.read(cx).muted).await?;
     cx.sleep(Duration::from_millis(400)).await;
     let tone = Tone::play(&mic, 1.6, 3.)?;
-    let clipped = ever(&cx, Duration::from_millis(2500), session_clipping).await?;
+    let clipped = ever(&cx, Duration::from_millis(2500), |cx| session_clipping(cx) || fill_red()).await?;
     no_clipping_badge(&cx, found, "muted").await?;
     drop(tone);
-    ensure!(!clipped, "muted, a full-scale tone still reports clipping");
-    cx.log("muted: the same tone reports no clipping, no badge");
+    ensure!(!clipped, "muted, a full-scale tone still reports clipping or draws the fill red");
+    cx.log("muted: the same tone reports no clipping, no red fill, no badge");
 
     cx.update(|_, cx| {
         actions::voice::leave_voice_channel(cx);
