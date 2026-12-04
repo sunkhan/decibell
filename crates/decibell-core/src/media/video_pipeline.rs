@@ -176,6 +176,103 @@ fn short_sleep(d: Duration) {
     std::thread::sleep(d);
 }
 
+/// The pacing's clock: the machine's, and in this crate's tests a virtual one a test can put
+/// its own thread on ([`pace_clock::Virtual`]). On the virtual clock a pause moves the time on
+/// by exactly its length and the sending in between takes none, so a test of the pacing reads
+/// the schedule `send_wire` keeps, not how busy the machine was (audit 2: the 120 fps test
+/// failed whenever a build ran beside it). The product's build has only the machine's clock.
+mod pace_clock {
+    #[cfg(not(test))]
+    use std::time::{Duration, Instant};
+
+    #[cfg(not(test))]
+    #[inline]
+    pub(super) fn now() -> Instant {
+        Instant::now()
+    }
+
+    #[cfg(not(test))]
+    #[inline]
+    pub(super) fn sleep(d: Duration) {
+        super::short_sleep(d)
+    }
+
+    #[cfg(test)]
+    pub(super) use self::virtual_clock::{now, sleep, Virtual};
+
+    #[cfg(test)]
+    mod virtual_clock {
+        use std::cell::{Cell, RefCell};
+        use std::time::{Duration, Instant};
+
+        type OnPause = Box<dyn FnMut(Instant)>;
+
+        thread_local! {
+            static NOW: Cell<Option<Instant>> = const { Cell::new(None) };
+            static ON_PAUSE: RefCell<Option<OnPause>> = const { RefCell::new(None) };
+        }
+
+        /// The machine's clock unless this thread is on a virtual one.
+        pub(in super::super) fn now() -> Instant {
+            NOW.with(|n| n.get()).unwrap_or_else(Instant::now)
+        }
+
+        /// A real sleep, or on the virtual clock: the test's `on_pause` runs at the pause's
+        /// start (what the other side does while the sender waits: what was just sent has
+        /// arrived), then the time moves on by `d`.
+        pub(in super::super) fn sleep(d: Duration) {
+            let Some(t) = NOW.with(|n| n.get()) else {
+                super::super::short_sleep(d);
+                return;
+            };
+            // Out of the cell while it runs: it may read the clock.
+            let hook = ON_PAUSE.with(|h| h.borrow_mut().take());
+            if let Some(mut hook) = hook {
+                hook(t);
+                ON_PAUSE.with(|h| *h.borrow_mut() = Some(hook));
+            }
+            NOW.with(|n| n.set(Some(t + d)));
+        }
+
+        /// This thread's virtual clock, while the guard lives.
+        pub(in super::super) struct Virtual {
+            start: Instant,
+        }
+
+        impl Virtual {
+            pub fn start() -> Virtual {
+                let start = Instant::now();
+                NOW.with(|n| n.set(Some(start)));
+                Virtual { start }
+            }
+
+            pub fn start_instant(&self) -> Instant {
+                self.start
+            }
+
+            pub fn now(&self) -> Instant {
+                now()
+            }
+
+            /// The time is `t` (a frame handed over on its schedule).
+            pub fn set(&self, t: Instant) {
+                NOW.with(|n| n.set(Some(t)));
+            }
+
+            pub fn on_pause(&self, hook: impl FnMut(Instant) + 'static) {
+                ON_PAUSE.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+            }
+        }
+
+        impl Drop for Virtual {
+            fn drop(&mut self) {
+                NOW.with(|n| n.set(None));
+                ON_PAUSE.with(|h| *h.borrow_mut() = None);
+            }
+        }
+    }
+}
+
 impl VideoSender {
     pub fn new(
         socket: Arc<MediaSocket>,
@@ -299,7 +396,7 @@ impl VideoSender {
         let total_datagrams = total_chunks + fec_packets;
         let total = total_chunks as u16;
         let plan = pace_interval_us.and_then(|interval| pace_plan(total_datagrams, interval));
-        let started = Instant::now();
+        let started = pace_clock::now();
         let deadline = plan.map(|p| started + p.budget);
         let mut datagram_idx = 0usize;
         let mut ok = 0u32;
@@ -311,12 +408,12 @@ impl VideoSender {
         let pace_next = |idx: usize| {
             if let (Some(p), Some(limit)) = (plan, deadline) {
                 if idx > 0 && idx % p.burst == 0 {
-                    let now = Instant::now();
+                    let now = pace_clock::now();
                     if now < limit {
                         let due = (started + p.gap * (idx / p.burst) as u32).min(limit);
                         if due > now {
-                            short_sleep(due - now);
-                            slept.set(slept.get() + now.elapsed());
+                            pace_clock::sleep(due - now);
+                            slept.set(slept.get() + pace_clock::now().saturating_duration_since(now));
                         }
                     }
                 }
@@ -378,7 +475,7 @@ impl VideoSender {
                 group_count = 0;
             }
         }
-        super::stream_counters::sent(started.elapsed(), plan.map(|_| slept.get()));
+        super::stream_counters::sent(pace_clock::now().saturating_duration_since(started), plan.map(|_| slept.get()));
         (ok, err)
     }
 }
@@ -654,15 +751,19 @@ mod tests {
         assert_eq!(p5.gap, Duration::from_micros(10_000));
     }
 
+    /// On the pacing's virtual clock (the 120 fps test's reason: a busy machine's oversleeps
+    /// broke the wall-clock bound).
     #[test]
     fn high_fps_paced_keyframe_stays_bounded_within_frame_budget() {
         let s = sender();
         s.set_frame_rate(60);
         // 150 video chunks + 30 FEC packets = 180 datagrams (~220 KB IDR).
         let frame = vec![0x5Au8; UDP_MAX_PAYLOAD * 150];
-        let t0 = Instant::now();
+        let clock = pace_clock::Virtual::start();
+        let t0 = clock.now();
         let (ok, err) = s.send_frame_paced(4, true, &frame);
-        let took = t0.elapsed();
+        let took = clock.now() - t0;
+        assert_eq!(took, pace_plan(180, 16_666).unwrap().gap * 7, "8 bursts, 7 pauses");
         assert_eq!((ok, err), (180, 0));
         assert!(took >= Duration::from_millis(4), "expected sub-frame pacing, took {took:?}");
         assert!(took < Duration::from_millis(16), "must stay inside 60 fps frame interval, took {took:?}");

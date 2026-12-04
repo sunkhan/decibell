@@ -9,7 +9,9 @@ use crate::media::video_receiver::VideoReceiver;
 use crate::test_alloc::allocations_on_this_thread;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
+use std::cell::RefCell;
 use std::net::UdpSocket;
+use std::rc::Rc;
 
 const KEY: &str = "4260";
 
@@ -145,16 +147,71 @@ fn a_steady_sealed_stream_allocates_nothing_to_seal() {
     assert!((60_000 + 24..2 * (60_000 + 24)).contains(&kept), "the buffer holds the largest frame: {kept} bytes");
 }
 
+/// What the viewer of [`a_120_fps_stream_is_paced_inside_its_frame_budget_on_a_real_socket`]
+/// has read: the frames reassembled, and each read's datagrams with the (virtual) time it read
+/// them at.
+struct Viewer {
+    rx: UdpSocket,
+    receiver: VideoReceiver,
+    out: Vec<crate::media::video_receiver::ReassembledFrame>,
+    buf: Vec<u8>,
+    frames: Vec<(u32, usize)>,
+    /// One entry per read that found something: (when, (frame id, datagrams) per frame).
+    reads: Vec<(Instant, Vec<(u32, usize)>)>,
+}
+
+impl Viewer {
+    /// Everything that arrived, read at `at` (on loopback a datagram is in the receiving
+    /// socket's queue when `send` returns).
+    fn drain(&mut self, at: Instant) {
+        let mut read: Vec<(u32, usize)> = Vec::new();
+        loop {
+            let n = match self.rx.recv(&mut self.buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("recv: {e}"),
+            };
+            let fid = if self.buf[0] == PACKET_TYPE_FEC {
+                let f = FecFragment::parse(&self.buf[..n]).unwrap();
+                self.receiver.process_fec(&f, &mut self.out);
+                f.frame_id
+            } else {
+                let f = VideoFragment::parse(&self.buf[..n]).unwrap();
+                self.receiver.process_fragment(&f, &mut self.out);
+                f.frame_id
+            };
+            match read.last_mut() {
+                Some((id, count)) if *id == fid => *count += 1,
+                _ => read.push((fid, 1)),
+            }
+            for fr in self.out.drain(..) {
+                self.frames.push((fr.frame_id, fr.data.len()));
+            }
+        }
+        if !read.is_empty() {
+            self.reads.push((at, read));
+        }
+    }
+}
+
 /// D-12, unit level: a 120 fps stream on a real loopback socket. A keyframe
 /// of 360 datagrams (about 430 KB) goes out paced inside 40 % of the 8.3 ms
-/// interval, with the receiving side reading as it arrives; deltas above one
+/// interval, the viewer reading each burst as it arrives; deltas above one
 /// burst (~25 KB at 120 fps, i.e. above about 24 Mbps) are paced every frame.
 /// Nothing is lost on loopback, every frame reassembles, and the time the
 /// sending (encoder) thread spends per frame stays inside the interval.
+///
+/// On the pacing's virtual clock (`pace_clock::Virtual`, audit 2): a pause
+/// takes exactly its length and the sending none, so the times below are the
+/// schedule `send_wire` keeps, whatever else the machine is doing. (On the
+/// machine's clock this test failed when a build ran beside it: a sleep that
+/// overslept pushed a frame past its interval.) The viewer reads at each pause
+/// and after each frame, on the sending thread, which is what a reader that
+/// keeps up does; the sockets are the real ones, with the media sockets' buffers.
 #[test]
 fn a_120_fps_stream_is_paced_inside_its_frame_budget_on_a_real_socket() {
     let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
-    rx.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    rx.set_nonblocking(true).unwrap();
     let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
     tx.connect(rx.local_addr().unwrap()).unwrap();
     // The media sockets' buffers, as the real ones get them.
@@ -163,70 +220,85 @@ fn a_120_fps_stream_is_paced_inside_its_frame_budget_on_a_real_socket() {
     let sender = VideoSender::new(Arc::new(MediaSocket::plain(tx, "7")), KEY.into(), None);
     sender.set_frame_rate(120);
     let interval = Duration::from_micros(8_333);
-    // The viewer reads on its own thread as the datagrams arrive.
-    let reader = std::thread::spawn(move || {
-        let pool: &'static FramePool = Box::leak(Box::new(FramePool::new(8, 1 << 20)));
-        let mut receiver = VideoReceiver::with_pool(pool);
-        let mut frames = Vec::new();
-        let mut out = Vec::new();
-        let mut buf = vec![0u8; 2048];
-        let mut arrivals: Vec<(u32, Instant)> = Vec::new();
-        while let Ok(n) = rx.recv(&mut buf) {
-            if buf[0] == PACKET_TYPE_FEC {
-                receiver.process_fec(&FecFragment::parse(&buf[..n]).unwrap(), &mut out);
-            } else {
-                let f = VideoFragment::parse(&buf[..n]).unwrap();
-                arrivals.push((f.frame_id, Instant::now()));
-                receiver.process_fragment(&f, &mut out);
-            }
-            for fr in out.drain(..) {
-                frames.push((fr.frame_id, fr.data.len()));
-            }
-        }
-        (frames, arrivals)
-    });
-    // 1 s of a 120 fps stream: a keyframe every 60 frames, deltas of 30 KB.
+    let pool: &'static FramePool = Box::leak(Box::new(FramePool::new(8, 1 << 20)));
+    let viewer = Rc::new(RefCell::new(Viewer {
+        rx,
+        receiver: VideoReceiver::with_pool(pool),
+        out: Vec::new(),
+        buf: vec![0u8; 2048],
+        frames: Vec::new(),
+        reads: Vec::new(),
+    }));
+    let clock = super::pace_clock::Virtual::start();
+    {
+        let viewer = viewer.clone();
+        clock.on_pause(move |at| viewer.borrow_mut().drain(at));
+    }
+    // 1 s of a 120 fps stream: a keyframe every 60 frames, deltas of 30 KB, each
+    // frame handed over on its 120 fps schedule.
     let mut spent = Vec::new();
     let mut sizes = Vec::new();
-    let start = Instant::now();
+    let start = clock.start_instant();
     for i in 0..120u32 {
         let len = if i % 60 == 0 { UDP_MAX_PAYLOAD * 300 } else { 30_000 };
         let data = frame(i, len);
-        let due = start + interval * i;
-        if let Some(wait) = due.checked_duration_since(Instant::now()) {
-            std::thread::sleep(wait);
-        }
-        let t = Instant::now();
+        clock.set(start + interval * i);
+        let t = clock.now();
         let (ok, err) = sender.send_frame_paced(4, i % 60 == 0, &data);
-        spent.push(t.elapsed());
+        spent.push(clock.now() - t);
+        viewer.borrow_mut().drain(clock.now());
         assert_eq!(err, 0);
         sizes.push((len, ok));
     }
-    let (frames, arrivals) = reader.join().unwrap();
-    assert_eq!(frames.len(), 120, "every frame reassembled on the loopback socket");
-    for (i, (fid, len)) in frames.iter().enumerate() {
+    drop(clock);
+    let viewer = Rc::try_unwrap(viewer).ok().unwrap().into_inner();
+    assert_eq!(viewer.frames.len(), 120, "every frame reassembled on the loopback socket");
+    for (i, (fid, len)) in viewer.frames.iter().enumerate() {
         assert_eq!((*fid, *len), (i as u32, sizes[i].0));
     }
-    // The keyframe: 300 chunks + 60 parity = 360 datagrams, paced.
+
+    // The keyframe: 300 chunks + 60 parity = 360 datagrams, in the plan's bursts at
+    // the plan's step: its last burst leaves (groups − 1) steps after its first, inside
+    // 40 % of the interval and at least half of it.
     assert_eq!(sizes[0].1, 360);
-    let key_spread = {
-        let k: Vec<Instant> = arrivals.iter().filter(|(f, _)| *f == 0).map(|(_, t)| *t).collect();
-        k[k.len() - 1] - k[0]
-    };
+    let key = pace_plan(360, 8_333).expect("a 120 fps keyframe is paced");
+    let groups = 360usize.div_ceil(key.burst) as u32;
+    assert_eq!(spent[0], key.gap * (groups - 1), "the keyframe's pauses");
     let budget = interval * 2 / 5;
-    assert!(spent[0] >= budget / 2, "the keyframe is paced: sent in {:?}", spent[0]);
-    assert!(spent[0] < interval, "the keyframe stays inside one 120 fps interval: {:?}", spent[0]);
-    // Deltas: 25 chunks + 5 parity = 30 datagrams, over one burst: paced too.
+    assert_eq!(key.budget, Duration::from_micros(3_333));
+    assert!(spent[0] >= budget / 2, "the keyframe is paced: sent over {:?}", spent[0]);
+    assert!(spent[0] <= budget, "the keyframe stays inside its budget: {:?}", spent[0]);
+    // Read as it arrived: one read per burst, a step apart, none above the burst size.
+    for frame_id in [0u32, 60] {
+        let bursts: Vec<(Instant, usize)> = viewer
+            .reads
+            .iter()
+            .filter_map(|(at, read)| read.iter().find(|(f, _)| *f == frame_id).map(|(_, n)| (*at, *n)))
+            .collect();
+        assert_eq!(bursts.len(), groups as usize, "keyframe {frame_id} arrived in {} reads", bursts.len());
+        assert_eq!(bursts.iter().map(|(_, n)| n).sum::<usize>(), 360);
+        assert!(bursts.iter().all(|(_, n)| *n <= key.burst), "a burst above {} datagrams: {bursts:?}", key.burst);
+        for pair in bursts.windows(2) {
+            assert_eq!(pair[1].0 - pair[0].0, key.gap, "keyframe {frame_id}'s bursts a step apart");
+        }
+    }
+
+    // Deltas: 25 chunks + 5 parity = 30 datagrams, over one burst: paced too, in two
+    // bursts half the budget apart, well inside the interval.
     assert_eq!(sizes[1].1, 30);
-    let mut deltas: Vec<Duration> = spent.iter().enumerate().filter(|(i, _)| i % 60 != 0).map(|(_, d)| *d).collect();
-    deltas.sort();
-    let (p50, p99) = (deltas[deltas.len() / 2], deltas[deltas.len() * 99 / 100]);
-    assert!(p99 < interval, "a paced delta keeps the sending thread under the interval: p99 {p99:?}");
+    let delta = pace_plan(30, 8_333).expect("a 30-datagram delta at 120 fps is paced");
+    assert_eq!((delta.burst, delta.gap), (PACE_BURST, Duration::from_micros(3_333 / 2)));
+    for (i, d) in spent.iter().enumerate().filter(|(i, _)| i % 60 != 0) {
+        assert_eq!(*d, delta.gap, "delta {i}'s one pause");
+        assert!(*d < interval);
+    }
     let total: Duration = spent.iter().sum();
     println!(
-        "120 fps on loopback: keyframe (360 datagrams) sent in {:?}, arrived over {key_spread:?} (budget {budget:?}); \
-         30 KB deltas sent in p50 {p50:?} / p99 {p99:?}; the sending thread spent {:.1} % of the second pacing and sending",
+        "120 fps on loopback (the pacing's schedule): keyframe (360 datagrams) in {groups} bursts of up to {} over {:?} \
+         (budget {budget:?}); 30 KB deltas in 2 bursts over {:?}; the sending thread pauses {:.1} % of the second",
+        key.burst,
         spent[0],
+        delta.gap,
         total.as_secs_f64() * 100.0
     );
 }
