@@ -96,14 +96,19 @@ was 64 / 24 / 15): a row whose rule has no test that was run is `partial` again.
   cache's decode loop: same cause as A-6), D-8 (a video frame under an epoch the viewer lacks smears until the
   next keyframe), D-21 (toasts over dialog controls: the owner's design, his decision).
 
-**The fixes: PAUSED on 2026-12-03 at the owner's request (he needed the machine). Four agents were asked to
-stop at a clean point and did: every branch is committed (nothing uncommitted in any worktree), nothing is
-landed, nothing was running afterwards, the stack is down. Resume on his word.** Briefs in
+**The fixes: RUNNING again since 2026-12-04 on the owner's word** (paused on 2026-12-03 when he needed the
+machine: four agents stopped at a clean point with every branch committed, then were resumed with their
+context by a message to their ids; a fresh agent on the same brief and worktree, told to continue from the
+branch's commits and its last WIP commit's body, does the same job if that isn't possible). Briefs in
 `~/.cache/decibell-dev/scratch/fix2/`: `common.md` binds every agent, then one brief each; at most four agents
-at a time, each alone in a worktree on `wip/fix2-<name>`, no agents of their own. To resume a started branch,
-start a fresh agent on the same brief and worktree with "continue from the branch as it is: read its commits
-and its last WIP commit's body, do what is listed below, then the checks in `common.md`" (don't re-create the
-branch). `tools/dev/local-stack.sh up` first.
+at a time, each alone in a worktree on `wip/fix2-<name>`, no agents of their own. The table gives each
+branch's state at the pause; what the resumed agents were asked beyond it: voice-tests extends the epoch
+grace to every member's merge of a commit that removes nobody (the gap it found) and measures the merge time
+on the stack; voice-core rebases onto voice-tests, and stops tests capturing the owner's apps through the
+stream tap's "All apps" mode; streams-core finishes D-2 / D-4, soft-limits the stream mix if one stream stays
+sample-identical, then D-12, D-3 and the measurements, and rebases onto the voice branches; conn compiles what
+never was, gives a community whose link is down a tile that says so, and covers A-20 four more ways
+(streaming, the token really renewed, two resumes, a community down at the same time).
 
 | brief | findings | worktree, branch | state when paused |
 |---|---|---|---|
