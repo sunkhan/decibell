@@ -382,8 +382,14 @@ longer crashes when a member without roles comes under a resting pointer (`CONVE
   he is using, his pointer and focus make the idle checks INCONCLUSIVE, and a sleeping or locked screen delivers
   no frames (every drawing test fails). A KWin started by hand without its own `XDG_CONFIG_HOME` writes its
   virtual output into `~/.config/kwinoutputconfig.json`: use the wrapper. The tests that need the desktop itself
-  (`REAL_DISPLAY` in the script, each with its reason: the X11 clipboard of the desktop's Xwayland) run on the
-  real display even in that mode. The one-test-at-a-time lock holds in both modes (the stack's accounts and the
+  run on the real display even in that mode (`REAL_DISPLAY` in the script, each with its reason): the X11
+  clipboard of the desktop's Xwayland (`content-copy-image`, `composer-paste-image`), X11 children at
+  `GPUI_X11_SCALE_FACTOR` (`chat-geometry`), and two that need a display faster than the private output's 60 Hz
+  (`video-two`: a 120 fps stream; `avatar-letter-while-decoding`: a frame before a small JPEG is decoded, which
+  is the test's assumption, not a rule of the product's). `DECIBELL_SELFTEST_SCALE=1.5` / `2` gives the private
+  output that scale (`window-frame`, `kit-idle` pass there; maximised 2880 × 1620 / 3840 × 2160 device pixels):
+  it could replace `chat-geometry`'s X11 children with Wayland ones on one private compositor per scale (GPUI's
+  fractional scaling instead of `GPUI_X11_SCALE_FACTOR`); not done. The one-test-at-a-time lock holds in both modes (the stack's accounts and the
   sound server are shared). **The resource measurements stay on the real desktop**: `tools/perf` and the
   quiet-desktop run measure what the owner's machine does, compositor and GPU included.
 - **The audio guard is the runner's** (`run_selftests`, since 2026-12-04): around every self-test, every audio

@@ -61,6 +61,9 @@ case "$display" in real|private) ;; *) echo "selftest.sh: DECIBELL_SELFTEST_DISP
 REAL_DISPLAY=(
   content-copy-image    # the Wayland clipboard and the X11 one (an X client reads it): the desktop's Xwayland
   composer-paste-image  # an image on the X11 clipboard (the desktop's Xwayland)
+  chat-geometry         # its children run on X11 at GPUI_X11_SCALE_FACTOR 1 / 1.25 / 1.5 / 2: an X server
+  video-two             # a 120 fps stream reaches a frame per picture only on a display of 120 Hz or more (60 here)
+  avatar-letter-while-decoding  # needs a frame to come before a 256 px JPEG is decoded: at 60 Hz it doesn't
 )
 needs_real() { local t; for t in "${REAL_DISPLAY[@]}"; do [ "$t" = "$1" ] && return 0; done; return 1; }
 [ -x "$bin" ] || { echo "selftest.sh: no binary at $bin" >&2; exit 1; }
@@ -68,10 +71,10 @@ bin=$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")
 if [ "$all" = 1 ]; then
   # `--selftest list` prints "name   what it checks" per line: the name is the first word, never the line
   # (2026-11-29: a full run fed whole lines in and ran every word of every description as a test).
-  # The two left out are children other tests start themselves.
+  # The three left out are children other tests start themselves.
   listdir=$(mktemp -d "${XDG_CACHE_HOME:-$HOME/.cache}/decibell-dev/selftest-list.XXXXXX")
   set -- $(DECIBELL_USER_DATA_DIR=$listdir "$bin" --selftest list 2>/dev/null | awk '{print $1}' \
-    | grep -vE '^(content-copy-image-child|regional-read)$')
+    | grep -vE '^(content-copy-image-child|regional-read|chat-geometry-child)$')
   rm -rf "$listdir"
   echo "selftest.sh: every self-test: $# names"
 fi
