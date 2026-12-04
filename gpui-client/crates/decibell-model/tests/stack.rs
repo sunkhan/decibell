@@ -23,6 +23,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+#[path = "common/test_audio.rs"]
+mod test_audio;
+
 const HEADLESS: &str = env!("CARGO_BIN_EXE_decibell-headless");
 const GAMING: &str = "Daily Gaming";
 
@@ -42,7 +45,8 @@ fn stack() -> bool {
 
 fn command(profile: &Path, steps: &[&str]) -> Command {
     let mut command = Command::new(HEADLESS);
-    command.arg("--user-data-dir").arg(profile).arg("--timeout").arg("30").args(steps);
+    let steps = test_audio::silenced(&mut command, steps);
+    command.arg("--user-data-dir").arg(profile).arg("--timeout").arg("30").args(&steps);
     command.env("DECIBELL_LOG", "warn").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     command
 }
@@ -460,6 +464,7 @@ fn one_client_through_both_halves_and_dump_all() {
     if !stack() {
         return;
     }
+    let audio = test_audio::TestAudio::start("both-halves");
     const PASSPHRASE: &str = "decibell-m3-test-passphrase";
     let profile = tempfile::tempdir().unwrap();
     let id = format!(
@@ -513,4 +518,5 @@ fn one_client_through_both_halves_and_dump_all() {
     // Cleaned up: the post is gone from a fresh page (the last `chat off-topic` dump).
     let after = run.dump("chat off-topic");
     assert!(!after["messages"].as_array().unwrap().iter().any(|m| m["content"] == text.as_str()), "deleted: {after}");
+    audio.finish();
 }

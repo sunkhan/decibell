@@ -64,6 +64,8 @@ libc.workspace = true
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 tempfile = "3"
+# The stack tests' null sinks and audio guard (`tests/common/test_audio.rs`).
+decibell-harness.workspace = true
 
 # The hotkeys recorder is tested under Turkish and German keymaps: xkbcommon (the version
 # GPUI's Linux layer links) says what each physical key types there.

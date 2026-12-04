@@ -19,6 +19,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+// No script here starts a voice engine; one that did would be refused (no test sink).
+#[path = "common/test_audio.rs"]
+#[allow(dead_code)]
+mod test_audio;
+
 const HEADLESS: &str = env!("CARGO_BIN_EXE_decibell-headless");
 const GAMING: &str = "Daily Gaming";
 
@@ -42,7 +47,8 @@ fn run_id() -> String {
 
 fn command(profile: &Path, timeout: u32, steps: &[&str]) -> Command {
     let mut command = Command::new(HEADLESS);
-    command.arg("--user-data-dir").arg(profile).arg("--timeout").arg(timeout.to_string()).args(steps);
+    let steps = test_audio::silenced(&mut command, steps);
+    command.arg("--user-data-dir").arg(profile).arg("--timeout").arg(timeout.to_string()).args(&steps);
     command.env("DECIBELL_LOG", "warn").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     command
 }

@@ -12,7 +12,8 @@
 //! same account online elsewhere is tolerated), `dave` and `erin` for the friend request
 //! (they have no relation in the seed, and none is left behind). **`perf3` and `perf4` get
 //! E2EE keys** (passphrase [`PASSPHRASE`]): the first run sets them up, later runs unlock.
-//! Every client runs silent: muted or deafened before it joins voice or a call.
+//! Every client runs silent: muted or deafened before it joins voice or a call, and on a null sink
+//! of the test's (`common/test_audio.rs`), never the desktop's microphone or output.
 
 use std::io::{BufRead as _, BufReader};
 use std::path::Path;
@@ -21,6 +22,9 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+
+#[path = "common/test_audio.rs"]
+mod test_audio;
 
 const HEADLESS: &str = env!("CARGO_BIN_EXE_decibell-headless");
 const GAMING: &str = "Daily Gaming";
@@ -42,7 +46,8 @@ fn stack() -> bool {
 
 fn command(profile: &Path, steps: &[&str]) -> Command {
     let mut command = Command::new(HEADLESS);
-    command.arg("--user-data-dir").arg(profile).arg("--timeout").arg("40").args(steps);
+    let steps = test_audio::silenced(&mut command, steps);
+    command.arg("--user-data-dir").arg(profile).arg("--timeout").arg("40").args(&steps);
     command.env("DECIBELL_LOG", "warn").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     command
 }
@@ -364,6 +369,7 @@ fn two_clients_in_a_voice_channel() {
     if !stack() {
         return;
     }
+    let audio = test_audio::TestAudio::start("two-in-voice");
     let (p3, p4) = (tmp(), tmp());
     let go = p3.path().join("go");
     let s3 = sign_in("perf3");
@@ -418,6 +424,7 @@ fn two_clients_in_a_voice_channel() {
     let cues: Vec<String> = cues.as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_string()).collect();
     assert!(cues.contains(&"Play(UserJoin)".to_string()) && cues.contains(&"Play(UserLeave)".to_string()), "{cues:?}");
     println!("voice: perf3 {} / perf4 {}", voice(&seen3, 0), voice(&seen4, 0));
+    audio.finish();
 }
 
 // ── Calls ───────────────────────────────────────────────────────────────────
@@ -431,6 +438,7 @@ fn a_call_rings_every_device() {
     if !stack() {
         return;
     }
+    let audio = test_audio::TestAudio::start("call-rings");
     let (caller_p, d1_p, d2_p) = (tmp(), tmp(), tmp());
     let go = caller_p.path().join("go");
     let mut d1 = Live::start(
@@ -489,6 +497,7 @@ fn a_call_rings_every_device() {
     }
     assert_eq!(dumps(&caller_seen, "call").last().unwrap()["status"], "idle");
     assert_eq!(dumps(&d1_seen, "call").last().unwrap()["status"], "idle", "the hang-up reached the device that answered");
+    audio.finish();
 }
 
 /// Log Out during a call (Settings → Account, `actions::auth::log_out`): the call is hung up
@@ -499,6 +508,7 @@ fn logging_out_hangs_up_first() {
     if !stack() {
         return;
     }
+    let audio = test_audio::TestAudio::start("logout-call");
     let (caller_p, callee_p) = (tmp(), tmp());
     let go = caller_p.path().join("go");
     let mut callee = Live::start(
@@ -538,4 +548,5 @@ fn logging_out_hangs_up_first() {
     assert_eq!(after["status"], "idle", "{after}");
     let auth = dumps(&caller_seen, "auth").pop().unwrap();
     assert_eq!(auth["authenticated"], false, "{auth}");
+    audio.finish();
 }

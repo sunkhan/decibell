@@ -2004,6 +2004,7 @@ dependencies = [
  "chrono",
  "decibell-attachments",
  "decibell-core",
+ "decibell-harness",
  "decibell-panic",
  "decibell-theme",
  "decibell-unfurl",
