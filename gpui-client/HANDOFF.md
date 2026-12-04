@@ -1959,6 +1959,27 @@ Things only the owner can do; nothing here blocks the rest.
   5. Not fixed, for your ear (C-10): switching noise suppression mid-sentence between Off, Standard and Enhanced
      crossfades two signals 10 to 30 ms apart over 20 ms: listen for a short doubling, a repeated or skipped
      syllable fragment. `docs/FEATURES.md` 7.4 has it as a known limitation; say whether it matters.
+- **The listening test for audit 2's voice UI, part A** (`wip/fix2-voice-ui-a`; two or three clients in one voice
+  channel, headphones). Measured by the self-tests `voice-spatial`, `voice-studio`, `voice-stream-stereo`
+  (levels and sides from null sinks), never heard:
+  1. A drags B's node around the Spatial Audio stage in a slow circle while B talks, then steps B with the arrow
+     keys (Shift for small steps): B's voice follows the node smoothly; no zipper, no clicks. (A drag now hands the
+     engine one place per frame drawn instead of one per pointer event, C-30; a plain click no longer moves B.)
+  2. A switches Spatial Audio on and off a few times while B talks (or hums a steady note) and keeps listening for
+     half a minute each time (C-45): B must sound as before, at the same pitch and level. Measured here: after some
+     switch in every run B's steady tone was 30–50 dB down at its own frequency while the overall level stayed up
+     (a pitch or rate error suspected; the output device ran at 44.1 kHz), until the session ended; still panned
+     the right way. A session that starts with Spatial Audio on was fine.
+  3a. Echo cancellation (C-46): with your own voice output audible to your microphone (speakers, or a test like
+     ours: input on the output's monitor), a join sound or someone's voice must not come back through your mic.
+     Measured here in a session on null sinks: taken out once in eight runs, through at nearly full level in seven.
+  3. Stereo stream audio (C-44): A watches B's stream with music whose left and right differ (a panned track) and
+     switches "Stereo stream audio" on mid-stream, several times: left must stay left. Measured here: swapped in one
+     run of two. And (C-43) with the switch saved on, A joins and watches: the first sound is already stereo?
+     Measured here: mono until the switch is clicked again (the saved value doesn't reach a new engine; the fix
+     changes what is heard, so it waits for your word).
+  4. Studio Mode (C-26): B plays music with Studio Mode on: A hears it in stereo (measured: each channel ~70 dB
+     apart from the other, at the level sent).
 - **Interface sounds, side by side with Electron** (native client and Electron on the same account settings,
   same headphones): join and leave a voice channel, have someone else join and leave, mute / unmute, deafen /
   undeafen, start and stop a stream, call and be called (ring until answered, declined, timed out; with Do Not
