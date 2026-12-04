@@ -390,9 +390,10 @@ longer crashes when a member without roles comes under a resting pointer (`CONVE
   not a rule of the product's), KWin's demands-attention, which it sets only while another window keeps the focus
   (`attention`), the fullscreen controls with a resting pointer (`media-keys`: the virtual compositor has no
   pointer, likely), and two whose "on screen" probe never comes there, cause not found (`people-profile`,
-  `invite-manage-live`). First whole run (2026-12-04, 318 tests): 306 passed, 12 failed; of the 12, three are the
-  audio defects being fixed in the core (stereo stream audio, spatial audio, the echo reference), two were the
-  people tests' peer on the desktop's devices (fixed), seven pass on the real display (now on the list). `DECIBELL_SELFTEST_SCALE=1.5` / `2` gives the private
+  `invite-manage-live`). First whole run (2026-12-04, 318 tests, before the core's audio fixes landed): 306 passed,
+  12 failed; of the 12, three were the audio defects the core then fixed (the voice group, 59 tests, passes on the
+  private display since), two were the people tests' peer on the desktop's devices (fixed), one passed on a rerun,
+  six pass only on the real display (now on the list). `DECIBELL_SELFTEST_SCALE=1.5` / `2` gives the private
   output that scale (`window-frame`, `kit-idle` pass there; maximised 2880 × 1620 / 3840 × 2160 device pixels):
   it could replace `chat-geometry`'s X11 children with Wayland ones on one private compositor per scale (GPUI's
   fractional scaling instead of `GPUI_X11_SCALE_FACTOR`); not done. The one-test-at-a-time lock holds in both modes (the stack's accounts and the
