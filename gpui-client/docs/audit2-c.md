@@ -101,7 +101,7 @@ capacity rules hide people (and us) without a trace when streams fill the stage.
 | id | kind | sev | what | evidence | fix |
 |---|---|---|---|---|---|
 | C-1 | question | S3 | When streams fill the grid's capacity no person gets a tile and no "+N more" appears (the overflow tile needs `people_cap > 0`), and the person list is cut to zero even for pinned users, ourselves included; streams past the capacity get no tile at all. At 800 × 600 the capacity is a handful of tiles. Intended? | `G/decibell-voice/src/layout.rs:123-137`, `:186-212` (`truncate(slots)` at `:210`); `G/decibell-voice/src/pane.rs:184`, `:228-253` | S |
-| C-2 | untested | S3 | No self-test draws streams and people in one grid and reads their order (streams first) and equal sizes, and none clicks the fullscreen bar's mute, deafen, volume, Stop watching or exit; the layout's unit tests check the numbers, not what is drawn. (`voice-watch`, cited by PARITY for this row, failed once while the desktop was locked and passed on the rerun: 60.0 received / decoded / presented per s.) | `G/decibell-voice/src/selftests.rs:1667-1828`; `G/decibell-voice/src/layout.rs:343-364` | M |
+| C-2 | untested | S3 | No self-test draws streams and people in one grid and reads their order (streams first) and equal sizes, and none clicks the fullscreen bar's mute, deafen, volume, Stop watching or exit; the layout's unit tests check the numbers, not what is drawn. (`voice-watch`, cited by PARITY for this row, failed once while the desktop was locked and passed on the rerun: 60.0 received / decoded / presented per s.) | `G/decibell-voice/src/selftests.rs:1667-1828`; `G/decibell-voice/src/layout.rs:343-364` | M | **Fixed (the grid half): voice tests: the muted bubble, push-to-talk cues, the stats popover, the privacy code, no SPEAK, no keys and the grid seen working (audit 2, C-34, C-38, C-19, C-39, C-16, C-17, C-2)** (`voice-grid`; the fullscreen bar's half is another agent's)
 
 ## 7.4 Audio processing
 
@@ -170,7 +170,7 @@ The no-SPEAK drawing has no self-test, though one could be made here.
 
 | id | kind | sev | what | evidence | fix |
 |---|---|---|---|---|---|
-| C-16 | untested | S3 | The panel's blocked mic ("You can't speak in this channel") has no self-test; a throwaway channel whose @everyone overwrite denies SPEAK (as `voice-stream-gate` does for STREAM) would show it. Unit `joining_without_speak_shows_us_suppressed` covers the model only. | `G/decibell-shell/src/user_panel.rs:293-297`, `:676-682` | M |
+| C-16 | untested | S3 | The panel's blocked mic ("You can't speak in this channel") has no self-test; a throwaway channel whose @everyone overwrite denies SPEAK (as `voice-stream-gate` does for STREAM) would show it. Unit `joining_without_speak_shows_us_suppressed` covers the model only. | `G/decibell-shell/src/user_panel.rs:293-297`, `:676-682` | M | **Fixed: voice tests: the muted bubble, push-to-talk cues, the stats popover, the privacy code, no SPEAK, no keys and the grid seen working (audit 2, C-34, C-38, C-19, C-39, C-16, C-17, C-2)** (`voice-no-speak`)
 
 ## 7.9 Encryption
 
@@ -179,7 +179,7 @@ anti-replay window (2,048 counters, wrap-aware) correct by reading. Two rules ha
 
 | id | kind | sev | what | evidence | fix |
 |---|---|---|---|---|---|
-| C-17 | untested | S3 | "No keys → no voice" (a join with a locked or missing identity opens the passphrase prompt and joins nothing) and "plaintext media is ignored" have no self-test, only unit tests (`no_keys_no_voice`, `locked_keys_open_the_unlock_prompt_instead_of_voice`, `frame_crypto` tests). | `G/decibell-model/src/actions/voice.rs:260-293`; `K/media/pipeline.rs:1876-1882` | M |
+| C-17 | untested | S3 | "No keys → no voice" (a join with a locked or missing identity opens the passphrase prompt and joins nothing) and "plaintext media is ignored" have no self-test, only unit tests (`no_keys_no_voice`, `locked_keys_open_the_unlock_prompt_instead_of_voice`, `frame_crypto` tests). | `G/decibell-model/src/actions/voice.rs:260-293`; `K/media/pipeline.rs:1876-1882` | M | **Fixed: voice tests: the muted bubble, push-to-talk cues, the stats popover, the privacy code, no SPEAK, no keys and the grid seen working (audit 2, C-34, C-38, C-19, C-39, C-16, C-17, C-2)** (`voice-no-keys`: the locked and the missing identity; plaintext stream audio from a member through the relay, its picture played and its sound never; plaintext voice by the core's `what_reaches_a_jitter_buffer`, run)
 | C-18 | untested | S4 | The replay window's edges aren't tested: a counter exactly 2,047 and 2,048 behind, a shift that crosses a 64-bit word, a jump ≥ 2,048 that clears the bitmap. The implementation reads correct. | `K/media/frame_crypto.rs:104-196`; test `:832-881` | S **Fixed: core: test the anti-replay window's edges against a reference model (audit 2, C-18)** (no defect: the window agrees with the model everywhere) |
 
 ## 7.10 Connection stats
@@ -189,7 +189,7 @@ but no test reads the ping and loss history it draws.
 
 | id | kind | sev | what | evidence | fix |
 |---|---|---|---|---|---|
-| C-19 | untested | S4 | Nothing reads the popover's drawn ping and packet-loss history; `voice-join` checks only that the popover state is set and cleared. | `G/decibell-voice/src/selftests.rs` (check_join: "the latency readout opened the connection-stats popover") | S |
+| C-19 | untested | S4 | Nothing reads the popover's drawn ping and packet-loss history; `voice-join` checks only that the popover state is set and cleared. | `G/decibell-voice/src/selftests.rs` (check_join: "the latency readout opened the connection-stats popover") | S | **Fixed: voice tests: the muted bubble, push-to-talk cues, the stats popover, the privacy code, no SPEAK, no keys and the grid seen working (audit 2, C-34, C-38, C-19, C-39, C-16, C-17, C-2)** (`voice-stats-popover`)
 
 ## 7.11 Global hotkeys
 
@@ -240,7 +240,7 @@ self-test.
 
 | id | kind | sev | what | evidence | fix |
 |---|---|---|---|---|---|
-| C-34 | untested | S3 | No self-test of the bubble: shown over the user panel's mute button when muted speech is heard, gone after 3 s, not again for 60 s, cleared by unmute / deafen / leave, a click unmuting, hidden without SPEAK. A tone played into a null-sink microphone while muted would drive the real detector. Unit tests cover the detector and the model's flag only. | `K/media/capture_chain.rs:1863-1940`; `G/decibell-model/src/live/tests.rs:922-956` | M |
+| C-34 | untested | S3 | No self-test of the bubble: shown over the user panel's mute button when muted speech is heard, gone after 3 s, not again for 60 s, cleared by unmute / deafen / leave, a click unmuting, hidden without SPEAK. A tone played into a null-sink microphone while muted would drive the real detector. Unit tests cover the detector and the model's flag only. | `K/media/capture_chain.rs:1863-1940`; `G/decibell-model/src/live/tests.rs:922-956` | M | **Fixed: voice tests: the muted bubble, push-to-talk cues, the stats popover, the privacy code, no SPEAK, no keys and the grid seen working (audit 2, C-34, C-38, C-19, C-39, C-16, C-17, C-2)** (`voice-muted-bubble`, and `voice-no-speak` for the SPEAK rule; the 60 s's end is the core's unit test, run)
 | C-35 | question | S4 | The fullscreen stream bar shows the bubble without the no-SPEAK check the user panel makes (recorded in FEATURES as fact, not as a decision). | `G/decibell-voice/src/focus.rs:762-763` vs `G/decibell-shell/src/user_panel.rs:294-297` | S |
 
 ## 7.15 Clipping indicator
@@ -250,7 +250,7 @@ meter and badge in Settings → Audio match the row; no self-test shows them.
 
 | id | kind | sev | what | evidence | fix |
 |---|---|---|---|---|---|
-| C-36 | untested | S3 | No self-test draws the red meter or the Clipping badge (a full-scale tone into a null-sink microphone, during the mic test and in a session, would), nor checks that nothing shows while muted. | `G/decibell-settings/src/tabs/audio.rs:711-726`, `:780-786`; unit tests `K/media/capture_chain.rs:1838-1861`, `G/decibell-model/src/live/tests.rs:945-955` | M |
+| C-36 | untested | S3 | No self-test draws the red meter or the Clipping badge (a full-scale tone into a null-sink microphone, during the mic test and in a session, would), nor checks that nothing shows while muted. | `G/decibell-settings/src/tabs/audio.rs:711-726`, `:780-786`; unit tests `K/media/capture_chain.rs:1838-1861`, `G/decibell-model/src/live/tests.rs:945-955` | M | **Fixed (the badge): settings tests: the Clipping badge on a null-sink microphone; a self-test's mic test reports clipping and the gate (audit 2, C-36)** (`settings-audio-clipping`; the red fill isn't read: no probe on it in `tabs/audio.rs`)
 | C-37 | differs | S4 | A raw sample ≥ 32,700 counts as clipping whatever the Input Volume (the gain is taken as at least 1.0), while the row says "reach full scale after Input Volume". Arguably right (the converter clipped), but the row and the badge's advice ("lower Input Volume") don't fit that case. In Studio Mode the three samples are counted over 1,920 interleaved samples, in voice over 960. | `K/media/capture_chain.rs:1203-1222`; `K/media/pipeline.rs:1132-1133` | S |
 
 ## 7.16 Push-to-talk sounds
@@ -261,7 +261,7 @@ at the key's transition, not after the release delay) match the row; no self-tes
 
 | id | kind | sev | what | evidence | fix |
 |---|---|---|---|---|---|
-| C-38 | untested | S3 | No self-test: the Settings switch, a bound key in a live session playing the chirp into the session's output (`voice-cues` records cues and could). The unit test covers the switch off and muted only; deafened, outside a session and push to talk in voice-activity mode are not tested (PARITY's evidence cell claimed them). | `G/decibell-model/src/live/tests.rs:860-920`; rules at `G/decibell-model/src/actions/hotkeys.rs:61-91` | S |
+| C-38 | untested | S3 | No self-test: the Settings switch, a bound key in a live session playing the chirp into the session's output (`voice-cues` records cues and could). The unit test covers the switch off and muted only; deafened, outside a session and push to talk in voice-activity mode are not tested (PARITY's evidence cell claimed them). | `G/decibell-model/src/live/tests.rs:860-920`; rules at `G/decibell-model/src/actions/hotkeys.rs:61-91` | S | **Fixed: voice tests: the muted bubble, push-to-talk cues, the stats popover, the privacy code, no SPEAK, no keys and the grid seen working (audit 2, C-34, C-38, C-19, C-39, C-16, C-17, C-2)** (`voice-ptt-cues`, a DM call included)
 
 ## 7.17 Voice privacy code
 
@@ -271,6 +271,6 @@ the periodic self-update runs every 15:00 + (uid mod 60) × 2 s. Nothing of it i
 
 | id | kind | sev | what | evidence | fix |
 |---|---|---|---|---|---|
-| C-39 | untested | S3 | No self-test: the tooltip's code once ready, a click copying it and the toast, two members of a session showing the same code, a join or leave changing it, the periodic update. | `G/decibell-voice/src/pane.rs:597-666`; core test `K/e2ee/group.rs:1081` (read, not run) | M |
+| C-39 | untested | S3 | No self-test: the tooltip's code once ready, a click copying it and the toast, two members of a session showing the same code, a join or leave changing it, the periodic update. | `G/decibell-voice/src/pane.rs:597-666`; core test `K/e2ee/group.rs:1081` (read, not run) | M | **Fixed: voice tests: the muted bubble, push-to-talk cues, the stats popover, the privacy code, no SPEAK, no keys and the grid seen working (audit 2, C-34, C-38, C-19, C-39, C-16, C-17, C-2)** (`voice-privacy-code`; the periodic update by the core's unit test, run)
 | C-40 | untested | S3 | What listeners hear at an epoch change, now also every 15–17 minutes per member in a static call: the committer gets its success reply before the server broadcasts the commit and seals with the new epoch at once, while a receiver drops every packet of an epoch it has not merged yet (only the current and the previous epoch open). Not measured; nothing tests the media across an epoch change. | `C/main.cpp:1750-1759`; `K/e2ee/group.rs:686-687`, `:880-889`; `K/media/frame_crypto.rs:330-342` | M **Fixed: core: keep sealing with the previous epoch for 500 ms after our own self-update (audit 2, C-40); core: every member keeps sealing with its epoch for 500 ms after a commit that removes nobody (audit 2, C-40)** (measured through the real driver, three members, voice and video, merging 0–10 packets apart: before, a member lost the committer's packets and every earlier merger's until it merged, 2 items per packet per pair; after, none, also with two commits inside one grace (receivers now keep two past epochs for 2 s each). A removal still switches at once. Left as it was: a joiner's own first packets until each member merges its join; new cost: a joiner hears each member from that member's merge + 500 ms. Spec note 2026-12-04 with the local-stack merge spread; owner: "listen across a periodic key update", HANDOFF §6) |
 | C-41 | missing | S4 | The badge's copy is mouse-only: the badge takes no keyboard focus. | `G/decibell-voice/src/pane.rs:643-665` | S |
