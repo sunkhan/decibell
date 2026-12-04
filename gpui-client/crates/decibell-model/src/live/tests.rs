@@ -1161,3 +1161,7 @@ fn a_refused_codec_switch_rolls_back_with_a_toast(cx: &mut TestAppContext) {
 // Spatial Audio's positions as the engine is given them (audit 2, C-30, C-31).
 #[path = "spatial_tests.rs"]
 mod spatial;
+
+// Stream and per-user playback as every new engine is handed it (audit 2, L-4).
+#[path = "playback_tests.rs"]
+mod playback;

@@ -93,6 +93,11 @@ pub struct VoiceSession {
     pub(crate) prev_stream_owners: Option<HashSet<Uid>>,
     /// The spatial positions the running engine was given (nothing notifies on it).
     pub(crate) spatial: SpatialSent,
+    /// The gain other people's stream audio plays at, as the voice view last set it (the stream
+    /// volume and its mute; 0 while the focused stream is our own preview); none: never moved
+    /// from full. Kept across sessions (a disconnect and a sign-out keep it, as the view keeps its
+    /// slider): every new engine starts at full and is handed it (`apply_voice_prefs`; audit 2, L-4).
+    pub(crate) stream_gain: Option<f64>,
 }
 
 /// What the voice engine was told of each person's spatial position, so a roster change sends
@@ -276,8 +281,14 @@ impl VoiceSession {
     }
 
     pub(crate) fn reset(&mut self, cx: &mut Context<Self>) {
-        *self = VoiceSession::default();
+        let stream_gain = self.stream_gain;
+        *self = VoiceSession { stream_gain, ..VoiceSession::default() };
         cx.notify();
+    }
+
+    /// The stream gain a new engine is handed (none: it starts at full, which is right).
+    pub fn stream_gain(&self) -> Option<f64> {
+        self.stream_gain
     }
 }
 

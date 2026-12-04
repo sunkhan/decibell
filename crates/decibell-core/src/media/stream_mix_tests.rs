@@ -80,6 +80,8 @@ struct Rig {
     /// Everything the device pulled, in order.
     played: Vec<i16>,
     pulled: usize,
+    /// The stream volume the engine was handed (`SetStreamVolume`; a new engine: 1.0).
+    volume: f32,
 }
 
 impl Rig {
@@ -92,6 +94,7 @@ impl Rig {
             ducker: StreamDucker::new(),
             played: Vec::new(),
             pulled: 0,
+            volume: 1.0,
         }
     }
 
@@ -131,7 +134,7 @@ impl Rig {
             low_water,
             prime,
             stereo,
-            volume: 1.0,
+            volume: self.volume,
             any_remote_speaking: speaking,
             ducker: &mut self.ducker,
             prod: &self.prod,
@@ -373,9 +376,15 @@ fn scenario(seed: u64, ticks: usize, frame: usize) -> Vec<Tick> {
 /// Run `ticks` through one stream with the per-peer drain as it was, or with
 /// the mix; what the device played.
 fn run_one(old: bool, ticks: &[Tick], packets: &[Vec<u8>], stereo: bool, rate: u32, t0: Instant) -> (Vec<i16>, [u64; 4]) {
+    run_one_at(1.0, old, ticks, packets, stereo, rate, t0)
+}
+
+/// [`run_one`] with the stream volume at `volume`.
+fn run_one_at(volume: f32, old: bool, ticks: &[Tick], packets: &[Vec<u8>], stereo: bool, rate: u32, t0: Instant) -> (Vec<i16>, [u64; 4]) {
     let channels = if stereo { 2 } else { 1 };
     let (low_water, prime) = pacing(rate as usize / 50, rate, channels);
     let mut rig = Rig::new(rate);
+    rig.volume = volume;
     rig.ducker.set(true, 60);
     let key = peer_key("4711");
     let mut peers: HashMap<PeerKey, PeerAudio> = HashMap::new();
@@ -427,6 +436,43 @@ fn one_stream_plays_exactly_what_the_per_peer_drain_played() {
             }
             assert_eq!(got.len(), want.len(), "{label}: as many samples");
             println!("{label}: {} samples identical; {want_counts:?} (dropped, PLC, expand, decoded)", got.len());
+        }
+    }
+}
+
+/// Audit 2, L-4: a new voice engine is now handed the stream volume the voice view shows (a
+/// rejoin, a channel switch, a DM call; before, every new engine played streams at full until
+/// the slider moved). What that gain does to the sound is the mix's existing path, checked here
+/// sample for sample at the gains a person leaves the slider at: the stream mute (0: silence from
+/// the first sample), a third, and full, each against the per-peer drain at the same gain, ducking
+/// on, into a 48 kHz and a 44.1 kHz device, stereo and mono.
+#[test]
+fn a_stream_plays_at_the_volume_the_engine_was_handed() {
+    let t0 = Instant::now();
+    const TICKS: usize = 300;
+    let packets = opus_packets(TICKS + 2, 330.0, 9000.0, |f| f % 50 >= 35);
+    for (stereo, rate) in [(true, 48_000), (false, 44_100)] {
+        let frame = rate as usize / 50 * if stereo { 2 } else { 1 };
+        let ticks = scenario(7, TICKS, frame);
+        let (full, _) = run_one_at(1.0, false, &ticks, &packets, stereo, rate, t0);
+        for volume in [0.0f32, 0.33, 1.0] {
+            let label = format!("stereo={stereo} rate={rate} volume={volume}");
+            let (want, _) = run_one_at(volume, true, &ticks, &packets, stereo, rate, t0);
+            let (got, _) = run_one_at(volume, false, &ticks, &packets, stereo, rate, t0);
+            assert_eq!(got.len(), want.len(), "{label}: as many samples");
+            if let Some(i) = got.iter().zip(&want).position(|(a, b)| a != b) {
+                panic!("{label}: sample {i} of {} differs: mix {} against per-peer {}", want.len(), got[i], want[i]);
+            }
+            let peak = got.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            let full_peak = full.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            if volume == 0.0 {
+                assert_eq!(peak, 0, "{label}: the stream mute plays silence from the first sample");
+            } else if volume < 1.0 {
+                assert!(full_peak > 1000 && peak < full_peak / 2, "{label}: peak {peak} against {full_peak} at full");
+            } else {
+                assert_eq!(got, full, "{label}: full is the unscaled stream");
+            }
+            println!("{label}: {} samples identical to the per-peer drain at that volume, peak {peak} (full {full_peak})", got.len());
         }
     }
 }

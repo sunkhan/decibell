@@ -427,6 +427,8 @@ pub(crate) fn engine_prefs(s: &decibell_core::config::AppSettings) -> [EnginePre
 
 fn send_pref(pref: EnginePref, cx: &mut App) {
     use api::voice as v;
+    #[cfg(test)]
+    pushed::record(pushed::Push::Pref(pref.clone()));
     match pref {
         EnginePref::Threshold(threshold_db) => fire("set_voice_threshold", v::set_voice_threshold(v::SetVoiceThresholdArgs { threshold_db }), cx),
         EnginePref::EchoCancellation(enabled) => fire("set_aec_enabled", v::set_aec_enabled(v::SetAecEnabledArgs { enabled }), cx),
@@ -461,6 +463,14 @@ pub fn apply_voice_prefs(model: &Model, cx: &mut App) {
                 // Enabling the split rebuilds the voice output on the default device: the
                 // chosen devices go after it.
                 let (output, stream_output) = (s.output_device.clone(), s.stream_output_device.clone());
+                #[cfg(test)]
+                for push in [
+                    pushed::Push::SeparateStreamOutput(true, stream_output.clone()),
+                    pushed::Push::OutputDevice(output.clone()),
+                    pushed::Push::StreamOutputDevice(stream_output.clone()),
+                ] {
+                    pushed::record(push);
+                }
                 cx.spawn(async move |_| {
                     let _ = core(api::voice::set_separate_stream_output(api::voice::SetSeparateStreamOutputArgs {
                         enabled: true,
@@ -481,11 +491,89 @@ pub fn apply_voice_prefs(model: &Model, cx: &mut App) {
             _ => {}
         }
     }
+    // A new engine plays streams at full volume: the stream volume and its mute, as the voice
+    // view last set them (audit 2, L-4: they were handed only to the engine running when they
+    // moved, so after a rejoin, a channel switch or a DM call a muted stream played at full).
+    if let Some(gain) = model.live.voice.session.read(cx).stream_gain {
+        push_stream_gain(gain, cx);
+    }
+}
+
+/// The last stream gain handed to the core (`f64` bits; NaN: none yet), for the self-tests: the
+/// core has no getter.
+pub static STREAM_GAIN_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x7ff8_0000_0000_0000);
+
+/// [`STREAM_GAIN_SENT`] as a number (`None`: nothing sent yet).
+pub fn stream_gain_sent() -> Option<f64> {
+    let gain = f64::from_bits(STREAM_GAIN_SENT.load(std::sync::atomic::Ordering::Relaxed));
+    (!gain.is_nan()).then_some(gain)
+}
+
+/// The gain other people's stream audio plays at, from the voice view's controls (the stream
+/// volume and its mute; 0 while the focused stream is our own preview: `decibell-voice`'s
+/// `StreamGain`): to the running engine, and kept for the next ones (`apply_voice_prefs`). One
+/// level for every watched stream (the engine mixes them, then applies it).
+pub fn set_stream_gain(gain: f64, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    let gain = gain.clamp(0.0, 1.0);
+    let active = model.live.voice.session.update(cx, |s, _| {
+        s.stream_gain = Some(gain);
+        s.media_session_active()
+    });
+    if active {
+        push_stream_gain(gain, cx);
+    }
+}
+
+fn push_stream_gain(gain: f64, cx: &mut App) {
+    #[cfg(test)]
+    pushed::record(pushed::Push::StreamGain(gain));
+    if crate::core::is_running() {
+        STREAM_GAIN_SENT.store(gain.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
+    fire("set_stream_volume", api::voice::set_stream_volume(api::voice::SetStreamVolumeArgs { volume: gain }), cx);
+}
+
+/// What the model handed a voice engine, with the values (`call::sent` keeps only which calls
+/// went out): the unit tests of what a new engine gets (audit 2, L-4).
+#[cfg(test)]
+pub(crate) mod pushed {
+    use std::cell::RefCell;
+
+    use super::EnginePref;
+    use crate::ids::Uid;
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub(crate) enum Push {
+        Pref(EnginePref),
+        StreamGain(f64),
+        UserGain(Uid, f64),
+        SeparateStreamOutput(bool, Option<String>),
+        OutputDevice(Option<String>),
+        StreamOutputDevice(Option<String>),
+        SpatialPosition(Uid, [f32; 2]),
+    }
+
+    thread_local! {
+        static LOG: RefCell<Vec<Push>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn record(push: Push) {
+        LOG.with(|l| l.borrow_mut().push(push));
+    }
+
+    /// What was handed over since the last `take`, in order.
+    pub(crate) fn take() -> Vec<Push> {
+        LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
+    }
 }
 
 // ── Mic, headphones, leaving ────────────────────────────────────────────────
 
-/// The mic button. Unmuting while deafened also undeafens (Discord's rule).
+/// The mic button (the dock's, the user panel's, the mute hotkey). Unmuting while deafened
+/// also undeafens (Discord's rule): one change of the core's record (`set_voice_mic`), not an
+/// undeafen and an unmute (audit 2, L-7: two calls announced "muted, not deafened" in between,
+/// and in the other order of their announcements that was the last word).
 pub fn toggle_mute(cx: &mut App) {
     let Some(model) = model(cx) else { return };
     let (muted, deafened) = {
@@ -602,6 +690,8 @@ pub fn push_user_gain(model: &Model, uid: Uid, cx: &mut App) {
         return;
     }
     let g = gain::effective_gain(model.settings.read(cx).get(), uid);
+    #[cfg(test)]
+    pushed::record(pushed::Push::UserGain(uid, g));
     fire("set_user_volume", api::voice::set_user_volume(api::voice::SetUserVolumeArgs { uid, gain: g }), cx);
 }
 
@@ -663,6 +753,8 @@ fn push_spatial_positions(model: &Model, uids: &[Uid], fresh: bool, cx: &mut App
     };
     let send = model.live.voice.session.update(cx, |s, _| s.spatial.changes(&positions, fresh));
     for (uid, [x, y]) in send {
+        #[cfg(test)]
+        pushed::record(pushed::Push::SpatialPosition(uid, [x, y]));
         fire(
             "set_user_spatial_position",
             api::voice::set_user_spatial_position(api::voice::SetUserSpatialPositionArgs { uid, x, y }),
@@ -726,6 +818,8 @@ fn push_one_spatial_position(model: &Model, uid: Uid, [x, y]: [f32; 2], cx: &mut
         session.media_session_active() && model.settings.read(cx).get().spatial_audio_enabled
     };
     if live && model.live.voice.session.update(cx, |s, _| s.spatial.one(uid, [x, y])) {
+        #[cfg(test)]
+        pushed::record(pushed::Push::SpatialPosition(uid, [x, y]));
         fire(
             "set_user_spatial_position",
             api::voice::set_user_spatial_position(api::voice::SetUserSpatialPositionArgs { uid, x, y }),

@@ -19,7 +19,6 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use decibell_common::{NicknameWatch, UserAvatar, Watch, display_name, user_name};
-use decibell_core::api;
 use decibell_model::live::voice::streams::StreamInfo;
 use decibell_model::{Model, Uid, actions};
 use decibell_ui::motion::{self, Transition};
@@ -372,27 +371,13 @@ impl StreamGain {
     }
 }
 
-/// The last stream-audio gain handed to the core (`f64` bits; NaN: none yet), for the self-tests:
-/// the core has no getter.
-pub static STREAM_GAIN_SENT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x7ff8_0000_0000_0000);
+/// The last stream-audio gain handed to the core, for the self-tests (the core has no getter).
+pub use decibell_model::actions::voice::stream_gain_sent;
 
-/// [`STREAM_GAIN_SENT`] as a number (`None`: nothing sent yet).
-pub fn stream_gain_sent() -> Option<f64> {
-    let gain = f64::from_bits(STREAM_GAIN_SENT.load(std::sync::atomic::Ordering::Relaxed));
-    (!gain.is_nan()).then_some(gain)
-}
-
-/// `set_stream_volume` (the global stream-audio gain).
+/// The global stream-audio gain: to the running engine, and kept by the model for every engine
+/// after it (a rejoin, a channel switch, a DM call: audit 2, L-4).
 pub fn set_stream_volume(volume: f64, cx: &mut App) {
-    if !decibell_model::core::is_running() {
-        return;
-    }
-    STREAM_GAIN_SENT.store(volume.to_bits(), std::sync::atomic::Ordering::Relaxed);
-    cx.background_executor()
-        .spawn(async move {
-            let _ = api::voice::set_stream_volume(api::voice::SetStreamVolumeArgs { volume }).await;
-        })
-        .detach();
+    decibell_model::actions::voice::set_stream_gain(volume, cx);
 }
 
 /// Escape while the voice view shows a focused stream steps back: fullscreen → the panel → the

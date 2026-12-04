@@ -2070,6 +2070,18 @@ Things only the owner can do; nothing here blocks the rest.
      ms late: taken out, but in two runs of six it came back to about 16 dB removed after a few seconds (not
      explained). AEC3 cancels nothing whose reference comes after the echo, nor an echo more than about half a
      second behind it.
+- **The listening test for audit 2's last loose ends** (`wip/fix2-last`, L-4 and L-7; two clients A and B, headphones).
+  The gain each new engine gets is checked in the model (`live/playback_tests.rs`) and what that gain does to a
+  stream sample for sample (`stream_mix_tests.rs`, `a_stream_plays_at_the_volume_the_engine_was_handed`); never heard:
+  1. Stream volume in a new session (L-4): A watches B's stream with sound, sets the stream volume to about a third,
+     then leaves and joins again, switches to another channel and back (B streaming there), and takes a DM call in
+     which B shares with sound: each time the stream's sound comes back at the level the slider shows, from its first
+     second. Then the same with the stream muted (the stream menu's Mute stream): silent every time. (Before: full
+     volume in every new session until the slider was moved.)
+  2. The mic button while deafened (L-7): B mutes, deafens, then presses the mic button (the dock's, then the user
+     panel's, then the mute hotkey, muting and deafening again between): A hears B again at once each time, and B's
+     panel goes from muted-and-deafened straight to neither, never showing the mic muted with the headphones on.
+     Nothing about how B sounds changes.
 - **Interface sounds, side by side with Electron** (native client and Electron on the same account settings,
   same headphones): join and leave a voice channel, have someone else join and leave, mute / unmute, deafen /
   undeafen, start and stop a stream, call and be called (ring until answered, declined, timed out; with Do Not
