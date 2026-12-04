@@ -330,7 +330,7 @@ pub(crate) fn model(cx: &App) -> Model {
     Model::global(cx).clone()
 }
 
-fn daily_gaming() -> ServerId {
+pub(crate) fn daily_gaming() -> ServerId {
     ServerId::from_central(1)
 }
 
@@ -383,7 +383,7 @@ fn right_click(cx: &TestCx, position: Point<gpui::Pixels>) -> Result<()> {
 }
 
 /// Signed in and Daily Gaming connected, with how long each took.
-async fn signed_in(cx: &TestCx) -> Result<()> {
+pub(crate) async fn signed_in(cx: &TestCx) -> Result<()> {
     let t = wait_for(cx, Duration::from_secs(30), "the sign-in", |cx| model(cx).auth.read(cx).is_authenticated).await?;
     cx.log(format_args!("signed in as {ACCOUNT} after {} ms", t.as_millis()));
     let t = wait_for(cx, Duration::from_secs(30), "Daily Gaming to connect", |cx| model(cx).connections.read(cx).is_connected(daily_gaming())).await?;
@@ -392,7 +392,7 @@ async fn signed_in(cx: &TestCx) -> Result<()> {
 }
 
 /// Daily Gaming open on `#general` by clicks, its channel list drawn.
-async fn open_general(cx: &TestCx) -> Result<()> {
+pub(crate) async fn open_general(cx: &TestCx) -> Result<()> {
     click_probe(cx, "server-tile:1").await?;
     let opened = wait_for(cx, Duration::from_secs(10), "Daily Gaming's channels", |cx| {
         let m = model(cx);
@@ -470,7 +470,7 @@ async fn check_signin(cx: TestCx) -> Result<()> {
 /// retained scene without drawing) and returns the counters. A second, not GPUI's 250 ms: what a
 /// navigation asks for arrives over the network (the presence subscription goes out 600 ms after
 /// the rows that want it are drawn, and central's answer redraws the dots).
-async fn settle_drawn(cx: &TestCx) -> Result<Frames> {
+pub(crate) async fn settle_drawn(cx: &TestCx) -> Result<Frames> {
     let started = Instant::now();
     let mut last = cx.frames()?;
     let mut quiet_since = Instant::now();

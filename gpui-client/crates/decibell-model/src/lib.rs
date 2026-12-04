@@ -32,6 +32,8 @@ pub mod pump;
 pub mod regional;
 pub mod save_echo;
 pub mod stores;
+#[cfg(feature = "fixtures")]
+pub mod test_seams;
 
 use std::path::PathBuf;
 use std::rc::Rc;

@@ -148,6 +148,9 @@ pub fn selftests() -> Vec<SelfTest> {
             run: |cx| Box::pin(community_unreachable(cx)),
         },
     ]
+    .into_iter()
+    .chain(bar::selftests())
+    .collect()
 }
 
 pub fn checks() -> Vec<SelfTest> {
@@ -178,6 +181,9 @@ pub fn checks() -> Vec<SelfTest> {
             run: |cx| Box::pin(check_community_unreachable(cx)),
         },
     ]
+    .into_iter()
+    .chain(bar::checks())
+    .collect()
 }
 
 // ── Shared pieces ────────────────────────────────────────────────────────────────────────────
@@ -2096,3 +2102,5 @@ async fn check_resume_communities(cx: TestCx) -> Result<()> {
     cx.log(format_args!("{down_name} back: its reconnect signed in with the fresh token: it names us {renamed}"));
     log_out(&cx).await
 }
+
+mod bar;

@@ -45,6 +45,11 @@ pub fn message_received(model: &Model, p: MessageReceivedPayload, cx: &mut App) 
             return;
         }
     }
+    #[cfg(feature = "fixtures")]
+    if from_self && p.id > 0 && crate::test_seams::take_withheld_echo(&p.content) {
+        log::info!("[test seam] our echo of DM {} withheld", p.id);
+        return;
+    }
     let message = Arc::new(Message::from_received(p));
     // Being read: this conversation open in the DM view on screen, the window focused and its
     // list at the live bottom (the view keeps `DmList::reading`; owner, 2026-11-26). The

@@ -309,21 +309,31 @@ pub fn retry_connect_now(server: ServerId, cx: &mut App) {
     });
 }
 
+/// The roster's page sizes: [`ROSTER_FIRST_PAGE`] then [`ROSTER_PAGE`] (a self-test may ask for
+/// smaller ones, `fixtures` only: audit 2, A-17).
+fn roster_pages() -> (i32, i32) {
+    #[cfg(feature = "fixtures")]
+    return crate::test_seams::roster_pages((ROSTER_FIRST_PAGE, ROSTER_PAGE));
+    #[cfg(not(feature = "fixtures"))]
+    (ROSTER_FIRST_PAGE, ROSTER_PAGE)
+}
+
 /// The roster's requests (`Communities` hands this to every `Roster`).
 pub(crate) fn send_member_request(server: ServerId, request: MemberRequest, cx: &mut App) {
     let server_id = server.wire();
     let first_page = request == MemberRequest::FirstPage;
+    let (first_limit, next_limit) = roster_pages();
     let args = match request {
         MemberRequest::FirstPage => api::community::ListMembersArgs {
             server_id,
             after: Some(String::new()),
-            limit: Some(ROSTER_FIRST_PAGE),
+            limit: Some(first_limit),
             uids: None,
         },
         MemberRequest::NextPage { after } => api::community::ListMembersArgs {
             server_id,
             after: Some(after.to_string()),
-            limit: Some(ROSTER_PAGE),
+            limit: Some(next_limit),
             uids: None,
         },
         MemberRequest::Lookup(uids) => api::community::ListMembersArgs {

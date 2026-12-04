@@ -359,7 +359,14 @@ fn send(peer: Uid, content: &str, reply_to: i64, gif: bool, cx: &mut App) -> Sen
         if let Some(previous) = previous {
             previous.await;
         }
-        let result = if crate::core::is_running() {
+        #[cfg(feature = "fixtures")]
+        let swallowed = crate::test_seams::take_swallowed_send(&args.message);
+        #[cfg(not(feature = "fixtures"))]
+        let swallowed = false;
+        let result = if swallowed {
+            log::info!("[test seam] a DM send swallowed: never handed to the core");
+            Ok(())
+        } else if crate::core::is_running() {
             api::messaging::send_private_message(args).await.map_err(crate::error::UiError::from)
         } else {
             Err(crate::error::UiError::not_running())
@@ -390,6 +397,15 @@ fn send(peer: Uid, content: &str, reply_to: i64, gif: bool, cx: &mut App) -> Sen
     SendOutcome::Sent { nonce }
 }
 
+/// How long the watchdog waits for the echo: [`ECHO_TIMEOUT`] (a self-test may shorten it,
+/// `fixtures` only).
+fn dm_echo_timeout() -> Duration {
+    #[cfg(feature = "fixtures")]
+    return crate::test_seams::echo_timeout(ECHO_TIMEOUT);
+    #[cfg(not(feature = "fixtures"))]
+    ECHO_TIMEOUT
+}
+
 /// The DM echo watchdog (`watchDmEcho`): central echoes our DIRECT_MSG with the nonce, or
 /// answers an error with it. Neither within 30 s → the same check against the
 /// conversation's history (DM rows carry no nonce: our text settles it), then withdraw.
@@ -399,7 +415,7 @@ pub fn watch_echo(peer: Uid, nonce: SharedString, cx: &mut App) {
     let task = cx.spawn({
         let (model, slice, nonce) = (model.clone(), slice.clone(), nonce.clone());
         async move |cx| {
-            cx.background_executor().timer(ECHO_TIMEOUT).await;
+            cx.background_executor().timer(dm_echo_timeout()).await;
             let pending = |cx: &mut gpui::AsyncApp| cx.update(|cx| slice.read(cx).bubble(&nonce).filter(|m| m.pending).cloned());
             let signed_in = |cx: &mut gpui::AsyncApp| cx.update(|cx| central_signed_in(&model, cx));
             loop {

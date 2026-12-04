@@ -13,7 +13,7 @@ required-features = ["fixtures"]
 [features]
 # The deterministic fixture the shell's screens are drawn from (hand-built core events fed
 # through the model's router), its JSON export for the Electron captures, and the screens.
-fixtures = ["dep:serde_json"]
+fixtures = ["dep:serde_json", "decibell-model/fixtures"]
 
 [dependencies]
 gpui.workspace = true

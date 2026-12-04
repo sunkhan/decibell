@@ -74,6 +74,7 @@ pub fn selftests() -> Vec<SelfTest> {
         SelfTest { name: "dm-list-order", about: "three throwaway accounts: the DM list's drawn order and previews follow each new message", run: |cx| Box::pin(dm_flows::parent(cx, "dm-list-order", 3)) },
         SelfTest { name: "dm-delete-edit", about: "delete through the row (confirmation, Enter) and with Shift, gone for the peer too; a delete and an edit central refuses: the row back, central's text in the toasts", run: |cx| Box::pin(dm_flows::parent(cx, "dm-delete-edit", 2)) },
         SelfTest { name: "dm-friends-only", about: "a DM to a friends-only stranger: the bubble withdrawn, \"Message not sent\" with central's text; a call refused", run: |cx| Box::pin(dm_flows::parent(cx, "dm-friends-only", 2)) },
+        SelfTest { name: "dm-echo-watchdog", about: "(audit 2, A-10) the DM echo watchdog end to end, its 30 s shortened by a test seam: a send that never went out (no echo, nothing in the history) is withdrawn, \"Message not sent\", its text back in the box; a send whose echo alone was lost stays, confirmed by the history, no toast", run: |cx| Box::pin(dm_flows::parent(cx, "dm-echo-watchdog", 2)) },
         SelfTest { name: "dm-e2ee-keys", about: "the set-up nudge dismissed; Change passphrase and Reset keys from Settings (the other device locks, the peer sees it); the keys-changed notice; locked or the peer's keys gone: refused, never plaintext", run: |cx| Box::pin(dm_flows::parent(cx, "dm-e2ee-keys", 2)) },
         SelfTest { name: "friends-flow", about: "throwaway accounts: request by name, accept, both lists, remove; block / unblock", run: |cx| Box::pin(parties(cx, "friends-flow", &["a", "b"])) },
         SelfTest { name: "friends-page", about: "as alice: the tabs show the seeded state (bob, carol friends; dave pending; erin blocked)", run: |cx| Box::pin(alice(cx, "home-friends-page")) },
@@ -352,6 +353,7 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "home-dm-delete-edit", about: "(in the app) deletes and refusals", run: |cx| Box::pin(dm_flows::check_delete_edit(cx)) },
         SelfTest { name: "home-dm-friends-only", about: "(in the app) a friends-only stranger", run: |cx| Box::pin(dm_flows::check_friends_only(cx)) },
         SelfTest { name: "home-dm-e2ee-keys", about: "(in the app) key changes", run: |cx| Box::pin(dm_flows::check_e2ee_keys(cx)) },
+        SelfTest { name: "home-dm-echo-watchdog", about: "(in the app) the echo watchdog", run: |cx| Box::pin(dm_flows::check_echo_watchdog(cx)) },
     ]
     .into_iter()
     .chain(people::checks())

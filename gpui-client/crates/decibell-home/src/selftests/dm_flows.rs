@@ -11,6 +11,9 @@
 //!   message): the row comes back, the toasts carry central's text.
 //! - `dm-friends-only`: B takes DMs from friends only; A's composer send to B is withdrawn with
 //!   "Message not sent" and central's text, and a call to B is refused ("Can't call").
+//! - `dm-echo-watchdog` (audit 2, A-10): the echo watchdog's wait shortened by a test seam; a send
+//!   the seam keeps from going out is withdrawn after it with "Message not sent" and the text back
+//!   in the box; a send whose echo alone the seam drops is confirmed by the history and stays.
 //! - `dm-e2ee-keys`: the set-up nudge dismissed; Settings → Privacy's Change passphrase (a fresh
 //!   device unlocks with the new one) and Reset keys (A's other device locks, B sees the change);
 //!   B resetting: the "keys changed" notice here, dismissed; A's keys reset on another device:
@@ -559,6 +562,115 @@ pub(super) async fn check_friends_only(cx: TestCx) -> Result<()> {
     actor.cue("done", 1)?;
     let dump = b.line(&cx, "DUMP dm", Duration::from_secs(30)).await?;
     ensure!(!dump.contains(&text), "B received the refused message: {dump}");
+    b.line(&cx, "DONE", Duration::from_secs(30)).await?;
+    cx.update(|_, cx| decibell_harness::focus::hold_window_focus(None, cx))?;
+    sign_out(&cx).await
+}
+
+// ── dm-echo-watchdog (audit 2, A-10) ─────────────────────────────────────────────────────────
+
+/// The watchdog's wait while this check runs (the product's is 30 s: a test seam shortens it, the
+/// rest of the path is the product's).
+#[cfg(feature = "fixtures")]
+const ECHO_WAIT: Duration = Duration::from_secs(2);
+
+/// Our bubble with `text`: (pending, stored id).
+#[cfg(feature = "fixtures")]
+fn bubble(peer: Uid, text: &str, cx: &App) -> Option<(bool, i64)> {
+    conversation_rows(peer, cx).iter().find(|m| &*m.content == text).map(|m| (m.pending, m.id))
+}
+
+pub(super) async fn check_echo_watchdog(cx: TestCx) -> Result<()> {
+    #[cfg(feature = "fixtures")]
+    return echo_watchdog(cx).await;
+    #[cfg(not(feature = "fixtures"))]
+    {
+        let _ = cx;
+        bail!("this build has no test seams (the fixtures feature)")
+    }
+}
+
+#[cfg(feature = "fixtures")]
+async fn echo_watchdog(cx: TestCx) -> Result<()> {
+    let (actor, me, central) = begin(&cx).await?;
+    let b_name = actor.peer.clone();
+    let run = run_tag();
+    let (lost, unechoed) = (format!("never went out ({run})"), format!("echo lost ({run})"));
+    let u = format!("uid:{me}");
+    let b_profile = TempDir::new("echo-b")?;
+    let script: Vec<String> = [
+        vec!["wait-dm".to_string(), u.clone(), unechoed.clone(), "print".into(), "got-unechoed".into()],
+        vec!["wait-file".to_string(), cue_path(&actor, "done"), "dump".into(), "dm".into(), u.clone(), "logout".into(), "wait".into(), "logged-out".into()],
+    ]
+    .concat();
+    let (mut b, peer) = person(&cx, "b", &b_profile.0, &central, &b_name, &actor.password, script).await?;
+    open_conversation(&cx, peer, &b_name).await?;
+    cx.update(|_, _| decibell_model::test_seams::set_echo_timeout(Some(ECHO_WAIT)))?;
+
+    // 1. Never went out: no echo, nothing in the history: withdrawn after the wait, the toast, the
+    // text back in the box.
+    decibell_model::test_seams::swallow_dm_send(&lost);
+    clear_composer(&cx).await?;
+    cx.type_text(&lost)?;
+    cx.keystroke("enter")?;
+    let sent_at = Instant::now();
+    {
+        let t = lost.clone();
+        wait_for(&cx, Duration::from_secs(3), "the faded bubble", move |cx| bubble(peer, &t, cx).is_some_and(|(pending, _)| pending)).await?;
+    }
+    {
+        let t = lost.clone();
+        wait_for(&cx, Duration::from_secs(20), "the watchdog to withdraw it", move |cx| bubble(peer, &t, cx).is_none()).await?;
+    }
+    let after = sent_at.elapsed();
+    ensure!(after >= ECHO_WAIT, "withdrawn {} ms after the send, before the watchdog's wait", after.as_millis());
+    let said = cx.update(|_, cx| toast("Message not sent", cx))?;
+    let (draft, _) = cx.update(move |_, cx| draft_and_error(peer, cx))?;
+    ensure!(
+        said.as_ref().is_some_and(|(s, body)| *s == Severity::Error && body == "The server didn't confirm it. Your text is back in the message box."),
+        "the watchdog's toast: {said:?}"
+    );
+    ensure!(draft == lost, "the text back in the box: {draft:?}");
+    cx.log(format_args!(
+        "a send that never went out: the bubble withdrawn {:.1} s later (the wait {} s, then the history asked), \"Message not sent\", the text back in the box",
+        after.as_secs_f64(),
+        ECHO_WAIT.as_secs()
+    ));
+    clear_composer(&cx).await?;
+    cx.update(|_, cx| {
+        model(cx).toasts.update(cx, |t, cx| {
+            let ids: Vec<u64> = t.toasts().iter().map(|t| t.id).collect();
+            for id in ids {
+                t.dismiss(id, cx);
+            }
+        })
+    })?;
+
+    // 2. Sent and stored, only its echo lost: the history answers for it and the bubble stays.
+    decibell_model::test_seams::withhold_dm_echo(&unechoed);
+    cx.type_text(&unechoed)?;
+    cx.keystroke("enter")?;
+    b.mark(&cx, "got-unechoed").await?;
+    {
+        let t = unechoed.clone();
+        ensure!(cx.update(move |_, cx| bubble(peer, &t, cx))?.is_some_and(|(pending, _)| pending), "B got it, yet our bubble isn't pending (the echo wasn't withheld)");
+    }
+    {
+        let t = unechoed.clone();
+        wait_for(&cx, Duration::from_secs(20), "the history to settle the bubble", move |cx| bubble(peer, &t, cx).is_some_and(|(pending, id)| !pending && id > 0)).await?;
+    }
+    cx.sleep(Duration::from_millis(500)).await;
+    let (kept, said) = {
+        let t = unechoed.clone();
+        cx.update(move |_, cx| (bubble(peer, &t, cx), toast("Message not sent", cx)))?
+    };
+    ensure!(kept.is_some_and(|(pending, id)| !pending && id > 0) && said.is_none(), "an echo lost: the row {kept:?}, a toast {said:?}");
+    cx.log("sent, only the echo lost: after the wait the history found it; the row stays (stored id), no toast");
+
+    cx.update(|_, _| decibell_model::test_seams::set_echo_timeout(None))?;
+    actor.cue("done", 1)?;
+    let dump = b.line(&cx, "DUMP dm", Duration::from_secs(30)).await?;
+    ensure!(!dump.contains(lost.as_str()), "B received the send that never went out: {dump}");
     b.line(&cx, "DONE", Duration::from_secs(30)).await?;
     cx.update(|_, cx| decibell_harness::focus::hold_window_focus(None, cx))?;
     sign_out(&cx).await

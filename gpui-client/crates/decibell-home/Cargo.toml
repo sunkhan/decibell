@@ -15,7 +15,7 @@ required-features = ["fixtures"]
 # The deterministic people fixture (friends in every state, DM conversations plaintext /
 # encrypted / locked / key-changed, statuses and status messages) fed through the model's router
 # on top of the shell's fixture, its JSON export for the Electron captures, and the screens.
-fixtures = ["decibell-shell/fixtures", "dep:serde_json"]
+fixtures = ["decibell-shell/fixtures", "decibell-model/fixtures", "dep:serde_json"]
 
 [dependencies]
 gpui.workspace = true
