@@ -630,11 +630,6 @@ async fn measured(w: &TestCx, list: &Entity<decibell_chat::MessageList>) -> Resu
     }
 }
 
-#[cfg(not(target_os = "linux"))]
-async fn frame(_: &TestCx) -> Result<Frame> {
-    bail!("reading a window's frame back is built for the wgpu renderer only")
-}
-
 /// B-12: a pending bubble (our send before its echo) is drawn faded: `faded()` halves the alpha
 /// of its name and time and `rich_pending` its text (the renderer's `opacity-50` on the content
 /// column). Read as the colours the row hands GPUI's painter (a probe in `paint_bubble`): the
