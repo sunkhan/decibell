@@ -289,6 +289,9 @@ impl Render for UserPanel {
             connected.as_ref().is_some_and(|(server, channel)| !model.channel_permission(*server, channel, perm::SPEAK, cx));
         let mic_off = muted || speak_blocked;
         let show_muted_speaking = muted_speaking && !speak_blocked;
+        // As drawn, for the self-tests: the mic blocked by a missing SPEAK, and the bubble.
+        crate::probes::flag("user-panel-speak-blocked", speak_blocked);
+        crate::probes::flag("user-panel-muted-speaking", show_muted_speaking);
         let streaming = voice.own_stream.read(cx).is_live();
         // The stream-audio button shows while streaming with audio where apps can be picked.
         let audio_button = streaming

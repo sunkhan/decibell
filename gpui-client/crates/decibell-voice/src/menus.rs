@@ -532,6 +532,13 @@ fn stats_popover(anchor: Bounds<Pixels>, cx: &mut Context<PanelPopovers>) -> imp
             if drew && let Ok(path) = loss.build() {
                 window.paint_path(path, error);
             }
+            // What the graph drew, for the self-tests (`voice-stats-popover`): the points of
+            // each line (the ping line skips samples without a ping).
+            if decibell_shell::probes::enabled() {
+                let ping_drawn = graph_samples.iter().filter(|s| s.ping_ms.and_then(|p| point_of(s, p as f32, ping_max)).is_some()).count();
+                let loss_drawn = graph_samples.iter().filter(|s| point_of(s, s.loss_pct, 100.).is_some()).count();
+                decibell_shell::probes::text("stats-graph", &SharedString::from(format!("ping {ping_drawn} loss {loss_drawn}")));
+            }
             // The current ping: a dot with a halo at the right edge.
             if let Some(ping) = latest_ping {
                 let y = PAD_TOP + (1. - (ping as f32 / ping_max).clamp(0., 1.)) * h;
@@ -560,8 +567,15 @@ fn stats_popover(anchor: Bounds<Pixels>, cx: &mut Context<PanelPopovers>) -> imp
             .child(Label::new(SharedString::from(text)).size(10.).line_height(12.).color(muted).nowrap())
     };
     let dot = |color| div().size(px(7.)).flex_none().rounded_full().bg(color);
+    let ping_text = SharedString::from(latest_ping.map_or("—".into(), |p| format!("{p} ms")));
+    let loss_text = SharedString::from(format_loss(latest_loss));
+    // The readings as drawn, for the self-tests (`voice-stats-popover`).
+    decibell_shell::probes::text("stats-ping", &ping_text);
+    decibell_shell::probes::text("stats-loss", &loss_text);
     let content = div()
         .w(px(260.))
+        .relative()
+        .children(decibell_shell::probes::probe("connection-stats"))
         .child(
             div()
                 .border_b_1()
@@ -582,7 +596,7 @@ fn stats_popover(anchor: Bounds<Pixels>, cx: &mut Context<PanelPopovers>) -> imp
                                 .child(dot(accent))
                                 .child(Label::new("Ping").size(12.).color(theme.color_text_secondary))
                                 .child(
-                                    Label::new(SharedString::from(latest_ping.map_or("—".into(), |p| format!("{p} ms"))))
+                                    Label::new(ping_text)
                                         .size(13.)
                                         .weight(600.)
                                         .color(theme.color_text_primary)
@@ -600,7 +614,7 @@ fn stats_popover(anchor: Bounds<Pixels>, cx: &mut Context<PanelPopovers>) -> imp
                                 .child(dot(error))
                                 .child(Label::new("Loss").size(12.).color(theme.color_text_secondary))
                                 .child(
-                                    Label::new(SharedString::from(format_loss(latest_loss)))
+                                    Label::new(loss_text)
                                         .size(13.)
                                         .weight(600.)
                                         .color(theme.color_text_primary)

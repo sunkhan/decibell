@@ -58,7 +58,7 @@ pub use structure::{
     vertical_divider,
 };
 pub use toast::{Toast, ToastAction, ToastId, ToastSeverity, ToastStack, Toasts, toast_body};
-pub use tooltip::{Tooltip, title_tooltip};
+pub use tooltip::{TITLE_TOOLTIP_PROBE, Tooltip, title_tooltip};
 pub use layer::layer;
 pub use popover::{
     DismissEvent, Placed, Placement, Popover, Side, place_menu, visible_window_bounds,

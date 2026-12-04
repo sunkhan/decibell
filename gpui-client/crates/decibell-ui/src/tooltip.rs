@@ -86,6 +86,9 @@ impl RenderOnce for Tooltip {
 /// Maximum inner text width of a [`TitleTooltip`] before long text wraps.
 const MAX_TEXT_WIDTH: f32 = 340.;
 
+/// The probe text key under which a drawn [`TitleTooltip`] records its text (self-tests only).
+pub const TITLE_TOOLTIP_PROBE: &str = "title-tooltip";
+
 /// The view behind [`title_tooltip`].
 pub struct TitleTooltip {
     text: SharedString,
@@ -93,6 +96,9 @@ pub struct TitleTooltip {
 
 impl Render for TitleTooltip {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The text of the `title=` tooltip drawn last, for the self-tests (a test clears it, points
+        // at an element and reads what its tooltip says; nothing unless probes are on).
+        decibell_harness::probes::text(TITLE_TOOLTIP_PROBE, &self.text);
         let label = Label::new(self.text.clone()).size(12.).color(cx.theme().color_text_primary);
         // GPUI lays out tooltips with `AvailableSpace::min_size()` (MinContent), which would
         // collapse wrapping text to a single word per line. Measure the natural width and keep

@@ -322,6 +322,11 @@ impl Render for VoicePane {
             move |bounds, window, cx| {
                 let w = (f32::from(bounds.size.width) - 2. * PAD_X).floor().max(0.);
                 let h = (f32::from(bounds.size.height) - PAD_TOP - PAD_BOTTOM).floor().max(0.);
+                // The content box the grid is fitted to, for the self-tests (`voice-grid`).
+                decibell_shell::probes::record(
+                    "voice-stage",
+                    gpui::Bounds::new(bounds.origin + gpui::point(px(PAD_X), px(PAD_TOP)), gpui::size(px(w), px(h))),
+                );
                 if measured.get() != (w, h) {
                     measured.set((w, h));
                     let this = this.clone();
@@ -642,6 +647,8 @@ fn encryption_badge(e2ee: &Option<VoiceE2ee>, cx: &mut Context<VoicePane>) -> im
         .filter(|c| !c.is_empty());
     div()
         .id("voice-e2ee")
+        .relative()
+        .children(decibell_shell::probes::probe("voice-e2ee-badge"))
         .flex()
         .flex_none()
         .h(px(22.))
