@@ -892,6 +892,32 @@ fn hotkey_actions_route(cx: &mut TestAppContext) {
     assert_eq!(status(&model, cx), CallStatus::Idle);
 }
 
+/// Audit 2, L-7: the mic button while deafened (the dock's and the user panel's call
+/// `toggle_mute`, as the mute hotkey does) undeafens and unmutes with one core call, one change of
+/// its record, and plays one sound; not deafened, it is one mute call as before.
+#[gpui::test]
+fn unmuting_while_deafened_is_one_core_call(cx: &mut TestAppContext) {
+    use crate::call::sent;
+    let model = signed_in(cx);
+    let cues = cues(&model, cx);
+    let hk = |action, pressed| CoreEvent::HotkeyAction(HotkeyActionPayload { action, pressed });
+    let calls = || (sent::count("set_voice_mic"), sent::count("set_voice_mute"), sent::count("set_voice_deafen"));
+    deliver(&model, cx, [CoreEvent::VoiceStateChanged(VoiceStateChangedPayload { is_muted: true, is_deafened: true })]);
+    sent::clear();
+    cx.update(crate::actions::voice::toggle_mute);
+    assert_eq!(calls(), (1, 0, 0), "the button: (set_voice_mic, set_voice_mute, set_voice_deafen)");
+    assert_eq!(*cues.borrow(), vec![Cue::Play(Sound::Undeafen)]);
+    sent::clear();
+    deliver(&model, cx, [hk(Action::ToggleMute, true)]);
+    assert_eq!(calls(), (1, 0, 0), "the hotkey");
+    assert_eq!(cues.borrow().len(), 2);
+    // Not deafened: the mute alone.
+    deliver(&model, cx, [CoreEvent::VoiceStateChanged(VoiceStateChangedPayload { is_muted: false, is_deafened: false })]);
+    sent::clear();
+    cx.update(crate::actions::voice::toggle_mute);
+    assert_eq!(calls(), (0, 1, 0));
+}
+
 #[gpui::test]
 fn ptt_and_ptm_play_cues_when_active_unmuted_and_enabled(cx: &mut TestAppContext) {
     let model = signed_in(cx);

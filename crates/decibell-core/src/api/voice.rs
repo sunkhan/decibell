@@ -345,35 +345,7 @@ pub(crate) fn change_mic(s: &mut state::AppState, change: impl FnOnce(&mut crate
 }
 
 pub async fn set_voice_mute(args: SetVoiceMuteArgs) -> Result<(), CoreError> {
-    crate::rt::run(async move {
-        let state_arc = state::shared();
-        let mut s = state_arc.lock().await;
-        let mic = change_mic(&mut s, |m| m.set_mute(args.muted));
-        let (is_muted, is_deafened) = (mic.muted(), mic.deafened());
-
-        let mut notify_sends: Vec<(tokio::sync::mpsc::Sender<Vec<u8>>, Vec<u8>)> = Vec::new();
-        for client in s.communities.values() {
-            if let Some(tx) = client.connection_write_tx() {
-                let data = build_packet(
-                    packet::Type::VoiceStateNotify,
-                    packet::Payload::VoiceStateNotify(VoiceStateNotify {
-                        is_muted,
-                        is_deafened,
-                    }),
-                    None,
-                );
-                notify_sends.push((tx, data));
-            }
-        }
-        drop(s);
-
-        for (tx, data) in notify_sends {
-            let _ = send_raw(&tx, data).await;
-        }
-        events::emit_voice_state_changed(is_muted, is_deafened);
-        Ok(())
-    })
-    .await
+    announce_mic_change(move |m| m.set_mute(args.muted)).await
 }
 
 #[cfg_attr(feature = "napi", napi_derive::napi(object))]
@@ -382,10 +354,37 @@ pub struct SetVoiceDeafenArgs {
 }
 
 pub async fn set_voice_deafen(args: SetVoiceDeafenArgs) -> Result<(), CoreError> {
+    announce_mic_change(move |m| m.set_deafen(args.deafened)).await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct SetVoiceMicArgs {
+    /// The mute the user chooses (also kept while deafened, for the undeafen).
+    pub muted: bool,
+    pub deafened: bool,
+}
+
+/// Mute and deafen in one change (audit 2, L-7): the mic button pressed while deafened
+/// undeafens and unmutes (Discord's rule). Sent as `set_voice_deafen` and `set_voice_mute`,
+/// those were two tasks that announced their states after letting the state's lock go: with
+/// the mute chosen before the deafen, the client and the channel were told "muted, not
+/// deafened" in between, and in the other order of the two announcements that was the last
+/// thing they heard while the microphone was live. One change is one announcement.
+pub async fn set_voice_mic(args: SetVoiceMicArgs) -> Result<(), CoreError> {
+    announce_mic_change(move |m| {
+        m.set_deafen(args.deafened);
+        m.set_mute(args.muted);
+    })
+    .await
+}
+
+/// One change of the record (`change_mic`), then its result to every community
+/// (`VOICE_STATE_NOTIFY`) and to the client (`voice_state_changed`).
+async fn announce_mic_change(change: impl FnOnce(&mut crate::media::mic_state::MicState) + Send + 'static) -> Result<(), CoreError> {
     crate::rt::run(async move {
         let state_arc = state::shared();
         let mut s = state_arc.lock().await;
-        let mic = change_mic(&mut s, |m| m.set_deafen(args.deafened));
+        let mic = change_mic(&mut s, change);
         let (is_muted, is_deafened) = (mic.muted(), mic.deafened());
 
         let mut notify_sends: Vec<(tokio::sync::mpsc::Sender<Vec<u8>>, Vec<u8>)> = Vec::new();
@@ -876,6 +875,72 @@ mod tests {
             kinds(&mut target_rx),
             vec![LeaveVoiceReq, VoiceStateNotify, JoinVoiceReq, MlsGroupInfoReq]
         );
+    }
+
+    /// Audit 2, L-7: the mic button while deafened, the mute chosen before the
+    /// deafen. As two calls (the undeafen, then the unmute) the client and the
+    /// channel were told "muted, not deafened" in between: the user panel's mic
+    /// flicked to muted with the headphones on, and the two announcements went
+    /// out after the state's lock was released, so in the other order "muted"
+    /// was the last word while the microphone was live. `set_voice_mic` is one
+    /// change and one announcement, and the record ends where the two calls end.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unmuting_while_deafened_is_one_change_and_one_announcement() {
+        use crate::events::{testing, CoreEvent};
+        use crate::media::mic_state::MicState;
+        crate::state::init();
+        testing::install_recording_sink();
+        let told = || -> Vec<(bool, bool)> {
+            testing::take_events(|e| matches!(e, CoreEvent::VoiceStateChanged(_)))
+                .into_iter()
+                .filter_map(|e| match e {
+                    CoreEvent::VoiceStateChanged(p) => Some((p.is_muted, p.is_deafened)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let deafened_with_a_chosen_mute = MicState::from_parts(true, true, true);
+        let state = crate::state::shared();
+        // No engine: the record and what is announced are the same with one.
+        assert!(state.lock().await.voice_engine.is_none());
+
+        // The two calls the button made, in the order it made them.
+        state.lock().await.voice_mic = deafened_with_a_chosen_mute;
+        told();
+        set_voice_deafen(SetVoiceDeafenArgs { deafened: false }).await.unwrap();
+        set_voice_mute(SetVoiceMuteArgs { muted: false }).await.unwrap();
+        let two = told();
+        let after_two = state.lock().await.voice_mic;
+        assert_eq!(two, [(true, false), (false, false)], "the in-between state was announced");
+
+        // One call.
+        state.lock().await.voice_mic = deafened_with_a_chosen_mute;
+        told();
+        set_voice_mic(SetVoiceMicArgs { muted: false, deafened: false }).await.unwrap();
+        assert_eq!(told(), [(false, false)], "one announcement, of the end state");
+        assert_eq!(state.lock().await.voice_mic, after_two, "the record ends where the two calls ended");
+        assert!(!after_two.muted() && !after_two.deafened());
+
+        // Every start and end the button and a hotkey can meet: the one call lands on the
+        // record the two calls land on, in either order, with one announcement.
+        for (muted, deafened, kept) in [(false, false, false), (true, false, true), (true, true, false), (true, true, true)] {
+            for (to_mute, to_deafen) in [(false, false), (true, false), (false, true), (true, true)] {
+                let start = MicState::from_parts(muted, deafened, kept);
+                let mut a = start;
+                a.set_deafen(to_deafen);
+                a.set_mute(to_mute);
+                let mut b = start;
+                b.set_mute(to_mute);
+                b.set_deafen(to_deafen);
+                assert_eq!(a, b, "the two orders differ from {start:?}");
+                state.lock().await.voice_mic = start;
+                told();
+                set_voice_mic(SetVoiceMicArgs { muted: to_mute, deafened: to_deafen }).await.unwrap();
+                assert_eq!(state.lock().await.voice_mic, a);
+                assert_eq!(told(), [(a.muted(), a.deafened())]);
+            }
+        }
+        state.lock().await.voice_mic = MicState::default();
     }
 
     /// A first join, unmuted: no LEAVE, no state, just the JOIN and the

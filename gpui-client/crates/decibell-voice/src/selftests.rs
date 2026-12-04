@@ -60,7 +60,7 @@ const SQUAD: &str = "voice-lounge-2";
 const TESTS: &[(&str, &str)] = &[
     ("voice-join", "join Lounge from the sidebar: our tile; a headless peer joins and leaves; frames only on those changes"),
     ("voice-speaking-idle", "in Lounge with a quiet peer: 0 frames drawn over 10 s (unfocused, then focused)"),
-    ("voice-mute", "the dock's mute / deafen reach the model and the peer"),
+    ("voice-mute", "the dock's mute / deafen reach the model and the peer; the mic button while deafened (dock, user panel, hotkey) undeafens and unmutes in one change, nothing shown in between, the peer ending on unmuted (audit 2, L-7)"),
     ("voice-watch", "a headless peer streams a .dbv recording: watched through the whole path at its rate, 0 dropped; mini-player; stop frees the decoder"),
     ("voice-golive-dialog", "(Advanced's resolution writes the stream settings) the Go Live dialog opens, presets switch, software-only caps grey presets out (no capture)"),
     ("call-ring", "perf4 calls: the card rings and the ring loops on the test sink until declined; again under Do Not Disturb: the card, no ring; answer, the call stage connects (P2P over loopback) and takes the microphone from a running mic test, hang up"),
@@ -1339,6 +1339,12 @@ async fn check_mute(cx: TestCx) -> Result<()> {
         "voice-join", "Lounge", "wait", "mls", "ready", "print", "joined",
         "wait", "voice-state", ACCOUNT, "unmuted", "print", "saw-unmuted",
         "wait", "voice-state", ACCOUNT, "muted", "print", "saw-muted",
+        // The mic button pressed while deafened, from the dock, the user panel and the hotkey.
+        "wait", "voice-state", ACCOUNT, "unmuted", "print", "saw-unmuted-dock",
+        "wait", "voice-state", ACCOUNT, "muted", "print", "saw-muted-dock",
+        "wait", "voice-state", ACCOUNT, "unmuted", "print", "saw-unmuted-panel",
+        "wait", "voice-state", ACCOUNT, "muted", "print", "saw-muted-panel",
+        "wait", "voice-state", ACCOUNT, "unmuted", "print", "saw-unmuted-hotkey",
         "wait-file", "@cue:quit", "voice-leave", "logout",
     ]))?;
     peer.wait_line(&cx, "MARK joined", Duration::from_secs(60)).await?;
@@ -1361,6 +1367,34 @@ async fn check_mute(cx: TestCx) -> Result<()> {
     click_probe(&cx, "dock-deafen").await?;
     wait_for(&cx, Duration::from_secs(5), "the dock's deafen to land", move |cx| state(cx) == (true, true)).await?;
     cx.log("dock: deafened");
+    // Audit 2, L-7: the mic button while deafened, with the mute chosen before the deafen (as
+    // now): undeafened and unmuted in one change. The shown state goes from muted and deafened to
+    // neither, never through "muted, not deafened" (two core calls announced that in between),
+    // stays there, and the peer ends on unmuted. From the dock, the user panel and the hotkey.
+    let presses: [(&str, Option<&str>); 3] = [("dock", Some("dock-mute")), ("panel", Some("user-panel-mute")), ("hotkey", None)];
+    for (i, (how, probe)) in presses.into_iter().enumerate() {
+        if i > 0 {
+            click_probe(&cx, "dock-mute").await?;
+            wait_for(&cx, Duration::from_secs(5), "muted again", move |cx| state(cx) == (true, false)).await?;
+            click_probe(&cx, "dock-deafen").await?;
+            wait_for(&cx, Duration::from_secs(5), "deafened again", move |cx| state(cx) == (true, true)).await?;
+            let prev = presses[i - 1].0;
+            peer.wait_line(&cx, &format!("MARK saw-muted-{prev}"), Duration::from_secs(10)).await?;
+        }
+        let before = decibell_model::live::voice::session::VoiceSession::self_state_changes();
+        match probe {
+            Some(probe) => click_probe(&cx, probe).await?,
+            None => cx.update(|_, cx| actions::hotkeys::run_action(decibell_core::hotkeys::Action::ToggleMute, true, cx))?,
+        }
+        wait_for(&cx, Duration::from_secs(5), "the unmute to land", move |cx| state(cx) == (false, false)).await?;
+        peer.wait_line(&cx, &format!("MARK saw-unmuted-{how}"), Duration::from_secs(10)).await?;
+        cx.sleep(Duration::from_millis(500)).await;
+        let changes = decibell_model::live::voice::session::VoiceSession::self_state_changes() - before;
+        let now = cx.update(|_, cx| state(cx))?;
+        cx.log(format_args!("{how}: the mic button while deafened: {changes} change(s) of the shown state, now {now:?}; the peer saw us unmuted"));
+        ensure!(now == (false, false), "{how}: the state went back to {now:?} after landing on unmuted");
+        ensure!(changes == 1, "{how}: {changes} changes of the shown state for one press (a state in between was shown)");
+    }
     let _ = me;
     peer.cue("quit")?;
     leave(&cx).await?;

@@ -494,8 +494,7 @@ pub fn toggle_mute(cx: &mut App) {
     };
     if deafened {
         play(&model, Sound::Undeafen, cx);
-        set_deafen(false, cx);
-        set_mute(false, cx);
+        fire("set_voice_mic", api::voice::set_voice_mic(api::voice::SetVoiceMicArgs { muted: false, deafened: false }), cx);
     } else {
         play(&model, if muted { Sound::Unmute } else { Sound::Mute }, cx);
         set_mute(!muted, cx);

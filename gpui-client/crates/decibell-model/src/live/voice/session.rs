@@ -68,6 +68,8 @@ impl From<&VoiceE2eeStatePayload> for VoiceE2ee {
     }
 }
 
+static SELF_STATE_CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 #[derive(Default)]
 pub struct VoiceSession {
     pub server: Option<ServerId>,
@@ -185,12 +187,21 @@ impl VoiceSession {
     pub fn set_self_state(&mut self, muted: bool, deafened: bool, cx: &mut Context<Self>) {
         let muted = muted || deafened;
         let muted_speaking = if muted && !deafened { self.muted_speaking } else { false };
+        if (self.muted, self.deafened) != (muted, deafened) {
+            SELF_STATE_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if (self.muted, self.deafened, self.muted_speaking) != (muted, deafened, muted_speaking) {
             self.muted = muted;
             self.deafened = deafened;
             self.muted_speaking = muted_speaking;
             cx.notify();
         }
+    }
+
+    /// How many times our mute / deafen as shown changed since the app started (the self-tests: one
+    /// press of a button is one change, never a state in between that a frame could draw).
+    pub fn self_state_changes() -> u64 {
+        SELF_STATE_CHANGES.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn set_muted_speaking(&mut self, speaking: bool, cx: &mut Context<Self>) {
