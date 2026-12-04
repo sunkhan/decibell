@@ -154,3 +154,55 @@ trusted, but it is the one place a key is sealed for someone the community didn'
 - Anything audible (C-21, C-28, C-4 … C-7, D-15, C-40): the owner's listening tests.
 - V-1's timing on a real suspend, and V-3: read, not reproduced.
 - AMD / Intel and Windows paths.
+
+## The loose ends (L-1 … L-7; `wip/fix2-last`, 2026-12-04)
+
+What the fix agents reported and could not follow up. Self-tests on the private display
+(`DECIBELL_SELFTEST_DISPLAY=private tools/selftest.sh`) with no-LTO builds of the branch; "before" is the
+head `4f1b67fe`'s build.
+
+- **L-1, nickname echo timeouts** (`members-nickname` 1 of 2, `roles-manage-each-other` 1 of 4). **Fixed: The root
+  gives the focus back to a field shown again before the frame that draws it.** Neither the community nor the
+  model lost an echo: in both logs the editor was open and not saving, with no toast, so the save never went out.
+  The field had no keyboard: the root's focus recovery (`G/decibell-app/src/root.rs`) checks two frames after a
+  focused element leaves the tree whether its handle is still focused and undrawn, reading the frame drawn last; the
+  nickname editor closes on its echo and the test reopens it at once, and focusing the handle that still has the
+  focus moves nothing, so a check landing between the reopen and the frame that draws the field gave the focus to
+  the dialog. Not reproduced by 20 + 20 runs of the two tests before the fix (the window is about one frame
+  interval against the test's 50 ms poll); reproduced every time (3 of 3) by `root-focus-reopen`, which times the
+  reopen on the frames, and passing 3 of 3 with the fix; the two tests then 20 of 20 each, and they now check the
+  field has the focus before typing.
+- **L-2, tests that failed only on the private display.** **Fixed: people-profile and invite-manage-live run on
+  the private display; attention's reason for the real one.** `people-profile` and `invite-manage-live` took
+  `WAYLAND_DISPLAY` away from their app (XWayland, for the X11 clipboard); the private compositor has no X server,
+  so GPUI ran headless and drew nothing. They keep Wayland where there is no X server: 3 of 3 each on the private
+  display, out of `REAL_DISPLAY`. `attention` stays on the real display (**Not fixed: needs input the private
+  display can't give**): KWin gave the ringing window the focus although another window had it (this test's own,
+  then a holder under another app id); the private compositor has no input devices, so no window there is ever
+  used, and KWin grants an activation request unless the focused window was used more recently (its rule as
+  read, not checked in KWin's source).
+- **L-3, role menus offering what the community refuses.** **Fixed: The roles editors offer exactly the role
+  changes the community accepts.** `C/main.cpp` MEMBER_ROLES_UPDATE: an added role below the actor's highest and
+  with no permission the actor lacks, a removed one below the actor's highest. Unit test over 120 cases against
+  that rule; `roles-grant-limits` 3 of 3 (the member menu, Server Settings → Members' picker, a role's Add members,
+  and the community's answers). Left for the owner: the community accepts role changes on the owner, which no
+  editor offers.
+- **L-4, saved playback values and a new engine.** **Fixed: The stream volume and its mute reach every new voice
+  engine.** Of stream volume, stream mute, ducking and its amount, per-user volume and local mute, the separate
+  stream output and its device, and the spatial positions, the stream volume and its mute (kept by the voice view,
+  never re-sent) did not reach a new session, a rejoin or a DM call; the rest did; a second watched stream needs
+  none (one mix and one gain for all). A model test per value (`G/decibell-model/src/live/playback_tests.rs`; the
+  two stream ones fail without the fix); the gain's effect sample for sample (`K/media/stream_mix_tests.rs`). On
+  the owner's listening list (HANDOFF §6).
+- **L-5, the stack tests on the desktop's devices.** **Fixed: the stack tests' voice engines on a null sink of the
+  test's, under the self-tests' guard.** A script that starts an engine gets `audio-devices <sink>` and
+  `DECIBELL_CUE_SINK`; without a test sink it is refused (the test panics). Run once: `stack_live` 8 of 8 with the
+  guard clean (3 voice / call tests); `stack.rs` 3 of 5, its voice test clean, the two failures asserting Daily
+  Gaming's member count of 298, which the stack no longer has (not audio); `stack_chat` 6 of 7 (no engine there; the failure counts queued sends, not audio).
+- **L-6, the 120 fps pacing test under load.** **Fixed: decibell-core VideoSender: a test-only clock for the
+  pacing; the 120 fps and 60 fps pacing tests on it.** 20 of 20 beside a release build of the core (load average 12.9); the 60 fps keyframe test moved too.
+- **L-7, the mic button's two core calls.** **Fixed: The mic button while deafened is one change of the core's
+  record, one announcement.** The order no longer mattered for the record, but each call announced its state after
+  releasing the lock: "muted, not deafened" in between, and sometimes last (`voice-mute` 1 of 20 before, timed out
+  waiting for the unmute). One call, one announcement; `voice-mute` (now pressing the button while deafened from the
+  dock, the user panel and the hotkey) 20 of 20, one change of the shown state per press.
