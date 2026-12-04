@@ -850,5 +850,6 @@ fn sign_in_page_states(cx: &mut TestAppContext) {
 fn every_event_name_is_routed(_cx: &mut TestAppContext) {
     // The router's match has no wildcard, so the compiler already holds it to the
     // enum; this pins the count the docs quote.
-    assert_eq!(CoreEvent::NAMES.len(), 88);
+    // 89 since `voice_studio_mode` (audit 2, C-23: the STUDIO badge follows the engine).
+    assert_eq!(CoreEvent::NAMES.len(), 89);
 }
