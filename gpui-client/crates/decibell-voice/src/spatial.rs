@@ -461,6 +461,19 @@ impl Render for SpatialStage {
                                 cx.stop_propagation();
                             }
                         }))
+                        // A release over the node ends its press even before the window's
+                        // listeners (registered by the frame after the press) are there.
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(move |this, _: &MouseUpEvent, _, cx| {
+                                if let Some(drag) = this.press.take_if(|p| p.uid == uid) {
+                                    if let Some([x, y]) = drag.release() {
+                                        actions::voice::set_user_spatial_position(uid, x, y, cx);
+                                    }
+                                    cx.notify();
+                                }
+                            }),
+                        )
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -509,7 +522,7 @@ impl Render for SpatialStage {
                     let e = entity.clone();
                     window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture && event.pressed_button == Some(MouseButton::Left) {
-                            let _ = e.update(cx, |this, cx| {
+                            e.update(cx, |this, cx| {
                                 let at = this.stage_point(event.position);
                                 let pointer = [f32::from(event.position.x), f32::from(event.position.y)];
                                 let Some(drag) = this.press.as_mut().filter(|d| d.uid == press.uid) else { return };
@@ -525,7 +538,7 @@ impl Render for SpatialStage {
                     let e = entity.clone();
                     window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                         if phase == DispatchPhase::Capture {
-                            let _ = e.update(cx, |this, cx| {
+                            e.update(cx, |this, cx| {
                                 if let Some(drag) = this.press.take() {
                                     if let Some([x, y]) = drag.release() {
                                         actions::voice::set_user_spatial_position(drag.uid, x, y, cx);

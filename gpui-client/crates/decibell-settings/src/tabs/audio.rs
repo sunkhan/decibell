@@ -450,13 +450,12 @@ fn percent_slider_card(
                             // A tab stop that Enter / Space press, with the focus ring (audit 2, D-20).
                             let key = SharedString::from(format!("{id}-reset"));
                             this.child(
-                                div().relative().children(decibell_shell::probes::probe(key.clone())).child(
-                                    LinkButton::new(key, "Reset")
-                                        .size(11.)
-                                        .weight(500.)
-                                        .recolor()
-                                        .on_click(move |_, _, cx| on_change_reset(def, cx)),
-                                ),
+                                LinkButton::new(key.clone(), "Reset")
+                                    .size(11.)
+                                    .weight(500.)
+                                    .recolor()
+                                    .probe(key)
+                                    .on_click(move |_, _, cx| on_change_reset(def, cx)),
                             )
                         })
                         .child(Badge::new(format!("{pct}%")).tone(BadgeTone::Value)),
@@ -863,12 +862,14 @@ impl AudioTab {
                     Button::new("audio-hear-myself", if self.loopback { "Hearing mic" } else { "Hear myself" })
                         .variant(if self.loopback { ButtonVariant::Primary } else { ButtonVariant::Outline })
                         .size(ButtonSize::Xs)
+                        .probe("audio-hear-myself")
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_loopback(cx))),
                 )
                 .child(
                     Button::new("audio-test-mic", if self.test_active { "Stop test" } else { "Test mic" })
                         .variant(ButtonVariant::Outline)
                         .size(ButtonSize::Xs)
+                        .probe("audio-test-mic")
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_test(cx))),
                 )
             })
@@ -985,6 +986,10 @@ impl Render for AudioTab {
         let auto_sens = s.auto_sensitivity;
         let studio = s.studio_mode;
         let spatial = s.spatial_audio;
+        // What the self-tests read of the drawn state: the auto-sensitivity switch as drawn, and
+        // whether the processing controls are drawn dimmed (Studio Mode).
+        decibell_shell::probes::text("audio-auto-sensitivity-drawn", &SharedString::new_static(if auto_sens && !studio { "on" } else { "off" }));
+        decibell_shell::probes::text("audio-processing-drawn", &SharedString::new_static(if studio { "dimmed" } else { "live" }));
         let sensitivity = (s.input_mode == InputMode::VoiceActivity).then(|| {
             div()
                 .child(section_label("Input Sensitivity", true, cx))

@@ -36,12 +36,13 @@ Streaming (test only):
                                   to the peer of an active DM call: pre-encoded frames through the
                                   core (sealed), looped, at the file's timing; keyframe requests
                                   jump to its next keyframe
-  stream-file-tone <file.dbv> <hz>
+  stream-file-tone <file.dbv> <hz>[/<hz>]
                                   the same, announced with sound: a sine of <hz> at a third of
                                   full scale (48 kHz stereo, 20 ms frames on its own clock) into
                                   the core's stream-audio engine (what the native capture's tap
-                                  feeds), sealed under the channel's keys like every stream's
-  stream-file-tone-plain <file.dbv> <hz>
+                                  feeds), sealed under the channel's keys like every stream's;
+                                  `440/660`: 440 Hz on the left channel, 660 Hz on the right
+  stream-file-tone-plain <file.dbv> <hz>[/<hz>]
                                   the same with the sound sent unsealed (plain STREAM_AUDIO, as an
                                   old or hostile client would in an encrypted channel): what every
                                   member must ignore (the self-test `voice-no-keys`)
@@ -58,9 +59,9 @@ Streaming (test only):
 
 #[derive(Debug, Clone)]
 pub enum StreamStep {
-    /// A recording, with a tone of this many Hz as its sound (none: no sound), its sound sent
-    /// unsealed when the flag says so (the plaintext a member must ignore).
-    File(PathBuf, Option<f32>, bool),
+    /// A recording, with a tone of this many Hz as its sound, left and right (none: no sound),
+    /// its sound sent unsealed when the flag says so (the plaintext a member must ignore).
+    File(PathBuf, Option<(f32, f32)>, bool),
     Pause(bool),
     Stop,
     Thumbnail(PathBuf),
@@ -90,11 +91,16 @@ pub fn parse(arg: &str, it: &mut std::vec::IntoIter<String>) -> Result<Option<St
         "stream-file" => StreamStep::File(PathBuf::from(it.next().ok_or("stream-file: missing the file")?), None, false),
         "stream-file-tone" | "stream-file-tone-plain" => {
             let file = PathBuf::from(it.next().ok_or("stream-file-tone: missing the file")?);
-            let hz: f32 = it.next().ok_or("stream-file-tone: missing the frequency")?.parse().map_err(|_| "stream-file-tone: the frequency")?;
-            if !(20. ..=20_000.).contains(&hz) {
-                return Err(format!("stream-file-tone: {hz} Hz is not audible"));
+            let spec = it.next().ok_or("stream-file-tone: missing the frequency")?;
+            let mut hz = spec.split('/').map(|f| f.parse::<f32>().map_err(|_| "stream-file-tone: the frequency"));
+            let left = hz.next().ok_or("stream-file-tone: missing the frequency")??;
+            let right = hz.next().transpose()?.unwrap_or(left);
+            for f in [left, right] {
+                if !(20. ..=20_000.).contains(&f) {
+                    return Err(format!("stream-file-tone: {f} Hz is not audible"));
+                }
             }
-            StreamStep::File(file, Some(hz), arg == "stream-file-tone-plain")
+            StreamStep::File(file, Some((left, right)), arg == "stream-file-tone-plain")
         }
         "stream-pause" => StreamStep::Pause(true),
         "stream-resume" => StreamStep::Pause(false),
@@ -190,7 +196,7 @@ struct Bot {
 /// of `hz` from a thread of ours on its own 20 ms clock. Stored where the core keeps the stream's
 /// sound, so `stop_screen_share` (and a channel carry) treat it as theirs. `plain`: the engine gets
 /// no key ring, so in a channel its packets go out unsealed (`stream-file-tone-plain`).
-async fn start_tone(hz: f32, plain: bool, stop: Arc<AtomicBool>) -> Result<std::thread::JoinHandle<()>, String> {
+async fn start_tone((left, right): (f32, f32), plain: bool, stop: Arc<AtomicBool>) -> Result<std::thread::JoinHandle<()>, String> {
     use decibell_core::media::capture::AudioFrame;
     let (tx, rx) = std::sync::mpsc::sync_channel::<AudioFrame>(8);
     decibell_core::rt::run(async move {
@@ -210,16 +216,17 @@ async fn start_tone(hz: f32, plain: bool, stop: Arc<AtomicBool>) -> Result<std::
         .spawn(move || {
             const RATE: u32 = 48_000;
             const FRAME: usize = 960;
-            let step = std::f64::consts::TAU * hz as f64 / RATE as f64;
-            let mut phase = 0f64;
+            let steps = [left, right].map(|hz| std::f64::consts::TAU * hz as f64 / RATE as f64);
+            let mut phases = [0f64; 2];
             let base = Instant::now();
             let mut n: u32 = 0;
             while !stop.load(Ordering::Relaxed) {
                 let mut data = Vec::with_capacity(FRAME * 2);
                 for _ in 0..FRAME {
-                    let v = (phase.sin() / 3.) as f32;
-                    phase = (phase + step) % std::f64::consts::TAU;
-                    data.extend([v, v]);
+                    for (phase, step) in phases.iter_mut().zip(steps) {
+                        data.push((phase.sin() / 3.) as f32);
+                        *phase = (*phase + step) % std::f64::consts::TAU;
+                    }
                 }
                 let due = base + Duration::from_millis(20) * n;
                 let now = Instant::now();
@@ -439,7 +446,11 @@ pub async fn run(step: &StreamStep, model: &Model, cx: &mut AsyncApp) -> Result<
                 rec.codec,
                 started.width,
                 started.height,
-                tone.map(|hz| format!(" with a {hz} Hz tone{}", if *plain { " (unsealed)" } else { "" })).unwrap_or_default()
+                tone.map(|(l, r)| {
+                    let hz = if l == r { format!("a {l} Hz tone") } else { format!("a {l} Hz tone left and {r} Hz right") };
+                    format!(" with {hz}{}", if *plain { " (unsealed)" } else { "" })
+                })
+                .unwrap_or_default()
             ));
             let thread = std::thread::Builder::new()
                 .name("decibell-streambot".into())

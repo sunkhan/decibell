@@ -135,6 +135,7 @@ pub fn selftests() -> Vec<SelfTest> {
     .into_iter()
     .chain(accounts::selftests())
     .chain(clipping::selftests())
+    .chain(audio_controls::selftests())
     .collect()
 }
 
@@ -509,6 +510,7 @@ pub fn checks() -> Vec<SelfTest> {
     .into_iter()
     .chain(accounts::checks())
     .chain(clipping::checks())
+    .chain(audio_controls::checks())
     .collect()
 }
 
@@ -2007,6 +2009,8 @@ mod accounts;
 
 // The Clipping badge on a null-sink microphone (audit 2's voice UI tests, part B).
 mod clipping;
+// Settings → Audio's controls seen working (audit 2, D-19, D-20).
+mod audio_controls;
 
 fn appearance_tab(cx: &App) -> Option<gpui::Entity<crate::tabs::appearance::AppearanceTab>> {
     crate::handles::settings(cx).and_then(|o| o.read(cx).view().map(|v| v.view())).and_then(|v| v.downcast::<crate::tabs::appearance::AppearanceTab>().ok())

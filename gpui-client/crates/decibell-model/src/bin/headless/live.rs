@@ -33,6 +33,11 @@ Live steps (voice, people, calls):
   audio-devices <sink>            the voice / call devices: <sink> for output, its monitor for
                                   input (a test's null sink: nothing heard, no real microphone);
                                   echo cancellation's OS-default reference is <sink> too
+  audio-input <source>            the voice / call microphone alone (a test sink's monitor), the
+                                  output and the echo reference left as they are
+  audio-raw                       the microphone unprocessed and always open: echo cancellation,
+                                  noise suppression, gain control and automatic sensitivity off,
+                                  the threshold at the bar's Off (a test's tone goes out as played)
   channel-bitrate <channel> <kbps>
                                   an admin's edit of a voice channel of the open community: its
                                   Opus bitrate (0 = the client default), waited for until echoed
@@ -85,6 +90,8 @@ pub enum LiveStep {
     E2eeReady(String),
     E2eeReset(String),
     AudioDevices(String),
+    AudioRaw,
+    AudioInput(String),
     ChannelBitrate(String, i32),
     PeerInfo(String),
     Devices,
@@ -160,6 +167,8 @@ pub fn parse(arg: &str, it: &mut Args) -> Result<Option<LiveStep>, String> {
         "e2ee-ready" => LiveStep::E2eeReady(next(arg, it)?),
         "e2ee-reset" => LiveStep::E2eeReset(next(arg, it)?),
         "audio-devices" => LiveStep::AudioDevices(next(arg, it)?),
+        "audio-raw" => LiveStep::AudioRaw,
+        "audio-input" => LiveStep::AudioInput(next(arg, it)?),
         "channel-bitrate" => {
             let channel = next(arg, it)?;
             let kbps = next(arg, it)?.parse().map_err(|_| "channel-bitrate: kbps")?;
@@ -397,6 +406,14 @@ pub async fn run(step: &LiveStep, model: &Model, timeout: Duration, cx: &mut Asy
             actions::voice::set_output_device(Some(sink.clone()), cx);
             // And where the echo canceller would record the OS default output (audit 2, C-15).
             decibell_core::api::audio::set_default_output_override(Some(sink.clone()));
+        }),
+        LiveStep::AudioInput(source) => cx.update(|cx| actions::voice::set_input_device(Some(source.clone()), cx)),
+        LiveStep::AudioRaw => cx.update(|cx| {
+            actions::voice::set_aec_enabled(false, cx);
+            actions::voice::set_noise_suppression_level(0, cx);
+            actions::voice::set_agc_enabled(false, cx);
+            actions::voice::set_auto_sensitivity(false, cx);
+            actions::voice::set_voice_threshold(-60.0, cx);
         }),
         LiveStep::ChannelBitrate(name, kbps) => {
             let (server, channel) = cx.update(|cx| {

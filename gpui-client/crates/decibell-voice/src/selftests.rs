@@ -126,6 +126,14 @@ mod gates_flows;
 #[path = "selftests/grid.rs"]
 mod grid_flows;
 
+// Studio Mode, Spatial Audio, automatic sensitivity and the echo reference seen working (audit 2, C-26, C-14, C-27, C-12, C-3).
+#[path = "selftests/studio.rs"]
+mod studio_flows;
+#[path = "selftests/spatial.rs"]
+mod spatial_flows;
+#[path = "selftests/processing.rs"]
+mod processing_flows;
+
 fn about(name: &str) -> &'static str {
     TESTS.iter().find(|(n, _)| *n == name).map(|(_, a)| *a).unwrap_or("")
 }
@@ -212,6 +220,9 @@ pub fn selftests() -> Vec<SelfTest> {
     .chain(privacy_code_flows::tests())
     .chain(gates_flows::tests())
     .chain(grid_flows::tests())
+    .chain(studio_flows::tests())
+    .chain(spatial_flows::tests())
+    .chain(processing_flows::tests())
     .collect()
 }
 
@@ -294,6 +305,19 @@ async fn parent_env_log(
     extra: Vec<(String, String)>,
     check: impl FnOnce(&[String]) -> Result<String>,
 ) -> Result<()> {
+    let profile = Profile::new(name)?;
+    parent_in_profile(cx, name, account, extra, &profile.0, check).await
+}
+
+/// [`parent_env_log`] on a profile the caller keeps: a check run again on it is a restart.
+async fn parent_in_profile(
+    cx: TestCx,
+    name: &'static str,
+    account: &str,
+    extra: Vec<(String, String)>,
+    profile: &std::path::Path,
+    check: impl FnOnce(&[String]) -> Result<String>,
+) -> Result<()> {
     let Some(stack) = stack()? else {
         cx.log("SKIP: the local stack is down (tools/dev/local-stack.sh up)");
         return Ok(());
@@ -302,7 +326,6 @@ async fn parent_env_log(
         cx.log("SKIP: decibell-headless is not built next to this binary (cargo build -p decibell-model --features local-central --bin decibell-headless, same profile)");
         return Ok(());
     }
-    let profile = Profile::new(name)?;
     // The session's sound goes to a null sink this process owns: unloaded only after the child
     // has gone (a stream whose sink disappears would be moved to the real output).
     let sink = match test_audio::NullSink::load("") {
@@ -326,7 +349,7 @@ async fn parent_env_log(
         .arg(name)
         .arg("--login")
         .arg(account)
-        .env("DECIBELL_USER_DATA_DIR", &profile.0)
+        .env("DECIBELL_USER_DATA_DIR", profile)
         .env("DECIBELL_CENTRAL", &stack.central)
         .env("DECIBELL_DEV_PASSWORD", &stack.password)
         .env("DECIBELL_TEST_PROBES", "1")
@@ -539,6 +562,9 @@ pub fn checks() -> Vec<SelfTest> {
     .chain(privacy_code_flows::checks())
     .chain(gates_flows::checks())
     .chain(grid_flows::checks())
+    .chain(studio_flows::checks())
+    .chain(spatial_flows::checks())
+    .chain(processing_flows::checks())
     .collect()
 }
 

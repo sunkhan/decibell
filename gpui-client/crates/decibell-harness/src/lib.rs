@@ -10,6 +10,7 @@
 //! - [`focus`]: whether the window counts as focused, and the self-tests' hold of it.
 //!
 //! - [`test_audio`]: a null sink and its monitor, so a self-test about sound makes none.
+//! - [`test_signals`]: what such a test plays into its sinks (tones, speech, typing) and reads back.
 //! - [`proxy`]: a loopback proxy in front of the stack's central that a test cuts and restores.
 //!
 //! A crate exposes `pub fn screens() -> Vec<Screen>` and `pub fn selftests() -> Vec<SelfTest>`;
@@ -23,6 +24,7 @@ pub mod proxy;
 mod screens;
 mod selftest;
 pub mod test_audio;
+pub mod test_signals;
 
 pub use screens::Screen;
 pub use selftest::{Frames, Inconclusive, SelfTest, TestCx, inconclusive, run_selftests};

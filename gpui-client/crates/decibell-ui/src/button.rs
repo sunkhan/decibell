@@ -456,6 +456,7 @@ pub struct LinkButton {
     weight: f32,
     recolor: bool,
     on_click: Option<ClickHandler>,
+    probe: Option<SharedString>,
 }
 
 impl LinkButton {
@@ -467,7 +468,16 @@ impl LinkButton {
             weight: 600.,
             recolor: false,
             on_click: None,
+            probe: None,
         }
+    }
+
+    /// Where the link is and whether it holds the keyboard focus, for the self-tests
+    /// (`decibell_harness::probes`: the bounds under `key`, the text `key:focus` "yes" / "no";
+    /// nothing unless `DECIBELL_TEST_PROBES=1`).
+    pub fn probe(mut self, key: impl Into<SharedString>) -> Self {
+        self.probe = Some(key.into());
+        self
     }
 
     pub fn size(mut self, size: f32) -> Self {
@@ -501,6 +511,10 @@ impl RenderOnce for LinkButton {
         let focus = focus_handle(window, cx, (self.id.clone(), "focus"), true);
         let ring = ring(cx);
         let recolor = self.recolor;
+        if let Some(key) = self.probe.as_ref().filter(|_| decibell_harness::probes::enabled()) {
+            let focused = focus.is_focused(window);
+            decibell_harness::probes::text(format!("{key}:focus"), &SharedString::new_static(if focused { "yes" } else { "no" }));
+        }
 
         let census = decibell_harness::probes::control(|| format!("link “{}”", self.label));
         div()
@@ -508,6 +522,7 @@ impl RenderOnce for LinkButton {
             .relative()
             .children(census)
             .track_focus(&focus)
+            .when_some(self.probe.and_then(decibell_harness::probes::probe), |this, probe| this.relative().child(probe))
             .flex_none()
             .cursor_pointer()
             .rounded(radius)
