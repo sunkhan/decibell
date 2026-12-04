@@ -361,6 +361,15 @@ pub(crate) fn low_water_samples(pull_frames: usize, rate: u32, channels: usize) 
     (pull + (rate / 100) as usize) * channels
 }
 
+/// Frames a cold start must hold beyond the jitter target so that, once the
+/// ring is primed, the jitter buffer still holds `target`. The ring sits
+/// anywhere in [low_water - pull, low_water + frame) between ticks, so budget
+/// its top of range: low_water plus one frame.
+pub(crate) fn prime_frames(low_water: usize, rate: u32, channels: usize) -> usize {
+    let frame = ((FRAME_SIZE as u64 * rate as u64 / SAMPLE_RATE as u64) as usize * channels).max(1);
+    (low_water + frame - 1) / frame + 1
+}
+
 /// A new output stream replaced the one `pull_frames` was observed on: the
 /// estimate starts over, as for a fresh session (20 ms assumed until this
 /// stream's own pull is observed, its first priming pull not counted). The
@@ -688,15 +697,6 @@ pub fn run_audio_pipeline(
     let mut stream_pull_frames: usize = 0;
     let mut last_pull_sample = Instant::now();
     let pull_sample_interval = Duration::from_secs(2);
-    // Frames a cold start must hold beyond the jitter target so that, once
-    // the ring is primed, the jitter buffer still holds `target`. The ring
-    // sits anywhere in [low_water - pull, low_water + frame) between ticks,
-    // so budget its top of range: low_water plus one frame.
-    fn prime_frames(low_water: usize, rate: u32, channels: usize) -> usize {
-        let frame = ((FRAME_SIZE as u64 * rate as u64 / SAMPLE_RATE as u64) as usize * channels).max(1);
-        (low_water + frame - 1) / frame + 1
-    }
-
 
     // ── Dedicated voice UDP recv thread ─────────────────────────────────────
     // Reads voice packets (AUDIO, STREAM_AUDIO, PING) from the voice socket
@@ -846,7 +846,9 @@ pub fn run_audio_pipeline(
                     stream_volume = v.clamp(0.0, 1.0);
                 }
                 Ok(ControlMessage::SetStreamStereo(enabled)) => {
-                    stream_stereo.store(enabled, std::sync::atomic::Ordering::Relaxed);
+                    // The ring changes layout once what it holds has faded
+                    // out and played (`StreamOut::layout_step`; audit 2, C-44).
+                    stream_out.set_stereo_wanted(enabled);
                 }
                 Ok(ControlMessage::SetUserVolume(username, gain)) => {
                     log::info!("[pipeline] SetUserVolume: '{}' → gain={:.3}", username, gain);
@@ -1591,14 +1593,7 @@ pub fn run_audio_pipeline(
         let voice_low_water = low_water_samples(main_pull_frames, output_sample_rate, 1);
         let voice_prime = prime_frames(voice_low_water, output_sample_rate, 1);
 
-        let stream_is_stereo = stream_stereo.load(std::sync::atomic::Ordering::Relaxed);
-        let stream_channels = if stream_is_stereo { 2 } else { 1 };
         let stream_ring_paced = if separate_stream_enabled { stream_output.is_some() } else { output_stream.is_some() };
-        let stream_low_water = low_water_samples(
-            if separate_stream_enabled { stream_pull_frames } else { main_pull_frames },
-            stream_output_sample_rate, stream_channels,
-        );
-        let stream_prime = prime_frames(stream_low_water, stream_output_sample_rate, stream_channels);
 
         // Drain voice for every peer first so speaking states are current before
         // stream ducking decides whether to attenuate stream audio this tick.
@@ -1628,18 +1623,20 @@ pub fn run_audio_pipeline(
         });
 
         // ── Stream audio: every watched stream's, mixed into the stream ring ──
-        drain_streams(&mut remote_peers, &mut StreamDrain {
-            now: drain_now,
-            ring_paced: stream_ring_paced,
-            low_water: stream_low_water,
-            prime: stream_prime,
-            stereo: stream_is_stereo,
-            volume: stream_volume,
-            any_remote_speaking,
-            ducker: &mut stream_ducker,
-            prod: &stream_prod,
-            out: &mut stream_out,
-        });
+        stream_tick(
+            &mut remote_peers,
+            &mut stream_out,
+            &StreamRing { prod: &stream_prod, cons: &stream_cons, stereo: &stream_stereo },
+            &StreamTick {
+                now: drain_now,
+                ring_paced: stream_ring_paced,
+                pull_frames: if separate_stream_enabled { stream_pull_frames } else { main_pull_frames },
+                rate: stream_output_sample_rate,
+                volume: stream_volume,
+                any_remote_speaking,
+            },
+            &mut stream_ducker,
+        );
 
         // 4b'. Debug dump: device output tap + ring-dry detection ─────────
         if let Some(d) = audio_dump.as_mut() {
@@ -2504,6 +2501,40 @@ pub(crate) struct StreamOut {
     /// last slot: on while two or more streams sound together, ramped in
     /// and out across a slot (`push_stream_mix`).
     limit: f32,
+    /// The ring's layout (interleaved L, R when true): what the mix is pushed
+    /// in. The devices read it from the shared flag, which only
+    /// `layout_step` changes, under the ring's consumer lock, on an empty
+    /// ring (audit 2, C-44: the flag followed "Stereo stream audio" at once,
+    /// so what the ring held was read in the other layout, and an odd number
+    /// of mono samples left in it swapped left and right for good).
+    ring_stereo: bool,
+    /// "Stereo stream audio" as the user has it; the ring follows.
+    want_stereo: bool,
+    /// Waiting since then for the ring to play out before it changes layout.
+    layout_wait_since: Option<Instant>,
+    /// The next slot is the last in the old layout: faded out (`drain_streams`).
+    fade_next: bool,
+    /// It was made: the ring plays out.
+    faded: bool,
+}
+
+/// What the stream ring is: its producer, its consumer (the devices' end,
+/// taken to change its layout) and its layout flag.
+pub(crate) struct StreamRing<'a> {
+    pub prod: &'a std::sync::Mutex<ringbuf::HeapProd<i16>>,
+    pub cons: &'a std::sync::Mutex<ringbuf::HeapCons<i16>>,
+    pub stereo: &'a AtomicBool,
+}
+
+/// What a stream layout change does now (as `LayoutStep` for a voice ring).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamLayoutStep {
+    /// In the wanted layout: mix.
+    Ready,
+    /// Mix one slot more in the old layout, faded out.
+    FadeOutNext,
+    /// The faded slot is still in the ring: nothing goes in.
+    Wait,
 }
 
 impl StreamOut {
@@ -2517,6 +2548,11 @@ impl StreamOut {
             restart: false,
             drain_time: Instant::now(),
             limit: 0.0,
+            ring_stereo: false,
+            want_stereo: false,
+            layout_wait_since: None,
+            fade_next: false,
+            faded: false,
         };
         if rate != SAMPLE_RATE {
             log::info!("[pipeline] Playback stream resampler: {}Hz → {}Hz (stereo)", SAMPLE_RATE, rate);
@@ -2537,6 +2573,145 @@ impl StreamOut {
         self.accum_r.clear();
         self.restart = true;
     }
+
+    /// "Stereo stream audio" switched: the ring follows (`layout_step`).
+    pub(crate) fn set_stereo_wanted(&mut self, stereo: bool) {
+        self.want_stereo = stereo;
+    }
+
+    /// The ring's layout now.
+    pub(crate) fn ring_stereo(&self) -> bool {
+        self.ring_stereo
+    }
+
+    /// The stream ring's first question each tick: is it laid out as wanted?
+    /// A change waits for what it holds to fade out and play: the next slot
+    /// is mixed in the old layout and faded out (`FadeOutNext`), nothing goes
+    /// in until the ring has played it (`Wait`), then the ring changes, empty,
+    /// under its consumer lock, and the next slot fades in. With nothing
+    /// pulling the ring, with it empty already, or after 150 ms (a device
+    /// that stopped calling back) the change is made at once.
+    pub(crate) fn layout_step(&mut self, now: Instant, ring_paced: bool, ring: &StreamRing<'_>) -> StreamLayoutStep {
+        if self.want_stereo == self.ring_stereo {
+            self.layout_wait_since = None;
+            self.fade_next = false;
+            self.faded = false;
+            return StreamLayoutStep::Ready;
+        }
+        let since = *self.layout_wait_since.get_or_insert(now);
+        let held = ring.prod.lock().map(|p| p.occupied_len()).unwrap_or(0);
+        if !ring_paced || held == 0 || now.duration_since(since) >= STREAM_LAYOUT_WAIT_LIMIT {
+            if let Ok(mut cons) = ring.cons.lock() {
+                while cons.try_pop().is_some() {}
+                ring.stereo.store(self.want_stereo, Ordering::Release);
+            } else {
+                ring.stereo.store(self.want_stereo, Ordering::Release);
+            }
+            self.ring_stereo = self.want_stereo;
+            self.accum_l.clear();
+            self.accum_r.clear();
+            if let Some(r) = self.resampler.as_mut() {
+                r.reset();
+            }
+            // The next slot starts playback again: faded in.
+            self.restart = true;
+            self.layout_wait_since = None;
+            self.fade_next = false;
+            self.faded = false;
+            return StreamLayoutStep::Ready;
+        }
+        if self.faded {
+            StreamLayoutStep::Wait
+        } else {
+            self.fade_next = true;
+            StreamLayoutStep::FadeOutNext
+        }
+    }
+
+    /// The faded-out slot's remainder in the resampler's accumulator, pushed
+    /// through it (zero-padded), so the fade plays whole.
+    fn flush(&mut self, stereo: bool, prod: &std::sync::Mutex<ringbuf::HeapProd<i16>>) {
+        let Some(resampler) = self.resampler.as_mut() else { return };
+        if self.accum_l.is_empty() {
+            return;
+        }
+        let needed = resampler.input_frames_next();
+        self.accum_l.resize(needed, 0.0);
+        self.accum_r.resize(needed, 0.0);
+        self.scratch_l.clear();
+        self.scratch_l.extend(self.accum_l.drain(..));
+        self.scratch_r.clear();
+        self.scratch_r.extend(self.accum_r.drain(..));
+        if let Ok(res) = resampler.process(&[&self.scratch_l, &self.scratch_r], None) {
+            if let Ok(mut prod) = prod.lock() {
+                push_resampled(&mut prod, &res, stereo);
+            }
+        }
+    }
+}
+
+/// How long a stream layout change waits for the ring to play out.
+const STREAM_LAYOUT_WAIT_LIMIT: Duration = Duration::from_millis(150);
+
+/// One resampled chunk into the stream ring: interleaved pairs (each pushed
+/// whole, so a device never reads half of one) or their mono mix.
+fn push_resampled(prod: &mut ringbuf::HeapProd<i16>, res: &[Vec<f64>], stereo: bool) {
+    let len = res[0].len().min(res[1].len());
+    for i in 0..len {
+        let l = (res[0][i] * 32768.0).clamp(-32768.0, 32767.0) as i16;
+        let r = (res[1][i] * 32768.0).clamp(-32768.0, 32767.0) as i16;
+        if stereo {
+            if prod.vacant_len() >= 2 {
+                prod.push_slice(&[l, r]);
+            }
+        } else {
+            let mono = (res[0][i] + res[1][i]) / 2.0;
+            let _ = prod.try_push((mono * 32768.0).clamp(-32768.0, 32767.0) as i16);
+        }
+    }
+}
+
+/// What the loop's stream half needs (`stream_tick`).
+pub(crate) struct StreamTick {
+    pub now: Instant,
+    /// A device pulls the stream ring (else the mix runs on the 20 ms clock).
+    pub ring_paced: bool,
+    /// Its observed pull (0: not yet), and its rate.
+    pub pull_frames: usize,
+    pub rate: u32,
+    pub volume: f32,
+    pub any_remote_speaking: bool,
+}
+
+/// Section 4b's stream half: the ring's layout follows "Stereo stream audio"
+/// (`StreamOut::layout_step`), then every watched stream's audio is mixed
+/// into it, paced by the ring in its layout.
+pub(crate) fn stream_tick(
+    peers: &mut HashMap<PeerKey, PeerAudio>,
+    out: &mut StreamOut,
+    ring: &StreamRing<'_>,
+    t: &StreamTick,
+    ducker: &mut StreamDucker,
+) {
+    if out.layout_step(t.now, t.ring_paced, ring) == StreamLayoutStep::Wait {
+        return;
+    }
+    let stereo = out.ring_stereo();
+    let channels = if stereo { 2 } else { 1 };
+    let low_water = low_water_samples(t.pull_frames, t.rate, channels);
+    let prime = prime_frames(low_water, t.rate, channels);
+    drain_streams(peers, &mut StreamDrain {
+        now: t.now,
+        ring_paced: t.ring_paced,
+        low_water,
+        prime,
+        stereo,
+        volume: t.volume,
+        any_remote_speaking: t.any_remote_speaking,
+        ducker,
+        prod: ring.prod,
+        out,
+    });
 }
 
 /// Smooth stream-audio ducking envelope: lowers watched stream volume while
@@ -2712,7 +2887,16 @@ pub(crate) fn drain_streams(peers: &mut HashMap<PeerKey, PeerAudio>, cx: &mut St
         // stream alone never meets it: its samples are pushed as before.
         let limit = (cx.out.limit, if contributors >= 2 { 1.0 } else { 0.0 });
         cx.out.limit = limit.1;
-        push_stream_mix(&mix, (cx.volume * duck_from, cx.volume * duck_to), limit, cx.stereo, cx.prod, cx.out);
+        let fade_out = cx.out.fade_next;
+        push_stream_mix(&mix, (cx.volume * duck_from, cx.volume * duck_to), limit, fade_out, cx.stereo, cx.prod, cx.out);
+        if fade_out {
+            // The last slot in the old layout: it plays whole, then the
+            // layout changes (`StreamOut::layout_step`).
+            cx.out.flush(cx.stereo, cx.prod);
+            cx.out.fade_next = false;
+            cx.out.faded = true;
+            break;
+        }
     }
 }
 
@@ -2844,18 +3028,22 @@ fn push_stream_mix(
     mix: &[i32; STEREO_FRAME_SAMPLES],
     gain: (f32, f32),
     limit: (f32, f32),
+    fade_out: bool,
     stereo: bool,
     prod: &std::sync::Mutex<ringbuf::HeapProd<i16>>,
     out: &mut StreamOut,
 ) {
     let (gain_from, gain_to) = gain;
     let frame_n = STEREO_FRAME_SIZE as f32;
+    // `fade_out`: the last slot before the ring changes layout, faded to
+    // silence across it (as `fade_out_frame` does a voice frame).
     let sample_gain = |i: usize| -> f32 {
-        if (gain_from - gain_to).abs() <= 1e-6 {
+        let g = if (gain_from - gain_to).abs() <= 1e-6 {
             gain_to
         } else {
             gain_from + (gain_to - gain_from) * ((i + 1) as f32 / frame_n)
-        }
+        };
+        if fade_out { g * (1.0 - (i + 1) as f32 / frame_n) } else { g }
     };
     let limiting = limit.0 > 0.0 || limit.1 > 0.0;
     // How far the limiter is in on sample `i`.
@@ -2870,8 +3058,9 @@ fn push_stream_mix(
                 let to_ring = |x: f32| (shape(x, w) * 32768.0).clamp(-32768.0, 32767.0) as i16;
                 let (l, r) = (mix[i * 2], mix[i * 2 + 1]);
                 if stereo {
-                    let _ = prod.try_push(to_ring(l as f32 * g / 32768.0));
-                    let _ = prod.try_push(to_ring(r as f32 * g / 32768.0));
+                    if prod.vacant_len() >= 2 {
+                        prod.push_slice(&[to_ring(l as f32 * g / 32768.0), to_ring(r as f32 * g / 32768.0)]);
+                    }
                 } else {
                     let mono = (l + r) / 2;
                     let _ = prod.try_push(to_ring(mono as f32 * g / 32768.0));
@@ -2888,8 +3077,9 @@ fn push_stream_mix(
                 if stereo {
                     let sl = ((l as f32) * g) as i32;
                     let sr = ((r as f32) * g) as i32;
-                    let _ = prod.try_push(sl.clamp(-32768, 32767) as i16);
-                    let _ = prod.try_push(sr.clamp(-32768, 32767) as i16);
+                    if prod.vacant_len() >= 2 {
+                        prod.push_slice(&[sl.clamp(-32768, 32767) as i16, sr.clamp(-32768, 32767) as i16]);
+                    }
                 } else {
                     let mono = (l + r) / 2;
                     let scaled = ((mono as f32) * g) as i32;
@@ -2918,16 +3108,7 @@ fn push_stream_mix(
             out.scratch_r.extend(out.accum_r.drain(..needed));
             if let Ok(res) = resampler.process(&[&out.scratch_l, &out.scratch_r], None) {
                 if let Ok(mut prod) = prod.lock() {
-                    let len = res[0].len().min(res[1].len());
-                    for i in 0..len {
-                        if stereo {
-                            let _ = prod.try_push((res[0][i] * 32768.0).clamp(-32768.0, 32767.0) as i16);
-                            let _ = prod.try_push((res[1][i] * 32768.0).clamp(-32768.0, 32767.0) as i16);
-                        } else {
-                            let mono = (res[0][i] + res[1][i]) / 2.0;
-                            let _ = prod.try_push((mono * 32768.0).clamp(-32768.0, 32767.0) as i16);
-                        }
-                    }
+                    push_resampled(&mut prod, &res, stereo);
                 }
             }
             needed = resampler.input_frames_next();

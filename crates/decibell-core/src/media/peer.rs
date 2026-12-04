@@ -462,9 +462,9 @@ impl PeerAudio {
             for pair in pcm_f32.chunks_exact(2) {
                 let ql = (soft_clip(pair[0]) * 32767.0) as i16;
                 let qr = (soft_clip(pair[1]) * 32767.0) as i16;
+                // Whole: the output callback never sees half a pair.
                 if self.prod.vacant_len() >= 2 {
-                    let _ = self.prod.try_push(ql);
-                    let _ = self.prod.try_push(qr);
+                    self.prod.push_slice(&[ql, qr]);
                 }
             }
             return;
@@ -494,8 +494,7 @@ impl PeerAudio {
                     let ql = (self.resamp_out_stereo[0][i] * 32768.0).clamp(-32768.0, 32767.0) as i16;
                     let qr = (self.resamp_out_stereo[1][i] * 32768.0).clamp(-32768.0, 32767.0) as i16;
                     if self.prod.vacant_len() >= 2 {
-                        let _ = self.prod.try_push(ql);
-                        let _ = self.prod.try_push(qr);
+                        self.prod.push_slice(&[ql, qr]);
                     }
                 }
             }
@@ -528,8 +527,7 @@ impl PeerAudio {
                     let ql = (self.resamp_out_stereo[0][i] * 32768.0).clamp(-32768.0, 32767.0) as i16;
                     let qr = (self.resamp_out_stereo[1][i] * 32768.0).clamp(-32768.0, 32767.0) as i16;
                     if self.prod.vacant_len() >= 2 {
-                        let _ = self.prod.try_push(ql);
-                        let _ = self.prod.try_push(qr);
+                        self.prod.push_slice(&[ql, qr]);
                     }
                 }
             }

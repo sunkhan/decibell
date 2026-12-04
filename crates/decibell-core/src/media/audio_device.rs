@@ -664,8 +664,11 @@ pub(crate) const MIX_CHUNK: usize = 1024;
 fn add_peer_voice(acc: &mut [(i32, i32)], cons: &mut HeapCons<i16>, stereo: bool) {
     for a in acc.iter_mut() {
         if stereo {
-            if let Some(l) = cons.try_pop() {
-                let r = cons.try_pop().unwrap_or(l);
+            // A pair whole or nothing: half of one taken now would pair every
+            // later sample with the wrong one (left and right swapped).
+            if cons.occupied_len() >= 2 {
+                let l = cons.try_pop().unwrap_or(0);
+                let r = cons.try_pop().unwrap_or(0);
                 a.0 += l as i32;
                 a.1 += r as i32;
             }
@@ -911,10 +914,12 @@ impl OutputMix {
                 let c = self.cues.sample();
                 if render_stereo {
                     let (sl, sr) = match (&mut stream_guard, stream_stereo) {
-                        (Some(g), true) => (
+                        // A pair whole or nothing (as a peer's voice).
+                        (Some(g), true) if g.occupied_len() >= 2 => (
                             scaled(g.try_pop().unwrap_or(0) as i32, gp),
                             scaled(g.try_pop().unwrap_or(0) as i32, gp),
                         ),
+                        (Some(_), true) => (0, 0),
                         (Some(g), false) => {
                             let s = scaled(g.try_pop().unwrap_or(0) as i32, gp);
                             (s, s)
@@ -1025,19 +1030,31 @@ impl StreamMix {
             g.master
         };
         let at = |s: f32, g: f32| if g == 1.0 { s } else { s * g };
+        // A stereo ring gives a pair whole or nothing: half of one taken now
+        // would pair every later sample with the wrong one.
         if n == 1 {
             for sample in data.iter_mut() {
                 let g = gain(&mut self.gains);
-                let s = guard.try_pop().unwrap_or(0) as f32 / 32768.0;
-                if is_stereo { let _ = guard.try_pop(); }
+                let s = if !is_stereo || guard.occupied_len() >= 2 {
+                    let s = guard.try_pop().unwrap_or(0) as f32 / 32768.0;
+                    if is_stereo { let _ = guard.try_pop(); }
+                    s
+                } else {
+                    0.0
+                };
                 *sample = T::from_sample(at(s, g));
             }
         } else {
             for frame in data.chunks_exact_mut(n) {
                 let g = gain(&mut self.gains);
                 if is_stereo && n >= 2 {
-                    let sl = T::from_sample(at(guard.try_pop().unwrap_or(0) as f32 / 32768.0, g));
-                    let sr = T::from_sample(at(guard.try_pop().unwrap_or(0) as f32 / 32768.0, g));
+                    let (l, r) = if guard.occupied_len() >= 2 {
+                        (guard.try_pop().unwrap_or(0), guard.try_pop().unwrap_or(0))
+                    } else {
+                        (0, 0)
+                    };
+                    let sl = T::from_sample(at(l as f32 / 32768.0, g));
+                    let sr = T::from_sample(at(r as f32 / 32768.0, g));
                     frame[0] = sl;
                     frame[1] = sr;
                     for ch in &mut frame[2..] { *ch = sl; }

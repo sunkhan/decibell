@@ -155,6 +155,8 @@ mod mix_peers_tests;
 mod studio_size_tests;
 #[cfg(test)]
 mod layout_rate_tests;
+#[cfg(test)]
+mod stream_layout_tests;
 #[cfg(all(test, target_os = "linux"))]
 mod test_sink;
 #[cfg(all(test, target_os = "linux"))]
