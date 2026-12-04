@@ -422,9 +422,9 @@ fn switching_studio_mode_is_clean_however_the_talkspurt_ends() {
 /// Audit 2, C-21, the talker's half (`studio_switch`, the loop's own
 /// `SetStudioMode` arm): mid-word, a switch sends one frame, silence-flagged,
 /// in the format being sent (`FLAG_STEREO` when it was Studio Mode); in a
-/// pause it sends nothing. Either way the capture's
-/// buffered audio is gone, both gates are shut, and the encoder is the new
-/// format's.
+/// pause it sends nothing. Either way the capture's buffered audio is gone (a
+/// callback's samples were waiting in its ring), both gates are shut, and the
+/// encoder is the new format's.
 #[test]
 fn the_studio_switch_closes_the_talkspurt_in_the_format_being_sent() {
     use super::pipeline::{FLAG_SILENCE, FLAG_STEREO};
@@ -438,6 +438,8 @@ fn the_studio_switch_closes_the_talkspurt_in_the_format_being_sent() {
                 tx.set_mic(Mic::Silent);
                 tx.run(&mut rx, 30, false);
             }
+            // A callback's samples wait in the capture ring as the switch comes.
+            tx.capture_only(441);
             let sent = tx.switch_studio(&mut rx, !from_studio, 0);
             if talking {
                 assert_eq!(sent.len(), 1, "{what}: one closing frame");

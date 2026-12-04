@@ -283,6 +283,15 @@ impl Talker {
         out
     }
 
+    /// A device callback's worth of microphone samples (`frames`) lands in
+    /// the capture ring and isn't framed yet.
+    pub(crate) fn capture_only(&mut self, frames: usize) {
+        let channels = if self.studio { 2 } else { 1 };
+        for _ in 0..frames * channels {
+            let _ = self.prod.try_push(self.sample(self.at));
+        }
+    }
+
     /// What a switch leaves of the talker's sending: the capture ring empty,
     /// both gates shut (cutting them again finds nothing open), and whether
     /// it has a Studio Mode encoder.
