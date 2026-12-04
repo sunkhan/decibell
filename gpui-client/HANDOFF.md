@@ -1826,315 +1826,346 @@ effectively unused (it costs nothing upstream; whether to delete it is the owner
 
 ## 6. Needs owner
 
-Things only the owner can do; nothing here blocks the rest.
+Everything left for the owner, once each, in five lists: **(a)** decisions, **(b)** listening tests, **(c)** checks
+by eye and by hand on his Linux desktop, **(d)** tests that need two machines, **(e)** Windows and other GPUs.
+`PARITY.md` names the item (`§6 b4`) on each row it holds; nothing here blocks the rest. Brought into this order
+on 2026-12-04, after audit 2's fixes: what was answered or fixed is gone from here (the audit reports keep it).
+Also his, outside these lists: the word to start the quiet-desktop run ("What to do next", step 3), and what to do
+with the `Virtual-0` entries a test compositor wrote into his `~/.config/kwinoutputconfig.json` ("Tell the owner",
+2026-12-04).
 
-- **Channels and text chat (`wip/fix2-chat`, 2026-12-04)**: (1) a laptop suspended before midnight and woken after
-  it: an open channel's yesterday messages read "Yesterday, at …" at once (B-13: the list re-reads the date on the
-  platform's wake and on window activation; unit-tested, the real logind / `WM_POWERBROADCAST` wake is yours).
-  (2) A decision: pictures from the network are refused over 32,768 px a side or 2²⁶ px (64 MP: 50 MP phone
-  photos, 60 MP cameras and 63 MP panoramas show; a 108 MP or 200 MP full-resolution phone photo shows its
-  thumbnails in the list and "can't show" in the viewer) (B-16, `decibell_attachments::picture_limits`).
-  (3) B-18 (an animation over 4 MiB refetched on every scroll back) is your question, unanswered.
+### (a) Decisions
 
-- **Shipping the native client** (`PACKAGING.md` §11). The release workflow's dry run is green (run 46016294456
-  on `95b52d40`, `PACKAGING.md` §10: Linux tarball / AppImage / `.deb` built and checked, the AppImage runs;
-  Windows installer built, installed, run and uninstalled on the runner; nothing published). For the owner: the
-  tag pattern (`native-v<VER>`), the update signing
-  key (`UPDATE_PUBLIC_KEY` variable + `UPDATE_SIGNING_KEY` secret, or signing by hand), pinning the AppImage
-  tools: repository variables (Settings → Secrets and variables → Actions → Variables) `APPIMAGETOOL_SHA256` =
+Each with its finding's id, the options and the `PARITY.md` row it holds.
+
+- **a1. Where toasts sit** (A-2 / D-21; 9.15). Toasts are drawn above every layer, centred 158 px below the
+  window's top; for 5 s (20 s for "New sign-in to your account") they lie over the first controls of some
+  dialogs and settings tabs, and the first click on a title-only toast only closes it: 53 of 156 measured
+  placements cover a control (`docs/toast-coverage.md`), among them the "New sign-in" toast over Settings →
+  Account's Change password (the action it recommends) and "Encryption unlocked" over the Go Live dialog's ✕.
+  Keep; move them (Electron put them 24 px from the top, under dialogs); or shorten the 20 s.
+- **a2. People hidden when streams fill the voice grid** (C-1; 7.3). Streams take the grid's slots first; when
+  they fill it no person gets a tile, ourselves included, and there is no "+N more" (it counts people only);
+  streams past the grid's capacity get no tile at all. At 800 × 600 that is a handful of streams. Keep, or keep a
+  tile for people (and one for the streams that don't fit).
+- **a3. Studio Mode's dimmed controls** (C-25's second half, D-18; 7.12, 9.5). In Studio Mode Echo Cancellation,
+  Noise Suppression and Automatic Gain Control are drawn dimmed but still take clicks (saved, applied when Studio
+  Mode ends); the auto-sensitivity switch is inert since the fix. Make the three inert too, or keep them live.
+- **a4. "You're muted" in fullscreen without Speak** (C-35 / D-6; 7.14, 8.4). The fullscreen stream bar shows the
+  bubble in a channel where you lack Speak; the user panel doesn't. Add the check there, or keep.
+- **a5. What counts as clipping** (C-37; 7.15). A raw sample at full scale counts whatever the Input Volume (the
+  gain is taken as at least 1), while FEATURES says "after Input Volume" and the badge advises lowering Input
+  Volume; in Studio Mode the three samples are counted over a stereo frame. Keep (the converter itself clipped:
+  then the tooltip should say so), or count only after Input Volume.
+- **a6. A stereo sender placed to one side** (C-33; 7.13). Spatial audio processes each ear from its own input
+  channel, so at hard pan most of a Studio Mode sender's far channel is lost instead of the stereo image moving.
+  Keep, or fold such a sender to mono before placing it.
+- **a7. Automatic input sensitivity** (C-42, C-13; 7.5). With Standard noise suppression (the default) a slammed
+  door and loud typing close to the microphone open the gate (56 and 179 of 300 frames sent in the core's test,
+  kept as the ignored test `a_door_and_loud_typing_never_open_it_with_standard_noise_suppression`); Enhanced
+  keeps both out, and FEATURES promises that clicks and bumps stay out. Tune `TxGate::step_with_vad`'s
+  thresholds (the ignored test then becomes a real one), or accept. With suppression Off, "automatic" is a level
+  gate on an adaptive floor: everything above it opens it and a fan that starts after silence holds it open for
+  good (measured, `auto_sensitivity_tests.rs`). Keep, say so in the switch's text, or offer automatic only with
+  suppression on.
+- **a8. Echo cancellation at 150 ms** (C-46; 7.4). In a simulated room an echo 20 or 60 ms late is removed by
+  36–78 dB after converging; 150 ms late it is removed too, but in 2 runs of 6 it came back to about 16 dB
+  removed after a few seconds, unexplained (the core's sample-locked model of the same case holds). Accept, or
+  have it investigated further; a Bluetooth speaker (b3 step 2) is where such delays are real.
+- **a9. Opus DTX in normal voice** (found with C-45; 7.4). The voice encoder codes a held note or a hum as
+  background noise after about a second (comfort noise: DTX saves bandwidth in pauses). Music belongs in Studio
+  Mode, which has no DTX. Keep, or turn DTX off in voice (more bandwidth in every pause).
+- **a10. Audio streams at 44.1 kHz on Linux** (7.6). Every engine stream opens at 44,100 Hz (cpal's default on
+  ALSA's pulse plugin), so on a 48 kHz device the sound is resampled twice (to 44.1 kHz by us, back to 48 by
+  PipeWire). Proposal: open at 48 kHz when the device offers it. It changes what reaches the device, so it needs
+  the sample-exact tests rerun at 48 kHz (the layout and rate tests already run at both rates) and b1 again.
+  Yes or no.
+- **a11. Stream parity and NACKs** (D-14; 8.9). Loss recovery's parity adds 20 % more datagrams on top of the
+  bitrate chosen (Go Live doesn't say so), and viewers send NACKs that no sender serves (none were seen in a
+  measured session, clean or at 2 % loss). Keep; fold parity into the chosen bitrate or say so in the dialog;
+  drop the NACKs or serve them.
+- **a12. 4K at 120 fps on Linux** (D-13; 8.2). Measured on the RTX 4080 (HANDOFF §4): 1080p120, 1440p120 and 4K60
+  hold through the whole path, 4K120 doesn't (its encode takes the whole frame interval). The offered ceiling is
+  4K120 (CLAUDE.md). Keep offering it, or cap at 4K60.
+- **a13. The malloc pin** (D-26; 8.2). `M_MMAP_THRESHOLD` 128 KiB and `M_ARENA_MAX` 4, set before `main`, save
+  about 40 MB of private memory during a 1440p60 share; the CPU it costs was below this busy machine's noise
+  (HANDOFF §4). Keep or drop, after the quiet-desktop run measures it again.
+- **a14. Network picture caps** (B-16; 6.6). Pictures from the network are refused over 32,768 px a side or 2²⁶
+  px (64 MP): 50 MP phone photos, 60 MP cameras and 63 MP panoramas show; a 108 or 200 MP full-resolution photo
+  shows its thumbnails in the list and "can't show" in the viewer. A one-colour 8192 × 8192 PNG of a few hundred
+  KB still decodes to 256 MiB (two at a time). Keep, raise or lower (`decibell_attachments::picture_limits`).
+- **a15. Large animations** (B-18; 6.6). A GIF or WebP over 4 MiB is never kept encoded, so each scroll back to it
+  fetches the whole file again before it moves. Keep, or keep the last few shown.
+- **a16. A Log Out that couldn't reach central** (A-4; 1.8). The device stays on the account's list until another
+  device signs it out or 90 days pass, and the sign-in page says so. Keep, or keep a single-use token to finish
+  the logout once central answers.
+- **a17. A kicked member let back in** (4.11; server policy). A public community admits anyone without an invite,
+  so a member kicked (not banned) can walk straight back in, and one kicked while the community's notice to
+  central was lost is let back in by their next sign-in's auto-rejoin; a ban is refused. Keep (a kick isn't a ban,
+  as on Discord), or have the community refuse a kicked member's invite-less join for a while.
+- **a18. Role changes on the owner** (L-3; 5.6). The community accepts a role change on the owner from a member
+  with Manage Roles (for roles below that member's highest); no roles editor offers it. Keep, or make the
+  community refuse it.
+- **a19. The leave race's second device** (4.8). A device of the account that was online during a join and a
+  leave a few seconds apart never hears of the leave (central sends no "you left") and re-adds the membership
+  when it connects. Needs a server change: a MEMBERSHIP_REMOVED push from central, or the community refusing an
+  auto-join for N seconds after a leave (HANDOFF §5, "Leaving a community right after joining it").
+- **a20. The drop target's swell** (quirk #72; 7.2). Electron swells a voice channel 3 % as a dragged member lands
+  on it; GPUI can't scale an element without a patch of its transform. Worth a patch, or not.
+- **a21. The active tile's glow** (4.4). Nocturne / Matinee's active server tile breathes only while the window is
+  focused (capped frame rate, presenting without re-rendering) and rests unfocused; Electron's breathes always
+  (~15 % of a core). Keep, breathe unfocused too (frames at idle), or not at all.
+- **a22. The themes' open findings** (T-6 … T-14, `docs/audit2-themes.md`; 9.3). Matinee's slider and threshold
+  tracks invisible (T-6); a stream's spinner in Matinee's accent on black (T-7); white on Pure Black's and
+  Nocturne's green / red Accept and Reject (T-8); your own name cut to "…" in the user panel in voice (T-9);
+  message text breaking inside words (T-10); "Decibell 0.6.8" on the sign-in page (T-11); Nocturne's info toast
+  beside its warning colour (T-12); the two Pure Black themes hard to tell apart (T-13); the DARK / LIGHT badge's
+  place (T-14). Each: fix or keep.
+- **a23. The unwinding release profile** (9.14). Kept so the core's guarded workers recover from decoder,
+  encoder and capture panics, as in Electron: +9.9 MB binary, +3.1 MB download, no startup or memory cost seen
+  (`PACKAGING.md` §9.2). Confirm, or take it back (one line in `Cargo.toml`; a caught panic then ends the app).
+- **a24. Shipping the native client** (9.11; `PACKAGING.md` §11). The release workflow's dry run is green (run
+  46016294456: Linux tarball, AppImage and `.deb` built and checked; the Windows installer built, installed, run
+  and uninstalled on the runner; nothing published). His: the tag pattern (`native-v<VER>`); the update signing
+  key (`UPDATE_PUBLIC_KEY` variable + `UPDATE_SIGNING_KEY` secret, or signing by hand); the AppImage tools pinned
+  as repository variables (Settings → Secrets and variables → Actions → Variables) `APPIMAGETOOL_SHA256` =
   `e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03` and `APPIMAGE_RUNTIME_SHA256` =
-  `617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46` (§11 item 3), measuring Electron's
-  Windows install: the native one is 99.6 MB against a quarter of it (`PACKAGING.md` §9.5, §11 item 13), the
-  project's licence (no `LICENSE` file; the LGPL needs one that
-  allows relinking), the AUR name `decibell-native-bin`, Windows names and code signing while both clients
-  ship, the re-check interval, Sentry debug-file uploads, and how Electron users move over. On Windows (never
-  run here): install, `decibell://`, the shortcut's taskbar grouping, an update with its trial start and a
-  rollback (`PACKAGING.md` §3, §6).
+  `617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46` (§11 item 3); the project's licence (no
+  `LICENSE` file; the LGPL needs one that allows relinking); the AUR name `decibell-native-bin`; Windows names and
+  code signing while both clients ship; the re-check interval; Sentry debug-file uploads; how Electron users move
+  over; macOS (Electron has it, this client doesn't); the Windows install size (99.6 MB against a quarter of
+  Electron's, which nobody has measured: `PACKAGING.md` §9.5, §11 item 13).
+- **a25. The recorded differences from Electron that are choices** (`docs/electron-quirks.md` #12, #13, #26–#36,
+  #40–#49): among them the user menu's native-only entries with Block (#34), the mic test metering through your
+  own processing (#27), Network applying a typed value on Esc (#26), the greyed Go Live presets (#48). Keep each,
+  or ask for Electron's behaviour.
+- **a26. Spellcheck and zoom** (Electron has them through Chromium; not built here). Build them, or not.
 
-- **App, settings and shell (`wip/fix-app`, 2026-11-27)**: (1) the release profile now unwinds (+9.9 MB binary,
-  +3.1 MB download, no startup or memory cost seen: `PACKAGING.md` §9.2) so the core's guarded workers recover as
-  in Electron: confirm or take it back (one line in `Cargo.toml`; a caught panic then ends the app again).
-  (2) Settings → Account → Change picture and Server Settings → Overview's picture on KDE and GNOME: the
-  desktop's file dialog lists "Images" first (GPUI patch 0041). (3) A real AppImage update: About → Restart
-  while a file uploads asks first; after the restart no invite link from the old start reopens; lock the screen
-  right after Restart once: the old version is kept and the next start tries the update again (quirk #31).
-  (4) With a second keyboard layout (German), switch layouts while Settings → Keybinds is open: the labels
-  follow (Wayland and a real X11 session; the private-Xvfb test covers X11 keymaps, not a live switch).
-  (5) Decide quirks #26, #27, #29, #30, #33 (`docs/electron-quirks.md`).
+### (b) Listening tests
 
-- **The server bar and the DM list by eye (audit 2, A-15 / A-19, `wip/fix2-shell`)**: in each of the four themes,
-  with more communities than fit (a narrow window): the edge fade where tiles continue (into the bar's ground, no
-  seam), the active tile's glow at the strip's ends, and the keyboard focus ring (Tab onto a tile, Home, Browse, an
-  unread-DM tile, a DM row; none after a click). A touchpad's sideways swipe and a tilt wheel scroll the strip.
+On headphones, at a normal level; "A", "B", "C" are clients in one voice channel of the local stack (or the live
+servers with real accounts), each a person. A pass is a quick fade, a short gap or nothing at the moment named;
+a failure is a tick, a pop, a short buzz, crackle or a cut. Every item below is measured sample for sample by the
+tests its `PARITY.md` row names, and none of it has been heard by anyone.
 
-- **The desktop integration by hand** (`decibell-platform`, Linux): (1) after packaging installs
-  `assets/linux/decibell.desktop`, click a `decibell://invite/…` link in a browser while Decibell runs: the window
-  comes to the front (the forwarded activation token, patch `0018`, is only exercised by a real launcher; without a
-  token KWin marks the window instead) and the join dialog shows; with Decibell closed it starts with the dialog after
-  sign-in. (2) Paste a copied picture into GIMP, LibreOffice, a browser and Discord, on Wayland and under XWayland,
-  and with Klipper's "Save images" on (it reads the picture at once). (3) Start a download and watch the task
-  manager's progress on Decibell's entry. (4) Quit with an upload running: the "A file is still uploading" question
-  (Enter keeps uploading). (5) Lock the screen: Away at once; unlock: back. (6) On Windows (the batch in §5),
-  for `docs/windows-owner-checks.md`:
-  - **Single instance**: start Decibell, minimise it, start it again from the Start menu: no second window, the first
-    comes back to the front within a second. Start it again from a command prompt while another program is in front:
-    it comes forward, or at least its taskbar button flashes. Two profiles (`set DECIBELL_USER_DATA_DIR=…` in one
-    prompt): two windows.
-  - **`decibell://`** (after the installer registers it): with Decibell running, open
-    `decibell://invite/<a real code>` from Win+R or a browser: the window comes forward with the join dialog; with
-    Decibell closed it starts and shows the dialog after sign-in. The installer's keys, under
-    `HKCU\Software\Classes\decibell`: `(Default)` = `URL:Decibell`, `URL Protocol` = `` (empty string),
-    `DefaultIcon\(Default)` = `"<install dir>\decibell.exe",0`, `shell\open\command\(Default)` =
-    `"<install dir>\decibell.exe" "%1"`. The app never writes the registry.
-  - **Attention**: have someone call you while Decibell is behind another window: its taskbar button flashes until you
-    bring it to the front; not when your status is Do Not Disturb.
-  - **Taskbar progress**: download a large attachment: the taskbar button shows the progress, yellow when you pause it,
-    and clears when it ends.
-  - **Quit guard**: close the window while a file uploads: "A file is still uploading" asks; Keep uploading / Enter /
-    Escape keep the window, Quit anyway closes it. A download running at that moment resumes at the next start.
-  - **Window state**: move the window to a second monitor (ideally one with another scale, e.g. 150 %), resize it,
-    close, start: same monitor, place and size; maximise, close, start: maximised, and Restore gives the old size.
-    Disconnect that monitor, start: the window opens on the remaining one.
-  - **Screen lock and idle**: Win+L, wait, unlock: your status showed Away while locked (another account sees it).
-    Set Settings → auto-away to 1 minute, leave the mouse and keyboard alone: Away after a minute; move the mouse:
-    Online again within about a second.
-  - **Copy image**: right-click a picture → Copy image, paste into Paint (a bitmap: patch `0019`), Word and a browser.
-  - **Keyring**: Credential Manager → Windows Credentials shows a generic credential named
-    `Decibell:url=decibell://e2ee-local-key/…`, nothing named `zed:`.
+- **b1. Voice in a channel** (7.1, 7.4, 7.7; the core's receive path and click fixes). B talking or playing steady
+  speech / music, A listening:
+  1. three people talking in turns for a few minutes: no crackle, word starts not clipped, speaking indicators
+     and mute state right;
+  2. A switches its output device while B talks (wired ↔ wired, then wired → Bluetooth): B fades out and back in.
+     On Bluetooth, crackle for up to 2 s is HANDOFF §5's open item: say if you hear it;
+  3. A deafens and undeafens while B talks, slowly and fast;
+  4. A drags B's volume slider up and down while B talks (no zipper); A mutes B from the user menu: silent, and
+     unmuted back at the slider's level;
+  5. B switches microphone mid-word: the word ends softly and the new microphone starts softly (a second of A's own
+     echo at B is expected while the canceller relearns);
+  6. B toggles echo cancellation, gain control and noise suppression mid-word, each on and off: the level or the
+     noise changes over a moment, no click;
+  7. B with push to talk releases the key in a loud word, and mutes in one: the word ends in a short fade; B presses
+     the key mid-sound: it fades in;
+  8. A leaves while B talks: B fades out (5 ms) and the leave sound plays whole; joining, leaving, switching
+     quickly and quitting: nothing hangs;
+  9. once with A's output device at 44.1 kHz (a USB headset that offers only that): 1, 2 and 3 again.
+- **b2. Mute and deafen** (7.8; the core's one record of both, L-7). B, talking: mutes, deafens, presses the mic
+  button while deafened (it undeafens and unmutes in one step: B's panel goes from muted-and-deafened straight to
+  neither, never the mic muted with the headphones on), mutes, deafens twice from two places (the panel and the
+  hotkey), undeafens; then the dock's mic button, the user panel's and the mute hotkey while deafened. After each,
+  A hears B exactly while B's panel shows B unmuted. Nothing about how B sounds changes.
+- **b3. Echo cancellation** (7.4; C-3 … C-7, C-9, C-46). Echo cancellation on, its reference the whole system's
+  output:
+  1. B's voice on a headset, a game or video playing on B's speakers: A hears none of it through B's microphone.
+     B changes the OS default output during the session: the new device's echo is cancelled again within a
+     moment; B unplugs and replugs the speakers; B restarts PipeWire (`systemctl --user restart pipewire
+     pipewire-pulse wireplumber`): the canceller falls back to Decibell's own mix at once and is back on the
+     system-wide reference within 1 to 16 s. Changing the output device, the separate stream output, echo
+     cancellation or Studio Mode mid-word: no dropout either way;
+  2. A on laptop or desk speakers with the microphone open, B talking: B never hears their own voice come back,
+     from the first sentences on; then A on a Bluetooth headset or speaker (a delay in the hundreds of ms): the
+     same (a8);
+  3. C-9: B on headphones with a loud game playing (the game is in the reference though it never reaches the
+     microphone): does B's speech reach A dulled or ducked while the game is loud? Then decide: keep the
+     whole-system reference for headphone users, or not.
+- **b4. Noise suppression and automatic sensitivity** (7.4, 7.5). B in a noisy room (a fan, a keyboard): Standard,
+  then Enhanced: the noise goes, the voice stays natural. B switches between Off, Standard and Enhanced
+  mid-sentence (C-10, a known limitation in FEATURES 7.4: the suppressors' delays differ by 10–30 ms and the switch
+  crossfades them over 20 ms): listen for a short doubling or a repeated or skipped fragment, and say whether it
+  matters. With automatic sensitivity on (the default), A hears B's words from their first syllable and none of
+  B's keyboard, mouse clicks or a cup put down (with Standard a slammed door and loud typing close to the
+  microphone get through: a7).
+- **b5. Studio Mode** (7.12; C-21, C-22, C-26). B plays music or an instrument with Studio Mode on, both on
+  headphones (best between two machines): A hears it in stereo at the level sent. B switches Studio Mode on, off
+  and on again while playing and once in a pause: each time a fade out, a gap of a device period or two and a fade
+  in in the other format, never a click; the second "on" sounds like the first; again with A's Spatial Audio on.
+  With Studio Mode saved on, B joins: the OS's microphone indicator comes on once, the STUDIO badge shows, A hears
+  stereo from the start.
+- **b6. Spatial audio** (7.13; C-28, C-30, C-45). A, with two or more others in the channel: each voice left, right,
+  behind and at the distance placed. A drags B's node round the stage slowly while B talks, then steps it with the
+  arrow keys (Shift: finer): B follows smoothly, no zipper, no click. A switches Spatial Audio on and off a few times
+  while B and C talk, listening half a minute after each (best with A's output at 44.1 kHz): each voice fades out
+  and comes back placed (or centred) after a short gap, at the same pitch and level. B in Studio Mode while A
+  switches: the same.
+- **b7. Interface sounds and push-to-talk sounds** (7.1, 7.16, 3.6). The native client and Electron 0.9.4 with the
+  same settings, the same headphones: join and leave a voice channel, someone else joins and leaves, mute /
+  unmute, deafen / undeafen, start and stop a stream, call and be called (ringing until answered, declined, timed
+  out; under Do Not Disturb the ring is silent in both), end a call. Each sound is the same sound at the same level
+  in both. Listen for a click at a sound's start or end, the ring's loop point, the ring's end (the native client
+  fades it over 5 ms where Electron cuts it), a sound played while people talk (mixed into the voice output: no
+  dip, voices unchanged). Push to talk and push to mute (native only): a short rising chirp at the press and a
+  falling one at the release (the other way round for push to mute), at the key itself, not after the release
+  delay, no louder than the join sound. Decided (2026-11-26): sounds play on Settings → Audio's voice output
+  device, in voice and out of it, never on the separate stream output; outside voice a sound starts 0.1–0.2 s late
+  (its output stream opens for it), accepted.
+- **b8. Across a periodic key update** (7.9, 7.17; C-40). Two or three people in an MLS voice channel, B talking or
+  playing steady speech / music without a pause for 16–17 minutes (B's own update comes every 15 min + (B's uid
+  mod 60) × 2 s; anyone else's sooner), A listening. The privacy code in the header's tooltip changes at each
+  update: at that moment, nothing at all (a failure: a gap, a burst of concealment "warble", a click). Every member
+  keeps sealing with the old epoch for 500 ms after merging a commit that removes nobody, so listen to every
+  talker then. Also: someone joins while B talks (no gap in B for A; the joiner hears B about half a second after
+  joining, as decided), and two people join within half a second.
+- **b9. Stream sound** (8.3, 8.4, 8.10; C-43, C-44, L-4, D-15, D-16). A watches B's stream with sound:
+  1. A starts and stops watching, B stops and restarts the stream, one side stalls the network for half a second
+     (Wi-Fi paused, a `tc netem` delay): the sound starts and returns without a click, a stall ends in a fade, no
+     tick in the catch-up; the same stall while B talks: the voice comes back without a tick;
+  2. "Stereo stream audio" (a panned track whose left and right differ): switched on and off mid-stream several
+     times, left stays left and each switch is a fade out, a gap of a device period or two and a fade in; saved on,
+     A joins and watches: stereo from the first sound, and the same in a DM call where B shares with sound;
+  3. the stream volume at about a third: A leaves and joins again, switches channel and back (B streaming there),
+     takes a DM call where B shares with sound: each time at the slider's level from the first second; then the
+     same with Mute stream: silent each time;
+  4. two streams and ducking (three or four people): B and C each Go Live with sound (different music, or a tone
+     each), A watches both with ducking on at 50 %, D (or B) talks in bursts: both streams heard at once at their
+     usual level; at each word both dip together within about 60 ms, stay down half a second after it and come back
+     over about a third of a second, no click, zipper or pumping; stopping and restarting the watch of one mid-sound
+     leaves and fades back in without a click; one stream alone as before. Two loud streams together go through the
+     soft limiter (in while two or more sound, ramped over 20 ms): listen for pumping or a dulled loud passage when
+     the second starts or stops, and say whether it beats the hard clip it replaces.
+- **b10. Attachment playback** (6.7; `docs/media-design.md` §4: every transition a 10 ms ramp, each with a
+  sample-exact test). On a music file and on one with a loud steady tone (a pop hides in music), a video and an
+  audio attachment:
+  1. start; and a second attachment started while the first plays (the first fades, the second starts);
+  2. pause and resume, quickly and after a few seconds (after 250 ms the device stream is closed and resume opens a
+     new one: a click at either end, the first syllable cut?);
+  3. seek while playing (a click on the scrub bar, then dragging it back and forth) and while paused, then play;
+  4. the end of a file that ends on sound;
+  5. the volume dragged, wheeled, muted and unmuted while a tone plays (no zipper);
+  6. an underrun: a large attachment with Settings → Network's download cap low enough to stall it (a fade out and
+     back, not a stutter);
+  7. the device: with a headset chosen in Settings → Audio and speakers as the system default, both kinds play in
+     the headset; with "separate stream output" on, on that device; the device changed and the switch flipped while
+     a tone plays: the sound leaves one device and arrives on the other after about a third of a second, no click,
+     the picture doesn't stop; a device at another rate (44.1 against 48 kHz): the picture may hitch once, the sound
+     arrives clean;
+  8. headphones unplugged / the system's default output switched while playing, and plugged back: the new one
+     starts cleanly;
+  9. a channel switch, a sign-out and a quit while playing;
+  10. in a voice channel: voice exactly as before, and both heard together.
+- **b11. The microphone test** (9.5). Settings → Audio outside voice, Test mic with Hear myself on: you hear
+  yourself as others would (after your echo cancellation, noise suppression and gain control; Electron's metered
+  Chromium's own processing, quirk #27), the meter follows, the OS's microphone indicator comes on with Test mic
+  and goes out when the test or the tab ends; joining voice ends the test.
+- **b12. A chosen device** (7.6; ALSA `pulse:DEVICE='<node>'` routing, `3f53cd2f`, `c98b4712`). With a specific
+  device chosen in Settings → Audio (not "Default"): two people hear each other on the chosen devices with no click
+  when the output or the microphone is switched mid-speech; attachments play on the right device (b10 step 7);
+  stream sound with "separate stream output" on goes to that device; interface sounds go to the voice output
+  device, never the separate stream output.
 
-- **Auto-away on a real X11 session** (`decibell-platform/src/idle/x11.rs`; here it ran only in a private Xvfb, where
-  input was faked with XTEST, and read-only against this desktop's Xwayland). On an X11 login (Plasma (X11), GNOME on
-  Xorg, Xfce, i3, …), start the client from a terminal with `DECIBELL_LOG=info` and sign in:
-  1. stderr shows `[idle] X11: SYNC IDLETIME alarms (<vendor> <release>): …` once auto-away is on (after sign-in).
-     `ps -L -o tid,comm -p <pid>` lists one `x11-idle` thread; Settings → auto-away "Never" (or sign out) removes it
-     within a second, choosing minutes again brings it back.
-  2. Settings → auto-away 1 minute; leave mouse and keyboard alone: Away after 60 s (your own dot; another account sees
-     Away once every device of yours is idle). Move the mouse: Online again within a second (not after a poll).
-  3. Type in another application (not Decibell) for two minutes: you stay Online (the server counts every client's
-     input). With a video playing in mpv / a browser that inhibits the screen saver you may stay Online: those players
-     reset the server's idle time, as Electron's `powerMonitor` saw too.
-  4. While idle at 1 minute, switch to 5 minutes: Online at once if you were idle under 5 minutes, Away at 5.
-  5. Lock the screen, wait, unlock: Away at once, back at unlock (the session watcher, unchanged).
-  6. Optional, on Plasma Wayland: `WAYLAND_DISPLAY= decibell` (an X11 client under XWayland). Xwayland's counter sees
-     only input Xwayland receives (its own windows, plus what KWin forwards: System Settings → Applications →
-     Legacy X11 App Support). Type in a native Wayland app for two minutes at a 1-minute threshold and report
-     whether the client goes Away (if it does, typing elsewhere looks like idleness to an X11 client under XWayland:
-     that run mode, not the X11 session, would need the compositor's reading instead).
-- **Listen to attachment playback** (`docs/media-design.md` §4: every transition is a 10 ms ramp and each has a
-  sample-exact test on what the device is handed; none of it has been heard by anyone). With headphones, at a
-  normal level, on a music file and on a file with a loud steady tone (a pop hides in music), for a video and for
-  an audio attachment. Each should be free of any click, pop or tick, and the sound should never jump in level:
-  1. **start**: press play; and play a second attachment while the first plays (the first fades, the second starts);
-  2. **pause** and **resume**, quickly and after a few seconds (after 250 ms the device stream has been closed
-     and resume opens a new one: listen for a click at either end, and for the first syllable not being cut);
-  3. **seek** while playing (click the scrub bar; then drag it back and forth for a few seconds) and while
-     paused, then play;
-  4. **the end** of a file that ends on sound (a clip cut mid-note);
-  5. **volume**: drag the volume bar, use the wheel on it, mute and unmute while a tone plays (no zipper noise);
-  6. **an underrun**: play a large attachment with Settings → Network's download cap set low enough that it
-     stalls (the sound should fade out and come back, not stutter);
-  7. **the output device from Settings → Audio**: with a headset chosen there and speakers as the system's
-     default, a video and an audio attachment play in the headset, never the speakers; with "separate stream
-     output" on, they play on that device instead; change the device, and flip the switch, while a tone plays:
-     the sound leaves one device and arrives on the other after about a third of a second without a click on
-     either, and the picture does not stop meanwhile; then pick a device at another sample rate (44.1 kHz
-     against 48 kHz): the picture may hitch once (a seek), the sound must still arrive clean;
-  8. **a device that goes away**: unplug headphones / switch the system's default output while it plays, and plug back
-     (the old device's last few milliseconds are the hardware's; the new one must start cleanly);
-  9. **close**: switch channel while it plays; sign out while it plays; quit while it plays;
-  10. **with voice**: in a voice channel, play an attachment: voice must sound exactly as before (the attachment is
-     a separate output stream; nothing of the voice path was changed), and both are heard together.
-  Also by eye, on a film or anything with speech: **lips and sound together** (the measured error of the clock is
-  0.14 ms; what the display adds is up to one refresh), no judder on a 24 fps file, the first picture after a seek
-  is the one asked for, a paused video resumes without a repeated or skipped frame.
-  **And by eye, the second pass**: a phone's portrait video stands upright in its card, in fullscreen and as
-  the poster it leaves behind; a 10-bit file (HEVC Main 10 from a phone, an AV1 or VP9 profile 2 download) shows
-  no banding that the same file in the Electron client does not; **an HDR file (HDR10 / PQ, and HLG from a
-  phone) beside the Electron client on the same SDR screen**: skin and sky neither washed out nor dark, bright
-  highlights rolled off rather than clipped to white, saturated colours not shifted (the conversion is an
-  approximation with a fixed 1000-nit peak, `docs/media-design.md` §2a: say where it differs from Chromium's);
-  the controls fade in and out over a third of a second; the poster of a played video is the frame it stopped
-  on.
-- **Decide** `docs/electron-quirks.md` #17 (a channel switch stops playback: `FEATURES.md` says it survives, the
-  renderer's code stops it; this client follows the code; `docs/media-design.md` §9 lists the navigations
-  through which the renderer's playback survives, by accident of what its listeners key on).
-- **Watch a stream in the Electron client built from this branch before it merges to `main`.** The core's video
-  receive path was reworked for this client (frames reach the napi sink directly from the receive thread, one
-  hop fewer; the Linux self-preview moves its buffer instead of copying; reassembly and FEC no longer copy
-  fragments twice). Electron's bar and the allocation tests pass and frames are byte-identical in tests, but no
-  one has watched a real stream through it yet. Also the decision list in `docs/electron-quirks.md`.
-- **Listen to voice after the core's receive-path change** (two or three people in an MLS channel, talking in
-  turns): no new crackle, word starts not clipped, speaking indicators and mute state as before; a P2P call both
-  ways with a screen share in it; watch a stream (first picture as fast as before, stream audio plays), stop and
-  re-watch; join / leave / switch channels quickly and quit: nothing hangs. The hand-off of a voice packet to
-  the audio thread is 3–5 µs later at the median than the old 1 ms polling loop and better at p99.
-- **Listen across a periodic key update** (audit 2, C-40; `wip/fix2-voice-tests`): two or three people in an
-  MLS voice channel, B talking or playing steady speech / music without a pause for 16–17 minutes (B's own
-  self-update comes every 15 min + (B's uid mod 60) × 2 s; anyone else's lands sooner), A listening on
-  headphones. The voice privacy code in the header's tooltip changes at each update. A pass: nothing at all
-  at the moment it changes. A failure: a gap, a burst of concealment ("warble") or a click there. Since the fix
-  every member keeps sealing with the old epoch for 500 ms after it merges a commit that removes nobody, so
-  listen to every talker at that moment. Also: someone joins while B talks (no gap in B for A; the joiner
-  hears B about half a second after joining, as decided), and two people join within half a second.
-- **The listening test for the click fixes** (`wip/core-audio`; two clients A and B in one voice channel, B
-  talking or playing steady speech / music into its microphone, A listening on headphones; the Electron client
-  built from this branch works as A or B, the fixes are in the shared core). A failure is a tick, a pop or a
-  short buzz at the moment named; a pass is a quick fade or nothing.
-  1. A switches its output device while B talks (wired ↔ wired, then wired → Bluetooth): B fades out, comes
-     back fading in. Failure: a click at the switch or as B returns; on Bluetooth, crackle for up to 2 s (the
-     open item in §5: say if you hear it).
-  2. A deafens and undeafens while B talks, several times, slowly and fast: no tick either way.
-  3. A drags B's volume slider up and down while B talks: no "zipper" noise.
-  4. B switches its microphone mid-word: A hears B's word end softly and the new microphone start softly; no
-     click. (A second of echo of A's own voice at B is expected: the echo canceller relearns.)
-  5. B toggles echo cancellation, gain control and noise suppression mid-word, each on and off, and moves the
-     noise-suppression level between two "on" values: A hears the level or the noise change over a moment, no
-     click; the level change between "on" values changes nothing.
-  6. B, with push to talk, releases the key in the middle of a loud word, and mutes in the middle of one: the
-     word ends in a short fade. Failure: a tick right after the word stops. Then B presses the key mid-sound:
-     the start fades in.
-  7. A watches B's stream with audio (music), starts and stops watching, B stops and restarts the stream, and
-     one of them stalls the network for half a second (pause the Wi-Fi, a `tc netem` delay): the stream's
-     audio starts and returns without a click, a stall ends in a fade, the catch-up after it has no tick.
-     The same stall while B talks: the voice comes back without a tick.
-  8. A leaves the channel while B talks: B fades out (5 ms) instead of being cut; the leave sound plays whole.
-  9. Anything new: with three people talking in turns for a few minutes, no crackle, word starts not clipped.
-- **The listening test for audit 2's voice fixes** (`wip/fix2-voice-core`; two or three clients in one voice
-  channel, as above; a failure is a tick, a pop or a cut at the moment named; a pass is a fade, a short gap, or
-  nothing). Not judged by ear by anyone yet: the click tests (`layout_click_tests.rs`) are sample-exact.
-  1. B switches Music / Studio Mode on and off while talking or playing music, and again in a pause (C-21): A
-     hears B fade out, a gap of a device period or two, and fade back in in the other format; never a click,
-     never B's sound cut. With A's Spatial Audio on and off. B's own microphone reopens once per switch.
-  2. A switches Spatial Audio on and off while B and C talk (C-28): each voice fades out and comes back placed
-     (or centred), with the same short gap; never a click.
-  3. With Studio Mode saved on, B joins: the OS's microphone indicator comes on once (it used to blink: the mic
-     was opened mono, then reopened in stereo, C-22), the STUDIO badge shows, A hears B in stereo from the start.
-  4. Echo cancellation's reference (C-4 to C-7; voice on a headset, a game or a video playing on the desktop's
-     speakers, A listening for B's echo of it): change the OS default output during the session: the echo from
-     the new default device is cancelled again within a moment; unplug and replug the speakers; restart PipeWire
-     (`systemctl --user restart pipewire pipewire-pulse wireplumber`): B's echo canceller falls back to its own
-     mix at once and returns to the system-wide reference within 1 to 16 s. Changing the output device, the
-     separate stream output, echo cancellation or Studio Mode mid-word: no dropout in what A hears from B or in
-     what B hears (the lookup that used to stall the voice thread is off it).
-  5. Not fixed, for your ear (C-10): switching noise suppression mid-sentence between Off, Standard and Enhanced
-     crossfades two signals 10 to 30 ms apart over 20 ms: listen for a short doubling, a repeated or skipped
-     syllable fragment. `docs/FEATURES.md` 7.4 has it as a known limitation; say whether it matters.
-- **The listening test for audit 2's voice UI, part A** (`wip/fix2-voice-ui-a`; two or three clients in one voice
-  channel, headphones). Measured by the self-tests `voice-spatial`, `voice-studio`, `voice-stream-stereo`
-  (levels and sides from null sinks), never heard:
-  1. A drags B's node around the Spatial Audio stage in a slow circle while B talks, then steps B with the arrow
-     keys (Shift for small steps): B's voice follows the node smoothly; no zipper, no clicks. (A drag now hands the
-     engine one place per frame drawn instead of one per pointer event, C-30; a plain click no longer moves B.)
-  2. A switches Spatial Audio on and off a few times while B talks (or hums a steady note) and keeps listening for
-     half a minute each time (C-45): B must sound as before, at the same pitch and level. Measured here: after some
-     switch in every run B's steady tone was 30–50 dB down at its own frequency while the overall level stayed up
-     (a pitch or rate error suspected; the output device ran at 44.1 kHz), until the session ended; still panned
-     the right way. A session that starts with Spatial Audio on was fine.
-  3a. Echo cancellation (C-46): with your own voice output audible to your microphone (speakers, or a test like
-     ours: input on the output's monitor), a join sound or someone's voice must not come back through your mic.
-     Measured here in a session on null sinks: taken out once in eight runs, through at nearly full level in seven.
-  3. Stereo stream audio (C-44): A watches B's stream with music whose left and right differ (a panned track) and
-     switches "Stereo stream audio" on mid-stream, several times: left must stay left. Measured here: swapped in one
-     run of two. And (C-43) with the switch saved on, A joins and watches: the first sound is already stereo?
-     Measured here: mono until the switch is clicked again (the saved value doesn't reach a new engine; the fix
-     changes what is heard, so it waits for your word).
-  4. Studio Mode (C-26): B plays music with Studio Mode on: A hears it in stereo (measured: each channel ~70 dB
-     apart from the other, at the level sent).
-- **The listening test for audit 2's voice fixes, part 2** (`wip/fix2-voice-core-2`; two clients A and B in one
-  voice channel, headphones; best with A's output device at 44.1 kHz, e.g. a USB headset that offers only that).
-  Measured sample for sample in `crates/decibell-core/src/media/layout_rate_tests.rs`, never heard:
-  1. A switches Spatial Audio on and off while B talks, a few times, and listens for half a minute after each
-     (C-45): B sounds as before, same pitch and level. (The self-test's "tone gone" was the test's steady tone,
-     which the voice encoder codes as background noise after a second: a held note or a hum in normal voice mode
-     turns into comfort noise the same way, Opus's DTX, unchanged; music belongs in Studio Mode.) At 44.1 kHz the
-     fade-out before the switch now plays whole (it was cut half way: a soft tick), and the gap is up to 11 ms
-     longer.
-  2. B switches Studio Mode on, off and on again while talking (C-21): every time a fade-out, a short gap and a
-     fade-in, never a tick; the second "on" sounds like the first. A switches Spatial Audio while B is in Studio
-     Mode: the same.
-  3. Mute and deafen (the microphone shown muted while it was sent): B, talking, mutes, deafens, clicks the mute
-     button (it undeafens and unmutes), mutes, deafens twice from two places (the panel and the hotkey),
-     undeafens; then the same with the hotkeys only. After every click the mic indicator and what A hears agree:
-     A hears B exactly while B's panel shows B unmuted. Nothing about how B sounds changes.
-  4. Stereo stream audio (C-44): A watches B's stream of music whose left and right differ (a panned track) and
-     switches "Stereo stream audio" on and off mid-stream, several times: left stays left, and each switch is a
-     fade-out, a gap of a device period or two and a fade-in in the other layout, never a tick. (Before: left and
-     right swapped for good after half of the switches on, and a click at every switch.)
-  5. Saved settings in a new session (C-43): with "Stereo stream audio" saved on, A joins and watches B's
-     stream: the first sound is already stereo; the same in a DM call where B shares with sound. (Before: mono
-     until the switch was clicked again.)
-  6. Echo cancellation in a real room (C-46; nothing in the product changed): A on laptop or desk speakers with
-     the microphone open and echo cancellation on, B talking: B must not hear their own voice come back, from the
-     first sentences on. Then A on a Bluetooth headset or speaker (latency in the hundreds of milliseconds): the
-     same. Measured here on null sinks with the echo 20 and 60 ms late: taken out every time after converging; 150
-     ms late: taken out, but in two runs of six it came back to about 16 dB removed after a few seconds (not
-     explained). AEC3 cancels nothing whose reference comes after the echo, nor an echo more than about half a
-     second behind it.
-- **The listening test for audit 2's last loose ends** (`wip/fix2-last`, L-4 and L-7; two clients A and B, headphones).
-  The gain each new engine gets is checked in the model (`live/playback_tests.rs`) and what that gain does to a
-  stream sample for sample (`stream_mix_tests.rs`, `a_stream_plays_at_the_volume_the_engine_was_handed`); never heard:
-  1. Stream volume in a new session (L-4): A watches B's stream with sound, sets the stream volume to about a third,
-     then leaves and joins again, switches to another channel and back (B streaming there), and takes a DM call in
-     which B shares with sound: each time the stream's sound comes back at the level the slider shows, from its first
-     second. Then the same with the stream muted (the stream menu's Mute stream): silent every time. (Before: full
-     volume in every new session until the slider was moved.)
-  2. The mic button while deafened (L-7): B mutes, deafens, then presses the mic button (the dock's, then the user
-     panel's, then the mute hotkey, muting and deafening again between): A hears B again at once each time, and B's
-     panel goes from muted-and-deafened straight to neither, never showing the mic muted with the headphones on.
-     Nothing about how B sounds changes.
-- **Interface sounds, side by side with Electron** (native client and Electron on the same account settings,
-  same headphones): join and leave a voice channel, have someone else join and leave, mute / unmute, deafen /
-  undeafen, start and stop a stream, call and be called (ring until answered, declined, timed out; with Do Not
-  Disturb on, the incoming ring is silent in both), end a call. Each sound should be the same sound at the same
-  level in both. Listen for: a click at a sound's start or end; the ring's loop point; the ring ending
-  (the native client fades it over 5 ms where Electron cuts it); a sound played while people talk (it is mixed
-  into the voice output: no dip, no click, the voices unchanged); the first sound after a silence outside
-  voice arriving late (0.1–0.2 s: the output stream opens for it).
-  **Decided** (owner, 2026-11-26): sounds play on the voice output device chosen in Settings → Audio, in voice
-  and out of it, never the separate stream-output device (`crates/decibell-app/src/audio.rs`; Electron keeps the OS
-  default: `docs/electron-quirks.md` #23); and the 0.1–0.2 s before a sound outside voice is fine for now.
-- **The microphone test** (Settings → Audio, outside voice): the meter follows your voice, the OS's
-  microphone indicator comes on with "Test mic" and goes out when the test or the tab ends, and joining voice
-  ends the test. It meters the signal after your echo-cancellation / noise-suppression / gain-control
-  switches (what others would hear); Electron's meters Chromium's own processing.
-- **Devices**: with Settings → Audio or a device menu open, plug and unplug a headset: the list and a saved
-  device's "Not connected" follow within a second. On Windows and macOS this code (and the default-device
-  follower's switch from polling to notifications) has never run: check that changing the default device in
-  the OS moves a session set to "Default" within a moment, once.
-- **Stream playback on AMD and Intel, and by eye** (`docs/video-owner-checks.md`; §4a there is new): the decoder
-  list in Settings → Codecs on those machines (it is the probe's whole answer: copy it), "Reconnecting…" with a
-  real network drop, a 120 fps stream on a machine whose CPU is busy (it should stutter at worst, not freeze),
-  and the cursor hiding in fullscreen under Wayland and XWayland (the self-test cannot move the real pointer).
-  Windows: the cursor hide is upstream GPUI's own code path and the rest of this work has no Windows-only code;
-  nothing of it was run there.
-- **Decide: the 100 ms decoder queue** (`docs/electron-quirks.md` #14, decided by the architect for video
-  quality). It costs up to 100 ms of extra latency during a hiccup and on a machine that cannot decode the
-  stream in real time; say if the Electron client should get the same rule.
-- **Run the encoder checks on AMD and Intel hardware** (`crates/decibell-core/tools/verify-encoders.md`: one
-  command per backend on Linux and Windows) and a real Go Live through each.
-- **Decide the active-tile glow's behaviour.** In Electron it breathes forever (2.4 s opacity cycle) and costs
-  ~15 % of a core on Linux while the window is visible. This client breathes it only while the window is
-  focused, at a capped frame rate, presenting without re-rendering; unfocused it rests. Say if it should
-  breathe unfocused too (it then draws frames at idle) or not at all.
-- **Linux ALSA `pulse:DEVICE='<node>'` audio routing (needs owner — not done until tested by ear)**: with a
-  specific device chosen in Settings → Audio (not "Default"), for both the native GPUI client and the Electron
-  client built from this commit:
-  1. a two-person voice test: both hear each other on the chosen devices, with no click when the output or the
-     microphone is switched mid-speech;
-  2. a video attachment and an audio attachment: right device, with no click at play, pause, seek and the end;
-  3. stream audio with "separate stream output" on (right device);
-  4. the interface sounds (right voice output device, never the separate stream-output device).
-- **Listen: two watched streams with sound while someone talks** (audit 2 D-15, `wip/fix2-streams-core`). The
-  core now mixes every watched stream's sound into the stream output (`pipeline::drain_streams`): before, the
-  streams took turns at one ring, so with two streams that have sound only the first was heard. One stream is
-  unchanged sample for sample (`stream_mix_tests`, against a frozen copy of the old drain); two and three streams
-  are sample-exact against a reference in the test, but nobody has heard them. Three people: B and C each Go Live
-  with sound (different music, or a tone each), A watches both with Settings → Audio → stream ducking on (50 %)
-  and D or B talks in bursts. A should hear both streams at once, each at its usual level; at each word both
-  dip together within about 60 ms, stay down half a second after the word, and come back over about a third of a
-  second, with no click, zipper or pumping at any point; stop watching one stream mid-sound, and start watching it
-  again: it leaves and comes back without a click (it fades in). With one watched stream nothing should differ
-  from before. Two loud streams together go through the voices' soft limiter (`audio_device::soft_clip`, in while
-  two or more sound, ramped in and out over 20 ms; one stream alone never meets it): with two loud streams (games,
-  music mastered hot) listen for pumping or a dulled loud passage when the second starts or stops, and say whether
-  it is better than the hard clip it replaces.
+### (c) By eye and by hand on his Linux desktop
+
+- **c1. The four themes on his own screen** (9.3, 4.4, 6.11, 7.3, 7.14, 9.15). The capture set (`docs/captures.md`)
+  is drawn headless from fixtures; on the real desktop, in Pure Black, Pure Black (OLED), Nocturne and Matinee: the
+  main view, a voice channel with streams (the unified grid and the dock), Settings (every tab), a modal, the image
+  viewer, a reply (the spine beside Electron's), a toast of each severity, the "You're muted" bubble over the mute
+  button (it goes after 3 s). The server bar and the DM list with more communities than fit (a narrow window): the
+  edge fade where tiles continue (into the bar's ground, no seam), the active tile's glow at the strip's ends, the
+  focus ring (Tab onto a tile, Home, Browse, an unread-DM tile, a DM row; none after a click); a touchpad's sideways
+  swipe and a tilt wheel scroll the strip. The findings to decide are a22.
+- **c2. Video by eye** (6.7, 8.4). Attachments, on a film or anything with speech: lips and sound together (the
+  clock's measured error is 0.14 ms; the display adds up to one refresh), no judder on a 24 fps file, the first
+  picture after a seek is the one asked for, a paused video resumes without a repeated or skipped frame; a phone's
+  portrait video upright in its card, in fullscreen and as its poster; a 10-bit file (HEVC Main 10, AV1 or VP9
+  profile 2) with no banding the Electron client doesn't show; an HDR file (HDR10 / PQ, and HLG from a phone)
+  beside the Electron client on the same SDR screen: skin and sky neither washed out nor dark, highlights rolled
+  off rather than clipped, saturated colours not shifted (a fixed 1000-nit approximation: `docs/media-design.md`
+  §2a; say where it differs); the controls fade in and out over a third of a second; a played video's poster is
+  the frame it stopped on; a 4:4:4 recording plays (in software, quirk #60). Streams: the cursor hides in
+  fullscreen under Wayland and XWayland; "Reconnecting…" shows with a real network drop; a 120 fps stream on a
+  machine whose CPU is busy stutters at worst, never freezes.
+- **c3. Go Live with a real screen** (8.1, 8.2, 8.6, 8.7). Through the KDE portal here, with NVENC: 1080p60,
+  1440p120 and 4K60 (frames sent against captured in the stats); a change of the shared window's size mid-stream
+  (no test source here can resize), and whether the capture ever stops taking frames from a compositor's node;
+  once with `DECIBELL_ENCODER=software`; with "Take stream with me" on, a switch of channel carries the stream;
+  a second client not watching sees its thumbnail at the start, 2 s later, then every 15 s.
+- **c4. The desktop's file dialog** (2.1, 4.5; GPUI patch `0041`). Settings → Account → Change picture and Server
+  Settings → Overview's picture, on KDE and on GNOME: the dialog's type list shows "Images" first.
+- **c5. Auto-away** (2.4). KDE Wayland with "Away after" at 1 minute: Away within a few seconds of it, Online at the
+  first input; the same on GNOME (Mutter's idle monitor); lock the screen: Away at once, unlock: back; sleep and
+  wake: Away while asleep, back after.
+- **c6. A real X11 session** (2.4, 9.13; `decibell-platform/src/idle/x11.rs`, run here only in a private Xvfb). On an
+  X11 login (Plasma (X11), GNOME on Xorg, Xfce, i3, …) start the client from a terminal with `DECIBELL_LOG=info`
+  and sign in:
+  1. stderr shows `[idle] X11: SYNC IDLETIME alarms (<vendor> <release>): …` once auto-away is on; `ps -L -o
+     tid,comm -p <pid>` lists one `x11-idle` thread; Settings → auto-away "Never" (or a sign-out) removes it within a
+     second, minutes again bring it back;
+  2. auto-away at 1 minute, mouse and keyboard left alone: Away after 60 s (another account sees Away once every
+     device of yours is idle); the mouse moved: Online within a second;
+  3. typing in another application for two minutes keeps you Online (a video player that inhibits the screen saver
+     may too: such players reset the server's idle time);
+  4. while idle at 1 minute, switch to 5: Online at once if idle under 5 minutes, Away at 5;
+  5. lock the screen, wait, unlock: Away at once, back at unlock;
+  6. an incoming call while the window is behind another: its taskbar entry asks for attention (the urgency hint);
+     not under Do Not Disturb;
+  7. optional, on Plasma Wayland: `WAYLAND_DISPLAY= decibell` (an X11 client under XWayland), typing in a native
+     Wayland app for two minutes at a 1-minute threshold: say whether the client goes Away (Xwayland's counter sees
+     only input Xwayland receives).
+- **c7. `decibell://` from a browser** (9.12). With the package installed (`assets/linux/decibell.desktop`), click a
+  `decibell://invite/…` link while Decibell runs: the window comes to the front (the forwarded activation token,
+  patch `0018`, only a real launcher exercises) and the join dialog shows; with Decibell closed it starts and shows
+  the dialog after sign-in.
+- **c8. The clipboard** (6.6, 6.8). Copy image on a picture, pasted into GIMP, LibreOffice, a browser and Discord, on
+  Wayland and under XWayland, and with Klipper's "Save images" on. Into the message box: Firefox's and Chromium's
+  "Copy image", then Ctrl+V: a chip, not the URL (patch `0050`); Spectacle's "Copy to clipboard"; the + button's
+  portal dialog; a file dragged from Dolphin.
+- **c9. Downloads and the quit guard** (6.9). A large download: the task manager's progress on Decibell's entry;
+  Show in folder opens the file manager with the file selected; Open launches the default application; quitting
+  with an upload running asks "A file is still uploading" (Enter keeps uploading).
+- **c10. Devices** (7.6). With Settings → Audio or a device menu open, plug and unplug a headset: the lists and a
+  saved device's "Not connected" follow within a second; in a session on "Default", change the OS default device:
+  the session follows within a moment; unplug the headset in a session: voice moves to the default.
+- **c11. Global shortcuts** (7.5, 7.11). The GlobalShortcuts portal on KDE and GNOME Wayland: the confirmation
+  dialog, then the bound combo with another app focused; push to talk with a game focused.
+- **c12. Key labels with a second layout** (9.6). With German as a second layout, switch layouts while Settings →
+  Keybinds is open: the labels follow, on Wayland and on a real X11 session.
+- **c13. A suspend across midnight** (6.1; B-13). A laptop suspended before midnight and woken after it: an open
+  channel's yesterday messages read "Yesterday, at …" at once (the list re-reads the date on the wake and on window
+  activation; unit-tested, the real logind wake is yours).
+- **c14. GIF search with the key** (6.4; spends one request of the key's quota). With
+  `electron-client/resources/gifs.json` or `GIF_API_KEY`: `cd gpui-client && cargo test -p decibell-unfurl --test
+  live -- --ignored klipy_or_giphy_search_for_cat --nocapture`; then in a development build with the key, the
+  picker's GIFs tab, "cat": GIFs show and a pick sends its https URL.
+- **c15. A real AppImage update** (9.11). About → Restart while a file uploads asks first; after the restart no
+  invite link from the old start reopens; lock the screen right after Restart once: the old version is kept and the
+  next start tries the update again (quirk #31).
+- **c16. A real crash report** (9.14). With the release DSN: a crash, then the next start sends it; the event
+  arrives in Sentry and symbolicates (`sentry-cli debug-files upload`).
+
+### (d) Two machines
+
+- **d1. A DM call between two networks** (3.6, 3.7). STUN and the hole punch across two real networks: clear sound
+  both ways, no echo, hang up from either side; then a screen share in the call: the picture, theater and
+  fullscreen, the stream's sound.
+- **d2. Streams between machines** (8.3, 8.8, 8.9). A viewer hears exactly the apps the streamer picked (Only these
+  / All except / All apps, changed while live) and never Decibell's own sound; in an MLS channel, a stream with
+  sound while someone joins and leaves: the picture and the sound carry on; a 60 and a 120 fps share with `tc netem
+  loss 2% reorder 1% duplicate 0.5%` on one side: by eye, the picture keeps moving and any freeze is short.
+- **d3. The voice privacy code** (7.17). Two machines in one channel read the code to each other (the same), and see
+  it change at a join, a leave and a periodic update (b8).
+
+### (e) Windows and other GPUs
+
+- **e1. Windows**: `docs/windows-owner-checks.md`, §0–§10 in order (the build, the self-tests, D3D11VA decode, the
+  desktop services, Go Live's own source grid and its sound per app, WASAPI with the echo reference's wake-ups
+  (C-8), the keyring, the measurements against Electron on the same machine), and the installer, `decibell://`, the
+  shortcut's taskbar grouping, an update with its trial start and a rollback (`PACKAGING.md` §3, §6, §11).
+- **e2. AMD and Intel**: encode by `crates/decibell-core/tools/verify-encoders.md` (one command per backend, Linux
+  and Windows: VAAPI, AMF, Quick Sync) and a real Go Live through each; decode by `docs/video-owner-checks.md`
+  (Settings → Codecs' decoder list is the probe's whole answer: copy it) (8.2, 8.4, 9.8).
