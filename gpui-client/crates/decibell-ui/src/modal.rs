@@ -333,6 +333,8 @@ pub fn dialog_card(max_width: f32, cx: &App) -> gpui::Div {
     let theme = cx.theme();
     div()
         .occlude()
+        .relative()
+        .children(decibell_harness::probes::control(|| "dialog".into()))
         .w_full()
         .max_w(px(max_width))
         .rounded(theme.radius_xl)

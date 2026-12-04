@@ -295,6 +295,8 @@ impl RenderOnce for SettingsWindow {
         let frame = div()
             .id((id.clone(), "frame"))
             .occlude()
+            .relative()
+            .children(decibell_harness::probes::control(|| "settings window".into()))
             .flex()
             .size_full()
             .max_h(px(1120.))
@@ -535,6 +537,7 @@ fn nav_item(item: NavItem, rail: bool, window: &mut Window, cx: &mut App) -> Any
                 .inset_0()
         })
         .children(item.probe.and_then(decibell_harness::probes::probe))
+        .children(decibell_harness::probes::control(|| format!("settings tab “{}”", item.label)))
         .child(
             Icon::new(item.icon)
                 .size(px(16.))

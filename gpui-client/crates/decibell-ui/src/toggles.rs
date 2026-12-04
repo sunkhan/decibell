@@ -80,8 +80,11 @@ impl RenderOnce for Switch {
         }
         let checked = self.checked;
 
+        let census = decibell_harness::probes::control(|| format!("switch ({})", self.id));
         div()
             .id(self.id)
+            .relative()
+            .children(census)
             .track_focus(&focus)
             .flex()
             .flex_none()
@@ -195,8 +198,11 @@ impl RenderOnce for Checkbox {
         let row_hover = theme.color_surface_hover;
         let radius = theme.radius_sm;
 
+        let census = decibell_harness::probes::control(|| format!("checkbox “{}”", self.label.as_ref().map_or("", |l| l.as_ref())));
         div()
             .id(self.id)
+            .relative()
+            .children(census)
             .track_focus(&focus)
             .flex()
             .items_center()
@@ -353,6 +359,7 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for SegmentedControl<T> {
                     .id(id)
                     .relative()
                     .children(probe)
+                    .children(decibell_harness::probes::control(|| format!("segment {index} ({})", self.id)))
                     .when_some(title, |this, title| this.tooltip(crate::title_tooltip(title)))
                     .track_focus(&focus)
                     .flex()

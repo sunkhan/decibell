@@ -619,6 +619,7 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for Select<T> {
             .id(id.clone())
             .track_focus(&focus)
             .relative()
+            .children(decibell_harness::probes::control(|| format!("select ({id})")))
             .flex()
             .w_full()
             .min_w_0()

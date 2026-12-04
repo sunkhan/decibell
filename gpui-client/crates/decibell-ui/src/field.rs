@@ -358,10 +358,12 @@ impl RenderOnce for TextField {
             TextFieldVariant::Dialog => (theme.radius_sm, theme.color_bg_dark),
             TextFieldVariant::Compact => (theme.radius_sm, theme.color_bg_mid),
         };
+        let census = decibell_harness::probes::control(|| format!("field ({})", self.id));
         div()
             .id(self.id)
             .when_some(focus.as_ref(), |this, focus| this.track_focus(focus))
             .relative()
+            .children(census)
             .flex()
             .map(|this| match variant {
                 // A text area: at least the field's 40 px, `py-2.5` around its lines.

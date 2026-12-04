@@ -324,10 +324,12 @@ impl RenderOnce for Slider {
             .h(px(THUMB))
         };
 
+        let census = decibell_harness::probes::control(|| format!("slider ({})", self.id));
         div()
             .id(self.id)
             .track_focus(&focus)
             .relative()
+            .children(census)
             .w_full()
             .h_1()
             .rounded_full()

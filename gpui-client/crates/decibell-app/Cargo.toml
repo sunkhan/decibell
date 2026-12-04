@@ -25,6 +25,11 @@ required-features = ["capture"]
 name = "pure_black_chrome"
 required-features = ["capture"]
 
+# What a toast covers in each dialog and settings tab (a measurement: audit 2 D-21).
+[[test]]
+name = "toast_coverage"
+required-features = ["capture"]
+
 [features]
 # Two flavours (gpui-client/PACKAGING.md, "Build flavours"):
 # - development, the default: every screen, self-test and fixture, the scroll benchmark and the

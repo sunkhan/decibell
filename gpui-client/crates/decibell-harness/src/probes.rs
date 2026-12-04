@@ -32,6 +32,7 @@ pub fn enable_for_selftest() {
 }
 
 thread_local! {
+    static CENSUS: RefCell<Vec<(SharedString, Bounds<Pixels>)>> = const { RefCell::new(Vec::new()) };
     static BOUNDS: RefCell<HashMap<SharedString, Bounds<Pixels>>> = RefCell::new(HashMap::new());
     static FLAGS: RefCell<HashMap<&'static str, bool>> = RefCell::new(HashMap::new());
     static TEXTS: RefCell<HashMap<SharedString, SharedString>> = RefCell::new(HashMap::new());
@@ -84,6 +85,16 @@ pub fn forget(key: &str) {
     BOUNDS.with(|b| b.borrow_mut().remove(key));
 }
 
+/// Forgets every probe's bounds (a measurement that reads what one frame lays out).
+pub fn forget_all() {
+    BOUNDS.with(|b| b.borrow_mut().clear());
+}
+
+/// Every probe's last bounds: (key, bounds).
+pub fn all_bounds() -> Vec<(SharedString, Bounds<Pixels>)> {
+    BOUNDS.with(|b| b.borrow().iter().map(|(k, v)| (k.clone(), *v)).collect())
+}
+
 /// The bounds `key` was last laid out at.
 pub fn bounds(key: &str) -> Option<Bounds<Pixels>> {
     BOUNDS.with(|b| b.borrow().get(key).copied())
@@ -104,4 +115,49 @@ pub fn text_of(key: &str) -> Option<SharedString> {
 
 pub fn flag_set(key: &str) -> bool {
     FLAGS.with(|f| f.borrow().get(key).copied().unwrap_or(false))
+}
+
+static CENSUS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A census of the kit's controls (`decibell-ui`'s buttons, links, switches, checkboxes, selects,
+/// fields, sliders, settings tabs): off unless a measurement turns it on ([`start_census`]); then
+/// each control laid out records what it is and where ([`census`]). For measurements of what
+/// covers what (the toasts over dialogs, audit 2 D-21), never for clicking (that's [`probe`]).
+pub fn start_census() {
+    if !cfg!(feature = "ship") {
+        CENSUS_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+        CENSUS.with(|c| c.borrow_mut().clear());
+    }
+}
+
+/// Forgets what was recorded (a measurement redraws the window after it).
+pub fn clear_census() {
+    CENSUS.with(|c| c.borrow_mut().clear());
+}
+
+/// The controls laid out since the census started or was cleared: (what, bounds).
+pub fn census() -> Vec<(SharedString, Bounds<Pixels>)> {
+    CENSUS.with(|c| c.borrow().clone())
+}
+
+/// A child for a control (positioned `relative()`) that records it in the census while one runs;
+/// `what` is called only then.
+pub fn control(what: impl FnOnce() -> String) -> Option<gpui::AnyElement> {
+    if cfg!(feature = "ship") || !CENSUS_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let what = SharedString::from(what());
+    Some(
+        canvas(
+            move |bounds, _, _| {
+                CENSUS.with(|c| c.borrow_mut().push((what.clone(), bounds)));
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element(),
+    )
 }

@@ -270,8 +270,11 @@ impl RenderOnce for Button {
         let icon_group = !disabled && self.icon.is_some() && !self.loading && look.text != look.text_hover;
         let ring = ring(cx);
 
+        let census = decibell_harness::probes::control(|| format!("button “{}”", self.label));
         div()
             .id(self.id)
+            .relative()
+            .children(census)
             .track_focus(&focus)
             .when(icon_group, |this| this.group(SharedString::new_static("btn")))
             .flex()
@@ -405,8 +408,11 @@ impl RenderOnce for IconButton {
         let focus = focus_handle(window, cx, (self.id.clone(), "focus"), !self.disabled);
         let ring = ring(cx);
 
+        let census = decibell_harness::probes::control(|| format!("icon button {:?} ({})", self.icon, self.id));
         div()
             .id(self.id)
+            .relative()
+            .children(census)
             .track_focus(&focus)
             .when(!self.disabled, |this| this.group(SharedString::new_static("icon-btn")))
             .flex()
@@ -496,8 +502,11 @@ impl RenderOnce for LinkButton {
         let ring = ring(cx);
         let recolor = self.recolor;
 
+        let census = decibell_harness::probes::control(|| format!("link “{}”", self.label));
         div()
             .id(self.id)
+            .relative()
+            .children(census)
             .track_focus(&focus)
             .flex_none()
             .cursor_pointer()
