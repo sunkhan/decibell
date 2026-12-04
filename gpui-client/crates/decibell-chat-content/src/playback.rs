@@ -709,6 +709,12 @@ impl Playback {
         (self.video.is_some() && self.controls_visible(), self.controls_drawn.get())
     }
 
+    /// What the controls follow: (the pointer on the video, idle there, playing, fullscreen)
+    /// (self-tests, to say why the controls are where they are).
+    pub fn pointer_state(&self) -> (bool, bool, bool, bool) {
+        (self.hover, self.idle, self.video_playing(), self.fullscreen)
+    }
+
     /// The playing video's position and duration, microseconds (self-tests).
     pub fn video_times(&self) -> (i64, i64) {
         self.video.as_ref().map_or((0, 0), |video| (video.player.position(), video.status.duration))

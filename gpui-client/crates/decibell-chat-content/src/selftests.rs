@@ -129,7 +129,7 @@ pub fn selftests() -> Vec<SelfTest> {
         },
         SelfTest {
             name: "media-keys",
-            about: "the audio card's focus and Space, its Failed to load line and the retry; the video's keys (Space, the arrows, F, Escape), F with the pointer resting bringing the controls up without a move, the fullscreen download button, the controls' 300 ms fade and 0 list frames after it (fixture, null audio sink)",
+            about: "the audio card's focus and Space, its Failed to load line and the retry; the video's keys (Space, the arrows, F, Escape), F's controls against the platform's pointer (on the video: up; elsewhere or none: down), the fullscreen download button, the controls' 300 ms fade and 0 list frames after it (fixture, null audio sink)",
             run: |cx| Box::pin(fixture_parent(cx, "media-keys")),
         },
     ]
@@ -2145,19 +2145,31 @@ async fn check_media_keys(cx: TestCx) -> Result<()> {
         w.keystroke("f")?;
         ensure!(w.update(|_, cx| playback.read(cx).fullscreen)?, "F did not go fullscreen");
         // The pointer rests (it moved under 3 s ago): the controls stay up in fullscreen, as the
-        // renderer's wrapper keeps its hover (it is the same element in both states).
-        // They are up in fullscreen with no move of this test's pointer. (The compositor may send
-        // the real pointer's leave and enter around the switch: the controls dip, and GPUI's enter
-        // re-hovers at its position with a move of its own.)
+        // renderer's wrapper keeps its hover (it is the same element in both states), with no move of
+        // this test's pointer. Which pointer: at the switch GPUI takes the pointer's position from the
+        // platform (`Window::bounds_changed`), replacing this test's synthetic one: on the desktop the
+        // real pointer's (wherever its owner left it), on the private display none (no pointer
+        // device: 0, 0). The controls follow it, as they should (audit 2, L-11: they stayed down in
+        // two full runs and every private-display run, the platform's pointer not on the video). So:
+        // with the platform's pointer on the video they must come up; without it they must be down
+        // (and the move below brings them up).
         let mut lowest = 1f32;
         for _ in 0..12 {
             lowest = lowest.min(w.update(|_, cx| playback.read(cx).controls().1)?);
             w.sleep(Duration::from_millis(40)).await;
         }
-        let p = playback.clone();
-        let up = wait_for(&w, Duration::from_secs(1), "the controls up in fullscreen, the pointer still", move |cx| p.read(cx).controls() == (true, 1.)).await;
-        cx.log(format_args!("F with the pointer resting: the controls up without a move (drawn at {lowest:.2} or more over the first 0.5 s)"));
-        up?;
+        let (hover, pointer) = w.update(|window, cx| (playback.read(cx).pointer_state().0, window.mouse_position()))?;
+        if hover {
+            let p = playback.clone();
+            wait_for(&w, Duration::from_secs(1), "the controls up in fullscreen, the pointer still", move |cx| p.read(cx).controls() == (true, 1.)).await?;
+            cx.log(format_args!("F with the platform's pointer resting on the video ({pointer:?}): the controls up without a move (drawn at {lowest:.2} or more over the first 0.5 s)"));
+        } else {
+            let p = playback.clone();
+            wait_for(&w, Duration::from_secs(1), "the controls down in fullscreen, the platform's pointer not on the video", move |cx| p.read(cx).controls() == (false, 0.)).await?;
+            cx.log(format_args!(
+                "F with the platform's pointer not on the video ({pointer:?}: no pointer on this display, or the desktop's elsewhere): the controls down, as for a pointer that isn't there; the rule \"F with the pointer resting keeps them up\" needs a real pointer (HANDOFF §6 c2)"
+            ));
+        }
         w.sleep(Duration::from_millis(300)).await;
         w.mouse_move(point(at.x + px(9.), at.y + px(4.)))?;
         wait_for(&w, Duration::from_secs(5), "the fullscreen download button", |_| probes::bounds("media-download").is_some()).await?;

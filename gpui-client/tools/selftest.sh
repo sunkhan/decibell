@@ -65,7 +65,6 @@ REAL_DISPLAY=(
   video-two             # a 120 fps stream reaches a frame per picture only on a display of 120 Hz or more (60 here)
   settings-keybinds-record  # the core's hotkey listener is X11's here (the desktop's Xwayland): no Keybinds tab without
   window-state          # its X11 phase (the desktop's Xwayland)
-  media-keys            # the fullscreen controls with the pointer resting: the virtual compositor has no pointer (likely)
   attention             # KWin gives the asking window the focus unless the focused window was used (a key or a
                         #   button) more recently: no window on the private display ever is (no input devices)
 )
@@ -73,7 +72,9 @@ REAL_DISPLAY=(
 # from their app for the X11 clipboard, which on the private display (no X server) left GPUI with no
 # display at all (headless, nothing drawn); where there is no X server they stay on Wayland. Nor
 # `avatar-letter-while-decoding` (L-8): it sampled the avatar's last face after each frame and missed the
-# letter when two frames came between two samples; it reads every render's face now.
+# letter when two frames came between two samples; it reads every render's face now. Nor `media-keys`
+# (L-11): at the fullscreen switch GPUI takes the platform's pointer (the desktop's, wherever its owner left
+# it; none here), and the test now checks the controls against that pointer.
 needs_real() { local t; for t in "${REAL_DISPLAY[@]}"; do [ "$t" = "$1" ] && return 0; done; return 1; }
 [ -x "$bin" ] || { echo "selftest.sh: no binary at $bin" >&2; exit 1; }
 bin=$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")
