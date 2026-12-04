@@ -128,6 +128,7 @@ pub fn selftests() -> Vec<SelfTest> {
     ]
     .into_iter()
     .chain(accounts::selftests())
+    .chain(clipping::selftests())
     .collect()
 }
 
@@ -499,6 +500,7 @@ pub fn checks() -> Vec<SelfTest> {
     ]
     .into_iter()
     .chain(accounts::checks())
+    .chain(clipping::checks())
     .collect()
 }
 
@@ -1951,6 +1953,9 @@ async fn check_idle(cx: TestCx) -> Result<()> {
 
 // The account flows with other devices (devices, the password, renames, Log Out).
 mod accounts;
+
+// The Clipping badge on a null-sink microphone (audit 2's voice UI tests, part B).
+mod clipping;
 
 fn appearance_tab(cx: &App) -> Option<gpui::Entity<crate::tabs::appearance::AppearanceTab>> {
     crate::handles::settings(cx).and_then(|o| o.read(cx).view().map(|v| v.view())).and_then(|v| v.downcast::<crate::tabs::appearance::AppearanceTab>().ok())

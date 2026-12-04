@@ -254,6 +254,17 @@ impl MicTest for TestInputMicTest {
     fn stop(&self) {
         CoreMicTest.stop();
     }
+
+    // What the running test reports, as the core's own test does (audit 2, C-36: without these the
+    // trait's defaults said "closed" and "not clipping" whatever the core measured, so a self-test
+    // never saw the Clipping badge or the gate's Active badge in the mic test).
+    fn gate_open(&self) -> bool {
+        CoreMicTest.gate_open()
+    }
+
+    fn clipping(&self) -> bool {
+        CoreMicTest.clipping()
+    }
 }
 
 /// Wire the sounds and the microphone test to the core. Called once, with the core started
