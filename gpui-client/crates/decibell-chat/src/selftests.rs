@@ -1029,7 +1029,7 @@ async fn geometry_in(cx: &TestCx, want: f32, bless: bool, stored: serde_json::Va
                         if *id != eid || *top != etop || *height as f64 != eheight {
                             failures.push(format!("{key}: row {id} ({kind}) top {top} height {height}, expected row {eid} top {etop} height {eheight}"));
                         }
-                        diff.row(*id, eid, kind, *top as f64, etop, *height as f64, eheight);
+                        diff.row(*id, eid, kind, *top, etop, *height as f64, eheight);
                         checked_rows += 1;
                     }
                     if let Some(summary) = diff.summary(&key) {
