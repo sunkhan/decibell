@@ -37,14 +37,14 @@
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::BufRead as _;
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
+use decibell_harness::proxy::Proxy;
 use decibell_harness::{SelfTest, TestCx};
 use decibell_model::live::friends::FriendStatus;
 use decibell_model::live::presence::OwnStatus;
@@ -355,87 +355,6 @@ async fn register(cx: &TestCx, central: &str, name: &str, password: &str) -> Res
             }
             Err(e) => return Err(e),
         }
-    }
-}
-
-/// A loopback TCP proxy in front of central that the test can cut: every live connection is
-/// shut down and new ones are closed at once until it is restored.
-struct Proxy {
-    addr: String,
-    state: Arc<ProxyState>,
-}
-
-#[derive(Default)]
-struct ProxyState {
-    cut: AtomicBool,
-    stop: AtomicBool,
-    accepted: AtomicUsize,
-    live: Mutex<Vec<TcpStream>>,
-}
-
-impl Proxy {
-    fn start(upstream: &str) -> Result<Proxy> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let addr = listener.local_addr()?.to_string();
-        let state = Arc::new(ProxyState::default());
-        let upstream = upstream.to_string();
-        let s = state.clone();
-        std::thread::Builder::new().name("accounts-proxy".into()).spawn(move || {
-            for stream in listener.incoming() {
-                if s.stop.load(Ordering::SeqCst) {
-                    break;
-                }
-                let Ok(client) = stream else { continue };
-                if s.cut.load(Ordering::SeqCst) {
-                    let _ = client.shutdown(Shutdown::Both);
-                    continue;
-                }
-                let Ok(server) = TcpStream::connect(&upstream) else {
-                    let _ = client.shutdown(Shutdown::Both);
-                    continue;
-                };
-                s.accepted.fetch_add(1, Ordering::SeqCst);
-                let pairs = [(client.try_clone(), server.try_clone()), (server.try_clone(), client.try_clone())];
-                {
-                    let mut live = s.live.lock().unwrap_or_else(|e| e.into_inner());
-                    live.extend(client.try_clone());
-                    live.extend(server.try_clone());
-                }
-                for (from, to) in pairs {
-                    let (Ok(mut from), Ok(mut to)) = (from, to) else { continue };
-                    let _ = std::thread::Builder::new().name("accounts-proxy-pump".into()).spawn(move || {
-                        let _ = std::io::copy(&mut from, &mut to);
-                        let _ = to.shutdown(Shutdown::Both);
-                        let _ = from.shutdown(Shutdown::Both);
-                    });
-                }
-            }
-        })?;
-        Ok(Proxy { addr, state })
-    }
-
-    fn cut(&self) {
-        self.state.cut.store(true, Ordering::SeqCst);
-        for stream in self.state.live.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
-            let _ = stream.shutdown(Shutdown::Both);
-        }
-    }
-
-    fn restore(&self) {
-        self.state.cut.store(false, Ordering::SeqCst);
-    }
-
-    fn accepted(&self) -> usize {
-        self.state.accepted.load(Ordering::SeqCst)
-    }
-}
-
-impl Drop for Proxy {
-    fn drop(&mut self) {
-        self.cut();
-        self.state.stop.store(true, Ordering::SeqCst);
-        // Wake the accept.
-        let _ = TcpStream::connect(&self.addr);
     }
 }
 

@@ -76,7 +76,7 @@ async fn headless_once(cx: &TestCx, account: &str, list: &[&str]) -> Result<()> 
 /// What plays on `sink` over `seconds`, read from its monitor by `parec` (a process of ours): the
 /// smallest of its 100 ms windows' peaks (a steady tone keeps every window up, a short sound
 /// doesn't) and the loudest sample. The first 300 ms (the recorder starting) are dropped.
-async fn monitor_level(cx: &TestCx, sink: &str, seconds: f64) -> Result<(f32, f32)> {
+pub(super) async fn monitor_level(cx: &TestCx, sink: &str, seconds: f64) -> Result<(f32, f32)> {
     let mut child = Command::new("parec")
         .args(["--device", &format!("{sink}.monitor"), "--format=s16le", "--rate=48000", "--channels=1", "--raw", "--latency-msec=40"])
         .stdout(Stdio::piped())
@@ -96,7 +96,7 @@ async fn monitor_level(cx: &TestCx, sink: &str, seconds: f64) -> Result<(f32, f3
 }
 
 /// A steady sound on `sink` (every 100 ms window above `min`): its windows' smallest peak.
-async fn heard(cx: &TestCx, sink: &str, what: &str, min: f32) -> Result<f32> {
+pub(super) async fn heard(cx: &TestCx, sink: &str, what: &str, min: f32) -> Result<f32> {
     let (floor, peak) = monitor_level(cx, sink, 1.).await?;
     ensure!(floor > min, "{what}: {sink} isn't playing the tone (windows' smallest peak {floor:.4}, loudest {peak:.4})");
     Ok(floor)

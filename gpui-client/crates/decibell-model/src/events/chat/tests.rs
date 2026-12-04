@@ -67,6 +67,7 @@ fn auth_ok(channels: Vec<ChannelInfoPayload>) -> CoreEvent {
         attachment_port: 0,
         max_attachment_bytes: 0,
         public_listing: true,
+        rejoin: false,
     })
 }
 

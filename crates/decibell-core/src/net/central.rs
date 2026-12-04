@@ -385,6 +385,15 @@ impl CentralClient {
                             }
                         }
                         s.username = Some(username.clone());
+                        // Another account signed in on this run without a
+                        // sign-out between (nothing in the app does that, but
+                        // the auto-rejoin below keeps every community session
+                        // it finds): those sessions are the other account's.
+                        let other_account: Vec<_> = if s.uid != 0 && s.uid != resp.uid {
+                            s.communities.drain().map(|(_, c)| c).collect()
+                        } else {
+                            Vec::new()
+                        };
                         s.uid = resp.uid;
                         // P2P DM calls: remember what this central offers
                         // before login_succeeded fires, so the renderer's
@@ -427,6 +436,9 @@ impl CentralClient {
                             ));
                         }
                         drop(s);
+                        for mut client in other_account {
+                            client.disconnect();
+                        }
                         if let Some((creds, only_if_saved)) = persist {
                             persist_credentials(creds, only_if_saved).await;
                         }
@@ -453,12 +465,11 @@ impl CentralClient {
                         crate::rt::spawn(crate::e2ee::session::bootstrap(state.clone()));
 
                         // Auto-rejoin: ship memberships to the renderer
-                        // for placeholder tile rendering, then auto-
-                        // connect to each in parallel. Each connection
-                        // surfaces its own community_auth_responded
-                        // event through the existing path; renderer
-                        // collapses placeholders to connected tiles
-                        // there.
+                        // for placeholder tile rendering, then connect to
+                        // each the device has no session with. Each
+                        // connection surfaces its own community_auth_responded
+                        // event through the existing path; the UI collapses
+                        // placeholders to connected tiles there.
                         // Pin each community to the fingerprint central
                         // reports before we connect to it (Theme A).
                         for m in &resp.memberships {
@@ -480,20 +491,27 @@ impl CentralClient {
                             .collect();
                         events::emit_memberships_received(memberships.clone());
 
-                        for info in memberships {
-                            let server_id = info.id.to_string();
-                            let host = info.host_ip.clone();
-                            let port = info.port as u16;
-                            crate::rt::spawn(async move {
-                                if let Err(e) = crate::api::servers::connect_with_invite(
-                                    server_id, host, port, None,
-                                )
-                                .await
-                                {
-                                    log::info!("[auto-rejoin] connect failed: {e}");
-                                }
-                            });
-                        }
+                        // Every sign-in comes here, the silent resume after a
+                        // dropped link included (A-20): a community this
+                        // device has a session with keeps it (voice, streams
+                        // and all) and gets the fresh token in place, as the
+                        // renewal delivers one (SESSION_TOKEN_UPDATE; the
+                        // media plane keeps the key of the token the session
+                        // authenticated with). Only communities with no client
+                        // are connected. A community central no longer lists
+                        // is left alone: an older central lists none, and a
+                        // membership that is gone is the community's to end
+                        // (it closes the session; the reconnect it answers
+                        // with a refusal reads as a revoked membership).
+                        let fresh = resp.jwt_token.clone();
+                        let state_for_rejoin = state.clone();
+                        crate::rt::spawn(async move {
+                            crate::net::token::adopt(&state_for_rejoin, fresh).await;
+                            for info in memberships {
+                                crate::api::servers::rejoin_membership(info.id.to_string(), info.host_ip, info.port as u16)
+                                    .await;
+                            }
+                        });
                     } else {
                         // A refused resume (expired, or central restarted
                         // with a new key) falls back to the password,
@@ -1084,9 +1102,7 @@ async fn join_added_membership(
         member_count: info.member_count,
         picture_version: info.picture_version,
     });
-    if let Err(e) = crate::api::servers::connect_with_invite(server_id, host, port, None).await {
-        log::info!("[membership] connect to a community joined elsewhere failed: {e}");
-    }
+    crate::api::servers::rejoin_membership(server_id, host, port).await;
 }
 
 /// Central refused this password sign-in for good: wrong password or no

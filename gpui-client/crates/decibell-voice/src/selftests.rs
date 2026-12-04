@@ -89,6 +89,9 @@ const TESTS: &[(&str, &str)] = &[
     ("voice-golive-sources", "(PARITY 8.1) DECIBELL_GO_LIVE_SOURCES=fixture, the in-app source grid (the Windows grid's code) on the fake portal: Go Live does nothing until a source is picked; Screen 2, then a window on the Windows tab, picked by a click; Go Live then starts"),
     ("voice-stream-audio", "(PARITY 8.3) perf4 streams a recording with a 440 Hz tone, levels read from two null sinks' monitors: heard on the voice output only while watched; the stream volume's track at 25 % plays it at about a quarter, its mute silences it; the separate stream output plays it on that sink alone and follows the option and its device; server-muted by alice, the stream keeps its sound; unwatched, silent"),
     ("voice-stream-sound", "(PARITY 8.3) our Go Live with sound (the fake portal, the core's PipeWire tap): two test tones of the parent's are listed (the second once it starts, by the 2 s refresh), never Decibell; Only these / All except / All apps and ticks, in the dialog and in the live popover, reach the tap (its links read from the PipeWire graph, the captured level for one ticked tone; scoped to the test's processes, so All apps and All except link the tones only, never the desktop's apps: the guard checks every link); a ticked tone that stops stays listed as not running; the tap's sink goes with the stream"),
+    ("voice-central-resume", "(audit 2, A-20) in Lounge watching perf4's stream with sound, central's link cut by the test's proxy and back, twice: the app signs in again by its resume token and stays in Lounge on the same community session, the stream's pictures and sound keep coming, no join / leave sound, no toast"),
+    ("voice-central-resume-stream", "(audit 2, A-20) streaming in Lounge (the software encoder on the fake portal's test pattern) to perf4, which counts the frames it gets: central's link cut by the test's proxy and back twice: still live on the same community session, perf4 keeps getting frames, no sound, no toast"),
+    ("call-central-resume", "(audit 2, A-20) in a DM call with perf4, central's link cut by the test's proxy and back: the call stays connected through the cut and the resume, and perf4's hang-up afterwards reaches the app (\"Call ended\"), no toast"),
     ("call-share", "perf4 shares a recording in a call: the stream tile, watched; back to the tiles and focus again; theater; fullscreen and Escape; the mini-player; stopped while fullscreen: tile gone, fullscreen left, decoder freed; shared again, then perf4 hangs up"),
 ];
 
@@ -97,6 +100,9 @@ mod calls_flows;
 
 #[path = "selftests/streams.rs"]
 mod streams_flows;
+
+#[path = "selftests/resume.rs"]
+mod resume_flows;
 
 fn about(name: &str) -> &'static str {
     TESTS.iter().find(|(n, _)| *n == name).map(|(_, a)| *a).unwrap_or("")
@@ -177,6 +183,7 @@ pub fn selftests() -> Vec<SelfTest> {
     ]
     .into_iter()
     .chain(streams_flows::tests())
+    .chain(resume_flows::tests())
     .collect()
 }
 
@@ -497,6 +504,7 @@ pub fn checks() -> Vec<SelfTest> {
     ]
     .into_iter()
     .chain(streams_flows::checks())
+    .chain(resume_flows::checks())
     .collect()
 }
 
@@ -950,7 +958,7 @@ impl Peer {
         args.extend(steps.iter().map(|s| s.replace("@cue:", &format!("{}/", cues.display()))));
         let mut child = Command::new(exe)
             .args(&args)
-            .env("DECIBELL_CENTRAL", std::env::var("DECIBELL_CENTRAL").unwrap_or_default())
+            .env("DECIBELL_CENTRAL", peer_central())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -998,6 +1006,14 @@ impl Drop for Peer {
         let _ = self.child.wait();
     }
 }
+
+/// Where a headless peer reaches central: the stack's own address when this app goes through a
+/// test's proxy (`DECIBELL_TEST_PEER_CENTRAL`, `voice-central-resume`), else the app's.
+fn peer_central() -> String {
+    std::env::var(PEER_CENTRAL_ENV).or_else(|_| std::env::var("DECIBELL_CENTRAL")).unwrap_or_default()
+}
+
+const PEER_CENTRAL_ENV: &str = "DECIBELL_TEST_PEER_CENTRAL";
 
 fn steps(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()

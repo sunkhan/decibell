@@ -172,6 +172,14 @@ pub struct CommunityClient {
     /// attachment HTTPS listener shares it, so Electron's certificate
     /// verifier pins the attachment host to this value.
     pub cert_fingerprint: String,
+    /// What the routers of this client's connections tell each other and
+    /// the rest of the core (see [`SessionFlags`]).
+    flags: Arc<SessionFlags>,
+}
+
+/// Shared by a client and the router of each of its connections.
+#[derive(Default)]
+struct SessionFlags {
     /// Set once the server has told us this connection is over for good:
     /// a failed COMMUNITY_AUTH_RES (the server closes the socket after
     /// every rejection, and the same JWT with no invite can't do better
@@ -179,7 +187,15 @@ pub struct CommunityClient {
     /// The read loop consults it when the socket drops: without it the
     /// reconnect loop ran forever after a kick — re-auth, get `not_member`,
     /// toast "Couldn't join server", back off, repeat every 30 s.
-    terminated: Arc<AtomicBool>,
+    terminated: AtomicBool,
+    /// The community accepted this connection's authentication and the
+    /// connection is still up: a live session (voice, streams, the
+    /// channels' delivery ride on it). Cleared when its read loop ends.
+    signed_in: AtomicBool,
+    /// This connection was opened by the core on its own (the sign-in's
+    /// auto-rejoin, another device's join, or a reconnect), not by a join
+    /// the user asked for: its answer says so (`rejoin`).
+    rejoin: AtomicBool,
 }
 
 /// Remember that this account is out of the community at `server_id`'s address (it left, or
@@ -218,38 +234,14 @@ impl CommunityClient {
         connection.send(auth_data).await?;
 
         let sid = server_id.clone();
-        let terminated = Arc::new(AtomicBool::new(false));
+        let flags = Arc::new(SessionFlags::default());
         let router_task = crate::rt::spawn(Self::route_packets(
             read_rx,
             state.clone(),
             sid,
-            terminated.clone(),
+            flags.clone(),
         ));
-
-        // Keepalive ping every 30s. Same lock-free pattern as central.
-        let ping_write_tx = connection.clone_write_tx();
-        let ping_task = crate::rt::spawn(async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                let data = build_packet(
-                    packet::Type::ClientPing,
-                    packet::Payload::Handshake(Handshake {
-                        protocol_version: 0,
-                        client_id: String::new(),
-                    }),
-                    None,
-                );
-                let send_result = tokio::time::timeout(
-                    std::time::Duration::from_secs(5),
-                    ping_write_tx.send(data),
-                )
-                .await;
-                match send_result {
-                    Ok(Ok(())) => {}
-                    _ => break,
-                }
-            }
-        });
+        let ping_task = spawn_keepalive(&connection);
 
         Ok(CommunityClient {
             connection: Some(connection),
@@ -264,8 +256,16 @@ impl CommunityClient {
             attachment_port: 0,
             max_attachment_bytes: 0,
             cert_fingerprint,
-            terminated,
+            flags,
         })
+    }
+
+    /// A live session: connected, and the community accepted its sign-in.
+    /// A central sign-in never reconnects one (it gets the fresh token in
+    /// place: `net::token::adopt`), and an explicit join of the same
+    /// community leaves it alone.
+    pub(crate) fn is_live(&self) -> bool {
+        self.connection.as_ref().is_some_and(Connection::is_alive) && self.flags.signed_in.load(Ordering::SeqCst)
     }
 
     /// Clone the underlying write channel for direct sends that bypass AppState lock.
@@ -370,7 +370,7 @@ impl CommunityClient {
         port: u16,
         jwt: String,
         state: Arc<Mutex<AppState>>,
-        terminated: Arc<AtomicBool>,
+        flags: Arc<SessionFlags>,
     ) {
         let sid_for_task = server_id.clone();
         let state_for_store = state.clone();
@@ -410,38 +410,15 @@ impl CommunityClient {
                         );
                         let _ = connection.send(auth_data).await;
 
+                        flags.rejoin.store(true, Ordering::SeqCst);
                         let sid = sid_for_task.clone();
                         let router = crate::rt::spawn(Self::route_packets(
                             read_rx,
                             state.clone(),
                             sid,
-                            terminated.clone(),
+                            flags.clone(),
                         ));
-
-                        // Restart keepalive ping task
-                        let ping_write_tx = connection.clone_write_tx();
-                        let ping_task = crate::rt::spawn(async move {
-                            loop {
-                                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                                let data = build_packet(
-                                    packet::Type::ClientPing,
-                                    packet::Payload::Handshake(Handshake {
-                                        protocol_version: 0,
-                                        client_id: String::new(),
-                                    }),
-                                    None,
-                                );
-                                let send_result = tokio::time::timeout(
-                                    std::time::Duration::from_secs(5),
-                                    ping_write_tx.send(data),
-                                )
-                                .await;
-                                match send_result {
-                                    Ok(Ok(())) => {}
-                                    _ => break,
-                                }
-                            }
-                        });
+                        let ping_task = spawn_keepalive(&connection);
 
                         let mut s = state.lock().await;
                         if let Some(client) = s.communities.get_mut(&sid_for_task) {
@@ -487,7 +464,7 @@ impl CommunityClient {
         mut read_rx: mpsc::Receiver<Packet>,
         state: Arc<Mutex<AppState>>,
         mut server_id: String,
-        terminated: Arc<AtomicBool>,
+        flags: Arc<SessionFlags>,
     ) {
         // Last roster per voice channel: a move's destination presence
         // arrives before VOICE_FORCE_NOTIFY, while the group driver still
@@ -507,7 +484,9 @@ impl CommunityClient {
                         // (auth / not_member / banned / invalid_invite) and
                         // none of those change by retrying the same JWT
                         // without an invite — don't reconnect.
-                        terminated.store(true, Ordering::SeqCst);
+                        flags.terminated.store(true, Ordering::SeqCst);
+                    } else {
+                        flags.signed_in.store(true, Ordering::SeqCst);
                     }
                     let requested_server_id = server_id.clone();
                     let (mut host, mut port) = (String::new(), 0u16);
@@ -591,6 +570,7 @@ impl CommunityClient {
                         attachment_port: resp.attachment_port,
                         max_attachment_bytes: resp.max_attachment_bytes,
                         public_listing: resp.public_listing,
+                        rejoin: flags.rejoin.load(Ordering::SeqCst),
                     });
                 }
                 // Channel messages go through the ordered channel-crypto
@@ -981,7 +961,7 @@ impl CommunityClient {
                 }
                 Some(packet::Payload::ModActionRes(resp)) => {
                     if resp.success && resp.action == "leave" {
-                        terminated.store(true, Ordering::SeqCst);
+                        flags.terminated.store(true, Ordering::SeqCst);
                         note_left(&state, &server_id).await;
                     }
                     events::emit_mod_action_responded(events::ModActionRespondedPayload {
@@ -1060,7 +1040,7 @@ impl CommunityClient {
                     });
                 }
                 Some(packet::Payload::MembershipRevoked(rev)) => {
-                    terminated.store(true, Ordering::SeqCst);
+                    flags.terminated.store(true, Ordering::SeqCst);
                     note_left(&state, &server_id).await;
                     events::emit_membership_revoked(events::MembershipRevokedPayload {
                         server_id: server_id.clone(),
@@ -1282,7 +1262,8 @@ impl CommunityClient {
         // client instead of reconnecting: the renderer has already
         // processed the corresponding event, and connection_lost lets
         // it clear connectedServers + the attachment registry.
-        if terminated.load(Ordering::SeqCst) {
+        flags.signed_in.store(false, Ordering::SeqCst);
+        if flags.terminated.load(Ordering::SeqCst) {
             log::info!(
                 "Community {} session ended by server; not reconnecting",
                 server_id
@@ -1321,8 +1302,32 @@ impl CommunityClient {
             "Community server {} read loop ended, starting reconnect",
             server_id
         );
-        Self::start_reconnect(server_id, host, port, jwt, state, terminated);
+        Self::start_reconnect(server_id, host, port, jwt, state, flags);
     }
+}
+
+/// Keepalive ping every 30 s on `connection`. Lock-free (the write channel
+/// cloned): a send blocking on a dead socket must never hold AppState.
+fn spawn_keepalive(connection: &Connection) -> JoinHandle<()> {
+    let ping_write_tx = connection.clone_write_tx();
+    crate::rt::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            let data = build_packet(
+                packet::Type::ClientPing,
+                packet::Payload::Handshake(Handshake {
+                    protocol_version: 0,
+                    client_id: String::new(),
+                }),
+                None,
+            );
+            let send_result = tokio::time::timeout(std::time::Duration::from_secs(5), ping_write_tx.send(data)).await;
+            match send_result {
+                Ok(Ok(())) => {}
+                _ => break,
+            }
+        }
+    })
 }
 
 /// Abort every spawned tokio task when the client drops. Same reason

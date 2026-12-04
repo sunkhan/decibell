@@ -46,7 +46,11 @@ Streaming (test only):
   stream-resume                   send again, from where it stopped
   stream-stop                     end it (announced as ended)
   stream-thumbnail <file.jpg>     send a JPEG as the stream's poster (`send_stream_thumbnail`, what
-                                  the renderer's encoder sent); viewers fetch it for their tiles";
+                                  the renderer's encoder sent); viewers fetch it for their tiles
+  stream-watch <user>             watch <user>'s stream in our voice channel and count its frames
+                                  as the core hands them over, opened (no decoder here); `wait
+                                  stream-frames <n>` waits for n of them
+  stream-frames-reset             count from 0 again";
 
 #[derive(Debug, Clone)]
 pub enum StreamStep {
@@ -55,6 +59,25 @@ pub enum StreamStep {
     Pause(bool),
     Stop,
     Thumbnail(PathBuf),
+    /// Watch this user's stream, counting its frames.
+    Watch(String),
+    ResetFrames,
+}
+
+/// Frames of watched streams the core handed over (`stream-watch`).
+static FRAMES_RECEIVED: AtomicU64 = AtomicU64::new(0);
+
+pub fn frames_received() -> u64 {
+    FRAMES_RECEIVED.load(Ordering::Relaxed)
+}
+
+/// Counts what the core delivers for the streams we watch (the app's video hub decodes them).
+struct FrameCounter;
+
+impl decibell_model::pump::StreamFrameSink for FrameCounter {
+    fn frame(&self, _frame: decibell_core::events::StreamFrame) {
+        FRAMES_RECEIVED.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 pub fn parse(arg: &str, it: &mut std::vec::IntoIter<String>) -> Result<Option<StreamStep>, String> {
@@ -72,6 +95,8 @@ pub fn parse(arg: &str, it: &mut std::vec::IntoIter<String>) -> Result<Option<St
         "stream-resume" => StreamStep::Pause(false),
         "stream-stop" => StreamStep::Stop,
         "stream-thumbnail" => StreamStep::Thumbnail(PathBuf::from(it.next().ok_or("stream-thumbnail: missing the file")?)),
+        "stream-watch" => StreamStep::Watch(it.next().ok_or("stream-watch: missing the user")?),
+        "stream-frames-reset" => StreamStep::ResetFrames,
         _ => return Ok(None),
     }))
 }
@@ -310,6 +335,13 @@ fn feed(
 
 pub async fn run(step: &StreamStep, model: &Model, cx: &mut AsyncApp) -> Result<(), String> {
     match step {
+        StreamStep::Watch(user) => {
+            let uid = cx.update(|cx| super::live::need_uid(model, user, cx))?;
+            model.sink().set_stream_frame_sink(Some(Box::new(FrameCounter)));
+            streaming::set_stream_frame_sink(streaming::SetStreamFrameSinkArgs { key: uid.to_string(), enabled: true });
+            cx.update(|cx| actions::voice::watch_stream_too(uid, cx));
+        }
+        StreamStep::ResetFrames => FRAMES_RECEIVED.store(0, Ordering::Relaxed),
         StreamStep::File(path, tone) => {
             if BOT.with(|b| b.borrow().is_some()) {
                 return Err("stream-file: already streaming".into());

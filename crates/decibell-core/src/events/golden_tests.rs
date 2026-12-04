@@ -255,6 +255,7 @@ fn emit_samples() {
         attachment_port: 50053,
         max_attachment_bytes: 5_368_709_120,
         public_listing: true,
+        rejoin: false,
     });
     emit_message_received(MessageReceivedPayload {
         context: "12".into(),

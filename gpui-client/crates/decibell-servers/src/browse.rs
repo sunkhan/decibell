@@ -231,6 +231,22 @@ impl BrowseView {
                 }
             }
             let port = port.unwrap_or(0);
+            // Already in it (an invite to a community this device is connected to): open it.
+            let joined = this
+                .update(cx, |_, cx| actions::servers::connected_at(&host, port.clamp(0, u16::MAX as i64) as u16, cx))
+                .ok()
+                .flatten();
+            if let Some(joined) = joined {
+                let _ = this.update(cx, |this, cx| {
+                    actions::servers::open_server(joined, cx);
+                    for field in [&this.invite, &this.host, &this.port] {
+                        field.update(cx, |f, cx| f.clear(cx));
+                    }
+                    this.redeeming = false;
+                    cx.notify();
+                });
+                return;
+            }
             let server = ServerId::from_wire(&format!("{host}:{port}"));
             let _ = this.update(cx, |this, _| this.redeem_target = Some(server));
             let args = api::servers::RedeemInviteArgs {

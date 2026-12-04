@@ -67,7 +67,8 @@ Live steps (voice, people, calls):
   wait call <idle|outgoing|incoming|connecting|active>   (a|b: either)
   wait incoming-ended             another device of ours took / declined the ringing call
   wait devices                    the device list is loaded
-  wait name <user> <name>         the users store names that user so (a rename reached us)";
+  wait name <user> <name>         the users store names that user so (a rename reached us)
+  wait stream-frames <n>          n frames of watched streams arrived (`stream-watch`)";
 
 #[derive(Debug, Clone)]
 pub enum LiveStep {
@@ -120,6 +121,8 @@ pub enum LiveWait {
     Devices,
     Avatar(String, String),
     Name(String, String),
+    /// At least this many frames of watched streams arrived (`stream-watch`).
+    StreamFrames(u64),
 }
 
 type Args = std::vec::IntoIter<String>;
@@ -226,6 +229,7 @@ pub fn parse_wait(what: &str, it: &mut Args) -> Result<Option<LiveWait>, String>
         "devices" => LiveWait::Devices,
         "avatar" => LiveWait::Avatar(next(&w(what), it)?, next(&w(what), it)?),
         "name" => LiveWait::Name(next(&w(what), it)?, next(&w(what), it)?),
+        "stream-frames" => LiveWait::StreamFrames(next(&w(what), it)?.parse().map_err(|_| "wait stream-frames: a count")?),
         _ => return Ok(None),
     }))
 }
@@ -256,7 +260,7 @@ fn uid_of(model: &Model, name: &str, cx: &App) -> Option<Uid> {
     accounts["accounts"].as_array()?.iter().find(|a| a["name"] == name)?["uid"].as_i64()
 }
 
-fn need_uid(model: &Model, name: &str, cx: &App) -> Result<Uid, String> {
+pub(crate) fn need_uid(model: &Model, name: &str, cx: &App) -> Result<Uid, String> {
     uid_of(model, name, cx).ok_or(format!("no user named {name:?}"))
 }
 
@@ -644,6 +648,7 @@ pub fn holds(wait: &LiveWait, model: &Model, cx: &App) -> bool {
         }
         LiveWait::IncomingEnded => model.live.calls.read(cx).incoming_ended.is_some(),
         LiveWait::Devices => model.live.devices.read(cx).list.is_some(),
+        LiveWait::StreamFrames(n) => super::stream::frames_received() >= *n,
         LiveWait::Name(user, name) => {
             uid_of(model, user, cx).is_some_and(|uid| model.name_of(uid, &SharedString::default(), cx).as_ref() == name.as_str())
         }

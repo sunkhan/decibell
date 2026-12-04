@@ -116,6 +116,11 @@ pub fn redeem_invite_retrying(
     cx: &mut App,
     done: impl FnOnce(Result<(), UiError>, &mut App) + 'static,
 ) {
+    if let Some(joined) = connected_at(&host, port, cx) {
+        open_server(joined, cx);
+        done(Ok(()), cx);
+        return;
+    }
     let server = ServerId::from_wire(&format!("{host}:{port}"));
     let args = api::servers::RedeemInviteArgs {
         server_id: server.wire(),
@@ -124,6 +129,17 @@ pub fn redeem_invite_retrying(
         invite_code: code,
     };
     call(cx, api::servers::redeem_invite(args), move |result, cx| settle_redeem(server, result, retry, cx, done));
+}
+
+/// A community this device is connected to at host:port. A join by invite of one already
+/// joined opens it: a second session would take the first one's place at the community (the
+/// core's re-key drops the older client), and the user's voice channel and stream with it.
+pub fn connected_at(host: &str, port: u16, cx: &App) -> Option<ServerId> {
+    let model = cx.try_global::<Model>()?;
+    let servers = model.servers.read(cx);
+    model.connections.read(cx).connected().find(|id| {
+        servers.get(*id).is_some_and(|s| s.port == port as i32 && s.host.eq_ignore_ascii_case(host))
+    })
 }
 
 /// What a redeem's answer does: open the community, or offer the re-trust prompt (with `retry`),

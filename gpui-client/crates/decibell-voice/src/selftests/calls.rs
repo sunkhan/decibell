@@ -20,11 +20,11 @@ use decibell_model::live::calls::CallStatus;
 
 use super::*;
 
-fn call_status(cx: &App) -> CallStatus {
+pub(super) fn call_status(cx: &App) -> CallStatus {
     model(cx).live.calls.read(cx).status
 }
 
-fn end_reason(cx: &App) -> Option<String> {
+pub(super) fn end_reason(cx: &App) -> Option<String> {
     model(cx).live.calls.read(cx).end_reason.as_ref().map(|r| r.to_string())
 }
 
@@ -42,7 +42,7 @@ fn call_state(cx: &App) -> String {
 
 /// A peer's script starts with the null sink as its devices (none when there is no sink: then the
 /// call checks don't connect anyone, see [`connects`]).
-fn on_sink(mut script: Vec<String>) -> Vec<String> {
+pub(super) fn on_sink(mut script: Vec<String>) -> Vec<String> {
     if let Some(sink) = test_sink() {
         script.splice(0..0, ["audio-devices".to_string(), sink]);
     }
@@ -51,7 +51,7 @@ fn on_sink(mut script: Vec<String>) -> Vec<String> {
 
 /// Without a null sink a connected call would open the desktop's real devices in the headless peer:
 /// the checks that connect one skip then.
-fn connects(cx: &TestCx) -> bool {
+pub(super) fn connects(cx: &TestCx) -> bool {
     if test_sink().is_some() {
         return true;
     }
@@ -62,7 +62,7 @@ fn connects(cx: &TestCx) -> bool {
 /// The conversation with `peer` open and its call button usable (they're online, calls are relayed,
 /// no call is running), as the model says and as the last frame drew it: the button's probe stands
 /// in both states, and a click on a frame still drawn with the disabled one does nothing.
-async fn conversation_with(cx: &TestCx, peer: Uid, name: &str) -> Result<()> {
+pub(super) async fn conversation_with(cx: &TestCx, peer: Uid, name: &str) -> Result<()> {
     let name = name.to_string();
     cx.update(move |_, cx| actions::dm::open_dm(peer, name.into(), cx))?;
     wait_probe(cx, "dm-call").await?;

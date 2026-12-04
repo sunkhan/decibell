@@ -146,6 +146,12 @@ impl JoinOverlay {
         let state = self.state(cx);
         let Some(server) = state.server_id() else { return };
         let Some(pending) = self.pending.clone() else { return };
+        // Already in it (an invite to a community this device is connected to): open it.
+        if let Some(joined) = actions::servers::connected_at(&state.host, state.port, cx) {
+            actions::servers::open_server(joined, cx);
+            self.model.servers.update(cx, |s, cx| s.set_pending_invite(None, cx));
+            return;
+        }
         self.joining = true;
         self.local_error = None;
         self.model.overlays.update(cx, |o, cx| o.set_auth_error(None, cx));

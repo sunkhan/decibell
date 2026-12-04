@@ -190,6 +190,7 @@
       "ownerUsername": "alice",
       "port": 50052,
       "publicListing": true,
+      "rejoin": false,
       "requestedServerId": "203.0.113.7:50052",
       "serverDescription": "Games, mostly",
       "serverId": "7",

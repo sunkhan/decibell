@@ -22,8 +22,9 @@ pub enum CentralStatus {
 pub struct Connections {
     pub central: CentralStatus,
     connected: HashSet<ServerId>,
-    /// Auto-rejoin: communities the core is connecting to because the sign-in reply
-    /// listed them. Each is cleared by its `community_auth_responded`.
+    /// Communities the core is connecting to on its own because the sign-in reply listed
+    /// them (auto-rejoin) and that aren't connected yet. Each is cleared by its
+    /// `community_auth_responded`.
     pending: HashSet<ServerId>,
 }
 
@@ -63,9 +64,12 @@ impl Connections {
         }
     }
 
-    /// Replace the pending set (`memberships_received`).
+    /// The sign-in reply's memberships (`memberships_received`): the ones not connected are
+    /// pending now. A connected community isn't: a central sign-in, the silent resume after
+    /// a dropped link included, leaves its session alone (A-20), so no answer would come to
+    /// clear it. A community no longer listed stops being pending.
     pub fn set_pending(&mut self, servers: impl IntoIterator<Item = ServerId>, cx: &mut Context<Self>) {
-        self.pending = servers.into_iter().collect();
+        self.pending = servers.into_iter().filter(|s| !self.connected.contains(s)).collect();
         cx.notify();
     }
 

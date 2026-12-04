@@ -722,6 +722,11 @@ pub struct CommunityAuthRespondedPayload {
     pub attachment_port: i32,
     pub max_attachment_bytes: i64,
     pub public_listing: bool,
+    /// The connection was the core's own (the sign-in's auto-rejoin, another
+    /// device's join, a reconnect), not a join the user asked for: a refusal
+    /// means the membership is gone (kicked or banned, or left elsewhere,
+    /// while this device was away).
+    pub rejoin: bool,
 }
 
 // ── Emit helpers ──────────────────────────────────────────────────

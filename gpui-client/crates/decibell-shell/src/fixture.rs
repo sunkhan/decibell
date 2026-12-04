@@ -81,6 +81,7 @@ fn auth(id: i32, name: &str, description: &str, host: &str, owner: (&str, i64), 
         attachment_port: 8085,
         max_attachment_bytes: 100 << 20,
         public_listing: true,
+        rejoin: false,
     })
 }
 

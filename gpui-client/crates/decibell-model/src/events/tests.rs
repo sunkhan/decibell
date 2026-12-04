@@ -81,6 +81,7 @@ fn auth_ok(server_id: &str, requested: &str, name: &str, owner_uid: i64, channel
         attachment_port: 8085,
         max_attachment_bytes: 1 << 30,
         public_listing: true,
+        rejoin: false,
     })
 }
 
@@ -101,6 +102,7 @@ fn auth_refused(server_id: &str, message: &str) -> CoreEvent {
         attachment_port: 0,
         max_attachment_bytes: 0,
         public_listing: false,
+        rejoin: false,
     })
 }
 
@@ -852,4 +854,60 @@ fn every_event_name_is_routed(_cx: &mut TestAppContext) {
     // enum; this pins the count the docs quote.
     // 89 since `voice_studio_mode` (audit 2, C-23: the STUDIO badge follows the engine).
     assert_eq!(CoreEvent::NAMES.len(), 89);
+}
+
+fn auth_refused_rejoin(server_id: &str) -> CoreEvent {
+    let CoreEvent::CommunityAuthResponded(mut p) = auth_refused(server_id, "Not a member") else { unreachable!() };
+    p.error_code = "not_member".into();
+    p.rejoin = true;
+    CoreEvent::CommunityAuthResponded(p)
+}
+
+/// Audit 2, A-20: central's sign-in after a dropped link (the silent resume) lists a
+/// community this device is connected to. The core keeps that session (voice and streams
+/// ride on it), so no answer comes: the tile must stay connected, not turn into an inert
+/// "Connecting…" one. A listed community not connected yet is pending as before.
+#[gpui::test]
+fn a_resume_leaves_a_connected_community_as_it_is(cx: &mut TestAppContext) {
+    let model = signed_in_perf2(cx);
+    deliver(&model, cx, [auth_ok("1", "1", "Daily Gaming", 1, daily_gaming_channels())]);
+    let epoch = cx.read(|cx| model.chat.channels.read(cx).resync_epoch(gaming()));
+    deliver(
+        &model,
+        cx,
+        [
+            CoreEvent::ConnectionLost(connection("central", None)),
+            CoreEvent::ConnectionRestored(connection("central", None)),
+            login("perf2", 7),
+            CoreEvent::MembershipsReceived(MembershipsReceivedPayload {
+                memberships: vec![server_info(1, "Daily Gaming", "pic1"), server_info(3, "Design Lab", "")],
+            }),
+        ],
+    );
+    cx.read(|cx| {
+        let connections = model.connections.read(cx);
+        assert!(connections.is_connected(gaming()) && !connections.is_pending(gaming()), "the connected community stays connected");
+        assert!(connections.is_pending(ServerId::from_central(3)) && !connections.is_connected(ServerId::from_central(3)));
+        assert_eq!(connections.central, CentralStatus::Connected);
+        assert_eq!(model.chat.channels.read(cx).resync_epoch(gaming()), epoch, "nothing about the community was reloaded");
+    });
+}
+
+/// A reconnect (or an auto-rejoin) the community refuses: the membership is gone (kicked or
+/// banned while away, or left on another device): handled as the refused auto-rejoin, with
+/// "Membership revoked", not as a join the user asked for.
+#[gpui::test]
+fn a_refused_reconnect_reads_as_a_revoked_membership(cx: &mut TestAppContext) {
+    let model = signed_in_perf2(cx);
+    deliver(&model, cx, [auth_ok("1", "1", "Daily Gaming", 1, daily_gaming_channels())]);
+    deliver(&model, cx, [CoreEvent::ConnectionLost(connection("community", Some("1"))), auth_refused_rejoin("1")]);
+    assert_eq!(
+        toasts(&model, cx),
+        [(Severity::Error, "Membership revoked".into(), Some("You're no longer a member of Daily Gaming.".into()))]
+    );
+    cx.read(|cx| {
+        assert!(model.overlays.read(cx).auth_error.is_none(), "not the inline error of a join");
+        let connections = model.connections.read(cx);
+        assert!(!connections.is_connected(gaming()) && !connections.is_pending(gaming()));
+    });
 }

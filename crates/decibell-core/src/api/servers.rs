@@ -519,9 +519,28 @@ async fn forget_leaving(host: &str, port: u16) {
     state::shared().lock().await.left_communities.remove(&(host.to_ascii_lowercase(), port));
 }
 
-/// Connect (or reconnect) to community `server_id` at host:port with our
-/// session token, presenting `invite_code` when joining by invite. Replaces
-/// any existing connection to it.
+/// The client this device has for the community `server_id` at host:port: by
+/// id, or by address (an invite join opens under "host:port" until the
+/// community reports its central id).
+fn client_for<'a>(
+    communities: &'a std::collections::HashMap<String, CommunityClient>,
+    server_id: &str,
+    host: &str,
+    port: u16,
+) -> Option<&'a CommunityClient> {
+    communities.get(server_id).or_else(|| {
+        communities.values().find(|c| c.port == port && c.host.eq_ignore_ascii_case(host))
+    })
+}
+
+/// Connect to community `server_id` at host:port with our session token,
+/// presenting `invite_code` when joining by invite (the user's join: Browse,
+/// an invite). A live session with that community (by id or address) is left
+/// as it is and the join counts as done: a second session would replace it
+/// (the re-key below drops the older one), and with it the user's voice
+/// channel and stream. Anything else there (a connect loop retrying, a
+/// dropped connection reconnecting) is replaced once this connection is up;
+/// if it fails, what was there carries on.
 pub(crate) async fn connect_with_invite(
     server_id: String,
     host: String,
@@ -530,37 +549,70 @@ pub(crate) async fn connect_with_invite(
 ) -> Result<(), String> {
     let state_arc = state::shared();
 
-    let jwt = {
-        let s = state_arc.lock().await;
-        s.token
-            .clone()
-            .ok_or_else(|| "Not authenticated".to_string())?
+    let (jwt, previous) = {
+        let mut s = state_arc.lock().await;
+        let jwt = s.token.clone().ok_or_else(|| "Not authenticated".to_string())?;
+        if client_for(&s.communities, &server_id, &host, port).is_some_and(CommunityClient::is_live) {
+            log::info!("[community] {server_id}: already connected and signed in; not connecting again");
+            return Ok(());
+        }
+        // Set aside, not stopped: if this connect fails, it goes back.
+        (jwt, s.communities.remove(&server_id))
     };
 
-    // Tear down any existing client for this server_id first — a fresh
-    // connect should replace it, otherwise we'd leak its tasks.
-    {
-        let mut s = state_arc.lock().await;
-        crate::e2ee::channel_keys::forget_server(&mut s, &server_id);
-        if let Some(mut existing) = s.communities.remove(&server_id) {
-            existing.disconnect();
+    let client = match CommunityClient::connect(server_id.clone(), host, port, jwt, invite_code, state_arc.clone()).await {
+        Ok(client) => client,
+        Err(e) => {
+            if let Some(previous) = previous {
+                let mut s = state_arc.lock().await;
+                if s.communities.contains_key(&server_id) {
+                    let mut previous = previous;
+                    previous.disconnect();
+                } else {
+                    s.communities.insert(server_id, previous);
+                }
+            }
+            return Err(e);
         }
-    }
-
-    let client = CommunityClient::connect(
-        server_id.clone(),
-        host,
-        port,
-        jwt,
-        invite_code,
-        state_arc.clone(),
-    )
-    .await?;
+    };
 
     let mut s = state_arc.lock().await;
-    s.communities.insert(server_id, client);
+    crate::e2ee::channel_keys::forget_server(&mut s, &server_id);
+    if let Some(mut existing) = s.communities.insert(server_id, client) {
+        existing.disconnect();
+    }
+    drop(s);
+    if let Some(mut previous) = previous {
+        previous.disconnect();
+    }
 
     Ok(())
+}
+
+/// The core's own connect to a community the account belongs to: the
+/// sign-in reply's memberships (auto-rejoin), another device's join. A
+/// community this device already has a client for (connected and signed in,
+/// connecting, or reconnecting after a drop) is left to it: a central
+/// sign-in, the silent resume after a dropped link included, never
+/// reconnects a community (A-20: that ended the user's voice session and
+/// stream there); the fresh token reaches it as a renewal does
+/// (`net::token::adopt`), and a client reconnecting reads it at its next
+/// attempt. Otherwise it is connected.
+pub(crate) async fn rejoin_membership(server_id: String, host: String, port: u16) {
+    {
+        let state_arc = state::shared();
+        let s = state_arc.lock().await;
+        if s.token.is_none() {
+            return;
+        }
+        if client_for(&s.communities, &server_id, &host, port).is_some() {
+            log::info!("[auto-rejoin] {server_id}: kept (this device has a client for it)");
+            return;
+        }
+    }
+    if let Err(e) = connect_with_invite(server_id, host, port, None).await {
+        log::info!("[auto-rejoin] connect failed: {e}");
+    }
 }
 
 #[cfg(test)]

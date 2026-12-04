@@ -49,7 +49,8 @@ pub fn server_list_received(model: &Model, p: &ServerListReceivedPayload, cx: &m
 }
 
 /// Auto-rejoin: the sign-in reply's memberships become tiles marked "connecting…" (the
-/// core connects to each by itself) until each community answers.
+/// core connects to each by itself) until each community answers. One this device is
+/// connected to already stays as it is: the core keeps its session (A-20).
 pub fn memberships_received(model: &Model, p: &MembershipsReceivedPayload, cx: &mut App) {
     model.servers.update(cx, |s, cx| {
         s.merge(p.memberships.iter().map(Server::from), cx);
@@ -76,9 +77,10 @@ pub fn membership_added(model: &Model, p: &ServerInfo, cx: &mut App) {
 pub fn community_auth_responded(model: &Model, p: &CommunityAuthRespondedPayload, cx: &mut App) {
     let server = ServerId::from_wire(&p.server_id);
     if !p.success {
-        // An auto-rejoin that was refused: the user was kicked or banned while offline.
-        // Drop the stale membership at central and say so once.
-        if model.connections.read(cx).is_pending(server) {
+        // An auto-rejoin (or a reconnect) that was refused: the user was kicked or banned
+        // while offline, or left on another device while this one was away. Drop the stale
+        // membership at central and say so once.
+        if p.rejoin || model.connections.read(cx).is_pending(server) {
             model.connections.update(cx, |c, cx| c.remove_pending(server, cx));
             actions::servers::request_drop_membership(server, cx);
             let name = model.servers.read(cx).get(server).map(|s| s.name.to_string());

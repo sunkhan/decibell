@@ -10,6 +10,7 @@
 //! - [`focus`]: whether the window counts as focused, and the self-tests' hold of it.
 //!
 //! - [`test_audio`]: a null sink and its monitor, so a self-test about sound makes none.
+//! - [`proxy`]: a loopback proxy in front of the stack's central that a test cuts and restores.
 //!
 //! A crate exposes `pub fn screens() -> Vec<Screen>` and `pub fn selftests() -> Vec<SelfTest>`;
 //! `decibell-app`'s `registry` module lists the crates. No linker tricks: a screen or test that
@@ -18,6 +19,7 @@
 pub mod focus;
 pub mod perf;
 pub mod probes;
+pub mod proxy;
 mod screens;
 mod selftest;
 pub mod test_audio;
