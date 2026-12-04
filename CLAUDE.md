@@ -24,8 +24,14 @@ verification bar (renderer typecheck, `npx napi build`, the smoke load, the addo
 change, including changes to `crates/decibell-core`, and the addon is not kept building against the core (on
 2026-12-02 it did not: a stale lock and an `f32` in a napi value, `api/voice.rs`). `electron-client/` and the
 sections of this file about its renderer stay as the record of how each ported feature behaved, and the released
-Electron 0.9.4 stays the baseline the resource targets are measured against. Not decided here: what happens to
-Electron releases from `main` and how its users move over (`gpui-client/PACKAGING.md`).
+Electron 0.9.4 stays the baseline the resource targets were set against. **The final quiet-desktop comparison
+run against Electron is cancelled** (owner, 2026-12-04: "Cancel this. We did some fundamental changes that broke
+the Electron compilation and it doesn't matter since we're abandoning it anyways."): don't run it and don't build
+Electron for it; a side-by-side table is no longer owed. The last numbers taken of both clients are the short,
+indicative ones in `tools/perf/results/compare-quick.md` and `gpui-client/HANDOFF.md` §4. The native client's own
+resource rules (below: no polling timers, no frames while nothing changes, no per-frame allocation on hot paths)
+stand as before. Not decided here: what happens to Electron releases from `main` and how its users move over
+(`gpui-client/PACKAGING.md`).
 **The native client is GPUI, not Qt** (owner, 2026-11-26): `gpui-client/`, built on the `gpui-client`
 branch. It was built for full parity with the Electron client (`gpui-client/PARITY.md`); since 2026-12-02 it
 also has features Electron never had (below, and `docs/FEATURES.md` rows marked native only). Read `gpui-client/HANDOFF.md` when resuming it; the design record is

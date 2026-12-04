@@ -10,7 +10,7 @@ for every behaviour. Owner decision 2026-11-26: GPUI, not Qt (`qt-client/` is th
 (the stream path), `gpui-client/PARITY.md` (the checklist), `docs/FEATURES.md`, `ARCHITECTURE.md` §7.3,
 `electron-client/HANDOFF.md` §5 (native gotchas apply here too).
 
-## Resume here (state on 2026-12-04, evening: audit 2 and its fixes are landed; the quiet-desktop run is the one thing left, on the owner's word)
+## Resume here (state on 2026-12-04, night: audit 2 and its fixes are landed; the comparison run against Electron is cancelled by the owner; what is left is his: §6)
 
 **Read this section, then `PARITY.md` and §6.** Nothing else is needed to continue. The local stack is up
 unless the machine restarted (`tools/dev/local-stack.sh status` / `up`); a reboot also empties `/tmp` and the
@@ -32,10 +32,15 @@ session scratchpad (nothing that matters lives there: logs and captures are unde
   building, its released 0.9.4 stays the baseline the resource targets are measured against. **Four themes**
   (Pure Black the default); the capture set is `docs/captures.md` (23 screens × 4 themes, Nocturne and Matinee
   beside Electron's).
-- **What is left for the goal's evidence:** the comparison table against Electron for every §3 target, and
-  with it a clean full self-test run on a quiet desktop: `tools/final-quiet.sh` (about two hours), **only on
-  the owner's word, with automatic screen locking and display sleep switched off by him**. Then print the
-  evidence (PARITY.md, the table, the checks, the captures table, §6).
+- **The comparison run against Electron is cancelled** (owner, 2026-12-04, recorded in CLAUDE.md: "Cancel
+  this. We did some fundamental changes that broke the Electron compilation and it doesn't matter since we're
+  abandoning it anyways."). Don't run `tools/final-quiet.sh`; no side-by-side table is owed. The last numbers
+  of both clients are the indicative ones (`tools/perf/results/compare-quick.md`, 2026-11-29, short runs on a
+  busy desktop and a build from before the owner's features: nine of ten targets met, idle memory 121.7 MB
+  against ≤ 113.9 MB in total, to be judged with the GPU driver's share; a quick idle run on 2026-12-04 read
+  149.6 MB private with the desktop in use). The rest of the goal's evidence was printed in the conversation on
+  2026-12-04 (PARITY.md in full, the checks, the capture table).
+- **What is left is the owner's:** §6. He is reading it (2026-12-04) and will come back with decisions.
 
 ### What happened since 2026-11-29 (short; the reports hold the detail)
 
@@ -73,8 +78,10 @@ session scratchpad (nothing that matters lives there: logs and captures are unde
 4. **Things that went wrong on the owner's machine, all told to him:** voice self-tests had been recording the
    monitor of his headset through the echo reference (fixed: C-15, then the guard); one test did so again for
    three minutes on 2026-12-04 (removed); an off-screen compositor started by hand that night wrote a
-   `Virtual-0` output and two setups into his `~/.config/kwinoutputconfig.json` (**still there: his file, his
-   decision; offered: remove those entries**); build output filled his drive to 84 GB free (cleaned; the rule
+   `Virtual-0` output and two setups into his `~/.config/kwinoutputconfig.json` (**removed on his word the same
+   evening**, the file as it was kept at `~/.cache/decibell-dev/kwinoutputconfig.json.before-2026-12-04`; his
+   running KWin still has them in memory and writes them back if it saves its display setup before he next logs
+   out: if `Virtual-0` is in the file again, remove it again the same way: it is the last output and two setups); build output filled his drive to 84 GB free (cleaned; the rule
    is under "How work is run").
 
 ### Known and accepted on this machine
@@ -154,21 +161,13 @@ with their stream; FFmpeg enums are range-checked before the transmute.
 
 ### What to do next, in order
 
-1. **Wait for the owner's word on the quiet-desktop run**, then run `tools/final-quiet.sh` (he switches
-   automatic screen locking and display sleep off himself; about two hours; nothing else may run). It measures
-   Electron 0.9.4 and this client on the same machine for every §3 target (idle RAM first), the driver's share
-   beside it, and ends with `tools/selftest.sh --all` on the real desktop. Log:
-   `~/.cache/decibell-dev/scratch/final/quiet.log`. It needs builds in the main checkout: delete them
-   afterwards ("Disk", below).
-2. **Print the goal's evidence in the conversation, with real command output:** `PARITY.md` (every row `done`
-   with evidence or `needs owner` with what to test), the comparison table, the checks (the four `cargo check`
-   configurations, clippy, `cargo test` for the workspace and the core, the Windows Native Check, the
-   self-tests), the captures table (`docs/captures.md`), and §6 as the list of what only the owner can do.
-   Electron's bar is no longer part of it (abandoned: CLAUDE.md); "seven themes" is four.
-3. **Whatever the owner decides from §6 (a)** becomes work: each decision there names its finding and the
-   options. Nothing on that list is to be changed without him.
-4. Housekeeping when convenient: the stale `.worktrees/perf` (three uncommitted files from 2026-11, look before
-   removing); `wip/*` branches of landed work can be deleted locally (none is pushed).
+1. **Wait for the owner.** He is reading §6 (26 decisions, 12 listening tests, 16 checks by eye or hand, 3
+   two-machine tests, the Windows and other-GPU checks). Each decision there names its finding and the options;
+   nothing on that list is to be changed without him. What he decides becomes the next work.
+2. Nothing else is owed. The quiet-desktop comparison run is cancelled (above); don't start it.
+3. Housekeeping when convenient: the stale `.worktrees/perf` (three uncommitted files from 2026-11, look before
+   removing); `wip/*` branches of landed work can be deleted locally (none is pushed); the KWin helper's 2-byte
+   files ("Known and accepted").
 
 ### The checklist today
 
