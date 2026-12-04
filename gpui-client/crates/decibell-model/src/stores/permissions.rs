@@ -512,6 +512,43 @@ mod tests {
         assert!(grants_within(1 << 60, perm::ADMINISTRATOR | perm::KICK_MEMBERS), "even one past the client's 53");
     }
 
+    /// Audit 2, L-13 (PARITY 5.7): the model's `perm::*` bits are the wire's `Permission` values
+    /// (`proto/messages.proto`, through the core's prost types), by name, both ways: every
+    /// constant of `mod perm` (read from this file, so a new one is checked without editing the
+    /// test) is the enum's `PERM_<NAME>` with the same value, and every bit the enum has is a
+    /// constant here. A bit added, removed or moved on either side fails it.
+    #[test]
+    fn the_permission_bits_are_the_wires() {
+        use decibell_core::net::proto::Permission;
+        let source = include_str!("permissions.rs");
+        let body = source.split("pub mod perm {").nth(1).and_then(|rest| rest.split("\n}\n").next()).expect("mod perm");
+        let consts: Vec<(&str, u64)> = body
+            .lines()
+            .filter_map(|line| {
+                let rest = line.trim().strip_prefix("pub const ")?;
+                let (name, rest) = rest.split_once(": u64 = ")?;
+                let value = rest.trim_end_matches(';').trim();
+                // `ALL` is the client's "every bit" (an expression), not a wire value.
+                value.parse::<u64>().ok().map(|v| (name, v))
+            })
+            .collect();
+        assert_eq!(consts.len(), 24, "the model's bits: {consts:?}");
+        for (name, value) in &consts {
+            let wire = Permission::from_str_name(&format!("PERM_{name}")).unwrap_or_else(|| panic!("perm::{name} has no PERM_{name} on the wire"));
+            assert_eq!(wire as i32 as u64, *value, "perm::{name} = {value}, the wire's PERM_{name} = {}", wire as i32);
+        }
+        let mut on_the_wire = 0;
+        for bit in 0..31 {
+            let value = 1i32 << bit;
+            let Ok(wire) = Permission::try_from(value) else { continue };
+            on_the_wire += 1;
+            let name = wire.as_str_name().strip_prefix("PERM_").expect("PERM_ names");
+            assert!(consts.contains(&(name, value as u64)), "the wire's {} = {value} has no perm::{name} = {value} in the model", wire.as_str_name());
+        }
+        assert_eq!(on_the_wire, consts.len(), "bits on the wire {on_the_wire}, in the model {}", consts.len());
+        assert_eq!(Permission::try_from(0), Ok(Permission::PermNone));
+    }
+
     #[test]
     fn the_overwrite_editor_lists_only_channel_scoped_bits() {
         let labels: Vec<_> = channel_overwrite_permissions().map(|p| p.label).collect();
