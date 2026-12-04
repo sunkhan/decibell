@@ -197,7 +197,7 @@ fn watching_state(cx: &mut App) -> (Vec<Uid>, Option<Uid>, bool) {
 }
 
 /// Watching `uid` from its tile in the grid (a click focuses it), its first picture shown.
-async fn watch_from_tile(cx: &TestCx, uid: Uid) -> Result<()> {
+pub(super) async fn watch_from_tile(cx: &TestCx, uid: Uid) -> Result<()> {
     draw_pending(cx)?;
     click_probe(cx, &format!("stream-tile:{uid}")).await?;
     wait_for(cx, Duration::from_secs(15), "the first picture", move |cx| {
@@ -208,7 +208,7 @@ async fn watch_from_tile(cx: &TestCx, uid: Uid) -> Result<()> {
 }
 
 /// The focused stream's overlays up (the pointer moved over the video), drawn.
-async fn overlays_up(cx: &TestCx, video: &str, flag: &'static str) -> Result<()> {
+pub(super) async fn overlays_up(cx: &TestCx, video: &str, flag: &'static str) -> Result<()> {
     let at = wait_probe(cx, video).await?.center();
     cx.mouse_move(at)?;
     wait_for(cx, Duration::from_secs(2), "the overlays", move |_| probes::flag_set(flag)).await?;
@@ -218,7 +218,7 @@ async fn overlays_up(cx: &TestCx, video: &str, flag: &'static str) -> Result<()>
 
 /// Runs `body` with the window's focus held (an open menu closes when the window isn't active,
 /// and other windows share the desktop), then lets it go whatever happened.
-async fn holding_focus(cx: &TestCx, body: impl AsyncFnOnce(&TestCx) -> Result<()>) -> Result<()> {
+pub(super) async fn holding_focus(cx: &TestCx, body: impl AsyncFnOnce(&TestCx) -> Result<()>) -> Result<()> {
     cx.update(|_, cx| decibell_harness::focus::hold_window_focus(Some(true), cx))?;
     let result = body(cx).await;
     cx.update(|_, cx| decibell_harness::focus::hold_window_focus(None, cx))?;
@@ -578,7 +578,7 @@ fn session(cx: &mut App) -> (bool, bool) {
     (s.muted, s.deafened)
 }
 
-async fn enter_fullscreen(cx: &TestCx, perf4: Uid) -> Result<()> {
+pub(super) async fn enter_fullscreen(cx: &TestCx, perf4: Uid) -> Result<()> {
     overlays_up(cx, "focus-video", "focus-overlay").await?;
     click_probe(cx, "focus-fullscreen").await?;
     wait_for(cx, Duration::from_secs(5), "fullscreen", move |cx| watching_state(cx) == (vec![perf4], Some(perf4), true)).await?;

@@ -33,6 +33,11 @@ pub(super) fn tests() -> Vec<SelfTest> {
             run: |cx| Box::pin(parent_no_speak(cx)),
         },
         SelfTest {
+            name: "voice-fullscreen-bubble",
+            about: "(PARITY 7.14, audit 2 L-14) perf4 streams a recording in a throwaway voice channel denying SPEAK to @everyone (alice's; deleted by the parent); watched in fullscreen, a tone into the null-sink microphone while muted: without SPEAK the bar's \"You're muted\" bubble shows today (the owner's open question C-35: the user panel's hides it); SPEAK given back: the bubble over the bar's mute button, a click on it unmutes once and it goes",
+            run: |cx| Box::pin(parent_fs_bubble(cx)),
+        },
+        SelfTest {
             name: "voice-no-keys",
             about: "(PARITY 7.9) a locked identity (perf3, fresh profile): a click on Lounge toasts, opens the unlock dialog and joins nothing (no session, no roster entry, no stream of ours); unlocked in the dialog, Lounge joins; perf4's stream with unsealed sound plays its picture and never its sound, sealed it is heard; erin (no keys): the setup dialog, nothing joined, no keys made",
             run: |cx| Box::pin(parent_no_keys(cx)),
@@ -43,6 +48,7 @@ pub(super) fn tests() -> Vec<SelfTest> {
 pub(super) fn checks() -> Vec<SelfTest> {
     vec![
         SelfTest { name: "voice-no-speak", about: "(in the app) a voice channel without SPEAK", run: |cx| Box::pin(check_no_speak(cx)) },
+        SelfTest { name: "voice-fullscreen-bubble", about: "(in the app) the fullscreen bar's \"You're muted\" bubble", run: |cx| Box::pin(check_fs_bubble(cx)) },
         SelfTest { name: "voice-no-keys", about: "(in the app) no keys, no voice; plaintext ignored", run: |cx| Box::pin(check_no_keys(cx)) },
         SelfTest { name: "voice-no-keys-setup", about: "(in the app) no keys at all, no voice", run: |cx| Box::pin(check_no_keys_setup(cx)) },
     ]
@@ -175,6 +181,143 @@ async fn check_no_speak(cx: TestCx) -> Result<()> {
     leave(&cx).await?;
     alice.cue("quit")?;
     Ok(())
+}
+
+// ── voice-fullscreen-bubble ─────────────────────────────────────────────────────────────
+
+async fn parent_fs_bubble(cx: TestCx) -> Result<()> {
+    if stack()?.is_none() || headless_exe().is_none() {
+        // `parent_env` says which.
+        return parent_with_mic(cx, "voice-fullscreen-bubble", ACCOUNT, Vec::new()).await;
+    }
+    let channel = format!("{NO_SPEAK_PREFIX}-fs-{}", std::process::id());
+    let result = parent_with_mic(cx.clone(), "voice-fullscreen-bubble", ACCOUNT, vec![(NO_SPEAK_ENV.into(), channel.clone())]).await;
+    match headless_once(&cx, "alice", &["channel-delete-prefix", NO_SPEAK_PREFIX]).await {
+        Ok(()) => cx.log(format_args!("cleanup: no channel named {NO_SPEAK_PREFIX}… is left in Daily Gaming")),
+        Err(e) => cx.log(format_args!("cleanup of {channel} failed: {e:#}")),
+    }
+    result
+}
+
+/// The fullscreen bar drew its bubble in the frame just drawn (its probe forgotten first).
+async fn fs_bubble_drawn(cx: &TestCx, what: &str) -> Result<gpui::Bounds<gpui::Pixels>> {
+    probes::forget("fs-muted-speaking");
+    super::stream_menu::overlays_up(cx, "focus-video", "focus-overlay").await?;
+    wait_for(cx, Duration::from_secs(2), what, |_| probes::bounds("fs-muted-speaking").is_some()).await?;
+    probes::bounds("fs-muted-speaking").context("the bubble went")
+}
+
+async fn check_fs_bubble(cx: TestCx) -> Result<()> {
+    let name = std::env::var(NO_SPEAK_ENV).context("no throwaway channel's name")?;
+    let Some(mic) = mic_sink() else {
+        cx.log("SKIP: no microphone sink (no pactl)");
+        return Ok(());
+    };
+    let Some(file) = stream_file() else {
+        cx.log("SKIP: vendor/streams/*.dbv not found above the binary");
+        return Ok(());
+    };
+    ready(&cx).await?;
+    use_mic(&cx, &mic)?;
+    let speak = perm::SPEAK.to_string();
+    let alice = Peer::start_plain(
+        "alice",
+        &steps(&[
+            "channel-create", &name, "voice", "channel-everyone", &name, "0", &speak, "print", "denied",
+            "wait-file", "@cue:allow", "channel-everyone", &name, "0", "0", "print", "allowed",
+            "wait-file", "@cue:quit", "logout",
+        ]),
+    )?;
+    alice.wait_line(&cx, "MARK denied", Duration::from_secs(60)).await?;
+    let n = name.clone();
+    wait_for(&cx, Duration::from_secs(15), "the throwaway channel in our list", move |cx| channel_named(cx, &n).is_some()).await?;
+    let id = cx.update(|_, cx| channel_named(cx, &name))?.context("the channel went")?;
+    let can_speak = {
+        let id = id.clone();
+        move |cx: &mut App| model(cx).channel_permission(daily_gaming(), &id, perm::SPEAK, cx)
+    };
+    wait_for(&cx, Duration::from_secs(10), "SPEAK denied to us there", {
+        let can = can_speak.clone();
+        move |cx| !can(cx)
+    })
+    .await?;
+    // perf4 streams a recording there (STREAM is @everyone's; a stream's sound doesn't need SPEAK).
+    let perf4 = account_uid(PEER)?;
+    let path = file.display().to_string();
+    let peer = Peer::start(&steps(&[
+        "voice-join", &name, "wait", "mls", "ready", "stream-file-tone", &path, "440", "print", "streaming", "wait-file", "@cue:stop", "stream-stop",
+        "voice-leave", "logout",
+    ]))?;
+    // In it ourselves by the sidebar's click (which opens the voice view), muted, not deafened: the
+    // detector listens.
+    join_with_mic(&cx, &id, &mic).await?;
+    muted_not_deafened(&cx).await?;
+    peer.wait_line(&cx, "MARK streaming", Duration::from_secs(60)).await?;
+    wait_probe(&cx, &format!("stream-tile:{perf4}")).await?;
+    let result = super::stream_menu::holding_focus(&cx, async |cx| {
+        super::stream_menu::watch_from_tile(cx, perf4).await?;
+        super::stream_menu::enter_fullscreen(cx, perf4).await?;
+        cx.log(format_args!("{name}: SPEAK denied to @everyone; perf4's stream watched in fullscreen, us muted"));
+
+        // 1. Without SPEAK (C-35, the owner's open question): what the bar does today.
+        let tone = Tone::play(&mic, 440., 0.3, 3.)?;
+        let heard = wait_for(cx, Duration::from_secs(3), "the core to hear muted speech", |cx| model(cx).live.voice.session.read(cx).muted_speaking).await?;
+        let shown = fs_bubble_drawn(cx, "without SPEAK: the bar's bubble (today's behaviour)").await.is_ok();
+        drop(tone);
+        cx.log(format_args!(
+            "without SPEAK, talking while muted (heard after {} ms): the fullscreen bar's bubble {} (C-35: the user panel's is hidden without SPEAK, the bar's has no such check)",
+            heard.as_millis(),
+            if shown { "shows" } else { "doesn't show" }
+        ));
+        ensure!(shown, "without SPEAK the bar's bubble no longer shows: C-35's behaviour changed (the owner's question; update this test with his answer)");
+
+        // 2. SPEAK given back; the detector's quiet time cleared (unmuted and muted again).
+        alice.cue("allow")?;
+        alice.wait_line(cx, "MARK allowed", Duration::from_secs(20)).await?;
+        wait_for(cx, Duration::from_secs(10), "SPEAK granted", move |cx| can_speak(cx)).await?;
+        cx.update(|_, cx| actions::voice::set_mute(false, cx))?;
+        wait_for(cx, Duration::from_secs(5), "unmuted", |cx| !model(cx).live.voice.session.read(cx).muted).await?;
+        cx.sleep(Duration::from_millis(300)).await;
+        cx.update(|_, cx| actions::voice::set_mute(true, cx))?;
+        wait_for(cx, Duration::from_secs(5), "muted", |cx| model(cx).live.voice.session.read(cx).muted).await?;
+        let changes = decibell_model::live::voice::session::VoiceSession::self_state_changes();
+        let tone = Tone::play(&mic, 440., 0.3, 3.)?;
+        let heard = wait_for(cx, Duration::from_secs(3), "the core to hear muted speech again", |cx| model(cx).live.voice.session.read(cx).muted_speaking).await?;
+        let bubble = fs_bubble_drawn(cx, "with SPEAK: the bar's bubble").await?;
+        let mute = wait_probe(cx, "fs-mute").await?;
+        ensure!(
+            bubble.bottom() <= mute.top() + gpui::px(1.) && (bubble.center().x - mute.center().x).abs() <= gpui::px(2.),
+            "the bubble at {bubble:?} isn't over the bar's mute button at {mute:?}"
+        );
+        cx.log(format_args!("with SPEAK, talking while muted (heard after {} ms): the bubble over the bar's mute button ({bubble:?} over {mute:?})", heard.as_millis()));
+        // 3. A click on it unmutes, once (not unmuted and muted again by the button under it).
+        cx.click(bubble.center())?;
+        wait_for(cx, Duration::from_secs(5), "the bubble's click to unmute", |cx| {
+            let s = model(cx).live.voice.session.read(cx);
+            (s.muted, s.deafened) == (false, false)
+        })
+        .await?;
+        cx.sleep(Duration::from_millis(500)).await;
+        let state = cx.update(|_, cx| {
+            let s = model(cx).live.voice.session.read(cx);
+            (s.muted, s.deafened, s.muted_speaking)
+        })?;
+        let flips = decibell_model::live::voice::session::VoiceSession::self_state_changes() - changes;
+        drop(tone);
+        ensure!(state == (false, false, false), "after the bubble's click: muted {}, deafened {}, the bubble's flag {}", state.0, state.1, state.2);
+        ensure!(flips == 1, "the bubble's click changed the shown state {flips} times (one unmute expected)");
+        probes::forget("fs-muted-speaking");
+        super::stream_menu::overlays_up(cx, "focus-video", "focus-overlay").await?;
+        ensure!(probes::bounds("fs-muted-speaking").is_none(), "the bubble is still drawn after the click");
+        cx.log("a click on the bar's bubble unmuted (one change), and the bubble went");
+        Ok(())
+    })
+    .await;
+    peer.cue("stop")?;
+    let _ = peer.wait_line(&cx, "STREAM-STOPPED", Duration::from_secs(15)).await;
+    leave(&cx).await?;
+    alice.cue("quit")?;
+    result
 }
 
 // ── voice-no-keys ───────────────────────────────────────────────────────────────────────
