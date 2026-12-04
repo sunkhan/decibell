@@ -51,9 +51,14 @@ impl ShellRequests {
         entity
     }
 
-    /// The server menu's "Leave Server": remember which and open the confirmation.
+    /// The server menu's "Leave Server": remember which and open the confirmation. Never for the
+    /// owner (FEATURES 4: the owner can't leave; the menu doesn't offer it, audit 2 A-16).
     pub fn leave_server(server: ServerId, cx: &mut App) {
         let Some(model) = cx.try_global::<Model>().cloned() else { return };
+        if model.is_owner(server, cx) {
+            log::warn!("[servers] Leave Server asked for {}, which we own: not offered", server.wire());
+            return;
+        }
         let name = model.servers.read(cx).get(server).map(|s| s.name.clone()).unwrap_or_else(|| "this server".into());
         Self::entity(cx).update(cx, |r, cx| {
             r.leave = Some((server, name));

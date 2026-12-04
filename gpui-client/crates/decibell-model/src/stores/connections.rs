@@ -64,6 +64,9 @@ pub struct Connections {
     /// Pending communities whose connect keeps failing, and why (the tile shows it, a click
     /// retries).
     failing: HashMap<ServerId, ConnectTrouble>,
+    /// Communities we asked to leave that haven't answered yet: the tile and the view stay until
+    /// the community says yes (audit 2, A-16).
+    leaving: HashSet<ServerId>,
 }
 
 impl Connections {
@@ -175,6 +178,29 @@ impl Connections {
         }
     }
 
+    /// A leave of `server` is waiting for the community's answer.
+    pub fn is_leaving(&self, server: ServerId) -> bool {
+        self.leaving.contains(&server)
+    }
+
+    /// A leave was sent (false: one is out already).
+    pub fn start_leaving(&mut self, server: ServerId, cx: &mut Context<Self>) -> bool {
+        let started = self.leaving.insert(server);
+        if started {
+            cx.notify();
+        }
+        started
+    }
+
+    /// The leave got its answer, failed to go out, or timed out (false: none was waiting).
+    pub fn end_leaving(&mut self, server: ServerId, cx: &mut Context<Self>) -> bool {
+        let ended = self.leaving.remove(&server);
+        if ended {
+            cx.notify();
+        }
+        ended
+    }
+
     /// Sign-out: the community sets go, and central's banner with them (A-1: a sign-out
     /// while the link was down left "Reconnecting..." up through the next sign-in; the
     /// renderer's `resetForLogout` has the same hole). The next sign-in starts connected.
@@ -183,6 +209,7 @@ impl Connections {
         self.pending.clear();
         self.reconnecting.clear();
         self.failing.clear();
+        self.leaving.clear();
         self.central = CentralStatus::Connected;
         self.central_trouble = None;
         cx.notify();

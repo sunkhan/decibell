@@ -398,15 +398,38 @@ pub fn mod_action_responded(model: &Model, p: &ModActionRespondedPayload, cx: &m
         if p.action == "message" && todo::m2::legacy_rejection_suppressed(model, cx) {
             return;
         }
+        // A refused leave: the tile and the view stayed while it waited (A-16); its dialog goes.
+        if p.action == "leave" {
+            let server = ServerId::from_wire(&p.server_id);
+            model.connections.update(cx, |c, cx| c.end_leaving(server, cx));
+            actions::servers::close_leave_dialog(model, cx);
+        }
         // The community denied the kick / ban / leave: say so instead of leaving the
         // member silently in the list.
         model.toasts.update(cx, |t, cx| t.error(or_fallback(&p.message, "Action failed"), None, cx));
         return;
     }
     if p.action == "leave" {
+        // Left: only now do the tile and the community's view go (A-16: they went when the leave
+        // was sent, and stayed gone when the community refused it).
         let server = ServerId::from_wire(&p.server_id);
-        model.connections.update(cx, |c, cx| c.remove_connected(server, cx));
-        model.nav.update(cx, |nav, cx| nav.set_active_view(ActiveView::Browse, cx));
+        model.connections.update(cx, |c, cx| {
+            c.end_leaving(server, cx);
+            c.remove_connected(server, cx);
+            c.remove_pending(server, cx);
+        });
+        actions::servers::close_leave_dialog(model, cx);
+        let shown = model.nav.read(cx).active_server == Some(server);
+        if shown && model.overlays.read(cx).is_open(crate::stores::overlays::modal::SERVER_SETTINGS) {
+            model.overlays.update(cx, |o, cx| o.close_modal(cx));
+        }
+        model.nav.update(cx, |nav, cx| {
+            if shown {
+                nav.set_active_server(None, cx);
+                nav.set_active_channel(None, cx);
+            }
+            nav.set_active_view(ActiveView::Browse, cx);
+        });
     }
     // Kick / ban / nickname / unban confirm themselves through the pushed deltas.
 }

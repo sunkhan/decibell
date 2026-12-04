@@ -1131,9 +1131,11 @@ fn settings_gear(row_group: &SharedString, channel: ChannelId, t: &Ink) -> impl 
 }
 
 /// The server menu under the header (`ServerActionsDropdown`): Server Settings, Invites (with
-/// CREATE_INVITE or MANAGE_INVITES), Leave Server.
+/// CREATE_INVITE or MANAGE_INVITES), Leave Server (not for the owner, who can't leave: audit 2,
+/// A-16).
 fn server_menu(server: ServerId, can_invite: bool, header: BoundsCell, cx: &Context<ChannelSidebar>) -> impl IntoElement + use<> {
     let t = crate::ink::base(cx);
+    let owner = Model::global(cx).is_owner(server, cx);
     let item = |id: &'static str, icon: IconName, label: &'static str, danger: bool| {
         let (fg, fg_hover, bg_hover, icon_color) = if danger {
             (t.color_text_muted, t.color_error, t.color_error.opacity(0.1), t.color_text_muted)
@@ -1201,13 +1203,16 @@ fn server_menu(server: ServerId, can_invite: bool, header: BoundsCell, cx: &Cont
                     },
                 )))
             })
-            .child(div().mx_1p5().my_1().h(px(1.)).bg(t.color_border_divider))
-            .child(item("server-menu-leave", IconName::SettingsLogout, "Leave Server", true).on_click(cx.listener(
-                move |this, _: &ClickEvent, _, cx| {
-                    close(this, cx);
-                    ShellRequests::leave_server(server, cx);
-                },
-            ))),
+            .when(!owner, |this| {
+                this.child(div().mx_1p5().my_1().h(px(1.)).bg(t.color_border_divider)).child(
+                    item("server-menu-leave", IconName::SettingsLogout, "Leave Server", true).on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            close(this, cx);
+                            ShellRequests::leave_server(server, cx);
+                        },
+                    )),
+                )
+            }),
     )
 }
 

@@ -22,7 +22,6 @@ pub enum Request {
     UpdateServer { server: ServerId, name: String, description: String, public_listing: Option<bool> },
     TransferOwnership { server: ServerId, new_owner: String, new_owner_uid: i64 },
     UpdateServerPicture { server: ServerId, bytes: Rc<Vec<u8>> },
-    LeaveServer { server: ServerId },
     KickMember { server: ServerId, username: String, uid: i64, reason: String },
     BanMember { server: ServerId, username: String, uid: i64, reason: String, expires_at: i64, delete_message_seconds: i32 },
     TimeoutMember { server: ServerId, username: String, uid: i64, until: i64, reason: String },
@@ -112,7 +111,6 @@ fn name(request: &Request) -> &'static str {
         Request::UpdateServer { .. } => "update_server",
         Request::TransferOwnership { .. } => "transfer_ownership",
         Request::UpdateServerPicture { .. } => "update_server_picture",
-        Request::LeaveServer { .. } => "leave_server",
         Request::KickMember { .. } => "kick_member",
         Request::BanMember { .. } => "ban_member",
         Request::TimeoutMember { .. } => "timeout_member",
@@ -169,7 +167,6 @@ fn real(request: Request, cx: &mut App, done: impl FnOnce(Sent, &mut App) + 'sta
         Request::UpdateServerPicture { server, bytes } => {
             call(cx, api::servers::update_server_picture(server.wire(), (*bytes).clone()), done)
         }
-        Request::LeaveServer { server } => call(cx, co::leave_server(co::LeaveServerArgs { server_id: server.wire() }), done),
         Request::KickMember { server, username, uid, reason } => call(
             cx,
             co::kick_member(co::KickMemberArgs { server_id: server.wire(), username: opt(username), uid, reason: opt(reason) }),

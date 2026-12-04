@@ -164,12 +164,58 @@ pub(crate) fn settle_redeem(
 /// Leave a community. The answer is `mod_action_responded` with action `leave`, which
 /// marks it disconnected and shows the browse view.
 pub fn leave(server: ServerId, cx: &mut App) {
+    let Some(model) = cx.try_global::<Model>().cloned() else { return };
+    // FEATURES 4: the owner can't leave (transfer ownership first). No way in offers it; a
+    // leave asked anyway is never sent (the community would refuse it).
+    if model.is_owner(server, cx) {
+        log::warn!("[servers] leave {}: we own it, not sent", server.wire());
+        return;
+    }
+    // The tile and the view stay until the community answers (`mod_action_responded`): a
+    // refusal, a leave that can't go out or no answer leaves everything as it was (A-16).
+    if !model.connections.update(cx, |c, cx| c.start_leaving(server, cx)) {
+        return;
+    }
     let args = api::community::LeaveServerArgs { server_id: server.wire() };
-    call(cx, api::community::leave_server(args), |result, _| {
+    call(cx, api::community::leave_server(args), move |result, cx| {
         if let Err(e) = result {
             log::error!("leave_server: {e}");
+            leave_failed(server, Some(e.plain()), cx);
         }
     });
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(LEAVE_TIMEOUT).await;
+        cx.update(|cx| {
+            if cx.try_global::<Model>().is_some_and(|m| m.connections.read(cx).is_leaving(server)) {
+                leave_failed(server, Some("The server didn't answer. You're still a member.".into()), cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// How long a leave waits for the community's answer.
+pub const LEAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A leave that ended without leaving (it couldn't be sent, or got no answer): the dialog that
+/// waited for it closes, and the toast says why. A refusal comes with the community's own words
+/// (`mod_action_responded`).
+pub(crate) fn leave_failed(server: ServerId, why: Option<SharedString>, cx: &mut App) {
+    let Some(model) = cx.try_global::<Model>().cloned() else { return };
+    if !model.connections.update(cx, |c, cx| c.end_leaving(server, cx)) {
+        return;
+    }
+    close_leave_dialog(&model, cx);
+    let name = model.servers.read(cx).get(server).map(|s| s.name.to_string()).unwrap_or_else(|| "the server".into());
+    model.toasts.update(cx, |t, cx| t.error(SharedString::from(format!("Couldn't leave {name}")), why, cx));
+}
+
+/// The "Leave server" confirmation waits on screen while a leave is out: it goes when the leave
+/// ends, whichever way.
+pub(crate) fn close_leave_dialog(model: &Model, cx: &mut App) {
+    if model.overlays.read(cx).is_open(crate::stores::overlays::modal::LEAVE_SERVER_CONFIRM) {
+        model.overlays.update(cx, |o, cx| o.close_modal(cx));
+    }
 }
 
 /// A clicked or forwarded `decibell://invite/…` link (`openInviteLink`, the

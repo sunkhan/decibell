@@ -690,6 +690,62 @@ fn modals_about_a_community_or_channel_close_when_it_goes(cx: &mut TestAppContex
     }
 }
 
+/// Audit 2, A-16: a leave keeps the tile and the view until the community says yes; a refusal,
+/// a leave that can't go out or the owner's leave changes nothing.
+#[gpui::test]
+fn a_leave_settles_on_the_communitys_answer(cx: &mut TestAppContext) {
+    use crate::stores::overlays::modal;
+    let model = signed_in_perf2(cx);
+    deliver(&model, cx, [auth_ok("1", "1", "Daily Gaming", 1, daily_gaming_channels())]);
+    cx.update(|cx| crate::actions::servers::open_server(gaming(), cx));
+    let leave_answer = |success, message: &str| {
+        CoreEvent::ModActionResponded(ModActionRespondedPayload {
+            server_id: "1".into(),
+            success,
+            message: message.into(),
+            username: String::new(),
+            uid: 0,
+            action: "leave".into(),
+        })
+    };
+    let still_in = |model: &Model, cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let c = model.connections.read(cx);
+            (c.is_connected(gaming()), c.is_leaving(gaming()), model.nav.read(cx).active_server == Some(gaming()))
+        })
+    };
+
+    // Sent (the confirmation waiting on screen), then refused: everything stays, the dialog goes,
+    // the community's words in a toast.
+    cx.update(|cx| {
+        model.overlays.update(cx, |o, cx| o.open_modal(modal::LEAVE_SERVER_CONFIRM, cx));
+        model.connections.update(cx, |c, cx| c.start_leaving(gaming(), cx));
+    });
+    assert_eq!(still_in(&model, cx), (true, true, true), "nothing goes while the leave waits");
+    deliver(&model, cx, [leave_answer(false, "Not now.")]);
+    assert_eq!(still_in(&model, cx), (true, false, true), "a refused leave keeps the tile and the view");
+    cx.read(|cx| assert!(!model.overlays.read(cx).is_open(modal::LEAVE_SERVER_CONFIRM)));
+    assert_eq!(toasts(&model, cx).last().unwrap().1, "Not now.");
+
+    // A leave that can't go out (here: no core): the same, with why.
+    cx.update(|cx| crate::actions::servers::leave(gaming(), cx));
+    cx.run_until_parked();
+    assert_eq!(still_in(&model, cx), (true, false, true));
+    assert_eq!(toasts(&model, cx).last().unwrap().1, "Couldn't leave Daily Gaming");
+
+    // Accepted: now the tile and the view go.
+    cx.update(|cx| model.connections.update(cx, |c, cx| c.start_leaving(gaming(), cx)));
+    deliver(&model, cx, [leave_answer(true, "You have left the server.")]);
+    assert_eq!(still_in(&model, cx), (false, false, false));
+    cx.read(|cx| assert_eq!(model.nav.read(cx).active_view, ActiveView::Browse));
+
+    // The owner's leave is never sent: nothing starts.
+    let me = cx.read(|cx| model.auth.read(cx).uid);
+    deliver(&model, cx, [auth_ok("1", "1", "Daily Gaming", me, daily_gaming_channels())]);
+    cx.update(|cx| crate::actions::servers::leave(gaming(), cx));
+    assert!(!cx.read(|cx| model.connections.read(cx).is_leaving(gaming())));
+}
+
 #[gpui::test]
 fn an_invite_join_is_re_keyed_onto_centrals_id(cx: &mut TestAppContext) {
     let model = signed_in_perf2(cx);

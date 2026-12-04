@@ -8,7 +8,6 @@ use std::collections::HashMap;
 
 use decibell_common::Watch;
 use decibell_model::regional::Regional;
-use decibell_model::stores::navigation::ActiveView;
 use decibell_model::stores::overlays::modal;
 use decibell_model::stores::toasts::Severity;
 use decibell_model::{Model, actions};
@@ -166,7 +165,7 @@ impl LeaveServerOverlay {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let model = Model::global(cx).clone();
         let mut watch = Watch::new();
-        watch.store(&model.overlays, cx).store(&ShellRequests::entity(cx), cx);
+        watch.store(&model.overlays, cx).store(&ShellRequests::entity(cx), cx).store(&model.connections, cx);
         Self { _watch: watch }
     }
 }
@@ -178,6 +177,10 @@ impl Render for LeaveServerOverlay {
         let pending = requests.read(cx).leave.clone();
         let open = model.overlays.read(cx).is_open(modal::LEAVE_SERVER_CONFIRM) && pending.is_some();
         let name = pending.as_ref().map(|(_, name)| name.clone()).unwrap_or_default();
+        // Sent and waiting for the community's answer: the dialog stays (busy) until it comes;
+        // the model closes it then, whatever the answer (audit 2, A-16).
+        let leaving = pending.as_ref().is_some_and(|(server, _)| model.connections.read(cx).is_leaving(*server));
+        decibell_harness::probes::flag("leave-busy", open && leaving);
         let close = {
             let overlays = model.overlays.clone();
             move |cx: &mut App| overlays.update(cx, |o, cx| o.close_modal(cx))
@@ -189,34 +192,33 @@ impl Render for LeaveServerOverlay {
             (name.to_string(), decibell_ui::run_style(FontRole::Sans, 13., 600., primary, cx)),
             ("? You will need a new invite to rejoin.".to_string(), decibell_ui::run_style(FontRole::Sans, 13., 400., secondary, cx)),
         ]);
-        let confirm = ConfirmModal::new("leave-server", open, "Leave server", "Leave")
+        ConfirmModal::new("leave-server", open, "Leave server", "Leave")
+            .busy(leaving)
             .child(div().mt_2().child(sentence))
             .on_cancel({
                 let close = close.clone();
-                move |_: &ClickEvent, _, cx| close(cx)
+                move |_: &ClickEvent, _, cx| {
+                    if !leaving {
+                        close(cx)
+                    }
+                }
             })
             .on_confirm(move |_: &ClickEvent, _, cx| {
                 let model = Model::global(cx).clone();
                 let requests = ShellRequests::entity(cx);
-                if let Some((server, _)) = requests.read(cx).leave.clone() {
-                    actions::servers::leave(server, cx);
-                    model.connections.update(cx, |c, cx| {
-                        c.remove_connected(server, cx);
-                        c.remove_pending(server, cx);
-                    });
-                    model.nav.update(cx, |nav, cx| {
-                        nav.set_active_server(None, cx);
-                        nav.set_active_channel(None, cx);
-                        nav.set_active_view(ActiveView::Home, cx);
-                    });
-                    requests.update(cx, |r, cx| {
-                        r.leave = None;
-                        cx.notify();
-                    });
+                let Some((server, _)) = requests.read(cx).leave.clone() else {
+                    close(cx);
+                    return;
+                };
+                if model.is_owner(server, cx) {
+                    // Can't happen through the menu (the owner isn't offered it): nothing is sent.
+                    close(cx);
+                    return;
                 }
-                close(cx);
-            });
-        confirm
+                // The tile and the view stay until the community answers (the model's
+                // `mod_action_responded` takes them away then, and closes this dialog).
+                actions::servers::leave(server, cx);
+            })
     }
 }
 

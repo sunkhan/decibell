@@ -9,8 +9,9 @@
 //!   in its invalid state and Cancel closes it.
 //! - `welcome-gating`: in Rustaceans (whose @everyone has neither Create Invite nor Manage
 //!   Channels) bob makes an empty channel; alice opens it and sees the banner without either action.
-//! - `server-owner-leave`: Server Settings offers the owner no Leave; the menu's Leave is refused by
-//!   the community with its message (the client hides the tile at once, as the renderer does).
+//! - `server-owner-leave`: neither Server Settings nor the server menu offers the owner Leave, and
+//!   a leave asked anyway is never sent (audit 2, A-16); a leave the community refuses (sent past
+//!   the client's guard) keeps the tile and the view, with the community's words in a toast.
 
 use super::*;
 
@@ -37,7 +38,7 @@ pub(super) fn selftests() -> Vec<SelfTest> {
         },
         SelfTest {
             name: "server-owner-leave",
-            about: "carol, Design Lab: Server Settings shows the owner no Leave; the menu's Leave is refused by the community with its message",
+            about: "carol, Design Lab: neither Server Settings nor the menu offers the owner Leave, nothing is sent when asked anyway; a refused leave keeps the tile and the view",
             run: |cx| Box::pin(carol(cx, "server-owner-leave")),
         },
     ]
@@ -317,21 +318,53 @@ async fn check_owner_leave(cx: TestCx) -> Result<()> {
     cx.log("Server Settings: no Leave Server for the owner");
     cx.keystroke("escape")?;
     wait_for(&cx, Duration::from_secs(5), "Server Settings to close", |cx| !model(cx).overlays.read(cx).is_open(modal::SERVER_SETTINGS)).await?;
-    // The menu's Leave: the community refuses it and says why.
+    // The menu (audit 2, A-16): no Leave Server for the owner either. (A probe keeps its last
+    // bounds: forgotten first, so only what this menu draws counts.)
     settle_drawn(&cx).await?;
+    probes::forget("server-menu-leave");
+    probes::forget("server-menu-settings");
     click_probe(&cx, "server-menu-button").await?;
     wait_for(&cx, Duration::from_secs(5), "the server menu", |_| probes::flag_set("server-menu-open")).await?;
-    click_probe(&cx, "server-menu-leave").await?;
-    wait_for(&cx, Duration::from_secs(5), "the confirmation", |cx| model(cx).overlays.read(cx).is_open(modal::LEAVE_SERVER_CONFIRM)).await?;
-    cx.sleep(Duration::from_millis(350)).await;
-    cx.keystroke("tab")?;
-    cx.keystroke("tab")?;
-    cx.keystroke("enter")?;
+    wait_probe(&cx, "server-menu-settings").await?;
+    settle_drawn(&cx).await?;
+    ensure!(probes::bounds("server-menu-leave").is_none(), "the server menu offers the owner Leave Server");
+    cx.log("the server menu: Server Settings, no Leave Server for the owner");
+    // The button toggles it shut.
+    click_probe(&cx, "server-menu-button").await?;
+    wait_for(&cx, Duration::from_secs(5), "the server menu to close", |_| !probes::flag_set("server-menu-open")).await?;
+    // Nor any other way in: the request opens no confirmation, the action sends nothing.
+    cx.update(move |_, cx| decibell_shell::ShellRequests::leave_server(server, cx))?;
+    cx.update(move |_, cx| actions::servers::leave(server, cx))?;
+    settle_drawn(&cx).await?;
+    let (dialog, sent) = cx.update(move |_, cx| {
+        let m = model(cx);
+        (m.overlays.read(cx).is_open(modal::LEAVE_SERVER_CONFIRM), m.connections.read(cx).is_leaving(server))
+    })?;
+    ensure!(!dialog && !sent, "the owner's leave: the confirmation {dialog}, a leave sent {sent}");
+    cx.log("asked anyway (the request, the action): no confirmation, nothing sent");
+    // A leave the community refuses (the owner's, sent past the client's guard straight to the
+    // core while the client waits on it as its dialog does): the tile and the view stay, the
+    // wait ends, the community's words in a toast.
+    cx.update(move |_, cx| {
+        model(cx).connections.update(cx, |c, cx| c.start_leaving(server, cx));
+        decibell_model::call::call(cx, api::community::leave_server(api::community::LeaveServerArgs { server_id: server.wire() }), |r, _| {
+            if let Err(e) = r {
+                log::error!("leave_server: {e}");
+            }
+        });
+    })?;
     let refusal = "The server owner cannot leave their own server.";
     wait_for(&cx, Duration::from_secs(15), "the refusal's toast", move |cx| model(cx).toasts.read(cx).toasts().iter().any(|t| t.title == refusal)).await?;
-    cx.log(format_args!("the menu's Leave: refused, toast \"{refusal}\""));
-    // Still the owner and still a member: the session is alive (only the local tile went, as in
-    // the renderer, until the next sign-in).
+    settle_drawn(&cx).await?;
+    let state = cx.update(move |_, cx| {
+        let m = model(cx);
+        let c = m.connections.read(cx);
+        (c.is_connected(server), c.is_leaving(server), m.nav.read(cx).active_server == Some(server), m.nav.read(cx).active_view)
+    })?;
+    ensure!(state == (true, false, true, ActiveView::Server), "after the refusal: (connected, leaving, shown, view) {state:?}");
+    wait_probe(&cx, &format!("server-tile:{}", server.get())).await?;
+    cx.log(format_args!("a refused leave: toast \"{refusal}\"; the tile and the community's view stayed"));
+    // Still the owner and still a member: the session is alive.
     let me = cx.update(|_, cx| model(cx).auth.read(cx).uid)?;
     ensure!(cx.update(move |_, cx| model(cx).community(server, cx).is_some_and(|c| c.meta.read(cx).owner == me))?, "no longer the owner");
     log_out(&cx).await

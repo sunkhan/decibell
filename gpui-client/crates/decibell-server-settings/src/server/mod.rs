@@ -20,7 +20,6 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use decibell_common::Watch;
-use decibell_model::stores::navigation::ActiveView;
 use decibell_model::stores::permissions::perm;
 use decibell_model::{Model, ServerId};
 use decibell_ui::{
@@ -168,6 +167,8 @@ pub struct ServerSettingsWindow {
     scroll: ScrollHandle,
     nudge: Nudge,
     leave_confirm: bool,
+    /// A leave of ours is out (the confirmation waits on it).
+    leave_sent: bool,
     _watch: Watch,
 }
 
@@ -176,7 +177,8 @@ impl ServerSettingsWindow {
         let model = Model::global(cx).clone();
         let mut watch = Watch::new();
         // The tab list (permissions: roles, the roster's own row, the owner), the name.
-        watch.store(&model.auth, cx).store(&model.servers, cx);
+        // The leave's state (A-16: the window waits for the community's answer).
+        watch.store(&model.auth, cx).store(&model.servers, cx).store(&model.connections, cx);
         if let Some(community) = model.community(server, cx) {
             // Only our own roles move the tabs: a roster change elsewhere draws nothing.
             let me = model.auth.read(cx).uid;
@@ -198,7 +200,7 @@ impl ServerSettingsWindow {
         let nudge: Nudge = Rc::default();
         let ctx = TabContext { server, scroll: scroll.clone(), nudge: nudge.clone() };
         let tab = Tab::Overview(cx.new(|cx| overview::OverviewTab::new(ctx, window, cx)));
-        ServerSettingsWindow { server, open: true, tab, scroll, nudge, leave_confirm: false, _watch: watch }
+        ServerSettingsWindow { server, open: true, tab, scroll, nudge, leave_confirm: false, leave_sent: false, _watch: watch }
     }
 
     pub fn server(&self) -> ServerId {
@@ -268,21 +270,22 @@ impl ServerSettingsWindow {
         }
     }
 
+    /// The confirmation's Leave: sent, and the window waits for the community's answer (audit 2,
+    /// A-16): yes closes it (the model's `mod_action_responded`); a refusal, a leave that can't go
+    /// out or no answer leaves it open with the confirmation gone, and the toast says why.
     fn run_leave(&mut self, cx: &mut Context<Self>) {
         let server = self.server;
-        // Mirrors the sidebar's Disconnect flow.
-        requests::fire(Request::LeaveServer { server }, cx);
         let model = Model::global(cx).clone();
-        model.connections.update(cx, |c, cx| {
-            c.remove_connected(server, cx);
-            c.remove_pending(server, cx);
-        });
-        model.nav.update(cx, |nav, cx| {
-            nav.set_active_server(None, cx);
-            nav.set_active_channel(None, cx);
-            nav.set_active_view(ActiveView::Home, cx);
-        });
-        model.overlays.update(cx, |o, cx| o.close_modal(cx));
+        if model.connections.read(cx).is_leaving(server) {
+            return;
+        }
+        decibell_model::actions::servers::leave(server, cx);
+        self.leave_sent = model.connections.read(cx).is_leaving(server);
+        if !self.leave_sent {
+            // Not sent (the owner's: never offered here).
+            self.leave_confirm = false;
+        }
+        cx.notify();
     }
 
     #[cfg(feature = "fixtures")]
@@ -326,6 +329,12 @@ impl Render for ServerSettingsWindow {
         let me = model.auth.read(cx).uid;
         let owner = model.community(server, cx).map_or(0, |c| c.meta.read(cx).owner);
         let is_owner = me != 0 && owner != 0 && owner == me;
+        // The leave ended without leaving (refused, not sent, no answer): its confirmation goes.
+        let leaving = model.connections.read(cx).is_leaving(server);
+        if self.leave_sent && !leaving {
+            self.leave_sent = false;
+            self.leave_confirm = false;
+        }
         let active = self.tab.id();
 
         let mut frame = SettingsWindow::new("server-settings", self.open, &self.scroll)
@@ -372,7 +381,7 @@ impl Render for ServerSettingsWindow {
                     .gap_2p5()
                     .child(
                         div().flex_1().child(
-                            Button::new("leave-cancel", "Cancel").variant(ButtonVariant::Secondary).full_width().on_click(cx.listener(
+                            Button::new("leave-cancel", "Cancel").variant(ButtonVariant::Secondary).full_width().disabled(leaving).on_click(cx.listener(
                                 |this, _: &ClickEvent, _, cx| {
                                     this.leave_confirm = false;
                                     cx.notify();
@@ -385,6 +394,7 @@ impl Render for ServerSettingsWindow {
                             Button::new("leave-confirm", "Leave Server")
                                 .variant(ButtonVariant::Danger)
                                 .full_width()
+                                .loading(leaving)
                                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.run_leave(cx))),
                         ),
                     ),
@@ -394,8 +404,11 @@ impl Render for ServerSettingsWindow {
             .child(
                 Modal::new("server-leave-confirm", self.leave_confirm && self.open)
                     .on_close(cx.listener(|this, _: &CloseRequest, _, cx| {
-                        this.leave_confirm = false;
-                        cx.notify();
+                        // It waits for the community while a leave is out.
+                        if !this.leave_sent {
+                            this.leave_confirm = false;
+                            cx.notify();
+                        }
                     }))
                     .child(leave_card),
             )
