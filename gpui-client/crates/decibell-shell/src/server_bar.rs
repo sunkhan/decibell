@@ -1,9 +1,23 @@
 //! The server bar (`features/servers/ServerBar.tsx`): the home button, the unread-DM tiles (a
 //! slot: they need the DM store), one tile per community the account is connected to or
-//! auto-rejoining, and the browse button. The renderer has no tile context menu and no drag to
-//! reorder (leaving is in the channel sidebar's server menu).
+//! auto-rejoining, and the browse button. There is no tile context menu and no drag to reorder
+//! (leaving is in the channel sidebar's server menu).
+//!
+//! Home and Browse are pinned; the unread-DM tiles and the community tiles between them scroll
+//! sideways in a [`ScrollStrip`] when they don't fit (audit 2, A-15: from five communities in an
+//! 800 px window the last tiles and Browse were past the window's edge): the wheel in either axis,
+//! no scrollbar, an edge fade where tiles continue. The active community's tile is brought into
+//! view when the active community changes, a new unread-DM tile when it appears, and a tile when
+//! it takes the keyboard focus.
+//!
+//! Keyboard (A-19): Home, the unread-DM tiles, every tile a click does something on and Browse are
+//! tab stops with the kit's focus ring (shown after keyboard input only, as on the kit's buttons);
+//! Enter / Space open them, ← / → (Home / End) move along the bar. Nothing changes for the
+//! pointer.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use base64::Engine as _;
@@ -11,14 +25,52 @@ use decibell_common::Watch;
 use decibell_model::stores::navigation::ActiveView;
 use decibell_model::{Model, ServerId, actions};
 use decibell_ui::identity::ramp_index;
-use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, hsla, title_tooltip};
+use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, ScrollStrip, StripHandle, hsla, title_tooltip};
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Hsla, Image, ImageFormat, ImageSource, IntoElement, ObjectFit, Render,
-    SharedString, Window, div, img, linear_color_stop, linear_gradient, prelude::*, px,
+    AnyElement, App, BoxShadow, ClickEvent, Context, FocusHandle, Hsla, Image, ImageFormat, ImageSource, IntoElement,
+    KeyDownEvent, ObjectFit, Render, SharedString, Window, div, img, linear_color_stop, linear_gradient, prelude::*, px,
 };
 
-use crate::glow::{active_tile_glow, glow_svg};
+use crate::glow::{GLOW_MARGIN, active_tile_glow, glow_svg};
 use crate::slots::{PaneHost, Slot};
+
+/// Focus handles a view fills as it renders, in drawn order, for the arrow keys of the view
+/// around it (the unread-DM tiles' for the bar).
+pub(crate) type FocusList = Rc<RefCell<Vec<FocusHandle>>>;
+
+/// The move an arrow key (or Home / End) asks for along `len` focusable items from `at` (the
+/// focused one), wrapping as the kit's menus do; `None` for any other key. `back` / `forward`
+/// name the axis's keys ("left" / "right" for the bar, "up" / "down" for a list).
+pub(crate) fn arrow_target(key: &str, back: &str, forward: &str, at: usize, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    match key {
+        k if k == forward => Some((at + 1) % len),
+        k if k == back => Some((at + len - 1) % len),
+        "home" => Some(0),
+        "end" => Some(len - 1),
+        _ => None,
+    }
+}
+
+/// Unmodified Enter or Space: a focused item's own click takes it (on the key's release); the
+/// window's "type to compose" must not take it first.
+pub(crate) fn is_activation(event: &KeyDownEvent) -> bool {
+    let m = event.keystroke.modifiers;
+    matches!(event.keystroke.key.as_str(), "enter" | "space") && !(m.control || m.alt || m.platform || m.shift || m.function)
+}
+
+/// Unmodified (shift aside) arrow and Home / End keys.
+pub(crate) fn is_plain(event: &KeyDownEvent) -> bool {
+    let m = event.keystroke.modifiers;
+    !(m.control || m.alt || m.platform || m.function || m.shift)
+}
+
+/// The kit's focus ring (`shadow_ring`), for `focus_visible`.
+pub(crate) fn ring(cx: &App) -> Vec<BoxShadow> {
+    cx.theme().shadow_ring.clone()
+}
 
 /// `TILE_WIDTH` × `TILE_HEIGHT` (`serverTileDimensions.ts`); the DM tiles and the home / browse
 /// buttons share the height.
@@ -42,8 +94,28 @@ pub struct ServerBar {
     /// The glow's SVG for the theme's tile radius.
     glow: Option<(f32, Vec<u8>)>,
     unread_dms: PaneHost,
+    /// The scroll position of the tiles between Home and Browse.
+    strip: StripHandle,
+    /// The active community changed: its tile is brought into view as soon as it is drawn.
+    reveal_active: bool,
+    home_focus: FocusHandle,
+    browse_focus: FocusHandle,
+    tile_focus: HashMap<ServerId, FocusHandle>,
+    /// The tiles a click does something on, in drawn order (the arrow keys' path).
+    focusable_tiles: Vec<ServerId>,
+    /// The unread-DM tiles' handles (their view fills it).
+    unread_focus: FocusList,
+    /// The tile that had the focus at the last render (a newly focused one is brought into view).
+    focused_tile: Option<FocusTarget>,
     _watch: Watch,
     _activation: gpui::Subscription,
+}
+
+/// What of the strip holds the focus.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FocusTarget {
+    Unread(usize),
+    Tile(ServerId),
 }
 
 impl ServerBar {
@@ -52,7 +124,11 @@ impl ServerBar {
         let mut watch = Watch::new();
         watch.store(&model.servers, cx).store(&model.connections, cx).store_if(&model.nav, cx, |this, nav, _| {
             let next = (nav.active_view, nav.active_server);
-            std::mem::replace(&mut this.nav, next) != next
+            let changed = std::mem::replace(&mut this.nav, next) != next;
+            if changed {
+                this.reveal_active = true;
+            }
+            changed
         });
         let nav = model.nav.read(cx);
         Self {
@@ -61,9 +137,47 @@ impl ServerBar {
             pictures: HashMap::new(),
             glow: None,
             unread_dms: PaneHost::default(),
+            strip: StripHandle::new(),
+            reveal_active: true,
+            home_focus: cx.focus_handle().tab_stop(true),
+            browse_focus: cx.focus_handle().tab_stop(true),
+            tile_focus: HashMap::new(),
+            focusable_tiles: Vec::new(),
+            unread_focus: FocusList::default(),
+            focused_tile: None,
             _watch: watch,
             // The glow breathes only while the window is focused.
             _activation: cx.observe_window_activation(window, |_, _, cx| cx.notify()),
+        }
+    }
+
+    /// Every focusable item of the bar in order: Home, the unread-DM tiles, the tiles, Browse.
+    fn focus_order(&self) -> Vec<FocusHandle> {
+        let mut order = vec![self.home_focus.clone()];
+        order.extend(self.unread_focus.borrow().iter().cloned());
+        order.extend(self.focusable_tiles.iter().filter_map(|id| self.tile_focus.get(id).cloned()));
+        order.push(self.browse_focus.clone());
+        order
+    }
+
+    /// ← / → / Home / End move along the bar; Enter / Space are the focused item's (its click).
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let order = self.focus_order();
+        let Some(at) = order.iter().position(|h| h.is_focused(window)) else { return };
+        if is_activation(event) {
+            cx.stop_propagation();
+            return;
+        }
+        if !is_plain(event) {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        if let Some(next) = arrow_target(key, "left", "right", at, order.len()) {
+            order[next].focus(window, cx);
+            cx.stop_propagation();
+        } else if matches!(key, "up" | "down") {
+            // Not the composer's "edit the last message" while the bar has the focus.
+            cx.stop_propagation();
         }
     }
 
@@ -158,10 +272,72 @@ impl Render for ServerBar {
 
         self.pictures.retain(|id, _| tiles.iter().any(|(tid, _, _, _)| tid == id));
         self.asked.retain(|id, _| tiles.iter().any(|(tid, _, _, _)| tid == id));
+        self.tile_focus.retain(|id, _| tiles.iter().any(|(tid, _, _, _)| tid == id));
+        for (id, _, _, _) in &tiles {
+            if !self.tile_focus.contains_key(id) {
+                self.tile_focus.insert(*id, cx.focus_handle());
+            }
+        }
+        // A "Connecting…" tile takes no click, so no focus either.
+        self.focusable_tiles = tiles.iter().filter(|(_, _, state, _)| *state != Pending::Connecting).map(|(id, _, _, _)| *id).collect();
 
+        // What to bring into view: the strip's children are the unread-DM tiles' view, then the
+        // tiles. A tile that just took the focus first, else the active community's after a switch.
+        let focused = {
+            let unread = self.unread_focus.borrow().iter().position(|h| h.is_focused(window)).map(FocusTarget::Unread);
+            unread.or_else(|| tiles.iter().find(|(id, ..)| self.tile_focus[id].is_focused(window)).map(|(id, ..)| FocusTarget::Tile(*id)))
+        };
+        let index_of = |id: ServerId| tiles.iter().position(|(tid, ..)| *tid == id).map(|i| i + 1);
+        if focused != self.focused_tile {
+            self.focused_tile = focused;
+            match focused {
+                Some(FocusTarget::Unread(_)) => self.strip.reveal(0),
+                Some(FocusTarget::Tile(id)) => {
+                    if let Some(index) = index_of(id) {
+                        self.strip.reveal(index);
+                    }
+                }
+                None => {}
+            }
+        }
+        // The self-tests read what has the focus, and whether its ring shows (keyboard only).
+        if crate::probes::enabled() {
+            let what = if self.home_focus.is_focused(window) {
+                "home".to_string()
+            } else if self.browse_focus.is_focused(window) {
+                "browse".to_string()
+            } else {
+                match focused {
+                    Some(FocusTarget::Unread(i)) => format!("unread:{i}"),
+                    Some(FocusTarget::Tile(id)) => format!("tile:{}", id.get()),
+                    None => String::new(),
+                }
+            };
+            let ring = !what.is_empty() && window.last_input_was_keyboard();
+            crate::probes::text("server-bar-focus", &format!("{what}{}", if ring { " ring" } else { "" }).into());
+        }
+        if self.reveal_active {
+            match active_server.filter(|_| matches!(view, ActiveView::Server | ActiveView::Voice)) {
+                // Not drawn yet (its membership is on its way): kept until it is.
+                Some(id) => {
+                    if let Some(index) = index_of(id) {
+                        self.strip.reveal(index);
+                        self.reveal_active = false;
+                    }
+                }
+                None => self.reveal_active = false,
+            }
+        }
+
+        let ring = ring(cx);
         let zed_tiles = cx.theme().style.zed_server_tiles;
         let home_active = view == ActiveView::Home;
         let home = square("server-bar-home")
+            .track_focus(&self.home_focus)
+            .focus_visible({
+                let ring = ring.clone();
+                move |s| s.shadow(ring)
+            })
             .relative()
             .children(crate::probes::probe("home"))
             .rounded(if zed_tiles { chrome.radius_md } else { chrome.radius_sm })
@@ -202,12 +378,17 @@ impl Render for ServerBar {
             let picture = if version.is_empty() { None } else { Some(self.picture(id, &version, cx)) };
             // Zed-style server tiles use a crisp static active border + bottom accent bar (0 idle FPS).
             let glow = (!zed_tiles && active && !pending).then(|| self.glow_data(radius).to_vec());
-            tile_elements.push(tile(id, name, state, active, picture, glow, breathing, &image_cache, cx));
+            let focus = self.tile_focus[&id].clone();
+            tile_elements.push(tile(id, name, state, active, picture, glow, breathing, &image_cache, focus, cx));
         }
         let any_tiles = !tile_elements.is_empty();
 
         let browse_active = view == ActiveView::Browse;
         let browse = square("server-bar-browse")
+            .track_focus(&self.browse_focus)
+            .focus_visible(move |s| s.shadow(ring))
+            .relative()
+            .children(crate::probes::probe("browse"))
             .rounded(chrome.radius_md)
             .group("server-bar-browse")
             .map(|this| {
@@ -238,8 +419,29 @@ impl Render for ServerBar {
                     .group_hover("server-bar-browse", if browse_active { chrome.color_on_accent } else { chrome.color_accent }),
             );
 
-        let tiles = |_: &mut Window, cx: &mut App| -> gpui::AnyView { cx.new(crate::dm_rows::UnreadDmTiles::new).into() };
+        let tiles = {
+            let (focus, strip) = (self.unread_focus.clone(), self.strip.clone());
+            move |_: &mut Window, cx: &mut App| -> gpui::AnyView {
+                let (focus, strip) = (focus.clone(), strip.clone());
+                cx.new(move |cx| crate::dm_rows::UnreadDmTiles::in_bar(focus, strip, cx)).into()
+            }
+        };
         let unread = self.unread_dms.view(Slot::UnreadDms, window, cx, Some(&tiles));
+
+        // The tiles between Home and Browse scroll; spaced as one row with Browse used to be (the
+        // unread view's slot takes a gap even while it draws nothing), so a bar that fits looks
+        // the same as before.
+        let strip = ScrollStrip::new("server-bar-strip")
+            .track_scroll(&self.strip)
+            .probe("server-bar-strip")
+            .flex_initial()
+            .h_full()
+            .item_gap(px(8.))
+            .item_padding(px(8.))
+            .fade(chrome.color_bg_darkest)
+            .bleed(px(GLOW_MARGIN))
+            .child(unread)
+            .children(tile_elements);
 
         div()
             .relative()
@@ -248,23 +450,12 @@ impl Render for ServerBar {
             .h(px(BAR_HEIGHT))
             .items_center()
             .bg(chrome.color_bg_darkest)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.key_down(event, window, cx)))
             .child(div().flex().flex_none().items_center().px_2().child(home))
             .child(div().flex_none().h_7().w(px(1.)).bg(chrome.color_border_divider))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .child(unread)
-                    .children(tile_elements)
-                    .when(any_tiles, |this| {
-                        this.child(div().mx_1().flex_none().h_6().w(px(1.)).bg(chrome.color_border_divider))
-                    })
-                    .child(browse),
-            )
+            .child(strip)
+            .when(any_tiles, |this| this.child(div().mx_1().flex_none().h_6().w(px(1.)).bg(chrome.color_border_divider)))
+            .child(div().flex().flex_none().items_center().when(any_tiles, |this| this.pl_2()).pr_2().child(browse))
     }
 }
 
@@ -332,6 +523,7 @@ fn tile(
     glow: Option<Vec<u8>>,
     breathing: bool,
     image_cache: &gpui::Entity<decibell_common::BoundedImageCache>,
+    focus: FocusHandle,
     cx: &App,
 ) -> AnyElement {
     let chrome = crate::ink::base(cx);
@@ -343,8 +535,13 @@ fn tile(
     if crate::probes::enabled() {
         crate::probes::text(format!("server-tile-title:{}", id.get()), &title);
     }
+    let ring = ring(cx);
     let mut button = div()
         .id(("server-tile", id.get() as u64))
+        // A tab stop while a click does something on it (A-19); the ring after keyboard input only.
+        .when(state != Pending::Connecting, |this| {
+            this.track_focus(&focus.tab_stop(true)).focus_visible(move |s| s.shadow(ring))
+        })
         .group(group.clone())
         .relative()
         .flex()
@@ -521,6 +718,20 @@ fn darker(color: Hsla) -> Hsla {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A-19: the arrows move along the bar (and a list) and wrap, as the kit's menus do; other
+    /// keys aren't theirs.
+    #[test]
+    fn arrows_move_along_and_wrap() {
+        assert_eq!(arrow_target("right", "left", "right", 0, 4), Some(1));
+        assert_eq!(arrow_target("right", "left", "right", 3, 4), Some(0));
+        assert_eq!(arrow_target("left", "left", "right", 0, 4), Some(3));
+        assert_eq!(arrow_target("end", "left", "right", 1, 4), Some(3));
+        assert_eq!(arrow_target("home", "left", "right", 2, 4), Some(0));
+        assert_eq!(arrow_target("down", "up", "down", 1, 3), Some(2));
+        assert_eq!(arrow_target("down", "left", "right", 1, 4), None);
+        assert_eq!(arrow_target("right", "left", "right", 0, 0), None);
+    }
 
     #[test]
     fn pictures_come_as_data_urls() {

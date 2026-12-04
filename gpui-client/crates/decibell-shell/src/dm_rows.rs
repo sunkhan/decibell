@@ -1,7 +1,12 @@
 //! The DM rows the shell draws from `model.dm.list` (the chat half's `DmList`): the conversation
 //! list of the DM sidebar (`ConversationSidebar.tsx`' rows) and the server bar's unread-DM tiles
 //! (`ServerBar.tsx`' `UnreadDmTiles`). The conversation itself is [`crate::Slot::Dm`]'s.
+//!
+//! Keyboard (audit 2, A-19): every row and every unread-DM tile is a tab stop with the kit's
+//! focus ring (after keyboard input only); Enter / Space open the conversation; ↑ / ↓ (Home / End)
+//! move along the list, which keeps the focused row in view. Nothing changes for the pointer.
 
+use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use decibell_common::{AvatarDot, UserAvatar, Watch, presence_of};
@@ -9,11 +14,14 @@ use decibell_model::dm::Conversation;
 use decibell_model::regional::Regional;
 use decibell_model::stores::navigation::ActiveView;
 use decibell_model::{Model, Uid, actions};
-use decibell_ui::{ActiveTheme as _, FontRole, Label, ScrollArea, title_tooltip};
-use gpui::{AnyElement, ClickEvent, Context, IntoElement, Render, SharedString, Task, Window, div, prelude::*, px};
+use decibell_ui::{ActiveTheme as _, FontRole, Label, ScrollAlign, ScrollArea, ScrollHandle, StripHandle, title_tooltip};
+use gpui::{
+    AnyElement, ClickEvent, Context, FocusHandle, IntoElement, KeyDownEvent, Render, SharedString, Task, Window, canvas, div,
+    prelude::*, px,
+};
 
 use crate::ink::Ink;
-use crate::server_bar::TILE_HEIGHT;
+use crate::server_bar::{FocusList, TILE_HEIGHT, arrow_target, is_activation, is_plain, ring};
 
 fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
@@ -82,6 +90,13 @@ fn unread_badge(unread: i64, border: gpui::Hsla, ink: &Ink, min_width: bool) -> 
 pub struct DmRows {
     /// Re-renders when the soonest relative time on screen changes; only while one is drawn.
     tick: Option<Task<()>>,
+    scroll: ScrollHandle,
+    /// Each row's focus handle.
+    focus: HashMap<Uid, FocusHandle>,
+    /// The rows in drawn order (the arrow keys' path).
+    order: Vec<Uid>,
+    /// The row that had the focus at the last render: a newly focused one is brought into view.
+    focused: Option<Uid>,
     _watch: Watch,
 }
 
@@ -93,22 +108,74 @@ impl DmRows {
             .store(&model.dm.list, cx)
             .store_if(&model.nav, cx, |_, nav, _| nav.active_view == ActiveView::Dm || nav.active_view == ActiveView::Home)
             .people(cx, |_, _| true);
-        Self { tick: None, _watch: watch }
+        Self { tick: None, scroll: ScrollHandle::new(), focus: HashMap::new(), order: Vec::new(), focused: None, _watch: watch }
+    }
+
+    /// ↑ / ↓ / Home / End move along the rows; Enter / Space are the focused row's (its click).
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self.order.iter().position(|p| self.focus.get(p).is_some_and(|h| h.is_focused(window))) else { return };
+        if is_activation(event) {
+            cx.stop_propagation();
+            return;
+        }
+        if !is_plain(event) {
+            return;
+        }
+        if let Some(next) = arrow_target(&event.keystroke.key, "up", "down", at, self.order.len())
+            && let Some(handle) = self.focus.get(&self.order[next])
+        {
+            handle.focus(window, cx);
+            cx.stop_propagation();
+        }
     }
 }
 
+/// A canvas over the newly focused row that brings it into the list's view (once: the next
+/// frame applies it).
+fn reveal_row(scroll: ScrollHandle) -> impl IntoElement {
+    canvas(
+        move |bounds, window, _| {
+            let viewport = scroll.viewport_bounds();
+            let top = bounds.top() - viewport.top() + scroll.offset();
+            scroll.scroll_into_view(top, bounds.size.height, ScrollAlign::Nearest);
+            window.request_animation_frame();
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 impl Render for DmRows {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = Model::global(cx).clone();
         let ink = crate::ink::base(cx);
         let (scale, text_member) = (cx.theme().scaled.list_row_avatar_scale, cx.theme().scaled.text_member);
         let dmbar = cx.theme().color_bg_dmbar;
+        let ring = ring(cx);
         let in_dm = model.nav.read(cx).active_view == ActiveView::Dm;
         let list = model.dm.list.read(cx);
         let active = list.active_peer.filter(|_| in_dm);
         let now = now_ms();
         let mut soonest: Option<i64> = None;
         let mut rows: Vec<AnyElement> = Vec::new();
+        let order: Vec<Uid> = list.sorted().iter().copied().filter(|p| list.get(*p).is_some()).collect();
+        self.focus.retain(|p, _| order.contains(p));
+        for peer in &order {
+            if !self.focus.contains_key(peer) {
+                self.focus.insert(*peer, cx.focus_handle().tab_stop(true));
+            }
+        }
+        let focused = order.iter().copied().find(|p| self.focus[p].is_focused(window));
+        let reveal = (focused != self.focused).then_some(focused).flatten();
+        self.focused = focused;
+        if crate::probes::enabled() {
+            let ring = focused.is_some() && window.last_input_was_keyboard();
+            let what = focused.map_or(String::new(), |p| format!("{p}{}", if ring { " ring" } else { "" }));
+            crate::probes::text("dm-rows-focus", &what.into());
+        }
         for peer in list.sorted().iter() {
             let Some(c) = list.get(*peer) else { continue };
             let name = name_of(c, cx);
@@ -125,9 +192,13 @@ impl Render for DmRows {
             let status = presence_of(*peer, false, cx);
             let (peer, unread) = (*peer, c.unread);
             let open_name = name.clone();
+            let ring = ring.clone();
             rows.push(
                 div()
                     .id(("dm-row", peer as u64))
+                    .track_focus(&self.focus[&peer])
+                    .focus_visible(move |s| s.shadow(ring))
+                    .when(reveal == Some(peer), |this| this.child(reveal_row(self.scroll.clone())))
                     .flex()
                     .w_full()
                     .items_center()
@@ -209,12 +280,14 @@ impl Render for DmRows {
                 let _ = this.update(cx, |_, cx| cx.notify());
             })
         });
-        ScrollArea::new("dm-list").size_full().child(
+        self.order = order;
+        ScrollArea::new("dm-list").track_scroll(&self.scroll).size_full().child(
             div()
                 .px_2()
                 .py_2p5()
                 .flex()
                 .flex_col()
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.key_down(event, window, cx)))
                 .children(rows)
                 .when(empty, |this| {
                     this.child(
@@ -233,6 +306,13 @@ impl Render for DmRows {
 /// recent first, then a divider; nothing while everything is read. A click opens the
 /// conversation (which marks it read, and the tile goes).
 pub struct UnreadDmTiles {
+    /// Each tile's focus handle (Enter / Space open the conversation).
+    focus: HashMap<Uid, FocusHandle>,
+    /// In the server bar: its list of these handles in drawn order (its arrow keys), and its strip
+    /// (a conversation that becomes unread is brought into view).
+    bar: Option<(FocusList, StripHandle)>,
+    /// The conversations drawn at the last render.
+    shown: Vec<Uid>,
     _watch: Watch,
 }
 
@@ -241,7 +321,12 @@ impl UnreadDmTiles {
         let model = Model::global(cx).clone();
         let mut watch = Watch::new();
         watch.store(&model.dm.list, cx).people(cx, |_, _| true);
-        Self { _watch: watch }
+        Self { focus: HashMap::new(), bar: None, shown: Vec::new(), _watch: watch }
+    }
+
+    /// The tiles in the server bar's strip.
+    pub(crate) fn in_bar(focus: FocusList, strip: StripHandle, cx: &mut Context<Self>) -> Self {
+        Self { bar: Some((focus, strip)), ..Self::new(cx) }
     }
 }
 
@@ -257,9 +342,23 @@ impl Render for UnreadDmTiles {
             .filter(|c| c.unread > 0)
             .map(|c| (c.peer, name_of(c, cx), c.unread))
             .collect();
+        self.focus.retain(|p, _| unread.iter().any(|(u, ..)| u == p));
+        for (peer, ..) in &unread {
+            if !self.focus.contains_key(peer) {
+                self.focus.insert(*peer, cx.focus_handle().tab_stop(true));
+            }
+        }
+        if let Some((focus, strip)) = &self.bar {
+            *focus.borrow_mut() = unread.iter().map(|(peer, ..)| self.focus[peer].clone()).collect();
+            if unread.iter().any(|(peer, ..)| !self.shown.contains(peer)) {
+                strip.reveal(0);
+            }
+        }
+        self.shown = unread.iter().map(|(peer, ..)| *peer).collect();
         if unread.is_empty() {
             return div().into_any_element();
         }
+        let ring = ring(cx);
         div()
             .flex()
             .items_center()
@@ -267,8 +366,12 @@ impl Render for UnreadDmTiles {
             .children(unread.into_iter().map(|(peer, name, count)| {
                 let title: SharedString = format!("{name} — {} unread", unread_label(count)).into();
                 let open_name = name.clone();
+                let ring = ring.clone();
                 div()
                     .id(("unread-dm", peer as u64))
+                    .track_focus(&self.focus[&peer])
+                    .focus_visible(move |s| s.shadow(ring))
+                    .rounded_full()
                     .relative()
                     .children(crate::probes::probe(format!("unread-dm:{peer}")))
                     .flex_none()
