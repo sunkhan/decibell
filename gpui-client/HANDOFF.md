@@ -1801,6 +1801,11 @@ Things only the owner can do; nothing here blocks the rest.
   follow (Wayland and a real X11 session; the private-Xvfb test covers X11 keymaps, not a live switch).
   (5) Decide quirks #26, #27, #29, #30, #33 (`docs/electron-quirks.md`).
 
+- **The server bar and the DM list by eye (audit 2, A-15 / A-19, `wip/fix2-shell`)**: in each of the four themes,
+  with more communities than fit (a narrow window): the edge fade where tiles continue (into the bar's ground, no
+  seam), the active tile's glow at the strip's ends, and the keyboard focus ring (Tab onto a tile, Home, Browse, an
+  unread-DM tile, a DM row; none after a click). A touchpad's sideways swipe and a tilt wheel scroll the strip.
+
 - **The desktop integration by hand** (`decibell-platform`, Linux): (1) after packaging installs
   `assets/linux/decibell.desktop`, click a `decibell://invite/…` link in a browser while Decibell runs: the window
   comes to the front (the forwarded activation token, patch `0018`, is only exercised by a real launcher; without a
