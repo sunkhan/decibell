@@ -63,7 +63,6 @@ REAL_DISPLAY=(
   composer-paste-image  # an image on the X11 clipboard (the desktop's Xwayland)
   chat-geometry         # its children run on X11 at GPUI_X11_SCALE_FACTOR 1 / 1.25 / 1.5 / 2: an X server
   video-two             # a 120 fps stream reaches a frame per picture only on a display of 120 Hz or more (60 here)
-  avatar-letter-while-decoding  # needs a frame to come before a 256 px JPEG is decoded: at 60 Hz it doesn't
   settings-keybinds-record  # the core's hotkey listener is X11's here (the desktop's Xwayland): no Keybinds tab without
   window-state          # its X11 phase (the desktop's Xwayland)
   media-keys            # the fullscreen controls with the pointer resting: the virtual compositor has no pointer (likely)
@@ -72,7 +71,9 @@ REAL_DISPLAY=(
 )
 # Not here any more (audit 2, L-2): `people-profile` and `invite-manage-live` took WAYLAND_DISPLAY away
 # from their app for the X11 clipboard, which on the private display (no X server) left GPUI with no
-# display at all (headless, nothing drawn); where there is no X server they stay on Wayland.
+# display at all (headless, nothing drawn); where there is no X server they stay on Wayland. Nor
+# `avatar-letter-while-decoding` (L-8): it sampled the avatar's last face after each frame and missed the
+# letter when two frames came between two samples; it reads every render's face now.
 needs_real() { local t; for t in "${REAL_DISPLAY[@]}"; do [ "$t" = "$1" ] && return 0; done; return 1; }
 [ -x "$bin" ] || { echo "selftest.sh: no binary at $bin" >&2; exit 1; }
 bin=$(cd "$(dirname "$bin")" && pwd)/$(basename "$bin")

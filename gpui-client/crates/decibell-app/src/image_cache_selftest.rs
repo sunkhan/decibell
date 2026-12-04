@@ -10,7 +10,8 @@
 //!   go the cache trims back to its budget without a frame, and the pane keeps its picture.
 //! - `avatar-letter-while-decoding`: a loaded avatar shows its letter in the frames GPUI spends
 //!   decoding the picture (its first show, and again after the cache dropped it), never an empty
-//!   spot (`UserAvatar`'s probe says what each render drew).
+//!   spot (`UserAvatar`'s probe keeps what each render drew, in order: sampling the last one after
+//!   each frame missed the letter when two frames came between two samples, audit 2, L-8).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -249,30 +250,31 @@ impl Render for AvatarFixture {
     }
 }
 
-/// Polls the avatar's probe after every frame until it draws the picture: the faces drawn, one
-/// per frame, in order.
+/// The faces the avatar's renders drew since the last call (every render, in order: the probe
+/// keeps each one), until one drew the picture. A render draws the picture only once the cache
+/// has it decoded (`UserAvatar`: `ready`), so none of these is an empty spot; checked again here
+/// when the picture shows.
 async fn faces_until_picture(cx: &TestCx, image: &Arc<Image>) -> Result<Vec<String>> {
     let key = format!("user-avatar:{FIXTURE_UID}");
     let mut faces = Vec::new();
-    let mut last_frame = cx.frames()?.drawn;
     let started = Instant::now();
     loop {
-        cx.sleep(Duration::from_millis(1)).await;
-        let frames = cx.frames()?.drawn;
-        if frames != last_frame {
-            last_frame = frames;
-            let face = probes::text_of(&key).map(|t| t.to_string()).unwrap_or_else(|| "nothing".into());
+        cx.sleep(Duration::from_millis(2)).await;
+        faces.extend(probes::take_history(&key).into_iter().map(|f| f.to_string()));
+        if faces.iter().any(|f| f == "picture") {
             let decoded = cx.update(|_, cx| shared_image_cache(cx).read(cx).decoded(image).is_some())?;
-            // A frame that drew the picture before it was decoded drew an empty spot.
-            faces.push(if face == "picture" && !decoded { "empty".to_string() } else { face.clone() });
-            if face == "picture" {
-                return Ok(faces);
-            }
+            ensure!(decoded, "the avatar drew its picture with no decoded copy in the cache: {faces:?}");
+            return Ok(faces);
         }
         if started.elapsed() > Duration::from_secs(5) {
             bail!("the picture never showed in 5 s (faces drawn: {faces:?})");
         }
     }
+}
+
+/// Forget the renders so far (the next [`faces_until_picture`] starts from here).
+fn forget_faces() {
+    probes::take_history(&format!("user-avatar:{FIXTURE_UID}"));
 }
 
 async fn letter_while_decoding(cx: TestCx) -> Result<()> {
@@ -291,6 +293,7 @@ async fn letter_while_decoding(cx: TestCx) -> Result<()> {
         window.settle().await?;
         // The picture arrives (as a finished fetch leaves it).
         let version = format!("fixture-{}", std::process::id());
+        forget_faces();
         window.update(|_, cx| {
             model.live.presence.avatars.update(cx, |a, cx| a.set_loaded_for_fixture(FIXTURE_UID, version.into(), avatar_jpeg(200), cx))
         })?;
@@ -299,7 +302,6 @@ async fn letter_while_decoding(cx: TestCx) -> Result<()> {
             .context("the fixture picture is not loaded")?;
         let first = faces_until_picture(&window, &image).await?;
         window.log(format_args!("first show: {first:?}"));
-        ensure!(!first.iter().any(|f| f == "empty" || f == "nothing"), "a frame drew an empty avatar spot: {first:?}");
         ensure!(first.first().map(String::as_str) == Some("letter"), "the first frame after the picture arrived drew {first:?}, not the letter");
 
         // Hidden, its picture dropped by the cache (nothing draws it), then shown again: decoded again.
@@ -314,6 +316,7 @@ async fn letter_while_decoding(cx: TestCx) -> Result<()> {
         window.settle().await?;
         let dropped = window.update(|_, cx| !shared_image_cache(cx).read(cx).contains_image(&image))?;
         ensure!(dropped, "a picture nothing draws stayed after it was let go");
+        forget_faces();
         window.update(|_, cx| {
             fixture.update(cx, |f, cx| {
                 f.shown = true;
@@ -322,7 +325,6 @@ async fn letter_while_decoding(cx: TestCx) -> Result<()> {
         })?;
         let again = faces_until_picture(&window, &image).await?;
         window.log(format_args!("after the cache dropped it: {again:?}"));
-        ensure!(!again.iter().any(|f| f == "empty" || f == "nothing"), "a frame drew an empty avatar spot: {again:?}");
         ensure!(again.first().map(String::as_str) == Some("letter"), "the first frame after it showed again drew {again:?}, not the letter");
         Ok(())
     }

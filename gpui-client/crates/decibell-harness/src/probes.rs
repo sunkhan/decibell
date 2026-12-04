@@ -36,6 +36,7 @@ thread_local! {
     static BOUNDS: RefCell<HashMap<SharedString, Bounds<Pixels>>> = RefCell::new(HashMap::new());
     static FLAGS: RefCell<HashMap<&'static str, bool>> = RefCell::new(HashMap::new());
     static TEXTS: RefCell<HashMap<SharedString, SharedString>> = RefCell::new(HashMap::new());
+    static HISTORY: RefCell<HashMap<SharedString, Vec<SharedString>>> = RefCell::new(HashMap::new());
 }
 
 /// A child for an element (positioned `relative()`) whose bounds a test needs, when probes are on.
@@ -116,6 +117,32 @@ pub fn text(key: impl Into<SharedString>, text: &SharedString) {
 /// What [`text`] recorded under `key`.
 pub fn text_of(key: &str) -> Option<SharedString> {
     TEXTS.with(|t| t.borrow().get(key).cloned())
+}
+
+/// Texts kept per key in [`history`] (the oldest go).
+const HISTORY_CAP: usize = 64;
+
+/// Record `text` under `key` as [`text`] does, and also append it to the key's history: every
+/// render's value in order, which a test reads with [`take_history`] when it needs each one (a
+/// sample after each frame misses a render when two frames come between two samples).
+pub fn text_each(key: impl Into<SharedString>, text: &SharedString) {
+    if enabled() {
+        let key = key.into();
+        HISTORY.with(|h| {
+            let mut h = h.borrow_mut();
+            let list = h.entry(key.clone()).or_default();
+            if list.len() == HISTORY_CAP {
+                list.remove(0);
+            }
+            list.push(text.clone());
+        });
+        TEXTS.with(|t| t.borrow_mut().insert(key, text.clone()));
+    }
+}
+
+/// Every text [`text_each`] recorded under `key` since the last call, in order.
+pub fn take_history(key: &str) -> Vec<SharedString> {
+    HISTORY.with(|h| h.borrow_mut().remove(key).unwrap_or_default())
 }
 
 pub fn flag_set(key: &str) -> bool {

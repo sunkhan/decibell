@@ -227,7 +227,7 @@ impl RenderOnce for UserAvatar {
                         let ready = matches!(decoded, Some(Ok(_)));
                         if decibell_harness::probes::enabled() {
                             let face = if ready { "picture" } else { "letter" };
-                            decibell_harness::probes::text(format!("user-avatar:{uid}"), &SharedString::new_static(face));
+                            decibell_harness::probes::text_each(format!("user-avatar:{uid}"), &SharedString::new_static(face));
                         }
                         if ready {
                             img(ImageSource::Image(image))
