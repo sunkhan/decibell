@@ -1852,6 +1852,26 @@ Things only the owner can do; nothing here blocks the rest.
      The same stall while B talks: the voice comes back without a tick.
   8. A leaves the channel while B talks: B fades out (5 ms) instead of being cut; the leave sound plays whole.
   9. Anything new: with three people talking in turns for a few minutes, no crackle, word starts not clipped.
+- **The listening test for audit 2's voice fixes** (`wip/fix2-voice-core`; two or three clients in one voice
+  channel, as above; a failure is a tick, a pop or a cut at the moment named; a pass is a fade, a short gap, or
+  nothing). Not judged by ear by anyone yet: the click tests (`layout_click_tests.rs`) are sample-exact.
+  1. B switches Music / Studio Mode on and off while talking or playing music, and again in a pause (C-21): A
+     hears B fade out, a gap of a device period or two, and fade back in in the other format; never a click,
+     never B's sound cut. With A's Spatial Audio on and off. B's own microphone reopens once per switch.
+  2. A switches Spatial Audio on and off while B and C talk (C-28): each voice fades out and comes back placed
+     (or centred), with the same short gap; never a click.
+  3. With Studio Mode saved on, B joins: the OS's microphone indicator comes on once (it used to blink: the mic
+     was opened mono, then reopened in stereo, C-22), the STUDIO badge shows, A hears B in stereo from the start.
+  4. Echo cancellation's reference (C-4 to C-7; voice on a headset, a game or a video playing on the desktop's
+     speakers, A listening for B's echo of it): change the OS default output during the session: the echo from
+     the new default device is cancelled again within a moment; unplug and replug the speakers; restart PipeWire
+     (`systemctl --user restart pipewire pipewire-pulse wireplumber`): B's echo canceller falls back to its own
+     mix at once and returns to the system-wide reference within 1 to 16 s. Changing the output device, the
+     separate stream output, echo cancellation or Studio Mode mid-word: no dropout in what A hears from B or in
+     what B hears (the lookup that used to stall the voice thread is off it).
+  5. Not fixed, for your ear (C-10): switching noise suppression mid-sentence between Off, Standard and Enhanced
+     crossfades two signals 10 to 30 ms apart over 20 ms: listen for a short doubling, a repeated or skipped
+     syllable fragment. `docs/FEATURES.md` 7.4 has it as a known limitation; say whether it matters.
 - **Interface sounds, side by side with Electron** (native client and Electron on the same account settings,
   same headphones): join and leave a voice channel, have someone else join and leave, mute / unmute, deafen /
   undeafen, start and stop a stream, call and be called (ring until answered, declined, timed out; with Do Not
