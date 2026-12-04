@@ -85,6 +85,9 @@ session scratchpad (nothing that matters lives there: logs and captures are unde
 - The core has about 126 clippy lints left, 36 of them in audio code and left alone on purpose.
 - Untracked build products in `aur/decibell-gpui/` (rc2 to rc5 tarballs and packages) are the owner's: not for
   the repository.
+- The KWin helper the window tests use leaves a 2-byte `decibell-perf-kwin-scripts-<id>.json` in
+  `/run/user/<uid>/` per call (185 after a day of runs; removed by hand on 2026-12-04; the directory is emptied
+  at logout). A small leak in the test tool: make it remove its file.
 
 ### Where everything is
 
