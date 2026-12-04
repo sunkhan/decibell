@@ -66,8 +66,11 @@ fn name_of(conversation: &Conversation, cx: &gpui::App) -> SharedString {
 }
 
 /// The red count on a DM avatar (`-top-1 -right-1 h-[18px] rounded-full border-[2px] bg-error
-/// text-[10px] font-semibold text-white`), its border the surface behind it.
-fn unread_badge(unread: i64, border: gpui::Hsla, ink: &Ink, min_width: bool) -> impl IntoElement + use<> {
+/// text-[10px] font-semibold text-white`), its border the surface behind it. It places itself
+/// against its parent (Taffy positions an absolute box against its direct parent, not the nearest
+/// positioned ancestor): make it a direct child of the avatar's box, and give it the tooltip
+/// itself, never a wrapper (a wrapper in the flow sits under the avatar, and the badge with it).
+fn unread_badge(unread: i64, border: gpui::Hsla, ink: &Ink, min_width: bool) -> gpui::Div {
     div()
         .absolute()
         .top(px(-4.))
@@ -223,17 +226,20 @@ impl Render for DmRows {
                         div()
                             .relative()
                             .flex_none()
+                            .children(crate::probes::probe(format!("dm-row-avatar:{peer}")))
                             .child(
                                 // The dot's ring is `--color-bg-dmbar` (the chrome ground), as the renderer's.
                                 UserAvatar::new(peer, name.clone(), 34. * scale)
                                     .dot(AvatarDot::new(status, dmbar, 12. * scale).ring_width(2.)),
                             )
                             .when(unread > 0, |this| {
+                                // The badge at the avatar's top-right corner, clear of the status dot
+                                // (audit2-themes T-1: a tooltip wrapper had put it on the dot).
                                 this.child(
-                                    div()
+                                    unread_badge(unread, ink.color_bg_dark, &ink, false)
                                         .id(("dm-row-unread", peer as u64))
-                                        .tooltip(title_tooltip(SharedString::from(format!("{unread} unread"))))
-                                        .child(unread_badge(unread, ink.color_bg_dark, &ink, false)),
+                                        .children(crate::probes::probe(format!("dm-row-unread:{peer}")))
+                                        .tooltip(title_tooltip(SharedString::from(format!("{unread} unread")))),
                                 )
                             }),
                     )
