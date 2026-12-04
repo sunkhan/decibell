@@ -178,7 +178,16 @@ fn query_default_outputs() -> (Option<String>, Option<String>) {
 #[cfg(test)]
 type TestHooks = Option<Arc<tests::Hooks>>;
 #[cfg(not(test))]
-type TestHooks = ();
+struct TestHooks;
+
+#[cfg(test)]
+fn no_hooks() -> TestHooks {
+    None
+}
+#[cfg(not(test))]
+fn no_hooks() -> TestHooks {
+    TestHooks
+}
 
 /// Handle to a running system-wide AEC loopback capture.
 /// Dropping stops the background capture thread and closes the OS audio stream
@@ -273,7 +282,7 @@ impl AecLoopback {
     /// connection also reports the OS default output whenever it is named
     /// (Linux; [`Self::default_output_report`]).
     pub fn start_with(target_device: Option<&str>, watch_default: bool) -> Option<Self> {
-        Self::spawn(target_device, watch_default, TestHooks::default())
+        Self::spawn(target_device, watch_default, no_hooks())
     }
 
     fn spawn(target_device: Option<&str>, watch_default: bool, hooks: TestHooks) -> Option<Self> {

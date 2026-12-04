@@ -52,7 +52,7 @@ fn material(m: Material, frames: usize) -> Vec<[i16; STEREO_FRAME_SAMPLES]> {
     let mut i = 0usize;
     for _ in 0..frames {
         let mut f = [0i16; STEREO_FRAME_SAMPLES];
-        for pair in f.chunks_exact_mut(2) {
+        for pair in f.as_chunks_mut::<2>().0.iter_mut() {
             let t = i as f64 / 48_000.0;
             let multitone = |set: &[(f64, f64)]| set.iter().map(|(hz, ph)| (2.0 * std::f64::consts::PI * hz * t + ph).sin()).sum::<f64>() / set.len() as f64 * 2.4;
             let (a, b) = match m {
@@ -106,7 +106,7 @@ fn no_frame_of_hard_material_is_too_large_for_a_sealed_packet() {
             .iter()
             .map(|f| {
                 let mut mono = [0i16; FRAME_SIZE];
-                for (m, pair) in mono.iter_mut().zip(f.chunks_exact(2)) {
+                for (m, pair) in mono.iter_mut().zip(f.as_chunks::<2>().0) {
                     *m = pair[0];
                 }
                 enc.encode(&mono, &mut out).unwrap()
