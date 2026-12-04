@@ -540,6 +540,14 @@ mod tests {
         assert!(!t.wanted());
     }
 
+    /// A real JPEG (posters pass the network check, which reads the header), made distinct by a
+    /// byte past its end.
+    fn poster(n: u8) -> Vec<u8> {
+        let mut jpeg = include_bytes!("../../../../decibell-shell/assets/selftest-avatar-a.jpg").to_vec();
+        jpeg.push(n);
+        jpeg
+    }
+
     #[gpui::test]
     fn setting_and_clearing_posters_evicts_previous_images(cx: &mut TestAppContext) {
         #[derive(Default)]
@@ -557,12 +565,12 @@ mod tests {
         });
         let thumbs = cx.new(|_| Thumbnails::default());
         let id1 = thumbs.update(cx, |t, cx| {
-            t.set(10, vec![1, 2, 3], cx);
+            t.set(10, poster(1), cx);
             t.get(10).unwrap().image.id()
         });
         let id2 = thumbs.update(cx, |t, cx| {
-            t.set(10, vec![4, 5, 6], cx);
-            t.set(11, vec![7, 8, 9], cx);
+            t.set(10, poster(2), cx);
+            t.set(11, poster(3), cx);
             (t.get(10).unwrap().image.id(), t.get(11).unwrap().image.id())
         });
         cx.read(|app| assert_eq!(app.global::<Evicted>().0, vec![id1], "replacing uid 10 must evict id1 immediately"));

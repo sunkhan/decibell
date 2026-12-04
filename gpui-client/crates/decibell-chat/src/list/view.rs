@@ -2338,6 +2338,13 @@ mod midnight_tests {
         assert_eq!(list.read_with(cx, |list, _| list.today()), decibell_model::chat::time::local_day(next + 1));
     }
 
+    /// The wake test's own wall clock: the tests of this module run side by side.
+    static WAKE_NOW: AtomicI64 = AtomicI64::new(0);
+
+    fn wake_now() -> i64 {
+        WAKE_NOW.load(Ordering::Relaxed)
+    }
+
     /// Audit 2, B-13: suspended at 22:00, woken at 08:00 the next day. The monotonic clock the
     /// timer runs on stood still meanwhile, so the timer still has two hours to go: without the
     /// wake, "today" stays yesterday (yesterday's messages with a bare time). The wake re-reads the
@@ -2349,12 +2356,12 @@ mod midnight_tests {
         let evening = midnight - 2 * 3600;
         let morning = midnight + 8 * 3600;
         let (yesterday, today) = (decibell_model::chat::time::local_day(evening), decibell_model::chat::time::local_day(morning));
-        NOW.store(evening, Ordering::Relaxed);
+        WAKE_NOW.store(evening, Ordering::Relaxed);
         let slice = cx.new(|_| MessageSlice::new(SliceKind::Dm { peer: 2 }, 1, false));
         let list = cx.new(|cx| MessageList::new(Rc::new(Source(slice)), cx));
-        list.update(cx, |list, cx| list.set_clock(now, cx));
+        list.update(cx, |list, cx| list.set_clock(wake_now, cx));
         // Asleep across midnight: the wall clock jumps, the timer's clock doesn't.
-        NOW.store(morning, Ordering::Relaxed);
+        WAKE_NOW.store(morning, Ordering::Relaxed);
         cx.executor().advance_clock(Duration::from_secs(1));
         cx.run_until_parked();
         assert_eq!(list.read_with(cx, |list, _| list.today()), yesterday, "the old timer alone: still yesterday");
@@ -2363,11 +2370,11 @@ mod midnight_tests {
         // Re-armed from the wall clock: the next midnight comes 16 h of awake time later, not
         // when the old timer's two hours run out.
         let next = regional::next_local_midnight(morning).expect("the next one");
-        NOW.store(midnight + 2 * 3600 + 5, Ordering::Relaxed);
+        WAKE_NOW.store(midnight + 2 * 3600 + 5, Ordering::Relaxed);
         cx.executor().advance_clock(Duration::from_secs(2 * 3600 + 5));
         cx.run_until_parked();
         assert_eq!(list.read_with(cx, |list, _| list.today()), today);
-        NOW.store(next + 1, Ordering::Relaxed);
+        WAKE_NOW.store(next + 1, Ordering::Relaxed);
         cx.executor().advance_clock(Duration::from_secs((next - (midnight + 2 * 3600 + 5)) as u64 + 1));
         cx.run_until_parked();
         assert_eq!(list.read_with(cx, |list, _| list.today()), decibell_model::chat::time::local_day(next + 1));
@@ -2377,7 +2384,7 @@ mod midnight_tests {
         list.update(cx, |list, cx| list.window_activated(cx));
         assert_eq!(list.read_with(cx, |list, _| list.today()), day);
         let later = regional::next_local_midnight(next + 1).expect("another") + 60;
-        NOW.store(later, Ordering::Relaxed);
+        WAKE_NOW.store(later, Ordering::Relaxed);
         list.update(cx, |list, cx| list.window_activated(cx));
         assert_eq!(list.read_with(cx, |list, _| list.today()), decibell_model::chat::time::local_day(later));
     }

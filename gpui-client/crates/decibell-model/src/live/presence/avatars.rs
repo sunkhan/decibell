@@ -347,7 +347,11 @@ mod tests {
                         while !gate.get() {
                             executor.timer(std::time::Duration::from_millis(10)).await;
                         }
-                        Ok((format!("v{uid}"), vec![0xff, 0xd8, 0xff, uid as u8]))
+                        // A real JPEG (the network check reads its header), one byte past its end
+                        // making each user's picture its own.
+                        let mut jpeg = include_bytes!("../../../../decibell-shell/assets/selftest-avatar-a.jpg").to_vec();
+                        jpeg.push(uid as u8);
+                        Ok((format!("v{uid}"), jpeg))
                     })
                 }),
                 interest.downgrade(),

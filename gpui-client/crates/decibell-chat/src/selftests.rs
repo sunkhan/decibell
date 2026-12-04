@@ -985,8 +985,11 @@ async fn geometry_in(cx: &TestCx, want: f32, bless: bool, stored: serde_json::Va
                 let (at_bottom, top, height, view) = h.with(|list, _| (list.at_bottom(), list.row_screen_y(id), list.row_height(id), f32::from(list.bounds().size.height)))?;
                 match (top, height) {
                     (Some(top), Some(height)) => {
+                        // Rows are 1/64 px tall, not whole device pixels: the snap puts the last
+                        // row's bottom within half a device pixel of the viewport's (exactly half
+                        // when it falls on the boundary), never the whole pixel of the 2026-12-02 flaw.
                         let gap = (top + height - view) * scale;
-                        if !at_bottom || gap.abs() > 0.5 {
+                        if !at_bottom || gap.abs() > 0.5 + 1e-3 {
                             failures.push(format!("{name}: the new last row ends {gap:+.3} device px from the viewport's bottom (at bottom: {at_bottom})"));
                         }
                     }
