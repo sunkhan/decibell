@@ -251,7 +251,10 @@ fn streams_in(
             if index == UNLINKED {
                 return None;
             }
-            let device = names.iter().find(|(i, _)| i == index).map_or_else(|| format!("#{index}"), |(_, name)| name.clone());
+            // A device not listed a moment later is gone (the tap's sink removed as the stream
+            // ends, between the two listings): it records nothing. Every device that exists, the
+            // desktop's included, is listed and named.
+            let device = names.iter().find(|(i, _)| i == index)?.1.clone();
             let node = field(object, "node.name").or_else(|| field(object, "media.name")).unwrap_or("?").to_string();
             Some(ProcessStream { pid, node, device, capture })
         })
@@ -426,6 +429,9 @@ mod tests {
         assert_eq!(streams_in(listing, "source", true, &[777, 778], &names, &[]), vec![stream(778, "mic", "decibell-selftest-1.monitor")]);
         assert_eq!(targets(listing, "source", 777, &names, &clients), vec!["speakers.monitor".to_string(), "#4294967295".to_string()]);
         assert!(streams_in(listing, "source", true, &[5], &names, &clients).is_empty());
+        // A source gone between the two listings (no name for its index) records nothing.
+        let gone = r#"[{"index":7,"source":99,"properties":{"application.process.id":"778","media.name":"mic"}}]"#;
+        assert!(streams_in(gone, "source", true, &[778], &names, &clients).is_empty());
         // This process heads its own tree; a child it starts is in it.
         let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
         let tree = process_tree(std::process::id());
