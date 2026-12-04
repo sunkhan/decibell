@@ -263,6 +263,7 @@ impl Render for ServerBar {
                         (false, _) => Pending::No,
                         (true, None) => Pending::Connecting,
                         (true, Some(t)) if t.cert.is_some() => Pending::CertChanged,
+                        (true, Some(t)) if t.waiting_for_sign_in => Pending::WaitingForSignIn,
                         (true, Some(_)) => Pending::Unreachable,
                     };
                     (s.id, s.name.clone(), pending, servers.picture_version(s.id).to_string().into())
@@ -495,6 +496,9 @@ enum Pending {
     /// It presents a certificate that no longer matches its pin: the core waits for the user.
     /// A click opens the re-trust prompt.
     CertChanged,
+    /// It refused this sign-in's token (expired after a long sleep, say): the core tries again
+    /// with central's next one, the membership stays (audit 2, V-1). A click tries now.
+    WaitingForSignIn,
 }
 
 impl Pending {
@@ -505,6 +509,9 @@ impl Pending {
             Pending::Connecting => Some("Connecting…".into()),
             Pending::Unreachable => Some(format!("Can't reach {name}. Retrying… Click to try now.").into()),
             Pending::CertChanged => Some(format!("{name}'s certificate changed. Click to review it.").into()),
+            Pending::WaitingForSignIn => {
+                Some(format!("Can't get into {name} yet: waiting for a fresh sign-in. Retrying… Click to try now.").into())
+            }
         }
     }
 }
@@ -557,7 +564,7 @@ fn tile(
                 .cursor_pointer()
                 .on_click(move |_: &ClickEvent, _, cx| actions::servers::open_server(id, cx))
         })
-        .when(matches!(state, Pending::Unreachable | Pending::CertChanged), |this| {
+        .when(matches!(state, Pending::Unreachable | Pending::CertChanged | Pending::WaitingForSignIn), |this| {
             this.children(crate::probes::probe(format!("server-tile-retry:{}", id.get())))
                 .cursor_pointer()
                 .on_click(move |_: &ClickEvent, _, cx| actions::servers::retry_connect(id, cx))

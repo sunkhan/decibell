@@ -44,8 +44,10 @@ fn store() -> &'static Mutex<Store> {
     })
 }
 
-fn pins_path() -> PathBuf {
-    crate::state::boot().user_data_dir.join("cert_pins.json")
+/// None before the core has its boot configuration (unit tests): the pins
+/// then live in memory only.
+fn pins_path() -> Option<PathBuf> {
+    crate::state::boot_opt().map(|b| b.user_data_dir.join("cert_pins.json"))
 }
 
 fn ensure_loaded(store: &mut Store) {
@@ -53,7 +55,8 @@ fn ensure_loaded(store: &mut Store) {
         return;
     }
     store.loaded = true;
-    if let Ok(text) = std::fs::read_to_string(pins_path()) {
+    let Some(path) = pins_path() else { return };
+    if let Ok(text) = std::fs::read_to_string(path) {
         if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&text) {
             store.pins = map;
         }
@@ -62,7 +65,7 @@ fn ensure_loaded(store: &mut Store) {
 
 fn persist(store: &Store) {
     if let Ok(text) = serde_json::to_string_pretty(&store.pins) {
-        let path = pins_path();
+        let Some(path) = pins_path() else { return };
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }

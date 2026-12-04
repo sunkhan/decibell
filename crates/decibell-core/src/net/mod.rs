@@ -14,5 +14,7 @@ pub mod directory;
 pub mod framing;
 pub mod pins;
 pub mod proto;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod tls;
 pub mod token;

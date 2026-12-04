@@ -199,6 +199,82 @@ struct SessionFlags {
     /// auto-rejoin, another device's join, or a reconnect), not by a join
     /// the user asked for: its answer says so (`rejoin`).
     rejoin: AtomicBool,
+    /// The token (as this device holds it) presented on the current
+    /// connection.
+    presented: std::sync::Mutex<Option<String>>,
+    /// A token the community refused for itself (`"auth"`: it didn't
+    /// verify or had expired, its device was signed out, the community
+    /// couldn't record us). The connect loop doesn't present it again: it
+    /// waits for central's next one (a resume, a renewal). Audit 2, V-1.
+    refused: std::sync::Mutex<Option<String>>,
+}
+
+/// The core's own connection reads a community's refusal (its codes:
+/// `src/community/main.cpp`, COMMUNITY_AUTH_REQ). Only `not_member` and
+/// `banned` say the community no longer has us: the client ends, and the UI
+/// drops the membership. `auth` is about this token: the loop waits for
+/// central's next one. Anything else (an older server's answer without a
+/// code included) is tried again on the back-off. Nothing but those two
+/// ends a membership (audit 2, V-1).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Refusal {
+    Gone,
+    Token,
+    Retry,
+}
+
+pub(crate) fn refusal(error_code: &str) -> Refusal {
+    match error_code {
+        "not_member" | "banned" => Refusal::Gone,
+        "auth" => Refusal::Token,
+        _ => Refusal::Retry,
+    }
+}
+
+/// What the connect loop says while it waits for central's next token
+/// (`connect_failed`'s message starts so; the UI reads it).
+pub const WAITING_FOR_TOKEN: &str = "WAITING_FOR_TOKEN: ";
+
+/// Development and test builds (`local-central`) only: while the file
+/// `DECIBELL_TEST_STALE_TOKEN_FILE` names exists, the next reconnect presents
+/// the token it holds with its signature broken, once, and the file goes:
+/// what an expired or revoked token is to the community ("Invalid token.",
+/// `auth`), with the token this device holds still the one refused. The
+/// servers are unchanged. Self-test `accounts-community-stale-token`.
+#[cfg(feature = "local-central")]
+fn stale_token_seam(jwt: &str) -> String {
+    match std::env::var_os("DECIBELL_TEST_STALE_TOKEN_FILE") {
+        Some(path) if std::fs::remove_file(&path).is_ok() => {
+            log::info!("[test seam] presenting a broken copy of the held token once");
+            format!("{jwt}x")
+        }
+        _ => jwt.to_string(),
+    }
+}
+
+#[cfg(not(feature = "local-central"))]
+fn stale_token_seam(jwt: &str) -> String {
+    jwt.to_string()
+}
+
+/// Unit tests only: hold a server's connect loop after it connected and
+/// before it looks for its client (audit 2, V-3's window), until released.
+#[cfg(test)]
+pub(crate) static HOLD_BEFORE_STORE: std::sync::Mutex<Option<(String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+async fn hold_before_store(server_id: &str) {
+    let hold = HOLD_BEFORE_STORE
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|(id, _, _)| id == server_id)
+        .map(|(_, reached, release)| (reached.clone(), release.clone()));
+    if let Some((reached, release)) = hold {
+        reached.notify_one();
+        release.notified().await;
+    }
 }
 
 /// Remember that this account is out of the community at `server_id`'s address (it left, or
@@ -223,6 +299,8 @@ impl CommunityClient {
         state: Arc<Mutex<AppState>>,
     ) -> Result<Self, String> {
         let (connection, read_rx, cert_fingerprint) = Connection::connect_pinned(&host, port).await?;
+        let flags = Arc::new(SessionFlags::default());
+        *flags.presented.lock().unwrap() = Some(jwt.clone());
 
         // Send CommunityAuthRequest
         let auth_data = build_packet(
@@ -237,7 +315,6 @@ impl CommunityClient {
         connection.send(auth_data).await?;
 
         let sid = server_id.clone();
-        let flags = Arc::new(SessionFlags::default());
         let router_task = crate::rt::spawn(Self::route_packets(
             read_rx,
             state.clone(),
@@ -294,6 +371,22 @@ impl CommunityClient {
     /// community leaves it alone.
     pub(crate) fn is_live(&self) -> bool {
         self.connection.as_ref().is_some_and(Connection::is_alive) && self.flags.signed_in.load(Ordering::SeqCst)
+    }
+
+    /// This client is the one `flags` belong to: a connect loop or a router
+    /// of a client set aside (a join replaced it) never touches the client
+    /// now in its place (audit 2, V-3).
+    fn owns(&self, flags: &Arc<SessionFlags>) -> bool {
+        Arc::ptr_eq(&self.flags, flags)
+    }
+
+    /// Stop it for good, its connect loop and router included, and keep it
+    /// to put back (`connect_with_invite` sets a client aside while a join
+    /// connects): the client returned can start its loop again
+    /// ([`CommunityClient::start_connecting`]).
+    pub(crate) fn stopped(mut self) -> Self {
+        self.disconnect();
+        self
     }
 
     /// On its way in: the connect loop is running (waiting out a back-off, or
@@ -450,6 +543,7 @@ impl CommunityClient {
     ) {
         let sid_for_task = server_id.clone();
         let state_for_store = state.clone();
+        let flags_for_store = flags.clone();
         let task = crate::rt::spawn(async move {
             if !first {
                 events::emit_connection_lost("community", Some(sid_for_task.clone()));
@@ -469,9 +563,43 @@ impl CommunityClient {
                     }
                 }
 
+                // Central's next token, should this one not do (registered
+                // before the token is read: a change in between counts).
+                let changed = crate::net::token::changed().notified();
+                tokio::pin!(changed);
+                changed.as_mut().enable();
                 // The newest token we hold: the one this loop started with
                 // may have expired, or carry a name since changed.
                 let jwt = state.lock().await.token.clone().unwrap_or_else(|| jwt.clone());
+                // One this device knows has expired, or the one the
+                // community just refused for itself, would only be refused:
+                // wait for central's next (a resume, a renewal). Audit 2,
+                // V-1: presented after a long sleep, before central's resume,
+                // the refusal used to end the membership.
+                let expired = crate::net::token::expired(&jwt);
+                if expired || flags.refused.lock().unwrap().as_deref() == Some(jwt.as_str()) {
+                    let why = if expired { "this device's sign-in has expired" } else { "the community didn't accept this sign-in" };
+                    log::info!("Community {}: {}; waiting for central's next token", sid_for_task, why);
+                    events::emit_connect_failed(
+                        "community",
+                        Some(sid_for_task.clone()),
+                        format!("{WAITING_FOR_TOKEN}{why}; waiting for a fresh one from the server"),
+                        None,
+                    );
+                    tokio::select! {
+                        _ = &mut changed => {}
+                        // The user asks: a refused token is tried once more
+                        // (whatever failed on the community's side may be
+                        // fixed); an expired one never.
+                        _ = retry.notified() => {
+                            if !expired {
+                                flags.refused.lock().unwrap().take();
+                            }
+                        }
+                    }
+                    delay = std::time::Duration::ZERO;
+                    continue;
+                }
                 match Connection::connect_pinned(&host, port).await {
                     Ok((connection, read_rx, fp)) => {
                         log::info!("Connected to community server {}", sid_for_task);
@@ -483,37 +611,49 @@ impl CommunityClient {
                         let auth_data = build_packet(
                             packet::Type::CommunityAuthReq,
                             packet::Payload::CommunityAuthReq(CommunityAuthRequest {
-                                jwt_token: jwt.clone(),
+                                jwt_token: stale_token_seam(&jwt),
                                 invite_code: String::new(),
                                 presence_hidden: crate::presence::hidden(),
                             }),
                             None,
                         );
+                        *flags.presented.lock().unwrap() = Some(jwt.clone());
+                        flags.rejoin.store(true, Ordering::SeqCst);
                         let _ = connection.send(auth_data).await;
 
-                        flags.rejoin.store(true, Ordering::SeqCst);
-                        let sid = sid_for_task.clone();
+                        #[cfg(test)]
+                        hold_before_store(&sid_for_task).await;
+
+                        // Only into the client this loop belongs to. Set aside
+                        // or gone (a join took its place meanwhile: audit 2,
+                        // V-3), it gets nothing: this connection closes and no
+                        // router of it ever runs (the community's answer waits
+                        // in the channel until a router is spawned, here, under
+                        // the lock, for the owner only).
+                        let mut s = state.lock().await;
+                        let Some(client) = s.communities.get_mut(&sid_for_task).filter(|c| c.owns(&flags)) else {
+                            drop(s);
+                            log::info!("Community {}: its client was replaced meanwhile; this connection goes", sid_for_task);
+                            drop(connection);
+                            return;
+                        };
                         let router = crate::rt::spawn(Self::route_packets(
                             read_rx,
                             state.clone(),
-                            sid,
+                            sid_for_task.clone(),
                             flags.clone(),
                         ));
                         let ping_task = spawn_keepalive(&connection);
-
-                        let mut s = state.lock().await;
-                        if let Some(client) = s.communities.get_mut(&sid_for_task) {
-                            if let Some(old_ping) = client.ping_task.take() {
-                                old_ping.abort();
-                            }
-                            client.connection = Some(connection);
-                            client.router_task = Some(router);
-                            client.reconnect_task = None;
-                            client.ping_task = Some(ping_task);
-                            client.cert_fingerprint = fp;
-                            client.jwt = jwt.clone();
-                            client.auth_jwt = jwt.clone();
+                        if let Some(old_ping) = client.ping_task.take() {
+                            old_ping.abort();
                         }
+                        client.connection = Some(connection);
+                        client.router_task = Some(router);
+                        client.reconnect_task = None;
+                        client.ping_task = Some(ping_task);
+                        client.cert_fingerprint = fp;
+                        client.jwt = jwt.clone();
+                        client.auth_jwt = jwt.clone();
                         drop(s);
 
                         if !first {
@@ -536,11 +676,13 @@ impl CommunityClient {
             }
         });
 
-        // Store the reconnect task handle
+        // Store the reconnect task handle (in its own client only).
+        let owner = flags_for_store;
         crate::rt::spawn(async move {
             let mut s = state_for_store.lock().await;
-            if let Some(client) = s.communities.get_mut(&server_id) {
-                client.reconnect_task = Some(task);
+            match s.communities.get_mut(&server_id).filter(|c| c.owns(&owner)) {
+                Some(client) => client.reconnect_task = Some(task),
+                None => task.abort(),
             }
         });
     }
@@ -570,11 +712,20 @@ impl CommunityClient {
                         .map(channel_info_payload)
                         .collect();
                     if !resp.success {
-                        // The server closes the socket after any rejection
-                        // (auth / not_member / banned / invalid_invite) and
-                        // none of those change by retrying the same JWT
-                        // without an invite — don't reconnect.
-                        flags.terminated.store(true, Ordering::SeqCst);
+                        // The server closes the socket after any rejection.
+                        // A join the user asked for ends on any of them (they
+                        // see why). The core's own connection ends only when
+                        // the community no longer has us; refused for its
+                        // token, it waits for central's next one; anything
+                        // else is tried again (`refusal`).
+                        match (flags.rejoin.load(Ordering::SeqCst), refusal(&resp.error_code)) {
+                            (false, _) | (true, Refusal::Gone) => flags.terminated.store(true, Ordering::SeqCst),
+                            (true, Refusal::Token) => {
+                                let presented = flags.presented.lock().unwrap().clone();
+                                *flags.refused.lock().unwrap() = presented;
+                            }
+                            (true, Refusal::Retry) => {}
+                        }
                     } else {
                         flags.signed_in.store(true, Ordering::SeqCst);
                     }
@@ -1361,8 +1512,14 @@ impl CommunityClient {
             let removed = {
                 let mut s = state.lock().await;
                 s.pending_thumbnail_fetches.clear();
-                s.communities.remove(&server_id)
+                match s.communities.get(&server_id) {
+                    Some(c) if c.owns(&flags) => s.communities.remove(&server_id),
+                    _ => None,
+                }
             };
+            if removed.is_none() {
+                return;
+            }
             events::emit_connection_lost("community", Some(server_id.clone()));
             // Dropping the client aborts its tasks — including this one,
             // which takes effect at the next await; we return right away.
@@ -1378,7 +1535,13 @@ impl CommunityClient {
             // fast (RecvError) instead of riding out the full timeout.
             s.pending_thumbnail_fetches.clear();
             match s.communities.get(&server_id) {
-                Some(c) => (c.host.clone(), c.port, c.jwt.clone(), c.retry.clone()),
+                Some(c) if c.owns(&flags) => (c.host.clone(), c.port, c.jwt.clone(), c.retry.clone()),
+                Some(_) => {
+                    // Another client took this one's place (a join): it is
+                    // that one's to keep.
+                    log::info!("Community {}: a replaced connection ended", server_id);
+                    return;
+                }
                 None => {
                     log::warn!(
                         "Community {} read loop ended but client missing from state",
@@ -1490,5 +1653,188 @@ mod tests {
         // A stale client at this same address is replaced.
         let d = rekey_decision("h:1", "h", 1, 5, addr("h", 1), addr("H", 1));
         assert_eq!(d, Rekey::To("5".into()));
+    }
+}
+
+/// Audit 2, V-1 and V-3: the connect loop against a community stand-in on loopback TLS
+/// (`net::test_support`), each on a private AppState.
+#[cfg(test)]
+mod loop_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::{refusal, CommunityClient, Refusal, HOLD_BEFORE_STORE, WAITING_FOR_TOKEN};
+    use crate::events::{testing, CoreEvent};
+    use crate::net::test_support::{eventually, state_with_token, token, FakeCommunity};
+
+    /// A placeholder client for the core's own connect (the auto-rejoin's), started.
+    async fn rejoin(state: &Arc<tokio::sync::Mutex<crate::state::AppState>>, id: &str, port: u16) {
+        let mut s = state.lock().await;
+        let jwt = s.token.clone().unwrap_or_default();
+        s.communities.insert(id.to_string(), CommunityClient::pending(id.to_string(), "127.0.0.1".into(), port, jwt));
+        s.communities.get(id).unwrap().start_connecting(state.clone());
+    }
+
+    async fn live(state: &Arc<tokio::sync::Mutex<crate::state::AppState>>, id: &str) -> bool {
+        state.lock().await.communities.get(id).is_some_and(CommunityClient::is_live)
+    }
+
+    fn connect_failed(id: &str) -> Vec<String> {
+        testing::take_events(|e| matches!(e, CoreEvent::ConnectFailed(p) if p.server_id.as_deref() == Some(id)))
+            .into_iter()
+            .filter_map(|e| match e {
+                CoreEvent::ConnectFailed(p) => Some(p.message),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn lost(id: &str) -> usize {
+        testing::take_events(|e| matches!(e, CoreEvent::ConnectionLost(p) if p.server_id.as_deref() == Some(id))).len()
+    }
+
+    #[test]
+    fn only_not_member_and_banned_end_a_membership() {
+        assert_eq!(refusal("not_member"), Refusal::Gone);
+        assert_eq!(refusal("banned"), Refusal::Gone);
+        assert_eq!(refusal("auth"), Refusal::Token);
+        for other in ["", "invalid_invite", "something_new"] {
+            assert_eq!(refusal(other), Refusal::Retry, "{other:?}");
+        }
+    }
+
+    /// A token this device knows has expired (its `exp` is past: a laptop woken after a day
+    /// asleep, central's resume not back yet) is never presented: the loop says it waits and
+    /// connects with central's next token, as soon as it comes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reconnect_never_presents_a_token_it_knows_has_expired() {
+        testing::install_recording_sink();
+        let community = FakeCommunity::accepting().await;
+        let state = state_with_token(&token(-60, "expired"));
+        let id = format!("v1-expired-{}", community.port);
+        rejoin(&state, &id, community.port).await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(community.seen().connections, 0, "an expired token was presented");
+        let said = connect_failed(&id);
+        assert!(said.iter().any(|m| m.starts_with(WAITING_FOR_TOKEN)), "{said:?}");
+        let fresh = token(3600, "fresh");
+        state.lock().await.token = Some(fresh.clone());
+        crate::net::token::token_changed();
+        assert!(community.wait(Duration::from_secs(3), |s| s.auths == [fresh.clone()]).await, "{:?}", community.seen());
+        assert!(eventually(Duration::from_secs(3), || live(&state, &id)).await, "not signed in with the fresh token");
+    }
+
+    /// Refused for its token (`auth`), the client stays and its loop doesn't present that token
+    /// again: it waits for central's next, then gets in. Refused as no longer a member, the
+    /// client ends. Refused with any other code (an older server's empty one), it tries again on
+    /// its back-off.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_reconnect_waits_for_a_fresh_token_and_only_gone_ends_it() {
+        testing::install_recording_sink();
+        let (stale, fresh) = (token(3600, "stale"), token(3600, "fresh"));
+        let refuse = stale.clone();
+        let community = FakeCommunity::start(Arc::new(move |t| (t == refuse).then_some("auth"))).await;
+        let state = state_with_token(&stale);
+        let id = format!("v1-auth-{}", community.port);
+        rejoin(&state, &id, community.port).await;
+        assert!(community.wait(Duration::from_secs(3), |s| s.auths.len() == 1 && s.closed == 1).await);
+        // The back-off's first step is 0.5–1.5 s: by 3 s a loop that presented it again would have.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(community.seen().auths, [stale.clone()], "the refused token was presented again");
+        assert!(state.lock().await.communities.contains_key(&id), "the client ended on `auth`");
+        assert!(connect_failed(&id).iter().any(|m| m.starts_with(WAITING_FOR_TOKEN)));
+        state.lock().await.token = Some(fresh.clone());
+        crate::net::token::token_changed();
+        assert!(community.wait(Duration::from_secs(3), |s| s.auths == [stale.clone(), fresh.clone()]).await, "{:?}", community.seen());
+        assert!(eventually(Duration::from_secs(3), || live(&state, &id)).await);
+
+        // Gone: the client ends, nothing is tried again.
+        let gone = FakeCommunity::start(Arc::new(|_| Some("not_member"))).await;
+        let gone_id = format!("v1-gone-{}", gone.port);
+        rejoin(&state, &gone_id, gone.port).await;
+        let state2 = state.clone();
+        let g = gone_id.clone();
+        assert!(
+            eventually(Duration::from_secs(3), move || {
+                let (state, g) = (state2.clone(), g.clone());
+                async move { !state.lock().await.communities.contains_key(&g) }
+            })
+            .await,
+            "not_member didn't end the client"
+        );
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(gone.seen().connections, 1);
+
+        // Any other code: tried again on the back-off, the client kept.
+        let other = FakeCommunity::start(Arc::new(|_| Some(""))).await;
+        let other_id = format!("v1-other-{}", other.port);
+        rejoin(&state, &other_id, other.port).await;
+        assert!(other.wait(Duration::from_secs(5), |s| s.connections >= 2).await, "an unexplained refusal wasn't tried again");
+        assert!(state.lock().await.communities.contains_key(&other_id));
+        for id in [&id, &other_id] {
+            if let Some(mut c) = state.lock().await.communities.remove(id) {
+                c.disconnect();
+            }
+        }
+    }
+
+    /// Audit 2, V-3, ordered: the core's own loop has connected and is held before it looks for
+    /// its client; a join takes the community's place meanwhile; released, the loop finds a
+    /// client not its own and goes, its connection closed and no router of it started: the
+    /// join's session stays, nothing reconnects, nothing says the community was lost. Then the
+    /// backstop alone: a loop whose client was swapped out without being stopped (as the join
+    /// used to do) stores nothing into the one in its place.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_join_that_replaces_a_connecting_client_wins_the_race() {
+        testing::install_recording_sink();
+        let community = FakeCommunity::accepting().await;
+        let state = state_with_token(&token(3600, "t"));
+        let id = format!("v3-{}", community.port);
+        let (reached, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        *HOLD_BEFORE_STORE.lock().unwrap() = Some((id.clone(), reached.clone(), release.clone()));
+        rejoin(&state, &id, community.port).await;
+        tokio::time::timeout(Duration::from_secs(5), reached.notified()).await.expect("the loop never connected");
+        let _ = lost(&id);
+        crate::api::servers::connect_with_invite_in(&state, id.clone(), "127.0.0.1".into(), community.port, None)
+            .await
+            .expect("the join");
+        assert!(eventually(Duration::from_secs(3), || live(&state, &id)).await, "the join's session isn't live");
+        release.notify_one();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let seen = format!("{:?}", community.seen());
+        assert!(live(&state, &id).await, "the join's session went: {seen}");
+        assert_eq!(community.seen().connections, 2, "a reconnect started over the join's session: {seen}");
+        assert_eq!(community.seen().closed, 1, "the held loop's connection is still open: {seen}");
+        assert_eq!(lost(&id), 0, "connection_lost for a healthy community");
+
+        // The backstop: swap the client out without stopping its loop.
+        let backstop = format!("v3b-{}", community.port);
+        let (reached, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        *HOLD_BEFORE_STORE.lock().unwrap() = Some((backstop.clone(), reached.clone(), release.clone()));
+        rejoin(&state, &backstop, community.port).await;
+        tokio::time::timeout(Duration::from_secs(5), reached.notified()).await.expect("the loop never connected");
+        let swapped = {
+            let mut s = state.lock().await;
+            let old = s.communities.remove(&backstop);
+            let jwt = s.token.clone().unwrap();
+            s.communities.insert(backstop.clone(), CommunityClient::pending(backstop.clone(), "127.0.0.1".into(), community.port, jwt));
+            old
+        };
+        release.notify_one();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        {
+            let s = state.lock().await;
+            let now = s.communities.get(&backstop).expect("the client in its place");
+            assert!(now.connection_write_tx().is_none() && !now.is_live(), "the swapped-out loop stored its connection into another client");
+        }
+        assert_eq!(community.seen().closed, 2, "the swapped-out loop's connection stayed open");
+        assert_eq!(lost(&backstop), 0);
+        *HOLD_BEFORE_STORE.lock().unwrap() = None;
+        drop(swapped);
+        for id in [&id, &backstop] {
+            if let Some(mut c) = state.lock().await.communities.remove(id) {
+                c.disconnect();
+            }
+        }
     }
 }

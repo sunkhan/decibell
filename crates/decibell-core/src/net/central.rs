@@ -376,6 +376,9 @@ impl CentralClient {
                         DEVICE_LIMIT_NOTIFIED.store(false, Ordering::Relaxed);
                         let mut s = state.lock().await;
                         s.token = Some(resp.jwt_token.clone());
+                        // A community reconnect waiting for a fresh token (its own
+                        // was refused, or had expired) goes now.
+                        crate::net::token::token_changed();
                         // Typed credentials are saved now that central took
                         // them; a resume never saves (nothing was typed).
                         let was_resume = std::mem::take(&mut s.resume_pending);
@@ -528,7 +531,8 @@ impl CentralClient {
                         // is left alone: an older central lists none, and a
                         // membership that is gone is the community's to end
                         // (it closes the session; the reconnect it answers
-                        // with a refusal reads as a revoked membership).
+                        // with `not_member` / `banned` reads as a revoked
+                        // membership, and nothing else does: audit 2, V-1).
                         let fresh = resp.jwt_token.clone();
                         let state_for_rejoin = state.clone();
                         crate::rt::spawn(async move {

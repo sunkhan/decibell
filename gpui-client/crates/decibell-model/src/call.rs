@@ -30,11 +30,13 @@ use crate::stores::overlays::{CertMismatchNotice, Retry};
 /// returned (so `done` may update the entity that made the call). Detached: it finishes
 /// even if the view that started it is gone. With the core not running (before
 /// `Model::start_core` finished, after shutdown) `done` gets [`UiError::not_running`].
-pub fn call<T: 'static>(
+pub fn call<T: 'static, F: Future<Output = Result<T, CoreError>> + 'static>(
     cx: &mut App,
-    request: impl Future<Output = Result<T, CoreError>> + 'static,
+    request: F,
     done: impl FnOnce(Result<T, UiError>, &mut App) + 'static,
 ) {
+    #[cfg(test)]
+    sent::record(std::any::type_name::<F>());
     if !crate::core::is_running() {
         cx.defer(move |cx| done(Err(UiError::not_running()), cx));
         return;
@@ -82,4 +84,32 @@ pub fn offer_retrust(error: &UiError, retry: Option<Retry>, cx: &mut App) -> boo
         .overlays
         .update(cx, |o, cx| o.set_cert_mismatch(Some(CertMismatchNotice { cert, retry }), cx));
     true
+}
+
+/// Unit tests: a stand-in for the core that records which `api` call each request was (its
+/// future's type names the `api` function), whether or not a core runs. A test asks what was
+/// sent, e.g. that nothing was.
+#[cfg(test)]
+pub(crate) mod sent {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static SENT: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(crate) fn record(request: &'static str) {
+        SENT.with(|s| s.borrow_mut().push(request));
+    }
+
+    /// Forget what was sent so far.
+    pub(crate) fn clear() {
+        SENT.with(|s| s.borrow_mut().clear());
+    }
+
+    /// Requests sent since the last `clear` whose `api` function is `name` (e.g.
+    /// `"leave_server"`).
+    pub(crate) fn count(name: &str) -> usize {
+        let needle = format!("::{name}::");
+        SENT.with(|s| s.borrow().iter().filter(|r| r.contains(&needle)).count())
+    }
 }

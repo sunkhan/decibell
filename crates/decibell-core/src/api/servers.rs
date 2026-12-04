@@ -547,7 +547,18 @@ pub(crate) async fn connect_with_invite(
     port: u16,
     invite_code: Option<String>,
 ) -> Result<(), String> {
-    let state_arc = state::shared();
+    connect_with_invite_in(&state::shared(), server_id, host, port, invite_code).await
+}
+
+/// [`connect_with_invite`] on this state (unit tests use their own).
+pub(crate) async fn connect_with_invite_in(
+    state_arc: &std::sync::Arc<tokio::sync::Mutex<crate::state::AppState>>,
+    server_id: String,
+    host: String,
+    port: u16,
+    invite_code: Option<String>,
+) -> Result<(), String> {
+    let state_arc = state_arc.clone();
 
     let (jwt, previous) = {
         let mut s = state_arc.lock().await;
@@ -556,8 +567,12 @@ pub(crate) async fn connect_with_invite(
             log::info!("[community] {server_id}: already connected and signed in; not connecting again");
             return Ok(());
         }
-        // Set aside, not stopped: if this connect fails, it goes back.
-        (jwt, s.communities.remove(&server_id))
+        // Set aside and stopped, its connect loop and router with it (audit 2,
+        // V-3: left running, a loop that connected meanwhile could start a
+        // reconnect over the session this join makes; the loop also checks it
+        // still owns the client before it stores anything). If this connect
+        // fails, it goes back and its loop starts again.
+        (jwt, s.communities.remove(&server_id).map(CommunityClient::stopped))
     };
 
     let client = match CommunityClient::connect(server_id.clone(), host, port, jwt, invite_code, state_arc.clone()).await {
@@ -565,10 +580,8 @@ pub(crate) async fn connect_with_invite(
         Err(e) => {
             if let Some(previous) = previous {
                 let mut s = state_arc.lock().await;
-                if s.communities.contains_key(&server_id) {
-                    let mut previous = previous;
-                    previous.disconnect();
-                } else {
+                if !s.communities.contains_key(&server_id) {
+                    previous.start_connecting(state_arc.clone());
                     s.communities.insert(server_id, previous);
                 }
             }

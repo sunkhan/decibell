@@ -80,10 +80,28 @@ pub fn membership_added(model: &Model, p: &ServerInfo, cx: &mut App) {
 pub fn community_auth_responded(model: &Model, p: &CommunityAuthRespondedPayload, cx: &mut App) {
     let server = ServerId::from_wire(&p.server_id);
     if !p.success {
-        // An auto-rejoin (or a reconnect) that was refused: the user was kicked or banned
-        // while offline, or left on another device while this one was away. Drop the stale
-        // membership at central and say so once.
+        // The core's own connection (an auto-rejoin, a reconnect) refused. Only `not_member`
+        // and `banned` say the community no longer has us (kicked or banned while away, or
+        // left on another device): drop the stale membership at central and say so once.
+        // Anything else is no reason to: `auth` is this token (expired after a long sleep, a
+        // signed-out device, a community that couldn't record us), and the core tries again
+        // with central's next one; other codes, an older server's empty one included, it
+        // tries again on its back-off. The tile stays and says so (audit 2, V-1: every refused
+        // reconnect used to end the membership).
         if p.rejoin || model.connections.read(cx).is_pending(server) {
+            if !matches!(p.error_code.as_str(), "not_member" | "banned") {
+                let trouble = if p.error_code == "auth" {
+                    ConnectTrouble::refused_sign_in(&p.message)
+                } else {
+                    ConnectTrouble::new(or_fallback(&p.message, "The server refused the connection.").as_ref())
+                };
+                log::info!("[connections] {}: refused ({:?}: {}); the core tries again", server.wire(), p.error_code, p.message);
+                model.connections.update(cx, |c, cx| {
+                    c.add_pending(server, cx);
+                    c.set_trouble(server, trouble, cx);
+                });
+                return;
+            }
             model.connections.update(cx, |c, cx| c.remove_pending(server, cx));
             actions::servers::request_drop_membership(server, cx);
             let name = model.servers.read(cx).get(server).map(|s| s.name.to_string());

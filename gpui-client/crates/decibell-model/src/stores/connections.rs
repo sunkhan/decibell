@@ -28,13 +28,28 @@ pub struct ConnectTrouble {
     /// The server presented a certificate that no longer matches its pin: the core stopped
     /// trying, the re-trust prompt decides (a retry starts it again).
     pub cert: Option<CertMismatch>,
-    /// When the core tries again on its own (none: it waits for the user).
+    /// When the core tries again on its own (none: it waits for the user, or for central).
     pub next_try: Option<std::time::Instant>,
+    /// The community refused this sign-in's token (it had expired, say, after a long sleep),
+    /// or this device knows it has expired: the core tries again with central's next one
+    /// (a resume, a renewal). The membership stays (audit 2, V-1).
+    pub waiting_for_sign_in: bool,
 }
 
 impl ConnectTrouble {
     pub fn new(message: &str) -> ConnectTrouble {
-        ConnectTrouble { message: message.to_string().into(), cert: parse_cert_mismatch(message), next_try: None }
+        ConnectTrouble {
+            message: message.to_string().into(),
+            cert: parse_cert_mismatch(message),
+            next_try: None,
+            waiting_for_sign_in: message.starts_with(decibell_core::net::community::WAITING_FOR_TOKEN),
+        }
+    }
+
+    /// The community refused the core's own connection for its token (`auth`): the core
+    /// waits for central's next one.
+    pub fn refused_sign_in(message: &str) -> ConnectTrouble {
+        ConnectTrouble { waiting_for_sign_in: true, ..ConnectTrouble::new(message) }
     }
 
     /// As `connect_failed` reports it: the next try `retry_in_ms` from now.

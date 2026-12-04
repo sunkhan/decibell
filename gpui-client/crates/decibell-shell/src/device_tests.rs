@@ -50,6 +50,12 @@
 //!   ("Reconnecting..." showing): the sign-in page says the device stays on the account's list, and
 //!   another device sees it there; back online, the next sign-in shows no banner and a DM
 //!   conversation's history loads.
+//! - `accounts-community-stale-token` (audit 2, V-1): the test's own community drops while the
+//!   proxy cuts central off, and its reconnect is refused for its token (the core's test-only seam
+//!   `DECIBELL_TEST_STALE_TOKEN_FILE` presents a broken copy of the token once: the community's
+//!   "Invalid token.", `auth`, what an expired token gets after a long sleep): no toast, the
+//!   membership kept, the tile says it waits for a fresh sign-in; central back, the resume's token
+//!   gets it in by itself; signed out and in again, the membership is still listed.
 //! - `accounts-community-unreachable` (audit 2, A-13): the test's own community, down when the app
 //!   signs in: its tile says it can't reach it and the core keeps trying; back up, a click on the
 //!   tile gets in at once; restarted with a certificate central doesn't vouch for, the next sign-in
@@ -143,6 +149,11 @@ pub fn selftests() -> Vec<SelfTest> {
             run: |cx| Box::pin(logout_offline(cx)),
         },
         SelfTest {
+            name: "accounts-community-stale-token",
+            about: "(audit 2, V-1) a community of the test's own drops while central's link is cut, and its reconnect is refused for its token (a test-only seam presents a broken copy once: what an expired token gets): no toast, nothing dropped, the tile waits for a fresh sign-in; central back, the resume's token gets it in; a new sign-in still lists the membership",
+            run: |cx| Box::pin(community_stale_token(cx)),
+        },
+        SelfTest {
             name: "accounts-community-unreachable",
             about: "(audit 2, A-13) a community of the test's own, down when the account signs in: its tile says it can't reach it and keeps trying; back up, a click on the tile gets in at once; restarted with a certificate central doesn't vouch for, the next sign-in opens \"Certificate changed\": Cancel leaves the tile saying so, its click asks again, Trust gets in",
             run: |cx| Box::pin(community_unreachable(cx)),
@@ -174,6 +185,11 @@ pub fn checks() -> Vec<SelfTest> {
             name: "accounts-resume-communities",
             about: "(in the app) a resume with one community down and a rename meanwhile",
             run: |cx| Box::pin(check_resume_communities(cx)),
+        },
+        SelfTest {
+            name: "accounts-community-stale-token",
+            about: "(in the app) a community reconnect refused for its token while central is cut off",
+            run: |cx| Box::pin(check_community_stale_token(cx)),
         },
         SelfTest {
             name: "accounts-community-unreachable",
@@ -2104,3 +2120,124 @@ async fn check_resume_communities(cx: TestCx) -> Result<()> {
 }
 
 mod bar;
+
+// ── accounts-community-stale-token (audit 2, V-1; 4.3, 1.3) ───────────────────────────────────
+
+async fn community_stale_token(cx: TestCx) -> Result<()> {
+    let stack = skip_unless_ready!(cx);
+    let (a, password) = throwaway("st");
+    let secret = std::fs::read_to_string(dev_dir().join("run/keys/community_secret"))?.trim().to_string();
+    register(&cx, &stack.central, &a, &password).await?;
+    let mut community = match registered_community(&cx, &a, "test: a reconnect refused for its token (accounts-community-stale-token)", &secret).await? {
+        Ok(c) => c,
+        Err(why) => {
+            cx.log(format_args!("SKIP: {why}"));
+            return Ok(());
+        }
+    };
+    cx.log(format_args!("throwaway account {a}, owner of the test's community {} on {}:8082", community.name, community.ip));
+    let result = async {
+        let address = format!("{}:8082", community.ip);
+        let joiner = Headless::start(
+            "joiner",
+            &stack.central,
+            &["login-as", &a, &password, "wait", "logged-in", "connect", &address, "wait", "connected", &community.name, "logout", "wait", "logged-out"],
+        )?;
+        joiner.done(&cx).await?;
+        let proxy = Proxy::start(&stack.central)?;
+        let profile = Profile::new("accounts-community-stale-token")?;
+        let seam = profile.0.join("stale-token");
+        let env = [
+            ("DECIBELL_TEST_ACCOUNT", a.clone()),
+            ("DECIBELL_TEST_PASSWORD", password.clone()),
+            ("DECIBELL_TEST_COMMUNITY", community.name.clone()),
+            ("DECIBELL_TEST_STALE_TOKEN_FILE", seam.display().to_string()),
+        ];
+        let mut app = App1::spawn("accounts-community-stale-token", &proxy.addr, &stack, &profile.0, &env)?;
+        app.wait_mark(&cx, "connected", Duration::from_secs(60)).await?;
+        // The next reconnect presents a broken token, once.
+        std::fs::write(&seam, b"")?;
+        proxy.cut();
+        cx.log("central cut off from the app; the community restarted (its link to the app drops)");
+        app.wait_mark(&cx, "cut-seen", Duration::from_secs(60)).await?;
+        community.stop();
+        community.start(&secret)?;
+        app.wait_mark(&cx, "refused", Duration::from_secs(60)).await?;
+        ensure!(!seam.exists(), "the seam was never used: no reconnect presented a token");
+        proxy.restore();
+        cx.log("central back");
+        app.finish(&cx).await
+    }
+    .await;
+    community.stop();
+    result
+}
+
+async fn check_community_stale_token(cx: TestCx) -> Result<()> {
+    use decibell_model::stores::connections::CentralStatus;
+    local_only()?;
+    let (a, password, name) = (env("DECIBELL_TEST_ACCOUNT")?, env("DECIBELL_TEST_PASSWORD")?, env("DECIBELL_TEST_COMMUNITY")?);
+    let seam = PathBuf::from(env("DECIBELL_TEST_STALE_TOKEN_FILE")?);
+    sign_in(&cx, &a, &password).await?;
+    let n = name.clone();
+    let server_of = move |cx: &App| model(cx).servers.read(cx).servers().iter().find(|s| *s.name == *n).map(|s| s.id);
+    let first = server_of.clone();
+    wait_for(&cx, Duration::from_secs(30), "the community connected", move |cx| {
+        first(cx).is_some_and(|s| model(cx).connections.read(cx).is_connected(s))
+    })
+    .await?;
+    let server = cx.update(move |_, cx| server_of(cx))?.context("gone")?;
+    let connected = move |cx: &App| model(cx).connections.read(cx).is_connected(server);
+    let id = server.get();
+    // Every toast from here on.
+    let shown: std::rc::Rc<std::cell::RefCell<Vec<String>>> = Default::default();
+    let _toasts = cx.update({
+        let shown = shown.clone();
+        move |_, cx| {
+            let toasts = model(cx).toasts.clone();
+            let mut last = toasts.read(cx).toasts().iter().map(|t| t.id).max().unwrap_or(0);
+            cx.observe(&toasts, move |toasts, cx| {
+                for t in toasts.read(cx).toasts().iter().filter(|t| t.id > last) {
+                    shown.borrow_mut().push(format!("{}: {}", t.title, t.body.as_deref().unwrap_or("")));
+                }
+                last = toasts.read(cx).toasts().iter().map(|t| t.id).max().unwrap_or(last).max(last);
+            })
+        }
+    })?;
+    cx.log(format_args!("signed in as {a}: {name} connected"));
+    mark("connected");
+    wait_for(&cx, Duration::from_secs(60), "the \"Reconnecting\" banner", |cx| model(cx).connections.read(cx).central == CentralStatus::Reconnecting).await?;
+    mark("cut-seen");
+    // The community drops and comes back; the reconnect's token is refused (`auth`).
+    let waiting = move |cx: &App| {
+        let c = model(cx).connections.read(cx);
+        !c.is_connected(server) && c.is_pending(server) && c.trouble(server).is_some_and(|t| t.waiting_for_sign_in)
+    };
+    let t = wait_for(&cx, Duration::from_secs(60), "the refusal (the tile waiting for a fresh sign-in)", move |cx| waiting(cx)).await?;
+    ensure!(!seam.exists(), "the refusal came, but the seam wasn't used");
+    let words = format!("Can't get into {name} yet: waiting for a fresh sign-in. Retrying… Click to try now.");
+    let want = words.clone();
+    wait_for(&cx, Duration::from_secs(5), "the tile's words", move |_| probes::text_of(&format!("server-tile-title:{id}")).as_deref() == Some(want.as_str()))
+        .await?;
+    // It waits: no other try is made with the refused token while central is away.
+    cx.sleep(Duration::from_secs(3)).await;
+    let (still, membership) = cx.update(move |_, cx| (waiting(cx), model(cx).servers.read(cx).get(server).is_some()))?;
+    ensure!(still && membership, "while central is away: waiting {still}, the membership's tile entry {membership}");
+    ensure!(shown.borrow().is_empty(), "toasts: {:?}", shown.borrow());
+    cx.log(format_args!(
+        "the community's refusal ({} ms after the cut was seen): no toast, the tile reads {words:?}, nothing tried again",
+        t.as_millis()
+    ));
+    mark("refused");
+    let t = wait_for(&cx, Duration::from_secs(90), "the resume's token to get it in", move |cx| connected(cx)).await?;
+    ensure!(shown.borrow().is_empty(), "toasts: {:?}", shown.borrow());
+    let n = name.clone();
+    wait_for(&cx, Duration::from_secs(5), "the tile's name back", move |_| probes::text_of(&format!("server-tile-title:{id}")).as_deref() == Some(n.as_str())).await?;
+    cx.log(format_args!("central back: in again {} ms after the refusal, with nothing clicked, no toast", t.as_millis()));
+    // Central still lists the membership.
+    log_out(&cx).await?;
+    sign_in(&cx, &a, &password).await?;
+    wait_for(&cx, Duration::from_secs(30), "the membership at the next sign-in", move |cx| connected(cx)).await?;
+    cx.log("signed out and in again: the membership is still listed and connects");
+    log_out(&cx).await
+}

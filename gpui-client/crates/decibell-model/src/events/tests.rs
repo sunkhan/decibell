@@ -1025,6 +1025,66 @@ fn auth_refused_rejoin(server_id: &str) -> CoreEvent {
     CoreEvent::CommunityAuthResponded(p)
 }
 
+/// The core's own connection refused with `code` (and the community's words).
+fn refused_rejoin(server_id: &str, code: &str, message: &str) -> CoreEvent {
+    let CoreEvent::CommunityAuthResponded(mut p) = auth_refused(server_id, message) else { unreachable!() };
+    p.error_code = code.into();
+    p.rejoin = true;
+    CoreEvent::CommunityAuthResponded(p)
+}
+
+/// Audit 2, V-1: a refused reconnect ends the membership only when the community says it no
+/// longer has us (`not_member`, `banned`: `src/community/main.cpp`'s codes). Refused for its
+/// token (`auth`: expired after a sleep, a signed-out device, a database the community can't
+/// open, a membership it couldn't write), or for anything else (an older server's empty code
+/// included), nothing is dropped and nothing toasted: the tile stays and says the core is trying
+/// again. Each code on a model of its own.
+#[gpui::test]
+fn a_refused_reconnect_drops_the_membership_only_when_the_community_says_so(cx: &mut TestAppContext) {
+    for (code, message, gone) in [
+        ("auth", "Invalid token.", false),
+        ("auth", "Failed to record membership.", false),
+        ("auth", "Server misconfigured.", false),
+        ("", "", false),
+        ("invalid_invite", "Invite code is invalid, expired, or has been used up.", false),
+        ("not_member", "Membership required. An invite code is needed to join this server.", true),
+        ("banned", "You are banned from this server.", true),
+    ] {
+        let model = signed_in_perf2(cx);
+        deliver(&model, cx, [auth_ok("1", "1", "Daily Gaming", 1, daily_gaming_channels())]);
+        crate::call::sent::clear();
+        deliver(&model, cx, [CoreEvent::ConnectionLost(connection("community", Some("1"))), refused_rejoin("1", code, message)]);
+        let drops = crate::call::sent::count("request_drop_membership");
+        let revoked = toasts(&model, cx).iter().any(|t| t.1 == "Membership revoked");
+        let (pending, trouble) = cx.read(|cx| {
+            let c = model.connections.read(cx);
+            (c.is_pending(gaming()), c.trouble(gaming()).cloned())
+        });
+        if gone {
+            assert!(revoked && drops == 1 && !pending, "{code:?}: revoked {revoked}, drops {drops}, pending {pending}");
+        } else {
+            assert!(!revoked && drops == 0, "{code:?} ({message}): revoked {revoked}, {drops} drop request(s)");
+            let trouble = trouble.unwrap_or_else(|| panic!("{code:?}: no trouble on the tile"));
+            assert!(pending, "{code:?}: the tile went");
+            assert_eq!(trouble.waiting_for_sign_in, code == "auth", "{code:?}");
+            assert!(cx.read(|cx| model.servers.read(cx).get(gaming()).is_some()), "{code:?}: the membership's tile entry went");
+        }
+    }
+    // The core's loop then waits for central's next token and says so: the same state.
+    let model = signed_in_perf2(cx);
+    deliver(
+        &model,
+        cx,
+        [connect_failed(
+            "community",
+            Some("1"),
+            &format!("{}this device's sign-in has expired; waiting for a fresh one from the server", decibell_core::net::community::WAITING_FOR_TOKEN),
+            None,
+        )],
+    );
+    cx.read(|cx| assert!(model.connections.read(cx).trouble(gaming()).is_some_and(|t| t.waiting_for_sign_in && t.cert.is_none())));
+}
+
 fn connect_failed(kind: &str, server_id: Option<&str>, message: &str, retry_in_ms: Option<f64>) -> CoreEvent {
     CoreEvent::ConnectFailed(ConnectFailedPayload {
         server_type: kind.into(),

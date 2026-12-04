@@ -22,6 +22,40 @@ use crate::state::AppState;
 const REFRESH_EVERY: Duration = Duration::from_secs(6 * 3600);
 const SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Wakes whoever waits for central's next token (a community's reconnect
+/// whose token the community refused, or that this device knows has
+/// expired: audit 2, V-1). Notified each time `AppState.token` takes a new
+/// value from central: a sign-in's answer (the resume included), a renewal.
+static CHANGED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// What waits for the next token registers here (enable the future before
+/// reading the token, so a change in between isn't missed).
+pub(crate) fn changed() -> &'static tokio::sync::Notify {
+    &CHANGED
+}
+
+/// Central handed us a new token.
+pub(crate) fn token_changed() {
+    CHANGED.notify_waiters();
+}
+
+/// The token's expiry (its `exp` claim, unix seconds), read without checking
+/// the signature: only to avoid presenting a token the community will refuse.
+/// None when it isn't a JWT with one.
+pub(crate) fn expiry(jwt: &str) -> Option<i64> {
+    use base64::Engine as _;
+    let payload = jwt.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+    serde_json::from_slice::<serde_json::Value>(&bytes).ok()?.get("exp")?.as_i64()
+}
+
+/// This device knows the token has expired (its `exp` is past): a community
+/// refuses it ("auth"), so it isn't presented; central's next one is waited for.
+pub(crate) fn expired(jwt: &str) -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    expiry(jwt).is_some_and(|exp| exp <= now)
+}
+
 /// A fresh central token: ours from now on, and every community session's.
 pub async fn adopt(state: &Arc<Mutex<AppState>>, jwt: String) {
     if jwt.is_empty() {
@@ -30,6 +64,7 @@ pub async fn adopt(state: &Arc<Mutex<AppState>>, jwt: String) {
     let sends: Vec<(mpsc::Sender<Vec<u8>>, Vec<u8>)> = {
         let mut s = state.lock().await;
         s.token = Some(jwt.clone());
+        token_changed();
         s.communities
             .values_mut()
             .filter_map(|c| {
