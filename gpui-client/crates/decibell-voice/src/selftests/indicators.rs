@@ -256,6 +256,9 @@ fn chirp(found: &(tones::Burst, (f64, f64)), rising: bool) -> bool {
     (15. ..=60.).contains(&b.ms()) && band(*f0) && band(*f1) && if rising { *f1 > f0 + 40. } else { *f1 < f0 - 40. }
 }
 
+/// A setting a case turns on (`true`) and back off.
+type Toggle = fn(bool, &mut App);
+
 async fn check_ptt_cues(cx: TestCx) -> Result<()> {
     let (Some(mic), Some(out)) = (mic_sink(), test_sink()) else {
         cx.log("SKIP: no test sinks (no pactl)");
@@ -322,7 +325,7 @@ async fn check_ptt_cues(cx: TestCx) -> Result<()> {
 
     // None with the switch off, muted, or deafened (push to talk mode again).
     cx.update(|_, cx| actions::hotkeys::set_input_mode(true, Some(400), cx))?;
-    let cases: [(&str, fn(bool, &mut App)); 3] = [
+    let cases: [(&str, Toggle); 3] = [
         ("the switch off", |on, cx| actions::voice::set_ptt_sounds_enabled(!on, cx)),
         ("muted", |on, cx| actions::voice::set_mute(on, cx)),
         ("deafened", |on, cx| actions::voice::set_deafen(on, cx)),

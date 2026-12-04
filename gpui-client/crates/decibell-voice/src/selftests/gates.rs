@@ -269,7 +269,7 @@ async fn sink_level(cx: &TestCx, sink: &str) -> Result<(f32, f32)> {
     ensure!(samples.len() > skip + 4_800, "parec read only {} samples from {sink}.monitor", samples.len());
     let kept = &samples[skip..];
     let peak = kept.iter().fold(0f32, |m, s| m.max(s.abs()));
-    let floor = kept.chunks_exact(4_800).map(|w| w.iter().fold(0f32, |m, s| m.max(s.abs()))).fold(f32::MAX, f32::min);
+    let floor = kept.as_chunks::<4_800>().0.iter().map(|w| w.iter().fold(0f32, |m, s| m.max(s.abs()))).fold(f32::MAX, f32::min);
     Ok((floor, peak))
 }
 
