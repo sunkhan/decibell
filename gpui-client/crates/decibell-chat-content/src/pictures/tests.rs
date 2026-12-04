@@ -153,6 +153,37 @@ fn a_failure_is_retried_when_the_row_comes_back(cx: &mut TestAppContext) {
     assert!(matches!(pictures.read_with(cx, |p, _| p.look(&k)), Look::Ready(_)));
 }
 
+/// Audit 2, B-16: a picture whose header claims more than the caps (here a 60 byte PNG claiming
+/// 40,000 × 40,000, 6.4 GB of RGBA) ends in the failed state the row draws as "can't show this
+/// picture", with nothing decoded; the header check itself is measured allocation by allocation
+/// in `decibell-attachments/tests/picture_bomb.rs`.
+#[gpui::test]
+fn a_picture_over_the_caps_is_the_failed_state(cx: &mut TestAppContext) {
+    let (fake, pictures) = setup(cx);
+    let mut bomb = png(1, 1, [0, 0, 0, 255]).to_vec();
+    // IHDR's width and height (after the 8 byte signature, the chunk's length and type), and its CRC.
+    bomb[16..20].copy_from_slice(&40_000u32.to_be_bytes());
+    bomb[20..24].copy_from_slice(&40_000u32.to_be_bytes());
+    let mut crc = !0u32;
+    for &b in &bomb[12..29] {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    bomb[29..33].copy_from_slice(&(!crc).to_be_bytes());
+    let probe = decibell_attachments::picture_limits::probe(&bomb).unwrap();
+    assert_eq!((probe.width, probe.height), (40_000, 40_000));
+    fake.files.borrow_mut().insert(attachment(9), Bytes::from(bomb));
+    let list = owner(cx);
+    let k = key(9, 300.);
+    pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: k.clone(), visible: true }], cx));
+    cx.run_until_parked();
+    let Look::Failed(error) = pictures.read_with(cx, |p, _| p.look(&k)) else { panic!("decoded") };
+    assert!(error.contains("too large"), "{error}");
+    assert_eq!(pictures.read_with(cx, |p, _| p.bytes()).0, 0, "nothing decoded");
+}
+
 fn gif(frames: usize) -> Bytes {
     use image::codecs::gif::{GifEncoder, Repeat};
     use image::{Delay, Frame};

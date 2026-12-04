@@ -48,7 +48,8 @@ pub fn decode_data_url(url: &str) -> Option<Image> {
         _ => return None,
     };
     let bytes = base64::engine::general_purpose::STANDARD.decode(payload).ok()?;
-    Some(Image::from_bytes(format, bytes))
+    // Over the caps (audit 2, B-16): no picture.
+    decibell_model::network_picture::image(format, bytes).map(std::sync::Arc::unwrap_or_clone)
 }
 
 #[derive(Clone, PartialEq)]

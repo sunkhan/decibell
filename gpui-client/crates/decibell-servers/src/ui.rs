@@ -46,7 +46,8 @@ pub fn decode_data_url(url: &str) -> Option<Arc<Image>> {
         _ => return None,
     };
     let bytes = base64::engine::general_purpose::STANDARD.decode(payload).ok()?;
-    Some(Arc::new(Image::from_bytes(format, bytes)))
+    // Over the caps (audit 2, B-16): no picture, the gradient and initials show.
+    decibell_model::network_picture::image(format, bytes)
 }
 
 /// JavaScript's `parseInt(s, 10)`: leading white space, an optional sign, then as many decimal

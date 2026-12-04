@@ -172,9 +172,11 @@ pub fn render_image(rgba: &RgbaImage) -> RenderImage {
     RenderImage::new(vec![Frame::new(bordered_bgra(rgba))])
 }
 
-/// Decodes `bytes` (any still format, EXIF orientation applied) for `spec`.
+/// Decodes `bytes` (any still format, EXIF orientation applied) for `spec`. The bytes came from
+/// the network: a picture over the caps is refused from its header, before any pixel buffer
+/// exists (`decibell_attachments::picture_limits`, audit 2 B-16).
 pub fn decode_still(bytes: &[u8], spec: Spec) -> Result<Still, String> {
-    let img = decibell_attachments::thumbs::decode_image_bytes(bytes).map_err(|e| e.to_string())?;
+    let img = decibell_attachments::picture_limits::decode_network_image(bytes).map_err(|e| e.to_string())?;
     Ok(still_from(img, spec))
 }
 

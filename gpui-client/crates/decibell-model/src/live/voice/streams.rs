@@ -270,8 +270,9 @@ impl Thumbnails {
     }
 
     pub fn set(&mut self, uid: Uid, jpeg: Vec<u8>, cx: &mut Context<Self>) {
+        // Another member's picture: over the caps (audit 2, B-16), the placeholder stays.
+        let Some(image) = crate::network_picture::image(gpui::ImageFormat::Jpeg, jpeg) else { return };
         self.next_version += 1;
-        let image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Jpeg, jpeg));
         if let Some(old) = self.by_uid.insert(uid, Thumbnail { image, version: self.next_version }) {
             drop_thumbnail_image(old.image, cx);
         }

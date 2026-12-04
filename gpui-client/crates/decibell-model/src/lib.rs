@@ -27,6 +27,7 @@ pub mod ids;
 pub mod invite_link;
 pub mod live;
 pub mod local_key;
+pub mod network_picture;
 pub mod pump;
 pub mod regional;
 pub mod save_echo;

@@ -686,7 +686,8 @@ impl Picker {
                     gif.fetching = gif.fetching.saturating_sub(1);
                     if let Some(tile) = gif.images.get_mut(&url) {
                         *tile = match bytes {
-                            Some(bytes) => Tile::Ready(Arc::new(Image::from_bytes(sniff_format(&bytes), bytes))),
+                            // Over the caps (audit 2, B-16): a failed tile.
+                            Some(bytes) => decibell_model::network_picture::image(sniff_format(&bytes), bytes).map_or(Tile::Failed, Tile::Ready),
                             None => Tile::Failed,
                         };
                     }

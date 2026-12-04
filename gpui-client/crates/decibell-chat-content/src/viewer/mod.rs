@@ -1791,7 +1791,9 @@ impl ImageViewer {
                 Some((_, img)) => Ok(img),
                 None => match bytes.expect("fetched when not kept").await {
                     Ok(bytes) => cx
-                        .background_spawn(async move { decibell_attachments::thumbs::decode_image_bytes(&bytes).map(Arc::new).map_err(|e| e.to_string()) })
+                        .background_spawn(async move {
+                            decibell_attachments::picture_limits::decode_network_image(&bytes).map(Arc::new).map_err(|e| e.to_string())
+                        })
                         .await
                         .map_err(SharedString::from),
                     Err(e) => Err(e),

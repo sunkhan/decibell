@@ -212,8 +212,8 @@ impl ProfilePopup {
                 let (tx, rx) = futures::channel::oneshot::channel();
                 cx.update(|cx| actions::voice::fetch_stream_thumbnail(server, uid, cx, move |jpeg, _| drop(tx.send(jpeg))));
                 // Empty: the placeholder stays; the next tick tries again.
-                if let Ok(Some(jpeg)) = rx.await {
-                    let image = Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Jpeg, jpeg));
+                // Over the caps (audit 2, B-16): as an empty answer.
+                if let Ok(Some(image)) = rx.await.map(|jpeg| jpeg.and_then(|jpeg| decibell_model::network_picture::image(gpui::ImageFormat::Jpeg, jpeg))) {
                     if this.update(cx, |this, cx| {
                         if let Some(old) = this.thumbnail.replace(image) {
                             decibell_common::evict_cached_image(&old, cx);

@@ -43,6 +43,7 @@ pub mod media_probe;
 pub mod names;
 mod pacer;
 pub mod thumbhash;
+pub mod picture_limits;
 pub mod thumbs;
 pub mod upload;
 

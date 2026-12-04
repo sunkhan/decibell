@@ -73,7 +73,7 @@ pub fn as_clipboard_image(bytes: &[u8]) -> Result<Image, String> {
         return Ok(Image::from_bytes(ImageFormat::Png, bytes.to_vec()));
     }
     // JPEG, WebP, BMP, a GIF's first frame: the pixels, as the viewer shows them.
-    let img = decibell_attachments::thumbs::decode_image_bytes(bytes).map_err(|_| "Not an image".to_string())?;
+    let img = decibell_attachments::picture_limits::decode_network_image(bytes).map_err(|_| "Not an image".to_string())?;
     let mut out = Vec::new();
     img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).map_err(|e| e.to_string())?;
     Ok(Image::from_bytes(ImageFormat::Png, out))

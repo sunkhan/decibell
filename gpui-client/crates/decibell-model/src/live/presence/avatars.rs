@@ -226,11 +226,15 @@ impl Avatars {
                 if cur.version != asked {
                     return;
                 }
-                let has = !version.is_empty() && !data.is_empty();
+                // A picture over the caps (audit 2, B-16) is a missing one: the letter shows.
+                let image = (!version.is_empty() && !data.is_empty())
+                    .then(|| crate::network_picture::image(gpui::ImageFormat::Jpeg, data))
+                    .flatten();
+                let has = image.is_some();
                 self.next_seq += 1;
                 let entry = AvatarEntry {
                     version: version.into(),
-                    image: has.then(|| Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Jpeg, data))),
+                    image,
                     status: if has { AvatarStatus::Loaded } else { AvatarStatus::Missing },
                     loaded_seq: self.next_seq,
                 };
