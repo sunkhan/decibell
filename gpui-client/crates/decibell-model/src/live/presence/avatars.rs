@@ -21,8 +21,9 @@
 //! GPUI decodes it into its image cache. Evicting drops our handle, not GPUI's decoded
 //! copy: a view that shows many pictures must draw them through a bounded `ImageCache`
 //! (the UI layer's job, see docs/model.md M3). The renderer awaited `img.decode()` before
-//! flipping to loaded to avoid a blank frame; GPUI's `img()` shows its fallback for the
-//! frame it decodes in, which the avatar view covers with the letter.
+//! flipping to loaded to avoid a blank frame; GPUI's `img()` draws nothing while it decodes,
+//! so the avatar view (`decibell_common::UserAvatar`) draws the letter until the shared image
+//! cache has the picture decoded (its first show, and after the cache dropped it).
 //!
 //! **Rhythm**: per batch of announced versions and per finished fetch. A view showing one
 //! person subscribes and filters by uid ([`AvatarsChanged`]); a list observes.
@@ -251,6 +252,21 @@ impl Avatars {
                 }
             }
         }
+    }
+
+    /// `uid`'s picture as a finished fetch leaves it (a JPEG at `version`): for fixtures and
+    /// self-tests, which run without a core to fetch from.
+    #[cfg(feature = "fixtures")]
+    pub fn set_loaded_for_fixture(&mut self, uid: Uid, version: SharedString, jpeg: Vec<u8>, cx: &mut Context<Self>) {
+        self.next_seq += 1;
+        let entry = AvatarEntry {
+            version,
+            image: Some(Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Jpeg, jpeg))),
+            status: AvatarStatus::Loaded,
+            loaded_seq: self.next_seq,
+        };
+        self.entries.insert(uid, entry);
+        self.changed(vec![uid], cx);
     }
 
     /// Past [`MAX_LOADED`], drop the bytes of the least recently loaded pictures of users

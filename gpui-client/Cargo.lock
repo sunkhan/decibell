@@ -1735,6 +1735,7 @@ dependencies = [
  "anyhow",
  "decibell-chat",
  "decibell-chat-content",
+ "decibell-common",
  "decibell-composer",
  "decibell-core",
  "decibell-harness",
@@ -1852,10 +1853,13 @@ dependencies = [
 name = "decibell-common"
 version = "0.1.0"
 dependencies = [
+ "decibell-harness",
  "decibell-model",
  "decibell-theme",
  "decibell-ui",
  "gpui",
+ "gpui_platform",
+ "gpui_wgpu",
 ]
 
 [[package]]

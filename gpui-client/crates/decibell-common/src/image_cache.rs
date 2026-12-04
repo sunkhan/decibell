@@ -5,13 +5,31 @@
 //! server pictures (`ServerBar`, `BrowseView`, `OverviewTab`), or stream posters (`StreamTile`,
 //! `ProfilePopup`) route their images through [`shared_image_cache`] so evicted or replaced entries
 //! release both their CPU `RenderImage` and their GPU sprite atlas tiles via `cx.drop_image`.
+//!
+//! **What is on screen is never freed** (audit 2: D-25, A-6, B-10). One entry serves every element
+//! that draws the same picture (entries are keyed by content), and GPUI replays a cached view's last
+//! paint without rendering it, so without calling [`BoundedImageCache::load`]: the sprite it
+//! replays points at the atlas tile its picture had then. So an entry counts its *users*, not its
+//! loads: each element that loads it keeps a [`Use`] in its own element state (keyed by the
+//! element's path and the picture), which GPUI carries from frame to frame exactly while that
+//! element is drawn, rendered or replayed, and drops at the end of the first frame drawn without
+//! it (`Window::draw`: `Frame::finish` keeps the states the frame accessed, replays included, and
+//! the rest go with the previous frame). An entry with a user is never evicted and its tile never
+//! dropped: when what is on screen needs more than the budget, the cache is over it for as long as
+//! that lasts, and trims back once those pictures leave (a `Use` that lets go of the last user of
+//! an entry schedules the trim, so it happens at rest too, without a frame). Recency orders only
+//! what nothing draws. A view that lets go of a picture ([`BoundedImageCache::remove_image`])
+//! gives up only its own claim: the entry goes as soon as nothing draws it, never under a pane
+//! that still does.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    App, AppContext as _, Entity, Global, Image, ImageCache, ImageCacheError, ImageCacheItem, RenderImage, Resource,
-    Window, hash,
+    App, AppContext as _, AsyncApp, ElementId, Entity, Global, Image, ImageCache, ImageCacheError, ImageCacheItem,
+    RenderImage, Resource, SharedString, WeakEntity, Window, hash,
 };
 
 /// Default maximum number of decoded images kept resident in the shared cache.
@@ -28,11 +46,78 @@ enum CacheKey {
     Image(u64),
 }
 
+impl CacheKey {
+    /// Where an element keeps its [`Use`] of this entry: an id pushed on the element's own path.
+    fn use_id(self) -> ElementId {
+        match self {
+            CacheKey::Resource(hash) => ElementId::NamedInteger(SharedString::new_static("image-cache-use-resource"), hash),
+            CacheKey::Image(id) => ElementId::NamedInteger(SharedString::new_static("image-cache-use"), id),
+        }
+    }
+}
+
+/// Who uses an entry: the drawn elements holding a [`Use`] of it, and whether a view let go of
+/// it while something still drew it ([`BoundedImageCache::remove_image`]).
+#[derive(Default)]
+struct Users {
+    count: Cell<u32>,
+    released: Cell<bool>,
+}
+
 struct CacheEntry {
     item: ImageCacheItem,
     used: u64,
     bytes: usize,
     accounted: bool,
+    users: Rc<Users>,
+}
+
+/// What the cache shares with the [`Use`]s it hands out: whether it is over its bounds, and how
+/// to schedule a trim from a `Use`'s drop (which has no `App`: it runs while the window draws).
+struct Trim {
+    over: Cell<bool>,
+    scheduled: Cell<bool>,
+    app: AsyncApp,
+    cache: WeakEntity<BoundedImageCache>,
+}
+
+impl Trim {
+    fn schedule(&self) {
+        if self.scheduled.replace(true) {
+            return;
+        }
+        let cache = self.cache.clone();
+        self.app
+            .spawn(async move |cx| {
+                let _ = cache.update(cx, |cache, cx| cache.trim(cx));
+            })
+            .detach();
+    }
+}
+
+/// One drawn element's claim on an entry, kept in that element's state while it is drawn.
+struct Use {
+    users: Rc<Users>,
+    trim: Rc<Trim>,
+}
+
+impl Use {
+    fn new(users: Rc<Users>, trim: Rc<Trim>) -> Self {
+        users.count.set(users.count.get() + 1);
+        Self { users, trim }
+    }
+}
+
+impl Drop for Use {
+    fn drop(&mut self) {
+        let left = self.users.count.get().saturating_sub(1);
+        self.users.count.set(left);
+        // The last user went: the entry can go if a view let go of it or the cache is over its
+        // bounds. Nothing else is scheduled (no work while pictures merely come and go).
+        if left == 0 && (self.users.released.get() || self.trim.over.get()) {
+            self.trim.schedule();
+        }
+    }
 }
 
 fn render_image_bytes(img: &RenderImage) -> usize {
@@ -47,7 +132,7 @@ fn render_image_bytes(img: &RenderImage) -> usize {
 }
 
 /// An LRU- and byte-bounded [`gpui::ImageCache`] that drops evicted textures from both CPU memory
-/// and the GPU sprite atlas across all windows.
+/// and the GPU sprite atlas across all windows, and never what a drawn element uses (module doc).
 pub struct BoundedImageCache {
     capacity: usize,
     byte_budget: usize,
@@ -56,6 +141,10 @@ pub struct BoundedImageCache {
     entries: HashMap<CacheKey, CacheEntry>,
     order: BTreeMap<u64, CacheKey>,
     pending: Vec<CacheKey>,
+    /// Entries a view let go of while something still drew them.
+    released: usize,
+    decodes: u64,
+    trim: Rc<Trim>,
 }
 
 impl BoundedImageCache {
@@ -68,7 +157,8 @@ impl BoundedImageCache {
     /// Creates a bounded image cache with explicit entry-count and decoded-byte budgets.
     pub fn with_byte_budget(capacity: usize, byte_budget: usize, cx: &mut App) -> Entity<Self> {
         let capacity = capacity.max(1);
-        let entity = cx.new(|_| Self {
+        let app = cx.to_async();
+        let entity = cx.new(|cx| Self {
             capacity,
             byte_budget,
             total_bytes: 0,
@@ -76,6 +166,9 @@ impl BoundedImageCache {
             entries: HashMap::new(),
             order: BTreeMap::new(),
             pending: Vec::new(),
+            released: 0,
+            decodes: 0,
+            trim: Rc::new(Trim { over: Cell::new(false), scheduled: Cell::new(false), app, cache: cx.weak_entity() }),
         });
         cx.observe_release(&entity, |cache, cx| {
             cache.order.clear();
@@ -111,6 +204,8 @@ impl BoundedImageCache {
         self.load_entry(key, |cx| ImageCacheItem::from_image(image, cx), window, cx)
     }
 
+    /// Loads `key` for the element being drawn (this frame's request_layout, prepaint or paint)
+    /// and records that element as a user of it before anything is evicted.
     fn load_entry(
         &mut self,
         key: CacheKey,
@@ -124,6 +219,11 @@ impl BoundedImageCache {
             self.order.remove(&entry.used);
             entry.used = tick;
             self.order.insert(tick, key);
+            // Drawn again after a view let go of it: someone still wants it.
+            if entry.users.released.replace(false) {
+                self.released -= 1;
+            }
+            let users = entry.users.clone();
             let result = entry.item.use_image(window);
             let newly_decoded = !entry.accounted && result.is_some();
             if newly_decoded {
@@ -134,6 +234,7 @@ impl BoundedImageCache {
                 }
                 entry.accounted = true;
             }
+            self.hold(key, &users, window);
             if !self.pending.is_empty() || newly_decoded {
                 self.sync_pending_bytes();
                 self.evict(cx);
@@ -142,6 +243,7 @@ impl BoundedImageCache {
         }
 
         let item = make_item(cx);
+        self.decodes += 1;
         let result = item.use_image(window);
         let (bytes, accounted) = match &result {
             Some(Ok(render)) => {
@@ -155,11 +257,28 @@ impl BoundedImageCache {
                 (0, false)
             }
         };
-        self.entries.insert(key, CacheEntry { item, used: tick, bytes, accounted });
+        let users = Rc::new(Users::default());
+        self.entries.insert(key, CacheEntry { item, used: tick, bytes, accounted, users: users.clone() });
         self.order.insert(tick, key);
+        self.hold(key, &users, window);
         self.sync_pending_bytes();
         self.evict(cx);
         result
+    }
+
+    /// Keeps the drawn element's [`Use`] of `key` in its element state (made the first time; one
+    /// of an entry that was replaced since is swapped for one of the current entry).
+    fn hold(&self, key: CacheKey, users: &Rc<Users>, window: &mut Window) {
+        let trim = &self.trim;
+        window.with_global_id(key.use_id(), |id, window| {
+            window.with_element_state::<Use, _>(id, |held, _| {
+                let held = match held {
+                    Some(held) if Rc::ptr_eq(&held.users, users) => held,
+                    _ => Use::new(users.clone(), trim.clone()),
+                };
+                ((), held)
+            })
+        });
     }
 
     /// Accounts for decoded BGRA8 bytes of any background loads that completed since insertion.
@@ -193,24 +312,63 @@ impl BoundedImageCache {
         });
     }
 
+    fn over(&self) -> bool {
+        self.entries.len() > self.capacity || self.total_bytes > self.byte_budget
+    }
+
+    /// Drops what nothing draws: entries a view let go of, then the least recently loaded until
+    /// the cache is within its bounds. An entry an element uses (this frame or the last one drawn)
+    /// stays, whatever the bounds say.
     fn evict(&mut self, cx: &mut App) {
         let mut dropped = Vec::new();
-        while self.entries.len() > self.capacity
-            || (self.total_bytes > self.byte_budget && self.entries.len() > 1)
-        {
-            let Some((_, oldest_key)) = self.order.pop_first() else {
-                break;
-            };
-            if let Some(entry) = self.entries.remove(&oldest_key) {
-                self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
-                if let Some(Ok(image)) = entry.item.get() {
-                    dropped.push(image);
+        if self.over() || self.released > 0 {
+            let oldest_first: Vec<(u64, CacheKey)> = self.order.iter().map(|(tick, key)| (*tick, *key)).collect();
+            for (tick, key) in oldest_first {
+                let over = self.over();
+                if !over && self.released == 0 {
+                    break;
+                }
+                let Some(entry) = self.entries.get(&key) else {
+                    continue;
+                };
+                if entry.users.count.get() > 0 || !(over || entry.users.released.get()) {
+                    continue;
+                }
+                self.order.remove(&tick);
+                if let Some(entry) = self.entries.remove(&key) {
+                    self.forget(key, entry, &mut dropped);
                 }
             }
         }
+        self.trim.over.set(self.over());
+        self.drop_later(dropped, cx);
+    }
+
+    /// The scheduled trim (a [`Use`] let go of the last user of an entry).
+    fn trim(&mut self, cx: &mut App) {
+        self.trim.scheduled.set(false);
+        self.sync_pending_bytes();
+        self.evict(cx);
+    }
+
+    /// Takes a removed entry off the books; its decoded picture goes into `dropped`.
+    fn forget(&mut self, key: CacheKey, entry: CacheEntry, dropped: &mut Vec<Arc<RenderImage>>) {
+        self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+        if !entry.accounted {
+            self.pending.retain(|k| *k != key);
+        }
+        if entry.users.released.get() {
+            self.released -= 1;
+        }
+        if let Some(Ok(image)) = entry.item.get() {
+            dropped.push(image);
+        }
+    }
+
+    fn drop_later(&self, dropped: Vec<Arc<RenderImage>>, cx: &mut App) {
         if !dropped.is_empty() {
-            // Defer so an image painted earlier in the current frame is dropped from the atlas
-            // after the frame finishes (and across all windows).
+            // After the frame being drawn (if any), across all windows. Nothing dropped is used by
+            // an element of that frame or of the last frame drawn.
             cx.defer(move |cx| {
                 for image in dropped {
                     cx.drop_image(image, None);
@@ -219,20 +377,22 @@ impl BoundedImageCache {
         }
     }
 
-    /// Immediately removes `image` from this cache, schedules its GPU sprite atlas tile for drop
-    /// across all windows, and clears it from GPUI's asset cache if anything ever loaded it directly.
+    /// `image`'s holder lets go of it: dropped at once (CPU copy and atlas tile, across all
+    /// windows) if nothing draws it, else as soon as nothing does. Also clears it from GPUI's
+    /// asset cache if anything ever loaded it directly.
     pub fn remove_image(&mut self, image: &Arc<Image>, cx: &mut App) {
         let key = CacheKey::Image(image.id());
-        if let Some(entry) = self.entries.remove(&key) {
-            self.order.remove(&entry.used);
-            self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
-            if !entry.accounted {
-                self.pending.retain(|k| *k != key);
-            }
-            if let Some(Ok(render)) = entry.item.get() {
-                cx.defer(move |cx| {
-                    cx.drop_image(render, None);
-                });
+        if let Some(entry) = self.entries.get(&key) {
+            if entry.users.count.get() > 0 {
+                // Another pane (or this view's own last frame) still draws it.
+                if !entry.users.released.replace(true) {
+                    self.released += 1;
+                }
+            } else if let Some(entry) = self.entries.remove(&key) {
+                self.order.remove(&entry.used);
+                let mut dropped = Vec::new();
+                self.forget(key, entry, &mut dropped);
+                self.drop_later(dropped, cx);
             }
         }
         image.clone().remove_asset(cx);
@@ -242,6 +402,7 @@ impl BoundedImageCache {
         self.order.clear();
         self.pending.clear();
         self.total_bytes = 0;
+        self.released = 0;
         for (_, entry) in self.entries.drain() {
             if let Some(Ok(image)) = entry.item.get() {
                 cx.drop_image(image, Some(window));
@@ -271,6 +432,22 @@ impl BoundedImageCache {
 
     pub fn contains_image(&self, image: &Arc<Image>) -> bool {
         self.entries.contains_key(&CacheKey::Image(image.id()))
+    }
+
+    /// The decoded picture of `image`, if it is cached and its decode has finished.
+    pub fn decoded(&self, image: &Arc<Image>) -> Option<Arc<RenderImage>> {
+        self.entries.get(&CacheKey::Image(image.id())).and_then(|entry| entry.item.get()).and_then(Result::ok)
+    }
+
+    /// How many decodes this cache has started (one per entry it created): a count that moves
+    /// while nothing changes on screen is a decode loop.
+    pub fn decodes_started(&self) -> u64 {
+        self.decodes
+    }
+
+    /// How many entries a drawn element uses (the last frame drawn, or the one being drawn).
+    pub fn in_use(&self) -> usize {
+        self.entries.values().filter(|entry| entry.users.count.get() > 0).count()
     }
 }
 
@@ -310,8 +487,9 @@ pub fn shared_image_cache(cx: &mut App) -> Entity<BoundedImageCache> {
     cache
 }
 
-/// Evicts `image` from [`shared_image_cache`] (if initialized), dropping its GPU atlas tile across
-/// all windows, and removes it from GPUI's global asset table as belt-and-suspenders.
+/// Lets go of `image` in [`shared_image_cache`] (if initialized): dropped with its GPU atlas tile
+/// across all windows once nothing draws it ([`BoundedImageCache::remove_image`]), and removed
+/// from GPUI's global asset table as belt-and-suspenders.
 pub fn evict_cached_image(image: &Arc<Image>, cx: &mut App) {
     if let Some(cache) = cx.try_global::<SharedImageCache>().map(|g| g.0.clone()) {
         cache.update(cx, |cache, cx| cache.remove_image(image, cx));
@@ -421,16 +599,82 @@ mod tests {
         direct_load: Option<Arc<Image>>,
         last_loaded: Option<Arc<RenderImage>>,
         unbounded_asset: Option<Arc<Image>>,
+        renders: usize,
     }
 
     impl GalleryView {
         fn new(cache: Entity<BoundedImageCache>, images: Vec<Arc<Image>>) -> Self {
-            Self { cache, images, direct_load: None, last_loaded: None, unbounded_asset: None }
+            Self { cache, images, direct_load: None, last_loaded: None, unbounded_asset: None, renders: 0 }
         }
+    }
+
+    /// A pane that draws one picture, shown through `cached`: GPUI replays its last paint while
+    /// it is clean, without rendering it (so without calling the cache's `load`).
+    struct PaneView {
+        cache: Entity<BoundedImageCache>,
+        image: Option<Arc<Image>>,
+        renders: usize,
+    }
+
+    impl Render for PaneView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
+            let cache = self.cache.clone();
+            div()
+                .size(px(40.))
+                .children(self.image.clone().map(|image| img(ImageSource::Image(image)).image_cache(&cache).size(px(32.))))
+        }
+    }
+
+    /// The pane (cached) beside a gallery (rendered whenever it is notified).
+    struct TwoPanes {
+        pane: Entity<PaneView>,
+        gallery: Entity<GalleryView>,
+    }
+
+    impl Render for TwoPanes {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .child(div().size(px(40.)).child(self.pane.clone().cached(gpui::StyleRefinement::default().size_full())))
+                .child(self.gallery.clone())
+        }
+    }
+
+    fn two_panes(
+        cx: &mut TestAppContext,
+        cache: &Entity<BoundedImageCache>,
+        pane_image: Arc<Image>,
+    ) -> (gpui::WindowHandle<TwoPanes>, Entity<PaneView>, Entity<GalleryView>) {
+        let (pane, gallery) = cx.update(|cx| {
+            (
+                cx.new(|_| PaneView { cache: cache.clone(), image: Some(pane_image), renders: 0 }),
+                cx.new(|_| GalleryView::new(cache.clone(), Vec::new())),
+            )
+        });
+        let (p, g) = (pane.clone(), gallery.clone());
+        let window = cx.add_window(move |_, _| TwoPanes { pane: p, gallery: g });
+        cx.run_until_parked();
+        (window, pane, gallery)
+    }
+
+    fn in_atlas<V: 'static>(cx: &mut TestAppContext, window: gpui::WindowHandle<V>, image: &RenderImage) -> bool {
+        window.update(cx, |_, window, _| window.has_image_atlas_entry(image)).unwrap()
+    }
+
+    /// Steps the executor until it parks, at most `ticks` steps: whether it parked.
+    fn settle(cx: &mut TestAppContext, ticks: usize) -> bool {
+        for _ in 0..ticks {
+            if !cx.executor().tick() {
+                return true;
+            }
+        }
+        false
     }
 
     impl Render for GalleryView {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.renders += 1;
             if let Some(image) = self.direct_load.clone() {
                 self.last_loaded = self
                     .cache
@@ -606,13 +850,18 @@ mod tests {
             })
             .unwrap();
 
-        // Replacing uid 7's poster in `Thumbnails::set` must immediately evict `poster1` from `shared_image_cache`.
+        // Replacing uid 7's poster in `Thumbnails::set` lets go of `poster1` in `shared_image_cache`.
+        // The view's last frame still draws it (the view hasn't rendered since), so it stays until
+        // the view draws without it, and goes then, without waiting for the budget.
         thumbs.update(cx, |t, cx| t.set(7, poster2_bytes, cx));
         let poster2 = thumbs.read_with(cx, |t, _| t.get(7).expect("poster2").image.clone());
         cx.run_until_parked();
+        cx.read(|app| assert!(cache.read(app).contains_image(&poster1), "still drawn: kept"));
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
         cx.read(|app| {
             let c = cache.read(app);
-            assert!(!c.contains_image(&poster1), "replaced poster must be evicted immediately");
+            assert!(!c.contains_image(&poster1), "replaced poster must go once nothing draws it");
             assert_eq!(c.total_bytes(), 16 * 16 * 4);
         });
 
@@ -631,10 +880,12 @@ mod tests {
         });
 
         window
-            .update(cx, |view, _, _| {
+            .update(cx, |view, _, cx| {
                 view.images.clear();
+                cx.notify();
             })
             .unwrap();
+        cx.run_until_parked();
         thumbs.update(cx, |t, cx| t.clear(cx));
         cx.update(|cx| {
             evict_cached_image(&cached_png, cx);
@@ -648,5 +899,104 @@ mod tests {
             assert_eq!(c.total_bytes(), 0);
             assert!(!direct.is_asset_cached(app), "evict_cached_image must also clear App::loading_assets");
         });
+    }
+
+    /// D-25 / B-10 / A-6 (c): one view draws more than the budget. Each finished decode used to
+    /// evict a picture drawn earlier in the same frame, whose next render decoded it again: the
+    /// view never came to rest.
+    #[gpui::test]
+    fn a_view_that_draws_more_than_the_budget_comes_to_rest(cx: &mut TestAppContext) {
+        // Four 16x16 pictures (1 KiB each decoded) in one view, against a 2.5 KiB budget.
+        let images: Vec<_> = (0..4).map(|i| test_png(16, 16, 60 + i)).collect();
+        let cache = cx.update(|cx| BoundedImageCache::with_byte_budget(400, 2500, cx));
+        let (cache_for_view, images_for_view) = (cache.clone(), images.clone());
+        let window = cx.add_window(move |_, _| GalleryView::new(cache_for_view, images_for_view));
+        let parked = settle(cx, 20_000);
+        let (renders, decodes) = (
+            window.read_with(cx, |view, _| view.renders).unwrap(),
+            cache.read_with(cx, |cache, _| cache.decodes_started()),
+        );
+        assert!(parked, "the view never came to rest: {renders} renders and {decodes} decodes so far");
+        assert_eq!(decodes, 4, "every picture decoded once");
+        // A frame drawn at rest (a refresh) draws them all again without a decode.
+        window.update(cx, |_, window, _| window.refresh()).unwrap();
+        assert!(settle(cx, 20_000), "a refresh at rest started a loop");
+        let rendered = cache.read_with(cx, |cache, _| images.iter().map(|i| cache.decoded(i)).collect::<Vec<_>>());
+        for (i, render) in rendered.iter().enumerate() {
+            let render = render.as_ref().unwrap_or_else(|| panic!("picture {i} isn't resident while it is drawn"));
+            assert!(in_atlas(cx, window, render), "picture {i} has no atlas tile while it is drawn");
+        }
+        cache.read_with(cx, |cache, _| {
+            assert_eq!(cache.total_bytes(), 4 * 1024, "over budget while what is drawn needs more");
+            assert_eq!(cache.decodes_started(), 4, "a refresh draws them without decoding again");
+        });
+    }
+
+    /// A-6 (b): a cached pane is replayed without calling `load`, so its picture's recency stood
+    /// still while another view filled the cache: the picture was evicted and its atlas tile freed
+    /// under the pane, which kept drawing that tile.
+    #[gpui::test]
+    fn a_cached_pane_keeps_its_tile_while_another_view_fills_the_cache(cx: &mut TestAppContext) {
+        let shown = test_png(16, 16, 1);
+        let cache = cx.update(|cx| BoundedImageCache::with_byte_budget(400, 2500, cx));
+        let (window, pane, gallery) = two_panes(cx, &cache, shown.clone());
+        let render = cache.read_with(cx, |c, _| c.decoded(&shown)).expect("the pane's picture is decoded");
+        let pane_renders = pane.read_with(cx, |p, _| p.renders);
+        assert!(in_atlas(cx, window, &render));
+
+        // The gallery draws two more: 3 KiB against 2.5 KiB.
+        let (b, c) = (test_png(16, 16, 2), test_png(16, 16, 3));
+        gallery.update(cx, |g, cx| {
+            g.images = vec![b.clone(), c.clone()];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |p, _| p.renders), pane_renders, "the pane was replayed, not rendered");
+        assert!(in_atlas(cx, window, &render), "the replayed pane's picture lost its atlas tile");
+        assert!(cache.read_with(cx, |c, _| c.contains_image(&shown)));
+
+        // When the gallery lets its two go, the cache trims back to its budget.
+        gallery.update(cx, |g, cx| {
+            g.images.clear();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cache.read_with(cx, |c, _| {
+            assert!(c.total_bytes() <= c.byte_budget(), "{} bytes left over a {} budget", c.total_bytes(), c.byte_budget());
+            assert!(c.contains_image(&shown), "the pane still draws its picture");
+        });
+        assert!(in_atlas(cx, window, &render));
+    }
+
+    /// A-6 (a): a view that lets go of a picture (by content: the same bytes another pane draws)
+    /// freed the other pane's atlas tile under it.
+    #[gpui::test]
+    fn releasing_a_picture_another_pane_draws_keeps_its_tile(cx: &mut TestAppContext) {
+        let bytes = png_bytes(16, 16, 7);
+        let drawn = Arc::new(Image::from_bytes(ImageFormat::Png, bytes.clone()));
+        let released = Arc::new(Image::from_bytes(ImageFormat::Png, bytes));
+        assert_eq!(drawn.id(), released.id(), "the same picture by content");
+        let cache = cx.update(|cx| BoundedImageCache::with_byte_budget(400, 1 << 20, cx));
+        let (window, pane, _gallery) = two_panes(cx, &cache, drawn.clone());
+        let render = cache.read_with(cx, |c, _| c.decoded(&drawn)).expect("decoded");
+        let pane_renders = pane.read_with(cx, |p, _| p.renders);
+
+        // Another view (Settings → Account closing, say) lets go of its copy.
+        cache.update(cx, |c, cx| c.remove_image(&released, cx));
+        cx.run_until_parked();
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |p, _| p.renders), pane_renders, "the pane was replayed, not rendered");
+        assert!(in_atlas(cx, window, &render), "the pane's picture lost its atlas tile");
+        assert!(cache.read_with(cx, |c, _| c.contains_image(&drawn)));
+
+        // Once the pane stops drawing it too, the released picture goes at once (not by budget).
+        pane.update(cx, |p, cx| {
+            p.image = None;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(!cache.read_with(cx, |c, _| c.contains_image(&drawn)), "released and drawn by nobody: dropped");
+        assert!(!in_atlas(cx, window, &render), "its atlas tile is freed");
     }
 }

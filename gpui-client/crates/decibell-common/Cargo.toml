@@ -10,6 +10,13 @@ gpui.workspace = true
 decibell-theme.workspace = true
 decibell-ui.workspace = true
 decibell-model.workspace = true
+# The self-tests' probes (compiled out of the shipped build).
+decibell-harness.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
+gpui_wgpu.workspace = true
+# `tests/image_cache_pixels.rs`: the headless renderer, to read pixels.
+gpui_platform = { workspace = true, features = ["test-support"] }

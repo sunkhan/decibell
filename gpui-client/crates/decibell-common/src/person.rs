@@ -219,13 +219,27 @@ impl RenderOnce for UserAvatar {
                 match entry.map(|e| (e.status, e.image.clone())) {
                     Some((AvatarStatus::Loaded, Some(image))) => {
                         let cache = crate::shared_image_cache(cx);
-                        img(ImageSource::Image(image))
-                            .image_cache(&cache)
-                            .size(size)
-                            .flex_none()
-                            .object_fit(ObjectFit::Cover)
-                            .rounded(cx.theme().avatar_radius(size))
-                            .into_any_element()
+                        // The letter covers the frames GPUI spends decoding the picture (its
+                        // first show, or after the cache dropped it): `img()` alone draws nothing
+                        // until the decode ends. Asking the cache here also starts the decode and
+                        // redraws this view when it ends; `img` then draws the same entry.
+                        let decoded = cache.update(cx, |cache, cx| cache.load_image(&image, window, cx));
+                        let ready = matches!(decoded, Some(Ok(_)));
+                        if decibell_harness::probes::enabled() {
+                            let face = if ready { "picture" } else { "letter" };
+                            decibell_harness::probes::text(format!("user-avatar:{uid}"), &SharedString::new_static(face));
+                        }
+                        if ready {
+                            img(ImageSource::Image(image))
+                                .image_cache(&cache)
+                                .size(size)
+                                .flex_none()
+                                .object_fit(ObjectFit::Cover)
+                                .rounded(cx.theme().avatar_radius(size))
+                                .into_any_element()
+                        } else {
+                            LetterAvatar::new(uid, shown, self.size).into_any_element()
+                        }
                     }
                     status => {
                         // A version announced since the last fetch: fetch it now that it shows.

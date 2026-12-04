@@ -40,6 +40,7 @@ pub fn selftests() -> Vec<SelfTest> {
     let mut tests = Vec::new();
     tests.extend(crate::selftests::selftests());
     tests.extend(crate::avatar::selftests());
+    tests.extend(crate::image_cache_selftest::selftests());
     tests.extend(decibell_ui::selftests());
     tests.extend(decibell_text_gallery::selftests());
     tests.extend(decibell_video::selftests());

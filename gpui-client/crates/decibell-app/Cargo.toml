@@ -41,6 +41,8 @@ dev = [
     "decibell-search/fixtures",
     "decibell-servers/fixtures",
     "decibell-release/test-hooks",
+    # `image-cache-rest` / `avatar-letter-while-decoding`: a loaded avatar without a core.
+    "decibell-model/fixtures",
     # The avatar self-test reads the stack's accounts.json and checks the saved JPEG.
     "dep:serde_json",
     "image/jpeg",
@@ -64,6 +66,7 @@ decibell-text-gallery = { path = "../decibell-text/gallery", optional = true }
 # `core`: the core's frames into the hub (`push_frame`, the frame pool).
 decibell-video = { workspace = true, features = ["core"] }
 decibell-model.workspace = true
+decibell-common.workspace = true
 decibell-shell.workspace = true
 decibell-chat.workspace = true
 decibell-voice.workspace = true
