@@ -18,7 +18,7 @@
 //! - `voice-ducking`: Settings → Audio's switch and amount, then the stream menu's amount slider,
 //!   reach the engine (its log) and set the floor heard; the shape (the drop, the floor, the hold,
 //!   the release) against those times at two amounts; no ducking while deafened, while the talker
-//!   is muted for us, or with ducking off.
+//!   is muted for us, or once the stream menu's row has switched it off.
 //! - `voice-ducking-two`: two watched streams with tones duck together: one envelope for the mix,
 //!   both tones at the same floor, dropping and coming back at the same moments (audit 2, D-15).
 
@@ -50,7 +50,7 @@ pub(super) fn tests() -> Vec<SelfTest> {
     vec![
         SelfTest {
             name: "voice-ducking",
-            about: "(audit 2, D-16; PARITY 8.10) perf4 streams a 440 Hz tone and talks (a 1300 Hz voice played into its null-sink microphone), the app's sink recorded: Settings → Audio's ducking switch and amount and the stream menu's amount slider reach the engine (its log) and set the floor heard; the drop, floor, hold and release against the documented steps at two amounts; none while deafened, while perf4 is muted for us, or with ducking off",
+            about: "(audit 2, D-16; PARITY 8.10) perf4 streams a 440 Hz tone and talks (a 1300 Hz voice played into its null-sink microphone), the app's sink recorded: Settings → Audio's ducking switch and amount and the stream menu's amount slider reach the engine (its log) and set the floor heard; the drop, floor, hold and release against the documented steps at two amounts; none while deafened, while perf4 is muted for us, or once the menu's row has switched ducking off",
             run: |cx| Box::pin(parent_ducking(cx, "voice-ducking")),
         },
         SelfTest {
@@ -342,18 +342,62 @@ fn not_ducked(rec: &[f32], hz: f64, what: &str) -> Result<f32> {
 
 // ── shared steps ────────────────────────────────────────────────────────────────────────
 
-/// A streamer of the stack in Lounge with a tone of `hz`; perf4 (`talker`) with its microphone on
-/// the talk sink, undeafened and unmuted, so the voice played there is sent as it is.
+/// A streamer of the stack in Lounge with a tone of `hz`; with `talk`, its microphone on the talk
+/// sink, undeafened and then unmuted in the session, so the voice played there is sent as it is.
+/// The steps hand the core their changes without waiting for them, and an "unmute" that reaches
+/// the core before the "undeafen" beside it is lost in the core's record of the mute
+/// (`VoiceEngine::set_mute` while deafened doesn't keep it for the undeafen, as the pipeline does:
+/// the engine then reports muted while the pipeline sends), so a second goes between them.
 fn streamer(account: &str, path: &str, hz: &str, talk: Option<&str>) -> Result<Peer> {
     let mut list: Vec<&str> = Vec::new();
     if let Some(talk) = talk {
-        list.extend(["talk-input", talk, "undeafen", "unmute"]);
+        list.extend(["talk-input", talk]);
     }
-    list.extend([
-        "voice-join", "Lounge", "wait", "mls", "ready", "stream-file-tone", path, hz, "print", "streaming", "wait-file", "@cue:stop", "stream-stop",
-        "voice-leave", "logout",
-    ]);
+    list.extend(["voice-join", "Lounge", "wait", "mls", "ready"]);
+    if talk.is_some() {
+        list.extend(["undeafen", "idle", "1", "unmute"]);
+    }
+    list.extend(["stream-file-tone", path, hz, "print", "streaming", "wait-file", "@cue:stop", "stream-stop", "voice-leave", "logout"]);
     Peer::start_as(account, &steps(&list))
+}
+
+/// The talker shown unmuted and undeafened in our roster of Lounge (its voice can reach us).
+async fn talker_ready(cx: &TestCx, uid: Uid) -> Result<()> {
+    let key = (daily_gaming(), decibell_model::ChannelId::from(LOUNGE));
+    wait_for(cx, Duration::from_secs(10), "perf4 unmuted and undeafened in our roster", move |cx| {
+        model(cx).live.voice.rosters.read(cx).channel(&key).is_some_and(|c| {
+            let s = c.state(uid);
+            !s.muted && !s.deafened
+        })
+    })
+    .await?;
+    Ok(())
+}
+
+/// The focused stream's menu opened by a right click (the window's focus held meanwhile: a menu
+/// closes when its window isn't active), `body` run in it, the menu closed by Escape.
+async fn in_stream_menu<T>(cx: &TestCx, body: impl AsyncFnOnce(&TestCx) -> Result<T>) -> Result<T> {
+    cx.update(|_, cx| decibell_harness::focus::hold_window_focus(Some(true), cx))?;
+    let result = async {
+        let video = wait_probe(cx, "focus-video").await?;
+        for key in ["stream-menu:ducking", "stream-menu:ducking-amount", "stream-menu:stop"] {
+            probes::forget(key);
+        }
+        draw_pending(cx)?;
+        right_click(cx, video.center())?;
+        wait_for(cx, Duration::from_secs(3), "the stream menu", |cx| matches!(VoiceUi::global(cx).read(cx).popover, Some(PanelPopover::StreamMenu { .. }))).await?;
+        wait_probe(cx, "stream-menu:stop").await?;
+        cx.sleep(Duration::from_millis(250)).await;
+        draw_pending(cx)?;
+        let out = body(cx).await?;
+        draw_pending(cx)?;
+        cx.keystroke("escape")?;
+        wait_for(cx, Duration::from_secs(3), "the menu to close", |cx| VoiceUi::global(cx).read(cx).popover.is_none()).await?;
+        anyhow::Ok(out)
+    }
+    .await;
+    cx.update(|_, cx| decibell_harness::focus::hold_window_focus(None, cx))?;
+    result
 }
 
 fn deafened(cx: &mut App) -> bool {
@@ -404,6 +448,7 @@ async fn check_ducking(cx: TestCx) -> Result<()> {
     // perf4 streams the tone and is ready to talk; watched.
     let peer = streamer(PEER, &file.display().to_string(), "440", Some(&talk))?;
     peer.wait_line(&cx, "MARK streaming", Duration::from_secs(60)).await?;
+    talker_ready(&cx, perf4).await?;
     click_probe(&cx, &format!("stream-tile:{perf4}")).await?;
     wait_for(&cx, Duration::from_secs(15), "the first picture", move |cx| {
         crate::video_events::StreamStates::global(cx).read(cx).get(perf4).picture.is_some()
@@ -421,30 +466,14 @@ async fn check_ducking(cx: TestCx) -> Result<()> {
         shape_holds(&duck, first_amount, "ducking at the Settings amount", &ratio)?;
 
         // 2. The stream menu's amount slider at 40 %: the engine gets it, the floor follows.
-        cx.update(|_, cx| decibell_harness::focus::hold_window_focus(Some(true), cx))?;
-        let menu = async {
-            let video = wait_probe(&cx, "focus-video").await?;
-            for key in ["stream-menu:ducking-amount", "stream-menu:stop"] {
-                probes::forget(key);
-            }
-            draw_pending(&cx)?;
-            right_click(&cx, video.center())?;
-            wait_for(&cx, Duration::from_secs(3), "the stream menu", |cx| matches!(VoiceUi::global(cx).read(cx).popover, Some(PanelPopover::StreamMenu { .. }))).await?;
-            let slider = wait_probe(&cx, "stream-menu:ducking-amount").await?;
-            cx.sleep(Duration::from_millis(250)).await;
-            draw_pending(&cx)?;
+        let second_amount = in_stream_menu(&cx, async |cx| {
+            let slider = wait_probe(cx, "stream-menu:ducking-amount").await?;
             log::warn!("selftest-mark: engine change");
             cx.click(point(slider.left() + gpui::px(7. + 0.4 * (f32::from(slider.size.width) - 14.)), slider.center().y))?;
-            wait_for(&cx, Duration::from_secs(3), "the menu's ducking amount at about 40 %", |cx| (38..=42).contains(&ducking(cx).1)).await?;
-            let (_, amount) = expect_ducking(&cx)?;
-            draw_pending(&cx)?;
-            cx.keystroke("escape")?;
-            wait_for(&cx, Duration::from_secs(3), "the menu to close", |cx| VoiceUi::global(cx).read(cx).popover.is_none()).await?;
-            anyhow::Ok(amount)
-        }
-        .await;
-        cx.update(|_, cx| decibell_harness::focus::hold_window_focus(None, cx))?;
-        let second_amount = menu?;
+            wait_for(cx, Duration::from_secs(3), "the menu's ducking amount at about 40 %", |cx| (38..=42).contains(&ducking(cx).1)).await?;
+            Ok(expect_ducking(cx)?.1)
+        })
+        .await?;
         park_pointer(&cx)?;
         cx.sleep(Duration::from_millis(600)).await;
         let rec = talk_and_record(&cx, &sink, &talk, &wav).await?;
@@ -483,14 +512,18 @@ async fn check_ducking(cx: TestCx) -> Result<()> {
         .await?;
         cx.log(format_args!("perf4 muted for us, talking: not heard, the stream stays (lowest {low:.2})"));
 
-        // 5. Ducking off (Settings → Audio's switch): the voice is heard, the stream stays.
-        open_audio_tab(&cx).await?;
-        let switch = scroll_into_view(&cx, "audio-stream-ducking").await?;
-        log::warn!("selftest-mark: engine change");
-        cx.click(switch.center())?;
-        wait_for(&cx, Duration::from_secs(3), "ducking off", |cx| !ducking(cx).0).await?;
-        expect_ducking(&cx)?;
-        close_settings(&cx).await?;
+        // 5. Ducking off by the stream menu's row (Settings → Audio, open now, would meter the
+        // stream's sound on our input and never stop drawing): the voice is heard, the stream stays.
+        in_stream_menu(&cx, async |cx| {
+            log::warn!("selftest-mark: engine change");
+            let row = wait_probe(cx, "stream-menu:ducking").await?;
+            cx.click(row.center())?;
+            wait_for(cx, Duration::from_secs(3), "the menu's row to switch ducking off", |cx| !ducking(cx).0).await?;
+            expect_ducking(cx)?;
+            Ok(())
+        })
+        .await?;
+        park_pointer(&cx)?;
         cx.sleep(Duration::from_millis(600)).await;
         let rec = talk_and_record(&cx, &sink, &talk, &wav).await?;
         voice_span(&envelope(&rec, VOICE_HZ)).context("perf4's voice was never heard (ducking off)")?;
@@ -539,6 +572,7 @@ async fn check_ducking_two(cx: TestCx) -> Result<()> {
     let pb = streamer("perf5", &path, "700", None)?;
     pa.wait_line(&cx, "MARK streaming", Duration::from_secs(60)).await?;
     pb.wait_line(&cx, "MARK streaming", Duration::from_secs(60)).await?;
+    talker_ready(&cx, a).await?;
     // Both watched (the grid), the stream volume at 60 %: the two tones and the voice together stay
     // under the output's soft limiter, so each tone's level is the ducker's alone.
     cx.update(move |_, cx| {

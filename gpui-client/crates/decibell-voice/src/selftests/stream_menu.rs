@@ -394,8 +394,10 @@ async fn tab_until(cx: &TestCx, what: &str, reached: impl Fn(&gpui::Window) -> b
         cx.press("tab")?;
         cx.sleep(Duration::from_millis(30)).await;
         if cx.update(|window, _| reached(window))? {
-            // Drawn focused: its key listeners are this frame's.
-            settle_drawn(cx).await?;
+            // Drawn focused: its key listeners are this frame's. (Not "until nothing draws": a
+            // call's stage redraws its duration every second.)
+            cx.sleep(Duration::from_millis(150)).await;
+            draw_pending(cx)?;
             return Ok(presses);
         }
     }
@@ -727,7 +729,8 @@ async fn call_menu_flow(cx: &TestCx, perf4: Uid, sink: &str) -> Result<()> {
     cx.log(format_args!("the call dock's volume at {v} %: gain {:.2}, the tone at {ratio:.2} of full; the menu showed it; its Reset: gain 1", v as f64 / 100.));
 
     // The keyboard: Tab to the stream's video, the context-menu key, Escape.
-    settle_drawn(cx).await?;
+    cx.sleep(Duration::from_millis(300)).await;
+    draw_pending(cx)?;
     let presses = tab_until(cx, "the call's stream video", |window| crate::focus::focused_stage_stream(window) == Some(perf4)).await?;
     menu_key_opens(cx, "menu").await?;
     key(cx, "escape").await?;
