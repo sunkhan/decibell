@@ -1767,6 +1767,14 @@ effectively unused (it costs nothing upstream; whether to delete it is the owner
 
 Things only the owner can do; nothing here blocks the rest.
 
+- **Channels and text chat (`wip/fix2-chat`, 2026-12-04)**: (1) a laptop suspended before midnight and woken after
+  it: an open channel's yesterday messages read "Yesterday, at …" at once (B-13: the list re-reads the date on the
+  platform's wake and on window activation; unit-tested, the real logind / `WM_POWERBROADCAST` wake is yours).
+  (2) A decision: pictures from the network are refused over 32,768 px a side or 2²⁶ px (64 MP: 50 MP phone
+  photos, 60 MP cameras and 63 MP panoramas show; a 108 MP or 200 MP full-resolution phone photo shows its
+  thumbnails in the list and "can't show" in the viewer) (B-16, `decibell_attachments::picture_limits`).
+  (3) B-18 (an animation over 4 MiB refetched on every scroll back) is your question, unanswered.
+
 - **Shipping the native client** (`PACKAGING.md` §11). The release workflow's dry run is green (run 46016294456
   on `95b52d40`, `PACKAGING.md` §10: Linux tarball / AppImage / `.deb` built and checked, the AppImage runs;
   Windows installer built, installed, run and uninstalled on the runner; nothing published). For the owner: the
