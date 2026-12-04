@@ -116,6 +116,18 @@ mod tests {
 
     use super::*;
 
+    /// D-23: an empty body is stored as none, so the kit draws the title-only card.
+    #[gpui::test]
+    fn an_empty_body_is_stored_as_none(cx: &mut TestAppContext) {
+        let toasts = cx.new(|_| Toasts::default());
+        toasts.update(cx, |t, cx| {
+            let empty = t.warning("Empty body", Some("".into()), cx);
+            let none = t.warning("Empty body", None, cx);
+            assert_eq!(empty, none, "the same toast");
+            assert!(t.toasts().iter().find(|t| t.id == empty).is_some_and(|t| t.body.is_none()), "an empty body is no body");
+        });
+    }
+
     #[gpui::test]
     fn identical_toasts_do_not_stack_and_a_toast_leaves_with_its_timer(cx: &mut TestAppContext) {
         let toasts = cx.new(|_| Toasts::default());
@@ -123,10 +135,8 @@ mod tests {
             let a = t.error("Couldn't join server", Some("Banned".into()), cx);
             let b = t.error("Couldn't join server", Some("Banned".into()), cx);
             let c = t.push(Severity::Info, "Moved", None, Some(Duration::from_secs(20)), None, cx);
-            // No body and an empty body are the same toast, stored without a body.
+            // No body and an empty body are the same toast.
             assert_eq!(t.info("Moved", Some("".into()), cx), c);
-            let empty = t.warning("Empty body", Some("".into()), cx);
-            assert!(t.toasts().iter().find(|t| t.id == empty).is_some_and(|t| t.body.is_none()), "an empty body is no body");
             (a, b, c)
         });
         assert_eq!(a, b);
