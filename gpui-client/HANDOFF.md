@@ -96,7 +96,8 @@ was 64 / 24 / 15): a row whose rule has no test that was run is `partial` again.
   cache's decode loop: same cause as A-6), D-8 (a video frame under an epoch the viewer lacks smears until the
   next keyframe), D-21 (toasts over dialog controls: the owner's design, his decision).
 
-**The fixes (2026-12-04): nine branches landed, four agents running, one brief waiting.** Briefs in
+**The fixes (2026-12-04): nine branches and the independent review landed, four agents running, one brief
+waiting (the captures).** Briefs in
 `~/.cache/decibell-dev/scratch/fix2/`: `common.md` binds every agent, then one brief each; at most four agents
 at a time, each alone in a worktree on `wip/fix2-<name>`, no agents of their own. An agent that was stopped can
 be resumed with its context by a message to its id; a fresh agent on the same brief and worktree, told to
@@ -118,7 +119,8 @@ continue from the branch's commits, does the same job otherwise. Each landing: `
 | `brief-shell.md` | A-15, A-16, A-9, A-11, A-19, A-3, A-10, A-14, A-17 | **landed** (`5b7e75b2` … `e7a84e98`). The server bar: Home and Browse pinned, the tiles between them in the kit's new `ScrollStrip` (wheel in either axis, edge fades, the active tile kept in view, no frames at rest); the bar and the DM list take the keyboard (ring after keyboard input only); the owner isn't offered Leave and every leave settles on the community's answer; an edit that can't go out (DM or channel) keeps the editor and says why; self-tests `shell-bar-overflow`, `dm-echo-watchdog`, `accounts-rejoin-refused`, `shell-members-pages` |
 | `brief-streams-ui.md` | D-1, D-5, D-7, D-16, A-12 | running in `r2-app` (`wip/fix2-streams-ui`) |
 | `brief-hygiene.md` | tests that fail under load (decibell-video's starvation and HEVC allocation tests, the core's `a_slow_default_output_lookup…`), workspace clippy (red since the owner's commits), the audio guard on every test that opens a stream, the GStreamer test source that stops after a few frames | running in `r2-signin` (`wip/fix2-hygiene`); clippy last, after the two UI branches land |
-| `brief-verify.md` | an independent check of the S1 / S2 fixes and the risky ones (crypto, unsafe, the audio path): a report, `docs/audit2-verify.md`, nothing fixed | running in `land4` (`wip/audit2-verify`), a Fable agent |
+| `brief-verify.md` | an independent check of the S1 / S2 fixes and the risky ones (crypto, unsafe, the audio path): a report, nothing fixed | **landed** (`docs/audit2-verify.md`). Of 22 fixes: 13 hold, 7 hold with a caveat, 0 do not hold, 1 test is not real (A-16's), and C-21's tests don't test most of its fix. Sixteen were proved by reverting the fix and watching its test fail. No memory-safety or key-exposure hole in the unsafe and crypto changes. **New: V-1 (S2), introduced by A-20's commit: any refused reconnect drops the membership at central without reading the error code (an expired token after a long sleep takes that path)**; V-2 (the server bar's pictures skip B-16's caps); V-3 (S4: a join racing the core's connect loop) |
+| the review's follow-ups (a message to the connections agent, resumed) | V-1, V-3, A-16's test, a core test for A-5 and for A-20's switch, B-4's recipients checked against the viewers' list | running in `land4` (`wip/fix2-conn-2`). V-2 is in `brief-hygiene.md` (item 6); C-21's tests went to the `voice-core-2` agent |
 | `brief-captures.md` | the capture set for the four themes (D-17 c), last: after the UI fixes | waiting (`land4`) |
 
 Questions the audits raised that are **the owner's to answer** (nobody changes these): where toasts sit
