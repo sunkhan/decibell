@@ -67,6 +67,7 @@ impl ChannelSettingsWindow {
                 field = field.aside(
                     Label::new(decibell_model::regional::Regional::get().group_signed(left))
                         .font(FontRole::Meta)
+                        .tabular()
                         .size(theme.scaled.text_meta)
                         .color(if left < 20 { theme.color_warning } else { theme.color_text_muted }),
                 );
@@ -162,8 +163,8 @@ impl ChannelSettingsWindow {
                         .bg(theme.color_bg_lighter)
                         .px_2p5()
                         .pt_1p5()
-                        .child(Label::new(shown.to_string()).font(FontRole::Meta).size(14.).weight(600.).color(theme.color_text_primary))
-                        .child(Label::new("kbps").font(FontRole::Meta).size(12.).color(theme.color_text_muted)),
+                        .child(Label::new(shown.to_string()).font(FontRole::Meta).tabular().size(14.).weight(600.).color(theme.color_text_primary))
+                        .child(Label::new("kbps").font(FontRole::Meta).tabular().size(12.).color(theme.color_text_muted)),
                 );
             // The labels under the slider, each centred on its tick (the thumb's centre travels
             // 7 px inside each end).

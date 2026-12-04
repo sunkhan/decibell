@@ -280,3 +280,28 @@ fn emoji_pack_holds_every_asset_the_grammar_names() {
     assert!(std::sync::Arc::ptr_eq(&first, &engine.emoji.prepare(asset, 24).unwrap()));
     assert_eq!(engine.emoji.usage(), (1, 24 * 24 * 4));
 }
+
+/// Audit 2, B-3: the faces counters are drawn in (the Meta role's) and their tabular face
+/// (`Label::tabular`, the renderer's `tabular-nums`). Mona Sans (Nocturne, Matinee) has
+/// proportional figures: a counter that changes as the user types ("111" → "888") changed width
+/// and shifted. IBM Plex Sans (the Pure Black pair) already has tabular figures by default. With
+/// the tabular face every figure is the same width in both.
+#[test]
+fn tabular_figures_keep_a_counter_one_width() {
+    let engine = common::engine();
+    for (family, weight, proportional) in
+        [("Decibell Plex", 400, false), ("Decibell Plex", 600, false), ("Decibell Sans", 400, true), ("Decibell Sans", 600, true)]
+    {
+        let face = engine.face_named(family, weight, false);
+        let width = |face, text: &str| {
+            let style = TextStyle::new(face, 12., grey(0.9));
+            engine.label_layout(text, &style, Wrapping::NOWRAP, f32::INFINITY, 1.).width()
+        };
+        let (ones, eights) = (width(face, "111"), width(face, "888"));
+        assert_eq!((ones - eights).abs() > 0.5, proportional, "{family} {weight}: figures {ones} / {eights}");
+        let tabular = engine.tabular(face);
+        let widths: Vec<f32> = ["111", "888", "100", "1,024", "1,888"].iter().map(|t| width(tabular, t)).collect();
+        assert!((widths[0] - widths[1]).abs() < 0.01 && (widths[0] - widths[2]).abs() < 0.01, "{family} {weight}: tabular {widths:?}");
+        assert!((widths[3] - widths[4]).abs() < 0.01, "{family} {weight}: grouped tabular {widths:?}");
+    }
+}

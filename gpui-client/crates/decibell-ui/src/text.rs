@@ -34,6 +34,7 @@ pub struct Label {
     wrapping: Wrapping,
     selectable: Option<gpui::ElementId>,
     emoji: Option<f32>,
+    tabular: bool,
 }
 
 impl Label {
@@ -50,7 +51,16 @@ impl Label {
             wrapping: Wrapping::NORMAL,
             selectable: None,
             emoji: None,
+            tabular: false,
         }
+    }
+
+    /// `tabular-nums`: every figure as wide as the others (OpenType `tnum`), so a number that
+    /// changes as the user types or drags (a bytes-left counter, a slider's value, a countdown)
+    /// keeps its width instead of shifting.
+    pub fn tabular(mut self) -> Self {
+        self.tabular = true;
+        self
     }
 
     /// Text the user can select and copy (`select-text`: an address, a fingerprint, a command
@@ -143,6 +153,7 @@ impl Label {
             weight: self.weight.round() as u16,
             italic: self.italic,
         });
+        let face = if self.tabular { engine.tabular(face) } else { face };
         let mut style = TextStyle::new(face, size, self.color.unwrap_or_default());
         style.line_height = match self.line_height {
             Some(px) => LineHeight::Px(px),

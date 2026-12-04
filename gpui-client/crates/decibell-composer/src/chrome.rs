@@ -293,7 +293,7 @@ pub fn slowmode_pill(interval: u32, remaining: u32, nudge: u32, cx: &App) -> Any
         .when(waiting, |this| this.bg(theme.color_accent_soft))
         .tooltip(title_tooltip(label))
         .child(Icon::new(IconName::SettingsHourglass).size(px(14.)).color(color))
-        .child(Label::new(if waiting { slowmode_clock(remaining) } else { slowmode_short(interval) }).size(12.).weight(600.).color(color).nowrap());
+        .child(Label::new(if waiting { slowmode_clock(remaining) } else { slowmode_short(interval) }).tabular().size(12.).weight(600.).color(color).nowrap());
     if nudge == 0 {
         return pill.into_any_element();
     }
