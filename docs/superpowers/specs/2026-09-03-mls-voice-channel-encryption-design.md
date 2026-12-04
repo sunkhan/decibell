@@ -111,6 +111,20 @@ seal for no earlier epoch). Tests: `e2ee/group_epoch_tests.rs`
 `a_join_loses_none_of_the_members_packets`, `a_removal_switches_sealing_at_once_even_inside_a_grace`,
 `the_grace_ends_on_the_new_epoch`).
 
+Measured on the local stack (2026-12-04, two `decibell-headless` clients on throwaway accounts in
+Design Lab's Studio, a release build of this branch, the time each logged "epoch N keys ready";
+one machine, so one clock): after each of six joins the existing member had merged 0.2–0.9 ms
+after the joiner, and after a periodic self-update (15 min after the group was created, with
+builds and self-tests running on the machine) the other member had merged 1.0 ms after the
+committer. In process (`merge_times_in_process`, debug build) a member's merge of a broadcast
+commit takes about 12 ms and the committer's of its own 0.5 ms. So on loopback the last member
+merges within about a millisecond, and a joiner loses no first packet there (its first one goes
+out up to 20 ms after its own merge). The 500 ms is chosen for the internet, where the spread is
+the difference in the members' one-way latencies to the server (tens of ms, up to a few hundred)
+plus, on a lossy link, a TCP retransmission (at least Linux's 200 ms minimum RTO), and it stays
+well inside the receivers' 2 s. A joiner's own first packets are lost for that spread, member by
+member (none on loopback; over the internet an estimate, not measured: one to three packets).
+
 Sealed packet types (`udp_packet.hpp`, relayed exactly like their plaintext twins):
 
 | Type | Plain twin | Payload |
