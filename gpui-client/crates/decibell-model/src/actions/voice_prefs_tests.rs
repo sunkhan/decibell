@@ -11,19 +11,21 @@ use super::{EnginePref, engine_prefs};
 /// session until the switch was clicked again.
 #[test]
 fn every_saved_audio_setting_reaches_a_new_engine() {
-    let mut s = AppSettings::default();
-    s.voice_threshold_db = Some(-33.0);
-    s.aec_enabled = false;
-    s.noise_suppression_level = 2;
-    s.agc_enabled = false;
-    s.auto_sensitivity = false;
-    s.studio_mode = true;
-    s.spatial_audio_enabled = true;
-    s.input_volume = 1.5;
-    s.output_volume = 0.25;
-    s.stream_ducking_enabled = true;
-    s.stream_ducking_amount = 70;
-    s.stream_stereo = true;
+    let s = AppSettings {
+        voice_threshold_db: Some(-33.0),
+        aec_enabled: false,
+        noise_suppression_level: 2,
+        agc_enabled: false,
+        auto_sensitivity: false,
+        studio_mode: true,
+        spatial_audio_enabled: true,
+        input_volume: 1.5,
+        output_volume: 0.25,
+        stream_ducking_enabled: true,
+        stream_ducking_amount: 70,
+        stream_stereo: true,
+        ..Default::default()
+    };
     assert_eq!(
         engine_prefs(&s),
         [
@@ -63,11 +65,7 @@ fn a_new_profile_and_out_of_range_values() {
             EnginePref::StreamStereo(false),
         ]
     );
-    let mut s = AppSettings::default();
-    s.voice_threshold_db = Some(-60.0);
-    s.input_volume = 3.0;
-    s.output_volume = -1.0;
-    s.stream_ducking_amount = 250;
+    let s = AppSettings { voice_threshold_db: Some(-60.0), input_volume: 3.0, output_volume: -1.0, stream_ducking_amount: 250, ..Default::default() };
     let p = engine_prefs(&s);
     assert_eq!(p[0], EnginePref::Threshold(-96.0));
     assert_eq!((&p[7], &p[8], &p[9]), (&EnginePref::InputVolume(2.0), &EnginePref::OutputVolume(0.0), &EnginePref::StreamDucking(false, 100)));
