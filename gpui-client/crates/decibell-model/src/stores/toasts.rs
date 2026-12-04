@@ -58,15 +58,11 @@ impl Toasts {
         cx: &mut Context<Self>,
     ) -> u64 {
         let title = title.into();
-        // `(t.body ?? "") === (input.body ?? "")`: no body and an empty one are the same.
-        let same_body = |a: &Option<SharedString>, b: &Option<SharedString>| {
-            a.as_deref().unwrap_or("") == b.as_deref().unwrap_or("")
-        };
-        if let Some(existing) = self
-            .toasts
-            .iter()
-            .find(|t| t.severity == severity && t.title == title && same_body(&t.body, &body))
-        {
+        // An empty body is no body (the renderer's `toast.body &&`, and `(t.body ?? "") ===
+        // (input.body ?? "")` for the dedupe): stored as none, so the kit's card is the title-only
+        // one and the two stores agree (`decibell_ui::toast_body` is the kit's side of the rule).
+        let body = body.filter(|body| !body.is_empty());
+        if let Some(existing) = self.toasts.iter().find(|t| t.severity == severity && t.title == title && t.body == body) {
             return existing.id;
         }
         self.next_id += 1;
@@ -127,8 +123,10 @@ mod tests {
             let a = t.error("Couldn't join server", Some("Banned".into()), cx);
             let b = t.error("Couldn't join server", Some("Banned".into()), cx);
             let c = t.push(Severity::Info, "Moved", None, Some(Duration::from_secs(20)), None, cx);
-            // No body and an empty body are the same toast.
+            // No body and an empty body are the same toast, stored without a body.
             assert_eq!(t.info("Moved", Some("".into()), cx), c);
+            let empty = t.warning("Empty body", Some("".into()), cx);
+            assert!(t.toasts().iter().find(|t| t.id == empty).is_some_and(|t| t.body.is_none()), "an empty body is no body");
             (a, b, c)
         });
         assert_eq!(a, b);

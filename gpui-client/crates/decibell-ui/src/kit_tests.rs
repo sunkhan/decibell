@@ -64,6 +64,11 @@ pub fn selftests() -> Vec<SelfTest> {
             about: "a toast appears, its timer dismisses it, and no timer or frame is left",
             run: |cx| Box::pin(kit_toast(cx)),
         },
+        SelfTest {
+            name: "kit-toast-input",
+            about: "toasts sit 158 px down, centred; a click on a title-only one closes it and reaches nothing under it, as does a toast's ✕; the same toast twice is one card; an empty body is no body; Tab then Escape or Enter closes a title-only one",
+            run: |cx| Box::pin(kit_toast_input(cx)),
+        },
     ]
 }
 
@@ -934,6 +939,156 @@ async fn kit_toast(cx: TestCx) -> Result<()> {
             }
         }
         Err(decibell_harness::inconclusive(format_args!("after the toast left: every try disturbed by the desktop ({last})")))
+    }
+    .await;
+    close(&window);
+    cx.update(|_, cx| Toasts::dismiss_all(cx))?;
+    result
+}
+
+/// What lies under the toasts: the whole window takes clicks (and counts them); its focus handle
+/// is out of the tab order and holds the focus at rest, as the app's root does (Tab moves focus
+/// from the focused element: with nothing focused it reaches no handler).
+struct Under {
+    clicks: std::rc::Rc<std::cell::Cell<usize>>,
+    focus: FocusHandle,
+}
+
+impl Render for Under {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let clicks = self.clicks.clone();
+        div()
+            .id("under-the-toasts")
+            .track_focus(&self.focus)
+            .size_full()
+            .bg(cx.theme().color_bg_primary)
+            .on_click(move |_: &ClickEvent, _, _| clicks.set(clicks.get() + 1))
+    }
+}
+
+async fn probe_bounds(cx: &TestCx, key: &str) -> Result<Bounds<Pixels>> {
+    let started = Instant::now();
+    loop {
+        if let Some(bounds) = decibell_harness::probes::bounds(key) {
+            return Ok(bounds);
+        }
+        ensure!(started.elapsed() < Duration::from_secs(5), "{key} was never drawn");
+        cx.sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn kit_toast_input(cx: TestCx) -> Result<()> {
+    decibell_harness::probes::enable_for_selftest();
+    let clicks = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let under = clicks.clone();
+    let (window, view) = open(&cx, move |_, cx| cx.new(|cx| Under { clicks: under, focus: cx.focus_handle().tab_stop(false) }).into())?;
+    let under = view.downcast::<Under>().map_err(|_| anyhow::anyhow!("not the fixture"))?;
+    let focus_under = |window: &TestCx| {
+        window.update(|window, cx| {
+            let focus = under.read(cx).focus.clone();
+            focus.focus(window, cx)
+        })
+    };
+    focus_under(&window)?;
+    let shown = |id: crate::ToastId| window.update(move |_, cx| Toasts::is_shown(cx, id));
+    let push = |toast: Toast| window.update(move |_, cx| Toasts::push(cx, toast.duration(Duration::from_secs(60))));
+    let result = async {
+        window.settle().await?;
+        let (origin, width) = window.update(|w, cx| {
+            let b = visible_window_bounds(w, cx);
+            (b.origin, b.size.width)
+        })?;
+
+        // A title-only toast: where it sits, and a click on it.
+        let a = push(Toast::info("Copied"))?;
+        let card = probe_bounds(&window, &format!("toast:{}", a.get())).await?;
+        window.settle().await?;
+        let card = decibell_harness::probes::bounds(&format!("toast:{}", a.get())).unwrap_or(card);
+        let (top, centre) = (card.top() - origin.y, card.center().x - (origin.x + width / 2.));
+        window.log(format_args!(
+            "a title-only toast: {:.1} px from the visible top, {:.1} px off centre, {:.0} × {:.1} px",
+            f32::from(top),
+            f32::from(centre),
+            f32::from(card.size.width),
+            f32::from(card.size.height)
+        ));
+        ensure!((f32::from(top) - 158.).abs() <= 1., "the toast sits {top:?} from the top, not 158 px");
+        ensure!(f32::from(centre).abs() <= 1., "the toast is {centre:?} off the window's centre");
+        ensure!(decibell_harness::probes::bounds(&format!("toast-dismiss:{}", a.get())).is_none(), "a title-only toast has a ✕");
+        window.click(card.center())?;
+        window.settle().await?;
+        ensure!(!shown(a)?, "a click on the title-only toast did not close it");
+        ensure!(clicks.get() == 0, "the click reached what is under the toast");
+
+        // A toast with a body: its ✕.
+        let b = push(Toast::warning("New sign-in to your account").body("Linux · Decibell 0.9.4"))?;
+        let close = probe_bounds(&window, &format!("toast-dismiss:{}", b.get())).await?;
+        window.settle().await?;
+        let card = decibell_harness::probes::bounds(&format!("toast:{}", b.get())).context("the card")?;
+        window.log(format_args!(
+            "a toast with a body: {:.1} px from the visible top, {:.0} × {:.1} px",
+            f32::from(card.top() - origin.y),
+            f32::from(card.size.width),
+            f32::from(card.size.height)
+        ));
+        let close = decibell_harness::probes::bounds(&format!("toast-dismiss:{}", b.get())).unwrap_or(close);
+        window.click(close.center())?;
+        window.settle().await?;
+        ensure!(!shown(b)?, "its ✕ did not close the toast");
+        ensure!(clicks.get() == 0, "the ✕'s click reached what is under the toast");
+        // A click on such a card (not on its ✕) leaves it, and reaches nothing either.
+        let c = push(Toast::error("Couldn't join server").body("You are banned"))?;
+        let card = probe_bounds(&window, &format!("toast:{}", c.get())).await?;
+        window.settle().await?;
+        let card = decibell_harness::probes::bounds(&format!("toast:{}", c.get())).unwrap_or(card);
+        window.click(card.origin + point(px(20.), card.size.height / 2.))?;
+        window.settle().await?;
+        ensure!(shown(c)?, "a click on a toast with a body (not its ✕) closed it");
+        ensure!(clicks.get() == 0, "the click reached what is under the toast");
+
+        // The same toast twice: one card.
+        let again = push(Toast::error("Couldn't join server").body("You are banned"))?;
+        ensure!(again == c, "the same toast pushed twice got a second id");
+        let count = window.update(|_, cx| Toasts::count(cx))?;
+        ensure!(count == 1, "the same toast twice made {count} cards");
+        window.update(|_, cx| Toasts::dismiss_all(cx))?;
+        window.settle().await?;
+
+        // An empty body is no body: a title-only card (no ✕), closed by a click.
+        let d = push(Toast::success("Saved").body(""))?;
+        let card = probe_bounds(&window, &format!("toast:{}", d.get())).await?;
+        window.settle().await?;
+        ensure!(
+            decibell_harness::probes::bounds(&format!("toast-dismiss:{}", d.get())).is_none(),
+            "a toast with an empty body has a ✕ (and an empty body line)"
+        );
+        let card = decibell_harness::probes::bounds(&format!("toast:{}", d.get())).unwrap_or(card);
+        ensure!(f32::from(card.size.height) < 48., "a toast with an empty body is {:?} tall, not a title-only card's", card.size.height);
+
+        // The keyboard: Tab reaches a title-only toast (it is the only tab stop here besides the
+        // title bar's), Escape closes it; another, Enter.
+        for (closer, toast) in [("escape", d), ("enter", push(Toast::info("Moved to Lounge"))?)] {
+            probe_bounds(&window, &format!("toast:{}", toast.get())).await?;
+            // From the page's focus (the clicks above focused cards that are gone now).
+            focus_under(&window)?;
+            window.settle().await?;
+            let key_name = format!("toast-focus:{}", toast.get());
+            let mut focused = false;
+            for _ in 0..12 {
+                key(&window, "tab")?;
+                window.settle().await?;
+                if decibell_harness::probes::text_of(&key_name).as_deref() == Some("yes") {
+                    focused = true;
+                    break;
+                }
+            }
+            ensure!(focused, "Tab never reached the title-only toast");
+            key(&window, closer)?;
+            window.settle().await?;
+            ensure!(!shown(toast)?, "{closer} on the focused title-only toast did not close it");
+        }
+        ensure!(clicks.get() == 0, "something reached what is under the toasts");
+        Ok(())
     }
     .await;
     close(&window);

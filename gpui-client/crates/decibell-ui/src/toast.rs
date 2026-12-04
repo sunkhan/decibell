@@ -67,8 +67,10 @@ impl Toast {
         Self::new(ToastSeverity::Success, title)
     }
 
+    /// The line under the title. An empty body is no body ([`toast_body`]): the toast is a
+    /// title-only one (closed by a click on it, no ✕).
     pub fn body(mut self, body: impl Into<SharedString>) -> Self {
-        self.body = Some(body.into());
+        self.body = toast_body(Some(body.into()));
         self
     }
 
@@ -86,9 +88,24 @@ impl Toast {
     }
 }
 
+/// What a toast shows under its title: none for an empty one. The one definition the kit's store
+/// (deduping, the title-only card) and the model's toasts (`decibell_model::stores::toasts`, whose
+/// `push` keeps the same rule) go by: the renderer's `toast.body &&` and `(t.body ?? "") ===
+/// (input.body ?? "")`.
+pub fn toast_body(body: Option<SharedString>) -> Option<SharedString> {
+    body.filter(|body| !body.is_empty())
+}
+
 /// A shown toast's id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ToastId(u64);
+
+impl ToastId {
+    /// The number its probes are keyed by (`toast:<n>`, `toast-dismiss:<n>`).
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
 
 struct Shown {
     id: ToastId,
@@ -161,7 +178,8 @@ impl Toasts {
 }
 
 impl ToastStore {
-    fn push(&mut self, toast: Toast, cx: &mut Context<Self>) -> ToastId {
+    fn push(&mut self, mut toast: Toast, cx: &mut Context<Self>) -> ToastId {
+        toast.body = toast_body(toast.body.take());
         if let Some(existing) = self.shown.iter().find(|shown| {
             shown.toast.severity == toast.severity
                 && shown.toast.title == toast.title
@@ -230,7 +248,7 @@ impl RenderOnce for ToastStack {
         let bounds = visible_window_bounds(window, cx);
         let cards: Vec<_> = toasts
             .into_iter()
-            .map(|(id, toast)| toast_card(id, toast, cx))
+            .map(|(id, toast)| toast_card(id, toast, window, cx))
             .collect();
         crate::layer::layer(
             crate::layer::TOAST_PRIORITY,
@@ -294,7 +312,13 @@ fn toast_badge(severity: ToastSeverity, tone: gpui::Hsla, cutout: gpui::Hsla) ->
     }
 }
 
-fn toast_card(id: ToastId, toast: Toast, cx: &App) -> impl IntoElement {
+fn toast_card(id: ToastId, toast: Toast, window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
+    // A title-only toast's card is the control (a click or Enter / Space / Escape closes it), so it
+    // is in the tab order as its ✕ is on the others (D-24).
+    let compact = toast.body.is_none() && toast.action.is_none();
+    let element_id = ElementId::Integer(id.0);
+    let focus = compact.then(|| crate::interaction::focus_handle(window, cx, (element_id.clone(), "focus"), true));
+    let ring = crate::interaction::ring(cx);
     let theme = cx.theme();
     let tone = match toast.severity {
         ToastSeverity::Error => theme.color_error,
@@ -314,12 +338,19 @@ fn toast_card(id: ToastId, toast: Toast, cx: &App) -> impl IntoElement {
         ToastSeverity::Success | ToastSeverity::Warning => 0.68,
         ToastSeverity::Info => 0.58,
     });
-    let compact = toast.body.is_none() && toast.action.is_none();
-    let element_id = ElementId::Integer(id.0);
-
     let card = div()
         .id(element_id.clone())
+        .relative()
+        .children(decibell_harness::probes::enabled().then(|| format!("toast:{}", id.0)).and_then(decibell_harness::probes::probe))
         .occlude()
+        // Escape closes the toast the focus is in (its ✕, its action, or a title-only card), as
+        // the kit's menus and popovers close on it.
+        .on_key_down(move |event, _, cx| {
+            if event.keystroke.key == "escape" {
+                cx.stop_propagation();
+                Toasts::dismiss(cx, id);
+            }
+        })
         .flex()
         .max_w(px(440.))
         .rounded(px(12.))
@@ -328,12 +359,26 @@ fn toast_card(id: ToastId, toast: Toast, cx: &App) -> impl IntoElement {
         .bg(fill)
         .shadow(theme.shadow_float.clone());
 
-    let card = if compact {
+    if let Some(focus) = &focus
+        && decibell_harness::probes::enabled()
+    {
+        let focused = SharedString::new_static(if focus.is_focused(window) { "yes" } else { "no" });
+        decibell_harness::probes::text(format!("toast-focus:{}", id.0), &focused);
+    }
+    let card = if let Some(focus) = focus {
         card.items_center()
             .gap_2p5()
             .px_4()
             .py_2p5()
             .cursor_pointer()
+            .track_focus(&focus)
+            .focus_visible(move |style| style.shadow(ring.clone()))
+            .on_key_down(move |event, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    cx.stop_propagation();
+                    Toasts::dismiss(cx, id);
+                }
+            })
             .on_click(move |_, _, cx| Toasts::dismiss(cx, id))
             .child(toast_badge(toast.severity, tone, cutout))
             .child(
@@ -390,11 +435,19 @@ fn toast_card(id: ToastId, toast: Toast, cx: &App) -> impl IntoElement {
                     }),
             )
             .child(
-                div().ml_1().child(
-                    IconButton::new((element_id.clone(), "dismiss"), IconName::Close)
-                        .small()
-                        .on_click(move |_, _, cx| Toasts::dismiss(cx, id)),
-                ),
+                div()
+                    .ml_1()
+                    .relative()
+                    .child(
+                        IconButton::new((element_id.clone(), "dismiss"), IconName::Close)
+                            .small()
+                            .on_click(move |_, _, cx| Toasts::dismiss(cx, id)),
+                    )
+                    .children(
+                        decibell_harness::probes::enabled()
+                            .then(|| format!("toast-dismiss:{}", id.0))
+                            .and_then(decibell_harness::probes::probe),
+                    ),
             )
     };
 
@@ -403,4 +456,63 @@ fn toast_card(id: ToastId, toast: Toast, cx: &App) -> impl IntoElement {
         Animation::new(Duration::from_millis(200)).with_easing(motion::EASE.easing()),
         |card, t| card.opacity(t).top(px(-8. * (1. - t))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// D-23: an empty body is no body, in the builder and for a toast built field by field: the
+    /// same toast as one without a body (deduped), and a title-only card.
+    #[gpui::test]
+    fn an_empty_body_is_no_body(cx: &mut gpui::TestAppContext) {
+        let (a, b, c) = cx.update(|cx| {
+            let a = Toasts::push(cx, Toast::info("Moved").body(""));
+            let b = Toasts::push(cx, Toast::info("Moved"));
+            let mut raw = Toast::warning("Raw");
+            raw.body = Some(SharedString::default());
+            let c = Toasts::push(cx, raw);
+            (a, b, c)
+        });
+        assert_eq!(a, b, "no body and an empty one are the same toast");
+        cx.update(|cx| {
+            assert_eq!(Toasts::count(cx), 2);
+            let store = Toasts::store(cx);
+            let store = store.read(cx);
+            assert!(store.shown.iter().all(|shown| shown.toast.body.is_none()), "an empty body is stored as none");
+            assert!(store.shown.iter().any(|shown| shown.id == c));
+        });
+        assert_eq!(toast_body(Some("x".into())).as_deref(), Some("x"));
+        assert_eq!(toast_body(Some("".into())), None);
+    }
+
+    struct Stack;
+
+    impl gpui::Render for Stack {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            crate::focus_navigation(div()).size_full().child(ToastStack::new())
+        }
+    }
+
+    /// D-24: a title-only toast is a tab stop; Escape closes it (and Enter / Space).
+    #[gpui::test]
+    fn a_title_only_toast_closes_from_the_keyboard(cx: &mut gpui::TestAppContext) {
+        decibell_harness::probes::enable_for_selftest();
+        cx.update(|cx| crate::Theme::init(cx, decibell_theme::ThemeId::PureBlack));
+        let window = cx.add_window(|_, _| Stack);
+        let id = cx.update(|cx| Toasts::push(cx, Toast::info("Copied").duration(Duration::from_secs(60))));
+        cx.run_until_parked();
+        let key = format!("toast-focus:{}", id.get());
+        assert_eq!(decibell_harness::probes::text_of(&key).as_deref(), Some("no"));
+        let any: gpui::AnyWindowHandle = window.into();
+        cx.update_window(any, |_, window, cx| window.focus_next(cx)).unwrap();
+        cx.run_until_parked();
+        assert_eq!(decibell_harness::probes::text_of(&key).as_deref(), Some("yes"), "focus_next reached the title-only toast");
+        cx.update_window(any, |_, window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse("escape").unwrap(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!cx.update(|cx| Toasts::is_shown(cx, id)), "Escape on the focused title-only toast closes it");
+    }
 }
