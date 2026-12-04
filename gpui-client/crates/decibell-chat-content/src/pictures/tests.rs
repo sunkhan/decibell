@@ -184,6 +184,114 @@ fn a_picture_over_the_caps_is_the_failed_state(cx: &mut TestAppContext) {
     assert_eq!(pictures.read_with(cx, |p, _| p.bytes()).0, 0, "nothing decoded");
 }
 
+type Held = Rc<RefCell<Vec<futures::channel::oneshot::Sender<()>>>>;
+
+/// The pipeline with every decode held, once begun, until the test releases it; `n` pictures
+/// already in memory (no fetches): keys 100…100 + n.
+fn held_pipeline(cx: &mut TestAppContext, n: i64) -> (Entity<Pictures>, Held, Vec<PicKey>) {
+    let (_fake, pictures) = setup(cx);
+    let held: Held = Rc::default();
+    let keys: Vec<PicKey> = (0..n).map(|i| key(100 + i, 120.)).collect();
+    pictures.update(cx, |p, _| {
+        p.hold_decodes = Some(held.clone());
+        for k in &keys {
+            p.provide(k.source.clone(), png(64, 32, [(k.w % 255) as u8, 9, 9, 255]));
+        }
+    });
+    (pictures, held, keys)
+}
+
+/// Lets the oldest held decode finish (a decode stopped before it began dropped its receiver).
+fn release_oldest(held: &Held) -> bool {
+    let mut held = held.borrow_mut();
+    held.retain(|tx| !tx.is_canceled());
+    if held.is_empty() {
+        return false;
+    }
+    let _ = held.remove(0).send(());
+    true
+}
+
+/// Decodes holding now (begun and waiting for their release).
+fn holding(held: &Held) -> usize {
+    held.borrow().iter().filter(|tx| !tx.is_canceled()).count()
+}
+
+/// Audit 2, B-15: a fast scroll (the wanted rows change every frame) with every decode slow:
+/// never more than [`DECODES`] decodes execute at once. A cancelled decode that began holds its
+/// slot until it ends; before the fix its slot was handed on at once while it ran on, so a fast
+/// scroll had as many running as rows went past.
+#[gpui::test]
+fn a_fast_scroll_never_runs_more_than_two_decodes(cx: &mut TestAppContext) {
+    let (pictures, held, keys) = held_pipeline(cx, 200);
+    let list = owner(cx);
+    pictures.read_with(cx, |p, _| p.take_decode_peak());
+    for step in 0..keys.len() - 4 {
+        // Four rows on screen, one row further each frame.
+        let wants = keys[step..step + 4].iter().map(|k| Want { key: k.clone(), visible: true }).collect();
+        pictures.update(cx, |p, cx| p.set_wants(list, wants, cx));
+        cx.run_until_parked();
+        let (executing, slots) = pictures.read_with(cx, |p, _| (p.decodes_executing(), p.decoding.len()));
+        assert!(executing <= DECODES && slots <= DECODES, "step {step}: {executing} decodes executing, {slots} slots held");
+        // Every third frame the oldest running decode ends.
+        if step % 3 == 0 {
+            release_oldest(&held);
+            cx.run_until_parked();
+        }
+    }
+    let peak = pictures.read_with(cx, |p, _| p.take_decode_peak());
+    assert!(peak <= DECODES, "{peak} decodes executed at once");
+    assert_eq!(peak, DECODES, "the scroll kept both slots busy");
+    // Everything ends; the last screen's pictures are in.
+    while release_oldest(&held) {
+        cx.run_until_parked();
+    }
+    for k in &keys[keys.len() - 5..keys.len() - 1] {
+        assert!(matches!(pictures.read_with(cx, |p, _| p.look(k)), Look::Ready(_)), "{k:?}");
+    }
+    assert_eq!(pictures.read_with(cx, |p, _| (p.decodes_executing(), p.decoding.len())), (0, 0));
+}
+
+/// A decode cancelled before it began frees its slot at once and never decodes; one cancelled
+/// after it began holds its slot until it ends, and its picture is dropped (or kept, when its row
+/// came back meanwhile).
+#[gpui::test]
+fn a_cancelled_decode_frees_its_slot_when_it_really_ends(cx: &mut TestAppContext) {
+    let (pictures, held, keys) = held_pipeline(cx, 6);
+    let list = owner(cx);
+    let want = |ks: &[PicKey]| ks.iter().map(|k| Want { key: k.clone(), visible: true }).collect::<Vec<_>>();
+    // Two decodes queued, gone again before either began: the next two start at once.
+    pictures.update(cx, |p, cx| p.set_wants(list, want(&keys[0..2]), cx));
+    pictures.update(cx, |p, cx| p.set_wants(list, want(&keys[2..4]), cx));
+    cx.run_until_parked();
+    assert_eq!(pictures.read_with(cx, |p, _| (p.decodes_executing(), p.decoding.len())), (2, 2));
+    assert_eq!(holding(&held), 2, "the first two never began");
+    // Both running ones scrolled away: they keep their slots, the next two wait.
+    pictures.update(cx, |p, cx| p.set_wants(list, want(&keys[4..6]), cx));
+    cx.run_until_parked();
+    assert_eq!(pictures.read_with(cx, |p, _| (p.decodes_executing(), p.decoding.len())), (2, 2));
+    assert_eq!(holding(&held), 2, "nothing else began");
+    // keys[3] comes back while its decode runs: no second decode of it.
+    pictures.update(cx, |p, cx| p.set_wants(list, want(&[keys[3].clone(), keys[4].clone(), keys[5].clone()]), cx));
+    cx.run_until_parked();
+    assert_eq!(holding(&held), 2);
+    // The first ends: its result is dropped, its slot goes to keys[4].
+    release_oldest(&held);
+    cx.run_until_parked();
+    assert!(matches!(pictures.read_with(cx, |p, _| p.look(&keys[2])), Look::Waiting));
+    assert_eq!(pictures.read_with(cx, |p, _| p.decoding.len()), 2);
+    // The rest end: keys[3] (wanted again) is in, and so are 4 and 5; 0 and 1 never decoded.
+    while release_oldest(&held) {
+        cx.run_until_parked();
+    }
+    for k in &keys[3..6] {
+        assert!(matches!(pictures.read_with(cx, |p, _| p.look(k)), Look::Ready(_)), "{k:?}");
+    }
+    let stats = pictures.read_with(cx, |p, _| p.stats);
+    assert_eq!(stats.decoded, 4, "keys 2, 3, 4, 5");
+    assert_eq!(pictures.read_with(cx, |p, _| p.take_decode_peak()), DECODES);
+}
+
 fn gif(frames: usize) -> Bytes {
     use image::codecs::gif::{GifEncoder, Repeat};
     use image::{Delay, Frame};

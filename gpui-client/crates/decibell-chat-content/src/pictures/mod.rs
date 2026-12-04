@@ -30,6 +30,7 @@ pub mod fetch;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -55,8 +56,48 @@ pub const DECODED_BUDGET_IDLE: usize = 4 * 1024 * 1024;
 /// Decoded pictures no list wants any more (active-tier alias preserved for callers).
 pub const DECODED_BUDGET: usize = DECODED_BUDGET_ACTIVE;
 /// Decodes running at once (GPUI's background executor runs other work too; capped at 2 to
-/// halve transient full-resolution RGBA decode spikes while scrolling attachment channels).
-const DECODES: usize = 2;
+/// halve transient full-resolution RGBA decode spikes while scrolling attachment channels). A
+/// decode holds its slot until it really ends: a cancelled one that had begun runs to its end
+/// (the decoders can't be stopped part-way) and only then frees it; one that hadn't begun is
+/// stopped before it does and frees it at once (audit 2, B-15).
+pub const DECODES: usize = 2;
+
+/// A decode's state, shared with its background task: the task moves it from `QUEUED` to
+/// `RUNNING` as it begins, a cancel from `QUEUED` to `CANCELLED` (then the task never decodes).
+const QUEUED: u8 = 0;
+const RUNNING: u8 = 1;
+const CANCELLED: u8 = 2;
+
+/// Still decodes executing now on any thread, and the most there were at once since the last
+/// [`Pictures::take_decode_peak`] (what the tests and the scroll self-tests count).
+#[derive(Clone, Default)]
+struct ExecutingCount {
+    now: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
+}
+
+/// Counts a decode while it lives (a panicking decode included).
+struct Executing(ExecutingCount);
+
+impl Executing {
+    fn begin(count: ExecutingCount) -> Executing {
+        let now = count.now.fetch_add(1, Ordering::Relaxed) + 1;
+        count.peak.fetch_max(now, Ordering::Relaxed);
+        Executing(count)
+    }
+}
+
+impl Drop for Executing {
+    fn drop(&mut self) {
+        self.0.now.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// One decode in flight: its task (which hands the result back) and its state.
+struct Decoding {
+    _task: Task<()>,
+    state: Arc<AtomicU8>,
+}
 /// An animation keeps every frame when they all fit in this; else it decodes as it plays.
 pub const ANIM_KEEP_BUDGET: usize = 8 << 20;
 /// ThumbHash bitmaps kept (`thumbhash.ts` `DECODED_MAX`).
@@ -229,7 +270,7 @@ pub struct Pictures {
     jobs: HashMap<Source, Job>,
     running: HashMap<SharedString, usize>,
     decode_queue: VecDeque<(PicKey, Option<Bytes>)>,
-    decoding: HashMap<PicKey, Task<()>>,
+    decoding: HashMap<PicKey, Decoding>,
     anims: HashMap<PicKey, Anim>,
     clock: u64,
     decoded_bytes: usize,
@@ -240,6 +281,11 @@ pub struct Pictures {
     painted_ids: HashSet<gpui::ImageId>,
     /// Screens: fetch (from memory) and decode within the call that asks.
     sync: bool,
+    executing: ExecutingCount,
+    /// Tests: every decode, once begun, waits for its sender here before it decodes (a decode
+    /// that takes as long as the test wants).
+    #[cfg(test)]
+    pub(crate) hold_decodes: Option<Rc<std::cell::RefCell<Vec<futures::channel::oneshot::Sender<()>>>>>,
     pub stats: Stats,
 }
 
@@ -285,6 +331,9 @@ impl Pictures {
             window_hidden: false,
             painted_ids: HashSet::new(),
             sync: false,
+            executing: ExecutingCount::default(),
+            #[cfg(test)]
+            hold_decodes: None,
             stats: Stats::default(),
         }
     }
@@ -384,6 +433,16 @@ impl Pictures {
 
     pub fn entry_count(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Still decodes executing now (on any thread).
+    pub fn decodes_executing(&self) -> usize {
+        self.executing.now.load(Ordering::Relaxed)
+    }
+
+    /// The most still decodes that executed at once since the last call; counting starts again.
+    pub fn take_decode_peak(&self) -> usize {
+        self.executing.peak.swap(self.executing.now.load(Ordering::Relaxed), Ordering::Relaxed)
     }
 
     /// Fetches in flight or queued.
@@ -499,8 +558,15 @@ impl Pictures {
             .collect();
         for key in &gone {
             self.entries.remove(key);
-            self.decoding.remove(key);
-            self.stats.cancelled += 1;
+            // A decode that hasn't begun is stopped before it does and frees its slot now; one
+            // that has begun keeps its slot until it ends (`decoded` then drops its result).
+            match self.decoding.get(key) {
+                Some(d) if d.state.compare_exchange(QUEUED, CANCELLED, Ordering::AcqRel, Ordering::Acquire).is_err() => {}
+                _ => {
+                    self.decoding.remove(key);
+                    self.stats.cancelled += 1;
+                }
+            }
         }
         self.decode_queue.retain(|(key, _)| !gone.contains(key));
         let live: HashSet<&Source> = self.entries.iter().filter(|(_, e)| matches!(e.state, State::Waiting)).map(|(k, _)| &k.source).collect();
@@ -566,26 +632,42 @@ impl Pictures {
                 continue;
             };
             let spec = key.spec();
+            let state = Arc::new(AtomicU8::new(QUEUED));
             if self.sync {
                 let started = Instant::now();
                 let result = decode_any(bytes, spec);
-                self.decoding.insert(key.clone(), Task::ready(()));
+                self.decoding.insert(key.clone(), Decoding { _task: Task::ready(()), state });
                 self.decoded(key, result, started.elapsed(), cx);
                 continue;
             }
+            let flag = state.clone();
+            let count = self.executing.clone();
+            #[cfg(test)]
+            let hold = self.hold_decodes.as_ref().map(|senders| {
+                let (tx, rx) = futures::channel::oneshot::channel::<()>();
+                senders.borrow_mut().push(tx);
+                rx
+            });
             let decode = cx.background_spawn(async move {
+                // Cancelled before it began: no decode.
+                flag.compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire).ok()?;
+                let _executing = Executing::begin(count);
+                #[cfg(test)]
+                if let Some(hold) = hold {
+                    let _ = hold.await;
+                }
                 let started = Instant::now();
                 let result = decode_any(bytes, spec);
-                (result, started.elapsed())
+                Some((result, started.elapsed()))
             });
             let task = cx.spawn({
                 let key = key.clone();
                 async move |this, cx| {
-                    let (result, took) = decode.await;
+                    let Some((result, took)) = decode.await else { return };
                     let _ = this.update(cx, |this, cx| this.decoded(key, result, took, cx));
                 }
             });
-            self.decoding.insert(key, task);
+            self.decoding.insert(key, Decoding { _task: task, state });
         }
         loop {
             let next = self
@@ -784,7 +866,8 @@ impl Pictures {
         }
         self.running.clear();
         self.decode_queue.clear();
-        self.decoding.clear();
+        // Decodes that began keep their slots until they end (their results find no entry).
+        self.decoding.retain(|_, d| d.state.compare_exchange(QUEUED, CANCELLED, Ordering::AcqRel, Ordering::Acquire).is_err());
         self.encoded = Encoded::default();
         self.local_oversized.clear();
         self.wants.clear();
