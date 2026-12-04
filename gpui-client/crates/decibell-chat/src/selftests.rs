@@ -31,7 +31,7 @@ pub fn selftests() -> Vec<SelfTest> {
         SelfTest { name: "chat-idle", about: "a channel open and at rest draws no frame for 10 s", run: |cx| Box::pin(idle(cx)) },
         SelfTest {
             name: "chat-geometry",
-            about: "the list's geometry in all four themes: at each text size (11–17 px) and at scale factors 1, 1.25, 1.5 and 2 (X11 children with GPUI_X11_SCALE_FACTOR), a live message moves the row being read 0 px and a new last row ends flush with the viewport to the device pixel (B-9); every row's top and height on both fixture channels equal the stored expectation at the default text size, scales 1 and 2 (B-8; DECIBELL_BLESS_ROWS=1 writes it)",
+            about: "the list's geometry in all four themes: at each text size (11–17 px) and at scale factors 1, 1.25, 1.5 and 2 (X11 children with GPUI_X11_SCALE_FACTOR), a live message moves the row being read 0 px and a new last row ends flush with the viewport to the device pixel (B-9); every row's top and height on both fixture channels equal the stored expectation at the default text size, scales 1 and 2, in a 900 x 460 window (B-8, L-9; DECIBELL_BLESS_ROWS=1 writes it)",
             run: |cx| Box::pin(geometry(cx)),
         },
         SelfTest { name: "chat-geometry-child", about: "(chat-geometry's child, at the scale its environment sets)", run: |cx| Box::pin(geometry_child(cx)) },
@@ -85,11 +85,17 @@ impl Harness {
     }
 
     pub fn open_pages(app: &gpui::AsyncApp, which: Which, pages: usize) -> Result<Harness> {
+        Self::open_pages_sized(app, which, pages, (1280., 800.))
+    }
+
+    /// [`Self::open_pages`] in a window whose visible part is `visible` (logical px).
+    pub fn open_pages_sized(app: &gpui::AsyncApp, which: Which, pages: usize, visible: (f32, f32)) -> Result<Harness> {
         let (handle, pane) = app.update(|cx| -> Result<(AnyWindowHandle, Entity<FixturePane>)> {
-            let bounds = Bounds::centered(None, outer_window_size(size(px(1280.), px(800.))), cx);
+            let bounds = Bounds::centered(None, outer_window_size(size(px(visible.0), px(visible.1))), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(800.), px(600.))),
+                // The app's 800 x 600 minimum, or less for a smaller test window.
+                window_min_size: Some(size(px(visible.0.min(800.)), px(visible.1.min(600.)))),
                 titlebar: Some(TitlebarOptions { title: Some("Decibell chat test".into()), appears_transparent: true, traffic_light_position: None }),
                 window_decorations: Some(WindowDecorations::Client),
                 app_id: Some("decibell".into()),
@@ -790,6 +796,60 @@ fn geometry_file() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/row-geometry.json")
 }
 
+/// The size (logical px, the frame's visible part) of the windows whose rows are compared with the
+/// stored ones. Small enough that the window gets it at scale 2 on a 1920 x 1080 screen (1880 x
+/// 1000 device px with the frame's inset): a window the screen can't hold is shrunk by the window
+/// manager to the output it lands on, and the rows' pictures follow the list's height
+/// (`media::max_image_height`, 16·√h), so the stored rows held only on the monitor they were made
+/// on (audit 2, L-9: asked 800 px tall at scale 2, the window was 540 on the 1080p output when the
+/// rows were stored and 720 on the 1440p one later: every row with a picture 15 px taller).
+const GEOMETRY_WINDOW: (f32, f32) = (900., 460.);
+
+/// How one fixture's rows in one theme differ from the stored ones, classified: rows whose height
+/// changed (by how much), rows that only moved with the heights above them, and anything else.
+#[derive(Default)]
+struct RowsDiff {
+    /// (id, kind, height now − stored).
+    heights: Vec<(i64, String, f64)>,
+    /// Rows whose top differs by exactly the height changes above them.
+    moved_with: usize,
+    /// Anything else: (id, kind, top now − expected after the height changes above, other id).
+    other: Vec<(i64, String, f64, i64)>,
+    /// The height changes above the current row.
+    above: f64,
+}
+
+impl RowsDiff {
+    #[allow(clippy::too_many_arguments)]
+    fn row(&mut self, id: i64, eid: i64, kind: &str, top: f64, etop: f64, height: f64, eheight: f64) {
+        let dtop = top - etop;
+        if id != eid || (dtop - self.above).abs() > 1e-3 {
+            self.other.push((id, kind.to_string(), dtop - self.above, eid));
+        } else if dtop != 0. {
+            self.moved_with += 1;
+        }
+        let dheight = height - eheight;
+        if dheight != 0. {
+            self.heights.push((id, kind.to_string(), dheight));
+            self.above += dheight;
+        }
+    }
+
+    fn summary(&self, key: &str) -> Option<String> {
+        if self.heights.is_empty() && self.other.is_empty() {
+            return None;
+        }
+        let heights: Vec<String> = self.heights.iter().map(|(id, kind, d)| format!("row {id} ({kind}) {d:+} px")).collect();
+        let other: Vec<String> = self.other.iter().map(|(id, kind, d, eid)| format!("row {id} ({kind}, stored {eid}) top {d:+} px")).collect();
+        Some(format!(
+            "{key}: heights changed: [{}]; {} rows below moved with them; other differences: [{}]",
+            heights.join(", "),
+            self.moved_with,
+            other.join(", ")
+        ))
+    }
+}
+
 /// The scale factors the children run at: GPUI's X11 backend takes `GPUI_X11_SCALE_FACTOR`.
 const GEOMETRY_SCALES: [&str; 4] = ["1", "1.25", "1.5", "2"];
 
@@ -895,6 +955,8 @@ async fn geometry_in(cx: &TestCx, want: f32, bless: bool, stored: serde_json::Va
     let default_size = decibell_theme::DEFAULT_TEXT_SIZE_PX;
     let row_scale = cx.update(|_, cx| cx.theme().row_scale())?;
     let mut failures: Vec<String> = Vec::new();
+    // What a failure of the stored rows comes to, per fixture and theme (printed whole).
+    let mut summaries: Vec<String> = Vec::new();
     let mut blessed = serde_json::json!({});
     let mut checked_rows = 0usize;
 
@@ -902,10 +964,38 @@ async fn geometry_in(cx: &TestCx, want: f32, bless: bool, stored: serde_json::Va
     let integer = want.fract() == 0.;
     if integer {
         for (fixture, which) in [("chat-fixture", Which::General), ("chat-features", Which::Features)] {
-            let h = Harness::open_pages(cx.app(), which, 3)?;
+            let h = Harness::open_pages_sized(cx.app(), which, 3, GEOMETRY_WINDOW)?;
             let run = async {
                 let scale = h.cx.update(|window, _| window.scale_factor())?;
                 ensure!(scale == want, "the window's scale factor is {scale}, GPUI_X11_SCALE_FACTOR asked for {want}");
+                // The rows follow the list's size (their pictures its height): the list must be the
+                // one the stored rows were made in, not one the window manager shrank.
+                h.rest().await?;
+                let (viewport, list) = h.cx.update(|window, _| window.viewport_size())
+                    .and_then(|v| h.with(|list, _| (v, list.bounds().size)))?;
+                let list = (f32::from(list.width), f32::from(list.height));
+                cx.log(format_args!(
+                    "{fixture} at scale {want}: window {} x {} (its visible part asked {} x {}), the list {} x {}",
+                    f32::from(viewport.width),
+                    f32::from(viewport.height),
+                    GEOMETRY_WINDOW.0,
+                    GEOMETRY_WINDOW.1,
+                    list.0,
+                    list.1
+                ));
+                let list_key = format!("{fixture}/scale-{want}/list");
+                if bless {
+                    blessed[&list_key] = serde_json::json!([list.0, list.1]);
+                } else {
+                    let stored_list = stored[&list_key].as_array().map(|a| (a[0].as_f64().unwrap_or(0.) as f32, a[1].as_f64().unwrap_or(0.) as f32));
+                    ensure!(
+                        stored_list == Some(list),
+                        "{fixture} at scale {want}: the list is {} x {}, the stored rows were made in one of {:?}: the window isn't the size asked (a screen that can't hold it at this scale shrinks it; 1920 x 1080 holds it at scale 2)",
+                        list.0,
+                        list.1,
+                        stored_list
+                    );
+                }
                 for theme in ThemeId::ALL {
                     h.cx.update(|_, cx| {
                         Theme::set(cx, theme);
@@ -933,12 +1023,17 @@ async fn geometry_in(cx: &TestCx, want: f32, bless: bool, stored: serde_json::Va
                     if expected.len() != rows.len() {
                         failures.push(format!("{key}: {} rows, {} expected", rows.len(), expected.len()));
                     }
+                    let mut diff = RowsDiff::default();
                     for ((id, top, height, kind), e) in rows.iter().zip(expected) {
                         let (eid, etop, eheight) = (e["id"].as_i64().unwrap_or(-1), e["top"].as_f64().unwrap_or(f64::NAN), e["height"].as_f64().unwrap_or(f64::NAN));
                         if *id != eid || *top != etop || *height as f64 != eheight {
                             failures.push(format!("{key}: row {id} ({kind}) top {top} height {height}, expected row {eid} top {etop} height {eheight}"));
                         }
+                        diff.row(*id, eid, kind, *top as f64, etop, *height as f64, eheight);
                         checked_rows += 1;
+                    }
+                    if let Some(summary) = diff.summary(&key) {
+                        summaries.push(summary);
                     }
                 }
                 anyhow::Ok(())
@@ -1007,6 +1102,9 @@ async fn geometry_in(cx: &TestCx, want: f32, bless: bool, stored: serde_json::Va
         "scale {want}: 0 px rule and flush bottom in {combos} theme × text-size cases{}",
         if integer { format!("; {checked_rows} row geometries against the stored ones") } else { String::new() }
     ));
+    for summary in &summaries {
+        cx.log(format_args!("  {summary}"));
+    }
     for failure in failures.iter().take(40) {
         cx.log(format_args!("  {failure}"));
     }
