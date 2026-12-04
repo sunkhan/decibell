@@ -384,75 +384,103 @@ pub(crate) async fn carry_stream(model: &Model, server: ServerId, channel: Chann
     }
 }
 
-/// Push the preferences a freshly started engine does not read from the config itself:
-/// the voice-activity threshold, the DSP switches, the separate stream output
-/// (`applyVoicePrefs`). Shared by the community join and the DM call. The devices are
-/// not re-sent: the engine opened the saved ones (a re-send was an audible pop).
+/// A saved audio preference as a newly started engine is handed it (`apply_voice_prefs`).
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum EnginePref {
+    /// The voice-activity threshold, as the core takes it (`core_threshold_db`).
+    Threshold(f64),
+    EchoCancellation(bool),
+    NoiseSuppression(u8),
+    AutoGain(bool),
+    AutoSensitivity(bool),
+    StudioMode(bool),
+    SpatialAudio(bool),
+    InputVolume(f64),
+    OutputVolume(f64),
+    StreamDucking(bool, u8),
+    StreamStereo(bool),
+}
+
+/// What of Settings → Audio a new engine (a voice channel joined or rejoined, a DM call)
+/// doesn't read from the config itself, in the order it is sent. It reads the input and
+/// output devices and Studio Mode as it starts (the config flushed first: `flush_saved`);
+/// the separate stream output, the spatial places and the per-user volumes go separately;
+/// push to talk, its release delay and keys are the process's (`voice_gate`, the hotkeys),
+/// not an engine's; the push-to-talk cues are played here. Every engine starts with "Stereo
+/// stream audio" off: until audit 2's C-43 it wasn't in this list, so a saved "on" played
+/// stream sound in mono in every session until the switch was clicked again.
+pub(crate) fn engine_prefs(s: &decibell_core::config::AppSettings) -> [EnginePref; 11] {
+    [
+        EnginePref::Threshold(core_threshold_db(s.voice_threshold_db)),
+        EnginePref::EchoCancellation(s.aec_enabled),
+        EnginePref::NoiseSuppression(s.noise_suppression_level),
+        EnginePref::AutoGain(s.agc_enabled),
+        EnginePref::AutoSensitivity(s.auto_sensitivity),
+        EnginePref::StudioMode(s.studio_mode),
+        EnginePref::SpatialAudio(s.spatial_audio_enabled),
+        EnginePref::InputVolume(s.input_volume.clamp(0.0, 2.0)),
+        EnginePref::OutputVolume(s.output_volume.clamp(0.0, 2.0)),
+        EnginePref::StreamDucking(s.stream_ducking_enabled, s.stream_ducking_amount.min(100)),
+        EnginePref::StreamStereo(s.stream_stereo),
+    ]
+}
+
+fn send_pref(pref: EnginePref, cx: &mut App) {
+    use api::voice as v;
+    match pref {
+        EnginePref::Threshold(threshold_db) => fire("set_voice_threshold", v::set_voice_threshold(v::SetVoiceThresholdArgs { threshold_db }), cx),
+        EnginePref::EchoCancellation(enabled) => fire("set_aec_enabled", v::set_aec_enabled(v::SetAecEnabledArgs { enabled }), cx),
+        EnginePref::NoiseSuppression(level) => {
+            fire("set_noise_suppression_level", v::set_noise_suppression_level(v::SetNoiseSuppressionLevelArgs { level }), cx)
+        }
+        EnginePref::AutoGain(enabled) => fire("set_agc_enabled", v::set_agc_enabled(v::SetAgcEnabledArgs { enabled }), cx),
+        EnginePref::AutoSensitivity(enabled) => fire("set_auto_sensitivity", v::set_auto_sensitivity(v::SetAutoSensitivityArgs { enabled }), cx),
+        EnginePref::StudioMode(enabled) => fire("set_studio_mode", v::set_studio_mode(v::SetStudioModeArgs { enabled }), cx),
+        EnginePref::SpatialAudio(enabled) => {
+            fire("set_spatial_audio_enabled", v::set_spatial_audio_enabled(v::SetSpatialAudioEnabledArgs { enabled }), cx)
+        }
+        EnginePref::InputVolume(gain) => fire("set_input_volume", v::set_input_volume(v::SetInputVolumeArgs { gain }), cx),
+        EnginePref::OutputVolume(gain) => fire("set_output_volume", v::set_output_volume(v::SetOutputVolumeArgs { gain }), cx),
+        EnginePref::StreamDucking(enabled, amount) => {
+            fire("set_stream_ducking", v::set_stream_ducking(v::SetStreamDuckingArgs { enabled, amount }), cx)
+        }
+        EnginePref::StreamStereo(enabled) => fire("set_stream_stereo", v::set_stream_stereo(v::SetStreamStereoArgs { enabled }), cx),
+    }
+}
+
+/// Push the preferences a freshly started engine does not read from the config itself
+/// (`engine_prefs`; `applyVoicePrefs`). Shared by the community join and the DM call. The
+/// devices are not re-sent: the engine opened the saved ones (a re-send was an audible pop).
 pub fn apply_voice_prefs(model: &Model, cx: &mut App) {
     let s = model.settings.read(cx).get().clone();
-    fire(
-        "set_voice_threshold",
-        api::voice::set_voice_threshold(api::voice::SetVoiceThresholdArgs { threshold_db: core_threshold_db(s.voice_threshold_db) }),
-        cx,
-    );
-    if s.separate_stream_output {
-        // Enabling the split rebuilds the voice output on the default device: the chosen
-        // devices go after it.
-        let (output, stream_output) = (s.output_device.clone(), s.stream_output_device.clone());
-        cx.spawn(async move |_| {
-            let _ = core(api::voice::set_separate_stream_output(api::voice::SetSeparateStreamOutputArgs {
-                enabled: true,
-                device: stream_output.clone(),
-            }))
-            .await;
-            let _ = core(api::voice::set_output_device(api::voice::SetOutputDeviceArgs { name: output })).await;
-            let _ = core(api::voice::set_stream_output_device(api::voice::SetStreamOutputDeviceArgs { name: stream_output })).await;
-        })
-        .detach();
+    for pref in engine_prefs(&s) {
+        let after = pref.clone();
+        send_pref(pref, cx);
+        match after {
+            EnginePref::Threshold(_) if s.separate_stream_output => {
+                // Enabling the split rebuilds the voice output on the default device: the
+                // chosen devices go after it.
+                let (output, stream_output) = (s.output_device.clone(), s.stream_output_device.clone());
+                cx.spawn(async move |_| {
+                    let _ = core(api::voice::set_separate_stream_output(api::voice::SetSeparateStreamOutputArgs {
+                        enabled: true,
+                        device: stream_output.clone(),
+                    }))
+                    .await;
+                    let _ = core(api::voice::set_output_device(api::voice::SetOutputDeviceArgs { name: output })).await;
+                    let _ = core(api::voice::set_stream_output_device(api::voice::SetStreamOutputDeviceArgs { name: stream_output })).await;
+                })
+                .detach();
+            }
+            EnginePref::SpatialAudio(_) => {
+                // A new engine knows no positions: everyone's, once (roster changes then send
+                // what changes).
+                let uids = current_session_peer_uids(model, cx);
+                push_spatial_positions(model, &uids, true, cx);
+            }
+            _ => {}
+        }
     }
-    fire("set_aec_enabled", api::voice::set_aec_enabled(api::voice::SetAecEnabledArgs { enabled: s.aec_enabled }), cx);
-    fire(
-        "set_noise_suppression_level",
-        api::voice::set_noise_suppression_level(api::voice::SetNoiseSuppressionLevelArgs { level: s.noise_suppression_level }),
-        cx,
-    );
-    fire("set_agc_enabled", api::voice::set_agc_enabled(api::voice::SetAgcEnabledArgs { enabled: s.agc_enabled }), cx);
-    fire(
-        "set_auto_sensitivity",
-        api::voice::set_auto_sensitivity(api::voice::SetAutoSensitivityArgs { enabled: s.auto_sensitivity }),
-        cx,
-    );
-    fire(
-        "set_studio_mode",
-        api::voice::set_studio_mode(api::voice::SetStudioModeArgs { enabled: s.studio_mode }),
-        cx,
-    );
-    fire(
-        "set_spatial_audio_enabled",
-        api::voice::set_spatial_audio_enabled(api::voice::SetSpatialAudioEnabledArgs { enabled: s.spatial_audio_enabled }),
-        cx,
-    );
-    // A new engine knows no positions: everyone's, once (roster changes then send what changes).
-    let uids = current_session_peer_uids(model, cx);
-    push_spatial_positions(model, &uids, true, cx);
-    fire(
-        "set_input_volume",
-        api::voice::set_input_volume(api::voice::SetInputVolumeArgs { gain: s.input_volume.clamp(0.0, 2.0) }),
-        cx,
-    );
-    fire(
-        "set_output_volume",
-        api::voice::set_output_volume(api::voice::SetOutputVolumeArgs { gain: s.output_volume.clamp(0.0, 2.0) }),
-        cx,
-    );
-    fire(
-        "set_stream_ducking",
-        api::voice::set_stream_ducking(api::voice::SetStreamDuckingArgs {
-            enabled: s.stream_ducking_enabled,
-            amount: s.stream_ducking_amount.min(100),
-        }),
-        cx,
-    );
 }
 
 // ── Mic, headphones, leaving ────────────────────────────────────────────────
@@ -1426,3 +1454,7 @@ pub fn set_codec_toggles(use_av1: bool, use_h265: bool, cx: &mut App) {
 pub fn force_keyframe(cx: &mut App) {
     fire("force_keyframe", api::streaming::force_keyframe(), cx);
 }
+
+#[cfg(test)]
+#[path = "voice_prefs_tests.rs"]
+mod voice_prefs_tests;

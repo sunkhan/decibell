@@ -1,0 +1,74 @@
+//! What of Settings → Audio a new voice engine is handed (audit 2, C-43): every saved value
+//! that the engine doesn't read from the config itself as it starts. The same list goes to a
+//! voice channel joined or rejoined and to a DM call (`apply_voice_prefs`).
+
+use decibell_core::config::AppSettings;
+
+use super::{EnginePref, engine_prefs};
+
+/// Every value away from a new profile's: each reaches the engine as saved. Before C-43's fix
+/// "Stereo stream audio" was missing, so a saved "on" played stream sound in mono in every new
+/// session until the switch was clicked again.
+#[test]
+fn every_saved_audio_setting_reaches_a_new_engine() {
+    let mut s = AppSettings::default();
+    s.voice_threshold_db = Some(-33.0);
+    s.aec_enabled = false;
+    s.noise_suppression_level = 2;
+    s.agc_enabled = false;
+    s.auto_sensitivity = false;
+    s.studio_mode = true;
+    s.spatial_audio_enabled = true;
+    s.input_volume = 1.5;
+    s.output_volume = 0.25;
+    s.stream_ducking_enabled = true;
+    s.stream_ducking_amount = 70;
+    s.stream_stereo = true;
+    assert_eq!(
+        engine_prefs(&s),
+        [
+            EnginePref::Threshold(-33.0),
+            EnginePref::EchoCancellation(false),
+            EnginePref::NoiseSuppression(2),
+            EnginePref::AutoGain(false),
+            EnginePref::AutoSensitivity(false),
+            EnginePref::StudioMode(true),
+            EnginePref::SpatialAudio(true),
+            EnginePref::InputVolume(1.5),
+            EnginePref::OutputVolume(0.25),
+            EnginePref::StreamDucking(true, 70),
+            EnginePref::StreamStereo(true),
+        ]
+    );
+}
+
+/// A new profile's values, and the clamps: the threshold's floor means "always open" (−96 for
+/// the core), volumes stay within 0 … 200 %, ducking within 100 %.
+#[test]
+fn a_new_profile_and_out_of_range_values() {
+    let d = AppSettings::default();
+    assert_eq!(
+        engine_prefs(&d),
+        [
+            EnginePref::Threshold(-50.0),
+            EnginePref::EchoCancellation(true),
+            EnginePref::NoiseSuppression(1),
+            EnginePref::AutoGain(true),
+            EnginePref::AutoSensitivity(true),
+            EnginePref::StudioMode(false),
+            EnginePref::SpatialAudio(false),
+            EnginePref::InputVolume(1.0),
+            EnginePref::OutputVolume(1.0),
+            EnginePref::StreamDucking(false, 50),
+            EnginePref::StreamStereo(false),
+        ]
+    );
+    let mut s = AppSettings::default();
+    s.voice_threshold_db = Some(-60.0);
+    s.input_volume = 3.0;
+    s.output_volume = -1.0;
+    s.stream_ducking_amount = 250;
+    let p = engine_prefs(&s);
+    assert_eq!(p[0], EnginePref::Threshold(-96.0));
+    assert_eq!((&p[7], &p[8], &p[9]), (&EnginePref::InputVolume(2.0), &EnginePref::OutputVolume(0.0), &EnginePref::StreamDucking(false, 100)));
+}

@@ -2017,6 +2017,13 @@ Things only the owner can do; nothing here blocks the rest.
      button (it undeafens and unmutes), mutes, deafens twice from two places (the panel and the hotkey),
      undeafens; then the same with the hotkeys only. After every click the mic indicator and what A hears agree:
      A hears B exactly while B's panel shows B unmuted. Nothing about how B sounds changes.
+  4. Stereo stream audio (C-44): A watches B's stream of music whose left and right differ (a panned track) and
+     switches "Stereo stream audio" on and off mid-stream, several times: left stays left, and each switch is a
+     fade-out, a gap of a device period or two and a fade-in in the other layout, never a tick. (Before: left and
+     right swapped for good after half of the switches on, and a click at every switch.)
+  5. Saved settings in a new session (C-43): with "Stereo stream audio" saved on, A joins and watches B's
+     stream: the first sound is already stereo; the same in a DM call where B shares with sound. (Before: mono
+     until the switch was clicked again.)
 - **Interface sounds, side by side with Electron** (native client and Electron on the same account settings,
   same headphones): join and leave a voice channel, have someone else join and leave, mute / unmute, deafen /
   undeafen, start and stop a stream, call and be called (ring until answered, declined, timed out; with Do Not
