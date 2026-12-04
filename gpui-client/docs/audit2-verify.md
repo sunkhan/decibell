@@ -79,7 +79,7 @@ repair it: `rejoin_locked` keeps the reconnecting client it finds. Also reached 
 with a broken database, for every member who reconnects. The model test
 `a_refused_reconnect_reads_as_a_revoked_membership` asserts the behaviour with `not_member` only.
 
-### V-2 (S3): the server bar's pictures still skip the picture caps (part of B-16, known)
+### V-2 (S3): the server bar's pictures still skip the picture caps (part of B-16, known) **Fixed: gpui-client server bar: a community's picture goes through the network picture bound**
 `G/decibell-shell/src/server_bar.rs:218-231` builds a `gpui::Image` from a community's data URL with no header
 check, so GPUI decodes it with the `image` crate's defaults (512 MiB, no side cap). B-16's line says so; A-15's
 commit rewrote much of that file and left it. Every member's client draws it.
