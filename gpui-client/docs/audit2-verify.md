@@ -206,3 +206,23 @@ head `4f1b67fe`'s build.
   releasing the lock: "muted, not deafened" in between, and sometimes last (`voice-mute` 1 of 20 before, timed out
   waiting for the unmute). One call, one announcement; `voice-mute` (now pressing the button while deafened from the
   dock, the user panel and the hotkey) 20 of 20, one change of the shown state per press.
+- **L-8, `avatar-letter-while-decoding` failing after its fix** (the full run of `4f1b67fe`: "the first frame
+  after it showed again drew ["picture"]"). **Fixed: avatar-letter-while-decoding reads every render's face; it
+  runs on the private display.** Not a regression of A-7 and not a picture that survived the hide: the test
+  checks the cache dropped it (it had), and GPUI's decode is always asynchronous (`CachedLoad`: the first use
+  returns nothing), so the first render after the show can only draw the letter. The test sampled the avatar's
+  probe (the last render's face) after each frame, and missed the letter when two frames came between two
+  samples: the full run had the machine loaded (it ran on the real display, beside builds), and on the private
+  display, where frames come at once, the old test failed 4 of 5 while drawing the letter every time. The probe now
+  keeps every render's face in order (`probes::text_each` / `take_history`); 10 of 10 on the private display,
+  out of `REAL_DISPLAY`.
+- **L-9, `chat-geometry` at scale 2** (668 failures). **Fixed: chat-geometry stores its rows from a window every
+  screen here holds at scale 2, and says which rows moved.** Classified: in every theme exactly the rows with a
+  picture were 15 px taller (one 8 px), all the rows below them moved with them, nothing else; at scale 2 they now
+  measured what scale 1 measures. No commit moved them: a picture's box follows the list's height
+  (`media::max_image_height`, 16·√h), and the test asked for a 1280 x 800 window, which no screen here holds at
+  scale 2 (1600 device px): the window manager shrinks it to the output it lands on, 720 px tall on the 1440p
+  monitor now, about 540 on the 1080p one when the rows were stored. The rows are now made in a 900 x 460 window
+  (1880 x 1000 device px at scale 2 with the frame) and stored again with the list's size, which the test checks
+  first; a failure says, per fixture and theme, which rows' heights changed and by how much, how many rows only
+  moved with them, and anything else. `chat-geometry` 2 of 2 after storing them again (the window 940 x 500 and the list 920 x 376 at both scales).
