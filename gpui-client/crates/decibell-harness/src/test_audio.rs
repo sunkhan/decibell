@@ -292,8 +292,23 @@ pub struct GuardReport {
     pub error: Option<String>,
 }
 
+/// What a guard's extra look returns: each stream (or link) it found, and whether the test owns
+/// it.
+pub type Looked = Result<Vec<(ProcessStream, bool)>>;
+
 impl StreamGuard {
     pub fn start(root: u32, allowed: impl Fn(&ProcessStream) -> bool + Send + 'static) -> StreamGuard {
+        Self::start_with(root, allowed, || Ok(Vec::new()))
+    }
+
+    /// [`Self::start`], with `extra` run at every look as well: the voice tests' parents list the
+    /// links into the stream-audio tap's capture sink there (an app's sound being captured is a
+    /// link, not a stream of the app: in "All apps" the tap links every app on the desktop).
+    pub fn start_with(
+        root: u32,
+        allowed: impl Fn(&ProcessStream) -> bool + Send + 'static,
+        extra: impl Fn() -> Looked + Send + 'static,
+    ) -> StreamGuard {
         use std::sync::atomic::Ordering;
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_thread = stop.clone();
@@ -303,11 +318,17 @@ impl StreamGuard {
                 let mut report = GuardReport::default();
                 loop {
                     let done = stop_thread.load(Ordering::Acquire);
-                    match streams_of_tree(&process_tree(root)) {
+                    let looked = streams_of_tree(&process_tree(root))
+                        .map(|streams| streams.into_iter().map(|s| { let ok = allowed(&s); (s, ok) }).collect::<Vec<_>>())
+                        .and_then(|mut all| {
+                            all.extend(extra()?);
+                            Ok(all)
+                        });
+                    match looked {
                         Ok(streams) => {
                             report.looks += 1;
-                            for s in streams {
-                                if !allowed(&s) && !report.violations.contains(&s) {
+                            for (s, ok) in streams {
+                                if !ok && !report.violations.contains(&s) {
                                     report.violations.push(s.clone());
                                 }
                                 if !report.streams.contains(&s) {

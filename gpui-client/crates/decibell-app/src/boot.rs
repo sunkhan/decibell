@@ -274,6 +274,13 @@ fn start(
             // `--check`: a self-test's signed-in child; its sounds never reach the real output.
             let cues = crate::audio::CueOutput::from_env(args.check.is_some());
             crate::app::start_core(&model, cues, cx);
+            // `--check`: a stream with sound taps only the test's own sources (its parent's
+            // processes, the tones it plays), never the desktop's apps, whatever the share mode
+            // says ("All apps" links every app otherwise).
+            #[cfg(unix)]
+            if args.check.is_some() {
+                decibell_core::api::audio::set_stream_tap_scope(Some(std::os::unix::process::parent_id()));
+            }
             // The names a crash report must never carry (the account, the communities).
             crate::crash::watch_names(&model, cx);
             #[cfg(feature = "dev")]

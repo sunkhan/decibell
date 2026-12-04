@@ -23,7 +23,9 @@
 //! → `set_default_output_override`). **The parent guards it**: while the app runs, a thread
 //! looks every 200 ms at where every audio stream of the app and of the processes it started sits
 //! (`test_audio::StreamGuard`, read-only `pactl`) and the test fails if one was ever on a device
-//! that isn't this test's (audit 2, C-15). Every process the checks start is killed when the check
+//! that isn't this test's (audit 2, C-15); it also reads the links into the stream-audio tap's
+//! capture sink (`pw-dump`), each of which must come from the test's own processes (the app's tap
+//! is scoped to them under `--check`: "All apps" would link every app on the desktop). Every process the checks start is killed when the check
 //! ends, pass or fail.
 
 use std::io::BufRead as _;
@@ -86,7 +88,7 @@ const TESTS: &[(&str, &str)] = &[
     ("voice-stream-gate", "(PARITY 8.1) a throwaway voice channel whose @everyone overwrite denies STREAM (made by alice, deleted by the parent whatever happens): no share button in the dock or the empty room and the copy doesn't offer it; the overwrite cleared, both come back while we're there; denied again with the Go Live dialog open, the dialog stays (as the renderer's) and Go Live is refused by the community with its toast; Stop sharing ends our side"),
     ("voice-golive-sources", "(PARITY 8.1) DECIBELL_GO_LIVE_SOURCES=fixture, the in-app source grid (the Windows grid's code) on the fake portal: Go Live does nothing until a source is picked; Screen 2, then a window on the Windows tab, picked by a click; Go Live then starts"),
     ("voice-stream-audio", "(PARITY 8.3) perf4 streams a recording with a 440 Hz tone, levels read from two null sinks' monitors: heard on the voice output only while watched; the stream volume's track at 25 % plays it at about a quarter, its mute silences it; the separate stream output plays it on that sink alone and follows the option and its device; server-muted by alice, the stream keeps its sound; unwatched, silent"),
-    ("voice-stream-sound", "(PARITY 8.3) our Go Live with sound (the fake portal, the core's PipeWire tap): two test tones of the parent's are listed (the second once it starts, by the 2 s refresh), never Decibell; Only these / All except / All apps and ticks, in the dialog and in the live popover, reach the tap (its links read from the PipeWire graph, the captured level for one ticked tone); a ticked tone that stops stays listed as not running; the tap's sink goes with the stream"),
+    ("voice-stream-sound", "(PARITY 8.3) our Go Live with sound (the fake portal, the core's PipeWire tap): two test tones of the parent's are listed (the second once it starts, by the 2 s refresh), never Decibell; Only these / All except / All apps and ticks, in the dialog and in the live popover, reach the tap (its links read from the PipeWire graph, the captured level for one ticked tone; scoped to the test's processes, so All apps and All except link the tones only, never the desktop's apps: the guard checks every link); a ticked tone that stops stays listed as not running; the tap's sink goes with the stream"),
     ("call-share", "perf4 shares a recording in a call: the stream tile, watched; back to the tiles and focus again; theater; fullscreen and Escape; the mini-player; stopped while fullscreen: tile gone, fullscreen left, decoder freed; shared again, then perf4 hangs up"),
 ];
 
@@ -302,9 +304,16 @@ async fn parent_env_log(
     // Every audio stream of the app and of the peers it starts sits on this test's sinks (their
     // monitors for capture) or on the core's own stream-audio tap, for the whole run: never on
     // the desktop's devices (audit 2, C-15: the echo canceller recorded the desktop's output).
+    // The same for what the app's stream-audio tap links into its capture sink: only this test's
+    // own sources (the tones it plays), never another app of the desktop.
     let guard = sink.as_ref().map(|_| {
         let ours = format!("decibell-selftest-{}", std::process::id());
-        test_audio::StreamGuard::start(child.id(), move |s| s.device.starts_with(&ours) || s.device.starts_with("decibell_capture"))
+        let (parent, taps_before) = (std::process::id(), tap_sink_modules());
+        test_audio::StreamGuard::start_with(
+            child.id(),
+            move |s| s.device.starts_with(&ours) || s.device.starts_with("decibell_capture"),
+            move || test_tap_links(&taps_before, parent),
+        )
     });
     let stdout = child.stdout.take().expect("piped");
     let stderr = child.stderr.take().expect("piped");
@@ -380,6 +389,62 @@ async fn parent_env_log(
         cx.log(said);
     }
     Ok(())
+}
+
+/// The stream-audio tap's capture sinks (`decibell_capture`) now: (module, node id).
+fn tap_sinks() -> Vec<(u64, u64)> {
+    let Ok(out) = Command::new("pactl").args(["-f", "json", "list", "sinks"]).output() else { return Vec::new() };
+    let Ok(serde_json::Value::Array(sinks)) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else { return Vec::new() };
+    let num = |v: &serde_json::Value| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()));
+    sinks
+        .iter()
+        .filter(|s| s["name"].as_str() == Some("decibell_capture"))
+        .filter_map(|s| Some((num(&s["owner_module"])?, num(&s["index"])?)))
+        .collect()
+}
+
+fn tap_sink_modules() -> Vec<u64> {
+    tap_sinks().into_iter().map(|(module, _)| module).collect()
+}
+
+/// Every link into a capture sink of the stream-audio tap made while the test ran (its module
+/// wasn't there before: another client's, the owner's own Decibell streaming, is left alone),
+/// each with whether its source is this test's own (a process of `parent`'s tree: the tones).
+fn test_tap_links(before: &[u64], parent: u32) -> test_audio::Looked {
+    let ours: Vec<u64> = tap_sinks().into_iter().filter(|(module, _)| !before.contains(module)).map(|(_, node)| node).collect();
+    if ours.is_empty() {
+        return Ok(Vec::new());
+    }
+    tap_links_into(&ours, parent)
+}
+
+#[cfg(target_os = "linux")]
+fn tap_links_into(sinks: &[u64], parent: u32) -> test_audio::Looked {
+    use decibell_core::media::capture_audio_pipewire::{parse_app_nodes, parse_tap_links};
+    let out = Command::new("pw-dump").output().context("pw-dump")?;
+    let dump: serde_json::Value = serde_json::from_slice(&out.stdout).context("pw-dump's output")?;
+    let nodes = parse_app_nodes(&dump);
+    let tree = test_audio::process_tree(parent);
+    let mut links = Vec::new();
+    for &sink in sinks {
+        for link in parse_tap_links(&dump, sink as u32) {
+            let node = nodes.iter().find(|n| n.node_id == link.out_node_id);
+            let pid = node.and_then(|n| n.pid);
+            let stream = test_audio::ProcessStream {
+                pid: pid.unwrap_or(0),
+                node: node.map_or_else(|| format!("node {}", link.out_node_id), |n| n.identity.clone()),
+                device: "decibell_capture (the stream-audio tap)".into(),
+                capture: true,
+            };
+            links.push((stream, pid.is_some_and(|p| tree.contains(&p))));
+        }
+    }
+    Ok(links)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn tap_links_into(_: &[u64], _: u32) -> test_audio::Looked {
+    Ok(Vec::new())
 }
 
 /// The sink a check may play on (`decibell-app/src/audio.rs`): the parent's null sink.

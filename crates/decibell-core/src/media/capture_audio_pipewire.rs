@@ -469,6 +469,23 @@ fn is_self(node: &AppNode, decibell_pids: &HashSet<u32>, self_identity: &str) ->
         || (!self_identity.is_empty() && node.identity == self_identity)
 }
 
+/// Self-tests only (`api::audio::set_stream_tap_scope`): the tap links only
+/// nodes of this process's tree, the test's own sound sources, whatever the
+/// mode says. "All apps" and "All except" link every app on the desktop
+/// otherwise, the owner's included, which a test may not capture (audit 2,
+/// beside C-15). The product never sets it.
+static TAP_SCOPE: Mutex<Option<u32>> = Mutex::new(None);
+
+pub fn set_tap_scope(root_pid: Option<u32>) {
+    *TAP_SCOPE.lock().unwrap_or_else(|e| e.into_inner()) = root_pid;
+}
+
+/// A node the scope lets the tap link: any without one, else only a node of
+/// a process in `scope` (a node naming no process is nobody's: left out).
+pub(crate) fn in_tap_scope(node: &AppNode, scope: Option<&HashSet<u32>>) -> bool {
+    scope.is_none_or(|pids| node.pid.is_some_and(|p| pids.contains(&p)))
+}
+
 /// Bring the tap links in line with `filter`: link every output port of an
 /// allowed, non-Decibell app into the capture sink; unlink every existing
 /// tap whose source is no longer allowed (or has become ours). One pw-dump,
@@ -487,9 +504,11 @@ fn reconcile_taps(
             return;
         }
     };
+    let scope_root = *TAP_SCOPE.lock().unwrap_or_else(|e| e.into_inner());
+    let scope = scope_root.map(build_decibell_pids);
     let desired: HashSet<u32> = parse_app_nodes(&dump)
         .into_iter()
-        .filter(|n| !is_self(n, decibell_pids, self_identity) && filter.allows(&n.identity))
+        .filter(|n| !is_self(n, decibell_pids, self_identity) && filter.allows(&n.identity) && in_tap_scope(n, scope.as_ref()))
         .map(|n| n.node_id)
         .collect();
 
@@ -1069,5 +1088,28 @@ mod tests {
         assert_eq!(desired(&only_spotify), [150u32].into_iter().collect());
         let not_firefox = StreamAudioFilter::from_args(Some("all_except"), Some(&["Firefox".to_string()]));
         assert_eq!(desired(&not_firefox), [150u32].into_iter().collect());
+    }
+
+    /// A self-test's scope (`set_tap_scope`): "All apps" links only the
+    /// test's own processes' nodes, never another app of the desktop, nor a
+    /// node naming no process.
+    #[test]
+    fn a_tests_scope_keeps_all_apps_to_its_own_sources() {
+        let nodes = parse_app_nodes(&fixture());
+        let tree: HashSet<u32> = [180492u32].into_iter().collect();
+        let all = StreamAudioFilter::default();
+        let desired = |scope: Option<&HashSet<u32>>| -> HashSet<u32> {
+            nodes
+                .iter()
+                .filter(|n| !is_self(n, &tree, "decibell") && all.allows(&n.identity) && in_tap_scope(n, scope))
+                .map(|n| n.node_id)
+                .collect()
+        };
+        assert_eq!(desired(None), [84u32, 100, 150].into_iter().collect(), "no scope: every app");
+        let pid_of = |id: u32| nodes.iter().find(|n| n.node_id == id).and_then(|n| n.pid);
+        let test_sources: HashSet<u32> = [pid_of(150)].into_iter().flatten().collect();
+        assert!(!test_sources.is_empty(), "the fixture's node 150 names its process");
+        assert_eq!(desired(Some(&test_sources)), [150u32].into_iter().collect(), "the test's own source only");
+        assert!(desired(Some(&HashSet::new())).is_empty(), "an empty scope links nothing");
     }
 }

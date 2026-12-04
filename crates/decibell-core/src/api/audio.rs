@@ -53,6 +53,18 @@ pub fn set_default_output_override(sink: Option<String>) {
     crate::media::aec_loopback::set_default_output_override(sink);
 }
 
+/// Self-tests only: the stream-audio tap links only apps of `root_pid`'s
+/// process tree (the test's own tones), whatever the share mode says. In
+/// "All apps" and "All except" it links every app on the desktop otherwise,
+/// the owner's music and browser included. Linux (the PipeWire tap); a no-op
+/// elsewhere. A shipped client never calls this.
+pub fn set_stream_tap_scope(root_pid: Option<u32>) {
+    #[cfg(target_os = "linux")]
+    crate::media::capture_audio_pipewire::set_tap_scope(root_pid);
+    #[cfg(not(target_os = "linux"))]
+    let _ = root_pid;
+}
+
 // ── The microphone test outside voice ───────────────────────────────────────
 
 pub use crate::media::mic_test::{LevelSink as MicLevelSink, Processing as MicProcessing};

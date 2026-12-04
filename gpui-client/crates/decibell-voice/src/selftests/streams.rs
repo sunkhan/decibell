@@ -690,7 +690,9 @@ fn tapped() -> Result<(std::collections::BTreeSet<String>, bool)> {
     bail!("the PipeWire tap is Linux's")
 }
 
-/// The tap links exactly these of our two tones (whatever else of the desktop it links).
+/// The tap links exactly these of our two tones. Nothing else of the desktop: under `--check` the
+/// app's tap takes only this test's processes (`set_stream_tap_scope`), and the parent's guard fails
+/// the test on a link from anywhere else.
 async fn wait_tapped(cx: &TestCx, what: &str, alpha: bool, beta: bool) -> Result<Duration> {
     let started = Instant::now();
     loop {
