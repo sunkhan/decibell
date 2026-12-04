@@ -514,7 +514,9 @@ impl decibell_chat::ListSource for ContentSource {
     fn can_delete_others(&self, _: &App) -> bool {
         false
     }
-    fn edit(&self, _: i64, _: &str, _: &mut App) {}
+    fn edit(&self, _: i64, _: &str, _: &mut App) -> Option<decibell_chat::EditSent> {
+        None
+    }
     fn delete(&self, _: i64, _: &mut App) {}
 }
 

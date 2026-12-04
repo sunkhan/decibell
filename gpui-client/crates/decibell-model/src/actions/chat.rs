@@ -805,11 +805,11 @@ fn encrypted_attachment_args(atts: &[Attachment]) -> Option<Vec<api::channels::E
 
 /// Edit one of our messages (`submitEdit`): not optimistic, the broadcast applies it; paced
 /// like sends (edits draw from the same bucket). An unchanged text costs nothing.
-pub fn edit_message(server: ServerId, channel: ChannelId, id: i64, content: &str, cx: &mut App) {
-    let Some(model) = model(cx) else { return };
-    let Some(message) = slice_of(&model, server, &channel, cx).and_then(|s| s.read(cx).find(id).cloned()) else { return };
+pub fn edit_message(server: ServerId, channel: ChannelId, id: i64, content: &str, cx: &mut App) -> Option<Task<Result<(), SharedString>>> {
+    let model = model(cx)?;
+    let message = slice_of(&model, server, &channel, cx).and_then(|s| s.read(cx).find(id).cloned())?;
     if *message.content == *content {
-        return;
+        return None;
     }
     let args = api::channels::EditChannelMessageArgs {
         server_id: server.wire(),
@@ -819,18 +819,24 @@ pub fn edit_message(server: ServerId, channel: ChannelId, id: i64, content: &str
         encrypted: Some(channel_encrypted(&model, server, &channel, cx)),
         encrypted_attachments: encrypted_attachment_args(&message.attachments),
     };
+    // Paced like a send: the outcome comes when the paced call ran (audit 2, A-9: a channel edit
+    // the core can't send, the community's link down or the channel's key missing, was only
+    // logged too).
+    let (tx, rx) = oneshot::channel::<Result<(), SharedString>>();
     pace(
         &model.chat.pacing.clone(),
         server,
         Box::new(move |cx| {
-            message_call(api::channels::edit_channel_message(args), |r, _| {
-                if let Err(e) = r {
+            message_call(api::channels::edit_channel_message(args), move |r, _| {
+                if let Err(e) = &r {
                     log::error!("edit_channel_message: {e}");
                 }
+                let _ = tx.send(r.map_err(|e| e.plain()));
             }, cx)
         }),
         cx,
     );
+    Some(cx.spawn(async move |_| rx.await.unwrap_or_else(|_| Err("The edit was dropped before it went out.".into()))))
 }
 
 /// ArrowUp on an empty composer: the latest message of ours the user may edit.

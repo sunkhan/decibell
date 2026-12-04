@@ -443,19 +443,27 @@ pub fn watch_echo(peer: Uid, nonce: SharedString, cx: &mut App) {
     slice.update(cx, |s, _| s.set_echo_watchdog(nonce, task));
 }
 
-/// Edit one of our DMs (`submitEdit`): not optimistic, the broadcast applies it.
-pub fn edit_dm(peer: Uid, id: i64, content: &str, cx: &mut App) {
-    let Some(model) = model(cx) else { return };
-    let Some(message) = slice_of(&model, peer, cx).and_then(|s| s.read(cx).find(id).cloned()) else { return };
+/// Edit one of our DMs (`submitEdit`): not optimistic, the broadcast applies it. The task says
+/// whether it went out: one the core can't send (central's link down, encryption locked, a pinned
+/// peer whose keys are missing: the core seals an edit like a send) comes back with why, for the
+/// editor to keep the text and show it (audit 2, A-9: it was only logged, and the edit lost).
+/// `None`: nothing to send (the message is gone, or the text didn't change).
+pub fn edit_dm(peer: Uid, id: i64, content: &str, cx: &mut App) -> Option<Task<Result<(), SharedString>>> {
+    let model = model(cx)?;
+    let message = slice_of(&model, peer, cx).and_then(|s| s.read(cx).find(id).cloned())?;
     if *message.content == *content {
-        return;
+        return None;
     }
     let args = api::dm::EditDmMessageArgs { peer: peer_name(&model, peer, cx), peer_uid: peer, message_id: id, content: content.to_string() };
-    call(cx, api::dm::edit_dm_message(args), |r, _| {
-        if let Err(e) = r {
+    // The call runs detached (the edit goes out whoever waits on it); the task reports it.
+    let (tx, rx) = futures::channel::oneshot::channel::<Result<(), SharedString>>();
+    call(cx, api::dm::edit_dm_message(args), move |r, _| {
+        if let Err(e) = &r {
             log::error!("edit_dm_message: {e}");
         }
+        let _ = tx.send(r.map_err(|e| e.plain()));
     });
+    Some(cx.spawn(async move |_| rx.await.unwrap_or_else(|_| Err("The edit was dropped before it went out.".into()))))
 }
 
 /// Delete one of our DMs (`handleDeleteDmMessage`): optimistic, with the 5 s watchdog.

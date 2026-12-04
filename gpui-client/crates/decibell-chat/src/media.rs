@@ -58,8 +58,13 @@ pub trait RowSlot: 'static {
 /// [`invalidate_slots`].
 pub type TextHidden = Rc<dyn Fn(&Message, Option<ServerId>, &App) -> bool>;
 
-/// The editor's `submit(text)` and `cancel()`.
-pub type SubmitEdit = Rc<dyn Fn(String, &mut Window, &mut App)>;
+/// An edit on its way: `Ok` once it went out (the editor closes; the broadcast applies it), `Err`
+/// with why it can't (the editor stays open with the text and the reason, as a send in the same
+/// state keeps the text and says why: audit 2, A-9).
+pub type EditSent = gpui::Task<Result<(), gpui::SharedString>>;
+
+/// The editor's `submit(text)` (`None`: nothing to send, the editor closes) and `cancel()`.
+pub type SubmitEdit = Rc<dyn Fn(String, &mut Window, &mut App) -> Option<EditSent>>;
 pub type CancelEdit = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// The inline editor that replaces a message's content while it is edited (`InlineEditor`).

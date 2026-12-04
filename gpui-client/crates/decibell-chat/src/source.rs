@@ -33,7 +33,9 @@ pub trait ListSource: 'static {
     fn jump_landed(&self, cx: &mut App);
     /// The local user may delete other people's messages here.
     fn can_delete_others(&self, cx: &App) -> bool;
-    fn edit(&self, id: i64, content: &str, cx: &mut App);
+    /// Save an edit: `None` when there is nothing to send (the text didn't change), else the
+    /// send's outcome ([`crate::EditSent`]).
+    fn edit(&self, id: i64, content: &str, cx: &mut App) -> Option<crate::EditSent>;
     fn delete(&self, id: i64, cx: &mut App);
     /// A message this source draws as a notice card instead of a bubble (the DM pane's legacy
     /// refusal rows). Asked when the row is laid out; none by default.
@@ -92,8 +94,8 @@ impl ListSource for ChannelSource {
         actions::chat::can_delete_others(self.server, cx)
     }
 
-    fn edit(&self, id: i64, content: &str, cx: &mut App) {
-        actions::chat::edit_message(self.server, self.channel.clone(), id, content, cx);
+    fn edit(&self, id: i64, content: &str, cx: &mut App) -> Option<crate::EditSent> {
+        actions::chat::edit_message(self.server, self.channel.clone(), id, content, cx)
     }
 
     fn delete(&self, id: i64, cx: &mut App) {

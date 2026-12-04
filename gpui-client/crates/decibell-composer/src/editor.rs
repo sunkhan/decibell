@@ -9,6 +9,11 @@
 //! ([`InlineEditorSlot::height`]): it is computed from the text exactly as the field lays it out
 //! (one paragraph per hard line, an empty line as a space), so the row never jumps; when an edit
 //! changes the number of lines the list is asked to measure again (`invalidate_slots`).
+//!
+//! A save the client can't send (central's link down, encryption locked, a pinned peer's keys
+//! missing; a channel's link or key) keeps the editor open with the text, and the reason shows
+//! under the field in the error colour, as a send in the same state keeps its text and says why
+//! (audit 2, A-9). Typing again clears it; Enter tries again.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -20,7 +25,7 @@ use decibell_text::input::{Enter, InputEvent, InputState, InputStyle, TextArea};
 use decibell_text::{Engine, FontSpec, Layout, LineHeight, ParagraphBuilder, TextStyle, Wrapping};
 use decibell_ui::{ActiveTheme as _, FontRole, Label};
 use gpui::Focusable as _;
-use gpui::{AnyElement, App, AppContext as _, Context, Entity, IntoElement, Render, Subscription, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, AppContext as _, Context, Entity, IntoElement, Render, SharedString, Subscription, Task, Window, div, prelude::*, px};
 
 use crate::ink::Ink;
 
@@ -61,10 +66,25 @@ pub fn text_height(text: &str, style: &TextStyle, width: f32, scale: f32, engine
     (height * scale).ceil() / scale
 }
 
-/// The editor's whole height (field, gap, hint) for `text` at the content column's `width`.
-pub fn editor_height(text: &str, width: f32, scale: f32, engine: &Engine, cx: &App) -> f32 {
+/// The editor's whole height (field, gap, hint, and the reason a save failed, when one did) for
+/// `text` at the content column's `width`.
+pub fn editor_height(text: &str, error: Option<&str>, width: f32, scale: f32, engine: &Engine, cx: &App) -> f32 {
     let style = body_style(engine, cx);
-    FIELD_CHROME + text_height(text, &style, (width - FIELD_INSET_X).max(1.), scale, engine) + HINT_GAP + hint_height(cx)
+    let error = error.map_or(0., |e| HINT_GAP + error_height(e, width, scale, engine, cx));
+    FIELD_CHROME + text_height(text, &style, (width - FIELD_INSET_X).max(1.), scale, engine) + HINT_GAP + hint_height(cx) + error
+}
+
+/// The failed save's line under the hint: `text-meta`, line-height 1.5, wrapped to the column.
+fn error_style(engine: &Engine, cx: &App) -> TextStyle {
+    let theme = cx.theme();
+    let face = engine.face(&FontSpec { family: theme.font(FontRole::Sans), weight: 400, italic: false });
+    let mut style = TextStyle::new(face, theme.scaled.text_meta, theme.color_error);
+    style.line_height = LineHeight::Factor(1.5);
+    style
+}
+
+fn error_height(error: &str, width: f32, scale: f32, engine: &Engine, cx: &App) -> f32 {
+    text_height(error, &error_style(engine, cx), width.max(1.), scale, engine)
 }
 
 type Current = Rc<RefCell<Option<(i64, Entity<InlineEditor>)>>>;
@@ -101,11 +121,14 @@ impl EditorSlot for InlineEditorSlot {
     fn height(&self, message: &Message, width: f32, scale: f32, cx: &App) -> f32 {
         let Some(engine) = &self.engine else { return 0. };
         let current = self.current.borrow();
-        let text = match current.as_ref() {
-            Some((id, editor)) if *id == message.id => editor.read(cx).input.read(cx).value().to_string(),
-            _ => message.content.to_string(),
+        let (text, error) = match current.as_ref() {
+            Some((id, editor)) if *id == message.id => {
+                let editor = editor.read(cx);
+                (editor.input.read(cx).value().to_string(), editor.error.clone())
+            }
+            _ => (message.content.to_string(), None),
         };
-        editor_height(&text, width, scale, engine, cx)
+        editor_height(&text, error.as_deref(), width, scale, engine, cx)
     }
 
     fn element(&self, message: &Arc<Message>, width: f32, submit: SubmitEdit, cancel: CancelEdit, window: &mut Window, cx: &mut App) -> AnyElement {
@@ -138,6 +161,10 @@ pub struct InlineEditor {
     /// The column width it was last laid out at, and the height the list was last told.
     width: Cell<f32>,
     told: Cell<f32>,
+    /// A save is on its way (Enter does nothing meanwhile).
+    saving: Option<Task<()>>,
+    /// Why the last save couldn't go out (shown under the field until the text changes).
+    error: Option<SharedString>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -155,14 +182,40 @@ impl InlineEditor {
                 }
             }
             InputEvent::Escape => this.finish(None, window, cx),
-            InputEvent::Change => this.text_changed(window, cx),
+            InputEvent::Change => {
+                if this.error.take().is_some() {
+                    cx.notify();
+                }
+                this.text_changed(window, cx)
+            }
             _ => {}
         })];
-        Self { message_id: message.id, input, submit: None, cancel: None, current, width: Cell::new(0.), told: Cell::new(0.), _subscriptions: subscriptions }
+        Self {
+            message_id: message.id,
+            input,
+            submit: None,
+            cancel: None,
+            current,
+            width: Cell::new(0.),
+            told: Cell::new(0.),
+            saving: None,
+            error: None,
+            _subscriptions: subscriptions,
+        }
     }
 
     pub fn input(&self) -> &Entity<InputState> {
         &self.input
+    }
+
+    /// Why the last save couldn't go out, while it shows.
+    pub fn error(&self) -> Option<&SharedString> {
+        self.error.as_ref()
+    }
+
+    /// A save is on its way.
+    pub fn saving(&self) -> bool {
+        self.saving.is_some()
     }
 
     /// A different number of lines: the list measures the row again.
@@ -172,29 +225,53 @@ impl InlineEditor {
             return;
         }
         let engine = Engine::global(cx);
-        let height = editor_height(self.input.read(cx).value(), width, window.scale_factor(), &engine, cx);
+        let height = editor_height(self.input.read(cx).value(), self.error.as_deref(), width, window.scale_factor(), &engine, cx);
         if (height - self.told.get()).abs() > 0.01 {
             self.told.set(height);
             decibell_chat::invalidate_slots(cx);
         }
     }
 
-    /// Save (`Some(text)`) or cancel; the focus goes back to the composer.
+    /// Save (`Some(text)`) or cancel; the focus goes back to the composer. A save stays open
+    /// until it went out, and stays open with the reason when it can't go (A-9).
     pub fn finish(&mut self, text: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        self.current.borrow_mut().take();
-        match text {
-            Some(text) => {
-                if let Some(submit) = self.submit.clone() {
-                    submit(text, window, cx);
-                }
+        let Some(text) = text else {
+            self.saving = None;
+            self.current.borrow_mut().take();
+            if let Some(cancel) = self.cancel.clone() {
+                cancel(window, cx);
             }
-            None => {
-                if let Some(cancel) = self.cancel.clone() {
-                    cancel(window, cx);
-                }
-            }
+            crate::composer::focus_active_composer(window, cx);
+            return;
+        };
+        if self.saving.is_some() {
+            return;
         }
-        crate::composer::focus_active_composer(window, cx);
+        let sent = self.submit.clone().and_then(|submit| submit(text, window, cx));
+        let Some(sent) = sent else {
+            // Nothing to send: closed.
+            self.current.borrow_mut().take();
+            crate::composer::focus_active_composer(window, cx);
+            return;
+        };
+        self.saving = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = sent.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.saving = None;
+                match result {
+                    Ok(()) => {
+                        this.current.borrow_mut().take();
+                        crate::composer::focus_active_composer(window, cx);
+                    }
+                    Err(reason) => {
+                        log::info!("[editor] the edit didn't go out: {reason}");
+                        this.error = Some(reason);
+                        this.text_changed(window, cx);
+                        cx.notify();
+                    }
+                }
+            });
+        }));
     }
 }
 
@@ -205,8 +282,10 @@ impl Render for InlineEditor {
         style.placeholder_color = cx.theme().color_text_muted;
         let ink = Ink::of(cx);
         let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
+        // The self-tests read why a save didn't go out (empty while nothing failed).
+        decibell_harness::probes::text("edit-error", &self.error.clone().unwrap_or_default());
         if self.told.get() == 0. {
-            self.told.set(editor_height(self.input.read(cx).value(), self.width.get().max(1.), window.scale_factor(), &engine, cx));
+            self.told.set(editor_height(self.input.read(cx).value(), self.error.as_deref(), self.width.get().max(1.), window.scale_factor(), &engine, cx));
         }
         let hint = |text: &'static str, color| Label::new(text).size(ink.text_meta).color(color).nowrap();
         // The hint's words as the renderer spaces them (one space between the pieces).
@@ -249,5 +328,15 @@ impl Render for InlineEditor {
                     .child(hint("enter to", ink.color_text_muted))
                     .child(hint("save", ink.color_accent)),
             )
+            .when_some(self.error.clone(), |this, error| {
+                this.child(
+                    div()
+                        .mt_1()
+                        .w_full()
+                        .relative()
+                        .children(decibell_harness::probes::probe("edit-error"))
+                        .child(Label::new(error).size(ink.text_meta).line_height(ink.text_meta * 1.5).color(ink.color_error)),
+                )
+            })
     }
 }

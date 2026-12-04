@@ -555,8 +555,9 @@ impl ListSource for FixtureSource {
         false
     }
 
-    fn edit(&self, id: i64, content: &str, _: &mut App) {
+    fn edit(&self, id: i64, content: &str, _: &mut App) -> Option<crate::EditSent> {
         log::info!("[chat fixture] edit {id}: {content:?}");
+        None
     }
 
     fn delete(&self, id: i64, cx: &mut App) {

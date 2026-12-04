@@ -2083,15 +2083,28 @@ impl MessageList {
         self.set_editing(None, cx);
     }
 
-    /// Saves an edit (the editor slot's `submit`).
-    pub fn submit_edit(&mut self, text: &str, cx: &mut Context<Self>) {
-        let Some(id) = self.editing else { return };
+    /// Saves an edit (the editor slot's `submit`). Edit mode ends once the edit went out; one
+    /// that can't go out keeps it, the editor showing why (audit 2, A-9): the returned task says
+    /// which. `None`: nothing to send, edit mode ended.
+    pub fn submit_edit(&mut self, text: &str, cx: &mut Context<Self>) -> Option<crate::EditSent> {
+        let id = self.editing?;
         let text = text.trim();
-        if !text.is_empty() {
-            let source = self.source.clone();
-            source.edit(id, text, cx);
-        }
-        self.set_editing(None, cx);
+        let sent = if text.is_empty() { None } else { self.source.clone().edit(id, text, cx) };
+        let Some(sent) = sent else {
+            self.set_editing(None, cx);
+            return None;
+        };
+        Some(cx.spawn(async move |this, cx| {
+            let result = sent.await;
+            if result.is_ok() {
+                let _ = this.update(cx, |list, cx| {
+                    if list.editing == Some(id) {
+                        list.set_editing(None, cx);
+                    }
+                });
+            }
+            result
+        }))
     }
 
     fn set_editing(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
@@ -2299,7 +2312,9 @@ mod midnight_tests {
         fn can_delete_others(&self, _: &App) -> bool {
             false
         }
-        fn edit(&self, _: i64, _: &str, _: &mut App) {}
+        fn edit(&self, _: i64, _: &str, _: &mut App) -> Option<crate::EditSent> {
+            None
+        }
         fn delete(&self, _: i64, _: &mut App) {}
     }
 
@@ -2387,5 +2402,68 @@ mod midnight_tests {
         WAKE_NOW.store(later, Ordering::Relaxed);
         list.update(cx, |list, cx| list.window_activated(cx));
         assert_eq!(list.read_with(cx, |list, _| list.today()), decibell_model::chat::time::local_day(later));
+    }
+
+    /// A source whose edits come back with `outcome` (none: nothing to send).
+    struct Editing(Entity<MessageSlice>, std::cell::RefCell<Option<Result<(), gpui::SharedString>>>);
+
+    impl ListSource for Editing {
+        fn slice(&self, _: &mut App) -> Entity<MessageSlice> {
+            self.0.clone()
+        }
+        fn server(&self) -> Option<ServerId> {
+            None
+        }
+        fn load_older(&self, _: &mut App) -> Option<Task<Option<bool>>> {
+            None
+        }
+        fn load_newer(&self, _: &mut App) -> Option<Task<Option<bool>>> {
+            None
+        }
+        fn jump_to_present(&self, _: &mut App) {}
+        fn jump_to_message(&self, _: i64, _: &mut App) -> Jump {
+            Jump::Refused
+        }
+        fn jump_landed(&self, _: &mut App) {}
+        fn can_delete_others(&self, _: &App) -> bool {
+            false
+        }
+        fn edit(&self, _: i64, _: &str, _: &mut App) -> Option<crate::EditSent> {
+            self.1.borrow().clone().map(Task::ready)
+        }
+        fn delete(&self, _: i64, _: &mut App) {}
+    }
+
+    /// What an edit's task came back with, once everything ran.
+    fn finish(sent: crate::EditSent, cx: &mut TestAppContext) -> Option<Result<(), gpui::SharedString>> {
+        let out: Rc<std::cell::RefCell<Option<Result<(), gpui::SharedString>>>> = Rc::default();
+        let into = out.clone();
+        cx.update(|cx| cx.spawn(async move |_| *into.borrow_mut() = Some(sent.await)).detach());
+        cx.run_until_parked();
+        out.borrow_mut().take()
+    }
+
+    /// Audit 2, A-9: an edit that can't go out keeps edit mode (the editor shows why); one that
+    /// went out, or has nothing to send, ends it.
+    #[gpui::test]
+    fn an_edit_that_cannot_go_out_keeps_edit_mode(cx: &mut TestAppContext) {
+        let slice = cx.new(|_| MessageSlice::new(SliceKind::Dm { peer: 2 }, 1, false));
+        let source = Rc::new(Editing(slice, std::cell::RefCell::new(Some(Err("Not connected to central server".into())))));
+        let list = cx.new(|cx| MessageList::new(source.clone(), cx));
+        list.update(cx, |list, cx| list.start_edit(7, cx));
+        let sent = list.update(cx, |list, cx| list.submit_edit("new text", cx)).expect("an edit on its way");
+        let outcome = finish(sent, cx);
+        assert_eq!(outcome, Some(Err("Not connected to central server".into())));
+        assert_eq!(list.read_with(cx, |list, _| list.editing()), Some(7), "the editor stays open");
+        // Sent this time: edit mode ends.
+        *source.1.borrow_mut() = Some(Ok(()));
+        let sent = list.update(cx, |list, cx| list.submit_edit("new text", cx)).expect("an edit on its way");
+        assert_eq!(finish(sent, cx), Some(Ok(())));
+        assert_eq!(list.read_with(cx, |list, _| list.editing()), None);
+        // Nothing to send (the text didn't change): ends at once.
+        *source.1.borrow_mut() = None;
+        list.update(cx, |list, cx| list.start_edit(7, cx));
+        assert!(list.update(cx, |list, cx| list.submit_edit("same", cx)).is_none());
+        assert_eq!(list.read_with(cx, |list, _| list.editing()), None);
     }
 }

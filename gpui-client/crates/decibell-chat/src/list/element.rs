@@ -232,7 +232,7 @@ impl MessageList {
                 let submit: crate::media::SubmitEdit = {
                     let view = view.clone();
                     std::rc::Rc::new(move |text: String, _: &mut Window, cx: &mut App| {
-                        let _ = view.update(cx, |list, cx| list.submit_edit(&text, cx));
+                        view.update(cx, |list, cx| list.submit_edit(&text, cx)).ok().flatten()
                     })
                 };
                 let cancel: crate::media::CancelEdit = std::rc::Rc::new(move |_: &mut Window, cx: &mut App| {

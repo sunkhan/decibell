@@ -653,6 +653,41 @@ async fn close_settings(cx: &TestCx) -> Result<()> {
     Ok(())
 }
 
+/// Audit 2, A-9: edit our latest message to `peer` as a person does (ArrowUp in the empty box,
+/// the text replaced, Enter) while the core can't send it: the editor stays open with the new
+/// text and `want` under it, the row keeps its text; Escape leaves. Returns nothing on success.
+async fn refused_edit(cx: &TestCx, peer: Uid, original: &str, edited: &str, want: &str) -> Result<()> {
+    clear_composer(cx).await?;
+    cx.keystroke("up")?;
+    let list = cx.update(|_, cx| shown_list(cx))?.context("no conversation shown")?;
+    let l = list.clone();
+    wait_for(cx, Duration::from_secs(5), "the inline editor", move |cx| l.read(cx).editing().is_some()).await?;
+    let id = cx.update(|_, cx| list.read(cx).editing())?.context("not editing")?;
+    let shown = cx.update(move |_, cx| conversation_rows(peer, cx).iter().find(|m| m.id == id).map(|m| m.content.to_string()))?;
+    ensure!(shown.as_deref() == Some(original), "ArrowUp edits {shown:?}, not our latest message {original:?}");
+    cx.settle().await?;
+    cx.keystroke("ctrl-a")?;
+    cx.type_text(edited)?;
+    cx.keystroke("enter")?;
+    let want_owned = want.to_string();
+    let shown_error = wait_for(cx, Duration::from_secs(10), "the edit's reason under the editor", move |_| {
+        probes::text_of("edit-error").is_some_and(|e| !e.is_empty())
+    })
+    .await;
+    let error = probes::text_of("edit-error").map(|e| e.to_string());
+    if shown_error.is_err() {
+        bail!("no reason shown for the refused edit (editing {:?}, error {error:?})", cx.update(|_, cx| list.read(cx).editing())?);
+    }
+    let (editing, kept) = cx.update(move |_, cx| (list.read(cx).editing(), conversation_rows(peer, cx).iter().any(|m| m.id == id && *m.content == *original)))?;
+    ensure!(error.as_deref() == Some(want_owned.as_str()), "the refused edit says {error:?}, not {want_owned:?}");
+    ensure!(editing == Some(id) && kept, "the refused edit: editing {editing:?} (want {id}), the row kept its text {kept}");
+    cx.log(format_args!("an edit the core can't send: the editor stays open with its text and says {error:?}; the row is unchanged"));
+    cx.keystroke("escape")?;
+    let list = cx.update(|_, cx| shown_list(cx))?.context("no conversation shown")?;
+    wait_for(cx, Duration::from_secs(5), "Escape to close the editor", move |cx| list.read(cx).editing().is_none()).await?;
+    Ok(())
+}
+
 /// The core's answer about a peer's keys, (has keys, pinned), filled in by its callback.
 type Answer = std::rc::Rc<std::cell::RefCell<Option<Result<(bool, bool), String>>>>;
 
@@ -859,6 +894,15 @@ pub(super) async fn check_e2ee_keys(cx: TestCx) -> Result<()> {
     let want = format!("Error: Unlock encryption (Settings → Privacy) to send encrypted messages to {b_name}.");
     ensure!(error.as_deref() == Some(want.as_str()) && draft == locked_composer && left == 0, "the composer's refusal: error {error:?}, the box {draft:?}, {left} rows");
     cx.log(format_args!("locked: the composer's send refused ({error:?}), the bubble withdrawn, the text back in the box"));
+    // A-9: an edit in the same state keeps its text and says why.
+    refused_edit(
+        &cx,
+        peer,
+        &after_reset_a,
+        &format!("edited while locked ({run})"),
+        &format!("Unlock encryption (Settings → Privacy) to send encrypted messages to {b_name}."),
+    )
+    .await?;
     clear_composer(&cx).await?;
     // Unlocked (the new keys from the backup): the quick DM goes, sealed.
     {
@@ -934,6 +978,15 @@ pub(super) async fn check_e2ee_keys(cx: TestCx) -> Result<()> {
     let want = format!("Error: {b_name}'s encryption keys are missing from the server; refusing to send unencrypted.");
     ensure!(error.as_deref() == Some(want.as_str()) && draft == gone_text, "a pinned peer without keys: error {error:?}, the box {draft:?}");
     cx.log(format_args!("B's keys removed from central: B pinned, no keys; the send refused ({error:?}), the text back in the box"));
+    // A-9: an edit to B refused the same way keeps its text and says why.
+    refused_edit(
+        &cx,
+        peer,
+        &unlocked_quick,
+        &format!("edited without B's keys ({run})"),
+        &format!("{b_name}'s encryption keys are missing from the server; refusing to send unencrypted."),
+    )
+    .await?;
     clear_composer(&cx).await?;
 
     actor.cue("done", 1)?;

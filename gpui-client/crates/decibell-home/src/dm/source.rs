@@ -58,8 +58,8 @@ impl ListSource for DmSource {
         false
     }
 
-    fn edit(&self, id: i64, content: &str, cx: &mut App) {
-        actions::dm::edit_dm(self.peer, id, content, cx);
+    fn edit(&self, id: i64, content: &str, cx: &mut App) -> Option<decibell_chat::EditSent> {
+        actions::dm::edit_dm(self.peer, id, content, cx)
     }
 
     /// Central's two legacy refusal strings, echoed back as a DM from us to us, are drawn as an
