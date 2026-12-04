@@ -379,17 +379,24 @@ impl Render for UserPanel {
                         .size(px(14.))
                         .color(t.color_text_muted),
                 )
+                // The name gives way (truncates) before the badges do: the Spatial Audio button
+                // (native only) leaves the row less room than the renderer's, and a chip that
+                // shrank wrapped "2 streams" onto two lines (audit2-themes T-2).
                 .child(
-                    Label::new(name)
-                        .font(FontRole::Display)
-                        .size(cx.theme().scaled.text_member)
-                        .weight(cx.theme().palette.font_weight_emphasis)
-                        .color(t.color_text_primary),
+                    div().min_w_0().child(
+                        Label::new(name)
+                            .font(FontRole::Display)
+                            .size(cx.theme().scaled.text_member)
+                            .weight(cx.theme().palette.font_weight_emphasis)
+                            .color(t.color_text_primary)
+                            .truncate(),
+                    ),
                 )
                 .when(studio_running, |this| {
                     this.child(
                         div()
                             .id("user-panel-studio-badge")
+                            .flex_none()
                             .relative()
                             .children(crate::probes::probe("user-panel-studio"))
                             .rounded(t.radius_sm)
@@ -409,15 +416,24 @@ impl Render for UserPanel {
                 })
                 .when(stream_count > 0, |this| {
                     this.child(
-                        div().rounded(t.radius_sm).bg(t.color_accent.opacity(0.12)).px_1p5().py_0p5().child(
-                            Label::new(SharedString::from(format!(
-                                "{stream_count} stream{}",
-                                if stream_count > 1 { "s" } else { "" }
-                            )))
-                            .size(10.)
-                            .weight(600.)
-                            .color(t.color_accent),
-                        ),
+                        div()
+                            .relative()
+                            .flex_none()
+                            .children(crate::probes::probe("user-panel-streams"))
+                            .rounded(t.radius_sm)
+                            .bg(t.color_accent.opacity(0.12))
+                            .px_1p5()
+                            .py_0p5()
+                            .child(
+                                Label::new(SharedString::from(format!(
+                                    "{stream_count} stream{}",
+                                    if stream_count > 1 { "s" } else { "" }
+                                )))
+                                .size(10.)
+                                .weight(600.)
+                                .color(t.color_accent)
+                                .nowrap(),
+                            ),
                     )
                 })
                 .child({
