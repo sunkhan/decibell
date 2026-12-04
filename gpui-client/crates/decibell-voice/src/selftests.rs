@@ -809,10 +809,7 @@ async fn ready(cx: &TestCx) -> Result<()> {
             actions::voice::set_output_device(Some(sink), cx);
         })?;
     }
-    cx.update(|_, cx| {
-        actions::voice::set_mute(true, cx);
-        actions::voice::set_deafen(true, cx);
-    })?;
+    mute_then_deafen(cx).await?;
     // The passphrase dialog (the settings feature's, open while `e2ee.passphrase` is) covers the
     // window until it has closed and faded: a click on the server tile before that lands on its
     // backdrop. So: wait for the form to go, then click until the navigation follows.
@@ -829,6 +826,24 @@ async fn ready(cx: &TestCx) -> Result<()> {
         }
         ensure!(started.elapsed() < Duration::from_secs(15), "timed out after 15 s waiting for Daily Gaming's channels");
     }
+}
+
+/// Muted, then deafened, each once the core has said so: undeafened later, the app is muted.
+///
+/// Fired together (as `ready` did until 2026-12-04) the two requests reach the core in either
+/// order. Deafen keeps the mute state it found, for undeafen to give back (`VoiceEngine::
+/// set_deafen`; a mute while deafened doesn't change what is kept), so deafen first left
+/// "unmuted" to come back and a test that undeafened started unmuted on some runs.
+async fn mute_then_deafen(cx: &TestCx) -> Result<()> {
+    let state = |cx: &mut App| {
+        let session = model(cx).live.voice.session.read(cx);
+        (session.muted, session.deafened)
+    };
+    cx.update(|_, cx| actions::voice::set_mute(true, cx))?;
+    wait_for(cx, Duration::from_secs(10), "the core to say muted", move |cx| state(cx) == (true, false)).await?;
+    cx.update(|_, cx| actions::voice::set_deafen(true, cx))?;
+    wait_for(cx, Duration::from_secs(10), "the core to say deafened", move |cx| state(cx) == (true, true)).await?;
+    Ok(())
 }
 
 /// An account's uid from the stack's `accounts.json` (the stack's uids are fixed).

@@ -200,11 +200,8 @@ async fn ready_without_keys(cx: &TestCx, want: E2eeStatus) -> Result<()> {
             actions::voice::set_output_device(Some(sink), cx);
         })?;
     }
-    cx.update(|_, cx| {
-        actions::voice::set_aec_enabled(false, cx);
-        actions::voice::set_mute(true, cx);
-        actions::voice::set_deafen(true, cx);
-    })?;
+    cx.update(|_, cx| actions::voice::set_aec_enabled(false, cx))?;
+    super::mute_then_deafen(cx).await?;
     if want == E2eeStatus::Locked {
         wait_for(cx, Duration::from_secs(10), "the sign-in's unlock dialog", |cx| model(cx).live.e2ee.read(cx).passphrase.is_some()).await?;
         cx.sleep(Duration::from_millis(400)).await;

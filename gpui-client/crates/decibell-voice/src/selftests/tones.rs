@@ -76,8 +76,8 @@ pub(super) async fn join_with_mic(cx: &TestCx, channel: &str, mic: &str) -> Resu
 }
 
 /// Muted and not deafened: where the muted-speech detector listens. Undeafened first, then muted
-/// if that unmuted us: `ready` fires its mute and deafen together, and when the deafen lands first
-/// the core keeps "not muted before deafening", so undeafening unmutes too.
+/// if that unmuted us (after `ready`, which mutes before it deafens, undeafening leaves us muted;
+/// a test's own steps before this may not have).
 pub(super) async fn muted_not_deafened(cx: &TestCx) -> Result<()> {
     cx.update(|_, cx| actions::voice::set_deafen(false, cx))?;
     wait_for(cx, Duration::from_secs(5), "undeafened", |cx| !model(cx).live.voice.session.read(cx).deafened).await?;
