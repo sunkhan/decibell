@@ -37,6 +37,8 @@ pub const FINGERPRINT: &str = "K7QM 2XRD 5FTA LW4E HB3N P6CZ U7VY D2GS 5JMR TQ7K
 pub enum Stage {
     /// The window on a tab.
     Tab(TabId),
+    /// The window on Audio, scrolled this many px down (clamped to the end).
+    AudioScrolled(u32),
     /// Privacy with the keys backed up but not unlocked here.
     PrivacyLocked,
     /// Keybinds with the first row recording.
@@ -272,6 +274,10 @@ pub fn apply(stage: Stage, cx: &mut App) -> Model {
             meter_level: None,
             encoder_labels: Some(encoder_labels()),
             downloads_default: Some(DOWNLOADS.into()),
+            audio_scroll: match stage {
+                Stage::AudioScrolled(offset) => Some(offset as f32),
+                _ => None,
+            },
         };
     });
 
@@ -317,6 +323,7 @@ pub fn apply(stage: Stage, cx: &mut App) -> Model {
 
     let tab = match stage {
         Stage::Tab(tab) => tab,
+        Stage::AudioScrolled(_) => TabId::Audio,
         Stage::PrivacyLocked | Stage::PassphraseSetup | Stage::PassphraseUnlock => TabId::Privacy,
         Stage::KeybindsRecording => TabId::Keybinds,
         Stage::Rename | Stage::Password => TabId::Account,
@@ -350,6 +357,7 @@ pub fn json(stage: Stage) -> serde_json::Value {
     };
     let tab = match stage {
         Stage::Tab(tab) => tab,
+        Stage::AudioScrolled(_) => TabId::Audio,
         Stage::PrivacyLocked | Stage::PassphraseSetup | Stage::PassphraseUnlock => TabId::Privacy,
         Stage::KeybindsRecording => TabId::Keybinds,
         Stage::Rename | Stage::Password => TabId::Account,

@@ -41,6 +41,9 @@ struct Entry {
     /// the next [`PeerInfos::want`] asks again, and so does the next sign-in
     /// ([`PeerInfos::retry_failed`]).
     failed: bool,
+    /// A screen's fixture put it here ([`PeerInfos::seed`]): there is no core to ask again, so
+    /// opening the conversation ([`PeerInfos::ask_again`]) keeps it (audit2-themes T-4).
+    seeded: bool,
 }
 
 /// One peer's answer changed (arrived, or went stale).
@@ -87,7 +90,7 @@ impl PeerInfos {
 
     /// A screen's fixture: the answer the core would give.
     pub fn seed(&mut self, uid: Uid, key: InfoKey, info: PeerInfo, cx: &mut Context<Self>) {
-        self.entries.insert(uid, Entry { key, info: Some(info), failed: false });
+        self.entries.insert(uid, Entry { key, info: Some(info), failed: false, seeded: true });
         cx.emit(PeerInfoChanged(uid));
         cx.notify();
     }
@@ -105,7 +108,7 @@ impl PeerInfos {
             if s.entries.get(&uid).is_some_and(|e| e.key == key && !e.failed) {
                 return false;
             }
-            let had = s.entries.insert(uid, Entry { key, info: None, failed: false }).is_some_and(|e| e.info.is_some());
+            let had = s.entries.insert(uid, Entry { key, info: None, failed: false, seeded: false }).is_some_and(|e| e.info.is_some());
             if had {
                 cx.emit(PeerInfoChanged(uid));
                 cx.notify();
@@ -156,6 +159,9 @@ impl PeerInfos {
     pub fn ask_again(uid: Uid, cx: &mut App) {
         if let Some(store) = PeerInfos::existing(cx) {
             store.update(cx, |s, cx| {
+                if s.entries.get(&uid).is_some_and(|e| e.seeded) {
+                    return;
+                }
                 if s.entries.remove(&uid).is_some() {
                     cx.emit(PeerInfoChanged(uid));
                     cx.notify();
@@ -209,6 +215,29 @@ mod tests {
             model.live.e2ee.update(cx, |e, cx| e.mark_peer_changed(5, 100, cx));
             PeerInfos::want(5, cx);
             assert!(store.read(cx).get(5, (E2eeStatus::Unavailable, 100)).is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn a_screen_answer_survives_the_conversation_opening(cx: &mut TestAppContext) {
+        // audit2-themes T-4: a screen's conversation opened, asked again, dropped the fixture's
+        // answer and (no core in a capture) never got one: no encryption chip, no notice.
+        cx.update(|cx| {
+            Model::init(cx, None);
+            let model = Model::global(cx).clone();
+            let ready = decibell_core::events::E2eeStatusPayload { supported: true, status: "ready".into(), key_id: 1, fingerprint: String::new() };
+            model.live.e2ee.update(cx, |e, cx| e.apply_status(&ready, cx));
+            let key = current_key(9, cx);
+            let store = PeerInfos::entity(cx);
+            store.update(cx, |s, cx| s.seed(9, key, info(false), cx));
+            PeerInfos::ask_again(9, cx);
+            assert!(store.read(cx).get(9, key).is_some_and(|i| !i.has_keys), "the seeded answer is kept");
+            // An answer that was asked for (not seeded) still goes when a view opens.
+            store.update(cx, |s, _| {
+                s.entries.insert(11, Entry { key, info: Some(info(true)), failed: false, seeded: false });
+            });
+            PeerInfos::ask_again(11, cx);
+            assert!(store.read(cx).get(11, key).is_none(), "an asked-for answer is asked again");
         });
     }
 

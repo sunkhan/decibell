@@ -32,6 +32,7 @@ pub fn screens() -> Vec<Screen> {
     screens.extend(decibell_picture_editor::screens());
     screens.extend(decibell_search::screens());
     screens.extend(decibell_servers::screens());
+    screens.extend(crate::capture_screens::screens());
     screens
 }
 

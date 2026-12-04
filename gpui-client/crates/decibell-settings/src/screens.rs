@@ -24,6 +24,10 @@ fn build(stage: Stage, cx: &mut App) -> AnyView {
     cx.new(decibell_shell::Shell::new).into()
 }
 
+/// Settings → Audio scrolled so its "Input sensitivity" section is at the pane's top (at the default
+/// text size).
+const AUDIO_PROCESSING: u32 = 560;
+
 macro_rules! screen {
     ($name:literal, $about:literal, $stage:expr) => {
         Screen { name: $name, about: $about, build: |_: &mut Window, cx: &mut App| build($stage, cx) }
@@ -38,6 +42,8 @@ pub fn screens() -> Vec<Screen> {
         screen!("settings-privacy", "Settings → Privacy: encryption on (fingerprint), the toggles, Show me as Away", Stage::Tab(TabId::Privacy)),
         screen!("settings-privacy-locked", "Settings → Privacy with the keys backed up but locked on this device", Stage::PrivacyLocked),
         screen!("settings-audio", "Settings → Audio: devices, voice activity with the meter, processing, stream audio", Stage::Tab(TabId::Audio)),
+        screen!("settings-audio-processing", "Settings → Audio scrolled to input sensitivity and voice processing (Studio Mode, noise suppression, echo)", Stage::AudioScrolled(AUDIO_PROCESSING)),
+        screen!("settings-audio-end", "Settings → Audio scrolled to its end (stream audio, spatial audio, the rest of the new controls)", Stage::AudioScrolled(u32::MAX)),
         screen!("settings-keybinds", "Settings → Keybinds: the portal's summary and four keybinds (an assignment, a mouse problem)", Stage::Tab(TabId::Keybinds)),
         screen!("settings-keybinds-recording", "Settings → Keybinds with the first row recording", Stage::KeybindsRecording),
         screen!("settings-network", "Settings → Network: downloads folder, 5 MB/s up, a custom 7.5 MB/s down", Stage::Tab(TabId::Network)),

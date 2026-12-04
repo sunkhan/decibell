@@ -193,7 +193,18 @@ fn capture(args: &Args) -> anyhow::Result<()> {
     for theme in &args.themes {
         // Through the window: `HeadlessAppContext::update` alone does not flush effects, and
         // the capture would show the frame before the switch.
-        cx.update_window(window, |_, _, cx| Theme::set(cx, *theme))?;
+        // The settings name the theme too, as the app's do: Settings → Appearance marks the card
+        // of the theme the settings hold (audit2-themes T-5: every capture of it marked Pure Black).
+        cx.update_window(window, |_, _, cx| {
+            if let Some(model) = cx.try_global::<decibell_model::Model>().cloned() {
+                let mut values = model.settings.read(cx).get().clone();
+                if values.theme != theme.as_str() {
+                    values.theme = theme.as_str().into();
+                    model.settings.update(cx, |s, cx| s.apply_loaded(values, cx));
+                }
+            }
+            Theme::set(cx, *theme)
+        })?;
         cx.run_until_parked();
         let image = cx.capture_screenshot(window)?;
         let path = match (&args.out, &args.out_dir) {

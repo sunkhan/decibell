@@ -51,6 +51,9 @@ pub struct Staged {
     pub encoder_labels: Option<std::collections::HashMap<decibell_model::live::voice::codecs::VideoCodec, SharedString>>,
     /// The OS Downloads folder as the screens show it (not this machine's).
     pub downloads_default: Option<String>,
+    /// Where the Audio tab opens scrolled to, px from its top (clamped to its end): the capture
+    /// set's screens of the controls below the first screenful.
+    pub audio_scroll: Option<f32>,
 }
 
 /// Installed by [`crate::init`] (and by the screens) if the app hasn't yet.

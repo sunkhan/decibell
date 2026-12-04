@@ -258,6 +258,10 @@ impl AudioTab {
             _watch: watch,
         };
         tab.hold_meter(cx);
+        // A screen of the controls further down (no core, no input): applied at the first frame.
+        if let Some(offset) = SettingsHooks::get(cx).staged.audio_scroll {
+            tab.scroll.scroll_to(px(offset));
+        }
         tab
     }
 
