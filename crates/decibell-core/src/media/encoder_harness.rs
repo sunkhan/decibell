@@ -93,6 +93,9 @@ fn run(r: &Run) -> Result<Output, String> {
     let mut encoder = H264Encoder::open(&r.target, r.codec, &config)?;
     let screen = Screen::new(src_w, src_h, r.scroll_px);
     let mut picture = vec![0u8; screen.frame_bytes()];
+    // The capture's buffers: each frame is copied into one, as the capture
+    // thread does, and the encoder reads it in place (outside the timing).
+    let pool = super::capture::RawFramePool::new(2);
     let mut out = Output { encoder_name: encoder.encoder_name(), ..Default::default() };
     let interval = Duration::from_secs_f64(1.0 / r.fps as f64);
     let (cpu0, wall0) = (cpu_time(libc::CLOCK_PROCESS_CPUTIME_ID), Instant::now());
@@ -117,9 +120,10 @@ fn run(r: &Run) -> Result<Output, String> {
         if r.forced_at.contains(&n) {
             encoder.force_keyframe();
         }
+        let frame = pool.copy_slice(&picture);
         let t = Instant::now();
         sent_at.push(t);
-        let mut next = encoder.encode_bgra_frame(&picture, src_w, src_h, screen.stride, true)?;
+        let mut next = encoder.encode_bgra_frame(&frame, src_w, src_h, screen.stride, true)?;
         out.call_ms.push(t.elapsed().as_secs_f64() * 1e3);
         while let Some(f) = next {
             if r.paced {
@@ -393,6 +397,7 @@ fn software_converts_with_bt709() {
             }
         }
         let mut packets = Vec::new();
+        let picture: super::capture::RawPixels = picture.into();
         for _ in 0..8 {
             let mut next = encoder.encode_bgra_frame(&picture, W, H, stride, is_bgra).expect("encode");
             while let Some(f) = next {

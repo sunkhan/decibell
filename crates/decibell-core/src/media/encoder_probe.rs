@@ -267,7 +267,7 @@ fn test_encode(candidate: Candidate, adapters: &[Adapter], codec: CodecKind) -> 
     let mut packets = 0usize;
     let mut first_is_key = None;
     for tick in 0..PROBE_FRAMES as u32 {
-        let picture = probe_picture(PROBE_W, PROBE_H, stride, tick);
+        let picture: super::capture::RawPixels = probe_picture(PROBE_W, PROBE_H, stride, tick).into();
         if let Some(frame) = encoder.encode_bgra_frame(&picture, PROBE_W, PROBE_H, stride, true)? {
             first_is_key.get_or_insert(frame.is_keyframe);
             packets += 1;

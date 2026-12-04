@@ -110,6 +110,9 @@ pub fn encode(job: &Job) -> Result<Encoded, String> {
     let mut encoder = H264Encoder::open(&job.target, job.codec, &config)?;
     let mut content = Content::new(job.scene, job.width, job.height, job.fps);
     let mut picture = vec![0u8; content.frame_bytes()];
+    // The capture's buffers: each frame is copied into one, as the capture
+    // thread does, and the encoder reads it in place (outside the timing).
+    let pool = super::capture::RawFramePool::new(2);
     let mut out = Encoded { encoder_name: encoder.encoder_name(), ..Default::default() };
     let interval = Duration::from_secs_f64(1.0 / job.fps as f64);
     let start = Instant::now();
@@ -129,9 +132,10 @@ pub fn encode(job: &Job) -> Result<Encoded, String> {
         if job.forced_at.contains(&n) {
             encoder.force_keyframe();
         }
+        let frame = pool.copy_slice(&picture);
         let t = Instant::now();
         sent_at.push(t);
-        let mut next = encoder.encode_bgra_frame(&picture, job.width, job.height, content.stride, true)?;
+        let mut next = encoder.encode_bgra_frame(&frame, job.width, job.height, content.stride, true)?;
         out.call_ms.push(t.elapsed().as_secs_f64() * 1e3);
         let mut own = false;
         while let Some(f) = next {
@@ -565,6 +569,7 @@ fn colours_round_trip(b: Backend, codec: CodecKind) -> Result<Option<String>, St
         }
         let mut packets = Vec::new();
         const FRAMES: usize = 12;
+        let picture: super::capture::RawPixels = picture.into();
         for _ in 0..FRAMES {
             let mut next = encoder.encode_bgra_frame(&picture, W, H, stride, is_bgra)?;
             while let Some(f) = next {

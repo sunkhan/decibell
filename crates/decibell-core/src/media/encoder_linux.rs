@@ -8,6 +8,7 @@
 //! Windows uses `encoder.rs::Encoder` (D3D11VA).
 #![cfg(target_os = "linux")]
 
+use super::capture::RawPixels;
 use super::encoder_backend::Backend;
 use super::encoder_vaapi::VaapiInput;
 
@@ -485,7 +486,13 @@ impl Drop for BorrowedAvFrame {
     }
 }
 
-unsafe extern "C" fn noop_av_buffer_free(_opaque: *mut std::ffi::c_void, _data: *mut u8) {}
+/// The free of an `AVBuffer` over a capture buffer FFmpeg reads in place:
+/// releases the reference to the bytes `RawPixels::share_raw` gave it (audit
+/// 2, D-2). Until FFmpeg's last reference goes the bytes can't be freed or
+/// handed to the next frame, whatever happened to the frame they came in.
+unsafe extern "C" fn release_capture_buffer(opaque: *mut std::ffi::c_void, _data: *mut u8) {
+    unsafe { super::capture::release_shared(opaque) };
+}
 
 /// Where an encoder runs: one backend, and for VAAPI the DRM render node.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -551,6 +558,8 @@ pub struct H264Encoder {
     /// Packets drained early while forcing FFmpeg to consume a borrowed input
     /// frame before `encode_bgra_frame` returns.
     pending_packets: std::collections::VecDeque<EncodedFrame>,
+    /// Capture frames FFmpeg still held when their encode call returned.
+    retained_frames: u64,
     /// Persistent scaler for BGRA→BGRA scaling (used when source resolution
     /// differs from encoder resolution on the NVENC BGRA path).
     bgra_scaler: Option<SwsScaler>,
@@ -891,6 +900,7 @@ impl H264Encoder {
             bgra_frame: None,
             borrowed_bgra_frame,
             pending_packets: std::collections::VecDeque::new(),
+            retained_frames: 0,
             bgra_scaler: None,
             vaapi: vaapi.take(),
         })
@@ -1014,14 +1024,19 @@ impl H264Encoder {
     /// - VAAPI: uploaded as it is and converted + scaled by the GPU's video
     ///   processor (or, on the CPU tier, sws to NV12 and an NV12 upload).
     /// - Software: sws converts (and scales) to I420 for SVT-AV1.
+    ///
+    /// The frame is a capture buffer (`RawPixels`), not a slice, because
+    /// NVENC reads it in place: FFmpeg gets a reference to the bytes that
+    /// keeps them alive for as long as it holds the frame (D-2).
     pub fn encode_bgra_frame(
         &mut self,
-        rgba_data: &[u8],
+        pixels: &RawPixels,
         src_width: u32,
         src_height: u32,
         stride: usize,
         is_bgra: bool,
     ) -> Result<Option<EncodedFrame>, String> {
+        let rgba_data: &[u8] = pixels;
         let row_bytes = src_width as usize * 4;
         if src_width == 0 || src_height == 0 || stride < row_bytes {
             return Err(format!("bad frame geometry {src_width}x{src_height} stride {stride}"));
@@ -1042,7 +1057,7 @@ impl H264Encoder {
         let same_size = src_width == self.target_width && src_height == self.target_height;
         let route = input_route(self.supports_bgra_input, is_bgra, same_size);
         if route != InputRoute::ConvertToNv12 {
-            return self.encode_bgra_direct(rgba_data, src_width, src_height, stride, is_bgra, route);
+            return self.encode_bgra_direct(pixels, src_width, src_height, stride, is_bgra, route);
         }
 
         // CPU conversion via sws_scale into the encoder's CPU format (NV12
@@ -1085,7 +1100,7 @@ impl H264Encoder {
     /// frame wrote its chroma plane past the input buffer (review B8).
     fn encode_bgra_direct(
         &mut self,
-        data: &[u8],
+        pixels: &RawPixels,
         src_w: u32,
         src_h: u32,
         stride: usize,
@@ -1093,8 +1108,9 @@ impl H264Encoder {
         route: InputRoute,
     ) -> Result<Option<EncodedFrame>, String> {
         if route == InputRoute::CopyBgra {
-            return self.encode_bgra_borrowed(data, src_w, src_h, stride);
+            return self.encode_bgra_borrowed(pixels, src_w, src_h, stride);
         }
+        let data: &[u8] = pixels;
 
         let (tw, th) = (self.target_width, self.target_height);
         let (row_bytes, rows) = (src_w as usize * 4, src_h as usize);
@@ -1140,19 +1156,27 @@ impl H264Encoder {
         self.prepare_and_encode_bgra()
     }
 
-    /// Zero-copy `CopyBgra` fast path for NVENC: wraps `data` in a read-only
-    /// `AVBufferRef` so `avcodec_send_frame` (`av_frame_ref` → `nvenc_send_frame`
-    /// → `av_image_copy`) copies straight from `data` into NVENC's pinned host
-    /// surface without allocating or memcpying through `self.bgra_frame`.
-    /// Drains any buffered packet if needed so FFmpeg drops all references to
-    /// `data` before this call returns.
+    /// Zero-copy `CopyBgra` fast path for NVENC: wraps the capture buffer in
+    /// a read-only `AVBufferRef` so `avcodec_send_frame` (`av_frame_ref` →
+    /// `nvenc_send_frame` → `av_image_copy`) copies straight from it into
+    /// NVENC's pinned host surface without allocating or memcpying through
+    /// `self.bgra_frame`. The `AVBuffer` owns a reference to the bytes
+    /// (`RawPixels::share_raw`, released by its free): if FFmpeg keeps the
+    /// frame past this call (no free input surface yet), the bytes stay
+    /// valid until it lets go, and the capture pool can't free them or fill
+    /// them with the next frame meanwhile. It used to wrap them with a no-op
+    /// free and return an error while FFmpeg still pointed into them, and the
+    /// pool could then free them under it (audit 2, D-2). Buffered packets
+    /// are still drained here, so FFmpeg normally lets go before returning
+    /// and the buffer goes straight back to the pool.
     fn encode_bgra_borrowed(
         &mut self,
-        data: &[u8],
+        pixels: &RawPixels,
         width: u32,
         height: u32,
         stride: usize,
     ) -> Result<Option<EncodedFrame>, String> {
+        let data: &[u8] = pixels;
         use ffmpeg_next::sys::{
             av_buffer_create, av_buffer_get_ref_count, av_buffer_ref, av_buffer_unref,
             av_frame_unref, avcodec_send_frame, AVPictureType, AVPixelFormat,
@@ -1166,15 +1190,17 @@ impl H264Encoder {
             .ok_or_else(|| "no borrowed BGRA frame shell on this encoder".to_string())?
             .0;
 
+        let opaque = pixels.share_raw().ok_or_else(|| "an empty capture frame".to_string())?;
         unsafe {
             let mut guard_buf = av_buffer_create(
                 data.as_ptr() as *mut u8,
                 data.len(),
-                Some(noop_av_buffer_free),
-                std::ptr::null_mut(),
+                Some(release_capture_buffer),
+                opaque,
                 AV_BUFFER_FLAG_READONLY,
             );
             if guard_buf.is_null() {
+                super::capture::release_shared(opaque);
                 return Err("av_buffer_create failed".to_string());
             }
             let frame_buf = av_buffer_ref(guard_buf);
@@ -1227,9 +1253,10 @@ impl H264Encoder {
             let remaining_refs = av_buffer_get_ref_count(guard_buf);
             av_buffer_unref(&mut guard_buf);
             if remaining_refs != 1 {
-                return Err(format!(
-                    "encoder retained borrowed BGRA buffer across call (refs={remaining_refs})"
-                ));
+                // FFmpeg keeps the frame for now; its reference keeps the
+                // bytes (see above). Not an error.
+                self.retained_frames += 1;
+                log::debug!("[encoder] NVENC kept a capture frame past its call ({} so far)", self.retained_frames);
             }
         }
 
@@ -1557,7 +1584,7 @@ mod tests {
             assert!(enc.supports_bgra_input);
             assert!(enc.nv12_frame.is_none(), "NVENC must not allocate an unused nv12_frame");
             assert!(enc.bgra_frame.is_none(), "NVENC must not pre-allocate bgra_frame");
-            let bgra = vec![0x42u8; 320 * 180 * 4];
+            let bgra: crate::media::capture::RawPixels = vec![0x42u8; 320 * 180 * 4].into();
             enc.encode_bgra_frame(&bgra, 320, 180, 320 * 4, true)
                 .expect("zero-copy CopyBgra encode succeeds");
             assert!(
@@ -1573,6 +1600,70 @@ mod tests {
             assert!(!enc.supports_bgra_input);
             assert!(enc.nv12_frame.is_some(), "Software encoder allocates its CPU YUV frame");
         }
+    }
+
+    /// Audit 2, D-2, on this machine's NVENC (prints SKIP and passes where
+    /// there is none): two seconds of 1080p60 captures from a two-buffer
+    /// capture pool, read in place by NVENC, the previous frame dropped as
+    /// the encoder thread drops its `last_frame`, with the source shrinking to
+    /// 720p for 40 frames and coming back (the scaled route, then the
+    /// zero-copy one again). No encode error; a frame NVENC still holds after
+    /// its call stays out of the pool until NVENC lets go (and is never
+    /// written: the pool only hands out buffers nobody holds); every buffer is
+    /// back once the encoder is gone.
+    #[test]
+    fn nvenc_reads_pooled_captures_in_place_and_hands_them_back() {
+        let _one_at_a_time = crate::media::encoder_checks::encoder_lock();
+        use super::{Backend, EncoderConfig, EncoderTarget, H264Encoder};
+        use crate::media::capture::{RawFramePool, RawPixels};
+        use crate::media::caps::CodecKind;
+        let cfg = EncoderConfig {
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 10_000,
+            keyframe_interval_secs: 2,
+            detail: false,
+            source_size: (1920, 1080),
+        };
+        let mut enc = match H264Encoder::open(&EncoderTarget { backend: Backend::Nvenc, render_node: None }, CodecKind::H264Hw, &cfg) {
+            Ok(enc) => enc,
+            Err(e) => {
+                println!("SKIP nvenc_reads_pooled_captures_in_place_and_hands_them_back: no NVENC here ({e})");
+                return;
+            }
+        };
+        let pool = RawFramePool::new(2);
+        let mut last: Option<RawPixels> = None;
+        let (mut packets, mut held_after_call) = (0usize, 0usize);
+        for n in 0..120u32 {
+            let (w, h) = if (40..80).contains(&n) { (1280u32, 720u32) } else { (1920, 1080) };
+            let mut src = vec![0u8; (w * h * 4) as usize];
+            for (i, px) in src.chunks_exact_mut(4).enumerate() {
+                px.copy_from_slice(&[(i as u32 + n * 7) as u8, (i / 1920) as u8, n as u8, 255]);
+            }
+            let frame = pool.copy_slice(&src);
+            let out = enc.encode_bgra_frame(&frame, w, h, w as usize * 4, true).expect("encode");
+            if frame.is_shared() {
+                held_after_call += 1;
+            }
+            packets += out.is_some() as usize;
+            while enc.receive_pending().is_some() {
+                packets += 1;
+            }
+            last = Some(frame);
+        }
+        drop(last);
+        let flushed = enc.flush().len();
+        let retained = enc.retained_frames;
+        drop(enc);
+        println!(
+            "NVENC: {packets} packets during 120 frames, {flushed} at the flush; NVENC held {held_after_call} frame(s) past their call ({retained} counted); pool idle {}",
+            pool.idle_len()
+        );
+        assert!(packets + flushed >= 118, "{} packets for 120 frames", packets + flushed);
+        assert_eq!(held_after_call as u64, retained);
+        assert!(pool.idle_len() <= 2);
     }
 
     #[test]
@@ -1689,7 +1780,7 @@ mod tests {
             let mut enc = H264Encoder::new(CodecKind::H264Hw, &cfg).expect("open h264_nvenc");
             assert!(enc.supports_bgra_input, "{label}: not an NVENC (BGRA input) encoder");
             let stride = src_w as usize * 4 + 64;
-            let capture = two_tone(src_w, src_h, stride, is_bgra);
+            let capture: crate::media::capture::RawPixels = two_tone(src_w, src_h, stride, is_bgra).into();
             let mut stream = Vec::new();
             for _ in 0..10 {
                 if let Some(ef) = enc.encode_bgra_frame(&capture, src_w, src_h, stride, is_bgra).expect("encode") {

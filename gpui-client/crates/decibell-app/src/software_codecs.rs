@@ -101,7 +101,9 @@ mod imp {
     #[cfg(target_os = "linux")]
     struct Encoder {
         inner: decibell_core::media::encoder_linux::H264Encoder,
-        bgra: Vec<u8>,
+        /// A capture buffer, as the stream's encoder takes (it is ours alone:
+        /// the software encoder converts it, never reads it in place).
+        bgra: decibell_core::media::capture::RawPixels,
     }
 
     #[cfg(target_os = "linux")]
@@ -128,7 +130,7 @@ mod imp {
             Ok((
                 Self {
                     inner,
-                    bgra: vec![0; (WIDTH * HEIGHT * 4) as usize],
+                    bgra: vec![0; (WIDTH * HEIGHT * 4) as usize].into(),
                 },
                 name,
             ))

@@ -58,24 +58,28 @@ pub enum PixelFormat {
     RGBA,
 }
 
-/// Upper bound on a single buffer's capacity retained by [`RawFramePool`]
-/// (4K UHD 3840×2160×4 BGRA + 64 KiB row-alignment headroom). Larger buffers
-/// still work normally and are freed on drop instead of pooled.
-#[cfg(target_os = "linux")]
-pub const MAX_POOLED_BYTES: usize = 3840 * 2160 * 4 + 65_536;
-
 #[cfg(target_os = "linux")]
 struct RawFramePoolInner {
     max_buffers: usize,
-    free: std::sync::Mutex<Vec<Vec<u8>>>,
+    free: std::sync::Mutex<Vec<std::sync::Arc<PixelStore>>>,
 }
 
-/// Bounded pool of reusable CPU frame buffers (`Vec<u8>`) for Linux capture.
+/// Bounded pool of reusable CPU frame buffers for Linux capture.
 ///
 /// At 1440p60 (`2560×1440×4 = 14.06 MiB`), allocating a fresh `Vec<u8>` on the
 /// capture thread and freeing it on the encoder thread churns ~844 MiB/s
 /// across thread arenas. Recycling up to `max_buffers` allocations keeps
 /// steady-state capture at zero `malloc`/`free` calls.
+///
+/// Bounded by count only, whatever the frame size (audit 2, D-4: captures
+/// above 4K UHD used to be freed and allocated again every frame, each a
+/// fresh `mmap` page-faulting its 59+ MB on the capture thread). What it can
+/// hold at rest is `max_buffers` of the largest frame the capture produced:
+/// with the PipeWire capture's two, 2 × 59 MB at 5K (5120×2880 BGRA), 2 × 133
+/// MB at 8K, held only while that capture runs (the pool goes with it). Those
+/// buffers are in flight during a stream anyway (one held by the encoder,
+/// one in the channel, one being filled); the pool keeps them between frames
+/// instead of unmapping and mapping them again.
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub struct RawFramePool {
@@ -94,13 +98,13 @@ impl RawFramePool {
     }
 
     /// Copy `src` into a recycled buffer from the pool (or a freshly sized
-    /// `Vec::with_capacity(src.len())` on cold start / resolution growth).
+    /// one on cold start / resolution growth).
     pub fn copy_slice(&self, src: &[u8]) -> RawPixels {
         let (reused, stale) = {
             let mut guard = self.inner.free.lock().unwrap_or_else(|e| e.into_inner());
             let mut best: Option<(usize, usize)> = None;
-            for (idx, buf) in guard.iter().enumerate() {
-                let cap = buf.capacity();
+            for (idx, store) in guard.iter().enumerate() {
+                let cap = store.buf.capacity();
                 if cap >= src.len() && best.is_none_or(|(_, best_cap)| cap < best_cap) {
                     best = Some((idx, cap));
                 }
@@ -115,18 +119,21 @@ impl RawFramePool {
         };
         drop(stale);
 
-        let mut buf = match reused {
-            Some(mut b) => {
-                b.clear();
-                b
+        let store = match reused {
+            Some(mut store) => {
+                // Only buffers nobody else holds go back to the list.
+                let s = std::sync::Arc::get_mut(&mut store).expect("a pooled capture buffer is not shared");
+                s.buf.clear();
+                s.buf.extend_from_slice(src);
+                store
             }
-            None => Vec::with_capacity(src.len()),
+            None => {
+                let mut buf = Vec::with_capacity(src.len());
+                buf.extend_from_slice(src);
+                std::sync::Arc::new(PixelStore { buf, pool: Some(std::sync::Arc::downgrade(&self.inner)) })
+            }
         };
-        buf.extend_from_slice(src);
-        RawPixels {
-            buf,
-            pool: Some(std::sync::Arc::downgrade(&self.inner)),
-        }
+        RawPixels { store: Some(store) }
     }
 
     /// Number of idle buffers currently retained in the pool.
@@ -139,30 +146,93 @@ impl RawFramePool {
     }
 }
 
-/// Owned CPU pixel buffer that returns its `Vec<u8>` allocation to its
-/// originating [`RawFramePool`] on drop.
+/// A capture buffer's bytes and the pool they go back to. Shared: an encoder
+/// that reads the bytes in place (the zero-copy NVENC path) holds a reference
+/// for as long as FFmpeg keeps the frame (`RawPixels::share_raw`), so the
+/// bytes outlive the `RawPixels` they came in if they have to (audit 2, D-2).
+#[cfg(target_os = "linux")]
+pub(crate) struct PixelStore {
+    buf: Vec<u8>,
+    pool: Option<std::sync::Weak<RawFramePoolInner>>,
+}
+
+/// Let go of one reference to a capture buffer: the last one puts the buffer
+/// back in its pool (if the pool is still there and has room), or frees it.
+#[cfg(target_os = "linux")]
+fn release_store(mut store: std::sync::Arc<PixelStore>) {
+    // Someone else still holds it (FFmpeg, or the RawPixels it came in):
+    // their release is the last.
+    let Some(s) = std::sync::Arc::get_mut(&mut store) else {
+        return;
+    };
+    let Some(inner) = s.pool.as_ref().and_then(|w| w.upgrade()) else {
+        return;
+    };
+    if s.buf.capacity() == 0 {
+        return;
+    }
+    s.buf.clear();
+    let overflow = {
+        let mut guard = inner.free.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < inner.max_buffers {
+            guard.push(store);
+            None
+        } else {
+            Some(store)
+        }
+    };
+    drop(overflow);
+}
+
+/// Owned CPU pixel buffer that returns its allocation to its originating
+/// [`RawFramePool`] once nothing holds it any more.
 #[cfg(target_os = "linux")]
 #[derive(Default)]
 pub struct RawPixels {
-    buf: Vec<u8>,
-    pool: Option<std::sync::Weak<RawFramePoolInner>>,
+    /// None only in a `Default` (empty) value.
+    store: Option<std::sync::Arc<PixelStore>>,
 }
 
 #[cfg(target_os = "linux")]
 impl RawPixels {
     pub fn is_pooled(&self) -> bool {
-        self.pool.is_some()
+        self.store.as_ref().is_some_and(|s| s.pool.is_some())
     }
 
     pub fn capacity(&self) -> usize {
-        self.buf.capacity()
+        self.store.as_ref().map_or(0, |s| s.buf.capacity())
     }
+
+    /// A strong reference to these bytes as a raw pointer, for an FFmpeg
+    /// `AVBuffer`'s `opaque`: the bytes stay valid until it is handed to
+    /// [`release_shared`], whatever happens to this `RawPixels` meanwhile.
+    /// None for an empty value.
+    pub(crate) fn share_raw(&self) -> Option<*mut std::ffi::c_void> {
+        let store = self.store.as_ref()?;
+        Some(std::sync::Arc::into_raw(std::sync::Arc::clone(store)) as *mut std::ffi::c_void)
+    }
+
+    /// Whether anything besides this value holds the bytes (an encoder that
+    /// still reads them).
+    #[cfg(test)]
+    pub(crate) fn is_shared(&self) -> bool {
+        self.store.as_ref().is_some_and(|s| std::sync::Arc::strong_count(s) > 1)
+    }
+}
+
+/// Release a reference [`RawPixels::share_raw`] made.
+///
+/// # Safety
+/// `opaque` came from `share_raw` and is released exactly once.
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn release_shared(opaque: *mut std::ffi::c_void) {
+    release_store(unsafe { std::sync::Arc::from_raw(opaque as *const PixelStore) });
 }
 
 #[cfg(target_os = "linux")]
 impl From<Vec<u8>> for RawPixels {
     fn from(buf: Vec<u8>) -> Self {
-        Self { buf, pool: None }
+        Self { store: Some(std::sync::Arc::new(PixelStore { buf, pool: None })) }
     }
 }
 
@@ -171,28 +241,33 @@ impl std::ops::Deref for RawPixels {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        &self.buf
+        self.store.as_ref().map_or(&[][..], |s| &s.buf)
     }
 }
 
+/// Writing needs the bytes to be this value's alone: a capture writes a
+/// frame (a flip, a cursor) before it hands it to the encoder, never after.
 #[cfg(target_os = "linux")]
 impl std::ops::DerefMut for RawPixels {
     fn deref_mut(&mut self) -> &mut [u8] {
-        &mut self.buf
+        match self.store.as_mut() {
+            Some(store) => &mut std::sync::Arc::get_mut(store).expect("a capture buffer is written while an encoder reads it").buf,
+            None => &mut [],
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
 impl AsRef<[u8]> for RawPixels {
     fn as_ref(&self) -> &[u8] {
-        &self.buf
+        self
     }
 }
 
 #[cfg(target_os = "linux")]
 impl AsMut<[u8]> for RawPixels {
     fn as_mut(&mut self) -> &mut [u8] {
-        &mut self.buf
+        self
     }
 }
 
@@ -200,9 +275,9 @@ impl AsMut<[u8]> for RawPixels {
 impl std::fmt::Debug for RawPixels {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RawPixels")
-            .field("len", &self.buf.len())
-            .field("capacity", &self.buf.capacity())
-            .field("pooled", &self.pool.is_some())
+            .field("len", &self.len())
+            .field("capacity", &self.capacity())
+            .field("pooled", &self.is_pooled())
             .finish()
     }
 }
@@ -210,28 +285,9 @@ impl std::fmt::Debug for RawPixels {
 #[cfg(target_os = "linux")]
 impl Drop for RawPixels {
     fn drop(&mut self) {
-        let Some(weak) = self.pool.take() else {
-            return;
-        };
-        let cap = self.buf.capacity();
-        if cap == 0 || cap > MAX_POOLED_BYTES {
-            return;
+        if let Some(store) = self.store.take() {
+            release_store(store);
         }
-        let Some(inner) = weak.upgrade() else {
-            return;
-        };
-        let mut buf = std::mem::take(&mut self.buf);
-        buf.clear();
-        let overflow = {
-            let mut guard = inner.free.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.len() < inner.max_buffers {
-                guard.push(buf);
-                None
-            } else {
-                Some(buf)
-            }
-        };
-        drop(overflow);
     }
 }
 
@@ -445,15 +501,70 @@ mod tests {
         assert_eq!(survivor.len(), 1024);
         drop(survivor);
 
-        // Buffer exceeding MAX_POOLED_BYTES is not retained in the pool.
+        // A buffer whose pool has room goes back to it, whatever its size.
         let pool = RawFramePool::new(2);
-        let mut oversized_vec = Vec::with_capacity(MAX_POOLED_BYTES + 4096);
-        oversized_vec.extend_from_slice(&[3u8; 64]);
-        let oversized = RawPixels {
-            buf: oversized_vec,
-            pool: Some(std::sync::Arc::downgrade(&pool.inner)),
+        let big = pool.copy_slice(&[3u8; 64]);
+        drop(big);
+        assert_eq!(pool.idle_len(), 1);
+    }
+
+    /// Audit 2, D-4: a capture above 4K UHD (here 5K, 5120×2880 BGRA, 59 MB a
+    /// frame) is pooled like any other: after the first frame the capture
+    /// copies into the same buffer, with no allocation (it used to allocate,
+    /// and with glibc's mmap threshold pinned, map and fault in, 59 MB a
+    /// frame). The pool holds at most its count of them.
+    #[test]
+    fn a_5k_capture_is_pooled() {
+        const FIVE_K: usize = 5120 * 2880 * 4;
+        let src = vec![0x3Cu8; FIVE_K];
+        let pool = RawFramePool::new(2);
+        let first = pool.copy_slice(&src);
+        let ptr = first.as_ptr();
+        drop(first);
+        assert_eq!(pool.idle_len(), 1, "a 5K buffer goes back to the pool");
+        let before = crate::test_alloc::allocations_on_this_thread();
+        for _ in 0..4 {
+            let next = pool.copy_slice(&src);
+            assert_eq!(next.as_ptr(), ptr, "the same 5K buffer every frame");
+            drop(next);
+        }
+        assert_eq!(crate::test_alloc::allocations_on_this_thread(), before, "no allocation per 5K frame");
+        // Three in flight at once (encoder, channel, capture): two kept after.
+        let held: Vec<RawPixels> = (0..3).map(|_| pool.copy_slice(&src)).collect();
+        drop(held);
+        assert_eq!(pool.idle_len(), 2, "bounded by count");
+    }
+
+    /// Audit 2, D-2: bytes an encoder still reads in place outlive the
+    /// `RawPixels` they came in. While the shared reference lives the buffer
+    /// is neither freed nor handed to the next frame; the last release puts it
+    /// back in the pool.
+    #[test]
+    fn shared_bytes_outlive_their_raw_pixels() {
+        let pool = RawFramePool::new(2);
+        let frame = pool.copy_slice(&[0x5Au8; 4096]);
+        let ptr = frame.as_ptr();
+        let shared = frame.share_raw().expect("bytes to share");
+        assert!(frame.is_shared());
+        drop(frame);
+        assert_eq!(pool.idle_len(), 0, "not back in the pool while an encoder reads it");
+        // The next frame gets another buffer, never the one being read.
+        let next = pool.copy_slice(&[0x11u8; 4096]);
+        assert_ne!(next.as_ptr(), ptr);
+        // The bytes are intact.
+        let store = unsafe { &*(shared as *const PixelStore) };
+        assert_eq!(store.buf.as_ptr(), ptr);
+        assert!(store.buf.iter().all(|&b| b == 0x5A));
+        unsafe { release_shared(shared) };
+        assert_eq!(pool.idle_len(), 1, "the last release returns it");
+        drop(next);
+        assert_eq!(pool.idle_len(), 2);
+        // Released after its pool is gone: freed, nothing else.
+        let lone = {
+            let pool = RawFramePool::new(1);
+            let p = pool.copy_slice(&[1u8; 64]);
+            p.share_raw().unwrap()
         };
-        drop(oversized);
-        assert_eq!(pool.idle_len(), 0, "oversized buffer must not be retained");
+        unsafe { release_shared(lone) };
     }
 }
