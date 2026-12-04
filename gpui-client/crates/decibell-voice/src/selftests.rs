@@ -133,6 +133,9 @@ mod studio_flows;
 mod spatial_flows;
 #[path = "selftests/processing.rs"]
 mod processing_flows;
+// The microphone shown muted is the microphone not sent (audit 2, the mute / deafen race).
+#[path = "selftests/mic_state.rs"]
+mod mic_state_flows;
 
 #[path = "selftests/stream_menu.rs"]
 mod stream_menu;
@@ -233,6 +236,7 @@ pub fn selftests() -> Vec<SelfTest> {
     .chain(stream_menu::tests())
     .chain(ducking::tests())
     .chain(golive_layout::tests())
+    .chain(mic_state_flows::tests())
     .collect()
 }
 
@@ -578,6 +582,7 @@ pub fn checks() -> Vec<SelfTest> {
     .chain(stream_menu::checks())
     .chain(ducking::checks())
     .chain(golive_layout::checks())
+    .chain(mic_state_flows::checks())
     .collect()
 }
 

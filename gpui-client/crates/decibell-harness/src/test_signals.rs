@@ -47,6 +47,17 @@ pub fn sine(hz: f32, amplitude: f32, seconds: f32) -> Vec<f32> {
     (0..n).map(|i| (amplitude as f64 * (step * i as f64).sin()) as f32).collect()
 }
 
+/// [`sine`] with its level swinging ±25 % three times a second, as syllables do: a talker's
+/// test signal. A steady tone is coded as background noise by the voice encoder (Opus with DTX)
+/// after about a second, and the listener then hears comfort noise, not the tone (audit 2, C-45;
+/// `decibell-core`'s `a_steady_tone_is_coded_as_background_noise`).
+pub fn speechlike_sine(hz: f32, amplitude: f32, seconds: f32) -> Vec<f32> {
+    let n = (RATE as f32 * seconds) as usize;
+    let step = std::f64::consts::TAU * hz as f64 / RATE as f64;
+    let swing = std::f64::consts::TAU * 3.0 / RATE as f64;
+    (0..n).map(|i| (amplitude as f64 * (0.75 + 0.25 * (swing * i as f64).sin()) * (step * i as f64).sin()) as f32).collect()
+}
+
 /// Two channels interleaved.
 pub fn stereo(left: &[f32], right: &[f32]) -> Vec<f32> {
     left.iter().zip(right).flat_map(|(l, r)| [*l, *r]).collect()

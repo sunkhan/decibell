@@ -13,8 +13,9 @@
 //!   a packet in stereo only when it is flagged so. Off again: all of it goes back.
 //! - `voice-stream-stereo`: perf4 streams a recording whose sound is 440 Hz left and 660 Hz right;
 //!   watched with "Stereo stream audio" off (the default) both ears get both tones; switched on in
-//!   Settings → Audio, each ear gets its own; off, both again. Then the setting saved on before a
-//!   session starts is measured and reported (it doesn't reach a new engine: finding C-43).
+//!   Settings → Audio, each ear gets its own; off, both again; on and off four times more, each
+//!   ear its own every time (C-44). Then the setting saved on before a session starts: stereo
+//!   from the new session's start (C-43).
 
 use decibell_harness::test_signals::{self, Player, Recording, tone_power};
 
@@ -28,7 +29,7 @@ const RIGHT_HZ: f32 = 660.;
 const AMPLITUDE: f32 = 0.25;
 
 const STUDIO_ABOUT: &str = "Studio Mode in a session (C-26, C-25): our microphone is a two-channel test sink playing 440 Hz left and 660 Hz right; switched on in Settings → Audio it reaches the engine at once (its answer and log), the STUDIO badge shows, echo cancellation's loopback goes, the processing controls are drawn dimmed and a click on the dimmed auto-sensitivity switch changes nothing; perf4, listening on a sink of its own, hears 440 Hz left and 660 Hz right apart at the level played; off again, all back";
-const STEREO_ABOUT: &str = "stereo stream audio (C-14): perf4 streams 440 Hz left / 660 Hz right; watched with the switch off both ears get both tones, switched on in Settings → Audio each ear its own, off again both; the setting saved on before a session is measured and reported (C-43)";
+const STEREO_ABOUT: &str = "stereo stream audio (C-14): perf4 streams 440 Hz left / 660 Hz right; watched with the switch off both ears get both tones, switched on in Settings → Audio each ear its own, off again both, and four times more by the setting (C-44); saved on before a session: stereo from its start (C-43)";
 
 pub(super) fn tests() -> Vec<SelfTest> {
     vec![
@@ -402,7 +403,7 @@ async fn check_stream_stereo(cx: TestCx) -> Result<()> {
     let swapped = [[stereo[1][0], stereo[1][1]], [stereo[0][0], stereo[0][1]]];
     ensure!(
         !apart(swapped, 20.),
-        "with stereo stream audio switched on mid-stream, left and right are swapped: {} (finding C-44: the stream ring's format follows the switch apart at its two ends)",
+        "with stereo stream audio switched on mid-stream, left and right are swapped: {} (audit 2, C-44)",
         ears_text(stereo)
     );
     ensure!(apart(stereo, 20.), "with stereo stream audio on the ears don't get their own channels: {}", ears_text(stereo));
@@ -416,21 +417,31 @@ async fn check_stream_stereo(cx: TestCx) -> Result<()> {
     let back = ears(&listen(&cx, &sink, 1.5).await?);
     cx.log(format_args!("clicked off again: {}", ears_text(back)));
     ensure!(mixed(back, 3.), "switched off, the ears don't get one mix again: {}", ears_text(back));
-
-    // The setting saved on, then a new session: measured and reported, not asserted (audit 2,
-    // C-43: the engine starts mono and nothing hands it the saved value; changing that changes
-    // what is heard, the owner's to decide).
-    cx.update(|_, cx| actions::voice::set_stream_stereo(true, cx))?;
     close_settings(&cx).await?;
+
+    // On and off again, four times more (audit 2, C-44: every switch on lands the pairs where
+    // they belong, whatever the ring held).
+    for round in 1..=4 {
+        cx.update(|_, cx| actions::voice::set_stream_stereo(true, cx))?;
+        cx.sleep(Duration::from_millis(800)).await;
+        let on = ears(&listen(&cx, &sink, 1.2).await?);
+        cx.update(|_, cx| actions::voice::set_stream_stereo(false, cx))?;
+        cx.sleep(Duration::from_millis(800)).await;
+        let off = ears(&listen(&cx, &sink, 1.2).await?);
+        cx.log(format_args!("switched on again ({round}): {}; off: {}", ears_text(on), ears_text(off)));
+        ensure!(apart(on, 20.), "switched on mid-stream ({round}), the ears don't get their own channels: {}", ears_text(on));
+        ensure!(mixed(off, 3.), "switched off mid-stream ({round}), the ears don't get one mix: {}", ears_text(off));
+    }
+
+    // The setting saved on, then a new session: stereo from its start (audit 2, C-43: the saved
+    // value didn't reach a new engine, which played mono until the switch was clicked again).
+    cx.update(|_, cx| actions::voice::set_stream_stereo(true, cx))?;
     leave(&cx).await?;
     join(&cx, LOUNGE).await?;
     watch(&cx).await?;
     let fresh = ears(&listen(&cx, &sink, 1.5).await?);
-    cx.log(format_args!(
-        "saved on before the session started: {} — {} (C-43)",
-        ears_text(fresh),
-        if apart(fresh, 20.) { "stereo" } else if mixed(fresh, 3.) { "mono: the saved value didn't reach the new engine" } else { "neither" }
-    ));
+    cx.log(format_args!("saved on before the session started: {}", ears_text(fresh)));
+    ensure!(apart(fresh, 20.), "saved on, a new session doesn't play the stream in stereo: {} (C-43)", ears_text(fresh));
     cx.update(|_, cx| actions::voice::set_stream_stereo(false, cx))?;
     peer.cue("stop")?;
     let _ = peer.wait_line(&cx, "STREAM-STOPPED", Duration::from_secs(15)).await;
