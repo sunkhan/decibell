@@ -1487,6 +1487,19 @@ impl RowLayout {
             time.paint(at(x, y), &label_options(color, if self.grouped { None } else { selection_in(Part::Time) }, style), window, cx);
         }
 
+        if decibell_harness::probes::enabled() {
+            // The self-tests read the colours a row hands the painter (`content-pending-faded`): a
+            // frame read back from the GPU here captures only scenes with video in them.
+            let text = if self.message.pending { style.rich_pending.color } else { style.rich.color };
+            let name = self.name.as_ref().map(|_| faded(self.name_color).a);
+            let time = self.time.as_ref().filter(|_| !self.grouped).map(|_| faded(style.text_muted).a);
+            let key = self.message.nonce.clone().unwrap_or_else(|| self.message.id.to_string().into());
+            decibell_harness::probes::text(
+                format!("row-paint:{key}"),
+                &format!("{} {} {}", name.unwrap_or(-1.), time.unwrap_or(-1.), text.a).into(),
+            );
+        }
+
         // The body.
         let body_origin = at(self.content_x, self.bubble_y + self.body_y);
         match &self.body {

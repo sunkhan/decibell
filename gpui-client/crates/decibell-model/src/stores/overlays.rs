@@ -174,6 +174,15 @@ impl Overlays {
 const COMMUNITY_MODALS: [&str; 2] = [modal::SERVER_SETTINGS, modal::CHANNEL_SETTINGS];
 const FOLLOWING_MODALS: [&str; 2] = [modal::INVITE_MANAGE, modal::INVITE_FRIENDS];
 
+/// The open modal when it is one about the community on screen.
+fn community_modal(o: &Overlays) -> Option<&'static str> {
+    let open = o.active_modal.as_deref()?;
+    COMMUNITY_MODALS.iter().chain(FOLLOWING_MODALS.iter()).copied().find(|id| *id == open)
+}
+
+/// The community modal open and the community it was opened on.
+type OpenedOn = Rc<std::cell::Cell<Option<(&'static str, Option<ServerId>)>>>;
+
 /// A modal about a community or a channel closes, quietly, when what it is about goes (audit 2,
 /// B-2). Its window draws nothing then, and an open modal id with nothing drawn is a modal that
 /// owns the keyboard (type-to-focus stays off) and that no Escape reaches. Unsaved edits can't be
@@ -185,19 +194,11 @@ const FOLLOWING_MODALS: [&str; 2] = [modal::INVITE_MANAGE, modal::INVITE_FRIENDS
 ///   they follow it, as the renderer's do).
 /// - The channel leaves the community's list (deleted, or hidden from us: the community sends
 ///   each session only the channels it may view): Channel Settings closes ([`channel_list_replaced`]).
-/// The open modal when it is one about the community on screen.
-fn community_modal(o: &Overlays) -> Option<&'static str> {
-    let open = o.active_modal.as_deref()?;
-    COMMUNITY_MODALS.iter().chain(FOLLOWING_MODALS.iter()).copied().find(|id| *id == open)
-}
-
 pub(crate) fn follow_targets(model: &crate::Model, cx: &mut App) {
-    use std::cell::Cell;
-    use std::rc::Rc;
     // The community modal open and the community it was opened on (`None`: no such modal open).
     // A modal opened in the same update as a switch (open the community, then its settings) is
     // for the community switched to: recorded by whichever observer runs first.
-    let opened_on: Rc<Cell<Option<(&'static str, Option<ServerId>)>>> = Rc::default();
+    let opened_on: OpenedOn = Rc::default();
     {
         let (nav, opened_on) = (model.nav.clone(), opened_on.clone());
         cx.observe(&model.overlays, move |overlays, cx| {

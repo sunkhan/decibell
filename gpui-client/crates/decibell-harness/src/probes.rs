@@ -95,6 +95,11 @@ pub fn all_bounds() -> Vec<(SharedString, Bounds<Pixels>)> {
     BOUNDS.with(|b| b.borrow().iter().map(|(k, v)| (k.clone(), *v)).collect())
 }
 
+/// Forgets the text `key` recorded (as [`forget`] does bounds).
+pub fn forget_text(key: &str) {
+    TEXTS.with(|t| t.borrow_mut().remove(key));
+}
+
 /// The bounds `key` was last laid out at.
 pub fn bounds(key: &str) -> Option<Bounds<Pixels>> {
     BOUNDS.with(|b| b.borrow().get(key).copied())

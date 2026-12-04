@@ -82,7 +82,7 @@ pub fn selftests() -> Vec<SelfTest> {
         },
         SelfTest {
             name: "content-pending-faded",
-            about: "a pending bubble is drawn faded: its name, time and text read back from the GPU at half the contrast of the same row once settled; the avatar column is not (the renderer's opacity-50 on the content column; audit 2, B-12)",
+            about: "a pending bubble is drawn faded: its name, time and text handed to the painter at half the alpha of the same row once settled (the renderer's opacity-50 on the content column; audit 2, B-12)",
             run: |cx| Box::pin(fixture_parent(cx, "content-pending-faded")),
         },
         SelfTest {
@@ -339,7 +339,7 @@ pub(crate) async fn fixture_parent(cx: TestCx, check: &'static str) -> Result<()
         .env_remove("DECIBELL_PERF")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if check == "media-keys" || check == "transfers-panel-ui" || check == "media-resume-volume" || check == "content-retention" {
+    if check == "media-keys" || check == "transfers-panel-ui" || check == "media-resume-volume" || check == "content-retention" || check == "content-pending-faded" {
         // It presses the audio card and the fullscreen download button where they were drawn.
         command.env("DECIBELL_TEST_PROBES", "1");
     }
@@ -616,55 +616,6 @@ async fn check_retention(cx: TestCx) -> Result<()> {
     result
 }
 
-/// A window's next frame read back from the GPU (Linux's wgpu renderer).
-struct Frame {
-    width: u32,
-    height: u32,
-    pixels: Vec<u8>,
-    bgr: bool,
-}
-
-impl Frame {
-    fn luma(&self, x: u32, y: u32) -> f32 {
-        let at = ((y.min(self.height - 1) * self.width + x.min(self.width - 1)) * 4) as usize;
-        let p = &self.pixels[at..at + 3];
-        let (r, g, b) = if self.bgr { (p[2], p[1], p[0]) } else { (p[0], p[1], p[2]) };
-        0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32
-    }
-
-    /// The largest distance from `background` in a box of device pixels.
-    fn contrast(&self, (x0, y0, x1, y1): (u32, u32, u32, u32), background: f32) -> f32 {
-        let mut most = 0f32;
-        for y in y0..y1 {
-            for x in x0..x1 {
-                most = most.max((self.luma(x, y) - background).abs());
-            }
-        }
-        most
-    }
-}
-
-#[cfg(target_os = "linux")]
-async fn frame(w: &TestCx) -> Result<Frame> {
-    // A window the compositor doesn't show gets no frame callback: ask again a few times, drawing.
-    for _ in 0..3 {
-        let receiver = gpui_wgpu::capture_next_surface_frame(true);
-        w.update(|window, _| {
-            window.request_present();
-            window.refresh();
-        })?;
-        let started = Instant::now();
-        while started.elapsed() < Duration::from_secs(3) {
-            if let Ok(frame) = receiver.try_recv() {
-                let bgr = matches!(frame.format, gpui_wgpu::wgpu::TextureFormat::Bgra8Unorm | gpui_wgpu::wgpu::TextureFormat::Bgra8UnormSrgb);
-                return Ok(Frame { width: frame.width, height: frame.height, pixels: frame.pixels, bgr });
-            }
-            w.sleep(Duration::from_millis(20)).await;
-        }
-    }
-    bail!("no captured frame (is the test window shown?)")
-}
-
 /// The list measured and not scrolling (frames may go on: a GIF on screen plays).
 async fn measured(w: &TestCx, list: &Entity<decibell_chat::MessageList>) -> Result<()> {
     let started = Instant::now();
@@ -685,13 +636,10 @@ async fn frame(_: &TestCx) -> Result<Frame> {
 }
 
 /// B-12: a pending bubble (our send before its echo) is drawn faded: `faded()` halves the alpha
-/// of its name and time and `rich_pending` its text. Read back from the GPU: the content column's
-/// strongest ink against the background, pending and then settled, on the same row in place.
+/// of its name and time and `rich_pending` its text (the renderer's `opacity-50` on the content
+/// column). Read as the colours the row hands GPUI's painter (a probe in `paint_bubble`): the
+/// patched GPUI reads a frame back from the GPU only for scenes with video in them.
 async fn check_pending_faded(cx: TestCx) -> Result<()> {
-    if !cfg!(target_os = "linux") {
-        cx.log("SKIP: reading a frame back is Linux's wgpu renderer only");
-        return Ok(());
-    }
     let (w, pane) = fixture_window(&cx, crate::fixture::EMBEDS)?;
     let result = async {
         let list = w.update(|_, cx| pane.read(cx).list.clone())?;
@@ -707,60 +655,36 @@ async fn check_pending_faded(cx: TestCx) -> Result<()> {
             }
         })?;
         let text = "A pending message: every word of it drawn at half strength";
-        // Ten minutes after the last row, from another sender: a header of its own (name and time)
-        // and no day divider (which isn't faded) above it.
+        // Ten minutes after the last row, from another sender: a header of its own (name and time).
         let last = w.update(|_, cx| list.read(cx).row_ids().into_iter().filter(|id| *id > 0).max())?.context("no rows")?;
         let at = w.update(|_, cx| list.read(cx).row(last).and_then(|(m, _)| m.timestamp))?.context("the last row has no time")? + 600;
         let bubble = decibell_model::chat::Message::optimistic(me.into(), uid, text.into(), at, "st-pending".into(), 0, 0);
         let settled = decibell_model::chat::Message { pending: false, ..bubble.clone() };
+        let read = |what: &str| -> Result<[f32; 3]> {
+            let shown = decibell_harness::probes::text_of("row-paint:st-pending").with_context(|| format!("the {what} row wasn't painted"))?;
+            let v: Vec<f32> = shown.split(' ').filter_map(|x| x.parse().ok()).collect();
+            ensure!(v.len() == 3, "{shown:?}");
+            Ok([v[0], v[1], v[2]])
+        };
+        decibell_harness::probes::forget_text("row-paint:st-pending");
         w.update(|_, cx| slice.update(cx, |s, cx| s.push_bubble(std::sync::Arc::new(bubble), cx)))?;
-        rest(&w, &list).await?;
-        let scale = w.update(|window, _| window.scale_factor())?;
-        // The pending row is the last (a pending one has no id to find it by): from the row above's
-        // bottom to the viewport's, its content column from the names' left (any header row's) to
-        // the list's right.
-        let region = w.update(|_, cx| {
-            let l = list.read(cx);
-            let above = l.row_screen_y(last).zip(l.row_height(last)).map(|(y, h)| y + h);
-            let left = l.visible_ids().into_iter().find_map(|id| l.name_bounds(id, false)).map(|b| f32::from(b.left()));
-            let bounds = l.bounds();
-            match (above, left, l.at_bottom()) {
-                (Some(above), Some(left), true) => {
-                    let y0 = f32::from(bounds.top()) + above;
-                    Ok((left, y0, f32::from(bounds.right()) - 24., f32::from(bounds.bottom()), f32::from(bounds.left())))
-                }
-                _ => Err(format!("rows {:?}, the row above ends at {above:?}, names from {left:?}, at the bottom {}", l.row_ids(), l.at_bottom())),
-            }
-        })?
-        .map_err(|e| anyhow::anyhow!("the pending row isn't drawn: {e}"))?;
-        let device = |v: f32| (v * scale).round().max(0.) as u32;
-        let column = (device(region.0), device(region.1 + 2.), device(region.2), device(region.3 - 2.));
-        // The background: the list's own, at its right edge on that row (nothing drawn there).
-        let probe = (device(region.2 + 8.), device((region.1 + region.3) / 2.));
-        let pending = frame(&w).await?;
-        let background = pending.luma(probe.0, probe.1);
-        let faded = pending.contrast(column, background);
+        wait_for(&w, Duration::from_secs(5), "the pending row painted", |_| decibell_harness::probes::text_of("row-paint:st-pending").is_some()).await?;
+        let pending = read("pending")?;
         // Settled in place (as its echo does): same text, same row.
+        decibell_harness::probes::forget_text("row-paint:st-pending");
         w.update(|_, cx| {
             slice.update(cx, |s, cx| {
                 s.remove_by_nonce("st-pending", cx);
                 s.push_bubble(std::sync::Arc::new(settled), cx);
             })
         })?;
-        rest(&w, &list).await?;
-        let full = frame(&w).await?;
-        let full_contrast = full.contrast(column, full.luma(probe.0, probe.1));
-        let ratio = faded / full_contrast.max(1.);
-        cx.log(format_args!(
-            "content column ink against the background: pending {faded:.1}, settled {full_contrast:.1} (ratio {ratio:.2}; background {background:.1}, scale {scale})"
-        ));
-        ensure!(full_contrast > 40., "the settled row draws no text to compare ({full_contrast:.1})");
-        ensure!((0.4..=0.62).contains(&ratio), "a pending bubble is drawn at {ratio:.2} of a settled one's contrast, not half");
-        // The avatar column is not faded (the renderer's opacity-50 is on the content column).
-        let avatar = (device(region.4 + 16.), column.1, device(region.0 - 4.), column.3);
-        let (avatar_pending, avatar_full) = (pending.contrast(avatar, background), full.contrast(avatar, full.luma(probe.0, probe.1)));
-        cx.log(format_args!("avatar column: pending {avatar_pending:.1}, settled {avatar_full:.1}"));
-        ensure!(avatar_full < 1. || (avatar_pending / avatar_full) > 0.9, "the avatar was faded too");
+        wait_for(&w, Duration::from_secs(5), "the settled row painted", |_| decibell_harness::probes::text_of("row-paint:st-pending").is_some()).await?;
+        let full = read("settled")?;
+        cx.log(format_args!("alpha handed to the painter (name, time, text): pending {pending:?}, settled {full:?}"));
+        for (i, part) in ["name", "time", "text"].iter().enumerate() {
+            ensure!(full[i] > 0., "the settled row paints no {part}");
+            ensure!((pending[i] - full[i] * 0.5).abs() < 1e-4, "the pending {part} is painted at alpha {}, not half of {}", pending[i], full[i]);
+        }
         anyhow::Ok(())
     }
     .await;

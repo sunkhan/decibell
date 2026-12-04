@@ -652,7 +652,7 @@ fn modals_about_a_community_or_channel_close_when_it_goes(cx: &mut TestAppContex
     cx.run_until_parked();
     assert_eq!(open(cx).as_deref(), Some(modal::CHANNEL_SETTINGS), "opened with the switch");
     model.overlays.update(cx, |o, cx| o.close_modal(cx));
-    cx.update(|cx| crate::actions::servers::go_home(cx));
+    cx.update(crate::actions::servers::go_home);
     cx.run_until_parked();
 
     // Kicked while each is open: none survives (with no community on screen the invite dialogs
@@ -683,7 +683,7 @@ fn modals_about_a_community_or_channel_close_when_it_goes(cx: &mut TestAppContex
         // User Settings is about nobody's community: it stays through the same.
         model.overlays.update(cx, |o, cx| o.open_modal(modal::SETTINGS, cx));
         cx.update(|cx| crate::actions::servers::open_server(gaming(), cx));
-        cx.update(|cx| crate::actions::servers::go_home(cx));
+        cx.update(crate::actions::servers::go_home);
         cx.run_until_parked();
         assert_eq!(open(cx).as_deref(), Some(modal::SETTINGS));
         model.overlays.update(cx, |o, cx| o.close_modal(cx));
