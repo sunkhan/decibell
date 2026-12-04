@@ -10,163 +10,81 @@ for every behaviour. Owner decision 2026-11-26: GPUI, not Qt (`qt-client/` is th
 (the stream path), `gpui-client/PARITY.md` (the checklist), `docs/FEATURES.md`, `ARCHITECTURE.md` §7.3,
 `electron-client/HANDOFF.md` §5 (native gotchas apply here too).
 
-## Resume here (state on 2026-11-29, afternoon: every row closed and verified at build level; the quiet-desktop run and the final report are left)
+## Resume here (state on 2026-12-04, evening: audit 2 and its fixes are landed; the quiet-desktop run is the one thing left, on the owner's word)
 
-**Read this section, then `PARITY.md`.** Nothing else is needed to continue. The local stack is up unless the
-machine restarted (`tools/dev/local-stack.sh status` / `up`); a reboot also empties `/tmp` (nothing that matters
-lives there).
+**Read this section, then `PARITY.md` and §6.** Nothing else is needed to continue. The local stack is up
+unless the machine restarted (`tools/dev/local-stack.sh status` / `up`); a reboot also empties `/tmp` and the
+session scratchpad (nothing that matters lives there: logs and captures are under `~/.cache/decibell-dev/`).
 
-### State on 2026-12-02: read this first (what follows it is from 2026-11-29, ten of the owner's commits ago)
+### Where things stand
 
-The owner worked on the branch himself (with another tool) from 2026-11-30 to 2026-12-02 and published release
-candidates `native-0.9.4-rc2` to `rc5` (pre-releases; `releases/latest` is still `ev0.9.4`). Head `1acfc293`.
-None of `HANDOFF.md`, `PARITY.md`, `docs/FEATURES.md`, `CLAUDE.md` or `docs/captures.md` was updated with it,
-so every statement below about themes, the voice stage, toasts, image caches and the audio path may be stale.
+- **Head `7fa1123f`, pushed.** On it: the four `cargo check` configurations, `cargo clippy --locked --workspace
+  --all-targets -- -D warnings`, `tools/win-check.sh`, `cargo test --locked --workspace` and the core's
+  `cargo test --locked --lib` (1,569 tests passed, 0 failed, 82 ignored), the Windows Native Check on GitHub
+  (green), and **the whole self-test suite: 322 of 323 passed in one run on the private display** (2026-12-04,
+  20:47–21:57, log `~/.cache/decibell-dev/scratch/full4/run.log`); the one failure, `content-copy-image` (it
+  needs the real desktop's clipboard, and so the focus, while the owner was using the machine), passed 3 of 3
+  when run again.
+- **`PARITY.md`: 103 rows, 52 done, 51 needs owner, none partial.** What each `needs owner` row needs is in
+  §6, in five lists: (a) decisions, (b) listening tests, (c) checks by eye or hand, (d) two machines,
+  (e) Windows and other GPUs.
+- **Electron is abandoned** (owner, 2026-12-02; CLAUDE.md): its bar gates nothing, the addon is not kept
+  building, its released 0.9.4 stays the baseline the resource targets are measured against. **Four themes**
+  (Pure Black the default); the capture set is `docs/captures.md` (23 screens × 4 themes, Nocturne and Matinee
+  beside Electron's).
+- **What is left for the goal's evidence:** the comparison table against Electron for every §3 target, and
+  with it a clean full self-test run on a quiet desktop: `tools/final-quiet.sh` (about two hours), **only on
+  the owner's word, with automatic screen locking and display sleep switched off by him**. Then print the
+  evidence (PARITY.md, the table, the checks, the captures table, §6).
 
-**What was added** (commit messages have the detail: `9bb797c2`, `e2fd1b3a`, `a1ee793e`, `2e4afc77`,
-`844df37e`, `d20ecf33`):
-- **Themes: four now**, Pure Black (default), Pure Black (OLED), Nocturne, Matinee. Graphite, Graphite Light
-  and the three Console themes are gone; the two Pure Black themes do not exist in Electron (the core's
-  `AppSettings::theme` defaults to "" so each client picks its own). IBM Plex Sans is bundled for them.
-- **Core, shared with Electron** (+6,500 lines): DeepFilterNet3 noise suppression beside RNNoise, an AEC
-  loopback path, adaptive Opus FEC, Music / Studio Mode (stereo Opus, voice-packet flag `FLAG_STEREO` 0x08),
-  2D binaural spatial audio, muted-speech and clipping detectors, push-to-talk cue setting; MLS periodic
-  self-updates, a spoken Voice Privacy Code, a wider anti-replay window; XOR FEC per group of five video
-  packets, burst pacing above 20 fps, PLI recovery fixes; glibc malloc tuning and smaller capture / encoder
-  buffers.
-- **Client**: the 2D spatial stage, Studio Mode and the new audio settings, a "You're muted" bubble, PTT cues,
-  one unified voice grid with "Stop watching", Discord-style toasts, hover states as plain GPUI styles, a
-  24 MiB bounded image cache for avatars, posters and previews (the leaks the 2026-11-29 review left open),
-  tighter picture caches. GPUI patches `0052` (frame-pacer timer) and `0053` (image cache, four dispatcher
-  threads, bundled fallback font).
+### What happened since 2026-11-29 (short; the reports hold the detail)
 
-**Checked on 2026-12-02** (the tree as found, with the uncommitted edits below): four `cargo check --locked`
-configurations compile; 774 unit tests pass; `releases/latest` is `ev0.9.4`; rc5's unpacked tarball is
-98.7 MB (rc4: 92.8; limit 104.2).
+1. **2026-11-30 to 12-02: the owner added features with another tool** (Pure Black themes, Studio Mode, 2D
+   spatial audio, DeepFilterNet3, the system-wide echo reference, automatic sensitivity, the unified voice
+   grid, toasts, loss recovery for streams, a bounded image cache) and published release candidates up to
+   `native-0.9.4-rc5`. His other tool does not read CLAUDE.md by itself: a prompt for it must say to pull, read
+   CLAUDE.md and run the checks before pushing.
+2. **2026-12-03: audit 2.** Four auditors, reports only: `docs/audit2-{a,b,c,d}.md`, 106 findings (1 S1,
+   13 S2). Each finding's line now ends with what was done about it.
+3. **2026-12-03 / 04: the fixes**, by agents in worktrees on `wip/fix2-*` branches (all landed, the worktrees
+   removed; the briefs are in `~/.cache/decibell-dev/scratch/fix2/`, `common.md` first). What mattered most:
+   - **A-20 (S1):** a silent resume at central reconnected every community and threw the user out of voice.
+     Reproduced, fixed (a central sign-in hands live communities the fresh token), covered six ways.
+   - **The image cache** (A-6 / D-25 / B-10, found by three auditors): it freed pictures still on screen.
+     Each element now keeps a claim on what it draws.
+   - **The owner's audio features got the sample-exact tests the audio rule asks for** (Studio Mode, spatial
+     audio, echo cancellation, automatic sensitivity), and the tests found real defects that were fixed: a cut
+     at the Studio / Spatial switch, stereo stream sound swapped after a switch, a saved setting not reaching a
+     new engine, **the microphone sent while shown muted** in a rare ordering of mute and deafen (one record of
+     that state now), two watched streams of which only the first was heard, voice packets dropped at every
+     MLS epoch change (a 500 ms sealing grace after a commit that removes nobody).
+   - **Streams:** a video frame that doesn't open is a lost frame (keyframe request), the NVENC capture
+     buffer can't be freed under the encoder, a lossy-link self-test.
+   - **The shell:** the server bar scrolls, the bar and the DM list take the keyboard, the owner isn't offered
+     Leave, an edit that can't go out keeps the editor.
+   - **An independent review of the 22 most serious fixes** (`docs/audit2-verify.md`, a Fable agent): 13 hold,
+     7 with a caveat, none fail; it found V-1 (a refused reconnect dropped the membership whatever the reason:
+     fixed) and that two fixes' tests didn't test them (fixed). The section L-1 … L-14 there records the loose
+     ends closed last.
+   - **The tests themselves:** every self-test runs under an audio guard (a test client captures from, and is
+     linked to, nothing the test doesn't own); **`tools/selftest.sh --private-display`** runs the suite on a
+     compositor of its own, so tests neither appear on the owner's screen nor depend on it being awake;
+     workspace clippy is clean again.
+4. **Things that went wrong on the owner's machine, all told to him:** voice self-tests had been recording the
+   monitor of his headset through the echo reference (fixed: C-15, then the guard); one test did so again for
+   three minutes on 2026-12-04 (removed); an off-screen compositor started by hand that night wrote a
+   `Virtual-0` output and two setups into his `~/.config/kwinoutputconfig.json` (**still there: his file, his
+   decision; offered: remove those entries**); build output filled his drive to 84 GB free (cleaned; the rule
+   is under "How work is run").
 
-**Owner, 2026-12-02: "We are abandoning Electron, it not building correctly is not an issue."** So Electron's
-bar is no longer a gate for this branch or for changes to `crates/decibell-core`; the item below is recorded,
-not to be fixed. (To do with the docs: say so in `CLAUDE.md`, and take the addon out of the Windows Native
-Check's `check` job so that workflow is green when the native client is.) **His order of work from here:**
-(1) one full self-test run of the head, then fix or update what his changes broke; (2) bring `FEATURES.md`,
-`PARITY.md`, `CLAUDE.md` and the captures in line with the client as it is now; (3) the full audit.
-
-**Step (1) is done (2026-12-03).** Every self-test once on `7b45c6b0`: **264 of 269 passed**; of the five,
-`video-vaapi` (the known intermittent), `media-idle` and `attention` passed on a rerun, and
-`voice-golive-software` and `kit-toast` were test problems, fixed in `dcb3266d`'s three commits. The run before
-it (`21bd717b`, 259 of 269) had ten failures: eight outdated or racy tests and two flakes. What the owner's
-changes actually broke in the product was small, and it is fixed:
-- at the bottom of a channel the newest row could end up to 1 px off the viewport's bottom in any theme (the
-  last row's top and the content's end were rounded separately; `ListCore::snap`);
-- the search date picker flipped its month under the pointer when a neighbouring month's day was hovered, so a
-  click there picked another day (`decibell-search/src/menu_view.rs`; quirk 73: Electron does the same);
-- an echo ask the core could not send, while the model still showed the community connected, withdrew the
-  pending bubble on a guess (`decibell-model` `chat/history.rs`, `actions/chat.rs`, `actions/dm.rs`).
-Everything else was the tests catching up with intended changes: toasts now sit 158 px down and cover a
-dialog's ✕ or an Account link (the tests close them first), echo cancellation is on by default and removes
-the test's own cue, auto sensitivity is on by default and the bar takes no drag while it is, the unified voice
-grid moved the watch controls. **Tests that count frames or wake-ups at rest now retry a try the desktop
-disturbed and report INCONCLUSIVE after three** (`kit-toast`, `call-share`): with the owner at the machine
-they cannot all pass; a clean run needs the quiet desktop.
-
-**For the owner, found on the way (product behaviour, his call):**
-- A toast can sit over the top of a centred dialog for its whole 5 to 20 s, and the first click only dismisses
-  the toast: the "New sign-in" toast covers Settings → Account's "Change password", the very thing it asks for;
-  the "Encryption unlocked" toast covers the Go Live dialog's ✕.
-- The unified voice grid can fill with streams and leave people with no tile and no "+N more" (the layout code
-  does this; unclear whether intended).
-- The fullscreen bar's "You're muted" bubble skips the no-Speak check the user panel's has.
-- In Studio Mode the speech-processing controls are drawn faded but stay clickable.
-
-**Step (3), the audit (restarted from scratch on the owner's word, 2026-12-03): all four reports are in the
-tree; the fixes were started and are paused (below).** Four auditors, reports only (`docs/audit2-{a,b,c,d}.md`: findings with
-id, kind, severity S1–S4, evidence, fix size) and their rows of `PARITY.md` corrected to what they could
-verify, which is why the count fell (43 done / 13 needs owner / 47 partial with all four in, 106 findings; it
-was 64 / 24 / 15): a row whose rule has no test that was run is `partial` again.
-- **A (§1–§4): landed, 20 findings.** One S1: A-20, a silent resume at central reconnects every community and
-  throws the user out of voice (read, not reproduced; the core's, so Electron 0.9.4 has it too). S2: A-6 (the
-  image cache frees tiles other panes draw), A-1, A-13, A-15, A-16.
-- **B (§5–§6): landed, 19 findings**, none above S3: B-10 (the image cache again), B-2 (an invisible modal
-  when a channel goes while its settings are open), B-15 / B-16 (picture decodes: the cap of two doesn't hold
-  while scrolling; no size limit on network pictures), B-4 (online members wait minutes for a rotated key).
-- **C (§7 voice): landed, 41 findings**, no S1; the four S2 are the owner's new audio features without the
-  sample-exact tests CLAUDE.md's audio rule asks for (Studio Mode, spatial audio, the system echo reference,
-  automatic sensitivity).
-- **D (§8–§9): landed, 26 findings**, no S1; S2: D-15 (stream ducking with two streams), D-25 (the image
-  cache's decode loop: same cause as A-6), D-8 (a video frame under an epoch the viewer lacks smears until the
-  next keyframe), D-21 (toasts over dialog controls: the owner's design, his decision).
-
-**The fixes (2026-12-04, 18:10): every piece of audit 2's fix round is landed** (head `4f1b67fe`: the four
-`cargo check` configurations, `cargo clippy --workspace --all-targets -- -D warnings`, `tools/win-check.sh`,
-1,555 unit tests in the workspace and the core, all passing on the combined tree). Running now: (1) a full
-self-test run of that head on the private display, in `.worktrees/land` (log and per-test logs under
-`~/.cache/decibell-dev/scratch/full3/`); (2) the last loose ends the agents reported (`brief-last.md`, seven
-items, `r2-signin`, `wip/fix2-last`). Then: `PARITY.md` reconciled against that run (`brief-parity.md`, in
-`r2-chat`), a last full run on the final head, the Windows Native Check on GitHub seen green (red since the
-chat fixes landed; the fix is in), then the quiet-desktop run on the owner's word.
-
-**Tell the owner (2026-12-04):** the off-screen compositor that was started by hand that night (twice: 05:10
-and 14:58), before the wrapper had its own mode, ran without a configuration directory of its own, and KWin
-wrote an output named `Virtual-0` and two setups that include it into his `~/.config/kwinoutputconfig.json`.
-His real outputs' entries (DP-2, DP-3) are untouched and those entries apply only to an output of that name,
-which his session never has. The compositor is stopped; the wrapper's mode uses private directories. The
-entries were not removed: his file, his decision (offer: delete the `Virtual-0` output and the setups that
-reference its index).
-
-| brief | findings | state |
-|---|---|---|
-| `brief-voice-tests.md` | C-20, C-27, C-3, C-12, C-18, C-40 | **landed** (`c2920efc` … `64a217c7`). Studio Mode and spatial audio sample-exact against libopus's decode, plain and sealed; echo down 64.9 dB with one stage and 53.8 dB cascaded; the replay window against a reference model. C-40: every member keeps sealing with the epoch it had for 500 ms after merging a commit that removes nobody (receivers keep two past epochs, 2 s each); a removal still switches at once; no packet lost for members merging 0–10 packets apart. Measured on the stack: the last member merges 0.2–1.0 ms after the first. New finding C-42 (a question): with Standard noise suppression a slammed door and loud typing open the automatic gate |
-| `brief-voice-core.md` | C-15, C-4 … C-7, C-21 … C-24, C-28, C-11, part of C-8; C-10 not fixed | **landed** (`7baff925` … `7c4a84d1`). The echo reference off the voice thread, following the OS default, falling back when its stream stops; Studio Mode / Spatial Audio switched without a cut (the next frame fades out, the ring plays out, the change, a fade in); Studio Mode from the first open; the mixer without allocation for any number of peers. **The voice self-tests' guard** (`decibell-harness/src/test_audio.rs`): a test client captures from, and is linked to, nothing the test doesn't own, and the stream tap under `--check` links only the test's own processes; the whole voice group (36) passed with it. C-24: the largest Studio frame measured 1,014 B against 1,171 B, so the encoder is not bounded |
-| `brief-conn.md` | A-20, A-13, A-1, A-5, A-18, A-8, A-4 | **landed** (`e7d50d34` … `14106b83` as picked). A-20 reproduced before the fix (`voice-central-resume` failed on the old code), fixed (a central sign-in hands communities that have a client the fresh token and connects only the others), and covered five ways (watching, streaming, two resumes, a rename arriving through the renewed token, one community down at the same time; a DM call across the cut). Every community has a tile at all times; one that can't be reached says so, retries, and a click retries now; a changed certificate (a community's, or central's mid-session) opens the re-trust prompt. New core event `connect_failed` (90 routed events with `voice_studio_mode`) |
-| `brief-app.md` | D-25 + A-6 + A-7 + B-10, D-22 … D-24, D-17 a / b; D-21 measured | **landed** (`776811ae` … `94691f66`). The image cache: each element that draws a picture keeps a claim on it in its element state, a claimed picture is never freed, `remove_image` gives up only the caller's claim; no GPUI patch. Before: 320 frames in 10 s at rest over budget; after: 0. Idle RAM unchanged (149.6 MB against 148.5). `docs/toast-coverage.md`: 53 of 156 toast placements lie over a control (the owner's decision) |
-| `brief-streams-core.md` | D-15, D-8 … D-11, D-2, D-4, D-9, D-12, D-3; D-13, D-26, D-14 measured | **landed** (`1f5c89f9` … `a4497132`). Watched streams are mixed (before, of two with sound only the first was heard), ducked once per 20 ms, soft-limited when two or more sound together (one stream sample-identical to before); a frame that doesn't open is a lost frame (discontinuity and a keyframe request); the NVENC capture buffer can't be freed while the encoder reads it; self-tests `voice-watch-lossy` (a dev-only impairment seam, compiled out of a ship build) and `voice-golive-nvenc`. 4K120 doesn't keep up (its encode takes the whole frame interval); a resize of the source mid-stream stays an owner check |
-| `brief-chat.md` | B-2, B-16, B-15, B-17, B-4, B-13, B-11, B-3, B-5 and the missing tests | **landed** (`1ef7dc00` … `8f6885d5`). A settings window whose channel or community goes closes itself; network pictures refused over 32,768 px a side or 2²⁶ px before any allocation (a 72-byte PNG made the old decoder allocate 275 MB); a decode keeps its slot until it ends; B-4: the rotation in the audit's run came from other tests' throwaway accounts leaving, and a rotated key now goes first to who posted or is known to hold keys, published at once and then every 2 s (`composer-vault` 20 of 20); the retention sweep's tombstones reach a loaded list (a real defect the new test found); `chat-geometry` stores row tops and heights for 4 themes × 13 text sizes at scales 1 and 2 with zero tolerance (only the one-line grouped row is justified from the tokens: the rest are as built) |
-| `brief-voice-ui-a.md` (with `brief-voice-ui.md`) | C-25 / D-18, C-29 … C-32, C-41, D-20; self-tests of Studio Mode, Spatial Audio, automatic sensitivity, the echo defaults, Settings → Audio (D-19) | **landed** (`8d14fb49` … `c09b0988`). The product fixes are in. Its self-tests found **four audio defects in the core, C-43 … C-46** (in `docs/audit2-c.md`): `voice-spatial` fails every run on C-45, `voice-echo-reference` failed 7 of 8 on C-46, `voice-stream-stereo` 1 of 4 on C-44; `voice-studio`, `voice-auto-sensitivity`, `settings-audio-controls` pass |
-| `brief-voice-core-2.md` | C-45 (a voice at the wrong pitch after Spatial Audio is switched mid-session), C-44 (stereo stream sound swapped after the switch), C-43 (saved "Stereo stream audio" never reaches a new engine), C-46 (echo cancellation in the self-test: the rig or the product?); and a question: do streams open at 44.1 kHz on 48 kHz devices | **landed** (`a1c0f6db` … `0ca68828`). **The mic shown muted while it was sent:** mute and deafen were kept in three places; now one record (`media/mic_state.rs`), and a test over every ordering of up to four changes on a real engine (before: 106 of 1,252 steps showed muted while voice went out; now 0); self-test `voice-mic-state`. C-44 fixed (before: ears swapped after 160 of 320 switch phases, and a click at every switch). C-43 fixed (every Settings → Audio value checked for a new session, call and rejoin). C-45 was the test's steady tone (Opus DTX turns it into comfort noise after about 1 s): the receive path matches a path started in the target layout sample for sample at 48 and 44.1 kHz; four smaller defects of the switch fixed on the way. C-21: removing any one of 17 product lines of the switch now fails a test. C-46 was mostly the rig (the echo reached the microphone no later than the reference): in a simulated room echoes 20 and 60 ms late are removed by 36–78 dB; at 150 ms removal fell to about 16 dB in 2 of 6 runs, unexplained. **Measured for the owner:** every Linux stream opens at 44.1 kHz (cpal's ALSA default); AEC3 cancels nothing whose reference is even 5 ms late, and about 64 dB with it 0–400 ms ahead. **Incident:** for about three minutes one test put the echo-reference loopback on the owner's headset monitor (a stand-in sink that didn't exist; the guard caught it, nothing kept or sent; that part of the test is removed) |
-| `brief-voice-ui-b.md` | self-tests C-34, C-36, C-38, C-39, C-2 (the grid), C-16, C-17, C-19 | **landed** (… `334d3ff2`). Eight new self-tests, three passes each (`voice-muted-bubble`, `voice-ptt-cues`, `voice-stats-popover`, `voice-privacy-code`, `voice-no-speak`, `voice-no-keys`, `voice-grid`, `settings-audio-clipping`); the self-tests' mic-test wrapper now forwards clipping and the gate. Left to part A: the meter's red fill |
-| `brief-shell.md` | A-15, A-16, A-9, A-11, A-19, A-3, A-10, A-14, A-17 | **landed** (`5b7e75b2` … `e7a84e98`). The server bar: Home and Browse pinned, the tiles between them in the kit's new `ScrollStrip` (wheel in either axis, edge fades, the active tile kept in view, no frames at rest); the bar and the DM list take the keyboard (ring after keyboard input only); the owner isn't offered Leave and every leave settles on the community's answer; an edit that can't go out (DM or channel) keeps the editor and says why; self-tests `shell-bar-overflow`, `dm-echo-watchdog`, `accounts-rejoin-refused`, `shell-members-pages` |
-| `brief-streams-ui.md` | D-1, D-5, D-7, D-16, A-12 | **landed** (… `26f1d823`, with a stacking fix: two branches had both changed the stream menu's Reset link). The stream menu opens from the keyboard (the menu key, Shift+F10) and works as the kit's menus; eight self-tests (`voice-stream-menu`, `voice-stream-menu-keys`, `voice-fullscreen-bar`, `call-stream-menu`, `voice-ducking`, `voice-ducking-two`, `voice-golive-layout`, `voice-golive-layout-grid`). Ducking measured at 80 %: floor 0.20, down 35–60 ms after the voice and at the floor 50 ms later, back up 595–640 ms after it ends. **It found a core defect: `set_mute` while deafened can leave the mic live while shown muted** (given to `voice-core-2`) |
-| `brief-hygiene.md` | tests that fail under load (decibell-video's starvation and HEVC allocation tests, the core's `a_slow_default_output_lookup…`), workspace clippy (red since the owner's commits), the audio guard on every test that opens a stream, the GStreamer test source that stops after a few frames | **landed** (`f2a29dd9` … `4f1b67fe`). The three load-dependent tests made deterministic (20 of 20 each beside a release build); workspace clippy clean again (the core: 126 lints left, 36 of them `chunks_exact` in audio code and left alone); **the audio guard around every self-test** (it caught two people tests whose headless peer opened the owner's headset and microphone: fixed); the server bar's pictures through the decode bound (V-2); `ready()` mutes, waits, then deafens; the Windows stub; **`tools/selftest.sh --private-display`** (its own `kwin_wayland --virtual`, socket, D-Bus and config directories, stopped by process group; `DECIBELL_SELFTEST_DISPLAY=private` for agents; eleven tests listed in `REAL_DISPLAY` with reasons still run on the desktop). The whole suite on it, on the build of 15:05: 306 of 318 (3 the audio defects fixed since, 2 the people peers, 1 passed on rerun, 6 real-display only); the voice group and touched tests on the final head: 68 of 68. Reported and passed on to `brief-last.md`: nickname-echo timeouts, two tests failing only on the private display, role menus offering what the server refuses, the gated stack tests on the desktop's devices, a pacing test that fails under load |
-| `brief-verify.md` | an independent check of the S1 / S2 fixes and the risky ones (crypto, unsafe, the audio path): a report, nothing fixed | **landed** (`docs/audit2-verify.md`). Of 22 fixes: 13 hold, 7 hold with a caveat, 0 do not hold, 1 test is not real (A-16's), and C-21's tests don't test most of its fix. Sixteen were proved by reverting the fix and watching its test fail. No memory-safety or key-exposure hole in the unsafe and crypto changes. **New: V-1 (S2), introduced by A-20's commit: any refused reconnect drops the membership at central without reading the error code (an expired token after a long sleep takes that path)**; V-2 (the server bar's pictures skip B-16's caps); V-3 (S4: a join racing the core's connect loop) |
-| the review's follow-ups (a message to the connections agent, resumed) | V-1, V-3, A-16's test, a core test for A-5 and for A-20's switch, B-4's recipients checked against the viewers' list | **landed** (`8d2acc68` … `4bc65c47`). Only `not_member` and `banned` drop a membership; on `auth` the client keeps it, never presents a token it knows has expired, and signs in with central's next one (`accounts-community-stale-token`); a client set aside by a join stops its loop and router; a rotated channel key is sealed ahead only to members the community lists as viewers now. V-2 is in `brief-hygiene.md` (item 6); C-21's tests went to the `voice-core-2` agent |
-| `brief-captures.md` | the capture set for the four themes (D-17 c), last: after the UI fixes | **landed** (`8c899c8a` … `e12a8051`). 23 screens × 4 themes (92 captures, drawn headless from the screen fixtures, which mirror the stack's seed) and 36 pairs beside Electron for Nocturne and Matinee; `docs/captures.md` is a screen × theme table; `docs/audit2-themes.md`: 14 findings, T-1 … T-5 fixed (the DM row's unread count over the status dot, "2 streams" wrapping, the spatial stage ignoring nicknames, two capture faults), T-6 … T-14 for the owner (Matinee's invisible slider tracks, white text on light green / pink, and others); `tests/theme_screens.rs` |
-
-Questions the audits raised that are **the owner's to answer** (nobody changes these): where toasts sit
-(A-2 / D-21); people hidden when streams fill the voice grid (C-1); whether the whole-system echo reference
-dulls a headphone user's speech (C-9); "automatic" sensitivity without noise suppression (C-13); a stereo
-sender placed to one side (C-33); the fullscreen "You're muted" bubble without the no-SPEAK check
-(C-35 / D-6); what counts as clipping (C-37); whether Studio Mode's dimmed controls should be dead (C-25);
-parity's 20 % on top of the chosen bitrate and NACKs nobody serves (D-14); keeping a token to finish a logout
-that couldn't reach central (A-4).
-
-Landing: each branch with `tools/land.sh pick wip/fix2-<name>` in `.worktrees/land` (reset it to the head
-first), the four `cargo check` configurations, fast-forward, push. **The frozen test binary of the audit is
-`.worktrees/land/gpui-client/target-nolto/release/decibell` (head `52052311`): don't rebuild `target-nolto`
-there while a fix agent might still be using it (none should: each builds its own).** After the fixes: a full self-test run, then the quiet-desktop run. Still open in
-step (2): the capture set for the four themes (Nocturne and Matinee beside Electron's, the Pure Black pair
-alone). A locked screen makes every drawing self-test fail (not INCONCLUSIVE): the owner's session locked
-itself 15:40–16:03 during the audit and each auditor reran what failed.
-
-**Broken or unknown:**
-- **Electron's bar fails, and CI's Windows Native Check is red on `d20ecf33` and `1acfc293` (job `check`).**
-  (1) `electron-client/native/Cargo.lock` was not updated for the core's new dependency (`dfn3_rs`), so
-  `--locked` refuses. (2) With the lock resolved, **the core does not compile for the addon**:
-  `crates/decibell-core/src/api/voice.rs:654`, "the trait bound `f32: FromNapiValue` is not satisfied" (a
-  `#[napi]` value of type `f32`; napi takes `f64`). The Electron client cannot be built from this branch until
-  both are fixed, and the Electron renderer knows none of the new settings.
-- **The self-tests have not had a full run since `b254150c`** and barely changed (50 lines) while themes, toasts,
-  hover handling and the voice stage did: expect failures; nobody knows which.
-- **Uncommitted work in the tree, not ours**: `crates/decibell-voice/src/calls.rs` and `focus.rs` (the call
-  stage's stream volume moved to `VoiceUi`). Leave it; commit by path only.
-- Untracked build products in `aur/decibell-gpui/` (rc2 to rc5 tarballs and packages): not for the repository.
-
-**What this does to the goal's evidence** (owner decisions needed): "all seven themes beside Electron's" no
-longer exists as a set (four themes, two of them native-only); the client now has features Electron lacks
-(Studio Mode, spatial audio, DeepFilterNet), which `FEATURES.md` and `PARITY.md` do not list; every new
-audio feature falls under CLAUDE.md's audio rule (sample-exact test and the owner's listening test).
-
-**Still pending from before:** the quiet-desktop run (`tools/final-quiet.sh`), the full audit (three fresh
-agents), the listening test of the ALSA device routing.
+### Known and accepted on this machine
+- `video-vaapi` on NVIDIA's VA-API shim: the driver writes an exported picture after `vaSyncSurface` returns
+  (§4, "VA-API on NVIDIA's shim"); the test reports INCONCLUSIVE there and still fails on AMD / Intel.
+- `content-copy-image`, `attention`, `chat-geometry` and a few more need the real desktop (`REAL_DISPLAY` in
+  `tools/selftest.sh`, each with its reason); they fail when the owner's own windows hold the focus.
+- The core has about 126 clippy lints left, 36 of them in audio code and left alone on purpose.
+- Untracked build products in `aur/decibell-gpui/` (rc2 to rc5 tarballs and packages) are the owner's: not for
+  the repository.
 
 ### Where everything is
 
@@ -233,108 +151,29 @@ with their stream; FFmpeg enums are range-checked before the transmute.
 
 ### What to do next, in order
 
-Everything is landed and pushed; **nothing is in flight**. What is left is the quiet-desktop part of the final
-phase, then the final report.
-
-1. **Done, on `05c5effc` (2026-11-29, the code is unchanged since; later commits are `tools/perf` and docs):**
-   `tools/win-check.sh --shaders` rc 0; 760 unit tests; the whole `cargo test --locked --workspace` 883 passed,
-   0 failed, 67 ignored (104 test binaries); both flavours; `check-ship.sh`; 24 of 24 release tests; Electron's
-   bar (typecheck 0 errors, `npx napi build` with 0 binding changes, smoke PASS, core 470 passed, addon 1);
-   Windows Native Check green; the Native Client Release dry run green (manual run 46261302011). The ship
-   build's tarball unpacked is **92.4 MB** (14 files; target ≤ 104.2). Logs:
-   `~/.cache/decibell-dev/scratch/final/{tree.log,client-test.log,electron-bar.log}`.
-2. **The self-tests on `b254150c`** (2026-11-29 morning): 255 of 269 passed first time, 12 more on one rerun.
-   Most one-off failures were **the screen locker** (it came on at 10:58, fifteen idle minutes into the run: a
-   window that isn't shown gets no frame callbacks; `regional`, `chat-hover`, `chat-live`, `voice-join`,
-   `voice-speaking-idle`, `voice-mute` failed inside the lock). `call-out` (4 of 5 failing) and `regional` were
-   test races, fixed in `05c5effc`'s three commits (5 of 5 each): a click goes to the last frame drawn, so a
-   test waits for the *drawn* enabled button (`dm-call-enabled`, `wait_drawn`), not for the model.
-   `call-share` had a real ordering race fixed (perf4 shared before our side was active); **its two frame-count
-   failures ("13 drawn outside the overlays' fades", "43 frames drawn in 6 s at rest") never came back in 12
-   runs and are unexplained**: the test now logs which views rendered and which stores notified, so the next
-   failure names its source. `video-vaapi` (about one run in three on NVIDIA's VA-API shim) is still open.
-3. **The quiet-desktop run: `tools/final-quiet.sh`** (about two hours, the owner away. **He says when, and he
-   turns automatic screen locking off himself for it** (answered 2026-11-29: no `kde-inhibit`); don't start it
-   on your own): the GPU driver's share
-   (vkcube under `measure.sh`), `scenarios.sh electron all`, `gpui all`, `watch-2` for both clients (the
-   Electron voice hooks exist since `02740efe`), `scenarios.sh compare --ship <unpacked tarball> --driver-mb
-   <n>` (the table for every HANDOFF §4 target, idle RAM first, written to `tools/perf/results/compare.md`),
-   then `tools/selftest.sh --all`. Rerun only the self-tests that fail. A quick (not for conclusions) run of
-   the table on 2026-11-29: every target met except idle RAM on the total (121.7 MB against ≤ 113.9; met on
-   what is ours with the driver's ~37 MB beside it).
-4. **The second audit: decided, the full one, after the usage reset** (above). Why it matters: the first one found the sign-in
-   page untypable after every earlier check had passed. Proposed: one agent on the highest-risk rows (§6 chat,
-   §7–§8 voice / streams, §9 settings). If it isn't run, the final report says so.
-5. **The final report**, printed in the session: `PARITY.md`; `tools/perf/results/compare.md`; the checks of
-   step 1 with their output; the self-test run; `docs/captures.md`'s table; the "Needs owner" list (§6).
-
-**Sound in measurement runs (incident, 2026-11-29):** while the Electron voice hooks were being written, one
-native `watch-2` run played the client's mute / deafen sound on the owner's headset (the native client plays
-interface sounds natively, so Chromium's `--mute-audio` does nothing for it), and every voice engine in those
-runs (both clients, the stream bot) opened the real microphone while muted. Since `e49fe914` the watch
-scenarios load a null sink and route all playback and capture of the clients and the stream bot to it
-(`tools/perf/linux/audio_streams.py`; removed on exit). Any new scenario that joins voice must do the same.
-`dev.rs` has a bug the hooks work around: `--login` never types while a refused saved sign-in is booting.
+1. **Wait for the owner's word on the quiet-desktop run**, then run `tools/final-quiet.sh` (he switches
+   automatic screen locking and display sleep off himself; about two hours; nothing else may run). It measures
+   Electron 0.9.4 and this client on the same machine for every §3 target (idle RAM first), the driver's share
+   beside it, and ends with `tools/selftest.sh --all` on the real desktop. Log:
+   `~/.cache/decibell-dev/scratch/final/quiet.log`. It needs builds in the main checkout: delete them
+   afterwards ("Disk", below).
+2. **Print the goal's evidence in the conversation, with real command output:** `PARITY.md` (every row `done`
+   with evidence or `needs owner` with what to test), the comparison table, the checks (the four `cargo check`
+   configurations, clippy, `cargo test` for the workspace and the core, the Windows Native Check, the
+   self-tests), the captures table (`docs/captures.md`), and §6 as the list of what only the owner can do.
+   Electron's bar is no longer part of it (abandoned: CLAUDE.md); "seven themes" is four.
+3. **Whatever the owner decides from §6 (a)** becomes work: each decision there names its finding and the
+   options. Nothing on that list is to be changed without him.
+4. Housekeeping when convenient: the stale `.worktrees/perf` (three uncommitted files from 2026-11, look before
+   removing); `wip/*` branches of landed work can be deleted locally (none is pushed).
 
 ### The checklist today
 
-`PARITY.md` on the head (`b254150c`): **67 rows `done`, 27 `needs owner`, none `partial`** of 94 (10 / 1 / 83
-after the first audit; 49 / 17 / 28 a day before).
-
-**Landed on 2026-11-29** (each branch: one no-LTO test build, its self-test list once, failures fixed and rerun
-by its agent, then four `cargo check` configurations on the stacked tree):
-- **Accounts** (1.4, 1.5, 1.8, 1.9, 4.6 done): a copied install, own-profile sync, a signed-out device dropped
-  by its community (8.6 s after the sign-out), logging out in voice and while streaming, a community's
-  certificate pin with an unlisted throwaway community (`si-<hex>`; each run leaves one row and an invite that
-  lapses after an hour at the test central).
-- **People** (2.1, 2.2, 2.8 done): the avatar buttons through a fake FileChooser portal, popouts following a
-  stream and a rename, nicknames in voice tiles, the focused stream label, the mini-player and the audit log.
-- **Voice** (7.6, 7.9, 7.10 done; 7.4, 7.7, 7.8, 7.11 need the owner's ears, a channel that denies SPEAK, the
-  GlobalShortcuts portal on KDE / GNOME): the device menus open above their buttons and scroll like Electron's.
-- **Streams** (8.5 done; 8.1–8.4, 8.6, 8.7 need a real screen capture, the other vendors' codecs, two machines
-  or Windows): STREAM gating on a throwaway channel (the @everyone role id is 1 on the stack), the fixture
-  source grid, stream audio heard only while watched with its gain, mute, separate output and server-mute rules
-  read from null sinks' monitors (headless step `stream-file-tone`), the app list of stream sound, the
-  mini-player's drag and resize.
-- **App / settings** (9.7–9.10, 9.12, 9.13 done): network caps, codecs, the windows' close and leave guards,
-  window state, attention, join links; the release tests are 24 cases now.
-- **Text chat** (6.7 still partial): `composer-echo-reconnect` was a **product bug**: an echo ask left
-  unanswered by a drop or a re-authentication read as "not stored" and withdrew the send while the community
-  was down; it is asked again once the connection is back (quirk 59: Electron withdraws there). 4:2:2 / 4:4:4
-  video plays in software (swscale on the decoder thread, about 1 ms per 1080p picture; quirk 60; a 1080p30
-  High 4:4:4 clip costs the whole client 33 % of a core against Electron's 41 %); RGB, alpha and 16-bit files
-  are still refused, named by pixel format.
-- **The main screens beside Electron's in all seven themes** (`docs/captures.md`, contact sheets in
-  `docs/captures/`, the pairs and an `index.html` under `~/.cache/decibell-dev/captures/final/`,
-  `tools/electron-captures/final-set.sh` rebuilds the set in about three minutes): 15 screens, every pair under
-  2 % of pixels differing. Server Settings → Overview was brought closer after it (a dashed picture box drawn as
-  an SVG outline, the description's gap, the console themes' owner select).
-
-**The last combined verification** is step 2 above (`b254150c`, 2026-11-29); the one before was of `02c94377`
-(2026-11-28): 747 unit tests, 22 of 22 release tests, 248 of 251 self-tests.
-
-**How test builds are made** (four fat-LTO links at once sat on the memory ceiling for over half an hour):
-`CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_TARGET_DIR=target-nolto
-tools/heavy.sh cargo build --locked --release -p decibell-app -p decibell-model --features
-decibell-app/dev-local,decibell-model/local-central --bin decibell --bin decibell-headless`, then
-`tools/selftest.sh --bin target-nolto/release/decibell …`; the real release profile is built once, by
-`tools/verify-tree.sh`, at the combined verification. Tests run in batches at the end of a slice, once each,
-not after every row (owner, 2026-11-28). Quirk numbers used: 1–46, 48, 49, 59, 60, 71, 72.
-
-**Core changes described and not made** (HANDOFF §5; each needs Electron's whole bar): `password_login` makes
-the new connection usable before the login reply sets the token, so a request in that gap gets the session
-dropped by central ("Connection closed" right after a sign-out and sign-in in one process); `decibell-audio`
-runs `DefaultDeviceWatch::start` outside its `catch_unwind`; a stream start with codec 0 is announced as 0;
-the threshold push isn't logged (7.4's last rule can't be read back).
-
-**Trial accounts for the owner: `try1` and `try2`** (password as the stack's; members of Daily Gaming and
-Design Lab). No test or agent uses them, and the owner doesn't use the shared accounts: on 2026-11-27 he tried
-the client as `alice` and set up encryption there, after which every fresh sign-in as alice opened the unlock
-prompt and `user-menu-moderation` failed on it. Alice's keys and backup were removed from the test central on
-2026-11-28 with his OK (`e2ee_keys`, `e2ee_backups`, uid 1); **the old trial profiles
-`~/.cache/decibell-dev/try-alice` / `try-bob` still hold alice's local identity and would publish it again if
-used**. Tests that sign in as a shared account should not assume it has no keys. Each shared account also has
-100 device rows on central (every fresh-profile sign-in is a device): harmless so far.
+`PARITY.md` on `7fa1123f`: **103 rows: 52 done, 51 needs owner, 0 partial** (the awk line in its header checks
+the table's shape and prints the counts). It was 64 / 24 / 15 before audit 2, which first marked every row
+whose rule had no test as `partial` (43 / 13 / 47) and then closed them one by one. A row is `done` only when
+every rule in it has a test that passed on the head and nothing in it is the owner's; a `needs owner` row says
+exactly what he must do or decide and points at its item in §6.
 
 ### Merged today (2026-11-27), each verified before or right after its push
 
@@ -440,26 +279,15 @@ longer crashes when a member without roles comes under a resting pointer (`CONVE
   `vendor/gpui-src` built by `tools/fetch-gpui.sh` (`--force` after taking new patches; then
   `cargo clean -p ffmpeg-sys-next` if the FFmpeg prefix changed).
 
-### Open owner decisions (collect, don't wait on them)
+### Open owner decisions
 
-macOS (Electron ships it, the native client has none); how Electron users move to the native client
-(`PACKAGING.md` §11: the tag pattern `native-v<VER>`, the update signing key, the two AppImage tool hashes to
-pin as repository variables, the project licence, the AUR name); **the unwinding release profile** (+9.9 MB of
-install for the core's recovery from decoder / encoder / capture panics, no startup or memory cost measured:
-kept; one line in `gpui-client/Cargo.toml` reverts it); **the Windows install is 99.6 MB** against a limit of a
-quarter of Electron's Windows install, which nobody has measured (`tools\perf\windows\install-size.ps1`; 3.9 to
-4.7 MB would go with a change to the core's `ffmpeg-next` features on Windows, described in `PACKAGING.md`
-§9.5, not made: it needs Electron's bar on Windows); four core changes described and not made (the same:
-`avdevice` / `avfilter`; `decibell-audio` runs `DefaultDeviceWatch::start` outside its `catch_unwind`; a stream
-start with codec 0 is announced as 0; a central request sent between a password sign-in and its reply carries
-no token, and central drops the session for it: §5's first item); the second-device half of the leave race (needs a server change); the
-encoder's 10 s keyframe interval and 133 ms rate buffer; the quirks that are choices rather than constraints
-(`docs/electron-quirks.md` #12, #13, #26–#36, #40–#49: among them a "Block" entry and the wider right-click
-menu on a person, the mic test metering through the user's own processing, Network applying a typed value on
-Esc, the greyed Go Live presets); a channel switch stops attachment playback (FEATURES says it survives,
-Electron's code stops it); "7 Nov 2026" against Qt's "7 11 2026"; spellcheck and zoom (not built); the
-listening and by-eye checks (§6); the Windows checks (`docs/windows-owner-checks.md` §3–§10); a real X11
-session and the KDE Wayland auto-away check.
+All in §6 (a), each once, with its finding's id and the options (a1 … a26 on 2026-12-04). The ones that change
+what users see or hear most: where toasts sit (they cover dialog controls: `docs/toast-coverage.md`), people
+hidden when streams fill the voice grid, the automatic microphone gate opening on a door slam or loud typing
+with Standard noise suppression, Linux audio streams opening at 44.1 kHz (a proposal to prefer 48 kHz), a held
+note turning into comfort noise in normal voice mode, the picture decode caps, Matinee's invisible slider
+tracks and low-contrast buttons (`docs/audit2-themes.md`), whether to publish `decibell-gpui` to the AUR, and
+how Electron's users move over.
 
 ## 0. The goal and its rules (owner's brief, 2026-11-26)
 
