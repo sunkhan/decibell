@@ -10,7 +10,7 @@
 //! sends it): mute; deafen; the mute button while deafened (it undeafens and unmutes: two core
 //! calls in no fixed order); mute; deafen twice at once (two toggles before the first answer, as
 //! a double press or two devices make them); undeafen (the mute chosen before comes back);
-//! unmute; deafen; undeafen. After every step the panel shows what the user's rules say, and
+//! unmute; a double deafen; undeafen (unmuted again). After every step the panel shows what the user's rules say, and
 //! perf4 hears the tone exactly while the panel shows the microphone on.
 
 use decibell_core::hotkeys::Action;
@@ -25,7 +25,7 @@ const TONE_HZ: f32 = 500.;
 /// processing) is far above this; while it's off, nothing of it arrives.
 const HEARD_DB: f32 = -40.;
 
-const ABOUT: &str = "the microphone shown muted is the microphone not sent: our microphone a speech-like 500 Hz tone, sent unprocessed with the gate open; perf4 listening on a sink of its own. Mute, deafen, the mute button while deafened, mute, a double deafen, undeafen, unmute, deafen, undeafen: by the user panel's buttons, then by the hotkeys. After each, the panel shows what the rules say and perf4 hears the tone exactly while the panel shows the microphone on";
+const ABOUT: &str = "the microphone shown muted is the microphone not sent: our microphone a speech-like 500 Hz tone, sent unprocessed with the gate open; perf4 listening on a sink of its own. Mute, deafen, the mute button while deafened, mute, a double deafen, undeafen, unmute, a double deafen, undeafen: by the user panel's buttons, then by the hotkeys. After each, the panel shows what the rules say and perf4 hears the tone exactly while the panel shows the microphone on";
 
 pub(super) fn tests() -> Vec<SelfTest> {
     vec![SelfTest { name: "voice-mic-state", about: ABOUT, run: |cx| Box::pin(parent_mic_state(cx)) }]
@@ -149,7 +149,9 @@ async fn check_mic_state(cx: TestCx) -> Result<()> {
         Press::DeafenTwice,
         Press::Deafen,
         Press::Mute,
-        Press::Deafen,
+        // Unmuted, a double deafen, then undeafen: the old engine kept "muted" from the second
+        // deafen for the undeafen while the pipeline sent the microphone.
+        Press::DeafenTwice,
         Press::Deafen,
     ];
     let mut problems = Vec::new();

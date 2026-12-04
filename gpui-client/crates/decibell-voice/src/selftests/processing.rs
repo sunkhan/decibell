@@ -11,7 +11,12 @@
 //! - `voice-echo-reference`: a new profile reads back echo cancellation on; in Lounge its reference
 //!   is the system loopback of the voice output (the engine's log, and the loopback's capture
 //!   stream on the test sink's monitor); a sound in our own output is taken out of our input (the
-//!   meter), and comes through with echo cancellation off; the voice output moved to a second sink
+//!   meter), and comes through with echo cancellation off, measured unmuted (muted, the engine
+//!   doesn't process the microphone at all) with the echo reaching the microphone as in a room:
+//!   through the test's loopback module, attenuated and 60 ms after the output (audit 2, C-46:
+//!   the microphone was the output's own monitor, the echo there as early as the reference or
+//!   before it, and the canceller can't take out what its reference hasn't shown it yet:
+//!   `voice-echo-room` measures it); the voice output moved to a second sink
 //!   of the test's starts the cascaded stage on the stand-in OS default (the log, two loopbacks,
 //!   both on the test's sinks: the guard checks every stream).
 
@@ -24,9 +29,10 @@ use super::studio_flows::wait_loopbacks;
 const MIC_ENV: &str = "DECIBELL_TEST_MIC_SINK";
 const OUT_ENV: &str = "DECIBELL_TEST_OUT_SINK";
 const VOICE2_ENV: &str = "DECIBELL_TEST_VOICE2_SINK";
+const ROOM_ENV: &str = "DECIBELL_TEST_ROOM_SINK";
 
 const SENSITIVITY_ABOUT: &str = "automatic sensitivity (C-12): in Lounge with a new profile's processing, typing at −24 dBFS peaks into our microphone (a test sink) never opens the gate (not speaking, the Audio tab's badge stays Auto); synthetic speech opens it in each talkspurt (speaking, Active); the same through Test mic outside voice";
-const ECHO_ABOUT: &str = "echo cancellation's reference (C-3): a new profile has it on; in Lounge it runs on the system loopback of the voice output (log, the loopback's stream on the test sink's monitor); a sound in our output is taken out of our input and comes through with it off; the voice output on a second test sink starts the cascaded stage on the stand-in OS default (log, both loopbacks on the test's sinks)";
+const ECHO_ABOUT: &str = "echo cancellation's reference (C-3): a new profile has it on; in Lounge it runs on the system loopback of the voice output (log, the loopback's stream on the test sink's monitor); a sound in our output, its echo reaching our microphone 60 ms later as in a room (C-46), is taken out of our input (unmuted) and comes through with it off; the voice output on a second test sink starts the cascaded stage on the stand-in OS default (log, both loopbacks on the test's sinks)";
 
 pub(super) fn tests() -> Vec<SelfTest> {
     vec![
@@ -208,7 +214,7 @@ const ECHO_LOG: &[(&str, &[&str])] = &[
 ];
 
 async fn parent_echo(cx: TestCx) -> Result<()> {
-    parent_with_sinks(cx, "voice-echo-reference", &[(VOICE2_ENV, "-voice2")], true, |lines| {
+    parent_with_sinks(cx, "voice-echo-reference", &[(VOICE2_ENV, "-voice2"), (ROOM_ENV, "-room")], true, |lines| {
         in_log_stretches(lines, ECHO_LOG)?;
         Ok("the engine's log: the system-wide loopback as the reference in the session, the cascaded stage once the voice output was elsewhere".into())
     })
@@ -228,7 +234,7 @@ async fn peak_while(cx: &TestCx, sound: Sound) -> Result<f32> {
 }
 
 async fn check_echo(cx: TestCx) -> Result<()> {
-    let (Some(sink), Ok(voice2)) = (test_sink(), std::env::var(VOICE2_ENV)) else {
+    let (Some(sink), Ok(voice2), Ok(room)) = (test_sink(), std::env::var(VOICE2_ENV), std::env::var(ROOM_ENV)) else {
         cx.log("SKIP: the test's sinks aren't here (no pactl)");
         return Ok(());
     };
@@ -244,29 +250,53 @@ async fn check_echo(cx: TestCx) -> Result<()> {
         wait_loopbacks(&cx, "the system loopback in the session", move |l| l == [monitor.clone()]).await?
     };
     cx.log(format_args!("in Lounge the echo canceller's reference records {loops:?}: the voice output (the test sink stands in for the OS default)"));
-    super::tones::muted_not_deafened(&cx).await?;
+    // The room: our output's echo reaches our microphone 60 ms later, attenuated (the test's
+    // loopback module), and we are unmuted (muted, the microphone isn't processed).
+    let echo = super::echo_room_flows::Loopback::load(&monitor, &room, 60)?;
+    {
+        let mic = format!("{room}.monitor");
+        cx.update(move |_, cx| actions::voice::set_input_device(Some(mic), cx))?;
+    }
+    super::studio_flows::unmuted_not_deafened(&cx).await?;
     open_audio_tab(&cx).await?;
     cx.sleep(Duration::from_millis(1500)).await;
-    // With it on (the canceller converges over the first one or two), then off.
+    // With it on, then off. The canceller finds the echo's delay and converges over the first
+    // plays (a short sound every 1.5 s gives it little to go on: continuous speech does it in
+    // seconds); the last four are measured.
     let mut with: Vec<f32> = Vec::new();
-    for _ in 0..4 {
+    for _ in 0..12 {
         with.push(peak_while(&cx, Sound::UserJoin).await?);
-        if with.len() >= 2 && with[with.len() - 1] < -60. {
-            break;
-        }
     }
-    let on = with[1..].iter().copied().fold(f32::MAX, f32::min);
+    let mut last = with[8..].to_vec();
+    last.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    // The median of the last four (it degrades now and then after converging: C-46).
+    let on = (last[1] + last[2]) / 2.;
     cx.update(|_, cx| actions::voice::set_aec_enabled(false, cx))?;
     cx.sleep(Duration::from_millis(1200)).await;
-    let off = peak_while(&cx, Sound::UserJoin).await?;
-    cx.log(format_args!("user_join in our output, our input's meter: {with:.1?} dB with echo cancellation, {off:.1} dB without"));
-    // Reported at the end, after the reference's other checks (finding C-46 when it fails).
-    let removal = (off - on >= 15.)
-        .then_some(())
-        .with_context(|| format!("echo cancellation didn't take our own sound out of the input ({on:.1} dB on at best, {off:.1} dB off; C-46)"));
-    cx.update(|_, cx| actions::voice::set_aec_enabled(true, cx))?;
+    let mut without = Vec::new();
+    for _ in 0..2 {
+        without.push(peak_while(&cx, Sound::UserJoin).await?);
+    }
+    let off = without.iter().copied().fold(f32::MAX, f32::min);
+    cx.log(format_args!(
+        "user_join in our output, its echo 60 ms later in our input: the meter {with:.1?} dB with echo cancellation, {without:.1?} dB without"
+    ));
+    // The last four plays taken out by 15 dB or more at their median (reported at the end, after
+    // the reference's other checks).
+    let removal = (off - on >= 15.).then_some(()).with_context(|| {
+        format!("echo cancellation didn't take our own sound out of the input ({on:.1} dB on, the median of the last four, {off:.1} dB off; C-46)")
+    });
+    cx.update(|_, cx| {
+        actions::voice::set_aec_enabled(true, cx);
+        actions::voice::set_mute(true, cx);
+    })?;
     close_settings(&cx).await?;
     cx.update(|_, cx| actions::voice::set_deafen(true, cx))?;
+    {
+        let monitor = monitor.clone();
+        cx.update(move |_, cx| actions::voice::set_input_device(Some(monitor), cx))?;
+    }
+    drop(echo);
     wait_loopbacks_some(&cx).await?;
 
     // The voice output elsewhere than the (stand-in) OS default: the cascaded second stage.

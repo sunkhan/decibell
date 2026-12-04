@@ -146,6 +146,10 @@ mod epoch_path_tests;
 #[cfg(test)]
 mod aec_tests;
 #[cfg(test)]
+mod aec_lateness_tests;
+#[cfg(test)]
+mod output_rate_tests;
+#[cfg(test)]
 mod auto_sensitivity_tests;
 #[cfg(test)]
 mod layout_click_tests;

@@ -136,6 +136,9 @@ mod processing_flows;
 // The microphone shown muted is the microphone not sent (audit 2, the mute / deafen race).
 #[path = "selftests/mic_state.rs"]
 mod mic_state_flows;
+// Echo cancellation in a room: a measurement (audit 2, C-46).
+#[path = "selftests/echo_room.rs"]
+mod echo_room_flows;
 
 #[path = "selftests/stream_menu.rs"]
 mod stream_menu;
@@ -237,6 +240,7 @@ pub fn selftests() -> Vec<SelfTest> {
     .chain(ducking::tests())
     .chain(golive_layout::tests())
     .chain(mic_state_flows::tests())
+    .chain(echo_room_flows::tests())
     .collect()
 }
 
@@ -583,6 +587,7 @@ pub fn checks() -> Vec<SelfTest> {
     .chain(ducking::checks())
     .chain(golive_layout::checks())
     .chain(mic_state_flows::checks())
+    .chain(echo_room_flows::checks())
     .collect()
 }
 
