@@ -390,6 +390,8 @@ impl Render for UserPanel {
                     this.child(
                         div()
                             .id("user-panel-studio-badge")
+                            .relative()
+                            .children(crate::probes::probe("user-panel-studio"))
                             .rounded(t.radius_sm)
                             .bg(t.color_accent.opacity(0.14))
                             .px_1p5()

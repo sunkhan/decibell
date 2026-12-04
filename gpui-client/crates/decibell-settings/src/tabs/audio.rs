@@ -27,8 +27,8 @@ use decibell_model::live::hotkeys::{InputMode, MAX_PTT_RELEASE_DELAY_MS, ptt_rel
 use decibell_model::live::voice::devices::AudioDevice;
 use decibell_model::{Model, actions};
 use decibell_ui::{
-    ActiveTheme as _, Badge, BadgeTone, Button, ButtonSize, ButtonVariant, Icon, IconName, Label, ScrollHandle, Segment,
-    SegmentedControl, Select, SelectOption, Slider, title_tooltip,
+    ActiveTheme as _, Badge, BadgeTone, Button, ButtonSize, ButtonVariant, Icon, IconName, Label, LinkButton, ScrollHandle,
+    Segment, SegmentedControl, Select, SelectOption, Slider, title_tooltip,
 };
 use gpui::{
     AnyElement, App, Bounds, Context, DispatchPhase, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels,
@@ -389,6 +389,14 @@ impl AudioTab {
     }
 }
 
+/// What a click on "Automatically determine input sensitivity" saves. In Studio Mode the switch
+/// shows the forced state (off: the manual threshold gates) and a click changes nothing: the
+/// saved choice waits, as the person left it, for Studio Mode to end (audit 2, C-25: each click
+/// flipped the hidden value while the switch kept reading off).
+fn auto_sensitivity_toggled(studio: bool, saved: bool) -> Option<bool> {
+    (!studio).then_some(!saved)
+}
+
 /// JavaScript's `Math.round`: halves go up (-50.5 → -50), where Rust's `round` goes away from 0.
 fn js_round(x: f64) -> f64 {
     (x + 0.5).floor()
@@ -413,10 +421,10 @@ fn percent_slider_card(
     let on_reset = default_pct.filter(|&d| d != pct);
     let on_change = Rc::new(on_change);
     let on_change_reset = on_change.clone();
-    let (accent, accent_bright) = (theme.color_accent, theme.color_accent_bright);
     let mut slider = Slider::new(id, pct as f32, 0., max_pct as f32).step(1.).fill().on_change(move |v: &f32, _, cx| {
         on_change(v.round().clamp(0., max_pct as f32) as u32, cx);
     });
+    decibell_shell::probes::text(SharedString::from(format!("{id}-value")), &SharedString::from(format!("{pct}%")));
     if let Some(tick) = default_pct.filter(|&t| t > 0 && t < max_pct) {
         slider = slider.ticks([tick as f32]);
     }
@@ -439,14 +447,16 @@ fn percent_slider_card(
                         .items_center()
                         .gap_2p5()
                         .when_some(on_reset, |this, def| {
+                            // A tab stop that Enter / Space press, with the focus ring (audit 2, D-20).
+                            let key = SharedString::from(format!("{id}-reset"));
                             this.child(
-                                div()
-                                    .id(SharedString::from(format!("{id}-reset")))
-                                    .cursor_pointer()
-                                    .text_color(accent_bright)
-                                    .hover(move |s| s.text_color(accent))
-                                    .on_click(move |_, _, cx| on_change_reset(def, cx))
-                                    .child(Label::new("Reset").size(11.).weight(500.)),
+                                div().relative().children(decibell_shell::probes::probe(key.clone())).child(
+                                    LinkButton::new(key, "Reset")
+                                        .size(11.)
+                                        .weight(500.)
+                                        .recolor()
+                                        .on_click(move |_, _, cx| on_change_reset(def, cx)),
+                                ),
                             )
                         })
                         .child(Badge::new(format!("{pct}%")).tone(BadgeTone::Value)),
@@ -459,7 +469,7 @@ fn percent_slider_card(
                 ),
             )
         })
-        .child(div().mt_2p5().py(px(5.)).child(slider))
+        .child(div().mt_2p5().py(px(5.)).relative().children(decibell_shell::probes::probe(id)).child(slider))
         .into_any_element()
 }
 
@@ -724,6 +734,16 @@ impl AudioTab {
                 .child(div().size(px(6.)).rounded_full().bg(danger))
                 .child(Label::new("Clipping").size(12.).weight(600.).color(danger).nowrap())
         });
+        let status_text: SharedString = if auto && self.gate_open {
+            "Active".into()
+        } else if auto {
+            "Auto".into()
+        } else if open_mic {
+            "Off".into()
+        } else {
+            format!("{} dB", js_round(f64::from(threshold)) as i64).into()
+        };
+        decibell_shell::probes::text("audio-sensitivity-badge", &status_text);
         let status_badge: AnyElement = if auto && self.gate_open {
             div()
                 .flex()
@@ -737,14 +757,7 @@ impl AudioTab {
                 .child(Label::new("Active").size(12.).weight(500.).color(success).nowrap())
                 .into_any_element()
         } else {
-            let label = if auto {
-                "Auto".to_string()
-            } else if open_mic {
-                "Off".to_string()
-            } else {
-                format!("{} dB", js_round(f64::from(threshold)) as i64)
-            };
-            Badge::new(label).tone(BadgeTone::Value).into_any_element()
+            Badge::new(status_text).tone(BadgeTone::Value).into_any_element()
         };
 
         let bar_bounds = self.bar.clone();
@@ -993,7 +1006,11 @@ impl Render for AudioTab {
                                     auto_sens && !studio,
                                 )
                                 .probe("audio-auto-sensitivity")
-                                .on_toggle(move |_, _, cx| actions::voice::set_auto_sensitivity(!auto_sens, cx)),
+                                .on_toggle(move |_, _, cx| {
+                                    if let Some(on) = auto_sensitivity_toggled(studio, auto_sens) {
+                                        actions::voice::set_auto_sensitivity(on, cx);
+                                    }
+                                }),
                             ),
                         )
                         .child(self.threshold_bar(window, cx)),
@@ -1080,6 +1097,7 @@ impl Render for AudioTab {
                         "Preserve left/right stereo positioning when watching streams",
                         stereo,
                     )
+                    .probe("audio-stereo")
                     .on_toggle(move |_, _, cx| actions::voice::set_stream_stereo(!stereo, cx)),
                 )
                 .child(
@@ -1129,6 +1147,15 @@ mod tests {
         assert_eq!(js_round(-50.6), -51.);
         assert_eq!(js_round(2.5), 3.);
         assert_eq!(js_round(-101.5) / 2., -50.5);
+    }
+
+    /// In Studio Mode the dimmed switch is inert: the saved choice stays what it was (C-25).
+    #[test]
+    fn the_auto_sensitivity_switch_changes_nothing_in_studio_mode() {
+        assert_eq!(auto_sensitivity_toggled(true, true), None);
+        assert_eq!(auto_sensitivity_toggled(true, false), None);
+        assert_eq!(auto_sensitivity_toggled(false, true), Some(false));
+        assert_eq!(auto_sensitivity_toggled(false, false), Some(true));
     }
 
     #[test]

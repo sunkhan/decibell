@@ -21,7 +21,7 @@ use decibell_model::live::voice::stats::StatsSample;
 use decibell_model::stores::community::ChannelKind;
 use decibell_model::stores::permissions::{Hierarchy, has_bits, perm};
 use decibell_model::{ChannelId, Model, ServerId, Uid, actions};
-use decibell_ui::{ActiveTheme as _, DismissEvent, Icon, IconName, Label, Placed, Placement, Popover, Side, Slider};
+use decibell_ui::{ActiveTheme as _, DismissEvent, Icon, IconName, Label, LinkButton, Placed, Placement, Popover, Side, Slider};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, Div, Entity, IntoElement, KeyDownEvent, PathBuilder, Pixels,
     Render, SharedString, Stateful, Subscription, Task, Window, canvas, div, linear_color_stop, linear_gradient, point,
@@ -135,7 +135,6 @@ pub fn user_menu_volume(uid: Uid, own: bool, cx: &App) -> Option<AnyElement> {
     let theme = cx.theme();
     let value = ((db - MIN_DB) / (MAX_DB - MIN_DB) * 100.) as f32;
     let zero = ((0. - MIN_DB) / (MAX_DB - MIN_DB) * 100.) as f32;
-    let (accent, accent_bright) = (theme.color_accent, theme.color_accent_bright);
     Some(
         div()
             .px_3p5()
@@ -148,14 +147,14 @@ pub fn user_menu_volume(uid: Uid, own: bool, cx: &App) -> Option<AnyElement> {
                     .justify_between()
                     .child(Label::new("USER VOLUME").size(11.).weight(600.).tracking(0.07).color(theme.color_text_muted))
                     .child(
-                        div()
-                            .id("user-menu-volume-reset")
-                            .cursor_pointer()
-                            .text_color(accent_bright)
-                            .hover(move |s| s.text_color(accent))
-                            .tooltip(decibell_ui::title_tooltip("Reset to 0 dB"))
-                            .on_click(move |_: &ClickEvent, _, cx| actions::voice::set_user_volume(uid, DEFAULT_DB, cx))
-                            .child(Label::new("Reset").size(11.).weight(500.)),
+                        // The stream menu's idiom: a tab stop that Enter / Space press (audit 2, D-20).
+                        div().id("user-menu-volume-reset-tip").tooltip(decibell_ui::title_tooltip("Reset to 0 dB")).child(
+                            LinkButton::new("user-menu-volume-reset", "Reset")
+                                .size(11.)
+                                .weight(500.)
+                                .recolor()
+                                .on_click(move |_: &ClickEvent, _, cx| actions::voice::set_user_volume(uid, DEFAULT_DB, cx)),
+                        ),
                     ),
             )
             .child(
@@ -790,9 +789,8 @@ fn stream_menu(owner: Uid, anchor: gpui::Point<Pixels>, seq: u64, cx: &mut Conte
     let volume = VoiceUi::global(cx).read(cx).stream_gain.volume;
     let muted = volume == 0;
     let theme = cx.theme();
-    let (accent, accent_bright, divider, error, hover_bg, primary, secondary, muted_fg, radius) = (
+    let (accent, divider, error, hover_bg, primary, secondary, muted_fg, radius) = (
         theme.color_accent,
-        theme.color_accent_bright,
         theme.color_border_divider,
         theme.color_error,
         theme.color_surface_hover,
@@ -841,16 +839,17 @@ fn stream_menu(owner: Uid, anchor: gpui::Point<Pixels>, seq: u64, cx: &mut Conte
                     .justify_between()
                     .child(Label::new("STREAM VOLUME").size(11.).weight(600.).tracking(0.07).color(muted_fg))
                     .child(
+                        // A tab stop that Enter / Space press, with the focus ring (audit 2, D-20).
                         div()
-                            .id("stream-menu-volume-reset")
-                            .cursor_pointer()
-                            .text_color(accent_bright)
-                            .hover(move |s| s.text_color(accent))
+                            .id("stream-menu-volume-reset-tip")
+                            .relative()
+                            .children(decibell_shell::probes::probe("stream-menu:volume-reset"))
                             .tooltip(decibell_ui::title_tooltip("Reset to 100%"))
-                            .on_click(|_: &ClickEvent, _, cx| {
-                                VoiceUi::global(cx).update(cx, |u, cx| u.set_stream_volume(100, cx));
-                            })
-                            .child(Label::new("Reset").size(11.).weight(500.)),
+                            .child(LinkButton::new("stream-menu-volume-reset", "Reset").size(11.).weight(500.).recolor().on_click(
+                                |_: &ClickEvent, _, cx| {
+                                    VoiceUi::global(cx).update(cx, |u, cx| u.set_stream_volume(100, cx));
+                                },
+                            )),
                     ),
             )
             .child(
