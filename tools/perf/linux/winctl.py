@@ -1,5 +1,8 @@
 """winctl: list and drive windows on KDE Plasma (Wayland or X11) through a one-shot KWin script.
 
+The desktop's KWin on the session bus, or the one on the bus DECIBELL_KWIN_BUS names (a private compositor's:
+`gpui-client/tools/selftest.sh --private-display` sets it for the tests it runs).
+
 A <pid> selects the windows of that process and its descendants (Electron's windows belong to its main process,
 but the tree rule keeps launcher wrappers working). With several windows, the topmost normal window is used.
 """
@@ -52,7 +55,14 @@ function main() {
       for (var i = 0; i < all.length; i++) if (all[i].pid == ARGS.to && all[i].normalWindow) { pick = all[i]; break; }
     }
     if (!pick) { var o = others(); if (o.length) pick = o[0]; }
-    if (!pick) { res.error = "nothing else to focus"; return; }
+    if (!pick) {
+      // A compositor with no desktop and no other window (a private one, tools/selftest.sh --private-display):
+      // no window keeps the focus.
+      workspace.activeWindow = null;
+      for (var i = 0; i < targets.length; i++) if (targets[i].active) { res.error = "the window kept the focus"; return; }
+      res.note = "no other window: nothing has the focus now";
+      return;
+    }
     workspace.activeWindow = pick;
     res.focused = info(pick);
   } else if (VERB == "geometry") {
@@ -112,7 +122,8 @@ def main(argv):
                'output, class, caption\n'
                '  activate <pid>                 focus (and unminimize) the topmost window of pid\'s tree\n'
                '  unfocus <pid> [--to desktop|<pid>]  if pid\'s window is active, focus the desktop of its output\n'
-               '                                 (default) or another app; nothing of the measured app keeps focus\n'
+               '                                 (default) or another app (with neither, no window); nothing of the\n'
+               '                                 measured app keeps focus\n'
                '  geometry <pid> <x> <y> <w> <h> move/resize (frame geometry, logical px; unmaximizes first)\n'
                '  close <pid>                    ask the tree\'s windows to close (like clicking X)\n'
                '  cleanup [--all]                unload KWin scripts left by a killed tool (--all: every one '

@@ -371,6 +371,25 @@ longer crashes when a member without roles comes under a resting pointer (`CONVE
   `SKIP:` or ended INCONCLUSIVE as such and fails the run (both used to count as passes). Anything else that
   opens a window takes the same lock: `flock --close ~/.cache/decibell-dev/selftest.lock <command>` (the
   release tests do). Don't edit `tools/selftest.sh` while a run of it is going: bash reads it as it runs.
+- **Self-tests on a private display (agents: the default; set `DECIBELL_SELFTEST_DISPLAY=private` once, or pass
+  `--private-display`).** The wrapper starts a compositor of the run's own (`kwin_wayland --virtual`: renders to
+  memory, no outputs or input devices of the machine's, one 1920 × 1080 output at `DECIBELL_SELFTEST_SCALE`, a
+  socket per run, no Xwayland), under a D-Bus daemon of its own that activates nothing (KWin alone on it) and with
+  its XDG config / data / cache / state directories in the run's scratch, and stops it by its process group on
+  every exit path. The tests' apps get its `WAYLAND_DISPLAY` and no `DISPLAY`, keep the session's D-Bus, and
+  `tools/perf/winctl.sh` reaches the private KWin through `DECIBELL_KWIN_BUS` (its `unfocus` leaves no window
+  focused when there is nothing else to focus). Why: on the owner's desktop the tests open windows on the screen
+  he is using, his pointer and focus make the idle checks INCONCLUSIVE, and a sleeping or locked screen delivers
+  no frames (every drawing test fails). A KWin started by hand without its own `XDG_CONFIG_HOME` writes its
+  virtual output into `~/.config/kwinoutputconfig.json`: use the wrapper. The tests that need the desktop itself
+  (`REAL_DISPLAY` in the script, each with its reason: the X11 clipboard of the desktop's Xwayland) run on the
+  real display even in that mode. The one-test-at-a-time lock holds in both modes (the stack's accounts and the
+  sound server are shared). **The resource measurements stay on the real desktop**: `tools/perf` and the
+  quiet-desktop run measure what the owner's machine does, compositor and GPU included.
+- **The audio guard is the runner's** (`run_selftests`, since 2026-12-04): around every self-test, every audio
+  stream of the test's process and of everything it starts must sit on a null sink one of them made
+  (`decibell-selftest-<pid>…`) or record the stream-audio tap; one on any other device fails the test, whatever
+  it checked itself. A test that plays or records makes its own sinks (`test_audio::NullSink`).
 - **The Windows type-check** keeps one target directory per checkout (`tools/win-check.sh` picks it): a shared
   one let one tree run another's build script.
 - **Landing an agent's commits:** `tools/land.sh pick wip/<name>` stacks them in `.worktrees/land`

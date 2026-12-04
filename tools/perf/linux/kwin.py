@@ -27,12 +27,20 @@ import os
 import tempfile
 import threading
 import time
+import zlib
 
 KWIN = 'org.kde.KWin'
 IFACE = 'org.decibell.perf.Bridge'
 SCRIPT_PREFIX = 'decibell-perf-'
 RUNTIME_DIR = os.environ.get('XDG_RUNTIME_DIR') or tempfile.gettempdir()
-STATE_FILE = os.path.join(RUNTIME_DIR, 'decibell-perf-kwin-scripts.json')
+# The KWin to talk to: the desktop's, on the session bus, unless DECIBELL_KWIN_BUS names another bus (a
+# private compositor's own: `tools/selftest.sh --private-display` runs one under dbus-run-session). Each bus
+# keeps its own record of the scripts loaded into its KWin.
+KWIN_BUS = os.environ.get('DECIBELL_KWIN_BUS') or 'SESSION'
+STATE_FILE = os.path.join(
+    RUNTIME_DIR,
+    'decibell-perf-kwin-scripts.json' if KWIN_BUS == 'SESSION'
+    else 'decibell-perf-kwin-scripts-%08x.json' % (zlib.crc32(KWIN_BUS.encode()) & 0xffffffff))
 
 # Helpers prepended to every script. SVC is substituted per bridge.
 JS_PRELUDE = r"""
@@ -78,13 +86,13 @@ def _call(conn, path, iface, method, sig=None, body=(), dest=KWIN):
 
 
 def available():
-    """True when a KWin with the scripting interface is on the session bus."""
-    if not os.environ.get('DBUS_SESSION_BUS_ADDRESS') and not os.path.exists(
+    """True when a KWin with the scripting interface is on the bus (the session bus, or DECIBELL_KWIN_BUS)."""
+    if KWIN_BUS == 'SESSION' and not os.environ.get('DBUS_SESSION_BUS_ADDRESS') and not os.path.exists(
             '/run/user/%d/bus' % os.getuid()):
         return False
     try:
         open_dbus_connection = _jeepney()[6]
-        conn = open_dbus_connection(bus='SESSION')
+        conn = open_dbus_connection(bus=KWIN_BUS)
     except Exception:
         return False
     try:
@@ -143,7 +151,7 @@ def cleanup_stale(verbose=False, everything=False):
     if not state:
         return []
     open_dbus_connection = _jeepney()[6]
-    conn = open_dbus_connection(bus='SESSION')
+    conn = open_dbus_connection(bus=KWIN_BUS)
     gone = []
     try:
         for name, owner in list(state.items()):
@@ -203,13 +211,13 @@ class Bridge:
         import atexit
         (_, _, _, _, _, message_bus, open_dbus_connection) = _jeepney()
         cleanup_stale()
-        self._srv = open_dbus_connection(bus='SESSION')
+        self._srv = open_dbus_connection(bus=KWIN_BUS)
         reply = self._srv.send_and_get_reply(message_bus.RequestName(self.svc, 4), timeout=5)  # 4: do not queue
         if reply.body[0] != 1:
             raise RuntimeError('could not own bus name %s (reply %s)' % (self.svc, reply.body))
         self._thread = threading.Thread(target=self._serve, name='kwin-bridge', daemon=True)
         self._thread.start()
-        self._ctl = open_dbus_connection(bus='SESSION')
+        self._ctl = open_dbus_connection(bus=KWIN_BUS)
         fd, self._path = tempfile.mkstemp(prefix=self.name + '-', suffix='.js', dir=RUNTIME_DIR)
         with os.fdopen(fd, 'w') as f:
             f.write(self.js)
@@ -259,7 +267,7 @@ class Bridge:
     def is_loaded(self):
         """Asks KWin whether this bridge's script is loaded (used by the tools' self-checks)."""
         open_dbus_connection = _jeepney()[6]
-        conn = open_dbus_connection(bus='SESSION')
+        conn = open_dbus_connection(bus=KWIN_BUS)
         try:
             return bool(_call(conn, '/Scripting', 'org.kde.kwin.Scripting', 'isScriptLoaded', 's', (self.name,))[0])
         finally:
