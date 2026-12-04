@@ -489,6 +489,8 @@ impl Render for GoLiveDialog {
                 .child(
                     div()
                         .id("go-live-settings")
+                        .relative()
+                        .children(decibell_shell::probes::probe("go-live-settings"))
                         .flex()
                         .flex_none()
                         .flex_col()
@@ -642,6 +644,8 @@ impl Render for GoLiveDialog {
         let max_h = decibell_ui::visible_window_bounds(window, cx).size.height - px(48.);
         let card = div()
             .id("go-live-card")
+            .relative()
+            .children(decibell_shell::probes::probe("go-live-card"))
             .occlude()
             .flex()
             .flex_col()

@@ -138,6 +138,8 @@ mod processing_flows;
 mod stream_menu;
 #[path = "selftests/ducking.rs"]
 mod ducking;
+#[path = "selftests/golive_layout.rs"]
+mod golive_layout;
 
 fn about(name: &str) -> &'static str {
     TESTS.iter().find(|(n, _)| *n == name).map(|(_, a)| *a).unwrap_or("")
@@ -230,6 +232,7 @@ pub fn selftests() -> Vec<SelfTest> {
     .chain(processing_flows::tests())
     .chain(stream_menu::tests())
     .chain(ducking::tests())
+    .chain(golive_layout::tests())
     .collect()
 }
 
@@ -574,6 +577,7 @@ pub fn checks() -> Vec<SelfTest> {
     .chain(processing_flows::checks())
     .chain(stream_menu::checks())
     .chain(ducking::checks())
+    .chain(golive_layout::checks())
     .collect()
 }
 
