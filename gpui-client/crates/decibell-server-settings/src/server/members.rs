@@ -15,7 +15,7 @@ use decibell_core::events::CoreEvent;
 use decibell_model::regional::{self, Regional};
 use decibell_model::save_echo::{ECHO_WAIT, EchoSave};
 use decibell_model::stores::community::{Member, Role};
-use decibell_model::stores::permissions::{highest_role, member_level, perm};
+use decibell_model::stores::permissions::{compute_effective_permissions, highest_role, may_set_role, member_level, perm};
 use decibell_model::{Model, ServerId, Uid};
 use decibell_text::input::{InputEvent, InputState};
 use decibell_ui::{
@@ -112,9 +112,11 @@ pub struct Gates {
     can_manage_roles: bool,
     can_manage_nicknames: bool,
     can_change_own_nickname: bool,
-    /// Roles we may assign or remove: strictly below our highest (the owner bypasses), never the
-    /// default role. Mirrors the server's MEMBER_ROLES_UPDATE gate.
+    /// Roles we may take from a member: strictly below our highest (the owner bypasses), never
+    /// the default role (MEMBER_ROLES_UPDATE's rule for a role removed).
     assignable: Vec<Role>,
+    /// Our own permissions: a role we give carries none we lack (the rule for a role added).
+    permissions: u64,
 }
 
 impl Gates {
@@ -132,7 +134,8 @@ impl Gates {
         let level = member_level(&roles, &my_roles);
         let peer = highest_role(&roles, &my_roles).is_some_and(|r| r.manage_each_other);
         let has = |bit| model.has_permission(server, bit, cx);
-        let assignable: Vec<Role> = roles.iter().filter(|r| !r.is_default && (is_owner || r.position < level)).cloned().collect();
+        let assignable: Vec<Role> = roles.iter().filter(|r| may_set_role(r, false, is_owner, level, 0)).cloned().collect();
+        let permissions = compute_effective_permissions(&roles, &my_roles);
         Gates {
             me,
             owner,
@@ -147,13 +150,21 @@ impl Gates {
             can_manage_nicknames: has(perm::MANAGE_NICKNAMES),
             can_change_own_nickname: has(perm::CHANGE_NICKNAME),
             assignable,
+            permissions,
         }
     }
 
-    /// The roles the editor offers (the self-tests read them).
+    /// The roles below our highest (the self-tests read them).
     #[cfg(feature = "fixtures")]
     pub(crate) fn assignable(&self) -> &[Role] {
         &self.assignable
+    }
+
+    /// What the roles editor offers on a member holding `held`: exactly the changes the community
+    /// accepts (audit 2, L-3): a role they hold, to take away, below our highest; one they don't,
+    /// to give, below our highest and carrying no permission we lack.
+    pub(crate) fn offered(&self, held: &[i64]) -> Vec<&Role> {
+        self.assignable.iter().filter(|r| may_set_role(r, !held.contains(&r.id), self.is_owner, self.level, self.permissions)).collect()
     }
 
     /// `canManageRecord` (`Hierarchy::can_manage_record`): from the record itself, since an
@@ -176,7 +187,7 @@ impl Gates {
         let moderate = !m.is_owner && !is_self && outranked;
         Acts {
             nick: (is_self && self.can_change_own_nickname) || (!is_self && self.can_manage_nicknames && self.manages(m)),
-            roles: self.can_manage_roles && !m.is_owner && !self.assignable.is_empty(),
+            roles: self.can_manage_roles && !m.is_owner && !self.offered(&m.role_ids).is_empty(),
             timeout: moderate && self.can_timeout && !timed_out,
             end_timeout: moderate && self.can_timeout && timed_out,
             kick: moderate && self.can_kick,
@@ -476,6 +487,28 @@ impl MembersTab {
     #[cfg(feature = "fixtures")]
     pub(crate) fn nickname_editor(&self) -> (Option<Uid>, bool) {
         (self.nick_open, self.nick_save.saving())
+    }
+
+    /// The row's role picker open on `uid`, as its "+" or its menu's Edit roles opens it (the
+    /// self-tests).
+    #[cfg(feature = "fixtures")]
+    pub(crate) fn open_role_picker(&mut self, uid: Uid, cx: &mut Context<Self>) {
+        self.role_picker = Some(Target { uid, at: gpui::point(gpui::px(420.), gpui::px(220.)) });
+        self.menu = None;
+        cx.notify();
+    }
+
+    #[cfg(feature = "fixtures")]
+    pub(crate) fn close_role_picker(&mut self, cx: &mut Context<Self>) {
+        self.role_picker = None;
+        cx.notify();
+    }
+
+    /// The nickname field has the keyboard (the self-tests type into it).
+    #[cfg(feature = "fixtures")]
+    pub(crate) fn nickname_field_focused(&self, window: &Window, cx: &App) -> bool {
+        use gpui::Focusable as _;
+        self.nick.read(cx).focus_handle(cx).is_focused(window)
     }
 
     fn save_nickname(&mut self, cx: &mut Context<Self>) {
@@ -1213,7 +1246,8 @@ impl MembersTab {
             let busy = self.pending_action.as_deref() == Some(&format!("assign:{}", m.uid));
             let mut picker = div().w(px(240.)).p_1p5().child(div().px_2().pb_1p5().pt_1().child(SectionLabel::new("Roles")));
             let mut items: Vec<FocusHandle> = Vec::new();
-            for role in &gates.assignable {
+            let offered = gates.offered(&ids);
+            for role in offered.iter().copied() {
                 let has = ids.contains(&role.id);
                 let (uid, id) = (m.uid, role.id);
                 let hover = theme.color_surface_hover;
@@ -1225,6 +1259,8 @@ impl MembersTab {
                     div()
                         .id(("picker-role", role.id as u64))
                         .when(!busy, |this| focusable(this, &h, cx))
+                        .relative()
+                        .children(decibell_harness::probes::probe(format!("picker-role:{}", role.id)))
                         .flex()
                         .w_full()
                         .items_center()
@@ -1239,10 +1275,13 @@ impl MembersTab {
                         .child(check_square(has, cx)),
                 );
             }
-            if gates.roles.iter().any(|r| !r.is_default && !gates.assignable.iter().any(|a| a.id == r.id)) {
+            if gates.roles.iter().any(|r| !r.is_default && !offered.iter().any(|a| a.id == r.id)) {
                 picker = picker.child(
                     div().px_2().pb_1().pt_2().child(
-                        Label::new("Roles at or above your highest role aren\u{2019}t listed.").size(11.).line_height(11. * 1.45).color(theme.color_text_muted),
+                        Label::new("Roles you can\u{2019}t give aren\u{2019}t listed: those at or above your highest role, or with permissions you don\u{2019}t have.")
+                            .size(11.)
+                            .line_height(11. * 1.45)
+                            .color(theme.color_text_muted),
                     ),
                 );
             }

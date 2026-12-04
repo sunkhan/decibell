@@ -116,6 +116,11 @@ pub fn selftests() -> Vec<SelfTest> {
             run: |cx| Box::pin(parent_peers(cx)),
         },
         SelfTest {
+            name: "roles-grant-limits",
+            about: "(stack) alice makes st-<pid>-mgr (Manage Roles), -rich (Ban Members) and -plain (Attach Files) below Member and gives dave -mgr, erin -rich; dave's roles editors (a member's Edit roles in the member menu, Server Settings → Members' role picker, a role's Add members) offer erin -rich (to take) and -plain / -mgr, perf1 -plain / -mgr but never -rich, and Add members only on a role he can give; the community agrees: -rich given is refused, -rich taken and -plain given and taken go through (audit 2, L-3)",
+            run: |cx| Box::pin(parent_grants(cx)),
+        },
+        SelfTest {
             name: "channel-permission-bits",
             about: "(stack, read only) Daily Gaming's Permissions tab lists exactly the overwrite bits of the channel's type: #general (general and text), Lounge (general and voice), the Staff category its channels follow (all of them) (audit 2, B-1)",
             run: |cx| Box::pin(parent(cx, "channel-permission-bits", false)),
@@ -600,6 +605,7 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "settings-throwaway", about: "(in the app) the throwaway account: join, or send", run: |cx| Box::pin(check_throwaway(cx)) },
         SelfTest { name: "settings-cleanup", about: "(in the app) delete what the settings tests created", run: |cx| Box::pin(check_cleanup(cx)) },
         SelfTest { name: "members-nickname-own", about: "(in the app) alice's own nickname", run: |cx| Box::pin(check_nickname_own(cx)) },
+        SelfTest { name: "roles-grants", about: "(in the app) the roles editors offer what the community accepts", run: |cx| Box::pin(check_grants(cx)) },
         SelfTest { name: "members-nickname-mod", about: "(in the app) carol's Manage Nicknames", run: |cx| Box::pin(check_nickname_mod(cx)) },
     ];
     checks.extend(admin::checks());
@@ -1553,6 +1559,188 @@ async fn check_peers(cx: TestCx) -> Result<()> {
                 })
                 .await?;
                 cx.log(format_args!("{what}: done by her peer"));
+            }
+            Ok(())
+        }
+        other => bail!("unknown phase {other:?}"),
+    }
+}
+
+async fn parent_grants(cx: TestCx) -> Result<()> {
+    let Some(stack) = stack()? else {
+        skip_down(&cx);
+        return Ok(());
+    };
+    let state = TempDir::new("settings-grants-state")?;
+    let file = state.0.join("state.json");
+    let env = |phase: &str| vec![("DECIBELL_ST_PHASE", phase.to_string()), ("DECIBELL_ST_STATE", file.display().to_string())];
+    let result = async {
+        if let Child::NoDevLogin = run_child(&cx, "roles-grants", Some(stack.owner.as_str()), &stack, &env("setup")).await? {
+            return Ok(Child::NoDevLogin);
+        }
+        run_child(&cx, "roles-grants", Some("dave"), &stack, &env("act")).await
+    }
+    .await;
+    if !matches!(result, Ok(Child::NoDevLogin)) {
+        clean_up(&cx, &stack, None).await;
+    }
+    match result? {
+        Child::Passed => Ok(()),
+        Child::NoDevLogin => {
+            skip_no_login(&cx);
+            Ok(())
+        }
+    }
+}
+
+/// Audit 2, L-3: the community gives a role only when it carries no permission the giver lacks,
+/// and the roles editors offered every role below the giver's highest. `setup` (alice): three roles
+/// below Member, `-mgr` given to dave (so he manages roles), `-rich` (Ban Members, which dave lacks)
+/// to erin. `act` (dave): what each editor offers on erin and on perf1, then the community's answers.
+async fn check_grants(cx: TestCx) -> Result<()> {
+    use decibell_model::stores::community::Role;
+    use decibell_harness::probes;
+    signed_in(&cx).await?;
+    let state = PathBuf::from(std::env::var("DECIBELL_ST_STATE").context("DECIBELL_ST_STATE")?);
+    let names = [format!("{}-mgr", tag()), format!("{}-rich", tag()), format!("{}-plain", tag())];
+    let role_named = |name: &str, cx: &App| -> Option<Role> {
+        model(cx).community(daily_gaming(), cx).and_then(|c| c.roles.read(cx).list().iter().find(|r| r.name == name).cloned())
+    };
+    let holds = |user: &str, role: i64, cx: &App| -> bool {
+        model(cx)
+            .community(daily_gaming(), cx)
+            .and_then(|c| c.roster.read(cx).members().values().find(|m| m.username == user).map(|m| m.role_ids.contains(&role)))
+            .unwrap_or(false)
+    };
+    match std::env::var("DECIBELL_ST_PHASE").unwrap_or_default().as_str() {
+        "setup" => {
+            for (name, bits) in [(&names[0], perm::MANAGE_ROLES), (&names[1], perm::BAN_MEMBERS), (&names[2], perm::ATTACH_FILES)] {
+                send(&cx, Request::CreateRole { server: daily_gaming(), name: name.clone(), color: 0, permissions: bits, manage_each_other: false }).await?;
+                let n = name.clone();
+                wait_for(&cx, Duration::from_secs(10), &format!("{name} to be made"), move |cx| role_named(&n, cx).is_some()).await?;
+            }
+            let ids: Vec<i64> = cx.update(|_, cx| names.iter().filter_map(|n| role_named(n, cx).map(|r| r.id)).collect())?;
+            ensure!(ids.len() == 3, "the roles vanished");
+            let (mgr, rich, plain) = (ids[0], ids[1], ids[2]);
+            for (user, role) in [("dave", mgr), ("erin", rich)] {
+                let m = find_member(&cx, user).await?;
+                let mut role_ids: Vec<i64> = m.role_ids.iter().copied().filter(|id| *id != role).collect();
+                role_ids.push(role);
+                send(&cx, Request::SetMemberRoles { server: daily_gaming(), username: user.into(), uid: m.uid, role_ids }).await?;
+                wait_for(&cx, Duration::from_secs(10), &format!("{user} holding the role"), move |cx| holds(user, role, cx)).await?;
+            }
+            // New roles land at the bottom: all three below Member, dave's highest.
+            let below = cx.update(|_, cx| {
+                let member = role_named("Member", cx).map_or(0, |r| r.position);
+                names.iter().all(|n| role_named(n, cx).is_some_and(|r| r.position < member))
+            })?;
+            ensure!(below, "the roles aren't below Member");
+            std::fs::write(&state, serde_json::json!({ "mgr": mgr, "rich": rich, "plain": plain }).to_string())?;
+            cx.log(format_args!("{} (Manage Roles) given to dave, {} (Ban Members) to erin, {} (Attach Files) to nobody", names[0], names[1], names[2]));
+            Ok(())
+        }
+        "act" => {
+            let json: serde_json::Value = serde_json::from_slice(&std::fs::read(&state)?)?;
+            let id = |k: &str| json[k].as_i64().with_context(|| format!("no {k} in the state"));
+            let (mgr, rich, plain) = (id("mgr")?, id("rich")?, id("plain")?);
+            wait_for(&cx, Duration::from_secs(15), "the roles, dave holding -mgr", move |cx| holds("dave", mgr, cx) && holds("erin", rich, cx)).await?;
+            let (manage, ban) = cx.update(|_, cx| (model(cx).has_permission(daily_gaming(), perm::MANAGE_ROLES, cx), model(cx).has_permission(daily_gaming(), perm::BAN_MEMBERS, cx)))?;
+            ensure!(manage && !ban, "dave: Manage Roles {manage}, Ban Members {ban}");
+            let erin = find_member(&cx, "erin").await?;
+            let perf1 = find_member(&cx, "perf1").await?;
+            ensure!(erin.role_ids.contains(&rich) && !perf1.role_ids.contains(&rich), "erin {:?}, perf1 {:?}", erin.role_ids, perf1.role_ids);
+            let ours = [mgr, rich, plain];
+            let want = |m: &Member| -> Vec<i64> { if m.role_ids.contains(&rich) { vec![mgr, rich, plain] } else { vec![mgr, plain] } };
+            let drawn = |prefix: &str| -> Vec<i64> { ours.iter().copied().filter(|id| probes::bounds(&format!("{prefix}:{id}")).is_some()).collect() };
+
+            // 1. A member's Edit roles in the member menu.
+            for m in [&erin, &perf1] {
+                for id in ours {
+                    probes::forget(&format!("menu-role:{id}"));
+                }
+                probes::forget("user-menu:menu-roles");
+                let uid = m.uid;
+                cx.update(move |_, cx| decibell_common::open_user_menu(uid, gpui::point(gpui::px(700.), gpui::px(200.)), Some(daily_gaming()), cx))?;
+                let at = wait_for(&cx, Duration::from_secs(10), "Edit roles in the menu", |_| probes::bounds("user-menu:menu-roles").is_some()).await;
+                at?;
+                cx.settle().await?;
+                let bounds = probes::bounds("user-menu:menu-roles").context("no Edit roles")?;
+                cx.click(bounds.center())?;
+                wait_for(&cx, Duration::from_secs(5), "the menu's role list", move |_| probes::bounds(&format!("menu-role:{plain}")).is_some()).await?;
+                cx.settle().await?;
+                let shown = drawn("menu-role");
+                cx.log(format_args!("the member menu's Edit roles on {}: of ours, {:?} (want {:?})", m.username, shown, want(m)));
+                ensure!(shown == want(m), "the member menu on {} offers {shown:?} of ours, the community accepts {:?}", m.username, want(m));
+                cx.update(|_, cx| model(cx).overlays.update(cx, |o, cx| o.close_context_menu(cx)))?;
+                cx.settle().await?;
+            }
+
+            // 2. Server Settings → Members: the row's role picker.
+            let (window, tab) = open_settings(&cx, TabId::Members).await?;
+            let Tab::Members(members) = tab else { bail!("not the Members tab") };
+            for m in [&erin, &perf1] {
+                let found = search_in_tab(&cx, &members, &m.username).await?;
+                for id in ours {
+                    probes::forget(&format!("picker-role:{id}"));
+                }
+                let (uid, tab) = (found.uid, members.clone());
+                cx.update(move |_, cx| tab.update(cx, |t, cx| t.open_role_picker(uid, cx)))?;
+                wait_for(&cx, Duration::from_secs(5), "the role picker", move |_| probes::bounds(&format!("picker-role:{plain}")).is_some()).await?;
+                cx.settle().await?;
+                let shown = drawn("picker-role");
+                cx.log(format_args!("Server Settings → Members, {}'s role picker: of ours, {:?} (want {:?})", m.username, shown, want(m)));
+                ensure!(shown == want(m), "the Members tab's picker on {} offers {shown:?} of ours, the community accepts {:?}", m.username, want(m));
+                cx.update(|_, cx| members.update(cx, |t, cx| t.close_role_picker(cx)))?;
+                cx.settle().await?;
+            }
+
+            // 3. A role's Members section: Add members only on a role dave can give.
+            let (_, tab) = show(&cx, &window, TabId::Roles).await?;
+            let Tab::Roles(roles) = tab else { bail!("not the Roles tab") };
+            for (role, can_give) in [(rich, false), (plain, true), (mgr, true)] {
+                probes::forget("holders-add");
+                let tab = roles.clone();
+                cx.update(move |_, cx| {
+                    tab.update(cx, |t, cx| {
+                        t.select(Selected::Role(role), cx);
+                        t.show_section(crate::server::roles::Section::Members, cx);
+                    })
+                })?;
+                cx.settle().await?;
+                cx.sleep(Duration::from_millis(300)).await;
+                cx.settle().await?;
+                let add = probes::bounds("holders-add").is_some();
+                cx.log(format_args!("the Roles tab, role {role}: Add members {add} (dave can give it: {can_give})"));
+                ensure!(add == can_give, "role {role}: Add members {add}, the community {} it", if can_give { "gives" } else { "refuses to give" });
+            }
+            cx.update(|_, cx| model(cx).overlays.update(cx, |o, cx| o.close_modal(cx)))?;
+
+            // 4. The community agrees: giving -rich is refused; taking it, and giving and taking
+            // -plain, go through.
+            let answers = Answers::record(&cx)?;
+            let with = |m: &Member, role: i64, on: bool| -> Vec<i64> {
+                let mut ids: Vec<i64> = m.role_ids.iter().copied().filter(|id| *id != role).collect();
+                if on {
+                    ids.push(role);
+                }
+                ids
+            };
+            let asks = [
+                ("-rich given to perf1", &perf1, rich, true, false),
+                ("-plain given to perf1", &perf1, plain, true, true),
+                ("-plain taken from perf1", &perf1, plain, false, true),
+                ("-rich taken from erin", &erin, rich, false, true),
+            ];
+            for (what, m, role, on, accepted) in asks {
+                let since = answers.seen.borrow().len();
+                send(&cx, Request::SetMemberRoles { server: daily_gaming(), username: m.username.to_string(), uid: m.uid, role_ids: with(m, role, on) }).await?;
+                let (action, ok, message) = next_answer(&cx, &answers, since, &["assign", "roles"], what).await?;
+                cx.log(format_args!("{what}: {} ({action}{}{message})", if ok { "done" } else { "refused" }, if message.is_empty() { "" } else { ": " }));
+                ensure!(ok == accepted, "{what}: the community {} it", if ok { "took" } else { "refused" });
+                if ok {
+                    let name = m.username.to_string();
+                    wait_for(&cx, Duration::from_secs(10), what, move |cx| holds(&name, role, cx) == on).await?;
+                }
             }
             Ok(())
         }

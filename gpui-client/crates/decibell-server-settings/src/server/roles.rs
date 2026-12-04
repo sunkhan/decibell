@@ -12,7 +12,9 @@ use decibell_core::events::CoreEvent;
 use decibell_model::regional::Regional;
 use decibell_model::save_echo::EchoSave;
 use decibell_model::stores::community::{Member, Role};
-use decibell_model::stores::permissions::{EDITABLE_PERMISSIONS, PERMISSION_GROUPS, has_bits, member_level, perm, toggle_bit};
+use decibell_model::stores::permissions::{
+    EDITABLE_PERMISSIONS, PERMISSION_GROUPS, compute_effective_permissions, has_bits, may_set_role, member_level, perm, toggle_bit,
+};
 use decibell_model::{Model, ServerId, Uid};
 use decibell_text::input::{InputEvent, InputState};
 use decibell_ui::{
@@ -279,6 +281,25 @@ impl RolesTab {
     fn can_edit_role(&self, r: &Role, roles: &[Role], cx: &App) -> bool {
         let (is_owner, level) = self.hierarchy(roles, cx);
         self.can_manage_roles(cx) && (r.is_default || is_owner || r.position < level)
+    }
+
+    /// Whether we may give `r` to a member (the Members section's Add members) and take it from
+    /// one (a holder's remove button): MEMBER_ROLES_UPDATE's rules, which differ (audit 2, L-3):
+    /// both need it below our highest; giving it also needs every permission it carries.
+    fn holding_changes(&self, r: &Role, cx: &App) -> (bool, bool) {
+        if !self.can_manage_roles(cx) {
+            return (false, false);
+        }
+        let roles = self.roles(cx);
+        let (is_owner, level) = self.hierarchy(&roles, cx);
+        let model = Model::global(cx);
+        let me = model.auth.read(cx).uid;
+        let mine: Vec<i64> = model
+            .community(self.ctx.server, cx)
+            .and_then(|c| c.roster.read(cx).member(me).map(|m| m.role_ids.to_vec()))
+            .unwrap_or_default();
+        let permissions = compute_effective_permissions(&roles, &mine);
+        (may_set_role(r, true, is_owner, level, permissions), may_set_role(r, false, is_owner, level, permissions))
     }
 
     pub(crate) fn role(&self, cx: &App) -> Option<Role> {
@@ -962,7 +983,10 @@ impl Render for RolesTab {
             Section::Display => self.display_section(&fields, editable, window, cx),
             Section::Permissions => self.permissions_section(&fields, editable, window, cx),
             Section::Members => match &role {
-                Some(r) => self.members_section(r, editable && !r.is_default, window, cx),
+                Some(r) => {
+                    let (give, take) = self.holding_changes(r, cx);
+                    self.members_section(r, give, take, window, cx)
+                }
                 None => div().into_any_element(),
             },
         };
@@ -1396,7 +1420,9 @@ impl RolesTab {
         out.into_any_element()
     }
 
-    fn members_section(&mut self, role: &Role, can_assign: bool, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// `can_add`: the Add members button (we may give the role); `can_remove`: each holder's
+    /// remove button (we may take it).
+    fn members_section(&mut self, role: &Role, can_add: bool, can_remove: bool, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         // The role's holders, searched on the server.
         if self.holders.as_ref().is_none_or(|(id, _, _)| *id != role.id) {
             let server = self.ctx.server;
@@ -1418,7 +1444,7 @@ impl RolesTab {
                 .items_center()
                 .gap_2()
                 .child(div().min_w_0().flex_1().child(self.holders_query.field("holders-search")))
-                .when(can_assign, |this| {
+                .when(can_add, |this| {
                     let role_id = role.id;
                     this.child(
                         div()
@@ -1494,7 +1520,7 @@ impl RolesTab {
                                 .child(Label::new(shown.clone()).size(14.).weight(500.).color(theme.color_text_primary).truncate())
                                 .when(!m.nickname.is_empty(), |this| this.child(Label::new(name.clone()).font(FontRole::Meta).size(theme.scaled.text_meta).color(theme.color_text_muted).nowrap())),
                         )
-                        .when(can_assign, |this| {
+                        .when(can_remove, |this| {
                             let (muted, error) = (theme.color_text_muted, theme.color_error);
                             let off = busy == Some(m.uid);
                             this.child(

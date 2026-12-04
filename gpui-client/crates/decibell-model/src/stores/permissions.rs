@@ -193,6 +193,24 @@ pub struct Hierarchy<'a> {
     pub is_owner: bool,
     pub level: i32,
     peer_flag: bool,
+    /// Our own permissions, server-wide (ADMINISTRATOR: all of them).
+    permissions: u64,
+}
+
+/// A role carrying `role_permissions` grants nothing beyond `mine`: the community's escalation
+/// guard on a role given to a member (MEMBER_ROLES_UPDATE, `src/community/main.cpp`: "a role you
+/// ADD must not carry permission bits you don't hold yourself"). ADMINISTRATOR holds every bit
+/// (the community's `kAll`, wider than the client's [`perm::ALL`]).
+pub fn grants_within(role_permissions: u64, mine: u64) -> bool {
+    mine & perm::ADMINISTRATOR != 0 || role_permissions & !mine == 0
+}
+
+/// Whether the community lets someone of level `level` with permissions `mine` (the owner: any)
+/// change a member's holding of `role` to `holds` (MEMBER_ROLES_UPDATE checks only the roles a
+/// request changes): never the default role; one strictly below the actor's highest; and one it
+/// gives, carrying no permission the actor lacks. Taking a role away needs no such check.
+pub fn may_set_role(role: &Role, holds: bool, is_owner: bool, level: i32, mine: u64) -> bool {
+    !role.is_default && (is_owner || (role.position < level && (!holds || grants_within(role.permissions, mine))))
 }
 
 impl<'a> Hierarchy<'a> {
@@ -210,7 +228,26 @@ impl<'a> Hierarchy<'a> {
             is_owner,
             level: member_level(roles, my_roles),
             peer_flag: highest_role(roles, my_roles).is_some_and(|r| r.manage_each_other),
+            permissions: compute_effective_permissions(roles, my_roles),
         }
+    }
+
+    /// The roles editor on a member holding `held`: the roles whose holding we may switch,
+    /// each a role the community accepts the change of (audit 2, L-3): one they hold, to take
+    /// away, below our highest; one they don't, to give, below our highest and with no
+    /// permission we lack. (Our MANAGE_ROLES is the caller's check.)
+    pub fn roles_to_toggle(&self, held: &[i64]) -> Vec<Role> {
+        self.roles.iter().filter(|r| may_set_role(r, !held.contains(&r.id), self.is_owner, self.level, self.permissions)).cloned().collect()
+    }
+
+    /// We may give `role` to a member who lacks it.
+    pub fn can_give_role(&self, role: &Role) -> bool {
+        may_set_role(role, true, self.is_owner, self.level, self.permissions)
+    }
+
+    /// We may take `role` from a member who holds it.
+    pub fn can_take_role(&self, role: &Role) -> bool {
+        may_set_role(role, false, self.is_owner, self.level, self.permissions)
     }
 
     /// The level of a member in the loaded roster (0 when not loaded).
@@ -403,6 +440,76 @@ mod tests {
         assert!(!h.can_manage(5));
         // A member of a higher role is not a peer of `everyone`'s holders, but manages them.
         assert!(Hierarchy::new(5, 1, &roles, Some(&members)).can_manage(6));
+    }
+
+    /// MEMBER_ROLES_UPDATE as the community runs it (`src/community/main.cpp`, read only): the
+    /// actor's level and permissions (the owner: `INT32_MAX` and every bit; ADMINISTRATOR: every
+    /// bit), then for every role the request adds or removes: not the default one, strictly below
+    /// the actor; and every added one carrying no bit the actor lacks.
+    fn community_accepts(roles: &[Role], actor: &[i64], is_owner: bool, current: &[i64], requested: &[i64]) -> bool {
+        let level = if is_owner { i32::MAX } else { member_level(roles, actor) };
+        let p = roles.iter().filter(|r| r.is_default || actor.contains(&r.id)).fold(0u64, |acc, r| acc | r.permissions);
+        let mine = if is_owner || p & perm::ADMINISTRATOR != 0 { u64::MAX } else { p };
+        let role = |id: &i64| roles.iter().find(|r| r.id == *id).unwrap();
+        let added = requested.iter().filter(|id| !current.contains(id));
+        let removed = current.iter().filter(|id| !requested.contains(id));
+        for r in added.map(role) {
+            if r.is_default || r.position >= level || r.permissions & !mine != 0 {
+                return false;
+            }
+        }
+        removed.map(role).all(|r| !r.is_default && r.position < level)
+    }
+
+    /// Audit 2, L-3: the roles editors offer exactly the changes the community accepts. Before,
+    /// they offered every role below the actor's highest, also one carrying a permission the
+    /// actor lacks, which the community refuses to give ("You can't assign a role that grants
+    /// permissions you don't have"). Every role, held or not, for an actor of each kind.
+    #[test]
+    fn the_roles_editor_offers_exactly_what_the_community_accepts() {
+        let roles = vec![
+            role(40, 5, perm::ADMINISTRATOR),
+            role(30, 4, perm::MANAGE_ROLES | perm::KICK_MEMBERS),
+            role(25, 3, perm::MANAGE_ROLES),
+            role(20, 2, perm::BAN_MEMBERS),
+            role(15, 1, perm::KICK_MEMBERS | perm::ATTACH_FILES),
+            role(1, 0, perm::VIEW_CHANNEL | perm::SEND_MESSAGES | perm::ATTACH_FILES),
+        ];
+        // (actor's roles, owner): a manager with kick only, one with MANAGE_ROLES alone, an
+        // administrator, the owner holding nothing.
+        let actors: [(&[i64], bool); 4] = [(&[30], false), (&[25, 15], false), (&[40], false), (&[], true)];
+        let target = 9;
+        let mut checked = 0;
+        for (actor, is_owner) in actors {
+            for held in [vec![], vec![20], vec![15, 20], vec![40], vec![30, 25, 20, 15]] {
+                let members: HashMap<Uid, Member> = [member(6, actor), member(target, &held)].into_iter().map(|m| (m.uid, m)).collect();
+                let h = Hierarchy::new(6, if is_owner { 6 } else { 1 }, &roles, Some(&members));
+                let offered: Vec<i64> = h.roles_to_toggle(&held).iter().map(|r| r.id).collect();
+                for r in &roles {
+                    let toggled: Vec<i64> =
+                        if held.contains(&r.id) { held.iter().copied().filter(|id| *id != r.id).collect() } else { held.iter().copied().chain([r.id]).collect() };
+                    let accepts = community_accepts(&roles, actor, is_owner, &held, &toggled);
+                    assert_eq!(
+                        offered.contains(&r.id),
+                        accepts,
+                        "actor {actor:?} (owner {is_owner}), member holding {held:?}: role {} offered {} but the community {}",
+                        r.id,
+                        offered.contains(&r.id),
+                        if accepts { "accepts it" } else { "refuses it" }
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 4 * 5 * 6);
+        // The case the audit found: a manager without Ban gives a role carrying Ban (refused), and
+        // takes it from a member who has it (accepted).
+        let members: HashMap<Uid, Member> = [member(6, &[30]), member(9, &[20])].into_iter().map(|m| (m.uid, m)).collect();
+        let h = Hierarchy::new(6, 1, &roles, Some(&members));
+        let ban = roles.iter().find(|r| r.id == 20).unwrap();
+        assert!(!h.can_give_role(ban) && h.can_take_role(ban));
+        assert!(grants_within(perm::BAN_MEMBERS, perm::ADMINISTRATOR), "ADMINISTRATOR holds every bit");
+        assert!(grants_within(1 << 60, perm::ADMINISTRATOR | perm::KICK_MEMBERS), "even one past the client's 53");
     }
 
     #[test]

@@ -224,18 +224,21 @@ fn now_secs() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Roles the local user may give or take (strictly below their highest role, the owner all;
-/// never the default role): the server's MEMBER_ROLES_UPDATE gate.
-pub fn assignable_roles(server: ServerId, cx: &App) -> Vec<Role> {
+/// The roles the local user may switch on a member holding `held`: exactly the changes the
+/// community's MEMBER_ROLES_UPDATE accepts (`Hierarchy::roles_to_toggle`: below their highest
+/// role, the owner any, never the default role; a role given carries no permission they lack).
+pub fn roles_to_toggle(server: ServerId, held: &[i64], cx: &App) -> Vec<Role> {
     let model = Model::global(cx);
     let Some(community) = model.community(server, cx) else { return Vec::new() };
     let own = model.auth.read(cx).uid;
     let owner = community.meta.read(cx).owner;
     let roles = community.roles.read(cx).list().to_vec();
     let roster = community.roster.read(cx);
-    let h = Hierarchy::new(own, owner, &roles, Some(roster.members()));
-    roles.iter().filter(|r| !r.is_default && (h.is_owner || r.position < h.level)).cloned().collect()
+    Hierarchy::new(own, owner, &roles, Some(roster.members())).roles_to_toggle(held)
 }
+
+/// Under the roles editor when it leaves roles out (the community would refuse them).
+pub const ROLES_NOT_LISTED: &str = "Roles you can\u{2019}t give aren\u{2019}t listed: those at or above your highest role, or with permissions you don\u{2019}t have.";
 
 /// `actionsFor(member)`.
 pub fn acts_for(server: ServerId, member: &Member, cx: &App) -> Acts {
@@ -252,10 +255,10 @@ pub fn acts_for(server: ServerId, member: &Member, cx: &App) -> Acts {
     let timed_out = member.timed_out_until > now_secs();
     let moderate = !member.is_owner && !is_self && outranked;
     let can = |bit: u64| model.has_permission(server, bit, cx);
-    let assignable = roles.iter().any(|r| !r.is_default && (h.is_owner || r.position < h.level));
+    let toggles = !h.roles_to_toggle(&member.role_ids).is_empty();
     Acts {
         nick: (is_self && can(perm::CHANGE_NICKNAME)) || (!is_self && can(perm::MANAGE_NICKNAMES) && h.can_manage_record(member)),
-        roles: can(perm::MANAGE_ROLES) && !member.is_owner && assignable,
+        roles: can(perm::MANAGE_ROLES) && !member.is_owner && toggles,
         timeout: moderate && can(perm::MODERATE_MEMBERS) && !timed_out,
         end_timeout: moderate && can(perm::MODERATE_MEMBERS) && timed_out,
         kick: moderate && can(perm::KICK_MEMBERS),
@@ -532,9 +535,9 @@ impl UserMenu {
                     .into_any_element(),
             );
             if open {
-                let assignable = assignable_roles(server, cx);
-                let all = community.roles.read(cx).list().to_vec();
                 let held = self.role_ids_of(&member);
+                let assignable = roles_to_toggle(server, &held, cx);
+                let all = community.roles.read(cx).list().to_vec();
                 let t = cx.theme();
                 let (border, divider, hover, accent, on_accent, lighter, primary, muted) = (
                     t.color_border,
@@ -557,6 +560,8 @@ impl UserMenu {
                     list = list.child(
                         div()
                             .id(("menu-role", role.id as u64))
+                            .relative()
+                            .children(decibell_shell::probes::probe(format!("menu-role:{}", role.id)))
                             .flex()
                             .w_full()
                             .items_center()
@@ -586,7 +591,7 @@ impl UserMenu {
                 }
                 if all.iter().any(|r| !r.is_default && !assignable.iter().any(|a| a.id == r.id)) {
                     list = list.child(div().px_2().pb_1().pt_2().child(
-                        Label::new("Roles at or above your highest role aren’t listed.").size(11.).line_height(11. * 1.45).color(muted),
+                        Label::new(ROLES_NOT_LISTED).size(11.).line_height(11. * 1.45).color(muted),
                     ));
                 }
                 rows.push(list.into_any_element());
