@@ -32,13 +32,13 @@ central to drop the membership.**
 
 | id | verdict | evidence | what was run |
 |---|---|---|---|
-| A-20 | holds, with a caveat | `K/net/central.rs` sign-in → `token::adopt` then `rejoin_membership`; `K/api/servers.rs` `rejoin_locked` keeps any client it finds; `C/main.cpp:1483-1500` a token update keeps the session and its UDP key. Caveat: V-1 | core `the_auto_rejoin_keeps_what_it_finds…` caught (rejoin ignoring the client found); model `a_resume_leaves_a_connected_community_as_it_is` caught; 3 resume self-tests passed unmodified; with the revert: not determined |
+| A-20 | holds, with a caveat | `K/net/central.rs` sign-in → `token::adopt` then `rejoin_membership`; `K/api/servers.rs` `rejoin_locked` keeps any client it finds; `C/main.cpp:1483-1500` a token update keeps the session and its UDP key. Caveat: V-1 | core `the_auto_rejoin_keeps_what_it_finds…` caught (rejoin ignoring the client found); model `a_resume_leaves_a_connected_community_as_it_is` caught; 3 resume self-tests passed unmodified; with the revert: not determined | **V-1 fixed: core + gpui-client V-1, V-3: a reconnect refused for its token keeps the membership; a join's replaced loop never touches the new session; the switch unit-tested: core: a unit test of A-20's switch (a sign-in keeps a live community, hands it the token, connects only the missing one)**
 | A-13 | holds | `K/net/community.rs:441-530` (one loop, `connect_failed` per attempt, stops on `CERT_MISMATCH`), `K/api/servers.rs` `retry_community` | core test above (first try at once, back-off, `retry_now`) passes; model `a_community_unreachable_at_sign_in_says_why` caught |
 | A-1 | holds | `G/decibell-model/src/stores/connections.rs` `reset_for_logout`; `events/auth.rs` sets Connected at sign-in | model `a_sign_out_while_reconnecting_leaves_no_banner` caught |
-| A-5 | holds, with a caveat | `K/net/central.rs` loop returns on `CERT_MISMATCH:` and `retry_now` restarts it; model `events/connection.rs:connect_failed` | model `centrals_changed_certificate_while_signed_in` caught. The core half has no unit test; its device test was not run |
+| A-5 | holds, with a caveat | `K/net/central.rs` loop returns on `CERT_MISMATCH:` and `retry_now` restarts it; model `events/connection.rs:connect_failed` | model `centrals_changed_certificate_while_signed_in` caught. The core half has no unit test; its device test was not run | **Core half unit-tested: core: a unit test of A-5's core half (central's loop stops on a changed certificate, keeps trying a server that is down)**
 | A-6 / D-25 / B-10 | holds | `G/decibell-common/src/image_cache.rs:271` (`hold`), `:334` (an entry with a user is skipped); GPUI carries the state through replays (`vendor/gpui-src/crates/gpui/src/window.rs:4601,4688,1281`) | eviction made to ignore users: 2 unit tests fail and `single_oversized_image_stays_resident_until_replaced` spins for good (stopped by PID); unmodified: 8 unit + 2 pixel tests pass; `image-cache-rest` passed |
 | A-15 | could not determine | landed after this check began; read only (`G/decibell-ui/src/scroll/strip.rs`: frames requested only while animating, `:358`) | `strip` unit tests pass (geometry only); `shell-bar-overflow` not runnable |
-| A-16 | fix holds by reading; **its unit test's owner check is not real** | guard `G/decibell-model/src/actions/servers.rs:170`, menu `.when(!owner, …)` in `decibell-shell/src/channels.rs` | `a_leave_settles_on_the_communitys_answer` **passes with the guard removed**; `server-owner-leave` not runnable |
+| A-16 | fix holds by reading; **its unit test's owner check is not real** | guard `G/decibell-model/src/actions/servers.rs:170`, menu `.when(!owner, …)` in `decibell-shell/src/channels.rs` | `a_leave_settles_on_the_communitys_answer` **passes with the guard removed**; `server-owner-leave` not runnable | **Made real: gpui-client: A-16's owner check is a real test (a stand-in records what is sent)** (fails with the guard removed)
 | C-20, C-27 | holds | tests only | `ILD_FLOOR` 0.14 → 0.14001: 3 spatial tests fail; limiter `KNEE` 0.85 → 0.8501 and gate tail 3 → 2: the Studio tests fail |
 | C-3 | holds | the moved section 1b is line for line the removed one (`6c3cb634`) | `aec_tests` pass (6); not mutated |
 | C-12 | holds, with a caveat | a test; its ignored case is the open finding C-42; the self-test half is not done (as its line says) | `auto_sensitivity_tests`: 3 pass, 1 ignored |
@@ -53,11 +53,11 @@ central to drop the membership.**
 | D-12 | holds | `cargo tree -e features -p decibell-app --no-default-features --features ship -i decibell-core`: no `media-impair`; with `dev-local`: present; const assert in `G/decibell-app/src/lib.rs` | the feature graph; `voice-watch-lossy` not runnable |
 | B-16 | holds, with a caveat | `G/decibell-attachments/src/picture_limits.rs:38-40,221` | pixel check disabled: `a_bomb_is_refused_from_its_header_in_every_format` and `a_picture_over_the_caps_is_the_failed_state` fail. Caveats below (V-2) |
 | B-15 | holds | `G/decibell-chat-content/src/pictures/mod.rs:564` | cancel freeing a running decode's slot: 2 tests fail |
-| B-4 | holds, with a caveat | `K/e2ee/channel_keys.rs:958-981` | ordering removed: 3 tests fail. Caveat below |
+| B-4 | holds, with a caveat | `K/e2ee/channel_keys.rs:958-981` | ordering removed: 3 tests fail. Caveat below | **Caveat fixed: core B-4: seal a rotated key ahead only to members the community lists as viewers now**
 
 ## New defects
 
-### V-1 (S2): a reconnect refused for its token drops the membership at central
+### V-1 (S2): a reconnect refused for its token drops the membership at central **Fixed: core + gpui-client V-1, V-3: a reconnect refused for its token keeps the membership; a join's replaced loop never touches the new session**
 Introduced by `800cb7c9` (A-20). `G/decibell-model/src/events/servers.rs:86-88`: a refused answer with
 `rejoin` set removes the tile, calls `request_drop_membership` and toasts "Membership revoked", **without
 reading `error_code`**. `rejoin` is set on every connection of the core's own, every reconnect included
@@ -84,7 +84,7 @@ with a broken database, for every member who reconnects. The model test
 check, so GPUI decodes it with the `image` crate's defaults (512 MiB, no side cap). B-16's line says so; A-15's
 commit rewrote much of that file and left it. Every member's client draws it.
 
-### V-3 (S4, read only, not reproduced): a join racing the core's own connect loop
+### V-3 (S4, read only, not reproduced): a join racing the core's own connect loop **Fixed: core + gpui-client V-1, V-3: a reconnect refused for its token keeps the membership; a join's replaced loop never touches the new session** (ordered by a seam in core test `a_join_that_replaces_a_connecting_client_wins_the_race`)
 `connect_with_invite` sets a non-live client aside without stopping its loop (`K/api/servers.rs:560`). If that
 loop connects while the client is out of the map, it finds none (`K/net/community.rs:505`), its connection is
 dropped, and its router, never stored and so never aborted, ends. If the join has put its new client in by
