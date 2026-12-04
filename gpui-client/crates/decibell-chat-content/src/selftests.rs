@@ -563,15 +563,17 @@ async fn check_retention(cx: TestCx) -> Result<()> {
     let result = async {
         let list = w.update(|_, cx| pane.read(cx).list.clone())?;
         rest(&w, &list).await?;
-        // Read from the middle: the first row fully in view below the two oldest.
+        // Read from the middle: row 5 at the viewport's top, rows 1 to 3 wholly above it.
         w.update(|_, cx| {
             list.update(cx, |l, cx| {
+                let tops = l.row_tops(cx);
+                let top5 = tops.iter().find(|(id, ..)| *id == 5).map_or(900., |(_, top, _)| *top);
                 let (min, _) = l.scroll_range();
                 let position = l.scroll_position(cx);
-                l.scroll_by_precise(min + 900. - position, cx);
+                l.scroll_by_precise(min + top5 - position, cx);
             })
         })?;
-        rest(&w, &list).await?;
+        measured(&w, &list).await?;
         let (reading, before) = w
             .update(|_, cx| {
                 let l = list.read(cx);
@@ -590,14 +592,14 @@ async fn check_retention(cx: TestCx) -> Result<()> {
             purged_attachments: vec![AttachmentTombstonePayload { attachment_id: 30, purged_at: 1_790_000_000 }],
         })));
         wait_for(&w, Duration::from_secs(5), "the pruned rows to leave", |cx| !list.read(cx).row_ids().contains(&1)).await?;
-        rest(&w, &list).await?;
+        measured(&w, &list).await?;
         let ids_after = w.update(|_, cx| list.read(cx).row_ids())?;
         ensure!(!ids_after.contains(&2) && ids_after.contains(&3), "rows after the sweep: {ids_after:?}");
         let after = w.update(|_, cx| list.read(cx).row_screen_y(reading))?.context("the row being read went")?;
         ensure!(after == before, "the sweep moved the row being read ({reading}) by {} px", after - before);
         // The purged picture: its tombstone, drawn (scroll it into view first if it isn't).
         w.update(|_, cx| list.update(cx, |l, cx| l.jump_to_message(3, cx)))?;
-        rest(&w, &list).await?;
+        measured(&w, &list).await?;
         wait_for(&w, Duration::from_secs(5), "the tombstone", |_| decibell_harness::probes::text_of("tombstone:30").is_some()).await?;
         let tombstone = decibell_harness::probes::text_of("tombstone:30").unwrap_or_default();
         ensure!(tombstone == "a.jpg (deleted by retention policy)", "the tombstone says {tombstone:?}");
@@ -644,16 +646,36 @@ impl Frame {
 
 #[cfg(target_os = "linux")]
 async fn frame(w: &TestCx) -> Result<Frame> {
-    let receiver = gpui_wgpu::capture_next_surface_frame(true);
-    w.update(|window, _| window.request_present())?;
+    // A window the compositor doesn't show gets no frame callback: ask again a few times, drawing.
+    for _ in 0..3 {
+        let receiver = gpui_wgpu::capture_next_surface_frame(true);
+        w.update(|window, _| {
+            window.request_present();
+            window.refresh();
+        })?;
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(3) {
+            if let Ok(frame) = receiver.try_recv() {
+                let bgr = matches!(frame.format, gpui_wgpu::wgpu::TextureFormat::Bgra8Unorm | gpui_wgpu::wgpu::TextureFormat::Bgra8UnormSrgb);
+                return Ok(Frame { width: frame.width, height: frame.height, pixels: frame.pixels, bgr });
+            }
+            w.sleep(Duration::from_millis(20)).await;
+        }
+    }
+    bail!("no captured frame (is the test window shown?)")
+}
+
+/// The list measured and not scrolling (frames may go on: a GIF on screen plays).
+async fn measured(w: &TestCx, list: &Entity<decibell_chat::MessageList>) -> Result<()> {
     let started = Instant::now();
     loop {
-        if let Ok(frame) = receiver.try_recv() {
-            let bgr = matches!(frame.format, gpui_wgpu::wgpu::TextureFormat::Bgra8Unorm | gpui_wgpu::wgpu::TextureFormat::Bgra8UnormSrgb);
-            return Ok(Frame { width: frame.width, height: frame.height, pixels: frame.pixels, bgr });
+        let l = list.clone();
+        if w.update(move |_, cx| l.read(cx).rows_unmeasured() == 0 && !l.read(cx).is_animating())? {
+            w.sleep(Duration::from_millis(150)).await;
+            return Ok(());
         }
-        ensure!(started.elapsed() < Duration::from_secs(5), "no captured frame");
-        w.sleep(Duration::from_millis(20)).await;
+        ensure!(started.elapsed() < Duration::from_secs(10), "the list never got measured");
+        w.sleep(Duration::from_millis(30)).await;
     }
 }
 
@@ -685,26 +707,29 @@ async fn check_pending_faded(cx: TestCx) -> Result<()> {
             }
         })?;
         let text = "A pending message: every word of it drawn at half strength";
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
-        let bubble = decibell_model::chat::Message::optimistic(me.into(), uid, text.into(), now, "st-pending".into(), 0, 0);
+        // Ten minutes after the last row, from another sender: a header of its own (name and time)
+        // and no day divider (which isn't faded) above it.
+        let last = w.update(|_, cx| list.read(cx).row_ids().into_iter().filter(|id| *id > 0).max())?.context("no rows")?;
+        let at = w.update(|_, cx| list.read(cx).row(last).and_then(|(m, _)| m.timestamp))?.context("the last row has no time")? + 600;
+        let bubble = decibell_model::chat::Message::optimistic(me.into(), uid, text.into(), at, "st-pending".into(), 0, 0);
         let settled = decibell_model::chat::Message { pending: false, ..bubble.clone() };
         w.update(|_, cx| slice.update(cx, |s, cx| s.push_bubble(std::sync::Arc::new(bubble), cx)))?;
         rest(&w, &list).await?;
         let scale = w.update(|window, _| window.scale_factor())?;
-        // The row (id 0 while pending): its content column, from the names' left (any header row's)
-        // to the list's right.
+        // The pending row is the last (a pending one has no id to find it by): from the row above's
+        // bottom to the viewport's, its content column from the names' left (any header row's) to
+        // the list's right.
         let region = w.update(|_, cx| {
             let l = list.read(cx);
-            let top = l.row_screen_y(0);
-            let height = l.row_height(0);
+            let above = l.row_screen_y(last).zip(l.row_height(last)).map(|(y, h)| y + h);
             let left = l.visible_ids().into_iter().find_map(|id| l.name_bounds(id, false)).map(|b| f32::from(b.left()));
             let bounds = l.bounds();
-            match (top, height, left) {
-                (Some(top), Some(height), Some(left)) => {
-                    let y0 = f32::from(bounds.top()) + top;
-                    Ok((left, y0, f32::from(bounds.right()) - 24., y0 + height, f32::from(bounds.left())))
+            match (above, left, l.at_bottom()) {
+                (Some(above), Some(left), true) => {
+                    let y0 = f32::from(bounds.top()) + above;
+                    Ok((left, y0, f32::from(bounds.right()) - 24., f32::from(bounds.bottom()), f32::from(bounds.left())))
                 }
-                _ => Err(format!("rows {:?}, the pending one at {top:?} × {height:?}, names from {left:?}", l.row_ids())),
+                _ => Err(format!("rows {:?}, the row above ends at {above:?}, names from {left:?}, at the bottom {}", l.row_ids(), l.at_bottom())),
             }
         })?
         .map_err(|e| anyhow::anyhow!("the pending row isn't drawn: {e}"))?;

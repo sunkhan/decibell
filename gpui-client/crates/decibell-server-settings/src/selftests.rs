@@ -1429,14 +1429,16 @@ async fn check_peers(cx: TestCx) -> Result<()> {
                     })
                 })
             })?;
-            // The switch, by a click on its row.
+            // The switch, on the Permissions section, by a click on its row. (The name field is
+            // focused: its caret blinks, so the window never settles; short waits instead.)
             decibell_harness::probes::forget("roles-manage-each-other");
-            cx.settle().await?;
+            cx.update(|_, cx| roles.update(cx, |t, cx| t.show_section(crate::server::roles::Section::Permissions, cx)))?;
+            cx.sleep(Duration::from_millis(300)).await;
             let at = wait_for(&cx, Duration::from_secs(5), "the manage-each-other switch", |_| decibell_harness::probes::bounds("roles-manage-each-other").is_some()).await;
             at?;
             let bounds = decibell_harness::probes::bounds("roles-manage-each-other").context("no switch")?;
             cx.click(bounds.center())?;
-            cx.settle().await?;
+            cx.sleep(Duration::from_millis(300)).await;
             ensure!(cx.update(|_, cx| roles.read(cx).fields(cx).manage_each_other)?, "the click didn't turn the switch on");
             cx.update(|_, cx| roles.update(cx, |t, cx| t.save(cx)))?;
             wait_for(&cx, Duration::from_secs(10), "the role's echo", |cx| role_named(cx).is_some_and(|r| r.manage_each_other && r.permissions & bits == bits)).await?;

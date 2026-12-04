@@ -634,6 +634,12 @@ impl RolesTab {
 
 #[cfg(feature = "fixtures")]
 impl RolesTab {
+    /// The self-tests: the editor's section, as its tab's click opens it.
+    pub(crate) fn show_section(&mut self, section: Section, cx: &mut Context<Self>) {
+        self.section = section;
+        cx.notify();
+    }
+
     /// The roles screens: `role` selected on `section`; `unsaved` renames and recolours it.
     pub fn fixture_select(&mut self, role: i64, section: Section, unsaved: bool, cx: &mut Context<Self>) {
         self.selected = Some(Selected::Role(role));
