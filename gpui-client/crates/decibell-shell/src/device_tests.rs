@@ -43,6 +43,9 @@
 //!   stack's central): the reconnect meets another certificate, the re-trust prompt opens and the
 //!   banner says why, and the core stops trying (the proxy sees no new connection); Cancel keeps
 //!   the banner, its Review opens the prompt again; Trust reconnects and signs in.
+//! - `accounts-resume-presence` (audit 2, A-8): the app watches a peer set to Do Not Disturb (its
+//!   DM open); central cut off by the proxy, the status goes stale; back, the resume's sign-in
+//!   re-sends the watch set and the peer shows Do Not Disturb again.
 //! - `accounts-logout-offline` (audit 2, A-1, A-4): Log Out while the proxy has central cut off
 //!   ("Reconnecting..." showing): the sign-in page says the device stays on the account's list, and
 //!   another device sees it there; back online, the next sign-in shows no banner and a DM
@@ -130,6 +133,11 @@ pub fn selftests() -> Vec<SelfTest> {
             run: |cx| Box::pin(central_cert(cx)),
         },
         SelfTest {
+            name: "accounts-resume-presence",
+            about: "(audit 2, A-8) a watched peer's status (Do Not Disturb) goes stale while central is cut off and comes back with the resume, no click needed",
+            run: |cx| Box::pin(resume_presence(cx)),
+        },
+        SelfTest {
             name: "accounts-logout-offline",
             about: "(audit 2, A-1, A-4) Log Out while central's link is cut (\"Reconnecting...\" showing): the sign-in page says this device stays on the account's list (another device sees it there); back online, the next sign-in shows no banner and a DM conversation's history loads",
             run: |cx| Box::pin(logout_offline(cx)),
@@ -157,6 +165,7 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "accounts-revoked-community", about: "(in the app) revoked at the community", run: |cx| Box::pin(check_revoked_community(cx)) },
         SelfTest { name: "accounts-community-cert", about: "(in the app) a community's certificate", run: |cx| Box::pin(check_community_cert(cx)) },
         SelfTest { name: "accounts-logout-offline", about: "(in the app) Log Out while central is cut off", run: |cx| Box::pin(check_logout_offline(cx)) },
+        SelfTest { name: "accounts-resume-presence", about: "(in the app) statuses after a resume", run: |cx| Box::pin(check_resume_presence(cx)) },
         SelfTest { name: "accounts-central-cert", about: "(in the app) central's certificate changes while signed in", run: |cx| Box::pin(check_central_cert(cx)) },
         SelfTest {
             name: "accounts-resume-communities",
@@ -1718,6 +1727,81 @@ async fn check_logout_offline(cx: TestCx) -> Result<()> {
     wait_for(&cx, Duration::from_secs(20), "the conversation's history", move |cx| rows_of(cx, peer).iter().any(|t| t.starts_with("before-")))
         .await?;
     cx.log("signed in again: no banner, the notice gone, and the conversation's history loaded");
+    log_out(&cx).await
+}
+
+// ── accounts-resume-presence (audit 2, A-8; 2.6) ───────────────────────────────────────────────
+
+async fn resume_presence(cx: TestCx) -> Result<()> {
+    let stack = skip_unless_ready!(cx);
+    let (a, password) = throwaway("rp");
+    let b = format!("rq{}", &a[2..]);
+    cx.log(format_args!("throwaway accounts {a} (the app) and {b} (the watched peer)"));
+    register(&cx, &stack.central, &a, &password).await?;
+    register(&cx, &stack.central, &b, &password).await?;
+    let proxy = Proxy::start(&stack.central)?;
+    let profile = Profile::new("accounts-resume-presence")?;
+    let env = [("DECIBELL_TEST_ACCOUNT", a.clone()), ("DECIBELL_TEST_PEER", b.clone()), ("DECIBELL_TEST_PASSWORD", password.clone())];
+    let mut app = App1::spawn("accounts-resume-presence", &proxy.addr, &stack, &profile.0, &env)?;
+    let uid = app.wait_mark(&cx, "uid", Duration::from_secs(60)).await?;
+    let stop = profile.0.join("peer-stop").display().to_string();
+    let mut peer = Headless::start(
+        "peer",
+        &stack.central,
+        &["login-as", &b, &password, "wait", "logged-in", "status", "dnd", "dm-send", &format!("uid:{uid}"), "hello", "print", "up", "wait-file", &stop, "logout", "wait", "logged-out"],
+    )?;
+    peer.line(&cx, "MARK up", Duration::from_secs(60)).await?;
+    let result = async {
+        app.wait_mark(&cx, "watching", Duration::from_secs(60)).await?;
+        proxy.cut();
+        cx.log("central cut off from the app by the proxy");
+        app.wait_mark(&cx, "stale", Duration::from_secs(60)).await?;
+        proxy.restore();
+        app.wait_mark(&cx, "back", Duration::from_secs(120)).await?;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    std::fs::write(&stop, b"")?;
+    peer.done(&cx).await?;
+    result?;
+    app.finish(&cx).await
+}
+
+async fn check_resume_presence(cx: TestCx) -> Result<()> {
+    use decibell_model::live::presence::DisplayStatus;
+    local_only()?;
+    let (a, b, password) = (env("DECIBELL_TEST_ACCOUNT")?, env("DECIBELL_TEST_PEER")?, env("DECIBELL_TEST_PASSWORD")?);
+    sign_in(&cx, &a, &password).await?;
+    let me = cx.update(|_, cx| model(cx).auth.read(cx).uid)?;
+    mark(format_args!("uid {me}"));
+    let b_name: SharedString = b.clone().into();
+    wait_for(&cx, Duration::from_secs(60), "the peer's DM", move |cx| model(cx).dm.list.read(cx).conversations().any(|c| c.username == b_name)).await?;
+    let peer = cx.update({
+        let b = b.clone();
+        move |_, cx| model(cx).dm.list.read(cx).conversations().find(|c| *c.username == *b).map(|c| c.peer)
+    })?
+    .context("gone")?;
+    // The open conversation draws the peer (its header, its row): they are watched.
+    let name: SharedString = b.clone().into();
+    cx.update(move |_, cx| actions::dm::open_dm(peer, name, cx))?;
+    let shown = move |cx: &App| model(cx).live.presence.display(me, peer, false, cx);
+    wait_for(&cx, Duration::from_secs(20), "the peer's Do Not Disturb", move |cx| shown(cx) == DisplayStatus::Dnd).await?;
+    let watched = cx.update(|_, cx| model(cx).live.presence.interest.read(cx).watched())?;
+    cx.log(format_args!("the conversation with {b} is open: their status shows Do Not Disturb ({watched} watched)"));
+    let epoch = cx.update(|_, cx| model(cx).dm.list.read(cx).resync_epoch())?;
+    mark("watching");
+    wait_for(&cx, Duration::from_secs(60), "the \"Reconnecting\" banner", |cx| {
+        model(cx).connections.read(cx).central == decibell_model::stores::connections::CentralStatus::Reconnecting
+    })
+    .await?;
+    wait_for(&cx, Duration::from_secs(10), "the status to go stale", move |cx| shown(cx) != DisplayStatus::Dnd).await?;
+    let stale = cx.update(move |_, cx| shown(cx))?;
+    cx.log(format_args!("central cut off: the peer's status is stale ({stale:?})"));
+    mark("stale");
+    wait_for(&cx, Duration::from_secs(90), "the resume's sign-in", move |cx| model(cx).dm.list.read(cx).resync_epoch() > epoch).await?;
+    let t = wait_for(&cx, Duration::from_secs(20), "the peer's Do Not Disturb again", move |cx| shown(cx) == DisplayStatus::Dnd).await?;
+    cx.log(format_args!("central back: the peer shows Do Not Disturb again {} ms after the resume's sign-in, with nothing clicked", t.as_millis()));
+    mark("back");
     log_out(&cx).await
 }
 
