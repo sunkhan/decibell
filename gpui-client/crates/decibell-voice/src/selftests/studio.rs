@@ -113,18 +113,9 @@ pub(super) async fn scroll_into_view_live(cx: &TestCx, key: &str) -> Result<Boun
     Ok(bounds)
 }
 
-/// Unmuted and not deafened, set one after the other and each waited for: `ready` fires its mute and
-/// deafen together, and undeafening restores whatever mute the core kept from before the deafen.
+/// Unmuted and not deafened, set one after the other and each waited for (`set_voice_state`).
 pub(super) async fn unmuted_not_deafened(cx: &TestCx) -> Result<()> {
-    cx.update(|_, cx| actions::voice::set_deafen(false, cx))?;
-    wait_for(cx, Duration::from_secs(5), "undeafened", |cx| !model(cx).live.voice.session.read(cx).deafened).await?;
-    cx.update(|_, cx| actions::voice::set_mute(false, cx))?;
-    wait_for(cx, Duration::from_secs(5), "unmuted, not deafened", |cx| {
-        let s = model(cx).live.voice.session.read(cx);
-        !s.muted && !s.deafened
-    })
-    .await?;
-    Ok(())
+    super::set_voice_state(cx, false, false).await
 }
 
 /// Each ear's level of the two tones, dBFS: `[[left 440, left 660], [right 440, right 660]]`.

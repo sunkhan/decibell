@@ -280,11 +280,8 @@ async fn check_ptt_cues(cx: TestCx) -> Result<()> {
 
     // In Lounge, unmuted and undeafened, push to talk with a 400 ms release delay.
     join_with_mic(&cx, LOUNGE, &mic).await?;
-    cx.update(|_, cx| {
-        actions::voice::set_deafen(false, cx);
-        actions::voice::set_mute(false, cx);
-        actions::hotkeys::set_input_mode(true, Some(400), cx);
-    })?;
+    super::set_voice_state(&cx, false, false).await?;
+    cx.update(|_, cx| actions::hotkeys::set_input_mode(true, Some(400), cx))?;
     wait_for(&cx, Duration::from_secs(5), "unmuted and undeafened", |cx| {
         let s = model(cx).live.voice.session.read(cx);
         !s.muted && !s.deafened

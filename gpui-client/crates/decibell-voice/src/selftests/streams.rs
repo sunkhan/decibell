@@ -434,7 +434,7 @@ async fn check_stream_audio(cx: TestCx) -> Result<()> {
     };
     ready(&cx).await?;
     // Muted, not deafened: a viewer as anyone (deafening is the voices', not this test's).
-    cx.update(|_, cx| actions::voice::set_deafen(false, cx))?;
+    super::set_voice_state(&cx, true, false).await?;
     join(&cx, LOUNGE).await?;
     let peer_uid = account_uid(PEER)?;
     let path = file.display().to_string();

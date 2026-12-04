@@ -75,21 +75,10 @@ pub(super) async fn join_with_mic(cx: &TestCx, channel: &str, mic: &str) -> Resu
     session_on_mic(cx, "in the voice session", mic).await
 }
 
-/// Muted and not deafened: where the muted-speech detector listens. Undeafened first, then muted
-/// if that unmuted us (after `ready`, which mutes before it deafens, undeafening leaves us muted;
-/// a test's own steps before this may not have).
+/// Muted and not deafened: where the muted-speech detector listens (undeafened first, then the
+/// mute, each waited for: `set_voice_state`).
 pub(super) async fn muted_not_deafened(cx: &TestCx) -> Result<()> {
-    cx.update(|_, cx| actions::voice::set_deafen(false, cx))?;
-    wait_for(cx, Duration::from_secs(5), "undeafened", |cx| !model(cx).live.voice.session.read(cx).deafened).await?;
-    if !cx.update(|_, cx| model(cx).live.voice.session.read(cx).muted)? {
-        cx.update(|_, cx| actions::voice::set_mute(true, cx))?;
-    }
-    wait_for(cx, Duration::from_secs(5), "muted, not deafened", |cx| {
-        let s = model(cx).live.voice.session.read(cx);
-        s.muted && !s.deafened
-    })
-    .await?;
-    Ok(())
+    super::set_voice_state(cx, true, false).await
 }
 
 /// A sine (clipped at full scale when `amplitude` > 1) of `hz`, 48 kHz mono 16-bit.

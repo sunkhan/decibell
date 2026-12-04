@@ -281,10 +281,12 @@ async fn check(cx: TestCx) -> Result<()> {
     let lounge = cx
         .update(move |_, cx| model(cx).community(server, cx)?.channels.read(cx).list().iter().find(|c| &*c.name == "Lounge").map(|c| c.id.clone()))?
         .context("Daily Gaming has no Lounge")?;
-    cx.update(|_, cx| {
-        actions::voice::set_mute(false, cx);
-        actions::voice::set_deafen(false, cx);
-    })?;
+    // Undeafened, then unmuted, each once the core has said so: sent together they reach it in
+    // either order, and an unmute while deafened isn't what undeafening gives back.
+    cx.update(|_, cx| actions::voice::set_deafen(false, cx))?;
+    wait_for(&cx, Duration::from_secs(10), "the core to say undeafened", |cx| !model(cx).live.voice.session.read(cx).deafened).await?;
+    cx.update(|_, cx| actions::voice::set_mute(false, cx))?;
+    wait_for(&cx, Duration::from_secs(10), "the core to say unmuted", |cx| !model(cx).live.voice.session.read(cx).muted).await?;
     let joining = cx.update({
         let lounge = lounge.clone();
         move |_, cx| actions::voice::join_voice_channel(server, lounge, cx)

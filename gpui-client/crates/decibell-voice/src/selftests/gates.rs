@@ -306,7 +306,7 @@ async fn check_no_keys(cx: TestCx) -> Result<()> {
 
     // 3. Plaintext media is ignored: perf4's stream with its sound unsealed plays its picture,
     //    never its sound; the same stream sealed is heard. Muted, not deafened: a viewer as anyone.
-    cx.update(|_, cx| actions::voice::set_deafen(false, cx))?;
+    super::set_voice_state(&cx, true, false).await?;
     let peer_uid = account_uid(PEER)?;
     let path = file.display().to_string();
     let peer = Peer::start(&steps(&[

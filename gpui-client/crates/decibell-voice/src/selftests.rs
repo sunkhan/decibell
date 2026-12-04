@@ -829,20 +829,39 @@ async fn ready(cx: &TestCx) -> Result<()> {
 }
 
 /// Muted, then deafened, each once the core has said so: undeafened later, the app is muted.
-///
-/// Fired together (as `ready` did until 2026-12-04) the two requests reach the core in either
-/// order. Deafen keeps the mute state it found, for undeafen to give back (`VoiceEngine::
-/// set_deafen`; a mute while deafened doesn't change what is kept), so deafen first left
-/// "unmuted" to come back and a test that undeafened started unmuted on some runs.
 async fn mute_then_deafen(cx: &TestCx) -> Result<()> {
+    set_voice_state(cx, true, true).await
+}
+
+/// Our mute and deafen set to `(muted, deafened)` one request at a time, in a fixed order, each
+/// sent once the core has reported the one before (`voice_state_changed`): undeafen first, then
+/// the mute; to deafen, the mute first. Sent together (as `ready` and several tests did until
+/// 2026-12-04) the two reach the core in either order, and the order decided the state a test went
+/// on from: deafen keeps the mute it finds for undeafen to give back, and a mute or unmute while
+/// deafened isn't kept for it (`VoiceEngine::set_mute`; the core's side is
+/// `wip/fix2-voice-core-2`'s), so a test that undeafened after `ready` started unmuted on some runs.
+pub(super) async fn set_voice_state(cx: &TestCx, muted: bool, deafened: bool) -> Result<()> {
+    ensure!(muted || !deafened, "deafened implies muted");
     let state = |cx: &mut App| {
         let session = model(cx).live.voice.session.read(cx);
         (session.muted, session.deafened)
     };
-    cx.update(|_, cx| actions::voice::set_mute(true, cx))?;
-    wait_for(cx, Duration::from_secs(10), "the core to say muted", move |cx| state(cx) == (true, false)).await?;
-    cx.update(|_, cx| actions::voice::set_deafen(true, cx))?;
-    wait_for(cx, Duration::from_secs(10), "the core to say deafened", move |cx| state(cx) == (true, true)).await?;
+    if cx.update(|_, cx| state(cx))?.1 && !deafened {
+        cx.update(|_, cx| actions::voice::set_deafen(false, cx))?;
+        wait_for(cx, Duration::from_secs(10), "the core to say undeafened", move |cx| !state(cx).1).await?;
+    }
+    let (now_muted, now_deafened) = cx.update(|_, cx| state(cx))?;
+    if now_muted != muted && !now_deafened {
+        cx.update(move |_, cx| actions::voice::set_mute(muted, cx))?;
+        let what = if muted { "the core to say muted" } else { "the core to say unmuted" };
+        wait_for(cx, Duration::from_secs(10), what, move |cx| state(cx).0 == muted).await?;
+    }
+    if deafened && !cx.update(|_, cx| state(cx))?.1 {
+        cx.update(|_, cx| actions::voice::set_deafen(true, cx))?;
+        wait_for(cx, Duration::from_secs(10), "the core to say deafened", move |cx| state(cx).1).await?;
+    }
+    let now = cx.update(|_, cx| state(cx))?;
+    ensure!(now == (muted, deafened), "the core reports muted / deafened {now:?}, not {:?}", (muted, deafened));
     Ok(())
 }
 
@@ -2222,10 +2241,7 @@ async fn check_audio_tab(cx: TestCx) -> Result<()> {
     })
     .await?;
     peer.wait_line(&cx, "MARK connected", Duration::from_secs(10)).await?;
-    cx.update(|_, cx| {
-        actions::voice::set_mute(false, cx);
-        actions::voice::set_deafen(false, cx);
-    })?;
+    set_voice_state(&cx, false, false).await?;
     open_audio_tab(&cx).await?;
     cx.sleep(Duration::from_millis(800)).await;
     let level = |cx: &mut App| model(cx).live.voice.input_level.read(cx).db;

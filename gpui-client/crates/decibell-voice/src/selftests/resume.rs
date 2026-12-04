@@ -184,7 +184,7 @@ async fn check_central_resume(cx: TestCx) -> Result<()> {
     let control = PathBuf::from(std::env::var(CONTROL_ENV).context("the parent's proxy control directory")?);
     ready(&cx).await?;
     // Muted, not deafened: the stream's sound plays on the test sink.
-    cx.update(|_, cx| actions::voice::set_deafen(false, cx))?;
+    super::set_voice_state(&cx, true, false).await?;
     join(&cx, LOUNGE).await?;
     let me = me(&cx)?;
     let peer_uid = account_uid(PEER)?;
