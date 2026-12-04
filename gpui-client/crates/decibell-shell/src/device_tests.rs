@@ -38,6 +38,11 @@
 //!   central comes back: the live community takes the new name in place on the same session (the
 //!   resume's fresh token reached it as SESSION_TOKEN_UPDATE), and the stopped one, started again,
 //!   signs in under the new name (its reconnect used the fresh token).
+//! - `accounts-central-cert` (audit 2, A-5): signed in through the proxy, which then sends new
+//!   connections to a TLS relay of the test's (`socat`, a certificate of its own, relaying to the
+//!   stack's central): the reconnect meets another certificate, the re-trust prompt opens and the
+//!   banner says why, and the core stops trying (the proxy sees no new connection); Cancel keeps
+//!   the banner, its Review opens the prompt again; Trust reconnects and signs in.
 //! - `accounts-community-unreachable` (audit 2, A-13): the test's own community, down when the app
 //!   signs in: its tile says it can't reach it and the core keeps trying; back up, a click on the
 //!   tile gets in at once; restarted with a certificate central doesn't vouch for, the next sign-in
@@ -116,6 +121,11 @@ pub fn selftests() -> Vec<SelfTest> {
             run: |cx| Box::pin(resume_communities(cx)),
         },
         SelfTest {
+            name: "accounts-central-cert",
+            about: "(audit 2, A-5) central's certificate changes while signed in (the proxy moves the app to a TLS relay of the test's with another certificate): \"Certificate changed\" opens and the banner says why, no retries behind it; Cancel keeps the banner, its Review asks again; Trust reconnects",
+            run: |cx| Box::pin(central_cert(cx)),
+        },
+        SelfTest {
             name: "accounts-community-unreachable",
             about: "(audit 2, A-13) a community of the test's own, down when the account signs in: its tile says it can't reach it and keeps trying; back up, a click on the tile gets in at once; restarted with a certificate central doesn't vouch for, the next sign-in opens \"Certificate changed\": Cancel leaves the tile saying so, its click asks again, Trust gets in",
             run: |cx| Box::pin(community_unreachable(cx)),
@@ -137,6 +147,7 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "accounts-own-profile-sync", about: "(in the app) own rename and picture", run: |cx| Box::pin(check_own_profile_sync(cx)) },
         SelfTest { name: "accounts-revoked-community", about: "(in the app) revoked at the community", run: |cx| Box::pin(check_revoked_community(cx)) },
         SelfTest { name: "accounts-community-cert", about: "(in the app) a community's certificate", run: |cx| Box::pin(check_community_cert(cx)) },
+        SelfTest { name: "accounts-central-cert", about: "(in the app) central's certificate changes while signed in", run: |cx| Box::pin(check_central_cert(cx)) },
         SelfTest {
             name: "accounts-resume-communities",
             about: "(in the app) a resume with one community down and a rename meanwhile",
@@ -1606,6 +1617,146 @@ async fn check_community_unreachable(cx: TestCx) -> Result<()> {
     let pins = std::fs::read_to_string(profile.join("cert_pins.json")).unwrap_or_default();
     ensure!(pins.contains(&format!("\"{endpoint}\": \"{new}\"")), "cert_pins.json doesn't pin the new certificate: {pins}");
     cx.log(format_args!("Trust new certificate: connected; {endpoint} pinned to the new certificate"));
+    log_out(&cx).await
+}
+
+// ── accounts-central-cert (audit 2, A-5; 1.9) ──────────────────────────────────────────────────
+
+/// `socat` relaying TLS on a loopback port of its own (with `pem`'s certificate) to the stack's
+/// central: central as it would look re-keyed. Killed when dropped (a process of the test's).
+struct TlsRelay {
+    addr: String,
+    child: std::process::Child,
+}
+
+impl TlsRelay {
+    fn start(pem: &Path, central: &str) -> Result<TlsRelay> {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?.port();
+        let child = Command::new("socat")
+            .arg(format!("OPENSSL-LISTEN:{port},bind=127.0.0.1,reuseaddr,fork,cert={},verify=0", pem.display()))
+            .arg(format!("OPENSSL:{central},verify=0"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("starting socat")?;
+        let mut relay = TlsRelay { addr: format!("127.0.0.1:{port}"), child };
+        let addr: std::net::SocketAddr = relay.addr.parse()?;
+        let started = Instant::now();
+        while TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err() {
+            if let Some(status) = relay.child.try_wait()? {
+                bail!("socat ended ({status})");
+            }
+            ensure!(started.elapsed() < Duration::from_secs(10), "socat never listened on {addr}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        Ok(relay)
+    }
+}
+
+impl Drop for TlsRelay {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+async fn central_cert(cx: TestCx) -> Result<()> {
+    let stack = skip_unless_ready!(cx);
+    for tool in ["socat", "openssl"] {
+        if Command::new(tool).arg("-V").stdout(Stdio::null()).stderr(Stdio::null()).status().is_err()
+            && Command::new(tool).arg("version").stdout(Stdio::null()).stderr(Stdio::null()).status().is_err()
+        {
+            cx.log(format_args!("SKIP: {tool} is not installed"));
+            return Ok(());
+        }
+    }
+    let (a, password) = throwaway("cc");
+    register(&cx, &stack.central, &a, &password).await?;
+    let tls = Profile::new("accounts-central-cert-tls")?;
+    let (crt, key) = (tls.0.join("relay.crt"), tls.0.join("relay.key"));
+    let out = Command::new("openssl")
+        .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=decibell-selftest"])
+        .arg("-keyout")
+        .arg(&key)
+        .arg("-out")
+        .arg(&crt)
+        .output()?;
+    ensure!(out.status.success(), "openssl req: {}", String::from_utf8_lossy(&out.stderr));
+    let pem = tls.0.join("relay.pem");
+    std::fs::write(&pem, [std::fs::read(&crt)?, std::fs::read(&key)?].concat())?;
+    let new = fingerprint(&crt)?;
+    let relay = TlsRelay::start(&pem, &stack.central)?;
+    let proxy = Proxy::start(&stack.central)?;
+    cx.log(format_args!("throwaway account {a}; the app reaches central through {}; the test's TLS relay {} presents {}…", proxy.addr, relay.addr, &new[..16]));
+    let profile = Profile::new("accounts-central-cert")?;
+    let env = [
+        ("DECIBELL_TEST_ACCOUNT", a.clone()),
+        ("DECIBELL_TEST_PASSWORD", password.clone()),
+        ("DECIBELL_TEST_CERT_NEW", new.clone()),
+        ("DECIBELL_TEST_PROXY", proxy.addr.clone()),
+    ];
+    let mut app = App1::spawn("accounts-central-cert", &proxy.addr, &stack, &profile.0, &env)?;
+    app.wait_mark(&cx, "signed-in", Duration::from_secs(60)).await?;
+    // Central "re-keyed": the app's next connections reach the relay.
+    proxy.set_upstream(&relay.addr);
+    proxy.cut();
+    proxy.restore();
+    cx.log("central's link cut; new connections now reach the relay's certificate");
+    app.wait_mark(&cx, "prompted", Duration::from_secs(90)).await?;
+    let seen = proxy.accepted();
+    app.wait_mark(&cx, "cancelled", Duration::from_secs(60)).await?;
+    ensure!(proxy.accepted() == seen, "the core kept reconnecting behind the banner ({} → {} connections)", seen, proxy.accepted());
+    cx.log(format_args!("no connection attempt while the prompt and the banner waited ({seen} in all so far)"));
+    let result = app.finish(&cx).await;
+    drop(relay);
+    result
+}
+
+async fn check_central_cert(cx: TestCx) -> Result<()> {
+    use decibell_model::stores::connections::CentralStatus;
+    local_only()?;
+    let (a, password, new, at) = (env("DECIBELL_TEST_ACCOUNT")?, env("DECIBELL_TEST_PASSWORD")?, env("DECIBELL_TEST_CERT_NEW")?, env("DECIBELL_TEST_PROXY")?);
+    sign_in(&cx, &a, &password).await?;
+    let epoch = cx.update(|_, cx| model(cx).dm.list.read(cx).resync_epoch())?;
+    mark("signed-in");
+    let prompt = |cx: &App| model(cx).overlays.read(cx).cert_mismatch.as_ref().map(|n| (format!("{}:{}", n.cert.host, n.cert.port), n.cert.fingerprint.to_string()));
+    let t = wait_for(&cx, Duration::from_secs(60), "the certificate prompt", move |cx| prompt(cx).is_some()).await?;
+    let (named, presented) = cx.update(move |_, cx| prompt(cx))?.context("the prompt went")?;
+    ensure!(named == at && presented == new, "the prompt names {named} / {presented}; central is at {at} with {new}");
+    let state = |cx: &App| {
+        let c = model(cx).connections.read(cx);
+        (c.central, c.central_trouble.as_ref().is_some_and(|t| t.cert.is_some()))
+    };
+    ensure!(cx.update(move |_, cx| state(cx))? == (CentralStatus::Reconnecting, true), "the banner's state: {:?}", cx.update(move |_, cx| state(cx))?);
+    wait_for(&cx, Duration::from_secs(5), "the banner saying why", |_| probes::flag_set("central-cert-banner")).await?;
+    cx.log(format_args!("{} ms after the cut: \"Certificate changed\" for {named}, the banner says the certificate changed", t.as_millis()));
+    mark("prompted");
+    cx.settle().await?;
+    draw(&cx)?;
+    click_probe(&cx, "cert-cancel").await?;
+    wait_for(&cx, Duration::from_secs(10), "the prompt to close", move |cx| prompt(cx).is_none()).await?;
+    cx.sleep(Duration::from_secs(5)).await;
+    ensure!(cx.update(move |_, cx| state(cx))? == (CentralStatus::Reconnecting, true), "after Cancel: {:?}", cx.update(move |_, cx| state(cx))?);
+    draw(&cx)?;
+    ensure!(probes::flag_set("central-cert-banner"), "the banner went after Cancel");
+    cx.log("Cancel: offline, the banner stays and says why (5 s with no reconnect)");
+    mark("cancelled");
+    click_probe(&cx, "central-cert-review").await?;
+    wait_for(&cx, Duration::from_secs(10), "the prompt again", move |cx| prompt(cx).is_some()).await?;
+    cx.settle().await?;
+    draw(&cx)?;
+    click_probe(&cx, "cert-trust").await?;
+    let t = wait_for(&cx, Duration::from_secs(30), "Trust to reconnect and sign in", move |cx| {
+        state(cx) == (CentralStatus::Connected, false) && model(cx).dm.list.read(cx).resync_epoch() > epoch
+    })
+    .await?;
+    draw(&cx)?;
+    cx.sleep(Duration::from_millis(300)).await;
+    ensure!(!probes::flag_set("central-cert-banner") && !probes::flag_set("central-banner"), "a banner after the sign-in");
+    let pins = std::fs::read_to_string(PathBuf::from(env("DECIBELL_USER_DATA_DIR")?).join("cert_pins.json")).unwrap_or_default();
+    ensure!(pins.contains(&format!("\"{at}\": \"{new}\"")), "cert_pins.json doesn't pin the new certificate: {pins}");
+    cx.log(format_args!("Review → Trust new certificate: signed in again {} ms later, no banner; {at} pinned to the new certificate", t.as_millis()));
     log_out(&cx).await
 }
 

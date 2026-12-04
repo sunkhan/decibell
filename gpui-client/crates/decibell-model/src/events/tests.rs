@@ -1039,3 +1039,37 @@ fn a_community_whose_link_drops_keeps_its_tile(cx: &mut TestAppContext) {
         assert!(!c.is_connected(gaming()) && !c.is_pending(gaming()));
     });
 }
+
+/// Audit 2, A-5: central's reconnect meets a changed certificate: the core stops, the banner
+/// says why and the re-trust prompt opens (its Trust reconnects); another failure changes
+/// nothing; the restored link clears it.
+#[gpui::test]
+fn centrals_changed_certificate_while_signed_in(cx: &mut TestAppContext) {
+    let model = signed_in_perf2(cx);
+    deliver(
+        &model,
+        cx,
+        [
+            CoreEvent::ConnectionLost(connection("central", None)),
+            connect_failed("central", None, "TCP connect to 127.0.0.1:18080 failed: refused", Some(4000.)),
+        ],
+    );
+    cx.read(|cx| {
+        let connections = model.connections.read(cx);
+        assert_eq!((connections.central, connections.central_trouble.clone()), (CentralStatus::Reconnecting, None));
+        assert!(model.overlays.read(cx).cert_mismatch.is_none());
+    });
+    deliver(&model, cx, [connect_failed("central", None, "CERT_MISMATCH:127.0.0.1:18080:cafe", None)]);
+    cx.read(|cx| {
+        let connections = model.connections.read(cx);
+        let cert = connections.central_trouble.as_ref().and_then(|t| t.cert.clone()).expect("the banner's reason");
+        assert_eq!((&*cert.host, cert.port, &*cert.fingerprint), ("127.0.0.1", 18080, "cafe"));
+        let notice = model.overlays.read(cx).cert_mismatch.clone().expect("the re-trust prompt");
+        assert!(notice.cert == cert && notice.retry.is_some());
+    });
+    deliver(&model, cx, [CoreEvent::ConnectionRestored(connection("central", None)), login("perf2", 7)]);
+    cx.read(|cx| {
+        let connections = model.connections.read(cx);
+        assert_eq!((connections.central, connections.central_trouble.clone()), (CentralStatus::Connected, None));
+    });
+}

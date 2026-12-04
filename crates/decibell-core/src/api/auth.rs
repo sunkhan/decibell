@@ -244,6 +244,26 @@ pub async fn register(args: RegisterArgs) -> Result<(), CoreError> {
     .await
 }
 
+/// Reconnect to central now (the banner's "Review" → "Trust new certificate",
+/// A-5): the reconnect loop skips the rest of its back-off, or starts again
+/// when a changed certificate had stopped it. Signed in only.
+pub async fn retry_central() -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let state_arc = state::shared();
+        let mut s = state_arc.lock().await;
+        if s.token.is_none() {
+            return Err(CoreError::other("Not signed in"));
+        }
+        let central = s
+            .central
+            .as_mut()
+            .ok_or_else(|| CoreError::other("Not connected to central server"))?;
+        central.retry_now(state_arc.clone());
+        Ok(())
+    })
+    .await
+}
+
 pub async fn logout() -> Result<(), CoreError> {
     crate::rt::run(async move {
         // Central forgets this device first, while the connection is up.

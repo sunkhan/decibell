@@ -2,6 +2,7 @@
 //!
 //! ```text
 //!   [Connection lost. Reconnecting...]          central's link is down
+//!   [certificate changed · Review]              central's reconnect stopped on a changed certificate
 //!   [crash-report notice]                       until dismissed once
 //!   ServerBar (home · unread DMs · tiles · +)
 //!   ╭─ sidebar group ─┬─ pane ──────────────────────────╮   in an 8 px chrome gutter, rounded,
@@ -36,6 +37,9 @@ use crate::user_panel::{PanelHeight, UserPanel};
 struct Shown {
     view: ActiveView,
     reconnecting: bool,
+    /// Central presents a certificate that no longer matches its pin: the core stopped
+    /// reconnecting until the user decides (A-5).
+    cert_changed: bool,
     consent_shown: bool,
 }
 
@@ -56,6 +60,7 @@ fn shown(model: &Model, cx: &gpui::App) -> Shown {
     Shown {
         view: model.nav.read(cx).active_view,
         reconnecting: model.connections.read(cx).central == CentralStatus::Reconnecting,
+        cert_changed: model.connections.read(cx).central_trouble.as_ref().is_some_and(|t| t.cert.is_some()),
         consent_shown: model.settings.read(cx).get().crash_reporting_consent_shown,
     }
 }
@@ -107,7 +112,7 @@ impl MainView {
 
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Shown { view, reconnecting, consent_shown } = self.shown;
+        let Shown { view, reconnecting, cert_changed, consent_shown } = self.shown;
         let sidebar_width = Model::global(cx).layout.read(cx).prefs().sidebar_width as f32;
         let panel_height = self.panel.read(cx).0;
         let ink = crate::ink::base(cx);
@@ -199,12 +204,52 @@ impl Render for MainView {
             .size_full()
             .flex()
             .flex_col()
-            .when(reconnecting, |this| {
+            .when(reconnecting && !cert_changed, |this| {
                 this.child(
                     div().flex().flex_none().h_8().items_center().justify_center().bg(ink.color_warning).child(
                         Label::new("Connection lost. Reconnecting...").size(12.).weight(600.).color(ink.color_bg_primary),
                     ),
                 )
+            })
+            .when(cert_changed, |this| {
+                // Not reconnecting: the user declined (or hasn't answered) the re-trust prompt.
+                // Review opens it again; Trust there reconnects.
+                let review = div()
+                    .id("central-cert-review")
+                    .relative()
+                    .children(crate::probes::probe("central-cert-review"))
+                    .cursor_pointer()
+                    .underline()
+                    .child(Label::new("Review").size(12.).weight(600.).color(ink.color_bg_primary))
+                    .on_click(|_: &ClickEvent, _, cx| {
+                        let model = Model::global(cx).clone();
+                        let cert = model.connections.read(cx).central_trouble.as_ref().and_then(|t| t.cert.clone());
+                        if let Some(cert) = cert {
+                            actions::auth::offer_central_retrust(cert, cx);
+                        }
+                    });
+                this.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .h_8()
+                        .gap_2()
+                        .items_center()
+                        .justify_center()
+                        .bg(ink.color_warning)
+                        .child(
+                            Label::new("The server's certificate changed. Offline until you review it.")
+                                .size(12.)
+                                .weight(600.)
+                                .color(ink.color_bg_primary),
+                        )
+                        .child(review),
+                )
+            })
+            .map(|this| {
+                crate::probes::flag("central-banner", reconnecting);
+                crate::probes::flag("central-cert-banner", cert_changed);
+                this
             })
             .when(!consent_shown, |this| this.child(crash_reporting_banner(&ink)))
             .map(|this| {

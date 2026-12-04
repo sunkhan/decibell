@@ -63,6 +63,7 @@ pub fn route(model: &Model, event: CoreEvent, cx: &mut App) {
             servers::connection_restored(model, &p, cx);
         }
         E::ConnectFailed(p) => {
+            connection::connect_failed(model, &p, cx);
             servers::connect_failed(model, &p, cx);
         }
         E::LoginSucceeded(p) => auth::login_succeeded(model, &p, cx),

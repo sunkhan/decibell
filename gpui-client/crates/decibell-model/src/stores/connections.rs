@@ -49,6 +49,9 @@ impl ConnectTrouble {
 #[derive(Default)]
 pub struct Connections {
     pub central: CentralStatus,
+    /// Central's reconnect stopped on a changed certificate (`Some` with `cert`), or its
+    /// last attempt failed: the banner says which.
+    pub central_trouble: Option<ConnectTrouble>,
     connected: HashSet<ServerId>,
     /// Communities the core is connecting to on its own because the sign-in reply listed
     /// them (auto-rejoin) and that aren't connected yet. Each is cleared by its
@@ -128,6 +131,14 @@ impl Connections {
     /// A retry is on its way: the tile says "Connecting…" again.
     pub fn clear_trouble(&mut self, server: ServerId, cx: &mut Context<Self>) {
         if self.failing.remove(&server).is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Central's banner: its reconnect failed (`connect_failed`), or is fine again (None).
+    pub fn set_central_trouble(&mut self, trouble: Option<ConnectTrouble>, cx: &mut Context<Self>) {
+        if self.central_trouble != trouble {
+            self.central_trouble = trouble;
             cx.notify();
         }
     }

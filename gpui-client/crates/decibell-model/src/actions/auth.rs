@@ -61,6 +61,30 @@ pub fn sign_in(username: String, password: String, cx: &mut App) {
     });
 }
 
+/// Central's certificate changed while signed in (A-5): the re-trust prompt, as the sign-in
+/// page offers it. Trusting re-pins and reconnects ([`retry_central`]); Cancel leaves the
+/// banner saying why chat is offline, whose Review opens this again.
+pub fn offer_central_retrust(cert: crate::error::CertMismatch, cx: &mut App) {
+    let Some(model) = cx.try_global::<Model>().cloned() else { return };
+    let retry: Retry = Rc::new(retry_central);
+    model.overlays.update(cx, |o, cx| {
+        o.set_cert_mismatch(Some(crate::stores::overlays::CertMismatchNotice { cert, retry: Some(retry) }), cx)
+    });
+}
+
+/// Reconnect to central now: its reconnect loop skips the rest of its back-off, or starts
+/// again when a changed certificate had stopped it. The banner says "Reconnecting..." until
+/// the sign-in lands.
+pub fn retry_central(cx: &mut App) {
+    let Some(model) = cx.try_global::<Model>().cloned() else { return };
+    model.connections.update(cx, |c, cx| c.set_central_trouble(None, cx));
+    call(cx, api::auth::retry_central(), |result: Result<(), crate::error::UiError>, _| {
+        if let Err(e) = result {
+            log::error!("retry_central: {e}");
+        }
+    });
+}
+
 /// The sign-up form's submit (`handleRegister`). The answer is `register_responded`.
 pub fn register(username: String, email: String, password: String, cx: &mut App) {
     let Some(model) = cx.try_global::<Model>().cloned() else { return };

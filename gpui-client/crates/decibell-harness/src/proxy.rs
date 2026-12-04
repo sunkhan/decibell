@@ -81,6 +81,12 @@ impl Proxy {
         }
     }
 
+    /// New connections go to `upstream` from now on (a server of the test's standing in for
+    /// central: another certificate).
+    pub fn set_upstream(&self, upstream: &str) {
+        *self.state.upstream.lock().unwrap_or_else(|e| e.into_inner()) = upstream.to_string();
+    }
+
     pub fn restore(&self) {
         self.state.cut.store(false, Ordering::SeqCst);
     }

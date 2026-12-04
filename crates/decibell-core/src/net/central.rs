@@ -131,6 +131,8 @@ pub struct CentralClient {
     ping_task: Option<JoinHandle<()>>,
     /// Token renewal (net/token.rs), for as long as this client lives.
     refresh_task: Option<JoinHandle<()>>,
+    /// Wakes the reconnect loop out of its back-off: [`CentralClient::retry_now`].
+    retry: Arc<tokio::sync::Notify>,
 }
 
 impl CentralClient {
@@ -180,7 +182,19 @@ impl CentralClient {
             reconnect_task: None,
             ping_task: Some(ping_task),
             refresh_task: Some(crate::net::token::spawn_refresh_loop(state.clone())),
+            retry: Arc::new(tokio::sync::Notify::new()),
         })
+    }
+
+    /// Reconnect now: the running reconnect loop skips the rest of its
+    /// back-off, or a stopped one (a changed certificate, A-5) starts again.
+    /// Nothing while the connection is up.
+    pub fn retry_now(&mut self, state: Arc<Mutex<AppState>>) {
+        if self.reconnect_task.as_ref().is_some_and(|t| !t.is_finished()) {
+            self.retry.notify_one();
+        } else if !self.connection.as_ref().is_some_and(Connection::is_alive) {
+            self.start_reconnect(state);
+        }
     }
 
     /// Clone the underlying write channel for direct sends that bypass AppState lock.
@@ -233,7 +247,12 @@ impl CentralClient {
     }
 
     /// Start reconnection loop. Called when the read loop ends unexpectedly.
+    /// A certificate that no longer matches central's pin stops the loop: it
+    /// can't change by retrying, so the UI hears it (`connect_failed` with no
+    /// next try: the re-trust prompt) instead of a banner that retries for
+    /// ever (A-5); [`CentralClient::retry_now`] starts it again.
     pub fn start_reconnect(&mut self, state: Arc<Mutex<AppState>>) {
+        let retry = self.retry.clone();
         let task = crate::rt::spawn(async move {
             events::emit_connection_lost("central", None);
 
@@ -245,7 +264,10 @@ impl CentralClient {
                     attempt + 1,
                     delay
                 );
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = retry.notified() => log::info!("Central: reconnecting now"),
+                }
 
                 let (host, port) = central_addr();
                 match Connection::connect(&host, port).await {
@@ -328,6 +350,10 @@ impl CentralClient {
                     }
                     Err(e) => {
                         log::warn!("Central reconnect failed: {}", e);
+                        if e.starts_with("CERT_MISMATCH:") {
+                            events::emit_connect_failed("central", None, e, None);
+                            return;
+                        }
                         attempt += 1;
                     }
                 }
