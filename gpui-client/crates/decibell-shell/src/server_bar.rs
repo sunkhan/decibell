@@ -137,14 +137,22 @@ impl Render for ServerBar {
         log::debug!("[server bar] render, window active: {breathing}");
 
         // The tiles: memberships connected or still connecting, in the order central listed them.
-        let tiles: Vec<(ServerId, SharedString, bool, SharedString)> = {
+        let tiles: Vec<(ServerId, SharedString, Pending, SharedString)> = {
             let servers = model.servers.read(cx);
             let connections = model.connections.read(cx);
             servers
                 .servers()
                 .iter()
                 .filter(|s| connections.is_connected(s.id) || connections.is_pending(s.id))
-                .map(|s| (s.id, s.name.clone(), connections.is_pending(s.id), servers.picture_version(s.id).to_string().into()))
+                .map(|s| {
+                    let pending = match (connections.is_pending(s.id), connections.trouble(s.id)) {
+                        (false, _) => Pending::No,
+                        (true, None) => Pending::Connecting,
+                        (true, Some(t)) if t.cert.is_some() => Pending::CertChanged,
+                        (true, Some(_)) => Pending::Unreachable,
+                    };
+                    (s.id, s.name.clone(), pending, servers.picture_version(s.id).to_string().into())
+                })
                 .collect()
         };
 
@@ -186,14 +194,15 @@ impl Render for ServerBar {
         let image_cache = decibell_common::shared_image_cache(cx);
         let radius = f32::from(chrome.radius_md);
         let mut tile_elements: Vec<AnyElement> = Vec::with_capacity(tiles.len());
-        for (id, name, pending, version) in tiles {
+        for (id, name, state, version) in tiles {
+            let pending = state != Pending::No;
             // Active only while the user looks at it (server or voice view): on home / browse /
             // dm the active community is remembered but not shown as active.
             let active = active_server == Some(id) && matches!(view, ActiveView::Server | ActiveView::Voice);
             let picture = if version.is_empty() { None } else { Some(self.picture(id, &version, cx)) };
             // Zed-style server tiles use a crisp static active border + bottom accent bar (0 idle FPS).
             let glow = (!zed_tiles && active && !pending).then(|| self.glow_data(radius).to_vec());
-            tile_elements.push(tile(id, name, pending, active, picture, glow, breathing, &image_cache, cx));
+            tile_elements.push(tile(id, name, state, active, picture, glow, breathing, &image_cache, cx));
         }
         let any_tiles = !tile_elements.is_empty();
 
@@ -283,14 +292,41 @@ fn zed_active_rail(accent: Hsla) -> impl IntoElement + use<> {
         .bg(accent)
 }
 
+/// A tile's community while the core connects to it on its own (the sign-in's auto-rejoin).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pending {
+    /// Connected: the tile opens the community.
+    No,
+    /// On its way in: inert.
+    Connecting,
+    /// Its connect keeps failing; the core retries on its back-off. A click tries now (A-13).
+    Unreachable,
+    /// It presents a certificate that no longer matches its pin: the core waits for the user.
+    /// A click opens the re-trust prompt.
+    CertChanged,
+}
+
+impl Pending {
+    /// The tile's title (its tooltip) while it isn't connected.
+    fn title(self, name: &str) -> Option<SharedString> {
+        match self {
+            Pending::No => None,
+            Pending::Connecting => Some("Connecting…".into()),
+            Pending::Unreachable => Some(format!("Can't reach {name}. Retrying… Click to try now.").into()),
+            Pending::CertChanged => Some(format!("{name}'s certificate changed. Click to review it.").into()),
+        }
+    }
+}
+
 /// One community's tile (`ServerTile`): the letter branch (a gradient square with the initial and
 /// the name) or the picture branch (the picture, dimmed with the name over it until hovered or
-/// active). Pending tiles ("Connecting…") are inert.
+/// active). Pending tiles ("Connecting…") are inert; one the core can't get into says why and
+/// takes a click to try again (or to review a changed certificate).
 #[allow(clippy::too_many_arguments)]
 fn tile(
     id: ServerId,
     name: SharedString,
-    pending: bool,
+    state: Pending,
     active: bool,
     picture: Option<Option<Arc<Image>>>,
     glow: Option<Vec<u8>>,
@@ -302,7 +338,11 @@ fn tile(
     let style = cx.theme().style;
     let zed_tiles = style.zed_server_tiles;
     let group: SharedString = format!("server-tile-{}", id.get()).into();
-    let title: SharedString = if pending { "Connecting…".into() } else { name.clone() };
+    let pending = state != Pending::No;
+    let title: SharedString = state.title(&name).unwrap_or_else(|| name.clone());
+    if crate::probes::enabled() {
+        crate::probes::text(format!("server-tile-title:{}", id.get()), &title);
+    }
     let mut button = div()
         .id(("server-tile", id.get() as u64))
         .group(group.clone())
@@ -319,6 +359,11 @@ fn tile(
             this.children(crate::probes::probe(format!("server-tile:{}", id.get())))
                 .cursor_pointer()
                 .on_click(move |_: &ClickEvent, _, cx| actions::servers::open_server(id, cx))
+        })
+        .when(matches!(state, Pending::Unreachable | Pending::CertChanged), |this| {
+            this.children(crate::probes::probe(format!("server-tile-retry:{}", id.get())))
+                .cursor_pointer()
+                .on_click(move |_: &ClickEvent, _, cx| actions::servers::retry_connect(id, cx))
         });
 
     button = match picture {

@@ -2,10 +2,11 @@
 //! `uiStore.connectionStatus`) and which communities are connected or still connecting
 //! (`chatStore.connectedServers`, `pendingMembershipServerIds`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use gpui::Context;
+use gpui::{Context, SharedString};
 
+use crate::error::{CertMismatch, parse_cert_mismatch};
 use crate::ids::ServerId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
@@ -18,6 +19,33 @@ pub enum CentralStatus {
     Disconnected,
 }
 
+/// Why a connect the core makes on its own keeps failing (`connect_failed`): a community's
+/// tile and central's banner say it (audit 2, A-13 / A-5).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConnectTrouble {
+    /// The core's error, as it came.
+    pub message: SharedString,
+    /// The server presented a certificate that no longer matches its pin: the core stopped
+    /// trying, the re-trust prompt decides (a retry starts it again).
+    pub cert: Option<CertMismatch>,
+    /// When the core tries again on its own (none: it waits for the user).
+    pub next_try: Option<std::time::Instant>,
+}
+
+impl ConnectTrouble {
+    pub fn new(message: &str) -> ConnectTrouble {
+        ConnectTrouble { message: message.to_string().into(), cert: parse_cert_mismatch(message), next_try: None }
+    }
+
+    /// As `connect_failed` reports it: the next try `retry_in_ms` from now.
+    pub fn reported(message: &str, retry_in_ms: Option<f64>) -> ConnectTrouble {
+        let next_try = retry_in_ms
+            .filter(|ms| ms.is_finite() && *ms >= 0.)
+            .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms as u64));
+        ConnectTrouble { next_try, ..ConnectTrouble::new(message) }
+    }
+}
+
 #[derive(Default)]
 pub struct Connections {
     pub central: CentralStatus,
@@ -26,6 +54,13 @@ pub struct Connections {
     /// them (auto-rejoin) and that aren't connected yet. Each is cleared by its
     /// `community_auth_responded`.
     pending: HashSet<ServerId>,
+    /// Communities whose own connection dropped while connected: the core's reconnect loop is
+    /// getting back in. Pending too (the tile stays and says so, A-13), until the community
+    /// answers; the sign-in reply's memberships don't replace them.
+    reconnecting: HashSet<ServerId>,
+    /// Pending communities whose connect keeps failing, and why (the tile shows it, a click
+    /// retries).
+    failing: HashMap<ServerId, ConnectTrouble>,
 }
 
 impl Connections {
@@ -41,7 +76,7 @@ impl Connections {
     }
 
     pub fn is_pending(&self, server: ServerId) -> bool {
-        self.pending.contains(&server)
+        self.pending.contains(&server) || self.reconnecting.contains(&server)
     }
 
     pub fn connected(&self) -> impl Iterator<Item = ServerId> + '_ {
@@ -49,11 +84,50 @@ impl Connections {
     }
 
     pub fn pending(&self) -> impl Iterator<Item = ServerId> + '_ {
-        self.pending.iter().copied()
+        self.pending.iter().chain(self.reconnecting.iter().filter(|s| !self.pending.contains(s))).copied()
     }
 
     pub fn add_connected(&mut self, server: ServerId, cx: &mut Context<Self>) {
-        if self.connected.insert(server) {
+        let cleared = self.failing.remove(&server).is_some();
+        if self.connected.insert(server) || cleared {
+            cx.notify();
+        }
+    }
+
+    /// Whether Browse offers `server` from the directory: not while connected, nor while the
+    /// sign-in's auto-rejoin is getting in; but one whose connect keeps failing is (A-13: it
+    /// was hidden for good as "joining"), and its click retries.
+    pub fn offered_in_browse(&self, server: ServerId) -> bool {
+        !self.connected.contains(&server) && (!self.is_pending(server) || self.failing.contains_key(&server))
+    }
+
+    /// A connected community's own link dropped (not a kick, a ban or a leave: those took it
+    /// out of `connected` first): the core reconnects on its own. Its tile stays and says it
+    /// can't reach the community, and a click tries now, as for one unreachable at sign-in.
+    pub fn link_dropped(&mut self, server: ServerId, cx: &mut Context<Self>) {
+        if self.connected.remove(&server) {
+            self.reconnecting.insert(server);
+            self.failing.insert(server, ConnectTrouble::new("Connection lost"));
+            cx.notify();
+        }
+    }
+
+    /// Why the core's connect to this community keeps failing, while it does.
+    pub fn trouble(&self, server: ServerId) -> Option<&ConnectTrouble> {
+        self.failing.get(&server)
+    }
+
+    /// A connect attempt the core made on its own failed (`connect_failed`).
+    pub fn set_trouble(&mut self, server: ServerId, trouble: ConnectTrouble, cx: &mut Context<Self>) {
+        if self.failing.get(&server) != Some(&trouble) {
+            self.failing.insert(server, trouble);
+            cx.notify();
+        }
+    }
+
+    /// A retry is on its way: the tile says "Connecting…" again.
+    pub fn clear_trouble(&mut self, server: ServerId, cx: &mut Context<Self>) {
+        if self.failing.remove(&server).is_some() {
             cx.notify();
         }
     }
@@ -70,11 +144,22 @@ impl Connections {
     /// clear it. A community no longer listed stops being pending.
     pub fn set_pending(&mut self, servers: impl IntoIterator<Item = ServerId>, cx: &mut Context<Self>) {
         self.pending = servers.into_iter().filter(|s| !self.connected.contains(s)).collect();
+        let (pending, reconnecting) = (&self.pending, &self.reconnecting);
+        self.failing.retain(|s, _| pending.contains(s) || reconnecting.contains(s));
         cx.notify();
     }
 
+    /// One more community the core connects to on its own (another device's join,
+    /// `MEMBERSHIP_ADDED`), unless it is connected already.
+    pub fn add_pending(&mut self, server: ServerId, cx: &mut Context<Self>) {
+        if !self.connected.contains(&server) && self.pending.insert(server) {
+            cx.notify();
+        }
+    }
+
     pub fn remove_pending(&mut self, server: ServerId, cx: &mut Context<Self>) {
-        if self.pending.remove(&server) {
+        let cleared = self.failing.remove(&server).is_some() | self.reconnecting.remove(&server);
+        if self.pending.remove(&server) || cleared {
             cx.notify();
         }
     }
@@ -84,6 +169,8 @@ impl Connections {
     pub fn reset_for_logout(&mut self, cx: &mut Context<Self>) {
         self.connected.clear();
         self.pending.clear();
+        self.reconnecting.clear();
+        self.failing.clear();
         cx.notify();
     }
 }

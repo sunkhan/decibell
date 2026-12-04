@@ -14,6 +14,24 @@
     }
   },
   {
+    "name": "connect_failed",
+    "payload": {
+      "message": "TCP connect to 203.0.113.7:50052 failed: refused",
+      "retryInMs": 2000.0,
+      "serverId": "7",
+      "serverType": "community"
+    }
+  },
+  {
+    "name": "connect_failed",
+    "payload": {
+      "message": "CERT_MISMATCH:203.0.113.1:8080:ab12",
+      "retryInMs": null,
+      "serverId": null,
+      "serverType": "central"
+    }
+  },
+  {
     "name": "login_succeeded",
     "payload": {
       "devices": false,

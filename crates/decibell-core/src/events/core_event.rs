@@ -87,6 +87,8 @@ core_events! {
     ConnectionLost(ConnectionEventPayload) => CONNECTION_LOST;
     /// A dropped central or community connection is back.
     ConnectionRestored(ConnectionEventPayload) => CONNECTION_RESTORED;
+    /// A connect attempt the core made on its own failed: why, and when the next one goes (none: it waits for the user).
+    ConnectFailed(ConnectFailedPayload) => CONNECT_FAILED;
     /// Central accepted our sign-in.
     LoginSucceeded(LoginSucceededPayload) => LOGIN_SUCCEEDED;
     /// A user changed their username: ours after `rename_account` (`is_self`), anyone else's from USER_RENAMED.

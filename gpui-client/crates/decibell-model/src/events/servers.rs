@@ -5,7 +5,7 @@
 //! (`todo::m2`), and `voice_force_notify` to voice (`todo::m3`).
 
 use decibell_core::events::{
-    BanListReceivedPayload, ChannelActionRespondedPayload, ChannelListUpdatedPayload,
+    BanListReceivedPayload, ConnectFailedPayload, ChannelActionRespondedPayload, ChannelListUpdatedPayload,
     ChannelOverwritesReceivedPayload, ChannelUpdatedPayload, CommunityAuthRespondedPayload, ConnectionEventPayload,
     InviteCreateRespondedPayload, InviteListReceivedPayload, InviteRevokeRespondedPayload, MemberListReceivedPayload,
     MemberRemovePayload, MemberUpsertPayload, MembershipRevokedPayload, MembershipsReceivedPayload,
@@ -23,6 +23,7 @@ use crate::stores::community::{
     Ban, Channel, ChannelKind, Community, Invite, Member, MemberPage, Overwrite, Role, RosterCounts,
 };
 use crate::stores::navigation::ActiveView;
+use crate::stores::connections::ConnectTrouble;
 use crate::stores::overlays::{AuthErrorNotice, MembershipRevocationNotice};
 use crate::stores::servers::Server;
 
@@ -64,12 +65,14 @@ pub fn memberships_received(model: &Model, p: &MembershipsReceivedPayload, cx: &
 }
 
 /// Another device of ours joined a community: the core is connecting to it; its tile
-/// shows now.
+/// shows now, "Connecting…" until the community answers (or saying why it can't, A-13).
 pub fn membership_added(model: &Model, p: &ServerInfo, cx: &mut App) {
+    let server = ServerId::from_central(p.id);
     model.servers.update(cx, |s, cx| {
         s.merge([Server::from(p)], cx);
-        s.set_picture_version(ServerId::from_central(p.id), &p.picture_version, cx);
+        s.set_picture_version(server, &p.picture_version, cx);
     });
+    model.connections.update(cx, |c, cx| c.add_pending(server, cx));
 }
 
 // ── A community answered our authentication ─────────────────────────────────
@@ -178,12 +181,44 @@ pub fn community_auth_responded(model: &Model, p: &CommunityAuthRespondedPayload
 
 // ── Connection state of a community ─────────────────────────────────────────
 
+/// A connect the core made on its own failed (A-13): a pending community's tile says why
+/// and takes a click to retry; a changed certificate opens the re-trust prompt, as a typed
+/// join's does, with the retry as its confirm.
+pub fn connect_failed(model: &Model, p: &ConnectFailedPayload, cx: &mut App) {
+    if p.server_type != "community" {
+        return;
+    }
+    let Some(server) = p.server_id.as_deref().filter(|id| !id.is_empty()).map(ServerId::from_wire) else { return };
+    let trouble = ConnectTrouble::reported(&p.message, p.retry_in_ms);
+    let cert = trouble.cert.clone();
+    log::info!("[connections] {}: connect failed ({}), next try in {:?} ms", server.wire(), p.message, p.retry_in_ms);
+    model.connections.update(cx, |c, cx| c.set_trouble(server, trouble, cx));
+    // The user is deciding about this very certificate already (a join of theirs met it): that
+    // prompt stays, with its own retry; its Trust forgets the pin for the address, which this
+    // loop's next try (a click on the tile) uses too.
+    let asked = cert.as_ref().is_some_and(|c| {
+        model.overlays.read(cx).cert_mismatch.as_ref().is_some_and(|n| n.cert.port == c.port && n.cert.host.eq_ignore_ascii_case(&c.host))
+    });
+    if let Some(cert) = cert.filter(|_| !asked) {
+        // Trust tries again at once (not `retry_connect`, which would see the certificate
+        // trouble and open this prompt again).
+        let retry: crate::stores::overlays::Retry = std::rc::Rc::new(move |cx: &mut App| actions::servers::retry_connect_now(server, cx));
+        model.overlays.update(cx, |o, cx| {
+            o.set_cert_mismatch(Some(crate::stores::overlays::CertMismatchNotice { cert, retry: Some(retry) }), cx)
+        });
+    }
+}
+
 pub fn connection_lost(model: &Model, p: &ConnectionEventPayload, cx: &mut App) {
     let Some(server_id) = p.server_id.as_deref().filter(|id| !id.is_empty()) else { return };
     if p.server_type != "community" {
         return;
     }
     let server = ServerId::from_wire(server_id);
+    // Still connected here: its link dropped and the core reconnects (a kick, a ban, a leave
+    // or a refused sign-in took it out of `connected` before this event): the tile stays and
+    // says so. Otherwise it is gone.
+    model.connections.update(cx, |c, cx| c.link_dropped(server, cx));
     model.connections.update(cx, |c, cx| c.remove_connected(server, cx));
     // Their replies went down with the connection; the attachment token too.
     todo::m2::community_connection_lost(model, server, cx);

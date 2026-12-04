@@ -231,6 +231,9 @@ pub fn emit(event: CoreEvent) {
 
 pub const CONNECTION_LOST: &str = "connection_lost";
 pub const CONNECTION_RESTORED: &str = "connection_restored";
+/// A connect attempt the core made on its own failed (central's reconnect, a
+/// community's first connect or reconnect): why, and when it tries again.
+pub const CONNECT_FAILED: &str = "connect_failed";
 pub const LOGIN_SUCCEEDED: &str = "login_succeeded";
 /// A user changed their username (uid design, stage 5): ours (`self`)
 /// after `rename_account`, anyone else's from central's USER_RENAMED.
@@ -354,6 +357,22 @@ pub const CALL_DROPPED: &str = "call_dropped";
 pub struct ConnectionEventPayload {
     pub server_type: String,
     pub server_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectFailedPayload {
+    /// "central" or "community".
+    pub server_type: String,
+    /// The community's id (as `AppState.communities` keys it); none for central.
+    pub server_id: Option<String>,
+    /// The error. A certificate that no longer matches its pin starts
+    /// `CERT_MISMATCH:host:port:fingerprint` (the re-trust prompt's input).
+    pub message: String,
+    /// When the next attempt goes, in ms. None: the loop stopped (a changed
+    /// certificate) until the user retries (`api::servers::retry_community`,
+    /// `api::auth::retry_central`).
+    pub retry_in_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -738,6 +757,20 @@ pub fn emit_connection_lost(server_type: &str, server_id: Option<String>) {
             server_id,
         },
     ));
+}
+
+pub fn emit_connect_failed(
+    server_type: &str,
+    server_id: Option<String>,
+    message: String,
+    retry_in: Option<std::time::Duration>,
+) {
+    emit(CoreEvent::ConnectFailed(ConnectFailedPayload {
+        server_type: server_type.to_string(),
+        server_id,
+        message,
+        retry_in_ms: retry_in.map(|d| d.as_millis() as f64),
+    }));
 }
 
 pub fn emit_connection_restored(server_type: &str, server_id: Option<String>) {

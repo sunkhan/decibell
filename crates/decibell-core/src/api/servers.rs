@@ -592,27 +592,102 @@ pub(crate) async fn connect_with_invite(
 /// The core's own connect to a community the account belongs to: the
 /// sign-in reply's memberships (auto-rejoin), another device's join. A
 /// community this device already has a client for (connected and signed in,
-/// connecting, or reconnecting after a drop) is left to it: a central
-/// sign-in, the silent resume after a dropped link included, never
+/// connecting, reconnecting after a drop, or retrying) is left to it: a
+/// central sign-in, the silent resume after a dropped link included, never
 /// reconnects a community (A-20: that ended the user's voice session and
 /// stream there); the fresh token reaches it as a renewal does
-/// (`net::token::adopt`), and a client reconnecting reads it at its next
-/// attempt. Otherwise it is connected.
+/// (`net::token::adopt`), and a client still connecting reads it at its next
+/// attempt. Otherwise a client takes the community's place at once and
+/// connects in the background, retrying on the reconnect's back-off until it
+/// gets in (A-13): each failure is reported (`connect_failed`), a changed
+/// certificate stops it until the user decides, and `retry_community` tries
+/// again at once.
 pub(crate) async fn rejoin_membership(server_id: String, host: String, port: u16) {
-    {
+    let state_arc = state::shared();
+    let mut s = state_arc.lock().await;
+    let Some(jwt) = s.token.clone() else { return };
+    let done = rejoin_locked(&mut s, &state_arc, server_id.clone(), host, port, jwt);
+    log::info!("[auto-rejoin] {server_id}: {done:?}");
+}
+
+/// What [`rejoin_membership`] did with a community.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Rejoin {
+    /// A client was there already (by id or address): left alone.
+    Kept(&'static str),
+    /// A new client, connecting in the background.
+    Connecting,
+}
+
+/// [`rejoin_membership`] under the state lock, with the token to connect with.
+pub(crate) fn rejoin_locked(
+    s: &mut crate::state::AppState,
+    state_arc: &std::sync::Arc<tokio::sync::Mutex<crate::state::AppState>>,
+    server_id: String,
+    host: String,
+    port: u16,
+    jwt: String,
+) -> Rejoin {
+    if let Some(existing) = client_for(&s.communities, &server_id, &host, port) {
+        return Rejoin::Kept(if existing.is_live() {
+            "connected"
+        } else if existing.is_connecting() {
+            "connecting"
+        } else {
+            "waiting for a retry"
+        });
+    }
+    let client = CommunityClient::pending(server_id.clone(), host, port, jwt);
+    client.start_connecting(state_arc.clone());
+    s.communities.insert(server_id, client);
+    Rejoin::Connecting
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct RetryCommunityArgs {
+    pub server_id: String,
+    pub host: String,
+    pub port: i32,
+}
+
+/// Try a community again now (its tile's click, a certificate trusted): wake
+/// its connect loop out of the back-off, or start the loop again when it had
+/// stopped (a changed certificate) or there is no client any more. A live
+/// session is left alone.
+pub async fn retry_community(args: RetryCommunityArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let port = u16::try_from(args.port).map_err(|_| CoreError::invalid("Invalid port"))?;
         let state_arc = state::shared();
-        let s = state_arc.lock().await;
-        if s.token.is_none() {
-            return;
+        {
+            let s = state_arc.lock().await;
+            if s.token.is_none() {
+                return Err(CoreError::other("Not authenticated"));
+            }
+            if let Some(client) = client_for(&s.communities, &args.server_id, &args.host, port) {
+                if client.is_live() {
+                    return Ok(());
+                }
+                if client.is_connecting() {
+                    // Waiting out a back-off: go now (a connection already
+                    // up and signing in is answered without it).
+                    client.retry_now();
+                    return Ok(());
+                }
+            }
         }
-        if client_for(&s.communities, &server_id, &host, port).is_some() {
-            log::info!("[auto-rejoin] {server_id}: kept (this device has a client for it)");
-            return;
+        // No loop runs for it: start one (a stopped client is replaced).
+        {
+            let mut s = state_arc.lock().await;
+            let stale = s.communities.remove(&args.server_id);
+            drop(s);
+            if let Some(mut stale) = stale {
+                stale.disconnect();
+            }
         }
-    }
-    if let Err(e) = connect_with_invite(server_id, host, port, None).await {
-        log::info!("[auto-rejoin] connect failed: {e}");
-    }
+        rejoin_membership(args.server_id, args.host, port).await;
+        Ok(())
+    })
+    .await
 }
 
 #[cfg(test)]

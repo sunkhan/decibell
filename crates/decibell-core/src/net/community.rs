@@ -175,6 +175,9 @@ pub struct CommunityClient {
     /// What the routers of this client's connections tell each other and
     /// the rest of the core (see [`SessionFlags`]).
     flags: Arc<SessionFlags>,
+    /// Wakes the connect loop out of its back-off now (a click on the tile,
+    /// a certificate trusted): [`CommunityClient::retry_now`].
+    retry: Arc<tokio::sync::Notify>,
 }
 
 /// Shared by a client and the router of each of its connections.
@@ -257,7 +260,32 @@ impl CommunityClient {
             max_attachment_bytes: 0,
             cert_fingerprint,
             flags,
+            retry: Arc::new(tokio::sync::Notify::new()),
         })
+    }
+
+    /// A client with no connection yet, for the core's own connect loop
+    /// ([`CommunityClient::start_connecting`]): it holds the community's place
+    /// in `AppState.communities` from the first attempt on, so a second
+    /// sign-in reply, another device's join or the user's retry finds it
+    /// rather than opening a second session.
+    pub(crate) fn pending(server_id: String, host: String, port: u16, jwt: String) -> Self {
+        CommunityClient {
+            connection: None,
+            router_task: None,
+            reconnect_task: None,
+            ping_task: None,
+            server_id,
+            host,
+            port,
+            auth_jwt: jwt.clone(),
+            jwt,
+            attachment_port: 0,
+            max_attachment_bytes: 0,
+            cert_fingerprint: String::new(),
+            flags: Arc::new(SessionFlags::default()),
+            retry: Arc::new(tokio::sync::Notify::new()),
+        }
     }
 
     /// A live session: connected, and the community accepted its sign-in.
@@ -266,6 +294,43 @@ impl CommunityClient {
     /// community leaves it alone.
     pub(crate) fn is_live(&self) -> bool {
         self.connection.as_ref().is_some_and(Connection::is_alive) && self.flags.signed_in.load(Ordering::SeqCst)
+    }
+
+    /// On its way in: the connect loop is running (waiting out a back-off, or
+    /// connecting), or the connection is up and its sign-in not answered yet.
+    pub(crate) fn is_connecting(&self) -> bool {
+        self.reconnect_task.as_ref().is_some_and(|t| !t.is_finished())
+            || (self.connection.as_ref().is_some_and(Connection::is_alive)
+                && !self.flags.signed_in.load(Ordering::SeqCst)
+                && !self.flags.terminated.load(Ordering::SeqCst))
+    }
+
+    /// Wake the connect loop now (it tries at once instead of finishing its
+    /// back-off). Nothing when no loop runs.
+    pub(crate) fn retry_now(&self) {
+        // Only into a running loop: a permit left behind would cut the first
+        // back-off of a later reconnect short.
+        if self.reconnect_task.as_ref().is_some_and(|t| !t.is_finished()) {
+            self.retry.notify_one();
+        }
+    }
+
+    /// Start the core's connect loop for a client made by
+    /// [`CommunityClient::pending`] (the auto-rejoin, another device's join, a
+    /// retry after the loop stopped): the first attempt at once, then the
+    /// back-off a dropped connection's reconnect uses. Must be in
+    /// `AppState.communities` under `server_id`.
+    pub(crate) fn start_connecting(&self, state: Arc<Mutex<AppState>>) {
+        Self::start_reconnect(
+            self.server_id.clone(),
+            self.host.clone(),
+            self.port,
+            self.jwt.clone(),
+            state,
+            self.flags.clone(),
+            self.retry.clone(),
+            true,
+        );
     }
 
     /// Clone the underlying write channel for direct sends that bypass AppState lock.
@@ -363,7 +428,16 @@ impl CommunityClient {
         }
     }
 
-    /// Start reconnection loop. Called when the read loop ends unexpectedly.
+    /// The connect loop: after a dropped connection (`first` false: the UI
+    /// hears `connection_lost` first), and for the core's own first connect
+    /// to a community (`first`: the auto-rejoin at sign-in, another device's
+    /// join; the first attempt goes at once). Every failed attempt is
+    /// reported (`connect_failed`, with when the next one goes) and waits out
+    /// the back-off: one sleep per attempt, cut short by
+    /// [`CommunityClient::retry_now`]. A certificate that no longer matches
+    /// its pin ends the loop: retrying can't change it, the user decides
+    /// (the re-trust prompt), and a retry starts the loop again.
+    #[allow(clippy::too_many_arguments)]
     fn start_reconnect(
         server_id: String,
         host: String,
@@ -371,34 +445,41 @@ impl CommunityClient {
         jwt: String,
         state: Arc<Mutex<AppState>>,
         flags: Arc<SessionFlags>,
+        retry: Arc<tokio::sync::Notify>,
+        first: bool,
     ) {
         let sid_for_task = server_id.clone();
         let state_for_store = state.clone();
         let task = crate::rt::spawn(async move {
-            events::emit_connection_lost("community", Some(sid_for_task.clone()));
+            if !first {
+                events::emit_connection_lost("community", Some(sid_for_task.clone()));
+            }
 
-            let mut attempt = 0u32;
+            // A first connect tries at once and backs off from the first step
+            // on; a reconnect waits the first step before its first try.
+            let mut attempt = 1u32;
+            let mut next_step = if first { 0 } else { 1 };
+            let mut delay = if first { std::time::Duration::ZERO } else { backoff_duration(0) };
             loop {
-                let delay = backoff_duration(attempt);
-                log::info!(
-                    "Community {} reconnect attempt {} in {:?}",
-                    sid_for_task,
-                    attempt + 1,
-                    delay
-                );
-                tokio::time::sleep(delay).await;
+                if !delay.is_zero() {
+                    log::info!("Community {} connect attempt {} in {:?}", sid_for_task, attempt, delay);
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay) => {}
+                        _ = retry.notified() => log::info!("Community {}: retrying now", sid_for_task),
+                    }
+                }
 
                 // The newest token we hold: the one this loop started with
                 // may have expired, or carry a name since changed.
                 let jwt = state.lock().await.token.clone().unwrap_or_else(|| jwt.clone());
                 match Connection::connect_pinned(&host, port).await {
                     Ok((connection, read_rx, fp)) => {
-                        log::info!("Reconnected to community server {}", sid_for_task);
+                        log::info!("Connected to community server {}", sid_for_task);
 
-                        // Re-authenticate. No invite code on reconnect — the
-                        // user is already a member at this point. Text channels
-                        // are implicit subscriptions, so no per-channel rejoin
-                        // is needed; auth success alone restores delivery.
+                        // Authenticate. No invite code: the user is already a
+                        // member. Text channels are implicit subscriptions, so
+                        // no per-channel rejoin is needed; auth success alone
+                        // restores delivery.
                         let auth_data = build_packet(
                             packet::Type::CommunityAuthReq,
                             packet::Payload::CommunityAuthReq(CommunityAuthRequest {
@@ -435,12 +516,21 @@ impl CommunityClient {
                         }
                         drop(s);
 
-                        events::emit_connection_restored("community", Some(sid_for_task.clone()));
+                        if !first {
+                            events::emit_connection_restored("community", Some(sid_for_task.clone()));
+                        }
                         return;
                     }
                     Err(e) => {
-                        log::warn!("Community {} reconnect failed: {}", sid_for_task, e);
+                        log::warn!("Community {} connect attempt {} failed: {}", sid_for_task, attempt, e);
+                        if e.starts_with("CERT_MISMATCH:") {
+                            events::emit_connect_failed("community", Some(sid_for_task.clone()), e, None);
+                            return;
+                        }
+                        delay = backoff_duration(next_step);
+                        next_step += 1;
                         attempt += 1;
+                        events::emit_connect_failed("community", Some(sid_for_task.clone()), e, Some(delay));
                     }
                 }
             }
@@ -1282,13 +1372,13 @@ impl CommunityClient {
 
         // Connection lost unexpectedly. Pull host/port/jwt from
         // current AppState so a moved client doesn't lose its config.
-        let (host, port, jwt) = {
+        let (host, port, jwt, retry) = {
             let mut s = state.lock().await;
             // Drop in-flight thumbnail waiters so their callers fail
             // fast (RecvError) instead of riding out the full timeout.
             s.pending_thumbnail_fetches.clear();
             match s.communities.get(&server_id) {
-                Some(c) => (c.host.clone(), c.port, c.jwt.clone()),
+                Some(c) => (c.host.clone(), c.port, c.jwt.clone(), c.retry.clone()),
                 None => {
                     log::warn!(
                         "Community {} read loop ended but client missing from state",
@@ -1302,7 +1392,7 @@ impl CommunityClient {
             "Community server {} read loop ended, starting reconnect",
             server_id
         );
-        Self::start_reconnect(server_id, host, port, jwt, state, flags);
+        Self::start_reconnect(server_id, host, port, jwt, state, flags, retry, false);
     }
 }
 

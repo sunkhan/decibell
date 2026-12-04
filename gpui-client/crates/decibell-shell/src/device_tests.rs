@@ -33,6 +33,16 @@
 //!   status and friends-only DMs, DMs a friend, asks for a friendship and joins a public
 //!   community; the app follows each (own presence, settings, the DM list, the friend list, the
 //!   server bar), then the device leaves the community again.
+//! - `accounts-resume-communities` (audit 2, A-20): two communities of the test's own; one stops
+//!   (its tile says it can't reach it), central's link is cut, another device renames the account,
+//!   central comes back: the live community takes the new name in place on the same session (the
+//!   resume's fresh token reached it as SESSION_TOKEN_UPDATE), and the stopped one, started again,
+//!   signs in under the new name (its reconnect used the fresh token).
+//! - `accounts-community-unreachable` (audit 2, A-13): the test's own community, down when the app
+//!   signs in: its tile says it can't reach it and the core keeps trying; back up, a click on the
+//!   tile gets in at once; restarted with a certificate central doesn't vouch for, the next sign-in
+//!   opens the re-trust prompt by itself: Cancel leaves the tile saying so, its click asks again,
+//!   Trust gets in.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher as _, Hasher as _};
@@ -100,6 +110,16 @@ pub fn selftests() -> Vec<SelfTest> {
             about: "another device of the account changes status, custom status, friends-only, DMs, asks a friend, joins a community: the app follows each",
             run: |cx| Box::pin(second_device(cx)),
         },
+        SelfTest {
+            name: "accounts-resume-communities",
+            about: "(audit 2, A-20) two communities of the test's own, one of them down, when central's link is cut; the account is renamed on another device meanwhile: after the resume the live one takes the new name in place (the fresh token reached it: same session), and the one that was down, back up, signs in with the fresh token (the new name)",
+            run: |cx| Box::pin(resume_communities(cx)),
+        },
+        SelfTest {
+            name: "accounts-community-unreachable",
+            about: "(audit 2, A-13) a community of the test's own, down when the account signs in: its tile says it can't reach it and keeps trying; back up, a click on the tile gets in at once; restarted with a certificate central doesn't vouch for, the next sign-in opens \"Certificate changed\": Cancel leaves the tile saying so, its click asks again, Trust gets in",
+            run: |cx| Box::pin(community_unreachable(cx)),
+        },
     ]
 }
 
@@ -117,6 +137,16 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "accounts-own-profile-sync", about: "(in the app) own rename and picture", run: |cx| Box::pin(check_own_profile_sync(cx)) },
         SelfTest { name: "accounts-revoked-community", about: "(in the app) revoked at the community", run: |cx| Box::pin(check_revoked_community(cx)) },
         SelfTest { name: "accounts-community-cert", about: "(in the app) a community's certificate", run: |cx| Box::pin(check_community_cert(cx)) },
+        SelfTest {
+            name: "accounts-resume-communities",
+            about: "(in the app) a resume with one community down and a rename meanwhile",
+            run: |cx| Box::pin(check_resume_communities(cx)),
+        },
+        SelfTest {
+            name: "accounts-community-unreachable",
+            about: "(in the app) a community down or re-keyed at sign-in",
+            run: |cx| Box::pin(check_community_unreachable(cx)),
+        },
     ]
 }
 
@@ -1069,6 +1099,8 @@ struct TestCommunity {
     ip: String,
     name: String,
     owner: String,
+    /// Its description at central (what the test is).
+    desc: String,
     server: Option<std::process::Child>,
 }
 
@@ -1102,7 +1134,14 @@ impl TestCommunity {
         let dir = dev_dir().join("scratch").join(format!("selftest-community-{tag}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir)?;
-        Ok(Ok(TestCommunity { dir, ip, name: format!("si-{tag}"), owner: owner.to_string(), server: None }))
+        Ok(Ok(TestCommunity {
+            dir,
+            ip,
+            name: format!("si-{tag}"),
+            owner: owner.to_string(),
+            desc: "test: certificate mismatch (accounts-community-cert)".into(),
+            server: None,
+        }))
     }
 
     /// A fresh self-signed certificate; its fingerprint.
@@ -1145,7 +1184,7 @@ impl TestCommunity {
             .env("DECIBELL_CENTRAL_CERT_FINGERPRINT", stack_field("central_cert_sha256")?)
             .env("DECIBELL_PUBLIC_IP", &self.ip)
             .env("DECIBELL_SERVER_NAME", &self.name)
-            .env("DECIBELL_SERVER_DESC", "test: certificate mismatch (accounts-community-cert)")
+            .env("DECIBELL_SERVER_DESC", &self.desc)
             .env("DECIBELL_OWNER_USERNAME", &self.owner)
             .env("DECIBELL_DB_PATH", "./community.db")
             .env("DECIBELL_ATTACHMENTS_ROOT", "./attachments")
@@ -1378,4 +1417,346 @@ async fn check_community_cert(cx: TestCx) -> Result<()> {
 fn draw(cx: &TestCx) -> Result<()> {
     cx.update(|window, cx| window.dispatch_event(gpui::PlatformInput::ModifiersChanged(gpui::ModifiersChangedEvent::default()), cx))
         .map(|_| ())
+}
+
+/// A test community started and registered with central (`desc` says which test it serves).
+async fn registered_community(cx: &TestCx, owner: &str, desc: &str, secret: &str) -> Result<std::result::Result<TestCommunity, String>> {
+    let mut community = match TestCommunity::new(owner)? {
+        Ok(c) => c,
+        Err(why) => return Ok(Err(why)),
+    };
+    community.desc = desc.to_string();
+    community.new_cert()?;
+    community.start(secret)?;
+    let started = Instant::now();
+    while !community.registered() {
+        ensure!(started.elapsed() < Duration::from_secs(20), "the test's community never registered: {}", community.log_tail());
+        cx.sleep(Duration::from_millis(100)).await;
+    }
+    Ok(Ok(community))
+}
+
+// ── accounts-community-unreachable (audit 2, A-13; 4.3, 1.9) ────────────────────────────────
+//
+// The test's own community again (above), its owner the app's throwaway account, which joins it by
+// its address (a headless client) so central lists the membership. Stopped (a process of the
+// test's), the app signs in: the auto-rejoin can't reach it, its tile says so and the core keeps
+// trying on the reconnect's back-off. Started again while the next try is seconds away, a click on
+// the tile gets in at once. Then the app logs out, the community is restarted with a new
+// certificate and a secret central refuses (central keeps vouching for the old certificate), and
+// the next sign-in's auto-rejoin meets it: "Certificate changed" opens; Cancel leaves the tile
+// saying so; its click opens the prompt again; Trust gets in.
+
+async fn community_unreachable(cx: TestCx) -> Result<()> {
+    let stack = skip_unless_ready!(cx);
+    let (a, password) = throwaway("ur");
+    let mut community = match TestCommunity::new(&a)? {
+        Ok(c) => c,
+        Err(why) => {
+            cx.log(format_args!("SKIP: {why}"));
+            return Ok(());
+        }
+    };
+    community.desc = "test: unreachable at sign-in (accounts-community-unreachable)".into();
+    let secret = std::fs::read_to_string(dev_dir().join("run/keys/community_secret"))?.trim().to_string();
+    cx.log(format_args!("throwaway account {a}, owner of the test's community {} on {}:8082", community.name, community.ip));
+    register(&cx, &stack.central, &a, &password).await?;
+    let first = community.new_cert()?;
+    community.start(&secret)?;
+    let started = Instant::now();
+    while !community.registered() {
+        ensure!(started.elapsed() < Duration::from_secs(20), "the test's community never registered: {}", community.log_tail());
+        cx.sleep(Duration::from_millis(100)).await;
+    }
+    let address = format!("{}:8082", community.ip);
+    let result = async {
+        // The account joins it (so central lists the membership), then the community goes down.
+        let joiner = Headless::start(
+            "joiner",
+            &stack.central,
+            &["login-as", &a, &password, "wait", "logged-in", "connect", &address, "wait", "connected", &community.name, "logout", "wait", "logged-out"],
+        )?;
+        joiner.done(&cx).await?;
+        community.stop();
+        cx.log(format_args!("{a} joined it; the community is stopped (certificate {}…)", &first[..16]));
+        let profile = Profile::new("accounts-community-unreachable")?;
+        let env = [
+            ("DECIBELL_TEST_ACCOUNT", a.clone()),
+            ("DECIBELL_TEST_PASSWORD", password.clone()),
+            ("DECIBELL_TEST_COMMUNITY", community.name.clone()),
+            ("DECIBELL_TEST_COMMUNITY_IP", community.ip.clone()),
+        ];
+        let mut app = App1::spawn("accounts-community-unreachable", &stack.central, &stack, &profile.0, &env)?;
+        app.wait_mark(&cx, "unreachable", Duration::from_secs(120)).await?;
+        community.start(&secret)?;
+        cx.log("the community is listening again");
+        std::fs::write(profile.0.join("back"), b"")?;
+        app.wait_mark(&cx, "signed-out", Duration::from_secs(60)).await?;
+        community.stop();
+        let second = community.new_cert()?;
+        community.start("not-the-community-secret")?;
+        cx.log(format_args!("restarted with certificate {}… (central still vouches for {}…)", &second[..16], &first[..16]));
+        std::fs::write(profile.0.join("cert-new"), &second)?;
+        app.finish(&cx).await
+    }
+    .await;
+    community.stop();
+    result
+}
+
+async fn check_community_unreachable(cx: TestCx) -> Result<()> {
+    local_only()?;
+    let (a, password) = (env("DECIBELL_TEST_ACCOUNT")?, env("DECIBELL_TEST_PASSWORD")?);
+    let (name, ip) = (env("DECIBELL_TEST_COMMUNITY")?, env("DECIBELL_TEST_COMMUNITY_IP")?);
+    let profile = PathBuf::from(env("DECIBELL_USER_DATA_DIR")?);
+    sign_in(&cx, &a, &password).await?;
+    let n = name.clone();
+    wait_for(&cx, Duration::from_secs(20), "the membership's tile", move |cx| model(cx).servers.read(cx).servers().iter().any(|s| *s.name == *n)).await?;
+    let server = cx
+        .update({
+            let name = name.clone();
+            move |_, cx| model(cx).servers.read(cx).servers().iter().find(|s| *s.name == *name).map(|s| s.id)
+        })?
+        .context("gone")?;
+    let id = server.get();
+    let trouble = move |cx: &App| model(cx).connections.read(cx).trouble(server).cloned();
+    let title = move || probes::text_of(&format!("server-tile-title:{id}")).map(|t| t.to_string());
+    // The auto-rejoin can't reach it: the tile says so, and the core keeps trying.
+    wait_for(&cx, Duration::from_secs(30), "the tile to say it can't reach the community", move |cx| {
+        let c = model(cx).connections.read(cx);
+        c.is_pending(server) && c.trouble(server).is_some()
+    })
+    .await?;
+    let can_t = format!("Can't reach {name}. Retrying… Click to try now.");
+    let want = can_t.clone();
+    wait_for(&cx, Duration::from_secs(5), "the tile's words", move |_| title().as_deref() == Some(want.as_str())).await?;
+    ensure!(probes::bounds(&format!("server-tile-retry:{id}")).is_some(), "the tile takes no click");
+    let first = cx.update(move |_, cx| trouble(cx))?.context("the trouble went")?;
+    cx.log(format_args!("signed in with the community down: the tile reads {can_t:?} ({})", first.message));
+    // Its tries continue on their own: wait until the next one is a while off (the back-off grows).
+    let far = wait_for(&cx, Duration::from_secs(90), "the next try to be 6 s off", move |cx| {
+        trouble(cx).and_then(|t| t.next_try).is_some_and(|at| at.saturating_duration_since(Instant::now()) > Duration::from_secs(6))
+    })
+    .await?;
+    let next = cx.update(move |_, cx| trouble(cx).and_then(|t| t.next_try))?.context("no next try")?;
+    cx.log(format_args!("still trying: after {} s the next try is {} ms away", far.as_secs(), next.saturating_duration_since(Instant::now()).as_millis()));
+    mark("unreachable");
+    let back = profile.join("back");
+    let started = Instant::now();
+    while !back.exists() {
+        ensure!(started.elapsed() < Duration::from_secs(30), "the test never started the community again");
+        cx.sleep(Duration::from_millis(100)).await;
+    }
+    ensure!(Instant::now() + Duration::from_secs(2) < next, "the community came back too close to the core's own next try to tell a click from it");
+    // A click on the tile tries now.
+    draw(&cx)?;
+    click_probe(&cx, &format!("server-tile-retry:{id}")).await?;
+    let clicked = Instant::now();
+    wait_for(&cx, Duration::from_secs(10), "the click to get in", move |cx| model(cx).connections.read(cx).is_connected(server)).await?;
+    let joined_at = Instant::now();
+    ensure!(joined_at < next, "connected only at the core's own next try, not on the click");
+    ensure!(cx.update(move |_, cx| trouble(cx).is_none() && !model(cx).connections.read(cx).is_pending(server))?, "the tile still says it can't connect");
+    let want = name.clone();
+    wait_for(&cx, Duration::from_secs(5), "the tile's name back", move |_| title().as_deref() == Some(want.as_str())).await?;
+    cx.log(format_args!(
+        "back up: the tile's click got in {} ms later, {} ms before the core's own next try",
+        joined_at.duration_since(clicked).as_millis(),
+        next.saturating_duration_since(joined_at).as_millis()
+    ));
+
+    // A changed certificate at the next sign-in.
+    log_out(&cx).await?;
+    mark("signed-out");
+    let flag = profile.join("cert-new");
+    let started = Instant::now();
+    while !flag.exists() {
+        ensure!(started.elapsed() < Duration::from_secs(60), "the test never restarted the community");
+        cx.sleep(Duration::from_millis(100)).await;
+    }
+    let new = std::fs::read_to_string(&flag)?.trim().to_string();
+    sign_in(&cx, &a, &password).await?;
+    let prompt = |cx: &App| model(cx).overlays.read(cx).cert_mismatch.as_ref().map(|n| (format!("{}:{}", n.cert.host, n.cert.port), n.cert.fingerprint.to_string()));
+    let endpoint = format!("{ip}:8082");
+    let changed = format!("{name}'s certificate changed. Click to review it.");
+    for (round, answer) in ["cert-cancel", "cert-trust"].into_iter().enumerate() {
+        wait_for(&cx, Duration::from_secs(30), "the certificate prompt", move |cx| prompt(cx).is_some()).await?;
+        let (at, presented) = cx.update(move |_, cx| prompt(cx))?.context("the prompt went")?;
+        ensure!(at == endpoint && presented == new, "the prompt names {at} / {presented}, the community is {endpoint} / {new}");
+        let want = changed.clone();
+        wait_for(&cx, Duration::from_secs(5), "the tile's words", move |_| title().as_deref() == Some(want.as_str())).await?;
+        if round == 0 {
+            cx.log(format_args!("signed in again: the auto-rejoin met the new certificate: the prompt opened by itself; the tile reads {changed:?}"));
+        }
+        cx.settle().await?;
+        draw(&cx)?;
+        click_probe(&cx, answer).await?;
+        wait_for(&cx, Duration::from_secs(10), "the prompt to close", move |cx| prompt(cx).is_none()).await?;
+        if answer == "cert-cancel" {
+            cx.sleep(Duration::from_secs(2)).await;
+            let (connected, still) = cx.update(move |_, cx| (model(cx).connections.read(cx).is_connected(server), trouble(cx).and_then(|t| t.cert)))?;
+            ensure!(!connected && still.is_some(), "after Cancel: connected {connected}, the certificate trouble {still:?}");
+            let want = changed.clone();
+            wait_for(&cx, Duration::from_secs(5), "the tile's words", move |_| title().as_deref() == Some(want.as_str())).await?;
+            cx.log("Cancel: not connected, the tile still says the certificate changed; its click asks again");
+            draw(&cx)?;
+            click_probe(&cx, &format!("server-tile-retry:{id}")).await?;
+        }
+    }
+    wait_for(&cx, Duration::from_secs(30), "Trust to get in", move |cx| model(cx).connections.read(cx).is_connected(server)).await?;
+    let pins = std::fs::read_to_string(profile.join("cert_pins.json")).unwrap_or_default();
+    ensure!(pins.contains(&format!("\"{endpoint}\": \"{new}\"")), "cert_pins.json doesn't pin the new certificate: {pins}");
+    cx.log(format_args!("Trust new certificate: connected; {endpoint} pinned to the new certificate"));
+    log_out(&cx).await
+}
+
+// ── accounts-resume-communities (audit 2, A-20; 1.3, 1.7, 4.3) ─────────────────────────────────
+
+async fn resume_communities(cx: TestCx) -> Result<()> {
+    let stack = skip_unless_ready!(cx);
+    let (a, password) = throwaway("rc");
+    let renamed = format!("rd{}", &a[2..]);
+    let secret = std::fs::read_to_string(dev_dir().join("run/keys/community_secret"))?.trim().to_string();
+    register(&cx, &stack.central, &a, &password).await?;
+    let mut live = match registered_community(&cx, &a, "test: stays up through a resume (accounts-resume-communities)", &secret).await? {
+        Ok(c) => c,
+        Err(why) => {
+            cx.log(format_args!("SKIP: {why}"));
+            return Ok(());
+        }
+    };
+    let mut down = match registered_community(&cx, &a, "test: down through a resume (accounts-resume-communities)", &secret).await? {
+        Ok(c) => c,
+        Err(why) => {
+            cx.log(format_args!("SKIP: {why}"));
+            return Ok(());
+        }
+    };
+    cx.log(format_args!(
+        "throwaway account {a} (renamed to {renamed} later), owner of the test's communities {} on {} and {} on {}",
+        live.name, live.ip, down.name, down.ip
+    ));
+    let result = async {
+        let (live_addr, down_addr) = (format!("{}:8082", live.ip), format!("{}:8082", down.ip));
+        let joiner = Headless::start(
+            "joiner",
+            &stack.central,
+            &["login-as", &a, &password, "wait", "logged-in", "connect", &live_addr, "wait", "connected", &live.name, "connect", &down_addr,
+              "wait", "connected", &down.name, "logout", "wait", "logged-out"],
+        )?;
+        joiner.done(&cx).await?;
+        let proxy = Proxy::start(&stack.central)?;
+        let profile = Profile::new("accounts-resume-communities")?;
+        let env = [
+            ("DECIBELL_TEST_ACCOUNT", a.clone()),
+            ("DECIBELL_TEST_PASSWORD", password.clone()),
+            ("DECIBELL_TEST_RENAMED", renamed.clone()),
+            ("DECIBELL_TEST_COMMUNITY", live.name.clone()),
+            ("DECIBELL_TEST_COMMUNITY_DOWN", down.name.clone()),
+        ];
+        let mut app = App1::spawn("accounts-resume-communities", &proxy.addr, &stack, &profile.0, &env)?;
+        app.wait_mark(&cx, "connected", Duration::from_secs(60)).await?;
+        down.stop();
+        cx.log(format_args!("{} stopped", down.name));
+        app.wait_mark(&cx, "down-seen", Duration::from_secs(60)).await?;
+        proxy.cut();
+        cx.log("central cut off from the app by the proxy");
+        app.wait_mark(&cx, "cut-seen", Duration::from_secs(60)).await?;
+        let renamer = Headless::start(
+            "renamer",
+            &stack.central,
+            &["login-as", &a, &password, "wait", "logged-in", "rename", &renamed, &password, "logout", "wait", "logged-out"],
+        )?;
+        renamer.done(&cx).await?;
+        cx.log(format_args!("another device renamed the account to {renamed} while the app was cut off"));
+        proxy.restore();
+        app.wait_mark(&cx, "resumed", Duration::from_secs(120)).await?;
+        down.start(&secret)?;
+        cx.log(format_args!("{} listening again", down.name));
+        std::fs::write(profile.0.join("down-back"), b"")?;
+        app.finish(&cx).await
+    }
+    .await;
+    live.stop();
+    down.stop();
+    result
+}
+
+async fn check_resume_communities(cx: TestCx) -> Result<()> {
+    local_only()?;
+    let (a, password, renamed) = (env("DECIBELL_TEST_ACCOUNT")?, env("DECIBELL_TEST_PASSWORD")?, env("DECIBELL_TEST_RENAMED")?);
+    let (live_name, down_name) = (env("DECIBELL_TEST_COMMUNITY")?, env("DECIBELL_TEST_COMMUNITY_DOWN")?);
+    let profile = PathBuf::from(env("DECIBELL_USER_DATA_DIR")?);
+    sign_in(&cx, &a, &password).await?;
+    let me = cx.update(|_, cx| model(cx).auth.read(cx).uid)?;
+    let id_of = |name: String| move |cx: &App| model(cx).servers.read(cx).servers().iter().find(|s| *s.name == *name).map(|s| s.id);
+    let (live_id, down_id) = (id_of(live_name.clone()), id_of(down_name.clone()));
+    wait_for(&cx, Duration::from_secs(30), "both communities connected", move |cx| {
+        let c = model(cx).connections.read(cx);
+        live_id(cx).is_some_and(|s| c.is_connected(s)) && down_id(cx).is_some_and(|s| c.is_connected(s))
+    })
+    .await?;
+    let (live, down) = cx.update({
+        let (l, d) = (id_of(live_name.clone()), id_of(down_name.clone()));
+        move |_, cx| (l(cx), d(cx))
+    })?;
+    let (live, down) = (live.context("gone")?, down.context("gone")?);
+    // Our own row in a community's roster: the name that community holds for us.
+    let our_name = move |server, cx: &App| {
+        model(cx).community(server, cx).and_then(|c| c.roster.read(cx).members().get(&me).map(|m| m.username.to_string()))
+    };
+    let a1 = a.clone();
+    wait_for(&cx, Duration::from_secs(20), "our rows in both rosters", move |cx| {
+        our_name(live, cx).as_deref() == Some(a1.as_str()) && our_name(down, cx).as_deref() == Some(a1.as_str())
+    })
+    .await?;
+    let live_epoch = cx.update(move |_, cx| model(cx).chat.channels.read(cx).resync_epoch(live))?;
+    cx.log(format_args!("signed in as {a}: {live_name} and {down_name} connected, both name us {a}"));
+    mark("connected");
+    let id = down.get();
+    wait_for(&cx, Duration::from_secs(30), "the stopped community's tile to say so", move |cx| {
+        let c = model(cx).connections.read(cx);
+        !c.is_connected(down) && c.is_pending(down) && c.trouble(down).is_some()
+    })
+    .await?;
+    let can_t = format!("Can't reach {down_name}. Retrying… Click to try now.");
+    let want = can_t.clone();
+    wait_for(&cx, Duration::from_secs(5), "its tile's words", move |_| probes::text_of(&format!("server-tile-title:{id}")).as_deref() == Some(want.as_str())).await?;
+    cx.log(format_args!("{down_name} dropped: its tile stays and reads {can_t:?}"));
+    mark("down-seen");
+    let dm_epoch = cx.update(|_, cx| model(cx).dm.list.read(cx).resync_epoch())?;
+    wait_for(&cx, Duration::from_secs(60), "the \"Reconnecting\" banner", |cx| {
+        model(cx).connections.read(cx).central == decibell_model::stores::connections::CentralStatus::Reconnecting
+    })
+    .await?;
+    mark("cut-seen");
+    wait_for(&cx, Duration::from_secs(120), "the resume's sign-in", move |cx| model(cx).dm.list.read(cx).resync_epoch() > dm_epoch).await?;
+    let r = renamed.clone();
+    wait_for(&cx, Duration::from_secs(10), "our new name from the resume", move |cx| model(cx).auth.read(cx).username.as_deref() == Some(r.as_str())).await?;
+    // The live community: the fresh token (with the new name) went to its session in place.
+    let r = renamed.clone();
+    let t = wait_for(&cx, Duration::from_secs(20), "the live community to name us anew", move |cx| our_name(live, cx).as_deref() == Some(r.as_str())).await?;
+    let (epoch_now, still) = cx.update(move |_, cx| (model(cx).chat.channels.read(cx).resync_epoch(live), model(cx).connections.read(cx).is_connected(live)))?;
+    ensure!(epoch_now == live_epoch && still, "{live_name} was signed in again by the resume (sign-ins {live_epoch} → {epoch_now}, connected {still})");
+    cx.log(format_args!(
+        "resumed as {renamed}: {live_name} names us {renamed} {} ms later on the same session (its sign-ins {live_epoch} → {epoch_now})",
+        t.as_millis()
+    ));
+    ensure!(
+        !cx.update(move |_, cx| model(cx).connections.read(cx).is_connected(down))?,
+        "{down_name} connected while it was down"
+    );
+    mark("resumed");
+    let back = profile.join("down-back");
+    let started = Instant::now();
+    while !back.exists() {
+        ensure!(started.elapsed() < Duration::from_secs(60), "the test never started {down_name} again");
+        cx.sleep(Duration::from_millis(100)).await;
+    }
+    draw(&cx)?;
+    click_probe(&cx, &format!("server-tile-retry:{id}")).await?;
+    wait_for(&cx, Duration::from_secs(20), "the stopped community to get back in", move |cx| model(cx).connections.read(cx).is_connected(down)).await?;
+    let r = renamed.clone();
+    wait_for(&cx, Duration::from_secs(20), "it to name us anew", move |cx| our_name(down, cx).as_deref() == Some(r.as_str())).await?;
+    cx.log(format_args!("{down_name} back: its reconnect signed in with the fresh token: it names us {renamed}"));
+    log_out(&cx).await
 }

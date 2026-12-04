@@ -158,8 +158,14 @@ impl BrowseView {
         }));
     }
 
-    /// `handleConnect`: a card's click.
+    /// `handleConnect`: a card's click. A membership the core can't get into (shown here
+    /// while its connect keeps failing, A-13) is tried again now instead: its connect loop
+    /// is already running, and a changed certificate opens the re-trust prompt.
     fn connect(&mut self, server: &Server, cx: &mut Context<Self>) {
+        if self.model.connections.read(cx).is_pending(server.id) {
+            actions::servers::retry_connect(server.id, cx);
+            return;
+        }
         self.connecting = Some(server.id);
         self.error = None;
         cx.notify();
@@ -300,7 +306,8 @@ impl BrowseView {
     }
 
     /// The servers shown: the directory minus the ones we are in or joining, filtered by the
-    /// search (`filtered`).
+    /// search (`filtered`). A membership whose connect keeps failing stays offered (A-13: it was
+    /// hidden for good as "joining").
     fn filtered(&self, cx: &App) -> Vec<Server> {
         let query = self.search.read(cx).value().to_lowercase();
         let servers = self.model.servers.read(cx);
@@ -309,8 +316,7 @@ impl BrowseView {
             .discoverable()
             .iter()
             .filter(|s| {
-                !connections.is_connected(s.id)
-                    && !connections.is_pending(s.id)
+                connections.offered_in_browse(s.id)
                     && (s.name.to_lowercase().contains(&query) || s.description.to_lowercase().contains(&query))
             })
             .cloned()

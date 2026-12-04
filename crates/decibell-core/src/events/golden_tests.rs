@@ -226,6 +226,8 @@ fn call_signal(full: bool) -> CallSignalPayload {
 fn emit_samples() {
     emit_connection_lost("community", Some("7".into()));
     emit_connection_restored("central", None);
+    emit_connect_failed("community", Some("7".into()), "TCP connect to 203.0.113.7:50052 failed: refused".into(), Some(std::time::Duration::from_secs(2)));
+    emit_connect_failed("central", None, "CERT_MISMATCH:203.0.113.1:8080:ab12".into(), None);
     emit_login_succeeded("alice".into(), 1001, true, false);
     emit_user_renamed(UserRenamedPayload { uid: 1002, username: "bobby".into(), is_self: false });
     emit_avatar_changed(1002, "bobby".into(), "c0ffee".into());
@@ -903,6 +905,9 @@ const NOT_LISTENED: &[&str] = &[
     "voice_muted_speaking",
     // Native-client Studio Mode as the engine runs it (the user panel's STUDIO badge).
     "voice_studio_mode",
+    // Native client: a community's tile and central's banner say why a connect
+    // the core made on its own failed (audit 2, A-13 / A-5).
+    "connect_failed",
 ];
 
 /// The renderer's listeners (the committed list) against the core's event

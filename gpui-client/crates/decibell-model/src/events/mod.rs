@@ -62,6 +62,9 @@ pub fn route(model: &Model, event: CoreEvent, cx: &mut App) {
             connection::restored(model, &p, cx);
             servers::connection_restored(model, &p, cx);
         }
+        E::ConnectFailed(p) => {
+            servers::connect_failed(model, &p, cx);
+        }
         E::LoginSucceeded(p) => auth::login_succeeded(model, &p, cx),
         E::UserRenamed(p) => auth::user_renamed(model, &p, cx),
         E::AvatarChanged(p) => todo::m3::avatar_changed(model, &p, cx),

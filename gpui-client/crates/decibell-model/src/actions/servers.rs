@@ -227,6 +227,42 @@ pub fn trust_certificate(cert: CertMismatch, retry: Option<Retry>, cx: &mut App,
     });
 }
 
+/// A community the core can't get into (A-13: its tile, or Browse's card, clicked; a
+/// certificate trusted): a changed certificate opens the re-trust prompt again, whose
+/// confirm comes back here; anything else tries again now (the core's connect loop skips
+/// the rest of its back-off, or starts again when it had stopped).
+pub fn retry_connect(server: ServerId, cx: &mut App) {
+    let Some(model) = cx.try_global::<Model>().cloned() else { return };
+    let cert = model.connections.read(cx).trouble(server).and_then(|t| t.cert.clone());
+    if let Some(cert) = cert {
+        // Trusted: the pin is forgotten; the loop starts again.
+        let retry: Retry = std::rc::Rc::new(move |cx: &mut App| retry_connect_now(server, cx));
+        model.overlays.update(cx, |o, cx| {
+            o.set_cert_mismatch(Some(crate::stores::overlays::CertMismatchNotice { cert, retry: Some(retry) }), cx)
+        });
+        return;
+    }
+    retry_connect_now(server, cx);
+}
+
+/// Ask the core to try `server` again now, whatever stopped it (the re-trust prompt's Trust
+/// lands here: a changed certificate's trouble must not open the prompt again); the tile shows
+/// "Connecting…" until the next answer or failure.
+pub fn retry_connect_now(server: ServerId, cx: &mut App) {
+    let Some(model) = cx.try_global::<Model>().cloned() else { return };
+    model.connections.update(cx, |c, cx| c.clear_trouble(server, cx));
+    let Some((host, port)) = model.servers.read(cx).get(server).map(|s| (s.host.to_string(), s.port)) else {
+        log::warn!("[connections] retry: {} is not a known community", server.wire());
+        return;
+    };
+    let args = api::servers::RetryCommunityArgs { server_id: server.wire(), host, port };
+    call(cx, api::servers::retry_community(args), move |result: Result<(), UiError>, _| {
+        if let Err(e) = result {
+            log::error!("retry_community: {e}");
+        }
+    });
+}
+
 /// The roster's requests (`Communities` hands this to every `Roster`).
 pub(crate) fn send_member_request(server: ServerId, request: MemberRequest, cx: &mut App) {
     let server_id = server.wire();

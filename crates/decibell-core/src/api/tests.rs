@@ -211,3 +211,87 @@ async fn calls_without_a_connection_say_so() {
     let e = super::call::call_watch_stream(super::call::CallWatchStreamArgs { watch: true }).await.unwrap_err();
     assert_eq!((e.message(), e.kind()), ("Not in a call", ErrorKind::Other));
 }
+
+/// Audit 2, A-20 / A-13: the core's own connect to a community (the sign-in's
+/// auto-rejoin, the silent resume's included) leaves alone a client it finds
+/// for that community, by id or by address, whatever its state (a live
+/// session keeps its voice and streams); one with no client gets a connect
+/// loop at once, which reports each failure with its next try, keeps the
+/// community's place, and tries again at once when asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_auto_rejoin_keeps_what_it_finds_and_retries_what_it_cannot_reach() {
+    use crate::events::{testing, CoreEvent};
+    use crate::net::community::CommunityClient;
+    use servers::Rejoin;
+
+    crate::state::init();
+    testing::install_recording_sink();
+    let state = crate::state::shared();
+    let (kept_port, down_port) = (closed_port(), closed_port());
+    let (kept, down) = (format!("a20-kept-{kept_port}"), format!("a13-down-{down_port}"));
+    let failures = |id: &str| -> Vec<Option<f64>> {
+        testing::take_events(|e| matches!(e, CoreEvent::ConnectFailed(p) if p.server_id.as_deref() == Some(id)))
+            .into_iter()
+            .filter_map(|e| match e {
+                CoreEvent::ConnectFailed(p) => Some(p.retry_in_ms),
+                _ => None,
+            })
+            .collect()
+    };
+
+    {
+        let mut s = state.lock().await;
+        s.communities.insert(kept.clone(), CommunityClient::pending(kept.clone(), "127.0.0.1".into(), kept_port, "t".into()));
+        let before = s.communities.len();
+        // By id and by address (an invite join's "host:port" id): kept, not reconnected.
+        let by_id = servers::rejoin_locked(&mut s, &state, kept.clone(), "127.0.0.1".into(), kept_port, "t2".into());
+        let by_address = servers::rejoin_locked(&mut s, &state, "7".into(), "127.0.0.1".into(), kept_port, "t2".into());
+        assert_eq!((by_id, by_address), (Rejoin::Kept("waiting for a retry"), Rejoin::Kept("waiting for a retry")));
+        assert_eq!(s.communities.len(), before);
+        let client = s.communities.get(&kept).expect("still there");
+        assert!(!client.is_connecting() && !client.is_live(), "no loop was started for it");
+        // Nothing there: connecting from now on.
+        assert_eq!(servers::rejoin_locked(&mut s, &state, down.clone(), "127.0.0.1".into(), down_port, "t".into()), Rejoin::Connecting);
+        assert!(s.communities.contains_key(&down));
+    }
+    // The first try goes at once and fails (nothing listens): reported with the next try's delay.
+    let started = Instant::now();
+    let mut seen = Vec::new();
+    while seen.is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(5), "no connect_failed for the unreachable community");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        seen = failures(&down);
+    }
+    let first = seen[0].expect("a next try");
+    assert!((500.0..1500.0).contains(&first), "the first back-off step, not {first} ms");
+    {
+        let s = state.lock().await;
+        let client = s.communities.get(&down).expect("the community keeps its place");
+        assert!(client.is_connecting() && !client.is_live());
+    }
+    // The second failure waits the first step; the third would wait 1–3 s: asked now, it goes now.
+    let started = Instant::now();
+    let mut seen = Vec::new();
+    while seen.is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(5), "no second try");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        seen = failures(&down);
+    }
+    let second = seen[0].expect("a next try");
+    assert!(second >= 1000.0, "the second back-off step is 1–3 s, not {second} ms");
+    state.lock().await.communities.get(&down).expect("there").retry_now();
+    let asked = Instant::now();
+    let mut seen = Vec::new();
+    while seen.is_empty() {
+        assert!(asked.elapsed() < Duration::from_millis(800), "retry_now didn't cut the {second} ms back-off short");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        seen = failures(&down);
+    }
+
+    let mut s = state.lock().await;
+    for id in [&kept, &down] {
+        if let Some(mut c) = s.communities.remove(id) {
+            c.disconnect();
+        }
+    }
+}

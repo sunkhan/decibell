@@ -672,6 +672,8 @@ fn lists_pictures_invites_and_bans(cx: &mut TestAppContext) {
         // The directory never touches the user's tiles; another device's join adds one.
         assert_eq!(servers.discoverable().len(), 2);
         assert_eq!(servers.servers().iter().map(|s| &*s.name).collect::<Vec<_>>(), ["Daily Gaming", "Rustaceans"]);
+        // Its tile shows while the core connects (A-13: a membership always has a tile).
+        assert!(model.connections.read(cx).is_pending(ServerId::from_central(2)));
         assert!(servers.picture(gaming()).is_some());
         assert!(servers.picture(ServerId::from_central(2)).is_none(), "a fetch for another version is dropped");
         assert!(servers.picture(ServerId::from_central(3)).is_none());
@@ -852,8 +854,9 @@ fn sign_in_page_states(cx: &mut TestAppContext) {
 fn every_event_name_is_routed(_cx: &mut TestAppContext) {
     // The router's match has no wildcard, so the compiler already holds it to the
     // enum; this pins the count the docs quote.
-    // 89 since `voice_studio_mode` (audit 2, C-23: the STUDIO badge follows the engine).
-    assert_eq!(CoreEvent::NAMES.len(), 89);
+    // 90: `voice_studio_mode` (audit 2, C-23: the STUDIO badge follows the engine) and
+    // `connect_failed` (audit 2, A-13 / A-5: why a connect the core made on its own failed).
+    assert_eq!(CoreEvent::NAMES.len(), 90);
 }
 
 fn auth_refused_rejoin(server_id: &str) -> CoreEvent {
@@ -861,6 +864,15 @@ fn auth_refused_rejoin(server_id: &str) -> CoreEvent {
     p.error_code = "not_member".into();
     p.rejoin = true;
     CoreEvent::CommunityAuthResponded(p)
+}
+
+fn connect_failed(kind: &str, server_id: Option<&str>, message: &str, retry_in_ms: Option<f64>) -> CoreEvent {
+    CoreEvent::ConnectFailed(ConnectFailedPayload {
+        server_type: kind.into(),
+        server_id: server_id.map(Into::into),
+        message: message.into(),
+        retry_in_ms,
+    })
 }
 
 /// Audit 2, A-20: central's sign-in after a dropped link (the silent resume) lists a
@@ -909,5 +921,121 @@ fn a_refused_reconnect_reads_as_a_revoked_membership(cx: &mut TestAppContext) {
         assert!(model.overlays.read(cx).auth_error.is_none(), "not the inline error of a join");
         let connections = model.connections.read(cx);
         assert!(!connections.is_connected(gaming()) && !connections.is_pending(gaming()));
+    });
+}
+
+/// Audit 2, A-13: the core's connect to a listed community fails: its tile says why (the
+/// trouble), stays pending, and a changed certificate opens the re-trust prompt with a retry,
+/// as a typed join does. The answer that finally comes clears the trouble.
+#[gpui::test]
+fn a_community_unreachable_at_sign_in_says_why(cx: &mut TestAppContext) {
+    let model = signed_in_perf2(cx);
+    cx.read(|cx| assert!(!model.connections.read(cx).offered_in_browse(gaming()), "Browse hides it while it is joining"));
+    deliver(&model, cx, [connect_failed("community", Some("1"), "TCP connect to 127.0.0.11:8082 failed: Connection refused", Some(2000.))]);
+    cx.read(|cx| {
+        let connections = model.connections.read(cx);
+        assert!(connections.is_pending(gaming()));
+        let trouble = connections.trouble(gaming()).expect("the trouble");
+        assert!(trouble.message.contains("Connection refused") && trouble.cert.is_none());
+        let next = trouble.next_try.expect("the next try").saturating_duration_since(std::time::Instant::now());
+        assert!(next > std::time::Duration::from_millis(1500) && next <= std::time::Duration::from_secs(2));
+        assert!(connections.offered_in_browse(gaming()), "Browse offers it again while its connect fails");
+        assert!(model.overlays.read(cx).cert_mismatch.is_none());
+    });
+    deliver(&model, cx, [connect_failed("community", Some("1"), "CERT_MISMATCH:127.0.0.11:8082:ab12", None)]);
+    cx.read(|cx| {
+        let trouble = model.connections.read(cx).trouble(gaming()).cloned().expect("the trouble");
+        assert_eq!(trouble.cert.as_ref().map(|c| (&*c.host, c.port, &*c.fingerprint)), Some(("127.0.0.11", 8082, "ab12")));
+        let notice = model.overlays.read(cx).cert_mismatch.clone().expect("the re-trust prompt");
+        assert_eq!(notice.cert, trouble.cert.unwrap());
+        assert!(notice.retry.is_some(), "Trust tries again");
+    });
+    // Trust (the prompt closes, then its retry runs): a retry, not the prompt again.
+    let retry = model.overlays.read_with(cx, |o, _| o.cert_mismatch.as_ref().and_then(|n| n.retry.clone())).expect("a retry");
+    model.overlays.update(cx, |o, cx| o.set_cert_mismatch(None, cx));
+    cx.update(|cx| retry(cx));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        assert!(model.overlays.read(cx).cert_mismatch.is_none(), "Trust opened the prompt again");
+        assert!(model.connections.read(cx).trouble(gaming()).is_none(), "the tile says Connecting… again");
+        assert!(model.connections.read(cx).is_pending(gaming()));
+    });
+    // The certificate again: the prompt by itself again.
+    deliver(&model, cx, [connect_failed("community", Some("1"), "CERT_MISMATCH:127.0.0.11:8082:ab12", None)]);
+    cx.read(|cx| assert!(model.overlays.read(cx).cert_mismatch.is_some()));
+    // A prompt the user's own join opened for that address stays as it is (its retry is the join).
+    let joins = Rc::new(RefCell::new(0));
+    let theirs: crate::stores::overlays::Retry = {
+        let joins = joins.clone();
+        Rc::new(move |_: &mut gpui::App| *joins.borrow_mut() += 1)
+    };
+    let cert = crate::error::CertMismatch { host: "127.0.0.11".into(), port: 8082, fingerprint: "ab12".into() };
+    model.overlays.update(cx, |o, cx| {
+        o.set_cert_mismatch(Some(crate::stores::overlays::CertMismatchNotice { cert, retry: Some(theirs) }), cx)
+    });
+    deliver(&model, cx, [connect_failed("community", Some("1"), "CERT_MISMATCH:127.0.0.11:8082:ab12", None)]);
+    let kept = model.overlays.read_with(cx, |o, _| o.cert_mismatch.as_ref().and_then(|n| n.retry.clone())).expect("the prompt");
+    cx.update(|cx| kept(cx));
+    assert_eq!(*joins.borrow(), 1, "the open prompt was replaced by the background connect's");
+    // Cancelled; then the tile's click opens the prompt again.
+    model.overlays.update(cx, |o, cx| o.set_cert_mismatch(None, cx));
+    cx.update(|cx| crate::actions::servers::retry_connect(gaming(), cx));
+    cx.read(|cx| assert!(model.overlays.read(cx).cert_mismatch.is_some()));
+    deliver(&model, cx, [auth_ok("1", "1", "Daily Gaming", 1, daily_gaming_channels())]);
+    cx.read(|cx| {
+        let connections = model.connections.read(cx);
+        assert!(connections.is_connected(gaming()) && !connections.is_pending(gaming()) && connections.trouble(gaming()).is_none());
+        assert!(!connections.offered_in_browse(gaming()));
+    });
+}
+
+/// A connected community whose own link drops keeps its tile (A-13): pending, saying it
+/// can't reach the community, Browse offering it, a click retrying; the reconnect's answer
+/// makes it a plain tile again. A kick (out of `connected` first) leaves no tile.
+#[gpui::test]
+fn a_community_whose_link_drops_keeps_its_tile(cx: &mut TestAppContext) {
+    let model = signed_in_perf2(cx);
+    deliver(&model, cx, [auth_ok("1", "1", "Daily Gaming", 1, daily_gaming_channels())]);
+    deliver(&model, cx, [CoreEvent::ConnectionLost(connection("community", Some("1")))]);
+    cx.read(|cx| {
+        let c = model.connections.read(cx);
+        assert!(!c.is_connected(gaming()) && c.is_pending(gaming()));
+        assert!(c.trouble(gaming()).is_some_and(|t| t.cert.is_none()));
+        assert!(c.offered_in_browse(gaming()));
+    });
+    // The core's reconnect fails once more: still the same tile; then it gets in.
+    deliver(&model, cx, [connect_failed("community", Some("1"), "TCP connect to 127.0.0.11:8082 failed: refused", Some(4000.))]);
+    cx.read(|cx| assert!(model.connections.read(cx).is_pending(gaming())));
+    // A sign-in reply listing other memberships doesn't drop it.
+    deliver(&model, cx, [CoreEvent::MembershipsReceived(MembershipsReceivedPayload { memberships: vec![server_info(3, "Design Lab", "")] })]);
+    cx.read(|cx| assert!(model.connections.read(cx).is_pending(gaming())));
+    deliver(
+        &model,
+        cx,
+        [CoreEvent::ConnectionRestored(connection("community", Some("1"))), auth_ok("1", "1", "Daily Gaming", 1, daily_gaming_channels())],
+    );
+    cx.read(|cx| {
+        let c = model.connections.read(cx);
+        assert!(c.is_connected(gaming()) && !c.is_pending(gaming()) && c.trouble(gaming()).is_none());
+    });
+    // Kicked: the revocation first, then the connection ends: no tile left.
+    deliver(
+        &model,
+        cx,
+        [
+            CoreEvent::MembershipRevoked(MembershipRevokedPayload {
+                server_id: "1".into(),
+                action: "kick".into(),
+                reason: String::new(),
+                actor: "alice".into(),
+                actor_uid: 1,
+                expires_at: 0,
+            }),
+            CoreEvent::ConnectionLost(connection("community", Some("1"))),
+        ],
+    );
+    cx.read(|cx| {
+        let c = model.connections.read(cx);
+        assert!(!c.is_connected(gaming()) && !c.is_pending(gaming()));
     });
 }

@@ -85,6 +85,7 @@ pub fn directory(model: &Model, event: &CoreEvent, cx: &mut App) {
         // (No wildcard: a new event must be placed here or above.)
         E::ConnectionLost(_)
         | E::ConnectionRestored(_)
+        | E::ConnectFailed(_)
         | E::AvatarChanged(_)
         | E::LoginFailed(_)
         | E::RegisterResponded(_)
