@@ -63,6 +63,11 @@ pub fn selftests() -> Vec<SelfTest> {
             about: "no Secret Service on the session bus: sign in works, and the saved sign-in opens on the next start",
             run: |cx| Box::pin(no_keyring(cx)),
         },
+        SelfTest {
+            name: "theme-fresh-profile",
+            about: "the app started on an empty profile (no sign-in, no saved settings) draws Pure Black, the default theme",
+            run: |cx| Box::pin(fresh_profile_theme(cx)),
+        },
     ]
     .into_iter()
     .chain(crate::account_tests::selftests())
@@ -260,6 +265,37 @@ async fn no_keyring(cx: TestCx) -> Result<()> {
     Ok(())
 }
 
+/// D-17 (a): a first start reads Pure Black. The child starts on an empty profile and signs in to
+/// nothing (the sign-in page, no network).
+async fn fresh_profile_theme(cx: TestCx) -> Result<()> {
+    let Some(stack) = stack()? else {
+        cx.log("SKIP: the local stack is down (tools/dev/local-stack.sh up)");
+        return Ok(());
+    };
+    let profile = Profile::new("theme-fresh-profile")?;
+    ensure!(std::fs::read_dir(&profile.0)?.next().is_none(), "the profile is not empty");
+    run_child(&cx, "theme-fresh-profile", false, &stack, &profile.0, &[]).await?;
+    Ok(())
+}
+
+async fn check_fresh_profile_theme(cx: TestCx) -> Result<()> {
+    use decibell_ui::ActiveTheme as _;
+    cx.settle().await?;
+    // The core reads the (absent) configuration shortly after the first frame: what it applies
+    // is the default too.
+    cx.sleep(Duration::from_millis(1500)).await;
+    cx.settle().await?;
+    let (stored, setting, drawn, bg) = cx.update(|_, cx| {
+        let settings = model(cx).settings.read(cx);
+        (settings.get().theme.clone(), settings.theme(), cx.theme().id, cx.theme().color_bg_primary)
+    })?;
+    cx.log(format_args!("stored theme {stored:?}, the setting reads {setting}, the window draws {drawn} (bg {bg:?})"));
+    ensure!(stored.is_empty(), "an empty profile stored a theme: {stored:?}");
+    ensure!(setting == decibell_theme::ThemeId::PureBlack, "the default setting reads {setting}, not Pure Black");
+    ensure!(drawn == decibell_theme::ThemeId::PureBlack, "the window draws {drawn}, not Pure Black");
+    Ok(())
+}
+
 // ── The checks, inside the signed-in app ────────────────────────────────────────────────────
 
 pub fn checks() -> Vec<SelfTest> {
@@ -270,6 +306,7 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "shell-idle", about: "(in the app) idle frames, unfocused and focused", run: |cx| Box::pin(check_idle(cx)) },
         SelfTest { name: "shell-signout", about: "(in the app) Log out", run: |cx| Box::pin(check_signout(cx)) },
         SelfTest { name: "shell-no-keyring", about: "(in the app) sign-in and saved sign-in without a keychain", run: |cx| Box::pin(check_no_keyring(cx)) },
+        SelfTest { name: "theme-fresh-profile", about: "(in the app) the theme on an empty profile", run: |cx| Box::pin(check_fresh_profile_theme(cx)) },
     ]
     .into_iter()
     .chain(crate::account_tests::checks())

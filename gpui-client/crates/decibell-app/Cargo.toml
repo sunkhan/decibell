@@ -20,6 +20,11 @@ name = "decibell-capture"
 path = "src/bin/capture.rs"
 required-features = ["capture"]
 
+# The Pure Black pair's chrome in pixels (GPUI's headless renderer: `test-support`).
+[[test]]
+name = "pure_black_chrome"
+required-features = ["capture"]
+
 [features]
 # Two flavours (gpui-client/PACKAGING.md, "Build flavours"):
 # - development, the default: every screen, self-test and fixture, the scroll benchmark and the
