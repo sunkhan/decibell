@@ -198,9 +198,9 @@ impl ServerBar {
         {
             return picture.image.clone();
         }
-        let image = decode_data_url(&data).map(Arc::new);
+        let image = decode_data_url(&data);
         if image.is_none() {
-            log::warn!("[server bar] community {server}'s picture isn't a data URL of an image");
+            log::warn!("[server bar] community {server}'s picture isn't a data URL of an image within the picture caps");
         }
         self.pictures.insert(server, Picture { version: version.clone(), image: image.clone() });
         image
@@ -214,8 +214,10 @@ impl ServerBar {
     }
 }
 
-/// `data:image/<type>;base64,<bytes>` → an image GPUI decodes when drawn.
-fn decode_data_url(url: &str) -> Option<Image> {
+/// `data:image/<type>;base64,<bytes>` → an image GPUI decodes when drawn, through the bound every
+/// picture from the network passes (`network_picture::image`: a header over the caps is refused
+/// before GPUI decodes anything; audit 2, B-16).
+fn decode_data_url(url: &str) -> Option<Arc<Image>> {
     let rest = url.strip_prefix("data:")?;
     let (meta, payload) = rest.split_once(',')?;
     let mime = meta.strip_suffix(";base64")?;
@@ -227,7 +229,7 @@ fn decode_data_url(url: &str) -> Option<Image> {
         _ => return None,
     };
     let bytes = base64::engine::general_purpose::STANDARD.decode(payload).ok()?;
-    Some(Image::from_bytes(format, bytes))
+    decibell_model::network_picture::image(format, bytes)
 }
 
 /// A square button of the bar (home, browse): `TILE_HEIGHT` square.
@@ -748,5 +750,40 @@ mod tests {
         assert_eq!(image.format, ImageFormat::Png);
         assert!(decode_data_url("https://example.test/a.png").is_none());
         assert!(decode_data_url("data:text/plain;base64,aGk=").is_none());
+    }
+
+    /// A community's picture is a network picture: a PNG whose header claims 30 000 × 30 000
+    /// (3.6 GB decoded) is refused before GPUI decodes it, as an avatar's would be.
+    #[test]
+    fn a_picture_over_the_caps_is_refused_before_it_is_decoded() {
+        use base64::Engine as _;
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let crc = crc32(&out[start..]);
+            out.extend_from_slice(&crc.to_be_bytes());
+        }
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc = !0u32;
+            for &b in bytes {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+                }
+            }
+            !crc
+        }
+        let mut bomb = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&30_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&30_000u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        chunk(&mut bomb, b"IHDR", &ihdr);
+        chunk(&mut bomb, b"IDAT", &[0x78, 0x01, 0x01, 0x04, 0x00, 0xFB, 0xFF, 0, 0, 0, 0, 0x00, 0x04, 0x00, 0x01]);
+        chunk(&mut bomb, b"IEND", &[]);
+        let url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&bomb));
+        assert!(decode_data_url(&url).is_none(), "the bomb became an image GPUI would decode");
     }
 }
