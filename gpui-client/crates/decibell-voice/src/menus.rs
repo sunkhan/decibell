@@ -23,7 +23,7 @@ use decibell_model::stores::permissions::{Hierarchy, has_bits, perm};
 use decibell_model::{ChannelId, Model, ServerId, Uid, actions};
 use decibell_ui::{ActiveTheme as _, DismissEvent, Icon, IconName, Label, LinkButton, Placed, Placement, Popover, Side, Slider};
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, Div, Entity, IntoElement, KeyDownEvent, PathBuilder, Pixels,
+    AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, Div, Entity, FocusHandle, IntoElement, KeyDownEvent, PathBuilder, Pixels,
     Render, SharedString, Stateful, Subscription, Task, Window, canvas, div, linear_color_stop, linear_gradient, point,
     prelude::*, px,
 };
@@ -310,6 +310,8 @@ pub struct PanelPopovers {
     /// The device menu is open: the model's device lists are watched (read again as it opens,
     /// then on every device change the core reports; nothing while it is closed).
     devices_watched: bool,
+    /// The open stream menu's keyboard focus.
+    stream_menu_focus: Option<StreamMenuFocus>,
     _watch: Watch,
     _subscriptions: Vec<gpui::Subscription>,
 }
@@ -352,7 +354,8 @@ impl PanelPopovers {
             }),
             cx.on_release(|this: &mut Self, cx| this.watch_devices(false, cx)),
         ];
-        let mut this = Self { ui, spatial, apps_timer: None, devices_watched: false, _watch: watch, _subscriptions: subscriptions };
+        let mut this =
+            Self { ui, spatial, apps_timer: None, devices_watched: false, stream_menu_focus: None, _watch: watch, _subscriptions: subscriptions };
         let open = matches!(this.ui.read(cx).popover, Some(PanelPopover::Devices { .. }));
         this.watch_devices(open, cx);
         this
@@ -417,8 +420,17 @@ impl Render for PanelPopovers {
                     .child(self.spatial.clone())
                     .into_any_element(),
             ),
-            Some(PanelPopover::StreamMenu { owner, anchor, seq }) => stream_menu(owner, anchor, seq, cx),
+            Some(PanelPopover::StreamMenu { owner, anchor, seq }) => {
+                if self.stream_menu_focus.as_ref().is_none_or(|f| f.seq != seq) {
+                    self.stream_menu_focus = Some(StreamMenuFocus::new(seq, cx));
+                }
+                let focus = self.stream_menu_focus.as_mut().expect("made above");
+                stream_menu(owner, anchor, focus, window, cx)
+            }
         };
+        if !matches!(popover, Some(PanelPopover::StreamMenu { .. })) && self.stream_menu_focus.take().is_some() {
+            MENU_FOCUS.with(|m| m.borrow_mut().clear());
+        }
         // The window is the floating cards' containing box: an absolute `Placed` inside a box of
         // no height had none to lay out in, so the device list (a scroll box, which may shrink to
         // nothing) collapsed while the card was placed, and the card was placed as if it were its
@@ -772,9 +784,61 @@ fn stream_audio_popover(anchor: Bounds<Pixels>, window: &mut Window, cx: &mut Co
     floating("stream-audio", at, if above { Side::Above } else { Side::Below }, content, cx)
 }
 
+/// The stream menu's keyboard focus, as the kit's menus have it (`decibell_ui::ContextMenu`): a
+/// handle per control, none a tab stop (↑ / ↓ move between them), made when a menu opens (`seq`);
+/// the first control takes focus as it opens.
+struct StreamMenuFocus {
+    seq: u64,
+    mute: FocusHandle,
+    volume: FocusHandle,
+    reset: FocusHandle,
+    duck: FocusHandle,
+    amount: FocusHandle,
+    stop: FocusHandle,
+    focused_first: bool,
+}
+
+impl StreamMenuFocus {
+    fn new(seq: u64, cx: &mut App) -> Self {
+        let handle = || cx.focus_handle().tab_stop(false);
+        Self {
+            seq,
+            mute: handle(),
+            volume: handle(),
+            reset: handle(),
+            duck: handle(),
+            amount: handle(),
+            stop: handle(),
+            focused_first: false,
+        }
+    }
+}
+
+thread_local! {
+    /// With test probes on: the open stream menu's controls by name, for the self-tests to tell
+    /// which one has the keyboard focus ([`focused_stream_menu_row`]).
+    static MENU_FOCUS: std::cell::RefCell<Vec<(&'static str, FocusHandle)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Which control of the open stream menu has the keyboard focus (with test probes on; none
+/// otherwise): "mute", "volume", "reset", "duck", "amount", "stop".
+pub fn focused_stream_menu_row(window: &Window) -> Option<&'static str> {
+    MENU_FOCUS.with(|m| m.borrow().iter().find(|(_, handle)| handle.is_focused(window)).map(|(name, _)| *name))
+}
+
 /// Right-click context menu on a watched stream tile: stream mute + volume slider (when the stream
-/// has audio and isn't our own preview) and Stop watching.
-fn stream_menu(owner: Uid, anchor: gpui::Point<Pixels>, seq: u64, cx: &mut Context<PanelPopovers>) -> Option<AnyElement> {
+/// has audio and isn't our own preview) and Stop watching. The keyboard opens it too (the
+/// context-menu key or Shift+F10 on a focused stream: `decibell_ui::opens_context_menu`) and works
+/// it as the kit's menus: the first control takes focus, ↑ / ↓ (a slider's too) and Home / End move
+/// between the controls, Enter / Space press a row, ← / → move a slider, Escape closes it.
+fn stream_menu(
+    owner: Uid,
+    anchor: gpui::Point<Pixels>,
+    focus: &mut StreamMenuFocus,
+    window: &mut Window,
+    cx: &mut Context<PanelPopovers>,
+) -> Option<AnyElement> {
+    let seq = focus.seq;
     let model = Model::global(cx).clone();
     let me = model.auth.read(cx).uid;
     let (connected, in_call) = {
@@ -788,6 +852,32 @@ fn stream_menu(owner: Uid, anchor: gpui::Point<Pixels>, seq: u64, cx: &mut Conte
     let show_audio = owner != me && info.has_audio;
     let volume = VoiceUi::global(cx).read(cx).stream_gain.volume;
     let muted = volume == 0;
+    let (ducking_enabled, ducking_amount) = {
+        let s = model.settings.read(cx).get();
+        (s.stream_ducking_enabled, s.stream_ducking_amount.min(100))
+    };
+    // The controls in order, for the arrow keys; the first takes focus as the menu opens (after a
+    // right click too, as the kit's menus: drawn focused only while the keyboard is in use).
+    let mut order: Vec<(&'static str, FocusHandle)> = Vec::new();
+    if show_audio {
+        order.push(("mute", focus.mute.clone()));
+        order.push(("volume", focus.volume.clone()));
+        order.push(("reset", focus.reset.clone()));
+        order.push(("duck", focus.duck.clone()));
+        if ducking_enabled {
+            order.push(("amount", focus.amount.clone()));
+        }
+    }
+    order.push(("stop", focus.stop.clone()));
+    if !focus.focused_first {
+        focus.focused_first = true;
+        let first = order[0].1.clone();
+        window.defer(cx, move |window, cx| first.focus(window, cx));
+    }
+    if decibell_shell::probes::enabled() {
+        MENU_FOCUS.with(|m| *m.borrow_mut() = order.clone());
+    }
+    let handles: std::rc::Rc<[FocusHandle]> = order.iter().map(|(_, h)| h.clone()).collect();
     let theme = cx.theme();
     let (accent, divider, error, hover_bg, primary, secondary, muted_fg, radius) = (
         theme.color_accent,
@@ -799,12 +889,31 @@ fn stream_menu(owner: Uid, anchor: gpui::Point<Pixels>, seq: u64, cx: &mut Conte
         theme.color_text_muted,
         theme.radius_md,
     );
+    let focus_ring = theme.shadow_ring.clone();
 
-    let mut content = div().id("stream-menu-body").w(px(220.));
+    let nav = handles.clone();
+    let ends = handles.clone();
+    let mut content = div()
+        .id("stream-menu-body")
+        .w(px(220.))
+        // ↑ / ↓ move between the controls before a focused slider can take them (it keeps ← / →);
+        // Home / End reach a row only when no slider took them (a slider's own ends).
+        .capture_key_down(move |e: &KeyDownEvent, window, cx| {
+            if matches!(e.keystroke.key.as_str(), "up" | "down") && decibell_ui::move_menu_focus(&nav, &e.keystroke, window, cx) {
+                cx.stop_propagation();
+            }
+        })
+        .on_key_down(move |e: &KeyDownEvent, window, cx| {
+            if matches!(e.keystroke.key.as_str(), "home" | "end") && decibell_ui::move_menu_focus(&ends, &e.keystroke, window, cx) {
+                cx.stop_propagation();
+            }
+        });
     if show_audio {
         let (fg, bg) = if muted { (error, error.opacity(0.1)) } else { (secondary, gpui::transparent_black()) };
+        let ring = focus_ring.clone();
         let mute_row = div()
             .id("stream-menu-mute")
+            .track_focus(&focus.mute)
             .relative()
             .children(decibell_shell::probes::probe("stream-menu:mute"))
             .flex()
@@ -816,6 +925,9 @@ fn stream_menu(owner: Uid, anchor: gpui::Point<Pixels>, seq: u64, cx: &mut Conte
             .px_2p5()
             .py_2()
             .when(!muted, |this| this.hover(move |s| s.bg(hover_bg).text_color(primary)))
+            // From the keyboard it looks as it does under the pointer (a muted row, which has no
+            // hover look, takes the focus ring).
+            .focus_visible(move |s| if muted { s.shadow(ring) } else { s.bg(hover_bg).text_color(primary) })
             .text_color(fg)
             .cursor_pointer()
             .on_click(|_: &ClickEvent, _, cx| {
@@ -828,6 +940,7 @@ fn stream_menu(owner: Uid, anchor: gpui::Point<Pixels>, seq: u64, cx: &mut Conte
             )
             .child(Label::new(if muted { "Unmute stream" } else { "Mute stream" }).size(13.).weight(500.));
 
+        let ring = focus_ring.clone();
         let volume_section = div()
             .px_3p5()
             .py_3()
@@ -841,15 +954,20 @@ fn stream_menu(owner: Uid, anchor: gpui::Point<Pixels>, seq: u64, cx: &mut Conte
                     .child(
                         // A tab stop that Enter / Space press, with the focus ring (audit 2, D-20).
                         div()
-                            .id("stream-menu-volume-reset-tip")
+                            .id("stream-menu-volume-reset")
+                            .track_focus(&focus.reset)
                             .relative()
                             .children(decibell_shell::probes::probe("stream-menu:volume-reset"))
+                            .rounded(theme.radius_sm)
+                            .cursor_pointer()
+                            .text_color(accent_bright)
+                            .hover(move |s| s.text_color(accent))
+                            .focus_visible(move |s| s.text_color(accent).shadow(ring))
                             .tooltip(decibell_ui::title_tooltip("Reset to 100%"))
-                            .child(LinkButton::new("stream-menu-volume-reset", "Reset").size(11.).weight(500.).recolor().on_click(
-                                |_: &ClickEvent, _, cx| {
-                                    VoiceUi::global(cx).update(cx, |u, cx| u.set_stream_volume(100, cx));
-                                },
-                            )),
+                            .on_click(|_: &ClickEvent, _, cx| {
+                                VoiceUi::global(cx).update(cx, |u, cx| u.set_stream_volume(100, cx));
+                            })
+                            .child(Label::new("Reset").size(11.).weight(500.)),
                     ),
             )
             .child(
@@ -858,7 +976,7 @@ fn stream_menu(owner: Uid, anchor: gpui::Point<Pixels>, seq: u64, cx: &mut Conte
                     .children(decibell_shell::probes::probe("stream-menu:volume"))
                     .mb_2()
                     .py(px(5.))
-                    .child(Slider::new("stream-menu-volume", volume as f32, 0., 100.).step(1.).fill().on_change(
+                    .child(Slider::new("stream-menu-volume", volume as f32, 0., 100.).step(1.).fill().focus_handle(focus.volume.clone()).on_change(
                         |v, _, cx| {
                             VoiceUi::global(cx).update(cx, |u, cx| u.set_stream_volume(v.round() as u8, cx));
                         },
@@ -872,13 +990,10 @@ fn stream_menu(owner: Uid, anchor: gpui::Point<Pixels>, seq: u64, cx: &mut Conte
                     .child(Label::new(SharedString::from(format!("{volume}%"))).size(11.).weight(500.).color(muted_fg)),
             );
 
-        let (ducking_enabled, ducking_amount) = {
-            let s = model.settings.read(cx).get();
-            (s.stream_ducking_enabled, s.stream_ducking_amount.min(100))
-        };
         let (on_accent, surface_alt) = (theme.color_on_accent, theme.color_bg_lighter);
         let duck_row = div()
             .id("stream-menu-ducking")
+            .track_focus(&focus.duck)
             .relative()
             .children(decibell_shell::probes::probe("stream-menu:ducking"))
             .flex()
@@ -891,6 +1006,7 @@ fn stream_menu(owner: Uid, anchor: gpui::Point<Pixels>, seq: u64, cx: &mut Conte
             .py_2()
             .text_color(if ducking_enabled { primary } else { secondary })
             .hover(move |s| s.bg(hover_bg).text_color(primary))
+            .focus_visible(move |s| s.bg(hover_bg).text_color(primary))
             .cursor_pointer()
             .on_click(move |_: &ClickEvent, _, cx| {
                 actions::voice::set_stream_ducking_enabled(!ducking_enabled, cx);
@@ -942,6 +1058,7 @@ fn stream_menu(owner: Uid, anchor: gpui::Point<Pixels>, seq: u64, cx: &mut Conte
                                     Slider::new("stream-menu-ducking-amount", ducking_amount as f32, 0., 100.)
                                         .step(1.)
                                         .fill()
+                                        .focus_handle(focus.amount.clone())
                                         .on_change(|v, _, cx| {
                                             actions::voice::set_stream_ducking_amount(v.round() as u8, cx);
                                         }),
@@ -951,8 +1068,10 @@ fn stream_menu(owner: Uid, anchor: gpui::Point<Pixels>, seq: u64, cx: &mut Conte
             });
     }
 
+    let stop_bg = error.opacity(0.1);
     let stop_row = div()
         .id("stream-menu-stop")
+        .track_focus(&focus.stop)
         .relative()
         .children(decibell_shell::probes::probe("stream-menu:stop"))
         .flex()
@@ -963,7 +1082,8 @@ fn stream_menu(owner: Uid, anchor: gpui::Point<Pixels>, seq: u64, cx: &mut Conte
         .px_2p5()
         .py_2()
         .text_color(error)
-        .hover(move |s| s.bg(error.opacity(0.1)))
+        .hover(move |s| s.bg(stop_bg))
+        .focus_visible(move |s| s.bg(stop_bg))
         .cursor_pointer()
         .on_click(move |_: &ClickEvent, _, cx| {
             crate::focus::stop_watching(owner, cx);

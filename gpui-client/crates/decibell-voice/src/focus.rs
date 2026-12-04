@@ -59,6 +59,11 @@ pub struct FocusView {
     measured: Rc<Cell<(f32, f32)>>,
     /// Growing the video back out of the mini-player (returning to the voice view out of it).
     grow: Option<Grow>,
+    /// The video's tab stop outside fullscreen (Enter / Space: back to the grid, as its click; the
+    /// context-menu key or Shift+F10: the stream menu, as its right click).
+    focus: gpui::FocusHandle,
+    /// Where the video was laid out: a stream menu opened from the keyboard sits at its middle.
+    bounds: decibell_common::BoundsCell,
     _subs: Vec<Subscription>,
     _watch: Watch,
 }
@@ -114,6 +119,8 @@ impl FocusView {
             stage_size: (0., 0.),
             measured: Rc::new(Cell::new((0., 0.))),
             grow: None,
+            focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            bounds: decibell_common::BoundsCell::new(),
             _subs: subs,
             _watch: watch,
         };
@@ -302,6 +309,24 @@ pub static CURSOR_RESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 
 /// Times the focused view grew out of the mini-player (self-tests).
 pub static GROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    /// With test probes on: the focused stream's video (the voice view's or a call's) as a tab stop,
+    /// by owner ([`focused_stage_stream`]).
+    static STAGE_FOCUS: std::cell::RefCell<Option<(Uid, gpui::FocusHandle)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Records the stage's focused stream video and its tab stop (with test probes on).
+pub(crate) fn record_stage_focus(uid: Uid, focus: &gpui::FocusHandle) {
+    if decibell_shell::probes::enabled() {
+        STAGE_FOCUS.with(|s| *s.borrow_mut() = Some((uid, focus.clone())));
+    }
+}
+
+/// Whose focused stream video holds the keyboard focus (with test probes on; none otherwise).
+pub fn focused_stage_stream(window: &Window) -> Option<Uid> {
+    STAGE_FOCUS.with(|s| s.borrow().as_ref().filter(|(_, focus)| focus.is_focused(window)).map(|(uid, _)| *uid))
+}
 
 /// The global stream-audio gain as the focused view drives it (`StreamViewPanel.tsx`'s
 /// `streamVolume` and its own-preview effect): the slider's value, and whether the preview of our
@@ -510,6 +535,7 @@ impl Render for FocusView {
             return div().size_full().into_any_element();
         };
         let own = uid == me;
+        record_stage_focus(uid, &self.focus);
         let server = connected.as_ref().map(|k| k.0);
         let owner_name = user_name(uid, &info.owner_name, cx);
         let shown_name = display_name(server, uid, &owner_name, cx);
@@ -607,7 +633,9 @@ impl Render for FocusView {
             .overflow_hidden()
             .bg(black(1.))
             .when(!fullscreen, |this| {
-                this.cursor_pointer()
+                let bounds = self.bounds.clone();
+                crate::tiles::tab_stop(this.track_focus(&self.focus), &[], cx)
+                    .cursor_pointer()
                     .rounded(radius)
                     .border_1()
                     .border_color(theme.color_border)
@@ -615,11 +643,19 @@ impl Render for FocusView {
                         cx.stop_propagation();
                         crate::state::open_stream_menu(uid, e.position, cx);
                     })
+                    // The keyboard's way to the same menu (audit 2, D-7).
+                    .on_key_down(move |e: &gpui::KeyDownEvent, _, cx| {
+                        if decibell_ui::opens_context_menu(&e.keystroke) {
+                            cx.stop_propagation();
+                            crate::state::open_stream_menu(uid, bounds.get().center(), cx);
+                        }
+                    })
                     .on_click(|e: &ClickEvent, _, cx| {
                         if e.click_count() == 1 {
                             back_to_grid(cx)
                         }
                     })
+                    .child(self.bounds.probe())
             })
             .when(fullscreen, |this| {
                 // `cursor-none` while the overlays are hidden: `rest_cursor`, from the hide timer.
@@ -775,6 +811,7 @@ impl Render for FocusView {
                                 .when(show_volume, |this| {
                                     this.child(dock_divider(true, cx)).child(
                                         VolumeControl::new("fs-volume", volume)
+                                            .probe("fs-volume")
                                             .on_change(move |v, _, cx| {
                                                 let _ = me.update(cx, |this, cx| this.set_volume(v, cx));
                                             })

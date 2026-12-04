@@ -7,8 +7,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, ElementId, FocusHandle, IntoElement, Pixels, Point, RenderOnce, SharedString,
-    Transformation, Window, div, prelude::*, px, radians, svg,
+    AnyElement, App, ClickEvent, ElementId, FocusHandle, IntoElement, Keystroke, Pixels, Point, RenderOnce,
+    SharedString, Transformation, Window, div, prelude::*, px, radians, svg,
 };
 
 use crate::icon::icon_path;
@@ -267,22 +267,9 @@ impl RenderOnce for ContextMenu {
             .shadow(theme.shadow_float.clone())
             .map(|this| if self.sidebar { this.p(px(5.)) } else { this.p_1() })
             .on_key_down(move |event, window, cx| {
-                let key = event.keystroke.key.as_str();
-                if !matches!(key, "down" | "up" | "home" | "end") || handles.is_empty() {
-                    return;
+                if move_menu_focus(&handles, &event.keystroke, window, cx) {
+                    cx.stop_propagation();
                 }
-                cx.stop_propagation();
-                let at = handles.iter().position(|handle| handle.is_focused(window));
-                let len = handles.len();
-                let next = match (key, at) {
-                    ("home", _) => 0,
-                    ("end", _) => len - 1,
-                    ("down", Some(at)) => (at + 1) % len,
-                    ("up", Some(at)) => (at + len - 1) % len,
-                    ("down", None) => 0,
-                    _ => len - 1,
-                };
-                handles[next].focus(window, cx);
             })
             .children(rows);
         crate::layer::layer(
@@ -294,6 +281,42 @@ impl RenderOnce for ContextMenu {
             .child(drop_in(id, dismissal.attach(menu))),
         )
     }
+}
+
+/// The keyboard's way into a context menu, as the desktops have it: the context-menu key (the
+/// `Menu` keysym on Linux, `VK_APPS` on Windows: GPUI names both "menu") or Shift+F10. An element
+/// that opens a menu on a right click opens it on these while it has the keyboard focus.
+pub fn opens_context_menu(keystroke: &Keystroke) -> bool {
+    let m = &keystroke.modifiers;
+    let plain = !m.control && !m.alt && !m.platform && !m.function;
+    match keystroke.key.as_str() {
+        "menu" => plain && !m.shift,
+        "f10" => plain && m.shift,
+        _ => false,
+    }
+}
+
+/// A menu's arrow keys over its focusable rows, in order (what [`ContextMenu`] does): ↓ / ↑ move to
+/// the next / previous row and wrap, Home / End to the first / last; with no row focused ↓ takes the
+/// first and ↑ the last. True when the key was one of those and focus moved (the caller stops the
+/// key there).
+pub fn move_menu_focus(handles: &[FocusHandle], keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool {
+    let key = keystroke.key.as_str();
+    if !matches!(key, "down" | "up" | "home" | "end") || handles.is_empty() {
+        return false;
+    }
+    let at = handles.iter().position(|handle| handle.is_focused(window));
+    let len = handles.len();
+    let next = match (key, at) {
+        ("home", _) => 0,
+        ("end", _) => len - 1,
+        ("down", Some(at)) => (at + 1) % len,
+        ("up", Some(at)) => (at + len - 1) % len,
+        ("down", None) => 0,
+        _ => len - 1,
+    };
+    handles[next].focus(window, cx);
+    true
 }
 
 fn menu_row(
@@ -431,4 +454,114 @@ fn sidebar_row(id: ElementId, item: MenuItem, focus: FocusHandle, dismiss: Handl
         })
         .child(Label::new(item.label).size(13.).truncate())
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use gpui::{Context, KeyUpEvent, Render, TestAppContext, VisualTestContext};
+
+    use super::*;
+    use crate::Slider;
+
+    fn key(text: &'static str) -> Keystroke {
+        Keystroke::parse(text).expect("a keystroke")
+    }
+
+    #[test]
+    fn the_context_menu_key_and_shift_f10_open_a_menu_and_nothing_else_does() {
+        assert!(opens_context_menu(&key("menu")));
+        assert!(opens_context_menu(&key("shift-f10")));
+        for other in ["f10", "ctrl-shift-f10", "alt-shift-f10", "shift-menu", "ctrl-menu", "escape", "enter", "m"] {
+            assert!(!opens_context_menu(&key(other)), "{other} opened a menu");
+        }
+    }
+
+    /// A menu as the stream menu builds one: a row, a slider that takes focus through a handle the
+    /// menu owns, a row; ↑ / ↓ moved over all three before the slider sees them (it keeps ← / →).
+    struct Menu {
+        rows: [FocusHandle; 3],
+        value: Rc<Cell<f32>>,
+        clicks: Rc<Cell<usize>>,
+    }
+
+    impl Render for Menu {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let nav: Rc<[FocusHandle]> = self.rows.iter().cloned().collect();
+            let ends = nav.clone();
+            let (value, clicks) = (self.value.clone(), self.clicks.clone());
+            div()
+                .id("menu")
+                .w(px(200.))
+                .capture_key_down(move |e, window, cx| {
+                    if matches!(e.keystroke.key.as_str(), "up" | "down") && move_menu_focus(&nav, &e.keystroke, window, cx) {
+                        cx.stop_propagation();
+                    }
+                })
+                .on_key_down(move |e, window, cx| {
+                    if matches!(e.keystroke.key.as_str(), "home" | "end") && move_menu_focus(&ends, &e.keystroke, window, cx) {
+                        cx.stop_propagation();
+                    }
+                })
+                .child(div().id("first").track_focus(&self.rows[0]).h(px(20.)))
+                .child(
+                    div().py(px(5.)).child(
+                        Slider::new("slider", self.value.get(), 0., 100.)
+                            .focus_handle(self.rows[1].clone())
+                            .on_change(move |v, _, _| value.set(*v)),
+                    ),
+                )
+                .child(div().id("last").track_focus(&self.rows[2]).h(px(20.)).on_click(move |_, _, _| clicks.set(clicks.get() + 1)))
+        }
+    }
+
+    fn focused(rows: &[FocusHandle; 3], cx: &mut VisualTestContext) -> Option<usize> {
+        cx.update(|window, _| rows.iter().position(|h| h.is_focused(window)))
+    }
+
+    #[gpui::test]
+    fn the_arrow_keys_move_over_a_menus_rows_and_its_slider_and_enter_presses_a_row(cx: &mut TestAppContext) {
+        cx.update(|cx| crate::Theme::init(cx, decibell_theme::ThemeId::Nocturne));
+        let value = Rc::new(Cell::new(50.));
+        let clicks = Rc::new(Cell::new(0));
+        let mut rows = None;
+        let (_menu, cx) = cx.add_window_view(|_, cx| {
+            let handles = [(); 3].map(|_| cx.focus_handle());
+            rows = Some(handles.clone());
+            Menu { rows: handles, value: value.clone(), clicks: clicks.clone() }
+        });
+        let rows = rows.expect("made");
+        cx.run_until_parked();
+        // The first row has the focus, as a menu's first row takes it when it opens.
+        let first = rows[0].clone();
+        cx.update(|window, cx| first.focus(window, cx));
+        cx.run_until_parked();
+        assert_eq!(focused(&rows, cx), Some(0));
+        cx.simulate_keystrokes("down");
+        assert_eq!(focused(&rows, cx), Some(1), "↓ onto the slider");
+        // On the slider, → moves it; ↑ / ↓ are the menu's, not its.
+        cx.simulate_keystrokes("right");
+        assert_eq!(value.get(), 51., "→ moves the slider it focused");
+        cx.simulate_keystrokes("down");
+        assert_eq!(focused(&rows, cx), Some(2), "↓ leaves the slider");
+        assert_eq!(value.get(), 51., "↓ didn't move the slider");
+        cx.simulate_keystrokes("down");
+        assert_eq!(focused(&rows, cx), Some(0), "↓ wraps");
+        cx.simulate_keystrokes("up");
+        assert_eq!(focused(&rows, cx), Some(2), "↑ wraps");
+        cx.simulate_keystrokes("home");
+        assert_eq!(focused(&rows, cx), Some(0));
+        cx.simulate_keystrokes("end");
+        assert_eq!(focused(&rows, cx), Some(2));
+        // Enter on a row presses it (GPUI's keyboard click: the key down, then its key up).
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(KeyUpEvent { keystroke: key("enter"), code: gpui::KeyCode::Unknown });
+        assert_eq!(clicks.get(), 1, "Enter pressed the focused row");
+        // On the slider Home / End are its own (its ends), not the menu's.
+        cx.simulate_keystrokes("up");
+        assert_eq!(focused(&rows, cx), Some(1));
+        cx.simulate_keystrokes("end");
+        assert_eq!((focused(&rows, cx), value.get()), (Some(1), 100.), "End on the slider is its maximum");
+    }
 }

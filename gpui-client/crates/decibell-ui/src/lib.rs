@@ -50,7 +50,7 @@ pub use button::{Button, ButtonSize, ButtonVariant, IconButton, LinkButton, butt
 pub use field::{Field, TextField, TextFieldVariant};
 pub use interaction::Hover;
 pub use identity::{Avatar, BellMark, LetterAvatar, Presence, StatusDot, StatusPill};
-pub use menu::{ContextMenu, MenuEntry, MenuItem};
+pub use menu::{ContextMenu, MenuEntry, MenuItem, move_menu_focus, opens_context_menu};
 pub use modal::{CloseRequest, ConfirmModal, ConfirmTone, Modal, delete_message_tip, dialog_card, topmost_modal};
 pub use settings::{NavItem, SaveBar, SettingsPane, SettingsWindow};
 pub use structure::{

@@ -284,6 +284,8 @@ pub struct StreamTile {
     /// The tile's tab stop (a handle of its own so the self-tests can tell where the keyboard
     /// focus is: [`focused_stream_tile`]).
     focus: gpui::FocusHandle,
+    /// Where the tile was laid out: a stream menu opened from the keyboard sits at its middle.
+    bounds: BoundsCell,
     _watch: Watch,
 }
 
@@ -313,7 +315,7 @@ impl StreamTile {
         if decibell_shell::probes::enabled() {
             TILE_FOCUS.with(|t| t.borrow_mut().insert(data.info.owner_uid, focus.clone()));
         }
-        Self { data, viewer, nickname, focus, _watch: watch }
+        Self { data, viewer, nickname, focus, bounds: BoundsCell::new(), _watch: watch }
     }
 
     pub fn set(&mut self, data: StreamData, cx: &mut Context<Self>) {
@@ -622,10 +624,19 @@ impl Render for StreamTile {
             .when(!can_watch, |this| this.cursor_not_allowed())
             .tooltip(title_tooltip(d.blocked.clone().unwrap_or_else(|| label.clone())))
             .when(watching, |this| {
+                let bounds = self.bounds.clone();
                 this.on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     crate::state::open_stream_menu(owner, e.position, cx);
                 })
+                // The keyboard's way to the same menu (audit 2, D-7).
+                .on_key_down(move |e: &gpui::KeyDownEvent, _, cx| {
+                    if decibell_ui::opens_context_menu(&e.keystroke) {
+                        cx.stop_propagation();
+                        crate::state::open_stream_menu(owner, bounds.get().center(), cx);
+                    }
+                })
+                .child(self.bounds.probe())
             })
             .on_click(move |_: &ClickEvent, _, cx| {
                 if !can_watch {

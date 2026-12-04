@@ -312,6 +312,12 @@ pub struct CallStage {
     sampler: decibell_video::StatsSampler,
     rates: Option<decibell_video::StreamRates>,
     resizing: Option<(f32, f32, f32)>,
+    /// The focused stream's video as a tab stop outside fullscreen (Enter / Space: back to the
+    /// tiles, as its click; the context-menu key or Shift+F10: the stream menu, as its right click).
+    video_focus: gpui::FocusHandle,
+    /// Where the focused video was laid out: a stream menu opened from the keyboard sits at its
+    /// middle.
+    video_bounds: decibell_common::BoundsCell,
     _subs: Vec<Subscription>,
     _watch: Watch,
 }
@@ -367,6 +373,8 @@ impl CallStage {
             sampler: decibell_video::StatsSampler::new(),
             rates: None,
             resizing: None,
+            video_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            video_bounds: decibell_common::BoundsCell::new(),
             _subs: subs,
             _watch: watch,
         };
@@ -731,6 +739,7 @@ impl Render for CallStage {
         let body: AnyElement = if let Some((uid, viewer)) = self.focused.clone() {
             let info = model.live.voice.streams.read(cx).session(None, true).into_iter().find(|s| s.owner_uid == uid);
             let own = uid == me;
+            crate::focus::record_stage_focus(uid, &self.video_focus);
             let owner_name = info.as_ref().map(|i| user_name(uid, &i.owner_name, cx)).unwrap_or_default();
             let label: SharedString = if own { "Your screen".into() } else { format!("{owner_name}'s screen").into() };
             // The overlays fade in and out in 150 ms (`transition-opacity duration-150`: frames
@@ -747,6 +756,7 @@ impl Render for CallStage {
             let volume = (!own).then(|| {
                 let volume = VoiceUi::try_global(cx).map_or(100, |ui| ui.read(cx).stream_gain.volume);
                 VolumeControl::new("call-volume", volume)
+                    .probe("call-volume")
                     .on_change(move |v, _, cx| {
                         if let Some(ui) = VoiceUi::try_global(cx) {
                             ui.update(cx, |u, cx| u.set_stream_volume(v, cx));
@@ -806,16 +816,26 @@ impl Render for CallStage {
                 .overflow_hidden()
                 .bg(black(1.))
                 .when(!fullscreen, |this| {
-                    this.cursor_pointer()
+                    let bounds = self.video_bounds.clone();
+                    crate::tiles::tab_stop(this.track_focus(&self.video_focus), &[], cx)
+                        .cursor_pointer()
                         .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
                             crate::state::open_stream_menu(uid, e.position, cx);
+                        })
+                        // The keyboard's way to the same menu (audit 2, D-7).
+                        .on_key_down(move |e: &gpui::KeyDownEvent, _, cx| {
+                            if decibell_ui::opens_context_menu(&e.keystroke) {
+                                cx.stop_propagation();
+                                crate::state::open_stream_menu(uid, bounds.get().center(), cx);
+                            }
                         })
                         .on_click(|e: &ClickEvent, _, cx| {
                             if e.click_count() == 1 {
                                 back_to_tiles(cx)
                             }
                         })
+                        .child(self.video_bounds.probe())
                 })
                 .when(fullscreen, |this| this.on_click(|e: &ClickEvent, _, cx| {
                     if e.click_count() == 2 {

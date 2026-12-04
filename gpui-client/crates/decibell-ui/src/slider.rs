@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, BoxShadow, Bounds, DispatchPhase, ElementId, Entity, HitboxBehavior, IntoElement,
+    App, BoxShadow, Bounds, DispatchPhase, ElementId, Entity, FocusHandle, HitboxBehavior, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, RenderOnce, ScrollEvent,
     Window, canvas, div, prelude::*, px, relative,
 };
@@ -52,6 +52,7 @@ pub struct Slider {
     disabled: bool,
     on_change: Option<ValueHandler>,
     on_commit: Option<ValueHandler>,
+    focus: Option<FocusHandle>,
 }
 
 impl Slider {
@@ -68,6 +69,7 @@ impl Slider {
             disabled: false,
             on_change: None,
             on_commit: None,
+            focus: None,
         }
     }
 
@@ -110,6 +112,14 @@ impl Slider {
     /// When a drag ends or a key is let go (the renderer saves settings there, not per pixel).
     pub fn on_commit(mut self, handler: impl Fn(&f32, &mut Window, &mut App) + 'static) -> Self {
         self.on_commit = Some(Rc::new(handler));
+        self
+    }
+
+    /// Take the keyboard focus through `handle` instead of a handle of its own: a menu that moves
+    /// focus over its rows with the arrow keys can move it onto the slider (its tab-stop setting
+    /// is the handle's).
+    pub fn focus_handle(mut self, handle: FocusHandle) -> Self {
+        self.focus = Some(handle);
         self
     }
 }
@@ -163,8 +173,11 @@ impl Range {
 }
 
 impl RenderOnce for Slider {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let focus = focus_handle(window, cx, (self.id.clone(), "focus"), !self.disabled);
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = match self.focus.take() {
+            Some(focus) => focus,
+            None => focus_handle(window, cx, (self.id.clone(), "focus"), !self.disabled),
+        };
         let drag: Entity<Drag> = window.use_keyed_state((self.id.clone(), "drag"), cx, |_, _| Drag::default());
         let range = Range {
             min: self.min,
