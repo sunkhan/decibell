@@ -231,6 +231,9 @@ pub struct MessageList {
     /// Fires at the next local midnight: "today" moves on and the stamps are built again (a
     /// list left open past midnight would label yesterday's messages with a bare time).
     midnight: Option<Task<()>>,
+    /// The window's activation (registered at the first render, where the window is known): an
+    /// activation after the date changed re-reads it (audit 2, B-13).
+    activation: Option<Subscription>,
     time_format: TimeFormat,
     pub stats: ListStats,
     copy_sink: Option<Rc<std::cell::RefCell<Option<String>>>>,
@@ -331,6 +334,15 @@ impl MessageList {
         }));
         let time_format = cx.try_global::<Model>().map_or(TimeFormat::Auto, |model| model.settings.read(cx).time_format());
         cx.on_release(|this, cx| this.leave(cx)).detach();
+        // The midnight timer runs on the monotonic clock, which stops while the machine sleeps: a
+        // laptop suspended across midnight would wake with yesterday as "today" until the timer's
+        // remaining awake time ran out (audit 2, B-13). Waking re-reads the date and re-arms.
+        {
+            let list = cx.weak_entity();
+            subscriptions.push(cx.on_system_wake(move |cx| {
+                let _ = list.update(cx, |this, cx| this.system_woke(cx));
+            }));
+        }
         let mut this = Self {
             source,
             slice,
@@ -379,6 +391,7 @@ impl MessageList {
             today: decibell_model::chat::time::local_day(chrono_now()),
             clock: chrono_now,
             midnight: None,
+            activation: None,
             time_format,
             stats: ListStats::default(),
             copy_sink: None,
@@ -425,6 +438,25 @@ impl MessageList {
         self.clock = clock;
         self.set_today(decibell_model::chat::time::local_day(clock()), cx);
         self.arm_midnight(cx);
+    }
+
+    /// The machine woke from sleep: the date as the wall clock has it now, and the midnight timer
+    /// armed again from the wall clock (the old one lost the time asleep).
+    pub fn system_woke(&mut self, cx: &mut Context<Self>) {
+        let day = decibell_model::chat::time::local_day((self.clock)());
+        self.set_today(day, cx);
+        self.arm_midnight(cx);
+    }
+
+    /// The window became active: if the date moved on meanwhile (a wake the platform didn't
+    /// report, a clock that was set), "today" follows and the timer is armed again. Nothing
+    /// else: an activation on the same day costs one clock read.
+    pub fn window_activated(&mut self, cx: &mut Context<Self>) {
+        let day = decibell_model::chat::time::local_day((self.clock)());
+        if day != self.today {
+            self.set_today(day, cx);
+            self.arm_midnight(cx);
+        }
     }
 
     /// The one timer of a list at rest: the next local midnight, when the stamps' "today" moves
@@ -2106,6 +2138,13 @@ fn chrono_now() -> i64 {
 
 impl Render for MessageList {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.activation.is_none() {
+            self.activation = Some(cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    this.window_activated(cx);
+                }
+            }));
+        }
         let pill = self.pill.then(|| self.pill(window, cx));
         // The tooltip of the button under the pointer, through GPUI's tooltip layer (drawn at the
         // pointer, over everything), as `.tooltip(title_tooltip(…))` shows it on an element.
@@ -2281,5 +2320,49 @@ mod midnight_tests {
         cx.executor().advance_clock(Duration::from_secs((next - midnight) as u64 + 1));
         cx.run_until_parked();
         assert_eq!(list.read_with(cx, |list, _| list.today()), decibell_model::chat::time::local_day(next + 1));
+    }
+
+    /// Audit 2, B-13: suspended at 22:00, woken at 08:00 the next day. The monotonic clock the
+    /// timer runs on stood still meanwhile, so the timer still has two hours to go: without the
+    /// wake, "today" stays yesterday (yesterday's messages with a bare time). The wake re-reads the
+    /// date and re-arms the timer from the wall clock; a window activation after the date moved
+    /// on does the same.
+    #[gpui::test]
+    fn a_wake_or_an_activation_after_midnight_moves_today_on(cx: &mut TestAppContext) {
+        let midnight = regional::next_local_midnight(1_764_000_000).expect("a midnight");
+        let evening = midnight - 2 * 3600;
+        let morning = midnight + 8 * 3600;
+        let (yesterday, today) = (decibell_model::chat::time::local_day(evening), decibell_model::chat::time::local_day(morning));
+        NOW.store(evening, Ordering::Relaxed);
+        let slice = cx.new(|_| MessageSlice::new(SliceKind::Dm { peer: 2 }, 1, false));
+        let list = cx.new(|cx| MessageList::new(Rc::new(Source(slice)), cx));
+        list.update(cx, |list, cx| list.set_clock(now, cx));
+        // Asleep across midnight: the wall clock jumps, the timer's clock doesn't.
+        NOW.store(morning, Ordering::Relaxed);
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(list.read_with(cx, |list, _| list.today()), yesterday, "the old timer alone: still yesterday");
+        list.update(cx, |list, cx| list.system_woke(cx));
+        assert_eq!(list.read_with(cx, |list, _| list.today()), today);
+        // Re-armed from the wall clock: the next midnight comes 16 h of awake time later, not
+        // when the old timer's two hours run out.
+        let next = regional::next_local_midnight(morning).expect("the next one");
+        NOW.store(midnight + 2 * 3600 + 5, Ordering::Relaxed);
+        cx.executor().advance_clock(Duration::from_secs(2 * 3600 + 5));
+        cx.run_until_parked();
+        assert_eq!(list.read_with(cx, |list, _| list.today()), today);
+        NOW.store(next + 1, Ordering::Relaxed);
+        cx.executor().advance_clock(Duration::from_secs((next - (midnight + 2 * 3600 + 5)) as u64 + 1));
+        cx.run_until_parked();
+        assert_eq!(list.read_with(cx, |list, _| list.today()), decibell_model::chat::time::local_day(next + 1));
+
+        // An activation on the same day changes nothing; one after the date moved on follows it.
+        let day = list.read_with(cx, |list, _| list.today());
+        list.update(cx, |list, cx| list.window_activated(cx));
+        assert_eq!(list.read_with(cx, |list, _| list.today()), day);
+        let later = regional::next_local_midnight(next + 1).expect("another") + 60;
+        NOW.store(later, Ordering::Relaxed);
+        list.update(cx, |list, cx| list.window_activated(cx));
+        assert_eq!(list.read_with(cx, |list, _| list.today()), decibell_model::chat::time::local_day(later));
     }
 }
