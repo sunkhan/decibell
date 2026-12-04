@@ -25,6 +25,11 @@ required-features = ["capture"]
 name = "pure_black_chrome"
 required-features = ["capture"]
 
+# The capture set's screens in each theme: drawn, in the theme's own colours (audit 2 D-17 c).
+[[test]]
+name = "theme_screens"
+required-features = ["capture"]
+
 # What a toast covers in each dialog and settings tab (a measurement: audit 2 D-21).
 [[test]]
 name = "toast_coverage"
