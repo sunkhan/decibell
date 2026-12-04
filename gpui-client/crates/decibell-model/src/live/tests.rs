@@ -662,6 +662,40 @@ fn incoming_answered_elsewhere_and_busy(cx: &mut TestAppContext) {
     assert_eq!(cues.borrow().last(), Some(&Cue::Play(Sound::CallEnd)));
 }
 
+/// Audit 2, A-18: the caller gives up between our Accept and their hearing of it (they send
+/// CANCEL, still "outgoing"): the call ends here at once as "Call ended", the punch stopped,
+/// no "Couldn't connect" 10 s later.
+#[gpui::test]
+fn a_cancel_while_connecting_ends_the_call(cx: &mut TestAppContext) {
+    let model = signed_in(cx);
+    let fake = with_fake_calls(&model, cx);
+    let cues = cues(&model, cx);
+    deliver(&model, cx, [signal("INVITE", "c1", 9)]);
+    cx.update(crate::actions::calls::accept_call);
+    cx.run_until_parked();
+    assert_eq!(status(&model, cx), CallStatus::Connecting);
+    assert_eq!(*fake.connects.borrow(), vec!["c1".to_string()]);
+    let sent_before = fake.sent.borrow().len();
+    // Another call's CANCEL changes nothing.
+    deliver(&model, cx, [signal("CANCEL", "other", 9)]);
+    assert_eq!(status(&model, cx), CallStatus::Connecting);
+    deliver(&model, cx, [signal("CANCEL", "c1", 9)]);
+    assert_eq!(status(&model, cx), CallStatus::Idle);
+    model.live.calls.read_with(cx, |c, _| assert_eq!(c.end_reason.as_deref(), Some("Call ended")));
+    assert_eq!(*fake.ends.borrow(), 1, "the punch is stopped");
+    assert_eq!(fake.sent.borrow().len(), sent_before, "nothing is sent back for the caller's own cancel");
+    assert_eq!(cues.borrow().last(), Some(&Cue::Play(Sound::CallEnd)));
+    assert!(toasts(&model, cx).iter().all(|t| t.1 != "Couldn't connect"), "{:?}", toasts(&model, cx));
+    // The punch's own failure, should it still arrive, finds no call.
+    deliver(
+        &model,
+        cx,
+        [CoreEvent::CallFailed(CallFailedPayload { call_id: "c1".into(), reason: "no_path".into(), detail: String::new() })],
+    );
+    assert!(toasts(&model, cx).iter().all(|t| t.1 != "Couldn't connect"), "{:?}", toasts(&model, cx));
+    model.live.calls.read_with(cx, |c, _| assert_eq!(c.end_reason.as_deref(), Some("Call ended")));
+}
+
 /// Do Not Disturb silences only the ring and the flash: the call still shows, and goes
 /// to "Missed call" after 45 s.
 #[gpui::test]

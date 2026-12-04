@@ -105,6 +105,11 @@ pub fn call_signal(model: &Model, sig: &CallSignalPayload, cx: &mut App) {
                 model.live.cues.update(cx, |c, cx| c.stop_ring(cx));
                 model.live.calls.update(cx, |c, cx| c.reset(Some("Missed call".into()), cx));
                 toast_info(model, "Missed call", format!("{} tried to call you.", name), cx);
+            } else if mine && status == CallStatus::Connecting && !is_caller {
+                // The caller gave up while our answer was on its way (they were still
+                // "outgoing"): the call is over now, as a hang-up ends it, instead of punching
+                // for the full 10 s into "Couldn't connect" (audit 2, A-18; Electron the same).
+                end_call(Some("Call ended"), false, cx);
             }
         }
         "HANGUP" => {
