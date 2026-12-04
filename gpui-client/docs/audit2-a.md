@@ -232,7 +232,7 @@ for a real share between machines. Finding:
 
 | id | kind | sev | what is wrong | evidence | fix |
 |---|---|---|---|---|---|
-| A-12 | untested | S3 | The owner's right-click menu on a focused call stream (`18ec7a53`: Mute / volume / "Duck when others speak" / "Stop watching") and the dock's volume now driving `VoiceUi::stream_gain` have no self-test: no test reads any `stream-menu:*` probe, in a call or in a channel. | `decibell-voice/src/calls.rs:745-760,806-813`; `decibell-voice/src/menus.rs:764-960`; `decibell-voice/src/state.rs:137-153` | M |
+| A-12 | untested | S3 | The owner's right-click menu on a focused call stream (`18ec7a53`: Mute / volume / "Duck when others speak" / "Stop watching") and the dock's volume now driving `VoiceUi::stream_gain` have no self-test: no test reads any `stream-menu:*` probe, in a call or in a channel. | `decibell-voice/src/calls.rs:745-760,806-813`; `decibell-voice/src/menus.rs:764-960`; `decibell-voice/src/state.rs:137-153` | M **Fixed: Self-tests: the stream menu, the fullscreen bar and a call's stream menu, by clicks and by keys (audit 2, D-5 / A-12, D-7)** (`call-stream-menu`: the call's stream menu, Mute stream, the dock's volume driving the same gain, the keyboard way in, Stop watching) |
 
 ### §4 Communities
 
