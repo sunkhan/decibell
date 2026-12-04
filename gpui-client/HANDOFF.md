@@ -96,8 +96,17 @@ was 64 / 24 / 15): a row whose rule has no test that was run is `partial` again.
   cache's decode loop: same cause as A-6), D-8 (a video frame under an epoch the viewer lacks smears until the
   next keyframe), D-21 (toasts over dialog controls: the owner's design, his decision).
 
-**The fixes (2026-12-04): ten branches and the independent review landed; four agents running (the last
-four pieces).** Briefs in
+**The fixes (2026-12-04, 15:00): eleven branches, the independent review and its follow-ups landed; the last
+three agents are running again after the machine was shut down at about 06:25 with them at work** (nothing was
+lost: each worktree kept its commits and its uncommitted files, no git operation was half done; the stack and
+the private display went down with the machine and were started again; the agents were resumed with their
+context by a message to their ids). Their state at the restart: hygiene (`r2-signin`, `wip/fix2-hygiene`)
+twelve commits, clean, the full run on the private display and the final checks still owed; the audio fixes
+(`r2-voice`, `wip/fix2-voice-core-2`) two commits (C-45 and C-21's tests) and uncommitted work on the mute /
+deafen race and C-43; the captures (`r2-app`, `wip/fix2-captures`) no commit yet, tooling uncommitted in eleven
+files. After they land: a full self-test run on the head, the `partial` rows of `PARITY.md` reconciled (most
+name gaps that are fixed by now; a row whose only gap is a question for the owner becomes `needs owner` with
+the question), then the quiet-desktop run on his word. Briefs in
 `~/.cache/decibell-dev/scratch/fix2/`: `common.md` binds every agent, then one brief each; at most four agents
 at a time, each alone in a worktree on `wip/fix2-<name>`, no agents of their own. An agent that was stopped can
 be resumed with its context by a message to its id; a fresh agent on the same brief and worktree, told to
@@ -120,7 +129,7 @@ continue from the branch's commits, does the same job otherwise. Each landing: `
 | `brief-streams-ui.md` | D-1, D-5, D-7, D-16, A-12 | **landed** (… `26f1d823`, with a stacking fix: two branches had both changed the stream menu's Reset link). The stream menu opens from the keyboard (the menu key, Shift+F10) and works as the kit's menus; eight self-tests (`voice-stream-menu`, `voice-stream-menu-keys`, `voice-fullscreen-bar`, `call-stream-menu`, `voice-ducking`, `voice-ducking-two`, `voice-golive-layout`, `voice-golive-layout-grid`). Ducking measured at 80 %: floor 0.20, down 35–60 ms after the voice and at the floor 50 ms later, back up 595–640 ms after it ends. **It found a core defect: `set_mute` while deafened can leave the mic live while shown muted** (given to `voice-core-2`) |
 | `brief-hygiene.md` | tests that fail under load (decibell-video's starvation and HEVC allocation tests, the core's `a_slow_default_output_lookup…`), workspace clippy (red since the owner's commits), the audio guard on every test that opens a stream, the GStreamer test source that stops after a few frames | running in `r2-signin` (`wip/fix2-hygiene`); clippy last, after the two UI branches land |
 | `brief-verify.md` | an independent check of the S1 / S2 fixes and the risky ones (crypto, unsafe, the audio path): a report, nothing fixed | **landed** (`docs/audit2-verify.md`). Of 22 fixes: 13 hold, 7 hold with a caveat, 0 do not hold, 1 test is not real (A-16's), and C-21's tests don't test most of its fix. Sixteen were proved by reverting the fix and watching its test fail. No memory-safety or key-exposure hole in the unsafe and crypto changes. **New: V-1 (S2), introduced by A-20's commit: any refused reconnect drops the membership at central without reading the error code (an expired token after a long sleep takes that path)**; V-2 (the server bar's pictures skip B-16's caps); V-3 (S4: a join racing the core's connect loop) |
-| the review's follow-ups (a message to the connections agent, resumed) | V-1, V-3, A-16's test, a core test for A-5 and for A-20's switch, B-4's recipients checked against the viewers' list | running in `land4` (`wip/fix2-conn-2`). V-2 is in `brief-hygiene.md` (item 6); C-21's tests went to the `voice-core-2` agent |
+| the review's follow-ups (a message to the connections agent, resumed) | V-1, V-3, A-16's test, a core test for A-5 and for A-20's switch, B-4's recipients checked against the viewers' list | **landed** (`8d2acc68` … `4bc65c47`). Only `not_member` and `banned` drop a membership; on `auth` the client keeps it, never presents a token it knows has expired, and signs in with central's next one (`accounts-community-stale-token`); a client set aside by a join stops its loop and router; a rotated channel key is sealed ahead only to members the community lists as viewers now. V-2 is in `brief-hygiene.md` (item 6); C-21's tests went to the `voice-core-2` agent |
 | `brief-captures.md` | the capture set for the four themes (D-17 c), last: after the UI fixes | running in `r2-app` (`wip/fix2-captures`), on the private display |
 
 Questions the audits raised that are **the owner's to answer** (nobody changes these): where toasts sit
