@@ -81,10 +81,33 @@ fn refocus_if_undrawn(root: &FocusHandle, handle: FocusHandle, window: &mut Wind
         window.on_next_frame(move |window, cx| {
             if window.focused(cx).is_none_or(|f| f == handle && f != root && !root.contains(&f, window)) {
                 take_focus(&root, window, cx);
+                give_back_if_drawn_next(&root, handle, window, cx);
             }
         });
     });
 }
+
+/// The check above reads the last frame drawn, which can be a change behind: a view that took its
+/// focused field out of the tree and put it back before the check, with the frame that draws it
+/// still to come (the Members tab's nickname editor closed on its echo and opened again at once;
+/// focusing the handle that still had the focus moved nothing, so nothing told the root). Then the
+/// field had lost the focus to the root (or the dialog) while it was on screen again, and the keys
+/// typed into it went nowhere (audit 2, L-1). So: if the next frame draws the handle, and nothing
+/// moved the focus meanwhile, the handle gets it back. A handle that stays out of the tree (a
+/// closed dialog's field whose view is kept) is left as it is.
+fn give_back_if_drawn_next(root: &FocusHandle, handle: FocusHandle, window: &mut Window, cx: &mut gpui::App) {
+    let Some(given) = window.focused(cx) else { return };
+    let root = root.clone();
+    window.on_next_frame(move |window, cx| {
+        if window.focused(cx).as_ref() == Some(&given) && root.contains(&handle, window) {
+            GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            handle.focus(window, cx);
+        }
+    });
+}
+
+/// Times a handle got the focus back from the root ([`give_back_if_drawn_next`]; the self-tests).
+pub static GIVEN_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl Render for Root {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

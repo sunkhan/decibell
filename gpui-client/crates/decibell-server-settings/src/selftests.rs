@@ -429,6 +429,10 @@ async fn set_nickname_in_tab(cx: &TestCx, members: &Entity<crate::server::member
     let m = member.clone();
     cx.update(move |w, cx| members.update(cx, |t, cx| t.open_nick(&m, w, cx)))?;
     cx.sleep(Duration::from_millis(150)).await;
+    // Typed keys go where the focus is: a field that lost it to the dialog takes none of them and
+    // its save never goes out (audit 2, L-1: the editor reopened at once after the last echo).
+    let focused = cx.update(|w, cx| members.read(cx).nickname_field_focused(w, cx))?;
+    ensure!(focused, "the nickname field doesn't have the focus 150 ms after it opened (for {nickname:?})");
     cx.keystroke("ctrl-a")?;
     cx.keystroke("backspace")?;
     if !nickname.is_empty() {

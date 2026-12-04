@@ -45,6 +45,11 @@ pub fn selftests() -> Vec<SelfTest> {
             run: |cx| Box::pin(root_modal_blur(cx)),
         },
         SelfTest {
+            name: "root-focus-reopen",
+            about: "a dialog's focused field taken out of the tree and put back, focused again, before the frame that draws it (the nickname editor reopened at once after its echo): it keeps the focus and takes the typing; taken out for good, the dialog has the focus (audit 2, L-1)",
+            run: |cx| Box::pin(root_focus_reopen(cx)),
+        },
+        SelfTest {
             name: "regional-read-crates",
             about: "(the regional self-test's child) the labels other crates draw in this process's regional formats: the audit log's day heading, the Transfers panel's time, the viewer's posted line, the invite card's member count, a search result's time",
             run: |cx| Box::pin(regional_read_crates(cx)),
@@ -352,6 +357,116 @@ async fn root_modal_blur(cx: TestCx) -> Result<()> {
     let (modal, root_has) = cx.update(|window, cx| (decibell_ui::topmost_modal(cx).is_some(), window.focused(cx).is_some()))?;
     cx.log(format_args!("closed: a modal still registered {modal}; after another blur something has the focus: {root_has}"));
     ensure!(!modal && root_has, "after the modal closed the dropped focus wasn't taken back by the root");
+    Ok(())
+}
+
+/// A dialog with an inline field for `root-focus-reopen` (the Members tab's nickname editor in
+/// Server Settings): the field is in the tree only while `editing`.
+struct ReopenFixture {
+    editing: bool,
+    input: gpui::Entity<decibell_text::input::InputState>,
+}
+
+impl gpui::Render for ReopenFixture {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{IntoElement as _, ParentElement as _, Styled as _};
+        let row = if self.editing {
+            gpui::div().w(px(280.)).child(decibell_ui::TextField::new("root-focus-reopen-field").editor(&self.input)).into_any_element()
+        } else {
+            decibell_ui::Label::new("A member").into_any_element()
+        };
+        decibell_ui::Modal::new("root-focus-reopen", true).child(decibell_ui::dialog_card(320., cx).child(row))
+    }
+}
+
+/// Audit 2, L-1: a focused field taken out of the tree and put back, its handle focused again in
+/// the moment between the root's check scheduling and the frame that draws it (the nickname
+/// editor closing on its echo and a test opening it again at once). The reopen is timed on the
+/// window's frames so that it lands exactly there: after the frame that dropped the field, before
+/// the root's second-frame check, with the frame that draws the field still to come.
+async fn root_focus_reopen(cx: TestCx) -> Result<()> {
+    use gpui::{AppContext as _, Focusable as _};
+    let root = cx.update(|window, _| window.root::<crate::root::Root>().flatten())?.context("the window's root isn't the app's")?;
+    let input = cx.update(|window, cx| cx.new(|cx| decibell_text::input::InputState::single_line(window, cx)))?;
+    let fixture = cx.update({
+        let input = input.clone();
+        move |_, cx| cx.new(|_| ReopenFixture { editing: true, input })
+    })?;
+    cx.update({
+        let fixture = fixture.clone();
+        move |_, cx| root.update(cx, |r, cx| r.set_overlay(fixture.into(), cx))
+    })?;
+    cx.settle().await?;
+    let field_focused = |cx: &TestCx| {
+        let input = input.clone();
+        cx.update(move |window, cx| input.read(cx).focus_handle(cx).is_focused(window))
+    };
+    cx.update({
+        let input = input.clone();
+        move |window, cx| input.update(cx, |s, cx| s.focus(window, cx))
+    })?;
+    cx.settle().await?;
+    ensure!(field_focused(&cx)?, "the field didn't take the focus");
+
+    // Closed, then opened again two frames later, its handle focused again (a no-op: it still has
+    // the focus). The root's check runs right after the reopen, before the frame that draws it.
+    let given_back = crate::root::GIVEN_BACK.load(std::sync::atomic::Ordering::Relaxed);
+    cx.update({
+        let (fixture, input) = (fixture.clone(), input.clone());
+        move |window, cx| {
+            fixture.update(cx, |f, cx| {
+                f.editing = false;
+                cx.notify();
+            });
+            // X runs before the frame that drops the field (its focus-lost schedules the root's
+            // check: A before the next frame, B before the one after); Y before the next, beside
+            // A; Z before the one after, beside B and ahead of it.
+            window.on_next_frame(move |window, _| {
+                window.on_next_frame(move |window, _| {
+                    window.on_next_frame(move |window, cx| {
+                        fixture.update(cx, |f, cx| {
+                            f.editing = true;
+                            cx.notify();
+                        });
+                        input.update(cx, |s, cx| s.focus(window, cx));
+                    });
+                });
+            });
+        }
+    })?;
+    cx.settle().await?;
+    let back = crate::root::GIVEN_BACK.load(std::sync::atomic::Ordering::Relaxed) - given_back;
+    let focused = field_focused(&cx)?;
+    cx.type_text("ok")?;
+    cx.settle().await?;
+    let typed = cx.update({
+        let input = input.clone();
+        move |_, cx| input.read(cx).value().to_string()
+    })?;
+    cx.log(format_args!(
+        "reopened between the root's check and the frame that draws it: the field focused {focused}, typing reached it: {typed:?} (given back by the root {back} time(s))"
+    ));
+    ensure!(focused && typed == "ok", "the reopened field lost the focus to the root (focused {focused}, it holds {typed:?})");
+
+    // Closed for good: the dialog takes the focus, as before (a field kept out of the tree).
+    cx.update({
+        let fixture = fixture.clone();
+        move |_, cx| {
+            fixture.update(cx, |f, cx| {
+                f.editing = false;
+                cx.notify();
+            })
+        }
+    })?;
+    cx.settle().await?;
+    cx.sleep(Duration::from_millis(200)).await;
+    cx.settle().await?;
+    let (field, modal) = cx.update({
+        let input = input.clone();
+        move |window, cx| (input.read(cx).focus_handle(cx).is_focused(window), decibell_ui::topmost_modal(cx).is_some_and(|m| m.contains_focused(window, cx)))
+    })?;
+    cx.log(format_args!("closed for good: the field focused {field}, the dialog's layer {modal}"));
+    ensure!(!field && modal, "a field out of the tree kept the focus (field {field}, dialog {modal})");
     Ok(())
 }
 
