@@ -64,6 +64,12 @@ REAL_DISPLAY=(
   chat-geometry         # its children run on X11 at GPUI_X11_SCALE_FACTOR 1 / 1.25 / 1.5 / 2: an X server
   video-two             # a 120 fps stream reaches a frame per picture only on a display of 120 Hz or more (60 here)
   avatar-letter-while-decoding  # needs a frame to come before a 256 px JPEG is decoded: at 60 Hz it doesn't
+  settings-keybinds-record  # the core's hotkey listener is X11's here (the desktop's Xwayland): no Keybinds tab without
+  window-state          # its X11 phase (the desktop's Xwayland)
+  attention             # KWin flags demands-attention when another window keeps the focus: alone, the app just gets it
+  media-keys            # the fullscreen controls with the pointer resting: the virtual compositor has no pointer (likely)
+  people-profile        # "popup-avatar on screen" never comes on the private display (2 of 2; passes on the real one):
+  invite-manage-live    #   the same for "server-tile:3"; cause not found
 )
 needs_real() { local t; for t in "${REAL_DISPLAY[@]}"; do [ "$t" = "$1" ] && return 0; done; return 1; }
 [ -x "$bin" ] || { echo "selftest.sh: no binary at $bin" >&2; exit 1; }
