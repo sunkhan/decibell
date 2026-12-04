@@ -2024,6 +2024,13 @@ Things only the owner can do; nothing here blocks the rest.
   5. Saved settings in a new session (C-43): with "Stereo stream audio" saved on, A joins and watches B's
      stream: the first sound is already stereo; the same in a DM call where B shares with sound. (Before: mono
      until the switch was clicked again.)
+  6. Echo cancellation in a real room (C-46; nothing in the product changed): A on laptop or desk speakers with
+     the microphone open and echo cancellation on, B talking: B must not hear their own voice come back, from the
+     first sentences on. Then A on a Bluetooth headset or speaker (latency in the hundreds of milliseconds): the
+     same. Measured here on null sinks with the echo 20 and 60 ms late: taken out every time after converging; 150
+     ms late: taken out, but in two runs of six it came back to about 16 dB removed after a few seconds (not
+     explained). AEC3 cancels nothing whose reference comes after the echo, nor an echo more than about half a
+     second behind it.
 - **Interface sounds, side by side with Electron** (native client and Electron on the same account settings,
   same headphones): join and leave a voice channel, have someone else join and leave, mute / unmute, deafen /
   undeafen, start and stop a stream, call and be called (ring until answered, declined, timed out; with Do Not
