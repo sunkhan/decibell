@@ -187,6 +187,15 @@ fn switches(pid: Option<u32>, tid: u32) -> Result<u64> {
         .sum())
 }
 
+/// The alarm threads of `pid` (this process: `None`) once one is there, waiting up to 1 s for it to
+/// carry its name: a Rust thread names itself as it starts, so `/proc` shows the creator's name for a
+/// moment after `spawn` returned (audit 2, L-10: read at once, a thread just started was sometimes
+/// not found yet).
+async fn named_thread(cx: &TestCx, pid: Option<u32>) -> Vec<u32> {
+    until(cx, Duration::from_secs(1), || !threads(pid).is_empty()).await;
+    threads(pid)
+}
+
 async fn until(cx: &TestCx, limit: Duration, mut ready: impl FnMut() -> bool) -> bool {
     let started = Instant::now();
     while !ready() {
@@ -223,7 +232,7 @@ async fn sync_path(cx: &TestCx, dir: &Path) -> Result<()> {
     ensure!(source.path() == Some(IdlePath::Sync), "Xvfb {}: path {:?}, expected SYNC IDLETIME", xvfb.display, source.path());
     ensure!(active_under(first, Duration::from_millis(500)), "first reading {first:?}");
     ensure!(source.pushes_resume(), "the SYNC path doesn't push");
-    let tids = threads(None);
+    let tids = named_thread(cx, None).await;
     ensure!(tids.len() == 1, "{} {THREAD_NAME} threads while on", tids.len());
     let tid = tids[0];
     cx.log(format_args!("Xvfb {}: SYNC IDLETIME alarms; first reading {first:?}; one {THREAD_NAME} thread", xvfb.display));
@@ -299,7 +308,10 @@ async fn sync_path(cx: &TestCx, dir: &Path) -> Result<()> {
     let gone = Instant::now();
     let reading = source.read(T).await;
     ensure!(matches!(reading, IdleReading::Active { .. }), "re-enabled: {reading:?}");
-    let tids = threads(None);
+    // The SYNC path is `Io::Watching`, which holds the spawned thread (a spawn that failed leaves the
+    // source Unsupported): the product started it, whatever `/proc` shows yet.
+    ensure!(source.path() == Some(IdlePath::Sync) && source.pushes_resume(), "re-enabled: path {:?}, pushing {}", source.path(), source.pushes_resume());
+    let tids = named_thread(cx, None).await;
     ensure!(tids.len() == 1 && tids[0] != tid, "re-enabled: threads {tids:?} (was {tid})");
     source.disable();
     ensure!(until(cx, Duration::from_secs(2), || threads(None).is_empty()).await, "the thread is still there after the second disable");
