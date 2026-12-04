@@ -464,9 +464,10 @@ impl SavedClipboard {
     }
 }
 
-/// Invites: carol, under XWayland (an X11 client owns the clipboard without the keyboard focus;
-/// Wayland hands it to the focused client only, and other windows share this desktop). The
-/// clipboard is read first and put back after, whatever happened.
+/// Invites: carol, under XWayland on the shared desktop (an X11 client owns the clipboard without
+/// the keyboard focus; Wayland hands it to the focused client only, and other windows share this
+/// desktop), on Wayland on a display of the test's own. The clipboard is read first and put back
+/// after, whatever happened.
 async fn invites_test(cx: TestCx) -> Result<()> {
     let stack = skip_without_stack!(cx);
     let profile = Profile::new("invite-manage-live")?;
@@ -476,13 +477,19 @@ async fn invites_test(cx: TestCx) -> Result<()> {
         None => cx.log("SKIP the clipboard checks: no Wayland session with wl-paste / wl-copy to keep and put back the clipboard"),
     }
     let clipboard = if saved.is_some() { "1" } else { "0" };
+    // XWayland only where there is an X server (the shared desktop). On a display of the test's
+    // own (selftest.sh's private compositor) there is none: without WAYLAND_DISPLAY GPUI had no
+    // display, ran headless and drew no server tile (audit 2, L-2); the window is alone there with
+    // the keyboard, so Wayland's clipboard is ours.
+    let x11 = std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty());
+    let remove: &[&str] = if x11 { &["WAYLAND_DISPLAY"] } else { &[] };
     let running = spawn_without(
         "invite-manage-live",
         Some("carol"),
         &stack,
         &profile.0,
         &[("DECIBELL_TEST_CLIPBOARD", clipboard.into())],
-        &["WAYLAND_DISPLAY"],
+        remove,
     )?;
     let result = running.finish(&cx, CHILD_LIMIT).await;
     if let Some(saved) = saved {

@@ -437,6 +437,15 @@ impl Kwin {
         Some(Kwin { perf, script })
     }
 
+    /// The window KWin has active now, as its query names it (pid and caption; a diagnostic).
+    fn active(&self) -> String {
+        let out = Command::new("python3").arg("-I").arg(&self.script).arg(self.perf.join("linux")).arg("0").output();
+        out.ok()
+            .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+            .map(|j| format!("pid {} class {} {:?}", j["active"]["pid"], j["active"]["cls"], j["active"]["caption"].as_str().unwrap_or("")))
+            .unwrap_or_else(|| "?".into())
+    }
+
     fn window(&self, pid: u32) -> Result<Option<KwinWindow>> {
         let out = Command::new("python3")
             .arg("-I")
@@ -875,7 +884,7 @@ async fn attention(cx: TestCx) -> Result<()> {
     kwin.unfocus(&cx, app.pid()).await?;
     let before = kwin.window(app.pid())?.context("KWin doesn't list the app's window")?;
     ensure!(!before.active, "the app's window kept the focus");
-    cx.log(format_args!("{CALLEE}'s window unfocused (demands attention: {})", before.demands_attention));
+    cx.log(format_args!("{CALLEE}'s window unfocused (demands attention: {}); the focus is with {}", before.demands_attention, kwin.active()));
 
     let cue = |name: &str| dir.0.join(format!("cue-{name}"));
     let peer_profile = dir.0.join("peer");
@@ -908,7 +917,7 @@ async fn attention(cx: TestCx) -> Result<()> {
         }
         cx.sleep(Duration::from_millis(200)).await;
     }
-    ensure!(seen.demands_attention, "KWin doesn't report the ringing window as demanding attention");
+    ensure!(seen.demands_attention, "KWin doesn't report the ringing window as demanding attention (active {}; the focus with {})", seen.active, kwin.active());
     ensure!(!seen.active, "the incoming call took the focus");
     cx.log(format_args!("ringing: the request was made and KWin reports the window as demanding attention ({} ms)", started.elapsed().as_millis()));
     std::fs::write(cue("hangup1"), b"")?;

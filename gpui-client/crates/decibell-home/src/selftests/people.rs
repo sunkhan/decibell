@@ -63,10 +63,14 @@ async fn parent(cx: TestCx, test: &'static str) -> Result<()> {
     let cues = TempDir::new(&format!("{test}-cues"))?;
     let profile = TempDir::new(&format!("{test}-a"))?;
     let mut env = actor_env(test, "a", &accounts.a, &accounts.b, &accounts.password, &cues.0);
-    if test == "people-profile" {
-        // It copies: under XWayland (GPUI picks X11 when WAYLAND_DISPLAY is empty), where the
-        // clipboard is ours to write and read back without the desktop's keyboard focus, which a
-        // test window sharing this desktop may not have. What was there is put back.
+    if test == "people-profile" && std::env::var_os("DISPLAY").is_some_and(|d| !d.is_empty()) {
+        // It copies: on a desktop shared with other windows, under XWayland (GPUI picks X11 when
+        // WAYLAND_DISPLAY is empty), where the clipboard is ours to write and read back without
+        // the desktop's keyboard focus, which a test window there may not have. What was there is
+        // put back. On a display of the test's own (selftest.sh's private compositor) there is
+        // no X server: taking WAYLAND_DISPLAY away left GPUI with no display at all, so it ran
+        // headless and drew nothing (audit 2, L-2); the window is alone there and has the
+        // keyboard, so Wayland's clipboard is ours.
         env.push(("WAYLAND_DISPLAY", String::new()));
     }
     let child = spawn(&format!("home-{test}"), "a", None, &stack, &profile.0, &env)?;
