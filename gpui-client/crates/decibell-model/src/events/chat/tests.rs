@@ -641,3 +641,61 @@ fn a_dm_echo_check_a_drop_leaves_unanswered_asks_again(cx: &mut TestAppContext) 
     assert!(!pending(cx), "answered without our send: withdrawn");
     assert!(toasts(&model, cx).iter().any(|(t, _)| t == "Message not sent"));
 }
+
+/// Audit 2, B-5: the retention sweep's CHANNEL_PRUNED. Its messages leave the loaded rows, and its
+/// attachment tombstones reach them: the renderer took the message ids only, so a purged picture
+/// stayed until the channel was fetched again (and failed to load when opened).
+#[gpui::test]
+fn the_retention_sweep_turns_a_loaded_attachment_into_its_tombstone(cx: &mut TestAppContext) {
+    let model = signed_in(cx, vec![channel("general", 0, SEND)]);
+    let mut page = history(1..=5, 0, false);
+    if let CoreEvent::ChannelHistoryReceived(p) = &mut page {
+        let m3 = p.messages.iter_mut().find(|m| m.id == 3).unwrap();
+        m3.attachments.push(AttachmentPayload {
+            id: 30,
+            message_id: 3,
+            kind: "image".into(),
+            filename: "a.jpg".into(),
+            mime: "image/jpeg".into(),
+            size_bytes: 100,
+            url: "u".into(),
+            position: 0,
+            created_at: 1,
+            purged_at: 0,
+            width: 10,
+            height: 10,
+            thumbnail_size_bytes: 0,
+            thumbnail_sizes_mask: 0,
+            duration_ms: 0,
+            placeholder: String::new(),
+            encrypted: false,
+        });
+    }
+    deliver(&model, cx, [page]);
+    let slice = general(&model, cx).unwrap();
+    deliver(
+        &model,
+        cx,
+        [CoreEvent::ChannelPruned(ChannelPrunedPayload {
+            server_id: "1".into(),
+            channel_id: "general".into(),
+            deleted_message_ids: vec![1, 2],
+            purged_attachments: vec![AttachmentTombstonePayload { attachment_id: 30, purged_at: 1_790_000_000 }],
+        })],
+    );
+    assert_eq!(ids(&slice, cx), [3, 4, 5]);
+    let purged = slice.read_with(cx, |s, _| s.rows().iter().find(|m| m.id == 3).unwrap().attachments[0].purged_at);
+    assert_eq!(purged, 1_790_000_000);
+    // A tombstone for an attachment nobody holds changes nothing.
+    deliver(
+        &model,
+        cx,
+        [CoreEvent::ChannelPruned(ChannelPrunedPayload {
+            server_id: "1".into(),
+            channel_id: "general".into(),
+            deleted_message_ids: vec![],
+            purged_attachments: vec![AttachmentTombstonePayload { attachment_id: 999, purged_at: 5 }],
+        })],
+    );
+    assert_eq!(ids(&slice, cx), [3, 4, 5]);
+}

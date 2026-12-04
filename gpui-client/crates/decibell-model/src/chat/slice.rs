@@ -806,6 +806,43 @@ impl MessageSlice {
         }
     }
 
+    /// The retention sweep purged these attachments (`CHANNEL_PRUNED`'s tombstones: attachment
+    /// id, when): a loaded row holding one draws its tombstone now. The renderer ignored them
+    /// (`applyChannelPruned` takes the message ids only), so a purged picture stayed until the
+    /// channel was fetched again and failed to load when opened (audit 2, B-5).
+    pub fn apply_purged_attachments(&mut self, purged: &[(i64, i64)], cx: &mut Context<Self>) {
+        let at = |id: i64| purged.iter().find(|(a, _)| *a == id).map(|(_, at)| *at);
+        let touched = |m: &Message| m.attachments.iter().any(|a| a.purged_at == 0 && at(a.id).is_some());
+        let purge = |m: &Message| {
+            let mut m = m.clone();
+            m.attachments = m
+                .attachments
+                .iter()
+                .map(|a| match at(a.id) {
+                    Some(when) if a.purged_at == 0 => crate::chat::message::Attachment { purged_at: when.max(1), ..a.clone() },
+                    _ => a.clone(),
+                })
+                .collect();
+            Arc::new(m)
+        };
+        self.update_held(|held| {
+            for m in held.iter_mut().filter(|m| touched(m)) {
+                *m = purge(m);
+            }
+        });
+        let mut changed = false;
+        for i in 0..self.rows.len() {
+            if touched(&self.rows[i]) {
+                let row = purge(&self.rows[i]);
+                self.replace_row(i, row);
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
     /// The channel's history was wiped (`applyChannelWiped`).
     pub fn apply_wiped(&mut self, cx: &mut Context<Self>) {
         self.update_held(|held| held.clear());

@@ -154,6 +154,10 @@ pub fn channel_pruned(model: &Model, p: &ChannelPrunedPayload, cx: &mut App) {
     let server = ServerId::from_wire(&p.server_id);
     let slice = ensure_slice(model, server, &p.channel_id.clone().into(), cx);
     slice.update(cx, |s, cx| s.apply_pruned(&p.deleted_message_ids, cx));
+    if !p.purged_attachments.is_empty() {
+        let purged: Vec<(i64, i64)> = p.purged_attachments.iter().map(|t| (t.attachment_id, t.purged_at)).collect();
+        slice.update(cx, |s, cx| s.apply_purged_attachments(&purged, cx));
+    }
 }
 
 pub fn channel_wiped(model: &Model, p: &ChannelWipedPayload, cx: &mut App) {
