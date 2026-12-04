@@ -205,13 +205,10 @@ pub async fn join_voice_channel(args: JoinVoiceChannelArgs) -> Result<(), CoreEr
         s.connected_voice_server = None;
         s.connected_voice_channel = None;
 
-        // Our persisted mute / deafen, as the engine below will hold them
-        // (deafening mutes too: VoiceEngine::set_deafen).
-        let saved_muted = s.voice_muted;
-        let saved_deafened = s.voice_deafened;
-        let saved_muted_before_deafen = s.voice_muted_before_deafen;
-        let is_muted = saved_muted || saved_deafened;
-        let is_deafened = saved_deafened;
+        // Our mute / deafen, as the engine below will be handed them
+        // (deafening mutes too: `MicState::muted`).
+        let is_muted = s.voice_mic.muted();
+        let is_deafened = s.voice_mic.deafened();
 
         let connections: Vec<_> = s
             .communities
@@ -267,18 +264,8 @@ pub async fn join_voice_channel(args: JoinVoiceChannelArgs) -> Result<(), CoreEr
         };
         s.voice_mls = Some(handle);
 
-        // Restore persisted mute/deafen so the user's preference is
-        // sticky across voice sessions.
-        if saved_deafened {
-            if saved_muted_before_deafen {
-                engine.set_mute(true);
-            }
-            engine.set_deafen(true);
-        } else if saved_muted {
-            engine.set_mute(true);
-        }
-        engine.set_muted_before_deafen(saved_muted_before_deafen);
-        debug_assert_eq!((engine.is_muted(), engine.is_deafened()), (is_muted, is_deafened));
+        // The user's mute and deafen carry across voice sessions.
+        engine.set_mic(s.voice_mic);
 
         s.voice_engine = Some(engine);
         s.connected_voice_server = Some(server_id);
@@ -314,17 +301,9 @@ pub async fn leave_voice_channel() -> Result<(), CoreError> {
             // our leaf once the server drops us from the roster).
             s.voice_mls = None;
 
-            // Capture the engine's mute/deafen state before destroying it.
-            let (saved_muted, saved_deafened, saved_mbd) = s
-                .voice_engine
-                .as_ref()
-                .map(|e| (e.is_muted(), e.is_deafened(), e.muted_before_deafen()))
-                .unwrap_or((s.voice_muted, s.voice_deafened, s.voice_muted_before_deafen));
-            s.voice_muted = saved_muted;
-            s.voice_deafened = saved_deafened;
-            s.voice_muted_before_deafen = saved_mbd;
-            let is_muted = s.voice_muted;
-            let is_deafened = s.voice_deafened;
+            // The mute and deafen stay with the core's record for the next session.
+            let is_muted = s.voice_mic.muted();
+            let is_deafened = s.voice_mic.deafened();
 
             crate::media::watched_streams_clear();
             let old_voice = s.voice_engine.take();
@@ -351,23 +330,26 @@ pub struct SetVoiceMuteArgs {
     pub muted: bool,
 }
 
+/// One change of the microphone's mute or deafen: made on the core's record
+/// (`media::mic_state`), with or without an engine, and the running engine
+/// handed the result whole. Called under the state's lock: the pipeline gets
+/// the changes in the order they were made, and what the client is told is
+/// what it does. The new state.
+pub(crate) fn change_mic(s: &mut state::AppState, change: impl FnOnce(&mut crate::media::mic_state::MicState)) -> crate::media::mic_state::MicState {
+    change(&mut s.voice_mic);
+    let mic = s.voice_mic;
+    if let Some(engine) = s.voice_engine.as_mut() {
+        engine.set_mic(mic);
+    }
+    mic
+}
+
 pub async fn set_voice_mute(args: SetVoiceMuteArgs) -> Result<(), CoreError> {
     crate::rt::run(async move {
         let state_arc = state::shared();
         let mut s = state_arc.lock().await;
-        let (is_muted, is_deafened, mbd) = if let Some(engine) = s.voice_engine.as_mut() {
-            engine.set_mute(args.muted);
-            (
-                engine.is_muted(),
-                engine.is_deafened(),
-                engine.muted_before_deafen(),
-            )
-        } else {
-            (args.muted, s.voice_deafened, s.voice_muted_before_deafen)
-        };
-        s.voice_muted_before_deafen = mbd;
-        s.voice_muted = is_muted;
-        s.voice_deafened = is_deafened;
+        let mic = change_mic(&mut s, |m| m.set_mute(args.muted));
+        let (is_muted, is_deafened) = (mic.muted(), mic.deafened());
 
         let mut notify_sends: Vec<(tokio::sync::mpsc::Sender<Vec<u8>>, Vec<u8>)> = Vec::new();
         for client in s.communities.values() {
@@ -403,21 +385,8 @@ pub async fn set_voice_deafen(args: SetVoiceDeafenArgs) -> Result<(), CoreError>
     crate::rt::run(async move {
         let state_arc = state::shared();
         let mut s = state_arc.lock().await;
-        let (is_muted, is_deafened, mbd) = if let Some(engine) = s.voice_engine.as_mut() {
-            engine.set_deafen(args.deafened);
-            (
-                engine.is_muted(),
-                engine.is_deafened(),
-                engine.muted_before_deafen(),
-            )
-        } else if args.deafened {
-            (true, true, s.voice_muted)
-        } else {
-            (s.voice_muted_before_deafen, false, s.voice_muted_before_deafen)
-        };
-        s.voice_muted_before_deafen = mbd;
-        s.voice_muted = is_muted;
-        s.voice_deafened = is_deafened;
+        let mic = change_mic(&mut s, |m| m.set_deafen(args.deafened));
+        let (is_muted, is_deafened) = (mic.muted(), mic.deafened());
 
         let mut notify_sends: Vec<(tokio::sync::mpsc::Sender<Vec<u8>>, Vec<u8>)> = Vec::new();
         for client in s.communities.values() {

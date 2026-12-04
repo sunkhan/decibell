@@ -120,12 +120,10 @@ pub struct AppState {
     pub stream_audio_filter: crate::media::stream_audio_filter::StreamAudioFilter,
     pub connected_voice_server: Option<String>,
     pub connected_voice_channel: Option<String>,
-    /// Persisted across voice disconnects so reconnecting to another
-    /// channel keeps the user's mute/deafen state. Mirrored on the
-    /// VoiceEngine when one is alive.
-    pub voice_muted: bool,
-    pub voice_deafened: bool,
-    pub voice_muted_before_deafen: bool,
+    /// The microphone's mute and deafen: the one record of them, kept across
+    /// voice sessions and calls; a running engine is handed it after every
+    /// change (`media::mic_state`, `api::voice::change_mic`).
+    pub voice_mic: crate::media::mic_state::MicState,
     /// Stop signal for the temporary mic-test capture (settings UI
     /// level meter). Setting this to true stops the test. None when
     /// no test is running.
@@ -237,9 +235,7 @@ impl Default for AppState {
             stream_audio_filter: Default::default(),
             connected_voice_server: None,
             connected_voice_channel: None,
-            voice_muted: false,
-            voice_deafened: false,
-            voice_muted_before_deafen: false,
+            voice_mic: Default::default(),
             mic_test_stop: None,
             decoder_caps: Vec::new(),
             encoder_caps: Vec::new(),

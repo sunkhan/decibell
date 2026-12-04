@@ -336,14 +336,15 @@ fn run(device: Option<String>, processing: Processing, level: LevelSink, stop: A
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ringbuf::traits::Producer;
     use std::time::{Duration, Instant};
 
     pub(super) static TEST_OPENER: Mutex<Option<Opener>> = Mutex::new(None);
-    /// The test (a process-wide static) one test at a time.
-    static ONE: Mutex<()> = Mutex::new(());
+    /// The test (a process-wide static) one test at a time; also held by a
+    /// test that runs a voice engine (a voice session takes the microphone).
+    pub(crate) static ONE: Mutex<()> = Mutex::new(());
 
     struct Fake(Arc<AtomicBool>, Option<JoinHandle<()>>);
     impl Drop for Fake {

@@ -489,9 +489,7 @@ pub(crate) async fn sign_out_locally(reason: Option<&'static str>) {
         s.resume_pending = false;
         s.connected_voice_server = None;
         s.connected_voice_channel = None;
-        s.voice_muted = false;
-        s.voice_deafened = false;
-        s.voice_muted_before_deafen = false;
+        s.voice_mic = Default::default();
         s.pending_invite_resolves.clear();
         s.pending_friends_in_community.clear();
         s.pending_avatar_fetches.clear();

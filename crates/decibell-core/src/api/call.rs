@@ -608,21 +608,10 @@ pub async fn call_connect(args: CallConnectArgs) -> Result<(), CoreError> {
                     crate::api::voice::stop_voice_engine_background(Some(engine));
                     return;
                 }
-                // Restore persisted mute/deafen like join_voice_channel does.
-                let saved_muted = s.voice_muted;
-                let saved_deafened = s.voice_deafened;
-                let saved_mbd = s.voice_muted_before_deafen;
-                if saved_deafened {
-                    if saved_mbd {
-                        engine.set_mute(true);
-                    }
-                    engine.set_deafen(true);
-                } else if saved_muted {
-                    engine.set_mute(true);
-                }
-                engine.set_muted_before_deafen(saved_mbd);
-                let is_muted = engine.is_muted();
-                let is_deafened = engine.is_deafened();
+                // The user's mute and deafen, as join_voice_channel hands them.
+                engine.set_mic(s.voice_mic);
+                let is_muted = s.voice_mic.muted();
+                let is_deafened = s.voice_mic.deafened();
                 s.voice_engine = Some(engine);
 
                 let wd_stop = stop.clone();
@@ -681,14 +670,6 @@ pub async fn call_end() -> Result<(), CoreError> {
             }
             // The engine is the call's only when no channel session owns it.
             let (old_voice, video, audio) = if had_call && s.connected_voice_channel.is_none() {
-                let (m, d, mbd) = s
-                    .voice_engine
-                    .as_ref()
-                    .map(|e| (e.is_muted(), e.is_deafened(), e.muted_before_deafen()))
-                    .unwrap_or((s.voice_muted, s.voice_deafened, s.voice_muted_before_deafen));
-                s.voice_muted = m;
-                s.voice_deafened = d;
-                s.voice_muted_before_deafen = mbd;
                 // Synchronously — a watch registered for the NEXT call must not
                 // be wiped by this engine's deferred stop.
                 crate::media::watched_streams_clear();
@@ -700,7 +681,7 @@ pub async fn call_end() -> Result<(), CoreError> {
             } else {
                 (None, None, None)
             };
-            (old_voice, video, audio, s.voice_muted, s.voice_deafened, had_call)
+            (old_voice, video, audio, s.voice_mic.muted(), s.voice_mic.deafened(), had_call)
         };
 
         // Engine drops join native threads — keep that off the async runtime,

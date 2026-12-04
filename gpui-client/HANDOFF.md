@@ -2013,6 +2013,10 @@ Things only the owner can do; nothing here blocks the rest.
   2. B switches Studio Mode on, off and on again while talking (C-21): every time a fade-out, a short gap and a
      fade-in, never a tick; the second "on" sounds like the first. A switches Spatial Audio while B is in Studio
      Mode: the same.
+  3. Mute and deafen (the microphone shown muted while it was sent): B, talking, mutes, deafens, clicks the mute
+     button (it undeafens and unmutes), mutes, deafens twice from two places (the panel and the hotkey),
+     undeafens; then the same with the hotkeys only. After every click the mic indicator and what A hears agree:
+     A hears B exactly while B's panel shows B unmuted. Nothing about how B sounds changes.
 - **Interface sounds, side by side with Electron** (native client and Electron on the same account settings,
   same headphones): join and leave a voice channel, have someone else join and leave, mute / unmute, deafen /
   undeafen, start and stop a stream, call and be called (ring until answered, declined, timed out; with Do Not

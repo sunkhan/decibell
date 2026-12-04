@@ -38,8 +38,9 @@ use super::capture_chain::{
 // ── Control / Event messages ──────────────────────────────────────────────────
 
 pub enum ControlMessage {
-    SetMute(bool),
-    SetDeafen(bool),
+    /// The microphone's mute and deafen as the core's record has them
+    /// (`mic_state::MicState`): adopted as they are.
+    SetMic { muted: bool, deafened: bool },
     SetVoiceThreshold(f32), // dB threshold (-60 to 0); below this, send silence
     /// Live Opus bitrate change in bps (admin edited the channel's
     /// bitrate mid-call). Applies from the next encoded frame.
@@ -188,8 +189,8 @@ impl AdaptiveFec {
 }
 
 // Flags byte prepended to audio payload
-const FLAG_MUTED: u8 = 0x01;
-const FLAG_DEAFENED: u8 = 0x02;
+pub(crate) const FLAG_MUTED: u8 = 0x01;
+pub(crate) const FLAG_DEAFENED: u8 = 0x02;
 /// This frame carries no voice: a gate-closed tail frame or a keepalive.
 /// Receivers use it to tell "the sender paused" from "a packet is late", and
 /// to keep keepalive cadence out of their jitter estimate. Older clients
@@ -610,7 +611,6 @@ pub fn run_audio_pipeline(
     // ── Local state ───────────────────────────────────────────────────────────
     let mut muted = false;
     let mut deafened = false;
-    let mut was_muted_before_deafen = false;
     let mut voice_threshold_db: f32 = -50.0; // dB threshold; below this, send silence
     let mut auto_sensitivity = false;
     let mut spatial_audio_enabled = false;
@@ -823,25 +823,13 @@ pub fn run_audio_pipeline(
                     }
                 }
                 Ok(ControlMessage::Shutdown) => break 'main,
-                Ok(ControlMessage::SetMute(m)) => {
-                    if !deafened {
-                        muted = m;
-                    } else {
-                        // While deafened, track what the user wants
-                        was_muted_before_deafen = m;
-                    }
-                }
-                Ok(ControlMessage::SetDeafen(d)) => {
-                    if d && !deafened {
-                        // Entering deafen: remember mute state, force mute
-                        was_muted_before_deafen = muted;
-                        deafened = true;
-                        muted = true;
-                    } else if !d && deafened {
-                        // Leaving deafen: restore mute state
-                        deafened = false;
-                        muted = was_muted_before_deafen;
-                    }
+                Ok(ControlMessage::SetMic { muted: m, deafened: d }) => {
+                    // The core's record decides (deafening mutes, undeafening
+                    // brings back the chosen mute): one record, so what the
+                    // client shows is what is sent, whatever order the
+                    // changes came in (`mic_state`).
+                    muted = m;
+                    deafened = d;
                 }
                 Ok(ControlMessage::SetVoiceThreshold(db)) => {
                     voice_threshold_db = db;

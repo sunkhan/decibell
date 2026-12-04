@@ -46,6 +46,7 @@ pub mod stream_counters;
 pub mod stream_dump;
 pub mod jitter;
 pub mod media_socket;
+pub mod mic_state;
 pub mod mic_test;
 pub mod packet;
 pub mod spatial;
@@ -158,6 +159,8 @@ mod layout_rate_tests;
 mod test_sink;
 #[cfg(all(test, target_os = "linux"))]
 mod aec_reference_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod mic_state_tests;
 pub mod video_packet;
 pub mod video_pipeline;
 pub mod video_receiver;
@@ -280,9 +283,9 @@ pub struct VoiceEngine {
     voice_socket: Arc<MediaSocket>,
     media_socket: Arc<MediaSocket>,
     sender_id: String,
-    is_muted: bool,
-    is_deafened: bool,
-    was_muted_before_deafen: bool,
+    /// What the pipeline was last handed (`set_mic`); the record itself is
+    /// the core state's (`AppState::voice_mic`).
+    mic: mic_state::MicState,
 }
 
 impl VoiceEngine {
@@ -514,9 +517,7 @@ impl VoiceEngine {
             voice_socket,
             media_socket,
             sender_id,
-            is_muted: false,
-            is_deafened: false,
-            was_muted_before_deafen: false,
+            mic: mic_state::MicState::default(),
         })
     }
 
@@ -542,20 +543,13 @@ impl VoiceEngine {
         }
     }
 
-    pub fn set_mute(&mut self, muted: bool) {
-        self.is_muted = muted;
-        let _ = self.control_tx.send(ControlMessage::SetMute(muted));
-    }
-
-    pub fn set_deafen(&mut self, deafened: bool) {
-        self.is_deafened = deafened;
-        let _ = self.control_tx.send(ControlMessage::SetDeafen(deafened));
-        if deafened {
-            self.was_muted_before_deafen = self.is_muted;
-            self.is_muted = true;
-        } else {
-            self.is_muted = self.was_muted_before_deafen;
-        }
+    /// The microphone's mute and deafen, whole (`mic_state`): the pipeline
+    /// adopts them as they are. Called with the core state's record after
+    /// every change of it, under the state's lock, so the pipeline gets them
+    /// in the order they were made.
+    pub fn set_mic(&mut self, mic: mic_state::MicState) {
+        self.mic = mic;
+        let _ = self.control_tx.send(ControlMessage::SetMic { muted: mic.muted(), deafened: mic.deafened() });
     }
 
     pub fn set_voice_threshold(&self, db: f32) {
@@ -639,19 +633,11 @@ impl VoiceEngine {
     }
 
     pub fn is_muted(&self) -> bool {
-        self.is_muted
+        self.mic.muted()
     }
 
     pub fn is_deafened(&self) -> bool {
-        self.is_deafened
-    }
-
-    pub fn muted_before_deafen(&self) -> bool {
-        self.was_muted_before_deafen
-    }
-
-    pub fn set_muted_before_deafen(&mut self, v: bool) {
-        self.was_muted_before_deafen = v;
+        self.mic.deafened()
     }
 
     pub fn voice_socket(&self) -> Arc<MediaSocket> {
