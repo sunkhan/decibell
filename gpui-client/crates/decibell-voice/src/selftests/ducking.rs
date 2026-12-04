@@ -25,7 +25,7 @@
 use std::io::Read as _;
 use std::time::Duration;
 
-use super::stream_menu::{engine_log_follows, expect_ducking};
+use super::stream_menu::{engine_log_follows, expect_ducking, listen_only};
 use super::*;
 use crate::state::{PanelPopover, VoiceUi};
 
@@ -424,8 +424,7 @@ async fn check_ducking(cx: TestCx) -> Result<()> {
     let wav = dir.0.join("voice.wav");
     write_wav(&wav, VOICE_HZ, VOICE_AMP, TALK_SECONDS)?;
     ready(&cx).await?;
-    // Muted (we only listen), not deafened.
-    cx.update(|_, cx| actions::voice::set_deafen(false, cx))?;
+    listen_only(&cx).await?;
     join(&cx, LOUNGE).await?;
     let perf4 = account_uid(PEER)?;
 
@@ -557,7 +556,7 @@ async fn check_ducking_two(cx: TestCx) -> Result<()> {
     let wav = dir.0.join("voice.wav");
     write_wav(&wav, VOICE_HZ, VOICE_AMP, TALK_SECONDS)?;
     ready(&cx).await?;
-    cx.update(|_, cx| actions::voice::set_deafen(false, cx))?;
+    listen_only(&cx).await?;
     join(&cx, LOUNGE).await?;
     let (a, b) = (account_uid("perf4")?, account_uid("perf5")?);
     log::warn!("selftest-mark: engine change");
