@@ -38,6 +38,10 @@ Live steps (voice, people, calls):
   audio-raw                       the microphone unprocessed and always open: echo cancellation,
                                   noise suppression, gain control and automatic sensitivity off,
                                   the threshold at the bar's Off (a test's tone goes out as played)
+  talk-input <sink>               the voice input only: <sink>'s monitor (a test's null sink it
+                                  plays a voice into), with echo cancellation, noise
+                                  suppression, gain control and automatic sensitivity off and the
+                                  gate at -40 dB: what is played there is sent as it is
   channel-bitrate <channel> <kbps>
                                   an admin's edit of a voice channel of the open community: its
                                   Opus bitrate (0 = the client default), waited for until echoed
@@ -92,6 +96,7 @@ pub enum LiveStep {
     AudioDevices(String),
     AudioRaw,
     AudioInput(String),
+    TalkInput(String),
     ChannelBitrate(String, i32),
     PeerInfo(String),
     Devices,
@@ -169,6 +174,7 @@ pub fn parse(arg: &str, it: &mut Args) -> Result<Option<LiveStep>, String> {
         "audio-devices" => LiveStep::AudioDevices(next(arg, it)?),
         "audio-raw" => LiveStep::AudioRaw,
         "audio-input" => LiveStep::AudioInput(next(arg, it)?),
+        "talk-input" => LiveStep::TalkInput(next(arg, it)?),
         "channel-bitrate" => {
             let channel = next(arg, it)?;
             let kbps = next(arg, it)?.parse().map_err(|_| "channel-bitrate: kbps")?;
@@ -414,6 +420,14 @@ pub async fn run(step: &LiveStep, model: &Model, timeout: Duration, cx: &mut Asy
             actions::voice::set_agc_enabled(false, cx);
             actions::voice::set_auto_sensitivity(false, cx);
             actions::voice::set_voice_threshold(-60.0, cx);
+        }),
+        LiveStep::TalkInput(sink) => cx.update(|cx| {
+            actions::voice::set_aec_enabled(false, cx);
+            actions::voice::set_noise_suppression_level(0, cx);
+            actions::voice::set_agc_enabled(false, cx);
+            actions::voice::set_auto_sensitivity(false, cx);
+            actions::voice::set_voice_threshold(-40.0, cx);
+            actions::voice::set_input_device(Some(format!("{sink}.monitor")), cx);
         }),
         LiveStep::ChannelBitrate(name, kbps) => {
             let (server, channel) = cx.update(|cx| {
