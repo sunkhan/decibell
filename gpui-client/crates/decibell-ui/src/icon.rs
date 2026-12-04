@@ -1,5 +1,8 @@
 //! Icons: the bundled SVGs, rasterised by GPUI at device-pixel size and tinted when drawn.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use gpui::{App, Hsla, IntoElement, Pixels, RenderOnce, SharedString, Window, prelude::*, px, svg};
 
 include!(concat!(env!("OUT_DIR"), "/icon_names.rs"));
@@ -57,12 +60,49 @@ impl Icon {
     }
 }
 
+thread_local! {
+    /// Asset paths with a stroke option, built once per (icon, option) and shared after: an icon
+    /// painted every frame (the list's hover actions, a code block's buttons, every kit `Icon` in
+    /// the Pure Black themes) costs a map lookup, not a `String` (audit 2, B-11). The options are
+    /// a handful of widths and one scale per theme: a few hundred paths at most.
+    static PATHS: RefCell<HashMap<(IconName, bool, u32), SharedString>> = RefCell::new(HashMap::new());
+}
+
+/// `name`'s path with `#stroke-width=` (`scale` false) or `#stroke-scale=` (true) `value`.
+fn stroke_path(name: IconName, scale: bool, value: f32) -> SharedString {
+    PATHS.with(|paths| {
+        paths
+            .borrow_mut()
+            .entry((name, scale, value.to_bits()))
+            .or_insert_with(|| {
+                let option = if scale { "scale" } else { "width" };
+                format!("{}#stroke-{option}={value}", name.path()).into()
+            })
+            .clone()
+    })
+}
+
 /// The asset path of `name` drawn at `stroke_width` (see [`crate::Assets`]).
 pub(crate) fn icon_path(name: IconName, stroke_width: Option<f32>) -> SharedString {
     match stroke_width {
-        Some(width) => format!("{}#stroke-width={width}", name.path()).into(),
+        Some(width) => stroke_path(name, false, width),
         None => SharedString::new_static(name.path()),
     }
+}
+
+/// The asset path of `name` with its strokes scaled by `scale` (a theme's `icon_stroke_scale`),
+/// or the file as it is.
+pub fn scaled_icon_path(name: IconName, scale: Option<f32>) -> SharedString {
+    match scale {
+        Some(scale) => stroke_path(name, true, scale),
+        None => SharedString::new_static(name.path()),
+    }
+}
+
+/// The path an [`Icon`] without a width of its own paints `name` with in the current theme: for
+/// elements that paint icons themselves (`window.paint_svg`).
+pub fn themed_icon_path(name: IconName, cx: &App) -> SharedString {
+    scaled_icon_path(name, cx.try_global::<crate::Theme>().and_then(|theme| theme.style.icon_stroke_scale))
 }
 
 impl RenderOnce for Icon {
@@ -71,10 +111,7 @@ impl RenderOnce for Icon {
         let color = self.color.unwrap_or_else(|| window.text_style().color);
         let path: SharedString = match self.stroke_width {
             Some(width) => icon_path(self.name, Some(width)),
-            None => match cx.try_global::<crate::Theme>().and_then(|theme| theme.style.icon_stroke_scale) {
-                Some(scale) => format!("{}#stroke-scale={scale}", self.name.path()).into(),
-                None => SharedString::new_static(self.name.path()),
-            },
+            None => themed_icon_path(self.name, cx),
         };
         svg()
             .path(path)

@@ -1309,10 +1309,8 @@ fn rect(origin: Point<Pixels>, b: [f32; 4]) -> Bounds<Pixels> {
 }
 
 fn icon(name: IconName, bounds: Bounds<Pixels>, color: Hsla, window: &mut Window, cx: &mut App) {
-    let path: SharedString = match cx.try_global::<decibell_ui::Theme>().and_then(|t| t.style.icon_stroke_scale) {
-        Some(scale) => format!("{}#stroke-scale={scale}", name.path()).into(),
-        None => SharedString::new_static(name.path()),
-    };
+    // The theme's stroke scale is baked into a path built once per icon (audit 2, B-11).
+    let path = decibell_ui::themed_icon_path(name, cx);
     let _ = window.paint_svg(bounds, path, None, TransformationMatrix::unit(), color, cx);
 }
 

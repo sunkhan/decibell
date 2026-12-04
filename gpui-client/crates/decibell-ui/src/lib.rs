@@ -70,7 +70,7 @@ pub use select::{
 pub use slider::Slider;
 pub use spinner::Spinner;
 pub use toggles::{Checkbox, Segment, SegmentedControl, Switch};
-pub use icon::{Icon, IconName};
+pub use icon::{Icon, IconName, scaled_icon_path, themed_icon_path};
 pub use text::Label;
 pub use theme::{ActiveTheme, FontRole, Theme, Tokens, box_shadows, hsla};
 pub use runs::{Runs, run_style};
