@@ -378,6 +378,62 @@ impl Drop for StreamGuard {
     }
 }
 
+/// Whether `device` (a sink, or a monitor source) is a null sink this process or a process it
+/// started made: `decibell-selftest-<pid>…` ([`NullSink::load`]'s names) with `<pid>` one of
+/// them now. A check's child makes some of its own (`-plug`, `-mic`), named by its own pid.
+pub fn made_by_this_test(device: &str) -> bool {
+    let Some(rest) = device.strip_prefix("decibell-selftest-") else { return false };
+    let digits = rest.find(|c: char| !c.is_ascii_digit()).map_or(rest, |end| &rest[..end]);
+    let Ok(pid) = digits.parse::<u32>() else { return false };
+    pid == std::process::id() || process_tree(std::process::id()).contains(&pid)
+}
+
+/// The stream-audio tap's capture sink (the core's, `capture_audio_pipewire`): a stream of a
+/// test's app may record it; what is linked into it is the voice tests' parents' to check.
+pub fn is_stream_audio_tap(device: &str) -> bool {
+    device.starts_with("decibell_capture")
+}
+
+/// Whether the sound server answers here (Linux with `pactl`): where it doesn't, no test plays
+/// anything on it and nothing can be guarded.
+pub fn guard_available() -> bool {
+    cfg!(target_os = "linux") && pactl(&["info"]).is_ok()
+}
+
+impl StreamGuard {
+    /// The guard the self-test runner keeps around every test (`run_selftests`): every audio
+    /// stream of this process and of every process it starts (a check's app, its headless peers,
+    /// a test's own players and recorders) sits on a null sink of the test's processes, or
+    /// records the stream-audio tap, for the whole test: never on the desktop's devices.
+    pub fn for_selftest() -> StreamGuard {
+        StreamGuard::start(std::process::id(), |s| made_by_this_test(&s.device) || is_stream_audio_tap(&s.device))
+    }
+}
+
+impl GuardReport {
+    /// The guard's verdict: a line for the log, or the error naming each stream it saw on a
+    /// device the test doesn't own.
+    pub fn verdict(&self) -> Result<String> {
+        if let Some(e) = &self.error {
+            bail!("the audio guard couldn't look at the streams: {e}");
+        }
+        if !self.violations.is_empty() {
+            let named: Vec<String> = self
+                .violations
+                .iter()
+                .map(|v| format!("pid {} ({}) {} {}", v.pid, v.node, if v.capture { "recorded" } else { "played on" }, v.device))
+                .collect();
+            bail!("{} audio stream(s) sat on a device that isn't this test's: {}", self.violations.len(), named.join("; "));
+        }
+        let captures = self.streams.iter().filter(|s| s.capture).count();
+        Ok(format!(
+            "audio guard: {} looks; {captures} capture and {} playback stream(s), all on this test's sinks",
+            self.looks,
+            self.streams.len() - captures
+        ))
+    }
+}
+
 /// The names of this process's threads (`/proc/self/task/*/comm`; empty off Linux).
 pub fn thread_names() -> Vec<String> {
     let Ok(tasks) = std::fs::read_dir("/proc/self/task") else { return Vec::new() };
@@ -397,6 +453,43 @@ pub fn has_thread(prefix: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_test_owns_the_sinks_its_processes_made_and_no_other() {
+        let me = std::process::id();
+        assert!(made_by_this_test(&format!("decibell-selftest-{me}")));
+        assert!(made_by_this_test(&format!("decibell-selftest-{me}.monitor")));
+        assert!(made_by_this_test(&format!("decibell-selftest-{me}-plug.monitor")));
+        // A child's own sink.
+        let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+        let childs = made_by_this_test(&format!("decibell-selftest-{}-mic", child.id()));
+        let _ = child.kill();
+        let _ = child.wait();
+        if cfg!(target_os = "linux") {
+            assert!(childs, "a sink of a process the test started is the test's");
+        }
+        // The desktop's, another process's (init is nobody's child), a name without a pid.
+        assert!(!made_by_this_test("alsa_output.pci-0000_00_1f.3.analog-stereo"));
+        assert!(!made_by_this_test("alsa_output.pci-0000_00_1f.3.analog-stereo.monitor"));
+        assert!(!made_by_this_test("decibell-selftest-1"));
+        assert!(!made_by_this_test("decibell-selftest-"));
+        assert!(!made_by_this_test(&format!("my-decibell-selftest-{me}")));
+        assert!(is_stream_audio_tap("decibell_capture") && !is_stream_audio_tap("alsa_output.usb"));
+    }
+
+    #[test]
+    fn a_stream_on_the_desktops_device_fails_the_guard() {
+        let stream = |device: &str, capture| ProcessStream { pid: 7, node: "decibell".into(), device: device.into(), capture };
+        let ours = stream(&format!("decibell-selftest-{}", std::process::id()), false);
+        let clean = GuardReport { looks: 3, streams: vec![ours.clone()], ..GuardReport::default() };
+        assert!(clean.verdict().is_ok_and(|line| line.contains("0 capture and 1 playback")));
+        let desktop = stream("alsa_input.usb-mic", true);
+        let caught = GuardReport { looks: 3, streams: vec![ours, desktop.clone()], violations: vec![desktop], error: None };
+        let error = format!("{:#}", caught.verdict().unwrap_err());
+        assert!(error.contains("recorded alsa_input.usb-mic"), "{error}");
+        let blind = GuardReport { error: Some("no pactl".into()), ..GuardReport::default() };
+        assert!(blind.verdict().is_err(), "a guard that saw nothing is not a pass");
+    }
 
     #[test]
     fn a_process_streams_are_found_by_pid_and_named() {

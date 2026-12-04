@@ -393,7 +393,14 @@ thread_local! {
 
 /// Runs the tests named by `selection` (`all`, one name, or names separated by commas) in
 /// order and prints a log. Returns whether all of them passed.
-pub async fn run_selftests(tests: Vec<SelfTest>, selection: &str, cx: TestCx) -> bool {
+///
+/// `guard_audio`: keep [`StreamGuard::for_selftest`] around each test (the top-level run of
+/// `--selftest`; a `--check` child is inside its parent's guard): a test any of whose processes
+/// had an audio stream on a device it doesn't own fails, whatever it checked itself. Where the
+/// sound server doesn't answer (no `pactl`: Windows) nothing is guarded, and the run says so.
+///
+/// [`StreamGuard::for_selftest`]: crate::test_audio::StreamGuard::for_selftest
+pub async fn run_selftests(tests: Vec<SelfTest>, selection: &str, cx: TestCx, guard_audio: bool) -> bool {
     let selected: Vec<&SelfTest> = if selection == "all" {
         tests.iter().collect()
     } else {
@@ -413,13 +420,30 @@ pub async fn run_selftests(tests: Vec<SelfTest>, selection: &str, cx: TestCx) ->
         selected
     };
 
+    let guard_audio = guard_audio && crate::test_audio::guard_available();
+    if !guard_audio {
+        println!("selftest: no audio guard in this run (a check's child, or no pactl)");
+    }
     let (mut failed, mut unmeasured, mut skipped) = (0, 0, 0);
     for test in &selected {
         println!("selftest {}: {}", test.name, test.about);
         let started = Instant::now();
         RELAYED_INCONCLUSIVE.with(|r| r.borrow_mut().take());
         SKIPPED.with(|s| s.borrow_mut().take());
+        let guard = guard_audio.then(crate::test_audio::StreamGuard::for_selftest);
         let result = (test.run)(cx.clone()).await;
+        // Whatever the test said: a stream on a device it doesn't own fails it.
+        let result = match guard.map(crate::test_audio::StreamGuard::finish).map(|report| report.verdict()) {
+            Some(Ok(line)) => {
+                println!("    {line}");
+                result
+            }
+            Some(Err(guarded)) => match result {
+                Ok(()) => Err(guarded),
+                Err(error) => Err(error.context(format!("and {guarded:#}"))),
+            },
+            None => result,
+        };
         let ms = started.elapsed().as_millis();
         // A parent whose child said INCONCLUSIVE passed only its own part: it is inconclusive too.
         let result = match (result, RELAYED_INCONCLUSIVE.with(|r| r.borrow_mut().take())) {

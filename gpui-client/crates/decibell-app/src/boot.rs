@@ -344,9 +344,11 @@ fn start(
             return Ok(());
         }
         if let Some((tests, selection)) = tests {
+            let top_level = args.check.is_none();
             cx.spawn(async move |cx| {
                 let test_cx = TestCx::new(cx.clone(), window.into());
-                if !run_selftests(tests, &selection, test_cx).await {
+                // A check's child runs inside its parent's audio guard.
+                if !run_selftests(tests, &selection, test_cx, top_level).await {
                     exit_code.store(1, Ordering::Relaxed);
                 }
                 cx.update(|cx| cx.quit());
