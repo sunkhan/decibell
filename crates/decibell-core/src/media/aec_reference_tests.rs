@@ -51,14 +51,58 @@ fn slow_resolver(primary: String, delay: Duration) -> Resolver {
     })
 }
 
+/// How long a gated lookup waits for its gate before it gives up: only a
+/// lookup run where the gate's own opener waits for it ever gets there.
+const GATE_GIVES_UP: Duration = Duration::from_secs(30);
+
+/// A lookup that lasts until the test says it is done ([`Gate::open`]), not a
+/// span of time: whether the loop waited for it then doesn't depend on how
+/// busy the machine is. One that waits [`GATE_GIVES_UP`] for its gate (the
+/// thread that would open it was waiting on the lookup) says so.
+#[derive(Default)]
+struct Gate {
+    /// (opened by the test, the lookup gave up waiting)
+    state: Mutex<(bool, bool)>,
+    opened: std::sync::Condvar,
+}
+
+impl Gate {
+    fn open(&self) {
+        self.state.lock().unwrap().0 = true;
+        self.opened.notify_all();
+    }
+
+    fn is_open(&self) -> bool {
+        self.state.lock().unwrap().0
+    }
+
+    fn gave_up(&self) -> bool {
+        self.state.lock().unwrap().1
+    }
+}
+
+/// A plan that is made when `gate` opens and names `primary`.
+fn gated_resolver(primary: String, gate: Arc<Gate>) -> Resolver {
+    Arc::new(move |_| {
+        let state = gate.state.lock().unwrap();
+        let (mut state, waited) = gate.opened.wait_timeout_while(state, GATE_GIVES_UP, |s| !s.0).unwrap();
+        if waited.timed_out() {
+            state.1 = true;
+        }
+        AecTargets { primary: Some(primary.clone()), secondary: None }
+    })
+}
+
 /// The voice loop as it paces a playback ring: every 5 ms it refills the ring
 /// to its low-water mark, and a device thread pulls 10 ms every 10 ms of real
 /// time. The pipeline's mark is one pull plus 10 ms; here it is four pulls, so
 /// that a busy machine's scheduling (other builds, other tests) can't starve
 /// the device: only a real stall of the loop does. `work(tick)` runs in the tick
-/// before the refill, as the control messages do. Returns the pulls that found
-/// the ring short (a gap in every voice) and the longest tick.
-fn voice_loop(ticks: usize, mut work: impl FnMut(usize)) -> (u32, Duration) {
+/// before the refill, as the control messages do; the loop runs `ticks` ticks,
+/// then on until `work` says it is done (at most [`GATE_GIVES_UP`] more).
+/// Returns the pulls that found the ring short (a gap in every voice) and the
+/// longest tick.
+fn voice_loop(ticks: usize, mut work: impl FnMut(usize) -> bool) -> (u32, Duration) {
     const PULL: usize = 480;
     const LOW_WATER: usize = 4 * PULL;
     let (mut prod, mut cons) = HeapRb::<i16>::new(48_000).split();
@@ -87,14 +131,18 @@ fn voice_loop(ticks: usize, mut work: impl FnMut(usize)) -> (u32, Duration) {
     // Let the device settle into its period first.
     std::thread::sleep(Duration::from_millis(30));
     let mut longest = Duration::ZERO;
-    for tick in 0..ticks {
+    let started = Instant::now();
+    for tick in 0.. {
         let start = Instant::now();
-        work(tick);
+        let done = work(tick);
         while prod.occupied_len() < LOW_WATER {
             let _ = prod.try_push(1);
         }
         let took = start.elapsed();
         longest = longest.max(took);
+        if tick + 1 >= ticks && (done || started.elapsed() > GATE_GIVES_UP) {
+            break;
+        }
         if took < Duration::from_millis(5) {
             std::thread::sleep(Duration::from_millis(5) - took);
         }
@@ -110,50 +158,74 @@ fn voice_loop(ticks: usize, mut work: impl FnMut(usize)) -> (u32, Duration) {
 /// `EchoReference`, the request returns at once, the loop keeps the ring
 /// filled, and the plan is applied ticks later (the loopback starts on the
 /// test's sink).
+///
+/// Off the loop the lookup is gated rather than timed: it lasts until the
+/// loop has ticked through what 300 ms are to it (60 ticks), and it is the
+/// loop's own thread that ends it. Before (a 300 ms sleep) "the plan came back
+/// after the lookup" was a count of ticks against a span of real time, and a
+/// busy machine's longer ticks fit fewer into it (applied at tick 77 against
+/// 78, 2026-12-04); and "the request returns at once" / "no tick waits on the
+/// lookup" were read off the clock (under 5 ms, under 20 ms), which a busy
+/// machine's scheduling alone broke (a request of 7.4 ms with a build beside
+/// it). Gated, the plan can't come back before the lookup ended, and a
+/// request or tick that waited for the lookup at all, for any time, would
+/// wait for a gate only its own thread opens (the lookup gives up after
+/// [`GATE_GIVES_UP`] and says so): neither depends on how busy the machine
+/// is. The times are still measured and printed; the device's ring (four
+/// pulls deep, see [`voice_loop`]) is what a real stall shows in.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_slow_default_output_lookup_never_holds_up_the_voice_loop() {
     let Some(sink) = super::test_sink::TestSink::load("c4") else { return };
     let delay = Duration::from_millis(300);
     let resolver = slow_resolver(sink.name().to_string(), delay);
+    const ASKED: usize = 20;
+    const LOOKED_UP: usize = ASKED + 300 / 5;
 
     // Before: the lookup on the loop's thread.
     let inline = Arc::clone(&resolver);
     let w = want(sink.name());
     let (short_before, longest_before) = voice_loop(120, |tick| {
-        if tick == 20 {
+        if tick == ASKED {
             let _ = inline(&w);
         }
+        true
     });
 
     // After.
+    let gate = Arc::new(Gate::default());
     let mut rig = Rig::new();
-    let mut aec = EchoReference::with(resolver, test_starter);
+    let mut aec = EchoReference::with(gated_resolver(sink.name().to_string(), Arc::clone(&gate)), test_starter);
     let mut request_took = Duration::ZERO;
     let mut applied_at = None;
+    let mut applied_while_looking_up = false;
     let (short_after, longest_after) = voice_loop(120, |tick| {
-        if tick == 20 {
+        if tick == ASKED {
             let t = Instant::now();
             aec.request(want(sink.name()), Restart::All, &mut rig.cx());
             request_took = t.elapsed();
         }
+        if tick == LOOKED_UP {
+            gate.open();
+        }
         aec.tick(Instant::now(), &mut rig.cx());
         if applied_at.is_none() && aec.targets().2 {
             applied_at = Some(tick);
+            applied_while_looking_up = !gate.is_open();
         }
+        applied_at.is_some()
     });
     println!(
         "C-4, a 300 ms lookup: inline, the longest tick {:.1} ms and {short_before} short device pulls; \
-         off the loop, the request {:.3} ms, the longest tick {:.2} ms, {short_after} short pulls, the plan applied at tick {applied_at:?}",
+         off the loop (the lookup ended at tick {LOOKED_UP}), the request {:.3} ms, the longest tick {:.2} ms, {short_after} short pulls, the plan applied at tick {applied_at:?}",
         longest_before.as_secs_f64() * 1e3,
         request_took.as_secs_f64() * 1e3,
         longest_after.as_secs_f64() * 1e3,
     );
     assert!(longest_before >= delay && short_before >= 20, "the inline lookup stalls the loop (the harness sees it)");
-    assert!(request_took < Duration::from_millis(5), "the request returns at once ({request_took:?})");
-    assert!(longest_after < Duration::from_millis(20), "no tick waits on the lookup ({longest_after:?})");
+    assert!(!gate.gave_up(), "the request or a tick waited for the lookup ({request_took:?}, the longest tick {longest_after:?})");
     assert_eq!(short_after, 0, "the device never finds the ring short");
-    assert!(applied_at.is_some_and(|t| t >= 20 + 300 / 5 - 2), "the plan came back after the lookup ({applied_at:?})");
+    assert!(!applied_while_looking_up && applied_at.is_some_and(|t| t >= LOOKED_UP), "the plan came back after the lookup ({applied_at:?})");
     drop(aec);
 }
 

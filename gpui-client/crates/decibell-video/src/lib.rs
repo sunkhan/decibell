@@ -112,7 +112,8 @@ pub use hub::{
 };
 pub use orient::Orientation;
 pub use packet::{
-    PADDING, Packet, PacketBytes, PaddedVec, copies as packet_copies, regrows as packet_regrows,
+    PADDING, Packet, PacketBytes, PaddedVec, copies as packet_copies, idle_carriers as idle_packet_carriers,
+    regrows as packet_regrows,
 };
 pub use screens::screens;
 pub use selftests::selftests;

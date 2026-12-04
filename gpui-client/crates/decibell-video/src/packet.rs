@@ -124,6 +124,13 @@ pub fn copies() -> u64 {
     COPIES.load(Ordering::Relaxed)
 }
 
+/// Packet carriers waiting to be reused (tests: a producer that wants to know that the next
+/// packets allocate none).
+#[doc(hidden)]
+pub fn idle_carriers() -> usize {
+    CARRIERS.lock().len()
+}
+
 /// `Vec<u8>` packets whose vector had to grow for the padding (a possible move of the bytes).
 /// 0 when the producer reserves [`PADDING`] spare bytes.
 pub fn regrows() -> u64 {

@@ -2,12 +2,12 @@
 //! the queue and FFmpeg's software decoder to a published picture with zero Rust allocations
 //! per frame, anywhere in the process.
 //!
-//! A counting global allocator sees every Rust allocation of every thread: the feeder (a
-//! stand-in for the core's receive thread, recycling its buffers as the core's pool does), the
-//! hub, the decoder thread. FFmpeg and dav1d allocate through libc's malloc directly and are
-//! not counted: per packet FFmpeg makes an `AVBufferRef` for our buffer and one for its own
-//! reference to it (docs/video-design.md §5.5). The GPU paths (Vulkan Video, NVDEC, VA-API,
-//! the software upload) add nothing per frame on our side either: each reuses one command
+//! A counting global allocator sees every Rust allocation of every thread: the producer (the
+//! test's thread, a stand-in for the core's receive thread, recycling its buffers as the core's
+//! pool does), the hub, the decoder thread. FFmpeg and dav1d allocate through libc's malloc
+//! directly and are not counted: per packet FFmpeg makes an `AVBufferRef` for our buffer and one
+//! for its own reference to it (docs/video-design.md §5.5). The GPU paths (Vulkan Video, NVDEC,
+//! VA-API, the software upload) add nothing per frame on our side either: each reuses one command
 //! buffer, one fence and five slots, NVDEC its CUDA imports of those slots and one semaphore,
 //! VA-API its imports of the decoder's surfaces. A headless test cannot show that: all of
 //! them write into images of the renderer's own Vulkan device, which exists only with a
@@ -17,14 +17,28 @@
 //! What can be shown here beyond the steady state: that a decoder failure and the reopen that
 //! follows (the path a fallback from one hardware decoder to the next takes through the hub)
 //! leave it allocation-free again.
+//!
+//! **The same on any machine** (2026-12-04): the producer pushes the file's frames in bursts of
+//! [`BURST`] (what a stream's queue always holds, however long the frames waited) and pushes the
+//! next burst once every buffer of the last one is back in its pool and as many packet carriers
+//! wait to be reused, so exactly that many frames are ever on their way: the pools (the
+//! producer's buffers, the hub's packet carriers) are at their size before the first counted
+//! window, nothing is shed, and every window must be clean. Before, a feeder paced in real time
+//! let a busy machine get more frames in flight than ever before inside a counted window: a pool
+//! growing, 8 allocations in one window at load average 30 (all of them the feeder's buffers and
+//! packet carriers), which failed the test.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use decibell_video::{DecodeBackend, Fault, VideoHub};
-use decibell_video::dbv::{FeedOptions, Feeder};
+use decibell_video::dbv::StreamFile;
+use decibell_video::{
+    DecodeBackend, EncodedFrame, Fault, PADDING, Packet, PacketBytes, Stream, VideoHub,
+    idle_packet_carriers,
+};
 
 struct Counting;
 
@@ -48,83 +62,190 @@ unsafe impl GlobalAlloc for Counting {
 static GLOBAL: Counting = Counting;
 
 /// The counter is the process's: one test at a time.
-static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-fn wait_for(mut done: impl FnMut() -> bool) {
+/// Frames on their way at once: the queue's floor (`queue::MIN_DEPTH`), which it holds whatever
+/// their age, so a burst is never shed.
+const BURST: usize = 3;
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
     let started = Instant::now();
     while !done() {
-        assert!(started.elapsed() < Duration::from_secs(30), "timed out");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-/// Waits until the stream has published `count` pictures. The streams are fed at their own
-/// rate: a machine too busy to decode in real time sheds frames and never gets there, which is
-/// said as such.
-fn wait_published(stream: &decibell_video::Stream, count: u64) {
-    let started = Instant::now();
-    let dropped_before = stream.stats().dropped;
-    loop {
-        let stats = stream.stats();
-        if stats.published >= count {
-            return;
-        }
-        assert_eq!(
-            stats.dropped, dropped_before,
-            "frames were shed before {count} pictures were published: the machine is too busy for a paced test"
-        );
         assert!(
             started.elapsed() < Duration::from_secs(30),
-            "timed out waiting for {count} pictures: {stats:?}"
+            "timed out waiting for {what}"
         );
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
-/// Frames per counted window, and how many windows a stream gets to show a clean one.
+/// The producer's buffers, each made once for the file's largest frame (so a recycled one never
+/// grows) and returned when FFmpeg lets go of its packet.
+struct Pool {
+    free: Mutex<Vec<Vec<u8>>>,
+    made: AtomicUsize,
+}
+
+struct Pooled {
+    bytes: Vec<u8>,
+    home: Arc<Pool>,
+}
+
+// Safety: the Vec's heap block does not move with the struct, and the producer zeroes PADDING
+// bytes of spare capacity after the contents.
+unsafe impl PacketBytes for Pooled {
+    fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    fn zero_padding(&self) -> usize {
+        PADDING
+    }
+}
+
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        // The list was reserved for every buffer there is: the push never grows it.
+        let bytes = std::mem::take(&mut self.bytes);
+        self.home.free.lock().unwrap().push(bytes);
+    }
+}
+
+/// A file's frames pushed into a hub [`BURST`] at a time (see the module docs).
+struct Producer {
+    file: StreamFile,
+    pool: Arc<Pool>,
+    index: u64,
+}
+
+impl Producer {
+    fn open(path: &Path) -> Producer {
+        let mut largest = 0;
+        let mut scan = StreamFile::open(path).unwrap();
+        let mut scratch = Vec::new();
+        loop {
+            let header = scan.next_frame().unwrap();
+            if header.wrapped {
+                break;
+            }
+            largest = largest.max(header.size as usize);
+            scratch.resize(header.size as usize, 0);
+            scan.read(&mut scratch).unwrap();
+        }
+        let pool = Arc::new(Pool {
+            free: Mutex::new(Vec::with_capacity(BURST)),
+            made: AtomicUsize::new(0),
+        });
+        // Every buffer, and as many packet carriers waiting in the hub's pool, before anything
+        // is counted.
+        let packets: Vec<Packet> = (0..BURST)
+            .map(|_| {
+                pool.made.fetch_add(1, Ordering::Relaxed);
+                let mut bytes = vec![0; largest + PADDING];
+                bytes.clear();
+                Packet::new(Pooled {
+                    bytes,
+                    home: pool.clone(),
+                })
+            })
+            .collect();
+        drop(packets);
+        Producer {
+            file: StreamFile::open(path).unwrap(),
+            pool,
+            index: 0,
+        }
+    }
+
+    /// Every buffer is back: nothing of ours is queued or decoding.
+    fn all_home(&self) -> bool {
+        self.pool.free.lock().unwrap().len() == self.pool.made.load(Ordering::Relaxed)
+    }
+
+    /// The next `count` frames, a burst at a time.
+    fn feed(&mut self, hub: &VideoHub, key: &str, count: u64) {
+        let mut left = count;
+        while left > 0 {
+            wait_for("the last burst's buffers and carriers", || {
+                self.all_home() && idle_packet_carriers() >= BURST
+            });
+            for _ in 0..(BURST as u64).min(left) {
+                self.push(hub, key);
+                left -= 1;
+            }
+        }
+        wait_for("the last burst's buffers", || self.all_home());
+    }
+
+    fn push(&mut self, hub: &VideoHub, key: &str) {
+        let header = self.file.next_frame().unwrap();
+        let mut bytes = self
+            .pool
+            .free
+            .lock()
+            .unwrap()
+            .pop()
+            .expect("a buffer is home for every frame of a burst");
+        let len = header.size as usize;
+        bytes.clear();
+        // The padding stays allocated and zero, past the length.
+        bytes.resize(len + PADDING, 0);
+        self.file.read(&mut bytes[..len]).unwrap();
+        bytes.truncate(len);
+        hub.push(
+            key,
+            EncodedFrame {
+                codec: self.file.codec,
+                keyframe: header.keyframe,
+                timestamp: (self.index * 1_000_000 / 60) as i64,
+                data: Packet::new(Pooled {
+                    bytes,
+                    home: self.pool.clone(),
+                }),
+                description: header.description,
+                discontinuity: false,
+            },
+        );
+        self.index += 1;
+    }
+}
+
+/// Frames per counted window, and how many windows a stream is counted over.
 const WINDOW: u64 = 100;
 const WINDOWS: u64 = 3;
 
-/// Counts the process's Rust allocations over windows of [`WINDOW`] published pictures and
-/// requires one window with none.
-///
-/// Why not "the first window": the buffers in flight are pooled (the feeder's here, the core's
-/// in the client; packet carriers), and a pool grows when more of them are in flight at once
-/// than ever before, which is a matter of how deep the queue happened to get: on a quiet
-/// machine never after the warm-up, on a busy one once or twice more (seen: one 20 KB feeder
-/// buffer in a window, at load average 20). That is a pool reaching its high-water mark, a
-/// bounded number of events, and not an allocation per frame, which would be at least
-/// [`WINDOW`] in every window. So: at most a handful in any window, and none in one of them.
-fn assert_a_clean_window(what: &str, stream: &decibell_video::Stream) {
-    let mut counts = Vec::new();
-    for _ in 0..WINDOWS {
+/// Counts the process's Rust allocations over [`WINDOWS`] windows of [`WINDOW`] frames, each
+/// pushed and published: none in any of them.
+fn assert_clean_windows(what: &str, hub: &VideoHub, stream: &Stream, producer: &mut Producer) {
+    let mut counts = [0u64; WINDOWS as usize];
+    for count in counts.iter_mut() {
         let (frames_before, allocations_before) = (
             stream.stats().published,
             ALLOCATIONS.load(Ordering::Relaxed),
         );
-        wait_published(stream, frames_before + WINDOW);
-        let allocations = ALLOCATIONS.load(Ordering::Relaxed) - allocations_before;
-        let frames = stream.stats().published - frames_before;
-        println!("{what}: {allocations} Rust allocations over {frames} frames");
-        // Stored after the window was read: the vector's own growth is not in a window.
-        counts.push(allocations);
-        if allocations == 0 {
-            return;
-        }
-        assert!(
-            allocations < 8,
-            "{what}: {allocations} allocations over {frames} frames"
-        );
+        producer.feed(hub, stream.key(), WINDOW);
+        wait_for("the window's pictures", || {
+            stream.stats().published == frames_before + WINDOW
+        });
+        *count = ALLOCATIONS.load(Ordering::Relaxed) - allocations_before;
     }
-    panic!("{what}: no window of {WINDOW} frames without an allocation: {counts:?}");
+    println!("{what}: {counts:?} Rust allocations in windows of {WINDOW} frames");
+    assert_eq!(
+        counts,
+        [0; WINDOWS as usize],
+        "{what}: Rust allocations in windows of {WINDOW} frames"
+    );
+}
+
+fn streams_dir() -> PathBuf {
+    std::env::var_os("DECIBELL_VIDEO_STREAMS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../vendor/streams"))
 }
 
 #[test]
 fn no_rust_allocation_per_frame_in_the_steady_state() {
     let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let dir = std::env::var_os("DECIBELL_VIDEO_STREAMS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../vendor/streams"));
+    let dir = streams_dir();
     for name in ["1080p60_h264.dbv", "1080p60_hevc.dbv", "1080p60_av1.dbv"] {
         let path = dir.join(name);
         if !path.is_file() {
@@ -137,21 +258,11 @@ fn no_rust_allocation_per_frame_in_the_steady_state() {
         let hub = VideoHub::headless();
         let stream = hub.stream(name);
         let _viewer = stream.viewer();
-        // 400 frames at 60 fps. The first 80 warm everything up: the keyframe is the largest
-        // frame, so the feeder's recycled buffers reach their final size at once.
-        let mut feeder = Feeder::start(
-            hub.clone(),
-            name,
-            &path,
-            FeedOptions {
-                frames: Some(80 + WINDOWS * WINDOW + 20),
-                unpaced: false,
-            },
-        )
-        .unwrap();
-        wait_published(&stream, 80);
-        assert_a_clean_window(name, &stream);
-        feeder.stop();
+        let mut producer = Producer::open(&path);
+        // The first 80 frames warm everything up (the decoder, its threads, the stream's state).
+        producer.feed(&hub, name, 80);
+        wait_for("the warm-up's pictures", || stream.stats().published == 80);
+        assert_clean_windows(name, &hub, &stream, &mut producer);
         let stats = stream.stats();
         assert_eq!(
             stats.dropped, 0,
@@ -161,7 +272,7 @@ fn no_rust_allocation_per_frame_in_the_steady_state() {
         assert_eq!(decibell_video::packet_regrows(), 0);
         // The decoder thread is gone before the next stream (or the next test) is counted.
         drop(_viewer);
-        wait_for(|| hub.decoder_threads() == 0);
+        wait_for("the decoder thread to exit", || hub.decoder_threads() == 0);
     }
 }
 
@@ -171,10 +282,7 @@ fn no_rust_allocation_per_frame_in_the_steady_state() {
 #[test]
 fn no_rust_allocation_per_frame_after_a_decoder_was_replaced() {
     let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let dir = std::env::var_os("DECIBELL_VIDEO_STREAMS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../vendor/streams"));
-    let path = dir.join("1080p60_h264.dbv");
+    let path = streams_dir().join("1080p60_h264.dbv");
     if !path.is_file() {
         eprintln!("skipped: {} is missing", path.display());
         return;
@@ -184,28 +292,23 @@ fn no_rust_allocation_per_frame_after_a_decoder_was_replaced() {
     hub.set_decoder_order(Some(&[DecodeBackend::Software]));
     let stream = hub.stream("replaced");
     let _viewer = stream.viewer();
+    let mut producer = Producer::open(&path);
     // The file has a keyframe every 240 frames: the decoder that fails at frame 100 is
     // replaced at frame 240.
-    let mut feeder = Feeder::start(
-        hub.clone(),
-        "replaced",
-        &path,
-        FeedOptions {
-            frames: Some(240 + 60 + WINDOWS * WINDOW + 20),
-            unpaced: false,
-        },
-    )
-    .unwrap();
-    wait_published(&stream, 100);
+    producer.feed(&hub, "replaced", 100);
+    wait_for("the first decoder's pictures", || stream.stats().published == 100);
     stream.inject(Fault::DecodeError);
-    wait_for(|| stream.stats().decoder_opens == 2);
+    producer.feed(&hub, "replaced", 140);
     let reopened_at = stream.stats().published;
-    wait_published(&stream, reopened_at + 60);
-    assert_a_clean_window("after a replaced decoder", &stream);
-    feeder.stop();
+    producer.feed(&hub, "replaced", 60);
+    wait_for("the second decoder's pictures", || {
+        stream.stats().published == reopened_at + 60
+    });
+    assert_eq!(stream.stats().decoder_opens, 2);
+    assert_clean_windows("after a replaced decoder", &hub, &stream, &mut producer);
     let stats = stream.stats();
     assert_eq!((stats.errors, stats.decoder_opens), (1, 2));
     assert_eq!(stats.backend, Some(DecodeBackend::Software));
     drop(_viewer);
-    wait_for(|| hub.decoder_threads() == 0);
+    wait_for("the decoder thread to exit", || hub.decoder_threads() == 0);
 }

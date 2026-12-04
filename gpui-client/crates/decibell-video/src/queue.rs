@@ -318,6 +318,12 @@ impl FrameQueue {
         }
     }
 
+    /// Unit tests: whether the queue still gives a new decoder its [`CATCH_UP`] room.
+    #[cfg(test)]
+    pub fn is_catching_up(&self) -> bool {
+        self.state.lock().catching_up
+    }
+
     /// Called by the decoder thread after a new decoder's pictures: once it finds the queue
     /// empty the decoder keeps up, and the queue is [`DEPTH`] deep from then on. Returns
     /// whether that is now the case.

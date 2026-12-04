@@ -195,6 +195,15 @@ struct ViewerEntry {
     keeper: bool,
 }
 
+/// Unit tests: what [`Stream::hold_decoder_until_released`] hands the decoder thread.
+#[cfg(test)]
+pub(crate) struct HeldDecoder {
+    /// Told when the thread holds its frame.
+    holding: mpsc::SyncSender<()>,
+    /// The test lets go (a message, or the sender dropped).
+    release: mpsc::Receiver<()>,
+}
+
 pub(crate) struct StreamShared {
     key: Box<str>,
     /// The `<n>` of `decibell-video-<n>`.
@@ -214,6 +223,10 @@ pub(crate) struct StreamShared {
     /// 0 none, 1 decode error, 2 device loss, 3 hold the decoder thread for `hold_ms`.
     fault: AtomicU8,
     hold_ms: AtomicU32,
+    /// Unit tests: hold the decoder thread with its next frame in hand until the test lets it go
+    /// ([`Stream::hold_decoder_until_released`]).
+    #[cfg(test)]
+    held: Mutex<Option<HeldDecoder>>,
     /// A picture of this stream was published since its first viewer came.
     has_picture: AtomicBool,
     /// [`StreamEvent::Stalled`] was sent and no picture came since.
@@ -494,6 +507,8 @@ impl VideoHub {
                     denied: AtomicU8::new(0),
                     fault: AtomicU8::new(0),
                     hold_ms: AtomicU32::new(0),
+                    #[cfg(test)]
+                    held: Mutex::new(None),
                     has_picture: AtomicBool::new(false),
                     stalled: AtomicBool::new(false),
                     capture: CaptureCell::default(),
@@ -525,6 +540,13 @@ impl VideoHub {
     /// decoder thread (started here if there is none), or shed. Frames of a stream nobody
     /// displays, or that was never created, are dropped.
     pub fn push(&self, key: &str, frame: EncodedFrame) {
+        self.push_arrived(key, frame, None);
+    }
+
+    /// [`Self::push`], with the frame's arrival on a clock of the caller's (`None`: now). Tests
+    /// keep a stream's clock themselves, so that the queue's depth, measured in arrival times,
+    /// doesn't depend on how busy the machine is.
+    pub(crate) fn push_arrived(&self, key: &str, frame: EncodedFrame, arrived: Option<Instant>) {
         // The map's lock is held for the lookup only: the callbacks below are the app's code.
         let stream = self.inner.streams.read().get(key).cloned();
         let Some(stream) = stream else {
@@ -551,7 +573,7 @@ impl VideoHub {
                 keyframe: frame.keyframe,
                 timestamp: frame.timestamp,
                 description: frame.description.map(Description::Owned),
-                arrived: Instant::now(),
+                arrived: arrived.unwrap_or_else(Instant::now),
                 epoch: 0,
             },
             frame.discontinuity,
@@ -1007,6 +1029,12 @@ fn decode_one(
         // The test hook: this thread does not run for a while, with a frame in hand.
         std::thread::sleep(Duration::from_millis(stream.hold_ms.load(RELAXED) as u64));
     }
+    #[cfg(test)]
+    if let Some(held) = stream.held.lock().take() {
+        // Unit tests: the same, for as long as the test says.
+        let _ = held.holding.send(());
+        let _ = held.release.recv_timeout(Duration::from_secs(60));
+    }
 
     // A new codec, or a keyframe with a new configuration record, needs a new decoder (the
     // renderer's reconfigure).
@@ -1429,6 +1457,20 @@ impl Stream {
             .hold_ms
             .store(gap.as_millis() as u32, RELAXED);
         self.shared.fault.store(3, RELAXED);
+    }
+
+    /// Unit tests: the stream's decoder thread holds its next frame until the returned sender is
+    /// used or dropped, as a thread the scheduler holds back does, for exactly as long as the test
+    /// takes; the receiver hears when it holds it.
+    #[cfg(test)]
+    pub(crate) fn hold_decoder_until_released(&self) -> (mpsc::Receiver<()>, mpsc::SyncSender<()>) {
+        let (holding, holds) = mpsc::sync_channel(1);
+        let (release, released) = mpsc::sync_channel(1);
+        *self.shared.held.lock() = Some(HeldDecoder {
+            holding,
+            release: released,
+        });
+        (holds, release)
     }
 
     /// Makes the stream's decoder fail once (tests of the recovery paths).
@@ -2294,43 +2336,110 @@ mod tests {
         }
     }
 
+    /// A file's frames on a clock of the test's: each arrives one 60 fps interval after the one
+    /// before, whatever the real time ([`VideoHub::push_arrived`]).
+    struct Clocked {
+        file: StreamFile,
+        start: Instant,
+        index: u32,
+    }
+
+    impl Clocked {
+        fn open(path: &std::path::Path) -> Self {
+            Clocked {
+                file: StreamFile::open(path).unwrap(),
+                start: Instant::now(),
+                index: 0,
+            }
+        }
+
+        /// The next `count` frames, read first so that they arrive together.
+        fn read(&mut self, count: usize) -> Vec<(bool, Vec<u8>)> {
+            (0..count)
+                .map(|_| {
+                    let header = self.file.next_frame().unwrap();
+                    let mut bytes = Vec::with_capacity(header.size as usize + crate::packet::PADDING);
+                    bytes.resize(header.size as usize, 0);
+                    self.file.read(&mut bytes).unwrap();
+                    (header.keyframe, bytes)
+                })
+                .collect()
+        }
+
+        fn push(&mut self, hub: &VideoHub, stream: &Stream, (keyframe, bytes): (bool, Vec<u8>)) {
+            // Exact to the nanosecond: six intervals are exactly the queue's 100 ms.
+            let at_ns = self.index as u64 * 1_000_000_000 / 60;
+            hub.push_arrived(
+                stream.key(),
+                EncodedFrame {
+                    codec: self.file.codec,
+                    keyframe,
+                    timestamp: (at_ns / 1000) as i64,
+                    data: Packet::from(bytes),
+                    description: None,
+                    discontinuity: false,
+                },
+                Some(self.start + Duration::from_nanos(at_ns)),
+            );
+            self.index += 1;
+        }
+
+        /// `count` frames one at a time, each once the one before was published.
+        fn play(&mut self, hub: &VideoHub, stream: &Stream, count: usize) {
+            for _ in 0..count {
+                let published = stream.stats().published;
+                let frame = self.read(1).remove(0);
+                self.push(hub, stream, frame);
+                wait_for("the frame's picture", || stream.stats().published > published);
+            }
+        }
+    }
+
     /// The decoder thread held back for less than the queue's depth loses nothing and asks for
     /// nothing; held back for longer it sheds and asks for a keyframe, as it always did.
+    ///
+    /// Measured on the stream's own clock (frames 1/60 s apart in arrival time, [`Clocked`]),
+    /// with the decoder held until the test lets it go and frames outside the holds pushed one
+    /// at a time: nothing depends on how busy the machine is. (Before 2026-12-04: a feeder in
+    /// real time and a decoder that slept 80 ms. A busy machine shed frames before the hold, or
+    /// woke the decoder late enough for the 100 ms to fill.)
     #[test]
     fn a_short_starvation_is_ridden_out_and_a_long_one_sheds() {
-        use crate::dbv::{FeedOptions, Feeder};
         let Some(path) = stream_file("1080p60_h264.dbv") else {
             return;
         };
         let hub = VideoHub::headless();
         let stream = hub.stream("starved");
         let _viewer = stream.viewer();
-        let mut feeder = Feeder::start(
-            hub.clone(),
-            "starved",
-            &path,
-            FeedOptions {
-                frames: None,
-                unpaced: false,
-            },
-        )
-        .unwrap();
-        hub.set_callbacks(HubCallbacks {
-            request_keyframe: Box::new({
-                let answer = feeder.keyframe_answer();
-                move |_| answer()
-            }),
-            ..Default::default()
-        });
-        wait_for("the stream to play", || stream.stats().published >= 60);
+        // The first viewer asks for a keyframe: the next request is held back for 500 ms of real
+        // time (see the overflow below).
+        let viewer_asked = Instant::now();
+        let mut clock = Clocked::open(&path);
+        // The first picture with nothing waiting ends the new decoder's catch-up room: the queue
+        // is 100 ms deep from then on.
+        clock.play(&hub, &stream, 1);
+        wait_for("the decoder to catch up", || !stream.shared.queue.is_catching_up());
+        clock.play(&hub, &stream, 59);
         let before = stream.stats();
-        assert_eq!(before.dropped, 0, "the machine is too busy for a paced test");
-        // 80 ms at 60 fps: five frames arrive meanwhile, two more than the queue used to hold.
-        stream.hold_decoder(Duration::from_millis(80));
+        assert_eq!((before.published, before.dropped), (60, 0));
+
+        // Held with a frame in hand while five more arrive, 83 ms: two more than the queue used
+        // to hold, less than its 100 ms.
+        let (holds, release) = stream.hold_decoder_until_released();
+        let frame = clock.read(1).remove(0);
+        clock.push(&hub, &stream, frame);
+        holds.recv_timeout(Duration::from_secs(20)).expect("the decoder holds the frame");
+        for frame in clock.read(5) {
+            clock.push(&hub, &stream, frame);
+        }
+        let held = stream.stats();
+        assert_eq!((held.queue, held.dropped), (5, 0), "all five wait");
+        drop(release);
         wait_for("the backlog to be worked off", || {
             let stats = stream.stats();
-            stats.published >= before.published + 30 && stats.queue == 0
+            stats.published == before.published + 6 && stats.queue == 0
         });
+        clock.play(&hub, &stream, 30);
         let after = stream.stats();
         assert_eq!(
             (after.dropped, after.keyframe_requests, after.errors),
@@ -2339,21 +2448,45 @@ mod tests {
         );
         assert_eq!(after.decoded, after.received - after.queue as u64);
 
-        // 400 ms: the queue overflows at 100 ms, the chain is broken, a keyframe is asked for
-        // and the stream goes on with it, on the same decoder. (The streamer's answer arrives
-        // while the thread is still held and overflows in turn: a second request, sent when
-        // the 500 ms between requests have passed, as with the three-frame queue.)
-        stream.hold_decoder(Duration::from_millis(400));
-        wait_for("the overflow", || stream.stats().dropped > 0);
-        wait_for("the stream to go on", || {
-            let stats = stream.stats();
-            stats.published >= after.published + 60 && stats.queue == 0
-        });
-        let end = stream.stats();
-        let asked = end.keyframe_requests - after.keyframe_requests;
+        // 400 ms: 24 frames arrive while the decoder is held. Six wait; the seventh finds the
+        // oldest waiting for 100 ms and is shed, the chain is broken, a keyframe is asked for, and
+        // the deltas after it are refused at the door (asked again only once 500 ms of real time
+        // passed: the pushes take microseconds, so one request, two at the most).
+        // The overflow's request must not fall inside the 500 ms the viewer's own request holds
+        // the next one back for (a run this fast gets here sooner): waited out, a lower bound.
+        let throttled_until = viewer_asked + Duration::from_millis(KEYFRAME_REQUEST_INTERVAL_MS + 50);
+        if let Some(wait) = throttled_until.checked_duration_since(Instant::now()) {
+            std::thread::sleep(wait);
+        }
+        let (holds, release) = stream.hold_decoder_until_released();
+        let frame = clock.read(1).remove(0);
+        clock.push(&hub, &stream, frame);
+        holds.recv_timeout(Duration::from_secs(20)).expect("the decoder holds the frame");
+        for frame in clock.read(24) {
+            clock.push(&hub, &stream, frame);
+        }
+        let during = stream.stats();
+        assert_eq!(
+            (during.queue, during.dropped - after.dropped),
+            (6, 18),
+            "six frames wait, the other eighteen are lost"
+        );
+        let asked = during.keyframe_requests - after.keyframe_requests;
         assert!((1..=2).contains(&asked), "{asked} keyframe requests");
-        assert_eq!((end.errors, end.decoder_opens), (0, 1));
-        feeder.stop();
+        drop(release);
+        wait_for("the waiting frames to be decoded", || {
+            let stats = stream.stats();
+            stats.published == after.published + 7 && stats.queue == 0
+        });
+        // The streamer's answer, its keyframe: the stream goes on with it, on the same decoder.
+        clock.file.rewind().unwrap();
+        clock.play(&hub, &stream, 60);
+        let end = stream.stats();
+        assert_eq!(end.published, after.published + 7 + 60);
+        assert_eq!(
+            (end.errors, end.decoder_opens, end.dropped, end.keyframe_requests),
+            (0, 1, during.dropped, during.keyframe_requests)
+        );
     }
 
     /// A stream that had a picture and gets no frames says so once after `STALLED_AFTER`, asks
