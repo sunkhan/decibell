@@ -26,7 +26,7 @@ use decibell_model::stores::permissions::perm;
 use decibell_model::{Model, ServerId, Uid};
 use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, ScrollArea, ScrollHandle, title_tooltip};
 use gpui::{
-    AnyElement, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, IntoElement, Render,
+    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, IntoElement, Render,
     SharedString, StyleRefinement, Subscription, Window, anchored, canvas, div, prelude::*, px,
 };
 
@@ -73,6 +73,8 @@ pub struct VoicePane {
     channels: Option<(ServerId, Subscription)>,
     /// The focused stream owner's nickname in the session's community (the header).
     nickname: NicknameWatch,
+    /// The header's MLS badge: a tab stop while it copies the privacy code (audit 2, C-41).
+    e2ee_focus: gpui::FocusHandle,
     _subs: Vec<Subscription>,
     _watch: Watch,
 }
@@ -137,6 +139,13 @@ impl VoicePane {
             scroll: ScrollHandle::new(),
             channels: None,
             nickname: NicknameWatch::default(),
+            e2ee_focus: {
+                let focus = cx.focus_handle().tab_index(0).tab_stop(true);
+                if decibell_shell::probes::enabled() {
+                    E2EE_FOCUS.with(|f| *f.borrow_mut() = Some(focus.clone()));
+                }
+                focus
+            },
             _watch: watch,
         };
         pane.relayout(cx);
@@ -405,7 +414,7 @@ impl VoicePane {
                 SharedString::from(format!("{name}'s screen"))
             }
         });
-        let badge = s.connected.then(|| encryption_badge(&s.e2ee, cx));
+        let badge = s.connected.then(|| encryption_badge(&s.e2ee, &self.e2ee_focus, cx));
         let theme = cx.theme();
         let title = |text: SharedString| {
             Label::new(text)
@@ -628,7 +637,7 @@ fn badge_words(e2ee: &Option<VoiceE2ee>, name: impl Fn(Uid) -> String) -> (&'sta
     }
 }
 
-fn encryption_badge(e2ee: &Option<VoiceE2ee>, cx: &mut Context<VoicePane>) -> impl IntoElement + use<> {
+fn encryption_badge(e2ee: &Option<VoiceE2ee>, focus: &gpui::FocusHandle, cx: &mut Context<VoicePane>) -> impl IntoElement + use<> {
     let model = Model::global(cx).clone();
     let (label, title) = badge_words(e2ee, |uid| model.name_of(uid, &"Unknown user".into(), cx).to_string());
     decibell_shell::probes::text("voice-e2ee", &SharedString::from(label));
@@ -645,7 +654,7 @@ fn encryption_badge(e2ee: &Option<VoiceE2ee>, cx: &mut Context<VoicePane>) -> im
         .then(|| e2ee.as_ref().map(|e| e.privacy_code.clone()))
         .flatten()
         .filter(|c| !c.is_empty());
-    div()
+    let badge = div()
         .id("voice-e2ee")
         .relative()
         .children(decibell_shell::probes::probe("voice-e2ee-badge"))
@@ -657,24 +666,79 @@ fn encryption_badge(e2ee: &Option<VoiceE2ee>, cx: &mut Context<VoicePane>) -> im
         .rounded(theme.radius_sm)
         .bg(bg)
         .px_2()
-        .when_some(copy_code, |this, code| {
-            this.cursor_pointer()
-                .hover(move |st| st.bg(hover_bg))
-                .on_click(move |_: &ClickEvent, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
-                    let toasts = Model::global(cx).toasts.clone();
-                    let detail = SharedString::from(format!("Compare {code} with everyone in the channel."));
-                    toasts.update(cx, |t, cx| t.success("Voice privacy code copied", Some(detail), cx));
-                })
-        })
         .tooltip(title_tooltip(title))
         .child(Icon::new(IconName::ChatLock).size(px(11.)).color(fg))
-        .child(Label::new(label).font(FontRole::Meta).size(theme.scaled.text_micro).weight(500.).color(fg).nowrap())
+        .child(Label::new(label).font(FontRole::Meta).size(theme.scaled.text_micro).weight(500.).color(fg).nowrap());
+    match copy_code {
+        Some(code) => copyable_code(badge.hover(move |st| st.bg(hover_bg)), code, focus, cx).into_any_element(),
+        None => badge.into_any_element(),
+    }
+}
+
+thread_local! {
+    /// With test probes on: the MLS badge's focus handle.
+    static E2EE_FOCUS: std::cell::RefCell<Option<gpui::FocusHandle>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the header's MLS badge holds the keyboard focus (with test probes on; false otherwise).
+pub fn e2ee_badge_focused(window: &Window) -> bool {
+    E2EE_FOCUS.with(|f| f.borrow().as_ref().is_some_and(|h| h.is_focused(window)))
+}
+
+/// The privacy code's copy on `el`, by a click and from the keyboard: a tab stop with the client's
+/// focus ring that Enter / Space press (GPUI's keyboard click reaches `on_click`; audit 2, C-41).
+fn copyable_code(el: gpui::Stateful<gpui::Div>, code: SharedString, focus: &gpui::FocusHandle, cx: &App) -> gpui::Stateful<gpui::Div> {
+    let ring = cx.theme().shadow_ring.clone();
+    el.track_focus(focus)
+        .focus_visible(move |st| st.shadow(ring))
+        .cursor_pointer()
+        .on_click(move |_: &ClickEvent, _, cx| copy_privacy_code(&code, cx))
+}
+
+fn copy_privacy_code(code: &SharedString, cx: &mut App) {
+    cx.write_to_clipboard(ClipboardItem::new_string(code.to_string()));
+    if let Some(model) = cx.try_global::<Model>().cloned() {
+        let detail = SharedString::from(format!("Compare {code} with everyone in the channel."));
+        model.toasts.update(cx, |t, cx| t.success("Voice privacy code copied", Some(detail), cx));
+    }
 }
 
 #[cfg(test)]
 mod badge_tests {
     use super::*;
+
+    struct CodeHolder {
+        focus: gpui::FocusHandle,
+    }
+
+    impl Render for CodeHolder {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size(px(200.)).child(copyable_code(div().id("code").size(px(40.)), "04821 91034".into(), &self.focus, cx))
+        }
+    }
+
+    /// The privacy code's badge is reached by Tab and copies on Enter and on Space, as a click
+    /// does (audit 2, C-41: it took no keyboard focus). The test platform's clipboard.
+    #[gpui::test]
+    fn the_privacy_code_copies_from_the_keyboard(cx: &mut gpui::TestAppContext) {
+        use gpui::{KeyCode, KeyDownEvent, KeyUpEvent, Keystroke};
+        cx.update(|cx| decibell_ui::Theme::init(cx, decibell_theme::ThemeId::default()));
+        let (holder, cx) = cx.add_window_view(|_, cx| CodeHolder { focus: cx.focus_handle().tab_index(0).tab_stop(true) });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        let focus = cx.update(|_, cx| holder.read(cx).focus.clone());
+        assert!(cx.update(|window, _| focus.is_focused(window)), "Tab doesn't reach the badge");
+        for key in ["enter", "space"] {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+            let keystroke = Keystroke::parse(key).unwrap();
+            cx.simulate_event(KeyDownEvent { keystroke: keystroke.clone(), is_held: false, prefer_character_input: false, code: KeyCode::Unknown });
+            cx.simulate_event(KeyUpEvent { keystroke, code: KeyCode::Unknown });
+            cx.run_until_parked();
+            let copied = cx.read_from_clipboard().and_then(|c| c.text());
+            assert_eq!(copied.as_deref(), Some("04821 91034"), "{key} didn't copy the code");
+        }
+    }
 
     #[test]
     fn the_mls_badge_reads_the_groups_phase() {
