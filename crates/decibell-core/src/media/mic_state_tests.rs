@@ -94,8 +94,7 @@ impl Rig {
         engine.set_auto_sensitivity(false);
         engine.set_voice_threshold(-96.0);
         wire.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
-        let mut state = crate::state::AppState::default();
-        state.voice_engine = Some(engine);
+        let state = crate::state::AppState { voice_engine: Some(engine), ..Default::default() };
         Some(Rig { state, _one: one, wire, _mic: mic, _out: out, _rt: rt })
     }
 

@@ -131,8 +131,7 @@ pub(crate) fn token(from_now: i64, tag: &str) -> String {
 
 /// A private AppState for a test (never the process's shared one: other tests use that).
 pub(crate) fn state_with_token(jwt: &str) -> Arc<tokio::sync::Mutex<crate::state::AppState>> {
-    let mut s = crate::state::AppState::default();
-    s.token = Some(jwt.to_string());
+    let s = crate::state::AppState { token: Some(jwt.to_string()), ..Default::default() };
     Arc::new(tokio::sync::Mutex::new(s))
 }
 
