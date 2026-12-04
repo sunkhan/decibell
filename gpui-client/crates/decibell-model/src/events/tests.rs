@@ -739,11 +739,22 @@ fn a_leave_settles_on_the_communitys_answer(cx: &mut TestAppContext) {
     assert_eq!(still_in(&model, cx), (false, false, false));
     cx.read(|cx| assert_eq!(model.nav.read(cx).active_view, ActiveView::Browse));
 
-    // The owner's leave is never sent: nothing starts.
+    // The owner's leave is never sent: nothing starts. (The stand-in records every request: with
+    // the guard gone, `leave_server` would be sent, the core refusing it only later.)
     let me = cx.read(|cx| model.auth.read(cx).uid);
     deliver(&model, cx, [auth_ok("1", "1", "Daily Gaming", me, daily_gaming_channels())]);
+    let toasts_before = toasts(&model, cx).len();
+    crate::call::sent::clear();
     cx.update(|cx| crate::actions::servers::leave(gaming(), cx));
+    cx.run_until_parked();
+    assert_eq!(crate::call::sent::count("leave_server"), 0, "the owner's leave was sent");
     assert!(!cx.read(|cx| model.connections.read(cx).is_leaving(gaming())));
+    assert_eq!(toasts(&model, cx).len(), toasts_before, "nothing to say: nothing was tried");
+    // A member's leave is sent (the stand-in sees it).
+    deliver(&model, cx, [auth_ok("1", "1", "Daily Gaming", 1, daily_gaming_channels())]);
+    crate::call::sent::clear();
+    cx.update(|cx| crate::actions::servers::leave(gaming(), cx));
+    assert_eq!(crate::call::sent::count("leave_server"), 1);
 }
 
 #[gpui::test]
