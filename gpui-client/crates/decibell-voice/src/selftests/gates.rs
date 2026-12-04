@@ -18,7 +18,7 @@
 use decibell_model::stores::permissions::perm;
 
 use super::privacy_code_flows::tooltip_of;
-use super::tones::{self, Tone, join_with_mic, mic_sink, parent_with_mic, use_mic};
+use super::tones::{self, Tone, join_with_mic, mic_sink, muted_not_deafened, parent_with_mic, use_mic};
 use super::*;
 
 /// The throwaway channel's name prefix: the parent deletes every channel starting with it.
@@ -128,12 +128,7 @@ async fn check_no_speak(cx: TestCx) -> Result<()> {
     }
     let me = me(&cx)?;
     // Muted (ready's), not deafened: the detector listens.
-    cx.update(|_, cx| actions::voice::set_deafen(false, cx))?;
-    wait_for(&cx, Duration::from_secs(5), "muted, not deafened", |cx| {
-        let s = model(cx).live.voice.session.read(cx);
-        s.muted && !s.deafened
-    })
-    .await?;
+    muted_not_deafened(&cx).await?;
 
     // 1. Blocked: the panel's button, its tooltip, the roster.
     wait_drawn(&cx, "the mute button drawn blocked", || probes::flag_set("user-panel-speak-blocked")).await?;

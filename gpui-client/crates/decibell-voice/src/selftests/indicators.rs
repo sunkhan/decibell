@@ -23,7 +23,7 @@
 use decibell_core::hotkeys::Action;
 use gpui::SharedString;
 
-use super::tones::{self, Recorder, Tone, join_with_mic, mic_sink, parent_with_mic, session_on_mic, use_mic};
+use super::tones::{self, Recorder, Tone, join_with_mic, mic_sink, muted_not_deafened, parent_with_mic, session_on_mic, use_mic};
 use super::*;
 
 pub(super) fn tests() -> Vec<SelfTest> {
@@ -117,8 +117,7 @@ async fn check_muted_bubble(cx: TestCx) -> Result<()> {
     use_mic(&cx, &mic)?;
     join_with_mic(&cx, LOUNGE, &mic).await?;
     // Muted (ready's) but not deafened: where the detector listens.
-    cx.update(|_, cx| actions::voice::set_deafen(false, cx))?;
-    self_state_is(&cx, "muted, not deafened", (true, false)).await?;
+    muted_not_deafened(&cx).await?;
     cx.sleep(Duration::from_millis(800)).await;
     ensure!(!cx.update(|_, cx| muted_speaking(cx))? && !bubble_drawn(), "the bubble shows on a silent microphone");
 
@@ -187,11 +186,7 @@ async fn check_muted_bubble(cx: TestCx) -> Result<()> {
     drop(tone);
     cx.log(format_args!("leaving cleared the bubble ({} ms)", t.as_millis()));
     join_with_mic(&cx, LOUNGE, &mic).await?;
-    let state = cx.update(|_, cx| self_state(cx))?;
-    if state.1 {
-        cx.update(|_, cx| actions::voice::set_deafen(false, cx))?;
-    }
-    self_state_is(&cx, "back in Lounge, muted", (true, false)).await?;
+    muted_not_deafened(&cx).await?;
     let (tone, _) = talk_until_shown(&cx, &mic, "back in Lounge after leaving", 3.).await?;
     drop(tone);
     leave(&cx).await?;
