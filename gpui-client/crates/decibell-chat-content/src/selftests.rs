@@ -71,6 +71,21 @@ pub fn selftests() -> Vec<SelfTest> {
             run: |cx| Box::pin(fixture_parent(cx, "content-scroll-fixture")),
         },
         SelfTest {
+            name: "content-retention",
+            about: "the community's retention sweep reaching an open list (CHANNEL_PRUNED as the server sends it): pruned rows above the one being read leave without a jump, a purged picture becomes its tombstone \"name (deleted by retention policy)\" (audit 2, B-5)",
+            run: |cx| Box::pin(fixture_parent(cx, "content-retention")),
+        },
+        SelfTest {
+            name: "content-lone-link",
+            about: "a message that is only a media link (the fixture's lone GIF link) draws the picture and no URL text; a picture link with words and a plain link keep their text (audit 2, B-14)",
+            run: |cx| Box::pin(fixture_parent(cx, "content-lone-link")),
+        },
+        SelfTest {
+            name: "content-pending-faded",
+            about: "a pending bubble is drawn faded: its name, time and text read back from the GPU at half the contrast of the same row once settled; the avatar column is not (the renderer's opacity-50 on the content column; audit 2, B-12)",
+            run: |cx| Box::pin(fixture_parent(cx, "content-pending-faded")),
+        },
+        SelfTest {
             name: "content-rows",
             about: "every row's top and height on the content fixture channels (written to $DECIBELL_CHAT_ROWS_DIR for the Electron comparison)",
             run: |cx| Box::pin(fixture_parent(cx, "content-rows")),
@@ -131,6 +146,9 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "content-embed", about: "(in the app)", run: |cx| Box::pin(check_embed(cx)) },
         SelfTest { name: "content-invite", about: "(in the app)", run: |cx| Box::pin(check_invite(cx)) },
         SelfTest { name: "content-rows", about: "(in the app)", run: |cx| Box::pin(check_rows(cx)) },
+        SelfTest { name: "content-lone-link", about: "(in the app)", run: |cx| Box::pin(check_lone_link(cx)) },
+        SelfTest { name: "content-retention", about: "(in the app)", run: |cx| Box::pin(check_retention(cx)) },
+        SelfTest { name: "content-pending-faded", about: "(in the app)", run: |cx| Box::pin(check_pending_faded(cx)) },
         SelfTest { name: "content-scroll-fixture", about: "(in the app)", run: |cx| Box::pin(check_scroll_fixture(cx)) },
         SelfTest { name: "media-live", about: "(in the app)", run: |cx| Box::pin(check_media_live(cx)) },
         SelfTest { name: "media-sealed", about: "(in the app)", run: |cx| Box::pin(crate::media_live_selftests::check_sealed(cx)) },
@@ -321,7 +339,7 @@ pub(crate) async fn fixture_parent(cx: TestCx, check: &'static str) -> Result<()
         .env_remove("DECIBELL_PERF")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if check == "media-keys" || check == "transfers-panel-ui" || check == "media-resume-volume" {
+    if check == "media-keys" || check == "transfers-panel-ui" || check == "media-resume-volume" || check == "content-retention" {
         // It presses the audio card and the fullscreen download button where they were drawn.
         command.env("DECIBELL_TEST_PROBES", "1");
     }
@@ -427,9 +445,11 @@ async fn check_scroll_fixture(cx: TestCx) -> Result<()> {
         let scale = w.update(|window, _| window.scale_factor())?;
         cx.log(format_args!("the newest screen: {screen_count} pictures in, {} KB decoded (scale {scale})", screen_bytes / 1024));
         let before = w.update(|_, cx| Pictures::global(cx).map(|p| p.read(cx).stats))?.unwrap_or_default();
+        w.update(|_, cx| Pictures::global(cx).map(|p| p.read(cx).take_decode_peak()))?;
         w.update(|_, cx| list.update(cx, |l, cx| l.begin_bench(3000., cx)))?;
         w.sleep(Duration::from_secs(12)).await;
         let recording = w.update(|_, cx| list.update(cx, |l, _| l.end_bench()))?.context("no recording")?;
+        let peak = w.update(|_, cx| Pictures::global(cx).map(|p| p.read(cx).take_decode_peak()))?.unwrap_or(0);
         let summary = decibell_chat::bench::summarize(&recording, 3000., 12., None);
         let after = w.update(|_, cx| Pictures::global(cx).map(|p| (p.read(cx).stats, p.read(cx).bytes())))?;
         cx.log(format_args!(
@@ -454,6 +474,9 @@ async fn check_scroll_fixture(cx: TestCx) -> Result<()> {
                 encoded / 1024
             ));
         }
+        // Audit 2, B-15: a cancelled decode used to hand its slot on while it ran to its end.
+        cx.log(format_args!("still decodes executing at once during the scroll: at most {peak} (cap {})", crate::pictures::DECODES));
+        ensure!(peak <= crate::pictures::DECODES, "{peak} decodes executed at once (cap {})", crate::pictures::DECODES);
         println!("selftest: scroll-summary {summary}");
         anyhow::Ok(())
     }
@@ -490,6 +513,224 @@ async fn check_rows(cx: TestCx) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// B-14: `MessageBubble`'s `textHidden`: a message that is only a media link whose preview is a
+/// picture shows the picture and hides its URL.
+async fn check_lone_link(cx: TestCx) -> Result<()> {
+    let (w, pane) = fixture_window(&cx, crate::fixture::EMBEDS)?;
+    let result = async {
+        let list = w.update(|_, cx| pane.read(cx).list.clone())?;
+        rest(&w, &list).await?;
+        // The fixture's #off-topic, ids in order: 4 is dave's lone GIF link, 5 a picture link with
+        // words, 9 a link with nothing to show.
+        let body = |id: i64| {
+            let list = list.clone();
+            w.update(move |_, cx| list.update(cx, |l, cx| l.row_body_text(id, cx)))
+        };
+        let started = Instant::now();
+        let lone = loop {
+            let text = body(4)?.context("no row 4")?;
+            if text.is_none() || started.elapsed() > Duration::from_secs(5) {
+                break text;
+            }
+            w.sleep(Duration::from_millis(50)).await;
+        };
+        ensure!(lone.is_none(), "the lone GIF link still draws its URL: {lone:?}");
+        let height = w.update(|_, cx| list.read(cx).row_height(4))?.context("row 4 not laid out")?;
+        ensure!(height > 150., "the lone GIF link's row is {height} px: no picture in it");
+        let with_words = body(5)?.context("no row 5")?;
+        ensure!(with_words.as_deref().is_some_and(|t| t.contains("Look at this")), "a picture link with words lost its text: {with_words:?}");
+        let plain = body(9)?.context("no row 9")?;
+        ensure!(plain.as_deref().is_some_and(|t| t.contains("https://nothing.example.com/")), "a plain link lost its URL: {plain:?}");
+        cx.log(format_args!("the lone GIF link: no text, its row {height} px with the picture; the picture link with words and the plain link keep their text"));
+        anyhow::Ok(())
+    }
+    .await;
+    let _ = w.update(|window, _| window.remove_window());
+    result
+}
+
+/// B-5: what the client does when the community's retention sweep runs. The sweep itself can't be
+/// had on the local stack: its shortest retention is a day (`retention_days_* > 0`, a cutoff of
+/// `now - days × 86400`), it runs every ten minutes (`DECIBELL_RETENTION_INTERVAL_SECONDS`, which
+/// the stack doesn't set), and the stack is never seeded with old rows. So the fixture channel
+/// gets the packet the sweep broadcasts (`broadcast_pruned`: deleted message ids and attachment
+/// tombstones), through the model's event queue as the core delivers it.
+async fn check_retention(cx: TestCx) -> Result<()> {
+    use decibell_core::events::{AttachmentTombstonePayload, ChannelPrunedPayload, CoreEvent};
+    let (w, pane) = fixture_window(&cx, crate::fixture::ATTACHMENTS)?;
+    let result = async {
+        let list = w.update(|_, cx| pane.read(cx).list.clone())?;
+        rest(&w, &list).await?;
+        // Read from the middle: the first row fully in view below the two oldest.
+        w.update(|_, cx| {
+            list.update(cx, |l, cx| {
+                let (min, _) = l.scroll_range();
+                let position = l.scroll_position(cx);
+                l.scroll_by_precise(min + 900. - position, cx);
+            })
+        })?;
+        rest(&w, &list).await?;
+        let (reading, before) = w
+            .update(|_, cx| {
+                let l = list.read(cx);
+                l.visible_ids().into_iter().filter(|id| *id > 3).find_map(|id| Some((id, l.row_screen_y(id).filter(|y| *y >= 0.)?)))
+            })?
+            .context("no row in view past the third")?;
+        let ids_before = w.update(|_, cx| list.read(cx).row_ids())?;
+        ensure!(ids_before.contains(&1) && ids_before.contains(&2) && ids_before.contains(&3), "the fixture's oldest rows aren't loaded: {ids_before:?}");
+        let height_before = w.update(|_, cx| list.update(cx, |l, cx| { let _ = l.row_body_text(3, cx); l.row_height(3) }))?;
+        // The sweep: messages 1 and 2 gone (text retention), message 3's first picture (a.jpg, id 30) purged.
+        let model = w.update(|_, cx| model(cx))?;
+        model.sink().queue().push(decibell_model::pump::Incoming::Core(CoreEvent::ChannelPruned(ChannelPrunedPayload {
+            server_id: crate::fixture::server().wire(),
+            channel_id: crate::fixture::ATTACHMENTS.into(),
+            deleted_message_ids: vec![1, 2],
+            purged_attachments: vec![AttachmentTombstonePayload { attachment_id: 30, purged_at: 1_790_000_000 }],
+        })));
+        wait_for(&w, Duration::from_secs(5), "the pruned rows to leave", |cx| !list.read(cx).row_ids().contains(&1)).await?;
+        rest(&w, &list).await?;
+        let ids_after = w.update(|_, cx| list.read(cx).row_ids())?;
+        ensure!(!ids_after.contains(&2) && ids_after.contains(&3), "rows after the sweep: {ids_after:?}");
+        let after = w.update(|_, cx| list.read(cx).row_screen_y(reading))?.context("the row being read went")?;
+        ensure!(after == before, "the sweep moved the row being read ({reading}) by {} px", after - before);
+        // The purged picture: its tombstone, drawn (scroll it into view first if it isn't).
+        w.update(|_, cx| list.update(cx, |l, cx| l.jump_to_message(3, cx)))?;
+        rest(&w, &list).await?;
+        wait_for(&w, Duration::from_secs(5), "the tombstone", |_| decibell_harness::probes::text_of("tombstone:30").is_some()).await?;
+        let tombstone = decibell_harness::probes::text_of("tombstone:30").unwrap_or_default();
+        ensure!(tombstone == "a.jpg (deleted by retention policy)", "the tombstone says {tombstone:?}");
+        let purged = w.update(|_, cx| list.read(cx).row(3).map(|(m, _)| m.attachments.iter().find(|a| a.id == 30).map(|a| a.purged_at)))?;
+        ensure!(purged == Some(Some(1_790_000_000)), "message 3's attachment 30 isn't marked purged: {purged:?}");
+        let height_after = w.update(|_, cx| list.read(cx).row_height(3))?;
+        cx.log(format_args!(
+            "rows 1 and 2 pruned while row {reading} was read at y = {before} px: it stayed (0 px); a.jpg drawn as {tombstone:?}, row 3 {height_before:?} → {height_after:?} px"
+        ));
+        anyhow::Ok(())
+    }
+    .await;
+    let _ = w.update(|window, _| window.remove_window());
+    result
+}
+
+/// A window's next frame read back from the GPU (Linux's wgpu renderer).
+struct Frame {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    bgr: bool,
+}
+
+impl Frame {
+    fn luma(&self, x: u32, y: u32) -> f32 {
+        let at = ((y.min(self.height - 1) * self.width + x.min(self.width - 1)) * 4) as usize;
+        let p = &self.pixels[at..at + 3];
+        let (r, g, b) = if self.bgr { (p[2], p[1], p[0]) } else { (p[0], p[1], p[2]) };
+        0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32
+    }
+
+    /// The largest distance from `background` in a box of device pixels.
+    fn contrast(&self, (x0, y0, x1, y1): (u32, u32, u32, u32), background: f32) -> f32 {
+        let mut most = 0f32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                most = most.max((self.luma(x, y) - background).abs());
+            }
+        }
+        most
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn frame(w: &TestCx) -> Result<Frame> {
+    let receiver = gpui_wgpu::capture_next_surface_frame(true);
+    w.update(|window, _| window.request_present())?;
+    let started = Instant::now();
+    loop {
+        if let Ok(frame) = receiver.try_recv() {
+            let bgr = matches!(frame.format, gpui_wgpu::wgpu::TextureFormat::Bgra8Unorm | gpui_wgpu::wgpu::TextureFormat::Bgra8UnormSrgb);
+            return Ok(Frame { width: frame.width, height: frame.height, pixels: frame.pixels, bgr });
+        }
+        ensure!(started.elapsed() < Duration::from_secs(5), "no captured frame");
+        w.sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn frame(_: &TestCx) -> Result<Frame> {
+    bail!("reading a window's frame back is built for the wgpu renderer only")
+}
+
+/// B-12: a pending bubble (our send before its echo) is drawn faded: `faded()` halves the alpha
+/// of its name and time and `rich_pending` its text. Read back from the GPU: the content column's
+/// strongest ink against the background, pending and then settled, on the same row in place.
+async fn check_pending_faded(cx: TestCx) -> Result<()> {
+    if !cfg!(target_os = "linux") {
+        cx.log("SKIP: reading a frame back is Linux's wgpu renderer only");
+        return Ok(());
+    }
+    let (w, pane) = fixture_window(&cx, crate::fixture::EMBEDS)?;
+    let result = async {
+        let list = w.update(|_, cx| pane.read(cx).list.clone())?;
+        rest(&w, &list).await?;
+        let (server, channel) = (crate::fixture::server(), ChannelId::from(crate::fixture::EMBEDS.to_string()));
+        let slice = w.update(|_, cx| model(cx).chat.channels.read(cx).get(server, &channel).cloned())?.context("no slice for the fixture channel")?;
+        let (me, uid) = w.update(|_, cx| {
+            let auth = model(cx).auth.read(cx);
+            (auth.username.clone().unwrap_or_default(), auth.uid)
+        })?;
+        let text = "A pending message: every word of it drawn at half strength";
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let bubble = decibell_model::chat::Message::optimistic(me.into(), uid, text.into(), now, "st-pending".into(), 0, 0);
+        let settled = decibell_model::chat::Message { pending: false, ..bubble.clone() };
+        w.update(|_, cx| slice.update(cx, |s, cx| s.push_bubble(std::sync::Arc::new(bubble), cx)))?;
+        rest(&w, &list).await?;
+        let scale = w.update(|window, _| window.scale_factor())?;
+        // The row (id 0 while pending): its content column, from the name's left to the list's right.
+        let region = w.update(|_, cx| {
+            let l = list.read(cx);
+            let top = l.row_screen_y(0)?;
+            let height = l.row_height(0)?;
+            let name = l.name_bounds(0, false)?;
+            let bounds = l.bounds();
+            let y0 = f32::from(bounds.top()) + top;
+            Some((f32::from(name.left()), y0, f32::from(bounds.right()) - 24., y0 + height, f32::from(bounds.left())))
+        })?
+        .context("the pending row isn't drawn")?;
+        let device = |v: f32| (v * scale).round().max(0.) as u32;
+        let column = (device(region.0), device(region.1 + 2.), device(region.2), device(region.3 - 2.));
+        // The background: the list's own, at its right edge on that row (nothing drawn there).
+        let probe = (device(region.2 + 8.), device((region.1 + region.3) / 2.));
+        let pending = frame(&w).await?;
+        let background = pending.luma(probe.0, probe.1);
+        let faded = pending.contrast(column, background);
+        // Settled in place (as its echo does): same text, same row.
+        w.update(|_, cx| {
+            slice.update(cx, |s, cx| {
+                s.remove_by_nonce("st-pending", cx);
+                s.push_bubble(std::sync::Arc::new(settled), cx);
+            })
+        })?;
+        rest(&w, &list).await?;
+        let full = frame(&w).await?;
+        let full_contrast = full.contrast(column, full.luma(probe.0, probe.1));
+        let ratio = faded / full_contrast.max(1.);
+        cx.log(format_args!(
+            "content column ink against the background: pending {faded:.1}, settled {full_contrast:.1} (ratio {ratio:.2}; background {background:.1}, scale {scale})"
+        ));
+        ensure!(full_contrast > 40., "the settled row draws no text to compare ({full_contrast:.1})");
+        ensure!((0.4..=0.62).contains(&ratio), "a pending bubble is drawn at {ratio:.2} of a settled one's contrast, not half");
+        // The avatar column is not faded (the renderer's opacity-50 is on the content column).
+        let avatar = (device(region.4 + 16.), column.1, device(region.0 - 4.), column.3);
+        let (avatar_pending, avatar_full) = (pending.contrast(avatar, background), full.contrast(avatar, full.luma(probe.0, probe.1)));
+        cx.log(format_args!("avatar column: pending {avatar_pending:.1}, settled {avatar_full:.1}"));
+        ensure!(avatar_full < 1. || (avatar_pending / avatar_full) > 0.9, "the avatar was faded too");
+        anyhow::Ok(())
+    }
+    .await;
+    let _ = w.update(|window, _| window.remove_window());
+    result
 }
 
 // ── Helpers inside the app ──────────────────────────────────────────────────────────────────
@@ -720,7 +961,9 @@ async fn check_scroll(cx: TestCx) -> Result<()> {
         w == r + f
     })
     .await?;
+    cx.update(|_, cx| Pictures::global(cx).map(|p| p.read(cx).take_decode_peak()))?;
     let summary = decibell_chat::bench::run_live(cx.app().clone(), 8., 3000., None).await.context("no chat pane")?;
+    let peak = cx.update(|_, cx| Pictures::global(cx).map(|p| p.read(cx).take_decode_peak()))?.unwrap_or(0);
     cx.log(format_args!(
         "3000 px/s for 8 s: {} frames, interval p50 {:.2} / p99 {:.2} ms, {} missed vsyncs, {} late, rows laid out {}",
         summary["frames"], summary["interval_ms"]["p50"].as_f64().unwrap_or(0.), summary["interval_ms"]["p99"].as_f64().unwrap_or(0.), summary["missed_vsyncs"], summary["late_frames"], summary["rows_laid_out"]
@@ -729,6 +972,8 @@ async fn check_scroll(cx: TestCx) -> Result<()> {
     if let Some((stats, (decoded, encoded))) = stats {
         cx.log(format_args!("pictures fetched {}, decoded {} (mean {} µs), cancelled {}, evicted {}; decoded {} KB, encoded {} KB", stats.fetched, stats.decoded, stats.decode_us / stats.decoded.max(1), stats.cancelled, stats.evicted, decoded / 1024, encoded / 1024));
     }
+    cx.log(format_args!("still decodes executing at once during the scroll: at most {peak} (cap {})", crate::pictures::DECODES));
+    ensure!(peak <= crate::pictures::DECODES, "{peak} decodes executed at once (cap {})", crate::pictures::DECODES);
     println!("selftest: scroll-summary {summary}");
     Ok(())
 }
@@ -759,10 +1004,16 @@ async fn check_cache_bound(cx: TestCx) -> Result<()> {
     cx.log(format_args!("{} picture rows scrolled through in {:.0} s; decoded bytes peaked at {} KB", seen.len(), started.elapsed().as_secs_f64(), max_decoded / 1024));
     ensure!(max_unpinned_ok, "pictures no list wants went past the decoded budget");
     let scrolled = private_mb();
-    // Leave: Home.
+    // Leave: Home. The test lets go of the list first (audit 2, B-17: holding it kept every row
+    // wanted, so the idle tier was never reached), and checks that it really went.
+    let gone = list.downgrade();
+    drop(list);
     cx.update(|_, cx| actions::servers::go_home(cx))?;
     cx.settle().await?;
     cx.sleep(Duration::from_secs(1)).await;
+    ensure!(cx.update(|_, _| gone.upgrade().is_none())?, "the list is still alive after Home");
+    let budget = cx.update(|_, cx| Pictures::global(cx).map(|p| p.read(cx).decoded_budget()))?.unwrap_or_default();
+    ensure!(budget == crate::pictures::DECODED_BUDGET_IDLE, "some view still wants pictures after Home (budget {} KB)", budget / 1024);
     let (decoded, encoded, unpinned, (ready, count)) = cx.update(|_, cx| {
         Pictures::global(cx).map_or((0, 0, 0, (0, 0)), |p| {
             let p = p.read(cx);
@@ -771,17 +1022,20 @@ async fn check_cache_bound(cx: TestCx) -> Result<()> {
     })?;
     let left = private_mb();
     cx.log(format_args!(
-        "private memory: {baseline:.1} MB before, {scrolled:.1} MB scrolled, {left:.1} MB after leaving; caches after leaving: {count} pictures decoded, {} KB ({} KB no list wants, budget {} KB; running total {} KB), encoded {} KB (budget {} KB)",
+        "private memory: {baseline:.1} MB before, {scrolled:.1} MB scrolled, {left:.1} MB after leaving; caches after leaving: {count} pictures decoded, {} KB ({} KB no list wants, idle budget {} KB; running total {} KB), encoded {} KB (budget {} KB)",
         ready / 1024,
         unpinned / 1024,
-        crate::pictures::DECODED_BUDGET / 1024,
+        crate::pictures::DECODED_BUDGET_IDLE / 1024,
         decoded / 1024,
         encoded / 1024,
         crate::pictures::ENCODED_BUDGET / 1024
     ));
-    ensure!(unpinned <= crate::pictures::DECODED_BUDGET, "pictures no list wants went past the decoded budget after leaving");
+    // The budgets the code declares: 4 MiB of decoded pictures once no list wants any, the
+    // encoded cache's 8 MiB.
+    ensure!(unpinned <= crate::pictures::DECODED_BUDGET_IDLE, "decoded pictures no list wants after leaving: {} KB, over the idle budget", unpinned / 1024);
+    ensure!(decoded <= crate::pictures::DECODED_BUDGET_IDLE, "decoded pictures after leaving: {} KB in all, over the idle budget (some still wanted)", decoded / 1024);
     ensure!(decoded.abs_diff(ready) < 4096, "the running total of decoded bytes drifted from the entries");
-    ensure!(encoded <= crate::pictures::ENCODED_BUDGET + (8 << 20), "the encoded cache kept more than its budget");
+    ensure!(encoded <= crate::pictures::ENCODED_BUDGET, "the encoded cache kept {} KB, over its budget", encoded / 1024);
     Ok(())
 }
 

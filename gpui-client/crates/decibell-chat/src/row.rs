@@ -655,6 +655,16 @@ impl RowLayout {
         self.time.as_ref().map(|layout| layout.paragraph().text())
     }
 
+    /// The message's text as the row draws it (`None`: no text: an attachment-only message, a lone
+    /// media link whose picture shows instead).
+    pub fn body_text(&self) -> Option<String> {
+        match &self.body {
+            Body::Rich { layout, document } => Some(layout.copy_text(layout.start(), layout.end(), document, &self.message.content)),
+            Body::Notice { layout } | Body::Card { layout, .. } => Some(layout.paragraph().text().to_string()),
+            Body::None | Body::Editor { .. } => None,
+        }
+    }
+
     /// The box of slot `index` (attachments, inflight, embeds) in the row, when it is not empty.
     pub fn slot_bounds(&self, index: usize) -> Option<[f32; 4]> {
         let (y, height) = self.slots[index];

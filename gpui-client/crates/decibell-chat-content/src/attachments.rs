@@ -514,6 +514,11 @@ impl AttachmentSlot {
             Piece::Tombstone { y, w, h, index } => {
                 let a = &layout.sorted[*index];
                 let name = if a.filename.is_empty() { "Attachment".to_string() } else { a.filename.to_string() };
+                let text = format!("{name} (deleted by retention policy)");
+                if decibell_harness::probes::enabled() {
+                    // The self-tests read what a purged attachment says (`content-retention`).
+                    decibell_harness::probes::text(format!("tombstone:{}", a.id), &SharedString::from(text.clone()));
+                }
                 let theme = cx.theme();
                 // `border-dashed bg-bg-secondary/50`: GPUI draws borders solid.
                 at(0., *y, *w, *h)
@@ -524,7 +529,7 @@ impl AttachmentSlot {
                     .border_1()
                     .border_color(theme.color_border)
                     .bg(gpui::Hsla { a: theme.color_bg_secondary.a * 0.5, ..theme.color_bg_secondary })
-                    .child(label(format!("{name} (deleted by retention policy)"), &style.tombstone, decibell_text::Wrapping::TRUNCATE))
+                    .child(label(text, &style.tombstone, decibell_text::Wrapping::TRUNCATE))
                     .into_any_element()
             }
         }

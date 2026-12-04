@@ -111,6 +111,11 @@ pub fn selftests() -> Vec<SelfTest> {
             run: |cx| Box::pin(parent(cx, "category-sync", true)),
         },
         SelfTest {
+            name: "channel-permission-bits",
+            about: "(stack, read only) Daily Gaming's Permissions tab lists exactly the overwrite bits of the channel's type: #general (general and text), Lounge (general and voice), the Staff category its channels follow (all of them) (audit 2, B-1)",
+            run: |cx| Box::pin(parent(cx, "channel-permission-bits", false)),
+        },
+        SelfTest {
             name: "channel-settings-gone",
             about: "(stack) a channel st-<pid>-gone deleted by bob (a decibell-headless second client) while alice has its settings \
                     open with an unsaved edit: the window closes by itself, quietly (no shake, no toast), and no modal is left \
@@ -585,6 +590,7 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "channel-settings-echo", about: "(in the app) the channel settings round trips", run: |cx| Box::pin(check_channel(cx)) },
         SelfTest { name: "category-sync", about: "(in the app) category following", run: |cx| Box::pin(check_category(cx)) },
         SelfTest { name: "channel-settings-gone", about: "(in the app) the channel deleted under its open settings", run: |cx| Box::pin(check_channel_gone(cx)) },
+        SelfTest { name: "channel-permission-bits", about: "(in the app) the Permissions tab's bits per channel type", run: |cx| Box::pin(check_permission_bits(cx)) },
         SelfTest { name: "settings-throwaway", about: "(in the app) the throwaway account: join, or send", run: |cx| Box::pin(check_throwaway(cx)) },
         SelfTest { name: "settings-cleanup", about: "(in the app) delete what the settings tests created", run: |cx| Box::pin(check_cleanup(cx)) },
         SelfTest { name: "members-nickname-own", about: "(in the app) alice's own nickname", run: |cx| Box::pin(check_nickname_own(cx)) },
@@ -1344,6 +1350,44 @@ async fn check_channel_gone(cx: TestCx) -> Result<()> {
     cx.log("no shake, no toast, no modal left; the window dropped after its fade");
     // bob signs out (central forgets the device) before the peer is dropped.
     peer.mark(&cx, "out", Duration::from_secs(30)).await?;
+    Ok(())
+}
+
+/// B-1: a channel's Permissions tab lists only the overwrite bits of its type (`groups_for`), a
+/// category that its channels follow all of them; read from the rows the tab draws (their
+/// tri-state buttons' probes).
+async fn check_permission_bits(cx: TestCx) -> Result<()> {
+    use decibell_harness::probes;
+    use decibell_model::stores::permissions::channel_overwrite_permissions;
+    signed_in(&cx).await?;
+    let probe = |bit: u64, state: &str| format!("tri:{bit}:{state}");
+    for (name, kind) in [("general", ChannelKind::Text), ("Lounge", ChannelKind::Voice), ("Staff", ChannelKind::Category)] {
+        let channel = cx.update(|_, cx| channel_named(cx, name))?.with_context(|| format!("no channel {name}"))?;
+        ensure!(channel.kind == kind, "{name} is a {:?}", channel.kind);
+        ensure!(kind != ChannelKind::Category || channel.category_sync, "{name}: its channels don't follow it (the tab would show the plain-group notice)");
+        for p in channel_overwrite_permissions() {
+            for state in ["Deny", "Inherit", "Allow"] {
+                probes::forget(&probe(p.bit, state));
+            }
+        }
+        let window = open_channel_settings(&cx, &channel.id).await?;
+        cx.update(|_, cx| window.update(cx, |w, cx| w.select_tab(ChannelTab::Permissions, cx)))?;
+        wait_for(&cx, Duration::from_secs(5), "the permission rows", |_| {
+            channel_overwrite_permissions().any(|p| probes::bounds(&probe(p.bit, "Inherit")).is_some())
+        })
+        .await?;
+        cx.settle().await?;
+        let shown: Vec<&str> = channel_overwrite_permissions()
+            .filter(|p| ["Deny", "Inherit", "Allow"].iter().all(|state| probes::bounds(&probe(p.bit, state)).is_some()))
+            .map(|p| p.label)
+            .collect();
+        let expected: Vec<&str> =
+            channel_overwrite_permissions().filter(|p| crate::channel::permissions::groups_for(kind).contains(&p.group)).map(|p| p.label).collect();
+        cx.log(format_args!("{name} ({kind:?}): {} bits listed: {}", shown.len(), shown.join(", ")));
+        ensure!(shown == expected, "{name}: listed {shown:?}, its type has {expected:?}");
+        cx.update(|_, cx| model(cx).overlays.update(cx, |o, cx| o.close_modal(cx)))?;
+        wait_for(&cx, Duration::from_secs(3), "the window to close", |cx| host::channel_window(cx).is_none()).await?;
+    }
     Ok(())
 }
 

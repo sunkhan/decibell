@@ -1205,6 +1205,22 @@ impl MessageList {
         Some(labels)
     }
 
+    /// The text row `id` draws (`None`: none), built now if it isn't laid out (the self-tests: a
+    /// lone media link hides its URL).
+    pub fn row_body_text(&mut self, id: i64, cx: &mut Context<Self>) -> Option<Option<String>> {
+        let index = self.core.index_of_id(id)?;
+        let built = self.core.entries[index].layout.is_none();
+        if built {
+            self.build_row(index, cx);
+        }
+        let text = self.core.entries[index].layout.as_ref()?.body_text();
+        if built {
+            self.core.entries[index].layout = None;
+            self.core.heights_changed(false, Self::now(cx));
+        }
+        Some(text)
+    }
+
     /// The names row `id` draws as laid out now: its sender's (a grouped row's too) and its quoted
     /// reply's author's, when it has one (the self-tests: a nickname change reaches both).
     pub fn shown_names(&self, id: i64) -> Option<(SharedString, Option<SharedString>)> {
