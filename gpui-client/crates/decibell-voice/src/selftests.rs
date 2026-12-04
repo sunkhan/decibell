@@ -110,6 +110,21 @@ mod lossy_flows;
 
 #[path = "selftests/golive_hw.rs"]
 mod golive_hw_flows;
+// Audit 2's voice UI tests, part B: the indicators, the privacy code, the grid, the gates.
+#[path = "selftests/tones.rs"]
+mod tones;
+
+#[path = "selftests/indicators.rs"]
+mod indicators_flows;
+
+#[path = "selftests/privacy_code.rs"]
+mod privacy_code_flows;
+
+#[path = "selftests/gates.rs"]
+mod gates_flows;
+
+#[path = "selftests/grid.rs"]
+mod grid_flows;
 
 fn about(name: &str) -> &'static str {
     TESTS.iter().find(|(n, _)| *n == name).map(|(_, a)| *a).unwrap_or("")
@@ -193,6 +208,10 @@ pub fn selftests() -> Vec<SelfTest> {
     .chain(resume_flows::tests())
     .chain(lossy_flows::tests())
     .chain(golive_hw_flows::tests())
+    .chain(indicators_flows::tests())
+    .chain(privacy_code_flows::tests())
+    .chain(gates_flows::tests())
+    .chain(grid_flows::tests())
     .collect()
 }
 
@@ -516,6 +535,10 @@ pub fn checks() -> Vec<SelfTest> {
     .chain(resume_flows::checks())
     .chain(lossy_flows::checks())
     .chain(golive_hw_flows::checks())
+    .chain(indicators_flows::checks())
+    .chain(privacy_code_flows::checks())
+    .chain(gates_flows::checks())
+    .chain(grid_flows::checks())
     .collect()
 }
 

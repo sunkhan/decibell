@@ -41,6 +41,10 @@ Streaming (test only):
                                   full scale (48 kHz stereo, 20 ms frames on its own clock) into
                                   the core's stream-audio engine (what the native capture's tap
                                   feeds), sealed under the channel's keys like every stream's
+  stream-file-tone-plain <file.dbv> <hz>
+                                  the same with the sound sent unsealed (plain STREAM_AUDIO, as an
+                                  old or hostile client would in an encrypted channel): what every
+                                  member must ignore (the self-test `voice-no-keys`)
   stream-pause                    stop sending frames (the stream stays announced: what a
                                   watcher sees when the streamer's frames no longer arrive)
   stream-resume                   send again, from where it stopped
@@ -54,8 +58,9 @@ Streaming (test only):
 
 #[derive(Debug, Clone)]
 pub enum StreamStep {
-    /// A recording, with a tone of this many Hz as its sound (none: no sound).
-    File(PathBuf, Option<f32>),
+    /// A recording, with a tone of this many Hz as its sound (none: no sound), its sound sent
+    /// unsealed when the flag says so (the plaintext a member must ignore).
+    File(PathBuf, Option<f32>, bool),
     Pause(bool),
     Stop,
     Thumbnail(PathBuf),
@@ -82,14 +87,14 @@ impl decibell_model::pump::StreamFrameSink for FrameCounter {
 
 pub fn parse(arg: &str, it: &mut std::vec::IntoIter<String>) -> Result<Option<StreamStep>, String> {
     Ok(Some(match arg {
-        "stream-file" => StreamStep::File(PathBuf::from(it.next().ok_or("stream-file: missing the file")?), None),
-        "stream-file-tone" => {
+        "stream-file" => StreamStep::File(PathBuf::from(it.next().ok_or("stream-file: missing the file")?), None, false),
+        "stream-file-tone" | "stream-file-tone-plain" => {
             let file = PathBuf::from(it.next().ok_or("stream-file-tone: missing the file")?);
             let hz: f32 = it.next().ok_or("stream-file-tone: missing the frequency")?.parse().map_err(|_| "stream-file-tone: the frequency")?;
             if !(20. ..=20_000.).contains(&hz) {
                 return Err(format!("stream-file-tone: {hz} Hz is not audible"));
             }
-            StreamStep::File(file, Some(hz))
+            StreamStep::File(file, Some(hz), arg == "stream-file-tone-plain")
         }
         "stream-pause" => StreamStep::Pause(true),
         "stream-resume" => StreamStep::Pause(false),
@@ -183,8 +188,9 @@ struct Bot {
 /// A stream's sound for the self-tests: the core's stream-audio engine (`AudioStreamEngine`, as the
 /// native start makes it over its capture's tap, sealed with the channel's MLS key ring), fed a sine
 /// of `hz` from a thread of ours on its own 20 ms clock. Stored where the core keeps the stream's
-/// sound, so `stop_screen_share` (and a channel carry) treat it as theirs.
-async fn start_tone(hz: f32, stop: Arc<AtomicBool>) -> Result<std::thread::JoinHandle<()>, String> {
+/// sound, so `stop_screen_share` (and a channel carry) treat it as theirs. `plain`: the engine gets
+/// no key ring, so in a channel its packets go out unsealed (`stream-file-tone-plain`).
+async fn start_tone(hz: f32, plain: bool, stop: Arc<AtomicBool>) -> Result<std::thread::JoinHandle<()>, String> {
     use decibell_core::media::capture::AudioFrame;
     let (tx, rx) = std::sync::mpsc::sync_channel::<AudioFrame>(8);
     decibell_core::rt::run(async move {
@@ -193,7 +199,7 @@ async fn start_tone(hz: f32, stop: Arc<AtomicBool>) -> Result<std::thread::JoinH
         let voice = s.voice_engine.as_ref().ok_or_else(|| decibell_core::api::CoreError::other("no voice session"))?;
         let socket = voice.voice_socket();
         let sender = voice.sender_id().to_string();
-        let ring = s.voice_mls.as_ref().map(|h| h.ring.clone());
+        let ring = if plain { None } else { s.voice_mls.as_ref().map(|h| h.ring.clone()) };
         s.audio_stream_engine = Some(decibell_core::media::AudioStreamEngine::start(rx, socket, sender, 128, None, ring));
         Ok(())
     })
@@ -342,7 +348,7 @@ pub async fn run(step: &StreamStep, model: &Model, cx: &mut AsyncApp) -> Result<
             cx.update(|cx| actions::voice::watch_stream_too(uid, cx));
         }
         StreamStep::ResetFrames => FRAMES_RECEIVED.store(0, Ordering::Relaxed),
-        StreamStep::File(path, tone) => {
+        StreamStep::File(path, tone, plain) => {
             if BOT.with(|b| b.borrow().is_some()) {
                 return Err("stream-file: already streaming".into());
             }
@@ -399,7 +405,7 @@ pub async fn run(step: &StreamStep, model: &Model, cx: &mut AsyncApp) -> Result<
             }
             let stop = Arc::new(AtomicBool::new(false));
             let tone_thread = match tone {
-                Some(hz) => match start_tone(*hz, stop.clone()).await {
+                Some(hz) => match start_tone(*hz, *plain, stop.clone()).await {
                     Ok(thread) => Some(thread),
                     Err(e) => {
                         let _ = streaming::stop_screen_share(streaming::StopScreenShareArgs {
@@ -433,7 +439,7 @@ pub async fn run(step: &StreamStep, model: &Model, cx: &mut AsyncApp) -> Result<
                 rec.codec,
                 started.width,
                 started.height,
-                tone.map(|hz| format!(" with a {hz} Hz tone")).unwrap_or_default()
+                tone.map(|hz| format!(" with a {hz} Hz tone{}", if *plain { " (unsealed)" } else { "" })).unwrap_or_default()
             ));
             let thread = std::thread::Builder::new()
                 .name("decibell-streambot".into())
