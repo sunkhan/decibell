@@ -1375,6 +1375,28 @@ channel and its member list open 9.5 → 3.0 and 2,624 → 1,662 µs; a key type
 and 941 → 873 µs; a message arriving 3.0 → 2.0 views and no time difference outside the noise (1,021 → 977 and, in a second run,
 1,002 → 1,073 µs) (`patches/README.md` §0014).
 
+### VA-API on NVIDIA's shim: stale pictures are the driver's (audit 2, L-12; `wip/fix2-last`, 2026-12-04)
+
+`video-vaapi` failed about one run in three here (3 of 10 on the head's code) in two ways: "the picture of frame 33
+carries barcode 27" (an older picture read back) and "the window's last frame differs from software decode's
+(15 to 17 of 255 per channel)" (the last frame shown is an older one). The pictures read are older by a few
+frames (barcode 27 at frame 33, 23 at 27): what the same pool surface held before, not a torn or newer picture. The VA driver here is the NVDEC-backed
+shim (`libva-nvidia-driver` 0.0.18, nvidia-utils 620.85.02). Our path, read for a race the shim could expose:
+`av_hwframe_map` runs `vaSyncSurface` and `vaExportSurfaceHandle`; the surface's planes are imported once (by
+DMA-BUF inode) and copied into a slot in one submission whose fence the decode thread waits for; only then is the
+mapped frame unreferenced and the surface handed back to FFmpeg's pool; FFmpeg returns pictures in display order.
+Nothing reuses a surface before the copy ended, and the copy can't run before the sync. Measured:
+- a 5 ms wait between the map and the copy (experiment build, not kept): 0 of 10 runs failed, every codec's last
+  frame identical to software decode's (0.000): the picture reaches the exported DMA-BUF after `vaSyncSurface`
+  returned;
+- `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` (read) on every plane of every picture before the copy, waiting on what it
+  gives: the export always worked and no fence was ever pending, and the failures stayed (2 of 10): the shim's
+  write carries no fence a consumer could wait on.
+So the shim breaks VA-API's contract (`vaSyncSurface` "blocks until all pending operations on the render target
+have been completed", va.h), which is what our path relies on; the shim's own code wasn't read.
+Nothing in our path changes for it (a fixed sleep would be a guess on every driver). `video-vaapi` says so: on an
+NVIDIA GPU these two failures are reported INCONCLUSIVE with this explanation; on AMD and Intel they still fail.
+
 ### Attachment playback (`wip/media`, 2026-11-26)
 
 `docs/media-design.md` has the design and every number with how it was taken; in short (release build, RTX 4080,
