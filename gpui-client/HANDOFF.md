@@ -359,6 +359,14 @@ longer crashes when a member without roles comes under a resting pointer (`CONVE
   user slice (slowed above 18 GB, the largest build killed above 21 GB): a build killed by a signal there is
   rerun. Why: on 2026-11-26 some twenty `rustc` processes (25 GB) took the session down three times; swap here
   is zram and `/tmp` is tmpfs, so the machine has 31 GB, not 62. Large files go under `~/.cache/decibell-dev/`.
+- **Disk:** a worktree's debug build grows to 50–60 GB (four check configurations, every target, the tests,
+  incremental data), a no-LTO test build to 3–9 GB, and on 2026-12-04 the build output of the main checkout and
+  ten worktrees had filled the owner's drive to 84 GB free of 928. So: when an agent has handed back and its
+  branch is landed, delete its worktree's `gpui-client/target` and `crates/decibell-core/target` (keep
+  `target-nolto` if the worktree will be reused soon), and its `~/.cache/decibell-dev/rustup-win/targets/<name>`;
+  remove worktrees that have no further use (`git worktree remove`); don't build in the main checkout except
+  for a release or the quiet run, and delete that output afterwards. All of it is reproducible; none of it is
+  ever needed to resume.
 - **Self-tests:** only through `tools/selftest.sh <name>…` (`--bin <path>` for another build): one test window
   at a time on the machine, a fresh profile each, the lock taken per test. It reports a test that printed
   `SKIP:` or ended INCONCLUSIVE as such and fails the run (both used to count as passes). Anything else that
