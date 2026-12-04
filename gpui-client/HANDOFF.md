@@ -1469,6 +1469,14 @@ the same node), while the
 PipeWire stream stays Streaming and our `process()` is no longer called. It also can't renegotiate a new size once
 connected (its pipeline stops), which is why no self-test resizes the source mid-stream. Whether a compositor's
 node ever leaves our capture in that state is the owner's to see (PARITY 8.2's owner check).
+**It is the source's, not our capture's** (2026-12-04, the hygiene pass): the same source at 1440p60 with no Decibell
+process anywhere, consumed by plain GStreamer `pipewiresrc` sessions one after another (each linked to the node by
+`pw-link`: `pipewiresrc` can't autoconnect to a client's `Video/Source`, "target not found"), stopped delivering the
+same way: sessions 1 to 3 got their 60 frames a second, sessions 4 to 6 not one buffer (the consumer never left
+PAUSED: no buffer, no format), with a self-test run beside it; 16 later sessions on a quieter machine all streamed.
+So `pipewiresink mode=provide` (GStreamer 1.28.9) stops serving a later session of its node by itself; nothing to fix
+in the core. A test source that doesn't (a small PipeWire producer of our own instead of `gst-launch`) would make the
+4K120 row and a resize mid-stream measurable: not built.
 
 **The glibc malloc pin (D-26)**: `decibell-app/src/main.rs` pins `M_MMAP_THRESHOLD` at 128 KiB and `M_ARENA_MAX`
 at 4; development builds skip it with `DECIBELL_MALLOC_DEFAULTS=1`. The app process alone (`measure.sh`'s
