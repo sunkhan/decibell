@@ -2,18 +2,27 @@
 //! `+Y` (top), with every other user connected to the current voice channel or DM call rendered
 //! as a draggable avatar node around them. Moving a node updates the core's binaural spatializer
 //! live and persists the peer's coordinates in `AppSettings::spatial_positions_by_uid`.
+//!
+//! **A press, a drag, a key** (audit 2, C-29, C-30, C-32). A press on a node is only a click until
+//! the pointer has moved more than [`DRAG_THRESHOLD`] px: a click moves and saves nothing. A drag
+//! keeps the node where it was grabbed (no jump of its centre under the pointer); the stage draws
+//! it where the pointer is, the engine is handed its place at most once per frame drawn
+//! (`actions::voice::drag_user_spatial_position`), and the settings get it once, at the release.
+//! Each node is a tab stop with the client's focus ring: the arrows move the focused person by
+//! [`KEY_STEP`] of the radius, Shift + arrows by [`KEY_STEP_FINE`], each step saved.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::rc::Rc;
 
 use decibell_common::{UserAvatar, Watch};
 use decibell_core::media::spatial::{clamp_position, describe_position};
 use decibell_model::{Model, Uid, actions};
-use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, Switch, title_tooltip};
+use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, LinkButton, Switch, title_tooltip};
 use gpui::{
-    Bounds, Context, DispatchPhase, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder,
-    Pixels, Point, Render, SharedString, Window, canvas, div, point, prelude::*, px,
+    Bounds, Context, DispatchPhase, FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathBuilder, Pixels, Point, Render, SharedString, Window, canvas, div, point, prelude::*, px,
 };
 
 const STAGE_SIZE: f32 = 280.;
@@ -21,6 +30,65 @@ const STAGE_CENTER: f32 = STAGE_SIZE * 0.5;
 const STAGE_RADIUS: f32 = 110.;
 const SELF_NODE: f32 = 36.;
 const PEER_NODE: f32 = 30.;
+/// How far the pointer must move (px, either axis) before a press on a node is a drag, not a
+/// click (the mini-player's).
+const DRAG_THRESHOLD: f32 = 4.;
+/// An arrow key's step, and Shift + arrow's, in stage units (the edge ring is 1).
+pub const KEY_STEP: f32 = 0.1;
+pub const KEY_STEP_FINE: f32 = 0.02;
+
+/// A press on a node, and the drag it may become.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct NodeDrag {
+    pub uid: Uid,
+    /// Where the press was (window px).
+    start: [f32; 2],
+    /// The node's position less the pointer's at the press (stage units): kept while it moves.
+    grab: [f32; 2],
+    /// Where the node is while it is dragged; `None` while the press is still a click.
+    pub pos: Option<[f32; 2]>,
+    /// `pos` moved since the engine was last handed it.
+    unsent: bool,
+    /// A hand-over is due at the next frame.
+    scheduled: bool,
+}
+
+impl NodeDrag {
+    /// A press at `pointer` (window px), `at` in stage units, on the node drawn at `node`.
+    pub(crate) fn press(uid: Uid, pointer: [f32; 2], at: [f32; 2], node: [f32; 2]) -> Self {
+        NodeDrag { uid, start: pointer, grab: [node[0] - at[0], node[1] - at[1]], pos: None, unsent: false, scheduled: false }
+    }
+
+    /// The pointer moved to `pointer` (`at` in stage units, unclamped): whether the node moved.
+    pub(crate) fn moved(&mut self, pointer: [f32; 2], at: [f32; 2]) -> bool {
+        let past = (pointer[0] - self.start[0]).abs() > DRAG_THRESHOLD || (pointer[1] - self.start[1]).abs() > DRAG_THRESHOLD;
+        if self.pos.is_none() && !past {
+            return false;
+        }
+        let next = clamp_position(at[0] + self.grab[0], at[1] + self.grab[1]);
+        if self.pos == Some(next) {
+            return false;
+        }
+        self.pos = Some(next);
+        self.unsent = true;
+        true
+    }
+
+    /// The place to hand the engine now, once per move.
+    pub(crate) fn take_unsent(&mut self) -> Option<[f32; 2]> {
+        std::mem::take(&mut self.unsent).then_some(self.pos).flatten()
+    }
+
+    /// Whether a hand-over must be scheduled (none is yet).
+    fn schedule(&mut self) -> bool {
+        !std::mem::replace(&mut self.scheduled, true)
+    }
+
+    /// The release: where to save the node (`None`: it was a click; nothing moves or is saved).
+    pub(crate) fn release(self) -> Option<[f32; 2]> {
+        self.pos
+    }
+}
 
 #[derive(Clone)]
 struct PeerNode {
@@ -33,9 +101,22 @@ struct PeerNode {
 
 pub struct SpatialStage {
     bounds: Rc<Cell<Bounds<Pixels>>>,
-    dragging: Option<Uid>,
+    /// A press on a node, a drag once it moves.
+    press: Option<NodeDrag>,
     hovered: Option<Uid>,
+    /// Each node's tab stop, by person.
+    focus: HashMap<Uid, FocusHandle>,
     _watch: Watch,
+}
+
+thread_local! {
+    /// With test probes on: each node's focus handle, by person.
+    static NODE_FOCUS: std::cell::RefCell<HashMap<Uid, FocusHandle>> = std::cell::RefCell::new(HashMap::new());
+}
+
+/// The person whose spatial node holds the keyboard focus (with test probes on; none otherwise).
+pub fn focused_node(window: &Window) -> Option<Uid> {
+    NODE_FOCUS.with(|f| f.borrow().iter().find(|(_, handle)| handle.is_focused(window)).map(|(uid, _)| *uid))
 }
 
 impl SpatialStage {
@@ -49,20 +130,66 @@ impl SpatialStage {
             .store(&voice.participants, cx)
             .event(&voice.speaking, cx, |_, _: &decibell_model::live::voice::speaking::SpeakingChanged| true)
             .people(cx, |_, _| true);
+        // The stage closing during a drag (Esc, the popover's toggle) keeps where the node was put.
+        cx.on_release(|this: &mut Self, cx| {
+            if let Some(drag) = this.press.take()
+                && let Some([x, y]) = drag.release()
+            {
+                actions::voice::set_user_spatial_position(drag.uid, x, y, cx);
+            }
+        })
+        .detach();
         Self {
             bounds: Rc::new(Cell::new(Bounds::default())),
-            dragging: None,
+            press: None,
             hovered: None,
+            focus: HashMap::new(),
             _watch: watch,
         }
     }
 
-    /// Convert a window cursor point into normalized unit-disc spatial coordinates `[x, y]`.
-    fn position_at(&self, cursor: Point<Pixels>) -> [f32; 2] {
+    /// A window point in stage units (`[x, y]`, the edge ring at 1; not clamped).
+    fn stage_point(&self, cursor: Point<Pixels>) -> [f32; 2] {
         let b = self.bounds.get();
         let dx = f32::from(cursor.x - b.left()) - STAGE_CENTER;
         let dy = STAGE_CENTER - f32::from(cursor.y - b.top());
-        clamp_position(dx / STAGE_RADIUS, dy / STAGE_RADIUS)
+        [dx / STAGE_RADIUS, dy / STAGE_RADIUS]
+    }
+
+    /// The node being dragged, while it is.
+    fn dragging(&self) -> Option<Uid> {
+        self.press.filter(|p| p.pos.is_some()).map(|p| p.uid)
+    }
+
+    /// Hand the engine the dragged node's place (once per frame drawn).
+    fn hand_over(&mut self, cx: &mut Context<Self>) {
+        if let Some(drag) = &mut self.press {
+            drag.scheduled = false;
+            if let Some([x, y]) = drag.take_unsent() {
+                actions::voice::drag_user_spatial_position(drag.uid, x, y, cx);
+            }
+        }
+    }
+
+    /// An arrow key on a focused node: one step that way, saved.
+    fn key_step(&mut self, uid: Uid, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let keystroke = &event.keystroke;
+        let m = keystroke.modifiers;
+        if m.control || m.alt || m.platform || m.function {
+            return false;
+        }
+        let (dx, dy) = match keystroke.key.as_str() {
+            "left" => (-1., 0.),
+            "right" => (1., 0.),
+            "up" => (0., 1.),
+            "down" => (0., -1.),
+            _ => return false,
+        };
+        let step = if m.shift { KEY_STEP_FINE } else { KEY_STEP };
+        let Some(peer) = self.connected_peers(cx).into_iter().find(|p| p.uid == uid) else { return false };
+        let [x, y] = clamp_position(peer.pos[0] + dx * step, peer.pos[1] + dy * step);
+        actions::voice::set_user_spatial_position(uid, x, y, cx);
+        true
     }
 
     fn connected_peers(&self, cx: &Context<Self>) -> Vec<PeerNode> {
@@ -91,9 +218,13 @@ impl SpatialStage {
         raw.dedup_by_key(|(uid, _)| *uid);
 
         let uids: Vec<Uid> = raw.iter().map(|(uid, _)| *uid).collect();
+        let dragged = self.press.and_then(|p| Some((p.uid, p.pos?)));
         raw.into_iter()
             .map(|(uid, name)| {
-                let pos = actions::voice::spatial_position_of(settings, uid, &uids);
+                let pos = match dragged {
+                    Some((d, at)) if d == uid => at,
+                    _ => actions::voice::spatial_position_of(settings, uid, &uids),
+                };
                 let has_saved = settings.spatial_positions_by_uid.contains_key(&uid.to_string());
                 PeerNode { uid, name, pos, speaking: speaking.is_speaking(uid), has_saved }
             })
@@ -116,26 +247,41 @@ fn circle_points(cx: Pixels, cy: Pixels, radius: f32, steps: usize) -> Option<gp
 }
 
 impl Render for SpatialStage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let model = Model::global(cx);
-        let auth = model.auth.read(cx);
-        let (me, my_name) = (auth.uid, auth.username.clone().unwrap_or_else(|| "You".into()));
-        let enabled = model.settings.read(cx).get().spatial_audio_enabled;
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let peers = self.connected_peers(cx);
-        let any_saved = peers.iter().any(|p| p.has_saved);
-        let peer_uids: Vec<Uid> = peers.iter().map(|p| p.uid).collect();
-
-        // Clear stale dragging/hover state if that peer left the channel.
-        if let Some(d) = self.dragging && !peers.iter().any(|p| p.uid == d) {
-            self.dragging = None;
+        // A press or hover on a person who left the session goes with them (a drag unsaved: the
+        // engine gets their saved place back).
+        if let Some(p) = self.press
+            && !peers.iter().any(|peer| peer.uid == p.uid)
+        {
+            self.press = None;
+            if p.pos.is_some() {
+                actions::voice::cancel_spatial_drag(cx);
+            }
         }
         if let Some(h) = self.hovered && !peers.iter().any(|p| p.uid == h) {
             self.hovered = None;
         }
+        self.focus.retain(|uid, _| peers.iter().any(|p| p.uid == *uid));
+        for peer in &peers {
+            self.focus.entry(peer.uid).or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true));
+        }
+        let keyboard = self.focus.iter().find(|(_, f)| f.is_focused(window)).map(|(uid, _)| *uid);
+        if decibell_shell::probes::enabled() {
+            NODE_FOCUS.with(|f| f.borrow_mut().clone_from(&self.focus));
+        }
 
-        let focused_peer = self
-            .dragging
+        let model = Model::global(cx);
+        let auth = model.auth.read(cx);
+        let (me, my_name) = (auth.uid, auth.username.clone().unwrap_or_else(|| "You".into()));
+        let enabled = model.settings.read(cx).get().spatial_audio_enabled;
+        let any_saved = peers.iter().any(|p| p.has_saved);
+        let peer_uids: Vec<Uid> = peers.iter().map(|p| p.uid).collect();
+        let dragging = self.dragging();
+
+        let focused_peer = dragging
             .or(self.hovered)
+            .or(keyboard)
             .and_then(|uid| peers.iter().find(|p| p.uid == uid));
 
         let theme = cx.theme();
@@ -154,7 +300,7 @@ impl Render for SpatialStage {
         // Snapshot data for the radar grid & radial tether lines painted beneath the avatars.
         let tethers: Vec<([f32; 2], bool, bool)> = peers
             .iter()
-            .map(|p| (p.pos, self.dragging == Some(p.uid) || self.hovered == Some(p.uid), p.speaking))
+            .map(|p| (p.pos, dragging == Some(p.uid) || self.hovered == Some(p.uid) || keyboard == Some(p.uid), p.speaking))
             .collect();
 
         let stage_bounds = self.bounds.clone();
@@ -251,23 +397,34 @@ impl Render for SpatialStage {
             .tooltip(title_tooltip("You (center listener)"))
             .child(UserAvatar::new(me, my_name, SELF_NODE));
 
-        // Draggable peer avatar nodes.
+        // Draggable peer avatar nodes, each a tab stop the arrows move.
+        let focus_ring = cx.theme().shadow_ring.clone();
         let mut peer_elements = Vec::with_capacity(peers.len());
         for peer in &peers {
             let uid = peer.uid;
-            let is_dragging = self.dragging == Some(uid);
+            let is_dragging = dragging == Some(uid);
             let is_hovered = self.hovered == Some(uid);
             let px_x = STAGE_CENTER + peer.pos[0] * STAGE_RADIUS;
             let px_y = STAGE_CENTER - peer.pos[1] * STAGE_RADIUS;
             let ring_color = if peer.speaking {
                 success
-            } else if is_dragging || is_hovered {
+            } else if is_dragging || is_hovered || keyboard == Some(uid) {
                 accent_bright
             } else {
                 divider
             };
             let ring_spread = if peer.speaking || is_dragging { px(2.5) } else { px(1.5) };
+            let ring = vec![gpui::BoxShadow {
+                color: ring_color,
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: ring_spread,
+                inset: false,
+            }];
+            let focused_ring: Vec<gpui::BoxShadow> = ring.iter().chain(focus_ring.iter()).cloned().collect();
             let name = peer.name.clone();
+            let drawn_at = peer.pos;
+            let focus = self.focus.get(&uid).cloned();
 
             // Anchor container horizontally centered on the avatar (96 px wide so the label centers cleanly).
             const WRAP_W: f32 = 96.;
@@ -284,16 +441,14 @@ impl Render for SpatialStage {
                 .child(
                     div()
                         .id(("spatial-peer-handle", uid as usize))
+                        .when_some(focus, |this, focus| this.track_focus(&focus))
+                        .relative()
+                        .children(decibell_shell::probes::probe(SharedString::from(format!("spatial-node:{uid}"))))
                         .size(px(PEER_NODE))
                         .rounded(radius_md)
                         .cursor(if is_dragging { gpui::CursorStyle::ClosedHand } else { gpui::CursorStyle::OpenHand })
-                        .shadow(vec![gpui::BoxShadow {
-                            color: ring_color,
-                            offset: point(px(0.), px(0.)),
-                            blur_radius: px(0.),
-                            spread_radius: ring_spread,
-                            inset: false,
-                        }])
+                        .shadow(ring)
+                        .focus_visible(move |style| style.shadow(focused_ring))
                         .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                             let next = if *hovered { Some(uid) } else if this.hovered == Some(uid) { None } else { this.hovered };
                             if next != this.hovered {
@@ -301,17 +456,24 @@ impl Render for SpatialStage {
                                 cx.notify();
                             }
                         }))
+                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
+                            if this.key_step(uid, event, cx) {
+                                cx.stop_propagation();
+                            }
+                        }))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                                 cx.stop_propagation();
                                 if event.click_count >= 2 {
-                                    this.dragging = None;
+                                    // The second press of a double click: back on the arc (the
+                                    // first press moved nothing).
+                                    this.press = None;
                                     actions::voice::reset_spatial_positions(&[uid], cx);
                                 } else {
-                                    this.dragging = Some(uid);
-                                    let [x, y] = this.position_at(event.position);
-                                    actions::voice::set_user_spatial_position(uid, x, y, cx);
+                                    let pointer = [f32::from(event.position.x), f32::from(event.position.y)];
+                                    let at = this.stage_point(event.position);
+                                    this.press = Some(NodeDrag::press(uid, pointer, at, drawn_at));
                                 }
                                 cx.notify();
                             }),
@@ -336,19 +498,26 @@ impl Render for SpatialStage {
             peer_elements.push(node);
         }
 
-        // Window-level capture listeners while dragging any peer node so fast drags never drop.
-        let drag_capture = self.dragging.map(|drag_uid| {
+        // While a node is pressed, the window's pointer events steer it (a fast drag never drops):
+        // past the threshold it follows the pointer, drawn at once and handed to the engine once
+        // per frame; the release saves where it is (a click saves nothing).
+        let drag_capture = self.press.map(|press| {
             let entity = cx.entity();
             canvas(
                 |_, _, _| {},
                 move |_, _, window, _| {
                     let e = entity.clone();
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture && event.pressed_button == Some(MouseButton::Left) {
                             let _ = e.update(cx, |this, cx| {
-                                if this.dragging == Some(drag_uid) {
-                                    let [x, y] = this.position_at(event.position);
-                                    actions::voice::set_user_spatial_position(drag_uid, x, y, cx);
+                                let at = this.stage_point(event.position);
+                                let pointer = [f32::from(event.position.x), f32::from(event.position.y)];
+                                let Some(drag) = this.press.as_mut().filter(|d| d.uid == press.uid) else { return };
+                                if drag.moved(pointer, at) {
+                                    if drag.schedule() {
+                                        cx.on_next_frame(window, |this, _, cx| this.hand_over(cx));
+                                    }
+                                    cx.notify();
                                 }
                             });
                         }
@@ -357,7 +526,10 @@ impl Render for SpatialStage {
                     window.on_mouse_event(move |_: &MouseUpEvent, phase, _, cx| {
                         if phase == DispatchPhase::Capture {
                             let _ = e.update(cx, |this, cx| {
-                                if this.dragging.take().is_some() {
+                                if let Some(drag) = this.press.take() {
+                                    if let Some([x, y]) = drag.release() {
+                                        actions::voice::set_user_spatial_position(drag.uid, x, y, cx);
+                                    }
                                     cx.notify();
                                 }
                             });
@@ -381,6 +553,7 @@ impl Render for SpatialStage {
         let stage = div()
             .id("spatial-stage-canvas")
             .relative()
+            .children(decibell_shell::probes::probe("spatial-stage"))
             .w(px(STAGE_SIZE))
             .h(px(STAGE_SIZE))
             .rounded(radius_md)
@@ -407,6 +580,7 @@ impl Render for SpatialStage {
         } else {
             "Drag anyone around you · Double-click to reset".into()
         };
+        decibell_shell::probes::text("spatial-footer", &footer_text);
 
         div()
             .id("spatial-audio-popover")
@@ -437,20 +611,27 @@ impl Render for SpatialStage {
                             .gap_2p5()
                             .when(any_saved, |this| {
                                 let uids = peer_uids.clone();
+                                // A tab stop that Enter / Space press (audit 2, D-20's idiom).
                                 this.child(
                                     div()
-                                        .id("spatial-reset-all")
-                                        .cursor_pointer()
-                                        .text_color(accent_bright)
-                                        .hover(move |s| s.text_color(accent))
+                                        .id("spatial-reset-all-tip")
+                                        .relative()
+                                        .children(decibell_shell::probes::probe("spatial-reset-all"))
                                         .tooltip(title_tooltip("Reset positions for everyone here"))
-                                        .on_click(move |_, _, cx| actions::voice::reset_spatial_positions(&uids, cx))
-                                        .child(Label::new("Reset").size(11.5).weight(500.)),
+                                        .child(
+                                            LinkButton::new("spatial-reset-all", "Reset")
+                                                .size(11.5)
+                                                .weight(500.)
+                                                .recolor()
+                                                .on_click(move |_, _, cx| actions::voice::reset_spatial_positions(&uids, cx)),
+                                        ),
                                 )
                             })
                             .child(
-                                Switch::new("spatial-popover-toggle", enabled)
-                                    .on_toggle(move |_, _, cx| actions::voice::set_spatial_audio_enabled(!enabled, cx)),
+                                div().relative().children(decibell_shell::probes::probe("spatial-popover-toggle")).child(
+                                    Switch::new("spatial-popover-toggle", enabled)
+                                        .on_toggle(move |_, _, cx| actions::voice::set_spatial_audio_enabled(!enabled, cx)),
+                                ),
                             ),
                     ),
             )
@@ -469,5 +650,78 @@ impl Render for SpatialStage {
                             .truncate(),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The window px of a stage point (the stage's top-left at the window's origin).
+    fn px_of([x, y]: [f32; 2]) -> [f32; 2] {
+        [STAGE_CENTER + x * STAGE_RADIUS, STAGE_CENTER - y * STAGE_RADIUS]
+    }
+
+    fn at([x, y]: [f32; 2]) -> [f32; 2] {
+        [(x - STAGE_CENTER) / STAGE_RADIUS, (STAGE_CENTER - y) / STAGE_RADIUS]
+    }
+
+    /// A press that doesn't move past the threshold is a click: the node stays and nothing is
+    /// handed over or saved (audit 2, C-29: it used to jump its centre under the pointer and save).
+    #[test]
+    fn a_click_on_a_node_moves_and_saves_nothing() {
+        let node = [0.3, 0.4];
+        // Pressed 12 px off the node's centre (inside its 30 px avatar), then a 3 px wobble.
+        let pointer = { let c = px_of(node); [c[0] + 12., c[1] - 9.] };
+        let mut drag = NodeDrag::press(7, pointer, at(pointer), node);
+        for wobble in [[1., 0.], [3., -2.], [-4., 4.], [0., 0.]] {
+            let p = [pointer[0] + wobble[0], pointer[1] + wobble[1]];
+            assert!(!drag.moved(p, at(p)), "a {wobble:?} px wobble moved the node");
+        }
+        assert_eq!(drag.take_unsent(), None);
+        assert_eq!(drag.release(), None, "a click saved a position");
+    }
+
+    /// Past the threshold the node follows the pointer from where it was grabbed (no jump), the
+    /// engine is handed each new place once, and the release saves the last one.
+    #[test]
+    fn a_drag_keeps_the_grab_offset_and_hands_each_place_over_once() {
+        let node = [0.3, 0.4];
+        let pointer = { let c = px_of(node); [c[0] + 12., c[1] - 9.] };
+        let mut drag = NodeDrag::press(7, pointer, at(pointer), node);
+        let p = [pointer[0] + 5., pointer[1]];
+        assert!(drag.moved(p, at(p)));
+        let moved = drag.pos.expect("dragging");
+        // 5 px right of where it was: the node too, not its centre under the pointer.
+        assert!((moved[0] - (node[0] + 5. / STAGE_RADIUS)).abs() < 1e-5 && (moved[1] - node[1]).abs() < 1e-5, "{moved:?}");
+        assert_eq!(drag.take_unsent(), Some(moved));
+        assert_eq!(drag.take_unsent(), None, "handed over twice");
+        // Back inside the threshold it still follows (a drag stays a drag).
+        assert!(drag.moved(pointer, at(pointer)));
+        let back = drag.pos.unwrap();
+        assert!((back[0] - node[0]).abs() < 1e-5 && (back[1] - node[1]).abs() < 1e-5, "{back:?}");
+        // Several moves before a frame: one hand-over, of the latest.
+        for dx in [10., 20., 30.] {
+            let p = [pointer[0] + dx, pointer[1]];
+            drag.moved(p, at(p));
+        }
+        let latest = drag.pos;
+        assert_eq!(drag.take_unsent(), latest);
+        assert_eq!(drag.take_unsent(), None);
+        // Far outside the ring: clamped to the edge.
+        let far = [pointer[0] + 400., pointer[1]];
+        drag.moved(far, at(far));
+        let edge = drag.pos.unwrap();
+        assert!(((edge[0] * edge[0] + edge[1] * edge[1]).sqrt() - 1.).abs() < 1e-4, "{edge:?}");
+        assert_eq!(drag.release(), Some(edge));
+    }
+
+    #[test]
+    fn a_hand_over_is_scheduled_once_per_frame() {
+        let mut drag = NodeDrag::press(7, [0., 0.], [0., 0.], [0., 0.]);
+        assert!(drag.schedule());
+        assert!(!drag.schedule(), "two hand-overs scheduled for one frame");
+        drag.scheduled = false;
+        assert!(drag.schedule());
     }
 }

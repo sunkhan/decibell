@@ -9,7 +9,7 @@
 //! [`Participants`] on every roster change in the connected channel and every
 //! participant mute flip: the voice stage observes it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use decibell_core::events::VoiceE2eeStatePayload;
 use gpui::{Context, SharedString};
@@ -89,9 +89,84 @@ pub struct VoiceSession {
     pub(crate) prev_participants: Option<HashSet<Uid>>,
     /// Same for the stream start / stop sounds (`prevStreamOwners`).
     pub(crate) prev_stream_owners: Option<HashSet<Uid>>,
+    /// The spatial positions the running engine was given (nothing notifies on it).
+    pub(crate) spatial: SpatialSent,
+}
+
+/// What the voice engine was told of each person's spatial position, so a roster change sends
+/// only what changed, and nothing while Spatial Audio is off (audit 2, C-31); and the position of a
+/// drag in progress, which the settings get only at its end (C-30).
+#[derive(Debug, Default)]
+pub struct SpatialSent {
+    sent: HashMap<Uid, [f32; 2]>,
+    /// A node being dragged on the stage: where it is now (not saved yet).
+    dragging: Option<(Uid, [f32; 2])>,
+    /// Positions handed to the core since the app started (the self-tests count them).
+    pushes: u64,
+}
+
+impl SpatialSent {
+    /// Of `positions` (every person in the session, with the position their voice should have),
+    /// the ones the engine doesn't have yet; remembered as sent. `fresh`: the engine knows none
+    /// (it just started, or Spatial Audio just came on). People no longer listed are forgotten.
+    pub(crate) fn changes(&mut self, positions: &[(Uid, [f32; 2])], fresh: bool) -> Vec<(Uid, [f32; 2])> {
+        if fresh {
+            self.sent.clear();
+        }
+        self.sent.retain(|uid, _| positions.iter().any(|(u, _)| u == uid));
+        let dragging = self.dragging;
+        let mut out = Vec::new();
+        for &(uid, pos) in positions {
+            let pos = match dragging {
+                Some((u, at)) if u == uid => at,
+                _ => pos,
+            };
+            if self.sent.get(&uid) != Some(&pos) {
+                self.sent.insert(uid, pos);
+                out.push((uid, pos));
+            }
+        }
+        self.pushes += out.len() as u64;
+        out
+    }
+
+    /// One person's position: whether the engine has to be told.
+    pub(crate) fn one(&mut self, uid: Uid, pos: [f32; 2]) -> bool {
+        if self.sent.get(&uid) == Some(&pos) {
+            return false;
+        }
+        self.sent.insert(uid, pos);
+        self.pushes += 1;
+        true
+    }
+
+    pub(crate) fn set_dragging(&mut self, dragging: Option<(Uid, [f32; 2])>) {
+        self.dragging = dragging;
+    }
+
+    /// The engine has none of them (it stopped, or Spatial Audio went off).
+    pub(crate) fn forget(&mut self) {
+        self.sent.clear();
+        self.dragging = None;
+    }
+
+    /// Positions handed to the core so far.
+    pub fn pushes(&self) -> u64 {
+        self.pushes
+    }
+
+    /// What the engine was last given for `uid`.
+    pub fn sent(&self, uid: Uid) -> Option<[f32; 2]> {
+        self.sent.get(&uid).copied()
+    }
 }
 
 impl VoiceSession {
+    /// The spatial positions the engine was given.
+    pub fn spatial(&self) -> &SpatialSent {
+        &self.spatial
+    }
+
     /// The connected community channel.
     pub fn connected(&self) -> Option<VoiceKey> {
         Some((self.server?, self.channel.clone()?))
@@ -155,6 +230,7 @@ impl VoiceSession {
         self.channel = Some(key.1.clone());
         if changed {
             self.e2ee = None;
+            self.spatial.forget();
         }
         cx.notify();
         changed
@@ -166,6 +242,7 @@ impl VoiceSession {
         self.channel = None;
         self.call_peer = Some(peer);
         self.e2ee = None;
+        self.spatial.forget();
         self.prev_participants = None;
         self.prev_stream_owners = None;
         cx.notify();
@@ -183,6 +260,7 @@ impl VoiceSession {
         self.error = None;
         self.prev_participants = None;
         self.prev_stream_owners = None;
+        self.spatial.forget();
         cx.notify();
     }
 

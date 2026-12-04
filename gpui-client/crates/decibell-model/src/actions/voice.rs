@@ -432,6 +432,9 @@ pub fn apply_voice_prefs(model: &Model, cx: &mut App) {
         api::voice::set_spatial_audio_enabled(api::voice::SetSpatialAudioEnabledArgs { enabled: s.spatial_audio_enabled }),
         cx,
     );
+    // A new engine knows no positions: everyone's, once (roster changes then send what changes).
+    let uids = current_session_peer_uids(model, cx);
+    push_spatial_positions(model, &uids, true, cx);
     fire(
         "set_input_volume",
         api::voice::set_input_volume(api::voice::SetInputVolumeArgs { gain: s.input_volume.clamp(0.0, 2.0) }),
@@ -604,10 +607,23 @@ pub fn spatial_position_of(
     decibell_core::media::spatial::default_position(idx, other_uids.len().max(1))
 }
 
-/// Push effective spatial positions (saved or default arc) for all remote peers
-/// in the current voice session to the core engine.
+/// Push effective spatial positions (saved or default arc) of the session's remote peers to the
+/// core: only while Spatial Audio is on, and only those the engine doesn't have yet (a person who
+/// joined, or one whose place on the default arc moved because someone joined or left; audit 2,
+/// C-31). `uids` is everyone in the session.
 pub fn apply_spatial_positions(model: &Model, uids: &[Uid], cx: &mut App) {
+    push_spatial_positions(model, uids, false, cx);
+}
+
+/// [`apply_spatial_positions`] for an engine that has none of them: one just started, or Spatial
+/// Audio just came on.
+fn push_spatial_positions(model: &Model, uids: &[Uid], fresh: bool, cx: &mut App) {
     if !model.live.voice.session.read(cx).media_session_active() {
+        return;
+    }
+    if !model.settings.read(cx).get().spatial_audio_enabled {
+        // The engine ignores positions while it's off; switching it on sends them all.
+        model.live.voice.session.update(cx, |s, _| s.spatial.forget());
         return;
     }
     let me = model.auth.read(cx).uid;
@@ -618,7 +634,8 @@ pub fn apply_spatial_positions(model: &Model, uids: &[Uid], cx: &mut App) {
         let s = model.settings.read(cx).get();
         others.iter().map(|&uid| (uid, spatial_position_of(s, uid, &others))).collect()
     };
-    for (uid, [x, y]) in positions {
+    let send = model.live.voice.session.update(cx, |s, _| s.spatial.changes(&positions, fresh));
+    for (uid, [x, y]) in send {
         fire(
             "set_user_spatial_position",
             api::voice::set_user_spatial_position(api::voice::SetUserSpatialPositionArgs { uid, x, y }),
@@ -636,24 +653,52 @@ pub fn set_spatial_audio_enabled(enabled: bool, cx: &mut App) {
         api::voice::set_spatial_audio_enabled(api::voice::SetSpatialAudioEnabledArgs { enabled }),
         cx,
     );
-    if enabled {
-        let uids = current_session_peer_uids(&model, cx);
-        apply_spatial_positions(&model, &uids, cx);
-    }
+    let uids = current_session_peer_uids(&model, cx);
+    push_spatial_positions(&model, &uids, true, cx);
 }
 
-/// Move a peer to `[x, y]` in the 2D spatial stage (clamped to unit disc,
-/// applied immediately to the audio engine, and saved per friend UID).
+/// Move a peer to `[x, y]` in the 2D spatial stage (clamped to unit disc, applied immediately to
+/// the audio engine, and saved per friend UID): a drag's end, a keyboard step.
 pub fn set_user_spatial_position(uid: Uid, x: f32, y: f32, cx: &mut App) {
     let Some(model) = model(cx) else { return };
     if uid <= 0 {
         return;
     }
     let [x, y] = decibell_core::media::spatial::clamp_position(x, y);
+    model.live.voice.session.update(cx, |s, _| s.spatial.set_dragging(None));
     change(&model, |s| {
         s.spatial_positions_by_uid.insert(uid.to_string(), [x, y]);
     }, cx);
-    if model.live.voice.session.read(cx).media_session_active() {
+    push_one_spatial_position(&model, uid, [x, y], cx);
+}
+
+/// A drag on the stage in progress: the engine hears `uid` at `[x, y]` now, the settings get it at
+/// the drag's end ([`set_user_spatial_position`]; audit 2, C-30). The stage calls this at most once
+/// per frame it draws.
+pub fn drag_user_spatial_position(uid: Uid, x: f32, y: f32, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    if uid <= 0 {
+        return;
+    }
+    let pos = decibell_core::media::spatial::clamp_position(x, y);
+    model.live.voice.session.update(cx, |s, _| s.spatial.set_dragging(Some((uid, pos))));
+    push_one_spatial_position(&model, uid, pos, cx);
+}
+
+/// A drag that ends unsaved (its person left the session): the engine gets the saved place back.
+pub fn cancel_spatial_drag(cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    model.live.voice.session.update(cx, |s, _| s.spatial.set_dragging(None));
+    let uids = current_session_peer_uids(&model, cx);
+    apply_spatial_positions(&model, &uids, cx);
+}
+
+fn push_one_spatial_position(model: &Model, uid: Uid, [x, y]: [f32; 2], cx: &mut App) {
+    let live = {
+        let session = model.live.voice.session.read(cx);
+        session.media_session_active() && model.settings.read(cx).get().spatial_audio_enabled
+    };
+    if live && model.live.voice.session.update(cx, |s, _| s.spatial.one(uid, [x, y])) {
         fire(
             "set_user_spatial_position",
             api::voice::set_user_spatial_position(api::voice::SetUserSpatialPositionArgs { uid, x, y }),

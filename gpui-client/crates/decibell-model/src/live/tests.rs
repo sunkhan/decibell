@@ -1131,3 +1131,7 @@ fn a_refused_codec_switch_rolls_back_with_a_toast(cx: &mut TestAppContext) {
     assert_eq!(after, (true, true), "refused: back to where it was");
     assert!(toast, "the refusal's toast");
 }
+
+// Spatial Audio's positions as the engine is given them (audit 2, C-30, C-31).
+#[path = "spatial_tests.rs"]
+mod spatial;
