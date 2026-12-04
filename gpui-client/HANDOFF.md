@@ -899,6 +899,16 @@ to close before it clicks anything: the dialog takes every click while it is ope
   14:32, Monday first, no grouping); glibc's `en_US` zero-pads (11/07/2026) where Electron's ICU writes
   11/7/2026. Captures and the `chat-rows` comparison pin en-US (`Regional::pin`; Electron through `run.sh`'s
   `LC_ALL=en_US.UTF-8`: its `Intl` follows LC_ALL / LC_MESSAGES / LANG, never `--lang` or LC_TIME).
+- **What is on screen, from an element's state** (the image cache, audit 2 D-25 / A-6, 2026-12-04): GPUI carries an
+  element's state (`Window::with_element_state`) from frame to frame exactly while the element is drawn,
+  rendered or replayed from a cached view, and drops it at the end of the first frame drawn without it
+  (`Frame::finish`, then `next_frame.clear()`). `BoundedImageCache` keeps a `Use` there per element and picture:
+  a picture with a `Use` is on screen (its atlas tile may be in the scene being presented) and is never freed.
+  Recency or a view's own bookkeeping can't tell this: a cached pane's replay calls no `load`. A `Use` dropped
+  inside `Window::draw` has no `App`: it schedules work through an `AsyncApp` spawn. No GPUI patch was needed.
+- **Tab with nothing focused reaches no handler**: actions dispatch from the focused element up, and with no
+  focus only from the root view's node. The app's root holds a focus handle (out of the tab order); a test
+  window without one (the kit's) must focus something first, or Tab does nothing (`kit-toast-input`).
 - **A client build reaches the live central unless** it is a debug build or has the `local-central` feature
   **and** `DECIBELL_CENTRAL=host:port` is set (a value without `:port` falls back silently). Check the address
   before typing a password.
