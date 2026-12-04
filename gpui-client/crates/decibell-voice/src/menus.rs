@@ -879,8 +879,9 @@ fn stream_menu(
     }
     let handles: std::rc::Rc<[FocusHandle]> = order.iter().map(|(_, h)| h.clone()).collect();
     let theme = cx.theme();
-    let (accent, divider, error, hover_bg, primary, secondary, muted_fg, radius) = (
+    let (accent, accent_bright, divider, error, hover_bg, primary, secondary, muted_fg, radius) = (
         theme.color_accent,
+        theme.color_accent_bright,
         theme.color_border_divider,
         theme.color_error,
         theme.color_surface_hover,
