@@ -825,7 +825,8 @@ pub async fn fill_gaps(state: &Arc<Mutex<AppState>>, server_id: &str, channel_id
         let s = state.lock().await;
         s.channel_keys.get(&key_id(server_id, channel_id)).cloned().unwrap_or_default()
     };
-    let mut io = NetFill { state, server_id, channel_id, pace: Pacer(0) };
+    let slot = load_slot(&mut *state.lock().await, server_id, channel_id);
+    let mut io = NetFill { state, server_id, channel_id, pace: Pacer(0), slot };
     let recent = recent_of(state, server_id, channel_id).await;
     let first = FirstTo { recent, current: ring.current_epoch };
     let report = walk_fill(&mut io, channel_id, ring.keys, ring.needs, ring.more_needs, &first).await?;
@@ -854,6 +855,13 @@ trait FillIo {
     async fn publish(&mut self, epoch: u32, blobs: Vec<ChannelKeyBlob>) -> Result<ChannelKeysPublishRes, String>;
     /// What this session knows of `uid`'s keys.
     async fn known(&mut self, uid: i64) -> Known;
+    /// Another fill was asked for while this one walks (someone came online needing the key):
+    /// this walk stops at its next viewer, publishes what it sealed, and the next walk starts
+    /// over from the first page, where the one who asked is near the front (whoever this
+    /// session already found without keys goes last there, and costs no lookup).
+    fn superseded(&mut self) -> bool {
+        false
+    }
 }
 
 /// Who a fill seals to first (B-4): the channel's recent members, and the
@@ -868,6 +876,7 @@ struct NetFill<'a> {
     server_id: &'a str,
     channel_id: &'a str,
     pace: Pacer,
+    slot: Arc<LoadSlot>,
 }
 
 impl FillIo for NetFill<'_> {
@@ -894,6 +903,10 @@ impl FillIo for NetFill<'_> {
     async fn known(&mut self, uid: i64) -> Known {
         known(self.state, uid).await
     }
+
+    fn superseded(&mut self) -> bool {
+        self.slot.fill_again.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -905,6 +918,8 @@ struct FillReport {
     unsealed: usize,
     failed_publishes: usize,
     pages: usize,
+    /// It stopped for another walk (see [`FillIo::superseded`]).
+    superseded: bool,
 }
 
 /// Publishes that fail in a row before a fill gives up (the community
@@ -978,6 +993,11 @@ async fn walk_fill(
         ranked.sort_by_key(|(r, _)| *r);
         let firsts = ranked.iter().filter(|(r, _)| r.first()).count();
         for (i, (_, (user, uid, epochs))) in ranked.iter().enumerate() {
+            if io.superseded() {
+                publish_pending(io, channel_id, &mut pending, &mut keys, &mut report, &mut failed_in_a_row).await?;
+                report.superseded = true;
+                return Ok(report);
+            }
             let have: Vec<(u32, [u8; KEY_LEN])> =
                 epochs.iter().filter(|e| !done.contains(&(*uid, **e))).filter_map(|e| keys.get(e).map(|k| (*e, *k))).collect();
             if !have.is_empty() {
@@ -1920,6 +1940,42 @@ mod tests {
         assert!(io.sealed.contains(&20_001));
         assert_eq!(report.sealed, 4);
         assert_eq!(*io.no_keys_asked.last().unwrap(), 1000, "known without keys: last on its page");
+    }
+
+    /// The composer-vault-newcomer case: a walk over three hundred viewers without keys (a lookup
+    /// each, 75 s) is under way when a newcomer joins; the community names us filler again. The
+    /// walk used to finish first, so the newcomer waited 76 s; now it stops at its next viewer,
+    /// publishing what it has.
+    #[tokio::test(start_paused = true)]
+    async fn a_walk_stops_for_the_next_one() {
+        struct Superseding {
+            fake: FakeFill,
+            after: usize,
+        }
+        impl FillIo for Superseding {
+            async fn needs_after(&mut self, after_uid: i64) -> Result<(Vec<Need>, bool), String> {
+                self.fake.needs_after(after_uid).await
+            }
+            async fn seal(&mut self, user: &str, uid: i64, keys: &[(u32, [u8; KEY_LEN])]) -> Result<Option<Vec<ChannelKeyBlob>>, String> {
+                self.fake.seal(user, uid, keys).await
+            }
+            async fn publish(&mut self, epoch: u32, blobs: Vec<ChannelKeyBlob>) -> Result<ChannelKeysPublishRes, String> {
+                self.fake.publish(epoch, blobs).await
+            }
+            async fn known(&mut self, uid: i64) -> Known {
+                self.fake.known(uid).await
+            }
+            fn superseded(&mut self) -> bool {
+                self.fake.sealed.len() + self.fake.no_keys_asked.len() >= self.after
+            }
+        }
+        let mut io = Superseding { fake: FakeFill { seal_takes: Duration::from_millis(250), ..Default::default() }, after: 10 };
+        io.fake.no_keys = (1..=300).filter(|u| *u != 5).collect();
+        let report = walk_fill(&mut io, CH, keys_for(&[2]), need_page(1..=300, &[2]), false, &nobody_first()).await.unwrap();
+        assert!(report.superseded);
+        assert_eq!(io.fake.sealed, [5], "the one with keys sealed so far");
+        assert_eq!(io.fake.published.iter().flat_map(|p| p.1.clone()).collect::<Vec<_>>(), [5], "published before it stopped");
+        assert_eq!(io.fake.no_keys_asked.len(), 9, "it stopped at its next viewer");
     }
 
     /// Viewers with keys spread over a page of those without: a publish at
