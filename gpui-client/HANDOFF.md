@@ -392,13 +392,18 @@ longer crashes when a member without roles comes under a resting pointer (`CONVE
   virtual output into `~/.config/kwinoutputconfig.json`: use the wrapper. The tests that need the desktop itself
   run on the real display even in that mode (`REAL_DISPLAY` in the script, each with its reason): the X11
   clipboard of the desktop's Xwayland (`content-copy-image`, `composer-paste-image`), X11 children at
-  `GPUI_X11_SCALE_FACTOR` (`chat-geometry`), the X11 hotkey listener (`settings-keybinds-record`), an X11 phase
-  (`window-state`), two that need a display faster than the private output's 60 Hz (`video-two`: a 120 fps
-  stream; `avatar-letter-while-decoding`: a frame before a small JPEG is decoded, which is the test's assumption,
-  not a rule of the product's), KWin's demands-attention, which it sets only while another window keeps the focus
-  (`attention`), the fullscreen controls with a resting pointer (`media-keys`: the virtual compositor has no
-  pointer, likely), and two whose "on screen" probe never comes there, cause not found (`people-profile`,
-  `invite-manage-live`). First whole run (2026-12-04, 318 tests, before the core's audio fixes landed): 306 passed,
+  `GPUI_X11_SCALE_FACTOR` (`chat-geometry`, whose stored rows are made in a 900 × 460 window so that the screen
+  holds it at scale 2: audit 2, L-9), the X11 hotkey listener (`settings-keybinds-record`), an X11 phase
+  (`window-state`), a display faster than the private output's 60 Hz (`video-two`: a 120 fps stream), and KWin's
+  demands-attention (`attention`: KWin gives an asking window the focus unless the focused window was used, a key
+  or a button, more recently; the private compositor has no input devices, so no window there ever is: L-2).
+  Moved to the private display by audit 2's last loose ends: `people-profile` and `invite-manage-live` took
+  `WAYLAND_DISPLAY` away for the X11 clipboard and, with no X server there, GPUI ran headless and drew nothing
+  (they keep Wayland where there is no X server: L-2); `avatar-letter-while-decoding` sampled one face per frame
+  and missed the letter when two frames came between samples (it reads every render's now: L-8); `media-keys`
+  assumed GPUI keeps the test's synthetic pointer across the fullscreen switch, but GPUI takes the platform's
+  pointer there (`Window::bounds_changed`: on the desktop the real one, wherever it rests; on the private display
+  none), and now checks the controls against that pointer (L-11). First whole run (2026-12-04, 318 tests, before the core's audio fixes landed): 306 passed,
   12 failed; of the 12, three were the audio defects the core then fixed (the voice group, 59 tests, passes on the
   private display since), two were the people tests' peer on the desktop's devices (fixed), one passed on a rerun,
   six pass only on the real display (now on the list). `DECIBELL_SELFTEST_SCALE=1.5` / `2` gives the private
@@ -2108,7 +2113,9 @@ tests its `PARITY.md` row names, and none of it has been heard by anyone.
   profile 2) with no banding the Electron client doesn't show; an HDR file (HDR10 / PQ, and HLG from a phone)
   beside the Electron client on the same SDR screen: skin and sky neither washed out nor dark, highlights rolled
   off rather than clipped, saturated colours not shifted (a fixed 1000-nit approximation: `docs/media-design.md`
-  §2a; say where it differs); the controls fade in and out over a third of a second; a played video's poster is
+  §2a; say where it differs); the controls fade in and out over a third of a second; F pressed right after moving
+  the pointer onto a playing video keeps them up in fullscreen, and they fade once it has been still for 3 s
+  (L-11: at the switch GPUI takes the desktop's own pointer, which a self-test can't place); a played video's poster is
   the frame it stopped on; a 4:4:4 recording plays (in software, quirk #60). Streams: the cursor hides in
   fullscreen under Wayland and XWayland; "Reconnecting…" shows with a real network drop; a 120 fps stream on a
   machine whose CPU is busy stutters at worst, never freezes.

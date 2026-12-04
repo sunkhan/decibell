@@ -155,7 +155,7 @@ trusted, but it is the one place a key is sealed for someone the community didn'
 - V-1's timing on a real suspend, and V-3: read, not reproduced.
 - AMD / Intel and Windows paths.
 
-## The loose ends (L-1 … L-7; `wip/fix2-last`, 2026-12-04)
+## The loose ends (L-1 … L-14; `wip/fix2-last`, 2026-12-04)
 
 What the fix agents reported and could not follow up. Self-tests on the private display
 (`DECIBELL_SELFTEST_DISPLAY=private tools/selftest.sh`) with no-LTO builds of the branch; "before" is the
@@ -226,3 +226,37 @@ head `4f1b67fe`'s build.
   (1880 x 1000 device px at scale 2 with the frame) and stored again with the list's size, which the test checks
   first; a failure says, per fixture and theme, which rows' heights changed and by how much, how many rows only
   moved with them, and anything else. `chat-geometry` 2 of 2 after storing them again (the window 940 x 500 and the list 920 x 376 at both scales).
+- **L-10, `idle-x11` failing about one run in two** ("re-enabled: threads [] (was <tid>)"). **Fixed: idle-x11
+  waits for the alarm thread's name; the product starts it every time.** The test read too early. The source's
+  thread is made with `std::thread::Builder::name`, which Rust applies from inside the new thread as it starts,
+  so for a moment after `spawn` returned `/proc/self/task/*/comm` still shows the creator's name, and the test
+  read that list once, right after auto-away was switched on again. The product had started it: the re-enabled
+  source is on the SYNC path, which is `Io::Watching` holding the spawned thread (a failed spawn leaves it
+  Unsupported), and it pushes resumes. The test checks that first, then waits up to 1 s for the named thread.
+  20 of 20 on the private display.
+- **L-11, `media-keys` in full runs** ("timed out after 1 s waiting for the controls up in fullscreen, the
+  pointer still"). **Fixed: media-keys checks the fullscreen controls against the platform's pointer; it runs
+  on the private display.** Reproduced 3 of 3 on the private display: after F the player's hover was false and
+  the window's pointer at (0, 0). At the fullscreen switch GPUI's `Window::bounds_changed` takes the pointer's
+  position from the platform, replacing the synthetic one the test had moved onto the video: on the private
+  display there is none, on the desktop (where the full runs ran it) it is the owner's, wherever it rested. The
+  controls follow it, which is right. The test reads the hover after the switch: on the video the controls must
+  come up, off it they must be down. "F right after a move onto the video keeps them up" needs a real pointer:
+  HANDOFF §6 c2. 20 of 20 on the private display; out of `REAL_DISPLAY`.
+- **L-12, `video-vaapi` one run in three** (stale barcodes; the last frame unlike software decode's). **The VA
+  driver's, not ours: on NVIDIA the test reports these two failures INCONCLUSIVE and says why; the evidence in
+  HANDOFF §4 ("VA-API on NVIDIA's shim").** Our path maps with `vaSyncSurface`, copies in one fence-waited
+  submission and only then releases the surface to FFmpeg's pool; the pictures read were what the same pool
+  surface held a few frames before. A 5 ms wait between the map and the copy: 0 of 10 failed (3 of 10 without).
+  Each plane's DMA-BUF write fence: never one pending, and 2 of 10 still failed. So the NVDEC shim
+  (`libva-nvidia-driver` 0.0.18) writes the exported picture after `vaSyncSurface` returned, with nothing to wait
+  on. On AMD and Intel, and for any other failure on NVIDIA, the test still fails. 5 runs on the final build:
+  3 passed, 2 inconclusive.
+- **L-13, PARITY 5.7.** **Done: a unit test that `perm::*` is the wire's `Permission` enum, by name, both ways**
+  (`the_permission_bits_are_the_wires`): the 24 constants read from the model's source against the prost enum's
+  `PERM_<NAME>`, and every bit of the enum against the constants. Passes; with `SPEAK` moved one bit it fails.
+- **L-14, PARITY 7.14.** **Done: `voice-fullscreen-bubble`.** perf4 streams in a throwaway channel denying Speak
+  to @everyone; we watch in fullscreen, muted, a tone into the null-sink microphone. Without Speak the bar's
+  bubble shows (C-35 as it stands; the user panel's doesn't; the owner's question a4, and the test fails if it
+  changes); with Speak back it is drawn over the bar's mute button, a click on it unmutes with exactly one change
+  and it goes. 5 of 5 on the private display.
