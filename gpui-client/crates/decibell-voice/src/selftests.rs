@@ -92,6 +92,8 @@ const TESTS: &[(&str, &str)] = &[
     ("voice-central-resume", "(audit 2, A-20) in Lounge watching perf4's stream with sound, central's link cut by the test's proxy and back, twice: the app signs in again by its resume token and stays in Lounge on the same community session, the stream's pictures and sound keep coming, no join / leave sound, no toast"),
     ("voice-central-resume-stream", "(audit 2, A-20) streaming in Lounge (the software encoder on the fake portal's test pattern) to perf4, which counts the frames it gets: central's link cut by the test's proxy and back twice: still live on the same community session, perf4 keeps getting frames, no sound, no toast"),
     ("call-central-resume", "(audit 2, A-20) in a DM call with perf4, central's link cut by the test's proxy and back: the call stays connected through the cut and the resume, and perf4's hang-up afterwards reaches the app (\"Call ended\"), no toast"),
+    ("voice-golive-nvenc", "(PARITY 8.2) DECIBELL_ENCODER=nvenc (skips without NVENC): Go Live at the source's 1280x720 and 60 fps through the real capture path (a fake ScreenCast portal on a private bus handing over a test pattern, never the desktop): encoded by NVENC, announced to perf4, our preview decodes it; over 6 s the encoder sends at least 95 % of what the capture hands it with no encode error; DECIBELL_GOLIVE_SOURCE / DECIBELL_GOLIVE_MEASURE measure one size instead (audit 2 D-13)"),
+    ("voice-watch-lossy", "(PARITY 8.9) a test seam in the app's core (development builds only) loses 2 %, reorders 1 % and duplicates 0.5 % of the video datagrams it receives (seeded); perf4 streams 1080p60 H.264, watched focused for 20 s: pictures in every 2 s window and at least half the stream's rate, FEC rebuilds frames, the decoder reports no error, and no delta reaches it without its reference"),
     ("call-share", "perf4 shares a recording in a call: the stream tile, watched; back to the tiles and focus again; theater; fullscreen and Escape; the mini-player; stopped while fullscreen: tile gone, fullscreen left, decoder freed; shared again, then perf4 hangs up"),
 ];
 
@@ -103,6 +105,11 @@ mod streams_flows;
 
 #[path = "selftests/resume.rs"]
 mod resume_flows;
+#[path = "selftests/lossy.rs"]
+mod lossy_flows;
+
+#[path = "selftests/golive_hw.rs"]
+mod golive_hw_flows;
 
 fn about(name: &str) -> &'static str {
     TESTS.iter().find(|(n, _)| *n == name).map(|(_, a)| *a).unwrap_or("")
@@ -184,6 +191,8 @@ pub fn selftests() -> Vec<SelfTest> {
     .into_iter()
     .chain(streams_flows::tests())
     .chain(resume_flows::tests())
+    .chain(lossy_flows::tests())
+    .chain(golive_hw_flows::tests())
     .collect()
 }
 
@@ -505,6 +514,8 @@ pub fn checks() -> Vec<SelfTest> {
     .into_iter()
     .chain(streams_flows::checks())
     .chain(resume_flows::checks())
+    .chain(lossy_flows::checks())
+    .chain(golive_hw_flows::checks())
     .collect()
 }
 
@@ -1289,10 +1300,19 @@ async fn check_watch(cx: TestCx) -> Result<()> {
     let stream = hub.stream(&key);
     let a = stream.stats();
     let frames_a = cx.frames()?;
+    let requests_a = decibell_core::media::stream_counters::snapshot();
     let window = Duration::from_secs(10);
     cx.sleep(window).await;
     let b = stream.stats();
     let frames = cx.frames()?.since(frames_a);
+    let requests_b = decibell_core::media::stream_counters::snapshot();
+    // A clean session's NACKs (audit 2, D-14: nobody serves them).
+    cx.log(format_args!(
+        "requests to the streamer over {} s: {} NACK datagrams, {} keyframe requests",
+        window.as_secs(),
+        requests_b.nacks_sent - requests_a.nacks_sent,
+        requests_b.keyframe_requests_sent - requests_a.keyframe_requests_sent
+    ));
     let secs = window.as_secs_f64();
     let received = (b.received - a.received) as f64 / secs;
     let decoded = (b.decoded - a.decoded) as f64 / secs;
@@ -2803,7 +2823,13 @@ const PORTAL_SCRIPT: &str = include_str!("fake_screencast_portal.py");
 const PORTAL_CONTROL_ENV: &str = "DECIBELL_TEST_PORTAL_CONTROL";
 
 impl GoLiveRig {
+    /// The rig with GStreamer's test pattern at 1280×720, 30 fps.
     fn start() -> Result<GoLiveRig> {
+        Self::start_sized(1280, 720, 30)
+    }
+
+    /// The rig with the test pattern at `w`×`h` and `fps`.
+    fn start_sized(w: u32, h: u32, fps: u32) -> Result<GoLiveRig> {
         let dir = Profile::new("golive-rig")?;
         let config = dir.0.join("bus.conf");
         std::fs::write(
@@ -2830,6 +2856,7 @@ impl GoLiveRig {
             let _ = Command::new("kill").arg(bus_pid.to_string()).status();
         };
         let node_name = format!("decibell-test-screen-{}", std::process::id());
+        let caps = format!("video/x-raw,format=BGRx,width={w},height={h},framerate={fps}/1");
         let source = Command::new("gst-launch-1.0")
             .args([
                 "-q",
@@ -2837,7 +2864,7 @@ impl GoLiveRig {
                 "is-live=true",
                 "pattern=ball",
                 "!",
-                "video/x-raw,format=BGRx,width=1280,height=720,framerate=30/1",
+                &caps,
                 "!",
                 "pipewiresink",
                 "mode=provide",
@@ -2908,12 +2935,18 @@ impl GoLiveRig {
 
     /// The app's environment: the private bus, the software encoder only, the portal's controls.
     fn env(&self) -> Vec<(String, String)> {
+        self.env_encoder("software")
+    }
+
+    /// The same with `encoder` the only backend the core's probe tries (`DECIBELL_ENCODER`).
+    fn env_encoder(&self, encoder: &str) -> Vec<(String, String)> {
         vec![
             ("DBUS_SESSION_BUS_ADDRESS".into(), self.address.clone()),
-            ("DECIBELL_ENCODER".into(), "software".into()),
+            ("DECIBELL_ENCODER".into(), encoder.into()),
             (PORTAL_CONTROL_ENV.into(), self.dir.0.join("portal-control").display().to_string()),
         ]
     }
+
 }
 
 impl Drop for GoLiveRig {

@@ -305,6 +305,9 @@ impl VideoSender {
         let mut ok = 0u32;
         let mut err = 0u32;
 
+        // What the pauses between bursts cost the sending thread
+        // (`stream_counters`).
+        let slept = std::cell::Cell::new(Duration::ZERO);
         let pace_next = |idx: usize| {
             if let (Some(p), Some(limit)) = (plan, deadline) {
                 if idx > 0 && idx % p.burst == 0 {
@@ -313,6 +316,7 @@ impl VideoSender {
                         let due = (started + p.gap * (idx / p.burst) as u32).min(limit);
                         if due > now {
                             short_sleep(due - now);
+                            slept.set(slept.get() + now.elapsed());
                         }
                     }
                 }
@@ -374,6 +378,7 @@ impl VideoSender {
                 group_count = 0;
             }
         }
+        super::stream_counters::sent(started.elapsed(), plan.map(|_| slept.get()));
         (ok, err)
     }
 }

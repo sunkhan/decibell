@@ -508,9 +508,12 @@ fn run_encode_loop<E: FrameEncoder>(
             encoder.force_keyframe();
         }
 
+        // This pass re-encodes the last frame (nothing new from the capture).
+        let mut repeat = false;
         match frame_rx.recv_timeout(Duration::from_millis(50)) {
             Ok(f) => last_frame = Some(f),
             Err(RecvTimeoutError::Timeout) => {
+                repeat = true;
                 // Only re-encode the last frame once per frame interval;
                 // otherwise spin lightly until the next real frame.
                 if !(last_frame_time.elapsed() >= repeat_interval && last_frame.is_some()) {
@@ -545,7 +548,10 @@ fn run_encode_loop<E: FrameEncoder>(
                 Some(f) => f,
                 None => continue,
             };
-            encoder.encode(frame)
+            let started = Instant::now();
+            let result = encoder.encode(frame);
+            super::stream_counters::encoded(repeat, started.elapsed(), result.is_ok());
+            result
         };
         frames_in += 1;
 

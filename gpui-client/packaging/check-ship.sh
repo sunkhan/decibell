@@ -25,6 +25,8 @@ want="$2"
 # `local-central` reads DECIBELL_CENTRAL; nothing else in a shipped build may name it.
 forbidden=(
   DECIBELL_CENTRAL            # decibell-core's local-central, the self-tests' stack address
+  DECIBELL_MEDIA_IMPAIR       # decibell-core's media-impair test seam (lossy-stream self-test)
+  DECIBELL_MALLOC_DEFAULTS    # main.rs: glibc's defaults instead of the pin, for a measurement
   DECIBELL_TEST_              # decibell-release's test hooks (feed, DSN, install kind, panic)
   DECIBELL_TEST_PROBES        # self-test probes
   DECIBELL_DEV_PASSWORD       # --login (dev-local)

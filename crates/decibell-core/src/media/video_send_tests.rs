@@ -156,6 +156,9 @@ fn a_120_fps_stream_is_paced_inside_its_frame_budget_on_a_real_socket() {
     rx.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
     let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
     tx.connect(rx.local_addr().unwrap()).unwrap();
+    // The media sockets' buffers, as the real ones get them.
+    crate::media::configure_udp_socket(&rx);
+    crate::media::configure_udp_socket(&tx);
     let sender = VideoSender::new(Arc::new(MediaSocket::plain(tx, "7")), KEY.into(), None);
     sender.set_frame_rate(120);
     let interval = Duration::from_micros(8_333);

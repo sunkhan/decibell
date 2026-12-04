@@ -14,6 +14,12 @@ extern "C" fn configure_glibc_malloc() {
     // and FFmpeg/CUDA host allocations then come from mmap and unmap back to the OS immediately
     // on drop instead of lingering in 64 MiB thread arenas or inflating 2 MiB transparent huge
     // pages on kernels with THP=always.
+    // Development builds only: DECIBELL_MALLOC_DEFAULTS leaves glibc's defaults, to measure what the
+    // pin costs and saves (audit 2, D-26). Read with getenv: this runs before `main`.
+    #[cfg(not(feature = "ship"))]
+    if !unsafe { libc::getenv(c"DECIBELL_MALLOC_DEFAULTS".as_ptr()) }.is_null() {
+        return;
+    }
     unsafe {
         libc::mallopt(libc::M_MMAP_THRESHOLD, 128 * 1024);
         libc::mallopt(libc::M_ARENA_MAX, 4);

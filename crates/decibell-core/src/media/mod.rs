@@ -37,6 +37,10 @@ pub mod codec;
 pub mod cue;
 pub mod codec_selection;
 pub mod debug_dump;
+// DECIBELL_MEDIA_IMPAIR: a test seam that loses / reorders / duplicates received video datagrams (the
+// `media-impair` feature, never in a shipping build; `COMPILED` and `stats()` exist in every build).
+pub mod impair;
+pub mod stream_counters;
 // DECIBELL_STREAM_DUMP: watched streams to .dbv files for the Qt client's spike (the `stream-dump` feature).
 #[cfg(feature = "stream-dump")]
 pub mod stream_dump;
@@ -744,6 +748,10 @@ fn run_video_recv_thread(
 
     let mut path = video_recv::VideoRecvPath::new(ring, ts_epoch, frame_pool::global());
     let mut deliver = events::send_stream_frame;
+    // Test builds only: DECIBELL_MEDIA_IMPAIR loses, reorders and duplicates
+    // what arrives here (impair.rs, audit 2 D-12).
+    #[cfg(feature = "media-impair")]
+    let mut impair = impair::Impairment::from_env();
     let mut last_maintenance = Instant::now();
     // 25ms cadence (was 100ms): with a 50ms NACK timeout, a 100ms poll put
     // retransmit requests 100–150ms behind the loss; 25ms reacts within
@@ -811,6 +819,7 @@ fn run_video_recv_thread(
                 let nack_pkt =
                     UdpNackPacket::new(&sender_id, &nack.target, nack.frame_id, &nack.missing);
                 let _ = socket.send(&nack_pkt.to_bytes());
+                stream_counters::nack_sent();
             }
             // PLI throttling is per sender inside check_missing; every
             // name returned is due a keyframe request now.
@@ -818,6 +827,7 @@ fn run_video_recv_thread(
                 log::info!("[video-recv] Sending keyframe request (PLI) to '{}'", target);
                 let pli_pkt = UdpKeyframeRequest::new(&sender_id, target);
                 let _ = socket.send(&pli_pkt.to_bytes());
+                stream_counters::keyframe_request_sent();
             }
             path.receiver().cleanup_stale();
             last_maintenance = Instant::now();
@@ -847,7 +857,7 @@ fn run_video_recv_thread(
             Ok(inner) if udp_recv::is_oversized(inner.len()) => recv_errors.ok(),
             Ok(inner) if !inner.is_empty() => {
                 recv_errors.ok();
-                match path.on_datagram(&recv_buf[inner], &mut deliver) {
+                let mut on_control = |control| match control {
                     video_recv::Control::KeyframeRequested => {
                         let direct = trigger_active_keyframe();
                         log::debug!(
@@ -869,7 +879,13 @@ fn run_video_recv_thread(
                         }
                     }
                     video_recv::Control::None => {}
+                };
+                #[cfg(feature = "media-impair")]
+                if let Some(imp) = impair.as_mut() {
+                    imp.feed(&recv_buf[inner], &mut |d: &[u8]| on_control(path.on_datagram(d, &mut deliver)));
+                    continue;
                 }
+                on_control(path.on_datagram(&recv_buf[inner], &mut deliver));
             }
             Ok(_) => recv_errors.ok(),
             Err(e) => recv_errors.handle(&e),

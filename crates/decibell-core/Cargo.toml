@@ -235,6 +235,10 @@ stream-dump = []
 # DECIBELL_CENTRAL=host:port in an optimised build (src/net/central.rs), for tests and measurements against the
 # local servers of src/server/tests + src/community/tests. Off in every shipped build.
 local-central = []
+# DECIBELL_MEDIA_IMPAIR (src/media/impair.rs): a test seam that loses, reorders and duplicates received video
+# datagrams, for the GPUI client's lossy-stream self-test. Off in every shipped build (the GPUI client's
+# `decibell-model/local-central` turns it on; its `ship` flavour refuses to build with it).
+media-impair = []
 
 [patch.crates-io]
 cpal = { path = "../vendor/cpal" }

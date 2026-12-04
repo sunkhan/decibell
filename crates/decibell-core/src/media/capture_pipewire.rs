@@ -1262,8 +1262,11 @@ fn pipewire_capture_loop(
             };
 
             match data.tx.try_send(frame) {
-                Ok(()) => data.pacer.sent(now_us),
-                Err(std::sync::mpsc::TrySendError::Full(_)) => {}
+                Ok(()) => {
+                    data.pacer.sent(now_us);
+                    super::stream_counters::captured(src_w, src_h);
+                }
+                Err(std::sync::mpsc::TrySendError::Full(_)) => super::stream_counters::capture_skipped(),
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {
                     log::info!("[capture] Frame channel closed, stopping");
                     if let Some(ml) = data.quit_mainloop.upgrade() { ml.quit(); }

@@ -64,6 +64,12 @@ const _: () = assert!(
     !decibell_model::core::DEVELOPMENT_BUILD,
     "decibell-app: the ship build must not honour DECIBELL_CENTRAL (decibell-model's local-central is on)"
 );
+// Nor carry the core's test seam that loses received video datagrams (DECIBELL_MEDIA_IMPAIR, audit 2 D-12).
+#[cfg(feature = "ship")]
+const _: () = assert!(
+    !decibell_core::media::impair::COMPILED,
+    "decibell-app: the ship build must not have decibell-core's media-impair seam"
+);
 
 /// The client's version: the repository's one version site (`electron-client/package.json`).
 pub const VERSION: &str = decibell_release::VERSION;

@@ -122,6 +122,8 @@ impl VideoRecvPath {
                 continue;
             }
             if via_fec {
+                #[cfg(feature = "media-impair")]
+                super::impair::note_fec_frame();
                 log::debug!(
                     "[video-recv] Frame {} from '{}' completed via FEC: {} bytes, keyframe={}",
                     frame.frame_id,
@@ -147,6 +149,8 @@ impl VideoRecvPath {
                 // decoder until a keyframe, and one is asked for now.
                 broken = true;
                 self.frames_not_opened += 1;
+                #[cfg(feature = "media-impair")]
+                super::impair::note_not_opened();
                 log::debug!("[video-recv] {} frame(s) have not opened so far", self.frames_not_opened);
                 self.receiver.frame_lost(&streamer);
             }
@@ -195,6 +199,8 @@ impl VideoRecvPath {
             }
         }
         strip_keyframe_description(&mut frame);
+        #[cfg(feature = "media-impair")]
+        super::impair::note_delivered(&frame.streamer_id, frame.frame_id, frame.is_keyframe);
         deliver(StreamFrame {
             key: frame.streamer_id,
             codec: frame.codec,
