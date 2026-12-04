@@ -616,7 +616,17 @@ pub(crate) async fn connect_with_invite_in(
 /// certificate stops it until the user decides, and `retry_community` tries
 /// again at once.
 pub(crate) async fn rejoin_membership(server_id: String, host: String, port: u16) {
-    let state_arc = state::shared();
+    rejoin_membership_in(&state::shared(), server_id, host, port).await
+}
+
+/// [`rejoin_membership`] on this state (central's router passes its own).
+pub(crate) async fn rejoin_membership_in(
+    state_arc: &std::sync::Arc<tokio::sync::Mutex<crate::state::AppState>>,
+    server_id: String,
+    host: String,
+    port: u16,
+) {
+    let state_arc = state_arc.clone();
     let mut s = state_arc.lock().await;
     let Some(jwt) = s.token.clone() else { return };
     let done = rejoin_locked(&mut s, &state_arc, server_id.clone(), host, port, jwt);

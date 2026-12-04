@@ -538,8 +538,13 @@ impl CentralClient {
                         crate::rt::spawn(async move {
                             crate::net::token::adopt(&state_for_rejoin, fresh).await;
                             for info in memberships {
-                                crate::api::servers::rejoin_membership(info.id.to_string(), info.host_ip, info.port as u16)
-                                    .await;
+                                crate::api::servers::rejoin_membership_in(
+                                    &state_for_rejoin,
+                                    info.id.to_string(),
+                                    info.host_ip,
+                                    info.port as u16,
+                                )
+                                .await;
                             }
                         });
                     } else {
@@ -1132,7 +1137,7 @@ async fn join_added_membership(
         member_count: info.member_count,
         picture_version: info.picture_version,
     });
-    crate::api::servers::rejoin_membership(server_id, host, port).await;
+    crate::api::servers::rejoin_membership_in(&state, server_id, host, port).await;
 }
 
 /// Central refused this password sign-in for good: wrong password or no
@@ -1285,5 +1290,85 @@ mod tests {
         assert_eq!((typed.device_name.as_str(), typed.device_platform.as_str()), ("CachyOS", "linux"));
         assert_eq!(resume.app_version, "1.2.3");
         assert_eq!((resume.resume_token.as_str(), resume.username.as_str()), ("rt", ""));
+    }
+}
+
+/// Audit 2 (A-20): the sign-in answer's switch (`token::adopt`, then `rejoin_membership_in`) on
+/// a private AppState, against community stand-ins on loopback.
+#[cfg(test)]
+mod connection_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::CentralClient;
+    use crate::events::testing;
+    use crate::net::community::CommunityClient;
+    use crate::net::proto::{packet, CommunityServerInfo, LoginResponse, Packet};
+    use crate::net::test_support::{eventually, state_with_token, token, FakeCommunity};
+
+    fn membership(id: i32, port: u16) -> CommunityServerInfo {
+        CommunityServerInfo { id, name: format!("c{id}"), host_ip: "127.0.0.1".into(), port: port as i32, ..Default::default() }
+    }
+
+    /// A-20's switch: a sign-in answer (a resume's included) listing a community this device has
+    /// a live session with and one it has none with: the live one keeps its session (no second
+    /// connection, no new sign-in there) and gets the fresh token as SESSION_TOKEN_UPDATE; only
+    /// the missing one is connected, with the fresh token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sign_in_keeps_a_live_community_hands_it_the_token_and_connects_only_the_missing_one() {
+        testing::install_recording_sink();
+        let (live, missing) = (FakeCommunity::accepting().await, FakeCommunity::accepting().await);
+        let (old, fresh) = (token(3600, "old"), token(3600, "fresh"));
+        let state = state_with_token(&old);
+        let (live_id, missing_id) = (format!("{}", 9_000 + live.port as i32), format!("{}", 9_000 + missing.port as i32));
+        let client = CommunityClient::connect(live_id.clone(), "127.0.0.1".into(), live.port, old.clone(), None, state.clone())
+            .await
+            .expect("the live community");
+        state.lock().await.communities.insert(live_id.clone(), client);
+        let is_live = |id: String| {
+            let state = state.clone();
+            move || {
+                let (state, id) = (state.clone(), id.clone());
+                async move { state.lock().await.communities.get(&id).is_some_and(CommunityClient::is_live) }
+            }
+        };
+        assert!(eventually(Duration::from_secs(3), is_live(live_id.clone())).await);
+
+        let (tx, rx) = tokio::sync::mpsc::channel(8);
+        let router = tokio::spawn(CentralClient::route_packets(rx, state.clone()));
+        let answer = LoginResponse {
+            success: true,
+            jwt_token: fresh.clone(),
+            memberships: vec![
+                membership(live_id.parse().unwrap(), live.port),
+                membership(missing_id.parse().unwrap(), missing.port),
+            ],
+            ..Default::default()
+        };
+        tx.send(Packet { r#type: packet::Type::LoginRes as i32, payload: Some(packet::Payload::LoginRes(answer)), ..Default::default() })
+            .await
+            .unwrap();
+        assert!(live.wait(Duration::from_secs(3), |s| s.token_updates == [fresh.clone()]).await, "{:?}", live.seen());
+        assert!(missing.wait(Duration::from_secs(3), |s| s.auths == [fresh.clone()]).await, "{:?}", missing.seen());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let (connections, auths) = {
+            let seen = live.seen();
+            (seen.connections, seen.auths.len())
+        };
+        assert_eq!((connections, auths), (1, 1), "the live community was signed in again");
+        {
+            let s = state.lock().await;
+            assert_eq!(s.token.as_deref(), Some(fresh.as_str()));
+            let kept = s.communities.get(&live_id).expect("the live client");
+            assert!(kept.is_live() && kept.auth_jwt == old && kept.jwt == fresh, "the live session's tokens: {} / {}", kept.auth_jwt == old, kept.jwt == fresh);
+        }
+        assert!(eventually(Duration::from_secs(3), is_live(missing_id.clone())).await, "the missing community didn't get in");
+        drop(tx);
+        let _ = router.await;
+        for id in [&live_id, &missing_id] {
+            if let Some(mut c) = state.lock().await.communities.remove(id) {
+                c.disconnect();
+            }
+        }
     }
 }
