@@ -828,7 +828,9 @@ pub async fn fill_gaps(state: &Arc<Mutex<AppState>>, server_id: &str, channel_id
     let slot = load_slot(&mut *state.lock().await, server_id, channel_id);
     let mut io = NetFill { state, server_id, channel_id, pace: Pacer(0), slot };
     let recent = recent_of(state, server_id, channel_id).await;
-    let first = FirstTo { recent, current: ring.current_epoch };
+    // The viewer list that came with these needs; none before a load listed any.
+    let viewers = (!ring.members.is_empty()).then(|| ring.members.iter().map(|(_, uid)| *uid).collect());
+    let first = FirstTo { recent, current: ring.current_epoch, viewers };
     let report = walk_fill(&mut io, channel_id, ring.keys, ring.needs, ring.more_needs, &first).await?;
     if report.sealed > 0 || report.unsealed > 0 || report.failed_publishes > 0 {
         log::info!(
@@ -869,6 +871,21 @@ trait FillIo {
 struct FirstTo {
     recent: Vec<Recent>,
     current: u32,
+    /// Who may view the channel now, as the community listed it with the
+    /// needs the fill walks (`ChannelKeyring::members`); None when no list
+    /// is known. A recent member is sealed to ahead only if listed here: a
+    /// rotation is due exactly when someone was removed, and the removed
+    /// member may well have posted lately (audit 2's check of B-4). Not
+    /// listed (or no list), they get the key, if they may, from the walk,
+    /// which only names viewers.
+    viewers: Option<HashSet<i64>>,
+}
+
+impl FirstTo {
+    /// May be sealed to ahead of the walk: listed as a viewer now.
+    fn may_view(&self, uid: i64) -> bool {
+        self.viewers.as_ref().is_some_and(|v| v.contains(&uid))
+    }
 }
 
 struct NetFill<'a> {
@@ -959,6 +976,7 @@ async fn walk_fill(
         .recent
         .iter()
         .filter(|r| r.posted_under != Some(first_to.current) && !first.iter().any(|n| n.1 == r.uid))
+        .filter(|r| first_to.may_view(r.uid))
         .take(AHEAD_MAX)
         .collect();
     if let Some(key) = keys.get(&first_to.current).copied() {
@@ -1898,7 +1916,7 @@ mod tests {
     }
 
     fn nobody_first() -> FirstTo {
-        FirstTo { recent: Vec::new(), current: 2 }
+        FirstTo { recent: Vec::new(), current: 2, viewers: None }
     }
 
     /// Audit 2, B-4, as composer-vault met it: epoch 24 of #vault, filled by
@@ -1920,7 +1938,9 @@ mod tests {
         // A second page holds someone who posted lately (20,000) and the rest.
         io.pages.insert(1165, (need_page([20_000, 20_001], &[24]), false));
         // perf4 posted under 23; 20,000 too, two pages away; 30,000 under 24 (they hold it).
-        let first_to = FirstTo { recent: recent(&[(9, Some(23)), (20_000, Some(23)), (30_000, Some(24))]), current: 24 };
+        let viewers = (1..=8).chain([9, 38]).chain(976..=1165).chain([20_000, 20_001, 30_000]).collect();
+        let first_to =
+            FirstTo { recent: recent(&[(9, Some(23)), (20_000, Some(23)), (30_000, Some(24))]), current: 24, viewers: Some(viewers) };
         let t0 = tokio::time::Instant::now();
         let report = walk_fill(&mut io, CH, keys_for(&[24]), first, true, &first_to).await.unwrap();
 
@@ -1940,6 +1960,30 @@ mod tests {
         assert!(io.sealed.contains(&20_001));
         assert_eq!(report.sealed, 4);
         assert_eq!(*io.no_keys_asked.last().unwrap(), 1000, "known without keys: last on its page");
+    }
+
+    /// Audit 2's check of B-4: a rotation is due when someone was removed, and the removed member
+    /// may be among those who posted in the last minutes. Sealed ahead are only the recent members
+    /// the community lists as viewers now; with no list known yet, nobody: the walk, which names
+    /// only viewers, does the rest. The removed member is never sealed to.
+    #[tokio::test(start_paused = true)]
+    async fn a_just_removed_recent_poster_is_never_sealed_to() {
+        // 500 was removed a moment ago (posted under 23); 9 still views; the first page names neither.
+        let reading = recent(&[(500, Some(23)), (9, Some(23))]);
+        let mut io = FakeFill::default();
+        io.pages.insert(41, (need_page([9], &[24]), false));
+        let first_to = FirstTo { recent: reading.clone(), current: 24, viewers: Some([9, 41].into()) };
+        let report = walk_fill(&mut io, CH, keys_for(&[24]), need_page([41], &[24]), true, &first_to).await.unwrap();
+        assert!(!io.sealed.contains(&500), "sealed to the removed member: {:?}", io.sealed);
+        assert_eq!(io.published[0].1, [9], "the one still viewing, ahead of the walk");
+        assert_eq!(report.sealed, 2);
+        // No viewer list known: nobody ahead; the walk names who may read.
+        let mut io = FakeFill::default();
+        io.pages.insert(41, (need_page([9], &[24]), false));
+        let first_to = FirstTo { recent: reading, current: 24, viewers: None };
+        walk_fill(&mut io, CH, keys_for(&[24]), need_page([41], &[24]), true, &first_to).await.unwrap();
+        assert!(!io.sealed.contains(&500));
+        assert_eq!(io.sealed, [41, 9], "the walk's order only: {:?}", io.sealed);
     }
 
     /// The composer-vault-newcomer case: a walk over three hundred viewers without keys (a lookup
