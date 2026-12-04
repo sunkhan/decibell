@@ -20,9 +20,14 @@ node tools/electron-captures/pairs.mjs                  # GPUI | Electron | diff
 tools/electron-captures/typecheck.sh                    # tsc over runtime/ + pages/ (strict)
 ```
 
-`tools/electron-captures/final-set.sh` makes the set of main screens in all seven themes (native drawn
-with `decibell-capture --app`, every feature's panes in the shell): the pairs and their page under
-`~/.cache/decibell-dev/captures/final/`, the contact sheets and table in `docs/captures.md`.
+`tools/electron-captures/final-set.sh` makes the capture set: 23 screens in the native client's four themes
+(drawn headless with `decibell-capture --app`, every feature's panes in the shell), Nocturne and Matinee beside
+these pages' captures where Electron has the screen; the pairs and their page under
+`~/.cache/decibell-dev/captures/final/`, the JPEGs and the table in `docs/captures.md`. Electron is abandoned:
+its captures are kept and reused, and `ELECTRON_PAGES=… ELECTRON_WAYLAND_DISPLAY=<private compositor>` recaptures
+pages first (Electron opens a display connection even offscreen: never give it the desktop's). In a worktree,
+link `electron-client/node_modules` to `~/.cache/decibell-dev/electron-baseline/electron-client/node_modules` and
+copy that checkout's `src/components/emoji/twemoji-data.json` (the released 0.9.4's).
 
 (paths from `gpui-client/`.) Output: `gpui-client/target/electron-captures/<page>-<theme>.png`, plus
 `<page>-<theme>.json` when the page's `setup()` returned data. `pairs.mjs` reads the GPUI captures from
