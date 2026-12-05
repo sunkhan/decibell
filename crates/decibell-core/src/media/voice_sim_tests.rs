@@ -402,8 +402,13 @@ mod wire_sizes {
     use super::super::codec::{OpusEncoder, FRAME_SIZE, MAX_BITRATE_BPS, MAX_OPUS_FRAME_SIZE};
     /// Keepalive wire cost without DTX (a9): while the gate is shut, the
     /// sender emits one `encode_silence` frame every 500 ms (twice a second).
-    /// With DTX off, libopus VBR still codes digital silence small — never a
-    /// 1–3 byte DTX frame, yet bounded at both 64 kbps and `MAX_BITRATE_BPS`.
+    /// With DTX off, libopus codes that digital silence at a size that grows
+    /// with the bitrate: measured 45–46 bytes at 64 kbps (92 for the first
+    /// after speech) and 365–366 at 320 kbps (436 the first), about 0.73 KB/s
+    /// while gated at the ceiling.
+    /// Asserted: never a 1–3 byte DTX frame, and never more than the bitrate's
+    /// per-frame budget (160 and 800 bytes; a bound with room for another
+    /// libopus build, such as Windows' bundled one).
     #[test]
     fn keepalives_stay_small_without_dtx() {
         for bitrate in [OpusEncoder::DEFAULT_BITRATE_BPS, MAX_BITRATE_BPS] {

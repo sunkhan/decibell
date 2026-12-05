@@ -1438,7 +1438,11 @@ pub fn run_audio_pipeline(
                         // Encode real audio for voice and tail frames; true
                         // silence for keepalives so nothing leaks. With DTX
                         // off (a9), each keepalive is one VBR-coded frame of
-                        // digital silence, sent twice a second while gated.
+                        // digital silence, sent twice a second while gated:
+                        // measured 45-46 bytes at 64 kbps (92 the first after
+                        // speech) and 365-366 at 320 kbps (436 the first);
+                        // bounded by the bitrate's per-frame budget
+                        // (`voice_sim_tests::keepalives_stay_small_without_dtx`).
                         let mut opus_out = [0u8; MAX_OPUS_FRAME_SIZE];
                         let encode_result = if carries_audio {
                             encoder.encode(f, &mut opus_out)
