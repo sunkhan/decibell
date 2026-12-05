@@ -6,8 +6,11 @@
 //! aren't played at all, so nothing but the tone reaches the input:
 //!
 //! - in the mic test a full-scale tone shows the badge (its tooltip read where the pointer rests on
-//!   it: "Microphone input is clipping at 0 dBFS — lower Input Volume or your mic gain"), held 1.5 s
-//!   after the tone ends; a loud tone below full scale shows none;
+//!   it: at Input Volume ≤ 100 %, `CLIPPING_TIP_RAW`, advising lowering the mic's level in the
+//!   system or moving back; above 100 %, `CLIPPING_TIP_GAIN`, advising lowering Input Volume first),
+//!   held 1.5 s after the tone ends; a loud tone below full scale shows none; at Input Volume 50 %
+//!   a full-scale tone still clips with `CLIPPING_TIP_RAW`; at Input Volume 150 % a 0.75-amplitude
+//!   tone clips with `CLIPPING_TIP_GAIN` (and shows none at 100 %);
 //! - in Lounge (unmuted) the same full-scale tone shows it on the session's meter; muted, nothing is
 //!   measured and nothing shows.
 //!
@@ -23,16 +26,15 @@ use decibell_core::api::audio;
 use gpui::SharedString;
 
 use super::*;
+use crate::tabs::audio::{CLIPPING_TIP_GAIN, CLIPPING_TIP_RAW};
 
 /// The parent's second null sink, the output device (the microphone is `DECIBELL_CUE_SINK`'s).
 const OUT_ENV: &str = "DECIBELL_TEST_OUT_SINK";
-/// The badge's tooltip (`tabs/audio.rs`).
-const CLIPPING_TIP: &str = "Microphone input is clipping at 0 dBFS — lower Input Volume or your mic gain";
 
 pub fn selftests() -> Vec<SelfTest> {
     vec![SelfTest {
         name: "settings-audio-clipping",
-        about: "(PARITY 7.15) Settings → Audio, a null-sink microphone: a full-scale tone shows the Clipping badge and the meter's red fill in the mic test (held 1.5 s after it), a loud tone below full scale shows neither; in Lounge both show on the session's meter, and muted nothing does",
+        about: "(PARITY 7.15) Settings → Audio, a null-sink microphone: a full-scale tone shows the Clipping badge (raw-clipping tooltip at ≤ 100 % Input Volume, including 50 %) and the meter's red fill in the mic test (held 1.5 s after it), a loud tone below full scale shows neither, and at 150 % Input Volume a 0.75-amplitude tone shows the Input Volume tooltip (none at 100 %); in Lounge both show on the session's meter, and muted nothing does",
         run: |cx| Box::pin(parent(cx)),
     }]
 }
@@ -135,7 +137,7 @@ impl Drop for Tone {
 /// along the threshold card's header row (the badges sit at its right end, the Clipping badge left
 /// of the sensitivity badge), each spot long enough for GPUI's 500 ms tooltip delay. `hint`: a spot
 /// to try first (where it was found before).
-async fn clipping_badge(cx: &TestCx, hint: Option<gpui::Point<Pixels>>) -> Result<Result<gpui::Point<Pixels>, String>> {
+async fn clipping_badge(cx: &TestCx, expected_tip: &str, hint: Option<gpui::Point<Pixels>>) -> Result<Result<gpui::Point<Pixels>, String>> {
     let bar = scroll_into_view(cx, "audio-threshold-bar").await?;
     // The header's middle: 12 px above the bar (`mb_3`), half a ~24 px row higher.
     let y = bar.top() - px(24.);
@@ -148,7 +150,7 @@ async fn clipping_badge(cx: &TestCx, hint: Option<gpui::Point<Pixels>>) -> Resul
         while started.elapsed() < Duration::from_millis(900) {
             cx.sleep(Duration::from_millis(50)).await;
             if let Some(tip) = probes::text_of(decibell_ui::TITLE_TOOLTIP_PROBE).filter(|t| !t.is_empty()) {
-                if tip.as_ref() == CLIPPING_TIP {
+                if tip.as_ref() == expected_tip {
                     park(cx)?;
                     return Ok(Ok(at));
                 }
@@ -161,14 +163,14 @@ async fn clipping_badge(cx: &TestCx, hint: Option<gpui::Point<Pixels>>) -> Resul
     Ok(Err(format!("the bar at {bar:?}; tooltips met along the header: [{}]", seen.join(", "))))
 }
 
-/// The badge isn't drawn: its tooltip doesn't come where it was.
+/// The badge isn't drawn: neither clipping tooltip comes where it was.
 async fn no_clipping_badge(cx: &TestCx, at: gpui::Point<Pixels>, what: &str) -> Result<()> {
     probes::text(decibell_ui::TITLE_TOOLTIP_PROBE, &SharedString::default());
     cx.mouse_move(at)?;
     cx.sleep(Duration::from_millis(1000)).await;
     let tip = probes::text_of(decibell_ui::TITLE_TOOLTIP_PROBE).unwrap_or_default();
     park(cx)?;
-    ensure!(tip.as_ref() != CLIPPING_TIP, "{what}: the Clipping badge is drawn");
+    ensure!(tip.as_ref() != CLIPPING_TIP_RAW && tip.as_ref() != CLIPPING_TIP_GAIN, "{what}: the Clipping badge is drawn ({tip:?})");
     Ok(())
 }
 
@@ -256,7 +258,7 @@ async fn check(cx: TestCx) -> Result<()> {
     let t = wait_for(&cx, Duration::from_secs(3), "the mic test to report clipping", |_| audio::mic_test_clipping()).await?;
     fill_turns_red(&cx, "the mic test").await?;
     cx.log("the mic test: the meter's fill is drawn red");
-    let found = clipping_badge(&cx, None).await?.map_err(|why| anyhow::anyhow!("a full-scale tone in the mic test: no Clipping badge drawn (its tooltip never came along the header; {why})"))?;
+    let found = clipping_badge(&cx, CLIPPING_TIP_RAW, None).await?.map_err(|why| anyhow::anyhow!("a full-scale tone in the mic test: no Clipping badge drawn (its tooltip never came along the header; {why})"))?;
     cx.log(format_args!("the mic test: a full-scale tone reports clipping after {} ms; the Clipping badge is drawn (its tooltip at {found:?})", t.as_millis()));
     drop(tone);
     let ended = Instant::now();
@@ -274,6 +276,64 @@ async fn check(cx: TestCx) -> Result<()> {
     drop(tone);
     ensure!(!clipped, "a tone at half scale counts as clipping");
     cx.log("a tone at half scale: no clipping, no badge");
+
+    // Input Volume 50 %: a raw full-scale tone still counts, with the raw-clipping tooltip (C-37, a5).
+    cx.update(|_, cx| actions::voice::set_input_volume(0.5, cx))?;
+    wait_for(&cx, Duration::from_secs(3), "the mic test's capture stream after setting Input Volume to 50%", |_| {
+        test_audio::streams_of(std::process::id()).is_ok_and(|s| !s.sources.is_empty())
+    })
+    .await?;
+    on_mic("the mic test at 50% Input Volume")?;
+    cx.sleep(Duration::from_millis(600)).await;
+    draw_pending(&cx)?;
+    ensure!(!audio::mic_test_clipping(), "at 50% Input Volume the mic test reports clipping on a silent microphone");
+    let tone = Tone::play(&mic, 1.6, 6.)?;
+    let t = wait_for(&cx, Duration::from_secs(3), "the mic test at 50% Input Volume to report clipping", |_| audio::mic_test_clipping()).await?;
+    fill_turns_red(&cx, "the mic test at 50% Input Volume").await?;
+    let found = clipping_badge(&cx, CLIPPING_TIP_RAW, Some(found))
+        .await?
+        .map_err(|why| anyhow::anyhow!("a full-scale tone at 50% Input Volume: no Clipping badge with raw-clipping tooltip ({why})"))?;
+    drop(tone);
+    wait_for(&cx, Duration::from_secs(4), "clipping at 50% Input Volume to clear", |_| !audio::mic_test_clipping()).await?;
+    cx.log(format_args!("at 50% Input Volume: a full-scale tone still reports clipping after {} ms, with the raw-clipping tooltip", t.as_millis()));
+
+    // Input Volume 150 %: a 0.75-amplitude tone clips only from Input Volume (0.75 × 1.5 = 1.125),
+    // showing the Input Volume tooltip; back at 100 %, the same tone shows none (a5).
+    cx.update(|_, cx| actions::voice::set_input_volume(1.5, cx))?;
+    wait_for(&cx, Duration::from_secs(3), "the mic test's capture stream after setting Input Volume to 150%", |_| {
+        test_audio::streams_of(std::process::id()).is_ok_and(|s| !s.sources.is_empty())
+    })
+    .await?;
+    on_mic("the mic test at 150% Input Volume")?;
+    cx.sleep(Duration::from_millis(600)).await;
+    draw_pending(&cx)?;
+    ensure!(!audio::mic_test_clipping(), "at 150% Input Volume the mic test reports clipping on a silent microphone");
+    let tone = Tone::play(&mic, 0.75, 6.)?;
+    let t = wait_for(&cx, Duration::from_secs(3), "the mic test at 150% Input Volume to report clipping", |_| audio::mic_test_clipping()).await?;
+    fill_turns_red(&cx, "the mic test at 150% Input Volume").await?;
+    let found = clipping_badge(&cx, CLIPPING_TIP_GAIN, Some(found))
+        .await?
+        .map_err(|why| anyhow::anyhow!("a 0.75-amplitude tone at 150% Input Volume: no Clipping badge with Input Volume tooltip ({why})"))?;
+    drop(tone);
+    wait_for(&cx, Duration::from_secs(4), "clipping at 150% Input Volume to clear", |_| !audio::mic_test_clipping()).await?;
+    cx.log(format_args!("at 150% Input Volume: a 0.75-amplitude tone reports clipping after {} ms, with the Input Volume tooltip", t.as_millis()));
+
+    cx.update(|_, cx| actions::voice::set_input_volume(1.0, cx))?;
+    wait_for(&cx, Duration::from_secs(3), "the mic test's capture stream after restoring Input Volume to 100%", |_| {
+        test_audio::streams_of(std::process::id()).is_ok_and(|s| !s.sources.is_empty())
+    })
+    .await?;
+    on_mic("the mic test back at 100% Input Volume")?;
+    cx.sleep(Duration::from_millis(600)).await;
+    draw_pending(&cx)?;
+    ensure!(!audio::mic_test_clipping(), "back at 100% Input Volume the mic test reports clipping on a silent microphone");
+    let tone = Tone::play(&mic, 0.75, 2.5)?;
+    let clipped = ever(&cx, Duration::from_millis(2000), |_| audio::mic_test_clipping() || fill_red()).await?;
+    no_clipping_badge(&cx, found, "a 0.75-amplitude tone at 100% Input Volume").await?;
+    drop(tone);
+    ensure!(!clipped, "a 0.75-amplitude tone at 100% Input Volume counts as clipping");
+    cx.log("back at 100% Input Volume: the same 0.75-amplitude tone reports no clipping, no badge");
+
     cx.update(|_, cx| tab.update(cx, |t, cx| t.toggle_test(cx)))?;
     wait_for(&cx, Duration::from_secs(3), "the mic test to stop", |_| !audio::mic_test_running()).await?;
 
@@ -311,7 +371,7 @@ async fn check(cx: TestCx) -> Result<()> {
     let t = wait_for(&cx, Duration::from_secs(3), "the session to report clipping", session_clipping).await?;
     fill_turns_red(&cx, "in Lounge").await?;
     cx.log("in Lounge: the meter's fill is drawn red");
-    let found = clipping_badge(&cx, Some(found)).await?.map_err(|why| anyhow::anyhow!("a full-scale tone in Lounge: no Clipping badge drawn ({why})"))?;
+    let found = clipping_badge(&cx, CLIPPING_TIP_RAW, Some(found)).await?.map_err(|why| anyhow::anyhow!("a full-scale tone in Lounge: no Clipping badge drawn ({why})"))?;
     drop(tone);
     cx.log(format_args!("in Lounge, unmuted: clipping after {} ms on the session's meter, the badge drawn (at {found:?})", t.as_millis()));
     wait_for(&cx, Duration::from_secs(4), "the session's clipping to clear", move |cx| !session_clipping(cx)).await?;

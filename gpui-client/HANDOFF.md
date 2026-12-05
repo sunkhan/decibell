@@ -1762,7 +1762,9 @@ that changes what is heard needs its sample-exact test and his listening test be
   follows the user panel's rule.
 - **a5. Clipping: the counting stays, the text is corrected** (C-37; 7.15). Raw full-scale samples keep counting
   (the converter clipped). The badge's tooltip and FEATURES 7.15 say so, and advise lowering the microphone's
-  level in the system or moving back when Input Volume isn't the cause.
+  level in the system or moving back when Input Volume isn't the cause. **Built** (2026-12-05): `clipping_tip` in
+  `decibell-settings/src/tabs/audio.rs` switches advice on `input_volume > 1.0`; unit test
+  `the_clipping_tip_follows_input_volume`, core test case at gain 0.5, and extended `settings-audio-clipping`.
 - **a6. A setting for stereo senders on the stage** (C-33; 7.13). His words: "This should be a toggled setting for
   the user. "Ignore spatial position for studio mode". When it's on (this should be the default), the user should
   hear studio mode senders just like they would if they had spatial audio off, and the users with studio mode on

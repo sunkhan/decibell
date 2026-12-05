@@ -408,6 +408,20 @@ fn processing_change<T>(studio: bool, next: T) -> Option<T> {
     (!studio).then_some(next)
 }
 
+/// The Clipping badge's tooltip when Input Volume is 100 % or less: only the signal as delivered
+/// by the microphone can clip (lowering Input Volume won't clear it; audit 2, C-37; owner
+/// decision a5).
+pub(crate) const CLIPPING_TIP_RAW: &str = "The microphone's signal reaches full scale (0 dBFS) before Input Volume is applied — lower the mic's level in your system's sound settings, or move back from it";
+
+/// The Clipping badge's tooltip when Input Volume is above 100 %: either Input Volume or the raw
+/// signal can clip, so advise lowering Input Volume first (audit 2, C-37; owner decision a5).
+pub(crate) const CLIPPING_TIP_GAIN: &str = "The microphone's signal reaches full scale (0 dBFS) — lower Input Volume; if it still clips, lower the mic's level in your system's sound settings, or move back from it";
+
+/// The Clipping badge's tooltip for the saved Input Volume (`1.0` is 100 %).
+fn clipping_tip(input_volume: f64) -> &'static str {
+    if input_volume > 1.0 { CLIPPING_TIP_GAIN } else { CLIPPING_TIP_RAW }
+}
+
 /// JavaScript's `Math.round`: halves go up (-50.5 → -50), where Rust's `round` goes away from 0.
 fn js_round(x: f64) -> f64 {
     (x + 0.5).floor()
@@ -745,9 +759,7 @@ impl AudioTab {
                 .bg(danger.opacity(0.16))
                 .px_2()
                 .py_0p5()
-                .tooltip(title_tooltip(
-                    "Microphone input is clipping at 0 dBFS — lower Input Volume or your mic gain",
-                ))
+                .tooltip(title_tooltip(clipping_tip(self.shown.input_volume)))
                 .child(div().size(px(6.)).rounded_full().bg(danger))
                 .child(Label::new("Clipping").size(12.).weight(600.).color(danger).nowrap())
         });
@@ -1206,6 +1218,16 @@ mod tests {
         assert_eq!(processing_change(false, true), Some(true));
         assert_eq!(processing_change(false, NsMode::Off.level()), Some(0));
         assert_eq!(processing_change(false, NsMode::Enhanced.level()), Some(2));
+    }
+
+    /// At Input Volume ≤ 100 % only the raw signal can clip; above 100 % Input Volume can too
+    /// (audit 2, C-37; owner decision a5).
+    #[test]
+    fn the_clipping_tip_follows_input_volume() {
+        assert_eq!(clipping_tip(0.5), CLIPPING_TIP_RAW);
+        assert_eq!(clipping_tip(1.0), CLIPPING_TIP_RAW);
+        assert_eq!(clipping_tip(1.01), CLIPPING_TIP_GAIN);
+        assert_eq!(clipping_tip(2.0), CLIPPING_TIP_GAIN);
     }
 
     #[test]

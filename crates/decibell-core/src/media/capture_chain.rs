@@ -1188,7 +1188,8 @@ impl TxGate {
 
 /// Detects microphone digital clipping (raw ADC saturation at 0 dBFS or
 /// pre-limiter input gain pushing peaks into full scale) with a 1.5 s visual
-/// hold so the alert is easy to spot in Settings → Audio.
+/// hold so the alert is easy to spot in Settings → Audio. A gain below 1
+/// doesn't lower the count: a signal that arrives clipped stays clipped.
 pub(crate) struct ClipDetector {
     hold_frames: u32,
 }
@@ -1883,6 +1884,11 @@ mod tests {
         // Software input gain pushing > 0 dBFS also triggers clipping.
         let loud = [20_000i16; FRAME_SIZE]; // ~0.61 * 1.8 = 1.10 > 0.995
         assert!(det.step(&loud, 1.8));
+
+        // A gain below 1 doesn't clear a signal that arrived clipped (owner decision a5).
+        det.reset();
+        let clipped = [32_767i16; FRAME_SIZE];
+        assert!(det.step(&clipped, 0.5));
     }
 
     #[test]
