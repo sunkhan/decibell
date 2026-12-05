@@ -22,6 +22,9 @@ fn signed_out(cx: &mut App) {
         Some(model) => model.clone(),
         None => decibell_model::Model::init(cx, None),
     };
+    if !cx.has_global::<crate::AppVersion>() {
+        crate::set_app_version("0.1.0", cx);
+    }
     model.auth.update(cx, |a, cx| a.set_booted(None, cx));
 }
 

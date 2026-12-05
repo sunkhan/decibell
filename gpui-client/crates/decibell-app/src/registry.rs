@@ -71,6 +71,7 @@ pub fn init_features(cx: &mut gpui::App) {
     decibell_voice::init(cx);
     decibell_settings::init(cx);
     decibell_settings::SettingsHooks::set_app_version(crate::VERSION, cx);
+    decibell_shell::set_app_version(crate::VERSION, cx);
     // After the chat crate: the composer and editor slots of its pane and list.
     decibell_composer::init(cx);
     decibell_home::init(cx);

@@ -90,9 +90,15 @@ pub struct AuthView {
     _watch: Watch,
 }
 
-/// The version line in the page's corner. The renderer prints this literal ("Decibell 0.6.8"),
-/// not the app's version: mirrored as is.
-const VERSION_LINE: &str = "Decibell 0.6.8";
+/// The running client's version, set by the app at start (`decibell_app::VERSION`).
+pub struct AppVersion(pub SharedString);
+
+impl gpui::Global for AppVersion {}
+
+/// Sets the running client's version shown in the sign-in page's corner (`Decibell <version>`).
+pub fn set_app_version(version: impl Into<SharedString>, cx: &mut App) {
+    cx.set_global(AppVersion(version.into()));
+}
 
 /// The form's content width: `max-w-[400px]` less `p-8` and the border (the window is never
 /// narrower than 800 px, so the form is always 400 px wide).
@@ -628,6 +634,10 @@ impl Render for AuthView {
             .children(messages)
             .child(switch);
 
+        let line: SharedString = cx
+            .try_global::<AppVersion>()
+            .map_or_else(|| SharedString::new_static("Decibell"), |v| format!("Decibell {}", v.0).into());
+        crate::probes::text("auth-version", &line);
         let theme = cx.theme();
         div()
             .relative()
@@ -642,7 +652,37 @@ impl Render for AuthView {
                     .absolute()
                     .bottom_3()
                     .right_4()
-                    .child(Label::new(VERSION_LINE).size(11.).color(theme.color_text_muted)),
+                    .child(Label::new(line).size(11.).color(theme.color_text_muted)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// T-11: the sign-in corner reads `"Decibell <version>"` when `AppVersion` is set, else plain
+    /// `"Decibell"`.
+    #[gpui::test]
+    fn sign_in_corner_shows_the_app_version(cx: &mut gpui::TestAppContext) {
+        probes::enable_for_selftest();
+        probes::forget_text("auth-version");
+        cx.update(|cx| {
+            cx.set_reduce_motion(true);
+            decibell_ui::Theme::init(cx, decibell_theme::ThemeId::PureBlack);
+            let model = Model::init(cx, None);
+            model.auth.update(cx, |a, cx| a.set_booted(None, cx));
+        });
+        let _without = cx.add_window(|_, cx| crate::Shell::new(cx));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        assert_eq!(probes::text_of("auth-version").as_deref(), Some("Decibell"));
+
+        probes::forget_text("auth-version");
+        cx.update(|cx| set_app_version("1.2.3", cx));
+        let _with = cx.add_window(|_, cx| crate::Shell::new(cx));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        assert_eq!(probes::text_of("auth-version").as_deref(), Some("Decibell 1.2.3"));
     }
 }

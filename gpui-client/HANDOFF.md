@@ -1828,7 +1828,9 @@ that changes what is heard needs its sample-exact test and his listening test be
   threshold bar, audio attachment bars, unit test `the_track_shows_on_matinee_and_is_unchanged_elsewhere`). **T-9** in voice the user panel grows by a line: the name and status above, the four
   buttons below; unchanged outside voice. **T-10** message text breaks between words; only a word too long for a
   line breaks inside (**built** 2026-12-05: `Wrapping::MESSAGE` uses normal word breaks + `Anywhere`, fingerprints
-  use `Wrapping::BREAK_ALL`, unit test `message_text_breaks_between_words`). **T-11** the sign-in page shows the running client's real version. **T-12** Nocturne's info
+  use `Wrapping::BREAK_ALL`, unit test `message_text_breaks_between_words`). **T-11** the sign-in page shows the
+  running client's real version (**built** 2026-12-05: `AppVersion` global injected from `decibell_app::VERSION`,
+  fixture `"0.1.0"`, unit test `sign_in_corner_shows_the_app_version`, `shell-signout` check). **T-12** Nocturne's info
   toast gets a cooler colour, clearly apart from the warning's orange: show him a capture before it lands.
   **T-14** his words: "Remove those badges." (the DARK / LIGHT badges on the theme cards) — **built** (2026-12-05: DARK / LIGHT / OLED badges removed from theme cards).
 - **a24 (9). The update check repeats every 6 hours** while the client runs (9.11; `RECHECK_EVERY`): one request

@@ -37,7 +37,7 @@ mod slots;
 mod user_panel;
 mod validation;
 
-pub use auth::{AuthField, AuthMode, AuthView};
+pub use auth::{AppVersion, AuthField, AuthMode, AuthView, set_app_version};
 pub use channels::{ChannelSidebar, MemberDrag};
 pub use conversations::ConversationSidebar;
 pub use dm_rows::{DmRows, UnreadDmTiles};

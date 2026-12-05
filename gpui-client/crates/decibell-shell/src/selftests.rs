@@ -790,15 +790,26 @@ async fn check_signout(cx: TestCx) -> Result<()> {
     let saved = saved_username().await?;
     cx.log(format_args!("saved sign-in after signing in: {saved:?}"));
     ensure!(saved.as_deref() == Some(ACCOUNT), "the sign-in wasn't saved");
+    probes::forget_text("auth-version");
     cx.update(|_, cx| actions::auth::sign_out(cx))?;
     let t = wait_for(&cx, Duration::from_secs(10), "the sign-in page", |cx| {
         let auth = model(cx).auth.read(cx);
-        !auth.is_authenticated && probes::flag_set("page-sign-in")
+        !auth.is_authenticated && probes::flag_set("page-sign-in") && probes::text_of("auth-version").is_some()
     })
     .await?;
+    let expected = cx.update(|_, cx| {
+        cx.try_global::<crate::AppVersion>()
+            .map(|v| format!("Decibell {}", v.0))
+            .context("AppVersion was not set by the app")
+    })??;
+    let version = probes::text_of("auth-version");
     let saved = saved_username().await?;
-    cx.log(format_args!("signed out in {} ms; saved sign-in now {saved:?}", t.as_millis()));
+    cx.log(format_args!("signed out in {} ms; saved sign-in now {saved:?}; corner reads {version:?}", t.as_millis()));
     ensure!(saved.is_none(), "Log out kept the saved sign-in");
+    ensure!(
+        version.as_deref() == Some(expected.as_str()),
+        "sign-in corner read {version:?}, expected {expected:?}"
+    );
     Ok(())
 }
 
