@@ -184,16 +184,25 @@ with their stream; FFmpeg enums are range-checked before the transmute.
    6 partial: the six name the review's item (F1 a6's Studio senders after a moderator's move; F2, F3 a11's NACK
    timing at 120 fps and a retarget race; F4 a15's linked GIFs; F5 a24's lost wake; F6 a19's untested quiet
    leave; F9 the toast coverage measurement).
-   **In progress (the session's own part):** F9 and F10 (the coverage measurement with its harness fix, the two
-   self-tests T-9 broke, the recording helper that depends on the pipe's size) on branch `wip/review-tests` in
-   `.worktrees/land`, by the agent that ran the verification (its report: `~/.cache/decibell-dev/scratch/
-   owner-review/verify-rust-report.md`, to be copied to `review/verify-rust.md`). Land it the usual way (the
-   checks, fast-forward, push), then set 9.15 back.
+   **Stopped on 2026-12-05 about 23:30 on the owner's request (he needs the machine): wait for his word before
+   starting any agent, build or test.** Nothing is running and the local stack is **down**
+   (`tools/dev/local-stack.sh up` brings it back; its servers are built from this head, central has
+   `MEMBERSHIP_REMOVED`). The session's own part, F9 and F10, was just begun: branch `wip/review-tests` in
+   `.worktrees/land` (from `df67d332`, not pushed) has one commit, `b1847ef1`, marked WIP: the voice self-tests'
+   sidebar clicks first bring the row into view (helpers `reveal_sidebar_row` / `click_sidebar_row` in
+   `decibell-voice/src/selftests.rs`, a dev-only `user-panel` probe in `decibell-shell/src/user_panel.rs`):
+   **written, never compiled or run.** Not started: the recording helper reading while `parec` runs
+   (`streams.rs` `monitor_level`; `media_selftests.rs` `monitor_peak` has the same pattern), the toast coverage
+   measurement (a test-side `decibell_ui::clear_toast_area` in `toast_coverage.rs`'s `open()` is enough: the app
+   itself can't meet a stale entry), the same-frame check for the side columns in `shell-toast-place`, five more
+   runs of `voice-echo-room`. The task list is in the agent's follow-up brief, repeated with where each task
+   stopped at the end of `docs/decisions-2026-12-05/review/verify-rust.md`. To resume: build, the checks, the
+   runs each task names, then land it the usual way and set 9.15 back.
    **Waiting for the owner's word:** who fixes F1 to F8 and F11 to F13 (he built the changes; they can be fixed
    here or handed to his tool from `REVIEW.md`). After they land: set the six rows back by the rule in
    `PARITY.md`'s header, write the new head's verification into "Where things stand" (it still describes
-   `7fa1123f`), and give him the one checklist of his own tests (step 3). The local stack is **up** (rebuilt
-   from this head: central has `MEMBERSHIP_REMOVED`).
+   `7fa1123f`), and give him the one checklist of his own tests (step 3). He was also asked whether he looked
+   at T-12's lilac before it landed; he said he would answer both when his machine is free again.
 1. **Wait for the owner.** He answered §6 (a) on 2026-12-05 and chose "Wait for my word" before any of it is
    built. Later that day he said how he means to go on: "I was thinking I could implement them and then you could
    review." So: **he implements, the session reviews.** What to build, where and how is written out per decision
