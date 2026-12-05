@@ -628,7 +628,7 @@ pub fn run_audio_pipeline(
     let mut voice_threshold_db: f32 = -50.0; // dB threshold; below this, send silence
     let mut auto_sensitivity = false;
     let mut spatial_audio_enabled = false;
-    let mut spatial_ignore_studio = true;
+    let mut spatial_ignore_studio = SPATIAL_IGNORE_STUDIO_DEFAULT;
     let mut spatial_positions: HashMap<String, [f32; 2]> = HashMap::new();
     let mut output_volume: f32 = 1.0; // 0.0–2.0 master voice output volume
     let mut stream_volume: f32 = 1.0; // 0.0–1.0 viewer-side stream audio volume
@@ -2044,6 +2044,11 @@ pub(crate) fn remove_stale_peers(
     }
     had_removals
 }
+
+/// "Ignore spatial position for Studio Mode" in an engine until the client's
+/// saved choice reaches it (a6): the setting's own default, so a Studio sender
+/// heard before then is heard as a new profile would hear them.
+pub(crate) const SPATIAL_IGNORE_STUDIO_DEFAULT: bool = true;
 
 /// What `drain_peer_voice` needs from the pipeline (section 4b).
 pub(crate) struct VoiceDrain<'a> {
@@ -3801,6 +3806,13 @@ mod rx_tests {
 
     fn on_voice_datagram_at(d: &mut [u8], rx: &VoiceRx<'_>, peers: &mut HashMap<PeerKey, PeerAudio>, now: Instant) -> Datagram {
         on_voice_datagram(d, rx, peers, &move || now)
+    }
+
+    /// a6: an engine hears Studio senders as a new profile's setting says
+    /// until the client's saved choice arrives.
+    #[test]
+    fn an_engine_starts_with_the_settings_default_for_studio_senders() {
+        assert_eq!(SPATIAL_IGNORE_STUDIO_DEFAULT, crate::config::AppSettings::default().spatial_ignore_studio_mode);
     }
 
     /// A peer's Studio Mode (FLAG_STEREO) is reported only when it changes,

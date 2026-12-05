@@ -128,6 +128,33 @@ fn placed_peers(
         .collect()
 }
 
+/// What becomes of a press whose person is no longer drawn.
+#[derive(Debug, PartialEq)]
+enum PressGone {
+    /// Still in the session (hidden because they entered Studio Mode with the setting on: a6,
+    /// rule 9): ended as a release, the place saved if it moved (`None`: a mere press, nothing).
+    Release(Option<[f32; 2]>),
+    /// Gone from the session mid-drag: cancelled, so the engine gets the saved place back.
+    Cancel,
+    /// Gone from the session on a mere press: nothing to undo.
+    Forget,
+}
+
+/// `press`'s fate once the stage is drawn from `drawn` (everyone in the session: `all`): `None`
+/// while its person is still drawn.
+fn press_gone(press: &NodeDrag, drawn: &[PeerNode], all: &[Uid]) -> Option<PressGone> {
+    if drawn.iter().any(|peer| peer.uid == press.uid) {
+        return None;
+    }
+    Some(if all.contains(&press.uid) {
+        PressGone::Release(press.release())
+    } else if press.pos.is_some() {
+        PressGone::Cancel
+    } else {
+        PressGone::Forget
+    })
+}
+
 pub struct SpatialStage {
     bounds: Rc<Cell<Bounds<Pixels>>>,
     /// A press on a node, a drag once it moves.
@@ -308,20 +335,15 @@ impl Render for SpatialStage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let StagePeers { drawn: peers, all_uids } = self.connected_peers(cx);
         let any_hidden = all_uids.len() > peers.len();
-        // A press or hover on a person no longer drawn goes with them. If they are still in the
-        // session (hidden because they entered Studio Mode while the setting is on), end the drag
-        // as a release (save where it moved; a mere press saves nothing). If they left the
-        // session, cancel the drag so the engine gets the saved place back.
+        // A press or hover on a person no longer drawn goes with them (`press_gone`).
         if let Some(p) = self.press
-            && !peers.iter().any(|peer| peer.uid == p.uid)
+            && let Some(gone) = press_gone(&p, &peers, &all_uids)
         {
             self.press = None;
-            if all_uids.contains(&p.uid) {
-                if let Some([x, y]) = p.release() {
-                    actions::voice::set_user_spatial_position(p.uid, x, y, cx);
-                }
-            } else if p.pos.is_some() {
-                actions::voice::cancel_spatial_drag(cx);
+            match gone {
+                PressGone::Release(Some([x, y])) => actions::voice::set_user_spatial_position(p.uid, x, y, cx),
+                PressGone::Release(None) | PressGone::Forget => {}
+                PressGone::Cancel => actions::voice::cancel_spatial_drag(cx),
             }
         }
         if let Some(h) = self.hovered && !peers.iter().any(|p| p.uid == h) {
@@ -807,6 +829,28 @@ mod tests {
         assert!(!drag.schedule(), "two hand-overs scheduled for one frame");
         drag.scheduled = false;
         assert!(drag.schedule());
+    }
+
+    /// Decision a6, rule 9: a press on a person who is hidden mid-drag (they entered Studio Mode
+    /// with the setting on) ends as a release: a moved node's place is saved, a mere press saves
+    /// nothing; a person gone from the session mid-drag cancels it; a drawn one keeps the press.
+    #[test]
+    fn a_press_on_a_person_no_longer_drawn() {
+        let node = |uid| PeerNode { uid, name: SharedString::default(), pos: [0., 0.], speaking: false, has_saved: false };
+        let pointer = px_of([0.3, 0.4]);
+        let press = NodeDrag::press(5, pointer, at(pointer), [0.3, 0.4]);
+        let mut dragged = press;
+        let to = [pointer[0] + 40., pointer[1]];
+        assert!(dragged.moved(to, at(to)));
+        let moved_to = dragged.pos.expect("dragged");
+        // Drawn: nothing happens to the press.
+        assert_eq!(press_gone(&dragged, &[node(2), node(5)], &[2, 5]), None);
+        // Hidden (still in the session): a release, saved where it was dragged; a press, nothing.
+        assert_eq!(press_gone(&dragged, &[node(2)], &[2, 5]), Some(PressGone::Release(Some(moved_to))));
+        assert_eq!(press_gone(&press, &[node(2)], &[2, 5]), Some(PressGone::Release(None)));
+        // Gone from the session: the drag cancelled, a press forgotten.
+        assert_eq!(press_gone(&dragged, &[node(2)], &[2]), Some(PressGone::Cancel));
+        assert_eq!(press_gone(&press, &[node(2)], &[2]), Some(PressGone::Forget));
     }
 
     /// Decision a6: hidden Studio Mode peers are left off the stage while everyone else keeps

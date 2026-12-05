@@ -775,7 +775,9 @@ fn switching_the_studio_setting_is_clean_at_every_rate() {
 /// Decision a6: after switching "Ignore spatial position for Studio Mode" once
 /// or twice while a Studio Mode talker plays with Spatial Audio on, from 400 ms
 /// after the last switch on the device is handed the exact samples (both ears)
-/// of a listener that had the final setting from the start.
+/// of a listener that had the final setting from the start, and not those of a
+/// listener that had the other setting (so an engine that ignored the setting
+/// fails here: review of a6), the talker placed exactly when the setting is off.
 #[test]
 fn the_studio_setting_switch_ends_as_if_the_path_had_started_that_way() {
     let packets = studio_packets(300, swung_tone);
@@ -787,18 +789,64 @@ fn the_studio_setting_switch_ends_as_if_the_path_had_started_that_way() {
             let mut switched = RateRx::new(rate);
             let mut reference = RateRx::new(rate);
             reference.ignore_studio = settings[2];
+            let mut other = RateRx::new(rate);
+            other.ignore_studio = !settings[2];
             for (k, p) in packets.iter().enumerate() {
                 switched.ignore_studio = setting_at(k);
-                switched.deliver(k as u16, p);
-                switched.play(true);
-                reference.deliver(k as u16, p);
-                reference.play(true);
+                for rx in [&mut switched, &mut reference, &mut other] {
+                    rx.deliver(k as u16, p);
+                    rx.play(true);
+                }
             }
             let from = (last_switch + 20) * per_step;
             let what = format!("{rate} Hz, spatial_ignore_studio {settings:?}");
             let lag = exact_lag(&switched.out, &reference.out, from, switched.out.len(), 4 * per_step as i64);
             println!("{what}: matches reference from 400 ms after last switch at lag {lag:?}");
             assert!(lag.is_some(), "{what}: after the switch the peer isn't played as a path started that way");
+            assert_eq!(switched.peer().ring_spatial(), !settings[2], "{what}: placed exactly when the setting is off");
+            assert_eq!(other.peer().ring_spatial(), settings[2], "{what}: the other setting's listener");
+            let as_other = exact_lag(&switched.out, &other.out, from, switched.out.len(), 4 * per_step as i64);
+            assert!(as_other.is_none(), "{what}: the two settings sound the same (lag {as_other:?}): the comparison proves nothing");
+        }
+    }
+}
+
+/// Decision a6, rule 5: "Ignore spatial position for Studio Mode" switched
+/// while a Studio Mode talker is in a pause (its talkspurt played out) is made
+/// at the first drain; while it talks, the change waits for the faded frame to
+/// play out (`layout_step`), both ways, at both rates.
+#[test]
+fn the_studio_setting_waits_only_when_there_is_something_to_fade() {
+    for rate in RATES {
+        for pause in [true, false] {
+            for to_ignore in [true, false] {
+                let what = format!(
+                    "{rate} Hz, setting {} {}",
+                    if to_ignore { "on" } else { "off" },
+                    if pause { "in a pause" } else { "while talking" }
+                );
+                let mut rx = RateRx::new(rate);
+                rx.ignore_studio = !to_ignore;
+                let mut tx = Talker::new(true);
+                tx.run(&mut rx, 60, true);
+                if pause {
+                    tx.set_mic(Mic::Silent);
+                    tx.run(&mut rx, 30, true);
+                }
+                assert_eq!(rx.peer().ring_spatial(), to_ignore, "{what}: placed before the switch exactly when the setting was off");
+                rx.ignore_studio = to_ignore;
+                let mut steps = 0;
+                while rx.peer().ring_spatial() == to_ignore && steps < 20 {
+                    tx.step(&mut rx, true);
+                    steps += 1;
+                }
+                println!("{what}: switched after {steps} step(s) of 20 ms");
+                if pause {
+                    assert_eq!(steps, 1, "{what}: nothing to fade, yet the change waited");
+                } else {
+                    assert!((2..=5).contains(&steps), "{what}: switched after {steps} steps, expected 2 to 5 (the fade played out first)");
+                }
+            }
         }
     }
 }
