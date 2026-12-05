@@ -72,7 +72,7 @@ const TESTS: &[(&str, &str)] = &[
     ("voice-focus-view", "a focused stream (a headless peer's file): the overlays go 2.5 s after the pointer last moved, also when it rests on a control, and nothing is drawn while it rests (on the video, on a control); fullscreen by its button, left by Escape and by a double click; Escape then goes back to the grid"),
     ("voice-two-streams", "two headless streamers (perf4 with a poster, perf5) in Lounge, the window at 800 × 600: perf4's poster is drawn on its unwatched tile; our deafen reaches perf5's roster; \"+N more\" opens its list and a second click closes it; Tab reaches a stream tile and Enter watches it; Watch too keeps both, the viewer counts reach the roster; Stop, then Switch keeps only the other; a focused fullscreen stream that ends leaves fullscreen and the focus with the stop sound, and so does one whose streamer leaves"),
     ("voice-member-drag-refused", "as perf3 (a Member, no MOVE_MEMBERS), out of voice: perf4's sidebar row can't be dragged onto Squad: no drag, perf4 stays, no toast"),
-    ("voice-devices", "in Lounge with two null sinks of the test's (the desktop's devices untouched): a right click on Deafen / Mute opens the output / input device menu, whole above the button; a click on the new sink's row in the output menu (scrolled into the list's view) picks it and moves the voice output there at once; an input picked in the session moves the capture there at once; the separate stream output opens a stream output on the first sink beside the voice output, and off again leaves only the voice output"),
+    ("voice-devices", "in Lounge with two null sinks of the test's (the desktop's devices untouched): a right click on Deafen / Mute opens the output / input device menu, whole above the button; a click on the new sink's row in the output menu (scrolled into the list's view) picks it and moves the voice output there at once; an input picked in the session moves the capture there at once; the separate stream output opens a stream output on the first sink beside the voice output, and off again leaves only the voice output; every one of those streams opened at 48 kHz (a10, their sample specifications)"),
     ("voice-processing", "echo cancellation, noise suppression and gain control as saved (off, level 1, off) reach the engine when a channel session starts (the core's log, read by the parent), a change in the session reaches it at once, and a DM call's engine gets the saved values when it connects; the user panel reads \"Call · perf4\" in the call"),
     ("voice-audio-tab", "Settings → Audio: with auto sensitivity switched off, dragging the sensitivity bar sets the threshold under the pointer, live during the drag; push to talk without a key shows the \"No push to talk key\" hint; in a DM call with perf4 the tab's meter follows the call's input (a sound played on the test sink, heard through its monitor)"),
     ("voice-bitrate", "in Squad: an admin (alice, headless) changes Squad's bitrate to 96 kbps and the running encoder is retuned to 96 000 bps (the core's log, read by the parent); then put back"),
@@ -2691,6 +2691,20 @@ async fn open_device_menu(cx: &TestCx, button: &str, device: Option<&str>, pick:
     opened
 }
 
+/// a10: every stream of ours the sound server lists (the voice output, the microphone, the separate
+/// stream output) was opened at 48 kHz, PipeWire's rate, as the pulse plugin offers it; before a10
+/// cpal's ALSA host opened them at 44.1 kHz and each was resampled twice. Read from the streams'
+/// sample specifications (`pactl`), no sound needed.
+fn ensure_streams_at_48k(cx: &TestCx, what: &str) -> Result<()> {
+    let specs = test_audio::stream_specs_of(std::process::id())?;
+    ensure!(!specs.is_empty(), "{what}: no stream of ours is listed");
+    for (device, spec) in &specs {
+        ensure!(spec.split_whitespace().any(|t| t == "48000Hz"), "{what}: our stream on {device} opened as {spec}, not at 48000Hz (a10)");
+    }
+    cx.log(format_args!("{what}: every stream of ours at 48 kHz ({specs:?})"));
+    Ok(())
+}
+
 async fn check_devices(cx: TestCx) -> Result<()> {
     let (Some(first), Ok(second)) = (test_sink(), std::env::var(SECOND_SINK_ENV)) else {
         cx.log("SKIP: the two test sinks aren't here (no pactl)");
@@ -2701,6 +2715,7 @@ async fn check_devices(cx: TestCx) -> Result<()> {
     join(&cx, LOUNGE).await?;
     wait_streams(&cx, "joined", &[&first], &[&first_mon]).await?;
     cx.log(format_args!("in Lounge: output on {first}, input from its monitor"));
+    ensure_streams_at_48k(&cx, "joined")?;
     // Each menu lists the devices again as it opens (it watches the lists while open).
     // The buttons' device menus open on a right click and list the devices (the new sink too).
     open_device_menu(&cx, "user-panel-mute", None, false).await?;
@@ -2715,6 +2730,7 @@ async fn check_devices(cx: TestCx) -> Result<()> {
     cx.update(move |_, cx| actions::voice::set_input_device(Some(input), cx))?;
     wait_streams(&cx, "after picking the input", &[&second], &[&second_mon]).await?;
     cx.log(format_args!("input picked in the session: the capture moved to {second_mon}"));
+    ensure_streams_at_48k(&cx, "after moving both devices")?;
     // The separate stream output, on the first sink: a stream output there beside the voice output.
     let stream_out = first.clone();
     cx.update(move |_, cx| {
@@ -2723,6 +2739,7 @@ async fn check_devices(cx: TestCx) -> Result<()> {
     })?;
     wait_streams(&cx, "with the separate stream output on", &[&first, &second], &[&second_mon]).await?;
     cx.log(format_args!("the separate stream output: streams play on {first}, voice on {second}"));
+    ensure_streams_at_48k(&cx, "with the separate stream output on")?;
     cx.update(|_, cx| actions::voice::set_separate_stream_output(false, cx))?;
     wait_streams(&cx, "with the separate stream output off", &[&second], &[&second_mon]).await?;
     cx.log("off again: one output, voice and streams mixed");

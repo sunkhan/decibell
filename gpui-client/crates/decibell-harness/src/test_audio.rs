@@ -182,6 +182,26 @@ pub fn streams_of(pid: u32) -> Result<Streams> {
     Ok(Streams { sinks, sources, unlinked: pending_out + pending_in })
 }
 
+/// Each linked stream of process `pid` (its pulse clients', as [`streams_of`] lists them): the
+/// device it is on and the sample specification it was opened with, as the sound server reports
+/// it (`float32le 2ch 48000Hz`): what rate a stream really opened at, read without a sound.
+pub fn stream_specs_of(pid: u32) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for (listing, device_key, kinds) in [("sink-inputs", "sink", "sinks"), ("source-outputs", "source", "sources")] {
+        let listing = pactl(&["-f", "json", "list", listing])?;
+        let devices = names(kinds)?;
+        for object in listing.split("{\"index\":").skip(1).filter(|object| object_pid(object, &[]) == Some(pid)) {
+            let index = field(object, device_key).unwrap_or("?");
+            if index == UNLINKED {
+                continue;
+            }
+            let device = devices.iter().find(|(i, _)| i == index).map_or_else(|| format!("#{index}"), |(_, name)| name.clone());
+            out.push((device, field(object, "sample_specification").unwrap_or("?").to_string()));
+        }
+    }
+    Ok(out)
+}
+
 /// Fails unless every linked stream of this process plays on the sink named `sink` / records
 /// from its monitor: the assertion that a test's sound stayed off the real devices.
 pub fn ensure_only_on(sink: &str) -> Result<Streams> {
