@@ -1764,7 +1764,15 @@ that changes what is heard needs its sample-exact test and his listening test be
   when they save it.) Fix the refused picture message for this." So: over the caps the viewer shows the
   thumbnail scaled up and says the picture is too large to show at full size, in place of "Couldn't load the
   original · Retry" (a retry that could never succeed), and Save writes the original file. Branch
-  `wip/viewer-too-large`.
+  `wip/viewer-too-large`. **Built** in `29e3fe03` (2026-12-05): the refusal is typed
+  (`Error::PictureTooLarge`, the pipeline's `Look::TooLarge`: never fetched or decoded again, nothing
+  retries it); the viewer's header reads "Too large to show at full size" (muted) and "Save original" (what
+  Save does), the stage keeps the thumbnail (the blurred placeholder without one), an original whose message
+  declares a size over the caps isn't downloaded for viewing (one that declares less is refused by its header
+  and looks the same), zoom / pan / Rotate work on the thumbnail without fetching or decoding the original,
+  Copy image says "Too large to copy; save it instead"; tiles, link pictures and the Transfers row draw it as a
+  failed picture. Self-test `content-viewer-too-large` (local stack, 3 of 3), screens
+  `image-viewer-too-large`, `image-viewer-too-large-bare`.
 - **a15. The last few large animations stay encoded** (B-18; 6.6): GIFs and WebPs over 4 MiB that were just shown
   are kept within a fixed budget (he was shown "for example 32 MiB in total, oldest dropped first"), so a scroll
   back plays at once.
