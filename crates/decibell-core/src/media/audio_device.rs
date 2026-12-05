@@ -392,13 +392,26 @@ fn playback_stream_err(e: cpal::StreamError) {
 fn input_config(device: &cpal::Device) -> (cpal::StreamConfig, u16, cpal::SampleFormat) {
     match device.default_input_config() {
         Ok(cfg) => {
+            let default_rate = cfg.sample_rate().0;
+            #[cfg(target_os = "linux")]
+            let cfg = match device.supported_input_configs() {
+                Ok(ranges) => at_voice_rate(cfg, ranges),
+                Err(_) => cfg,
+            };
             let ch = cfg.channels();
             let rate = cfg.sample_rate();
             let fmt = cfg.sample_format();
-            log::info!(
-                "[pipeline] Input device: {}ch @ {}Hz (sample format: {:?})",
-                ch, rate.0, fmt
-            );
+            if rate.0 != default_rate {
+                log::info!(
+                    "[pipeline] Input device: {}ch @ {}Hz (default {}Hz, sample format: {:?})",
+                    ch, rate.0, default_rate, fmt
+                );
+            } else {
+                log::info!(
+                    "[pipeline] Input device: {}ch @ {}Hz (sample format: {:?})",
+                    ch, rate.0, fmt
+                );
+            }
             if ch == 0 || rate.0 == 0 {
                 log::warn!("[pipeline] Input device reports invalid config ({}ch @ {}Hz) — falling back to mono 48kHz f32", ch, rate.0);
                 return (default_stream_config(1), 1, cpal::SampleFormat::F32);
@@ -421,10 +434,23 @@ fn input_config(device: &cpal::Device) -> (cpal::StreamConfig, u16, cpal::Sample
 fn output_config(device: &cpal::Device, label: &str) -> (cpal::StreamConfig, u16, cpal::SampleFormat) {
     match device.default_output_config() {
         Ok(cfg) => {
+            let default_rate = cfg.sample_rate().0;
+            #[cfg(target_os = "linux")]
+            let cfg = match device.supported_output_configs() {
+                Ok(ranges) => at_voice_rate(cfg, ranges),
+                Err(_) => cfg,
+            };
             let ch = cfg.channels();
             let rate = cfg.sample_rate();
             let fmt = cfg.sample_format();
-            log::info!("[pipeline] {} device: {}ch @ {}Hz (sample format: {:?})", label, ch, rate.0, fmt);
+            if rate.0 != default_rate {
+                log::info!(
+                    "[pipeline] {} device: {}ch @ {}Hz (default {}Hz, sample format: {:?})",
+                    label, ch, rate.0, default_rate, fmt
+                );
+            } else {
+                log::info!("[pipeline] {} device: {}ch @ {}Hz (sample format: {:?})", label, ch, rate.0, fmt);
+            }
             if ch == 0 || rate.0 == 0 {
                 log::warn!("[pipeline] {} device reports invalid config ({}ch @ {}Hz) — falling back to stereo 48kHz f32", label, ch, rate.0);
                 return (default_stream_config(2), 2, cpal::SampleFormat::F32);
@@ -440,6 +466,24 @@ fn output_config(device: &cpal::Device, label: &str) -> (cpal::StreamConfig, u16
             (default_stream_config(2), 2, cpal::SampleFormat::F32)
         }
     }
+}
+
+/// On Linux the voice rate is asked for first (owner, 2026-12-05, a10): cpal's ALSA host proposes
+/// 44,100 Hz whenever a device's range holds it, and the pulse plugin's always does, so a 48 kHz
+/// PipeWire graph resampled every stream twice. The default's channels and format are kept.
+#[cfg(target_os = "linux")]
+fn at_voice_rate(
+    default: cpal::SupportedStreamConfig,
+    ranges: impl IntoIterator<Item = cpal::SupportedStreamConfigRange>,
+) -> cpal::SupportedStreamConfig {
+    if default.sample_rate().0 == SAMPLE_RATE {
+        return default;
+    }
+    ranges
+        .into_iter()
+        .filter(|r| r.channels() == default.channels() && r.sample_format() == default.sample_format())
+        .find_map(|r| r.try_with_sample_rate(cpal::SampleRate(SAMPLE_RATE)))
+        .unwrap_or(default)
 }
 
 fn default_stream_config(channels: u16) -> cpal::StreamConfig {
@@ -1600,6 +1644,65 @@ pub(crate) mod mix_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn the_voice_rate_is_asked_for_where_the_range_holds_it() {
+        use cpal::{SampleFormat, SampleRate, SupportedBufferSize, SupportedStreamConfig, SupportedStreamConfigRange};
+
+        let buf = SupportedBufferSize::Range { min: 64, max: 16_384 };
+        let cfg = |ch, rate, fmt| SupportedStreamConfig::new(ch, SampleRate(rate), buf, fmt);
+        let range = |ch, min, max, fmt| {
+            SupportedStreamConfigRange::new(ch, SampleRate(min), SampleRate(max), buf, fmt)
+        };
+
+        // 1. 44.1 kHz default and a continuous range holding 48 kHz → 48 kHz.
+        let picked = at_voice_rate(
+            cfg(2, 44_100, SampleFormat::F32),
+            [range(2, 1, 384_000, SampleFormat::F32)],
+        );
+        assert_eq!(picked.sample_rate().0, 48_000);
+        assert_eq!(picked.channels(), 2);
+        assert_eq!(picked.sample_format(), SampleFormat::F32);
+
+        // 2. 44.1 kHz default and only 44100..=44100 → 44.1 kHz unchanged.
+        let default = cfg(2, 44_100, SampleFormat::F32);
+        let picked = at_voice_rate(
+            default.clone(),
+            [range(2, 44_100, 44_100, SampleFormat::F32)],
+        );
+        assert_eq!(picked, default);
+
+        // 3. Ranges holding 48 kHz only with another channel count or sample format → default unchanged.
+        let picked = at_voice_rate(
+            default.clone(),
+            [
+                range(1, 1, 384_000, SampleFormat::F32),
+                range(2, 1, 384_000, SampleFormat::I16),
+            ],
+        );
+        assert_eq!(picked, default);
+
+        // 4. 48 kHz default → unchanged.
+        let default_48k = cfg(2, 48_000, SampleFormat::F32);
+        let picked = at_voice_rate(
+            default_48k.clone(),
+            [range(2, 44_100, 44_100, SampleFormat::F32)],
+        );
+        assert_eq!(picked, default_48k);
+
+        // 5. Several ranges, the matching one second → 48 kHz.
+        let picked = at_voice_rate(
+            default,
+            [
+                range(2, 44_100, 44_100, SampleFormat::F32),
+                range(2, 48_000, 96_000, SampleFormat::F32),
+            ],
+        );
+        assert_eq!(picked.sample_rate().0, 48_000);
+        assert_eq!(picked.channels(), 2);
+        assert_eq!(picked.sample_format(), SampleFormat::F32);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn pulse_pcm_name_accepts_valid_and_rejects_unsafe_chars() {
         assert_eq!(
             pulse_pcm_name("headphones").as_deref(),
@@ -1719,6 +1822,7 @@ pub(crate) mod mix_tests {
         let pb_dev = resolve_playback_device(&host, Some(&sink_name))
             .expect("resolve_playback_device on null sink");
         let (pb_cfg, _, pb_fmt) = output_config(&pb_dev, "Test playback");
+        assert_eq!(pb_cfg.sample_rate.0, 48_000, "playback on null sink should open at 48 kHz");
         let pb_stream = build_silent_output(&pb_dev, &pb_cfg, pb_fmt)
             .expect("build_output_stream on null sink");
         pb_stream.play().expect("start playback stream");
@@ -1726,6 +1830,7 @@ pub(crate) mod mix_tests {
         let cap_dev = resolve_capture_device(&host, Some(&monitor_name))
             .expect("resolve_capture_device on null sink monitor");
         let (cap_cfg, _, cap_fmt) = input_config(&cap_dev);
+        assert_eq!(cap_cfg.sample_rate.0, 48_000, "capture on null sink monitor should open at 48 kHz");
         let cap_stream = build_discard_input(&cap_dev, &cap_cfg, cap_fmt)
             .expect("build_input_stream on null sink monitor");
         cap_stream.play().expect("start capture stream");
@@ -1743,13 +1848,25 @@ pub(crate) mod mix_tests {
         println!(
             "null sink {sink_name} (sink #{sink_id}, monitor #{source_id}):\n  sink-input:    {matched_sink_input:?}\n  source-output: {matched_source_output:?}"
         );
+        let sink_input = matched_sink_input.unwrap_or_else(|| {
+            panic!("expected a sink-input on sink #{sink_id} ({sink_name}); got: {sink_inputs:?}")
+        });
+        let source_output = matched_source_output.unwrap_or_else(|| {
+            panic!("expected a source-output on source #{source_id} ({monitor_name}); got: {source_outputs:?}")
+        });
         assert!(
-            matched_sink_input.is_some(),
-            "expected a sink-input on sink #{sink_id} ({sink_name}); got: {sink_inputs:?}"
+            sink_input
+                .split('\t')
+                .nth(4)
+                .is_some_and(|spec| spec.split_whitespace().any(|t| t == "48000Hz")),
+            "expected 48000Hz sample spec on sink #{sink_id}; got: {sink_input:?}"
         );
         assert!(
-            matched_source_output.is_some(),
-            "expected a source-output on source #{source_id} ({monitor_name}); got: {source_outputs:?}"
+            source_output
+                .split('\t')
+                .nth(4)
+                .is_some_and(|spec| spec.split_whitespace().any(|t| t == "48000Hz")),
+            "expected 48000Hz sample spec on source #{source_id}; got: {source_output:?}"
         );
 
         drop(cap_stream);

@@ -1791,7 +1791,10 @@ that changes what is heard needs its sample-exact test and his listening test be
   `encoder.set_dtx(false)` in `OpusEncoder::new`, sample-exact `a_held_tone_plays_as_sent`,
   `a_steady_tone_is_coded_as_it_is`, and `keepalives_stay_small_without_dtx` (awaits b1 listening test).
 - **a10. Linux audio streams prefer 48 kHz** (7.6): open at 48,000 Hz where the device offers it; a device that
-  offers only 44.1 kHz stays as today. The sample-exact tests rerun at 48 kHz, then b1 again.
+  offers only 44.1 kHz stays as today. The sample-exact tests rerun at 48 kHz, then b1 again. **Built** (2026-12-05):
+  Linux-only `at_voice_rate` in `audio_device.rs` (input and output) and `decibell-media/src/output.rs`, unit tests
+  in both crates, extended ignored PipeWire routing test, and `output_rate_tests.rs` doc updated (awaits b1 / b7 /
+  b10 / b11 / b12 listening).
 - **a11. Stream parity inside the chosen bitrate, and NACKs served** (D-14; 8.9). The number chosen in Go Live is
   the total sent: the picture gets what is left after parity (about 83 %). Senders keep recent packets and
   resend the ones a viewer NACKs. Then d2, also under loss.
@@ -1911,7 +1914,7 @@ tests its `PARITY.md` row names, and none of it has been heard by anyone.
      the key mid-sound: it fades in;
   8. A leaves while B talks: B fades out (5 ms) and the leave sound plays whole; joining, leaving, switching
      quickly and quitting: nothing hangs;
-  9. once with A's output device at 44.1 kHz (a USB headset that offers only that): 1, 2 and 3 again;
+  9. once with A's output device at 44.1 kHz (a 44.1 kHz-only USB headset, resampled once by PipeWire after a10): 1, 2 and 3 again;
   10. (a9) B holds a note or hums for five seconds, and once with a fan running and a manual threshold low enough
       to let it through: A hears the note or the fan as it is to the end, never turning into a soft hiss after
       about a second; the end of each word still fades.
@@ -1950,7 +1953,8 @@ tests its `PARITY.md` row names, and none of it has been heard by anyone.
 - **b6. Spatial audio** (7.13; C-28, C-30, C-45). A, with two or more others in the channel: each voice left, right,
   behind and at the distance placed. A drags B's node round the stage slowly while B talks, then steps it with the
   arrow keys (Shift: finer): B follows smoothly, no zipper, no click. A switches Spatial Audio on and off a few times
-  while B and C talk, listening half a minute after each (best with A's output at 44.1 kHz): each voice fades out
+  while B and C talk, listening half a minute after each (after a10, Linux streams run at 48 kHz; the 44.1 kHz
+  output path is now heard on Windows with a 44.1 kHz mix format, §6 (e)): each voice fades out
   and comes back placed (or centred) after a short gap, at the same pitch and level. B in Studio Mode while A
   switches: the same.
 - **b7. Interface sounds and push-to-talk sounds** (7.1, 7.16, 3.6). The native client and Electron 0.9.4 with the

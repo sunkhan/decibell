@@ -1,14 +1,16 @@
-//! What the 44.1 kHz streams cost (audit 2, the stream-rate question; a
-//! measurement, nothing changed).
+//! What the 44.1 kHz streams cost (audit 2, the stream-rate question).
 //!
-//! On Linux the engine opens every stream (the voice output, the stream
-//! output, the microphone) through ALSA's `pulse` plugin with cpal's default
-//! configuration, and cpal's ALSA host picks 44,100 Hz whenever the device's
-//! range holds it (`host/alsa/mod.rs`, `default_config`: `HZ_44100`), which
-//! the plugin's always does. PipeWire's nodes run at 48 kHz, so every voice is
-//! resampled twice on the way out (the engine's 48 → 44.1, the sound server's
-//! 44.1 → 48) and the microphone twice on the way in. (Windows opens the
-//! device's mix format, `GetMixFormat`: its own rate, usually 48 kHz.)
+//! Until decision a10 (2026-12-05), on Linux the engine opened every stream
+//! (the voice output, the stream output, the microphone) through ALSA's
+//! `pulse` plugin with cpal's default configuration, and cpal's ALSA host
+//! picked 44,100 Hz whenever the device's range held it (`host/alsa/mod.rs`,
+//! `default_config`: `HZ_44100`), which the plugin's always did. PipeWire's
+//! nodes run at 48 kHz, so every voice was resampled twice on the way out
+//! (the engine's 48 → 44.1, the sound server's 44.1 → 48) and the microphone
+//! twice on the way in. With a10, Linux streams ask for 48 kHz whenever the
+//! device's range holds it (`audio_device::at_voice_rate`). The 44.1 kHz path
+//! and this measurement stand for devices without 48 kHz and for Windows
+//! devices whose mix format (`GetMixFormat`) is 44.1 kHz.
 //!
 //! Measured here: a tone at -6 dBFS through the engine's resampler
 //! (`make_sinc_resampler`, as a peer's ring uses it) 48 → 44.1 kHz and back

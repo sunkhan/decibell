@@ -77,8 +77,33 @@ impl Device {
         let config = device
             .default_output_config()
             .map_err(|error| format!("The audio output device can't be used ({error})"))?;
+        #[cfg(target_os = "linux")]
+        let config = match device.supported_output_configs() {
+            Ok(ranges) => at_voice_rate(config, ranges),
+            Err(_) => config,
+        };
         Ok((device, config))
     }
+}
+
+/// Same 48 kHz preference as `crates/decibell-core/src/media/audio_device.rs` (`at_voice_rate`;
+/// owner, 2026-12-05, a10): cpal's ALSA host proposes 44,100 Hz whenever a device's range holds
+/// it, and the pulse plugin's always does, so a 48 kHz PipeWire graph resampled attachment audio
+/// twice. Repeated here because `decibell-media` does not depend on `decibell-core`.
+#[cfg(target_os = "linux")]
+fn at_voice_rate(
+    default: cpal::SupportedStreamConfig,
+    ranges: impl IntoIterator<Item = cpal::SupportedStreamConfigRange>,
+) -> cpal::SupportedStreamConfig {
+    const VOICE_RATE: u32 = 48_000;
+    if default.sample_rate().0 == VOICE_RATE {
+        return default;
+    }
+    ranges
+        .into_iter()
+        .filter(|r| r.channels() == default.channels() && r.sample_format() == default.sample_format())
+        .find_map(|r| r.try_with_sample_rate(cpal::SampleRate(VOICE_RATE)))
+        .unwrap_or(default)
 }
 
 /// Same PCM name builder as `crates/decibell-core/src/media/audio_device.rs` (`pulse_pcm_name`);
@@ -427,7 +452,65 @@ pub fn system_output() -> Arc<dyn AudioOutput> {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::pulse_pcm_name;
+    use super::{at_voice_rate, pulse_pcm_name};
+
+    #[test]
+    fn the_voice_rate_is_asked_for_where_the_range_holds_it() {
+        use cpal::{SampleFormat, SampleRate, SupportedBufferSize, SupportedStreamConfig, SupportedStreamConfigRange};
+
+        let buf = SupportedBufferSize::Range { min: 64, max: 16_384 };
+        let cfg = |ch, rate, fmt| SupportedStreamConfig::new(ch, SampleRate(rate), buf, fmt);
+        let range = |ch, min, max, fmt| {
+            SupportedStreamConfigRange::new(ch, SampleRate(min), SampleRate(max), buf, fmt)
+        };
+
+        // 1. 44.1 kHz default and a continuous range holding 48 kHz → 48 kHz.
+        let picked = at_voice_rate(
+            cfg(2, 44_100, SampleFormat::F32),
+            [range(2, 1, 384_000, SampleFormat::F32)],
+        );
+        assert_eq!(picked.sample_rate().0, 48_000);
+        assert_eq!(picked.channels(), 2);
+        assert_eq!(picked.sample_format(), SampleFormat::F32);
+
+        // 2. 44.1 kHz default and only 44100..=44100 → 44.1 kHz unchanged.
+        let default = cfg(2, 44_100, SampleFormat::F32);
+        let picked = at_voice_rate(
+            default.clone(),
+            [range(2, 44_100, 44_100, SampleFormat::F32)],
+        );
+        assert_eq!(picked, default);
+
+        // 3. Ranges holding 48 kHz only with another channel count or sample format → default unchanged.
+        let picked = at_voice_rate(
+            default.clone(),
+            [
+                range(1, 1, 384_000, SampleFormat::F32),
+                range(2, 1, 384_000, SampleFormat::I16),
+            ],
+        );
+        assert_eq!(picked, default);
+
+        // 4. 48 kHz default → unchanged.
+        let default_48k = cfg(2, 48_000, SampleFormat::F32);
+        let picked = at_voice_rate(
+            default_48k.clone(),
+            [range(2, 44_100, 44_100, SampleFormat::F32)],
+        );
+        assert_eq!(picked, default_48k);
+
+        // 5. Several ranges, the matching one second → 48 kHz.
+        let picked = at_voice_rate(
+            default,
+            [
+                range(2, 44_100, 44_100, SampleFormat::F32),
+                range(2, 48_000, 96_000, SampleFormat::F32),
+            ],
+        );
+        assert_eq!(picked.sample_rate().0, 48_000);
+        assert_eq!(picked.channels(), 2);
+        assert_eq!(picked.sample_format(), SampleFormat::F32);
+    }
 
     #[test]
     fn pulse_pcm_name_accepts_valid_and_rejects_unsafe_chars() {
