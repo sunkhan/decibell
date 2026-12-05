@@ -24,7 +24,8 @@ session scratchpad (nothing that matters lives there: logs and captures are unde
   clippy with `-D warnings` and `cargo test --locked --workspace` (976 passed, 0 failed, 68 ignored) by its
   agent; `tools/win-check.sh`, the two crates' tests, and the self-tests `content-viewer-too-large`,
   `content-viewer`, `content-viewer-tools`, `content-scroll-images` (4 of 4, the private display) run again
-  before the landing. The full suite was not rerun for it. **The last full verification is `7fa1123f`'s.** On it: the four `cargo check` configurations, `cargo clippy --locked --workspace
+  before the landing; the Windows Native Check on GitHub is green on its landing (`0836a57e`) and on
+  `c10b48ed`. The full suite was not rerun for it. **The last full verification is `7fa1123f`'s.** On it: the four `cargo check` configurations, `cargo clippy --locked --workspace
   --all-targets -- -D warnings`, `tools/win-check.sh`, `cargo test --locked --workspace` and the core's
   `cargo test --locked --lib` (1,569 tests passed, 0 failed, 82 ignored), the Windows Native Check on GitHub
   (green), and **the whole self-test suite: 322 of 323 passed in one run on the private display** (2026-12-04,
