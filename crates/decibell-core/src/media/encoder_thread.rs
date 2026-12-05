@@ -45,7 +45,7 @@ use super::encoder_backend::{Backend, Candidate, SOFTWARE_ENCODER};
 use super::gpu_pipeline::GpuDevice;
 use super::thumb_encode::{ThumbnailSchedule, ThumbnailWorker};
 use super::thumbnail::ThumbnailGenerator;
-use super::video_pipeline::VideoSender;
+use super::video_pipeline::{PictureKbps, VideoSender};
 use crate::events;
 
 /// Consecutive frames that may fail (dropped by the encoder, failed blit,
@@ -89,9 +89,10 @@ pub struct EncoderThreadConfig {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    /// The encoder's target: the picture's share of the chosen total
-    /// (`video_pipeline::picture_bitrate_kbps`).
-    pub bitrate_kbps: u32,
+    /// The encoder's target: the picture's share of the chosen total. Its
+    /// type has one constructor outside tests (`PictureKbps::of_total`), so
+    /// a start can't hand the encoder the chosen total itself.
+    pub bitrate_kbps: PictureKbps,
     /// A 5 fps stream: tune the encoder for detail (see bitrate_preset).
     pub detail: bool,
     /// Our media key: the self-preview's `StreamFrame::key`, shared by
@@ -144,7 +145,7 @@ impl EncoderThread {
             cfg.width,
             cfg.height,
             cfg.fps,
-            cfg.bitrate_kbps,
+            cfg.bitrate_kbps.get(),
             cfg.detail,
         )?;
         // One flag for the stream's whole life: the loop forwards it to
@@ -407,7 +408,7 @@ fn run_encode_loop(
         if early && cfg.software_fallback && current.0.backend != Backend::Software {
             let why = failure.clone().unwrap_or_default();
             super::encoder_probe::note_failed(current.0, current.1, &why);
-            match StreamEncoder::open(gpu, SOFTWARE_ENCODER, cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps, cfg.detail) {
+            match StreamEncoder::open(gpu, SOFTWARE_ENCODER, cfg.width, cfg.height, cfg.fps, cfg.bitrate_kbps.get(), cfg.detail) {
                 Ok(software) => {
                     log::warn!(
                         "[encoder] {encoder_name} failed before its first packet ({why}); continuing with {SOFTWARE_ENCODER}"
@@ -464,7 +465,7 @@ fn run_encode_loop(
                 cfg.width,
                 cfg.height,
                 cfg.fps,
-                cfg.bitrate_kbps,
+                cfg.bitrate_kbps.get(),
                 frames_sent.replace(0),
                 frames_dropped,
                 thumbnails_sent,

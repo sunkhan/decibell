@@ -46,7 +46,7 @@ use super::encoder_backend::{software_refusal, Backend, Candidate};
 pub use super::encoder_backend::StartedEncoder;
 use super::encoder_linux::{EncodedFrame, EncoderConfig, EncoderTarget, H264Encoder};
 use super::thumb_encode::{ThumbnailJob, ThumbnailSchedule, ThumbnailWorker};
-use super::video_pipeline::VideoSender;
+use super::video_pipeline::{PictureKbps, VideoSender};
 use crate::events;
 use crate::media::video_packet::WIRE_DESCRIPTION_MAGIC;
 
@@ -149,9 +149,10 @@ pub struct LinuxEncoderThreadConfig {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
-    /// The encoder's target: the picture's share of the chosen total
-    /// (`video_pipeline::picture_bitrate_kbps`).
-    pub bitrate_kbps: u32,
+    /// The encoder's target: the picture's share of the chosen total. Its
+    /// type has one constructor outside tests (`PictureKbps::of_total`), so
+    /// a start can't hand the encoder the chosen total itself.
+    pub bitrate_kbps: PictureKbps,
     /// A 5 fps stream: tune the encoder for detail (see bitrate_preset).
     pub detail: bool,
     /// Our media key: the self-preview's `StreamFrame::key`, shared by
@@ -172,7 +173,7 @@ impl LinuxEncoderThread {
             width: cfg.width,
             height: cfg.height,
             fps: cfg.fps,
-            bitrate_kbps: cfg.bitrate_kbps,
+            bitrate_kbps: cfg.bitrate_kbps.get(),
             keyframe_interval_secs: if cfg.detail {
                 super::bitrate_preset::DETAIL_KEYFRAME_SECS
             } else {
@@ -626,7 +627,7 @@ fn run_encode_loop<E: FrameEncoder>(
                 cfg.width,
                 cfg.height,
                 cfg.fps,
-                cfg.bitrate_kbps,
+                cfg.bitrate_kbps.get(),
                 frames_sent,
                 thumbnails_sent,
             );
@@ -805,7 +806,7 @@ mod tests {
             width: 64,
             height: 64,
             fps: 30,
-            bitrate_kbps: 500,
+            bitrate_kbps: PictureKbps::exactly(500),
             detail: false,
             local_username: Arc::from("7"),
             video_sender: sender,
@@ -932,7 +933,7 @@ mod tests {
             width: 64,
             height: 64,
             fps: 30,
-            bitrate_kbps: 500,
+            bitrate_kbps: PictureKbps::exactly(500),
             detail: false,
             local_username: Arc::from("7"),
             video_sender: Arc::new(VideoSender::new(
@@ -1000,7 +1001,7 @@ mod tests {
             width: W,
             height: H,
             fps: 30,
-            bitrate_kbps: 1500,
+            bitrate_kbps: PictureKbps::exactly(1500),
             detail: false,
             local_username: Arc::from("7"),
             video_sender: sender,

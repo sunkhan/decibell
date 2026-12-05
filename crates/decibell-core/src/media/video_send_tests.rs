@@ -620,3 +620,15 @@ fn the_history_is_bounded_by_the_bitrate() {
     sender.send_frame(1, true, b"first");
     assert_eq!(sender.history.lock().unwrap().slots.len(), 520);
 }
+
+/// F7: the encoder's target can only be made from the chosen total. `LinuxEncoderThreadConfig`
+/// and `EncoderThreadConfig` take a `PictureKbps`, whose one constructor outside tests is
+/// `of_total`: a start that hands its encoder the chosen total (a `u32`) does not compile,
+/// on Linux here and on Windows in `tools/win-check.sh`. What is left to test is the value.
+#[test]
+fn the_encoder_target_is_made_from_the_chosen_total() {
+    for (total, picture) in [(1, 1), (1_000, 833), (3_000, 2_500), (6_000, 5_000), (10_000, 8_333), (20_000, 16_666), (30_000, 25_000)] {
+        assert_eq!(PictureKbps::of_total(total).get(), picture, "total={total}");
+        assert!(PictureKbps::of_total(total).get() <= total);
+    }
+}

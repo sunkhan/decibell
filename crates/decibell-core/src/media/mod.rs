@@ -1052,15 +1052,6 @@ fn spawn_thumbnail_sender(
     (thumb_tx, task)
 }
 
-/// Convert a stream's chosen total bitrate into the picture bitrate fed to
-/// the native encoder (`VideoEngine::start_linux` and `VideoEngine::start_windows`).
-/// Both native starts call this once so every backend (hardware and software,
-/// including Windows' in-thread software fallthrough) gets the same 5/6 share.
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
-fn encoder_config_kbps(total_kbps: u32) -> u32 {
-    video_pipeline::picture_bitrate_kbps(total_kbps)
-}
-
 impl VideoEngine {
     /// Start a streaming session. PR8 keeps this trivial: just record
     /// who we are so log output can mention it, and clone a sender for
@@ -1174,8 +1165,8 @@ impl VideoEngine {
         include_cursor: bool,
     ) -> Result<(u32, u32, encoder_backend::StartedEncoder), String> {
         self.sender.set_frame_rate(fps);
-        let picture_kbps = encoder_config_kbps(total_kbps);
-        log::info!("[stream] {total_kbps} kbps chosen: the picture gets {picture_kbps}");
+        let picture_kbps = video_pipeline::PictureKbps::of_total(total_kbps);
+        log::info!("[stream] {total_kbps} kbps chosen: the picture gets {}", picture_kbps.get());
         let target = source_id::parse(source_id)
             .map_err(|e| format!("source id '{}': {:?}", source_id, e))?;
         let mut errors: Vec<String> = Vec::new();
@@ -1232,7 +1223,7 @@ impl VideoEngine {
         width: u32,
         height: u32,
         fps: u32,
-        picture_kbps: u32,
+        picture_kbps: video_pipeline::PictureKbps,
         detail: bool,
         include_cursor: bool,
     ) -> Result<(u32, u32), WinStartError> {
@@ -1446,8 +1437,8 @@ impl VideoEngine {
         // stream is announced in at the time.
         let (thumb_tx, thumb_task) = spawn_thumbnail_sender(self.announce_target.clone());
 
-        let picture_kbps = encoder_config_kbps(total_kbps);
-        log::info!("[video-linux] {total_kbps} kbps chosen: the picture gets {picture_kbps}");
+        let picture_kbps = video_pipeline::PictureKbps::of_total(total_kbps);
+        log::info!("[video-linux] {total_kbps} kbps chosen: the picture gets {}", picture_kbps.get());
 
         let thread = encoder_thread_linux::LinuxEncoderThread::start(
             encoder_thread_linux::LinuxEncoderThreadConfig {
@@ -1920,24 +1911,5 @@ mod video_recv_tests {
 
         clear_active_force_keyframe_if(&new_flag);
         assert!(!trigger_active_keyframe());
-    }
-}
-
-#[cfg(test)]
-mod bitrate_start_tests {
-    use super::{encoder_config_kbps, video_pipeline};
-
-    /// `start_linux` opens a desktop portal and `start_windows` opens D3D11/WGC
-    /// capture, so both convert the chosen total bitrate through the shared
-    /// `encoder_config_kbps` helper before filling their encoder thread config.
-    #[test]
-    fn native_start_config_uses_picture_bitrate() {
-        for total in [1, 1_000, 3_000, 6_000, 10_000, 12_000, 20_000, 30_000] {
-            assert_eq!(
-                encoder_config_kbps(total),
-                video_pipeline::picture_bitrate_kbps(total),
-                "total={total}"
-            );
-        }
     }
 }

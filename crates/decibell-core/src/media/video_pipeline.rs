@@ -812,6 +812,31 @@ pub fn picture_bitrate_kbps(total_kbps: u32) -> u32 {
     ((total_kbps as u64 * g / (g + 1)) as u32).max(1)
 }
 
+/// The encoder's target bitrate in kbps: the picture's share of the total chosen
+/// in Go Live. Both native starts (`VideoEngine::start_linux`, `start_windows`)
+/// must give their encoder thread one of these, and outside this crate's tests
+/// the only way to make one is from the chosen total, so "the encoder was handed
+/// the total again" does not compile on either system (a11; the Windows side is
+/// held by `tools/win-check.sh`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PictureKbps(u32);
+
+impl PictureKbps {
+    pub fn of_total(total_kbps: u32) -> Self {
+        Self(picture_bitrate_kbps(total_kbps))
+    }
+
+    pub fn get(self) -> u32 {
+        self.0
+    }
+
+    /// Tests of the encoder threads, which sit below the rule.
+    #[cfg(test)]
+    pub(crate) fn exactly(kbps: u32) -> Self {
+        Self(kbps)
+    }
+}
+
 /// Hot-path frame sink. The renderer's WebCodecs.VideoEncoder pumps
 /// encoded chunks at 60–120 fps via the `send_video_frame` napi
 /// command; that command used to grab the global AppState mutex on
