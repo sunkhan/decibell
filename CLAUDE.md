@@ -214,6 +214,31 @@ push, wait for it to go green, then tag (HANDOFF §5.15).
   push-to-talk cues, the spoken voice privacy code, stream ducking, video error correction. There is no Electron
   behaviour to match for them; the audio rule above (a sample-exact test and the owner's listening test) applies
   to every one that changes what is heard.
+- **Native client: the owner's answers of 2026-12-05** (the audit's 26 open decisions, each asked and answered;
+  the full list with his words is `gpui-client/HANDOFF.md` §6 (a), and what of it is built is in `PARITY.md`).
+  The ones a later session would otherwise undo or propose again:
+  **Toasts** sit in the middle view (the chat / voice / home area, as in Discord), above an open dialog; an
+  account notice such as "New sign-in to your account" is a dismissible banner like the crash-report notice,
+  not a toast. **Never build or propose spellcheck or whole-interface zoom.** **Voice**: Opus DTX is off in
+  normal voice (whatever passes the gate is coded as it is); Linux audio streams open at 48 kHz where the
+  device offers it; a Studio Mode (stereo) sender follows the setting "Ignore spatial position for Studio Mode",
+  on by default (heard unplaced and absent from the stage; off: folded to mono, then placed); the automatic gate
+  is not retuned for knocks under Standard suppression (FEATURES says what gets through). **Streams**: the
+  bitrate chosen in Go Live is the total sent, loss-recovery parity included; senders serve viewers' NACKs;
+  4K at 120 fps stays offered with a note. **Pictures**: 64 MP for everything decoded without a click, about
+  216 MP for a picture opened in the viewer. **Kept on purpose**: a kick isn't a ban (a kicked member may rejoin
+  a public community); the community accepts a role change on the owner; a Log Out that couldn't reach central
+  leaves the device listed; the active tile's glow rests while the window is unfocused; the unwinding release
+  profile and the malloc pin; the two Pure Black themes as they are; no patch for the drop target's swell; every
+  recorded difference from Electron (`gpui-client/docs/electron-quirks.md`). **Publishing**: updates and
+  downloads are to move to a website and server the owner owns, later ("I want to do the update system and
+  publishing of the client on a website and server I own later"); until then only release candidates (GitHub
+  pre-releases `native-<VER>-rc<N>`, never latest): no `native-v*` release, no AUR package for the native client,
+  no code-signing certificate, Windows stays "Decibell Native" beside Electron, macOS not now. The project's
+  licence is undecided and no native release goes out before it is; Sentry may be removed ("I might remove
+  Sentry"): don't build more on it. **One wire change is allowed**: a `MEMBERSHIP_REMOVED` push from central to
+  the account's other devices (the rule "no wire or server changes" in the native client's work is lifted for
+  that change only).
 - **Native client: dates, times and numbers follow the system's regional formats** (owner, 2026-11-26:
   "the date system is hardcoded to the US system; it should follow the system's setting"). The UI language
   stays English; the short-date order and separator, 12- / 24-hour time, the first day of the week and

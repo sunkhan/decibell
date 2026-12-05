@@ -10,7 +10,7 @@ for every behaviour. Owner decision 2026-11-26: GPUI, not Qt (`qt-client/` is th
 (the stream path), `gpui-client/PARITY.md` (the checklist), `docs/FEATURES.md`, `ARCHITECTURE.md` §7.3,
 `electron-client/HANDOFF.md` §5 (native gotchas apply here too).
 
-## Resume here (state on 2026-12-04, night: audit 2 and its fixes are landed; the comparison run against Electron is cancelled by the owner; what is left is his: §6)
+## Resume here (state on 2026-12-05: audit 2 and its fixes are landed; the owner answered §6's decisions; the work they ask for waits for his word)
 
 **Read this section, then `PARITY.md` and §6.** Nothing else is needed to continue. The local stack is up
 unless the machine restarted (`tools/dev/local-stack.sh status` / `up`); a reboot also empties `/tmp` and the
@@ -25,8 +25,10 @@ session scratchpad (nothing that matters lives there: logs and captures are unde
   20:47–21:57, log `~/.cache/decibell-dev/scratch/full4/run.log`); the one failure, `content-copy-image` (it
   needs the real desktop's clipboard, and so the focus, while the owner was using the machine), passed 3 of 3
   when run again.
-- **`PARITY.md`: 103 rows, 52 done, 51 needs owner, none partial.** What each `needs owner` row needs is in
-  §6, in five lists: (a) decisions, (b) listening tests, (c) checks by eye or hand, (d) two machines,
+- **`PARITY.md`: 103 rows, 56 done, 30 needs owner, 17 partial** (2026-12-05; it was 52 / 51 / 0 the day
+  before). The 17 are not regressions: each is a row where the owner decided a change on 2026-12-05 that is
+  not built yet (the row says what is **Missing**). Four rows closed because he decided to keep what there is.
+  What each `needs owner` row needs is in §6: (b) listening tests, (c) checks by eye or hand, (d) two machines,
   (e) Windows and other GPUs.
 - **Electron is abandoned** (owner, 2026-12-02; CLAUDE.md): its bar gates nothing, the addon is not kept
   building, its released 0.9.4 stays the baseline the resource targets are measured against. **Four themes**
@@ -40,7 +42,10 @@ session scratchpad (nothing that matters lives there: logs and captures are unde
   against ≤ 113.9 MB in total, to be judged with the GPU driver's share; a quick idle run on 2026-12-04 read
   149.6 MB private with the desktop in use). The rest of the goal's evidence was printed in the conversation on
   2026-12-04 (PARITY.md in full, the checks, the capture table).
-- **What is left is the owner's:** §6. He is reading it (2026-12-04) and will come back with decisions.
+- **The owner answered §6 (a) on 2026-12-05**, all 26 decisions, question by question: §6 (a) holds each answer
+  (to build / kept / still open). **Nothing of it is built: he chose "Wait for my word"** for the start, and
+  "After the changes land" for his own tests (b) to (e). Until he gives the word, only records were changed
+  (this file, `PARITY.md`, CLAUDE.md) and, on his word, two Actions variables on GitHub (the AppImage pins, §6).
 
 ### What happened since 2026-11-29 (short; the reports hold the detail)
 
@@ -161,18 +166,29 @@ with their stream; FFmpeg enums are range-checked before the transmute.
 
 ### What to do next, in order
 
-1. **Wait for the owner.** He is reading §6 (26 decisions, 12 listening tests, 16 checks by eye or hand, 3
-   two-machine tests, the Windows and other-GPU checks). Each decision there names its finding and the options;
-   nothing on that list is to be changed without him. What he decides becomes the next work.
-2. Nothing else is owed. The quiet-desktop comparison run is cancelled (above); don't start it.
-3. Housekeeping when convenient: the stale `.worktrees/perf` (three uncommitted files from 2026-11, look before
+1. **Wait for the owner's word to start.** He answered §6 (a) on 2026-12-05 and chose "Wait for my word"
+   before any of it is built. Start no agent and no build until he says so.
+2. **Then build §6 (a)'s "To build" list**, the usual way (agents on `wip/*` branches, landed one at a time with
+   the checks). A split that keeps files apart: voice in the core (a9 DTX, a10 48 kHz, a6's fold to mono, each
+   with its sample-exact tests); streams in the core (a11 parity inside the bitrate and served NACKs); voice
+   UI (a2 the grid, a3, a4, a5's tooltip, a6's setting and stage, a7's texts, T-9); the shell and themes (a1
+   toasts and the banner with a new coverage measurement, T-6, T-10, T-11, T-12, T-14); pictures (a14, a15);
+   Go Live and updates (a12's note, a24's 6-hour re-check); and a19 alone (`MEMBERSHIP_REMOVED`: the one wire
+   and central change he allowed, with central's e2e suite and sanitizers). `docs/FEATURES.md` follows each
+   (7.5, 7.15, the "not built" list for a26's spellcheck and zoom, now "never").
+3. **Then his tests**: one updated checklist of (b) to (e), shortest route first, with what changed since §6
+   was written (b1 at 48 kHz and without DTX, b6 with the new setting, d2 with NACKs served, c1 with the new
+   toasts).
+4. The quiet-desktop comparison run stays cancelled (above); don't start it.
+5. Housekeeping when convenient: the stale `.worktrees/perf` (three uncommitted files from 2026-11, look before
    removing); `wip/*` branches of landed work can be deleted locally (none is pushed); the KWin helper's 2-byte
    files ("Known and accepted").
 
 ### The checklist today
 
-`PARITY.md` on `7fa1123f`: **103 rows: 52 done, 51 needs owner, 0 partial** (the awk line in its header checks
-the table's shape and prints the counts). It was 64 / 24 / 15 before audit 2, which first marked every row
+`PARITY.md` on 2026-12-05: **103 rows: 56 done, 30 needs owner, 17 partial** (the awk line in its header checks
+the table's shape). On `7fa1123f` the day before it was 52 / 51 / 0; the owner's answers then closed four rows
+and turned seventeen into work that is decided and not built. It was 64 / 24 / 15 before audit 2, which first marked every row
 whose rule had no test as `partial` (43 / 13 / 47) and then closed them one by one. A row is `done` only when
 every rule in it has a test that passed on the head and nothing in it is the owner's; a `needs owner` row says
 exactly what he must do or decide and points at its item in §6.
@@ -283,13 +299,10 @@ longer crashes when a member without roles comes under a resting pointer (`CONVE
 
 ### Open owner decisions
 
-All in §6 (a), each once, with its finding's id and the options (a1 … a26 on 2026-12-04). The ones that change
-what users see or hear most: where toasts sit (they cover dialog controls: `docs/toast-coverage.md`), people
-hidden when streams fill the voice grid, the automatic microphone gate opening on a door slam or loud typing
-with Standard noise suppression, Linux audio streams opening at 44.1 kHz (a proposal to prefer 48 kHz), a held
-note turning into comfort noise in normal voice mode, the picture decode caps, Matinee's invisible slider
-tracks and low-contrast buttons (`docs/audit2-themes.md`), whether to publish `decibell-gpui` to the AUR, and
-how Electron's users move over.
+Answered on 2026-12-05: §6 (a) has every answer. Still open there, all his: the Accept / Reject contrast in the
+dark themes (T-8), the project's licence (no native release before it), where updates and downloads will live
+(a website and server of his own, later; the signing key and Electron's users' move wait for it), whether
+Sentry stays, and the two decisions that wait for a listening test (C-9, C-10).
 
 ## 0. The goal and its rules (owner's brief, 2026-11-26)
 
@@ -1683,120 +1696,127 @@ effectively unused (it costs nothing upstream; whether to delete it is the owner
 
 ## 6. Needs owner
 
-Everything left for the owner, once each, in five lists: **(a)** decisions, **(b)** listening tests, **(c)** checks
-by eye and by hand on his Linux desktop, **(d)** tests that need two machines, **(e)** Windows and other GPUs.
-`PARITY.md` names the item (`§6 b4`) on each row it holds; nothing here blocks the rest. Brought into this order
-on 2026-12-04, after audit 2's fixes: what was answered or fixed is gone from here (the audit reports keep it).
-Also his, outside these lists: the word to start the quiet-desktop run ("What to do next", step 3), and what to do
-with the `Virtual-0` entries a test compositor wrote into his `~/.config/kwinoutputconfig.json` ("Tell the owner",
-2026-12-04).
+Everything left for the owner, in five lists: **(a)** decisions, **(b)** listening tests, **(c)** checks by eye and
+by hand on his Linux desktop, **(d)** tests that need two machines, **(e)** Windows and other GPUs. `PARITY.md`
+names the item (`§6 b4`) on each row it holds.
 
-### (a) Decisions
+**(a) was answered by the owner on 2026-12-05**, question by question; what he chose is below under the same
+numbers, his own words quoted where he typed an answer. **None of it is built yet: asked when the work should
+start he chose "Wait for my word".** Start nothing from this list until he says so. The lists (b) to (e) he runs
+"After the changes land": several answers change what is heard or seen (48 kHz, DTX, the spatial setting, toasts,
+NACKs), so a test done before would need repeating. When the changes have landed, hand him one updated checklist
+in a sensible order.
 
-Each with its finding's id, the options and the `PARITY.md` row it holds.
+### (a) Decisions (answered 2026-12-05)
 
-- **a1. Where toasts sit** (A-2 / D-21; 9.15). Toasts are drawn above every layer, centred 158 px below the
-  window's top; for 5 s (20 s for "New sign-in to your account") they lie over the first controls of some
-  dialogs and settings tabs, and the first click on a title-only toast only closes it: 53 of 156 measured
-  placements cover a control (`docs/toast-coverage.md`), among them the "New sign-in" toast over Settings →
-  Account's Change password (the action it recommends) and "Encryption unlocked" over the Go Live dialog's ✕.
-  Keep; move them (Electron put them 24 px from the top, under dialogs); or shorten the 20 s.
-- **a2. People hidden when streams fill the voice grid** (C-1; 7.3). Streams take the grid's slots first; when
-  they fill it no person gets a tile, ourselves included, and there is no "+N more" (it counts people only);
-  streams past the grid's capacity get no tile at all. At 800 × 600 that is a handful of streams. Keep, or keep a
-  tile for people (and one for the streams that don't fit).
-- **a3. Studio Mode's dimmed controls** (C-25's second half, D-18; 7.12, 9.5). In Studio Mode Echo Cancellation,
-  Noise Suppression and Automatic Gain Control are drawn dimmed but still take clicks (saved, applied when Studio
-  Mode ends); the auto-sensitivity switch is inert since the fix. Make the three inert too, or keep them live.
-- **a4. "You're muted" in fullscreen without Speak** (C-35 / D-6; 7.14, 8.4). The fullscreen stream bar shows the
-  bubble in a channel where you lack Speak; the user panel doesn't. Add the check there, or keep.
-- **a5. What counts as clipping** (C-37; 7.15). A raw sample at full scale counts whatever the Input Volume (the
-  gain is taken as at least 1), while FEATURES says "after Input Volume" and the badge advises lowering Input
-  Volume; in Studio Mode the three samples are counted over a stereo frame. Keep (the converter itself clipped:
-  then the tooltip should say so), or count only after Input Volume.
-- **a6. A stereo sender placed to one side** (C-33; 7.13). Spatial audio processes each ear from its own input
-  channel, so at hard pan most of a Studio Mode sender's far channel is lost instead of the stereo image moving.
-  Keep, or fold such a sender to mono before placing it.
-- **a7. Automatic input sensitivity** (C-42, C-13; 7.5). With Standard noise suppression (the default) a slammed
-  door and loud typing close to the microphone open the gate (56 and 179 of 300 frames sent in the core's test,
-  kept as the ignored test `a_door_and_loud_typing_never_open_it_with_standard_noise_suppression`); Enhanced
-  keeps both out, and FEATURES promises that clicks and bumps stay out. Tune `TxGate::step_with_vad`'s
-  thresholds (the ignored test then becomes a real one), or accept. With suppression Off, "automatic" is a level
-  gate on an adaptive floor: everything above it opens it and a fan that starts after silence holds it open for
-  good (measured, `auto_sensitivity_tests.rs`). Keep, say so in the switch's text, or offer automatic only with
-  suppression on.
-- **a8. Echo cancellation at 150 ms** (C-46; 7.4). In a simulated room an echo 20 or 60 ms late is removed by
-  36–78 dB after converging; 150 ms late it is removed too, but in 2 runs of 6 it came back to about 16 dB
-  removed after a few seconds, unexplained (the core's sample-locked model of the same case holds). Accept, or
-  have it investigated further; a Bluetooth speaker (b3 step 2) is where such delays are real.
-- **a9. Opus DTX in normal voice** (found with C-45; 7.4). The voice encoder codes a held note or a hum as
-  background noise after about a second (comfort noise: DTX saves bandwidth in pauses). Music belongs in Studio
-  Mode, which has no DTX. Keep, or turn DTX off in voice (more bandwidth in every pause).
-- **a10. Audio streams at 44.1 kHz on Linux** (7.6). Every engine stream opens at 44,100 Hz (cpal's default on
-  ALSA's pulse plugin), so on a 48 kHz device the sound is resampled twice (to 44.1 kHz by us, back to 48 by
-  PipeWire). Proposal: open at 48 kHz when the device offers it. It changes what reaches the device, so it needs
-  the sample-exact tests rerun at 48 kHz (the layout and rate tests already run at both rates) and b1 again.
-  Yes or no.
-- **a11. Stream parity and NACKs** (D-14; 8.9). Loss recovery's parity adds 20 % more datagrams on top of the
-  bitrate chosen (Go Live doesn't say so), and viewers send NACKs that no sender serves (none were seen in a
-  measured session, clean or at 2 % loss). Keep; fold parity into the chosen bitrate or say so in the dialog;
-  drop the NACKs or serve them.
-- **a12. 4K at 120 fps on Linux** (D-13; 8.2). Measured on the RTX 4080 (HANDOFF §4): 1080p120, 1440p120 and 4K60
-  hold through the whole path, 4K120 doesn't (its encode takes the whole frame interval). The offered ceiling is
-  4K120 (CLAUDE.md). Keep offering it, or cap at 4K60.
-- **a13. The malloc pin** (D-26; 8.2). `M_MMAP_THRESHOLD` 128 KiB and `M_ARENA_MAX` 4, set before `main`, save
-  about 40 MB of private memory during a 1440p60 share; the CPU it costs was below this busy machine's noise
-  (HANDOFF §4). Keep or drop, after the quiet-desktop run measures it again.
-- **a14. Network picture caps** (B-16; 6.6). Pictures from the network are refused over 32,768 px a side or 2²⁶
-  px (64 MP): 50 MP phone photos, 60 MP cameras and 63 MP panoramas show; a 108 or 200 MP full-resolution photo
-  shows its thumbnails in the list and "can't show" in the viewer. A one-colour 8192 × 8192 PNG of a few hundred
-  KB still decodes to 256 MiB (two at a time). Keep, raise or lower (`decibell_attachments::picture_limits`).
-- **a15. Large animations** (B-18; 6.6). A GIF or WebP over 4 MiB is never kept encoded, so each scroll back to it
-  fetches the whole file again before it moves. Keep, or keep the last few shown.
-- **a16. A Log Out that couldn't reach central** (A-4; 1.8). The device stays on the account's list until another
-  device signs it out or 90 days pass, and the sign-in page says so. Keep, or keep a single-use token to finish
-  the logout once central answers.
-- **a17. A kicked member let back in** (4.11; server policy). A public community admits anyone without an invite,
-  so a member kicked (not banned) can walk straight back in, and one kicked while the community's notice to
-  central was lost is let back in by their next sign-in's auto-rejoin; a ban is refused. Keep (a kick isn't a ban,
-  as on Discord), or have the community refuse a kicked member's invite-less join for a while.
-- **a18. Role changes on the owner** (L-3; 5.6). The community accepts a role change on the owner from a member
-  with Manage Roles (for roles below that member's highest); no roles editor offers it. Keep, or make the
-  community refuse it.
-- **a19. The leave race's second device** (4.8). A device of the account that was online during a join and a
-  leave a few seconds apart never hears of the leave (central sends no "you left") and re-adds the membership
-  when it connects. Needs a server change: a MEMBERSHIP_REMOVED push from central, or the community refusing an
-  auto-join for N seconds after a leave (HANDOFF §5, "Leaving a community right after joining it").
-- **a20. The drop target's swell** (quirk #72; 7.2). Electron swells a voice channel 3 % as a dragged member lands
-  on it; GPUI can't scale an element without a patch of its transform. Worth a patch, or not.
-- **a21. The active tile's glow** (4.4). Nocturne / Matinee's active server tile breathes only while the window is
-  focused (capped frame rate, presenting without re-rendering) and rests unfocused; Electron's breathes always
-  (~15 % of a core). Keep, breathe unfocused too (frames at idle), or not at all.
-- **a22. The themes' open findings** (T-6 … T-14, `docs/audit2-themes.md`; 9.3). Matinee's slider and threshold
-  tracks invisible (T-6); a stream's spinner in Matinee's accent on black (T-7); white on Pure Black's and
-  Nocturne's green / red Accept and Reject (T-8); your own name cut to "…" in the user panel in voice (T-9);
-  message text breaking inside words (T-10); "Decibell 0.6.8" on the sign-in page (T-11); Nocturne's info toast
-  beside its warning colour (T-12); the two Pure Black themes hard to tell apart (T-13); the DARK / LIGHT badge's
-  place (T-14). Each: fix or keep.
-- **a23. The unwinding release profile** (9.14). Kept so the core's guarded workers recover from decoder,
-  encoder and capture panics, as in Electron: +9.9 MB binary, +3.1 MB download, no startup or memory cost seen
-  (`PACKAGING.md` §9.2). Confirm, or take it back (one line in `Cargo.toml`; a caught panic then ends the app).
-- **a24. Shipping the native client** (9.11; `PACKAGING.md` §11). The release workflow's dry run is green (run
-  46016294456: Linux tarball, AppImage and `.deb` built and checked; the Windows installer built, installed, run
-  and uninstalled on the runner; nothing published). His: the tag pattern (`native-v<VER>`); the update signing
-  key (`UPDATE_PUBLIC_KEY` variable + `UPDATE_SIGNING_KEY` secret, or signing by hand); the AppImage tools pinned
-  as repository variables (Settings → Secrets and variables → Actions → Variables) `APPIMAGETOOL_SHA256` =
-  `e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03` and `APPIMAGE_RUNTIME_SHA256` =
-  `617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46` (§11 item 3); the project's licence (no
-  `LICENSE` file; the LGPL needs one that allows relinking); the AUR name `decibell-native-bin`; Windows names and
-  code signing while both clients ship; the re-check interval; Sentry debug-file uploads; how Electron users move
-  over; macOS (Electron has it, this client doesn't); the Windows install size (99.6 MB against a quarter of
-  Electron's, which nobody has measured: `PACKAGING.md` §9.5, §11 item 13).
-- **a25. The recorded differences from Electron that are choices** (`docs/electron-quirks.md` #12, #13, #26–#36,
-  #40–#49): among them the user menu's native-only entries with Block (#34), the mic test metering through your
-  own processing (#27), Network applying a typed value on Esc (#26), the greyed Go Live presets (#48). Keep each,
-  or ask for Electron's behaviour.
-- **a26. Spellcheck and zoom** (Electron has them through Chromium; not built here). Build them, or not.
+**To build, on his word.** `PARITY.md` marks each row these hold as `partial` with what is missing. Every item
+that changes what is heard needs its sample-exact test and his listening test before it counts (CLAUDE.md).
+
+- **a1. Toasts move into the middle view; "New sign-in" becomes a banner** (A-2 / D-21; 9.15). His words: "Toasts
+  should be in the canvas area of middle views (like text messages areas, etc. the way it is in Discord). For the
+  "New sign-in" notifications, let's use the other type that we already use for the privacy notification about
+  Decibell sending telemetry for bugfixing." So: a toast is centred over the middle view (the chat, voice or
+  home area between the side columns), near its top, not over the whole window; the "New sign-in to your
+  account" notice is a `Banner::notice` like the crash-report banner (`decibell-shell/src/main_view.rs`), which
+  stays until dismissed. While Settings or a dialog is open a toast keeps its place and is drawn **above** the
+  dialog (his answer to the follow-up). Then measure `docs/toast-coverage.md` again and tell him what a toast
+  still covers.
+- **a2. The voice grid reserves tiles** (C-1; 7.3): always one tile for people, carrying the "+N more" count, and
+  one "+N streams" tile for the streams that don't fit, so nothing in the channel is missing from the grid.
+- **a3. Studio Mode's dimmed switches are inert** (C-25's second half, D-18; 7.12, 9.5): Echo Cancellation, Noise
+  Suppression and Automatic Gain Control take no clicks while Studio Mode is on, like the auto-sensitivity switch.
+- **a4. No "You're muted" bubble in fullscreen without Speak** (C-35 / D-6; 7.14, 8.4): the fullscreen stream bar
+  follows the user panel's rule.
+- **a5. Clipping: the counting stays, the text is corrected** (C-37; 7.15). Raw full-scale samples keep counting
+  (the converter clipped). The badge's tooltip and FEATURES 7.15 say so, and advise lowering the microphone's
+  level in the system or moving back when Input Volume isn't the cause.
+- **a6. A setting for stereo senders on the stage** (C-33; 7.13). His words: "This should be a toggled setting for
+  the user. "Ignore spatial position for studio mode". When it's on (this should be the default), the user should
+  hear studio mode senders just like they would if they had spatial audio off, and the users with studio mode on
+  should disappear from the spatial audio UI. When it's off, studio mode peers should fold to mono and then get
+  placed."
+- **a7. Automatic input sensitivity: the texts, not the gate** (C-42, C-13; 7.5). The gate is not retuned. FEATURES
+  7.5 is corrected: with Standard noise suppression a slammed door or loud typing close to the microphone can get
+  through, Enhanced keeps them out (the ignored test
+  `a_door_and_loud_typing_never_open_it_with_standard_noise_suppression` stays as the record). With suppression Off the behaviour is kept and the automatic switch's
+  description says that it then only follows loudness and steady noise can hold the microphone open.
+- **a9. DTX off in normal voice** (found with C-45; 7.4). He asked what DTX is and whether Discord uses it (its
+  client's use of Opus DTX isn't public; like this client it stops sending when you aren't speaking), then chose
+  to turn it off: whatever passes the gate is coded as it is. `media/codec.rs` `OpusEncoder::new`
+  (`set_dtx(true)`). To look at with it: the keepalive frames sent while the gate is closed are coded silence and
+  the code's comment relies on DTX to keep them small (`pipeline.rs`, `encode_silence`); the tests that describe
+  DTX (`click_tests.rs`, `layout_rate_tests.rs`, `voice_sim_tests.rs`). Then b1.
+- **a10. Linux audio streams prefer 48 kHz** (7.6): open at 48,000 Hz where the device offers it; a device that
+  offers only 44.1 kHz stays as today. The sample-exact tests rerun at 48 kHz, then b1 again.
+- **a11. Stream parity inside the chosen bitrate, and NACKs served** (D-14; 8.9). The number chosen in Go Live is
+  the total sent: the picture gets what is left after parity (about 83 %). Senders keep recent packets and
+  resend the ones a viewer NACKs. Then d2, also under loss.
+- **a12. 4K at 120 fps stays offered, with a note** (D-13; 8.2): picking it in Go Live shows a short hint that
+  this machine may not keep up at that size and rate.
+- **a14. A higher picture cap in the viewer only** (B-16; 6.6). He asked whether the memory is freed quickly once
+  a picture is no longer viewed: by the code it is (`viewer/mod.rs`: the full-size decode lives only during the
+  decode and while zoomed past the fit size, and is dropped at a zoom back, a step or the close; not measured).
+  Chosen: a picture opened by a click decodes up to about 216 MP (a 108 and a 200 MP phone photo), one at a
+  time; everything decoded without a click (link previews, the list) keeps the 64 MP cap.
+- **a15. The last few large animations stay encoded** (B-18; 6.6): GIFs and WebPs over 4 MiB that were just shown
+  are kept within a fixed budget (he was shown "for example 32 MiB in total, oldest dropped first"), so a scroll
+  back plays at once.
+- **a19. A `MEMBERSHIP_REMOVED` push from central** (4.8). The twin of `MEMBERSHIP_ADDED`, to the account's other
+  devices. **The rule "no wire or server changes" is lifted for this change only** (asked twice, his answer:
+  "Yes, for this change only"): `proto/messages.proto`, central, the core, the client, with central's e2e suite
+  and both sanitizer runs and the client's tests on the local stack. He rebuilds central on the Hetzner box; a
+  server from before the change simply never sends it.
+- **a22. Themes** (`docs/audit2-themes.md`; 9.3): **T-6** fix (a track colour that shows on Matinee's surfaces;
+  the dark themes unchanged). **T-9** in voice the user panel grows by a line: the name and status above, the four
+  buttons below; unchanged outside voice. **T-10** message text breaks between words; only a word too long for a
+  line breaks inside. **T-11** the sign-in page shows the running client's real version. **T-12** Nocturne's info
+  toast gets a cooler colour, clearly apart from the warning's orange: show him a capture before it lands.
+  **T-14** his words: "Remove those badges." (the DARK / LIGHT badges on the theme cards).
+- **a24 (9). The update check repeats every 6 hours** while the client runs (9.11; `RECHECK_EVERY`): one request
+  each time, nothing in between.
+
+**Kept as it is: closed, don't reopen.**
+
+- **a8** echo cancellation at 150 ms (C-46; 7.4): accepted for now; b3 step 2 on a Bluetooth speaker is where he
+  will hear it, and it is investigated only if he hears his partner's echo there.
+- **a13** the malloc pin (D-26; 8.2): kept, on the numbers there are.
+- **a16** a Log Out that couldn't reach central (A-4; 1.8): kept; nothing that could sign in stays on disk.
+- **a17** a kicked member may rejoin a public community (4.11): a kick isn't a ban.
+- **a18** the community accepts a role change on the owner (L-3; 5.6).
+- **a20** no GPUI patch for the drop target's swell (quirk #72; 7.2).
+- **a21** the active tile's glow breathes while the window is focused and rests when it isn't (4.4).
+- **a22: T-7** the stream spinner keeps the theme's accent; **T-13** the two Pure Black themes are as intended.
+- **a23** the unwinding release profile (9.14).
+- **a25** every recorded difference from Electron that is a choice (`docs/electron-quirks.md` #12, #13, #26–#36,
+  #40–#49) stands as the native client has it.
+- **a26** **spellcheck and whole-interface zoom: never** (both answers "Never"): not to be built or proposed.
+- **a24**: (1) the tag pattern `native-v<VER>`; (5) **until his own site exists, release candidates only**
+  (GitHub pre-releases `native-<VER>-rc<N>`, never latest): no `native-v*` release; (6) no AUR package for the
+  native client yet; (7) on Windows the client stays "Decibell Native" beside Electron until he has run the
+  Windows checks; (8) no code-signing certificate now; (11) the at-rest key is created at the first start;
+  (13) macOS: not now. (3) **The AppImage pins are set** (by Claude on his word, 2026-12-05, `gh variable set`
+  on `sunkhan/decibell`, after the dry run of 2026-12-04, run 47424600244, printed the same values):
+  `APPIMAGETOOL_SHA256` = `e8c1169c4af66c3184d7ee110713d4be04befe671fa358e2c1591ee840553b03`,
+  `APPIMAGE_RUNTIME_SHA256` = `617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46`. From now on a
+  run refuses a download with another hash: when upstream rebuilds `continuous`, `PACKAGING.md` §11 item 3 says
+  what to do.
+
+**Still open: his.**
+
+- **a22: T-8** white text on Pure Black's and Nocturne's green / red Accept and Reject (2.0:1 and 1.9:1): "Keep
+  this open, I will decide later". The options he saw: dark text on those buttons in the dark themes; darker
+  buttons with white text; keep.
+- **a24 (2), (12). Where updates and downloads live.** His words: "I want to do the update system and publishing
+  of the client on a website and server I own later." The GitHub feed is the interim one; the update signing key
+  and how Electron's users move over are decided with that site ("Decide with the site").
+- **a24 (4). The project's licence**: "Decide later". No native release is published before it is settled (the
+  repository has no `LICENSE`; `PACKAGING.md` §4, §11 item 5).
+- **a24 (10). Sentry**: "Let's decide this later. I might remove Sentry." No debug-file upload step; don't build
+  more on Sentry meanwhile.
+- **The Windows install size** against a quarter of Electron's (99.6 MB; `PACKAGING.md` §9.5, §11 item 13): his
+  measurement on Windows, with e1.
+- Decisions that wait for a listening test: b3 step 3 (the whole-system echo reference for headphone users, C-9)
+  and b4 (whether the suppressor switch's doubling matters, C-10).
 
 ### (b) Listening tests
 
