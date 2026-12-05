@@ -1,0 +1,290 @@
+[1m[92m    Updating[0m crates.io index
+[1m[92m Downloading[0m crates ...
+[1m[92m  Downloaded[0m asn1-rs-derive v0.6.0
+[1m[92m  Downloaded[0m asn1-rs-impl v0.2.0
+[1m[92m  Downloaded[0m asn1-rs v0.7.2
+[1m[92m  Downloaded[0m bit-vec v0.9.1
+[1m[92m  Downloaded[0m data-encoding v2.11.1
+[1m[92m  Downloaded[0m der-parser v10.0.0
+[1m[92m  Downloaded[0m deranged v0.5.9
+[1m[92m  Downloaded[0m displaydoc v0.2.7
+[1m[92m  Downloaded[0m dfn3_rs v0.1.2
+[1m[92m  Downloaded[0m lazy_static v1.5.1
+[1m[92m  Downloaded[0m num-conv v0.2.2
+[1m[92m  Downloaded[0m oid-registry v0.8.1
+[1m[92m  Downloaded[0m powerfmt v0.2.1
+[1m[92m  Downloaded[0m rcgen v0.14.10
+[1m[92m  Downloaded[0m rusticata-macros v4.1.0
+[1m[92m  Downloaded[0m syn v3.0.10
+[1m[92m  Downloaded[0m synstructure v0.13.2
+[1m[92m  Downloaded[0m time v0.3.55
+[1m[92m  Downloaded[0m time-core v0.1.9
+[1m[92m  Downloaded[0m time-macros v0.2.32
+[1m[92m  Downloaded[0m x509-parser v0.18.1
+[1m[92m  Downloaded[0m yasna v0.6.0
+[1m[92m    Checking[0m rustfft v6.4.1
+[1m[92m    Checking[0m time-core v0.1.9
+[1m[92m    Checking[0m powerfmt v0.2.1
+[1m[92m    Checking[0m deranged v0.5.9
+[1m[92m   Compiling[0m cpal v0.15.3 (D:\a\decibell\decibell\crates\vendor\cpal)
+[1m[92m    Checking[0m num-conv v0.2.2
+[1m[92m   Compiling[0m decibell-core v0.0.1 (D:\a\decibell\decibell\crates\decibell-core)
+[1m[92m    Checking[0m time v0.3.55
+[1m[92m    Checking[0m windows v0.61.3
+[1m[92m    Checking[0m realfft v3.5.0
+[1m[92m    Checking[0m easyfft v0.4.2
+[1m[92m    Checking[0m nnnoiseless v0.5.2
+[1m[92m    Checking[0m rubato v0.16.2
+[1m[92m    Checking[0m dfn3_rs v0.1.2
+[1m[93mwarning[0m[1m[97m: use of deprecated associated function `core::num::<impl u32>::max_value`: replaced by the `MAX` associated constant on this type[0m
+   [1m[96m--> [0mD:\a\decibell\decibell\crates\vendor\cpal\src\host\wasapi\device.rs:265:23
+    [1m[96m|[0m
+[1m[96m265[0m [1m[96m|[0m             max: u32::max_value(),
+    [1m[96m|[0m                       [1m[93m^^^^^^^^^[0m
+    [1m[96m|[0m
+    [1m[96m= [0m[1m[97mnote[0m: `#[warn(deprecated)]` on by default
+
+[1m[92m    Checking[0m aec3 v0.1.8
+[1m[92m    Checking[0m yasna v0.6.0
+[1m[93mwarning[0m[1m[97m: hiding a lifetime that's elided elsewhere is confusing[0m
+   [1m[96m--> [0mD:\a\decibell\decibell\crates\vendor\cpal\src\host\wasapi\device.rs:344:9
+    [1m[96m|[0m
+[1m[96m344[0m [1m[96m|[0m         &self,
+    [1m[96m|[0m         [1m[93m^^^^^[0m [1m[93mthe lifetime is elided here[0m
+[1m[96m345[0m [1m[96m|[0m     ) -> Result<MutexGuard<Option<IAudioClientWrapper>>, windows::core::Error> {
+    [1m[96m|[0m                 [1m[93m^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m [1m[93mthe same lifetime is hidden here[0m
+    [1m[96m|[0m
+    [1m[96m= [0m[1m[97mhelp[0m: the same lifetime is referred to in inconsistent ways, making the signature confusing
+    [1m[96m= [0m[1m[97mnote[0m: `#[warn(mismatched_lifetime_syntaxes)]` on by default
+[1m[96mhelp[0m: use `'_` for type paths
+    [1m[96m|[0m
+[1m[96m345[0m [1m[96m| [0m    ) -> Result<MutexGuard<[92m'_, [0mOption<IAudioClientWrapper>>, windows::core::Error> {
+    [1m[96m|[0m                            [92m+++[0m
+
+[1m[93mwarning[0m: `cpal` (lib) generated 2 warnings (run `cargo fix --lib -p cpal` to apply 1 suggestion)
+[1m[92m    Checking[0m rcgen v0.14.10
+[1m[93mwarning[0m[1m[97m: unused imports: `Duration` and `Instant`[0m
+    [1m[96m--> [0msrc\media\mod.rs:1762:21
+     [1m[96m|[0m
+[1m[96m1762[0m [1m[96m|[0m     use std::time::{Duration, Instant};
+     [1m[96m|[0m                     [1m[93m^^^^^^^^[0m  [1m[93m^^^^^^^[0m
+     [1m[96m|[0m
+     [1m[96m= [0m[1m[97mnote[0m: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+[1m[93mwarning[0m[1m[97m: value assigned to `input_stream_opt` is never read[0m
+   [1m[96m--> [0msrc\media\pipeline.rs:876:21
+    [1m[96m|[0m
+[1m[96m876[0m [1m[96m|[0m                     input_stream_opt = None; // drop old stream
+    [1m[96m|[0m                     [1m[93m^^^^^^^^^^^^^^^^[0m
+    [1m[96m|[0m
+    [1m[96m= [0m[1m[97mhelp[0m: maybe it is overwritten before being read?
+    [1m[96m= [0m[1m[97mnote[0m: `#[warn(unused_assignments)]` (part of `#[warn(unused)]`) on by default
+
+[1m[93mwarning[0m[1m[97m: enum `StateAction` is never used[0m
+   [1m[96m--> [0msrc\media\aec_loopback.rs:229:17
+    [1m[96m|[0m
+[1m[96m229[0m [1m[96m|[0m pub(crate) enum StateAction {
+    [1m[96m|[0m                 [1m[93m^^^^^^^^^^^[0m
+    [1m[96m|[0m
+    [1m[96m= [0m[1m[97mnote[0m: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+[1m[93mwarning[0m[1m[97m: function `loopback_state_action` is never used[0m
+   [1m[96m--> [0msrc\media\aec_loopback.rs:244:15
+    [1m[96m|[0m
+[1m[96m244[0m [1m[96m|[0m pub(crate) fn loopback_state_action(new: LoopbackStreamState, streamed: bool) -> StateAction {
+    [1m[96m|[0m               [1m[93m^^^^^^^^^^^^^^^^^^^^^[0m
+
+[1m[93mwarning[0m[1m[97m: enum `LoopbackStreamState` is never used[0m
+   [1m[96m--> [0msrc\media\aec_loopback.rs:255:17
+    [1m[96m|[0m
+[1m[96m255[0m [1m[96m|[0m pub(crate) enum LoopbackStreamState {
+    [1m[96m|[0m                 [1m[93m^^^^^^^^^^^^^^^^^^^[0m
+
+[1m[93mwarning[0m[1m[97m: function `captured` is never used[0m
+  [1m[96m--> [0msrc\media\stream_counters.rs:85:15
+   [1m[96m|[0m
+[1m[96m85[0m [1m[96m|[0m pub(crate) fn captured(width: u32, height: u32) {
+   [1m[96m|[0m               [1m[93m^^^^^^^^[0m
+
+[1m[93mwarning[0m[1m[97m: function `capture_skipped` is never used[0m
+  [1m[96m--> [0msrc\media\stream_counters.rs:90:15
+   [1m[96m|[0m
+[1m[96m90[0m [1m[96m|[0m pub(crate) fn capture_skipped() {
+   [1m[96m|[0m               [1m[93m^^^^^^^^^^^^^^^[0m
+
+[1m[93mwarning[0m[1m[97m: function `encoded` is never used[0m
+  [1m[96m--> [0msrc\media\stream_counters.rs:94:15
+   [1m[96m|[0m
+[1m[96m94[0m [1m[96m|[0m pub(crate) fn encoded(repeat: bool, took: std::time::Duration, ok: bool) {
+   [1m[96m|[0m               [1m[93m^^^^^^^[0m
+
+[1m[93mwarning[0m[1m[97m: field `hw_device_ref` is never read[0m
+   [1m[96m--> [0msrc\media\encoder.rs:106:5
+    [1m[96m|[0m
+[1m[96m 84[0m [1m[96m|[0m pub struct Encoder {
+    [1m[96m|[0m            [1m[96m-------[0m [1m[96mfield in this struct[0m
+[1m[96m...[0m
+[1m[96m106[0m [1m[96m|[0m     hw_device_ref: BufferRef,
+    [1m[96m|[0m     [1m[93m^^^^^^^^^^^^^[0m
+
+[1m[93mwarning[0m[1m[97m: field `2` is never read[0m
+    [1m[96m--> [0msrc\media\pipeline.rs:3137:48
+     [1m[96m|[0m
+[1m[96m3137[0m [1m[96m|[0m struct StopOnDrop(Arc<AtomicBool>, Arc<Waker>, Arc<MediaSocket>);
+     [1m[96m|[0m        [1m[96m----------[0m [1m[96mfield in this struct[0m         [1m[93m^^^^^^^^^^^^^^^^[0m
+     [1m[96m|[0m
+     [1m[96m= [0m[1m[97mhelp[0m: consider removing this field
+
+[1m[93mwarning[0m: `decibell-core` (lib) generated 9 warnings
+[1m[93mwarning[0m[1m[97m: variable does not need to be mutable[0m
+   [1m[96m--> [0msrc\media\jitter.rs:766:13
+    [1m[96m|[0m
+[1m[96m766[0m [1m[96m|[0m         let mut enc = OpusEncoder::new(64_000).unwrap();
+    [1m[96m|[0m             [1m[96m----[0m[1m[93m^^^[0m
+    [1m[96m|[0m             [1m[96m|[0m
+    [1m[96m|[0m             [1m[96mhelp: remove this `mut`[0m
+    [1m[96m|[0m
+    [1m[96m= [0m[1m[97mnote[0m: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+[1m[93mwarning[0m[1m[97m: variable does not need to be mutable[0m
+    [1m[96m--> [0msrc\media\pipeline.rs:3533:17
+     [1m[96m|[0m
+[1m[96m3533[0m [1m[96m|[0m             let mut enc = super::super::codec::OpusEncoder::new(64_000).unwrap();
+     [1m[96m|[0m                 [1m[96m----[0m[1m[93m^^^[0m
+     [1m[96m|[0m                 [1m[96m|[0m
+     [1m[96m|[0m                 [1m[96mhelp: remove this `mut`[0m
+
+[1m[93mwarning[0m[1m[97m: variable does not need to be mutable[0m
+   [1m[96m--> [0msrc\media\voice_sim_tests.rs:408:13
+    [1m[96m|[0m
+[1m[96m408[0m [1m[96m|[0m         let mut enc = OpusEncoder::new(64000).unwrap();
+    [1m[96m|[0m             [1m[96m----[0m[1m[93m^^^[0m
+    [1m[96m|[0m             [1m[96m|[0m
+    [1m[96m|[0m             [1m[96mhelp: remove this `mut`[0m
+
+[1m[93mwarning[0m[1m[97m: fields `props` and `transitions` are never read[0m
+    [1m[96m--> [0msrc\media\aec_loopback.rs:1153:13
+     [1m[96m|[0m
+[1m[96m1152[0m [1m[96m|[0m     pub(crate) struct Hooks {
+     [1m[96m|[0m                       [1m[96m-----[0m [1m[96mfields in this struct[0m
+[1m[96m1153[0m [1m[96m|[0m         pub props: Vec<(&'static str, &'static str)>,
+     [1m[96m|[0m             [1m[93m^^^^^[0m
+[1m[96m1154[0m [1m[96m|[0m         pub transitions: std::sync::Mutex<Vec<String>>,
+     [1m[96m|[0m             [1m[93m^^^^^^^^^^^[0m
+     [1m[96m|[0m
+     [1m[96m= [0m[1m[97mnote[0m: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+[1m[93mwarning[0m[1m[97m: associated items `start_pinned_for_test` and `report_default_for_test` are never used[0m
+    [1m[96m--> [0msrc\media\aec_loopback.rs:1162:23
+     [1m[96m|[0m
+[1m[96m1157[0m [1m[96m|[0m     impl AecLoopback {
+     [1m[96m|[0m     [1m[96m----------------[0m [1m[96massociated items in this implementation[0m
+[1m[96m...[0m
+[1m[96m1162[0m [1m[96m|[0m         pub(crate) fn start_pinned_for_test(sink: &str, watch_default: bool) -> (AecLoopback, Arc<Hooks>) {
+     [1m[96m|[0m                       [1m[93m^^^^^^^^^^^^^^^^^^^^^[0m
+[1m[96m...[0m
+[1m[96m1169[0m [1m[96m|[0m         pub(crate) fn report_default_for_test(&self, sink: Option<&str>) {
+     [1m[96m|[0m                       [1m[93m^^^^^^^^^^^^^^^^^^^^^^^[0m
+
+[1m[93mwarning[0m[1m[97m: function `test_starter` is never used[0m
+    [1m[96m--> [0msrc\media\aec_loopback.rs:1177:19
+     [1m[96m|[0m
+[1m[96m1177[0m [1m[96m|[0m     pub(crate) fn test_starter(target: Option<&str>, _watch_default: bool) -> Option<AecLoopback> {
+     [1m[96m|[0m                   [1m[93m^^^^^^^^^^^^[0m
+
+[1m[93mwarning[0m[1m[97m: function `wait` is never used[0m
+    [1m[96m--> [0msrc\media\aec_loopback.rs:1183:8
+     [1m[96m|[0m
+[1m[96m1183[0m [1m[96m|[0m     fn wait(what: &str, limit: std::time::Duration, mut done: impl FnMut() -> bool) {
+     [1m[96m|[0m        [1m[93m^^^^[0m
+
+[1m[93mwarning[0m[1m[97m: methods `using_system`, `primary_for_test`, and `targets` are never used[0m
+   [1m[96m--> [0msrc\media\aec_reference.rs:310:12
+    [1m[96m|[0m
+[1m[96m271[0m [1m[96m|[0m impl EchoReference {
+    [1m[96m|[0m [1m[96m------------------[0m [1m[96mmethods in this implementation[0m
+[1m[96m...[0m
+[1m[96m310[0m [1m[96m|[0m     pub fn using_system(&self) -> bool {
+    [1m[96m|[0m            [1m[93m^^^^^^^^^^^^[0m
+[1m[96m...[0m
+[1m[96m315[0m [1m[96m|[0m     pub fn primary_for_test(&self) -> Option<&AecLoopback> {
+    [1m[96m|[0m            [1m[93m^^^^^^^^^^^^^^^^[0m
+[1m[96m...[0m
+[1m[96m320[0m [1m[96m|[0m     pub fn targets(&self) -> (Option<&str>, Option<&str>, bool, bool) {
+    [1m[96m|[0m            [1m[93m^^^^^^^[0m
+
+[1m[93mwarning[0m[1m[97m: field `stream_cons` is never read[0m
+    [1m[96m--> [0msrc\media\audio_device.rs:1353:13
+     [1m[96m|[0m
+[1m[96m1347[0m [1m[96m|[0m     pub(crate) struct Rig {
+     [1m[96m|[0m                       [1m[96m---[0m [1m[96mfield in this struct[0m
+[1m[96m...[0m
+[1m[96m1353[0m [1m[96m|[0m         pub stream_cons: Arc<std::sync::Mutex<HeapCons<i16>>>,
+     [1m[96m|[0m             [1m[93m^^^^^^^^^^^[0m
+
+[1m[93mwarning[0m[1m[97m: fields `matrix`, `primaries`, `transfer`, and `range` are never read[0m
+   [1m[96m--> [0msrc\media\encoder_checks.rs:457:9
+    [1m[96m|[0m
+[1m[96m450[0m [1m[96m|[0m pub struct Picture<'a> {
+    [1m[96m|[0m            [1m[96m-------[0m [1m[96mfields in this struct[0m
+[1m[96m...[0m
+[1m[96m457[0m [1m[96m|[0m     pub matrix: i32,
+    [1m[96m|[0m         [1m[93m^^^^^^[0m
+[1m[96m458[0m [1m[96m|[0m     pub primaries: i32,
+    [1m[96m|[0m         [1m[93m^^^^^^^^^[0m
+[1m[96m459[0m [1m[96m|[0m     pub transfer: i32,
+    [1m[96m|[0m         [1m[93m^^^^^^^^[0m
+[1m[96m460[0m [1m[96m|[0m     pub range: i32,
+    [1m[96m|[0m         [1m[93m^^^^^[0m
+
+[1m[93mwarning[0m[1m[97m: enum `Matrix` is never used[0m
+   [1m[96m--> [0msrc\media\encoder_checks.rs:560:10
+    [1m[96m|[0m
+[1m[96m560[0m [1m[96m|[0m pub enum Matrix {
+    [1m[96m|[0m          [1m[93m^^^^^^[0m
+
+[1m[93mwarning[0m[1m[97m: associated items `of`, `k`, `to_yuv`, and `to_rgb` are never used[0m
+   [1m[96m--> [0msrc\media\encoder_checks.rs:566:12
+    [1m[96m|[0m
+[1m[96m565[0m [1m[96m|[0m impl Matrix {
+    [1m[96m|[0m [1m[96m-----------[0m [1m[96massociated items in this implementation[0m
+[1m[96m566[0m [1m[96m|[0m     pub fn of(code: i32, height: usize) -> Matrix {
+    [1m[96m|[0m            [1m[93m^^[0m
+[1m[96m...[0m
+[1m[96m576[0m [1m[96m|[0m     fn k(self) -> (f64, f64) {
+    [1m[96m|[0m        [1m[93m^[0m
+[1m[96m...[0m
+[1m[96m584[0m [1m[96m|[0m     pub fn to_yuv(self, rgb: [f64; 3], full: bool) -> [f64; 3] {
+    [1m[96m|[0m            [1m[93m^^^^^^[0m
+[1m[96m...[0m
+[1m[96m596[0m [1m[96m|[0m     pub fn to_rgb(self, yuv: [f64; 3], full: bool) -> [f64; 3] {
+    [1m[96m|[0m            [1m[93m^^^^^^[0m
+
+[1m[93mwarning[0m[1m[97m: function `reference_yuv` is never used[0m
+   [1m[96m--> [0msrc\media\encoder_checks.rs:614:8
+    [1m[96m|[0m
+[1m[96m614[0m [1m[96m|[0m pub fn reference_yuv(bgra: &[u8], stride: usize, w: usize, h: usize, matrix: Matrix, full: bool) -> [Vec<u8>; 3] {
+    [1m[96m|[0m        [1m[93m^^^^^^^^^^^^^[0m
+
+[1m[93mwarning[0m[1m[97m: function `picture_rgb` is never used[0m
+   [1m[96m--> [0msrc\media\encoder_checks.rs:644:8
+    [1m[96m|[0m
+[1m[96m644[0m [1m[96m|[0m pub fn picture_rgb(p: &Picture) -> Vec<u8> {
+    [1m[96m|[0m        [1m[93m^^^^^^^^^^^[0m
+
+[1m[93mwarning[0m[1m[97m: this creates a dangling pointer because temporary `Vec<u8>` is dropped at end of statement[0m
+   [1m[96m--> [0msrc\media\frame_crypto.rs:953:41
+    [1m[96m|[0m
+[1m[96m953[0m [1m[96m|[0m                 assert_eq!(b.into_vec().as_ptr(), base);
+    [1m[96m|[0m                            [1m[96m------------[0m [1m[93m^^^^^^[0m [1m[93mpointer created here[0m
+    [1m[96m|[0m                            [1m[96m|[0m
+    [1m[96m|[0m                            [1m[96mthis `Vec<u8>` is dropped at end of statement[0m
+    [1m[96m|[0m
+    [1m[96m= [0m[1m[97mhelp[0m: bind the `Vec<u8>` to a variable such that it outlives the pointer returned by `as_ptr`
+    [1m[96m= [0m[1m[97mnote[0m: a dangling pointer is safe, but dereferencing one is undefined behavior
+    [1m[96m= [0m[1m[97mnote[0m: returning a pointer to a local variable will always result in a dangling pointer
+    [1m[96m= [0m[1m[97mnote[0m: for more information, see <https://doc.rust-lang.org/reference/destructors.html>
+    [1m[96m= [0m[1m[97mnote[0m: `#[warn(dangling_pointers_from_temporaries)]` on by default
+
+[1m[93mwarning[0m: `decibell-core` (lib test) generated 22 warnings (6 duplicates) (run `cargo fix --lib -p decibell-core --tests` to apply 4 suggestions)
+[1m[92m    Finished[0m `dev` profile [unoptimized + debuginfo] target(s) in 54.81s
