@@ -33,15 +33,27 @@ const MAX_FRAME_AGE: Duration = Duration::from_secs(2);
 
 /// How long a completed-but-out-of-order frame may wait for its
 /// predecessor before the gap is declared lost:
-/// - `DELIVERY_HOLD` (25 ms) when no predecessor in reassembly has a live
-///   NACK (e.g. a whole frame was lost, or its NACK retries ran out; covers
+/// - `DELIVERY_HOLD` (25 ms) when resends can't close the gap: a frame of it
+///   was lost whole (nothing to NACK) or its NACK retries ran out (covers
 ///   slight UDP reordering and in-group XOR parity).
-/// - `NACK_HOLD` (150 ms) while a predecessor between the delivery cursor
-///   and the held frame is in reassembly with a NACK outstanding (a11).
+/// - `NACK_HOLD` (150 ms) while every frame between the delivery cursor and
+///   the held frame is in reassembly with a NACK outstanding (a11).
 const DELIVERY_HOLD: Duration = Duration::from_millis(25);
 const NACK_HOLD: Duration = Duration::from_millis(150);
 /// Spacing between NACK retries for the same missing fragment (a11).
 const NACK_RETRY: Duration = Duration::from_millis(70);
+/// How long a frame must have been quiet before the fragments above the
+/// newest one received count as lost when no later frame has arrived to
+/// prove they were sent. Longer than the widest pause the sender's pacing
+/// leaves inside one frame (`video_pipeline::MAX_PACE_GAP`, 50 ms at 5 fps):
+/// at 40 ms a viewer NACKed the second burst of a 5 fps frame before it was
+/// sent.
+const TAIL_QUIET: Duration = Duration::from_millis(65);
+const _: () = assert!(TAIL_QUIET.as_millis() >= super::video_pipeline::MAX_PACE_GAP.as_millis() + 15);
+/// How far ahead a frame id may be and still prove that an earlier frame was
+/// sent in full (`SenderState::later_frame_seen`): about half a second at
+/// 120 fps, far below a restarted stream's distance from its old ids.
+const LATER_FRAME_SPAN: u32 = 64;
 const MAX_PENDING_DELIVERY: usize = 32;
 
 /// A keyframe behind the delivery cursor by less than this is a late
@@ -423,18 +435,21 @@ fn group_end_for(index: u16, total_packets: u16) -> u16 {
 }
 
 /// Whether `assembly` currently has at least one missing fragment eligible
-/// to be NACKed right now (a hole in a group whose parity was already sent,
-/// or a stalled tail).
+/// to be NACKed right now: a hole in a group whose parity was already sent,
+/// or any hole once the whole frame is known to have been sent (`tail_sent`:
+/// a later frame has arrived) or has gone quiet.
 fn assembly_has_nackable_missing(
     assembly: &FrameAssembly,
     now: Instant,
     nack_timeout: Duration,
+    tail_sent: bool,
 ) -> bool {
     let total = assembly.total_packets;
     if total == 0 {
         return false;
     }
-    let stalled = now.saturating_duration_since(assembly.last_packet_at) > nack_timeout;
+    let stalled =
+        tail_sent || now.saturating_duration_since(assembly.last_packet_at) > nack_timeout;
     for i in 0..total {
         if !stalled && assembly.highest_index <= group_end_for(i, total) {
             break;
@@ -655,10 +670,27 @@ impl SenderState {
             .retain(|&(fid, _), _| frames.contains_key(&fid));
     }
 
-    /// Whether any predecessor frame in `[next_delivery, first_held)` is still
-    /// in reassembly with a live NACK (outstanding attempt whose retries have
-    /// not all expired, or a newly-eligible hole about to be NACKed on this
-    /// maintenance pass).
+    /// Whether a fragment of a frame after `fid` has arrived. One sender
+    /// sends its frames whole and in order, so that proves every fragment of
+    /// `fid` (and its parity) was sent: what is still missing is lost or
+    /// reordered, never "not sent yet". Looks only at what is in reassembly
+    /// or held, so it costs nothing per packet.
+    fn later_frame_seen(&self, fid: u32) -> bool {
+        let later = |k: &u32| {
+            let ahead = k.wrapping_sub(fid);
+            ahead != 0 && ahead <= LATER_FRAME_SPAN
+        };
+        self.pending_delivery.keys().any(later) || self.frames_in_progress.keys().any(later)
+    }
+
+    /// Whether the gap before the held frame `first_held` can still be closed
+    /// by resends: **every** frame in `[next_delivery, first_held)` is in
+    /// reassembly with a live NACK (an attempt whose retries have not all
+    /// expired, or a hole that this maintenance pass is about to NACK). A
+    /// frame of the gap with no fragment at all has nothing to NACK, and one
+    /// whose NACKs ran out won't come: either way the chain can't resume
+    /// without a keyframe, so waiting for the others' resends would only
+    /// delay the request for it.
     fn predecessor_has_live_nack(
         &self,
         first_held: u32,
@@ -670,10 +702,15 @@ impl SenderState {
         let Some(next) = self.next_delivery else {
             return false;
         };
-        self.frames_in_progress.iter().any(|(&fid, asm)| {
-            if seq_before(fid, next) || !seq_before(fid, first_held) {
+        let gap = first_held.wrapping_sub(next);
+        if gap == 0 || gap > MAX_PENDING_DELIVERY as u32 {
+            return false;
+        }
+        (0..gap).all(|d| {
+            let fid = next.wrapping_add(d);
+            let Some(asm) = self.frames_in_progress.get(&fid) else {
                 return false;
-            }
+            };
             let mut any_tracked = false;
             for (&(nfid, idx), &(last_at, count)) in &self.nack_tracking {
                 if nfid != fid {
@@ -689,10 +726,8 @@ impl SenderState {
                     return false;
                 }
             }
-            if any_tracked {
-                return true;
-            }
-            assembly_has_nackable_missing(asm, now, nack_timeout)
+            // The held frame is a later frame: all of `fid` was sent.
+            any_tracked || assembly_has_nackable_missing(asm, now, nack_timeout, true)
         })
     }
 
@@ -808,7 +843,7 @@ impl VideoReceiver {
             senders: HashMap::new(),
             pool,
             spare: Vec::with_capacity(MAX_SPARE_SCRATCH),
-            nack_timeout: Duration::from_millis(40),
+            nack_timeout: TAIL_QUIET,
             nack_retry: NACK_RETRY,
             stale_timeout: STALE_FRAME_TIMEOUT,
             max_frame_age: MAX_FRAME_AGE,
@@ -1059,10 +1094,13 @@ impl VideoReceiver {
                 // A missing index `i` whose FEC group ends at `e` is NACKed
                 // immediately once `highest_index > e` (that group's parity
                 // was already sent and could not repair the hole). Indices in
-                // or above `highest_index`'s group wait until the frame has
-                // gone quiet for `nack_timeout`.
-                let stalled =
-                    now.saturating_duration_since(assembly.last_packet_at) > self.nack_timeout;
+                // or above `highest_index`'s group are NACKed once a later
+                // frame has arrived (the sender finished this one: its tail
+                // and parity were sent), else only when the frame has gone
+                // quiet for `nack_timeout` (the stream's last frame before a
+                // pause; a slow stream's bursts can be 50 ms apart).
+                let stalled = sender.later_frame_seen(frame_id)
+                    || now.saturating_duration_since(assembly.last_packet_at) > self.nack_timeout;
                 let total = assembly.total_packets;
                 let mut missing = Vec::new();
                 for i in 0..total {
@@ -1206,6 +1244,10 @@ impl VideoReceiver {
 #[cfg(test)]
 #[path = "video_receiver_loss_tests.rs"]
 mod loss_tests;
+
+#[cfg(test)]
+#[path = "video_receiver_nack_timing_tests.rs"]
+mod nack_timing_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1875,8 +1917,10 @@ mod tests {
         receiver.pli_interval_warm = Duration::from_millis(10);
         seed_keyframe(&mut receiver, "streamer1");
 
-        // Frame 1 loses packet 1; frame 2 completes and is held.
-        assert!(receiver.process_packet(&make_packet(1, 0, 2, false, b"f1a")).is_empty());
+        // Frame 1 is lost whole (nothing to NACK); frame 2 completes and is
+        // held. (Until review F2 this fed half of frame 1: that hole is now
+        // NACKed and waited for, `nack_timing_tests`; the freeze this test is
+        // about starts from a gap no resend can close.)
         assert!(receiver.process_packet(&make_packet(2, 0, 1, false, b"f2")).is_empty());
 
         std::thread::sleep(DELIVERY_HOLD + Duration::from_millis(3));

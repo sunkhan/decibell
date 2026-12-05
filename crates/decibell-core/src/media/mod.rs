@@ -769,9 +769,9 @@ fn run_video_recv_thread(
     #[cfg(feature = "media-impair")]
     let mut impair = impair::Impairment::from_env();
     let mut last_maintenance = Instant::now();
-    // 25ms cadence (was 100ms): with a 50ms NACK timeout, a 100ms poll put
-    // retransmit requests 100–150ms behind the loss; 25ms reacts within
-    // ~75ms. Only while the receiver has something to act on
+    // 25 ms cadence: a hole parity can't fill is NACKed on the first pass
+    // after it became certain (a later fragment group or a later frame
+    // arrived), so within 25 ms. Only while the receiver has something to act on
     // (`VideoReceiver::has_pending`): a frame in reassembly, a held frame,
     // a keyframe request waiting out its throttle.
     const MAINTENANCE_EVERY: Duration = Duration::from_millis(25);

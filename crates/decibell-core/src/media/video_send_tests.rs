@@ -682,3 +682,19 @@ fn a_frame_sealed_before_a_retarget_is_not_kept() {
         assert_eq!(drain_nonblocking(&new_rx).len(), 1, "sealed={sealed}");
     }
 }
+
+/// The widest pause inside one frame, at every frame rate Go Live offers and every frame size:
+/// what the viewer's quiet time for a frame's tail is set above (`video_receiver::TAIL_QUIET`).
+#[test]
+fn no_offered_frame_rate_pauses_longer_than_max_pace_gap() {
+    let mut widest = Duration::ZERO;
+    for fps in [5u32, 15, 30, 60, 120] {
+        for datagrams in 1..=6_000usize {
+            if let Some(plan) = pace_plan(datagrams, 1_000_000 / fps) {
+                assert!(plan.gap <= MAX_PACE_GAP, "{fps} fps, {datagrams} datagrams: {:?}", plan.gap);
+                widest = widest.max(plan.gap);
+            }
+        }
+    }
+    assert_eq!(widest, MAX_PACE_GAP, "the bound is the 5 fps two-burst frame's");
+}

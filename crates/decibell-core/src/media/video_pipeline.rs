@@ -275,6 +275,12 @@ const PACE_BURST: usize = 24;
 /// cap pacing to 40% of the interval so the encoder thread always keeps
 /// ≥60% headroom for capture + GPU encode).
 const SLOW_STREAM_INTERVAL_US: u32 = 50_000;
+/// The widest pause `pace_plan` leaves between two bursts of one frame at the
+/// frame rates Go Live offers (5 fps and up): a slow stream's budget is half
+/// its interval, in at least two bursts. A viewer must not take a frame that
+/// has been quiet for this long for one that stalled (`video_receiver`'s
+/// `TAIL_QUIET`).
+pub(crate) const MAX_PACE_GAP: Duration = Duration::from_millis(50);
 /// Minimum inter-burst sleep target (~0.45 ms, matching Windows
 /// `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` ~0.5 ms wake granularity). When a
 /// giant frame at 60/120 fps has too many packets for `PACE_BURST` at this
