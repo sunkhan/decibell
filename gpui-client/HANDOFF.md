@@ -1840,7 +1840,8 @@ that changes what is heard needs its sample-exact test and his listening test be
   use `Wrapping::BREAK_ALL`, unit test `message_text_breaks_between_words`). **T-11** the sign-in page shows the
   running client's real version (**built** 2026-12-05: `AppVersion` global injected from `decibell_app::VERSION`,
   fixture `"0.1.0"`, unit test `sign_in_corner_shows_the_app_version`, `shell-signout` check). **T-12** Nocturne's info
-  toast gets a cooler colour, clearly apart from the warning's orange: show him a capture before it lands.
+  toast gets a cooler colour, clearly apart from the warning's orange (**built** 2026-12-05 with recommended lilac
+  `#bdbcfd` via `NOCTURNE_INFO` / `Theme::color_info`, unit test `info_is_apart_from_warning`).
   **T-14** his words: "Remove those badges." (the DARK / LIGHT badges on the theme cards) — **built** (2026-12-05: DARK / LIGHT / OLED badges removed from theme cards).
 - **a24 (9). The update check repeats every 6 hours** while the client runs (9.11; `RECHECK_EVERY`): one request
   each time, nothing in between. **Built** (2026-12-05): `RECHECK_EVERY = Some(6 h)`, single stored timer

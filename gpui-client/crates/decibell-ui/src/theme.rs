@@ -108,6 +108,8 @@ pub struct Theme {
     tokens: Tokens,
     /// A slider's or meter's empty track (native only; darker than `color_bg_lighter` in Matinee).
     pub color_track: Hsla,
+    /// An info toast's accent colour (native only; lilac in Nocturne, `color_accent_bright` elsewhere).
+    pub color_info: Hsla,
     /// The type scale at the user's text size and list density.
     pub scaled: Scaled,
     pub radius_sm: Pixels,
@@ -139,6 +141,7 @@ impl Theme {
             style: id.chrome_style(),
             tokens: Tokens::new(palette),
             color_track: hsla(id.track()),
+            color_info: hsla(id.info()),
             scaled: scaled(palette, text_size, row_scale),
             radius_sm: px(palette.radius_sm),
             radius_md: px(palette.radius_md),

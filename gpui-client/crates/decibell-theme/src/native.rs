@@ -442,6 +442,9 @@ pub static PURE_BLACK_OLED: Palette = Palette {
 /// T-6, owner 2026-12-05: Matinee's `bg-lighter` is its pane's colour.
 pub const MATINEE_TRACK: Color = Color(0xd6d2_deff);
 
+/// T-12, owner 2026-12-05: Nocturne's info toast colour (lilac, apart from warning's orange).
+pub const NOCTURNE_INFO: Color = Color(0xbdbc_fdff);
+
 pub static PURE_BLACK_SCOPES: Scopes = Scopes {
     image_viewer: ImageViewerScope {
         viewer_stage: Color(0x0000_00ff),

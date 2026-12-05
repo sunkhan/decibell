@@ -323,7 +323,7 @@ fn toast_card(id: ToastId, toast: Toast, window: &mut Window, cx: &mut App) -> i
     let tone = match toast.severity {
         ToastSeverity::Error => theme.color_error,
         ToastSeverity::Warning => theme.color_warning,
-        ToastSeverity::Info => theme.color_accent_bright,
+        ToastSeverity::Info => theme.color_info,
         ToastSeverity::Success => theme.color_success,
     };
     let cutout = if theme.color_bg_primary.l < 0.5 {

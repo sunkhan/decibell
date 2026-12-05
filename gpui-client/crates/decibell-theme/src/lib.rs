@@ -347,6 +347,14 @@ impl ThemeId {
             _ => self.palette().color_bg_lighter,
         }
     }
+
+    /// An info toast's accent colour (native only; T-12 separates Nocturne's info from warning).
+    pub fn info(self) -> Color {
+        match self {
+            ThemeId::Nocturne => native::NOCTURNE_INFO,
+            _ => self.palette().color_accent_bright,
+        }
+    }
 }
 
 /// An id that is not one of the known themes.
@@ -847,6 +855,41 @@ mod tests {
             } else {
                 assert_eq!(id.track(), p.color_bg_lighter, "{id}");
             }
+        }
+    }
+
+    #[test]
+    fn info_is_apart_from_warning() {
+        let hue = |c: Color| -> f64 {
+            let (r, g, b) = (c.r() as f64 / 255.0, c.g() as f64 / 255.0, c.b() as f64 / 255.0);
+            let max = r.max(g).max(b);
+            let min = r.min(g).min(b);
+            let d = max - min;
+            if d == 0.0 {
+                return 0.0;
+            }
+            let h = if max == r {
+                ((g - b) / d).rem_euclid(6.0)
+            } else if max == g {
+                (b - r) / d + 2.0
+            } else {
+                (r - g) / d + 4.0
+            };
+            h * 60.0
+        };
+        for id in ThemeId::ALL {
+            let p = id.palette();
+            if id != ThemeId::Nocturne {
+                assert_eq!(id.info(), p.color_accent_bright, "{id}");
+            }
+            let diff = (hue(id.info()) - hue(p.color_warning)).abs();
+            let dist = diff.min(360.0 - diff);
+            assert!(
+                dist >= 60.0,
+                "{id}: info ({}) and warning ({}) hues are only {dist:.1}° apart",
+                id.info(),
+                p.color_warning
+            );
         }
     }
 }
