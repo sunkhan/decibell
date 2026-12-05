@@ -180,6 +180,7 @@ fn surfaces(cx: &App) -> impl IntoElement {
                 ("bg-mid", t.color_bg_mid),
                 ("bg-light", t.color_bg_light),
                 ("bg-lighter", t.color_bg_lighter),
+                ("track", t.color_track),
                 ("bg-surface", t.color_bg_surface),
                 ("bg-primary", t.color_bg_primary),
                 ("bg-secondary", t.color_bg_secondary),

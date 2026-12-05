@@ -1054,7 +1054,7 @@ fn audio_card(message: &Arc<Message>, server: Option<ServerId>, a: &Attachment, 
                         .flex_1()
                         .flex()
                         .items_center()
-                        .child(div().absolute().left_0().right_0().h(px(4.)).rounded_full().bg(theme.color_bg_lighter))
+                        .child(div().absolute().left_0().right_0().h(px(4.)).rounded_full().bg(theme.color_track))
                         .child(div().absolute().left_0().h(px(4.)).w(gpui::relative(progress)).rounded_full().bg(theme.color_accent))
                         // `h-3 w-3 … bg-bg-light`, with the glow.
                         .child(crate::playback::thumb(progress, 12., theme.color_bg_light, true, seek_group, cx))
@@ -1096,7 +1096,7 @@ fn audio_card(message: &Arc<Message>, server: Option<ServerId>, a: &Attachment, 
                         .flex_none()
                         .flex()
                         .items_center()
-                        .child(div().absolute().left_0().right_0().h(px(3.)).rounded_full().bg(theme.color_bg_lighter))
+                        .child(div().absolute().left_0().right_0().h(px(3.)).rounded_full().bg(theme.color_track))
                         .child(div().absolute().left_0().h(px(3.)).w(gpui::relative(shown_volume)).rounded_full().bg(theme.color_accent))
                         // `h-2.5 w-2.5 … bg-bg-light`, no glow.
                         .child(crate::playback::thumb(shown_volume, 10., theme.color_bg_light, false, volume_group, cx))

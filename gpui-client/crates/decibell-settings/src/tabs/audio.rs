@@ -826,7 +826,7 @@ impl AudioTab {
             .h(px(6.))
             .w_full()
             .rounded_full()
-            .bg(theme.color_bg_lighter)
+            .bg(theme.color_track)
             .when(!auto, |this| {
                 this.cursor_pointer().on_mouse_down(
                     MouseButton::Left,

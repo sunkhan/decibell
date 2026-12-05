@@ -1824,7 +1824,8 @@ that changes what is heard needs its sample-exact test and his listening test be
   and both sanitizer runs and the client's tests on the local stack. He rebuilds central on the Hetzner box; a
   server from before the change simply never sends it.
 - **a22. Themes** (`docs/audit2-themes.md`; 9.3): **T-6** fix (a track colour that shows on Matinee's surfaces;
-  the dark themes unchanged). **T-9** in voice the user panel grows by a line: the name and status above, the four
+  the dark themes unchanged — **built** 2026-12-05: `MATINEE_TRACK` `#d6d2de`, `Theme::color_track`, sliders,
+  threshold bar, audio attachment bars, unit test `the_track_shows_on_matinee_and_is_unchanged_elsewhere`). **T-9** in voice the user panel grows by a line: the name and status above, the four
   buttons below; unchanged outside voice. **T-10** message text breaks between words; only a word too long for a
   line breaks inside (**built** 2026-12-05: `Wrapping::MESSAGE` uses normal word breaks + `Anywhere`, fingerprints
   use `Wrapping::BREAK_ALL`, unit test `message_text_breaks_between_words`). **T-11** the sign-in page shows the running client's real version. **T-12** Nocturne's info

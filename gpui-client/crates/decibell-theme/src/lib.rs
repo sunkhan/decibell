@@ -340,6 +340,13 @@ impl ThemeId {
             _ => ThemeChromeStyle::LEGACY,
         }
     }
+    /// A slider's or meter's empty track (native only; Electron used `--color-bg-lighter`).
+    pub fn track(self) -> Color {
+        match self {
+            ThemeId::Matinee => native::MATINEE_TRACK,
+            _ => self.palette().color_bg_lighter,
+        }
+    }
 }
 
 /// An id that is not one of the known themes.
@@ -803,5 +810,43 @@ mod tests {
             Color::TRANSPARENT
         );
         assert_eq!(format!("{:?}", c), "#11223344");
+    }
+
+    #[test]
+    fn the_track_shows_on_matinee_and_is_unchanged_elsewhere() {
+        let luminance = |c: Color| {
+            let lin = |u: u8| {
+                let s = u as f64 / 255.0;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        };
+        let contrast = |a: Color, b: Color| {
+            let (la, lb) = (luminance(a), luminance(b));
+            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+        };
+        for id in ThemeId::ALL {
+            let p = id.palette();
+            if id == ThemeId::Matinee {
+                for (name, surface) in [
+                    ("color_bg_dark", p.color_bg_dark),
+                    ("color_bg_mid", p.color_bg_mid),
+                    ("color_bg_light", p.color_bg_light),
+                ] {
+                    let ratio = contrast(id.track(), surface);
+                    assert!(
+                        ratio >= 1.3,
+                        "Matinee track {} against {name} ({surface}): contrast {ratio:.3} < 1.3",
+                        id.track()
+                    );
+                }
+            } else {
+                assert_eq!(id.track(), p.color_bg_lighter, "{id}");
+            }
+        }
     }
 }

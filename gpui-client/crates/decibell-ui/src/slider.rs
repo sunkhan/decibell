@@ -195,7 +195,7 @@ impl RenderOnce for Slider {
             thumb_shadow.extend(ring(cx));
         }
         let (track, accent, thumb_bg) =
-            (theme.color_bg_lighter, theme.color_accent, theme.color_bg_light);
+            (theme.color_track, theme.color_accent, theme.color_bg_light);
         let tick_color = theme.color_text_muted.opacity(0.4);
         let disabled = self.disabled;
         let on_change = self.on_change.clone();

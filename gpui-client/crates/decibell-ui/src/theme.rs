@@ -106,6 +106,8 @@ pub struct Theme {
     /// GPUI-only styling hooks for native themes (`LEGACY` for Electron-derived themes).
     pub style: ThemeChromeStyle,
     tokens: Tokens,
+    /// A slider's or meter's empty track (native only; darker than `color_bg_lighter` in Matinee).
+    pub color_track: Hsla,
     /// The type scale at the user's text size and list density.
     pub scaled: Scaled,
     pub radius_sm: Pixels,
@@ -136,6 +138,7 @@ impl Theme {
             palette,
             style: id.chrome_style(),
             tokens: Tokens::new(palette),
+            color_track: hsla(id.track()),
             scaled: scaled(palette, text_size, row_scale),
             radius_sm: px(palette.radius_sm),
             radius_md: px(palette.radius_md),
