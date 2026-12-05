@@ -204,7 +204,14 @@ impl SendHistory {
         }
     }
 
-    fn begin_frame(&mut self, frame_id: u32, chunks: usize, now: Instant) -> (usize, u64) {
+    /// Reserve the frame's slots. `epoch` is the history's epoch read before
+    /// the frame's route was (`VideoSender::send`): if a `retarget` came in
+    /// between, the frame was sealed and is being sent for the route we left,
+    /// and nothing of it is kept (`None`).
+    fn begin_frame(&mut self, frame_id: u32, chunks: usize, now: Instant, epoch: u64) -> Option<usize> {
+        if self.epoch != epoch {
+            return None;
+        }
         let cap = self.slots.len();
         let first_slot = self.next;
         self.next = (self.next + chunks) % cap;
@@ -215,7 +222,7 @@ impl SendHistory {
             sent_at: now,
         });
         self.next_frame = (self.next_frame + 1) % HISTORY_FRAMES;
-        (first_slot, self.epoch)
+        Some(first_slot)
     }
 
     fn slot_for_write(
@@ -607,6 +614,14 @@ impl VideoSender {
         pace_interval_us: Option<u32>,
     ) -> (u32, u32) {
         let frame_id = self.next_frame_id.fetch_add(1, Ordering::Relaxed);
+        // The history's epoch, read BEFORE the route: `retarget` swaps the
+        // route and bumps the epoch under the history's lock, so a retarget
+        // that lands anywhere between here and `begin_frame` (while the frame
+        // is sealed, say) leaves this frame with a stale epoch and out of the
+        // history. Read after the route, a frame sealed for the channel we
+        // left was stored under the new epoch and a NACK could put it on the
+        // new channel's socket.
+        let history_epoch = self.history.lock().unwrap_or_else(|e| e.into_inner()).epoch;
         // One route snapshot per frame (an atomic load), so a frame is never
         // sealed for one channel and sent on the other's socket.
         let route = self.route.load();
@@ -615,7 +630,7 @@ impl VideoSender {
         // frame is paced). No epoch keys yet (or quarantined) → the frame is
         // dropped, never sent in the clear.
         let Some(r) = &route.ring else {
-            return self.send_wire(&route, frame_id, codec_byte, is_keyframe, data, PACKET_TYPE_VIDEO, pace_interval_us);
+            return self.send_wire(&route, frame_id, codec_byte, is_keyframe, data, PACKET_TYPE_VIDEO, pace_interval_us, history_epoch);
         };
         let mut sealed = std::mem::take(&mut *self.seal_buf.lock().unwrap_or_else(|e| e.into_inner()));
         let sent = if super::frame_crypto::seal_video_frame_into(
@@ -635,6 +650,7 @@ impl VideoSender {
                 &sealed,
                 super::frame_crypto::PACKET_TYPE_VIDEO_SEALED,
                 pace_interval_us,
+                history_epoch,
             )
         } else {
             (0, 1)
@@ -655,10 +671,13 @@ impl VideoSender {
         data: &[u8],
         packet_type: u8,
         pace_interval_us: Option<u32>,
+        history_epoch: u64,
     ) -> (u32, u32) {
         if data.is_empty() {
             return (0, 0);
         }
+        #[cfg(test)]
+        before_history::run();
         let group_cap = FEC_GROUP_SIZE as usize;
         let total_chunks = data.len().div_ceil(UDP_MAX_PAYLOAD);
         let emit_fec = total_chunks >= 2;
@@ -696,10 +715,12 @@ impl VideoSender {
             }
         };
 
-        let (first_slot, history_epoch) = {
+        // None: a retarget came since `send` read the epoch; the frame goes
+        // out on the route it was made for and is not kept.
+        let first_slot = {
             let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
             h.ensure(history_capacity(self.total_kbps.load(Ordering::Relaxed)));
-            h.begin_frame(frame_id, total_chunks, started)
+            h.begin_frame(frame_id, total_chunks, started, history_epoch)
         };
 
         let mut xor_payload = [0u8; UDP_MAX_PAYLOAD];
@@ -726,7 +747,7 @@ impl VideoSender {
 
             let send_res = {
                 let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
-                if h.epoch == history_epoch {
+                if let Some(first_slot) = first_slot.filter(|_| h.epoch == history_epoch) {
                     let (slot, meta) = h.slot_for_write(first_slot, i);
                     let n = write_video_datagram(
                         slot,
@@ -802,6 +823,28 @@ impl VideoSender {
             parity_bytes,
         );
         (ok, err)
+    }
+}
+
+/// Tests only: something to run on the sending thread between a frame's
+/// sealing and its entry into the history (a `retarget` landing there).
+#[cfg(test)]
+pub(crate) mod before_history {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HOOK: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    /// Run `hook` once, at this thread's next frame.
+    pub(crate) fn once(hook: impl FnOnce() + 'static) {
+        HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
+    }
+
+    pub(super) fn run() {
+        if let Some(hook) = HOOK.with(|h| h.borrow_mut().take()) {
+            hook();
+        }
     }
 }
 

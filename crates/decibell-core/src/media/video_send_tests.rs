@@ -632,3 +632,53 @@ fn the_encoder_target_is_made_from_the_chosen_total() {
         assert!(PictureKbps::of_total(total).get() <= total);
     }
 }
+
+/// F3: `retarget` lands after a frame was sealed for the channel being left and before the
+/// frame enters the history. The frame goes out whole on the old socket, nothing of it is
+/// kept, and a NACK naming its id is refused: a datagram sealed under the old group's keys
+/// never goes out on the new socket.
+#[test]
+fn a_frame_sealed_before_a_retarget_is_not_kept() {
+    for sealed in [true, false] {
+        let (old_rx, old_sock) = plain_pair();
+        let (new_rx, new_sock) = plain_pair();
+        let ring = |seed: u8| {
+            sealed.then(|| {
+                Arc::new(ArcSwap::from_pointee(
+                    KeyRing::empty(KEY).rotated(EpochKeys::derive(1, &[seed; 32], &[KEY.to_string()])),
+                ))
+            })
+        };
+        let sender = Arc::new(VideoSender::new(old_sock, KEY.into(), ring(1)));
+        sender.set_total_bitrate(10_000);
+        sender.send_frame(1, true, &frame(1, UDP_MAX_PAYLOAD * 2));
+        assert!(!drain_nonblocking(&old_rx).is_empty());
+
+        // Frame 1 is sealed for the old route; the move comes before `begin_frame`.
+        let (mover, new_ring) = (sender.clone(), ring(2));
+        super::before_history::once(move || mover.retarget(new_sock, new_ring));
+        let (ok, err) = sender.send_frame(1, false, &frame(2, UDP_MAX_PAYLOAD * 3));
+        assert!(ok >= 4 && err == 0, "sealed={sealed}: at least 3 chunks and their parity");
+        let on_old = drain_nonblocking(&old_rx);
+        assert_eq!(on_old.len(), ok as usize, "sealed={sealed}: the frame went where it was sealed for");
+        assert!(drain_nonblocking(&new_rx).is_empty(), "sealed={sealed}");
+
+        // Nothing of frame 1 (or of frame 0) is in the history: both NACKs are refused.
+        assert_eq!(sender.resend(1, 0..3u16), (0, 3), "sealed={sealed}: the pre-move frame was kept");
+        assert_eq!(sender.resend(0, 0..2u16), (0, 2), "sealed={sealed}");
+        assert!(drain_nonblocking(&old_rx).is_empty(), "sealed={sealed}");
+        assert!(drain_nonblocking(&new_rx).is_empty(), "sealed={sealed}");
+        {
+            let h = sender.history.lock().unwrap();
+            assert!(h.frames.iter().all(Option::is_none), "sealed={sealed}: a frame record survived the move");
+            assert!(h.meta.iter().all(|m| m.len == 0), "sealed={sealed}: a datagram survived the move");
+        }
+
+        // The next frame is the new route's: kept, and served on the new socket.
+        sender.send_frame(1, false, &frame(3, UDP_MAX_PAYLOAD * 2));
+        assert!(!drain_nonblocking(&new_rx).is_empty(), "sealed={sealed}");
+        assert_eq!(sender.resend(2, [0u16].into_iter()), (1, 0), "sealed={sealed}");
+        assert!(drain_nonblocking(&old_rx).is_empty(), "sealed={sealed}");
+        assert_eq!(drain_nonblocking(&new_rx).len(), 1, "sealed={sealed}");
+    }
+}
