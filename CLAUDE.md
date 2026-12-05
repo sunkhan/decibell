@@ -217,7 +217,9 @@ push, wait for it to go green, then tag (HANDOFF §5.15).
 - **Native client: the owner's answers of 2026-12-05** (the audit's 26 open decisions, each asked and answered;
   the full list with his words is `gpui-client/HANDOFF.md` §6 (a), and what of it is built is in `PARITY.md`).
   The ones a later session would otherwise undo or propose again:
-  **Toasts** sit in the middle view (the chat / voice / home area, as in Discord), above an open dialog; an
+  **Toasts** sit in the middle view (the chat / voice / home area, as in Discord), above an open dialog (that
+  one then covers the first row of Settings or of a dialog for its 5 seconds is accepted for now: "We can change
+  it later if needed"); an
   account notice such as "New sign-in to your account" is a dismissible banner like the crash-report notice,
   not a toast. **Never build or propose spellcheck or whole-interface zoom.** **Voice**: Opus DTX is off in
   normal voice (whatever passes the gate is coded as it is); Linux audio streams open at 48 kHz where the

@@ -1746,7 +1746,11 @@ that changes what is heard needs its sample-exact test and his listening test be
   account" notice is a `Banner::notice` like the crash-report banner (`decibell-shell/src/main_view.rs`), which
   stays until dismissed. While Settings or a dialog is open a toast keeps its place and is drawn **above** the
   dialog (his answer to the follow-up). Then measure `docs/toast-coverage.md` again and tell him what a toast
-  still covers.
+  still covers. **Told on 2026-12-05 that the move changes a toast's height by about nothing** (the middle
+  view's content starts where toasts already sit, about 159 px down, so with Settings or a dialog open a toast
+  still lies over the first row of its controls), he accepted it: "Okay, just let the toasts cover for 5 seconds
+  for now. We can change it later if needed." Build a1 as decided; no second place for toasts while a dialog is
+  open. The "New sign-in" notice, the only 20-second toast, leaves by becoming a banner.
 - **a2. The voice grid reserves tiles** (C-1; 7.3): always one tile for people, carrying the "+N more" count, and
   one "+N streams" tile for the streams that don't fit, so nothing in the channel is missing from the grid.
 - **a3. Studio Mode's dimmed switches are inert** (C-25's second half, D-18; 7.12, 9.5): Echo Cancellation, Noise

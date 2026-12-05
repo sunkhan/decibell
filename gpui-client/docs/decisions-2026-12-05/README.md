@@ -100,8 +100,9 @@ These change what a decision delivers. Each is an open point in its note with a 
 
 1. **a1: the toasts' height barely changes.** The middle view's content starts where toasts already sit (about
    159 px from the top), so moving them into the middle view shifts them sideways and makes them follow the
-   banners, but they will cover much the same controls of Settings and dialogs as today. If the point is to
-   stop covering those, the place of a toast while a dialog is open needs another answer.
+   banners, but they will cover much the same controls of Settings and dialogs as today. **Answered by the
+   owner the same day: accepted** ("Okay, just let the toasts cover for 5 seconds for now. We can change it
+   later if needed."). Build a1 as its note says; toasts get no other place while a dialog is open.
 2. **a10: a device that offers only 44.1 kHz can't be recognised.** Through the sound library's route every
    device accepts 48 kHz, so "stays as today" for such a device can't be kept literally without asking the
    sound server for the device's rate at every open. Recommended: 48 kHz everywhere; such a device is then

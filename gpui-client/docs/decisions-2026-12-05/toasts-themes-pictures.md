@@ -357,6 +357,10 @@ The "New sign-in" banner:
 
 **Open points.**
 
+- **Settled by the owner (2026-12-05): a toast may cover the first row of Settings or of a dialog for its 5
+  seconds** ("Okay, just let the toasts cover for 5 seconds for now. We can change it later if needed."). So
+  rule 4 above stands as written, and no second place for toasts while a dialog is open is to be built. The new
+  coverage measurement is still owed to him after the change.
 - The offset: 14 px below the middle column's 48 px header (159 px from the visible top with no strip, i.e. where
   toasts sit today). Recommended, because the owner has seen that band and it keeps every header control (channel
   name, members toggle, search box, the DM header's call buttons, the voice header's stats) clear. The alternative,
