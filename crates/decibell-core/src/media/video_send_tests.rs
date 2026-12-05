@@ -439,7 +439,7 @@ fn a_call_resend_is_sealed_afresh_and_opens() {
 }
 
 #[test]
-fn a_packet_is_resent_at_most_twice_and_not_twice_in_20_ms() {
+fn a_packet_is_resent_at_most_twice_and_not_twice_in_the_dedupe_window() {
     let (rx, sock) = plain_pair();
     let sender = VideoSender::new(sock, KEY.into(), None);
     sender.set_total_bitrate(10_000);
@@ -456,13 +456,13 @@ fn a_packet_is_resent_at_most_twice_and_not_twice_in_20_ms() {
     assert_eq!(sender.resend(0, [1u16].into_iter()), (1, 0));
     // Immediate duplicate NACK (0 ms) is refused.
     assert_eq!(sender.resend(0, [1u16].into_iter()), (0, 1));
-    // Still inside 20 ms dedupe window: refused.
-    clock.set(t0 + Duration::from_millis(19));
+    // Still inside the dedupe window: refused.
+    clock.set(t0 + RESEND_DEDUPE - Duration::from_millis(1));
     assert_eq!(sender.resend(0, [1u16].into_iter()), (0, 1));
-    // At 20 ms: resend #2 succeeds.
+    // At the window's end: resend #2 succeeds.
     clock.set(t0 + RESEND_DEDUPE);
     assert_eq!(sender.resend(0, [1u16].into_iter()), (1, 0));
-    // Past 20 ms again: already sent twice, never a 3rd time.
+    // Past the window again: already sent twice, never a 3rd time.
     clock.set(t0 + Duration::from_millis(100));
     assert_eq!(sender.resend(0, [1u16].into_iter()), (0, 1));
     assert_eq!(drain_nonblocking(&rx).len(), 2);
@@ -697,4 +697,53 @@ fn no_offered_frame_rate_pauses_longer_than_max_pace_gap() {
         }
     }
     assert_eq!(widest, MAX_PACE_GAP, "the bound is the 5 fps two-burst frame's");
+}
+
+/// M2-4: several viewers' NACKs for one loss upstream of the relay arrive up to a
+/// maintenance pass (25 ms) apart; they are one request (the relay sends the resend to all
+/// of them), and a viewer's own retry (70 ms after its first NACK) must still be served.
+#[test]
+fn several_viewers_nacks_for_one_loss_take_one_resend() {
+    let (rx, sock) = plain_pair();
+    let sender = VideoSender::new(sock, KEY.into(), None);
+    sender.set_total_bitrate(10_000);
+    let clock = super::pace_clock::Virtual::start();
+    let t0 = clock.start_instant();
+    sender.send_frame(1, true, &frame(1, UDP_MAX_PAYLOAD * 3));
+    let _ = drain_nonblocking(&rx);
+
+    // Viewer A's NACK, then B's and C's from passes 12 and 25 ms later, with 10 ms more of path.
+    assert_eq!(sender.resend(0, [1u16].into_iter()), (1, 0));
+    for later_ms in [12, 25, 35] {
+        clock.set(t0 + Duration::from_millis(later_ms));
+        assert_eq!(sender.resend(0, [1u16].into_iter()), (0, 1), "{later_ms} ms later");
+    }
+    // A's retry, 70 ms after its first NACK (the viewer's NACK_RETRY), gets the second resend.
+    clock.set(t0 + Duration::from_millis(70));
+    assert_eq!(sender.resend(0, [1u16].into_iter()), (1, 0));
+    assert_eq!(drain_nonblocking(&rx).len(), 2);
+}
+
+/// M2-6: a frame with more chunks than the history has slots wraps onto itself. The indices
+/// its own tail overwrote are refused; the rest are served with their own bytes.
+#[test]
+fn a_frame_larger_than_the_history_serves_what_survives() {
+    let (rx, sock) = plain_pair();
+    let sender = VideoSender::new(sock, KEY.into(), None);
+    sender.set_total_bitrate(1_000);
+    assert_eq!(history_capacity(1_000), 256);
+    let data = frame(7, UDP_MAX_PAYLOAD * 300);
+    sender.send_frame(1, true, &data);
+    let _ = drain_nonblocking(&rx);
+
+    // Chunks 256..=299 took the slots of chunks 0..=43.
+    let asked = [0u16, 43, 44, 255, 256, 299];
+    assert_eq!(sender.resend(0, asked.into_iter()), (4, 2));
+    let got = drain_nonblocking(&rx);
+    assert_eq!(got.len(), 4);
+    for (d, want) in got.iter().zip([44usize, 255, 256, 299]) {
+        let f = VideoFragment::parse(d).unwrap();
+        assert_eq!((f.frame_id, f.packet_index as usize, f.total_packets), (0, want, 300));
+        assert_eq!(f.payload, &data[want * UDP_MAX_PAYLOAD..(want + 1) * UDP_MAX_PAYLOAD]);
+    }
 }

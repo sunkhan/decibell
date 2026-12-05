@@ -531,9 +531,12 @@ channel clamped to 320 kbps on both ends.
 
 **Video**: an encoded frame is split into ≤ 1200-byte chunks with one XOR FEC packet per 5 data packets (inside
 the Go Live bitrate, a11); the sender keeps the last 500 ms of video datagrams (256–2048 slots) for NACK
-retransmission (at most twice per datagram, 20 ms spacing, 24 per NACK, capped at 10 % of the chosen bitrate); a
-viewer holds successor frames up to 150 ms while a NACK is in flight and asks for a keyframe (throttled) only when
-that fails. Keyframes of codecs that need out-of-band configuration carry the decoder
+retransmission (at most twice per datagram, 40 ms spacing, 24 per NACK, capped at 10 % of the chosen bitrate); a
+viewer NACKs a hole once it is certain parity can't fill it (a fragment of a later group, or of a later frame, has
+arrived: one sender sends its frames whole and in order; with no later frame, after 65 ms of quiet, longer than the
+50 ms the pacing can leave between two bursts of a 5 fps frame), retries once after 70 ms, holds successor frames
+up to 150 ms while every frame of the gap has a NACK in flight (25 ms when one was lost whole) and asks for a
+keyframe (throttled) only when that fails. Keyframes of codecs that need out-of-band configuration carry the decoder
 description in-band after a `WIRE_DESCRIPTION_MAGIC` prefix (`video_packet.rs`); H.264 travels as Annex B
 on every path.
 

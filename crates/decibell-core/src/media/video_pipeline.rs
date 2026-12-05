@@ -74,9 +74,13 @@ const HISTORY_FRAMES: usize = 64;
 const DEFAULT_TOTAL_KBPS: u32 = 10_000;
 /// Each video datagram is resent at most this many times in all.
 const MAX_RESENDS_PER_PACKET: u8 = 2;
-/// Minimum time between two resends of the same datagram (dedupes
-/// simultaneous NACKs from multiple viewers).
-const RESEND_DEDUPE: Duration = Duration::from_millis(20);
+/// Minimum time between two resends of the same datagram: several viewers'
+/// NACKs for one loss upstream of the relay are one request (the relay sends
+/// a resend to all of them). They arrive up to a maintenance pass (25 ms)
+/// apart plus the difference of their paths, so 20 ms let two viewers take
+/// both resends in the first round; a viewer's own retry comes 70 ms after
+/// its first NACK and still passes.
+const RESEND_DEDUPE: Duration = Duration::from_millis(40);
 /// Maximum datagrams sent in response to a single NACK.
 const MAX_RESENDS_PER_NACK: usize = PACE_BURST;
 
