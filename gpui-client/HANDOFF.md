@@ -1817,7 +1817,7 @@ that changes what is heard needs its sample-exact test and his listening test be
   buttons below; unchanged outside voice. **T-10** message text breaks between words; only a word too long for a
   line breaks inside. **T-11** the sign-in page shows the running client's real version. **T-12** Nocturne's info
   toast gets a cooler colour, clearly apart from the warning's orange: show him a capture before it lands.
-  **T-14** his words: "Remove those badges." (the DARK / LIGHT badges on the theme cards).
+  **T-14** his words: "Remove those badges." (the DARK / LIGHT badges on the theme cards) — **built** (2026-12-05: DARK / LIGHT / OLED badges removed from theme cards).
 - **a24 (9). The update check repeats every 6 hours** while the client runs (9.11; `RECHECK_EVERY`): one request
   each time, nothing in between.
 

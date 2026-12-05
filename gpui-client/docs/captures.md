@@ -95,7 +95,7 @@ came closer (T-1, T-4). The pairs over 1 %, all differences of design recorded e
   (7.13) and, while focused, Stop watching. In Matinee the stream tiles are black against a light stage, which
   is most of its larger figure.
 - **`settings-appearance`**: four theme cards against Electron's seven (Graphite, Graphite Light and the three
-  Console themes were removed, CLAUDE.md). The name / badge row is T-14.
+  Console themes were removed, CLAUDE.md), with no DARK / LIGHT / OLED badges (a22 T-14).
 - **`settings-audio`**: Input and Output Volume, push-to-talk sounds and automatic sensitivity
   (`docs/FEATURES.md` "Settings → Audio", "Input modes").
 - **`search-results`**: #general's three picture attachments have no files on either side; the native client

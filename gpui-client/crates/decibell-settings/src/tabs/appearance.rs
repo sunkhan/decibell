@@ -14,7 +14,7 @@ use decibell_model::Model;
 use decibell_model::stores::settings::TimeFormat;
 use decibell_theme::{
     DEFAULT_ROW_SCALE, DEFAULT_TEXT_SIZE_PX, ROW_SCALE_MAX, ROW_SCALE_MIN, ROW_SCALE_STEP, TEXT_SIZE_MAX_PX,
-    TEXT_SIZE_MIN_PX, TEXT_SIZE_STEP_PX, ThemeId, ThemeMode,
+    TEXT_SIZE_MIN_PX, TEXT_SIZE_STEP_PX, ThemeId,
 };
 use decibell_ui::identity::person_slot;
 use decibell_ui::{
@@ -130,13 +130,6 @@ fn theme_card(this: &AppearanceTab, id: ThemeId, window: &mut Window, cx: &mut C
     );
     let ring = theme.shadow_ring.clone();
     let focus_ring = ring.clone();
-    let mode = match id {
-        ThemeId::PureBlackOled => "OLED",
-        _ => match id.mode() {
-            ThemeMode::Dark => "DARK",
-            ThemeMode::Light => "LIGHT",
-        },
-    };
     let native_black = matches!(id, ThemeId::PureBlack | ThemeId::PureBlackOled);
     let preview = div()
         .relative()
@@ -183,22 +176,9 @@ fn theme_card(this: &AppearanceTab, id: ThemeId, window: &mut Window, cx: &mut C
         .on_click(move |_, _, cx| commit(id, cx))
         .child(preview)
         .child(
-            div()
-                .mt_auto()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div().min_w_0().child(
-                        Label::new(id.display_name()).size(13.).weight(500.).color(theme.color_text_primary).truncate(),
-                    ),
-                )
-                .child(
-                    div().flex_none().rounded(theme.radius_sm).bg(theme.color_surface_hover).px_1p5().py_0p5().child(
-                        Label::new(mode).font(FontRole::Meta).size(9.5).tracking(0.1).color(theme.color_text_muted),
-                    ),
-                ),
+            div().mt_auto().min_w_0().child(
+                Label::new(id.display_name()).size(13.).weight(500.).color(theme.color_text_primary).truncate(),
+            ),
         )
         .into_any_element()
 }
