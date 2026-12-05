@@ -58,7 +58,7 @@ const SQUAD: &str = "voice-lounge-2";
 // ── the parents ─────────────────────────────────────────────────────────────────────────
 
 const TESTS: &[(&str, &str)] = &[
-    ("voice-join", "join Lounge from the sidebar: our tile; a headless peer joins and leaves; frames only on those changes"),
+    ("voice-join", "join Lounge from the sidebar: our tile; a headless peer joins and leaves; frames only on those changes; user panel two rows in voice, one row after leaving"),
     ("voice-speaking-idle", "in Lounge with a quiet peer: 0 frames drawn over 10 s (unfocused, then focused)"),
     ("voice-mute", "the dock's mute / deafen reach the model and the peer; the mic button while deafened (dock, user panel, hotkey) undeafens and unmutes in one change, nothing shown in between, the peer ending on unmuted (audit 2, L-7)"),
     ("voice-watch", "a headless peer streams a .dbv recording: watched through the whole path at its rate, 0 dropped; mini-player; stop frees the decoder"),
@@ -1149,6 +1149,20 @@ async fn check_join(cx: TestCx) -> Result<()> {
     ensure!(cx.update(|_, cx| model(cx).nav.read(cx).active_view == ActiveView::Voice)?, "the voice view didn't open");
     wait_probe(&cx, &format!("participant-tile:{me}")).await?;
     cx.log("our tile is on the stage");
+    // In voice the user panel puts our name and status on their own line above the four controls (a22 T-9).
+    wait_drawn(&cx, "the user panel's two-row voice layout", || {
+        matches!(
+            (probes::bounds("user-panel-name"), probes::bounds("user-panel-mute")),
+            (Some(name), Some(mute)) if mute.top() >= name.bottom() && f32::from(name.size.width) >= 120.
+        )
+    })
+    .await?;
+    let (name, mute) = (wait_probe(&cx, "user-panel-name").await?, wait_probe(&cx, "user-panel-mute").await?);
+    ensure!(
+        mute.top() >= name.bottom() && f32::from(name.size.width) >= 120.,
+        "in voice the user panel should place the controls below the full-width name: name={name:?}, mute={mute:?}"
+    );
+    cx.log(format_args!("in voice: user panel name ({:.0} px wide) sits above the controls", f32::from(name.size.width)));
     // The header's MLS badge reads the group's phase (its other states: unit `the_mls_badge_reads_the_groups_phase`).
     wait_for(&cx, Duration::from_secs(5), "the header's badge to read Encrypted", |_| {
         probes::text_of("voice-e2ee").as_deref() == Some("Encrypted")
@@ -1220,6 +1234,20 @@ async fn check_join(cx: TestCx) -> Result<()> {
     ensure!(heard.contains(&Cue::Play(Sound::Disconnect)), "no Disconnect sound for our own leave: {heard:?}");
     wait_for(&cx, Duration::from_secs(5), "the popover to close with the session", move |cx| !stats_open(cx)).await?;
     cx.log(format_args!("left by the user panel's Disconnect: played {heard:?}; the stats popover closed with the session"));
+    // Outside voice the user panel returns to one row (a22 T-9).
+    wait_drawn(&cx, "the user panel's one-row layout after leaving", || {
+        matches!(
+            (probes::bounds("user-panel-name"), probes::bounds("user-panel-mute")),
+            (Some(name), Some(mute)) if mute.center().y >= name.top() && mute.center().y <= name.bottom()
+        )
+    })
+    .await?;
+    let (name, mute) = (wait_probe(&cx, "user-panel-name").await?, wait_probe(&cx, "user-panel-mute").await?);
+    ensure!(
+        mute.center().y >= name.top() && mute.center().y <= name.bottom(),
+        "after leaving voice the user panel should return to one row: name={name:?}, mute={mute:?}"
+    );
+    cx.log("after leaving voice: user panel returned to one row");
     result
 }
 

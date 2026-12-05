@@ -12,9 +12,10 @@
 //!   colour), no more than a few pixels may have the exact colour of a `--color-bg-*` that belongs
 //!   only to another theme family (Pure Black and its OLED variant are one family; black and white,
 //!   which video and letter avatars draw in every theme, are left out).
-//! - What the set showed wrong and was fixed (T-1 to T-4): the DM row's unread count at the avatar's
-//!   top-right, the user panel's stream count on one line, the spatial stage's nickname, the DM
-//!   header's encryption chip.
+//! - What the set showed wrong and was fixed (T-1 to T-4, T-9): the DM row's unread count at the
+//!   avatar's top-right, the user panel's stream count on one line, the spatial stage's nickname,
+//!   the DM header's encryption chip, and the user panel's two-row voice layout (name/status above
+//!   the four buttons in a session, one row outside).
 //!
 //! Built with `--features capture` (GPUI's `test-support`); needs a GPU or a software Vulkan / GL
 //! driver: without one the test says so and passes. `DECIBELL_THEME_SCREENS_PNG_DIR` keeps the
@@ -168,7 +169,7 @@ fn near(a: Pixels, b: Pixels) -> bool {
     (f32::from(a) - f32::from(b)).abs() <= 0.5
 }
 
-/// What T-1 to T-4 fixed, read from the screen's probes after it drew.
+/// What T-1 to T-4 and T-9 fixed, read from the screen's probes after it drew.
 fn check_fixes(name: &str, theme: ThemeId) {
     match name {
         // T-1: the count sits on the avatar's top-right corner (`-top-1 -right-1`), not on its dot.
@@ -206,6 +207,42 @@ fn check_fixes(name: &str, theme: ThemeId) {
         // T-4: the screen's answer for bob (no keys) reaches the header.
         "dm-plain" => {
             assert_eq!(probes::text_of("dm-encryption-badge").as_deref(), Some("Unencrypted"), "{name} {theme}: the encryption chip");
+        }
+        _ => {}
+    }
+    match name {
+        // T-9 (a22): in a voice channel or DM call the name and status take their own line above
+        // the four buttons (leaving the name >= 120 px wide); outside a session (`main-home`,
+        // `dm-plain`, and `profile-popup`, which uses `shell::Scene::Home`), everything stays on
+        // one row. (`image-viewer` renders `ContentPane` without the shell's user panel.)
+        "main-server"
+        | "toasts-main"
+        | "search-results"
+        | "voice-stage-4"
+        | "voice-stage-live"
+        | "voice-stage-streams"
+        | "voice-focus"
+        | "voice-spatial"
+        | "call-stage" => {
+            let name_col = probe("user-panel-name");
+            let mute = probe("user-panel-mute");
+            assert!(
+                mute.top() >= name_col.bottom(),
+                "{name} {theme}: mute button at {mute:?} is not below the name column at {name_col:?}"
+            );
+            assert!(
+                f32::from(name_col.size.width) >= 120.,
+                "{name} {theme}: the name column is {name_col:?} (narrower than 120 px)"
+            );
+        }
+        "main-home" | "dm-plain" | "profile-popup" => {
+            let name_col = probe("user-panel-name");
+            let mute = probe("user-panel-mute");
+            let y = mute.center().y;
+            assert!(
+                y >= name_col.top() && y <= name_col.bottom(),
+                "{name} {theme}: mute button at {mute:?} is not on the same row as the name column at {name_col:?}"
+            );
         }
         _ => {}
     }

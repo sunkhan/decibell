@@ -633,10 +633,12 @@ impl Render for UserPanel {
             .child(avatar)
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_w_0()
+                    .children(crate::probes::probe("user-panel-name"))
                     .child(
                         Label::new(username)
                             .font(FontRole::Channel)
@@ -658,6 +660,7 @@ impl Render for UserPanel {
                 .ml(px(-4.))
                 .py_1()
                 .pl_1()
+                .when(in_session, |this| this.mr(px(-4.)).pr_1())
                 .rounded(t.radius_md)
                 .hover(|s| s.bg(t.color_surface_hover))
                 .cursor_pointer()
@@ -676,12 +679,12 @@ impl Render for UserPanel {
             identity_body.into_any_element()
         };
 
-        let controls = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_1()
-            .when(in_session, |this| {
+        let controls = if in_session {
+            div().flex().w_full().items_center().justify_between()
+        } else {
+            div().flex().flex_none().items_center().gap_1()
+        }
+        .when(in_session, |this| {
                 this.child(panel_button(
                     "user-panel-disconnect",
                     IconName::SettingsLogout,
@@ -774,7 +777,15 @@ impl Render for UserPanel {
             .children(session_row)
             .children(error_row)
             .children(stream_row)
-            .child(div().flex().items_center().gap_2().child(identity).child(controls))
+            .map(|this| {
+                // In voice or a DM call the fourth button leaves the name room for only "…" on a
+                // shared row, so name/status take their own line above the four controls (a22 T-9).
+                if in_session {
+                    this.child(div().flex().mb_2().child(identity)).child(controls)
+                } else {
+                    this.child(div().flex().items_center().gap_2().child(identity).child(controls))
+                }
+            })
             .children(menu)
     }
 }
