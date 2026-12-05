@@ -401,6 +401,30 @@ fn auto_sensitivity_toggled(studio: bool, saved: bool) -> Option<bool> {
     (!studio).then_some(!saved)
 }
 
+/// Description of "Automatically determine input sensitivity" in Studio Mode (owner decision a7).
+pub(crate) const AUTO_SENSITIVITY_DESC_STUDIO: &str = "Bypassed while Music / Studio Mode is active — using manual threshold below";
+
+/// Description of "Automatically determine input sensitivity" when Noise Suppression is Off: there
+/// is no speech probability, so the gate only follows loudness (audit 2, C-13; owner decision a7).
+pub(crate) const AUTO_SENSITIVITY_DESC_NS_OFF: &str = "With Noise Suppression off this only follows loudness — steady noise such as a fan can hold your mic open";
+
+/// Description of "Automatically determine input sensitivity" with Noise Suppression on (Standard
+/// or Enhanced).
+pub(crate) const AUTO_SENSITIVITY_DESC_DEFAULT: &str = "Adapt to background noise and use speech detection to ignore clicks and bumps";
+
+/// Description of "Automatically determine input sensitivity". Studio Mode keeps priority (the
+/// switch reads off and suppression is bypassed anyway); otherwise Noise Suppression Off says the
+/// gate only follows loudness (audit 2, C-13; owner decision a7).
+fn auto_sensitivity_description(studio: bool, ns: u8) -> &'static str {
+    if studio {
+        AUTO_SENSITIVITY_DESC_STUDIO
+    } else if NsMode::from_level(ns) == NsMode::Off {
+        AUTO_SENSITIVITY_DESC_NS_OFF
+    } else {
+        AUTO_SENSITIVITY_DESC_DEFAULT
+    }
+}
+
 /// What a click on Echo Cancellation, Noise Suppression or Automatic Gain Control saves. In Studio
 /// Mode the three are bypassed and drawn dimmed, and a click changes nothing: each saved choice
 /// waits, as the person left it, for Studio Mode to end (audit 2, C-25, D-18; owner decision a3).
@@ -931,9 +955,14 @@ impl AudioTab {
                 )
             })
             .when(auto, |this| {
+                let caption = if NsMode::from_level(self.shown.ns) == NsMode::Off {
+                    "Bar turns green when your mic opens"
+                } else {
+                    "Bar turns green when speech opens your mic"
+                };
                 this.child(
                     div().mt_2p5().child(
-                        Label::new("Bar turns green when speech opens your mic")
+                        Label::new(caption)
                             .size(11.)
                             .color(theme.color_text_muted),
                     ),
@@ -1026,6 +1055,8 @@ impl Render for AudioTab {
         decibell_shell::probes::text("audio-auto-sensitivity-drawn", &SharedString::new_static(if auto_sens && !studio { "on" } else { "off" }));
         decibell_shell::probes::text("audio-processing-drawn", &SharedString::new_static(if studio { "dimmed" } else { "live" }));
         let sensitivity = (s.input_mode == InputMode::VoiceActivity).then(|| {
+            let auto_desc = auto_sensitivity_description(studio, s.ns);
+            decibell_shell::probes::text("audio-auto-sensitivity-text", &SharedString::new_static(auto_desc));
             div()
                 .child(section_label("Input Sensitivity", true, cx))
                 .child(
@@ -1038,11 +1069,7 @@ impl Render for AudioTab {
                                 ToggleRow::new(
                                     "audio-auto-sensitivity",
                                     "Automatically determine input sensitivity",
-                                    if studio {
-                                        "Bypassed while Music / Studio Mode is active — using manual threshold below"
-                                    } else {
-                                        "Adapt to background noise and use speech detection to ignore clicks and bumps"
-                                    },
+                                    auto_desc,
                                     auto_sens && !studio,
                                 )
                                 .probe("audio-auto-sensitivity")
@@ -1228,6 +1255,19 @@ mod tests {
         assert_eq!(clipping_tip(1.0), CLIPPING_TIP_RAW);
         assert_eq!(clipping_tip(1.01), CLIPPING_TIP_GAIN);
         assert_eq!(clipping_tip(2.0), CLIPPING_TIP_GAIN);
+    }
+
+    /// Studio Mode keeps priority for the auto-sensitivity description; otherwise Noise
+    /// Suppression Off warns that the gate only follows loudness (audit 2, C-13; owner
+    /// decision a7).
+    #[test]
+    fn the_auto_sensitivity_text_follows_noise_suppression() {
+        for ns in [0, 1, 2] {
+            assert_eq!(auto_sensitivity_description(true, ns), AUTO_SENSITIVITY_DESC_STUDIO);
+        }
+        assert_eq!(auto_sensitivity_description(false, 0), AUTO_SENSITIVITY_DESC_NS_OFF);
+        assert_eq!(auto_sensitivity_description(false, 1), AUTO_SENSITIVITY_DESC_DEFAULT);
+        assert_eq!(auto_sensitivity_description(false, 2), AUTO_SENSITIVITY_DESC_DEFAULT);
     }
 
     #[test]

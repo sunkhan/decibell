@@ -7,7 +7,7 @@
 //! must open the gate within a bounded time; keyboard clicks, a fan's steady
 //! noise and a slammed door must not open it at all. With noise suppression
 //! off there is no speech probability and the gate falls back to an adaptive
-//! level threshold (C-13, a question for the owner): what it does is measured
+//! level threshold (C-13, kept by decision a7): what it does is measured
 //! and printed, and only the floor's not creeping into speech is asserted.
 
 use super::capture_chain::{rms_db, CaptureChain, TxGate};
@@ -156,10 +156,10 @@ fn a_fan_quiet_typing_and_with_enhanced_any_of_them_never_open_it() {
 /// Measured: RNNoise rates a door's slam and loud clicks as speech now and
 /// then (up to 0.99 and 0.90), one such frame opens the gate (probability
 /// ≥ 0.6 at any level above −56 dBFS) and what follows holds it open (≥ 0.35
-/// and above −60 dBFS refreshes the 200 ms hangover). FEATURES 7.5 says
-/// clicks and bumps stay out; with Enhanced they do.
+/// and above −60 dBFS refreshes the 200 ms hangover). With Enhanced both
+/// stay out.
 #[test]
-#[ignore = "audit 2 finding (C-12): with Standard noise suppression (the default) a slammed door and loud typing open automatic sensitivity: 56 and 179 of 300 frames sent; Enhanced keeps both out"]
+#[ignore = "kept by the owner's decision a7 (2026-12-05): with Standard a slammed door and loud typing open automatic sensitivity (56 and 179 of 300 frames); Enhanced keeps both out; FEATURES 7.5 says so"]
 fn a_door_and_loud_typing_never_open_it_with_standard_noise_suppression() {
     let secs = 6 * FS;
     let door = stays_out(STANDARD.0, STANDARD.1, "a slammed door", &door(secs));
@@ -189,7 +189,7 @@ fn without_noise_suppression_the_floor_stays_below_speech() {
     assert!(top <= -40.0, "the floor stays well below speech: threshold reached {top:.1} dB");
     assert!(opened_every);
 
-    // C-13, measured only (a question for the owner, not changed here).
+    // C-13, kept by decision a7 (measured only, not changed here).
     let six = 6 * FS;
     for (what, event) in [("loud typing", keyboard(six, LOUD_KEYS)), ("quiet typing", keyboard(six, QUIET_KEYS)), ("fan", fan(six)), ("door", door(six))] {
         let frames = gate_run(0, &scene(&event));

@@ -10,12 +10,14 @@
 //!   pressed with Enter (D-20), the ducking amount's with Space.
 //! - The Enhanced segment: saved as level 2 and the test's chain runs DeepFilterNet3 (the core's log,
 //!   read by the parent).
-//! - The Auto badge at rest; Stereo stream audio's switch saves both ways (what it does to a stream:
-//!   `voice-stream-stereo`).
+//! - The Auto badge at rest; the automatic-sensitivity description follows Noise Suppression (Off
+//!   warns it only follows loudness, Standard restores speech detection); Stereo stream audio's
+//!   switch saves both ways (what it does to a stream: `voice-stream-stereo`).
 
 use decibell_harness::test_signals::{self, Player};
 
 use super::*;
+use crate::tabs::audio::{AUTO_SENSITIVITY_DESC_DEFAULT, AUTO_SENSITIVITY_DESC_NS_OFF};
 
 const OUT_ENV: &str = "DECIBELL_TEST_OUT_SINK";
 const NAME: &str = "settings-audio-controls";
@@ -26,7 +28,7 @@ const AMPLITUDE: f32 = 0.1;
 pub fn selftests() -> Vec<SelfTest> {
     vec![SelfTest {
         name: NAME,
-        about: "Settings → Audio out of voice, on null sinks: Hear myself plays the mic test's input on the output device; Input Volume 200 % doubles the meter and the loopback, Output Volume 50 % halves the loopback; Reset puts 100 % back (Tab + Enter, Space for the ducking amount's); Enhanced runs DeepFilterNet3 (the log); the Auto badge; Stereo stream audio's switch saved both ways",
+        about: "Settings → Audio out of voice, on null sinks: Hear myself plays the mic test's input on the output device; Input Volume 200 % doubles the meter and the loopback, Output Volume 50 % halves the loopback; Reset puts 100 % back (Tab + Enter, Space for the ducking amount's); Enhanced runs DeepFilterNet3 (the log); the Auto badge and automatic-sensitivity description following Noise Suppression; Stereo stream audio's switch saved both ways",
         run: |cx| Box::pin(parent(cx)),
     }]
 }
@@ -135,6 +137,29 @@ async fn check(cx: TestCx) -> Result<()> {
     scroll_into_view(&cx, "audio-threshold-bar").await?;
     ensure!(probes::text_of("audio-sensitivity-badge").as_deref() == Some("Auto"), "a new profile's sensitivity badge reads {:?}", probes::text_of("audio-sensitivity-badge"));
     cx.log("a new profile: automatic sensitivity, the badge reads Auto");
+
+    // Auto sensitivity's description follows Noise Suppression (a7): Standard uses speech
+    // detection; Off warns that it only follows loudness.
+    ensure!(
+        probes::text_of("audio-auto-sensitivity-text").as_deref() == Some(AUTO_SENSITIVITY_DESC_DEFAULT),
+        "with Standard noise suppression, auto-sensitivity text reads {:?}",
+        probes::text_of("audio-auto-sensitivity-text"),
+    );
+    click_probe(&cx, "audio-ns:0").await?;
+    wait_for(&cx, Duration::from_secs(3), "noise suppression off", move |cx| s(cx).noise_suppression_level == 0).await?;
+    draw_pending(&cx)?;
+    wait_for(&cx, Duration::from_secs(3), "auto-sensitivity text for Noise Suppression Off", |_| {
+        probes::text_of("audio-auto-sensitivity-text").as_deref() == Some(AUTO_SENSITIVITY_DESC_NS_OFF)
+    })
+    .await?;
+    click_probe(&cx, "audio-ns:1").await?;
+    wait_for(&cx, Duration::from_secs(3), "noise suppression Standard", move |cx| s(cx).noise_suppression_level == 1).await?;
+    draw_pending(&cx)?;
+    wait_for(&cx, Duration::from_secs(3), "auto-sensitivity text restored for Standard", |_| {
+        probes::text_of("audio-auto-sensitivity-text").as_deref() == Some(AUTO_SENSITIVITY_DESC_DEFAULT)
+    })
+    .await?;
+    cx.log("auto-sensitivity description follows Noise Suppression (Off -> loudness text, Standard -> speech text)");
     // Measured raw: no processing, the gate open.
     cx.update(|_, cx| {
         actions::voice::set_auto_sensitivity(false, cx);

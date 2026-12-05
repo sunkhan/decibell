@@ -1776,7 +1776,10 @@ that changes what is heard needs its sample-exact test and his listening test be
   7.5 is corrected: with Standard noise suppression a slammed door or loud typing close to the microphone can get
   through, Enhanced keeps them out (the ignored test
   `a_door_and_loud_typing_never_open_it_with_standard_noise_suppression` stays as the record). With suppression Off the behaviour is kept and the automatic switch's
-  description says that it then only follows loudness and steady noise can hold the microphone open.
+  description says that it then only follows loudness and steady noise can hold the microphone open. **Built**
+  (2026-12-05): `auto_sensitivity_description` and Off-mode bar caption in `audio.rs`, unit test
+  `the_auto_sensitivity_text_follows_noise_suppression`, extended `settings-audio-controls`, and updated
+  `auto_sensitivity_tests.rs` comments / FEATURES 7.5.
 - **a9. DTX off in normal voice** (found with C-45; 7.4). He asked what DTX is and whether Discord uses it (its
   client's use of Opus DTX isn't public; like this client it stops sending when you aren't speaking), then chose
   to turn it off: whatever passes the gate is coded as it is. `media/codec.rs` `OpusEncoder::new`
