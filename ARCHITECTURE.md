@@ -525,7 +525,7 @@ received length and drops audio / FEC / NACK datagrams larger than their structs
 `0x02` deafened, `0x04` silence (a gate-closed tail frame or a keepalive: receivers treat the following
 gap as a pause, no concealment, and keep keepalives out of the jitter estimate). While the voice gate is
 closed the client sends one keepalive per 500 ms instead of 50 packets/s, preceded by 3 frames of encoded
-silence so the listener's decoder renders the fade. Voice is 48 kHz Opus, 20 ms frames, bitrate per
+silence so the listener's decoder renders the fade. Voice is 48 kHz Opus, 20 ms frames, no DTX, bitrate per
 channel clamped to 320 kbps on both ends.
 
 **Video**: an encoded frame is split into ≤ 1200-byte chunks with one XOR FEC packet per 5 data packets;

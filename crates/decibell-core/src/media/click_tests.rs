@@ -32,8 +32,9 @@ pub(crate) const TONE_AMP: f64 = 7_000.0;
 const PEER: &str = "101";
 
 /// The talker: a 190 Hz tone whose level swings at syllable rate (3 Hz,
-/// between 10 % and full). A steady tone won't do: after 800 ms the encoder's
-/// voice detector calls it background noise and stops coding it (DTX).
+/// between 10 % and full). The swing was needed while the voice encoder used
+/// DTX (until a9, when steady tones stopped turning into comfort noise), and
+/// is kept so the recorded measurements stay comparable.
 pub(crate) fn talker(t: f64) -> i16 {
     let level = 0.55 + 0.45 * (2.0 * std::f64::consts::PI * 3.0 * t).sin();
     ((2.0 * std::f64::consts::PI * TONE_HZ * t).sin() * TONE_AMP * level) as i16

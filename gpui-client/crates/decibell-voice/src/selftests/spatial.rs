@@ -1,7 +1,7 @@
 //! Spatial Audio seen working (audit 2, C-27's client half, C-29 … C-32, C-41's keyboard reach):
 //! this app as `perf3` listening, a headless `perf4` talking: its microphone is the monitor of a
-//! null sink the check plays a 500 Hz tone into (its level swinging as speech does: a steady tone
-//! is coded as background noise by the voice encoder, C-45), sent unprocessed (`audio-raw`). Our two ears are
+//! null sink the check plays a 500 Hz tone into (its level swinging as speech does: needed while
+//! the voice encoder used DTX, C-45, until a9; kept so recorded measurements stay comparable), sent unprocessed (`audio-raw`). Our two ears are
 //! read from the test sink's monitor by `parec` (`decibell_harness::test_signals`): which side is
 //! louder, never how it sounds.
 //!
@@ -231,8 +231,8 @@ async fn talker(cx: &TestCx, talk: &str) -> Result<(Peer, Player)> {
     let dir = std::env::temp_dir().join(format!("decibell-spatial-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     let wav = dir.join("talk.wav");
-    // Its level swings as speech does: a steady tone is coded as background noise by perf4's voice
-    // encoder after a second (audit 2, C-45: what this test heard as "the tone gone").
+    // Its level swings as speech does: needed while perf4's voice encoder used DTX (audit 2, C-45,
+    // until a9 turned DTX off), and kept so the recorded measurements stay comparable.
     test_signals::write_wav(&wav, 1, &test_signals::speechlike_sine(TONE_HZ, 0.25, 240.))?;
     let player = Player::start(&wav, talk, "spatial-talk")?;
     let uid = account_uid(PEER)?;

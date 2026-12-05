@@ -42,8 +42,11 @@ impl OpusEncoder {
         // Complexity 5 — sweet spot for real-time voice: half the CPU of 10,
         // no perceptible quality difference for speech.
         let _ = encoder.set_complexity(5);
-        // DTX — encoder emits near-zero bytes during silence, saving CPU + bandwidth.
-        let _ = encoder.set_dtx(true);
+        // DTX off (owner, 2026-12-05, a9): whatever passes the transmit gate is
+        // coded as it is, so a held note, hum or room tone is never replaced
+        // by comfort noise after a second. Explicit rather than relying on
+        // libopus's default, matching Studio Mode (`StereoOpusEncoder::new_studio`).
+        let _ = encoder.set_dtx(false);
         // In-band FEC so the decoder can recover from packet loss. Start at a
         // light 2% baseline (keeps LBRR armed without wasting bits on clean
         // links); `AdaptiveFec` in pipeline.rs adjusts this live from 1–20%.

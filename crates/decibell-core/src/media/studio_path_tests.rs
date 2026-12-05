@@ -344,3 +344,54 @@ fn studio_path_is_sample_exact_with_input_gain_and_the_limiter() {
     run(1.5, false);
     run(1.5, true);
 }
+
+/// Decision a9 (DTX off in normal voice), sample-exact: a 10 s steady 500 Hz
+/// tone at −12 dBFS through `OpusEncoder::new(64_000)` and the real receive
+/// path (plain and sealed) plays every sample libopus decodes (0 tolerance),
+/// and its 500 Hz level in every second stays within 1 dB of the first second
+/// instead of dropping to comfort noise after a second.
+#[test]
+fn a_held_tone_plays_as_sent() {
+    const VOICE_FRAMES: usize = 500; // 10 s at 20 ms/frame
+    let sent = encode_talkspurt(false, VOICE_FRAMES, |n| {
+        let s = ((2.0 * std::f64::consts::PI * 500.0 * n as f64 / 48_000.0).sin() * 0.25 * 32767.0) as i16;
+        (s, s)
+    });
+    assert!(
+        sent[..VOICE_FRAMES].iter().all(|s| s.opus.len() > 3),
+        "held tone produced a DTX-sized (<= 3 byte) Opus voice frame"
+    );
+    let want = ring_ref(&sent, false, 1.0);
+    let tone_db = |slice: &[(i16, i16)]| -> f64 {
+        let p = energy_at(slice.iter().map(|&(l, _)| l as f32 / 32768.0), 500.0).max(0.0);
+        20.0 * (2.0 * p.sqrt() / slice.len() as f64).max(1e-12).log10()
+    };
+
+    for sealed in [false, true] {
+        let what = if sealed { "sealed" } else { "plain" };
+        let sender_ring = sealed.then(|| KeyRing::empty(MONO).rotated(keys()));
+        let listener_ring: Option<SharedKeyRing> =
+            sealed.then(|| Arc::new(arc_swap::ArcSwap::from_pointee(KeyRing::empty(ME).rotated(keys()))));
+        let mut listener = Listener::new(listener_ring, ME);
+        for step in 0..sent.len() + 25 {
+            let dgrams = sent
+                .get(step)
+                .map(|s| vec![voice_datagram(sender_ring.as_ref(), MONO, step as u16, s)])
+                .unwrap_or_default();
+            listener.step(dgrams);
+        }
+        let (_, played) = listener.played_run(MONO);
+        assert_frames_eq(&format!("{what}: held 500 Hz tone"), &played, &want);
+        assert_eq!(listener.pull.short_pulls(), 0, "{what}: no ring ran short");
+
+        let first_db = tone_db(&played[..48_000]);
+        assert!(first_db > -16.0, "{what}: second 0 500 Hz level too low ({first_db:.2} dBFS)");
+        for sec in 1..10 {
+            let db = tone_db(&played[sec * 48_000..(sec + 1) * 48_000]);
+            assert!(
+                (db - first_db).abs() <= 1.0,
+                "{what}: second {sec} 500 Hz level {db:.2} dBFS differs from second 0 ({first_db:.2} dBFS) by more than 1 dB"
+            );
+        }
+    }
+}

@@ -1787,7 +1787,9 @@ that changes what is heard needs its sample-exact test and his listening test be
   to turn it off: whatever passes the gate is coded as it is. `media/codec.rs` `OpusEncoder::new`
   (`set_dtx(true)`). To look at with it: the keepalive frames sent while the gate is closed are coded silence and
   the code's comment relies on DTX to keep them small (`pipeline.rs`, `encode_silence`); the tests that describe
-  DTX (`click_tests.rs`, `layout_rate_tests.rs`, `voice_sim_tests.rs`). Then b1.
+  DTX (`click_tests.rs`, `layout_rate_tests.rs`, `voice_sim_tests.rs`). Then b1. **Built** (2026-12-05):
+  `encoder.set_dtx(false)` in `OpusEncoder::new`, sample-exact `a_held_tone_plays_as_sent`,
+  `a_steady_tone_is_coded_as_it_is`, and `keepalives_stay_small_without_dtx` (awaits b1 listening test).
 - **a10. Linux audio streams prefer 48 kHz** (7.6): open at 48,000 Hz where the device offers it; a device that
   offers only 44.1 kHz stays as today. The sample-exact tests rerun at 48 kHz, then b1 again.
 - **a11. Stream parity inside the chosen bitrate, and NACKs served** (D-14; 8.9). The number chosen in Go Live is
@@ -1909,7 +1911,10 @@ tests its `PARITY.md` row names, and none of it has been heard by anyone.
      the key mid-sound: it fades in;
   8. A leaves while B talks: B fades out (5 ms) and the leave sound plays whole; joining, leaving, switching
      quickly and quitting: nothing hangs;
-  9. once with A's output device at 44.1 kHz (a USB headset that offers only that): 1, 2 and 3 again.
+  9. once with A's output device at 44.1 kHz (a USB headset that offers only that): 1, 2 and 3 again;
+  10. (a9) B holds a note or hums for five seconds, and once with a fan running and a manual threshold low enough
+      to let it through: A hears the note or the fan as it is to the end, never turning into a soft hiss after
+      about a second; the end of each word still fades.
 - **b2. Mute and deafen** (7.8; the core's one record of both, L-7). B, talking: mutes, deafens, presses the mic
   button while deafened (it undeafens and unmutes in one step: B's panel goes from muted-and-deafened straight to
   neither, never the mic muted with the headphones on), mutes, deafens twice from two places (the panel and the

@@ -10,10 +10,11 @@
 //!   48 kHz or at 44.1 kHz, the peer plays, from shortly after the switch on,
 //!   exactly the samples of a path that started in the new layout
 //!   (`a_spatial_switch_ends_as_if_the_path_had_started_in_its_new_layout`).
-//!   The tone went at the talker: the voice encoder (Opus, DTX on) codes a
-//!   steady tone as background noise after about a second
-//!   (`a_steady_tone_is_coded_as_background_noise`). The self-test's talker
-//!   now swings its tone's level as speech does.
+//!   The tone went at the talker: the voice encoder (Opus, then with DTX on)
+//!   coded a steady tone as background noise after about a second. DTX was
+//!   later turned off in a9 (`a_steady_tone_is_coded_as_it_is`); the
+//!   self-test's talker keeps swinging its tone's level so the recorded
+//!   measurements stay comparable.
 //! - At 44.1 kHz the switch's fade-out was cut short: the faded frame's last
 //!   resampler chunk stayed in the accumulator and the change emptied it, so
 //!   the ring ended mid-fade (a step 2.3 times the tone's own). The resampler,
@@ -70,7 +71,8 @@ fn rms_db(x: &[f32]) -> f64 {
 }
 
 /// The self-test's talker: 500 Hz at −12 dBFS, its level swinging ±25 % three
-/// times a second as syllables do (a steady tone is coded as noise: below).
+/// times a second as syllables do (needed while the voice encoder used DTX,
+/// until a9; kept so the recorded measurements stay comparable).
 fn swung_tone(i: usize) -> i16 {
     let t = i as f64 / 48_000.0;
     let level = 0.75 + 0.25 * (2.0 * std::f64::consts::PI * 3.0 * t).sin();
@@ -219,18 +221,18 @@ fn voice_packets(frames: usize, signal: fn(usize) -> i16) -> Vec<Vec<u8>> {
         .collect()
 }
 
-/// The voice-spatial rig's cause: its talker's steady 500 Hz tone at
-/// −12 dBFS, through the voice encoder (64 kbps, DTX on, as every mono
-/// talker sends) and libopus's decoder. After a second the encoder codes it as
-/// background noise: packets of 1 to 3 bytes, and what is decoded is comfort
-/// noise, the tone 30 to 40 dB down, at about −30 dBFS rms. The tone with a
-/// syllable-rate swing in its level is coded as voice throughout.
+/// Originally the DTX record of audit 2, C-45: with Opus DTX on, a steady
+/// 500 Hz tone at −12 dBFS through the voice encoder (64 kbps) dropped to
+/// 1–3 byte packets and comfort noise after the first second while the swung
+/// tone stayed voice. With DTX turned off (owner, 2026-12-05, a9), both the
+/// steady tone and the swung tone are coded as sent in every second, with no
+/// DTX-sized packets.
 #[test]
-fn a_steady_tone_is_coded_as_background_noise() {
+fn a_steady_tone_is_coded_as_it_is() {
     fn steady(i: usize) -> i16 {
         ((2.0 * std::f64::consts::PI * 500.0 * i as f64 / 48_000.0).sin() * 0.25 * 32767.0) as i16
     }
-    for (name, signal, coded_as_voice) in [("steady", steady as fn(usize) -> i16, false), ("swung", swung_tone, true)] {
+    for (name, signal) in [("steady", steady as fn(usize) -> i16), ("swung", swung_tone)] {
         let packets = voice_packets(50 * 10, signal);
         let mut dec = OpusDecoder::new().unwrap();
         let mut heard = Vec::new();
@@ -245,14 +247,9 @@ fn a_steady_tone_is_coded_as_background_noise() {
             let (at_tone, rms) = (tone_db(w, 500.0, 48_000), rms_db(w));
             println!("{name}, second {sec}: 500 Hz at {at_tone:.1} dBFS, rms {rms:.1} dBFS, {tiny} of 50 packets ≤ 3 bytes");
             if sec == 0 {
-                assert!(at_tone > -16.0, "{name}: the tone is heard at first ({at_tone:.1} dBFS)");
-            } else if coded_as_voice {
-                assert!(at_tone > -17.0 && tiny == 0, "{name}, second {sec}: coded as voice ({at_tone:.1} dBFS, {tiny} tiny packets)");
+                assert!(at_tone > -16.0 && tiny == 0, "{name}: the tone is heard at first ({at_tone:.1} dBFS, {tiny} tiny packets)");
             } else {
-                assert!(
-                    at_tone < -35.0 && rms > -40.0 && tiny >= 40,
-                    "{name}, second {sec}: coded as background noise ({at_tone:.1} dBFS at 500 Hz, rms {rms:.1}, {tiny} tiny packets)"
-                );
+                assert!(at_tone > -17.0 && tiny == 0, "{name}, second {sec}: coded as sent ({at_tone:.1} dBFS, {tiny} tiny packets)");
             }
         }
     }

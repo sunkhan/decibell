@@ -399,36 +399,36 @@ mod tests {
 
 #[cfg(test)]
 mod wire_sizes {
-    use super::super::codec::{OpusEncoder, FRAME_SIZE, MAX_OPUS_FRAME_SIZE};
-    /// Sizes of encoded frames: speech-like, then encode_silence() right after
-    /// speech (legacy keepalive), then repeated silence (DTX). Informs the
-    /// unflagged-keepalive heuristic in jitter.rs.
+    use super::super::codec::{OpusEncoder, FRAME_SIZE, MAX_BITRATE_BPS, MAX_OPUS_FRAME_SIZE};
+    /// Keepalive wire cost without DTX (a9): while the gate is shut, the
+    /// sender emits one `encode_silence` frame every 500 ms (twice a second).
+    /// With DTX off, libopus VBR still codes digital silence small — never a
+    /// 1–3 byte DTX frame, yet bounded at both 64 kbps and `MAX_BITRATE_BPS`.
     #[test]
-    fn print_legacy_silence_frame_sizes() {
-        let mut enc = OpusEncoder::new(64000).unwrap();
-        let mut out = [0u8; MAX_OPUS_FRAME_SIZE];
-        let mut speech = Vec::new();
-        for f in 0..50 {
-            let mut frame = [0i16; FRAME_SIZE];
-            for (i, s) in frame.iter_mut().enumerate() {
-                let t = (f * FRAME_SIZE + i) as f64 / 48000.0;
-                let v: f64 = (1..=6).map(|h| (2.0 * std::f64::consts::PI * 180.0 * h as f64 * t).sin() / h as f64).sum();
-                *s = (v * 0.08 * 32768.0) as i16;
+    fn keepalives_stay_small_without_dtx() {
+        const MAX_KEEPALIVE_BYTES: usize = 32;
+        for bitrate in [OpusEncoder::DEFAULT_BITRATE_BPS, MAX_BITRATE_BPS] {
+            let enc = OpusEncoder::new(bitrate).unwrap();
+            let mut out = [0u8; MAX_OPUS_FRAME_SIZE];
+            let mut speech = Vec::new();
+            for f in 0..50 {
+                let mut frame = [0i16; FRAME_SIZE];
+                for (i, s) in frame.iter_mut().enumerate() {
+                    let t = (f * FRAME_SIZE + i) as f64 / 48000.0;
+                    let v: f64 = (1..=6).map(|h| (2.0 * std::f64::consts::PI * 180.0 * h as f64 * t).sin() / h as f64).sum();
+                    *s = (v * 0.08 * 32768.0) as i16;
+                }
+                speech.push(enc.encode(&frame, &mut out).unwrap());
             }
-            speech.push(enc.encode(&frame, &mut out).unwrap());
-        }
-        let mut quiet = Vec::new();
-        for f in 0..10 {
-            let mut frame = [0i16; FRAME_SIZE];
-            for (i, s) in frame.iter_mut().enumerate() {
-                let t = (f * FRAME_SIZE + i) as f64 / 48000.0;
-                *s = ((2.0 * std::f64::consts::PI * 180.0 * t).sin() * 0.002 * 32768.0) as i16; // -54 dBFS
+            let silence: Vec<usize> = (0..20).map(|_| enc.encode_silence(&mut out).unwrap()).collect();
+            println!("{bitrate} bps — speech frames: {:?}", &speech[40..]);
+            println!("{bitrate} bps — encode_silence after speech (x20): {:?}", silence);
+            for (i, &len) in silence.iter().enumerate() {
+                assert!(
+                    len > 3 && len <= MAX_KEEPALIVE_BYTES,
+                    "{bitrate} bps: keepalive frame {i} was {len} bytes (expected 4..={MAX_KEEPALIVE_BYTES})"
+                );
             }
-            quiet.push(enc.encode(&frame, &mut out).unwrap());
         }
-        let silence: Vec<usize> = (0..20).map(|_| enc.encode_silence(&mut out).unwrap()).collect();
-        println!("speech frames: {:?}", &speech[40..]);
-        println!("quiet (-54 dBFS) frames: {:?}", quiet);
-        println!("encode_silence after speech (x20): {:?}", silence);
     }
 }

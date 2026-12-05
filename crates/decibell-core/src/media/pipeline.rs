@@ -1422,8 +1422,9 @@ pub fn run_audio_pipeline(
                     ];
                     for (f, carries_audio) in frames_to_send.into_iter().flatten() {
                         // Encode real audio for voice and tail frames; true
-                        // silence for keepalives so nothing leaks and Opus
-                        // DTX keeps them tiny.
+                        // silence for keepalives so nothing leaks. With DTX
+                        // off (a9), each keepalive is one VBR-coded frame of
+                        // digital silence, sent twice a second while gated.
                         let mut opus_out = [0u8; MAX_OPUS_FRAME_SIZE];
                         let encode_result = if carries_audio {
                             encoder.encode(f, &mut opus_out)
