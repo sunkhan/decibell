@@ -128,6 +128,24 @@ fn as_button(el: gpui::Stateful<gpui::Div>, ring: &[gpui::BoxShadow]) -> gpui::S
     el.tab_index(0).focus_visible(move |s| s.shadow(ring))
 }
 
+/// Whether the connected voice channel denies us `SPEAK` (a DM call or no session is never
+/// blocked; an unloaded community counts as blocked, as [`Model::channel_permission`] does).
+pub fn speak_blocked(model: &Model, cx: &App) -> bool {
+    model
+        .live
+        .voice
+        .session
+        .read(cx)
+        .connected()
+        .is_some_and(|(server, channel)| !model.channel_permission(server, &channel, perm::SPEAK, cx))
+}
+
+/// Whether the `"You're muted"` speech bubble should show: the core heard us talk while muted, and
+/// unmuting would let us speak in this channel (shared by the user panel and the fullscreen bar).
+pub fn shows_muted_bubble(muted_speaking: bool, speak_blocked: bool) -> bool {
+    muted_speaking && !speak_blocked
+}
+
 /// Discord-style `"You're muted"` speech bubble anchored directly above a mic mute button.
 /// Clicking it unmutes the microphone. Must be placed as a child of a `.relative()` button so
 /// [`Placement::AboveCentered`] measures the button's exact window bounds on frame 0.
@@ -285,10 +303,9 @@ impl Render for UserPanel {
         let studio_running = session.studio_active;
         let in_session = connected.is_some() || call_peer.is_some();
         // No SPEAK in the connected channel (permissions v3): the mic reads as muted.
-        let speak_blocked =
-            connected.as_ref().is_some_and(|(server, channel)| !model.channel_permission(*server, channel, perm::SPEAK, cx));
+        let speak_blocked = speak_blocked(&model, cx);
         let mic_off = muted || speak_blocked;
-        let show_muted_speaking = muted_speaking && !speak_blocked;
+        let show_muted_speaking = shows_muted_bubble(muted_speaking, speak_blocked);
         // As drawn, for the self-tests: the mic blocked by a missing SPEAK, and the bubble.
         crate::probes::flag("user-panel-speak-blocked", speak_blocked);
         crate::probes::flag("user-panel-muted-speaking", show_muted_speaking);
@@ -911,4 +928,17 @@ fn status_menu(
         .child(div().mx_1p5().my_1().h(px(1.)).bg(t.color_border_divider))
         .children(options);
     decibell_ui::layer(3, Placed::new(Placement::Menu { anchor: at, prefer: Side::Above }).child(panel))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shows_muted_bubble;
+
+    #[test]
+    fn the_muted_bubble_needs_speak() {
+        assert!(shows_muted_bubble(true, false));
+        assert!(!shows_muted_bubble(true, true));
+        assert!(!shows_muted_bubble(false, false));
+        assert!(!shows_muted_bubble(false, true));
+    }
 }

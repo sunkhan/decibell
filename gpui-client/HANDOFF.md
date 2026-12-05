@@ -1759,7 +1759,9 @@ that changes what is heard needs its sample-exact test and his listening test be
   while `studio_mode` is on; unit test `the_processing_controls_change_nothing_in_studio_mode` and extended
   `voice-studio` self-test.
 - **a4. No "You're muted" bubble in fullscreen without Speak** (C-35 / D-6; 7.14, 8.4): the fullscreen stream bar
-  follows the user panel's rule.
+  follows the user panel's rule. **Built** (2026-12-05): shared `speak_blocked` and `shows_muted_bubble` in
+  `decibell-shell`, wired into `FocusView`, unit test `the_muted_bubble_needs_speak`, and updated step 1 of
+  `voice-fullscreen-bubble`.
 - **a5. Clipping: the counting stays, the text is corrected** (C-37; 7.15). Raw full-scale samples keep counting
   (the converter clipped). The badge's tooltip and FEATURES 7.15 say so, and advise lowering the microphone's
   level in the system or moving back when Input Volume isn't the cause. **Built** (2026-12-05): `clipping_tip` in

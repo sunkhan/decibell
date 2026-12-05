@@ -258,5 +258,6 @@ head `4f1b67fe`'s build.
 - **L-14, PARITY 7.14.** **Done: `voice-fullscreen-bubble`.** perf4 streams in a throwaway channel denying Speak
   to @everyone; we watch in fullscreen, muted, a tone into the null-sink microphone. Without Speak the bar's
   bubble shows (C-35 as it stands; the user panel's doesn't; the owner's question a4, and the test fails if it
-  changes); with Speak back it is drawn over the bar's mute button, a click on it unmutes with exactly one change
-  and it goes. 5 of 5 on the private display.
+  changes — **updated by a4**: step 1 now asserts neither `fs-muted-speaking-shown` nor `user-panel-muted-speaking`
+  shows without Speak); with Speak back it is drawn over the bar's mute button, a click on it unmutes with exactly
+  one change and it goes. 5 of 5 on the private display.

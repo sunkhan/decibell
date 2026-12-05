@@ -34,7 +34,7 @@ pub(super) fn tests() -> Vec<SelfTest> {
         },
         SelfTest {
             name: "voice-fullscreen-bubble",
-            about: "(PARITY 7.14, audit 2 L-14) perf4 streams a recording in a throwaway voice channel denying SPEAK to @everyone (alice's; deleted by the parent); watched in fullscreen, a tone into the null-sink microphone while muted: without SPEAK the bar's \"You're muted\" bubble shows today (the owner's open question C-35: the user panel's hides it); SPEAK given back: the bubble over the bar's mute button, a click on it unmutes once and it goes",
+            about: "(PARITY 7.14, 8.4) perf4 streams a recording in a throwaway voice channel denying SPEAK to @everyone (alice's; deleted by the parent); watched in fullscreen, a tone into the null-sink microphone while muted: without SPEAK neither the bar nor the user panel draws the \"You're muted\" bubble; SPEAK given back: the bubble over the bar's mute button, a click on it unmutes once and it goes",
             run: |cx| Box::pin(parent_fs_bubble(cx)),
         },
         SelfTest {
@@ -259,17 +259,31 @@ async fn check_fs_bubble(cx: TestCx) -> Result<()> {
         super::stream_menu::enter_fullscreen(cx, perf4).await?;
         cx.log(format_args!("{name}: SPEAK denied to @everyone; perf4's stream watched in fullscreen, us muted"));
 
-        // 1. Without SPEAK (C-35, the owner's open question): what the bar does today.
+        // 1. Without SPEAK (decision a4): the core hears us talk while muted, neither the bar nor
+        //    the user panel draws the bubble (overlays kept up so the bar is drawn).
         let tone = Tone::play(&mic, 440., 0.3, 3.)?;
         let heard = wait_for(cx, Duration::from_secs(3), "the core to hear muted speech", |cx| model(cx).live.voice.session.read(cx).muted_speaking).await?;
-        let shown = fs_bubble_drawn(cx, "without SPEAK: the bar's bubble (today's behaviour)").await.is_ok();
+        super::stream_menu::overlays_up(cx, "focus-video", "focus-overlay").await?;
+        loop {
+            draw_pending(cx)?;
+            ensure!(
+                !probes::flag_set("fs-muted-speaking-shown"),
+                "the fullscreen bar's \"You're muted\" bubble is drawn without SPEAK"
+            );
+            ensure!(
+                !probes::flag_set("user-panel-muted-speaking"),
+                "the user panel's \"You're muted\" bubble is drawn without SPEAK"
+            );
+            if tone.elapsed() >= Duration::from_millis(2800) {
+                break;
+            }
+            cx.sleep(Duration::from_millis(50)).await;
+        }
         drop(tone);
         cx.log(format_args!(
-            "without SPEAK, talking while muted (heard after {} ms): the fullscreen bar's bubble {} (C-35: the user panel's is hidden without SPEAK, the bar's has no such check)",
-            heard.as_millis(),
-            if shown { "shows" } else { "doesn't show" }
+            "without SPEAK, talking while muted (heard after {} ms): neither the fullscreen bar nor the user panel drew the bubble",
+            heard.as_millis()
         ));
-        ensure!(shown, "without SPEAK the bar's bubble no longer shows: C-35's behaviour changed (the owner's question; update this test with his answer)");
 
         // 2. SPEAK given back; the detector's quiet time cleared (unmuted and muted again).
         alice.cue("allow")?;

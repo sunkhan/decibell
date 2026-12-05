@@ -245,7 +245,7 @@ self-test.
 | id | kind | sev | what | evidence | fix |
 |---|---|---|---|---|---|
 | C-34 | untested | S3 | No self-test of the bubble: shown over the user panel's mute button when muted speech is heard, gone after 3 s, not again for 60 s, cleared by unmute / deafen / leave, a click unmuting, hidden without SPEAK. A tone played into a null-sink microphone while muted would drive the real detector. Unit tests cover the detector and the model's flag only. | `K/media/capture_chain.rs:1863-1940`; `G/decibell-model/src/live/tests.rs:922-956` | M | **Fixed: voice tests: the muted bubble, push-to-talk cues, the stats popover, the privacy code, no SPEAK, no keys and the grid seen working (audit 2, C-34, C-38, C-19, C-39, C-16, C-17, C-2)** (`voice-muted-bubble`, and `voice-no-speak` for the SPEAK rule; the 60 s's end is the core's unit test, run)
-| C-35 | question | S4 | The fullscreen stream bar shows the bubble without the no-SPEAK check the user panel makes (recorded in FEATURES as fact, not as a decision). | `G/decibell-voice/src/focus.rs:762-763` vs `G/decibell-shell/src/user_panel.rs:294-297` | S |
+| C-35 | question | S4 | The fullscreen stream bar shows the bubble without the no-SPEAK check the user panel makes (recorded in FEATURES as fact, not as a decision). | `G/decibell-voice/src/focus.rs:762-763` vs `G/decibell-shell/src/user_panel.rs:294-297` | S | **Fixed (owner decision a4):** shared `decibell_shell::speak_blocked` and `shows_muted_bubble` govern both `UserPanel` and `FocusView`; `the_muted_bubble_needs_speak` unit test and updated `voice-fullscreen-bubble` step 1.
 
 ## 7.15 Clipping indicator
 

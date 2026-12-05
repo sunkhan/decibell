@@ -514,6 +514,7 @@ impl Render for FocusView {
             let s = model.live.voice.session.read(cx);
             (s.connected(), s.call_peer.is_some(), s.muted, s.deafened, s.muted_speaking)
         };
+        let speak_blocked = decibell_shell::speak_blocked(&model, cx);
         let Some((uid, viewer)) = self.shown.clone() else { return div().size_full().into_any_element() };
         let Some(info) = model.live.voice.streams.read(cx).session(connected.as_ref(), in_call).into_iter().find(|s| s.owner_uid == uid)
         else {
@@ -538,6 +539,8 @@ impl Render for FocusView {
         // they move.
         let t = motion::transition_flag(window, cx, "focus-overlay", self.overlay, Transition::new(150, motion::EASE));
         decibell_shell::probes::flag("focus-overlay", self.overlay);
+        let show_muted_bubble = fullscreen && decibell_shell::shows_muted_bubble(muted_speaking, speak_blocked) && t > 0.;
+        decibell_shell::probes::flag("fs-muted-speaking-shown", show_muted_bubble);
         let theme = cx.theme();
         let radius = theme.radius_lg;
         // Where the video sits, for the mini-player's shrink (and the grow out of it).
@@ -780,7 +783,7 @@ impl Render for FocusView {
                                         cx,
                                         |_, _, cx| actions::voice::toggle_mute(cx),
                                     )
-                                    .when(muted_speaking && t > 0., |this| {
+                                    .when(show_muted_bubble, |this| {
                                         this.child(decibell_shell::muted_speech_bubble("fs-muted-speaking", cx))
                                     }),
                                 )
