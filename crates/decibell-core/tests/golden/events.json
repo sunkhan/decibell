@@ -1143,10 +1143,25 @@
     }
   },
   {
+    "name": "voice_engine_state",
+    "payload": {
+      "engine": 7,
+      "running": true
+    }
+  },
+  {
     "name": "voice_user_studio_mode",
     "payload": {
       "active": true,
+      "engine": 7,
       "uid": 1002
+    }
+  },
+  {
+    "name": "voice_engine_state",
+    "payload": {
+      "engine": 7,
+      "running": false
     }
   },
   {

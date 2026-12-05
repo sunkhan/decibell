@@ -165,6 +165,7 @@ pub fn route(model: &Model, event: CoreEvent, cx: &mut App) {
         E::VoiceMutedSpeaking(p) => voice::voice_muted_speaking(model, &p, cx),
         E::VoiceStudioMode(p) => voice::voice_studio_mode(model, &p, cx),
         E::VoiceUserStudioMode(p) => voice::voice_user_studio_mode(model, &p, cx),
+        E::VoiceEngineState(p) => voice::voice_engine_state(model, &p, cx),
         E::VoiceUserStateChanged(p) => todo::m3::voice_user_state_changed(model, &p, cx),
         E::VoiceInputLevel(p) => todo::m3::voice_input_level(model, &p, cx),
         E::VoicePingUpdated(p) => todo::m3::voice_ping_updated(model, &p, cx),

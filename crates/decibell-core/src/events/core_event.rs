@@ -214,8 +214,12 @@ core_events! {
     /// Music / Studio Mode as the voice engine runs it (on at a session's start or a switch;
     /// off when its stereo encoder couldn't be made, whatever the setting says).
     VoiceStudioMode(VoiceStudioModePayload) => VOICE_STUDIO_MODE;
-    /// A voice participant started or stopped sending in Music / Studio Mode (stereo), from the media plane.
+    /// A voice participant started or stopped sending in Music / Studio Mode (stereo), from the media
+    /// plane, as one voice engine hears it (`engine`: see `VoiceEngineState`).
     VoiceUserStudioMode(VoiceUserStudioModePayload) => VOICE_USER_STUDIO_MODE;
+    /// A voice engine started or ended, in order with its own per-sender reports: what a client
+    /// keeps of one engine's reports goes when the next starts or this one ends (a6, F1).
+    VoiceEngineState(VoiceEngineStatePayload) => VOICE_ENGINE_STATE;
     /// A voice participant's self mute / deafen, from the media plane.
     VoiceUserStateChanged(VoiceUserStateChangedPayload) => VOICE_USER_STATE_CHANGED;
     /// Our mic level, ~16 a second, only while input-level reporting is on (Settings → Audio's meter).

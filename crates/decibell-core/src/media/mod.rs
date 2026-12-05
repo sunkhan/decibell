@@ -202,6 +202,70 @@ pub fn media_uid(key: &str) -> Option<i64> {
     key.parse::<i64>().ok().filter(|u| *u > 0)
 }
 
+/// The next voice engine's id (`VoiceEngineState`): unique in the process,
+/// increasing with every engine started.
+static NEXT_ENGINE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The voice event bridge of engine `engine`: every `VoiceEvent` its threads
+/// send, as core events. It announces the engine first and its end last, from
+/// this one thread, so a client sees that engine's own events between the two,
+/// in order (`voice_engine_state`; a6, F1: who sends in Studio Mode must
+/// describe the engine running now, whatever order two engines' events
+/// interleave in). It blocks in `recv` (no timeout to poll) and ends when
+/// every sender is gone, i.e. once the audio, voice-receive and video-receive
+/// threads have all exited.
+fn run_event_bridge(engine: u64, event_rx: mpsc::Receiver<VoiceEvent>) {
+    events::emit_voice_engine_state(engine, true);
+    while let Ok(event) = event_rx.recv() {
+        match event {
+            VoiceEvent::SpeakingChanged(key, speaking) => {
+                if let Some(uid) = media_uid(&key) {
+                    events::emit_voice_user_speaking(uid, speaking);
+                }
+            }
+            VoiceEvent::MutedSpeaking(speaking) => {
+                events::emit_voice_muted_speaking(speaking);
+            }
+            VoiceEvent::UserStateChanged(key, is_muted, is_deafened) => {
+                if let Some(uid) = media_uid(&key) {
+                    events::emit_voice_user_state_changed(uid, is_muted, is_deafened);
+                }
+            }
+            VoiceEvent::InputLevel(db, clipping) => {
+                events::emit_voice_input_level(db, clipping);
+            }
+            VoiceEvent::PingMeasured(ms) => {
+                events::emit_voice_ping_updated(ms);
+            }
+            VoiceEvent::ConnectionStats {
+                latency_ms,
+                packet_loss_pct,
+            } => {
+                events::emit_voice_connection_stats(latency_ms, packet_loss_pct);
+            }
+            VoiceEvent::KeyframeRequested => {
+                // PR8: forward to the renderer instead of the
+                // (deleted) native encoder. StreamCapture's
+                // listener calls VideoEncoder.encode(frame, {keyFrame: true})
+                // on the next capture frame.
+                events::emit_keyframe_requested();
+            }
+            VoiceEvent::StudioMode(active) => {
+                events::emit_voice_studio_mode(active);
+            }
+            VoiceEvent::PeerStudioMode(key, active) => {
+                if let Some(uid) = media_uid(&key) {
+                    events::emit_voice_user_studio_mode(engine, uid, active);
+                }
+            }
+            VoiceEvent::Error(msg) => {
+                events::emit_voice_error(msg);
+            }
+        }
+    }
+    events::emit_voice_engine_state(engine, false);
+}
+
 /// Media keys (uids) of the remote streams the local user is currently
 /// watching. The video receive thread drops reassembled frames whose streamer
 /// isn't in this set: the client never validated that a relayed sender
@@ -466,59 +530,8 @@ impl VoiceEngine {
         // never holds a worker thread (a previous `tokio::spawn` +
         // `block_in_place` pattern in tauri-client permanently stole
         // runtime workers).
-        // It blocks in `recv` (no timeout to poll): it ends when every
-        // sender is gone, i.e. once the audio, voice-receive and video-receive
-        // threads have all exited.
-        let event_bridge = crate::rt::spawn_blocking(move || loop {
-            match event_rx.recv() {
-                Ok(event) => match event {
-                    VoiceEvent::SpeakingChanged(key, speaking) => {
-                        if let Some(uid) = media_uid(&key) {
-                            events::emit_voice_user_speaking(uid, speaking);
-                        }
-                    }
-                    VoiceEvent::MutedSpeaking(speaking) => {
-                        events::emit_voice_muted_speaking(speaking);
-                    }
-                    VoiceEvent::UserStateChanged(key, is_muted, is_deafened) => {
-                        if let Some(uid) = media_uid(&key) {
-                            events::emit_voice_user_state_changed(uid, is_muted, is_deafened);
-                        }
-                    }
-                    VoiceEvent::InputLevel(db, clipping) => {
-                        events::emit_voice_input_level(db, clipping);
-                    }
-                    VoiceEvent::PingMeasured(ms) => {
-                        events::emit_voice_ping_updated(ms);
-                    }
-                    VoiceEvent::ConnectionStats {
-                        latency_ms,
-                        packet_loss_pct,
-                    } => {
-                        events::emit_voice_connection_stats(latency_ms, packet_loss_pct);
-                    }
-                    VoiceEvent::KeyframeRequested => {
-                        // PR8: forward to the renderer instead of the
-                        // (deleted) native encoder. StreamCapture's
-                        // listener calls VideoEncoder.encode(frame, {keyFrame: true})
-                        // on the next capture frame.
-                        events::emit_keyframe_requested();
-                    }
-                    VoiceEvent::StudioMode(active) => {
-                        events::emit_voice_studio_mode(active);
-                    }
-                    VoiceEvent::PeerStudioMode(key, active) => {
-                        if let Some(uid) = media_uid(&key) {
-                            events::emit_voice_user_studio_mode(uid, active);
-                        }
-                    }
-                    VoiceEvent::Error(msg) => {
-                        events::emit_voice_error(msg);
-                    }
-                },
-                Err(std::sync::mpsc::RecvError) => break,
-            }
-        });
+        let engine_id = NEXT_ENGINE_ID.fetch_add(1, Ordering::Relaxed);
+        let event_bridge = crate::rt::spawn_blocking(move || run_event_bridge(engine_id, event_rx));
 
         Ok(VoiceEngine {
             audio_thread: Some(audio_thread),
@@ -1786,6 +1799,48 @@ mod media_key_tests {
         assert_eq!(media_uid("0"), None);
         assert_eq!(media_uid("-7"), None);
         assert_eq!(media_uid(""), None);
+    }
+}
+
+#[cfg(test)]
+mod event_bridge_tests {
+    use super::*;
+    use crate::events::testing::{install_recording_sink, take_own_events};
+    use crate::events::CoreEvent;
+
+    /// a6, F1: a voice engine's bridge announces the engine before any of its
+    /// Studio Mode reports and its end after the last, each report naming the
+    /// engine, so a client can tell an ended or replaced engine's late reports
+    /// from the running one's.
+    #[test]
+    fn the_bridge_brackets_its_engines_studio_reports() {
+        install_recording_sink();
+        let _ = take_own_events();
+        let (tx, rx) = mpsc::channel();
+        tx.send(VoiceEvent::PeerStudioMode("1201".into(), true)).unwrap();
+        // Not a uid (an older relay's name): no report.
+        tx.send(VoiceEvent::PeerStudioMode("alice".into(), true)).unwrap();
+        tx.send(VoiceEvent::PeerStudioMode("1201".into(), false)).unwrap();
+        drop(tx);
+        // On this thread: it ends once every sender is gone.
+        run_event_bridge(41, rx);
+        let seen: Vec<String> = take_own_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                CoreEvent::VoiceEngineState(p) => Some(format!("engine {} running {}", p.engine, p.running)),
+                CoreEvent::VoiceUserStudioMode(p) => Some(format!("engine {}: {} studio {}", p.engine, p.uid, p.active)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                "engine 41 running true",
+                "engine 41: 1201 studio true",
+                "engine 41: 1201 studio false",
+                "engine 41 running false",
+            ]
+        );
     }
 }
 

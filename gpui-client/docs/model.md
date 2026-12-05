@@ -214,7 +214,7 @@ drawn); `load_more()` pages (the sidebar calls it when `member_window::near_load
 a missing member up (50 ms batches of ≤ 200, once per generation, 3 tries 1.5 s apart). The window
 arithmetic of the sidebar is `stores/member_window.rs`, roster order `stores/roster_order.rs`.
 
-## 6. The 92 events
+## 6. The 93 events
 
 `events::route` matches every `CoreEvent` variant with no wildcard, and so does `events::users::directory`
 (the users directory sees each event first). Since the two halves landed every variant has a handler: the M2
@@ -279,6 +279,7 @@ listens while it is open (`cx.subscribe(&model.answers, |this, _, event: &CoreEv
 | 51 | `hotkeys_status` | `events/misc.rs` |
 | 52 | `voice_user_speaking` | `events/voice.rs` |
 | 53 | `voice_user_state_changed` | `events/voice.rs` |
+| 53b | `voice_user_studio_mode`, `voice_engine_state` | `events/voice.rs`: who sends in Studio Mode, kept per voice engine (`VoiceSession::studio`: a newer engine's start replaces it, an older engine's late report changes nothing, an engine's end or our leaving empties it; a moderator's move keeps it; a6, F1) |
 | 54 | `voice_input_level` | `events/voice.rs` |
 | 55 | `voice_ping_updated` | `events/voice.rs` |
 | 56 | `voice_connection_stats` | `events/voice.rs` |

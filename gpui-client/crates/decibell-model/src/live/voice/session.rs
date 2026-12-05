@@ -86,8 +86,8 @@ pub struct VoiceSession {
     /// badge shows, whatever the setting says.
     pub studio_active: bool,
     /// Remote peers the running engine reports as sending in Music / Studio Mode
-    /// (`voice_user_studio_mode`, a6).
-    pub(crate) studio_peers: HashSet<Uid>,
+    /// (`voice_user_studio_mode`, a6), kept per engine (`voice_engine_state`; F1).
+    pub(crate) studio: StudioSenders,
     pub error: Option<SharedString>,
     /// Who the join / leave sounds compare against (`prevParticipants`), re-seeded
     /// whenever the connected channel changes.
@@ -171,6 +171,79 @@ impl SpatialSent {
     }
 }
 
+/// Who sends in Music / Studio Mode, as the voice engine running now reports it (a6), for the
+/// spatial stage. The engine reports a sender only when their format changes, so what it reported
+/// stays true for as long as that engine runs, a moderator's move included (it keeps the engine:
+/// review of a6, F1); and it is only that engine's. Each report names its engine, and the engines'
+/// start and end (`voice_engine_state`) come in order with their own reports, while two engines'
+/// events can interleave (one stopping in the background, the next starting): so a newer engine's
+/// start replaces the set, an older engine's late report or end changes nothing, and an engine's
+/// end, or our leaving voice, empties it.
+#[derive(Debug, Default)]
+pub(crate) struct StudioSenders {
+    peers: HashSet<Uid>,
+    /// The engine whose reports `peers` holds (0: none seen yet).
+    engine: u64,
+    /// That engine's reports count: it started, and neither ended nor was left.
+    open: bool,
+}
+
+impl StudioSenders {
+    pub(crate) fn contains(&self, uid: Uid) -> bool {
+        self.peers.contains(&uid)
+    }
+
+    /// Engine `engine` started (`running`) or ended. Whether the set changed.
+    pub(crate) fn engine_state(&mut self, engine: u64, running: bool) -> bool {
+        if running {
+            if engine <= self.engine {
+                return false;
+            }
+            self.engine = engine;
+            self.open = true;
+        } else {
+            if engine != self.engine {
+                return false;
+            }
+            self.open = false;
+        }
+        let had = !self.peers.is_empty();
+        self.peers.clear();
+        had
+    }
+
+    /// Engine `engine` reports `uid` sending in Studio Mode (`active`) or not. Whether the set
+    /// changed. A report of a newer engine than the one held starts that engine (its start is
+    /// always ahead of it on the same thread; this only makes the order of arrival irrelevant).
+    pub(crate) fn report(&mut self, engine: u64, uid: Uid, active: bool) -> bool {
+        if uid <= 0 {
+            return false;
+        }
+        let mut changed = false;
+        if engine > self.engine {
+            changed = self.engine_state(engine, true);
+        } else if engine < self.engine || !self.open {
+            return false;
+        }
+        let applied = if active { self.peers.insert(uid) } else { self.peers.remove(&uid) };
+        changed || applied
+    }
+
+    /// We left voice (a disconnect, a hang-up, a sign-out): nobody is placed any more, and what the
+    /// stopping engine still reports doesn't count. Whether the set changed.
+    pub(crate) fn leave(&mut self) -> bool {
+        self.open = false;
+        let had = !self.peers.is_empty();
+        self.peers.clear();
+        had
+    }
+
+    /// What a signed-out session keeps: the engines seen, nothing of their reports.
+    pub(crate) fn left(&self) -> StudioSenders {
+        StudioSenders { peers: HashSet::new(), engine: self.engine, open: false }
+    }
+}
+
 impl VoiceSession {
     /// The spatial positions the engine was given.
     pub fn spatial(&self) -> &SpatialSent {
@@ -228,12 +301,19 @@ impl VoiceSession {
     }
 
     pub fn is_studio_peer(&self, uid: Uid) -> bool {
-        self.studio_peers.contains(&uid)
+        self.studio.contains(uid)
     }
 
-    pub(crate) fn set_studio_peer(&mut self, uid: Uid, active: bool, cx: &mut Context<Self>) {
-        let changed = if active { self.studio_peers.insert(uid) } else { self.studio_peers.remove(&uid) };
-        if changed {
+    /// `voice_user_studio_mode`: engine `engine` reports `uid` sending in Studio Mode or not.
+    pub(crate) fn report_studio_peer(&mut self, engine: u64, uid: Uid, active: bool, cx: &mut Context<Self>) {
+        if self.studio.report(engine, uid, active) {
+            cx.notify();
+        }
+    }
+
+    /// `voice_engine_state`: a voice engine started or ended.
+    pub(crate) fn voice_engine_state(&mut self, engine: u64, running: bool, cx: &mut Context<Self>) {
+        if self.studio.engine_state(engine, running) {
             cx.notify();
         }
     }
@@ -253,7 +333,9 @@ impl VoiceSession {
     }
 
     /// Make `key` the connected channel (a join, a switch, a moderator's move). A real
-    /// change drops the old channel's MLS state.
+    /// change drops the old channel's MLS state. Who sends in Studio Mode stays: it is the
+    /// engine's, and a moderator's move keeps the engine (a join's new engine replaces it when
+    /// it starts: `voice_engine_state`; F1).
     pub(crate) fn enter(&mut self, key: &VoiceKey, cx: &mut Context<Self>) -> bool {
         let changed = self.connected().as_ref() != Some(key);
         self.server = Some(key.0);
@@ -261,20 +343,19 @@ impl VoiceSession {
         if changed {
             self.e2ee = None;
             self.spatial.forget();
-            self.studio_peers.clear();
         }
         cx.notify();
         changed
     }
 
-    /// A DM call's media came up: the session runs with no channel.
+    /// A DM call's media came up: the session runs with no channel. (The call's engine started
+    /// before this, and may already have reported the peer's Studio Mode: kept.)
     pub(crate) fn enter_call(&mut self, peer: Uid, cx: &mut Context<Self>) {
         self.server = None;
         self.channel = None;
         self.call_peer = Some(peer);
         self.e2ee = None;
         self.spatial.forget();
-        self.studio_peers.clear();
         self.prev_participants = None;
         self.prev_stream_owners = None;
         cx.notify();
@@ -289,7 +370,7 @@ impl VoiceSession {
         self.e2ee = None;
         self.muted_speaking = false;
         self.studio_active = false;
-        self.studio_peers.clear();
+        self.studio.leave();
         self.error = None;
         self.prev_participants = None;
         self.prev_stream_owners = None;
@@ -299,7 +380,10 @@ impl VoiceSession {
 
     pub(crate) fn reset(&mut self, cx: &mut Context<Self>) {
         let stream_gain = self.stream_gain;
-        *self = VoiceSession { stream_gain, ..VoiceSession::default() };
+        // Which engines have been seen stays: a late report of the signed-out session's engine
+        // must not count (F1).
+        let studio = self.studio.left();
+        *self = VoiceSession { stream_gain, studio, ..VoiceSession::default() };
         cx.notify();
     }
 
@@ -356,5 +440,133 @@ impl Participants {
             self.list.clear();
             cx.notify();
         }
+    }
+}
+
+#[cfg(test)]
+mod studio_senders_tests {
+    use super::StudioSenders;
+    use crate::ids::Uid;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Ev {
+        Start(u64),
+        End(u64),
+        Report(u64, Uid, bool),
+        Leave,
+    }
+
+    fn apply(s: &mut StudioSenders, ev: Ev) {
+        match ev {
+            Ev::Start(e) => {
+                s.engine_state(e, true);
+            }
+            Ev::End(e) => {
+                s.engine_state(e, false);
+            }
+            Ev::Report(e, uid, active) => {
+                s.report(e, uid, active);
+            }
+            Ev::Leave => {
+                s.leave();
+            }
+        }
+    }
+
+    /// Every interleaving of `a` and `b` that keeps each one's own order.
+    fn interleavings(a: &[Ev], b: &[Ev]) -> Vec<Vec<Ev>> {
+        if a.is_empty() {
+            return vec![b.to_vec()];
+        }
+        if b.is_empty() {
+            return vec![a.to_vec()];
+        }
+        let mut out = Vec::new();
+        for mut rest in interleavings(&a[1..], b) {
+            rest.insert(0, a[0]);
+            out.push(rest);
+        }
+        for mut rest in interleavings(a, &b[1..]) {
+            rest.insert(0, b[0]);
+            out.push(rest);
+        }
+        out
+    }
+
+    fn senders(s: &StudioSenders, among: &[Uid]) -> Vec<Uid> {
+        among.iter().copied().filter(|&u| s.contains(u)).collect()
+    }
+
+    /// Review of a6, F1 (and its minor, a late report of the old engine): one engine stopping
+    /// while the next starts, their events arriving in any order that keeps each engine's own
+    /// (one bridge thread per engine): what is held is always the new engine's, never a person
+    /// only the old engine reported.
+    #[test]
+    fn the_set_is_the_running_engines_in_every_order() {
+        // The old engine: X and Y in Studio Mode, Y's report arriving late, then it ends.
+        let old = [Ev::Start(1), Ev::Report(1, 2, true), Ev::Report(1, 6, true), Ev::End(1)];
+        // The new one: Z in Studio Mode, and X too (also in the new channel).
+        let new = [Ev::Start(2), Ev::Report(2, 3, true), Ev::Report(2, 2, true)];
+        let orders = interleavings(&old, &new);
+        assert_eq!(orders.len(), 35);
+        for order in &orders {
+            let mut s = StudioSenders::default();
+            for ev in order {
+                apply(&mut s, *ev);
+            }
+            assert_eq!(senders(&s, &[2, 3, 6]), vec![2, 3], "{order:?}");
+        }
+        // The new engine ends too (a hang-up, a leave): nobody, in every order.
+        let new_ended = [Ev::Start(2), Ev::Report(2, 3, true), Ev::End(2)];
+        for order in interleavings(&old, &new_ended) {
+            let mut s = StudioSenders::default();
+            for ev in &order {
+                apply(&mut s, *ev);
+            }
+            assert_eq!(senders(&s, &[2, 3, 6]), Vec::<Uid>::new(), "{order:?}");
+        }
+    }
+
+    /// We leave voice while the engine's last reports are still on their way (its end comes after
+    /// them): nothing of them counts; the next engine starts afresh.
+    #[test]
+    fn leaving_voice_drops_the_stopping_engines_late_reports() {
+        let mut s = StudioSenders::default();
+        for ev in [Ev::Start(4), Ev::Report(4, 2, true), Ev::Leave, Ev::Report(4, 3, true)] {
+            apply(&mut s, ev);
+        }
+        assert_eq!(senders(&s, &[2, 3]), Vec::<Uid>::new());
+        // A signed-out session keeps which engines it saw.
+        let mut s = s.left();
+        apply(&mut s, Ev::Report(4, 5, true));
+        assert!(!s.contains(5), "a report of the signed-out session's engine counted");
+        apply(&mut s, Ev::End(4));
+        for ev in [Ev::Start(5), Ev::Report(5, 2, true)] {
+            apply(&mut s, ev);
+        }
+        assert_eq!(senders(&s, &[2, 3, 5]), vec![2]);
+    }
+
+    /// The engine runs on (a moderator's move, the same channel entered again): its reports stand,
+    /// only its own later reports change them; a uid of 0 or below names nobody.
+    #[test]
+    fn reports_of_the_running_engine_stand_until_it_changes_them() {
+        let mut s = StudioSenders::default();
+        assert!(!s.engine_state(9, true), "a start with nothing held changes nothing");
+        assert!(s.report(9, 2, true));
+        assert!(!s.report(9, 2, true), "the same report twice is no change");
+        assert!(!s.report(9, 0, true));
+        assert!(!s.report(9, -3, true));
+        assert!(s.report(9, 3, true));
+        assert!(s.report(9, 2, false));
+        assert_eq!(senders(&s, &[0, 2, 3, -3]), vec![3]);
+        // An older engine's start or end changes nothing.
+        assert!(!s.engine_state(8, true));
+        assert!(!s.engine_state(8, false));
+        assert!(s.contains(3));
+        // Its own end empties it.
+        assert!(s.engine_state(9, false));
+        assert!(!s.contains(3));
+        assert!(!s.report(9, 3, true), "a report after its engine ended counted");
     }
 }

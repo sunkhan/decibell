@@ -1024,11 +1024,12 @@ fn sign_in_page_states(cx: &mut TestAppContext) {
 fn every_event_name_is_routed(_cx: &mut TestAppContext) {
     // The router's match has no wildcard, so the compiler already holds it to the
     // enum; this pins the count the docs quote.
-    // 92: `voice_studio_mode` (audit 2, C-23: the STUDIO badge follows the engine),
+    // 93: `voice_studio_mode` (audit 2, C-23: the STUDIO badge follows the engine),
     // `connect_failed` (audit 2, A-13 / A-5: why a connect the core made on its own failed),
     // `voice_user_studio_mode` (owner, 2026-12-05, a6: who sends in Studio Mode),
-    // and `membership_removed` (owner, 2026-12-05, a19: central push for an ended membership).
-    assert_eq!(CoreEvent::NAMES.len(), 92);
+    // `membership_removed` (owner, 2026-12-05, a19: central push for an ended membership),
+    // and `voice_engine_state` (review of a6, F1: whose reports `voice_user_studio_mode` are).
+    assert_eq!(CoreEvent::NAMES.len(), 93);
 }
 
 #[gpui::test]

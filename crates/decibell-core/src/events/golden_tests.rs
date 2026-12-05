@@ -622,7 +622,9 @@ fn emit_samples() {
     emit_voice_user_speaking(0, true);
     emit_voice_muted_speaking(true);
     emit_voice_studio_mode(true);
-    emit_voice_user_studio_mode(1002, true);
+    emit_voice_engine_state(7, true);
+    emit_voice_user_studio_mode(7, 1002, true);
+    emit_voice_engine_state(7, false);
     emit_voice_user_state_changed(1002, false, true);
     emit_voice_input_level(-42.7, false);
     emit_system_idle_changed(true, 600);
@@ -913,6 +915,8 @@ const NOT_LISTENED: &[&str] = &[
     "connect_failed",
     // Native client: who sends in Studio Mode, for the spatial stage (a6).
     "voice_user_studio_mode",
+    // Native client: which voice engine those reports belong to (a6, F1).
+    "voice_engine_state",
     // Native client only (a19): Electron's renderer has no listener.
     "membership_removed",
 ];

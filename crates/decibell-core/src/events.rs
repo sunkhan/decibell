@@ -301,6 +301,7 @@ pub const VOICE_USER_SPEAKING: &str = "voice_user_speaking";
 pub const VOICE_MUTED_SPEAKING: &str = "voice_muted_speaking";
 pub const VOICE_STUDIO_MODE: &str = "voice_studio_mode";
 pub const VOICE_USER_STUDIO_MODE: &str = "voice_user_studio_mode";
+pub const VOICE_ENGINE_STATE: &str = "voice_engine_state";
 pub const VOICE_USER_STATE_CHANGED: &str = "voice_user_state_changed";
 pub const VOICE_INPUT_LEVEL: &str = "voice_input_level";
 pub const VOICE_PING_UPDATED: &str = "voice_ping_updated";
@@ -1567,11 +1568,26 @@ pub struct VoiceStudioModePayload {
     pub active: bool,
 }
 
+/// A remote sender's Music / Studio Mode as voice engine `engine` hears it (a6). `engine` is the
+/// engine's [`VoiceEngineStatePayload::engine`]: a report from an engine that has since been
+/// replaced or has ended is stale (audit of a6, F1).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VoiceUserStudioModePayload {
+    pub engine: u64,
     pub uid: i64,
     pub active: bool,
+}
+
+/// A voice engine (a channel session or a DM call) started (`running`) or ended. `engine` is
+/// unique in the process and increases with every engine started. The engine's own events
+/// ([`VoiceUserStudioModePayload`]) come after its start and before its end, in order; the
+/// events of two engines (one stopping, the next starting) can interleave. A moderator's move
+/// keeps the engine (only its encryption group changes), so it starts nothing.
+#[derive(Debug, Clone, Serialize)]
+pub struct VoiceEngineStatePayload {
+    pub engine: u64,
+    pub running: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1644,8 +1660,12 @@ pub fn emit_voice_studio_mode(active: bool) {
     emit(CoreEvent::VoiceStudioMode(VoiceStudioModePayload { active }));
 }
 
-pub fn emit_voice_user_studio_mode(uid: i64, active: bool) {
-    emit(CoreEvent::VoiceUserStudioMode(VoiceUserStudioModePayload { uid, active }));
+pub fn emit_voice_user_studio_mode(engine: u64, uid: i64, active: bool) {
+    emit(CoreEvent::VoiceUserStudioMode(VoiceUserStudioModePayload { engine, uid, active }));
+}
+
+pub fn emit_voice_engine_state(engine: u64, running: bool) {
+    emit(CoreEvent::VoiceEngineState(VoiceEngineStatePayload { engine, running }));
 }
 
 pub fn emit_voice_user_state_changed(uid: i64, is_muted: bool, is_deafened: bool) {
