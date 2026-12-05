@@ -8,6 +8,35 @@ use super::video_packet::{
     SENDER_ID_SIZE, UDP_MAX_PAYLOAD,
 };
 
+/// The receiver's clock: the machine's, and in this crate's tests one a test can
+/// set on its own thread, so a test of the NACK and hold timing reads the rules
+/// and not how busy the machine was. The product's build has only the machine's.
+mod clock {
+    use std::time::Instant;
+
+    #[cfg(not(test))]
+    #[inline]
+    pub(super) fn now() -> Instant {
+        Instant::now()
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static NOW: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[cfg(test)]
+    pub(super) fn now() -> Instant {
+        NOW.with(|n| n.get()).unwrap_or_else(Instant::now)
+    }
+
+    /// This thread's time is `t` from here on (None: the machine's again).
+    #[cfg(test)]
+    pub(super) fn set(t: Option<Instant>) {
+        NOW.with(|n| n.set(t));
+    }
+}
+
 /// Wire-safety caps. `total_packets` comes straight off an untrusted
 /// datagram and sizes the reassembly buffer (`total_packets *
 /// UDP_MAX_PAYLOAD`); unbounded, a single crafted packet allocates ~75 MB.
@@ -198,7 +227,7 @@ impl FrameAssembly {
         sizes.clear();
         sizes.resize(total_packets as usize, None);
         fec_groups.clear();
-        let now = Instant::now();
+        let now = clock::now();
         FrameAssembly {
             total_packets,
             buf,
@@ -224,7 +253,7 @@ impl FrameAssembly {
         }
         let start = index as usize * UDP_MAX_PAYLOAD;
         self.buf[start..start + payload.len()].copy_from_slice(payload);
-        self.last_packet_at = Instant::now();
+        self.last_packet_at = clock::now();
         self.highest_index = self.highest_index.max(index);
         if self.sizes[index as usize]
             .replace(payload.len() as u16)
@@ -907,7 +936,7 @@ impl VideoReceiver {
             return;
         }
 
-        let now = Instant::now();
+        let now = clock::now();
         let pool = self.pool;
         let spare = &mut self.spare;
         let sender = Self::sender_entry(&mut self.senders, frag.sender_id, now);
@@ -1007,7 +1036,7 @@ impl VideoReceiver {
     /// Process one FEC packet read in place, pushing frames that became
     /// deliverable through recovery onto `out`.
     pub fn process_fec(&mut self, fec: &FecFragment<'_>, out: &mut Vec<ReassembledFrame>) {
-        let now = Instant::now();
+        let now = clock::now();
         let spare = &mut self.spare;
         let Some(sender) = self.senders.get_mut(fec.sender_id) else {
             return;
@@ -1068,7 +1097,7 @@ impl VideoReceiver {
     /// Returns (nacks, pli_targets). PLI targets are already throttled
     /// per sender — send one UdpKeyframeRequest to each name returned.
     pub fn check_missing(&mut self) -> (Vec<NackRequest>, Vec<String>) {
-        let now = Instant::now();
+        let now = clock::now();
         let mut nacks: Vec<NackRequest> = Vec::new();
         let mut plis: Vec<String> = Vec::new();
         let spare = &mut self.spare;
@@ -1211,8 +1240,8 @@ impl VideoReceiver {
             let unchained = sender.next_delivery.is_none();
             let mut need_pli = false;
             sender.frames_in_progress.retain(|_frame_id, assembly| {
-                if assembly.last_packet_at.elapsed() >= stale_timeout
-                    || assembly.created_at.elapsed() >= max_frame_age
+                if clock::now().saturating_duration_since(assembly.last_packet_at) >= stale_timeout
+                    || clock::now().saturating_duration_since(assembly.created_at) >= max_frame_age
                 {
                     dropped += 1;
                     if assembly.is_keyframe || unchained {
@@ -1227,7 +1256,7 @@ impl VideoReceiver {
             if need_pli {
                 sender.want_pli = true;
             }
-            sender.early_fec.retain(|e| e.at.elapsed() < stale_timeout);
+            sender.early_fec.retain(|e| clock::now().saturating_duration_since(e.at) < stale_timeout);
             let frames = &sender.frames_in_progress;
             sender
                 .nack_tracking
@@ -1237,7 +1266,7 @@ impl VideoReceiver {
             log::info!("[video-recv] Dropped {} incomplete frames", dropped);
         }
         self.senders
-            .retain(|_, s| s.last_activity.elapsed() < SENDER_IDLE_TIMEOUT);
+            .retain(|_, s| clock::now().saturating_duration_since(s.last_activity) < SENDER_IDLE_TIMEOUT);
     }
 }
 

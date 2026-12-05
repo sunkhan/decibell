@@ -1,7 +1,7 @@
 //! The viewer's NACK and hold timing against the receive loop's cadence (a11, review F2):
 //! a maintenance pass every 25 ms at every phase, at 120, 60 and 30 fps, plus a 5 fps frame
-//! sent in two bursts. Time is moved by ageing the receiver's own timestamps, so the checks
-//! read the rules and not how busy the machine is.
+//! sent in two bursts. The receiver runs on a clock the test sets, so the checks read the rules
+//! and not how busy the machine is.
 
 use super::*;
 
@@ -13,35 +13,11 @@ fn packet(frame_id: u32, index: u16, total: u16, keyframe: bool) -> UdpVideoPack
     UdpVideoPacket::new(STREAMER, frame_id, index, total, keyframe, &payload)
 }
 
-/// Everything the receiver remembers the time of is `d` older: `d` has passed.
-fn age(r: &mut VideoReceiver, d: Duration) {
-    for s in r.senders.values_mut() {
-        for a in s.frames_in_progress.values_mut() {
-            a.created_at -= d;
-            a.last_packet_at -= d;
-        }
-        for held in s.pending_delivery.values_mut() {
-            held.0 -= d;
-        }
-        for t in s.nack_tracking.values_mut() {
-            t.0 -= d;
-        }
-        if let Some(t) = s.last_pli.as_mut() {
-            *t -= d;
-        }
-        if let Some(k) = s.last_keyframe.as_mut() {
-            k.1 -= d;
-        }
-        for e in s.early_fec.iter_mut() {
-            e.at -= d;
-        }
-        // `last_activity` is left alone: it only tells a restart after 1 s of silence.
-    }
-}
-
-/// A receiver with the receive loop's maintenance passes: one every 25 ms, the first at `phase`.
+/// A receiver with the receive loop's maintenance passes: one every 25 ms, the first at
+/// `phase`, on a clock this thread sets (`clock::set`): time moves only when the test says.
 struct Sim {
     r: VideoReceiver,
+    start: Instant,
     now_us: u64,
     next_pass_us: u64,
     /// (when, frame, indices) of every NACK request, and when every keyframe request went out.
@@ -50,17 +26,25 @@ struct Sim {
     delivered: Vec<(u64, u32, bool)>,
 }
 
+impl Drop for Sim {
+    fn drop(&mut self) {
+        clock::set(None);
+    }
+}
+
 impl Sim {
     fn new(phase_us: u64) -> Sim {
+        let start = Instant::now();
+        clock::set(Some(start));
         let mut r = VideoReceiver::new();
         let out = r.process_packet(&packet(0, 0, 1, true));
         assert_eq!(out.len(), 1);
-        Sim { r, now_us: 0, next_pass_us: phase_us, nacks: Vec::new(), plis: Vec::new(), delivered: Vec::new() }
+        Sim { r, start, now_us: 0, next_pass_us: phase_us, nacks: Vec::new(), plis: Vec::new(), delivered: Vec::new() }
     }
 
     fn move_to(&mut self, t_us: u64) {
         assert!(t_us >= self.now_us);
-        age(&mut self.r, Duration::from_micros(t_us - self.now_us));
+        clock::set(Some(self.start + Duration::from_micros(t_us)));
         self.now_us = t_us;
     }
 
