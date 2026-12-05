@@ -112,7 +112,7 @@ impl BodyStyle {
 
 pub fn wrapping(name: &str) -> Wrapping {
     match name {
-        "body" => Wrapping::MESSAGE,
+        "body" => Wrapping::BREAK_ALL,
         "words" => Wrapping::PRE_WRAP,
         "normal" => Wrapping::NORMAL,
         "nowrap" => Wrapping::NOWRAP,

@@ -180,7 +180,7 @@ impl ProfileModal {
     fn mono(&mut self, key: SharedString, label: impl Into<SharedString>, value: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let state = self.selectable(key, value, true, window, cx);
         let mut style = value_style(FontRole::Mono, 11., Some(0.06), cx);
-        style.wrapping = decibell_text::Wrapping::MESSAGE;
+        style.wrapping = decibell_text::Wrapping::BREAK_ALL;
         let t = cx.theme();
         let label: SharedString = label.into();
         div()

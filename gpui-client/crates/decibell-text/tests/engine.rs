@@ -73,7 +73,7 @@ fn line_boxes_are_chromiums() {
 #[test]
 fn spaces_hang_and_words_break_as_css_says() {
     let engine = common::engine();
-    // `break-all` fills the line; the space at the wrap point stays on the first line.
+    // Message text wraps between words; the space at the wrap point stays on the first line.
     let text = "aaaa bbbb cccc dddd eeee ffff gggg hhhh";
     let broken = layout(&engine, text, Wrapping::MESSAGE, 100.);
     assert!(broken.line_count() > 1);
@@ -92,6 +92,46 @@ fn spaces_hang_and_words_break_as_css_says() {
     let collapsed = layout(&engine, "  a   b\n\nc  ", Wrapping::NORMAL, 500.);
     assert_eq!(collapsed.paragraph().text(), "a b c ");
     assert_eq!(collapsed.line_count(), 1);
+}
+
+#[test]
+fn message_text_breaks_between_words() {
+    let engine = common::engine();
+    let text = "watching streaming tonight together everyone\nanother message with several words";
+    let words = layout(&engine, text, Wrapping::MESSAGE, 100.);
+    assert!(words.line_count() > 1);
+    for index in 0..words.line_count() {
+        let line = words.line(index).unwrap();
+        assert!(line.width <= 100. + 1. / 64., "line {index} is {} px wide", line.width);
+        if index > 0 {
+            let prev = text.as_bytes()[line.text.0 as usize - 1];
+            assert!(
+                matches!(prev, b' ' | b'\n'),
+                "line {index} broke inside a word at {:?} ({:?})",
+                line.text,
+                &text[line.text.0 as usize..line.text.1 as usize],
+            );
+        }
+    }
+
+    // A word wider than the box still breaks inside it so nothing overflows.
+    let long = "a".repeat(200);
+    let broken_long = layout(&engine, &long, Wrapping::MESSAGE, 100.);
+    assert!(broken_long.line_count() > 1);
+    for index in 0..broken_long.line_count() {
+        let line = broken_long.line(index).unwrap();
+        assert!(line.width <= 100. + 1. / 64., "long line {index} is {} px wide", line.width);
+    }
+
+    // `Wrapping::BREAK_ALL` keeps the old `break-all` behaviour for the fidelity corpus and
+    // values meant to fill their lines.
+    let break_all = layout(&engine, text, Wrapping::BREAK_ALL, 100.);
+    assert!(break_all.line_count() > 1);
+    let broke_inside_word = (1..break_all.line_count()).any(|index| {
+        let start = break_all.line(index).unwrap().text.0 as usize;
+        !matches!(text.as_bytes()[start - 1], b' ' | b'\n')
+    });
+    assert!(broke_inside_word, "BREAK_ALL should break inside a word");
 }
 
 #[test]

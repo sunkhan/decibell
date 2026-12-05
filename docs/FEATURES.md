@@ -102,7 +102,7 @@ real networks / hardware (see HANDOFF §7 for the full list).
 
 | Feature | Behaviour | Where |
 |---|---|---|
-| Message list | Real-DOM sliding window (no virtualisation), day dividers, grouped runs, faded pending bubbles, jump to message / to present, scroll position kept per channel. | `R/features/chat/RealMessageList.tsx`; spec `2026-08-25-real-dom-message-list-plan.md` |
+| Message list | Real-DOM sliding window (no virtualisation), day dividers, grouped runs, faded pending bubbles, jump to message / to present, scroll position kept per channel. Native client: message text wraps between words; a word longer than a line breaks inside it (owner a22 T-10; Electron breaks anywhere). | `R/features/chat/RealMessageList.tsx`; spec `2026-08-25-real-dom-message-list-plan.md` |
 | Formatting | `**bold**`, `*italic*`, `__underline__`, `~~strike~~`, inline code, fenced code blocks with highlighting (27 grammars), `$TeX$` math (KaTeX), autolinked URLs; a live preview while composing formatted text; a code / math composer panel. | `R/features/chat/richText.ts`, `CodeBlock.tsx`, `MathTex.tsx`, `RichComposer.tsx` |
 | Emoji | Twemoji picker with search and an info popover; native emoji rendered as twemoji. | `R/features/chat/EmojiPicker.tsx`, `R/components/emoji/` |
 | GIFs | GIFs tab in the picker searching KLIPY (or GIPHY) from the main process; a sent GIF is just its https URL. Content filter `low` unless "Unfiltered GIF search" is on. | `R/features/chat/GifPicker.tsx`, `M/gifs.ts` |

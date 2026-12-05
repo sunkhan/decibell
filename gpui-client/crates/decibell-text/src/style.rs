@@ -120,7 +120,7 @@ pub enum WhiteSpace {
 pub enum WordBreak {
     #[default]
     Normal,
-    /// Letters and digits break anywhere (`break-all`: message bodies).
+    /// Letters and digits break anywhere (`break-all`).
     BreakAll,
 }
 
@@ -177,8 +177,16 @@ impl Wrapping {
         white_space: WhiteSpace::Nowrap,
         ..Self::NORMAL
     };
-    /// A message body: `whitespace-pre-wrap break-all [overflow-wrap:anywhere]`.
+    /// A message body: lines break between words, a word longer than a line anywhere
+    /// (owner a22 T-10; Electron's `break-all` broke inside words).
     pub const MESSAGE: Self = Self {
+        white_space: WhiteSpace::PreWrap,
+        overflow_wrap: OverflowWrap::Anywhere,
+        ..Self::NORMAL
+    };
+    /// Electron's message style: the fidelity corpus's `body` cases, and values that should
+    /// fill their lines (fingerprints).
+    pub const BREAK_ALL: Self = Self {
         white_space: WhiteSpace::PreWrap,
         word_break: WordBreak::BreakAll,
         overflow_wrap: OverflowWrap::Anywhere,
