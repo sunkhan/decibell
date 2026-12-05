@@ -35,11 +35,24 @@ use crate::version::Version;
 pub const HOSTS: [&str; 3] = ["github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"];
 /// `kickoffInitialCheck`: the first check, this long after the window's first frame.
 pub const FIRST_CHECK_DELAY: Duration = Duration::from_secs(5);
-/// Electron checks once per start (and on "Check now"); `None` keeps that. A `Some` re-arms the
-/// one-shot timer after each check (gpui-client/PACKAGING.md lists it as the owner's call).
-pub const RECHECK_EVERY: Option<Duration> = None;
+/// After each check ends, arm the single one-shot timer for the next automatic check (decision
+/// a24 (9), 2026-12-05).
+pub const RECHECK_EVERY: Option<Duration> = Some(Duration::from_secs(6 * 60 * 60));
+/// After a system wake when the re-check interval has already passed: wait this long so the
+/// network can come back first.
+pub const WAKE_CHECK_DELAY: Duration = Duration::from_secs(30);
 /// Resumed attempts within one check before a cut download is reported.
 const DOWNLOAD_ATTEMPTS: usize = 3;
+
+/// How long until the next automatic check: `since` the last check ended by the wall clock
+/// (`None`: none has ended; `Err` from `SystemTime`: the clock went back, treated as zero).
+pub fn next_check_in(since: Option<Duration>, every: Duration, at_least: Duration) -> Duration {
+    match since {
+        None => at_least,
+        Some(s) if s >= every => at_least,
+        Some(s) => (every - s).max(at_least),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -738,5 +751,20 @@ mod tests {
         let disabled = Updater::new(settings(&origin, dir.path(), Mode::Disabled, false));
         assert!(!disabled.check(Box::new(|_| panic!("no state in a disabled build"))));
         drop(listener);
+    }
+
+    #[test]
+    fn next_check_in_counts_from_the_last_check() {
+        let six_hours = Duration::from_secs(6 * 60 * 60);
+        let one_hour = Duration::from_secs(60 * 60);
+        let wake = WAKE_CHECK_DELAY;
+        assert_eq!(RECHECK_EVERY, Some(six_hours));
+        assert_eq!(wake, Duration::from_secs(30));
+        assert_eq!(next_check_in(None, six_hours, wake), wake);
+        assert_eq!(next_check_in(Some(Duration::ZERO), six_hours, wake), six_hours);
+        assert_eq!(next_check_in(Some(one_hour), six_hours, wake), Duration::from_secs(5 * 60 * 60));
+        assert_eq!(next_check_in(Some(six_hours), six_hours, wake), wake);
+        assert_eq!(next_check_in(Some(Duration::from_secs(9 * 60 * 60)), six_hours, wake), wake);
+        assert_eq!(next_check_in(Some(six_hours - Duration::from_secs(10)), six_hours, wake), wake);
     }
 }

@@ -1825,7 +1825,9 @@ that changes what is heard needs its sample-exact test and his listening test be
   toast gets a cooler colour, clearly apart from the warning's orange: show him a capture before it lands.
   **T-14** his words: "Remove those badges." (the DARK / LIGHT badges on the theme cards) — **built** (2026-12-05: DARK / LIGHT / OLED badges removed from theme cards).
 - **a24 (9). The update check repeats every 6 hours** while the client runs (9.11; `RECHECK_EVERY`): one request
-  each time, nothing in between.
+  each time, nothing in between. **Built** (2026-12-05): `RECHECK_EVERY = Some(6 h)`, single stored timer
+  (Check now resets it), wall-clock wake handling (`WAKE_CHECK_DELAY = 30 s`), unit test
+  `next_check_in_counts_from_the_last_check`, and four `release_e2e.py` cases.
 
 **Kept as it is: closed, don't reopen.**
 

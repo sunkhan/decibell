@@ -325,10 +325,12 @@ openssl pkeyutl -sign -inkey decibell-update.pem -rawin -in decibell-native.json
 
 (`packaging/tests/release_e2e.py` uses these exact commands against a test key.)
 
-**When**: once, 5 s after the main window's first frame (`kickoffInitialCheck`), and on Check now / Try
-again — one GPUI one-shot timer; `RECHECK_EVERY` re-arms it after each check (`None`: Electron never
-re-checks; §11). A check while one runs is ignored; a disabled build never checks. The check runs on a
-thread (`decibell-update`) that exists only while it runs.
+**When**: 5 s after the main window's first frame (`kickoffInitialCheck`), on Check now / Try again, and every
+6 hours while running (`RECHECK_EVERY = Some(6 h)`, owner decision a24 (9), 2026-12-05). One GPUI `Task` timer is
+stored (re-arming replaces and cancels the pending one); on system wake (`App::on_system_wake`) it compares the
+wall clock against the last check's end and schedules one check after `WAKE_CHECK_DELAY` (30 s) when 6 hours have
+passed, or the remaining duration otherwise. A check while one runs is ignored; a disabled build never checks. The
+check runs on a thread (`decibell-update`) that exists only while it runs.
 
 **Download**: to `<profile>/update/<file>.partial`, resumed with `Range: bytes=<n>-` (a `206` whose
 `Content-Range` starts there; anything else restarts) up to three times in one check, and at the next
@@ -819,8 +821,8 @@ isn't an `ev*` tag (it failed only on `native-*`); `dlls.py` prints each DLL's s
    shortcut "Decibell", `com.decibell.app`), which also moves existing pins. **Code signing**: neither client is signed;
    SmartScreen warns on a new unsigned installer. An Authenticode certificate would be applied after
    `makensis` (`signtool sign` on `decibell.exe` before packing and on the installer).
-8. **How often to check**: Electron checks once per start and on "Check now"; so does this client
-   (`RECHECK_EVERY = None`). A long-running native client never hears of an update otherwise; set e.g. 6 h.
+8. **How often to check**: decided 2026-12-05 (a24 (9)): `RECHECK_EVERY = Some(6 h)` with one stored timer and
+   wall-clock wake handling (`WAKE_CHECK_DELAY = 30 s`).
 9. **Crash report symbolication**: upload each release's `decibell-<v>-linux-x86_64.debug` (a release /
    workflow asset) with `sentry-cli debug-files upload` (needs `SENTRY_AUTH_TOKEN`, as Electron's source
    map step); keep Sentry's "Prevent storing IP" on. Windows builds write no PDB (`debug = false`); for

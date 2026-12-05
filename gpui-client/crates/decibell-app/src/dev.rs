@@ -12,7 +12,7 @@
 //!   would), `voice <community>\t<channel>` (muted and deafened first, then the sidebar's join),
 //!   `watch <uid>` (focus a stream: watch it large), `leave`, and for the release tests
 //!   (`packaging/tests/release_e2e.py`) `restart-to-update` (the update chip's Restart),
-//!   `update-check` (About's Check now) and
+//!   `update-check` (About's Check now), `update-wake` (a system wake for the update timer) and
 //!   `update-notice-seen` (what opening About does with a failed-start notice) — read by a thread
 //!   blocked on the pipe
 //!   (no wakeups while nothing comes). `scroll` runs the scroll benchmark on the open channel
@@ -193,6 +193,11 @@ fn run_command(command: &str, window: AnyWindowHandle, cx: &mut App) -> bool {
         "update-check" => {
             let hooks = decibell_settings::SettingsHooks::get(cx).update.clone();
             hooks.map(|h| h.check(cx)).is_some()
+        }
+        // System wake for the updater's periodic check timer.
+        "update-wake" => {
+            crate::updater::on_wake(cx);
+            true
         }
         // About's "Open release page" and "Restart", as their clicks call them (the release tests
         // run signed out, where Settings can't open; `settings-close-ways` clicks them).

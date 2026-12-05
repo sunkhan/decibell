@@ -105,8 +105,10 @@ class FakeGitHub:
     """The native channel's feed for `version`, its download (cut after `cut_at` bytes on the first
     `cuts` requests; `serve` may differ from what the feed hashes), and Electron's releases."""
 
-    def __init__(self, key, version, payload, serve=None, cuts=0, cut_at=0, bad_sig_key=None):
+    def __init__(self, key, version, payload, serve=None, cuts=0, cut_at=0, bad_sig_key=None, feed_status=200):
         self.downloads = 0
+        self.feed_times = []
+        self.feed_status = feed_status
         name = f"Decibell-{version}-x86_64.AppImage"
         served = serve if serve is not None else payload
         self.server = Server(self.handle)
@@ -123,6 +125,9 @@ class FakeGitHub:
         if "/releases/download/ev" in path or path.endswith(".yml"):
             return 200, {}, b"version: 0.9.9\n", None
         if path == f"/{REPO}/releases/download/native-latest/decibell-native.json":
+            self.feed_times.append(time.monotonic())
+            if self.feed_status != 200:
+                return self.feed_status, {}, b"", None
             return 200, {}, self.feed, None
         if path == f"/{REPO}/releases/download/native-latest/decibell-native.json.sig":
             return 200, {}, self.sig, None
@@ -352,6 +357,92 @@ def updater_cases(binary, work, key, public):
     relaunch = [l for l in lines if l.startswith("decibell: update relaunch")]
     check("updater: About's Restart quits and starts this version again with --apply-update",
           sent and relaunch == ['decibell: update relaunch ["--apply-update"]'], relaunch[0] if relaunch else f"no relaunch (exit {code})")
+    gh.server.close()
+
+    # 8. Periodic re-check (a24 (9)): re-checks on its interval and only then.
+    gh = FakeGitHub(key, VERSION, payload)
+    profile, env = profile_env("recheck-interval")
+    env["DECIBELL_TEST_UPDATE_ORIGIN"] = gh.server.origin
+    env["DECIBELL_TEST_UPDATE_RECHECK_MS"] = "1500"
+    run_app(binary, profile, env, lambda ls: len(gh.feed_times) >= 3 and time.monotonic() - gh.feed_times[0] >= 4.0)
+    times = list(gh.feed_times)
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    check("updater: re-checks on its interval and only then",
+          len(times) == 3 and all(g >= 1.4 for g in gaps),
+          f"{len(times)} fetches, gaps {[round(g, 3) for g in gaps]}")
+    gh.server.close()
+
+    # 9. Check now moves the next automatic check (single timer, no second timer chain).
+    gh = FakeGitHub(key, VERSION, payload)
+    profile, env = profile_env("recheck-moves")
+    env["DECIBELL_TEST_UPDATE_ORIGIN"] = gh.server.origin
+    env["DECIBELL_TEST_UPDATE_RECHECK_MS"] = "1500"
+    control = work / "recheck-moves" / "control"
+    os.mkfifo(control)
+    env["DECIBELL_DEV_CONTROL"] = str(control)
+    asked = []
+
+    def move_next_check(ls):
+        s = states(ls)
+        if not asked and len(gh.feed_times) == 1 and s and s[-1].startswith("NotAvailable") and time.monotonic() - gh.feed_times[0] >= 0.8:
+            with open(control, "w") as fifo:
+                fifo.write("update-check\n")
+            asked.append(time.monotonic())
+        return len(gh.feed_times) >= 3 and time.monotonic() - gh.feed_times[2] >= 0.8
+
+    run_app(binary, profile, env, move_next_check)
+    times = list(gh.feed_times)
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    check("updater: Check now moves the next check",
+          bool(asked) and len(times) == 3 and gaps[0] < 1.4 and gaps[1] >= 1.4,
+          f"{len(times)} fetches, gaps {[round(g, 3) for g in gaps]}")
+    gh.server.close()
+
+    # 10. A failed check reports Error and waits for the next interval (no retry burst).
+    gh = FakeGitHub(key, VERSION, payload, feed_status=500)
+    profile, env = profile_env("recheck-error")
+    env["DECIBELL_TEST_UPDATE_ORIGIN"] = gh.server.origin
+    env["DECIBELL_TEST_UPDATE_RECHECK_MS"] = "1500"
+    lines, _ = run_app(binary, profile, env, lambda ls: len(gh.feed_times) >= 2 and sum(1 for x in states(ls) if x.startswith("Error")) >= 2)
+    times = list(gh.feed_times)
+    errors = [x for x in states(lines) if x.startswith("Error")]
+    gaps = [b - a for a, b in zip(times, times[1:])]
+    check("updater: a failed check waits for the next interval",
+          len(times) == 2 and len(errors) >= 2 and gaps[0] >= 1.4,
+          f"{len(times)} fetches, {len(errors)} error(s), gaps {[round(g, 3) for g in gaps]}")
+    gh.server.close()
+
+    # 11. System wake checks once ~WAKE_CHECK_DELAY later when the interval has passed (and not again right after).
+    gh = FakeGitHub(key, VERSION, payload)
+    profile, env = profile_env("recheck-wake")
+    env["DECIBELL_TEST_UPDATE_ORIGIN"] = gh.server.origin
+    env["DECIBELL_TEST_UPDATE_DELAY_MS"] = "60000"
+    env["DECIBELL_TEST_UPDATE_RECHECK_MS"] = "60000"
+    env["DECIBELL_TEST_UPDATE_WAKE_MS"] = "200"
+    control = work / "recheck-wake" / "control"
+    os.mkfifo(control)
+    env["DECIBELL_DEV_CONTROL"] = str(control)
+    woke = []
+    woke_again = []
+
+    def wake_checks_once(ls):
+        s = states(ls)
+        if not woke and s[:1] == ["Idle"]:
+            with open(control, "w") as fifo:
+                fifo.write("update-wake\n")
+            woke.append(time.monotonic())
+        if woke and not woke_again and len(gh.feed_times) >= 1 and s[-1].startswith("NotAvailable") and time.monotonic() - gh.feed_times[0] >= 0.1:
+            with open(control, "w") as fifo:
+                fifo.write("update-wake\n")
+            woke_again.append(time.monotonic())
+        return bool(woke_again) and time.monotonic() - woke_again[0] >= 0.6
+
+    lines, _ = run_app(binary, profile, env, wake_checks_once)
+    times = list(gh.feed_times)
+    delay = (times[0] - woke[0]) if (times and woke) else -1
+    check("updater: wake checks once when the interval has passed",
+          bool(woke_again) and len(times) == 1 and 0.1 <= delay <= 2.0,
+          f"{len(times)} fetches, delay after wake {round(delay, 3)}s")
     gh.server.close()
 
 

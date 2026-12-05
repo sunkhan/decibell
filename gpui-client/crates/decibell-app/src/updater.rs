@@ -3,9 +3,11 @@
 //! - **State**: every state the updater reaches lands in the model's `UpdateStore` (Settings →
 //!   About, the user panel's chip), with the mode and this build's version.
 //! - **When**: once, [`decibell_release::update::FIRST_CHECK_DELAY`] after the main window's
-//!   first frame (`kickoffInitialCheck`), and on "Check now" / "Try again"; one GPUI one-shot
-//!   timer, re-armed after a check only if `RECHECK_EVERY` says so (Electron: never); never while a
-//!   check runs; never in a disabled (development) build.
+//!   first frame (`kickoffInitialCheck`), then every [`decibell_release::update::RECHECK_EVERY`]
+//!   (6 hours) after each check ends, and on "Check now" / "Try again"; a single GPUI one-shot
+//!   timer (re-arming cancels the previous one); on system wake (`App::on_system_wake`), re-armed
+//!   from the wall-clock time the last check ended (after [`decibell_release::update::WAKE_CHECK_DELAY`]
+//!   if the interval has passed); never while a check runs; never in a disabled (development) build.
 //! - **Restart** (About's button, the chip): asks first while files upload (the quit guard, as
 //!   Electron's `before-quit`), then the window closes, the core shuts down, and this version starts
 //!   again with `--apply-update` alone (never this start's arguments: an old `decibell://` link
@@ -17,14 +19,15 @@
 //! - **Open release page**: the feed's release in the browser.
 //!
 //! The check runs on the updater's own thread; its states come back over a channel that wakes the
-//! UI thread once per state and closes when the check ends. Nothing runs at rest.
+//! UI thread once per state and closes when the check ends. Between checks only the single
+//! one-shot timer sleeps; nothing runs at rest.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use decibell_model::Model;
 use decibell_model::stores::update::{UpdateMode, UpdateStatus, UpdateStore};
@@ -32,7 +35,7 @@ use decibell_release::apply::{Failed, Staged};
 use decibell_release::update::{self, Mode, Settings, Status, Updater};
 use decibell_settings::{SettingsHooks, UpdateHooks};
 use futures::StreamExt as _;
-use gpui::{AnyWindowHandle, App, Entity, Global, SharedString, Window};
+use gpui::{AnyWindowHandle, App, Entity, Global, SharedString, Subscription, Task, Window};
 
 /// Restart was asked for: after the event loop, start again to apply.
 static RESTART: AtomicBool = AtomicBool::new(false);
@@ -46,6 +49,11 @@ struct Installed {
     store: Entity<UpdateStore>,
     /// The profile's update directory (`failed.json`).
     dir: PathBuf,
+    /// The single pending automatic-check timer (replacing it cancels the previous one).
+    timer: Option<Task<()>>,
+    /// Wall-clock time the last check ended, for `on_wake` across suspends.
+    last_check_end: Option<SystemTime>,
+    _wake: Subscription,
 }
 
 impl Global for Installed {}
@@ -92,7 +100,8 @@ pub fn install(model: &Model, profile: &Path, trial: Option<String>, window: Any
         u.set(UpdateStatus::Idle, model_mode(mode), crate::VERSION.into(), cx);
         u.set_failed_notice(notice, cx);
     });
-    cx.set_global(Installed { updater, store, dir });
+    let wake = cx.on_system_wake(on_wake);
+    cx.set_global(Installed { updater, store, dir, timer: None, last_check_end: None, _wake: wake });
     SettingsHooks::set_update_hooks(Rc::new(Hooks), cx);
     cx.on_action(|_: &decibell_shell::RestartToUpdate, cx| quit_and_install(cx));
 
@@ -102,7 +111,12 @@ pub fn install(model: &Model, profile: &Path, trial: Option<String>, window: Any
                 decibell_release::apply::report_started(pipe);
             }
             if mode != Mode::Disabled {
-                arm(first_check_delay(), cx);
+                let should_arm = cx.try_global::<Installed>().is_some_and(|i| {
+                    i.timer.is_none() && i.last_check_end.is_none() && !i.updater.busy()
+                });
+                if should_arm {
+                    arm(first_check_delay(), cx);
+                }
             }
         })
     });
@@ -129,6 +143,22 @@ fn first_check_delay() -> Duration {
     update::FIRST_CHECK_DELAY
 }
 
+fn recheck_every() -> Option<Duration> {
+    #[cfg(feature = "dev")]
+    if let Some(ms) = std::env::var("DECIBELL_TEST_UPDATE_RECHECK_MS").ok().and_then(|v| v.parse().ok()) {
+        return Some(Duration::from_millis(ms));
+    }
+    update::RECHECK_EVERY
+}
+
+fn wake_check_delay() -> Duration {
+    #[cfg(feature = "dev")]
+    if let Some(ms) = std::env::var("DECIBELL_TEST_UPDATE_WAKE_MS").ok().and_then(|v| v.parse().ok()) {
+        return Duration::from_millis(ms);
+    }
+    update::WAKE_CHECK_DELAY
+}
+
 /// Development builds under the release tests: each state on stdout, for the test to follow.
 fn marker(status: &UpdateStatus) {
     #[cfg(feature = "dev")]
@@ -149,19 +179,60 @@ fn notice_marker(text: &str) {
     let _ = text;
 }
 
-/// The one-shot timer: a check `after` from now.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Timer,
+    User,
+}
+
+/// The single one-shot timer: a check `after` from now (replaces and cancels any pending timer).
 fn arm(after: Duration, cx: &mut App) {
     let timer = cx.background_executor().timer(after);
-    cx.spawn(async move |cx| {
+    let task = cx.spawn(async move |cx| {
         timer.await;
-        cx.update(check);
-    })
-    .detach();
+        cx.update(timed_check);
+    });
+    if cx.has_global::<Installed>() {
+        cx.global_mut::<Installed>().timer = Some(task);
+    }
+}
+
+/// The timer fired: skip while a self-update download is already waiting for Restart (keeps the
+/// chip steady; "Check now" still checks).
+fn timed_check(cx: &mut App) {
+    let skip = cx.try_global::<Installed>().is_some_and(|i| {
+        i.updater.mode() == Mode::SelfUpdate && matches!(i.store.read(cx).status, UpdateStatus::Downloaded { .. })
+    });
+    if skip {
+        if let Some(every) = recheck_every() {
+            arm(every, cx);
+        }
+        return;
+    }
+    check_from(Origin::Timer, cx);
+}
+
+/// System wake (and `dev.rs`'s `update-wake`): re-arm the single timer from the wall-clock time
+/// the last check ended, since Linux's monotonic timer doesn't advance while suspended.
+pub(crate) fn on_wake(cx: &mut App) {
+    let Some(every) = recheck_every() else { return };
+    let Some(installed) = cx.try_global::<Installed>() else { return };
+    if installed.updater.mode() == Mode::Disabled || installed.updater.busy() {
+        return;
+    }
+    let since = installed.last_check_end.map(|t| SystemTime::now().duration_since(t).unwrap_or_default());
+    let delay = update::next_check_in(since, every, wake_check_delay());
+    arm(delay, cx);
 }
 
 /// "Check now": a check unless one runs; its states go to the store as they come.
 fn check(cx: &mut App) {
+    check_from(Origin::User, cx);
+}
+
+fn check_from(origin: Origin, cx: &mut App) {
     let Some(installed) = cx.try_global::<Installed>() else { return };
+    let previous = installed.store.read(cx).status.clone();
     let (tx, mut rx) = futures::channel::mpsc::unbounded::<Status>();
     let started = installed.updater.check(Box::new(move |status| {
         let _ = tx.unbounded_send(status);
@@ -170,9 +241,18 @@ fn check(cx: &mut App) {
         return;
     }
     let store = installed.store.clone();
+    cx.global_mut::<Installed>().timer = None;
+    let keep_previous = origin == Origin::Timer
+        && matches!(previous, UpdateStatus::Available { .. } | UpdateStatus::Downloaded { .. });
     cx.spawn(async move |cx| {
         while let Some(status) = rx.next().await {
-            let status = model_status(status);
+            let status = match model_status(status) {
+                UpdateStatus::Error { message } if keep_previous => {
+                    log::warn!("[update] scheduled check failed: {message}");
+                    previous.clone()
+                }
+                other => other,
+            };
             marker(&status);
             cx.update(|cx| {
                 store.update(cx, |u, cx| {
@@ -182,9 +262,14 @@ fn check(cx: &mut App) {
             });
         }
         // The check is over (the updater dropped its end).
-        if let Some(every) = update::RECHECK_EVERY {
-            cx.update(|cx| arm(every, cx));
-        }
+        cx.update(|cx| {
+            if cx.has_global::<Installed>() {
+                cx.global_mut::<Installed>().last_check_end = Some(SystemTime::now());
+            }
+            if let Some(every) = recheck_every() {
+                arm(every, cx);
+            }
+        });
     })
     .detach();
 }

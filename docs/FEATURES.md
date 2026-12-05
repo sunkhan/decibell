@@ -170,7 +170,7 @@ real networks / hardware (see HANDOFF §7 for the full list).
 | Settings → Codecs | AV1 / HEVC use, refresh codec capabilities, take stream with me. | `CodecsTab.tsx` |
 | Settings → About | Version and update status / check. | `AboutTab.tsx` |
 | Settings windows | One shared frame; below 1024 px the sidebar folds to an icon rail; app minimum 800 × 600. | `R/components/SettingsWindow.tsx` |
-| Auto-update | electron-updater against GitHub releases. | `M/update.ts` |
+| Auto-update | electron-updater against GitHub releases. *Native:* its own updater (`decibell-release`), checking 5 s after start, on Check now, and again every 6 hours while it runs (once after a wake when 6 hours have passed). | `M/update.ts`, `G/decibell-release/src/update.rs`, `G/decibell-app/src/updater.rs` |
 | Deep links | `decibell://invite/<CODE>` opens the join dialog. | `M/index.ts`, `R/features/servers/DeepLinkJoinModal.tsx` |
 | Taskbar flash | On an incoming call when the window isn't focused (not in DND). | `M/window.ts` |
 | Crash reports | Sentry, opt-in, DSN baked into release builds. | `M/sentry.ts`, `R/lib/sentry.ts` |
