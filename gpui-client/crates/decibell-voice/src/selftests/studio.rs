@@ -7,8 +7,9 @@
 //!   on the left and 660 Hz on the right; perf4 listens on a sink of its own. Studio Mode switched
 //!   on in Settings → Audio reaches the engine at once (the engine's `voice_studio_mode` answer and
 //!   its log), the STUDIO badge shows, echo cancellation's system loopback goes (the speech
-//!   processing is bypassed), the processing controls are drawn dimmed and the dimmed automatic-
-//!   sensitivity switch changes nothing (C-25); perf4 hears 440 Hz on the left and 660 Hz on the
+//!   processing is bypassed), the processing controls are drawn dimmed and clicks on the dimmed
+//!   auto-sensitivity, echo-cancellation, noise-suppression and gain-control controls change
+//!   nothing (C-25, a3); perf4 hears 440 Hz on the left and 660 Hz on the
 //!   right, apart, at the level played (no suppressor or gain control in the way): a client decodes
 //!   a packet in stereo only when it is flagged so. Off again: all of it goes back.
 //! - `voice-stream-stereo`: perf4 streams a recording whose sound is 440 Hz left and 660 Hz right;
@@ -28,7 +29,7 @@ const RIGHT_HZ: f32 = 660.;
 /// The tones' amplitude as played (−12 dBFS).
 const AMPLITUDE: f32 = 0.25;
 
-const STUDIO_ABOUT: &str = "Studio Mode in a session (C-26, C-25): our microphone is a two-channel test sink playing 440 Hz left and 660 Hz right; switched on in Settings → Audio it reaches the engine at once (its answer and log), the STUDIO badge shows, echo cancellation's loopback goes, the processing controls are drawn dimmed and a click on the dimmed auto-sensitivity switch changes nothing; perf4, listening on a sink of its own, hears 440 Hz left and 660 Hz right apart at the level played; off again, all back";
+const STUDIO_ABOUT: &str = "Studio Mode in a session (C-26, C-25, a3): our microphone is a two-channel test sink playing 440 Hz left and 660 Hz right; switched on in Settings → Audio it reaches the engine at once (its answer and log), the STUDIO badge shows, echo cancellation's loopback goes, the processing controls are drawn dimmed and clicks on the dimmed auto-sensitivity, echo-cancellation, noise-suppression and gain-control controls change nothing; perf4, listening on a sink of its own, hears 440 Hz left and 660 Hz right apart at the level played; off again, all back";
 const STEREO_ABOUT: &str = "stereo stream audio (C-14): perf4 streams 440 Hz left / 660 Hz right; watched with the switch off both ears get both tones, switched on in Settings → Audio each ear its own, off again both, and four times more by the setting (C-44); saved on before a session: stereo from its start (C-43)";
 
 pub(super) fn tests() -> Vec<SelfTest> {
@@ -285,6 +286,29 @@ async fn check_studio(cx: TestCx) -> Result<()> {
     ensure!(after == auto, "a click on the dimmed auto-sensitivity switch changed the saved value ({auto} → {after})");
     ensure!(probes::text_of("audio-auto-sensitivity-drawn").as_deref() == Some("off"), "the auto-sensitivity switch moved");
     cx.log(format_args!("drawn dimmed; the auto-sensitivity switch reads off and two clicks on it left the saved value at {auto}"));
+    // The three dimmed processing controls take no clicks either (C-25's second half, D-18, a3).
+    let (aec_before, ns_before, agc_before) = cx.update(|_, cx| {
+        let s = model(cx).settings.read(cx).get();
+        (s.aec_enabled, s.noise_suppression_level, s.agc_enabled)
+    })?;
+    for probe in ["audio-aec", "audio-ns:0", "audio-ns:2", "audio-agc"] {
+        let control = scroll_into_view_live(&cx, probe).await?;
+        cx.click(control.center())?;
+        park_pointer(&cx)?;
+        cx.sleep(Duration::from_millis(250)).await;
+    }
+    cx.sleep(Duration::from_millis(500)).await;
+    let (aec_after, ns_after, agc_after) = cx.update(|_, cx| {
+        let s = model(cx).settings.read(cx).get();
+        (s.aec_enabled, s.noise_suppression_level, s.agc_enabled)
+    })?;
+    ensure!(
+        (aec_after, ns_after, agc_after) == (aec_before, ns_before, agc_before),
+        "a click on the dimmed processing controls changed the saved values: aec {aec_before} → {aec_after}, ns {ns_before} → {ns_after}, agc {agc_before} → {agc_after}"
+    );
+    cx.log(format_args!(
+        "clicks on the dimmed echo-cancellation, noise-suppression (Off, Enhanced) and gain-control controls left the saved values at ({aec_after}, {ns_after}, {agc_after})"
+    ));
     close_settings(&cx).await?;
     wait_probe(&cx, "user-panel-studio").await?;
     cx.log("the user panel shows the STUDIO badge");

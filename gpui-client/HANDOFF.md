@@ -1755,6 +1755,9 @@ that changes what is heard needs its sample-exact test and his listening test be
   one "+N streams" tile for the streams that don't fit, so nothing in the channel is missing from the grid.
 - **a3. Studio Mode's dimmed switches are inert** (C-25's second half, D-18; 7.12, 9.5): Echo Cancellation, Noise
   Suppression and Automatic Gain Control take no clicks while Studio Mode is on, like the auto-sensitivity switch.
+  **Built** (2026-12-05): `processing_change` in `decibell-settings/src/tabs/audio.rs` gates all three handlers
+  while `studio_mode` is on; unit test `the_processing_controls_change_nothing_in_studio_mode` and extended
+  `voice-studio` self-test.
 - **a4. No "You're muted" bubble in fullscreen without Speak** (C-35 / D-6; 7.14, 8.4): the fullscreen stream bar
   follows the user panel's rule.
 - **a5. Clipping: the counting stays, the text is corrected** (C-37; 7.15). Raw full-scale samples keep counting

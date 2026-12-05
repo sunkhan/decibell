@@ -401,6 +401,13 @@ fn auto_sensitivity_toggled(studio: bool, saved: bool) -> Option<bool> {
     (!studio).then_some(!saved)
 }
 
+/// What a click on Echo Cancellation, Noise Suppression or Automatic Gain Control saves. In Studio
+/// Mode the three are bypassed and drawn dimmed, and a click changes nothing: each saved choice
+/// waits, as the person left it, for Studio Mode to end (audit 2, C-25, D-18; owner decision a3).
+fn processing_change<T>(studio: bool, next: T) -> Option<T> {
+    (!studio).then_some(next)
+}
+
 /// JavaScript's `Math.round`: halves go up (-50.5 → -50), where Rust's `round` goes away from 0.
 fn js_round(x: f64) -> f64 {
     (x + 0.5).floor()
@@ -513,7 +520,7 @@ impl NsMode {
     }
 }
 
-fn noise_suppression_card(level: u8, cx: &mut App) -> AnyElement {
+fn noise_suppression_card(level: u8, studio: bool, cx: &mut App) -> AnyElement {
     let theme = cx.theme();
     let mode = NsMode::from_level(level);
     div()
@@ -550,7 +557,11 @@ fn noise_suppression_card(level: u8, cx: &mut App) -> AnyElement {
                 mode,
             )
             .probe("audio-ns")
-            .on_change(|next: &NsMode, _, cx| actions::voice::set_noise_suppression_level(next.level(), cx)),
+            .on_change(move |next: &NsMode, _, cx| {
+                if let Some(level) = processing_change(studio, next.level()) {
+                    actions::voice::set_noise_suppression_level(level, cx);
+                }
+            }),
         )
         .into_any_element()
 }
@@ -999,7 +1010,7 @@ impl Render for AudioTab {
         let studio = s.studio_mode;
         let spatial = s.spatial_audio;
         // What the self-tests read of the drawn state: the auto-sensitivity switch as drawn, and
-        // whether the processing controls are drawn dimmed (Studio Mode).
+        // whether the processing controls are drawn dimmed and inert (Studio Mode).
         decibell_shell::probes::text("audio-auto-sensitivity-drawn", &SharedString::new_static(if auto_sens && !studio { "on" } else { "off" }));
         decibell_shell::probes::text("audio-processing-drawn", &SharedString::new_static(if studio { "dimmed" } else { "live" }));
         let sensitivity = (s.input_mode == InputMode::VoiceActivity).then(|| {
@@ -1067,13 +1078,21 @@ impl Render for AudioTab {
                         .child(
                             ToggleRow::new("audio-aec", "Echo Cancellation", "Remove speaker audio bleeding into your microphone", s.aec)
                                 .probe("audio-aec")
-                                .on_toggle(move |_, _, cx| actions::voice::set_aec_enabled(!s.aec, cx)),
+                                .on_toggle(move |_, _, cx| {
+                                    if let Some(on) = processing_change(studio, !s.aec) {
+                                        actions::voice::set_aec_enabled(on, cx);
+                                    }
+                                }),
                         )
-                        .child(noise_suppression_card(s.ns, cx))
+                        .child(noise_suppression_card(s.ns, studio, cx))
                         .child(
                             ToggleRow::new("audio-agc", "Automatic Gain Control", "Normalize your microphone volume for consistent levels", s.agc)
                                 .probe("audio-agc")
-                                .on_toggle(move |_, _, cx| actions::voice::set_agc_enabled(!s.agc, cx)),
+                                .on_toggle(move |_, _, cx| {
+                                    if let Some(on) = processing_change(studio, !s.agc) {
+                                        actions::voice::set_agc_enabled(on, cx);
+                                    }
+                                }),
                         ),
                 ),
         );
@@ -1173,6 +1192,20 @@ mod tests {
         assert_eq!(auto_sensitivity_toggled(true, false), None);
         assert_eq!(auto_sensitivity_toggled(false, true), Some(false));
         assert_eq!(auto_sensitivity_toggled(false, false), Some(true));
+    }
+
+    /// In Studio Mode the three dimmed processing controls are inert: each saved choice stays as
+    /// left until Studio Mode ends (audit 2, C-25, D-18; owner decision a3).
+    #[test]
+    fn the_processing_controls_change_nothing_in_studio_mode() {
+        assert_eq!(processing_change(true, false), None);
+        assert_eq!(processing_change(true, true), None);
+        assert_eq!(processing_change(true, NsMode::Off.level()), None);
+        assert_eq!(processing_change(true, NsMode::Enhanced.level()), None);
+        assert_eq!(processing_change(false, false), Some(false));
+        assert_eq!(processing_change(false, true), Some(true));
+        assert_eq!(processing_change(false, NsMode::Off.level()), Some(0));
+        assert_eq!(processing_change(false, NsMode::Enhanced.level()), Some(2));
     }
 
     #[test]
