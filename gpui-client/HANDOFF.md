@@ -43,7 +43,8 @@ session scratchpad (nothing that matters lives there: logs and captures are unde
   149.6 MB private with the desktop in use). The rest of the goal's evidence was printed in the conversation on
   2026-12-04 (PARITY.md in full, the checks, the capture table).
 - **The owner answered §6 (a) on 2026-12-05**, all 26 decisions, question by question: §6 (a) holds each answer
-  (to build / kept / still open). **Nothing of it is built: he chose "Wait for my word"** for the start, and
+  (to build / kept / still open). **Nothing of it is built: he chose "Wait for my word"** for the start (one
+  exception he asked for directly the same day: a14, the message of a picture too large to show), and
   "After the changes land" for his own tests (b) to (e). Until he gives the word, only records were changed
   (this file, `PARITY.md`, CLAUDE.md) and, on his word, two Actions variables on GitHub (the AppImage pins, §6).
 
@@ -172,7 +173,8 @@ with their stream; FFmpeg enums are range-checked before the transmute.
    the checks). A split that keeps files apart: voice in the core (a9 DTX, a10 48 kHz, a6's fold to mono, each
    with its sample-exact tests); streams in the core (a11 parity inside the bitrate and served NACKs); voice
    UI (a2 the grid, a3, a4, a5's tooltip, a6's setting and stage, a7's texts, T-9); the shell and themes (a1
-   toasts and the banner with a new coverage measurement, T-6, T-10, T-11, T-12, T-14); pictures (a14, a15);
+   toasts and the banner with a new coverage measurement, T-6, T-10, T-11, T-12, T-14); pictures (a15; a14's
+   message fix he asked for at once, see §6);
    Go Live and updates (a12's note, a24's 6-hour re-check); and a19 alone (`MEMBERSHIP_REMOVED`: the one wire
    and central change he allowed, with central's e2e suite and sanitizers). `docs/FEATURES.md` follows each
    (7.5, 7.15, the "not built" list for a26's spellcheck and zoom, now "never").
@@ -1753,11 +1755,16 @@ that changes what is heard needs its sample-exact test and his listening test be
   resend the ones a viewer NACKs. Then d2, also under loss.
 - **a12. 4K at 120 fps stays offered, with a note** (D-13; 8.2): picking it in Go Live shows a short hint that
   this machine may not keep up at that size and rate.
-- **a14. A higher picture cap in the viewer only** (B-16; 6.6). He asked whether the memory is freed quickly once
-  a picture is no longer viewed: by the code it is (`viewer/mod.rs`: the full-size decode lives only during the
-  decode and while zoomed past the fit size, and is dropped at a zoom back, a step or the close; not measured).
-  Chosen: a picture opened by a click decodes up to about 216 MP (a 108 and a 200 MP phone photo), one at a
-  time; everything decoded without a click (link previews, the list) keeps the 64 MP cap.
+- **a14. The picture cap stays 64 MP everywhere; the refused picture's message is fixed** (B-16; 6.6, 6.8).
+  **Asked for at once: this one is not held by "Wait for my word".** His first answer (a cap of about 216 MP for
+  a picture opened in the viewer) he withdrew the same day, after asking what happens with a very large picture
+  (by the code: about 325 MB for a 108 MP photo and 600 MB for a 200 MP one while it decodes and while zoomed
+  in). His words: "Okay, I changed my mind. Let's keep the viewer behavior the same way for pictures above 64MP
+  (so it should just show the scaled-up thumbnail for them, and users should get the full resolution picture
+  when they save it.) Fix the refused picture message for this." So: over the caps the viewer shows the
+  thumbnail scaled up and says the picture is too large to show at full size, in place of "Couldn't load the
+  original · Retry" (a retry that could never succeed), and Save writes the original file. Branch
+  `wip/viewer-too-large`.
 - **a15. The last few large animations stay encoded** (B-18; 6.6): GIFs and WebPs over 4 MiB that were just shown
   are kept within a fixed budget (he was shown "for example 32 MiB in total, oldest dropped first"), so a scroll
   back plays at once.

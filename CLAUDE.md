@@ -225,8 +225,9 @@ push, wait for it to go green, then tag (HANDOFF §5.15).
   on by default (heard unplaced and absent from the stage; off: folded to mono, then placed); the automatic gate
   is not retuned for knocks under Standard suppression (FEATURES says what gets through). **Streams**: the
   bitrate chosen in Go Live is the total sent, loss-recovery parity included; senders serve viewers' NACKs;
-  4K at 120 fps stays offered with a note. **Pictures**: 64 MP for everything decoded without a click, about
-  216 MP for a picture opened in the viewer. **Kept on purpose**: a kick isn't a ban (a kicked member may rejoin
+  4K at 120 fps stays offered with a note. **Pictures**: the 64 MP decode cap holds everywhere, the viewer
+  included (he first chose a higher cap for the viewer and withdrew it the same day): a larger picture shows
+  its thumbnail scaled up and says it is too large to show at full size, and Save writes the original file. **Kept on purpose**: a kick isn't a ban (a kicked member may rejoin
   a public community); the community accepts a role change on the owner; a Log Out that couldn't reach central
   leaves the device listed; the active tile's glow rests while the window is unfocused; the unwinding release
   profile and the malloc pin; the two Pure Black themes as they are; no patch for the drop target's swell; every
