@@ -10,7 +10,7 @@ for every behaviour. Owner decision 2026-11-26: GPUI, not Qt (`qt-client/` is th
 (the stream path), `gpui-client/PARITY.md` (the checklist), `docs/FEATURES.md`, `ARCHITECTURE.md` §7.3,
 `electron-client/HANDOFF.md` §5 (native gotchas apply here too).
 
-## Resume here (state on 2026-12-05: audit 2 and its fixes are landed; the owner answered §6's decisions; the work they ask for waits for his word)
+## Resume here (state on 2026-12-05, evening: the owner built his §6 decisions himself in 23 commits; their review is under way)
 
 **Read this section, then `PARITY.md` and §6.** Nothing else is needed to continue. The local stack is up
 unless the machine restarted (`tools/dev/local-stack.sh status` / `up`); a reboot also empties `/tmp` and the
@@ -174,6 +174,21 @@ with their stream; FFmpeg enums are range-checked before the transmute.
 
 ### What to do next, in order
 
+0. **The review of the owner's 23 commits (`41e640aa..8b96259a`, pushed 2026-12-05 evening) is under way; finish
+   it first.** He built all 21 decided changes with another tool, one commit per decision (ids in the subjects),
+   said "I implemented them, and ran the verification pass. It's successful", and his commits set `PARITY.md` to
+   58 done / 45 needs owner / 0 partial and wrote "**Built**" into §6 (a): **none of that is confirmed until this
+   review says so.** Started 2026-12-05 about 20:55: six reviewers reading the code against the notes (read-only;
+   names `sound` a9 a10 a6, `voice-ui` a2 a3 a4 a5 a7 T-9, `streams` a11, `toasts-pictures` a1 a15, `small`
+   T-6 T-10 T-11 T-12 T-14 a12 a24 (9), `a19`) and two verification runs in `.worktrees/land` (the Rust checks,
+   the stack rebuilt, every self-test on the private display; central's suite with both sanitizers and the
+   community's suite). Briefs and reports: `~/.cache/decibell-dev/scratch/owner-review/` (`common.md` is the
+   reviewers' brief; `<name>.md` their reports; `verify-rust-report.md`, `verify-servers-report.md`). If the
+   session was cut off: read the reports that exist, rerun what is missing from the briefs there. Then: report
+   to him per decision (built as decided, or what differs), fix or hand back what the review found (his choice),
+   correct `PARITY.md` and §6 where a claim doesn't hold, and write the verification of the new head into "Where
+   things stand" (it still describes `7fa1123f`). The steps below are from before he built: 1 and 2 are done by
+   his commits, 3 follows the review.
 1. **Wait for the owner.** He answered §6 (a) on 2026-12-05 and chose "Wait for my word" before any of it is
    built. Later that day he said how he means to go on: "I was thinking I could implement them and then you could
    review." So: **he implements, the session reviews.** What to build, where and how is written out per decision
