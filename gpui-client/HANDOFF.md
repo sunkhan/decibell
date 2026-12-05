@@ -1789,7 +1789,9 @@ that changes what is heard needs its sample-exact test and his listening test be
   the total sent: the picture gets what is left after parity (about 83 %). Senders keep recent packets and
   resend the ones a viewer NACKs. Then d2, also under loss.
 - **a12. 4K at 120 fps stays offered, with a note** (D-13; 8.2): picking it in Go Live shows a short hint that
-  this machine may not keep up at that size and rate.
+  this machine may not keep up at that size and rate. **Built** (2026-12-05): `Encoders::may_not_keep_up`, muted
+  hint under Go Live's Frame rate field, unit test `the_4k_120_note_follows_the_planned_encoder`, screen
+  `go-live-4k120`, and extended `voice-golive-dialog`.
 - **a14. The picture cap stays 64 MP everywhere; the refused picture's message is fixed** (B-16; 6.6, 6.8).
   **Asked for at once: this one is not held by "Wait for my word".** His first answer (a cap of about 216 MP for
   a picture opened in the viewer) he withdrew the same day, after asking what happens with a very large picture
@@ -2023,7 +2025,8 @@ tests its `PARITY.md` row names, and none of it has been heard by anyone.
   1440p120 and 4K60 (frames sent against captured in the stats); a change of the shared window's size mid-stream
   (no test source here can resize), and whether the capture ever stops taking frames from a compositor's node;
   once with `DECIBELL_ENCODER=software`; with "Take stream with me" on, a switch of channel carries the stream;
-  a second client not watching sees its thumbnail at the start, 2 s later, then every 15 s.
+  a second client not watching sees its thumbnail at the start, 2 s later, then every 15 s; pick Source and 120:
+  the note shows.
 - **c4. The desktop's file dialog** (2.1, 4.5; GPUI patch `0041`). Settings → Account → Change picture and Server
   Settings → Overview's picture, on KDE and on GNOME: the dialog's type list shows "Images" first.
 - **c5. Auto-away** (2.4). KDE Wayland with "Away after" at 1 minute: Away within a few seconds of it, Online at the

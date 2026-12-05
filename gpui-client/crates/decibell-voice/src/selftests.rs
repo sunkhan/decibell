@@ -62,7 +62,7 @@ const TESTS: &[(&str, &str)] = &[
     ("voice-speaking-idle", "in Lounge with a quiet peer: 0 frames drawn over 10 s (unfocused, then focused)"),
     ("voice-mute", "the dock's mute / deafen reach the model and the peer; the mic button while deafened (dock, user panel, hotkey) undeafens and unmutes in one change, nothing shown in between, the peer ending on unmuted (audit 2, L-7)"),
     ("voice-watch", "a headless peer streams a .dbv recording: watched through the whole path at its rate, 0 dropped; mini-player; stop frees the decoder"),
-    ("voice-golive-dialog", "(Advanced's resolution writes the stream settings) the Go Live dialog opens, presets switch, software-only caps grey presets out (no capture)"),
+    ("voice-golive-dialog", "(Advanced's resolution writes the stream settings) the Go Live dialog opens, presets switch, software-only caps grey presets out, Source at 120 fps on a 4K hardware encoder shows its note and 60 fps hides it (no capture)"),
     ("call-ring", "perf4 calls: the card rings and the ring loops on the test sink until declined; again under Do Not Disturb: the card, no ring; answer, the call stage connects (P2P over loopback) and takes the microphone from a running mic test, hang up"),
     ("voice-cues", "in Lounge on a null sink: a sound and the looping ring play in the session's own output stream (no second stream, no cue thread) and show on the session's input meter; the mic test is refused; nothing is left open after leaving"),
     ("voice-switch", "switching voice channels shows us in the new one at once; then the dock's Leave button takes us out with the Disconnect sound"),
@@ -1729,6 +1729,36 @@ async fn check_golive(cx: TestCx) -> Result<()> {
         wait_for(&cx, Duration::from_secs(3), &format!("Advanced's {want:?} saved"), move |cx| settings(cx).resolution == want).await?;
         cx.log(format_args!("Advanced → resolution {want:?}: saved in the stream settings"));
     }
+    // 4K at 120 fps note (a12): with a 4K-capable hardware encoder, Source + 120 shows the note,
+    // and dropping back to 60 hides it.
+    cx.update(|_, cx| {
+        let encoders = crate::codecs::Encoders::global(cx);
+        encoders.update(cx, |e, cx| e.pin(hardware_caps(), cx));
+    })?;
+    draw_pending(&cx)?;
+    settle_drawn(&cx).await?;
+    click_probe(&cx, "go-live-resolution:2").await?;
+    wait_for(&cx, Duration::from_secs(3), "Advanced's Source saved", move |cx| settings(cx).resolution == StreamResolution::Source).await?;
+    draw_pending(&cx)?;
+    settle_drawn(&cx).await?;
+    click_probe(&cx, "go-live-fps:4").await?;
+    wait_for(&cx, Duration::from_secs(3), "Advanced's 120 fps saved", move |cx| settings(cx).fps == 120).await?;
+    draw_pending(&cx)?;
+    wait_for(&cx, Duration::from_secs(3), "the 4K120 note shown", |_| {
+        probes::text_of("go-live-fps-note").as_deref() == Some(crate::go_live::FPS_NOTE)
+    })
+    .await?;
+    cx.log("Advanced → Source + 120 fps: the 4K120 note is shown");
+    settle_drawn(&cx).await?;
+    click_probe(&cx, "go-live-fps:3").await?;
+    wait_for(&cx, Duration::from_secs(3), "Advanced's 60 fps saved", move |cx| settings(cx).fps == 60).await?;
+    draw_pending(&cx)?;
+    wait_for(&cx, Duration::from_secs(3), "the 4K120 note hidden", |_| {
+        probes::text_of("go-live-fps-note").is_none_or(|t| t.is_empty())
+    })
+    .await?;
+    cx.log("Advanced → 60 fps: the 4K120 note is gone");
+    settle_drawn(&cx).await?;
     click_probe(&cx, "go-live-close").await?;
     wait_for(&cx, Duration::from_secs(5), "the dialog to close", |_| !probes::flag_set("go-live-open")).await?;
     // Put the settings back as they were.
@@ -3444,6 +3474,19 @@ fn software_caps() -> Vec<crate::codecs::EncoderCap> {
         max_height: 2160,
         max_fps: 60,
         max_pixel_rate: 1920 * 1080 * 30,
+    }]
+}
+
+fn hardware_caps() -> Vec<crate::codecs::EncoderCap> {
+    vec![crate::codecs::EncoderCap {
+        codec: decibell_model::live::voice::VideoCodec::H264Hw,
+        hardware: true,
+        backend: "nvenc".into(),
+        label: "NVENC (NVIDIA)".into(),
+        max_width: 3840,
+        max_height: 2160,
+        max_fps: 120,
+        max_pixel_rate: 0,
     }]
 }
 

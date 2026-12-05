@@ -108,6 +108,7 @@ pub fn screens() -> Vec<Screen> {
         screen!("go-live-slides", "Go Live: Slides", Scene::GoLive { preset: "slides", advanced: false, software: false }),
         screen!("go-live-saver", "Go Live: Data saver", Scene::GoLive { preset: "saver", advanced: false, software: false }),
         screen!("go-live-advanced", "Go Live: Advanced open (resolution, frame rate, bitrate, codec)", Scene::GoLive { preset: "smooth", advanced: true, software: false }),
+        screen!("go-live-4k120", "Go Live: Advanced, Source at 120 fps: the note", Scene::GoLive { preset: "source-120", advanced: true, software: false }),
         screen!("go-live-software", "Go Live: only a software encoder (SVT-AV1): Smooth and Sharp greyed", Scene::GoLive { preset: "slides", advanced: true, software: true }),
         screen!("call-incoming", "perf2 calling: the incoming card", Scene::CallIncoming),
         Screen { name: "call-stage", about: "In a call with perf2: the call stage over the DM (connected, LAN, verified)", build: |_, cx| call_stage(cx) },

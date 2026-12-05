@@ -42,6 +42,8 @@ use crate::state::VoiceUi;
 
 const BITRATE_MIN: f32 = 1000.;
 const BITRATE_MAX: f32 = 30000.;
+/// Shown under Advanced's frame rate when Source at 120 fps plans a 4K-capable hardware encoder (a12, D-13).
+pub(crate) const FPS_NOTE: &str = "On a 4K screen, this computer may not keep up with 120 fps: viewers would see fewer frames.";
 /// The picker re-lists apps this often while it is on screen (apps start and stop playing).
 pub const APPS_POLL: Duration = Duration::from_millis(2000);
 /// The source grid lists again this often while the dialog is open (`SourceGrid.tsx`
@@ -1332,6 +1334,8 @@ fn advanced_panel(
     let encode_caps = codecs.encode.clone();
     let encoders = Encoders::global(cx);
     let planned = encoders.read(cx).planned(s).map(|e| e.label.clone());
+    let may_not_keep_up = open && encoders.read(cx).may_not_keep_up(s);
+    decibell_shell::probes::text("go-live-fps-note", &SharedString::new_static(if may_not_keep_up { FPS_NOTE } else { "" }));
     let theme = cx.theme();
     let forced = s.enforced_codec != VideoCodec::Unknown;
     let summary = [
@@ -1422,11 +1426,13 @@ fn advanced_panel(
             .collect(),
         s.fps,
     )
+    .probe("go-live-fps")
     .disabled(disabled)
     .on_change(|v, _, cx| {
         let v = *v;
         actions::voice::update_stream_settings(|st| st.fps = v, cx)
     });
+    let fps_note = may_not_keep_up.then(|| hint_text(FPS_NOTE, cx));
     let bitrate = Slider::new("go-live-bitrate", s.video_bitrate_kbps as f32, BITRATE_MIN, BITRATE_MAX)
         .step(500.)
         .fill()
@@ -1509,7 +1515,7 @@ fn advanced_panel(
                 .pb_5()
                 .when(disabled, |this| this.opacity(0.6))
                 .child(field("Resolution", None, None, resolution, cx))
-                .child(field("Frame rate (fps)", None, None, fps, cx))
+                .child(field("Frame rate (fps)", None, fps_note, fps, cx))
                 .child(field("Video bitrate", Some(aside), Some(bitrate_hint), div().my_1p5().child(bitrate), cx))
                 .child(field(
                     "Codec",

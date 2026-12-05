@@ -108,6 +108,14 @@ impl Encoders {
             (enforced == VideoCodec::Unknown).then(|| self.caps.iter().find(|c| !c.hardware)).flatten()
         })
     }
+
+    /// Source at 120 fps on an encoder whose ceiling is 4K: measured not to keep up at 4K120 (a12, D-13).
+    pub fn may_not_keep_up(&self, settings: &StreamSettings) -> bool {
+        self.loaded
+            && settings.resolution == StreamResolution::Source
+            && settings.fps == 120
+            && self.planned(settings).is_some_and(|c| c.hardware && c.max_width >= 3840 && c.max_height >= 2160)
+    }
 }
 
 /// Load the codec capabilities when first needed (see the module doc). Any number of callers:
@@ -183,5 +191,37 @@ mod tests {
         assert_eq!(sw.planned(&auto).map(|c| (c.codec, c.hardware)), Some((VideoCodec::Av1, false)));
         let h264 = StreamSettings { enforced_codec: VideoCodec::H264Hw, ..StreamSettings::default() };
         assert_eq!(sw.planned(&h264), None, "H.264 pinned: no software H.264 encoder");
+    }
+
+    #[test]
+    fn the_4k_120_note_follows_the_planned_encoder() {
+        let source_120 = StreamSettings { resolution: StreamResolution::Source, fps: 120, ..StreamSettings::default() };
+
+        // Unloaded caps: not shown.
+        assert!(!Encoders::default().may_not_keep_up(&source_120));
+
+        // Linux-like caps: H.264 hardware up to 3840×2160 @ 120.
+        let linux = Encoders { caps: vec![cap(VideoCodec::H264Hw, true, 0)], loaded: true, pinned: false };
+        assert!(linux.may_not_keep_up(&source_120));
+        assert!(!linux.may_not_keep_up(&StreamSettings { resolution: StreamResolution::Source, fps: 60, ..StreamSettings::default() }));
+        assert!(!linux.may_not_keep_up(&StreamSettings { resolution: StreamResolution::P1080, fps: 120, ..StreamSettings::default() }));
+        assert!(!linux.may_not_keep_up(&StreamSettings { resolution: StreamResolution::P720, fps: 120, ..StreamSettings::default() }));
+
+        // Windows-like caps: H.264 capped at 2560×1440 first, HEVC up to 3840×2160.
+        let mut h264_1440 = cap(VideoCodec::H264Hw, true, 0);
+        h264_1440.max_width = 2560;
+        h264_1440.max_height = 1440;
+        let windows = Encoders {
+            caps: vec![h264_1440, cap(VideoCodec::H265, true, 0)],
+            loaded: true,
+            pinned: false,
+        };
+        assert!(!windows.may_not_keep_up(&source_120), "Auto plans H.264 (1440p ceiling)");
+        let hevc = StreamSettings { enforced_codec: VideoCodec::H265, ..source_120.clone() };
+        assert!(windows.may_not_keep_up(&hevc), "HEVC pinned reaches 4K");
+
+        // Software-only caps: not shown.
+        let sw = Encoders { caps: vec![cap(VideoCodec::Av1, false, 1920 * 1080 * 30)], loaded: true, pinned: false };
+        assert!(!sw.may_not_keep_up(&source_120));
     }
 }

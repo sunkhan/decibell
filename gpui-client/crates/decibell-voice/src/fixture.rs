@@ -9,7 +9,7 @@ use std::rc::Rc;
 use decibell_core::events::*;
 use decibell_model::live::calls::{CallTransport, ConnectArgs, OutSignal, Prepared};
 use decibell_model::live::voice::rosters::VoiceKey;
-use decibell_model::live::voice::go_live::STREAM_PRESETS;
+use decibell_model::live::voice::go_live::{STREAM_PRESETS, StreamQuality, StreamResolution, step_bitrate};
 use decibell_model::stores::navigation::ActiveView;
 use decibell_model::{ChannelId, Model, ServerId, UiError, actions};
 use decibell_shell::fixture::{self as shell, DAILY_GAMING, ME, ME_NAME};
@@ -67,8 +67,9 @@ pub enum Scene {
     Focus,
     /// Carol's stream watched and loaded, back in `#general`: the mini-player floats.
     Mini,
-    /// The Go Live dialog open on a preset (`smooth` / `sharp` / `slides` / `saver`), Advanced
-    /// open or not, with the probe's answer: hardware (NVENC) or software only (SVT-AV1).
+    /// The Go Live dialog open on a preset (`smooth` / `sharp` / `slides` / `saver`, or
+    /// `source-120` for Source at 120 fps), Advanced open or not, with the probe's answer:
+    /// hardware (NVENC) or software only (SVT-AV1).
     GoLive { preset: &'static str, advanced: bool, software: bool },
     /// perf2 calling us: the incoming card over `#general`.
     CallIncoming,
@@ -290,7 +291,18 @@ pub fn apply(scene: Scene, cx: &mut App) -> Model {
             model.nav.update(cx, |nav, cx| nav.set_active_view(ActiveView::Server, cx));
         }
         Scene::GoLive { preset, advanced, .. } => {
-            if let Some(p) = STREAM_PRESETS.iter().find(|p| p.id == preset) {
+            if preset == "source-120" {
+                actions::voice::update_stream_settings(
+                    |s| {
+                        s.resolution = StreamResolution::Source;
+                        s.fps = 120;
+                        if s.quality != StreamQuality::Custom {
+                            s.video_bitrate_kbps = step_bitrate(StreamResolution::Source, s.quality);
+                        }
+                    },
+                    cx,
+                );
+            } else if let Some(p) = STREAM_PRESETS.iter().find(|p| p.id == preset) {
                 actions::voice::update_stream_settings(|s| s.apply_preset(p), cx);
             }
             let ui = VoiceUi::global(cx);
