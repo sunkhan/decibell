@@ -214,6 +214,7 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
             let mut engine =
                 VideoEngine::start(media_socket, sender_id, self_key, mls_ring.clone(), Some(recv_demand));
             engine.set_frame_rate(args.fps);
+            engine.set_total_bitrate(args.video_bitrate_kbps);
             let session_id = engine.session_id();
             // Remember where the stream is announced so a later stop without
             // ids (main process, after a renderer reload/crash) can still tell

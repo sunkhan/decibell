@@ -747,7 +747,7 @@ fn run_video_recv_thread(
 ) {
     use std::time::{Duration, Instant};
     use udp_recv::Ready;
-    use video_packet::{UdpKeyframeRequest, UdpNackPacket};
+    use video_packet::{UdpKeyframeRequest, UdpNackPacket, NACK_MAX_ENTRIES};
 
     let mut path = video_recv::VideoRecvPath::new(ring, ts_epoch, frame_pool::global());
     let mut deliver = events::send_stream_frame;
@@ -819,10 +819,12 @@ fn run_video_recv_thread(
         if last_maintenance.elapsed() >= MAINTENANCE_EVERY {
             let (nacks, pli_targets) = path.receiver().check_missing();
             for nack in &nacks {
-                let nack_pkt =
-                    UdpNackPacket::new(&sender_id, &nack.target, nack.frame_id, &nack.missing);
-                let _ = socket.send(&nack_pkt.to_bytes());
-                stream_counters::nack_sent();
+                for part in nack.missing.chunks(NACK_MAX_ENTRIES) {
+                    let nack_pkt =
+                        UdpNackPacket::new(&sender_id, &nack.target, nack.frame_id, part);
+                    let _ = socket.send(nack_pkt.wire_bytes());
+                    stream_counters::nack_sent();
+                }
             }
             // PLI throttling is per sender inside check_missing; every
             // name returned is due a keyframe request now.
@@ -870,6 +872,9 @@ fn run_video_recv_thread(
                         if !direct {
                             let _ = event_tx.send(pipeline::VoiceEvent::KeyframeRequested);
                         }
+                    }
+                    video_recv::Control::Nack { frame_id, count, indices } => {
+                        video_pipeline::serve_nack(frame_id, &indices[..count as usize]);
                     }
                     // Our PING's echo: the relay only echoes to a bound
                     // endpoint, so from here on the 3 s cadence will do.
@@ -1114,6 +1119,12 @@ impl VideoEngine {
     /// The stream's frame rate, which large frames are paced by.
     pub fn set_frame_rate(&self, fps: u32) {
         self.sender.set_frame_rate(fps);
+    }
+
+    /// The stream's chosen total bitrate (kbps), which sizes the NACK resend
+    /// history and caps resends (a11).
+    pub fn set_total_bitrate(&self, kbps: u32) {
+        self.sender.set_total_bitrate(kbps);
     }
 
     /// Record the community channel the stream is announced in (start, and

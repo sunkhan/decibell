@@ -31,6 +31,8 @@ pub struct ImpairStats {
     pub duplicated: u64,
     /// Frames completed by FEC parity.
     pub fec_frames: u64,
+    /// Missing fragments filled by a resend for an index this viewer NACKed.
+    pub nack_filled: u64,
     /// Frames handed to the decoder, and those of them that were keyframes.
     pub delivered: u64,
     pub keyframes: u64,
@@ -72,6 +74,7 @@ mod seam {
     static REORDERED: AtomicU64 = AtomicU64::new(0);
     static DUPLICATED: AtomicU64 = AtomicU64::new(0);
     static FEC_FRAMES: AtomicU64 = AtomicU64::new(0);
+    static NACK_FILLED: AtomicU64 = AtomicU64::new(0);
     static DELIVERED: AtomicU64 = AtomicU64::new(0);
     static KEYFRAMES: AtomicU64 = AtomicU64::new(0);
     static MISSING_REFERENCE: AtomicU64 = AtomicU64::new(0);
@@ -88,6 +91,7 @@ mod seam {
             reordered: get(&REORDERED),
             duplicated: get(&DUPLICATED),
             fec_frames: get(&FEC_FRAMES),
+            nack_filled: get(&NACK_FILLED),
             delivered: get(&DELIVERED),
             keyframes: get(&KEYFRAMES),
             missing_reference: get(&MISSING_REFERENCE),
@@ -97,6 +101,10 @@ mod seam {
 
     pub(crate) fn note_fec_frame() {
         FEC_FRAMES.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn note_nack_filled() {
+        NACK_FILLED.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn note_not_opened() {

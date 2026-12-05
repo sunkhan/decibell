@@ -486,7 +486,8 @@ Each voice session uses **two UDP sockets** to the community: **voice** (port + 
 session's **UDP key** (the last 31 characters of its session token); the relay identifies the session by
 it and, before forwarding, rewrites `sender_id` to the sender's **uid in decimal** (NUL-padded).
 Keyframe requests and NACKs name the streamer in `target_id` (decimal uid) and have their `sender_id`
-zeroed when relayed. Streams are named `<uid>_screen`. Native media state keys on the uid string.
+zeroed when relayed (the relay throttles keyframe requests at 250 ms per streamer and does not rate-limit NACKs;
+the sender's 10 % resend budget bounds them). Streams are named `<uid>_screen`. Native media state keys on the uid string.
 
 ### 6.2 Endpoint binding (return routability, review S11)
 
@@ -528,9 +529,11 @@ closed the client sends one keepalive per 500 ms instead of 50 packets/s, preced
 silence so the listener's decoder renders the fade. Voice is 48 kHz Opus, 20 ms frames, no DTX, bitrate per
 channel clamped to 320 kbps on both ends.
 
-**Video**: an encoded frame is split into ≤ 1200-byte chunks with one XOR FEC packet per 5 data packets;
-the sender keeps recent frames for NACK retransmission; a receiver that can't rebuild a frame asks for a
-keyframe (throttled). Keyframes of codecs that need out-of-band configuration carry the decoder
+**Video**: an encoded frame is split into ≤ 1200-byte chunks with one XOR FEC packet per 5 data packets (inside
+the Go Live bitrate, a11); the sender keeps the last 500 ms of video datagrams (256–2048 slots) for NACK
+retransmission (at most twice per datagram, 20 ms spacing, 24 per NACK, capped at 10 % of the chosen bitrate); a
+viewer holds successor frames up to 150 ms while a NACK is in flight and asks for a keyframe (throttled) only when
+that fails. Keyframes of codecs that need out-of-band configuration carry the decoder
 description in-band after a `WIRE_DESCRIPTION_MAGIC` prefix (`video_packet.rs`); H.264 travels as Annex B
 on every path.
 

@@ -20,18 +20,25 @@ use super::frame_crypto::{self, SharedKeyRing};
 use super::frame_pool::FramePool;
 use super::packet::PACKET_TYPE_PING;
 use super::video_packet::{
-    FecFragment, UdpKeyframeRequest, VideoFragment, PACKET_TYPE_FEC,
-    PACKET_TYPE_KEYFRAME_REQUEST, PACKET_TYPE_VIDEO, WIRE_DESCRIPTION_MAGIC,
+    FecFragment, NackFragment, UdpKeyframeRequest, VideoFragment, NACK_MAX_ENTRIES,
+    PACKET_TYPE_FEC, PACKET_TYPE_KEYFRAME_REQUEST, PACKET_TYPE_NACK, PACKET_TYPE_VIDEO,
+    WIRE_DESCRIPTION_MAGIC,
 };
 use super::video_receiver::{ReassembledFrame, VideoReceiver};
 use crate::events::{self, StreamFrame};
 
 /// What a datagram asks of the receive loop beyond frames.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Control {
     None,
     /// A watcher asked us (the streamer) for a keyframe.
     KeyframeRequested,
+    /// A watcher asked us (the streamer) to resend missing fragments of a frame.
+    Nack {
+        frame_id: u32,
+        count: u16,
+        indices: [u16; NACK_MAX_ENTRIES],
+    },
     /// Our media PING came back: the relay has bound this endpoint.
     PingEcho,
 }
@@ -103,6 +110,22 @@ impl VideoRecvPath {
             && dgram.len() >= std::mem::size_of::<UdpKeyframeRequest>()
         {
             return Control::KeyframeRequested;
+        } else if packet_type == PACKET_TYPE_NACK {
+            if let Some(nack) = NackFragment::parse(dgram) {
+                let mut indices = [0u16; NACK_MAX_ENTRIES];
+                let mut count = 0usize;
+                for idx in nack.iter() {
+                    indices[count] = idx;
+                    count += 1;
+                }
+                if count > 0 {
+                    return Control::Nack {
+                        frame_id: nack.frame_id,
+                        count: count as u16,
+                        indices,
+                    };
+                }
+            }
         } else if packet_type == PACKET_TYPE_PING {
             return Control::PingEcho;
         }
@@ -538,6 +561,18 @@ mod tests {
         let pli = video_packet_keyframe_request();
         assert_eq!(path.on_datagram(&pli, &mut |_| {}), Control::KeyframeRequested);
         assert_eq!(path.on_datagram(&pli[..pli.len() - 1], &mut |_| {}), Control::None);
+        let nack = crate::media::video_packet::UdpNackPacket::new("me", "4246", 9, &[1, 4]);
+        let mut expected_indices = [0u16; NACK_MAX_ENTRIES];
+        expected_indices[0] = 1;
+        expected_indices[1] = 4;
+        assert_eq!(
+            path.on_datagram(nack.wire_bytes(), &mut |_| {}),
+            Control::Nack { frame_id: 9, count: 2, indices: expected_indices }
+        );
+        assert_eq!(
+            path.on_datagram(&nack.wire_bytes()[..crate::media::video_packet::NACK_HEADER_SIZE], &mut |_| {}),
+            Control::None
+        );
         let ping = crate::media::packet::UdpAudioPacket::new_ping("me", 1).to_bytes();
         assert_eq!(path.on_datagram(&ping, &mut |_| {}), Control::PingEcho);
         assert_eq!(path.on_datagram(&[], &mut |_| {}), Control::None);

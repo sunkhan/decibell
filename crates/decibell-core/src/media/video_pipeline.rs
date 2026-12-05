@@ -16,7 +16,8 @@ use arc_swap::ArcSwap;
 
 use super::media_socket::MediaSocket;
 use super::video_packet::{
-    UdpFecPacket, UdpVideoPacket, FEC_GROUP_SIZE, PACKET_TYPE_VIDEO, UDP_MAX_PAYLOAD,
+    fill_id, write_video_datagram, UdpFecPacket, FEC_GROUP_SIZE, PACKET_TYPE_VIDEO,
+    SENDER_ID_SIZE, UDP_MAX_PAYLOAD, VIDEO_DATAGRAM_MAX,
 };
 
 /// Where a stream's frames go: the media socket and, in a community channel,
@@ -38,6 +39,7 @@ pub struct SendRoute {
 pub struct VideoSender {
     route: ArcSwap<SendRoute>,
     sender_id: String,
+    sender_id_wire: [u8; SENDER_ID_SIZE],
     next_frame_id: AtomicU32,
     /// Fresh per stream (`frame_crypto::next_stream_salt`) so a restarted
     /// frame counter never reuses a nonce within an epoch. Kept across a
@@ -46,10 +48,215 @@ pub struct VideoSender {
     stream_salt: u32,
     /// The stream's frame interval (0 = not known), for `send_frame_paced`.
     frame_interval_us: AtomicU32,
+    /// Chosen total bitrate (kbps; 0 = unset). Sizes `history` (500 ms,
+    /// clamped to 256..=2048 slots) and caps resends at 10 % (a11).
+    total_kbps: AtomicU32,
     /// What each frame is sealed into in an encrypted channel, kept from one
     /// frame to the next (it grows to the stream's largest frame, a
     /// keyframe): sealing allocates nothing in a steady stream (D-9).
     seal_buf: Mutex<Vec<u8>>,
+    /// Recent video datagrams kept for NACK retransmission (a11). Allocated
+    /// once on the first frame, cleared on `retarget`, freed with the sender.
+    history: Mutex<SendHistory>,
+}
+
+/// How long sent video datagrams stay eligible for NACK retransmission (a11).
+const HISTORY_WINDOW: Duration = Duration::from_millis(500);
+/// Minimum, maximum, and default (when `set_total_bitrate` was not called)
+/// packet-slot counts for `SendHistory`.
+const HISTORY_MIN_SLOTS: usize = 256;
+const HISTORY_MAX_SLOTS: usize = 2048;
+const HISTORY_DEFAULT_SLOTS: usize = 512;
+/// Frame-record ring length: covers 500 ms at 120 fps.
+const HISTORY_FRAMES: usize = 64;
+/// Default total bitrate (kbps) for the resend token bucket when
+/// `set_total_bitrate` has not been called.
+const DEFAULT_TOTAL_KBPS: u32 = 10_000;
+/// Each video datagram is resent at most this many times in all.
+const MAX_RESENDS_PER_PACKET: u8 = 2;
+/// Minimum time between two resends of the same datagram (dedupes
+/// simultaneous NACKs from multiple viewers).
+const RESEND_DEDUPE: Duration = Duration::from_millis(20);
+/// Maximum datagrams sent in response to a single NACK.
+const MAX_RESENDS_PER_NACK: usize = PACE_BURST;
+
+fn history_capacity(total_kbps: u32) -> usize {
+    if total_kbps == 0 {
+        return HISTORY_DEFAULT_SLOTS;
+    }
+    ((total_kbps as u64 * 1000 / 8 / 2 / UDP_MAX_PAYLOAD as u64) as usize)
+        .clamp(HISTORY_MIN_SLOTS, HISTORY_MAX_SLOTS)
+}
+
+fn resend_budget_bytes_per_sec(total_kbps: u32) -> u64 {
+    let kbps = if total_kbps == 0 {
+        DEFAULT_TOTAL_KBPS
+    } else {
+        total_kbps
+    } as u64;
+    kbps * 1000 / 8 / 10
+}
+
+#[derive(Clone, Copy)]
+struct SlotMeta {
+    frame_id: u32,
+    packet_index: u16,
+    /// Wire length of the stored datagram; 0 = empty / cleared.
+    len: u16,
+    resends: u8,
+    last_resend: Option<Instant>,
+}
+
+impl SlotMeta {
+    const EMPTY: Self = Self {
+        frame_id: 0,
+        packet_index: 0,
+        len: 0,
+        resends: 0,
+        last_resend: None,
+    };
+}
+
+#[derive(Clone, Copy)]
+struct FrameRecord {
+    frame_id: u32,
+    first_slot: usize,
+    chunks: u16,
+    sent_at: Instant,
+}
+
+/// Token bucket capping resends to 10 % of the stream's chosen bitrate with a
+/// 1 s burst capacity. Stored in byte-nanoseconds so sub-millisecond calls
+/// never drop fractional refill tokens.
+struct ResendBucket {
+    tokens_ns: u128,
+    last_refill: Option<Instant>,
+}
+
+impl ResendBucket {
+    const fn new() -> Self {
+        Self {
+            tokens_ns: 0,
+            last_refill: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.tokens_ns = 0;
+        self.last_refill = None;
+    }
+
+    fn take(&mut self, bytes: usize, rate_bps: u64, now: Instant) -> bool {
+        let cap_ns = (rate_bps as u128) * 1_000_000_000;
+        match self.last_refill {
+            None => {
+                self.tokens_ns = cap_ns;
+                self.last_refill = Some(now);
+            }
+            Some(last) => {
+                let elapsed_ns = now.saturating_duration_since(last).as_nanos();
+                self.tokens_ns = self
+                    .tokens_ns
+                    .saturating_add(elapsed_ns.saturating_mul(rate_bps as u128))
+                    .min(cap_ns);
+                self.last_refill = Some(now);
+            }
+        }
+        let cost_ns = (bytes as u128) * 1_000_000_000;
+        if self.tokens_ns >= cost_ns {
+            self.tokens_ns -= cost_ns;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+struct SendHistory {
+    slots: Box<[[u8; VIDEO_DATAGRAM_MAX]]>,
+    meta: Box<[SlotMeta]>,
+    next: usize,
+    frames: [Option<FrameRecord>; HISTORY_FRAMES],
+    next_frame: usize,
+    /// Bumped on `clear()` so a frame paced across a `retarget` never writes
+    /// pre-move datagrams into the cleared ring.
+    epoch: u64,
+    bucket: ResendBucket,
+}
+
+impl SendHistory {
+    fn new() -> Self {
+        Self {
+            slots: Box::default(),
+            meta: Box::default(),
+            next: 0,
+            frames: [None; HISTORY_FRAMES],
+            next_frame: 0,
+            epoch: 0,
+            bucket: ResendBucket::new(),
+        }
+    }
+
+    fn ensure(&mut self, capacity: usize) {
+        if self.slots.is_empty() {
+            self.slots = vec![[0u8; VIDEO_DATAGRAM_MAX]; capacity].into_boxed_slice();
+            self.meta = vec![SlotMeta::EMPTY; capacity].into_boxed_slice();
+        }
+    }
+
+    fn begin_frame(&mut self, frame_id: u32, chunks: usize, now: Instant) -> (usize, u64) {
+        let cap = self.slots.len();
+        let first_slot = self.next;
+        self.next = (self.next + chunks) % cap;
+        self.frames[self.next_frame] = Some(FrameRecord {
+            frame_id,
+            first_slot,
+            chunks: chunks as u16,
+            sent_at: now,
+        });
+        self.next_frame = (self.next_frame + 1) % HISTORY_FRAMES;
+        (first_slot, self.epoch)
+    }
+
+    fn slot_for_write(
+        &mut self,
+        first_slot: usize,
+        chunk_idx: usize,
+    ) -> (&mut [u8; VIDEO_DATAGRAM_MAX], &mut SlotMeta) {
+        let idx = (first_slot + chunk_idx) % self.slots.len();
+        (&mut self.slots[idx], &mut self.meta[idx])
+    }
+
+    fn lookup(&self, frame_id: u32, index: u16, now: Instant) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let rec = self
+            .frames
+            .iter()
+            .flatten()
+            .find(|r| r.frame_id == frame_id)?;
+        if now.saturating_duration_since(rec.sent_at) > HISTORY_WINDOW || index >= rec.chunks {
+            return None;
+        }
+        let slot_idx = (rec.first_slot + index as usize) % self.slots.len();
+        let meta = &self.meta[slot_idx];
+        if meta.len == 0 || meta.frame_id != frame_id || meta.packet_index != index {
+            return None;
+        }
+        Some(slot_idx)
+    }
+
+    fn clear(&mut self) {
+        for m in self.meta.iter_mut() {
+            m.len = 0;
+        }
+        self.frames = [None; HISTORY_FRAMES];
+        self.next = 0;
+        self.next_frame = 0;
+        self.epoch = self.epoch.wrapping_add(1);
+        self.bucket.reset();
+    }
 }
 
 /// Wire datagrams (video + FEC) `send_frame_paced` emits per burst before
@@ -279,13 +486,18 @@ impl VideoSender {
         sender_id: String,
         ring: Option<super::frame_crypto::SharedKeyRing>,
     ) -> Self {
+        let mut sender_id_wire = [0u8; SENDER_ID_SIZE];
+        fill_id(&mut sender_id_wire, &sender_id);
         Self {
             route: ArcSwap::from_pointee(SendRoute { socket, ring }),
             sender_id,
+            sender_id_wire,
             next_frame_id: AtomicU32::new(0),
             stream_salt: super::frame_crypto::next_stream_salt(),
             frame_interval_us: AtomicU32::new(0),
+            total_kbps: AtomicU32::new(0),
             seal_buf: Mutex::new(Vec::new()),
+            history: Mutex::new(SendHistory::new()),
         }
     }
 
@@ -294,12 +506,74 @@ impl VideoSender {
         self.frame_interval_us.store(1_000_000 / fps.max(1), Ordering::Relaxed);
     }
 
-    /// Re-point the sender at a new media socket and key ring in one swap.
-    /// Used when the stream is carried into a new voice channel; the frame
-    /// id counter keeps advancing so receivers treat it as the same
-    /// continuous stream.
+    /// The stream's chosen total bitrate (kbps). Sizes the NACK resend
+    /// history (500 ms, clamped to 256..=2048 packets) and caps resends at
+    /// 10 % of the total (a11).
+    pub fn set_total_bitrate(&self, kbps: u32) {
+        self.total_kbps.store(kbps, Ordering::Relaxed);
+    }
+
+    /// Re-point the sender at a new media socket and key ring in one swap,
+    /// and forget pre-move packets so a NACK can never resend a frame sealed
+    /// for the old channel onto the new socket.
     pub fn retarget(&self, socket: Arc<MediaSocket>, ring: Option<super::frame_crypto::SharedKeyRing>) {
+        let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
         self.route.store(Arc::new(SendRoute { socket, ring }));
+        h.clear();
+    }
+
+    /// Resend the requested video packet indices of `frame_id` from the send
+    /// history, obeying age (500 ms), per-datagram resend cap (2), dedupe
+    /// spacing (20 ms), per-NACK burst cap (24), and the 10 % resend token
+    /// bucket. Returns `(resent, refused)`.
+    pub(crate) fn resend(
+        &self,
+        frame_id: u32,
+        indices: impl Iterator<Item = u16>,
+    ) -> (u32, u32) {
+        let now = pace_clock::now();
+        let rate_bps = resend_budget_bytes_per_sec(self.total_kbps.load(Ordering::Relaxed));
+        let mut buf = [0u8; VIDEO_DATAGRAM_MAX];
+        let mut resent = 0u32;
+        let mut refused = 0u32;
+
+        for idx in indices {
+            if resent as usize >= MAX_RESENDS_PER_NACK {
+                break;
+            }
+            let (route, len) = {
+                let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(slot_idx) = h.lookup(frame_id, idx, now) else {
+                    refused += 1;
+                    continue;
+                };
+                let meta = h.meta[slot_idx];
+                if meta.resends >= MAX_RESENDS_PER_PACKET
+                    || meta
+                        .last_resend
+                        .is_some_and(|t| now.saturating_duration_since(t) < RESEND_DEDUPE)
+                {
+                    refused += 1;
+                    continue;
+                }
+                let len = meta.len as usize;
+                if !h.bucket.take(len, rate_bps, now) {
+                    refused += 1;
+                    continue;
+                }
+                h.meta[slot_idx].resends += 1;
+                h.meta[slot_idx].last_resend = Some(now);
+                buf[..len].copy_from_slice(&h.slots[slot_idx][..len]);
+                (self.route.load_full(), len)
+            };
+            match route.socket.send(&buf[..len]) {
+                Ok(_) => resent += 1,
+                Err(_) => refused += 1,
+            }
+        }
+
+        super::stream_counters::nack_served(resent as u64, refused as u64);
+        (resent, refused)
     }
 
     /// Packetise an encoded frame and emit it onto the media socket.
@@ -422,6 +696,12 @@ impl VideoSender {
             }
         };
 
+        let (first_slot, history_epoch) = {
+            let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
+            h.ensure(history_capacity(self.total_kbps.load(Ordering::Relaxed)));
+            h.begin_frame(frame_id, total_chunks, started)
+        };
+
         let mut xor_payload = [0u8; UDP_MAX_PAYLOAD];
         let mut group_start = 0usize;
         let mut group_count = 0u16;
@@ -444,21 +724,50 @@ impl VideoSender {
             pace_next(datagram_idx);
             datagram_idx += 1;
 
-            let mut pkt = UdpVideoPacket::new_with_codec(
-                &self.sender_id,
-                frame_id,
-                i as u16,
-                total,
-                is_keyframe,
-                codec_byte,
-                chunk,
-            );
-            pkt.packet_type = packet_type;
-            let bytes = pkt.wire_bytes();
-            match route.socket.send(bytes) {
-                Ok(_) => {
+            let send_res = {
+                let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
+                if h.epoch == history_epoch {
+                    let (slot, meta) = h.slot_for_write(first_slot, i);
+                    let n = write_video_datagram(
+                        slot,
+                        packet_type,
+                        &self.sender_id_wire,
+                        frame_id,
+                        i as u16,
+                        total,
+                        is_keyframe,
+                        codec_byte,
+                        chunk,
+                    );
+                    *meta = SlotMeta {
+                        frame_id,
+                        packet_index: i as u16,
+                        len: n as u16,
+                        resends: 0,
+                        last_resend: None,
+                    };
+                    route.socket.send(&slot[..n]).map(|_| n)
+                } else {
+                    drop(h);
+                    let mut tmp = [0u8; VIDEO_DATAGRAM_MAX];
+                    let n = write_video_datagram(
+                        &mut tmp,
+                        packet_type,
+                        &self.sender_id_wire,
+                        frame_id,
+                        i as u16,
+                        total,
+                        is_keyframe,
+                        codec_byte,
+                        chunk,
+                    );
+                    route.socket.send(&tmp[..n]).map(|_| n)
+                }
+            };
+            match send_res {
+                Ok(n) => {
                     ok += 1;
-                    wire_bytes += bytes.len() as u64;
+                    wire_bytes += n as u64;
                 }
                 Err(_) => err += 1,
             }
@@ -628,14 +937,24 @@ pub fn clear_frame_sink_if(sender: &Arc<VideoSender>) -> bool {
 }
 
 /// Read the active sender (Arc clone is ~atomic refcount bump).
-#[cfg(test)]
-pub fn current_frame_sink() -> Option<Arc<VideoSender>> {
+pub(crate) fn active_sender() -> Option<Arc<VideoSender>> {
     frame_sink_slot()
         .lock()
-        .expect("frame sink mutex poisoned")
+        .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .map(|s| s.sender.clone())
 }
+
+/// Serve a viewer's NACK from the active outgoing stream, if any.
+pub(crate) fn serve_nack(frame_id: u32, indices: &[u16]) {
+    if let Some(sender) = active_sender() {
+        sender.resend(frame_id, indices.iter().copied());
+    }
+}
+
+/// Serialises unit tests that install into the process-global frame sink slot.
+#[cfg(test)]
+pub(crate) static FRAME_SINK_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 /// Outcome of `submit_renderer_frame`.
 #[derive(Debug, PartialEq, Eq)]
@@ -739,6 +1058,7 @@ mod send_tests;
 mod tests {
     use super::*;
     use super::super::media_socket::MediaSocket;
+    use super::super::video_packet::UdpVideoPacket;
     use std::net::UdpSocket;
 
     fn sender() -> Arc<VideoSender> {
@@ -907,22 +1227,19 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_millis(50));
     }
 
-    // The sink slot is process-global and cargo runs tests in parallel.
-    static SLOT_LOCK: Mutex<()> = Mutex::new(());
-
     #[test]
     fn late_teardown_never_clears_a_newer_sink() {
-        let _g = SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = FRAME_SINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let old = sender();
         let new = sender();
         set_frame_sink(old.clone());
         // The next stream installs its sender before the old engine's Drop runs.
         set_frame_sink(new.clone());
         assert!(!clear_frame_sink_if(&old), "old engine must not clear the live sink");
-        assert!(Arc::ptr_eq(&current_frame_sink().unwrap(), &new));
+        assert!(Arc::ptr_eq(&active_sender().unwrap(), &new));
         // The owning engine clears its own sink.
         assert!(clear_frame_sink_if(&new));
-        assert!(current_frame_sink().is_none());
+        assert!(active_sender().is_none());
     }
 
     /// One member's ring for epoch 1 of a group whose exporter is `[ex; 32]`.
@@ -1007,7 +1324,7 @@ mod tests {
 
     #[test]
     fn renderer_frames_go_out_on_the_sender_thread() {
-        let _g = SLOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _g = FRAME_SINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         rx.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();

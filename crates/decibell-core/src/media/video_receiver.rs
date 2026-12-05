@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use super::frame_pool::{self, FrameBuf, FramePool};
 use super::video_packet::{
-    FecFragment, UdpFecPacket, UdpVideoPacket, VideoFragment, FEC_GROUP_SIZE, SENDER_ID_SIZE,
-    UDP_MAX_PAYLOAD,
+    FecFragment, UdpFecPacket, UdpVideoPacket, VideoFragment, FEC_GROUP_SIZE, NACK_MAX_ENTRIES,
+    SENDER_ID_SIZE, UDP_MAX_PAYLOAD,
 };
 
 /// Wire-safety caps. `total_packets` comes straight off an untrusted
@@ -32,11 +32,16 @@ const STALE_FRAME_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_FRAME_AGE: Duration = Duration::from_secs(2);
 
 /// How long a completed-but-out-of-order frame may wait for its
-/// predecessor (in flight via FEC or slight UDP reordering) before the gap
-/// is declared lost. Sender NACK retransmission is not used; in-group XOR
-/// FEC parity arrives within a few packets (< 5 ms), so 25 ms comfortably
-/// covers reordering + FEC while converging on a PLI quickly on real loss.
+/// predecessor before the gap is declared lost:
+/// - `DELIVERY_HOLD` (25 ms) when no predecessor in reassembly has a live
+///   NACK (e.g. a whole frame was lost, or its NACK retries ran out; covers
+///   slight UDP reordering and in-group XOR parity).
+/// - `NACK_HOLD` (150 ms) while a predecessor between the delivery cursor
+///   and the held frame is in reassembly with a NACK outstanding (a11).
 const DELIVERY_HOLD: Duration = Duration::from_millis(25);
+const NACK_HOLD: Duration = Duration::from_millis(150);
+/// Spacing between NACK retries for the same missing fragment (a11).
+const NACK_RETRY: Duration = Duration::from_millis(70);
 const MAX_PENDING_DELIVERY: usize = 32;
 
 /// A keyframe behind the delivery cursor by less than this is a late
@@ -199,10 +204,11 @@ impl FrameAssembly {
 
     /// Store a fragment. Out-of-range indices and oversized payloads
     /// are dropped (wire safety); duplicates (NACK retransmits)
-    /// overwrite their slot without double-counting.
-    fn insert(&mut self, index: u16, payload: &[u8]) {
+    /// overwrite their slot without double-counting. Returns true when
+    /// this fragment filled a previously missing slot.
+    fn insert(&mut self, index: u16, payload: &[u8]) -> bool {
         if index >= self.total_packets || payload.len() > UDP_MAX_PAYLOAD {
-            return;
+            return false;
         }
         let start = index as usize * UDP_MAX_PAYLOAD;
         self.buf[start..start + payload.len()].copy_from_slice(payload);
@@ -213,6 +219,9 @@ impl FrameAssembly {
             .is_none()
         {
             self.received_count += 1;
+            true
+        } else {
+            false
         }
     }
 
@@ -402,6 +411,39 @@ fn spare_put(spare: &mut Vec<AssemblyScratch>, mut scratch: AssemblyScratch) {
 /// Wrap-aware "a strictly before b" for u32 frame ids.
 fn seq_before(a: u32, b: u32) -> bool {
     a != b && b.wrapping_sub(a) < 0x8000_0000
+}
+
+/// Last fragment index in the FEC group containing `index`, clamped to the
+/// frame's last fragment (`min(i / 5 * 5 + 4, total - 1)`).
+#[inline]
+fn group_end_for(index: u16, total_packets: u16) -> u16 {
+    let g = FEC_GROUP_SIZE;
+    let end = (index / g).saturating_mul(g).saturating_add(g - 1);
+    end.min(total_packets.saturating_sub(1))
+}
+
+/// Whether `assembly` currently has at least one missing fragment eligible
+/// to be NACKed right now (a hole in a group whose parity was already sent,
+/// or a stalled tail).
+fn assembly_has_nackable_missing(
+    assembly: &FrameAssembly,
+    now: Instant,
+    nack_timeout: Duration,
+) -> bool {
+    let total = assembly.total_packets;
+    if total == 0 {
+        return false;
+    }
+    let stalled = now.saturating_duration_since(assembly.last_packet_at) > nack_timeout;
+    for i in 0..total {
+        if !stalled && assembly.highest_index <= group_end_for(i, total) {
+            break;
+        }
+        if assembly.sizes[i as usize].is_none() {
+            return true;
+        }
+    }
+    false
 }
 
 /// The sender id as a string (up to the first NUL).
@@ -613,24 +655,86 @@ impl SenderState {
             .retain(|&(fid, _), _| frames.contains_key(&fid));
     }
 
-    /// Give up on delivery gaps older than DELIVERY_HOLD. Once the gap
-    /// frame is declared lost every held delta after it is undecodable,
-    /// so the whole pending set is dropped and the chain re-arms on the
-    /// next keyframe (via want_pli → PLI → IDR).
-    fn expire_pending(&mut self, now: Instant, spare: &mut Vec<AssemblyScratch>) {
+    /// Whether any predecessor frame in `[next_delivery, first_held)` is still
+    /// in reassembly with a live NACK (outstanding attempt whose retries have
+    /// not all expired, or a newly-eligible hole about to be NACKed on this
+    /// maintenance pass).
+    fn predecessor_has_live_nack(
+        &self,
+        first_held: u32,
+        now: Instant,
+        nack_timeout: Duration,
+        nack_retry: Duration,
+        max_nack_retries: u32,
+    ) -> bool {
+        let Some(next) = self.next_delivery else {
+            return false;
+        };
+        self.frames_in_progress.iter().any(|(&fid, asm)| {
+            if seq_before(fid, next) || !seq_before(fid, first_held) {
+                return false;
+            }
+            let mut any_tracked = false;
+            for (&(nfid, idx), &(last_at, count)) in &self.nack_tracking {
+                if nfid != fid {
+                    continue;
+                }
+                if asm.sizes.get(idx as usize).copied().flatten().is_some() {
+                    continue;
+                }
+                any_tracked = true;
+                if count >= max_nack_retries
+                    && now.saturating_duration_since(last_at) >= nack_retry
+                {
+                    return false;
+                }
+            }
+            if any_tracked {
+                return true;
+            }
+            assembly_has_nackable_missing(asm, now, nack_timeout)
+        })
+    }
+
+    /// Give up on delivery gaps older than their hold (`NACK_HOLD` while a
+    /// predecessor in reassembly has a live NACK, else `DELIVERY_HOLD`). Once
+    /// the gap frame is declared lost every held delta after it is
+    /// undecodable, so the whole pending set is dropped and the chain re-arms
+    /// on the next keyframe (via want_pli → PLI → IDR).
+    fn expire_pending(
+        &mut self,
+        now: Instant,
+        nack_timeout: Duration,
+        nack_retry: Duration,
+        max_nack_retries: u32,
+        spare: &mut Vec<AssemblyScratch>,
+    ) {
         let first_expired = self
             .pending_delivery
             .iter()
             .next()
             .and_then(|(&fid, (held_at, _))| {
-                (now.duration_since(*held_at) > DELIVERY_HOLD).then_some(fid)
+                let held_for = now.saturating_duration_since(*held_at);
+                let hold = if held_for <= NACK_HOLD
+                    && self.predecessor_has_live_nack(
+                        fid,
+                        now,
+                        nack_timeout,
+                        nack_retry,
+                        max_nack_retries,
+                    ) {
+                    NACK_HOLD
+                } else {
+                    DELIVERY_HOLD
+                };
+                (held_for > hold).then_some((fid, hold))
             });
-        if let Some(first_held_fid) = first_expired {
+        if let Some((first_held_fid, hold)) = first_expired {
             log::debug!(
                 "[video-recv] '{}': gap before frame {} not recovered in {:?} — dropping {} held frames, requesting keyframe",
                 self.id,
                 first_held_fid,
-                DELIVERY_HOLD,
+                hold,
                 self.pending_delivery.len(),
             );
             self.prune_obsolete_assemblies(first_held_fid, spare);
@@ -677,6 +781,7 @@ pub struct VideoReceiver {
     /// Bookkeeping of finished assemblies, reused by the next ones.
     spare: Vec<AssemblyScratch>,
     nack_timeout: Duration,
+    nack_retry: Duration,
     /// STALE_FRAME_TIMEOUT and MAX_FRAME_AGE (fields so tests can shorten them).
     stale_timeout: Duration,
     max_frame_age: Duration,
@@ -704,6 +809,7 @@ impl VideoReceiver {
             pool,
             spare: Vec::with_capacity(MAX_SPARE_SCRATCH),
             nack_timeout: Duration::from_millis(40),
+            nack_retry: NACK_RETRY,
             stale_timeout: STALE_FRAME_TIMEOUT,
             max_frame_age: MAX_FRAME_AGE,
             max_nack_retries: 2,
@@ -785,6 +891,11 @@ impl VideoReceiver {
                 return;
             }
         }
+        // Skip late duplicates / resends of a frame that is already complete
+        // and held waiting for its predecessor (a11: no ghost assemblies).
+        if sender.pending_delivery.contains_key(&frame_id) {
+            return;
+        }
 
         // Bound concurrent partial frames: evict the oldest so a peer
         // spraying distinct frame_ids can't grow memory without bound.
@@ -829,7 +940,18 @@ impl VideoReceiver {
             });
         }
 
-        frame.insert(packet_index, frag.payload);
+        if frame.insert(packet_index, frag.payload) {
+            let was_nacked = sender
+                .nack_tracking
+                .remove(&(frame_id, packet_index))
+                .is_some();
+            #[cfg(feature = "media-impair")]
+            if was_nacked {
+                super::impair::note_nack_filled();
+            }
+            #[cfg(not(feature = "media-impair"))]
+            let _ = was_nacked;
+        }
 
         // Check if frame is complete (directly or after FEC recovery)
         let complete = frame.is_complete() || frame.try_fec_recovery();
@@ -856,6 +978,11 @@ impl VideoReceiver {
             return;
         };
         sender.last_activity = now;
+        // Skip late parity of a frame already complete and held in
+        // `pending_delivery` (a11).
+        if sender.pending_delivery.contains_key(&fec.frame_id) {
+            return;
+        }
         let Some(frame) = sender.frames_in_progress.get_mut(&fec.frame_id) else {
             // Ahead of every fragment of its frame: kept for it (D-11).
             sender.keep_early_fec(fec, now);
@@ -912,45 +1039,67 @@ impl VideoReceiver {
         let spare = &mut self.spare;
 
         for sender in self.senders.values_mut() {
-            sender.expire_pending(now, spare);
+            sender.expire_pending(
+                now,
+                self.nack_timeout,
+                self.nack_retry,
+                self.max_nack_retries,
+                spare,
+            );
 
             for (&frame_id, assembly) in &sender.frames_in_progress {
-                // Find missing packet indices once the frame has had a
-                // chance to arrive in full. A fragment above the highest
-                // one received only counts once the frame has gone quiet:
-                // that tail may still be on its way (a big paced frame
-                // takes ~100 ms), and asking for it early only spent NACK
-                // retries until they forced a keyframe request.
-                if assembly.created_at.elapsed() > self.nack_timeout {
-                    let stalled = assembly.last_packet_at.elapsed() > self.nack_timeout;
-                    let mut missing = Vec::new();
-                    for i in 0..assembly.total_packets {
-                        if i > assembly.highest_index && !stalled {
-                            break;
-                        }
-                        if assembly.sizes[i as usize].is_none() {
-                            let key = (frame_id, i);
-                            // Initial entry uses a past timestamp so the first
-                            // NACK fires immediately
-                            let entry = sender.nack_tracking.entry(key).or_insert((
-                                now - self.nack_timeout - Duration::from_millis(1),
-                                0,
-                            ));
-                            if entry.1 >= self.max_nack_retries {
+                // Only NACK what can still be delivered: a keyframe, or a
+                // delta while the chain is live and not behind the cursor.
+                if !assembly.is_keyframe {
+                    match sender.next_delivery {
+                        Some(next) if !seq_before(frame_id, next) => {}
+                        _ => continue,
+                    }
+                }
+                // A missing index `i` whose FEC group ends at `e` is NACKed
+                // immediately once `highest_index > e` (that group's parity
+                // was already sent and could not repair the hole). Indices in
+                // or above `highest_index`'s group wait until the frame has
+                // gone quiet for `nack_timeout`.
+                let stalled =
+                    now.saturating_duration_since(assembly.last_packet_at) > self.nack_timeout;
+                let total = assembly.total_packets;
+                let mut missing = Vec::new();
+                for i in 0..total {
+                    if !stalled && assembly.highest_index <= group_end_for(i, total) {
+                        break;
+                    }
+                    if assembly.sizes[i as usize].is_none() {
+                        let key = (frame_id, i);
+                        let entry = sender.nack_tracking.entry(key).or_insert((now, 0));
+                        if entry.1 >= self.max_nack_retries {
+                            if now.saturating_duration_since(entry.0) >= self.nack_retry {
                                 sender.want_pli = true;
-                            } else if now.duration_since(entry.0) > self.nack_timeout {
-                                missing.push(i);
-                                entry.0 = now;
-                                entry.1 += 1;
                             }
+                        } else if entry.1 == 0
+                            || now.saturating_duration_since(entry.0) >= self.nack_retry
+                        {
+                            missing.push(i);
+                            entry.0 = now;
+                            entry.1 += 1;
                         }
                     }
-                    if !missing.is_empty() {
+                }
+                if !missing.is_empty() {
+                    if missing.len() <= NACK_MAX_ENTRIES {
                         nacks.push(NackRequest {
                             target: sender.id.to_string(),
                             frame_id,
                             missing,
                         });
+                    } else {
+                        for part in missing.chunks(NACK_MAX_ENTRIES) {
+                            nacks.push(NackRequest {
+                                target: sender.id.to_string(),
+                                frame_id,
+                                missing: part.to_vec(),
+                            });
+                        }
                     }
                 }
             }
@@ -1248,13 +1397,19 @@ mod tests {
     #[test]
     fn gap_behind_the_newest_fragment_is_nacked_but_not_the_tail() {
         let mut receiver = VideoReceiver::new();
-        receiver.nack_timeout = Duration::from_millis(5);
+        receiver.nack_timeout = Duration::from_millis(40);
         seed_keyframe(&mut receiver, "streamer1");
-        for i in [0, 1, 3] {
+        // Group 0 is indices 0..=4; index 2 is missing. While highest_index is
+        // still 4, group 0's parity has not been passed yet so nothing is NACKed.
+        for i in [0, 1, 3, 4] {
             receiver.process_packet(&make_packet(1, i, 10, false, b"x"));
         }
-        std::thread::sleep(Duration::from_millis(7));
-        receiver.process_packet(&make_packet(1, 4, 10, false, b"x"));
+        let (nacks, _) = receiver.check_missing();
+        assert!(nacks.is_empty(), "group 0 parity may still arrive right after index 4");
+        // Fragment 5 (start of group 1) arrives: group 0's parity was sent
+        // before it, so index 2 is NACKed immediately without waiting for
+        // nack_timeout, while the tail (6..10) is not NACKed.
+        receiver.process_packet(&make_packet(1, 5, 10, false, b"x"));
         let (nacks, _) = receiver.check_missing();
         assert_eq!(nacks.len(), 1);
         assert_eq!(nacks[0].missing, vec![2]);
@@ -1805,5 +1960,307 @@ mod tests {
         std::thread::sleep(Duration::from_millis(12));
         let (_nacks, plis_after) = receiver.check_missing();
         assert!(plis_after.is_empty());
+    }
+
+    #[test]
+    fn a_hole_parity_cannot_fill_is_nacked_at_the_next_pass() {
+        let mut receiver = VideoReceiver::new();
+        seed_keyframe(&mut receiver, "streamer1");
+        // 10-packet frame: group 0 (0..5) loses packets 1 and 2; parity arrives
+        // after packet 4 and cannot rebuild two losses.
+        for i in [0u16, 3, 4] {
+            assert!(receiver.process_packet(&make_packet(1, i, 10, false, b"xxxx")).is_empty());
+        }
+        let fec = UdpFecPacket::new("streamer1", 1, 0, 5, 0, &[0u8; UDP_MAX_PAYLOAD]);
+        assert!(receiver.process_fec_packet(&fec).is_empty());
+        // Still inside group 0: nothing NACKed yet.
+        let (nacks, plis) = receiver.check_missing();
+        assert!(nacks.is_empty() && plis.is_empty());
+        // Packet 5 lands (past group 0's end 4): [1, 2] NACKed on the very next pass,
+        // with no 40 ms wait.
+        assert!(receiver.process_packet(&make_packet(1, 5, 10, false, b"xxxx")).is_empty());
+        let (nacks, plis) = receiver.check_missing();
+        assert!(plis.is_empty());
+        assert_eq!(nacks.len(), 1);
+        assert_eq!(nacks[0].frame_id, 1);
+        assert_eq!(nacks[0].missing, vec![1, 2]);
+    }
+
+    #[test]
+    fn a_single_loss_per_group_is_never_nacked() {
+        let mut receiver = VideoReceiver::new();
+        seed_keyframe(&mut receiver, "streamer1");
+        let chunks: Vec<Vec<u8>> = (0..10u16)
+            .map(|i| vec![(i + 1) as u8; 16])
+            .collect();
+        let make_fec = |start: usize| {
+            let mut xor = [0u8; UDP_MAX_PAYLOAD];
+            let mut size_xor = 0u16;
+            for c in &chunks[start..start + 5] {
+                for (dst, &b) in xor.iter_mut().zip(c) {
+                    *dst ^= b;
+                }
+                size_xor ^= c.len() as u16;
+            }
+            UdpFecPacket::new("streamer1", 1, start as u16, 5, size_xor, &xor)
+        };
+        // Group 0 loses packet 2; even a maintenance pass right after packet 4
+        // waits for group 0's parity instead of NACKing.
+        for i in [0u16, 1, 3, 4] {
+            assert!(receiver.process_packet(&make_packet(1, i, 10, false, &chunks[i as usize])).is_empty());
+        }
+        let (nacks, plis) = receiver.check_missing();
+        assert!(nacks.is_empty() && plis.is_empty());
+        // Group 0 parity rebuilds packet 2.
+        assert!(receiver.process_fec_packet(&make_fec(0)).is_empty());
+        // Group 1 loses packet 7; pass after packet 9 still emits no NACK.
+        for i in [5u16, 6, 8, 9] {
+            assert!(receiver.process_packet(&make_packet(1, i, 10, false, &chunks[i as usize])).is_empty());
+        }
+        let (nacks, plis) = receiver.check_missing();
+        assert!(nacks.is_empty() && plis.is_empty());
+        // Group 1 parity rebuilds packet 7 and completes the frame.
+        let out = receiver.process_fec_packet(&make_fec(5));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].frame_id, 1);
+        let (nacks, plis) = receiver.check_missing();
+        assert!(nacks.is_empty() && plis.is_empty());
+    }
+
+    #[test]
+    fn a_frame_waits_up_to_150_ms_for_its_nacked_predecessor() {
+        let mut receiver = VideoReceiver::new();
+        receiver.pli_interval_warm = Duration::ZERO;
+        seed_keyframe(&mut receiver, "streamer1");
+
+        // Frame 1 (10 packets) loses 1 and 2; frame 2 completes and is held.
+        for i in [0u16, 3, 4, 5, 6, 7, 8, 9] {
+            assert!(receiver.process_packet(&make_packet(1, i, 10, false, b"a")).is_empty());
+        }
+        assert!(receiver.process_packet(&make_packet(2, 0, 1, false, b"f2")).is_empty());
+
+        // NACK #1 goes out for frame 1 [1, 2].
+        let (nacks, plis) = receiver.check_missing();
+        assert_eq!(nacks.len(), 1);
+        assert_eq!(nacks[0].missing, vec![1, 2]);
+        assert!(plis.is_empty());
+
+        // 60 ms elapsed (past DELIVERY_HOLD 25 ms, inside NACK_HOLD 150 ms):
+        // frame 2 stays held while frame 1's NACK is live.
+        for s in receiver.senders.values_mut() {
+            s.pending_delivery.get_mut(&2).unwrap().0 -= Duration::from_millis(60);
+        }
+        let (nacks, plis) = receiver.check_missing();
+        assert!(nacks.is_empty() && plis.is_empty());
+        assert!(receiver.senders.values().next().unwrap().pending_delivery.contains_key(&2));
+
+        // 140 ms elapsed and 75 ms since NACK #1: NACK #2 fires, frame 2 still held.
+        for s in receiver.senders.values_mut() {
+            s.pending_delivery.get_mut(&2).unwrap().0 -= Duration::from_millis(80);
+            for v in s.nack_tracking.values_mut() {
+                v.0 -= Duration::from_millis(75);
+            }
+        }
+        let (nacks, plis) = receiver.check_missing();
+        assert_eq!(nacks.len(), 1);
+        assert_eq!(nacks[0].missing, vec![1, 2]);
+        assert!(plis.is_empty());
+        assert!(receiver.senders.values().next().unwrap().pending_delivery.contains_key(&2));
+
+        // Resends for 1 and 2 arrive: frame 1 and held frame 2 deliver in order, no discontinuity.
+        assert!(receiver.process_packet(&make_packet(1, 1, 10, false, b"b")).is_empty());
+        let out = receiver.process_packet(&make_packet(1, 2, 10, false, b"c"));
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].frame_id, out[0].discontinuity), (1, false));
+        assert_eq!((out[1].frame_id, out[1].discontinuity), (2, false));
+
+        // Past NACK_HOLD (150 ms): held frame is given up and a PLI is raised.
+        for i in [0u16, 3, 4, 5, 6, 7, 8, 9] {
+            assert!(receiver.process_packet(&make_packet(3, i, 10, false, b"a")).is_empty());
+        }
+        assert!(receiver.process_packet(&make_packet(4, 0, 1, false, b"f4")).is_empty());
+        let (nacks, plis) = receiver.check_missing();
+        assert_eq!(nacks.len(), 1);
+        assert!(plis.is_empty());
+        for s in receiver.senders.values_mut() {
+            s.pending_delivery.get_mut(&4).unwrap().0 -= NACK_HOLD + Duration::from_millis(5);
+        }
+        let (nacks, plis) = receiver.check_missing();
+        assert!(nacks.is_empty(), "pruned predecessor must not be NACKed");
+        assert_eq!(plis, vec!["streamer1".to_string()]);
+        let out = receiver.process_packet(&make_packet(5, 0, 1, true, b"idr5"));
+        assert_eq!(out.len(), 1);
+        assert!(out[0].discontinuity);
+
+        // Whole predecessor lost (nothing in reassembly): still expires at DELIVERY_HOLD (25 ms).
+        assert!(receiver.process_packet(&make_packet(7, 0, 1, false, b"f7")).is_empty());
+        for s in receiver.senders.values_mut() {
+            s.pending_delivery.get_mut(&7).unwrap().0 -= DELIVERY_HOLD + Duration::from_millis(5);
+        }
+        let (nacks, plis) = receiver.check_missing();
+        assert!(nacks.is_empty());
+        assert_eq!(plis, vec!["streamer1".to_string()]);
+    }
+
+    #[test]
+    fn an_unanswered_nack_ends_in_one_keyframe_request() {
+        let mut receiver = VideoReceiver::new();
+        seed_keyframe(&mut receiver, "streamer1");
+        for i in [0u16, 3, 4, 5, 6, 7, 8, 9] {
+            assert!(receiver.process_packet(&make_packet(1, i, 10, false, b"x")).is_empty());
+        }
+
+        // NACK #1 fires immediately; no PLI.
+        let (nacks, plis) = receiver.check_missing();
+        assert_eq!(nacks.len(), 1);
+        assert_eq!(nacks[0].missing, vec![1, 2]);
+        assert!(plis.is_empty());
+
+        // Before NACK_RETRY (70 ms): neither retry nor PLI.
+        for s in receiver.senders.values_mut() {
+            for v in s.nack_tracking.values_mut() {
+                v.0 -= Duration::from_millis(35);
+            }
+        }
+        let (nacks, plis) = receiver.check_missing();
+        assert!(nacks.is_empty() && plis.is_empty());
+
+        // At NACK_RETRY (70 ms): NACK #2 fires; still no PLI while waiting for its answer.
+        for s in receiver.senders.values_mut() {
+            for v in s.nack_tracking.values_mut() {
+                v.0 -= Duration::from_millis(40);
+            }
+        }
+        let (nacks, plis) = receiver.check_missing();
+        assert_eq!(nacks.len(), 1);
+        assert_eq!(nacks[0].missing, vec![1, 2]);
+        assert!(plis.is_empty());
+
+        // Before NACK_RETRY after NACK #2: still waiting, no PLI.
+        for s in receiver.senders.values_mut() {
+            for v in s.nack_tracking.values_mut() {
+                v.0 -= Duration::from_millis(35);
+            }
+        }
+        let (nacks, plis) = receiver.check_missing();
+        assert!(nacks.is_empty() && plis.is_empty());
+
+        // After NACK_RETRY past NACK #2: retries used up -> one keyframe request, no 3rd NACK.
+        for s in receiver.senders.values_mut() {
+            for v in s.nack_tracking.values_mut() {
+                v.0 -= Duration::from_millis(40);
+            }
+        }
+        let (nacks, plis) = receiver.check_missing();
+        assert!(nacks.is_empty());
+        assert_eq!(plis, vec!["streamer1".to_string()]);
+
+        // Next maintenance pass within PLI cooldown emits no second PLI.
+        let (nacks, plis) = receiver.check_missing();
+        assert!(nacks.is_empty() && plis.is_empty());
+    }
+
+    #[test]
+    fn a_resend_for_a_held_or_delivered_frame_starts_nothing() {
+        let mut receiver = VideoReceiver::new();
+        receiver.nack_timeout = Duration::from_millis(1);
+        seed_keyframe(&mut receiver, "streamer1");
+
+        // Frame 1 is incomplete; frame 2 completes and is held in pending_delivery.
+        assert!(receiver.process_packet(&make_packet(1, 0, 2, false, b"1a")).is_empty());
+        for i in 0..3u16 {
+            assert!(receiver.process_packet(&make_packet(2, i, 3, false, b"2x")).is_empty());
+        }
+        assert!(receiver.senders.values().next().unwrap().pending_delivery.contains_key(&2));
+
+        // Late resends (fragments and parity) of held frame 2 must not start a ghost assembly.
+        assert!(receiver.process_packet(&make_packet(2, 1, 3, false, b"2x")).is_empty());
+        let fec2 = UdpFecPacket::new("streamer1", 2, 0, 3, 0, &[0u8; UDP_MAX_PAYLOAD]);
+        assert!(receiver.process_fec_packet(&fec2).is_empty());
+        {
+            let s = receiver.senders.values().next().unwrap();
+            assert!(!s.frames_in_progress.contains_key(&2), "ghost assembly for held frame 2");
+            assert!(s.early_fec.is_empty(), "early parity kept for held frame 2");
+        }
+
+        // Complete frame 1 -> both 1 and 2 deliver.
+        let out = receiver.process_packet(&make_packet(1, 1, 2, false, b"1b"));
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].frame_id, out[1].frame_id), (1, 2));
+
+        // Late resends (fragments and parity) of delivered frames 0, 1, 2 start nothing.
+        assert!(receiver.process_packet(&make_packet(0, 0, 1, true, b"idr")).is_empty());
+        assert!(receiver.process_packet(&make_packet(1, 0, 2, false, b"1a")).is_empty());
+        assert!(receiver.process_packet(&make_packet(2, 2, 3, false, b"2x")).is_empty());
+        assert!(receiver.process_fec_packet(&fec2).is_empty());
+        assert!(!receiver.has_pending());
+        std::thread::sleep(Duration::from_millis(3));
+        let (nacks, plis) = receiver.check_missing();
+        assert!(nacks.is_empty() && plis.is_empty());
+    }
+
+    #[test]
+    fn deltas_are_not_nacked_while_waiting_for_a_keyframe() {
+        let mut receiver = VideoReceiver::new();
+        receiver.nack_timeout = Duration::from_millis(1);
+
+        // Cold receiver (next_delivery == None): incomplete delta 10 has a hole
+        // behind highest_index, and later stalls — still never NACKed.
+        for i in [0u16, 3, 4, 5, 6] {
+            assert!(receiver.process_packet(&make_packet(10, i, 10, false, b"d")).is_empty());
+        }
+        let (nacks, _) = receiver.check_missing();
+        assert!(nacks.is_empty(), "delta must not be NACKed before any keyframe");
+        std::thread::sleep(Duration::from_millis(3));
+        let (nacks, _) = receiver.check_missing();
+        assert!(nacks.is_empty(), "stalled delta must not be NACKed before any keyframe");
+
+        // An incomplete keyframe while waiting for a keyframe IS NACKed.
+        for i in [0u16, 3, 4, 5] {
+            assert!(receiver.process_packet(&make_packet(11, i, 10, true, b"k")).is_empty());
+        }
+        let (nacks, _) = receiver.check_missing();
+        assert_eq!(nacks.len(), 1);
+        assert_eq!(nacks[0].frame_id, 11);
+        assert_eq!(nacks[0].missing, vec![1, 2]);
+
+        // After a chain break (frame_lost -> next_delivery == None), deltas are not NACKed either.
+        seed_keyframe(&mut receiver, "streamer1");
+        receiver.frame_lost("streamer1");
+        for i in [0u16, 3, 4, 5] {
+            assert!(receiver.process_packet(&make_packet(1, i, 10, false, b"d")).is_empty());
+        }
+        let (nacks, _) = receiver.check_missing();
+        assert!(nacks.is_empty(), "delta must not be NACKed while chain waits for keyframe");
+    }
+
+    #[test]
+    fn more_than_64_missing_are_split() {
+        use super::super::video_packet::{NackFragment, UdpNackPacket};
+
+        let mut receiver = VideoReceiver::new();
+        seed_keyframe(&mut receiver, "streamer1");
+
+        // 100-packet frame: only 0 and 99 arrive. Indices 1..=94 all lie in
+        // FEC groups ending at <= 94 < 99, so 94 missing indices are NACKed at once.
+        assert!(receiver.process_packet(&make_packet(1, 0, 100, false, b"a")).is_empty());
+        assert!(receiver.process_packet(&make_packet(1, 99, 100, false, b"z")).is_empty());
+
+        let (nacks, plis) = receiver.check_missing();
+        assert!(plis.is_empty());
+        assert_eq!(nacks.len(), 2, "94 missing indices split across 2 NACK requests");
+        assert_eq!(nacks[0].missing.len(), NACK_MAX_ENTRIES);
+        assert_eq!(nacks[1].missing.len(), 94 - NACK_MAX_ENTRIES);
+
+        // Serialising each request into a UdpNackPacket loses nothing.
+        let mut wire_indices = Vec::new();
+        for n in &nacks {
+            assert_eq!(n.frame_id, 1);
+            assert!(n.missing.len() <= NACK_MAX_ENTRIES);
+            let pkt = UdpNackPacket::new("viewer", &n.target, n.frame_id, &n.missing);
+            let parsed = NackFragment::parse(pkt.wire_bytes()).unwrap();
+            wire_indices.extend(parsed.iter());
+        }
+        assert_eq!(wire_indices, (1..=94u16).collect::<Vec<_>>());
     }
 }

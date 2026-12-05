@@ -87,6 +87,40 @@ pub struct UdpFecPacket {
 
 /// Bytes before a VIDEO / VIDEO_SEALED packet's payload.
 pub const VIDEO_HEADER_SIZE: usize = std::mem::size_of::<UdpVideoPacket>() - UDP_MAX_PAYLOAD;
+/// Largest VIDEO / VIDEO_SEALED datagram on the wire: header + full chunk.
+pub const VIDEO_DATAGRAM_MAX: usize = VIDEO_HEADER_SIZE + UDP_MAX_PAYLOAD;
+/// Bytes before a NACK packet's `missing_indices` array:
+/// type(1) + sender_id(32) + target_id(32) + frame_id(4) + nack_count(2) = 71.
+pub const NACK_HEADER_SIZE: usize = std::mem::size_of::<UdpNackPacket>() - NACK_MAX_ENTRIES * 2;
+
+/// Write one VIDEO / VIDEO_SEALED datagram directly into `out` with the exact
+/// wire layout `UdpVideoPacket::wire_bytes` produces, returning its byte
+/// length. Lets `VideoSender` build each packet in place in its resend history
+/// slot with no intermediate struct copy.
+#[allow(clippy::too_many_arguments)]
+pub fn write_video_datagram(
+    out: &mut [u8; VIDEO_DATAGRAM_MAX],
+    packet_type: u8,
+    sender_id: &[u8; SENDER_ID_SIZE],
+    frame_id: u32,
+    packet_index: u16,
+    total: u16,
+    keyframe: bool,
+    codec: u8,
+    chunk: &[u8],
+) -> usize {
+    let len = chunk.len().min(UDP_MAX_PAYLOAD);
+    out[0] = packet_type;
+    out[1..1 + SENDER_ID_SIZE].copy_from_slice(sender_id);
+    out[33..37].copy_from_slice(&frame_id.to_le_bytes());
+    out[37..39].copy_from_slice(&packet_index.to_le_bytes());
+    out[39..41].copy_from_slice(&total.to_le_bytes());
+    out[41..43].copy_from_slice(&(len as u16).to_le_bytes());
+    out[43] = keyframe as u8;
+    out[44] = codec;
+    out[VIDEO_HEADER_SIZE..VIDEO_HEADER_SIZE + len].copy_from_slice(&chunk[..len]);
+    VIDEO_HEADER_SIZE + len
+}
 
 /// A VIDEO / VIDEO_SEALED datagram read in place: its header fields and a
 /// borrow of its payload, so the receive loop copies a fragment's bytes only
@@ -157,7 +191,39 @@ impl<'a> FecFragment<'a> {
     }
 }
 
-fn fill_id(dest: &mut [u8; SENDER_ID_SIZE], src: &str) {
+/// A NACK datagram read in place (see [`VideoFragment`]). The community relay
+/// accepts 71..=199 bytes and zeroes `sender_id` before forwarding; a
+/// header-only 71-byte NACK carries 0 indices and parses to an empty index
+/// slice.
+#[derive(Clone, Copy)]
+pub struct NackFragment<'a> {
+    pub frame_id: u32,
+    pub indices: &'a [u8],
+}
+
+impl<'a> NackFragment<'a> {
+    pub fn parse(buf: &'a [u8]) -> Option<Self> {
+        if buf.len() < NACK_HEADER_SIZE {
+            return None;
+        }
+        let frame_id = u32::from_le_bytes(buf[65..69].try_into().ok()?);
+        let claimed = u16::from_le_bytes([buf[69], buf[70]]) as usize;
+        let available = (buf.len() - NACK_HEADER_SIZE) / 2;
+        let count = claimed.min(NACK_MAX_ENTRIES).min(available);
+        Some(NackFragment {
+            frame_id,
+            indices: &buf[NACK_HEADER_SIZE..NACK_HEADER_SIZE + count * 2],
+        })
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = u16> + '_ {
+        self.indices
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+    }
+}
+
+pub(crate) fn fill_id(dest: &mut [u8; SENDER_ID_SIZE], src: &str) {
     let bytes = src.as_bytes();
     let len = bytes.len().min(SENDER_ID_SIZE);
     dest[..len].copy_from_slice(&bytes[..len]);
@@ -318,17 +384,16 @@ impl UdpKeyframeRequest {
         }
     }
 
-    pub fn to_bytes(&self) -> Vec<u8> {
+    /// Borrow the full wire representation in place without allocating.
+    pub fn wire_bytes(&self) -> &[u8] {
         let total = std::mem::size_of::<Self>();
-        let mut buf = vec![0u8; total];
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                self as *const Self as *const u8,
-                buf.as_mut_ptr(),
-                total,
-            );
-        }
-        buf
+        // SAFETY: `Self` is `#[repr(C, packed)]` with no padding bytes and all
+        // fields initialized.
+        unsafe { std::slice::from_raw_parts(self as *const Self as *const u8, total) }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.wire_bytes().to_vec()
     }
 }
 
@@ -406,17 +471,16 @@ impl UdpNackPacket {
         }
     }
 
-    pub fn to_bytes(&self) -> Vec<u8> {
+    /// Borrow the full wire representation in place without allocating.
+    pub fn wire_bytes(&self) -> &[u8] {
         let total = std::mem::size_of::<Self>();
-        let mut buf = vec![0u8; total];
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                self as *const Self as *const u8,
-                buf.as_mut_ptr(),
-                total,
-            );
-        }
-        buf
+        // SAFETY: `Self` is `#[repr(C, packed)]` with no padding bytes and all
+        // fields initialized.
+        unsafe { std::slice::from_raw_parts(self as *const Self as *const u8, total) }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        self.wire_bytes().to_vec()
     }
 }
 
@@ -591,5 +655,103 @@ mod tests {
         assert!(!pkt.sender_id_matches("ali"));
         assert!(!pkt.sender_id_matches(""));
         assert_eq!(pkt.sender_id_str(), "alice");
+    }
+
+    #[test]
+    fn written_video_datagrams_match_the_struct() {
+        let mut seed = 0x5EED_CAFE_1234_5678u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            seed
+        };
+        let senders = [
+            "",
+            "7",
+            "streamer-4242",
+            "0123456789abcdef0123456789abcdef",
+            "0123456789abcdef0123456789abcdef_extra",
+        ];
+        let lens = [0usize, 1, 17, 513, UDP_MAX_PAYLOAD, UDP_MAX_PAYLOAD + 77];
+        for (case, (&sender, &len)) in senders.iter().zip(lens.iter().cycle()).enumerate() {
+            let ptype = if case % 2 == 0 { PACKET_TYPE_VIDEO } else { 9 };
+            let frame_id = (next() >> 32) as u32;
+            let packet_index = (next() >> 48) as u16;
+            let total = ((next() >> 48) as u16).max(1);
+            let keyframe = case % 3 == 0;
+            let codec = (case % 5) as u8;
+            let chunk: Vec<u8> = (0..len).map(|_| (next() >> 56) as u8).collect();
+
+            let mut pkt = UdpVideoPacket::new_with_codec(
+                sender,
+                frame_id,
+                packet_index,
+                total,
+                keyframe,
+                codec,
+                &chunk,
+            );
+            pkt.packet_type = ptype;
+
+            let mut sender_wire = [0u8; SENDER_ID_SIZE];
+            fill_id(&mut sender_wire, sender);
+            let mut out = [0xAAu8; VIDEO_DATAGRAM_MAX];
+            let n = write_video_datagram(
+                &mut out,
+                ptype,
+                &sender_wire,
+                frame_id,
+                packet_index,
+                total,
+                keyframe,
+                codec,
+                &chunk,
+            );
+            assert_eq!(&out[..n], pkt.wire_bytes(), "case {case} (len={len})");
+        }
+    }
+
+    #[test]
+    fn nack_fragment_reads_what_viewers_send_and_the_relay_relays() {
+        assert_eq!(NACK_HEADER_SIZE, 71);
+        assert_eq!(std::mem::size_of::<UdpNackPacket>(), 199);
+
+        // Full 199-byte packet as a viewer sends it.
+        let pkt = UdpNackPacket::new("viewer1", "streamer1", 0x1234_5678, &[2, 5, 19, 63]);
+        let full = pkt.wire_bytes();
+        assert_eq!(full.len(), 199);
+        assert_eq!(full, pkt.to_bytes().as_slice());
+        let parsed = NackFragment::parse(full).expect("199-byte NACK parses");
+        assert_eq!(parsed.frame_id, 0x1234_5678);
+        assert_eq!(parsed.iter().collect::<Vec<_>>(), vec![2, 5, 19, 63]);
+
+        // As the community relay forwards it: sender_id zeroed.
+        let mut relayed = full.to_vec();
+        relayed[1..1 + SENDER_ID_SIZE].fill(0);
+        let parsed = NackFragment::parse(&relayed).expect("relayed NACK parses");
+        assert_eq!(parsed.frame_id, 0x1234_5678);
+        assert_eq!(parsed.iter().collect::<Vec<_>>(), vec![2, 5, 19, 63]);
+
+        // Relay minimum 71 bytes (header only): parses to nothing even if count claims > 0.
+        let header_only = &relayed[..NACK_HEADER_SIZE];
+        let parsed = NackFragment::parse(header_only).expect("71-byte header parses");
+        assert_eq!(parsed.frame_id, 0x1234_5678);
+        assert_eq!(parsed.iter().next(), None);
+
+        // Under 71 bytes: None.
+        assert!(NackFragment::parse(&relayed[..NACK_HEADER_SIZE - 1]).is_none());
+        assert!(NackFragment::parse(&[]).is_none());
+
+        // Lying count above NACK_MAX_ENTRIES clamped to 64 on a full packet.
+        let mut lying = relayed.clone();
+        lying[69..71].copy_from_slice(&u16::MAX.to_le_bytes());
+        let parsed = NackFragment::parse(&lying).expect("lying count clamped");
+        assert_eq!(parsed.iter().count(), NACK_MAX_ENTRIES);
+
+        // Lying count above available bytes in a short relayed packet (71 + 5 bytes -> 2 indices).
+        let short_lying = &lying[..NACK_HEADER_SIZE + 5];
+        let parsed = NackFragment::parse(short_lying).expect("short lying clamped");
+        assert_eq!(parsed.iter().collect::<Vec<_>>(), vec![2, 5]);
     }
 }

@@ -90,6 +90,9 @@ fn since(b: StreamCounters, a: StreamCounters) -> StreamCounters {
         last_height: b.last_height,
         nacks_sent: b.nacks_sent - a.nacks_sent,
         keyframe_requests_sent: b.keyframe_requests_sent - a.keyframe_requests_sent,
+        nacks_received: b.nacks_received - a.nacks_received,
+        resent: b.resent - a.resent,
+        resend_refused: b.resend_refused - a.resend_refused,
     }
 }
 
@@ -101,6 +104,7 @@ fn describe(c: &StreamCounters, secs: f64) -> String {
     format!(
         "captured {:.1}/s (skipped at the queue {:.1}/s), encoded {:.1}/s ({} repeats), sent {:.1}/s, {} encode errors; \
          wire {:.0} B/s ({:.0} kbps: picture {:.0} B/s / {:.0} kbps, parity {:.0} B/s / {:.0} kbps); \
+         nacks {} (resent {}, refused {}); \
          encode {:.2} ms a frame; send {:.2} ms a frame, of which pacing sleeps {:.2} ms ({} of {} frames paced); capture {}x{}",
         per(c.captured),
         per(c.capture_skipped),
@@ -114,6 +118,9 @@ fn describe(c: &StreamCounters, secs: f64) -> String {
         kbps(picture_bytes),
         per(c.parity_bytes),
         kbps(c.parity_bytes),
+        c.nacks_received,
+        c.resent,
+        c.resend_refused,
         ms(c.encode_ns, c.encoded),
         ms(c.send_ns, c.sent),
         ms(c.paced_sleep_ns, c.sent),

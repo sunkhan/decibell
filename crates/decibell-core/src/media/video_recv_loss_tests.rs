@@ -190,3 +190,176 @@ fn a_keyframe_that_does_not_open_keeps_the_chain_waiting() {
     assert_eq!(path.frames_not_opened(), 10);
     crate::media::watch_stream_remove(KEY2);
 }
+
+/// End-to-end NACK repair (a11): two datagrams lost inside one FEC group
+/// (unrecoverable by parity) are NACKed immediately on the next pass, served
+/// through `VideoRecvPath` → `serve_nack` → `VideoSender::resend` on loopback,
+/// and deliver the repaired frame plus the held frames behind it in order,
+/// with no discontinuity and zero keyframe requests — both plain and sealed.
+#[test]
+fn a_lost_pair_in_a_group_is_repaired_by_a_resend() {
+    use crate::media::video_packet::{UdpNackPacket, VideoFragment, SENDER_ID_SIZE, UDP_MAX_PAYLOAD};
+    use crate::media::video_pipeline::{
+        self, clear_frame_sink_if, set_frame_sink, FRAME_SINK_TEST_LOCK,
+    };
+
+    let _slot_guard = FRAME_SINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    for (sealed, key) in [(false, "4253"), (true, "4254")] {
+        crate::events::testing::install_recording_sink();
+        crate::media::watch_stream_add(key);
+        crate::events::set_stream_frame_sink(key, true);
+
+        let (sender_ring, viewer_ring) = if sealed {
+            let e1 = EpochKeys::derive(1, &[0x77u8; 32], &[key.to_string(), "me".to_string()]);
+            (
+                Some(Arc::new(ArcSwap::from_pointee(KeyRing::empty(key).rotated(e1.clone())))),
+                Some(Arc::new(ArcSwap::from_pointee(KeyRing::empty("me").rotated(e1)))),
+            )
+        } else {
+            (None, None)
+        };
+
+        let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        rx.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        crate::media::configure_udp_socket(&rx);
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.connect(rx.local_addr().unwrap()).unwrap();
+        crate::media::configure_udp_socket(&tx);
+
+        let sender = Arc::new(VideoSender::new(
+            Arc::new(MediaSocket::plain(tx, key)),
+            key.into(),
+            sender_ring,
+        ));
+        sender.set_total_bitrate(10_000);
+        set_frame_sink(sender.clone());
+
+        let pool: &'static FramePool = Box::leak(Box::new(FramePool::new(16, 4 << 20)));
+        let mut viewer = VideoRecvPath::new(viewer_ring, Instant::now(), pool);
+        let mut streamer_recv = VideoRecvPath::new(None, Instant::now(), pool);
+
+        let want_frames = vec![
+            (true, frame_bytes(0, UDP_MAX_PAYLOAD * 6 + 111)),
+            (false, frame_bytes(1, UDP_MAX_PAYLOAD * 11 + 222)),
+            (false, frame_bytes(2, UDP_MAX_PAYLOAD * 2 + 333)),
+            (false, frame_bytes(3, UDP_MAX_PAYLOAD * 2 + 444)),
+        ];
+
+        let mut delivered: Vec<(u32, bool, Vec<u8>)> = Vec::new();
+        let mut buf = [0u8; 2048];
+        let mut recv_frame_dgrams = |ok: u32| -> Vec<Vec<u8>> {
+            (0..ok)
+                .map(|_| {
+                    let n = rx.recv(&mut buf).expect("datagram on loopback");
+                    buf[..n].to_vec()
+                })
+                .collect()
+        };
+
+        // Frame 0 (keyframe): delivered intact.
+        let (ok, err) = sender.send_frame(1, want_frames[0].0, &want_frames[0].1);
+        assert_eq!(err, 0);
+        for d in recv_frame_dgrams(ok) {
+            assert_eq!(
+                viewer.on_datagram(&d, &mut |f: StreamFrame| {
+                    delivered.push((u32::from_le_bytes(f.data[..4].try_into().unwrap()), f.discontinuity, f.data.to_vec()));
+                }),
+                Control::None
+            );
+        }
+        assert_eq!(delivered.len(), 1);
+
+        // Frame 1 (12 chunks): drop packets 1 and 2 in group 0 (FEC cannot repair 2 losses).
+        let (ok, err) = sender.send_frame(1, want_frames[1].0, &want_frames[1].1);
+        assert_eq!(err, 0);
+        for d in recv_frame_dgrams(ok) {
+            if d[0] != PACKET_TYPE_FEC {
+                let frag = VideoFragment::parse(&d).unwrap();
+                if frag.packet_index == 1 || frag.packet_index == 2 {
+                    continue;
+                }
+            }
+            assert_eq!(
+                viewer.on_datagram(&d, &mut |f: StreamFrame| {
+                    delivered.push((u32::from_le_bytes(f.data[..4].try_into().unwrap()), f.discontinuity, f.data.to_vec()));
+                }),
+                Control::None
+            );
+        }
+        assert_eq!(delivered.len(), 1, "frame 1 still missing packets 1 and 2");
+
+        // Frame 2 arrives intact and is held behind frame 1.
+        let (ok, err) = sender.send_frame(1, want_frames[2].0, &want_frames[2].1);
+        assert_eq!(err, 0);
+        for d in recv_frame_dgrams(ok) {
+            assert_eq!(
+                viewer.on_datagram(&d, &mut |f: StreamFrame| {
+                    delivered.push((u32::from_le_bytes(f.data[..4].try_into().unwrap()), f.discontinuity, f.data.to_vec()));
+                }),
+                Control::None
+            );
+        }
+        assert_eq!(delivered.len(), 1, "frame 2 held until frame 1 completes");
+
+        // Viewer's maintenance pass NACKs [1, 2] immediately, with 0 PLIs.
+        let (nacks, plis) = viewer.receiver().check_missing();
+        assert!(plis.is_empty(), "sealed={sealed}: no keyframe request");
+        assert_eq!(nacks.len(), 1);
+        assert_eq!(nacks[0].frame_id, 1);
+        assert_eq!(nacks[0].missing, vec![1, 2]);
+
+        // Relay the NACK (zeroing sender_id as the community relay does) to the streamer.
+        let nack_pkt = UdpNackPacket::new("me", &nacks[0].target, nacks[0].frame_id, &nacks[0].missing);
+        let mut nack_wire = nack_pkt.wire_bytes().to_vec();
+        nack_wire[1..1 + SENDER_ID_SIZE].fill(0);
+        match streamer_recv.on_datagram(&nack_wire, &mut |_| {}) {
+            Control::Nack { frame_id, count, indices } => {
+                assert_eq!(frame_id, 1);
+                assert_eq!(&indices[..count as usize], &[1, 2]);
+                video_pipeline::serve_nack(frame_id, &indices[..count as usize]);
+            }
+            other => panic!("expected Control::Nack, got {other:?}"),
+        }
+
+        // Feed the 2 resent datagrams back to the viewer: frame 1 completes and flushes frame 2.
+        for d in recv_frame_dgrams(2) {
+            assert_eq!(
+                viewer.on_datagram(&d, &mut |f: StreamFrame| {
+                    delivered.push((u32::from_le_bytes(f.data[..4].try_into().unwrap()), f.discontinuity, f.data.to_vec()));
+                }),
+                Control::None
+            );
+        }
+        assert_eq!(delivered.len(), 3, "sealed={sealed}: frames 0, 1, 2 delivered in order");
+
+        // Frame 3 follows normally.
+        let (ok, err) = sender.send_frame(1, want_frames[3].0, &want_frames[3].1);
+        assert_eq!(err, 0);
+        for d in recv_frame_dgrams(ok) {
+            assert_eq!(
+                viewer.on_datagram(&d, &mut |f: StreamFrame| {
+                    delivered.push((u32::from_le_bytes(f.data[..4].try_into().unwrap()), f.discontinuity, f.data.to_vec()));
+                }),
+                Control::None
+            );
+        }
+
+        let (nacks, plis) = viewer.receiver().check_missing();
+        assert!(nacks.is_empty() && plis.is_empty(), "sealed={sealed}: clean after repair");
+        assert_eq!(viewer.frames_not_opened(), 0);
+        assert_eq!(delivered.len(), 4);
+        for (i, ((fid, disc, data), (_, want))) in delivered.iter().zip(&want_frames).enumerate() {
+            assert_eq!(*fid, i as u32, "sealed={sealed}: frame order");
+            assert!(!*disc, "sealed={sealed}: no discontinuity on frame {i}");
+            assert_eq!(data, want, "sealed={sealed}: frame {i} payload");
+        }
+
+        drop(viewer);
+        drop(streamer_recv);
+        let stats = pool.stats();
+        assert_eq!(stats.returned + stats.dropped, stats.takes, "every pooled buffer came back: {stats:?}");
+        assert!(clear_frame_sink_if(&sender));
+        crate::media::watch_stream_remove(key);
+    }
+}

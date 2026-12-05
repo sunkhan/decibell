@@ -1401,10 +1401,10 @@ desktop: the scenario's window activation was stopped after two pairs). **For th
 `DECIBELL_MALLOC_DEFAULTS=1` against the default for a 1440p60 share and a 30 s #clips scroll (CPU, wakeups,
 private memory) before deciding whether the pin stays.
 
-**NACKs (D-14)**: a viewer sends no NACK datagrams in a clean session (`voice-watch`, 10 s: 0 NACK datagrams, 0 keyframe requests), and none
-with 2 % loss either (`voice-watch-lossy`, 20 s: 0 NACKs, 18 keyframe requests): `DELIVERY_HOLD` (25 ms) gives a
-gap up and asks for a keyframe before a NACK's 40 ms timeout comes round, so the NACK path the audit read is
-effectively unused (it costs nothing upstream; whether to delete it is the owner's D-14).
+**NACKs (D-14)**: before a11 (part 2), a viewer sent 0 NACK datagrams in a clean session (`voice-watch`, 10 s) and
+0 with 2 % loss (`voice-watch-lossy`, 20 s: 18 keyframe requests) because `DELIVERY_HOLD` (25 ms) gave up before the
+40 ms NACK timeout. With a11 (part 2), viewers NACK FEC-unrecoverable holes on the next 25 ms pass and hold up to
+150 ms while senders serve NACKs from a 500 ms ring (≤ 2 resends/packet, 10 % bitrate budget).
 
 ## 5. Open items
 
@@ -1804,7 +1804,9 @@ that changes what is heard needs its sample-exact test and his listening test be
 - **a11. Stream parity inside the chosen bitrate, and NACKs served** (D-14; 8.9). The number chosen in Go Live is
   the total sent: the picture gets what is left after parity (about 83 %) — **part 1 built** (2026-12-05:
   `picture_bitrate_kbps` 5/6 in `start_linux` and `start_windows`, `wire_bytes`/`parity_bytes` counters, Go Live
-  bitrate hint, unit tests). Senders keep recent packets and resend the ones a viewer NACKs. Then d2, also under loss.
+  bitrate hint, unit tests). Senders keep recent packets and resend the ones a viewer NACKs — **part 2 built**
+  (2026-12-05: 500 ms `SendHistory` ring + 10 % token bucket + viewer early FEC-group NACK / 150 ms hold /
+  ghost-assembly drop, core unit tests, extended `voice-watch-lossy`). Then d2, also under loss.
 - **a12. 4K at 120 fps stays offered, with a note** (D-13; 8.2): picking it in Go Live shows a short hint that
   this machine may not keep up at that size and rate. **Built** (2026-12-05): `Encoders::may_not_keep_up`, muted
   hint under Go Live's Frame rate field, unit test `the_4k_120_note_follows_the_planned_encoder`, screen
@@ -2125,8 +2127,9 @@ tests its `PARITY.md` row names, and none of it has been heard by anyone.
   fullscreen, the stream's sound.
 - **d2. Streams between machines** (8.3, 8.8, 8.9). A viewer hears exactly the apps the streamer picked (Only these
   / All except / All apps, changed while live) and never Decibell's own sound; in an MLS channel, a stream with
-  sound while someone joins and leaves: the picture and the sound carry on; a 60 and a 120 fps share with `tc netem
-  loss 2% reorder 1% duplicate 0.5%` on one side: by eye, the picture keeps moving and any freeze is short.
+  sound while someone joins and leaves: the picture and the sound carry on; a 60 and a 120 fps share with NACKs
+  served and `tc qdisc add dev <iface> root netem loss 2% reorder 1% duplicate 0.5%` on the streamer's egress (and
+  once in a DM call): by eye, the picture keeps moving and any freeze is rarer and shorter.
 - **d3. The voice privacy code** (7.17). Two machines in one channel read the code to each other (the same), and see
   it change at a join, a leave and a periodic update (b8).
 

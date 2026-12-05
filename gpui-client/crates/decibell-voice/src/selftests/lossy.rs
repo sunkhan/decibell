@@ -80,22 +80,24 @@ async fn check_lossy(cx: TestCx) -> Result<()> {
     let received = (b.received - a.received) as f64 / secs;
     let d = |f: fn(&decibell_core::media::impair::ImpairStats) -> u64| f(&seam_b) - f(&seam_a);
     let (media, dropped, reordered, duplicated) = (d(|s| s.media_datagrams), d(|s| s.dropped), d(|s| s.reordered), d(|s| s.duplicated));
-    let (fec, delivered, keyframes) = (d(|s| s.fec_frames), d(|s| s.delivered), d(|s| s.keyframes));
+    let (fec, nack_filled, delivered, keyframes) = (d(|s| s.fec_frames), d(|s| s.nack_filled), d(|s| s.delivered), d(|s| s.keyframes));
+    let nacks_sent = requests_b.nacks_sent - requests_a.nacks_sent;
+    let keyframe_requests_sent = requests_b.keyframe_requests_sent - requests_a.keyframe_requests_sent;
     cx.log(format_args!(
         "over {secs} s: the seam saw {media} video datagrams and lost {dropped}, reordered {reordered}, duplicated {duplicated}; \
-         FEC rebuilt {fec} frames; {delivered} frames handed to the decoder ({keyframes} keyframes); \
+         FEC rebuilt {fec} frames; NACK filled {nack_filled} fragments; {delivered} frames handed to the decoder ({keyframes} keyframes); \
          received {received:.1} / presented {presented:.1} per s, {} decoder errors, {} keyframe requests from the player, {} dropped by the player; \
          pictures per 2 s: {windows:?}; deltas without their reference since the start: {}; \
-         sent to the streamer: {} NACK datagrams, {} keyframe requests",
+         sent to the streamer: {nacks_sent} NACK datagrams, {keyframe_requests_sent} keyframe requests",
         b.errors - a.errors,
         b.keyframe_requests - a.keyframe_requests,
         b.dropped - a.dropped,
         seam_b.missing_reference,
-        requests_b.nacks_sent - requests_a.nacks_sent,
-        requests_b.keyframe_requests_sent - requests_a.keyframe_requests_sent,
     ));
     ensure!(dropped > 0 && reordered > 0 && duplicated > 0, "the seam must lose, reorder and duplicate");
     ensure!(fec > 0, "FEC rebuilt no frame although {dropped} datagrams were lost");
+    ensure!(nacks_sent > 0, "no NACK datagrams sent although {dropped} datagrams were lost");
+    ensure!(nack_filled > 0, "no NACKed fragments filled although {nacks_sent} NACK datagrams were sent");
     ensure!(seam_b.missing_reference == 0, "{} deltas reached the decoder without their reference", seam_b.missing_reference);
     ensure!(b.errors == a.errors, "the decoder reported {} errors", b.errors - a.errors);
     ensure!(windows.iter().all(|&n| n > 0), "a 2 s window without a picture: {windows:?}");

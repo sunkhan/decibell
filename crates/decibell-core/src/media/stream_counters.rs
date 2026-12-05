@@ -23,6 +23,9 @@ static PARITY_BYTES: AtomicU64 = AtomicU64::new(0);
 static LAST_SIZE: AtomicU64 = AtomicU64::new(0);
 static NACKS_SENT: AtomicU64 = AtomicU64::new(0);
 static KEYFRAME_REQUESTS_SENT: AtomicU64 = AtomicU64::new(0);
+static NACKS_RECEIVED: AtomicU64 = AtomicU64::new(0);
+static RESENT: AtomicU64 = AtomicU64::new(0);
+static RESEND_REFUSED: AtomicU64 = AtomicU64::new(0);
 
 /// A snapshot of the counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -55,6 +58,11 @@ pub struct StreamCounters {
     /// Watching: NACK datagrams and keyframe requests sent to streamers.
     pub nacks_sent: u64,
     pub keyframe_requests_sent: u64,
+    /// Streaming: NACK datagrams received, video datagrams resent, and
+    /// requested indices refused (old / overwritten / over budget / too often).
+    pub nacks_received: u64,
+    pub resent: u64,
+    pub resend_refused: u64,
 }
 
 pub fn snapshot() -> StreamCounters {
@@ -77,6 +85,9 @@ pub fn snapshot() -> StreamCounters {
         last_height: size as u32,
         nacks_sent: get(&NACKS_SENT),
         keyframe_requests_sent: get(&KEYFRAME_REQUESTS_SENT),
+        nacks_received: get(&NACKS_RECEIVED),
+        resent: get(&RESENT),
+        resend_refused: get(&RESEND_REFUSED),
     }
 }
 
@@ -87,6 +98,16 @@ pub(crate) fn nack_sent() {
 #[inline]
 pub(crate) fn keyframe_request_sent() {
     KEYFRAME_REQUESTS_SENT.fetch_add(1, Ordering::Relaxed);
+}
+#[inline]
+pub(crate) fn nack_served(resent: u64, refused: u64) {
+    NACKS_RECEIVED.fetch_add(1, Ordering::Relaxed);
+    if resent > 0 {
+        RESENT.fetch_add(resent, Ordering::Relaxed);
+    }
+    if refused > 0 {
+        RESEND_REFUSED.fetch_add(refused, Ordering::Relaxed);
+    }
 }
 
 #[inline]

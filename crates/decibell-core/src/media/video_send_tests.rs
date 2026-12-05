@@ -145,6 +145,20 @@ fn a_steady_sealed_stream_allocates_nothing_to_seal() {
     assert_eq!(steady, 0, "sealing and sending 60 frames after the first GOP allocated {steady} times");
     let kept = sender.seal_buf.lock().unwrap().capacity();
     assert!((60_000 + 24..2 * (60_000 + 24)).contains(&kept), "the buffer holds the largest frame: {kept} bytes");
+    assert_eq!(
+        sender.history.lock().unwrap().slots.len(),
+        HISTORY_DEFAULT_SLOTS,
+        "send history allocated once on the first frame"
+    );
+    // Serving a NACK from the warm history allocates nothing on this thread.
+    let before = allocations_on_this_thread();
+    let (resent, refused) = sender.resend(89, [0u16, 1].into_iter());
+    let resend_allocs = allocations_on_this_thread() - before;
+    assert_eq!((resent, refused), (2, 0));
+    assert_eq!(resend_allocs, 0, "serving a NACK allocated {resend_allocs} times");
+    for _ in 0..2 {
+        assert!(rx.recv(&mut buf).unwrap() > 0);
+    }
 }
 
 /// What the viewer of [`a_120_fps_stream_is_paced_inside_its_frame_budget_on_a_real_socket`]
@@ -301,4 +315,308 @@ fn a_120_fps_stream_is_paced_inside_its_frame_budget_on_a_real_socket() {
         delta.gap,
         total.as_secs_f64() * 100.0
     );
+}
+
+fn plain_pair() -> (UdpSocket, Arc<MediaSocket>) {
+    let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    rx.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    crate::media::configure_udp_socket(&rx);
+    let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+    tx.connect(rx.local_addr().unwrap()).unwrap();
+    crate::media::configure_udp_socket(&tx);
+    (rx, Arc::new(MediaSocket::plain(tx, KEY)))
+}
+
+fn drain_nonblocking(rx: &UdpSocket) -> Vec<Vec<u8>> {
+    rx.set_nonblocking(true).unwrap();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 2048];
+    loop {
+        match rx.recv(&mut buf) {
+            Ok(n) => out.push(buf[..n].to_vec()),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => panic!("recv: {e}"),
+        }
+    }
+    rx.set_nonblocking(false).unwrap();
+    out
+}
+
+#[test]
+fn a_nacked_packet_is_resent_byte_for_byte() {
+    for sealed in [false, true] {
+        let (rx, sock) = plain_pair();
+        let ring = sealed.then(|| Arc::new(ArcSwap::from_pointee(keys().0)));
+        let sender = VideoSender::new(sock, KEY.into(), ring);
+        sender.set_total_bitrate(10_000);
+
+        let payload = frame(99, UDP_MAX_PAYLOAD * 7 + 313);
+        let (ok, err) = sender.send_frame(4, true, &payload);
+        assert_eq!(err, 0);
+
+        let mut originals: std::collections::HashMap<u16, Vec<u8>> = std::collections::HashMap::new();
+        let mut buf = [0u8; 2048];
+        for _ in 0..ok {
+            let n = rx.recv(&mut buf).unwrap();
+            if buf[0] == PACKET_TYPE_FEC {
+                continue;
+            }
+            let frag = VideoFragment::parse(&buf[..n]).unwrap();
+            originals.insert(frag.packet_index, buf[..n].to_vec());
+        }
+        assert_eq!(originals.len(), 8);
+
+        let want = [1u16, 4, 7];
+        let before = crate::media::stream_counters::snapshot();
+        let (resent, refused) = sender.resend(0, want.into_iter());
+        let after = crate::media::stream_counters::snapshot();
+        assert_eq!((resent, refused), (3, 0), "sealed={sealed}");
+        assert!(after.nacks_received >= before.nacks_received + 1);
+        assert!(after.resent >= before.resent + 3);
+
+        for idx in want {
+            let n = rx.recv(&mut buf).unwrap();
+            assert_eq!(
+                &buf[..n],
+                originals[&idx].as_slice(),
+                "sealed={sealed} packet {idx} resent byte for byte"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_call_resend_is_sealed_afresh_and_opens() {
+    use crate::media::media_socket::SocketKeys;
+
+    let k_ab = [0x11u8; 32];
+    let k_ba = [0x22u8; 32];
+    let s_ab = [0xA1, 0xA2, 0xA3, 0xA4];
+    let s_ba = [0xB1, 0xB2, 0xB3, 0xB4];
+
+    let tx_raw = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mid_raw = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let rx_raw = UdpSocket::bind("127.0.0.1:0").unwrap();
+    mid_raw.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    rx_raw.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    let rx_addr = rx_raw.local_addr().unwrap();
+
+    let tx_sock = Arc::new(MediaSocket::sealed(
+        tx_raw,
+        SocketKeys { tx_key: k_ab, rx_key: k_ba, tx_salt: s_ab, rx_salt: s_ba },
+        "caller",
+    ));
+    tx_sock.set_peer(mid_raw.local_addr().unwrap());
+    let rx_sock = MediaSocket::sealed(
+        rx_raw,
+        SocketKeys { tx_key: k_ba, rx_key: k_ab, tx_salt: s_ba, rx_salt: s_ab },
+        "callee",
+    );
+
+    let sender = VideoSender::new(tx_sock, "caller".into(), None);
+    let (ok, err) = sender.send_frame(1, true, &frame(1, 500));
+    assert_eq!((ok, err), (1, 0));
+
+    let mut outer1 = [0u8; 2048];
+    let n1 = mid_raw.recv(&mut outer1).unwrap();
+    mid_raw.send_to(&outer1[..n1], rx_addr).unwrap();
+    let mut inner1 = [0u8; 2048];
+    let in1 = rx_sock.recv(&mut inner1).unwrap();
+    assert_eq!(inner1[0], PACKET_TYPE_VIDEO);
+
+    let (resent, refused) = sender.resend(0, [0u16].into_iter());
+    assert_eq!((resent, refused), (1, 0));
+
+    let mut outer2 = [0u8; 2048];
+    let n2 = mid_raw.recv(&mut outer2).unwrap();
+    assert_ne!(&outer1[..n1], &outer2[..n2], "outer sealed datagram must use a fresh counter");
+    assert_ne!(&outer1[1..9], &outer2[1..9], "outer counter advances");
+    mid_raw.send_to(&outer2[..n2], rx_addr).unwrap();
+
+    let mut inner2 = [0u8; 2048];
+    let in2 = rx_sock.recv(&mut inner2).unwrap();
+    assert_eq!(&inner1[..in1], &inner2[..in2], "inner VIDEO datagram is byte-identical");
+}
+
+#[test]
+fn a_packet_is_resent_at_most_twice_and_not_twice_in_20_ms() {
+    let (rx, sock) = plain_pair();
+    let sender = VideoSender::new(sock, KEY.into(), None);
+    sender.set_total_bitrate(10_000);
+
+    let clock = super::pace_clock::Virtual::start();
+    let t0 = clock.start_instant();
+
+    let (ok, err) = sender.send_frame(1, true, &frame(1, UDP_MAX_PAYLOAD * 3));
+    assert_eq!(err, 0);
+    assert!(ok >= 3);
+    let _ = drain_nonblocking(&rx);
+
+    // Resend #1 succeeds.
+    assert_eq!(sender.resend(0, [1u16].into_iter()), (1, 0));
+    // Immediate duplicate NACK (0 ms) is refused.
+    assert_eq!(sender.resend(0, [1u16].into_iter()), (0, 1));
+    // Still inside 20 ms dedupe window: refused.
+    clock.set(t0 + Duration::from_millis(19));
+    assert_eq!(sender.resend(0, [1u16].into_iter()), (0, 1));
+    // At 20 ms: resend #2 succeeds.
+    clock.set(t0 + RESEND_DEDUPE);
+    assert_eq!(sender.resend(0, [1u16].into_iter()), (1, 0));
+    // Past 20 ms again: already sent twice, never a 3rd time.
+    clock.set(t0 + Duration::from_millis(100));
+    assert_eq!(sender.resend(0, [1u16].into_iter()), (0, 1));
+    assert_eq!(drain_nonblocking(&rx).len(), 2);
+
+    // Duplicate index in the same NACK is only sent once.
+    assert_eq!(sender.resend(0, [0u16, 0, 0].into_iter()), (1, 2));
+    assert_eq!(drain_nonblocking(&rx).len(), 1);
+
+    // A single NACK sends at most MAX_RESENDS_PER_NACK (24) datagrams.
+    sender.send_frame(1, false, &frame(2, UDP_MAX_PAYLOAD * 30));
+    let _ = drain_nonblocking(&rx);
+    let (resent, refused) = sender.resend(1, 0..30u16);
+    assert_eq!((resent as usize, refused), (MAX_RESENDS_PER_NACK, 0));
+    assert_eq!(drain_nonblocking(&rx).len(), MAX_RESENDS_PER_NACK);
+}
+
+#[test]
+fn resends_stay_inside_a_tenth_of_the_bitrate() {
+    let (rx, sock) = plain_pair();
+    let sender = VideoSender::new(sock, KEY.into(), None);
+    let total_kbps = 10_000u32;
+    let budget_bps = (total_kbps as usize) * 1000 / 8 / 10; // 125_000 B/s
+    sender.set_total_bitrate(total_kbps);
+
+    let clock = super::pace_clock::Virtual::start();
+    let t0 = clock.start_instant();
+
+    // 5 frames x 40 full chunks = 200 packets (~249 KB), all inside the 520-slot ring.
+    for f in 0..5u32 {
+        let (_, err) = sender.send_frame(1, f == 0, &frame(f, UDP_MAX_PAYLOAD * 40));
+        assert_eq!(err, 0);
+        let _ = drain_nonblocking(&rx);
+    }
+
+    // Flood NACKs at t0 (no time passing): bytes resent must stay inside the 1 s bucket.
+    let mut total_resent = 0u32;
+    let mut total_refused = 0u32;
+    let mut burst_count = 0usize;
+    let mut burst_bytes = 0usize;
+    for f in 0..5u32 {
+        for chunk_start in [0u16, 20] {
+            let (r, refd) = sender.resend(f, chunk_start..chunk_start + 20);
+            total_resent += r;
+            total_refused += refd;
+            for d in drain_nonblocking(&rx) {
+                burst_count += 1;
+                burst_bytes += d.len();
+            }
+        }
+    }
+    assert_eq!(burst_count, total_resent as usize);
+    assert!(total_refused > 0, "flood must hit the 10 % resend cap");
+    assert!(
+        burst_bytes <= budget_bps,
+        "resent {burst_bytes} B > 1 s bucket {budget_bps} B"
+    );
+    assert!(
+        burst_bytes + VIDEO_DATAGRAM_MAX > budget_bps,
+        "bucket should allow up to one datagram short of {budget_bps} B, got {burst_bytes} B"
+    );
+
+    // Advance 250 ms (still inside the 500 ms history): bucket refills by 25 % of budget_bps.
+    clock.set(t0 + Duration::from_millis(250));
+    let mut refill_resent = 0u32;
+    let mut after_count = 0usize;
+    let mut after_bytes = 0usize;
+    for f in 0..5u32 {
+        let (r, _) = sender.resend(f, 0..24u16);
+        refill_resent += r;
+        for d in drain_nonblocking(&rx) {
+            after_count += 1;
+            after_bytes += d.len();
+        }
+    }
+    assert_eq!(after_count, refill_resent as usize);
+    assert!(after_bytes > 0, "bucket refills as time advances");
+    assert!(
+        burst_bytes + after_bytes <= budget_bps + budget_bps / 4,
+        "cumulative resends {} B exceeded 1.25 s budget {}",
+        burst_bytes + after_bytes,
+        budget_bps + budget_bps / 4
+    );
+}
+
+#[test]
+fn nothing_older_than_half_a_second_is_resent() {
+    let (rx, sock) = plain_pair();
+    let sender = VideoSender::new(sock, KEY.into(), None);
+    sender.set_total_bitrate(10_000);
+
+    let clock = super::pace_clock::Virtual::start();
+    let t0 = clock.start_instant();
+
+    sender.send_frame(1, true, &frame(1, UDP_MAX_PAYLOAD * 3));
+    let _ = drain_nonblocking(&rx);
+
+    // At 499 ms: still within the 500 ms window.
+    clock.set(t0 + Duration::from_millis(499));
+    assert_eq!(sender.resend(0, [0u16].into_iter()), (1, 0));
+
+    // Past 500 ms: refused, nothing goes on the wire.
+    clock.set(t0 + HISTORY_WINDOW + Duration::from_millis(1));
+    assert_eq!(sender.resend(0, [1u16, 2].into_iter()), (0, 2));
+
+    let got = drain_nonblocking(&rx);
+    assert_eq!(got.len(), 1);
+    let frag = VideoFragment::parse(&got[0]).unwrap();
+    assert_eq!((frag.frame_id, frag.packet_index), (0, 0));
+}
+
+#[test]
+fn retarget_forgets_what_was_sent_before() {
+    let (old_rx, old_sock) = plain_pair();
+    let (new_rx, new_sock) = plain_pair();
+    let old_ring = Arc::new(ArcSwap::from_pointee(
+        KeyRing::empty(KEY).rotated(EpochKeys::derive(1, &[1u8; 32], &[KEY.to_string()])),
+    ));
+    let new_ring = Arc::new(ArcSwap::from_pointee(
+        KeyRing::empty(KEY).rotated(EpochKeys::derive(1, &[2u8; 32], &[KEY.to_string()])),
+    ));
+
+    let sender = VideoSender::new(old_sock, KEY.into(), Some(old_ring));
+    sender.send_frame(1, true, &frame(1, UDP_MAX_PAYLOAD * 2));
+    assert!(!drain_nonblocking(&old_rx).is_empty());
+
+    sender.retarget(new_sock, Some(new_ring));
+    // NACK for pre-move frame 0 must send nothing on either socket.
+    assert_eq!(sender.resend(0, [0u16, 1].into_iter()), (0, 2));
+    assert!(drain_nonblocking(&old_rx).is_empty());
+    assert!(drain_nonblocking(&new_rx).is_empty());
+
+    // Post-move frame 1 is stored and resent on the new socket only.
+    sender.send_frame(1, false, &frame(2, UDP_MAX_PAYLOAD * 2));
+    assert!(!drain_nonblocking(&new_rx).is_empty());
+    assert_eq!(sender.resend(1, [0u16].into_iter()), (1, 0));
+    assert!(drain_nonblocking(&old_rx).is_empty());
+    let resent = drain_nonblocking(&new_rx);
+    assert_eq!(resent.len(), 1);
+    assert_eq!(VideoFragment::parse(&resent[0]).unwrap().frame_id, 1);
+}
+
+#[test]
+fn the_history_is_bounded_by_the_bitrate() {
+    assert_eq!(history_capacity(0), 512);
+    assert_eq!(history_capacity(1_000), 256);
+    assert_eq!(history_capacity(10_000), 520);
+    assert_eq!(history_capacity(30_000), 1562);
+    assert_eq!(history_capacity(100_000), 2048);
+
+    // Lazily allocated on the first frame to the bitrate's capacity.
+    let (_rx, sock) = plain_pair();
+    let sender = VideoSender::new(sock, KEY.into(), None);
+    sender.set_total_bitrate(10_000);
+    assert!(sender.history.lock().unwrap().slots.is_empty());
+    sender.send_frame(1, true, b"first");
+    assert_eq!(sender.history.lock().unwrap().slots.len(), 520);
 }
