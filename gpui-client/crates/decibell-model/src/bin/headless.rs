@@ -328,7 +328,7 @@ fn holds(wait: &Wait, model: &Model, cx: &App) -> bool {
         Wait::Username(name) => model.auth.read(cx).username.as_deref() == Some(name.as_str()),
         Wait::Connected(name) => community_named(model, name, cx)
             .is_some_and(|(id, community)| community.is_some() && model.connections.read(cx).is_connected(id)),
-        Wait::Gone(name) => community_named(model, name, cx).map_or(true, |(id, _)| {
+        Wait::Gone(name) => community_named(model, name, cx).is_none_or(|(id, _)| {
             let c = model.connections.read(cx);
             !c.is_connected(id) && !c.is_pending(id)
         }),
