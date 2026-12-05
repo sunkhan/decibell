@@ -5142,3 +5142,24 @@ test, the renderer's typecheck; golden events + one. Unrun: everything `cfg(wind
 - **Not covered / known hazard**: a device cut off from central when the push is sent can still re-add a public
   community on reconnect (Open point 6); the pre-existing ordering hazard between separate one-shot community TLS
   connections for register vs revoke is unchanged.
+- **Verification** (2026-12-05, head `8b96259a`, in a private network namespace because the local stack held the
+  suite's ports; `gpui-client/docs/decisions-2026-12-05/review/verify-servers.md`): central's e2e suite **427 of
+  427** on the plain build and **427 of 427** under ThreadSanitizer, with no sanitizer line in `central.log`;
+  under AddressSanitizer + UBSan (leak check on) **no report in any run**, the suite itself 426 / 427 / 426 of
+  427 over three runs. The one failing check is "a status burst past the bucket ends on its last value, in
+  order" (B13's pacing test: the database is read right after the last delta arrives, a timing race that shows
+  under ASan's slowdown). It is **not a19's**: the build from before a19 (`41e640aa`) fails the same check 5 runs
+  of 5, the head 4 of 5. The community's suite, rebuilt against the new proto: **780 of 780**. No schema change
+  (`central_schema` unchanged), `load.py` not rerun (nothing on the sign-in path, threads, locks or
+  per-connection memory changed).
+- **Fixes after the review (2026-12-06, client and core only; no further wire or server change)**: a
+  `MEMBERSHIP_ADDED` that arrives after central's own `MEMBERSHIP_REMOVED` is a new registration (a re-join
+  within the minute reaches the account's other devices; the 60 s guard stays for a removal known only from the
+  community's answer); the quiet leave only in a public community (a private one never adds on sign-in); a push
+  during the connect of a user's own join is left alone; one leave per removal; the leave's send off central's
+  router; `left_communities` emptied at sign-out. New core tests for the quiet leave itself, a refusal while
+  flagged, the stopped-client and no-client cases, the private community, the join in flight and the ordered
+  pushes; `membership-removed-live` gained a third round (join, leave, join again: the other device shows it).
+  Still open, and why none can be closed without the community's help: `gpui-client/HANDOFF.md` §5, "Leaving a
+  community right after joining it" (a device that misses the push; a device signing in while the row is
+  deleted; central seconds behind the community with a re-join inside that delay).

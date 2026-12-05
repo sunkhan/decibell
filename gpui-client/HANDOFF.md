@@ -1694,10 +1694,35 @@ private memory) before deciding whether the pin stays.
   from is ignored for 60 s, until the user joins again; unit test `a_membership_push_right_after_leaving_is_stale`).
   **Closed for online devices by a19** (`MEMBERSHIP_REMOVED` push from central, 2026-12-05): when central deletes
   a membership row it pushes `MEMBERSHIP_REMOVED` to the account's devices, which record `left_communities`, stop
-  pending/backing-off connects, and quietly leave a core-opened rejoin accepted less than 10 s ago. **Remaining
-  case (accepted, a19 Open point 6)**: a device cut off from central at the moment of the push never receives it
-  and, if its own client reconnects to a public community afterwards, can still re-add the account. Electron shares
-  the core and ignores the new event in its renderer; not run there.
+  pending/backing-off connects, and quietly leave a core-opened rejoin accepted less than 10 s ago.
+  **Since the review's fixes (2026-12-06, F6)**: (1) a `left_communities` entry says whether central itself told
+  of the removal (`LeftCommunity::told_by_central`); the router looks at a `MEMBERSHIP_ADDED` as it arrives
+  (`registered_again`, before the 3 s wait): after central's own `MEMBERSHIP_REMOVED` it is a new registration and
+  the entry goes, so a re-join within the minute reaches the other devices; after only the community's answer
+  (this device's own leave, central's push not seen yet, or a central from before a19) it is still taken for the
+  earlier join's echo for 60 s. This rests on central handling a community's notices in the order the community
+  sent them (one queue, one exchange at a time, `src/community/central_sync.hpp`; central reads no reply for
+  these, so two could in principle overlap on its database pool: then the device is deaf for the minute, as
+  before, never worse). (2) the quiet leave happens only in a **public** community (`SessionFlags::public`, from
+  the sign-in answer's `public_listing`): a private one lets members in only, so a session there never added the
+  account, and leaving it would cost a new invite. (3) a push while a join the user asked for is still connecting
+  is left alone (`AppState::joining_communities`); a second push sends no second leave; the quiet leave's send no
+  longer waits inside central's router; `left_communities` is emptied at sign-out and on an account switch.
+  **Remaining cases** (none can be closed without the community's help, i.e. a wire change):
+  (a) a device that never gets the push (cut off from central when it is sent, a19 Open point 6) and whose own
+  client then reconnects to a public community adds the account again;
+  (b) a device **signing in while the row is deleted**: its sign-in reply still listed the membership, the push
+  went out before central had it in its directory, so it auto-rejoins and, in a public community, adds the
+  account again;
+  (c) **central seconds behind the community** (its notices queue behind a slow exchange, up to 5 s each): leave
+  on device A, join again on A inside that delay, device B's own connect (a reconnect, a sign-in's auto-rejoin)
+  accepted in the 10 s before the late push arrives: B cannot tell "I added the account again" from "the person
+  joined again" (the community's answer doesn't say whether the sign-in added a member, central's pushes are the
+  same in both orders, `MemberInfo.joined_at` is new in both), so B leaves, the community closes every session of
+  the account there and A shows "You have been removed". Only in a public community, so joining again from
+  Discover repairs it. What would close it: the community saying in its sign-in answer whether this sign-in
+  added the account, or refusing an invite-less add from a reconnect.
+  Electron shares the core and ignores the new event in its renderer; not run there.
   **Checked live since (`wip/fix-servers`, self-test `servers-leave-rejoin`)**: after a leave by the menu nothing
   joins again for 8 s (the join's MEMBERSHIP_ADDED echo included), and a leave followed at once by a re-join through
   the invite joins and stays (`forget_leaving` clears the 60 s window; the tile and our member row are there 8 s
