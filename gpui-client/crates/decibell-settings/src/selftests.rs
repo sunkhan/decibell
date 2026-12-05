@@ -643,12 +643,10 @@ async fn scroll_into_view(cx: &TestCx, key: &str) -> Result<Bounds<Pixels>> {
 }
 
 /// Closes every toast as its ✕ does (the kit's `Toasts::dismiss`) and draws the frame without
-/// them. Since 844df37e (the owner's Discord-style toasts) the stack sits 158 px below the
-/// window's top, over the Settings window's upper part: a toast the flow itself raises ("New
-/// sign-in to your account" for 20 s after another device signs in by password, "Username
-/// changed" for 5 s after a rename) covers the Account card's "Change username · Change password"
-/// for its lifetime, and a click there lands on the toast. A person closes it (or waits) before
-/// reaching what is under it; so does the test.
+/// them. Toasts sit centred in the active middle column, 14 px below its 48 px header, above
+/// every dialog (owner a1): a toast the flow itself raises ("Username changed" for 5 s after a
+/// rename) can cover the Account card's controls while Settings is open, and a click there lands
+/// on the toast. A person closes it (or waits) before reaching what is under it; so does the test.
 fn close_toasts(cx: &TestCx) -> Result<()> {
     let closed = cx.update(|_, cx| {
         let titles: Vec<String> = model(cx).toasts.read(cx).toasts().iter().map(|t| t.title.to_string()).collect();
@@ -662,14 +660,15 @@ fn close_toasts(cx: &TestCx) -> Result<()> {
     Ok(())
 }
 
-/// The account's other device signed in by password: the warning it raises here comes first
-/// (`settings-new-sign-in-toast` checks it), then [`close_toasts`].
-async fn close_new_sign_in_toast(cx: &TestCx) -> Result<()> {
-    wait_for(cx, Duration::from_secs(20), "the new sign-in toast", |cx| {
-        model(cx).toasts.read(cx).toasts().iter().any(|t| &*t.title == "New sign-in to your account")
+/// The account's other device signed in by password: wait for the sign-in notice banner to arrive
+/// (`settings-new-sign-in-banner` checks its action). It sits in the chrome above the server bar
+/// and doesn't cover Settings, so nothing needs closing.
+async fn wait_new_sign_in_banner(cx: &TestCx) -> Result<()> {
+    wait_for(cx, Duration::from_secs(20), "the new sign-in banner", |cx| {
+        model(cx).live.devices.read(cx).sign_in_notice.is_some()
     })
     .await?;
-    close_toasts(cx)
+    Ok(())
 }
 
 /// Replace what the focused field holds: select all, then type.
@@ -994,7 +993,7 @@ async fn check_password(cx: TestCx) -> Result<()> {
     .await?;
     cx.log("the second device is signed in: changing the password");
     open_on(&cx, TabId::Account).await?;
-    close_new_sign_in_toast(&cx).await?;
+    wait_new_sign_in_banner(&cx).await?;
     click_probe(&cx, "account-password").await?;
     wait_for(&cx, Duration::from_secs(5), "the password dialog", |cx| model(cx).live.devices.read(cx).password.is_some()).await?;
     // The current password has the focus (the renderer's autoFocus): type, Tab, type, Enter.

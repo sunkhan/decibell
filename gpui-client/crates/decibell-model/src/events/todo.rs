@@ -185,7 +185,7 @@ pub mod m3 {
         super::super::presence::avatar_changed(model, p, cx);
     }
 
-    /// The account's device list changed: an open Devices tab reloads (`devicesStore.bump`), and a new device is announced with a 20 s warning toast "New sign-in to your account" whose action opens Settings → Devices (`useAuthEvents.ts`, `features/settings/deviceLabels.ts`).
+    /// The account's device list changed: an open Devices tab reloads (`devicesStore.bump`), and a new device is announced with a top notice banner ("New sign-in to your account: …") whose "Review devices" action opens Settings → Devices (`useAuthEvents.ts`, `features/settings/deviceLabels.ts`; owner a1).
     pub fn devices_changed(model: &Model, p: &DevicesChangedPayload, cx: &mut App) {
         super::super::misc::devices_changed(model, p, cx);
     }

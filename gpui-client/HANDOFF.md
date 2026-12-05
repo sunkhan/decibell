@@ -1750,7 +1750,10 @@ that changes what is heard needs its sample-exact test and his listening test be
   view's content starts where toasts already sit, about 159 px down, so with Settings or a dialog open a toast
   still lies over the first row of its controls), he accepted it: "Okay, just let the toasts cover for 5 seconds
   for now. We can change it later if needed." Build a1 as decided; no second place for toasts while a dialog is
-  open. The "New sign-in" notice, the only 20-second toast, leaves by becoming a banner.
+  open. The "New sign-in" notice, the only 20-second toast, leaves by becoming a banner. **Built** (2026-12-05):
+  prepaint `Placement::Toasts` anchored on `toast_pane` / `toast_column` (46 px fallback without shell),
+  `Banner::notice` with action + probes for both new sign-in (`Devices::sign_in_notice`) and crash notice,
+  unit tests, `shell-toast-place`, `settings-new-sign-in-banner`, and updated `toast_coverage.rs`.
 - **a2. The voice grid reserves tiles** (C-1; 7.3): always one tile for people, carrying the "+N more" count, and
   one "+N streams" tile for the streams that don't fit, so nothing in the channel is missing from the grid.
   **Built** (2026-12-05): people-reserve layout + `split_streams` + `StreamOverflowTile` and popover + 7 unit tests
@@ -2028,7 +2031,8 @@ tests its `PARITY.md` row names, and none of it has been heard by anyone.
 - **c1. The four themes on his own screen** (9.3, 4.4, 6.11, 7.3, 7.14, 9.15). The capture set (`docs/captures.md`)
   is drawn headless from fixtures; on the real desktop, in Pure Black, Pure Black (OLED), Nocturne and Matinee: the
   main view, a voice channel with streams (the unified grid and the dock), Settings (every tab), a modal, the image
-  viewer, a reply (the spine beside Electron's), a toast of each severity, the "You're muted" bubble over the mute
+  viewer, a reply (the spine beside Electron's), a toast of each severity over the middle view of each kind, the
+  sign-in banner alongside the crash notice, the "You're muted" bubble over the mute
   button (it goes after 3 s). The server bar and the DM list with more communities than fit (a narrow window): the
   edge fade where tiles continue (into the bar's ground, no seam), the active tile's glow at the strip's ends, the
   focus ring (Tab onto a tile, Home, Browse, an unread-DM tile, a DM row; none after a click); a touchpad's sideways

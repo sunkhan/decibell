@@ -1054,14 +1054,67 @@ fn a_new_device_is_announced_and_sign_out_clears_people(cx: &mut TestAppContext)
             }),
         })],
     );
-    let toast = model.toasts.read_with(cx, |t, _| {
-        let t = &t.toasts()[0];
-        (t.title.to_string(), t.body.as_ref().map(|b| b.to_string()), t.duration, t.action.is_some())
+    assert!(model.toasts.read_with(cx, |t, _| t.toasts().is_empty()), "new sign-in uses the banner, not a toast");
+    model.live.devices.read_with(cx, |d, _| {
+        assert_eq!(d.revision, 1);
+        let notice = d.sign_in_notice.as_ref().expect("sign-in notice");
+        assert_eq!(notice.count, 1);
+        assert_eq!(
+            crate::live::devices::sign_in_notice_text(notice).as_ref(),
+            "New sign-in to your account: Windows · 203.0.113.4. If this wasn't you, sign that device out and change your password."
+        );
     });
-    assert_eq!(toast.0, "New sign-in to your account");
-    assert_eq!(toast.1.as_deref(), Some("Windows · 203.0.113.4. If this wasn't you, sign that device out and change your password."));
-    assert_eq!((toast.2, toast.3), (Duration::from_secs(20), true));
-    model.live.devices.read_with(cx, |d, _| assert_eq!(d.revision, 1));
+    // A second device increments the count and switches to the plural text.
+    deliver(
+        &model,
+        cx,
+        [CoreEvent::DevicesChanged(DevicesChangedPayload {
+            new_device: Some(DevicePayload {
+                id: 6,
+                name: "Fedora Linux 41".into(),
+                platform: "linux".into(),
+                app_version: "0.9".into(),
+                address: "198.51.100.9".into(),
+                signed_in_at: 0,
+                last_active_at: 0,
+                online: true,
+                current: false,
+            }),
+        })],
+    );
+    assert!(model.toasts.read_with(cx, |t, _| t.toasts().is_empty()));
+    model.live.devices.read_with(cx, |d, _| {
+        let notice = d.sign_in_notice.as_ref().expect("sign-in notice");
+        assert_eq!(notice.count, 2);
+        assert_eq!(notice.latest.id, 6);
+        assert_eq!(
+            crate::live::devices::sign_in_notice_text(notice).as_ref(),
+            "2 new sign-ins to your account, the latest: Fedora Linux 41 · 198.51.100.9. If one wasn't you, sign it out and change your password."
+        );
+    });
+    // The same device id again leaves the count and latest unchanged.
+    deliver(
+        &model,
+        cx,
+        [CoreEvent::DevicesChanged(DevicesChangedPayload {
+            new_device: Some(DevicePayload {
+                id: 5,
+                name: String::new(),
+                platform: "windows".into(),
+                app_version: "0.9".into(),
+                address: "203.0.113.4".into(),
+                signed_in_at: 0,
+                last_active_at: 0,
+                online: true,
+                current: false,
+            }),
+        })],
+    );
+    model.live.devices.read_with(cx, |d, _| {
+        let notice = d.sign_in_notice.as_ref().expect("sign-in notice");
+        assert_eq!(notice.count, 2);
+        assert_eq!(notice.latest.id, 6);
+    });
 
     deliver(&model, cx, [presence("lounge", &[2])]);
     cx.update(|cx| crate::actions::voice::enter_channel(&model, key("lounge"), true, false, cx));
@@ -1072,6 +1125,7 @@ fn a_new_device_is_announced_and_sign_out_clears_people(cx: &mut TestAppContext)
         assert!(v.rosters.read(cx).keys().next().is_none());
         assert!(model.live.friends.read(cx).list().is_empty());
         assert!(!model.live.presence.own.read(cx).supported);
+        assert!(model.live.devices.read(cx).sign_in_notice.is_none());
     });
 }
 

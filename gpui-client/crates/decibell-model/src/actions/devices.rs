@@ -11,6 +11,14 @@ fn model(cx: &App) -> Option<Model> {
     cx.try_global::<Model>().cloned()
 }
 
+/// Open Settings → Devices from the new sign-in banner and dismiss the banner.
+pub fn review_new_sign_ins(cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    model.nav.update(cx, |nav, cx| nav.set_settings_tab("devices", cx));
+    model.overlays.update(cx, |o, cx| o.open_modal(crate::stores::overlays::modal::SETTINGS, cx));
+    model.live.devices.update(cx, |d, cx| d.dismiss_sign_in_notice(cx));
+}
+
 /// Load the list (the tab opens; `devices_changed` while it is open).
 pub fn load(cx: &mut App) {
     let Some(model) = model(cx) else { return };

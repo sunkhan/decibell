@@ -57,7 +57,10 @@ pub use structure::{
     Badge, BadgeTone, Banner, EmptyState, ErrorCard, Heading, Notice, SectionLabel, divider,
     vertical_divider,
 };
-pub use toast::{Toast, ToastAction, ToastId, ToastSeverity, ToastStack, Toasts, toast_body};
+pub use toast::{
+    Toast, ToastAction, ToastId, ToastSeverity, ToastStack, Toasts, clear_toast_area, toast_body,
+    toast_column, toast_pane,
+};
 pub use tooltip::{TITLE_TOOLTIP_PROBE, Tooltip, title_tooltip};
 pub use layer::layer;
 pub use popover::{

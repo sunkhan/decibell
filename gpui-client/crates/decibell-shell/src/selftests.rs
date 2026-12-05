@@ -44,6 +44,11 @@ pub fn selftests() -> Vec<SelfTest> {
             run: |cx| Box::pin(parent(cx, "shell-navigate")),
         },
         SelfTest {
+            name: "shell-toast-place",
+            about: "toasts centre in each view's middle column 14 px under its header, follow a banner in the same frame, and keep their place over Settings",
+            run: |cx| Box::pin(parent(cx, "shell-toast-place")),
+        },
+        SelfTest {
             name: "shell-members",
             about: "the member list: scrolling pages every member of Daily Gaming in (as many as the server counts), counts as the server's",
             run: |cx| Box::pin(parent(cx, "shell-members")),
@@ -302,6 +307,7 @@ pub fn checks() -> Vec<SelfTest> {
     vec![
         SelfTest { name: "shell-signin", about: "(in the app) signed in, Daily Gaming connected, channels drawn", run: |cx| Box::pin(check_signin(cx)) },
         SelfTest { name: "shell-navigate", about: "(in the app) clicks and their frames", run: |cx| Box::pin(check_navigate(cx)) },
+        SelfTest { name: "shell-toast-place", about: "(in the app) toast placement across views, banners and Settings", run: |cx| Box::pin(check_toast_place(cx)) },
         SelfTest { name: "shell-members", about: "(in the app) the roster pages in", run: |cx| Box::pin(check_members(cx)) },
         SelfTest { name: "shell-idle", about: "(in the app) idle frames, unfocused and focused", run: |cx| Box::pin(check_idle(cx)) },
         SelfTest { name: "shell-signout", about: "(in the app) Log out", run: |cx| Box::pin(check_signout(cx)) },
@@ -552,6 +558,178 @@ async fn check_navigate(cx: TestCx) -> Result<()> {
     cx.update(|_, cx| model(cx).overlays.update(cx, |o, cx| o.close_context_menu(cx)))?;
     step(&cx, "Home", async |cx| click_probe(cx, "home").await, |cx| nav(cx).0 == ActiveView::Home).await?;
     assert_idle(&cx, 2, "Home").await?;
+    Ok(())
+}
+
+fn draw_pending(cx: &TestCx) -> Result<()> {
+    cx.update(|window, cx| {
+        window.dispatch_event(PlatformInput::ModifiersChanged(gpui::ModifiersChangedEvent::default()), cx);
+    })
+}
+
+async fn assert_toast_placed(
+    cx: &TestCx,
+    label: &str,
+    area_key: &str,
+    header_px: f32,
+) -> Result<(decibell_ui::ToastId, Bounds<gpui::Pixels>, Bounds<gpui::Pixels>)> {
+    use decibell_ui::{Toast, Toasts};
+
+    wait_probe(cx, area_key).await?;
+    let id = cx.update(|_, cx| {
+        Toasts::dismiss_all(cx);
+        Toasts::push(cx, Toast::info("Placed").duration(Duration::from_secs(60)))
+    })?;
+    let toast_key = format!("toast:{}", id.get());
+    probes::forget(&toast_key);
+    draw_pending(cx)?;
+    wait_probe(cx, &toast_key).await?;
+    // Wait out the 200 ms entrance animation even if the window is unfocused, then draw.
+    cx.sleep(Duration::from_millis(250)).await;
+    draw_pending(cx)?;
+    cx.settle().await?;
+    draw_pending(cx)?;
+    let area = probes::bounds(area_key).with_context(|| format!("{label}: missing {area_key}"))?;
+    let card = probes::bounds(&toast_key).with_context(|| format!("{label}: missing {toast_key}"))?;
+    let dx = f32::from(card.center().x - area.center().x);
+    let dy = f32::from(card.top() - (area.top() + px(header_px + 14.)));
+    cx.log(format_args!(
+        "{label}: toast centre off by {dx:+.1} px, top off by {dy:+.1} px (area {:.0}..{:.0}, top {:.0})",
+        f32::from(area.left()),
+        f32::from(area.right()),
+        f32::from(area.top())
+    ));
+    ensure!(dx.abs() <= 1., "{label}: toast centre x {:?} != area centre x {:?}", card.center().x, area.center().x);
+    ensure!(dy.abs() <= 1., "{label}: toast top {:?} != area top {:?} + {header_px} + 14", card.top(), area.top());
+    Ok((id, card, area))
+}
+
+async fn check_toast_place(cx: TestCx) -> Result<()> {
+    use decibell_model::live::devices::Device;
+    use decibell_model::stores::overlays::modal;
+    use decibell_ui::Toasts;
+
+    signed_in(&cx).await?;
+    open_general(&cx).await?;
+    draw_pending(&cx)?;
+
+    // #general with the member list on, then off, then back on.
+    let (_, _, col_on) = assert_toast_placed(&cx, "#general (members on)", "toast-area-column", 0.).await?;
+    let pane = wait_probe(&cx, "toast-area-pane").await?;
+    ensure!(col_on.size.width < pane.size.width, "expected the member list to narrow the chat column");
+
+    probes::forget("toast-area-column");
+    cx.update(|_, cx| model(cx).layout.update(cx, |l, cx| l.toggle_members_panel(cx)))?;
+    draw_pending(&cx)?;
+    let (_, _, col_off) = assert_toast_placed(&cx, "#general (members off)", "toast-area-column", 0.).await?;
+    ensure!(col_off.center().x > col_on.center().x, "hiding members did not shift the chat column right");
+
+    probes::forget("toast-area-column");
+    cx.update(|_, cx| model(cx).layout.update(cx, |l, cx| l.toggle_members_panel(cx)))?;
+    draw_pending(&cx)?;
+    let (id, before, _) = assert_toast_placed(&cx, "#general (members on again)", "toast-area-column", 0.).await?;
+    let toast_key = format!("toast:{}", id.get());
+
+    // A notice banner appears: the toast moves down by 36 px in the very same frame.
+    probes::forget(&toast_key);
+    cx.update(|_, cx| {
+        model(cx).live.devices.update(cx, |d, cx| {
+            d.note_sign_in(
+                Device {
+                    id: 9999,
+                    name: "Test Linux".into(),
+                    platform: "linux".into(),
+                    app_version: "0.9".into(),
+                    address: "203.0.113.4".into(),
+                    signed_in_at: 0,
+                    last_active_at: 0,
+                    online: true,
+                    current: false,
+                },
+                cx,
+            );
+        });
+    })?;
+    draw_pending(&cx)?;
+    let after = probes::bounds(&toast_key).context("toast did not draw in the banner's frame")?;
+    let shift = f32::from(after.top() - before.top());
+    cx.log(format_args!("sign-in banner added: toast shifted {shift:+.1} px in the same frame"));
+    ensure!((shift - 36.).abs() <= 1., "sign-in banner shifted the toast by {shift:.1} px, expected +36 px");
+    ensure!(
+        f32::from(after.center().x - before.center().x).abs() <= 1.,
+        "sign-in banner shifted the toast horizontally from {:?} to {:?}",
+        before.center().x,
+        after.center().x
+    );
+
+    probes::forget(&toast_key);
+    cx.update(|_, cx| model(cx).live.devices.update(cx, |d, cx| d.dismiss_sign_in_notice(cx)))?;
+    draw_pending(&cx)?;
+    let back = probes::bounds(&toast_key).context("toast did not draw after banner dismiss")?;
+    ensure!(
+        f32::from(back.top() - before.top()).abs() <= 1.,
+        "dismissing the banner left the toast at {:?}, expected {:?}",
+        back.top(),
+        before.top()
+    );
+
+    // Opening Settings keeps the toast in the exact same spot.
+    cx.update(|_, cx| model(cx).overlays.update(cx, |o, cx| o.open_modal(modal::SETTINGS, cx)))?;
+    draw_pending(&cx)?;
+    cx.settle().await?;
+    let over = probes::bounds(&toast_key).context("toast over Settings")?;
+    ensure!(
+        f32::from(over.top() - before.top()).abs() <= 1.
+            && f32::from(over.center().x - before.center().x).abs() <= 1.,
+        "opening Settings moved the toast from {before:?} to {over:?}"
+    );
+    cx.update(|_, cx| model(cx).overlays.update(cx, |o, cx| o.close_modal(cx)))?;
+    draw_pending(&cx)?;
+    cx.settle().await?;
+
+    // DM (rail on, rail off, and empty state).
+    probes::forget("toast-area-column");
+    cx.update(|_, cx| actions::dm::open_dm(2, "perf2".into(), cx))?;
+    wait_for(&cx, Duration::from_secs(5), "DM view", |cx| nav(cx).0 == ActiveView::Dm).await?;
+    draw_pending(&cx)?;
+    let (_, _, dm_on) = assert_toast_placed(&cx, "DM (rail on)", "toast-area-column", 48.).await?;
+
+    probes::forget("toast-area-column");
+    cx.update(|_, cx| model(cx).layout.update(cx, |l, cx| l.toggle_dm_friends_panel(cx)))?;
+    draw_pending(&cx)?;
+    let (_, _, dm_off) = assert_toast_placed(&cx, "DM (rail off)", "toast-area-column", 48.).await?;
+    ensure!(dm_off.center().x > dm_on.center().x, "hiding the DM friends rail did not widen the DM column");
+
+    probes::forget("toast-area-column");
+    cx.update(|_, cx| {
+        model(cx).layout.update(cx, |l, cx| l.toggle_dm_friends_panel(cx));
+        model(cx).dm.list.update(cx, |l, cx| l.set_active(None, cx));
+    })?;
+    draw_pending(&cx)?;
+    assert_toast_placed(&cx, "DM (empty)", "toast-area-column", 0.).await?;
+
+    // Home.
+    probes::forget("toast-area-pane");
+    click_probe(&cx, "home").await?;
+    wait_for(&cx, Duration::from_secs(5), "Home view", |cx| nav(cx).0 == ActiveView::Home).await?;
+    draw_pending(&cx)?;
+    assert_toast_placed(&cx, "Home", "toast-area-pane", 48.).await?;
+
+    // Voice channel view.
+    probes::forget("toast-area-pane");
+    cx.update(|_, cx| model(cx).nav.update(cx, |n, cx| n.set_active_view(ActiveView::Voice, cx)))?;
+    wait_for(&cx, Duration::from_secs(5), "Voice view", |cx| nav(cx).0 == ActiveView::Voice).await?;
+    draw_pending(&cx)?;
+    assert_toast_placed(&cx, "Voice", "toast-area-pane", 48.).await?;
+
+    // Discover (no 48 px header).
+    probes::forget("toast-area-pane");
+    click_probe(&cx, "browse").await?;
+    wait_for(&cx, Duration::from_secs(5), "Discover view", |cx| nav(cx).0 == ActiveView::Browse).await?;
+    draw_pending(&cx)?;
+    assert_toast_placed(&cx, "Discover", "toast-area-pane", 0.).await?;
+
+    cx.update(|_, cx| Toasts::dismiss_all(cx))?;
     Ok(())
 }
 

@@ -332,8 +332,15 @@ fn devices_list_and_sign_out() {
     assert!(ids(&lists[0]).contains(&b_id), "both devices listed: {lists:?}");
     assert!(lists[0]["list"].as_array().unwrap().iter().any(|d| d["current"] == true && d["id"] != b_id));
     assert!(!ids(&lists[1]).contains(&b_id), "signed out: gone from the list");
+    let notice = &lists[0]["signInNotice"];
+    assert_eq!(notice["count"], 1, "{lists:?}");
+    assert_eq!(notice["latestId"], b_id, "{lists:?}");
+    assert!(
+        notice["text"].as_str().is_some_and(|t| t.starts_with("New sign-in to your account: ")),
+        "{notice}"
+    );
     let toasts = a_seen.iter().find_map(|l| parse_dump(l).filter(|(n, _)| n == "toasts")).unwrap().1;
-    assert!(toasts.as_array().unwrap().iter().any(|t| t["title"] == "New sign-in to your account"), "{toasts}");
+    assert!(!toasts.as_array().unwrap().iter().any(|t| t["title"] == "New sign-in to your account"), "{toasts}");
 }
 
 // ── E2EE ────────────────────────────────────────────────────────────────────

@@ -209,7 +209,16 @@ impl Render for ServerPane {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(div().flex_1().min_w_0().h_full().child(chat.cached(StyleRefinement::default().size_full())))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(chat.cached(StyleRefinement::default().size_full()))
+                            .child(decibell_ui::toast_column("server", px(0.)))
+                            .children(crate::probes::probe("toast-area-column")),
+                    )
                     .children(right),
             )
     }

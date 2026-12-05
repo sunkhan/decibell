@@ -66,7 +66,7 @@ pub fn selftests() -> Vec<SelfTest> {
         },
         SelfTest {
             name: "kit-toast-input",
-            about: "toasts sit 158 px down, centred; a click on a title-only one closes it and reaches nothing under it, as does a toast's ✕; the same toast twice is one card; an empty body is no body; Tab then Escape or Enter closes a title-only one",
+            about: "without a shell, toasts sit 46 px under the visible top, centred; a click on a title-only one closes it and reaches nothing under it, as does a toast's ✕; the same toast twice is one card; an empty body is no body; Tab then Escape or Enter closes a title-only one",
             run: |cx| Box::pin(kit_toast_input(cx)),
         },
     ]
@@ -1012,7 +1012,7 @@ async fn kit_toast_input(cx: TestCx) -> Result<()> {
             f32::from(card.size.width),
             f32::from(card.size.height)
         ));
-        ensure!((f32::from(top) - 158.).abs() <= 1., "the toast sits {top:?} from the top, not 158 px");
+        ensure!((f32::from(top) - 46.).abs() <= 1., "the toast sits {top:?} from the top, not 46 px");
         ensure!(f32::from(centre).abs() <= 1., "the toast is {centre:?} off the window's centre");
         ensure!(decibell_harness::probes::bounds(&format!("toast-dismiss:{}", a.get())).is_none(), "a title-only toast has a ✕");
         window.click(card.center())?;

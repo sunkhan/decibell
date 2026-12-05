@@ -1,16 +1,20 @@
 //! Toasts (`stores/toastStore.ts` + `components/ToastStack.tsx`): a store anyone can push to and
-//! the stack the app draws at the top of the window.
+//! the stack the app draws centred in the active middle column (or under the title bar when there
+//! is no middle view), above every dialog.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt as _, App, AppContext as _, Context, ElementId, Entity, Global,
-    IntoElement, RenderOnce, SharedString, Task, Window, div, prelude::*, px,
+    Animation, AnimationExt as _, App, AppContext as _, Bounds, Context, ElementId, Entity, Global,
+    IntoElement, Pixels, Point, RenderOnce, SharedString, Size, Task, Window, WindowId, canvas,
+    div, point, prelude::*, px,
 };
 
-use crate::popover::{Placed, Placement, visible_window_bounds};
-use crate::{ActiveTheme as _, IconButton, IconName, Label, LinkButton, motion};
+use crate::popover::{MENU_MARGIN, Placed, Placement};
+use crate::{ActiveTheme as _, IconButton, IconName, Label, LinkButton, TITLEBAR_HEIGHT, motion};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToastSeverity {
@@ -212,14 +216,109 @@ impl ToastStore {
     }
 }
 
-/// Top inset placing toasts cleanly at the top of the main canvas area
-/// (TitleBar 32 px + ServerBar 64 px + channel header 48 px + 14 px breathing room).
-const TOAST_TOP_OFFSET: gpui::Pixels = px(158.);
+/// Breathing room between the top of the middle column's content (or the title bar when there is
+/// no middle view) and the first toast card.
+const TOAST_GAP: Pixels = px(14.);
 
-/// The toast stack: centered near the top of the main canvas area (`TOAST_TOP_OFFSET` below
-/// the visible window's top edge). Each toast is a compact, Discord-style rounded dark card with
-/// a crisp status-colored outline and a filled circular status icon, entering with a short pop-down
-/// animation. Draw one in the root view; it reads the store, so pushing a toast redraws it.
+#[derive(Clone, Copy)]
+struct Recorded {
+    view: &'static str,
+    bounds: Bounds<Pixels>,
+    header: Pixels,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Area {
+    pane: Option<Recorded>,
+    column: Option<Recorded>,
+}
+
+thread_local! {
+    static AREAS: RefCell<HashMap<WindowId, Area>> = RefCell::new(HashMap::new());
+}
+
+fn record(window: &Window, update: impl FnOnce(&mut Area)) {
+    let id = window.window_handle().window_id();
+    AREAS.with(|areas| update(areas.borrow_mut().entry(id).or_default()));
+}
+
+fn anchor_of(area: Area) -> Option<(Pixels, Pixels)> {
+    let chosen = match (area.pane, area.column) {
+        (Some(pane), Some(column)) if column.view == pane.view => column,
+        (Some(pane), _) => pane,
+        _ => return None,
+    };
+    Some((chosen.bounds.center().x, chosen.bounds.top() + chosen.header))
+}
+
+/// An invisible child filling its `relative()` parent: the pane toasts centre on when the active
+/// view records no narrower [`toast_column`]. `header` is the height of any header at the top of
+/// the pane so toasts sit below it.
+pub fn toast_pane(view: &'static str, header: Pixels) -> impl IntoElement {
+    canvas(
+        move |bounds, window, _| {
+            record(window, |area| area.pane = Some(Recorded { view, bounds, header }));
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// An invisible child filling its `relative()` parent: the narrower middle column (chat column,
+/// DM conversation) toasts centre on while [`toast_pane`] carries the same `view`.
+pub fn toast_column(view: &'static str, header: Pixels) -> impl IntoElement {
+    canvas(
+        move |bounds, window, _| {
+            record(window, |area| area.column = Some(Recorded { view, bounds, header }));
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// Forgets the recorded toast area for `window` (when leaving the signed-in layout, so the
+/// sign-in page falls back to the window rather than reusing the last main view's box).
+pub fn clear_toast_area(window: &Window) {
+    let id = window.window_handle().window_id();
+    AREAS.with(|areas| {
+        areas.borrow_mut().remove(&id);
+    });
+}
+
+/// `(centre x, top of the content under the header)` for `window`, or `None` when no pane is
+/// recorded.
+pub(crate) fn toast_anchor(window: &Window) -> Option<(Pixels, Pixels)> {
+    let id = window.window_handle().window_id();
+    AREAS.with(|areas| areas.borrow().get(&id).copied().and_then(anchor_of))
+}
+
+/// Top-left corner of the toast stack in window coordinates: centred on `anchor` (or on the
+/// visible window, under [`TITLEBAR_HEIGHT`], when there is no middle view), [`TOAST_GAP`] below
+/// it, and clamped at least [`MENU_MARGIN`] inside the visible window on both sides.
+pub(crate) fn toast_origin(
+    anchor: Option<(Pixels, Pixels)>,
+    window: Bounds<Pixels>,
+    stack: Size<Pixels>,
+) -> Point<Pixels> {
+    let (centre, top) = anchor.unwrap_or((window.center().x, window.top() + TITLEBAR_HEIGHT));
+    let min_left = window.left() + MENU_MARGIN;
+    let max_left = (window.right() - stack.width - MENU_MARGIN).max(min_left);
+    let left = (centre - stack.width / 2.).clamp(min_left, max_left);
+    point(left, top + TOAST_GAP)
+}
+
+/// The toast stack: centred in the active middle column (recorded with [`toast_pane`] /
+/// [`toast_column`]), 14 px below its header, or 14 px below the title bar when there is no
+/// middle view, drawn above every dialog (`TOAST_PRIORITY`). Each toast is a compact,
+/// Discord-style rounded dark card with a crisp status-colored outline and a filled circular
+/// status icon, entering with a short pop-down animation. Draw one in the root view; it reads the
+/// store, so pushing a toast redraws it.
 ///
 /// ```ignore
 /// div().size_full().child(content).child(ToastStack::new())
@@ -245,21 +344,18 @@ impl RenderOnce for ToastStack {
         if toasts.is_empty() {
             return div().into_any_element();
         }
-        let bounds = visible_window_bounds(window, cx);
         let cards: Vec<_> = toasts
             .into_iter()
             .map(|(id, toast)| toast_card(id, toast, window, cx))
             .collect();
         crate::layer::layer(
             crate::layer::TOAST_PRIORITY,
-            Placed::new(Placement::At(bounds.origin + gpui::point(px(0.), TOAST_TOP_OFFSET))).child(
+            Placed::new(Placement::Toasts).child(
                 div()
-                    .w(bounds.size.width)
                     .flex()
                     .flex_col()
                     .items_center()
                     .gap_2()
-                    .px_4()
                     .children(cards),
             ),
         )
@@ -514,5 +610,59 @@ mod tests {
         .unwrap();
         cx.run_until_parked();
         assert!(!cx.update(|cx| Toasts::is_shown(cx, id)), "Escape on the focused title-only toast closes it");
+    }
+
+    #[test]
+    fn toast_origin_places_and_clamps() {
+        let window = Bounds::new(point(px(10.), px(10.)), gpui::size(px(1280.), px(800.)));
+        let stack = gpui::size(px(300.), px(48.));
+        // Centred on the anchor, 14 px below it.
+        assert_eq!(
+            toast_origin(Some((px(640.), px(155.))), window, stack),
+            point(px(490.), px(169.))
+        );
+        // Too close to the left edge: clamped 8 px inside the visible window.
+        assert_eq!(
+            toast_origin(Some((px(50.), px(155.))), window, stack),
+            point(px(18.), px(169.))
+        );
+        // Too close to the right edge: clamped 8 px inside the visible window.
+        assert_eq!(
+            toast_origin(Some((px(1250.), px(155.))), window, stack),
+            point(px(982.), px(169.))
+        );
+        // No anchor (no middle view): 46 px under the visible top, centred on the visible window.
+        assert_eq!(
+            toast_origin(None, window, stack),
+            point(px(500.), px(56.))
+        );
+    }
+
+    #[gpui::test]
+    fn toast_area_ignores_mismatched_column_and_clears(cx: &mut gpui::TestAppContext) {
+        let window = cx.add_window(|_, _| Stack);
+        let any: gpui::AnyWindowHandle = window.into();
+        let pane = Bounds::new(point(px(249.), px(97.)), gpui::size(px(1022.), px(695.)));
+        let column = Bounds::new(point(px(249.), px(145.)), gpui::size(px(762.), px(647.)));
+        cx.update_window(any, |_, window, _| {
+            assert_eq!(toast_anchor(window), None);
+            record(window, |area| {
+                area.pane = Some(Recorded { view: "server", bounds: pane, header: px(48.) });
+            });
+            assert_eq!(toast_anchor(window), Some((px(760.), px(145.))));
+            record(window, |area| {
+                area.column = Some(Recorded { view: "server", bounds: column, header: px(0.) });
+            });
+            assert_eq!(toast_anchor(window), Some((px(630.), px(145.))));
+            // Switching views updates the pane tag: the stale column from "server" is ignored.
+            record(window, |area| {
+                area.pane = Some(Recorded { view: "home", bounds: pane, header: px(48.) });
+            });
+            assert_eq!(toast_anchor(window), Some((px(760.), px(145.))));
+            // Leaving the signed-in layout clears the recorded area.
+            clear_toast_area(window);
+            assert_eq!(toast_anchor(window), None);
+        })
+        .unwrap();
     }
 }

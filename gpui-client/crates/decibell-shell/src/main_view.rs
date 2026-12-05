@@ -3,6 +3,7 @@
 //! ```text
 //!   [Connection lost. Reconnecting...]          central's link is down
 //!   [certificate changed · Review]              central's reconnect stopped on a changed certificate
+//!   [new sign-in notice · Review devices]       until dismissed (memory only)
 //!   [crash-report notice]                       until dismissed once
 //!   ServerBar (home · unread DMs · tiles · +)
 //!   ╭─ sidebar group ─┬─ pane ──────────────────────────╮   in an 8 px chrome gutter, rounded,
@@ -15,10 +16,11 @@
 //! voice, dm, browse) changes, the banner comes or goes, or the user panel's height moves.
 
 use decibell_common::Watch;
+use decibell_model::live::devices::sign_in_notice_text;
 use decibell_model::stores::connections::CentralStatus;
 use decibell_model::stores::navigation::ActiveView;
 use decibell_model::{Model, actions};
-use decibell_ui::{Icon, IconName, Label, title_tooltip};
+use decibell_ui::{Banner, Label};
 use gpui::{
     AnyView, AppContext as _, ClickEvent, Context, Entity, IntoElement, Render, StyleRefinement, Window, div,
     prelude::*, px,
@@ -40,6 +42,8 @@ struct Shown {
     /// Central presents a certificate that no longer matches its pin: the core stopped
     /// reconnecting until the user decides (A-5).
     cert_changed: bool,
+    /// Unread typed sign-ins on other devices: `(latest device id, count)`.
+    sign_in_notice: Option<(i64, u32)>,
     consent_shown: bool,
 }
 
@@ -61,6 +65,7 @@ fn shown(model: &Model, cx: &gpui::App) -> Shown {
         view: model.nav.read(cx).active_view,
         reconnecting: model.connections.read(cx).central == CentralStatus::Reconnecting,
         cert_changed: model.connections.read(cx).central_trouble.as_ref().is_some_and(|t| t.cert.is_some()),
+        sign_in_notice: model.live.devices.read(cx).sign_in_notice.as_ref().map(|n| (n.latest.id, n.count)),
         consent_shown: model.settings.read(cx).get().crash_reporting_consent_shown,
     }
 }
@@ -78,6 +83,7 @@ impl MainView {
             .store_if(&model.nav, cx, move |this, _, cx| check(this, cx))
             .store_if(&model.connections, cx, move |this, _, cx| check(this, cx))
             .store_if(&model.settings, cx, move |this, _, cx| check(this, cx))
+            .store_if(&model.live.devices, cx, move |this, _, cx| check(this, cx))
             // The sidebar's and the user panel's sizes (their cached views are laid out at them).
             .event(&model.layout, cx, |_, e: &decibell_model::stores::layout::LayoutEvent| {
                 *e == decibell_model::stores::layout::LayoutEvent::Sidebar
@@ -112,7 +118,16 @@ impl MainView {
 
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Shown { view, reconnecting, cert_changed, consent_shown } = self.shown;
+        let Shown { view, reconnecting, cert_changed, sign_in_notice, consent_shown } = self.shown;
+        let sign_in_text = sign_in_notice.and_then(|_| {
+            Model::global(cx)
+                .live
+                .devices
+                .read(cx)
+                .sign_in_notice
+                .as_ref()
+                .map(sign_in_notice_text)
+        });
         let sidebar_width = Model::global(cx).layout.read(cx).prefs().sidebar_width as f32;
         let panel_height = self.panel.read(cx).0;
         let ink = crate::ink::base(cx);
@@ -156,6 +171,14 @@ impl Render for MainView {
             }
         };
 
+        let (toast_view, toast_header) = match view {
+            ActiveView::Server => ("server", px(48.)),
+            ActiveView::Dm => ("dm", px(48.)),
+            ActiveView::Home => ("home", px(48.)),
+            ActiveView::Voice => ("voice", px(48.)),
+            ActiveView::Browse => ("browse", px(0.)),
+        };
+
         let workspace = div()
             .flex()
             .flex_1()
@@ -189,6 +212,7 @@ impl Render for MainView {
             })
             .child(
                 div()
+                    .relative()
                     .flex()
                     .flex_1()
                     .min_w_0()
@@ -196,7 +220,9 @@ impl Render for MainView {
                     .when(view == ActiveView::Browse, |this| this.rounded(inner))
                     .when(view != ActiveView::Browse, |this| this.rounded_r(inner))
                     .overflow_hidden()
-                    .child(pane.cached(StyleRefinement::default().size_full())),
+                    .child(pane.cached(StyleRefinement::default().size_full()))
+                    .child(decibell_ui::toast_pane(toast_view, toast_header))
+                    .children(crate::probes::probe("toast-area-pane")),
             );
 
         div()
@@ -251,7 +277,39 @@ impl Render for MainView {
                 crate::probes::flag("central-cert-banner", cert_changed);
                 this
             })
-            .when(!consent_shown, |this| this.child(crash_reporting_banner(&ink)))
+            .when_some(sign_in_text.clone(), |this, text| {
+                this.child(
+                    Banner::notice("sign-in-banner", text)
+                        .action("Review devices", |_, _, cx| actions::devices::review_new_sign_ins(cx))
+                        .on_dismiss(|_, _, cx| {
+                            let devices = Model::global(cx).live.devices.clone();
+                            devices.update(cx, |d, cx| d.dismiss_sign_in_notice(cx));
+                        })
+                        .probe("sign-in-banner"),
+                )
+            })
+            .map(|this| {
+                crate::probes::flag("sign-in-banner", sign_in_text.is_some());
+                if let Some(text) = &sign_in_text {
+                    crate::probes::text("sign-in-banner", text);
+                } else {
+                    crate::probes::forget_text("sign-in-banner");
+                }
+                this
+            })
+            .when(!consent_shown, |this| {
+                this.child(
+                    Banner::notice(
+                        "crash-banner",
+                        "Decibell sends anonymous crash reports to help us fix bugs. You can disable this in Settings → Privacy.",
+                    )
+                    .on_dismiss(|_, _, cx| {
+                        let settings = Model::global(cx).settings.clone();
+                        settings.update(cx, |s, cx| s.change(|v| v.crash_reporting_consent_shown = true, cx));
+                    })
+                    .probe("crash-banner"),
+                )
+            })
             .map(|this| {
                 crate::probes::flag("crash-banner", !consent_shown);
                 this
@@ -265,46 +323,4 @@ impl Render for MainView {
             // with this view, which is rare, and when they notify.
             .children(self.overlays.iter().map(|overlay| overlay.clone().into_any_element()))
     }
-}
-
-/// The first-launch notice (`CrashReportingBanner`): shown until dismissed, never again after.
-fn crash_reporting_banner(ink: &crate::ink::Ink) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_none()
-        .h_9()
-        .items_center()
-        .justify_between()
-        .border_b_1()
-        .border_color(ink.color_border_divider)
-        .bg(ink.color_accent_soft)
-        .px_4()
-        .relative()
-        .children(crate::probes::probe("crash-banner"))
-        .child(
-            Label::new("Decibell sends anonymous crash reports to help us fix bugs. You can disable this in Settings → Privacy.")
-                .size(12.)
-                .color(ink.color_accent_bright),
-        )
-        .child(
-            div()
-                .id("crash-banner-dismiss")
-                .ml_3()
-                .flex()
-                .flex_none()
-                .size_6()
-                .items_center()
-                .justify_center()
-                .rounded(ink.radius_sm)
-                .cursor_pointer()
-                .hover(|s| s.bg(ink.color_accent_mid))
-                .tooltip(title_tooltip("Dismiss"))
-                .relative()
-                .children(crate::probes::probe("crash-banner-dismiss"))
-                .on_click(|_: &ClickEvent, _, cx| {
-                    let settings = Model::global(cx).settings.clone();
-                    settings.update(cx, |s, cx| s.change(|v| v.crash_reporting_consent_shown = true, cx));
-                })
-                .child(Icon::new(IconName::SettingsX).size(px(12.)).stroke_width(2.5).color(ink.color_accent_bright)),
-        )
 }

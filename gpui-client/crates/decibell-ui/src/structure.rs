@@ -9,7 +9,7 @@ use gpui::{
     SharedString, Window, div, prelude::*, px,
 };
 
-use crate::{ActiveTheme as _, FontRole, Icon, IconButton, IconName, Label, motion};
+use crate::{ActiveTheme as _, FontRole, Icon, IconButton, IconName, Label, LinkButton, motion, title_tooltip};
 
 type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
@@ -364,7 +364,9 @@ pub struct Banner {
     id: ElementId,
     kind: BannerKind,
     text: SharedString,
+    action: Option<(SharedString, ClickHandler)>,
     on_dismiss: Option<ClickHandler>,
+    probe: Option<SharedString>,
 }
 
 impl Banner {
@@ -373,7 +375,9 @@ impl Banner {
             id: ElementId::Name("reconnecting".into()),
             kind: BannerKind::Reconnecting,
             text: SharedString::new_static("Connection lost. Reconnecting..."),
+            action: None,
             on_dismiss: None,
+            probe: None,
         }
     }
 
@@ -382,12 +386,31 @@ impl Banner {
             id: id.into(),
             kind: BannerKind::Notice,
             text: text.into(),
+            action: None,
             on_dismiss: None,
+            probe: None,
         }
+    }
+
+    /// A link between the notice's text and its ✕ (`LinkButton` on `accent_soft`).
+    pub fn action(
+        mut self,
+        label: impl Into<SharedString>,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.action = Some((label.into(), Rc::new(handler)));
+        self
     }
 
     pub fn on_dismiss(mut self, handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.on_dismiss = Some(Rc::new(handler));
+        self
+    }
+
+    /// Probes for self-tests (`decibell_harness::probes`): `{key}` on the strip, `{key}-action`
+    /// on the action link (when present) and `{key}-dismiss` on the ✕.
+    pub fn probe(mut self, key: impl Into<SharedString>) -> Self {
+        self.probe = Some(key.into());
         self
     }
 }
@@ -397,12 +420,14 @@ impl RenderOnce for Banner {
         let theme = cx.theme();
         match self.kind {
             BannerKind::Reconnecting => div()
+                .relative()
                 .flex()
                 .flex_none()
                 .h_8()
                 .items_center()
                 .justify_center()
                 .bg(theme.color_warning)
+                .children(self.probe.and_then(decibell_harness::probes::probe))
                 .child(
                     Label::new(self.text)
                         .size(12.)
@@ -412,30 +437,62 @@ impl RenderOnce for Banner {
                 )
                 .into_any_element(),
             BannerKind::Notice => {
+                let id = self.id;
                 let on_dismiss = self.on_dismiss;
+                let strip_probe = self.probe.clone().and_then(decibell_harness::probes::probe);
+                let action_probe = self.probe.as_ref().map(|key| SharedString::from(format!("{key}-action")));
+                let dismiss_probe = self
+                    .probe
+                    .as_ref()
+                    .filter(|_| decibell_harness::probes::enabled())
+                    .and_then(|key| decibell_harness::probes::probe(format!("{key}-dismiss")));
                 div()
+                    .relative()
                     .flex()
                     .flex_none()
                     .h_9()
                     .items_center()
-                    .justify_between()
+                    .gap_3()
                     .border_b_1()
                     .border_color(theme.color_border_divider)
                     .bg(theme.color_accent_soft)
                     .px_4()
-                    .child(Label::new(self.text).size(12.).color(theme.color_accent_bright))
+                    .children(strip_probe)
                     .child(
-                        div().ml_3().child(
-                            IconButton::new((self.id, "dismiss"), IconName::Close)
-                                .small()
-                                .color(theme.color_accent_bright, theme.color_accent_bright)
-                                .hover_bg(theme.color_accent_mid)
-                                .on_click(move |event, window, cx| {
-                                    if let Some(handler) = &on_dismiss {
-                                        handler(event, window, cx);
-                                    }
-                                }),
+                        div().flex_1().min_w_0().child(
+                            Label::new(self.text)
+                                .size(12.)
+                                .color(theme.color_accent_bright)
+                                .truncate(),
                         ),
+                    )
+                    .when_some(self.action, |this, (label, handler)| {
+                        let link = LinkButton::new((id.clone(), "action"), label)
+                            .on_click(move |event, window, cx| handler(event, window, cx));
+                        let link = match action_probe {
+                            Some(key) => link.probe(key),
+                            None => link,
+                        };
+                        this.child(link)
+                    })
+                    .child(
+                        div()
+                            .id((id.clone(), "dismiss-tip"))
+                            .relative()
+                            .flex_none()
+                            .tooltip(title_tooltip("Dismiss"))
+                            .child(
+                                IconButton::new((id, "dismiss"), IconName::Close)
+                                    .small()
+                                    .color(theme.color_accent_bright, theme.color_accent_bright)
+                                    .hover_bg(theme.color_accent_mid)
+                                    .on_click(move |event, window, cx| {
+                                        if let Some(handler) = &on_dismiss {
+                                            handler(event, window, cx);
+                                        }
+                                    }),
+                            )
+                            .children(dismiss_probe),
                     )
                     .into_any_element()
             }

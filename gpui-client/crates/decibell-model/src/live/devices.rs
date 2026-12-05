@@ -7,8 +7,8 @@
 //! and the sign-out and change-password flows' busy / error / confirming states. The
 //! "last active 5 min ago" ticker is the open tab's own (a 60 s timer while it is shown).
 //!
-//! **Rhythm**: a load per open tab and per `devices_changed`, a flow step per click. Only
-//! Settings → Devices and the change-password dialog observe it.
+//! **Rhythm**: a load per open tab and per `devices_changed`, a flow step per click.
+//! Settings → Devices, the change-password dialog and the main view's new sign-in banner observe it.
 
 use decibell_core::api::devices::DeviceEntry;
 use decibell_core::events::DevicePayload;
@@ -79,6 +79,31 @@ pub fn device_title(name: &str, platform: &str) -> SharedString {
     if name.is_empty() { platform_label(platform).into() } else { name.to_string().into() }
 }
 
+/// New typed sign-ins on other devices since the banner was last dismissed (memory only: cleared
+/// on dismiss and on sign-out).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignInNotice {
+    pub latest: Device,
+    pub count: u32,
+    ids: Vec<i64>,
+}
+
+/// The banner's single-line text for `notice` (owner a1).
+pub fn sign_in_notice_text(notice: &SignInNotice) -> SharedString {
+    let title = device_title(&notice.latest.name, &notice.latest.platform);
+    let place = [title.to_string(), notice.latest.address.to_string()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if notice.count <= 1 {
+        format!("New sign-in to your account: {place}. If this wasn't you, sign that device out and change your password.").into()
+    } else {
+        let count = crate::regional::Regional::get().group(u64::from(notice.count));
+        format!("{count} new sign-ins to your account, the latest: {place}. If one wasn't you, sign it out and change your password.").into()
+    }
+}
+
 /// The sign-out confirmation the tab shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Confirming {
@@ -121,6 +146,8 @@ pub struct Devices {
     pub busy: bool,
     pub confirming: Option<Confirming>,
     pub password: Option<PasswordFlow>,
+    /// Unread typed sign-ins on other devices, shown in the top notice banner until dismissed.
+    pub sign_in_notice: Option<SignInNotice>,
     /// The tab is open (a `devices_changed` then reloads at once).
     pub(crate) watching: usize,
 }
@@ -206,6 +233,34 @@ impl Devices {
         }
     }
 
+    pub fn note_sign_in(&mut self, device: Device, cx: &mut Context<Self>) {
+        match &mut self.sign_in_notice {
+            Some(notice) => {
+                if notice.ids.contains(&device.id) {
+                    return;
+                }
+                notice.ids.push(device.id);
+                notice.count += 1;
+                notice.latest = device;
+            }
+            None => {
+                let id = device.id;
+                self.sign_in_notice = Some(SignInNotice {
+                    latest: device,
+                    count: 1,
+                    ids: vec![id],
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn dismiss_sign_in_notice(&mut self, cx: &mut Context<Self>) {
+        if self.sign_in_notice.take().is_some() {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn reset(&mut self, cx: &mut Context<Self>) {
         let revision = self.revision;
         *self = Devices { revision, ..Default::default() };
@@ -276,5 +331,56 @@ mod tests {
         assert_eq!(validate_password_change("old", "longer-one", "longer-two").unwrap_err().as_ref(), "The new passwords don't match.");
         assert_eq!(validate_password_change("same-pass", "same-pass", "same-pass").unwrap_err().as_ref(), "That's already your password.");
         assert!(validate_password_change("old-pass", "new-pass!", "new-pass!").is_ok());
+    }
+
+    #[gpui::test]
+    fn sign_in_notice_dedupes_counts_and_formats(cx: &mut gpui::TestAppContext) {
+        let devices = cx.new(|_| Devices::default());
+        let mut first = device(10, "", false);
+        first.platform = "windows".into();
+        first.address = "203.0.113.4".into();
+        let mut second = device(11, "Fedora Linux 41", false);
+        second.address = "".into();
+
+        devices.update(cx, |d: &mut Devices, cx| {
+            // Empty address: no trailing separator.
+            d.note_sign_in(second.clone(), cx);
+            let notice = d.sign_in_notice.as_ref().expect("notice");
+            assert_eq!(notice.count, 1);
+            assert_eq!(
+                sign_in_notice_text(notice).as_ref(),
+                "New sign-in to your account: Fedora Linux 41. If this wasn't you, sign that device out and change your password."
+            );
+
+            // Same device id again: ignored.
+            d.note_sign_in(second.clone(), cx);
+            assert_eq!(d.sign_in_notice.as_ref().expect("notice").count, 1);
+
+            // Second distinct device: count 2, latest updated, plural wording.
+            d.note_sign_in(first.clone(), cx);
+            let notice = d.sign_in_notice.as_ref().expect("notice");
+            assert_eq!(notice.count, 2);
+            assert_eq!(notice.latest.id, 10);
+            assert_eq!(
+                sign_in_notice_text(notice).as_ref(),
+                "2 new sign-ins to your account, the latest: Windows · 203.0.113.4. If one wasn't you, sign it out and change your password."
+            );
+
+            // Duplicate of an earlier device id: still ignored.
+            d.note_sign_in(second.clone(), cx);
+            assert_eq!(d.sign_in_notice.as_ref().expect("notice").count, 2);
+            assert_eq!(d.sign_in_notice.as_ref().expect("notice").latest.id, 10);
+
+            // Dismiss clears; a later sign-in starts fresh at 1.
+            d.dismiss_sign_in_notice(cx);
+            assert!(d.sign_in_notice.is_none());
+            d.note_sign_in(first, cx);
+            let notice = d.sign_in_notice.as_ref().expect("notice");
+            assert_eq!(notice.count, 1);
+            assert_eq!(
+                sign_in_notice_text(notice).as_ref(),
+                "New sign-in to your account: Windows · 203.0.113.4. If this wasn't you, sign that device out and change your password."
+            );
+        });
     }
 }

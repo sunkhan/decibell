@@ -6,8 +6,9 @@
 //! - `settings-devices-sign-out-all`: two other devices online; "Sign out of all other devices",
 //!   confirmed: the toast "Signed out — 2 other devices were signed out.", only this device
 //!   listed, both others signed out.
-//! - `settings-new-sign-in-toast`: a password sign-in on a new device while the app is open: the
-//!   "New sign-in to your account" toast naming it; its Review devices opens Settings → Devices.
+//! - `settings-new-sign-in-banner`: a password sign-in on a new device while the app is open: the
+//!   "New sign-in to your account: …" notice banner naming it; its Review devices opens
+//!   Settings → Devices and dismisses the banner.
 //! - `settings-password-wrong`: a wrong current password: central's refusal in the dialog; this
 //!   device and the other one stay signed in.
 //! - `settings-rename-refusals`: a taken name refused; two renames; the third refused (two a day);
@@ -35,9 +36,9 @@ pub fn selftests() -> Vec<SelfTest> {
             run: |cx| Box::pin(throwaway(cx, "settings-devices-sign-out-all", 1)),
         },
         SelfTest {
-            name: "settings-new-sign-in-toast",
-            about: "throwaway account: a new device signs in by password: \"New sign-in to your account\"; Review devices opens Settings → Devices",
-            run: |cx| Box::pin(throwaway(cx, "settings-new-sign-in-toast", 1)),
+            name: "settings-new-sign-in-banner",
+            about: "throwaway account: a new device signs in by password: \"New sign-in to your account\" banner; Review devices opens Settings → Devices and dismisses it",
+            run: |cx| Box::pin(throwaway(cx, "settings-new-sign-in-banner", 1)),
         },
         SelfTest {
             name: "settings-password-wrong",
@@ -70,7 +71,7 @@ pub fn selftests() -> Vec<SelfTest> {
 pub fn checks() -> Vec<SelfTest> {
     vec![
         SelfTest { name: "settings-devices-sign-out-all", about: "(in the app) sign out all others", run: |cx| Box::pin(check_sign_out_all(cx)) },
-        SelfTest { name: "settings-new-sign-in-toast", about: "(in the app) the new sign-in toast", run: |cx| Box::pin(check_new_sign_in(cx)) },
+        SelfTest { name: "settings-new-sign-in-banner", about: "(in the app) the new sign-in banner", run: |cx| Box::pin(check_new_sign_in(cx)) },
         SelfTest { name: "settings-password-wrong", about: "(in the app) a wrong current password", run: |cx| Box::pin(check_password_wrong(cx)) },
         SelfTest { name: "settings-rename-refusals", about: "(in the app) rename refusals", run: |cx| Box::pin(check_rename_refusals(cx)) },
         SelfTest { name: "settings-log-out", about: "(in the app) Log Out in a call", run: |cx| Box::pin(check_log_out(cx)) },
@@ -260,7 +261,7 @@ async fn check_sign_out_all(cx: TestCx) -> Result<()> {
     log_out(&cx).await
 }
 
-// ── settings-new-sign-in-toast (T7) ──────────────────────────────────────────────────────────
+// ── settings-new-sign-in-banner (T7) ─────────────────────────────────────────────────────────
 
 async fn check_new_sign_in(cx: TestCx) -> Result<()> {
     let password = env("DECIBELL_TEST_PASSWORD")?;
@@ -268,27 +269,31 @@ async fn check_new_sign_in(cx: TestCx) -> Result<()> {
     let stop = Cue::new("stop")?;
     let mut other = other_device("new-device", &name, &password, &stop)?;
     other.line(&cx, "MARK up", Duration::from_secs(60)).await?;
-    let toast = |cx: &App| {
-        model(cx).toasts.read(cx).toasts().iter().find(|t| &*t.title == "New sign-in to your account").map(|t| {
-            (t.severity, t.body.as_ref().map(|b| b.to_string()).unwrap_or_default(), t.action.as_ref().map(|a| a.label.to_string()))
-        })
-    };
-    wait_for(&cx, Duration::from_secs(20), "the new sign-in toast", move |cx| toast(cx).is_some()).await?;
-    let (severity, body, action) = cx.update(move |_, cx| toast(cx))?.context("the toast went")?;
-    cx.log(format_args!("toast \"New sign-in to your account\": {body:?}"));
-    ensure!(severity == Severity::Warning, "a {severity:?} toast");
-    ensure!(body.ends_with(". If this wasn't you, sign that device out and change your password."), "the body reads {body:?}");
-    ensure!(action.as_deref() == Some("Review devices"), "its action is {action:?}");
-    // The toast's link, clicked where it is drawn (at the window's top: no pane to scroll it into
-    // view), in the frame as it is now.
+    wait_for(&cx, Duration::from_secs(20), "the new sign-in banner", |cx| {
+        model(cx).live.devices.read(cx).sign_in_notice.is_some()
+    })
+    .await?;
     draw_pending(&cx)?;
-    let link = wait_probe(&cx, "toast-action:Review devices").await?;
+    wait_probe(&cx, "sign-in-banner").await?;
+    let text = probes::text_of("sign-in-banner").context("the banner text was not recorded")?;
+    cx.log(format_args!("sign-in banner: {text:?}"));
+    ensure!(text.starts_with("New sign-in to your account: "), "the banner reads {text:?}");
+    ensure!(text.ends_with(". If this wasn't you, sign that device out and change your password."), "the banner reads {text:?}");
+    ensure!(
+        !cx.update(|_, cx| model(cx).toasts.read(cx).toasts().iter().any(|t| &*t.title == "New sign-in to your account"))?,
+        "a new sign-in toast was raised alongside the banner"
+    );
+    let link = wait_probe(&cx, "sign-in-banner-action").await?;
     cx.click(link.center())?;
     park(&cx)?;
     wait_for(&cx, Duration::from_secs(5), "Settings → Devices", |cx| settings_open(cx) && shown_tab(cx) == Some(TabId::Devices)).await?;
-    wait_for(&cx, Duration::from_secs(5), "the toast to go", move |cx| toast(cx).is_none()).await?;
+    draw_pending(&cx)?;
+    wait_for(&cx, Duration::from_secs(5), "the banner to go", |cx| {
+        model(cx).live.devices.read(cx).sign_in_notice.is_none() && !probes::flag_set("sign-in-banner")
+    })
+    .await?;
     wait_for(&cx, Duration::from_secs(20), "the new device in the list", |cx| device_ids(cx).is_some_and(|l| l.iter().any(|d| !d.1))).await?;
-    cx.log("Review devices: Settings opened on Devices, the new device listed");
+    cx.log("Review devices: Settings opened on Devices, banner dismissed, the new device listed");
     stop.give()?;
     other.done(&cx).await?;
     log_out(&cx).await
@@ -304,7 +309,7 @@ async fn check_password_wrong(cx: TestCx) -> Result<()> {
     let mut other = other_device("other", &name, &password, &stop)?;
     other.line(&cx, "MARK up", Duration::from_secs(60)).await?;
     open_on(&cx, TabId::Account).await?;
-    close_new_sign_in_toast(&cx).await?;
+    wait_new_sign_in_banner(&cx).await?;
     click_probe(&cx, "account-password").await?;
     wait_for(&cx, Duration::from_secs(5), "the password dialog", |cx| model(cx).live.devices.read(cx).password.is_some()).await?;
     let error = |cx: &App| model(cx).live.devices.read(cx).password.clone().and_then(|p| if p.busy { None } else { p.error });

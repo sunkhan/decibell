@@ -102,18 +102,24 @@ impl Render for DmPane {
         let theme = cx.theme();
         let main = match &self.shown {
             Some((_, conversation)) => div()
+                .relative()
                 .flex_1()
                 .min_w_0()
                 .h_full()
                 .child(conversation.clone().cached(StyleRefinement::default().size_full()))
+                .child(decibell_ui::toast_column("dm", px(48.)))
+                .children(decibell_shell::probes::probe("toast-area-column"))
                 .into_any_element(),
             None => div()
+                .relative()
                 .flex()
                 .flex_1()
                 .items_center()
                 .justify_center()
                 .bg(theme.color_bg_mid)
                 .child(Label::new("Select a conversation or start a new one").size(14.).color(theme.color_text_muted))
+                .child(decibell_ui::toast_column("dm", px(0.)))
+                .children(decibell_shell::probes::probe("toast-area-column"))
                 .into_any_element(),
         };
         div().size_full().flex().child(main).children(self.rail.clone().map(|rail| {

@@ -776,7 +776,14 @@ impl Render for KitIdentity {
                     .flex_col()
                     .gap_2()
                     .child(Banner::reconnecting())
-                    .child(Banner::notice("crash-banner", "Decibell sends anonymous crash reports to help us fix bugs.")),
+                    .child(Banner::notice("crash-banner", "Decibell sends anonymous crash reports to help us fix bugs."))
+                    .child(
+                        Banner::notice(
+                            "sign-in-banner",
+                            "New sign-in to your account: Linux · 203.0.113.4. If this wasn't you, sign that device out and change your password.",
+                        )
+                        .action("Review devices", |_, _, _| {}),
+                    ),
                 cx,
             ))
             .child(section(

@@ -810,7 +810,14 @@ pub fn dump(what: &str, model: &Model, cx: &App) -> Option<Value> {
         }
         "devices" => {
             let d = live.devices.read(cx);
-            json!({ "revision": d.revision, "list": d.list, "error": d.error.as_ref().map(s), "busy": d.busy })
+            let notice = d.sign_in_notice.as_ref().map(|n| {
+                json!({
+                    "count": n.count,
+                    "latestId": n.latest.id,
+                    "text": decibell_model::live::devices::sign_in_notice_text(n).as_ref(),
+                })
+            });
+            json!({ "revision": d.revision, "list": d.list, "error": d.error.as_ref().map(s), "busy": d.busy, "signInNotice": notice })
         }
         "hotkeys" => {
             let h = live.hotkeys.read(cx);

@@ -1,11 +1,13 @@
-//! What a toast covers (audit 2: D-21, the owner's decision): toasts sit above every layer, centred,
-//! 158 px below the window's top. This measures, for every dialog and settings tab the app has a
-//! screen of, at the 1280 × 800 default and the 800 × 600 minimum, which of the kit's controls a
-//! one-line toast ("Encryption unlocked") and a two-line one ("New sign-in to your account" with
-//! its device line) lie over: the toast's drawn bounds against each control's (the census of
-//! `decibell_harness::probes`), counting only controls inside the dialog or settings window the
-//! screen shows (what is behind a modal is covered by it already). A measurement, not a check: it
-//! prints a Markdown table (and writes it to `DECIBELL_TOAST_COVERAGE` when set).
+//! What a toast covers (audit 2: D-21, owner a1): toasts sit above every layer, centred in the
+//! active middle column 14 px below its header (or 46 px below the visible window's top when
+//! there is no middle view). This measures, for the main views and every dialog and settings tab
+//! the app has a screen of, at the 1280 × 800 default and the 800 × 600 minimum, which of the
+//! kit's controls a one-line toast ("Encryption unlocked") and a two-line one ("New sign-in to
+//! your account" with its device line) lie over: the toast's drawn bounds against each control's
+//! (the census of `decibell_harness::probes`), counting only controls inside the dialog or
+//! settings window the screen shows (what is behind a modal is covered by it already; main views
+//! count every control in the window). A measurement, not a check: it prints a Markdown table (and
+//! writes it to `DECIBELL_TOAST_COVERAGE` when set).
 //!
 //! Built with `--features capture`; no GPU needed (layout only).
 
@@ -21,6 +23,10 @@ use decibell_ui::{Assets, Toast, Toasts};
 use gpui::{AnyWindowHandle, AppContext as _, Bounds, HeadlessAppContext, Pixels, px, size};
 
 const SCREENS: &[&str] = &[
+    "main-server",
+    "main-home",
+    "dm-plain",
+    "voice-stage-4",
     "settings-account",
     "settings-devices",
     "settings-appearance",
@@ -87,7 +93,10 @@ fn open(name: &str, (w, h): (f32, f32)) -> (HeadlessAppContext, AnyWindowHandle)
         cx.set_global(decibell_ui::AssumeClientDecorations);
         decibell_ui::init(cx, decibell_theme::ThemeId::PureBlack)?;
         cx.set_reduce_motion(true);
-        registry::join_features(cx);
+        if cx.try_global::<decibell_model::Model>().is_none() {
+            decibell_model::Model::init(cx, None);
+        }
+        registry::init_features(cx);
         anyhow::Ok(())
     })
     .expect("init");

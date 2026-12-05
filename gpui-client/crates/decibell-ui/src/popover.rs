@@ -120,6 +120,10 @@ pub enum Placement {
     /// than `MENU_MARGIN` to the left edge; centred on the box vertically, kept `MENU_MARGIN`
     /// inside the window.
     Beside { anchor: Bounds<Pixels>, gap: Pixels },
+    /// The toast stack: centred in the middle column recorded during this frame's prepaint (or on
+    /// the visible window under the title bar when there is none), clamped `MENU_MARGIN` inside
+    /// the visible window.
+    Toasts,
 }
 
 /// Lays its children out at their own size, then moves them to `placement` in window
@@ -248,6 +252,11 @@ impl Element for Placed {
                     .max(window_bounds.top() + MENU_MARGIN);
                 point(left, top)
             }
+            Placement::Toasts => crate::toast::toast_origin(
+                crate::toast::toast_anchor(window),
+                visible_window_bounds(window, cx),
+                child_bounds.size,
+            ),
         };
         let offset = origin - child_bounds.origin;
         let offset = point(offset.x.round(), offset.y.round());

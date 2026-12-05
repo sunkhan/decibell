@@ -65,11 +65,13 @@ impl Render for Shell {
             Page::Booting => {
                 self.auth = None;
                 self.main = None;
+                decibell_ui::clear_toast_area(window);
                 None
             }
             Page::SignIn => {
                 // Nothing of the signed-in layout carries over to the next account.
                 self.main = None;
+                decibell_ui::clear_toast_area(window);
                 Some(self.auth.get_or_insert_with(|| cx.new(|cx| AuthView::new(AuthMode::Login, window, cx))).clone().into())
             }
             Page::Main => {
