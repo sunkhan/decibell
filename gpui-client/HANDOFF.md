@@ -173,10 +173,15 @@ with their stream; FFmpeg enums are range-checked before the transmute.
 
 ### What to do next, in order
 
-1. **Wait for the owner's word to start.** He answered §6 (a) on 2026-12-05 and chose "Wait for my word"
-   before any of it is built. Start no agent and no build until he says so.
-2. **Then build §6 (a)'s "To build" list**, the usual way (agents on `wip/*` branches, landed one at a time with
-   the checks). A split that keeps files apart: voice in the core (a9 DTX, a10 48 kHz, a6's fold to mono, each
+1. **Wait for the owner.** He answered §6 (a) on 2026-12-05 and chose "Wait for my word" before any of it is
+   built. Later that day he said how he means to go on: "I was thinking I could implement them and then you could
+   review." So: **he implements, the session reviews.** What to build, where and how is written out per decision
+   in `gpui-client/docs/decisions-2026-12-05/` (start at its `README.md`: the rules, the checks to run before
+   pushing, the table of decisions, six things the reading turned up that he should know first, a sensible order).
+   Start no agent and no build of these until he says so; when he pushes, review each decision against its note,
+   run the checks and the self-tests it names, and report per decision.
+2. **If he hands the building back instead**, build §6 (a)'s "To build" list from those notes, the usual way
+   (agents on `wip/*` branches, landed one at a time with the checks). A split that keeps files apart: voice in the core (a9 DTX, a10 48 kHz, a6's fold to mono, each
    with its sample-exact tests); streams in the core (a11 parity inside the bitrate and served NACKs); voice
    UI (a2 the grid, a3, a4, a5's tooltip, a6's setting and stage, a7's texts, T-9); the shell and themes (a1
    toasts and the banner with a new coverage measurement, T-6, T-10, T-11, T-12, T-14); pictures (a15; a14's
@@ -1727,7 +1732,9 @@ in a sensible order.
 
 ### (a) Decisions (answered 2026-12-05)
 
-**To build, on his word.** `PARITY.md` marks each row these hold as `partial` with what is missing. Every item
+**To build, on his word.** How to build each one (what changes, where, how, its tests and its open points) is
+in `gpui-client/docs/decisions-2026-12-05/`, one section per item. `PARITY.md` marks each row these hold as
+`partial` with what is missing. Every item
 that changes what is heard needs its sample-exact test and his listening test before it counts (CLAUDE.md).
 
 - **a1. Toasts move into the middle view; "New sign-in" becomes a banner** (A-2 / D-21; 9.15). His words: "Toasts
