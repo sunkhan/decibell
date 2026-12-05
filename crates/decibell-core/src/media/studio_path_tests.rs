@@ -224,22 +224,6 @@ impl MonoSender {
     }
 }
 
-/// What a peer's ring must play, from libopus's decode of what it sent.
-fn ring_ref(sent: &[Sent], stereo: bool, user_gain: f32) -> Vec<(i16, i16)> {
-    let mut dec = if stereo { LibOpus::stereo() } else { LibOpus::mono() };
-    let ch = if stereo { 2 } else { 1 };
-    let mut out = Vec::new();
-    for (j, frame) in shaped_frames(sent, &mut dec).iter().enumerate() {
-        let f = gained(frame, user_gain, ch, j == 0);
-        for s in f.chunks_exact(ch) {
-            let l = ring_sample(s[0]);
-            let r = if stereo { ring_sample(s[1]) } else { l };
-            out.push((l, r));
-        }
-    }
-    out
-}
-
 /// Energy of `x` at `freq` (Goertzel), for the channel-identity check.
 fn energy_at(x: impl Iterator<Item = f32>, freq: f64) -> f64 {
     let w = 2.0 * std::f64::consts::PI * freq / 48_000.0;

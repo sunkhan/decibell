@@ -38,6 +38,7 @@ Live steps (voice, people, calls):
   audio-raw                       the microphone unprocessed and always open: echo cancellation,
                                   noise suppression, gain control and automatic sensitivity off,
                                   the threshold at the bar's Off (a test's tone goes out as played)
+  audio-studio                    turn Music / Studio Mode on (unprocessed full-range stereo)
   talk-input <sink>               the voice input only: <sink>'s monitor (a test's null sink it
                                   plays a voice into), with echo cancellation, noise
                                   suppression, gain control and automatic sensitivity off and the
@@ -95,6 +96,7 @@ pub enum LiveStep {
     E2eeReset(String),
     AudioDevices(String),
     AudioRaw,
+    AudioStudio,
     AudioInput(String),
     TalkInput(String),
     ChannelBitrate(String, i32),
@@ -173,6 +175,7 @@ pub fn parse(arg: &str, it: &mut Args) -> Result<Option<LiveStep>, String> {
         "e2ee-reset" => LiveStep::E2eeReset(next(arg, it)?),
         "audio-devices" => LiveStep::AudioDevices(next(arg, it)?),
         "audio-raw" => LiveStep::AudioRaw,
+        "audio-studio" => LiveStep::AudioStudio,
         "audio-input" => LiveStep::AudioInput(next(arg, it)?),
         "talk-input" => LiveStep::TalkInput(next(arg, it)?),
         "channel-bitrate" => {
@@ -420,6 +423,9 @@ pub async fn run(step: &LiveStep, model: &Model, timeout: Duration, cx: &mut Asy
             actions::voice::set_agc_enabled(false, cx);
             actions::voice::set_auto_sensitivity(false, cx);
             actions::voice::set_voice_threshold(-60.0, cx);
+        }),
+        LiveStep::AudioStudio => cx.update(|cx| {
+            actions::voice::set_studio_mode(true, cx);
         }),
         LiveStep::TalkInput(sink) => cx.update(|cx| {
             actions::voice::set_aec_enabled(false, cx);

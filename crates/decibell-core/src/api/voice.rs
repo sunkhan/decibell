@@ -621,6 +621,23 @@ pub async fn set_spatial_audio_enabled(args: SetSpatialAudioEnabledArgs) -> Resu
 }
 
 #[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct SetSpatialIgnoreStudioModeArgs {
+    pub ignore: bool,
+}
+
+pub async fn set_spatial_ignore_studio_mode(args: SetSpatialIgnoreStudioModeArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let state_arc = state::shared();
+        let s = state_arc.lock().await;
+        if let Some(ref engine) = s.voice_engine {
+            engine.set_spatial_ignore_studio_mode(args.ignore);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
 pub struct SetUserSpatialPositionArgs {
     pub uid: i64,
     pub x: f32,

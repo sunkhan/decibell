@@ -399,6 +399,7 @@ pub(crate) enum EnginePref {
     OutputVolume(f64),
     StreamDucking(bool, u8),
     StreamStereo(bool),
+    SpatialIgnoreStudioMode(bool),
 }
 
 /// What of Settings → Audio a new engine (a voice channel joined or rejoined, a DM call)
@@ -409,7 +410,7 @@ pub(crate) enum EnginePref {
 /// not an engine's; the push-to-talk cues are played here. Every engine starts with "Stereo
 /// stream audio" off: until audit 2's C-43 it wasn't in this list, so a saved "on" played
 /// stream sound in mono in every session until the switch was clicked again.
-pub(crate) fn engine_prefs(s: &decibell_core::config::AppSettings) -> [EnginePref; 11] {
+pub(crate) fn engine_prefs(s: &decibell_core::config::AppSettings) -> [EnginePref; 12] {
     [
         EnginePref::Threshold(core_threshold_db(s.voice_threshold_db)),
         EnginePref::EchoCancellation(s.aec_enabled),
@@ -422,6 +423,7 @@ pub(crate) fn engine_prefs(s: &decibell_core::config::AppSettings) -> [EnginePre
         EnginePref::OutputVolume(s.output_volume.clamp(0.0, 2.0)),
         EnginePref::StreamDucking(s.stream_ducking_enabled, s.stream_ducking_amount.min(100)),
         EnginePref::StreamStereo(s.stream_stereo),
+        EnginePref::SpatialIgnoreStudioMode(s.spatial_ignore_studio_mode),
     ]
 }
 
@@ -447,6 +449,9 @@ fn send_pref(pref: EnginePref, cx: &mut App) {
             fire("set_stream_ducking", v::set_stream_ducking(v::SetStreamDuckingArgs { enabled, amount }), cx)
         }
         EnginePref::StreamStereo(enabled) => fire("set_stream_stereo", v::set_stream_stereo(v::SetStreamStereoArgs { enabled }), cx),
+        EnginePref::SpatialIgnoreStudioMode(ignore) => {
+            fire("set_spatial_ignore_studio_mode", v::set_spatial_ignore_studio_mode(v::SetSpatialIgnoreStudioModeArgs { ignore }), cx)
+        }
     }
 }
 
@@ -774,6 +779,18 @@ pub fn set_spatial_audio_enabled(enabled: bool, cx: &mut App) {
     );
     let uids = current_session_peer_uids(&model, cx);
     push_spatial_positions(&model, &uids, true, cx);
+}
+
+/// "Ignore spatial position for Studio Mode" (saved; the running engine changes each Studio
+/// sender's layout at its next drain, faded).
+pub fn set_spatial_ignore_studio_mode(ignore: bool, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    change(&model, |s| s.spatial_ignore_studio_mode = ignore, cx);
+    fire(
+        "set_spatial_ignore_studio_mode",
+        api::voice::set_spatial_ignore_studio_mode(api::voice::SetSpatialIgnoreStudioModeArgs { ignore }),
+        cx,
+    );
 }
 
 /// Move a peer to `[x, y]` in the 2D spatial stage (clamped to unit disc, applied immediately to

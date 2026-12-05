@@ -92,3 +92,50 @@ fn spatial_positions_reach_the_engine_only_while_on_and_only_what_changed(cx: &m
     assert_eq!(pushes(&model, cx), off + 4);
     assert_eq!(sent(&model, 8, cx), Some([0.1, 0.1]));
 }
+
+/// Decision a6: `voice_user_studio_mode` reports remote Studio Mode senders on the session, and
+/// switching channels, disconnecting, or entering a DM call clears the set so stale reports from a
+/// stopped engine do not linger.
+#[gpui::test]
+fn a_studio_sender_is_reported_and_forgotten(cx: &mut TestAppContext) {
+    let model = signed_in(cx);
+    deliver(&model, cx, [presence("lounge", &[2, 5, ME])]);
+    cx.update(|cx| crate::actions::voice::enter_channel(&model, key("lounge"), true, false, cx));
+
+    let is_studio = |uid: Uid, cx: &mut TestAppContext| model.live.voice.session.read_with(cx, |s, _| s.is_studio_peer(uid));
+    assert!(!is_studio(5, cx));
+
+    // Reported active, then inactive; non-positive uid ignored.
+    deliver(
+        &model,
+        cx,
+        [
+            CoreEvent::VoiceUserStudioMode(VoiceUserStudioModePayload { uid: 0, active: true }),
+            CoreEvent::VoiceUserStudioMode(VoiceUserStudioModePayload { uid: 5, active: true }),
+        ],
+    );
+    assert!(!is_studio(0, cx));
+    assert!(is_studio(5, cx));
+    assert!(!is_studio(2, cx));
+    deliver(&model, cx, [CoreEvent::VoiceUserStudioMode(VoiceUserStudioModePayload { uid: 5, active: false })]);
+    assert!(!is_studio(5, cx));
+
+    // Re-entering the same channel keeps it; switching channels clears it.
+    deliver(&model, cx, [CoreEvent::VoiceUserStudioMode(VoiceUserStudioModePayload { uid: 5, active: true })]);
+    cx.update(|cx| model.live.voice.session.update(cx, |s, cx| s.enter(&key("lounge"), cx)));
+    assert!(is_studio(5, cx), "re-entering the same channel must not clear studio_peers");
+    cx.update(|cx| model.live.voice.session.update(cx, |s, cx| s.enter(&key("squad"), cx)));
+    assert!(!is_studio(5, cx), "switching channels must clear studio_peers");
+
+    // Disconnect clears it.
+    deliver(&model, cx, [CoreEvent::VoiceUserStudioMode(VoiceUserStudioModePayload { uid: 5, active: true })]);
+    assert!(is_studio(5, cx));
+    cx.update(|cx| model.live.voice.session.update(cx, |s, cx| s.disconnect(cx)));
+    assert!(!is_studio(5, cx), "disconnect must clear studio_peers");
+
+    // Entering a DM call clears it.
+    deliver(&model, cx, [CoreEvent::VoiceUserStudioMode(VoiceUserStudioModePayload { uid: 5, active: true })]);
+    assert!(is_studio(5, cx));
+    cx.update(|cx| model.live.voice.session.update(cx, |s, cx| s.enter_call(2, cx)));
+    assert!(!is_studio(5, cx), "entering a DM call must clear studio_peers");
+}

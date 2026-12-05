@@ -85,6 +85,9 @@ pub struct VoiceSession {
     /// The engine runs Music / Studio Mode (`voice_studio_mode`): what the user panel's STUDIO
     /// badge shows, whatever the setting says.
     pub studio_active: bool,
+    /// Remote peers the running engine reports as sending in Music / Studio Mode
+    /// (`voice_user_studio_mode`, a6).
+    pub(crate) studio_peers: HashSet<Uid>,
     pub error: Option<SharedString>,
     /// Who the join / leave sounds compare against (`prevParticipants`), re-seeded
     /// whenever the connected channel changes.
@@ -224,6 +227,17 @@ impl VoiceSession {
         }
     }
 
+    pub fn is_studio_peer(&self, uid: Uid) -> bool {
+        self.studio_peers.contains(&uid)
+    }
+
+    pub(crate) fn set_studio_peer(&mut self, uid: Uid, active: bool, cx: &mut Context<Self>) {
+        let changed = if active { self.studio_peers.insert(uid) } else { self.studio_peers.remove(&uid) };
+        if changed {
+            cx.notify();
+        }
+    }
+
     pub fn set_error(&mut self, error: Option<SharedString>, cx: &mut Context<Self>) {
         if self.error != error {
             self.error = error;
@@ -247,6 +261,7 @@ impl VoiceSession {
         if changed {
             self.e2ee = None;
             self.spatial.forget();
+            self.studio_peers.clear();
         }
         cx.notify();
         changed
@@ -259,6 +274,7 @@ impl VoiceSession {
         self.call_peer = Some(peer);
         self.e2ee = None;
         self.spatial.forget();
+        self.studio_peers.clear();
         self.prev_participants = None;
         self.prev_stream_owners = None;
         cx.notify();
@@ -273,6 +289,7 @@ impl VoiceSession {
         self.e2ee = None;
         self.muted_speaking = false;
         self.studio_active = false;
+        self.studio_peers.clear();
         self.error = None;
         self.prev_participants = None;
         self.prev_stream_owners = None;

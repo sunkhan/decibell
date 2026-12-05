@@ -27,7 +27,7 @@ const EAR_ENV: &str = "DECIBELL_TEST_EAR_SINK";
 const LEFT_HZ: f32 = 440.;
 const RIGHT_HZ: f32 = 660.;
 /// The tones' amplitude as played (−12 dBFS).
-const AMPLITUDE: f32 = 0.25;
+pub(super) const AMPLITUDE: f32 = 0.25;
 
 const STUDIO_ABOUT: &str = "Studio Mode in a session (C-26, C-25, a3): our microphone is a two-channel test sink playing 440 Hz left and 660 Hz right; switched on in Settings → Audio it reaches the engine at once (its answer and log), the STUDIO badge shows, echo cancellation's loopback goes, the processing controls are drawn dimmed and clicks on the dimmed auto-sensitivity, echo-cancellation, noise-suppression and gain-control controls change nothing; perf4, listening on a sink of its own, hears 440 Hz left and 660 Hz right apart at the level played; off again, all back";
 const STEREO_ABOUT: &str = "stereo stream audio (C-14): perf4 streams 440 Hz left / 660 Hz right; watched with the switch off both ears get both tones, switched on in Settings → Audio each ear its own, off again both, and four times more by the setting (C-44); saved on before a session: stereo from its start (C-43)";

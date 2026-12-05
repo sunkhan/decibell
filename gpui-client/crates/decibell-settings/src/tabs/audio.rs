@@ -63,6 +63,7 @@ struct Shown {
     agc: bool,
     studio_mode: bool,
     spatial_audio: bool,
+    spatial_ignore_studio: bool,
     auto_sensitivity: bool,
     threshold: f64,
     input_mode: InputMode,
@@ -111,6 +112,7 @@ fn shown(s: &AppSettings) -> Shown {
         agc: s.agc_enabled,
         studio_mode: s.studio_mode,
         spatial_audio: s.spatial_audio_enabled,
+        spatial_ignore_studio: s.spatial_ignore_studio_mode,
         auto_sensitivity: s.auto_sensitivity,
         threshold: s.voice_threshold_db.unwrap_or(DEFAULT_THRESHOLD_DB),
         input_mode: InputMode::of(s),
@@ -1050,6 +1052,7 @@ impl Render for AudioTab {
         let auto_sens = s.auto_sensitivity;
         let studio = s.studio_mode;
         let spatial = s.spatial_audio;
+        let ignore_studio = s.spatial_ignore_studio;
         // What the self-tests read of the drawn state: the auto-sensitivity switch as drawn, and
         // whether the processing controls are drawn dimmed and inert (Studio Mode).
         decibell_shell::probes::text("audio-auto-sensitivity-drawn", &SharedString::new_static(if auto_sens && !studio { "on" } else { "off" }));
@@ -1108,6 +1111,18 @@ impl Render for AudioTab {
                     .probe("audio-spatial-audio")
                     .on_toggle(move |_, _, cx| actions::voice::set_spatial_audio_enabled(!spatial, cx)),
                 )
+                .when(spatial, |this| {
+                    this.child(
+                        ToggleRow::new(
+                            "audio-spatial-ignore-studio",
+                            "Ignore spatial position for Studio Mode",
+                            "Hear people using Music / Studio Mode in stereo as they send it, and leave them off the Spatial Audio stage. Off: their sound is folded to mono and placed like everyone else's",
+                            ignore_studio,
+                        )
+                        .probe("audio-spatial-ignore-studio")
+                        .on_toggle(move |_, _, cx| actions::voice::set_spatial_ignore_studio_mode(!ignore_studio, cx)),
+                    )
+                })
                 .child(
                     div()
                         .flex()
@@ -1276,5 +1291,18 @@ mod tests {
         assert_eq!(percent(-96.), 0.);
         assert_eq!(percent(0.), 1.);
         assert_eq!(percent(-30.), 0.5);
+    }
+
+    #[test]
+    fn shown_tracks_spatial_ignore_studio_mode() {
+        let mut cfg = AppSettings::default();
+        let s = shown(&cfg);
+        assert!(!s.spatial_audio);
+        assert!(s.spatial_ignore_studio);
+        cfg.spatial_audio_enabled = true;
+        cfg.spatial_ignore_studio_mode = false;
+        let s = shown(&cfg);
+        assert!(s.spatial_audio);
+        assert!(!s.spatial_ignore_studio);
     }
 }

@@ -142,14 +142,16 @@ fn spatializer_matches_the_reference_sample_for_sample() {
                 assert_eq!((pair[0], pair[1]), want, "{name}: mono frame {fi} sample {i}");
             }
         }
-        // Stereo in place (a Studio sender), different material per channel.
+        // Stereo in place folded to mono (a Studio sender placed with the
+        // setting off, a6), different material per channel.
         let mut sp = PeerSpatializer::new();
         let mut rf = RefSpatial::new();
         for (fi, (l, r)) in mono.as_chunks::<FRAME_SIZE>().0.iter().zip(other.as_chunks::<FRAME_SIZE>().0.iter()).enumerate() {
             let mut buf: Vec<f32> = l.iter().zip(r).flat_map(|(&a, &b)| [a, b]).collect();
-            sp.process_stereo_in_place(&mut buf, at);
+            sp.process_stereo_folded_in_place(&mut buf, at);
             for (i, pair) in buf.as_chunks::<2>().0.iter().enumerate() {
-                let want = rf.step(l[i], r[i], at);
+                let m = (l[i] + r[i]) * 0.5;
+                let want = rf.step(m, m, at);
                 assert_eq!((pair[0], pair[1]), want, "{name}: stereo frame {fi} sample {i}");
             }
         }
@@ -258,8 +260,8 @@ fn place(peer: &str, step: usize) -> Option<[f32; 2]> {
     }
 }
 
-fn spatial_run(sealed: bool) {
-    let what = if sealed { "sealed" } else { "plain" };
+fn spatial_run(sealed: bool, ignore_studio: bool) {
+    let what = format!("{}, ignore_studio={ignore_studio}", if sealed { "sealed" } else { "plain" });
     const VOICE_FRAMES: usize = 40;
     let mono = encode_talkspurt(false, VOICE_FRAMES, |n| (rich(n, 7), 0));
     let studio = encode_talkspurt(true, VOICE_FRAMES, |n| (rich(n, 8), rich(n + 4_321, 9) / 2));
@@ -270,6 +272,7 @@ fn spatial_run(sealed: bool) {
         sealed.then(|| Arc::new(arc_swap::ArcSwap::from_pointee(KeyRing::empty(ME).rotated(keys.clone()))));
     let mut listener = Listener::new(listener_ring, ME);
     listener.spatial = true;
+    listener.spatial_ignore_studio = ignore_studio;
     listener.user_volumes.insert(MONO_PEER.into(), 1.1);
     listener.user_volumes.insert(STUDIO_PEER.into(), 0.9);
     // The Studio peer starts two frames after the mono one.
@@ -293,17 +296,27 @@ fn spatial_run(sealed: bool) {
     for (peer, sent, stereo, gain) in [(MONO_PEER, &mono, false, 1.1f32), (STUDIO_PEER, &studio, true, 0.9)] {
         let targets = &listener.decoded_at[peer];
         assert_eq!(targets.len(), sent.len(), "{what} {peer}: every frame decoded once");
-        let mut dec = if stereo { LibOpus::stereo() } else { LibOpus::mono() };
-        let ch = if stereo { 2 } else { 1 };
-        let mut rf = RefSpatial::new();
-        let mut want = Vec::new();
-        for (j, frame) in shaped_frames(sent, &mut dec).iter().enumerate() {
-            let f = gained(frame, gain, ch, j == 0);
-            for s in f.chunks_exact(ch) {
-                let (l, r) = if stereo { rf.step(s[0], s[1], targets[j]) } else { rf.step(s[0], s[0], targets[j]) };
-                want.push((ring_sample(l), ring_sample(r)));
+        let want = if stereo && ignore_studio {
+            ring_ref(sent, true, gain)
+        } else {
+            let mut dec = if stereo { LibOpus::stereo() } else { LibOpus::mono() };
+            let ch = if stereo { 2 } else { 1 };
+            let mut rf = RefSpatial::new();
+            let mut want = Vec::new();
+            for (j, frame) in shaped_frames(sent, &mut dec).iter().enumerate() {
+                let f = gained(frame, gain, ch, j == 0);
+                for s in f.chunks_exact(ch) {
+                    let (l, r) = if stereo {
+                        let m = (s[0] + s[1]) * 0.5;
+                        rf.step(m, m, targets[j])
+                    } else {
+                        rf.step(s[0], s[0], targets[j])
+                    };
+                    want.push((ring_sample(l), ring_sample(r)));
+                }
             }
-        }
+            want
+        };
         let (_, played) = listener.played_run(peer);
         assert_frames_eq(&format!("{what}: {peer} with spatial audio"), &played, &want);
         // Positions really changed under the speech.
@@ -316,6 +329,9 @@ fn spatial_run(sealed: bool) {
 
 #[test]
 fn receive_path_with_spatial_audio_is_sample_exact() {
-    spatial_run(false);
-    spatial_run(true);
+    for sealed in [false, true] {
+        for ignore_studio in [false, true] {
+            spatial_run(sealed, ignore_studio);
+        }
+    }
 }

@@ -24,6 +24,7 @@ fn every_saved_audio_setting_reaches_a_new_engine() {
         stream_ducking_enabled: true,
         stream_ducking_amount: 70,
         stream_stereo: true,
+        spatial_ignore_studio_mode: false,
         ..Default::default()
     };
     assert_eq!(
@@ -40,6 +41,7 @@ fn every_saved_audio_setting_reaches_a_new_engine() {
             EnginePref::OutputVolume(0.25),
             EnginePref::StreamDucking(true, 70),
             EnginePref::StreamStereo(true),
+            EnginePref::SpatialIgnoreStudioMode(false),
         ]
     );
 }
@@ -63,6 +65,7 @@ fn a_new_profile_and_out_of_range_values() {
             EnginePref::OutputVolume(1.0),
             EnginePref::StreamDucking(false, 50),
             EnginePref::StreamStereo(false),
+            EnginePref::SpatialIgnoreStudioMode(true),
         ]
     );
     let s = AppSettings { voice_threshold_db: Some(-60.0), input_volume: 3.0, output_volume: -1.0, stream_ducking_amount: 250, ..Default::default() };

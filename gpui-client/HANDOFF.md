@@ -1777,7 +1777,9 @@ that changes what is heard needs its sample-exact test and his listening test be
   the user. "Ignore spatial position for studio mode". When it's on (this should be the default), the user should
   hear studio mode senders just like they would if they had spatial audio off, and the users with studio mode on
   should disappear from the spatial audio UI. When it's off, studio mode peers should fold to mono and then get
-  placed."
+  placed." **Built** (2026-12-05): `spatial_ignore_studio_mode` (default on), `process_stereo_folded_in_place`,
+  `voice_user_studio_mode` core event, Settings row under Spatial Audio, stage hiding + footer, sample-exact and
+  click tests, and `voice-spatial-studio` (awaits b5 / b6 listening).
 - **a7. Automatic input sensitivity: the texts, not the gate** (C-42, C-13; 7.5). The gate is not retuned. FEATURES
   7.5 is corrected: with Standard noise suppression a slammed door or loud typing close to the microphone can get
   through, Enhanced keeps them out (the ignored test
@@ -1953,7 +1955,9 @@ tests its `PARITY.md` row names, and none of it has been heard by anyone.
 - **b5. Studio Mode** (7.12; C-21, C-22, C-26). B plays music or an instrument with Studio Mode on, both on
   headphones (best between two machines): A hears it in stereo at the level sent. B switches Studio Mode on, off
   and on again while playing and once in a pause: each time a fade out, a gap of a device period or two and a fade
-  in in the other format, never a click; the second "on" sounds like the first; again with A's Spatial Audio on.
+  in in the other format, never a click; the second "on" sounds like the first; again with A's Spatial Audio on
+  (once with "Ignore spatial position for Studio Mode" on — heard as sent — and once with it off — folded and
+  placed).
   With Studio Mode saved on, B joins: the OS's microphone indicator comes on once, the STUDIO badge shows, A hears
   stereo from the start.
 - **b6. Spatial audio** (7.13; C-28, C-30, C-45). A, with two or more others in the channel: each voice left, right,
@@ -1961,8 +1965,11 @@ tests its `PARITY.md` row names, and none of it has been heard by anyone.
   arrow keys (Shift: finer): B follows smoothly, no zipper, no click. A switches Spatial Audio on and off a few times
   while B and C talk, listening half a minute after each (after a10, Linux streams run at 48 kHz; the 44.1 kHz
   output path is now heard on Windows with a 44.1 kHz mix format, §6 (e)): each voice fades out
-  and comes back placed (or centred) after a short gap, at the same pitch and level. B in Studio Mode while A
-  switches: the same.
+  and comes back placed (or centred) after a short gap, at the same pitch and level. B in Studio Mode playing
+  music placed hard right on A's stage, Spatial Audio on: with "Ignore spatial position for Studio Mode" on (the
+  default) A hears B's stereo as sent and B is not on the stage; A switches the setting off and on a few times
+  while B plays: each time a fade out, a short gap and a fade in, B placed right (folded to mono) when off, as
+  sent when on; C, mono, never changes.
 - **b7. Interface sounds and push-to-talk sounds** (7.1, 7.16, 3.6). The native client and Electron 0.9.4 with the
   same settings, the same headphones: join and leave a voice channel, someone else joins and leaves, mute /
   unmute, deafen / undeafen, start and stop a stream, call and be called (ringing until answered, declined, timed

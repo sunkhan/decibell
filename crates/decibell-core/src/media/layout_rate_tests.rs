@@ -90,6 +90,7 @@ pub(crate) struct RateRx {
     _event_rx: mpsc::Receiver<VoiceEvent>,
     user_volumes: HashMap<String, f32>,
     pub positions: HashMap<String, [f32; 2]>,
+    pub ignore_studio: bool,
     t0: Instant,
     step: u32,
     low_water: usize,
@@ -135,6 +136,7 @@ impl RateRx {
             _event_rx: event_rx,
             user_volumes: HashMap::new(),
             positions,
+            ignore_studio: false,
             t0: Instant::now(),
             step: 0,
             low_water,
@@ -187,6 +189,7 @@ impl Ear for RateRx {
                         output_volume: 1.0,
                         user_volumes: &self.user_volumes,
                         spatial_enabled: spatial,
+                        spatial_ignore_studio: self.ignore_studio,
                         spatial_positions: Some(&self.positions),
                         event_tx: &self.event_tx,
                         dump: None,
@@ -700,6 +703,227 @@ fn a_layout_change_waits_only_when_there_is_something_to_fade() {
             let what = format!("{rate} Hz, {device:?}{}", if pause { ", the talker in a pause" } else { ", talking" });
             println!("{what}: switched after {drains} drain(s) of 10 ms");
             assert!(drains <= at_most && drains >= at_least, "{what}: switched after {drains} drains, expected {at_least} to {at_most}");
+        }
+    }
+}
+
+/// `frames` 20 ms stereo Studio Mode packets of `signal` (right channel at 0.8x),
+/// flagged `FLAG_STEREO`.
+fn studio_packets(frames: usize, signal: fn(usize) -> i16) -> Vec<Vec<u8>> {
+    use super::codec::{StereoOpusEncoder, STEREO_FRAME_SAMPLES};
+    use super::pipeline::FLAG_STEREO;
+    let enc = StereoOpusEncoder::new_studio(128_000).unwrap();
+    (0..frames)
+        .map(|f| {
+            let mut pcm = [0i16; STEREO_FRAME_SAMPLES];
+            for (i, pair) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let s = signal(f * FRAME_SIZE + i);
+                pair[0] = s;
+                pair[1] = (s as f32 * 0.8) as i16;
+            }
+            let mut opus = [0u8; MAX_OPUS_FRAME_SIZE];
+            let n = enc.encode(&pcm, &mut opus).unwrap();
+            let mut flagged = vec![FLAG_STEREO];
+            flagged.extend_from_slice(&opus[..n]);
+            flagged
+        })
+        .collect()
+}
+
+/// Decision a6: switching "Ignore spatial position for Studio Mode" while a
+/// Studio Mode talker plays with Spatial Audio on, both ways, talking and in
+/// a pause, at 48 kHz and 44.1 kHz, fades out and back in without a step.
+#[test]
+fn switching_the_studio_setting_is_clean_at_every_rate() {
+    for rate in RATES {
+        let per_step = rate as usize / 50;
+        let fresh = fresh_start_step(rate, true);
+        for to_ignore in [false, true] {
+            for mic in [Mic::Talking, Mic::Silent] {
+                for at in [90usize, 91, 92, 93, 94] {
+                    let what = format!(
+                        "{rate} Hz, Studio talker, spatial_ignore_studio {} at step {at} ({})",
+                        if to_ignore { "on" } else { "off" },
+                        if mic == Mic::Talking { "talking" } else { "in a pause" }
+                    );
+                    let mut rx = RateRx::new(rate);
+                    rx.ignore_studio = !to_ignore;
+                    let mut tx = Talker::new(true);
+                    tx.run(&mut rx, at - 20, true);
+                    tx.set_mic(mic);
+                    tx.run(&mut rx, 20, true);
+                    rx.ignore_studio = to_ignore;
+                    tx.set_mic(Mic::Talking);
+                    tx.run(&mut rx, 80, true);
+                    let heard = rx.left();
+                    assert!(
+                        heard[heard.len() - 20 * per_step..].iter().any(|s| s.abs() > 0.05),
+                        "{what}: the talker is heard after the switch"
+                    );
+                    assert_clean(
+                        &heard,
+                        &[(at - 40) * per_step..(at - 22) * per_step, heard.len() - 40 * per_step..heard.len()],
+                        fresh,
+                        &what,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Decision a6: after switching "Ignore spatial position for Studio Mode" once
+/// or twice while a Studio Mode talker plays with Spatial Audio on, from 400 ms
+/// after the last switch on the device is handed the exact samples (both ears)
+/// of a listener that had the final setting from the start.
+#[test]
+fn the_studio_setting_switch_ends_as_if_the_path_had_started_that_way() {
+    let packets = studio_packets(300, swung_tone);
+    for rate in RATES {
+        let per_step = rate as usize / 50;
+        for settings in [[false, true, true], [true, false, false], [true, false, true], [false, true, false]] {
+            let setting_at = |k: usize| if k < 100 { settings[0] } else if k < 160 { settings[1] } else { settings[2] };
+            let last_switch = if settings[1] != settings[2] { 160 } else { 100 };
+            let mut switched = RateRx::new(rate);
+            let mut reference = RateRx::new(rate);
+            reference.ignore_studio = settings[2];
+            for (k, p) in packets.iter().enumerate() {
+                switched.ignore_studio = setting_at(k);
+                switched.deliver(k as u16, p);
+                switched.play(true);
+                reference.deliver(k as u16, p);
+                reference.play(true);
+            }
+            let from = (last_switch + 20) * per_step;
+            let what = format!("{rate} Hz, spatial_ignore_studio {settings:?}");
+            let lag = exact_lag(&switched.out, &reference.out, from, switched.out.len(), 4 * per_step as i64);
+            println!("{what}: matches reference from 400 ms after last switch at lag {lag:?}");
+            assert!(lag.is_some(), "{what}: after the switch the peer isn't played as a path started that way");
+        }
+    }
+}
+
+/// Decision a6: switching "Ignore spatial position for Studio Mode" while a
+/// mono talker plays with Spatial Audio on leaves the mono talker completely
+/// untouched (sample-identical in both ears, no fade).
+#[test]
+fn the_studio_setting_leaves_mono_talkers_alone() {
+    let packets = voice_packets(240, swung_tone);
+    for rate in RATES {
+        let mut switched = RateRx::new(rate);
+        let mut steady = RateRx::new(rate);
+        steady.ignore_studio = false;
+        for (k, p) in packets.iter().enumerate() {
+            switched.ignore_studio = matches!(k, 40..80 | 120..160 | 200..220);
+            switched.deliver(k as u16, p);
+            switched.play(true);
+            steady.deliver(k as u16, p);
+            steady.play(true);
+        }
+        assert!(switched.out.iter().any(|f| f.0.abs() > 0.05), "{rate} Hz: mono talker was heard");
+        assert_eq!(switched.out, steady.out, "{rate} Hz: switching ignore_studio touched a mono talker");
+    }
+}
+
+/// Decision a6: a talker switching Studio Mode on and off while the listener
+/// has Spatial Audio on and `spatial_ignore_studio` on changes format and
+/// placement at the same packet (one fade-out, gap, fade-in), clean across all
+/// `Closing` cases and matching a fresh listener from the new talkspurt on.
+#[test]
+fn a_studio_switch_with_spatial_audio_on_is_one_fade() {
+    for rate in RATES {
+        let per_step = rate as usize / 50;
+        let fresh = fresh_start_step(rate, true).max(fresh_start_step(rate, false));
+        // Cleanliness both ways, across every Closing mode and capture gap.
+        for closing in [Closing::Arrives, Closing::Lost, Closing::NotSent] {
+            for to_studio in [true, false] {
+                for at in [90usize, 91, 93] {
+                    for gap in [0usize, 1, 3] {
+                        let what = format!(
+                            "{rate} Hz, Spatial+ignore on, Studio Mode {} at step {at}, closing {closing:?}, {} ms gap",
+                            if to_studio { "on" } else { "off" },
+                            gap * 20
+                        );
+                        let mut rx = RateRx::new(rate);
+                        rx.ignore_studio = true;
+                        let mut tx = Talker::new(!to_studio);
+                        tx.closing = closing;
+                        tx.run(&mut rx, at, true);
+                        tx.switch_studio_spatial(&mut rx, to_studio, gap, true);
+                        tx.run(&mut rx, 80, true);
+                        let heard = rx.left();
+                        assert!(
+                            heard[heard.len() - 20 * per_step..].iter().any(|s| s.abs() > 0.05),
+                            "{what}: the talker is heard after the switch"
+                        );
+                        assert_eq!(rx.peer().is_wire_stereo(), to_studio, "{what}: format switched");
+                        assert_eq!(rx.peer().ring_spatial(), !to_studio, "{what}: spatial followed format");
+                        assert_clean(
+                            &heard,
+                            &[(at - 40) * per_step..(at - 22) * per_step, heard.len() - 40 * per_step..heard.len()],
+                            fresh,
+                            &what,
+                        );
+                    }
+                }
+            }
+        }
+        // Sample-exact against a fresh listener from the new talkspurt on (one fade,
+        // no second switch or leftover state), switching into Studio and back out.
+        for (closing, gap) in [
+            (Closing::Arrives, 0),
+            (Closing::Arrives, 1),
+            (Closing::Lost, 1),
+            (Closing::NotSent, 0),
+            (Closing::NotSent, 3),
+        ] {
+            // Mono -> Studio -> Mono -> Studio (new Studio encoder matches fresh listener).
+            let mut a = RateRx::new(rate);
+            let mut b = RateRx::new(rate);
+            a.ignore_studio = true;
+            b.ignore_studio = true;
+            let mut ears = Both { a, b, b_listens: false };
+            let mut tx = Talker::new(false);
+            tx.run(&mut ears, 60, true);
+            tx.switch_studio_spatial(&mut ears, true, 1, true);
+            tx.run(&mut ears, 60, true);
+            tx.closing = closing;
+            tx.switch_studio_spatial(&mut ears, false, 1, true);
+            tx.run(&mut ears, 60, true);
+            tx.closing = closing;
+            tx.switch_studio_spatial(&mut ears, true, gap, true);
+            ears.b_listens = true;
+            let start = ears.a.out.len() - gap * 2 * ears.a.pull;
+            tx.run(&mut ears, 120, true);
+            let what = format!("{rate} Hz, Spatial+ignore on, mono->Studio ({closing:?}, {} ms gap)", gap * 20);
+            let (fa, fb) = (
+                new_talkspurt(&ears.a.out, start).expect("a heard Studio"),
+                new_talkspurt(&ears.b.out, start).expect("b heard Studio"),
+            );
+            let n = 80 * per_step;
+            let differ = (0..n).filter(|&i| ears.a.out[fa + i] != ears.b.out[fb + i]).count();
+            assert_eq!(differ, 0, "{what}: {differ} of {n} frames differ from a fresh listener");
+
+            // Studio -> Mono (fresh mono encoder matches fresh listener).
+            let mut a = RateRx::new(rate);
+            let mut b = RateRx::new(rate);
+            a.ignore_studio = true;
+            b.ignore_studio = true;
+            let mut ears = Both { a, b, b_listens: false };
+            let mut tx = Talker::new(true);
+            tx.run(&mut ears, 60, true);
+            tx.closing = closing;
+            tx.switch_studio_spatial(&mut ears, false, gap, true);
+            ears.b_listens = true;
+            let start = ears.a.out.len() - gap * 2 * ears.a.pull;
+            tx.run(&mut ears, 120, true);
+            let what = format!("{rate} Hz, Spatial+ignore on, Studio->mono ({closing:?}, {} ms gap)", gap * 20);
+            let (fa, fb) = (
+                new_talkspurt(&ears.a.out, start).expect("a heard mono"),
+                new_talkspurt(&ears.b.out, start).expect("b heard mono"),
+            );
+            let differ = (0..n).filter(|&i| ears.a.out[fa + i] != ears.b.out[fb + i]).count();
+            assert_eq!(differ, 0, "{what}: {differ} of {n} frames differ from a fresh listener");
         }
     }
 }

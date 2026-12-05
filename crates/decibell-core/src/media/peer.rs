@@ -325,16 +325,18 @@ impl PeerAudio {
 
     /// Record whether this peer's newest wire frames are stereo Opus (Studio
     /// Mode) and make the stereo decoder before it is needed (the drain
-    /// switches to it at the first stereo packet in play order).
-    pub fn set_wire_stereo(&mut self, stereo: bool) {
+    /// switches to it at the first stereo packet in play order). Returns
+    /// `true` when the value changed.
+    pub fn set_wire_stereo(&mut self, stereo: bool) -> bool {
         if self.wire_stereo == stereo {
-            return;
+            return false;
         }
         self.wire_stereo = stereo;
         self.voice_cut_held = false;
         if stereo && self.stereo_decoder.is_none() {
             self.stereo_decoder = StereoOpusDecoder::new().ok();
         }
+        true
     }
 
     /// Lay this peer's voice output ring out in mono or interleaved stereo

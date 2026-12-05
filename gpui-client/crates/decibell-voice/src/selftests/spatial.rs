@@ -32,15 +32,20 @@ const CENTER: f32 = 140.;
 const RADIUS: f32 = 110.;
 
 const ABOUT: &str = "Spatial Audio (C-27, C-29 … C-32, C-41): perf4 talks a 500 Hz tone, our ears read from the test sink: off alike; the dock's button opens the popover, its switch on: in front; perf4's node dragged right, then left, moves it to that ear (the grab kept; at most one place handed to the engine per frame, the settings written once at the release); a plain click changes nothing; Tab and the arrows (Shift: finer) move it; a double click and Reset put it back; Settings → Audio's switch off and on; Tab reaches the privacy-code badge; after a restart the switch and the place are kept, drawn and heard";
+const STUDIO_ABOUT: &str = "Studio Mode senders in Spatial Audio (a6): perf4 in Studio Mode sends 440 Hz left / 660 Hz right with Spatial Audio on and perf4 placed hard right: default setting on leaves perf4 off the stage (with the Studio Mode footer) and plays stereo as sent at the played level; switched off in Settings → Audio draws perf4's node and folds to mono placed right (both ears carry both tones, right louder by ≥ 6 dB); on again hides the node and restores stereo as sent";
 
 pub(super) fn tests() -> Vec<SelfTest> {
-    vec![SelfTest { name: "voice-spatial", about: ABOUT, run: |cx| Box::pin(parent_spatial(cx)) }]
+    vec![
+        SelfTest { name: "voice-spatial", about: ABOUT, run: |cx| Box::pin(parent_spatial(cx)) },
+        SelfTest { name: "voice-spatial-studio", about: STUDIO_ABOUT, run: |cx| Box::pin(parent_spatial_studio(cx)) },
+    ]
 }
 
 pub(super) fn checks() -> Vec<SelfTest> {
     vec![
         SelfTest { name: "voice-spatial", about: "(in the app) Spatial Audio in a session", run: |cx| Box::pin(check_spatial(cx)) },
         SelfTest { name: "voice-spatial-restart", about: "(in the app) Spatial Audio after a restart", run: |cx| Box::pin(check_spatial_restart(cx)) },
+        SelfTest { name: "voice-spatial-studio", about: "(in the app) Studio Mode senders in Spatial Audio", run: |cx| Box::pin(check_spatial_studio(cx)) },
     ]
 }
 
@@ -386,10 +391,16 @@ async fn check_spatial(cx: TestCx) -> Result<()> {
     // (Our input meter follows perf4's voice in our output: the window draws on.)
     super::studio_flows::open_audio_tab_live(&cx).await?;
     let switch = super::studio_flows::scroll_into_view_live(&cx, "audio-spatial-audio").await?;
+    // With Spatial Audio on, the Studio Mode override row is drawn.
+    wait_probe(&cx, "audio-spatial-ignore-studio").await?;
     cx.click(switch.center())?;
     park_pointer(&cx)?;
     wait_for(&cx, Duration::from_secs(3), "Spatial Audio off", |cx| !model(cx).settings.read(cx).get().spatial_audio_enabled).await?;
+    probes::forget("audio-spatial-ignore-studio");
+    draw_pending(&cx)?;
     cx.sleep(Duration::from_millis(600)).await;
+    draw_pending(&cx)?;
+    ensure!(probes::bounds("audio-spatial-ignore-studio").is_none(), "audio-spatial-ignore-studio is still drawn with Spatial Audio off");
     let off_saved = ears.balance(&cx, &sink, "switched off in Settings").await?;
     ears.expect(&cx, off_saved, |b| b.abs() <= 1.5, "switched off in Settings, perf4 (placed right) isn't in both ears alike");
     cx.sleep(Duration::from_millis(700)).await;
@@ -397,6 +408,7 @@ async fn check_spatial(cx: TestCx) -> Result<()> {
     cx.click(switch.center())?;
     park_pointer(&cx)?;
     wait_for(&cx, Duration::from_secs(3), "Spatial Audio on", |cx| model(cx).settings.read(cx).get().spatial_audio_enabled).await?;
+    wait_probe(&cx, "audio-spatial-ignore-studio").await?;
     ensure!(sent(&cx, uid)? == Some(kept), "switched on again, the engine wasn't given the saved place");
     cx.sleep(Duration::from_millis(600)).await;
     let on_saved = ears.balance(&cx, &sink, "switched on again in Settings").await?;
@@ -451,4 +463,156 @@ async fn check_spatial_restart(cx: TestCx) -> Result<()> {
     peer.cue("quit")?;
     leave(&cx).await?;
     ears.finish()
+}
+
+// ── voice-spatial-studio ────────────────────────────────────────────────────────────────
+
+async fn parent_spatial_studio(cx: TestCx) -> Result<()> {
+    if !test_signals::tools_present() {
+        cx.log("SKIP: pw-play or parec is missing (the test's sounds and level reads need them)");
+        return Ok(());
+    }
+    let talk = match test_audio::NullSink::load("-talk") {
+        Ok(sink) => sink,
+        Err(e) => {
+            cx.log(format_args!("SKIP: no null sink ({e:#})"));
+            return Ok(());
+        }
+    };
+    let extra = vec![(TALK_ENV.to_string(), talk.name().to_string()), ("DECIBELL_LOG".into(), "info".into())];
+    let result = parent_env(cx, "voice-spatial-studio", ACCOUNT, extra).await;
+    drop(talk);
+    result
+}
+
+async fn check_spatial_studio(cx: TestCx) -> Result<()> {
+    use super::studio_flows::{AMPLITUDE, apart, ears, ears_text, lr_tones, open_audio_tab_live, scroll_into_view_live};
+
+    let (Some(sink), Ok(talk)) = (test_sink(), std::env::var(TALK_ENV)) else {
+        cx.log("SKIP: the test's sinks aren't here (no pactl)");
+        return Ok(());
+    };
+    ready(&cx).await?;
+    let (spatial0, ignore0) = cx.update(|_, cx| {
+        let s = model(cx).settings.read(cx).get();
+        (s.spatial_audio_enabled, s.spatial_ignore_studio_mode)
+    })?;
+    ensure!(!spatial0 && ignore0, "new profile defaults wrong: spatial={spatial0}, ignore_studio={ignore0}");
+
+    join(&cx, LOUNGE).await?;
+    super::tones::muted_not_deafened(&cx).await?;
+    let uid = account_uid(PEER)?;
+    // Spatial Audio on, perf4 saved hard right.
+    cx.update(move |_, cx| {
+        actions::voice::set_spatial_audio_enabled(true, cx);
+        actions::voice::set_user_spatial_position(uid, 0.9, 0.0, cx);
+    })?;
+    wait_for(&cx, Duration::from_secs(3), "Spatial Audio on", |cx| model(cx).settings.read(cx).get().spatial_audio_enabled).await?;
+
+    // perf4 in Studio Mode sends 440 Hz left and 660 Hz right.
+    let mic = format!("{talk}.monitor");
+    let peer = Peer::start_plain(PEER, &steps(&[
+        "e2ee-ready", PASSPHRASE, "audio-input", &mic, "audio-studio", "voice-join", "Lounge", "wait", "mls", "ready", "print", "joined",
+        "wait-file", "@cue:quit", "voice-leave", "logout",
+    ]))?;
+    peer.wait_line(&cx, "MARK joined", Duration::from_secs(60)).await?;
+    let wav = lr_tones(180.)?;
+    let _player = Player::start(&wav, &talk, "spatial-studio-talk")?;
+    wait_for(&cx, Duration::from_secs(15), "perf4 reported in Studio Mode and speaking", move |cx| {
+        model(cx).live.voice.session.read(cx).is_studio_peer(uid) && model(cx).live.voice.speaking.read(cx).is_speaking(uid)
+    })
+    .await?;
+
+    let node_probe = format!("spatial-node:{uid}");
+    let played = test_signals::db(AMPLITUDE);
+    let want_footer = "People in Studio Mode are heard as they send, not placed";
+
+    // 1. Setting on (default): perf4 off the stage, recommended footer, stereo heard as sent.
+    probes::forget(&node_probe);
+    open_popover(&cx).await?;
+    ensure!(probes::bounds(&node_probe).is_none(), "with ignore-studio on, perf4's node is drawn on the stage");
+    ensure!(
+        probes::text_of("spatial-footer").as_deref() == Some(want_footer),
+        "unexpected spatial footer when everyone is hidden: {:?}",
+        probes::text_of("spatial-footer")
+    );
+    cx.sleep(Duration::from_millis(800)).await;
+    let mut on1 = ears(&listen(&cx, &sink, 1.5).await?);
+    if !apart(on1, 20.) {
+        cx.sleep(Duration::from_millis(500)).await;
+        on1 = ears(&listen(&cx, &sink, 1.5).await?);
+    }
+    cx.log(format_args!("ignore-studio on (default): node hidden, footer ok; ears {}", ears_text(on1)));
+    ensure!(apart(on1, 20.), "with ignore-studio on, stereo channels are not separated: {}", ears_text(on1));
+    ensure!(
+        (on1[0][0] - played).abs() <= 3. && (on1[1][1] - played).abs() <= 3.,
+        "with ignore-studio on, tones at {:.1} / {:.1} dB vs played {played:.1} dB",
+        on1[0][0],
+        on1[1][1]
+    );
+    click_probe(&cx, "dock-spatial").await?;
+
+    // 2. Setting off in Settings → Audio: node drawn, folded to mono and placed hard right.
+    open_audio_tab_live(&cx).await?;
+    let switch = scroll_into_view_live(&cx, "audio-spatial-ignore-studio").await?;
+    cx.click(switch.center())?;
+    park_pointer(&cx)?;
+    wait_for(&cx, Duration::from_secs(3), "ignore-studio off", |cx| !model(cx).settings.read(cx).get().spatial_ignore_studio_mode).await?;
+    close_settings(&cx).await?;
+
+    open_popover(&cx).await?;
+    wait_probe(&cx, &node_probe).await?;
+    cx.sleep(Duration::from_millis(800)).await;
+    let off = ears(&listen(&cx, &sink, 1.5).await?);
+    cx.log(format_args!("ignore-studio off: node drawn; ears {}", ears_text(off)));
+    // Folded: both ears carry both 440 Hz and 660 Hz at similar relative levels.
+    ensure!(
+        off[0][0] > -45. && off[0][1] > -45. && off[1][0] > -45. && off[1][1] > -45.
+            && (off[0][0] - off[0][1]).abs() <= 4.
+            && (off[1][0] - off[1][1]).abs() <= 4.,
+        "with ignore-studio off, Studio sender isn't folded to mono in both ears: {}",
+        ears_text(off)
+    );
+    // Placed hard right: right ear louder than left ear by at least 6 dB on both tones.
+    ensure!(
+        off[1][0] - off[0][0] >= 6. && off[1][1] - off[0][1] >= 6.,
+        "with ignore-studio off, perf4 placed hard right isn't ≥ 6 dB louder in right ear: {}",
+        ears_text(off)
+    );
+    click_probe(&cx, "dock-spatial").await?;
+
+    // 3. Setting on again in Settings → Audio: node gone, stereo heard as sent again.
+    open_audio_tab_live(&cx).await?;
+    let switch = scroll_into_view_live(&cx, "audio-spatial-ignore-studio").await?;
+    cx.click(switch.center())?;
+    park_pointer(&cx)?;
+    wait_for(&cx, Duration::from_secs(3), "ignore-studio on again", |cx| model(cx).settings.read(cx).get().spatial_ignore_studio_mode).await?;
+    close_settings(&cx).await?;
+
+    probes::forget(&node_probe);
+    open_popover(&cx).await?;
+    ensure!(probes::bounds(&node_probe).is_none(), "with ignore-studio back on, perf4's node is still drawn");
+    ensure!(
+        probes::text_of("spatial-footer").as_deref() == Some(want_footer),
+        "unexpected spatial footer when hidden again: {:?}",
+        probes::text_of("spatial-footer")
+    );
+    cx.sleep(Duration::from_millis(800)).await;
+    let mut on2 = ears(&listen(&cx, &sink, 1.5).await?);
+    if !apart(on2, 20.) {
+        cx.sleep(Duration::from_millis(500)).await;
+        on2 = ears(&listen(&cx, &sink, 1.5).await?);
+    }
+    cx.log(format_args!("ignore-studio on again: node hidden; ears {}", ears_text(on2)));
+    ensure!(apart(on2, 20.), "with ignore-studio back on, stereo channels are not separated: {}", ears_text(on2));
+    ensure!(
+        (on2[0][0] - played).abs() <= 3. && (on2[1][1] - played).abs() <= 3.,
+        "with ignore-studio back on, tones at {:.1} / {:.1} dB vs played {played:.1} dB",
+        on2[0][0],
+        on2[1][1]
+    );
+
+    click_probe(&cx, "dock-spatial").await?;
+    peer.cue("quit")?;
+    leave(&cx).await
 }

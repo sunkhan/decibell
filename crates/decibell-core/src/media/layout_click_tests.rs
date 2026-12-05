@@ -73,6 +73,7 @@ fn play_step(rx: &mut Rx, spatial: bool) {
             output_volume: 1.0,
             user_volumes: &rx.user_volumes,
             spatial_enabled: spatial,
+            spatial_ignore_studio: rx.ignore_studio,
             spatial_positions: Some(&positions),
             event_tx: &rx.event_tx,
             dump: None,
@@ -247,6 +248,10 @@ impl Talker {
     /// closing frame as `self.closing` says), the capture is reopened in the
     /// other one (`gap` steps in which nothing is captured), then the new path.
     pub(crate) fn switch_studio(&mut self, rx: &mut dyn Ear, studio: bool, gap: usize) -> Vec<Vec<u8>> {
+        self.switch_studio_spatial(rx, studio, gap, false)
+    }
+
+    pub(crate) fn switch_studio_spatial(&mut self, rx: &mut dyn Ear, studio: bool, gap: usize, spatial: bool) -> Vec<Vec<u8>> {
         let mut out: Vec<Vec<u8>> = Vec::new();
         let new_encoder = studio.then(|| StereoOpusEncoder::new_studio(128_000).unwrap());
         let switched = studio_switch(
@@ -277,7 +282,7 @@ impl Talker {
             }
         }
         for _ in 0..gap {
-            rx.play(false);
+            rx.play(spatial);
             self.at += FRAME_SIZE;
         }
         out

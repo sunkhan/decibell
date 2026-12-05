@@ -76,6 +76,10 @@ pub struct AppSettings {
     /// `y` back/front) keyed by account uid (decimal).
     #[serde(default)]
     pub spatial_positions_by_uid: std::collections::HashMap<String, [f32; 2]>,
+    /// "Ignore spatial position for Studio Mode" (owner, 2026-12-05, a6): a Studio Mode (stereo) sender is
+    /// heard as with Spatial Audio off and left off the stage; off: folded to mono, then placed. Default on.
+    #[serde(default = "default_true")]
+    pub spatial_ignore_studio_mode: bool,
     /// Software pre-DSP microphone gain (0.0..=2.0, default 1.0 = 100%).
     #[serde(default = "default_one")]
     pub input_volume: f64,
@@ -803,6 +807,7 @@ mod tests {
         assert!(!d.studio_mode);
         assert!(!d.spatial_audio_enabled);
         assert!(d.spatial_positions_by_uid.is_empty());
+        assert!(d.spatial_ignore_studio_mode);
         assert!(d.aec_enabled);
         assert_eq!(d.noise_suppression_level, 1);
         assert!(d.agc_enabled);
@@ -832,6 +837,16 @@ mod tests {
         assert!(s.aec_enabled);
         assert_eq!(s.noise_suppression_level, 1);
         assert!(s.agc_enabled);
+    }
+
+    /// A profile without `spatial_ignore_studio_mode` reads it as on (a6); an
+    /// explicit `false` is kept.
+    #[test]
+    fn spatial_ignore_studio_mode_defaults_on_and_respects_false() {
+        let missing: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(missing.spatial_ignore_studio_mode);
+        let explicit_off: AppSettings = serde_json::from_str(r#"{"spatial_ignore_studio_mode": false}"#).unwrap();
+        assert!(!explicit_off.spatial_ignore_studio_mode);
     }
 
     // ── Saved sign-in (review S10) ──────────────────────────────────

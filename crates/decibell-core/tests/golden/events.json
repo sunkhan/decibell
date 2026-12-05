@@ -1137,6 +1137,13 @@
     }
   },
   {
+    "name": "voice_user_studio_mode",
+    "payload": {
+      "active": true,
+      "uid": 1002
+    }
+  },
+  {
     "name": "voice_user_state_changed",
     "payload": {
       "isDeafened": true,

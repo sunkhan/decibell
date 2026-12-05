@@ -176,6 +176,7 @@ pub(crate) struct Listener {
     _event_rx: mpsc::Receiver<VoiceEvent>,
     pub user_volumes: HashMap<String, f32>,
     pub spatial: bool,
+    pub spatial_ignore_studio: bool,
     pub positions: HashMap<String, [f32; 2]>,
     t0: Instant,
     step: u32,
@@ -218,6 +219,7 @@ impl Listener {
             _event_rx: event_rx,
             user_volumes: HashMap::new(),
             spatial: false,
+            spatial_ignore_studio: false,
             positions: HashMap::new(),
             t0: Instant::now(),
             step: 0,
@@ -261,6 +263,7 @@ impl Listener {
                     output_volume: 1.0,
                     user_volumes: &self.user_volumes,
                     spatial_enabled: self.spatial,
+                    spatial_ignore_studio: self.spatial_ignore_studio,
                     spatial_positions: Some(&self.positions),
                     event_tx: &self.event_tx,
                     dump: None,
@@ -343,6 +346,23 @@ pub(crate) fn assert_frames_eq(what: &str, got: &[(i16, i16)], want: &[(i16, i16
         );
     }
     assert_eq!(got.len(), want.len(), "{what}: {} frames played, {} expected", got.len(), want.len());
+}
+
+/// What a peer's ring must play without spatialization, from libopus's decode
+/// of what it sent.
+pub(crate) fn ring_ref(sent: &[Sent], stereo: bool, user_gain: f32) -> Vec<(i16, i16)> {
+    let mut dec = if stereo { LibOpus::stereo() } else { LibOpus::mono() };
+    let ch = if stereo { 2 } else { 1 };
+    let mut out = Vec::new();
+    for (j, frame) in shaped_frames(sent, &mut dec).iter().enumerate() {
+        let f = gained(frame, user_gain, ch, j == 0);
+        for s in f.chunks_exact(ch) {
+            let l = ring_sample(s[0]);
+            let r = if stereo { ring_sample(s[1]) } else { l };
+            out.push((l, r));
+        }
+    }
+    out
 }
 
 // ── Senders ──────────────────────────────────────────────────────────────────

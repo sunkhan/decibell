@@ -6,7 +6,8 @@ use std::collections::{HashMap, HashSet};
 use decibell_core::events::{
     NativeStreamFailedPayload, StreamCodecChangedPayload, StreamGpuFallbackPayload, StreamPresenceUpdatedPayload,
     StreamThumbnail, VoiceConnectionStatsPayload, VoiceE2eeStatePayload, VoiceErrorPayload, VoiceForceNotifyPayload,
-    VoiceInputLevelPayload, VoiceMutedSpeakingPayload, VoiceStudioModePayload, VoicePingUpdatedPayload, VoicePresenceUpdatedPayload,
+    VoiceInputLevelPayload, VoiceMutedSpeakingPayload, VoiceStudioModePayload, VoiceUserStudioModePayload,
+    VoicePingUpdatedPayload, VoicePresenceUpdatedPayload,
     VoiceStateChangedPayload,
     VoiceUserSpeakingPayload, VoiceUserStateChangedPayload,
 };
@@ -88,6 +89,13 @@ pub fn voice_muted_speaking(model: &Model, p: &VoiceMutedSpeakingPayload, cx: &m
 /// `voice_studio_mode`: Music / Studio Mode as the engine runs it.
 pub fn voice_studio_mode(model: &Model, p: &VoiceStudioModePayload, cx: &mut App) {
     model.live.voice.session.update(cx, |s, cx| s.set_studio_active(p.active, cx));
+}
+
+/// `voice_user_studio_mode`: a remote peer started or stopped sending in Music / Studio Mode (a6).
+pub fn voice_user_studio_mode(model: &Model, p: &VoiceUserStudioModePayload, cx: &mut App) {
+    if p.uid > 0 {
+        model.live.voice.session.update(cx, |s, cx| s.set_studio_peer(p.uid, p.active, cx));
+    }
 }
 
 pub fn voice_input_level(model: &Model, p: &VoiceInputLevelPayload, cx: &mut App) {

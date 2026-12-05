@@ -99,6 +99,35 @@ struct PeerNode {
     has_saved: bool,
 }
 
+struct StagePeers {
+    /// Peers drawn on the stage (Studio Mode senders left out while `spatial_ignore_studio_mode` is on).
+    drawn: Vec<PeerNode>,
+    /// All remote peers in the session (including hidden ones), sorted.
+    all_uids: Vec<Uid>,
+}
+
+/// Peers drawn on the stage with their positions: the default arc stays computed over every remote
+/// peer in the session (`uids`, sorted) so nobody else moves when someone enters or leaves Studio
+/// Mode, then peers where `hide(uid)` is true are left off the stage (a6).
+fn placed_peers(
+    uids: &[Uid],
+    settings: &decibell_core::config::AppSettings,
+    dragged: Option<(Uid, [f32; 2])>,
+    hide: impl Fn(Uid) -> bool,
+) -> Vec<(Uid, [f32; 2])> {
+    uids.iter()
+        .copied()
+        .filter(|&uid| !hide(uid))
+        .map(|uid| {
+            let pos = match dragged {
+                Some((d, at)) if d == uid => at,
+                _ => actions::voice::spatial_position_of(settings, uid, uids),
+            };
+            (uid, pos)
+        })
+        .collect()
+}
+
 pub struct SpatialStage {
     bounds: Rc<Cell<Bounds<Pixels>>>,
     /// A press on a node, a drag once it moves.
@@ -208,13 +237,13 @@ impl SpatialStage {
             _ => return false,
         };
         let step = if m.shift { KEY_STEP_FINE } else { KEY_STEP };
-        let Some(peer) = self.connected_peers(cx).into_iter().find(|p| p.uid == uid) else { return false };
+        let Some(peer) = self.connected_peers(cx).drawn.into_iter().find(|p| p.uid == uid) else { return false };
         let [x, y] = clamp_position(peer.pos[0] + dx * step, peer.pos[1] + dy * step);
         actions::voice::set_user_spatial_position(uid, x, y, cx);
         true
     }
 
-    fn connected_peers(&self, cx: &Context<Self>) -> Vec<PeerNode> {
+    fn connected_peers(&self, cx: &Context<Self>) -> StagePeers {
         let model = Model::global(cx);
         let me = model.auth.read(cx).uid;
         let session = model.live.voice.session.read(cx);
@@ -245,18 +274,19 @@ impl SpatialStage {
         raw.sort_by_key(|(uid, _)| *uid);
         raw.dedup_by_key(|(uid, _)| *uid);
 
-        let uids: Vec<Uid> = raw.iter().map(|(uid, _)| *uid).collect();
+        let all_uids: Vec<Uid> = raw.iter().map(|(uid, _)| *uid).collect();
+        let names: HashMap<Uid, SharedString> = raw.into_iter().collect();
         let dragged = self.press.and_then(|p| Some((p.uid, p.pos?)));
-        raw.into_iter()
-            .map(|(uid, name)| {
-                let pos = match dragged {
-                    Some((d, at)) if d == uid => at,
-                    _ => actions::voice::spatial_position_of(settings, uid, &uids),
-                };
+        let ignore_studio = settings.spatial_ignore_studio_mode;
+        let drawn = placed_peers(&all_uids, settings, dragged, |uid| ignore_studio && session.is_studio_peer(uid))
+            .into_iter()
+            .map(|(uid, pos)| {
+                let name = names.get(&uid).cloned().unwrap_or_default();
                 let has_saved = settings.spatial_positions_by_uid.contains_key(&uid.to_string());
                 PeerNode { uid, name, pos, speaking: speaking.is_speaking(uid), has_saved }
             })
-            .collect()
+            .collect();
+        StagePeers { drawn, all_uids }
     }
 }
 
@@ -276,14 +306,21 @@ fn circle_points(cx: Pixels, cy: Pixels, radius: f32, steps: usize) -> Option<gp
 
 impl Render for SpatialStage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let peers = self.connected_peers(cx);
-        // A press or hover on a person who left the session goes with them (a drag unsaved: the
-        // engine gets their saved place back).
+        let StagePeers { drawn: peers, all_uids } = self.connected_peers(cx);
+        let any_hidden = all_uids.len() > peers.len();
+        // A press or hover on a person no longer drawn goes with them. If they are still in the
+        // session (hidden because they entered Studio Mode while the setting is on), end the drag
+        // as a release (save where it moved; a mere press saves nothing). If they left the
+        // session, cancel the drag so the engine gets the saved place back.
         if let Some(p) = self.press
             && !peers.iter().any(|peer| peer.uid == p.uid)
         {
             self.press = None;
-            if p.pos.is_some() {
+            if all_uids.contains(&p.uid) {
+                if let Some([x, y]) = p.release() {
+                    actions::voice::set_user_spatial_position(p.uid, x, y, cx);
+                }
+            } else if p.pos.is_some() {
                 actions::voice::cancel_spatial_drag(cx);
             }
         }
@@ -620,6 +657,8 @@ impl Render for SpatialStage {
             format!("{} · {}", p.name, describe_position(p.pos[0], p.pos[1])).into()
         } else if !enabled {
             "Turn on to hear positional audio — your layout is saved".into()
+        } else if peers.is_empty() && any_hidden {
+            "People in Studio Mode are heard as they send, not placed".into()
         } else if peers.is_empty() {
             "Others in this voice channel will appear here".into()
         } else {
@@ -768,5 +807,21 @@ mod tests {
         assert!(!drag.schedule(), "two hand-overs scheduled for one frame");
         drag.scheduled = false;
         assert!(drag.schedule());
+    }
+
+    /// Decision a6: hidden Studio Mode peers are left off the stage while everyone else keeps
+    /// their exact place on the full-session arc (nobody shifts when someone enters or leaves
+    /// Studio Mode).
+    #[test]
+    fn hidden_studio_peers_are_left_off_the_stage_without_moving_others() {
+        let mut settings = decibell_core::config::AppSettings::default();
+        settings.spatial_positions_by_uid.insert("8".into(), [0.4, -0.2]);
+        let uids = [2, 5, 8];
+        let all = placed_peers(&uids, &settings, None, |_| false);
+        assert_eq!(all.len(), 3);
+        let without_5 = placed_peers(&uids, &settings, None, |u| u == 5);
+        assert_eq!(without_5, vec![all[0], all[2]], "leaving 5 off the stage must not move 2 or 8");
+        let none = placed_peers(&uids, &settings, None, |_| true);
+        assert!(none.is_empty());
     }
 }

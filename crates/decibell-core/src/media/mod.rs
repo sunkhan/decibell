@@ -507,6 +507,11 @@ impl VoiceEngine {
                     VoiceEvent::StudioMode(active) => {
                         events::emit_voice_studio_mode(active);
                     }
+                    VoiceEvent::PeerStudioMode(key, active) => {
+                        if let Some(uid) = media_uid(&key) {
+                            events::emit_voice_user_studio_mode(uid, active);
+                        }
+                    }
                     VoiceEvent::Error(msg) => {
                         events::emit_voice_error(msg);
                     }
@@ -632,6 +637,10 @@ impl VoiceEngine {
 
     pub fn set_spatial_audio_enabled(&self, enabled: bool) {
         let _ = self.control_tx.send(ControlMessage::SetSpatialAudioEnabled(enabled));
+    }
+
+    pub fn set_spatial_ignore_studio_mode(&self, ignore: bool) {
+        let _ = self.control_tx.send(ControlMessage::SetSpatialIgnoreStudioMode(ignore));
     }
 
     pub fn set_user_spatial_position(&self, username: String, x: f32, y: f32) {

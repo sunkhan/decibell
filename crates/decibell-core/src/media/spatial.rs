@@ -179,10 +179,11 @@ impl PeerSpatializer {
         }
     }
 
-    /// Spatialize an interleaved stereo 48 kHz f32 frame in place.
-    pub fn process_stereo_in_place(&mut self, stereo: &mut [f32], target: [f32; 2]) {
+    /// A Studio Mode (stereo) frame folded to mono, then placed like a mono voice (a6).
+    pub fn process_stereo_folded_in_place(&mut self, stereo: &mut [f32], target: [f32; 2]) {
         for pair in stereo.chunks_exact_mut(2) {
-            let (l, r) = self.step_sample(pair[0], pair[1], target);
+            let m = (pair[0] + pair[1]) * 0.5;
+            let (l, r) = self.step_sample(m, m, target);
             pair[0] = l;
             pair[1] = r;
         }

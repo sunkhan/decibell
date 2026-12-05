@@ -621,6 +621,7 @@ fn emit_samples() {
     emit_voice_user_speaking(0, true);
     emit_voice_muted_speaking(true);
     emit_voice_studio_mode(true);
+    emit_voice_user_studio_mode(1002, true);
     emit_voice_user_state_changed(1002, false, true);
     emit_voice_input_level(-42.7, false);
     emit_system_idle_changed(true, 600);
@@ -909,6 +910,8 @@ const NOT_LISTENED: &[&str] = &[
     // Native client: a community's tile and central's banner say why a connect
     // the core made on its own failed (audit 2, A-13 / A-5).
     "connect_failed",
+    // Native client: who sends in Studio Mode, for the spatial stage (a6).
+    "voice_user_studio_mode",
 ];
 
 /// The renderer's listeners (the committed list) against the core's event

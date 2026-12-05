@@ -125,6 +125,7 @@ pub fn directory(model: &Model, event: &CoreEvent, cx: &mut App) {
         | E::VoiceUserSpeaking(_)
         | E::VoiceMutedSpeaking(_)
         | E::VoiceStudioMode(_)
+        | E::VoiceUserStudioMode(_)
         | E::VoiceUserStateChanged(_)
         | E::VoiceInputLevel(_)
         | E::AudioDevicesChanged

@@ -1024,9 +1024,10 @@ fn sign_in_page_states(cx: &mut TestAppContext) {
 fn every_event_name_is_routed(_cx: &mut TestAppContext) {
     // The router's match has no wildcard, so the compiler already holds it to the
     // enum; this pins the count the docs quote.
-    // 90: `voice_studio_mode` (audit 2, C-23: the STUDIO badge follows the engine) and
-    // `connect_failed` (audit 2, A-13 / A-5: why a connect the core made on its own failed).
-    assert_eq!(CoreEvent::NAMES.len(), 90);
+    // 91: `voice_studio_mode` (audit 2, C-23: the STUDIO badge follows the engine),
+    // `connect_failed` (audit 2, A-13 / A-5: why a connect the core made on its own failed),
+    // and `voice_user_studio_mode` (owner, 2026-12-05, a6: who sends in Studio Mode).
+    assert_eq!(CoreEvent::NAMES.len(), 91);
 }
 
 fn auth_refused_rejoin(server_id: &str) -> CoreEvent {

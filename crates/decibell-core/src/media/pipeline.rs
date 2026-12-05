@@ -64,6 +64,8 @@ pub enum ControlMessage {
     SetStudioMode(bool),
     /// Binaural 2D Spatial Audio toggle and per-peer 2D coordinates `(x, y)` in unit disc.
     SetSpatialAudioEnabled(bool),
+    /// "Ignore spatial position for Studio Mode" (a6): on = Studio senders play as sent.
+    SetSpatialIgnoreStudioMode(bool),
     SetUserSpatialPosition(String, f32, f32),
     SetInputVolume(f32),
     SetOutputVolume(f32),
@@ -95,6 +97,9 @@ pub enum VoiceEvent {
     /// Music / Studio Mode as the engine runs it (the setting asks; a stereo
     /// encoder that can't be made leaves it off: audit 2, C-23).
     StudioMode(bool),
+    /// A remote peer started or stopped sending in Music / Studio Mode (stereo),
+    /// reported on change and cleared if the peer is dropped as stale (a6).
+    PeerStudioMode(String, bool),
     Error(String),
 }
 
@@ -623,6 +628,7 @@ pub fn run_audio_pipeline(
     let mut voice_threshold_db: f32 = -50.0; // dB threshold; below this, send silence
     let mut auto_sensitivity = false;
     let mut spatial_audio_enabled = false;
+    let mut spatial_ignore_studio = true;
     let mut spatial_positions: HashMap<String, [f32; 2]> = HashMap::new();
     let mut output_volume: f32 = 1.0; // 0.0–2.0 master voice output volume
     let mut stream_volume: f32 = 1.0; // 0.0–1.0 viewer-side stream audio volume
@@ -1148,6 +1154,14 @@ pub fn run_audio_pipeline(
                         spatial_audio_enabled = enabled;
                     }
                 }
+                Ok(ControlMessage::SetSpatialIgnoreStudioMode(ignore)) => {
+                    if ignore != spatial_ignore_studio {
+                        log::info!("[pipeline] Spatial ignore Studio Mode={}", ignore);
+                        // Each Studio peer's ring changes layout in its next drain,
+                        // once what it holds has faded out (a6).
+                        spatial_ignore_studio = ignore;
+                    }
+                }
                 Ok(ControlMessage::SetUserSpatialPosition(username, x, y)) => {
                     let pos = super::spatial::clamp_position(x, y);
                     spatial_positions.insert(username, pos);
@@ -1612,6 +1626,7 @@ pub fn run_audio_pipeline(
                 output_volume,
                 user_volumes: &user_volumes,
                 spatial_enabled: spatial_audio_enabled,
+                spatial_ignore_studio,
                 spatial_positions: Some(&spatial_positions),
                 event_tx: &event_tx,
                 dump: audio_dump.as_mut(),
@@ -1656,25 +1671,7 @@ pub fn run_audio_pipeline(
         }
 
         // 5. Clean up stale remote peers (no packet for > 5s) ─────────────────
-        let stale_timeout = Duration::from_secs(5);
-        let mut to_remove: Vec<PeerKey> = Vec::new();
-        for (key, peer) in &remote_peers {
-            if peer.last_packet_time.elapsed() > stale_timeout {
-                to_remove.push(*key);
-            }
-        }
-        let had_removals = !to_remove.is_empty();
-        for key in to_remove {
-            if let Some(mut peer) = remote_peers.remove(&key) {
-                // Emit speaking-stopped if they were still marked speaking
-                if peer.speaking.is_speaking() {
-                    peer.speaking.reset();
-                    let _ =
-                        event_tx.send(VoiceEvent::SpeakingChanged(peer.name, false));
-                }
-            }
-        }
-        if had_removals {
+        if remove_stale_peers(&mut remote_peers, Instant::now(), &event_tx) {
             refresh_peer_list(&peers, &remote_peers);
         }
 
@@ -1979,7 +1976,9 @@ pub(crate) fn on_voice_datagram(
         }
         let is_silence = flags & FLAG_SILENCE != 0;
         let peer_stereo = flags & FLAG_STEREO != 0;
-        peer.set_wire_stereo(peer_stereo);
+        if peer.set_wire_stereo(peer_stereo) {
+            let _ = rx.event_tx.send(VoiceEvent::PeerStudioMode(peer.name.clone(), peer_stereo));
+        }
         // The flags byte stays with the Opus payload in the jitter buffer: the
         // drain decodes each packet with the decoder of its own format, in play
         // order (Studio Mode switched mid-stream: audit 2, C-21).
@@ -2011,6 +2010,37 @@ pub(crate) fn on_voice_datagram(
     if inserted { Datagram::NewPeer } else { Datagram::Other }
 }
 
+const STALE_PEER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Drop remote peers with no packet for more than 5 s, clearing any speaking
+/// or Studio Mode state they left reported.
+pub(crate) fn remove_stale_peers(
+    peers: &mut HashMap<PeerKey, PeerAudio>,
+    now: Instant,
+    event_tx: &std::sync::mpsc::Sender<VoiceEvent>,
+) -> bool {
+    let mut to_remove: Vec<PeerKey> = Vec::new();
+    for (key, peer) in peers.iter() {
+        if now.saturating_duration_since(peer.last_packet_time) > STALE_PEER_TIMEOUT {
+            to_remove.push(*key);
+        }
+    }
+    let had_removals = !to_remove.is_empty();
+    for key in to_remove {
+        if let Some(mut peer) = peers.remove(&key) {
+            // Emit speaking-stopped if they were still marked speaking
+            if peer.speaking.is_speaking() {
+                peer.speaking.reset();
+                let _ = event_tx.send(VoiceEvent::SpeakingChanged(peer.name.clone(), false));
+            }
+            if peer.is_wire_stereo() {
+                let _ = event_tx.send(VoiceEvent::PeerStudioMode(peer.name, false));
+            }
+        }
+    }
+    had_removals
+}
+
 /// What `drain_peer_voice` needs from the pipeline (section 4b).
 pub(crate) struct VoiceDrain<'a> {
     pub now: Instant,
@@ -2025,6 +2055,8 @@ pub(crate) struct VoiceDrain<'a> {
     pub user_volumes: &'a HashMap<String, f32>,
     /// Binaural 2D spatial audio enabled on the listener side.
     pub spatial_enabled: bool,
+    /// Ignore spatial position for Studio Mode (stereo) senders (a6).
+    pub spatial_ignore_studio: bool,
     /// Per-peer 2D coordinates `[x, y]` in unit disc (keyed by peer uid string).
     pub spatial_positions: Option<&'a HashMap<String, [f32; 2]>>,
     pub event_tx: &'a std::sync::mpsc::Sender<VoiceEvent>,
@@ -2039,7 +2071,9 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
     // ring has played it, and the frame after it fades in (peer.rs
     // `layout_step`; audit 2, C-21, C-28).
     let next_stereo = peer.voice_jitter.peek_next().map(|d| packet_stereo(d));
-    let layout = peer.layout_step(next_stereo, cx.spatial_enabled, cx.ring_paced, cx.now);
+    let next_format_stereo = next_stereo.unwrap_or(peer.decoder_stereo());
+    let spatial_wanted = cx.spatial_enabled && !(cx.spatial_ignore_studio && next_format_stereo);
+    let layout = peer.layout_step(next_stereo, spatial_wanted, cx.ring_paced, cx.now);
     if layout == LayoutStep::Wait {
         return;
     }
@@ -2230,7 +2264,7 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
                     fade_out_frame(&mut f32_frame, 2);
                 }
                 if spatial {
-                    peer.spatial.process_stereo_in_place(&mut f32_frame, spatial_target);
+                    peer.spatial.process_stereo_folded_in_place(&mut f32_frame, spatial_target);
                 }
                 peer.push_stereo_voice_frame(&f32_frame);
                 if fade_this {
@@ -3657,6 +3691,7 @@ mod rx_tests {
                     output_volume: 1.0,
                     user_volumes: &user_volumes,
                     spatial_enabled: false,
+                    spatial_ignore_studio: false,
                     spatial_positions: None,
                     event_tx: &event_tx,
                     dump: None,
@@ -3762,6 +3797,73 @@ mod rx_tests {
 
     fn on_voice_datagram_at(d: &mut [u8], rx: &VoiceRx<'_>, peers: &mut HashMap<PeerKey, PeerAudio>, now: Instant) -> Datagram {
         on_voice_datagram(d, rx, peers, &move || now)
+    }
+
+    /// A peer's Studio Mode (FLAG_STEREO) is reported only when it changes,
+    /// never per packet, and cleared when the peer is dropped as stale (a6).
+    #[test]
+    fn a_peers_studio_mode_is_reported_once_per_change() {
+        let (event_tx, event_rx) = std::sync::mpsc::channel();
+        let self_key = peer_key(ME);
+        let now = Instant::now();
+        let rx = VoiceRx { ring: None, self_key: &self_key, output_rate: 48_000, event_tx: &event_tx };
+        let mut peers = HashMap::new();
+        let drain_studio = |rx: &std::sync::mpsc::Receiver<VoiceEvent>| -> Vec<(String, bool)> {
+            let mut out = Vec::new();
+            while let Ok(ev) = rx.try_recv() {
+                if let VoiceEvent::PeerStudioMode(name, active) = ev {
+                    out.push((name, active));
+                }
+            }
+            out
+        };
+
+        let mut seq: u16 = 0;
+        let send = |flags: u8, seq: &mut u16, peers: &mut HashMap<PeerKey, PeerAudio>, at: Instant| {
+            let payload = [flags, 0x01, 0x02, 0x03];
+            let mut pkt = UdpAudioPacket::new_audio("101", *seq, &payload).unwrap().to_bytes();
+            *seq = seq.wrapping_add(1);
+            on_voice_datagram_at(&mut pkt, &rx, peers, at);
+        };
+
+        for _ in 0..10 {
+            send(0, &mut seq, &mut peers, now);
+        }
+        for _ in 0..10 {
+            send(FLAG_STEREO, &mut seq, &mut peers, now);
+        }
+        for _ in 0..10 {
+            send(0, &mut seq, &mut peers, now);
+        }
+        assert_eq!(
+            drain_studio(&event_rx),
+            vec![("101".to_string(), true), ("101".to_string(), false)],
+            "ten mono, ten stereo, ten mono must emit exactly true then false"
+        );
+
+        // `set_wire_stereo` tracks the newest arrival: a single reordered mono
+        // packet arriving between stereo packets flips it and the next stereo
+        // packet flips it back (each only on change).
+        send(FLAG_STEREO, &mut seq, &mut peers, now);
+        send(0, &mut seq, &mut peers, now);
+        send(FLAG_STEREO, &mut seq, &mut peers, now);
+        send(FLAG_STEREO, &mut seq, &mut peers, now);
+        assert_eq!(
+            drain_studio(&event_rx),
+            vec![("101".to_string(), true), ("101".to_string(), false), ("101".to_string(), true)],
+        );
+
+        // Dropping a stale Studio peer clears its Studio Mode before removal.
+        assert!(!remove_stale_peers(&mut peers, now + Duration::from_secs(4), &event_tx));
+        assert!(drain_studio(&event_rx).is_empty());
+        assert!(remove_stale_peers(&mut peers, now + Duration::from_secs(6), &event_tx));
+        assert!(peers.is_empty());
+        assert_eq!(drain_studio(&event_rx), vec![("101".to_string(), false)]);
+
+        // Dropping a stale mono peer emits no PeerStudioMode event.
+        send(0, &mut seq, &mut peers, now);
+        assert!(remove_stale_peers(&mut peers, now + Duration::from_secs(6), &event_tx));
+        assert!(drain_studio(&event_rx).is_empty());
     }
 
     #[test]
