@@ -64,7 +64,7 @@ pub(super) async fn session_on_mic(cx: &TestCx, what: &str, mic: &str) -> Result
 /// [`join`] with the microphone: the sidebar's channel clicked, in it with MLS ready, the session's
 /// streams on the parent's sink and the microphone's monitor.
 pub(super) async fn join_with_mic(cx: &TestCx, channel: &str, mic: &str) -> Result<()> {
-    click_probe(cx, &format!("voice:{channel}")).await?;
+    click_sidebar_row(cx, &format!("voice:{channel}")).await?;
     let ch = channel.to_string();
     let t = wait_for(cx, Duration::from_secs(20), "the voice session with MLS ready", move |cx| {
         let s = model(cx).live.voice.session.read(cx);

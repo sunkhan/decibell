@@ -57,7 +57,7 @@ pub(super) async fn listen(cx: &TestCx, sink: &str, seconds: f32) -> Result<Reco
 /// Join `channel` from the sidebar with MLS ready, our microphone on a sink of the test's own (not
 /// the test sink: [`join`] checks that one; the parent's guard checks every stream).
 pub(super) async fn join_on_own_mic(cx: &TestCx, channel: &str) -> Result<()> {
-    click_probe(cx, &format!("voice:{channel}")).await?;
+    click_sidebar_row(cx, &format!("voice:{channel}")).await?;
     let ch = channel.to_string();
     let t = wait_for(cx, Duration::from_secs(20), "the voice session with MLS ready", move |cx| {
         let s = model(cx).live.voice.session.read(cx);

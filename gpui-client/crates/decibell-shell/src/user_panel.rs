@@ -755,6 +755,8 @@ impl Render for UserPanel {
             .px_3()
             .py_2p5()
             .shadow(cx.theme().shadow_float.clone())
+            // Where the self-tests read the panel's top: the sidebars' lists end 8 px above it.
+            .children(crate::probes::probe("user-panel"))
             // Publish the panel's height for the lists above it (one extra frame when it changes).
             .child(
                 canvas(

@@ -668,6 +668,23 @@ async fn click_probe(cx: &TestCx, key: &str) -> Result<()> {
     park_pointer(cx)
 }
 
+/// A wheel step of `dy` pixels (a touchpad's: the area moves by exactly that, no animation) at
+/// `at`, over whatever scrolls there.
+fn wheel(cx: &TestCx, at: gpui::Point<Pixels>, dy: Pixels) -> Result<()> {
+    cx.update(move |window, cx| {
+        window.dispatch_event(
+            gpui::PlatformInput::Scroll(gpui::ScrollEvent {
+                position: at,
+                delta: gpui::ScrollDelta::Pixels(point(gpui::px(0.), dy)),
+                modifiers: gpui::Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: Default::default(),
+            }),
+            cx,
+        );
+    })
+}
+
 /// Wheels the pane under the window's middle until `key`'s element is in view, clear of the
 /// window's top 120 px and bottom 80 px (a probe records where its element is laid out, scrolled
 /// out of view or not), and returns where it is then.
@@ -680,19 +697,7 @@ async fn scroll_into_view(cx: &TestCx, key: &str) -> Result<Bounds<Pixels>> {
     while bounds.top() < top || bounds.bottom() > bottom {
         ensure!(notches < 40, "{key} at {bounds:?} never scrolled into view ({v:?})");
         let dy = if bounds.bottom() > bottom { gpui::px(-160.) } else { gpui::px(160.) };
-        let at = v.center();
-        cx.update(move |window, cx| {
-            window.dispatch_event(
-                gpui::PlatformInput::Scroll(gpui::ScrollEvent {
-                    position: at,
-                    delta: gpui::ScrollDelta::Pixels(point(gpui::px(0.), dy)),
-                    modifiers: gpui::Modifiers::default(),
-                    touch_phase: gpui::TouchPhase::Moved,
-                    source: Default::default(),
-                }),
-                cx,
-            )
-        })?;
+        wheel(cx, v.center(), dy)?;
         settle_drawn(cx).await?;
         bounds = probes::bounds(key).context("the probe vanished")?;
         notches += 1;
@@ -701,6 +706,55 @@ async fn scroll_into_view(cx: &TestCx, key: &str) -> Result<Bounds<Pixels>> {
         cx.log(format_args!("{key}: laid out at {first:?}, outside {v:?}; in view after {notches} wheel step(s), at {bounds:?}"));
     }
     Ok(bounds)
+}
+
+/// [`scroll_into_view`] for a row of the server sidebar's channel list (`voice:…`, `channel:…`,
+/// `category:…`): the list shows rows between the sidebar's 48 px header and 8 px above the
+/// floating user panel (its bottom padding is the panel's height plus 16 px, the panel sits 8 px
+/// above the sidebar's bottom). In a voice session or a call the panel is taller (the name on a row
+/// of its own, T-9), and at 1300 × 820 a lower row such as Squad is laid out under the list's
+/// visible end: a click at its probe lands below the list and does nothing. Wheels the list (at
+/// the row's x, the list's middle) until the row lies wholly inside what it shows; where it is then.
+async fn reveal_sidebar_row(cx: &TestCx, key: &str) -> Result<Bounds<Pixels>> {
+    let mut bounds = wait_probe(cx, key).await?;
+    let first = bounds;
+    let mut steps = 0;
+    loop {
+        let header = probes::bounds("server-menu-button").context("the sidebar's header isn't drawn")?;
+        let panel = probes::bounds("user-panel").context("the user panel isn't drawn")?;
+        // The header is 48 px tall and centres its button; the list ends 8 px above the panel.
+        let (top, bottom) = (header.center().y + gpui::px(24.), panel.top() - gpui::px(8.));
+        if bounds.top() >= top && bounds.bottom() <= bottom {
+            if steps > 0 {
+                cx.log(format_args!(
+                    "{key}: laid out at {first:?}, outside the list's {:.0}..{:.0}; in view after {steps} wheel step(s), at {bounds:?}",
+                    f32::from(top),
+                    f32::from(bottom)
+                ));
+            }
+            return Ok(bounds);
+        }
+        ensure!(steps < 20, "{key} at {bounds:?} never came into the sidebar list's view ({:.0}..{:.0})", f32::from(top), f32::from(bottom));
+        // Content moves up (a negative delta) to bring a row from below; a 12 px margin.
+        let dy = if bounds.bottom() > bottom { bottom - bounds.bottom() - gpui::px(12.) } else { top - bounds.top() + gpui::px(12.) };
+        wheel(cx, point(bounds.center().x, top + (bottom - top) / 2.), dy)?;
+        // Draw the moved list now, cached views too (the sidebar is one: its probes record only
+        // when it draws).
+        cx.update(|window, _| window.refresh())?;
+        draw_pending(cx)?;
+        cx.sleep(Duration::from_millis(50)).await;
+        draw_pending(cx)?;
+        bounds = probes::bounds(key).context("the probe vanished")?;
+        steps += 1;
+    }
+}
+
+/// Click a row of the server sidebar's channel list once it is in the list's view
+/// ([`reveal_sidebar_row`]).
+async fn click_sidebar_row(cx: &TestCx, key: &str) -> Result<()> {
+    let bounds = reveal_sidebar_row(cx, key).await?;
+    cx.click(bounds.center())?;
+    park_pointer(cx)
 }
 
 /// Draws what is pending now (a key event draws a pending frame before it is dispatched, and a
@@ -887,7 +941,7 @@ fn in_channel(cx: &mut App, channel: &str, uid: Uid) -> bool {
 
 /// Click the voice channel in the sidebar and wait until we're connected with MLS ready.
 async fn join(cx: &TestCx, channel: &str) -> Result<()> {
-    click_probe(cx, &format!("voice:{channel}")).await?;
+    click_sidebar_row(cx, &format!("voice:{channel}")).await?;
     let ch = channel.to_string();
     let t = wait_for(cx, Duration::from_secs(20), "the voice session with MLS ready", move |cx| {
         let s = model(cx).live.voice.session.read(cx);
@@ -1515,7 +1569,7 @@ async fn check_watch(cx: TestCx) -> Result<()> {
     click_probe(&cx, &format!("stream-tile:{peer_uid}")).await?;
     wait_for(&cx, Duration::from_secs(5), "the stream focused again", move |cx| focused(cx) == Some(peer_uid)).await?;
     // Leave the voice view: the mini-player keeps the same pictures coming.
-    click_probe(&cx, "channel:general").await?;
+    click_sidebar_row(&cx, "channel:general").await?;
     wait_for(&cx, Duration::from_secs(5), "the mini-player", |_| probes::flag_set("mini-player")).await?;
     let a = stream.stats();
     cx.sleep(Duration::from_secs(3)).await;
@@ -3794,7 +3848,7 @@ async fn check_switch(cx: TestCx) -> Result<()> {
     join(&cx, LOUNGE).await?;
     // The click shows us in Squad and out of Lounge at once (the optimistic switch, the next turn
     // of the event loop), before the server confirms it.
-    let bounds = wait_probe(&cx, &format!("voice:{SQUAD}")).await?;
+    let bounds = reveal_sidebar_row(&cx, &format!("voice:{SQUAD}")).await?;
     let frames_before = cx.frames()?;
     let clicked = Instant::now();
     cx.click(bounds.center())?;

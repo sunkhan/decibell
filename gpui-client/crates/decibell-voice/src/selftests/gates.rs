@@ -387,7 +387,7 @@ async fn ready_without_keys(cx: &TestCx, want: E2eeStatus) -> Result<()> {
 async fn refused_join(cx: &TestCx, mode: PassphraseMode, toast: &'static str) -> Result<()> {
     let me = me(cx)?;
     close_toasts(cx)?;
-    click_probe(cx, &format!("voice:{LOUNGE}")).await?;
+    click_sidebar_row(cx, &format!("voice:{LOUNGE}")).await?;
     wait_for(cx, Duration::from_secs(3), &format!("the toast {toast:?}"), move |cx| {
         model(cx).toasts.read(cx).toasts().iter().any(|t| t.title.as_ref() == toast)
     })
