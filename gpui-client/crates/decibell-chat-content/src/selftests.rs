@@ -42,7 +42,7 @@ pub fn selftests() -> Vec<SelfTest> {
         },
         SelfTest {
             name: "content-gif",
-            about: "an uploaded GIF animates only while visible and the window shows it (then deleted)",
+            about: "an uploaded GIF animates only while visible and the window shows it, and a > 4 MiB GIF scrolled away and back replays without refetching (then deleted)",
             run: |cx| Box::pin(parent(cx, "content-gif")),
         },
         SelfTest {
@@ -974,28 +974,31 @@ async fn check_cache_bound(cx: TestCx) -> Result<()> {
     ensure!(cx.update(|_, _| gone.upgrade().is_none())?, "the list is still alive after Home");
     let budget = cx.update(|_, cx| Pictures::global(cx).map(|p| p.read(cx).decoded_budget()))?.unwrap_or_default();
     ensure!(budget == crate::pictures::DECODED_BUDGET_IDLE, "some view still wants pictures after Home (budget {} KB)", budget / 1024);
-    let (decoded, encoded, unpinned, (ready, count)) = cx.update(|_, cx| {
-        Pictures::global(cx).map_or((0, 0, 0, (0, 0)), |p| {
+    let (decoded, encoded, large_anims, unpinned, (ready, count)) = cx.update(|_, cx| {
+        Pictures::global(cx).map_or((0, 0, 0, 0, (0, 0)), |p| {
             let p = p.read(cx);
-            (p.bytes().0, p.bytes().1, p.unpinned_bytes(), p.ready_bytes())
+            (p.bytes().0, p.bytes().1, p.large_anim_bytes(), p.unpinned_bytes(), p.ready_bytes())
         })
     })?;
     let left = private_mb();
     cx.log(format_args!(
-        "private memory: {baseline:.1} MB before, {scrolled:.1} MB scrolled, {left:.1} MB after leaving; caches after leaving: {count} pictures decoded, {} KB ({} KB no list wants, idle budget {} KB; running total {} KB), encoded {} KB (budget {} KB)",
+        "private memory: {baseline:.1} MB before, {scrolled:.1} MB scrolled, {left:.1} MB after leaving; caches after leaving: {count} pictures decoded, {} KB ({} KB no list wants, idle budget {} KB; running total {} KB), encoded {} KB (budget {} KB), large animations {} KB (budget {} KB)",
         ready / 1024,
         unpinned / 1024,
         crate::pictures::DECODED_BUDGET_IDLE / 1024,
         decoded / 1024,
         encoded / 1024,
-        crate::pictures::ENCODED_BUDGET / 1024
+        crate::pictures::ENCODED_BUDGET / 1024,
+        large_anims / 1024,
+        crate::pictures::LARGE_ANIM_BUDGET / 1024
     ));
     // The budgets the code declares: 4 MiB of decoded pictures once no list wants any, the
-    // encoded cache's 8 MiB.
+    // encoded cache's 8 MiB, and 32 MiB for large animations.
     ensure!(unpinned <= crate::pictures::DECODED_BUDGET_IDLE, "decoded pictures no list wants after leaving: {} KB, over the idle budget", unpinned / 1024);
     ensure!(decoded <= crate::pictures::DECODED_BUDGET_IDLE, "decoded pictures after leaving: {} KB in all, over the idle budget (some still wanted)", decoded / 1024);
     ensure!(decoded.abs_diff(ready) < 4096, "the running total of decoded bytes drifted from the entries");
     ensure!(encoded <= crate::pictures::ENCODED_BUDGET, "the encoded cache kept {} KB, over its budget", encoded / 1024);
+    ensure!(large_anims <= crate::pictures::LARGE_ANIM_BUDGET, "the large-animations cache kept {} KB, over its budget", large_anims / 1024);
     Ok(())
 }
 
@@ -1017,6 +1020,8 @@ fn gif_bytes() -> Vec<u8> {
 
 async fn check_gif(cx: TestCx) -> Result<()> {
     let (channel, list) = open_channel(&cx, "off-topic").await?;
+    // First check a large (> 4 MiB) GIF before the window minimize test (owner decision a15).
+    check_large_gif(&cx, &channel, &list).await?;
     // Upload a GIF and send it (deleted again at the end).
     let nonce_before = cx.update(|_, cx| list.read(cx).visible_ids().last().copied().unwrap_or(0))?;
     cx.update(|_, cx| {
@@ -1043,6 +1048,94 @@ async fn check_gif(cx: TestCx) -> Result<()> {
     let l = list.clone();
     wait_for(&cx, Duration::from_secs(15), "the GIF's message to go", move |cx| l.read(cx).row(id).is_none()).await?;
     cx.log(format_args!("deleted message {id}"));
+    result
+}
+
+/// Owner decision a15: a > 4 MiB GIF stays in the large-animation store, so scrolling it away
+/// and back replays without refetching and advances its frames.
+async fn check_large_gif(cx: &TestCx, channel: &ChannelId, list: &Entity<decibell_chat::MessageList>) -> Result<()> {
+    use crate::pictures::{FetchLog, MAX_ENCODED_ITEM_BYTES, Source};
+    let mut large = gif_bytes();
+    let target_len = MAX_ENCODED_ITEM_BYTES + 64 * 1024;
+    if large.len() < target_len {
+        large.resize(target_len, 0);
+    }
+    let large_len = large.len();
+    let nonce_before = cx.update(|_, cx| list.read(cx).visible_ids().last().copied().unwrap_or(0))?;
+    cx.update(|_, cx| {
+        cx.set_global(FetchLog::default());
+        let source = decibell_attachments::upload::UploadSource::Memory {
+            name: "selftest-large.gif".into(),
+            mime: "image/gif".into(),
+            data: bytes::Bytes::from(large),
+        };
+        actions::chat::attach_file(daily_gaming(), channel.clone(), source, cx);
+    })?;
+    let ch = channel.clone();
+    wait_for(cx, Duration::from_secs(15), "the large GIF to be probed", move |cx| {
+        model(cx).chat.composer.read(cx).for_channel(daily_gaming(), &ch).count() > 0
+    })
+    .await?;
+    cx.update(|_, cx| actions::chat::send_message(daily_gaming(), channel.clone(), "", 0, cx))?;
+    let l = list.clone();
+    let posted = wait_for(cx, Duration::from_secs(30), "the large GIF's echo", move |cx| {
+        let l = l.read(cx);
+        l.visible_ids().into_iter().any(|id| id > nonce_before && l.row(id).is_some_and(|(m, _)| m.attachments.iter().any(|a| &*a.filename == "selftest-large.gif")))
+    })
+    .await?;
+    let (msg_id, att_id) = cx
+        .update(|_, cx| {
+            let l = list.read(cx);
+            l.visible_ids().into_iter().find_map(|id| {
+                let (m, _) = l.row(id)?;
+                let a = m.attachments.iter().find(|a| &*a.filename == "selftest-large.gif")?;
+                Some((id, a.id))
+            })
+        })?
+        .context("the large GIF's message")?;
+    cx.log(format_args!("posted large GIF message {msg_id} (attachment {att_id}, {} KB) after {} ms", large_len / 1024, posted.as_millis()));
+    let result = async {
+        wait_for(cx, Duration::from_secs(20), "the large GIF to play", |cx| Pictures::global(cx).is_some_and(|p| p.read(cx).playing() == 1)).await?;
+        let kept = cx.update(|_, cx| Pictures::global(cx).map_or(0, |p| p.read(cx).large_anim_bytes()))?;
+        ensure!(kept >= large_len, "the large GIF was not kept in large_anims ({kept} bytes, file {large_len})");
+        // Scroll away: it stops, keeping its encoded bytes in `large_anims`.
+        cx.update(|_, cx| scroll_by(list, -4000., cx))?;
+        rest(cx, list).await?;
+        let playing = cx.update(|_, cx| Pictures::global(cx).map_or(0, |p| p.read(cx).playing()))?;
+        ensure!(playing == 0, "the large GIF kept playing off screen ({playing})");
+        // Clear the fetch log and jump back: must reopen from `large_anims` with 0 fetches and advance.
+        cx.update(|_, cx| {
+            if let Some(log) = cx.try_global::<FetchLog>() {
+                log.sources.borrow_mut().clear();
+            }
+        })?;
+        let frames_before = cx.update(|_, cx| Pictures::global(cx).map_or(0, |p| p.read(cx).stats.frames))?;
+        cx.update(|_, cx| list.update(cx, |l, cx| l.jump_to_present(cx)))?;
+        wait_for(cx, Duration::from_secs(10), "the large GIF to play again", |cx| Pictures::global(cx).is_some_and(|p| p.read(cx).playing() == 1)).await?;
+        wait_for(cx, Duration::from_secs(5), "the large GIF to advance", move |cx| {
+            Pictures::global(cx).is_some_and(|p| p.read(cx).stats.frames > frames_before + 3)
+        })
+        .await?;
+        let refetches = cx.update(|_, cx| {
+            cx.try_global::<FetchLog>()
+                .map_or(0, |log| log.sources.borrow().iter().filter(|s| matches!(s, Source::Attachment { id, .. } if *id == att_id)).count())
+        })?;
+        let frames_after = cx.update(|_, cx| Pictures::global(cx).map_or(0, |p| p.read(cx).stats.frames))?;
+        cx.log(format_args!(
+            "large GIF ({} KB) scrolled away and back: {refetches} fetches, {} frames advanced, large_anims {} KB",
+            large_len / 1024,
+            frames_after - frames_before,
+            kept / 1024
+        ));
+        ensure!(refetches == 0, "scrolling back to the large GIF fetched it {refetches} times");
+        anyhow::Ok(())
+    }
+    .await;
+    cx.update(|_, cx| actions::chat::delete_message(daily_gaming(), channel.clone(), msg_id, cx))?;
+    let l = list.clone();
+    wait_for(cx, Duration::from_secs(15), "the large GIF's message to go", move |cx| l.read(cx).row(msg_id).is_none()).await?;
+    rest(cx, list).await?;
+    cx.log(format_args!("deleted large GIF message {msg_id}"));
     result
 }
 

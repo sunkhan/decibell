@@ -1812,7 +1812,9 @@ that changes what is heard needs its sample-exact test and his listening test be
   `image-viewer-too-large`, `image-viewer-too-large-bare`.
 - **a15. The last few large animations stay encoded** (B-18; 6.6): GIFs and WebPs over 4 MiB that were just shown
   are kept within a fixed budget (he was shown "for example 32 MiB in total, oldest dropped first"), so a scroll
-  back plays at once.
+  back plays at once. **Built** (2026-12-05): 32 MiB `large_anims` LRU in `Pictures` sharing `Bytes` with
+  `FrameSource` (with `shrink_to_fit` in `fetch_all`), `Pictures::clear` wired on sign-out in
+  `decibell-chat-content::install`, five unit tests, and extended `content-cache-bound` and `content-gif`.
 - **a19. A `MEMBERSHIP_REMOVED` push from central** (4.8). The twin of `MEMBERSHIP_ADDED`, to the account's other
   devices. **The rule "no wire or server changes" is lifted for this change only** (asked twice, his answer:
   "Yes, for this change only"): `proto/messages.proto`, central, the core, the client, with central's e2e suite

@@ -554,26 +554,251 @@ fn off_screen_gif_releases_source_and_kept_frames_and_restarts(cx: &mut TestAppC
     };
     assert_ne!(resumed_id, frame0_id, "restarted animation advances past frame 0");
 
-    // Oversized GIF (> MAX_ENCODED_ITEM_BYTES): not retained in `encoded`, still restarts cleanly via refetch.
+    // Large GIF (> MAX_ENCODED_ITEM_BYTES, <= LARGE_ANIM_BUDGET): not retained in `encoded`,
+    // kept in `large_anims`, and restarts on scroll-back without refetching (owner decision a15).
     let big_source = Source::Attachment { server: "1".into(), id: 202, thumb: 0 };
-    fake.files.borrow_mut().insert(big_source.clone(), padded_bytes(gif(3), MAX_ENCODED_ITEM_BYTES + 1024));
+    let big_len = MAX_ENCODED_ITEM_BYTES + 1024;
+    fake.files.borrow_mut().insert(big_source.clone(), padded_bytes(gif(3), big_len));
     let big_k = PicKey::new(big_source, Spec { width: 80., height: 40., scale: 1., fit: Fit::Contain, upscale: true });
     pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: big_k.clone(), visible: true }], cx));
     cx.run_until_parked();
-    assert!(!pictures.read_with(cx, |p, _| p.encoded.map.contains_key(&big_k.source)));
+    pictures.read_with(cx, |p, _| {
+        assert!(!p.encoded.map.contains_key(&big_k.source));
+        assert_eq!(p.large_anim_bytes(), big_len);
+    });
     pictures.update(cx, |p, cx| p.set_wants(list, Vec::new(), cx));
     pictures.read_with(cx, |p, _| {
         let anim = p.anims.get(&big_k).expect("anim");
         assert!(anim.source.is_none());
         assert!(anim.kept.is_empty());
+        assert_eq!(p.large_anim_bytes(), big_len);
     });
+    let big_frame0 = match pictures.read_with(cx, |p, _| p.look(&big_k)) {
+        Look::Ready(pic) => pic.image.id,
+        _ => panic!("expected ready"),
+    };
     let asks_before = fake.asked.borrow().len();
     pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: big_k.clone(), visible: true }], cx));
     // Frame 0 remains visible while reopening.
     assert!(matches!(pictures.read_with(cx, |p, _| p.look(&big_k)), Look::Ready(_)));
     cx.run_until_parked();
-    assert_eq!(fake.asked.borrow().len(), asks_before + 1, "refetched evicted oversized GIF");
+    assert_eq!(fake.asked.borrow().len(), asks_before, "reopened from the large animations without refetch");
     assert_eq!(pictures.read_with(cx, |p, _| p.playing()), 1);
+    cx.executor().advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+    let big_resumed = match pictures.read_with(cx, |p, _| p.look(&big_k)) {
+        Look::Ready(pic) => pic.image.id,
+        _ => panic!("expected ready"),
+    };
+    assert_ne!(big_resumed, big_frame0, "large animation advances after reopening from cache");
+}
+
+#[gpui::test]
+fn large_animations_are_kept_within_their_budget_oldest_first(cx: &mut TestAppContext) {
+    let (fake, pictures) = setup(cx);
+    let list = owner(cx);
+    let size = 5 << 20;
+    let sample = padded_bytes(gif(3), size);
+    let src = |id: i64| Source::Attachment { server: "1".into(), id, thumb: 0 };
+    let anim_key = |id: i64| PicKey::new(src(id), Spec { width: 80., height: 40., scale: 1., fit: Fit::Contain, upscale: true });
+
+    // Eight 5 MiB GIFs shown and scrolled away in turn: at most 6 × 5 = 30 MiB <= 32 MiB kept.
+    for id in 1..=8 {
+        fake.files.borrow_mut().insert(src(id), sample.clone());
+        let k = anim_key(id);
+        pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: k, visible: true }], cx));
+        cx.run_until_parked();
+        pictures.update(cx, |p, cx| p.set_wants(list, Vec::new(), cx));
+        assert!(pictures.read_with(cx, |p, _| p.large_anim_bytes()) <= LARGE_ANIM_BUDGET);
+    }
+    pictures.read_with(cx, |p, _| {
+        assert_eq!(p.large_anim_bytes(), 6 * size);
+        assert_eq!(p.bytes().1, 0, "large animations do not enter the regular encoded cache");
+        for id in 1..=2 {
+            assert!(!p.large_anims.map.contains_key(&src(id)), "oldest id {id} evicted");
+        }
+        for id in 3..=8 {
+            assert!(p.large_anims.map.contains_key(&src(id)), "recent id {id} kept");
+        }
+    });
+    assert_eq!(fake.asked.borrow().len(), 8);
+
+    // Showing the last one again does not refetch.
+    let k8 = anim_key(8);
+    pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: k8, visible: true }], cx));
+    cx.run_until_parked();
+    assert_eq!(fake.asked.borrow().len(), 8, "most recent large animation reopened without fetch");
+    assert_eq!(pictures.read_with(cx, |p, _| p.playing()), 1);
+
+    // Showing the first (evicted) one again refetches and puts it back into `large_anims`.
+    let k1 = anim_key(1);
+    pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: k1.clone(), visible: true }], cx));
+    cx.run_until_parked();
+    assert_eq!(fake.asked.borrow().len(), 9, "evicted oldest large animation was refetched");
+    assert_eq!(pictures.read_with(cx, |p, _| p.playing()), 1);
+    pictures.read_with(cx, |p, _| {
+        assert_eq!(p.large_anim_bytes(), 6 * size);
+        assert!(p.large_anims.map.contains_key(&src(1)));
+        assert!(!p.large_anims.map.contains_key(&src(3)), "oldest remaining id 3 evicted to make room");
+    });
+
+    // Scrolling the refetched one away and back again now needs no fetch.
+    pictures.update(cx, |p, cx| p.set_wants(list, Vec::new(), cx));
+    pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: k1, visible: true }], cx));
+    cx.run_until_parked();
+    assert_eq!(fake.asked.borrow().len(), 9);
+    assert_eq!(pictures.read_with(cx, |p, _| p.playing()), 1);
+}
+
+#[gpui::test]
+fn a_large_still_is_not_kept_with_the_animations(cx: &mut TestAppContext) {
+    let (fake, pictures) = setup(cx);
+    let list = owner(cx);
+    let size = 5 << 20;
+    let gif1_src = Source::Attachment { server: "1".into(), id: 301, thumb: 0 };
+    let png_src = Source::Attachment { server: "1".into(), id: 302, thumb: 0 };
+    fake.files.borrow_mut().insert(gif1_src.clone(), padded_bytes(gif(1), size));
+    fake.files.borrow_mut().insert(png_src.clone(), padded_bytes(png(80, 40, [10, 20, 30, 255]), size));
+    let gif1_k = PicKey::new(gif1_src, Spec { width: 80., height: 40., scale: 1., fit: Fit::Contain, upscale: true });
+    let png_k = PicKey::new(png_src, Spec { width: 80., height: 40., scale: 1., fit: Fit::Contain, upscale: true });
+
+    pictures.update(cx, |p, cx| {
+        p.set_wants(list, vec![Want { key: gif1_k.clone(), visible: true }, Want { key: png_k.clone(), visible: true }], cx);
+    });
+    cx.run_until_parked();
+    pictures.read_with(cx, |p, _| {
+        assert!(matches!(p.look(&gif1_k), Look::Ready(_)));
+        assert!(matches!(p.look(&png_k), Look::Ready(_)));
+        assert!(!p.anims.contains_key(&gif1_k));
+        assert!(!p.anims.contains_key(&png_k));
+        assert_eq!(p.large_anim_bytes(), 0);
+        assert_eq!(p.bytes().1, 0);
+    });
+}
+
+#[gpui::test]
+fn an_animation_over_the_whole_budget_is_not_kept(cx: &mut TestAppContext) {
+    let (fake, pictures) = setup(cx);
+    let list = owner(cx);
+
+    // Keep one 5 MiB animation first so we also check an over-budget file doesn't displace it.
+    let kept_len = 5 << 20;
+    let kept_src = Source::Attachment { server: "1".into(), id: 351, thumb: 0 };
+    let kept_k = PicKey::new(kept_src.clone(), Spec { width: 80., height: 40., scale: 1., fit: Fit::Contain, upscale: true });
+    fake.files.borrow_mut().insert(kept_src, padded_bytes(gif(3), kept_len));
+    pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: kept_k, visible: true }], cx));
+    cx.run_until_parked();
+    pictures.update(cx, |p, cx| p.set_wants(list, Vec::new(), cx));
+    assert_eq!(pictures.read_with(cx, |p, _| p.large_anim_bytes()), kept_len);
+
+    // A 33 MiB GIF (> LARGE_ANIM_BUDGET) plays, is not kept, and refetches on scroll-back.
+    let huge_src = Source::Attachment { server: "1".into(), id: 352, thumb: 0 };
+    let huge_k = PicKey::new(huge_src.clone(), Spec { width: 80., height: 40., scale: 1., fit: Fit::Contain, upscale: true });
+    fake.files.borrow_mut().insert(huge_src.clone(), padded_bytes(gif(3), LARGE_ANIM_BUDGET + (1 << 20)));
+    pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: huge_k.clone(), visible: true }], cx));
+    cx.run_until_parked();
+    pictures.read_with(cx, |p, _| {
+        assert!(matches!(p.look(&huge_k), Look::Ready(_)));
+        assert_eq!(p.playing(), 1);
+        assert!(!p.large_anims.map.contains_key(&huge_src));
+        assert!(!p.encoded.map.contains_key(&huge_src));
+        assert_eq!(p.large_anim_bytes(), kept_len);
+    });
+
+    pictures.update(cx, |p, cx| p.set_wants(list, Vec::new(), cx));
+    let asks_before = fake.asked.borrow().len();
+    pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: huge_k.clone(), visible: true }], cx));
+    cx.run_until_parked();
+    assert_eq!(fake.asked.borrow().len(), asks_before + 1, "over-budget animation refetches on scroll-back");
+    pictures.read_with(cx, |p, _| {
+        assert_eq!(p.playing(), 1);
+        assert!(!p.large_anims.map.contains_key(&huge_src));
+        assert_eq!(p.large_anim_bytes(), kept_len);
+    });
+}
+
+#[gpui::test]
+fn clear_and_refuse_forget_the_large_animations(cx: &mut TestAppContext) {
+    let (fake, pictures) = setup(cx);
+    let list = owner(cx);
+    let size = 5 << 20;
+    let sample = padded_bytes(gif(3), size);
+    let s1 = Source::Attachment { server: "1".into(), id: 401, thumb: 0 };
+    let s2 = Source::Attachment { server: "1".into(), id: 402, thumb: 0 };
+    fake.files.borrow_mut().insert(s1.clone(), sample.clone());
+    fake.files.borrow_mut().insert(s2.clone(), sample);
+    let k1 = PicKey::new(s1.clone(), Spec { width: 80., height: 40., scale: 1., fit: Fit::Contain, upscale: true });
+    let k2 = PicKey::new(s2.clone(), Spec { width: 80., height: 40., scale: 1., fit: Fit::Contain, upscale: true });
+
+    pictures.update(cx, |p, cx| {
+        p.set_wants(list, vec![Want { key: k1.clone(), visible: true }, Want { key: k2.clone(), visible: true }], cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(pictures.read_with(cx, |p, _| p.large_anim_bytes()), 2 * size);
+
+    pictures.update(cx, |p, cx| p.refuse(&s1, cx));
+    pictures.read_with(cx, |p, _| {
+        assert_eq!(p.large_anim_bytes(), size);
+        assert!(!p.large_anims.map.contains_key(&s1));
+        assert!(p.large_anims.map.contains_key(&s2));
+        assert!(matches!(p.look(&k1), Look::TooLarge));
+    });
+
+    pictures.update(cx, |p, cx| p.clear(cx));
+    pictures.read_with(cx, |p, _| {
+        assert_eq!(p.large_anim_bytes(), 0);
+        assert_eq!(p.bytes(), (0, 0));
+        assert!(p.large_anims.map.is_empty());
+    });
+}
+
+#[gpui::test]
+fn sign_out_clears_all_picture_caches(cx: &mut TestAppContext) {
+    let model = cx.update(|cx| decibell_model::Model::init(cx, None));
+    let fake = Rc::new(Fake::default());
+    cx.update(|cx| crate::install(Rc::new(FakeFetcher(fake.clone())), true, cx));
+    let pictures = cx.update(|cx| Pictures::global(cx).expect("installed"));
+    model.auth.update(cx, |a, cx| a.login("alice".into(), false, 1, false, cx));
+
+    let still_src = attachment(601);
+    let anim_src = Source::Attachment { server: "1".into(), id: 602, thumb: 0 };
+    let bomb_src = attachment(603);
+    let big_len = MAX_ENCODED_ITEM_BYTES + 1024;
+    fake.files.borrow_mut().insert(still_src, png(100, 50, [10, 20, 30, 255]));
+    fake.files.borrow_mut().insert(anim_src.clone(), padded_bytes(gif(3), big_len));
+    fake.files.borrow_mut().insert(bomb_src.clone(), png_claiming((40_000, 40_000)));
+
+    let list = owner(cx);
+    let still_k = key(601, 100.);
+    let anim_k = PicKey::new(anim_src, Spec { width: 80., height: 40., scale: 1., fit: Fit::Contain, upscale: true });
+    let bomb_k = key(603, 100.);
+    pictures.update(cx, |p, cx| {
+        p.set_wants(
+            list,
+            vec![
+                Want { key: still_k, visible: true },
+                Want { key: anim_k, visible: true },
+                Want { key: bomb_k, visible: true },
+            ],
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    pictures.read_with(cx, |p, _| {
+        assert!(p.bytes().0 > 0 && p.bytes().1 > 0);
+        assert_eq!(p.large_anim_bytes(), big_len);
+        assert!(p.is_too_large(&bomb_src));
+    });
+
+    model.auth.update(cx, |a, cx| a.logout(cx));
+    cx.run_until_parked();
+    pictures.read_with(cx, |p, _| {
+        assert_eq!(p.bytes(), (0, 0));
+        assert_eq!(p.large_anim_bytes(), 0);
+        assert!(!p.is_too_large(&bomb_src));
+        assert_eq!(p.entry_count(), 0);
+        assert_eq!(p.playing(), 0);
+    });
 }
 
 #[gpui::test]

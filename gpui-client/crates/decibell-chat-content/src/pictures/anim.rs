@@ -122,6 +122,11 @@ impl FrameSource {
         }
     }
 
+    /// The encoded bytes backing this animation.
+    pub fn bytes(&self) -> &Bytes {
+        &self.bytes
+    }
+
     /// Back to the first frame (the next loop).
     pub fn restart(&mut self) -> Result<(), String> {
         let fresh = FrameSource::open(self.bytes.clone())?.ok_or("not an animation any more")?;

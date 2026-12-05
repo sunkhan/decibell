@@ -10,11 +10,14 @@
 //!   [`Fetcher::lane`]'s count at a time per host), decoded off the UI thread at the box's size,
 //!   and kept; a key nobody wants any more is cancelled if it is still fetching or waiting, or
 //!   becomes evictable once decoded.
-//! - **Memory.** Two byte-bounded LRUs, both in memory only (owner decision: nothing across
-//!   restarts): encoded files ([`ENCODED_BUDGET`]: a resize or a later return re-decodes
-//!   without the network) and decoded pictures ([`DECODED_BUDGET`] for pictures no list
-//!   wants; wanted ones are always kept). An evicted picture leaves the GPU atlas too
-//!   (`drop_image`): GPUI never evicts by itself.
+//! - **Memory.** Three byte-bounded LRUs, all in memory only (owner decision: nothing across
+//!   restarts, forgotten at sign-out): encoded files ([`ENCODED_BUDGET`], up to
+//!   [`MAX_ENCODED_ITEM_BYTES`]: a resize or a later return re-decodes without the network),
+//!   large animations ([`LARGE_ANIM_BUDGET`]: encoded files over [`MAX_ENCODED_ITEM_BYTES`] of
+//!   pictures that decoded as an animation, oldest dropped first, so scrolling back plays them
+//!   without refetching — owner decision a15), and decoded pictures ([`DECODED_BUDGET`] for
+//!   pictures no list wants; wanted ones are always kept). An evicted picture leaves the GPU
+//!   atlas too (`drop_image`): GPUI never evicts by itself.
 //! - **Frames.** Nothing here draws or polls. When a picture arrives the owners that want it
 //!   are notified (`cx.notify(list)`): one frame for the swap. Animations advance on one timer
 //!   each, only while some list shows them and the window is visible ([`anim`]).
@@ -54,6 +57,10 @@ use anim::{FrameSource, Loops};
 pub const ENCODED_BUDGET: usize = 8 * 1024 * 1024;
 /// Largest single encoded item retained in [`Encoded`] (4 MiB).
 pub const MAX_ENCODED_ITEM_BYTES: usize = 4 * 1024 * 1024;
+/// Encoded files of large animations (GIF / animated WebP over [`MAX_ENCODED_ITEM_BYTES`]) kept
+/// in memory so scrolling back plays them without refetching (owner decision a15): 32 MiB in
+/// total, oldest dropped first; a single file over this budget is not kept.
+pub const LARGE_ANIM_BUDGET: usize = 32 << 20;
 /// Unpinned decoded budget while at least one owner actively wants media (12 MiB).
 pub const DECODED_BUDGET_ACTIVE: usize = 12 * 1024 * 1024;
 /// Unpinned decoded budget when no owner wants any media, e.g. after leaving a channel (4 MiB).
@@ -276,6 +283,7 @@ pub struct Pictures {
     /// Sources refused for their size (see the module doc): no entry, no fetch, no decode.
     too_large: HashSet<Source>,
     encoded: Encoded,
+    large_anims: Encoded,
     local_oversized: HashMap<Source, Bytes>,
     wants: HashMap<Owner, Vec<Want>>,
     /// Derived from `wants`: how many owners want each key, and the visible ones.
@@ -329,7 +337,8 @@ impl Pictures {
             fetcher,
             entries: HashMap::new(),
             too_large: HashSet::new(),
-            encoded: Encoded::default(),
+            encoded: Encoded::with_limits(ENCODED_BUDGET, MAX_ENCODED_ITEM_BYTES),
+            large_anims: Encoded::with_limits(LARGE_ANIM_BUDGET, LARGE_ANIM_BUDGET),
             local_oversized: HashMap::new(),
             wants: HashMap::new(),
             pinned: HashMap::new(),
@@ -386,7 +395,7 @@ impl Pictures {
     /// The file of `source` now (a copy, a save): from memory when it is there, else fetched
     /// outside the queues (one request, the caller's).
     pub fn fetch_now(&mut self, source: &Source, cx: &mut Context<Self>) -> Task<Result<Bytes, SharedString>> {
-        if let Some(bytes) = self.encoded.get(source) {
+        if let Some(bytes) = self.encoded.get(source).or_else(|| self.large_anims.get(source)) {
             return Task::ready(Ok(bytes));
         }
         note_fetch(source, cx);
@@ -405,7 +414,7 @@ impl Pictures {
     /// Hands over bytes the app holds (see [`Source::Local`]): kept in the encoded LRU when
     /// within [`MAX_ENCODED_ITEM_BYTES`], or staged once for its pending decode. Cheap to repeat.
     pub fn provide(&mut self, source: Source, bytes: Bytes) {
-        if self.encoded.map.contains_key(&source) || self.local_oversized.contains_key(&source) {
+        if self.encoded.map.contains_key(&source) || self.large_anims.map.contains_key(&source) || self.local_oversized.contains_key(&source) {
             return;
         }
         if matches!(source, Source::Local(_)) && bytes.len() > MAX_ENCODED_ITEM_BYTES {
@@ -423,6 +432,11 @@ impl Pictures {
     /// Decoded bytes held now (CPU copies), and encoded bytes.
     pub fn bytes(&self) -> (usize, usize) {
         (self.decoded_bytes, self.encoded.total)
+    }
+
+    /// Encoded bytes held for large animations (bounded by [`LARGE_ANIM_BUDGET`]).
+    pub fn large_anim_bytes(&self) -> usize {
+        self.large_anims.total
     }
 
     /// Current unpinned decoded budget: [`DECODED_BUDGET_ACTIVE`] while any owner wants media,
@@ -635,7 +649,7 @@ impl Pictures {
             self.push_decode(key.clone(), Some(bytes));
             return;
         }
-        if let Some(bytes) = self.encoded.get(&key.source) {
+        if let Some(bytes) = self.encoded.get(&key.source).or_else(|| self.large_anims.get(&key.source)) {
             self.push_decode(key.clone(), Some(bytes));
             return;
         }
@@ -655,7 +669,7 @@ impl Pictures {
             if !self.wanted(&key) {
                 continue;
             }
-            let Some(bytes) = queued_bytes.or_else(|| self.encoded.get(&key.source)) else {
+            let Some(bytes) = queued_bytes.or_else(|| self.encoded.get(&key.source)).or_else(|| self.large_anims.get(&key.source)) else {
                 // Evicted meanwhile: fetch again.
                 self.queue(&key);
                 continue;
@@ -793,6 +807,9 @@ impl Pictures {
                     self.decoded_bytes += decoded.still.bytes;
                     let waiters = std::mem::take(&mut entry.waiters);
                     if let Some(source) = decoded.anim {
+                        if source.bytes().len() > MAX_ENCODED_ITEM_BYTES {
+                            self.large_anims.insert(key.source.clone(), source.bytes().clone());
+                        }
                         self.anims.insert(key.clone(), Anim::new(source, picture, decoded.first_delay));
                     }
                     self.notify_for(&key, waiters, cx);
@@ -827,6 +844,7 @@ impl Pictures {
         }
         self.too_large.insert(source.clone());
         self.encoded.remove(source);
+        self.large_anims.remove(source);
         self.local_oversized.remove(source);
         self.decode_queue.retain(|(key, _)| &key.source != source);
         let keys: Vec<PicKey> = self.entries.keys().filter(|key| &key.source == source).cloned().collect();
@@ -930,7 +948,8 @@ impl Pictures {
         self.decode_queue.clear();
         // Decodes that began keep their slots until they end (their results find no entry).
         self.decoding.retain(|_, d| d.state.compare_exchange(QUEUED, CANCELLED, Ordering::AcqRel, Ordering::Acquire).is_err());
-        self.encoded = Encoded::default();
+        self.encoded = Encoded::with_limits(ENCODED_BUDGET, MAX_ENCODED_ITEM_BYTES);
+        self.large_anims = Encoded::with_limits(LARGE_ANIM_BUDGET, LARGE_ANIM_BUDGET);
         self.local_oversized.clear();
         self.too_large.clear();
         self.wants.clear();
@@ -1114,13 +1133,16 @@ impl Pictures {
     }
 
     fn reopen_anim(&mut self, key: &PicKey, cx: &mut Context<Self>) {
-        let cached = self.encoded.get(&key.source);
+        let cached = self.encoded.get(&key.source).or_else(|| self.large_anims.get(&key.source));
         if self.sync {
             let bytes = cached.or_else(|| self.fetcher.fetch_sync(&key.source).and_then(Result::ok));
             if let Some(bytes) = bytes
                 && let Ok(Some(mut source)) = FrameSource::open(bytes)
                 && source.next_frame().is_ok()
             {
+                if source.bytes().len() > MAX_ENCODED_ITEM_BYTES {
+                    self.large_anims.insert(key.source.clone(), source.bytes().clone());
+                }
                 self.anim_reopened(key, Ok(Box::new(source)), cx);
             }
             return;
@@ -1161,7 +1183,13 @@ impl Pictures {
             let _ = this.update(cx, |this, _| {
                 this.stats.fetched += 1;
                 this.stats.fetched_bytes += bytes.len() as u64;
-                this.encoded.insert(source_key, bytes.clone());
+                if !this.too_large.contains(&source_key) {
+                    if bytes.len() > MAX_ENCODED_ITEM_BYTES {
+                        this.large_anims.insert(source_key, bytes.clone());
+                    } else {
+                        this.encoded.insert(source_key, bytes.clone());
+                    }
+                }
             });
             let opened = cx
                 .background_spawn(async move {
@@ -1472,7 +1500,10 @@ pub fn data_url_key(data: &str, w: f32, h: f32, scale: f32, cx: &mut App) -> Opt
     let key = PicKey::new(source.clone(), Spec { width: w, height: h, scale, fit: Fit::Cover, upscale: true });
     let needs = {
         let p = pictures.read(cx);
-        !p.entries.contains_key(&key) && !p.encoded.map.contains_key(&source) && !p.local_oversized.contains_key(&source)
+        !p.entries.contains_key(&key)
+            && !p.encoded.map.contains_key(&source)
+            && !p.large_anims.map.contains_key(&source)
+            && !p.local_oversized.contains_key(&source)
     };
     if needs {
         let payload = data.split_once(',').map(|(_, p)| p)?;
@@ -1511,15 +1542,20 @@ fn decode_any(bytes: Bytes, spec: Spec) -> Result<Decoded, DecodeError> {
 
 // ── The encoded LRU ─────────────────────────────────────────────────────────────────────────
 
-#[derive(Default)]
 struct Encoded {
     map: HashMap<Source, (Bytes, u64)>,
     order: BTreeMap<u64, Source>,
     tick: u64,
     total: usize,
+    budget: usize,
+    max_item: usize,
 }
 
 impl Encoded {
+    fn with_limits(budget: usize, max_item: usize) -> Self {
+        Self { map: HashMap::new(), order: BTreeMap::new(), tick: 0, total: 0, budget, max_item }
+    }
+
     fn get(&mut self, source: &Source) -> Option<Bytes> {
         let (bytes, tick) = self.map.get_mut(source)?;
         self.order.remove(tick);
@@ -1538,14 +1574,14 @@ impl Encoded {
 
     fn insert(&mut self, source: Source, bytes: Bytes) {
         self.remove(&source);
-        if bytes.len() > MAX_ENCODED_ITEM_BYTES {
+        if bytes.len() > self.max_item {
             return;
         }
         self.tick += 1;
         self.total += bytes.len();
         self.order.insert(self.tick, source.clone());
         self.map.insert(source, (bytes, self.tick));
-        while self.total > ENCODED_BUDGET {
+        while self.total > self.budget {
             let Some((_, oldest)) = self.order.pop_first() else { break };
             if let Some((bytes, _)) = self.map.remove(&oldest) {
                 self.total -= bytes.len();

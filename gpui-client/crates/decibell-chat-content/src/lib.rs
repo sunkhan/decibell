@@ -102,6 +102,20 @@ pub fn install(fetcher: Rc<dyn Fetcher>, fixture: bool, cx: &mut App) {
     if !decibell_shell::first_registration("chat-content", cx) {
         return;
     }
+    if let Some(model) = cx.try_global::<decibell_model::Model>().cloned() {
+        let mut was_authenticated = model.auth.read(cx).is_authenticated;
+        cx.observe(&model.auth, move |auth, cx| {
+            let now = auth.read(cx).is_authenticated;
+            if was_authenticated
+                && !now
+                && let Some(pictures) = Pictures::global(cx)
+            {
+                pictures.update(cx, |p, cx| p.clear(cx));
+            }
+            was_authenticated = now;
+        })
+        .detach();
+    }
     let attachments = attachments::AttachmentSlot::new(cx).shared();
     let inflight = Rc::new(inflight::InflightSlot::new(cx));
     let embeds = Rc::new(embeds::EmbedsSlot::new(cx));
