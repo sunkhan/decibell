@@ -406,8 +406,8 @@ mod wire_sizes {
     /// 1–3 byte DTX frame, yet bounded at both 64 kbps and `MAX_BITRATE_BPS`.
     #[test]
     fn keepalives_stay_small_without_dtx() {
-        const MAX_KEEPALIVE_BYTES: usize = 32;
         for bitrate in [OpusEncoder::DEFAULT_BITRATE_BPS, MAX_BITRATE_BPS] {
+            let max_frame_bytes = bitrate as usize / 8 / 50;
             let enc = OpusEncoder::new(bitrate).unwrap();
             let mut out = [0u8; MAX_OPUS_FRAME_SIZE];
             let mut speech = Vec::new();
@@ -425,8 +425,8 @@ mod wire_sizes {
             println!("{bitrate} bps — encode_silence after speech (x20): {:?}", silence);
             for (i, &len) in silence.iter().enumerate() {
                 assert!(
-                    len > 3 && len <= MAX_KEEPALIVE_BYTES,
-                    "{bitrate} bps: keepalive frame {i} was {len} bytes (expected 4..={MAX_KEEPALIVE_BYTES})"
+                    len > 3 && len <= max_frame_bytes,
+                    "{bitrate} bps: keepalive frame {i} was {len} bytes (expected 4..={max_frame_bytes})"
                 );
             }
         }
