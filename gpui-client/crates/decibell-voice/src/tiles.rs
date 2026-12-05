@@ -1,4 +1,5 @@
-//! The stage's tiles (`stage/StageTiles.tsx`): a participant, a live stream, the "+N more" tile.
+//! The stage's tiles (`stage/StageTiles.tsx`): a participant, a live stream, the "+N more" tile,
+//! the "+N streams" tile.
 //!
 //! Each tile is its own entity drawn as a cached view at the width the stage computed: the stage
 //! pushes what it knows (flags, width) and a tile notifies itself only when that changed. A tile
@@ -952,6 +953,385 @@ fn overflow_list(d: &OverflowData, cx: &mut Context<OverflowTile>) -> impl IntoE
                             this.child(Icon::new(IconName::StageSpeakerMuted).size(px(14.)).stroke_width(2.5).color(theme.color_accent))
                         }),
                 )
+                .into_any_element()
+        })
+        .collect();
+    div().w(px(280.)).p_1p5().child(heading).children(rows)
+}
+
+// ── "+N streams" ─────────────────────────────────────────────────────────────────────────
+
+/// One stream listed behind "+N streams" (computed by the pane as [`StreamData`] is).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HiddenStreamData {
+    pub info: StreamInfo,
+    pub watching: bool,
+    pub own: bool,
+    /// Another stream is watched: clicking switches, and the row offers "Watch too".
+    pub watching_others: bool,
+    /// Why it can't be played here (codec), if it can't.
+    pub blocked: Option<SharedString>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamOverflowData {
+    pub streams: Vec<HiddenStreamData>,
+    pub width: f32,
+    pub server: Option<ServerId>,
+    pub channel_name: SharedString,
+}
+
+/// Stands in for the live streams that don't fit: up to three stacked avatars and the count; a
+/// click opens a list of the hidden streams with their watch / switch / watch-too actions. Holds
+/// no [`Viewer`] and no thumbnail.
+pub struct StreamOverflowTile {
+    data: StreamOverflowData,
+    hidden: HashSet<Uid>,
+    open: bool,
+    bounds: BoundsCell,
+    /// While the list is open: the community's roster (the rows' nicknames).
+    roster: Option<gpui::Subscription>,
+    /// Where and when the list was last dismissed by a press (the same toggle guard as
+    /// [`OverflowTile`]).
+    dismissed: Option<(Point<Pixels>, std::time::Instant)>,
+    press_closed: bool,
+    _watch: Watch,
+}
+
+impl StreamOverflowTile {
+    pub fn new(data: StreamOverflowData, cx: &mut Context<Self>) -> Self {
+        let mut watch = Watch::new();
+        watch.people(cx, |this: &Self, uid| this.hidden.contains(&uid));
+        let hidden = data.streams.iter().map(|s| s.info.owner_uid).collect();
+        Self {
+            data,
+            hidden,
+            open: false,
+            bounds: BoundsCell::new(),
+            roster: None,
+            dismissed: None,
+            press_closed: false,
+            _watch: watch,
+        }
+    }
+
+    fn want_hidden(&self, cx: &mut Context<Self>) {
+        if let Some(server) = self.data.server {
+            for s in &self.data.streams {
+                want_member(server, s.info.owner_uid, cx);
+            }
+        }
+    }
+
+    pub fn set(&mut self, data: StreamOverflowData, cx: &mut Context<Self>) {
+        if data != self.data {
+            let only_width = StreamOverflowData { width: self.data.width, ..data.clone() } == self.data;
+            self.hidden = data.streams.iter().map(|s| s.info.owner_uid).collect();
+            self.data = data;
+            if self.open {
+                self.want_hidden(cx);
+            }
+            if !only_width {
+                cx.notify();
+            }
+        }
+    }
+
+    fn set_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.open != open {
+            self.open = open;
+            self.roster = None;
+            if open {
+                self.want_hidden(cx);
+                let community = self.data.server.and_then(|server| Model::global(cx).community(server, cx));
+                self.roster = community.map(|community| cx.observe(&community.roster, |_, _, cx| cx.notify()));
+            }
+            cx.notify();
+        }
+    }
+}
+
+impl Drop for StreamOverflowTile {
+    fn drop(&mut self) {
+        decibell_shell::probes::flag("streams-overflow-list", false);
+    }
+}
+
+impl Render for StreamOverflowTile {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::trace("StreamOverflowTile");
+        let d = self.data.clone();
+        let names: Vec<SharedString> =
+            d.streams.iter().take(3).map(|s| user_name(s.info.owner_uid, &s.info.owner_name, cx)).collect();
+        let popover = self.open.then(|| {
+            let b = self.bounds.get();
+            let anchor = point(b.right(), b.top() - px(8.));
+            Popover::new("streams-overflow-list", anchor)
+                .prefer(Side::Above)
+                .on_dismiss(cx.listener(|this, _: &DismissEvent, window, cx| {
+                    this.dismissed = Some((window.mouse_position(), std::time::Instant::now()));
+                    this.set_open(false, cx)
+                }))
+                .child(stream_overflow_list(&d, cx))
+        });
+        let theme = cx.theme();
+        let height = crate::layout::tile_height(d.width);
+        let stack = if height < 110. { 24. } else { 28. };
+        let radius = theme.radius_lg;
+        let outline = self.open.then_some(theme.color_accent);
+        let count = d.streams.len();
+        let grouped = decibell_model::regional::Regional::get().group(count as u64);
+        let unit = if count == 1 { "stream" } else { "streams" };
+        let avatars = d.streams.iter().take(3).zip(names).enumerate().map(|(i, (s, name))| {
+            div()
+                .rounded(theme.avatar_radius(px(stack)))
+                .shadow(ring(theme.color_bg_light, 2.))
+                .when(i > 0, |this| this.ml(px(-8.)))
+                .child(UserAvatar::new(s.info.owner_uid, name, stack))
+        });
+        decibell_shell::probes::flag("streams-overflow-list", self.open);
+        div()
+            .id("streams-overflow-tile")
+            .group("streams-overflow-tile")
+            .relative()
+            .children(decibell_shell::probes::probe("streams-overflow-tile"))
+            .flex()
+            .flex_col()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .w(px(d.width))
+            .h(px(height))
+            .rounded(radius)
+            .border_1()
+            .border_color(theme.color_border)
+            .bg(theme.color_bg_light)
+            .shadow(theme.shadow_raised.clone())
+            .map(|this| tab_stop(this, &theme.shadow_raised, cx))
+            .cursor_pointer()
+            .tooltip(title_tooltip(SharedString::from(format!("{grouped} more {unit} in {}", d.channel_name))))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.press_closed = this.dismissed.take().is_some_and(|(at, when)| {
+                        at == event.position && when.elapsed() < std::time::Duration::from_millis(250)
+                    });
+                }),
+            )
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                if std::mem::take(&mut this.press_closed) {
+                    return;
+                }
+                let open = !this.open;
+                this.set_open(open, cx);
+            }))
+            .child(self.bounds.probe())
+            .child(div().absolute().inset_0().rounded(radius).group_hover("streams-overflow-tile", |s| s.bg(theme.color_surface_hover)))
+            .child(div().flex().children(avatars))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap_1()
+                    .child(
+                        Label::new(SharedString::from(format!("+{grouped}")))
+                            .font(FontRole::Channel)
+                            .size(theme.scaled.text_member)
+                            .weight(theme.palette.font_weight_emphasis)
+                            .color(theme.color_text_bright),
+                    )
+                    .child(Label::new(unit).font(FontRole::Meta).size(theme.scaled.text_micro).color(theme.color_text_muted)),
+            )
+            .when_some(outline, |this, color| this.child(inset_outline(color, radius)))
+            .children(popover)
+    }
+}
+
+/// Plain-text quality summary for a hidden stream row (`resolution · fps · codec`).
+fn stream_quality_text(info: &StreamInfo) -> Option<SharedString> {
+    let mut parts: Vec<String> = Vec::new();
+    if info.width > 0 && info.height > 0 {
+        parts.push(scrim::format_resolution(info.width, info.height));
+    }
+    if info.fps > 0 {
+        parts.push(format!("{} fps", info.fps));
+    }
+    if let Some(codec) = scrim::short_codec(info.current_codec) {
+        parts.push(codec.into());
+    }
+    (!parts.is_empty()).then(|| parts.join(" · ").into())
+}
+
+/// The list of hidden streams: `w-70 p-1.5`, a section heading, one row each.
+fn stream_overflow_list(d: &StreamOverflowData, cx: &mut Context<StreamOverflowTile>) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let count = d.streams.len();
+    let grouped = decibell_model::regional::Regional::get().group(count as u64);
+    let heading_unit = if count == 1 { "STREAM" } else { "STREAMS" };
+    let heading = div().px_2().pb_1p5().pt_2().child(
+        Label::new(SharedString::from(format!("{grouped} {heading_unit} IN {}", d.channel_name.to_uppercase())))
+            .font(FontRole::Section)
+            .size(theme.scaled.text_section)
+            .weight(500.)
+            .line_height(theme.scaled.text_section)
+            .tracking(theme.palette.tracking_section)
+            .color(theme.color_text_muted),
+    );
+    let hover_bg = theme.color_surface_hover;
+    let active_bg = theme.color_surface_active;
+    let rows: Vec<AnyElement> = d
+        .streams
+        .iter()
+        .map(|s| {
+            let owner = s.info.owner_uid;
+            let username = user_name(owner, &s.info.owner_name, cx);
+            let shown = display_name(d.server, owner, &username, cx);
+            let label: SharedString = if s.own { "Your screen".into() } else { format!("{shown}'s screen").into() };
+            let can_watch = s.blocked.is_none();
+            let (watching, own, watching_others) = (s.watching, s.own, s.watching_others);
+            let quality = stream_quality_text(&s.info);
+            let blocked_label = (!can_watch).then(|| {
+                let codec = scrim::short_codec(if s.info.enforced_codec != decibell_model::live::voice::VideoCodec::Unknown {
+                    s.info.enforced_codec
+                } else {
+                    s.info.current_codec
+                });
+                SharedString::from(format!("Can't play {}", codec.unwrap_or("this codec")))
+            });
+            let watch_too = (can_watch && !watching && !own && watching_others).then(|| {
+                div()
+                    .id(("hidden-stream-watch-too", owner as u64))
+                    .flex()
+                    .flex_none()
+                    .h_6()
+                    .items_center()
+                    .gap_1()
+                    .rounded(theme.radius_sm)
+                    .border_1()
+                    .border_color(theme.color_border)
+                    .bg(theme.color_bg_light)
+                    .hover(move |st| st.bg(active_bg))
+                    .px_2()
+                    .cursor_pointer()
+                    .tooltip(title_tooltip("Keep what you're watching and add this stream"))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        actions::voice::watch_stream_too(owner, cx);
+                        this.set_open(false, cx);
+                    }))
+                    .child(Icon::new(IconName::StagePlus).size(px(12.)).stroke_width(2.5).color(theme.color_text_primary))
+                    .child(
+                        Label::new("Watch too")
+                            .font(FontRole::Meta)
+                            .size(theme.scaled.text_micro)
+                            .weight(600.)
+                            .color(theme.color_text_primary)
+                            .nowrap(),
+                    )
+            });
+            let meta: Option<AnyElement> = if let Some(blocked_text) = blocked_label {
+                Some(
+                    Label::new(blocked_text)
+                        .font(FontRole::Meta)
+                        .size(theme.scaled.text_micro)
+                        .color(theme.color_text_muted)
+                        .truncate()
+                        .into_any_element(),
+                )
+            } else if quality.is_some() || watching {
+                Some(
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1p5()
+                        .when_some(quality, |this, q| {
+                            this.child(
+                                div().min_w_0().child(
+                                    Label::new(q)
+                                        .font(FontRole::Meta)
+                                        .size(theme.scaled.text_micro)
+                                        .color(theme.color_text_muted)
+                                        .truncate(),
+                                ),
+                            )
+                        })
+                        .when(watching, |this| {
+                            this.child(
+                                Label::new("Watching")
+                                    .font(FontRole::Meta)
+                                    .size(theme.scaled.text_micro)
+                                    .weight(600.)
+                                    .color(theme.color_accent)
+                                    .nowrap(),
+                            )
+                        })
+                        .into_any_element(),
+                )
+            } else {
+                None
+            };
+            div()
+                .id(("hidden-stream-row", owner as u64))
+                .relative()
+                .flex()
+                .min_h(px(36.))
+                .items_center()
+                .gap_2p5()
+                .rounded(theme.radius_sm)
+                .px_2()
+                .py_1p5()
+                .when(can_watch, |this| {
+                    this.hover(move |st| st.bg(hover_bg))
+                        .map(|this| tab_stop(this, &[], cx))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            if watching || own || !watching_others {
+                                actions::voice::focus_stream(owner, cx);
+                            } else {
+                                actions::voice::switch_to_stream(owner, cx);
+                            }
+                            this.set_open(false, cx);
+                        }))
+                })
+                .when(!can_watch, |this| this.opacity(0.5).cursor_not_allowed())
+                .when_some(s.blocked.clone(), |this, reason| this.tooltip(title_tooltip(reason)))
+                .when(watching, |this| {
+                    this.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.set_open(false, cx);
+                            crate::state::open_stream_menu(owner, e.position, cx);
+                        }),
+                    )
+                })
+                .children(decibell_shell::probes::probe(format!("hidden-stream-row:{owner}")))
+                .child(
+                    div()
+                        .flex_none()
+                        .rounded(theme.avatar_radius(px(24.)))
+                        .child(UserAvatar::new(owner, username, 24.)),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            Label::new(label)
+                                .font(FontRole::Channel)
+                                .size(theme.scaled.text_member)
+                                .color(theme.color_text_secondary)
+                                .truncate(),
+                        )
+                        .children(meta),
+                )
+                .children(watch_too)
                 .into_any_element()
         })
         .collect();

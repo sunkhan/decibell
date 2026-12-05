@@ -1753,6 +1753,8 @@ that changes what is heard needs its sample-exact test and his listening test be
   open. The "New sign-in" notice, the only 20-second toast, leaves by becoming a banner.
 - **a2. The voice grid reserves tiles** (C-1; 7.3): always one tile for people, carrying the "+N more" count, and
   one "+N streams" tile for the streams that don't fit, so nothing in the channel is missing from the grid.
+  **Built** (2026-12-05): people-reserve layout + `split_streams` + `StreamOverflowTile` and popover + 7 unit tests
+  + `voice-grid` "streams fill the grid" case (look stays in c1).
 - **a3. Studio Mode's dimmed switches are inert** (C-25's second half, D-18; 7.12, 9.5): Echo Cancellation, Noise
   Suppression and Automatic Gain Control take no clicks while Studio Mode is on, like the auto-sensitivity switch.
   **Built** (2026-12-05): `processing_change` in `decibell-settings/src/tabs/audio.rs` gates all three handlers

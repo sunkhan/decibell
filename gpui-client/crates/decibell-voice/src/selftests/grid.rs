@@ -4,12 +4,11 @@
 //! not), at the window's size, at the app's 800 × 600 minimum ("+N more" there) and after perf5's
 //! stream ended:
 //!
-//! - one grid: the live streams first in reading order, then the people, the "+N more" tile last;
+//! - one grid: the live streams first in reading order, then "+N streams", then the people, the
+//!   "+N more" tile last;
 //! - every tile the same size, 16:9 (height = width × 9 / 16, whole pixels);
 //! - what is drawn is the layout's answer for the stage as drawn (tile width, how many streams and
-//!   people get a tile, "+N more"), each row centred in the stage and inside it.
-//!
-//! (When streams fill the grid no person gets a tile: C-1, the owner's question; not reached here.)
+//!   people get a tile, "+N streams", "+N more"), each row centred in the stage and inside it.
 
 use super::*;
 use crate::layout;
@@ -17,7 +16,7 @@ use crate::layout;
 pub(super) fn tests() -> Vec<SelfTest> {
     vec![SelfTest {
         name: "voice-grid",
-        about: "(PARITY 7.3) perf4 and perf5 stream in Lounge: the drawn grid (bounds read from a fresh frame) has the streams first, then the people, \"+N more\" last, every tile the same 16:9 size and in centred rows, as the layout computes for the drawn stage; at the window's size, at 800 × 600, and after perf5's stream ends",
+        about: "(PARITY 7.3) perf4 and perf5 stream in Lounge: the drawn grid (bounds read from a fresh frame) has the streams first, then \"+N streams\", then the people, \"+N more\" last, every tile the same 16:9 size and in centred rows, as the layout computes for the drawn stage; at the window's size, at 800 × 600, with the sidebar at 480 px (\"+2 streams\" opens its list and focuses perf4), and after perf5's stream ends",
         run: |cx| Box::pin(parent(cx, "voice-grid")),
     }]
 }
@@ -29,6 +28,7 @@ pub(super) fn checks() -> Vec<SelfTest> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Kind {
     Stream,
+    MoreStreams,
     Person,
     More,
 }
@@ -45,10 +45,11 @@ struct Tile {
 }
 
 /// Every grid tile drawn now, in reading order (rows top to bottom, each left to right): the
-/// probes of `streams`' and `people`'s tiles and "+N more" forgotten, the window drawn again whole
-/// (`refresh`: cached views too), then read. With the stage's content box.
+/// probes of `streams`' and `people`'s tiles, "+N streams", and "+N more" forgotten, the window
+/// drawn again whole (`refresh`: cached views too), then read. With the stage's content box.
 async fn drawn(cx: &TestCx, streams: &[Uid], people: &[Uid]) -> Result<(Vec<Tile>, Bounds<Pixels>)> {
     let mut keys: Vec<(Kind, String)> = streams.iter().map(|u| (Kind::Stream, format!("stream-tile:{u}"))).collect();
+    keys.push((Kind::MoreStreams, "streams-overflow-tile".into()));
     keys.extend(people.iter().map(|u| (Kind::Person, format!("participant-tile:{u}"))));
     keys.push((Kind::More, "overflow-tile".into()));
     for (_, key) in &keys {
@@ -88,26 +89,20 @@ fn check(what: &str, tiles: &[Tile], stage: Bounds<Pixels>, people: usize, strea
     let want = layout::stage(people, streams, f32::from(stage.size.width), f32::from(stage.size.height));
     ensure!(want.mode == layout::Mode::Grid, "{what}: the layout isn't a grid here ({want:?})");
     let count = |k: Kind| tiles.iter().filter(|t| t.kind == k).count();
-    let (s, p, m) = (count(Kind::Stream), count(Kind::Person), count(Kind::More));
-    // "+N more" counts people only: drawn when people overflow what the streams leave of the
-    // grid's capacity, and some of it is left (`layout::stage`).
-    let cap = layout::grid_capacity(f32::from(stage.size.width), f32::from(stage.size.height), layout::TILE_GAP, layout::MIN_TILE_W);
-    let people_cap = cap.saturating_sub(want.stream_slots);
-    let more = people > people_cap && people_cap > 0;
-    if (s, p, m) != (want.stream_slots, want.slots, usize::from(more)) {
+    let (s, sm, p, m) = (count(Kind::Stream), count(Kind::MoreStreams), count(Kind::Person), count(Kind::More));
+    let want_counts = (want.stream_slots, usize::from(want.streams_more > 0), want.slots, usize::from(want.people_more));
+    if (s, sm, p, m) != want_counts {
         return Err(fail(format!(
-            "{s} stream / {p} person / {m} \"+N more\" tiles, the layout has {} / {} / {}",
-            want.stream_slots,
-            want.slots,
-            usize::from(more)
+            "{s} stream / {sm} \"+N streams\" / {p} person / {m} \"+N more\" tiles, the layout has {} / {} / {} / {}",
+            want_counts.0, want_counts.1, want_counts.2, want_counts.3
         )));
     }
-    // Streams first, then people, "+N more" last.
+    // Streams first, then "+N streams", then people, "+N more" last.
     let order: Vec<Kind> = tiles.iter().map(|t| t.kind).collect();
     let mut sorted = order.clone();
     sorted.sort_by_key(|k| *k as u8);
     if order != sorted {
-        return Err(fail(format!("the reading order is {order:?}, not streams, people, \"+N more\"")));
+        return Err(fail(format!("the reading order is {order:?}, not streams, \"+N streams\", people, \"+N more\"")));
     }
     // One size, 16:9 on whole pixels (`layout::tile_height`), the layout's width.
     let size = tiles.first().context("no tile drawn")?.bounds.size;
@@ -146,7 +141,8 @@ fn check(what: &str, tiles: &[Tile], stage: Bounds<Pixels>, people: usize, strea
         }
     }
     Ok(format!(
-        "{what}: {s} stream(s), {p} person tile(s){}, {w}×{h} each in {} row(s) of up to {} (stage {:.0}×{:.0}): {listing}",
+        "{what}: {s} stream(s){}, {p} person tile(s){}, {w}×{h} each in {} row(s) of up to {} (stage {:.0}×{:.0}): {listing}",
+        if sm > 0 { ", \"+N streams\"" } else { "" },
         if m > 0 { ", \"+N more\"" } else { "" },
         rows.len(),
         want.cols,
@@ -195,6 +191,53 @@ async fn check_grid(cx: TestCx) -> Result<()> {
     let small = check("at 800×600", &tiles, stage, 3, 2)?;
     ensure!(tiles.iter().any(|t| t.kind == Kind::More), "at 800×600 no \"+N more\" tile: {small}");
     cx.log(small);
+
+    // Streams fill the grid: at 800 × 600 with the sidebar at 480 px the stage holds one column
+    // of two tiles ("+2 streams" then "+3 more").
+    cx.update(|_, cx| {
+        let m = model(cx);
+        m.layout.update(cx, |l, cx| l.set_sidebar_width(480., cx));
+    })?;
+    cx.sleep(Duration::from_millis(500)).await;
+    let (tiles, stage) = drawn(&cx, &streams, &people).await?;
+    let tight = check("streams fill the grid", &tiles, stage, 3, 2)?;
+    let kinds: Vec<Kind> = tiles.iter().map(|t| t.kind).collect();
+    ensure!(kinds == [Kind::MoreStreams, Kind::More], "streams fill the grid: expected [MoreStreams, More], got {kinds:?}: {tight}");
+    let want = layout::stage(3, 2, f32::from(stage.size.width), f32::from(stage.size.height));
+    ensure!(want.cols == 1, "streams fill the grid: expected 1 column, got {}", want.cols);
+    cx.log(tight);
+
+    // Click "+2 streams", then click perf4's row to focus its stream.
+    let perf4_row = format!("hidden-stream-row:{a}");
+    probes::forget(&perf4_row);
+    draw_pending(&cx)?;
+    click_probe(&cx, "streams-overflow-tile").await?;
+    wait_for(&cx, Duration::from_secs(2), "the hidden streams' list", |_| probes::flag_set("streams-overflow-list")).await?;
+    draw_pending(&cx)?;
+    click_probe(&cx, &perf4_row).await?;
+    wait_for(&cx, Duration::from_secs(10), "perf4's stream focused", move |cx| {
+        model(cx).live.voice.watching.read(cx).focused == Some(a)
+    })
+    .await?;
+    cx.log("\"+2 streams\" opened its list and perf4's row focused perf4's stream");
+
+    // Escape back to the grid, then put the sidebar back to 240 px.
+    draw_pending(&cx)?;
+    cx.keystroke("escape")?;
+    wait_for(&cx, Duration::from_secs(5), "back to the grid", |cx| {
+        model(cx).live.voice.watching.read(cx).focused.is_none()
+    })
+    .await?;
+    ensure!(
+        cx.update(move |_, cx| model(cx).live.voice.watching.read(cx).is_watching(a))?,
+        "returning to the grid without a stream tile stopped watching perf4"
+    );
+    cx.update(|_, cx| {
+        actions::voice::stop_watching_stream(a, cx);
+        let m = model(cx);
+        m.layout.update(cx, |l, cx| l.set_sidebar_width(240., cx));
+    })?;
+    cx.sleep(Duration::from_millis(500)).await;
 
     // perf5's stream ends: the grid has one stream, then the people.
     cx.update(|window, _| window.resize(gpui::size(gpui::px(1280.), gpui::px(800.))))?;

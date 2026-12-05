@@ -78,7 +78,7 @@ impl People {
     /// and bring the tiles in line: created, updated (each notifies only if it changed), dropped.
     pub fn place<V: PeopleHost>(&mut self, slots: usize, pinned: HashSet<Uid>, tcx: &TileContext, cx: &mut Context<V>) -> Placed {
         let roster: Vec<Uid> = tcx.participants.iter().map(|p| p.uid).collect();
-        let shown = self.visible.reconcile(&roster, slots, &pinned).to_vec();
+        let shown = self.visible.reconcile(&roster, slots, &pinned, Some(tcx.me)).to_vec();
         let overflow = slots < roster.len();
         let hidden = if overflow { self.visible.hidden(&roster) } else { Vec::new() };
         let model = Model::global(cx).clone();

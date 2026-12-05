@@ -1,7 +1,8 @@
-//! The stage's layout maths (`features/voice/stage/stageLayout.ts`), ported number for number:
-//! every tile is 16:9; the grid picks the column count that gives the biggest tile for the space;
-//! once tiles would shrink below a floor the tail collapses into a "+N more" tile; a hidden
-//! speaker swaps into view after talking a moment ([`Visible`]).
+//! The stage's layout maths (`features/voice/stage/stageLayout.ts`): every tile is 16:9; the grid
+//! picks the column count that gives the biggest tile for the space; one tile is always reserved
+//! for people; once tiles would shrink below a floor the excess streams collapse into "+N streams"
+//! and excess people into "+N more", and a hidden speaker swaps into view after talking a moment
+//! ([`Visible`]).
 //!
 //! Pure: no GPUI, no clock of its own (the caller passes `now`), so it is unit-tested here.
 
@@ -107,41 +108,89 @@ pub enum Mode {
 }
 
 /// The stage for `people` participants and `streams` live streams in a `width` × `height` content
-/// box: the mode, how many streams and people fit (fewer people than `people` → the "+N more"
-/// tile), the shared tile width, and the row's column cap.
+/// box: the mode, how many stream tiles fit (`streams_more` > 0 → a "+N streams" tile carries that
+/// count), how many person tiles fit (`people_more` → a "+N more" tile carries the rest, or
+/// everyone when `slots == 0`), the shared tile width, and the row's column cap.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Stage {
     pub mode: Mode,
     pub stream_slots: usize,
+    pub streams_more: usize,
     pub slots: usize,
+    pub people_more: bool,
     pub tile_w: f32,
     pub cols: usize,
 }
 
 pub fn stage(people: usize, streams: usize, width: f32, height: f32) -> Stage {
     let measured = width > 0. && height > 0.;
-    let mut stage = Stage { mode: Mode::Unmeasured, stream_slots: streams, slots: people, tile_w: MIN_TILE_W, cols: 1 };
+    let mut stage = Stage {
+        mode: Mode::Unmeasured,
+        stream_slots: streams,
+        streams_more: 0,
+        slots: people,
+        people_more: false,
+        tile_w: MIN_TILE_W,
+        cols: 1,
+    };
     if !measured {
         return stage;
     }
     if streams > 0 || people > 1 {
-        let cap = grid_capacity(width, height, TILE_GAP, MIN_TILE_W);
-        let stream_slots = streams.min(cap);
-        let people_cap = cap - stream_slots;
-        let overflow = people > people_cap && people_cap > 0;
-        let slots = if people > people_cap { people_cap.saturating_sub(1) } else { people };
-        let total = (stream_slots + slots + usize::from(overflow)).max(1);
+        let reserve = usize::from(people > 0);
+        let cap = grid_capacity(width, height, TILE_GAP, MIN_TILE_W).max(reserve + usize::from(streams > 0));
+        let room = cap - reserve;
+        let (stream_slots, streams_more) = if streams <= room { (streams, 0) } else { (room - 1, streams - (room - 1)) };
+        let people_room = cap - stream_slots - usize::from(streams_more > 0);
+        let people_more = people > people_room;
+        let slots = if people_more { people_room - 1 } else { people };
+        let total = (stream_slots + usize::from(streams_more > 0) + slots + usize::from(people_more)).max(1);
         let fit = fit_grid(total, width, height, TILE_GAP, MAX_TILE_W);
         stage.stream_slots = stream_slots;
+        stage.streams_more = streams_more;
         stage.slots = slots;
+        stage.people_more = people_more;
         stage.tile_w = fit.tile_w;
         stage.cols = fit.cols;
         stage.mode = Mode::Grid;
     } else {
         stage.stream_slots = 0;
+        stage.streams_more = 0;
+        stage.people_more = false;
         stage.mode = Mode::Alone { tile_w: alone_tile_w(width, height) };
     }
     stage
+}
+
+/// Split live streams (`order`, the server's order) into those that get a tile (at most `tiles`)
+/// and those that go into "+N streams": `keep` (watched owners) first, then the rest in `order`.
+/// Returns `(visible, hidden)`, each in `order`.
+pub fn split_streams(order: &[Uid], tiles: usize, keep: &HashSet<Uid>) -> (Vec<Uid>, Vec<Uid>) {
+    let mut chosen: HashSet<Uid> = HashSet::with_capacity(tiles.min(order.len()));
+    for &uid in order {
+        if chosen.len() >= tiles {
+            break;
+        }
+        if keep.contains(&uid) {
+            chosen.insert(uid);
+        }
+    }
+    for &uid in order {
+        if chosen.len() >= tiles {
+            break;
+        }
+        chosen.insert(uid);
+    }
+    let mut visible = Vec::with_capacity(chosen.len());
+    let mut hidden = Vec::with_capacity(order.len().saturating_sub(chosen.len()));
+    for &uid in order {
+        if chosen.contains(&uid) {
+            visible.push(uid);
+        } else {
+            hidden.push(uid);
+        }
+    }
+    (visible, hidden)
 }
 
 /// Which participants get a tile when there are more people than slots
@@ -182,7 +231,8 @@ impl Visible {
     /// Reconcile the kept set with the roster (the `useMemo`): below the cap it is simply `all`;
     /// above it the kept users stay in place, pinned ones are added, the rest fill in roster
     /// order, and when there are too many the unpinned user quiet longest goes, one at a time.
-    pub fn reconcile(&mut self, all: &[Uid], slots: usize, pinned: &HashSet<Uid>) -> &[Uid] {
+    /// If pinned users alone outnumber `slots`, `first` (us) is kept ahead of the cut.
+    pub fn reconcile(&mut self, all: &[Uid], slots: usize, pinned: &HashSet<Uid>, first: Option<Uid>) -> &[Uid] {
         if all.len() <= slots {
             self.shown = all.to_vec();
             return &self.shown;
@@ -206,6 +256,14 @@ impl Visible {
             let victim = self.quietest(&next, |u| pinned.contains(&u));
             let Some(victim) = victim else { break };
             next.remove(victim);
+        }
+        if next.len() > slots
+            && slots > 0
+            && let Some(uid) = first
+            && let Some(pos) = next.iter().position(|u| *u == uid)
+            && pos >= slots
+        {
+            next.swap(slots - 1, pos);
         }
         next.truncate(slots);
         self.shown = next;
@@ -252,7 +310,7 @@ impl Visible {
     /// The renderer's `check()`: swap a hidden speaker in if one has talked long enough and the
     /// cooldown passed.
     pub fn check(&mut self, all: &[Uid], slots: usize, pinned: &HashSet<Uid>, now: Instant) -> Check {
-        if all.len() <= slots {
+        if slots == 0 || all.len() <= slots {
             return Check::Idle;
         }
         let shown: HashSet<Uid> = self.shown.iter().copied().collect();
@@ -372,11 +430,11 @@ mod tests {
         let mut v = Visible::default();
         let all: Vec<Uid> = (1..=6).collect();
         // Pinned users are added first, then the roster fills in (the renderer's order, kept as is).
-        assert_eq!(v.reconcile(&all, 4, &pins(&[6])), &[6, 1, 2, 3]);
+        assert_eq!(v.reconcile(&all, 4, &pins(&[6]), None), &[6, 1, 2, 3]);
         // Shrink: the latest unpinned joiner (nobody has spoken) goes; the rest keep their places.
-        assert_eq!(v.reconcile(&all, 3, &pins(&[6])), &[6, 1, 2]);
+        assert_eq!(v.reconcile(&all, 3, &pins(&[6]), None), &[6, 1, 2]);
         // Below the cap: everyone, roster order.
-        assert_eq!(v.reconcile(&all[..3], 4, &pins(&[6])), &[1, 2, 3]);
+        assert_eq!(v.reconcile(&all[..3], 4, &pins(&[6]), None), &[1, 2, 3]);
     }
 
     #[test]
@@ -385,7 +443,7 @@ mod tests {
         let mut v = Visible::default();
         let all: Vec<Uid> = (1..=6).collect();
         let pinned = pins(&[1]);
-        v.reconcile(&all, 4, &pinned);
+        v.reconcile(&all, 4, &pinned, None);
         assert_eq!(v.shown(), &[1, 2, 3, 4]);
         v.speaking(2, true, t0);
         v.speaking(2, false, t0 + Duration::from_millis(100));
@@ -408,9 +466,65 @@ mod tests {
         let t0 = Instant::now();
         let mut v = Visible::default();
         let all: Vec<Uid> = vec![1, 2, 3];
-        v.reconcile(&all, 2, &pins(&[1]));
+        v.reconcile(&all, 2, &pins(&[1]), None);
         v.speaking(2, true, t0);
         v.speaking(3, true, t0);
         assert_eq!(v.check(&all, 2, &pins(&[1]), t0 + Duration::from_secs(1)), Check::Wait(SWAP_COOLDOWN));
+    }
+
+    #[test]
+    fn a_tile_is_always_kept_for_people() {
+        assert_eq!(grid_capacity(512., 336., TILE_GAP, MIN_TILE_W), 4);
+        let s = stage(3, 3, 512., 336.);
+        assert_eq!((s.stream_slots, s.streams_more, s.slots, s.people_more), (3, 0, 0, true));
+        let s = stage(4, 4, 512., 336.);
+        assert_eq!((s.stream_slots, s.streams_more, s.slots, s.people_more), (2, 2, 0, true));
+    }
+
+    #[test]
+    fn streams_past_the_grid_go_into_plus_n_streams() {
+        let s = stage(9, 6, 512., 336.);
+        assert_eq!((s.stream_slots, s.streams_more, s.slots, s.people_more), (2, 4, 0, true));
+        let total = s.stream_slots + usize::from(s.streams_more > 0) + s.slots + usize::from(s.people_more);
+        assert_eq!(total, 4);
+        let expected = fit_grid(4, 512., 336., TILE_GAP, MAX_TILE_W);
+        assert_eq!((s.tile_w, s.cols), (expected.tile_w, expected.cols));
+    }
+
+    #[test]
+    fn the_smallest_stage_has_both_kinds() {
+        assert_eq!(grid_capacity(150., 80., TILE_GAP, MIN_TILE_W), 1);
+        let s = stage(2, 1, 150., 80.);
+        assert_eq!((s.mode, s.stream_slots, s.streams_more, s.slots, s.people_more), (Mode::Grid, 1, 0, 0, true));
+    }
+
+    #[test]
+    fn at_800_by_600() {
+        let s = stage(3, 2, 494., 326.);
+        assert_eq!((s.stream_slots, s.streams_more, s.slots, s.people_more, s.cols), (2, 0, 1, true, 2));
+        let s = stage(3, 2, 254., 326.);
+        assert_eq!((s.stream_slots, s.streams_more, s.slots, s.people_more, s.cols), (0, 2, 0, true, 1));
+    }
+
+    #[test]
+    fn split_streams_keeps_watched_streams_first() {
+        assert_eq!(split_streams(&[1, 2, 3, 4], 2, &pins(&[4])), (vec![1, 4], vec![2, 3]));
+    }
+
+    #[test]
+    fn reconcile_keeps_us_when_pinned_people_overflow() {
+        let mut v = Visible::default();
+        let all: Vec<Uid> = vec![1, 2, 3, 4];
+        assert_eq!(v.reconcile(&all, 1, &pins(&[2, 3, 4]), Some(3)), &[3]);
+    }
+
+    #[test]
+    fn no_swap_without_a_person_tile() {
+        let t0 = Instant::now();
+        let mut v = Visible::default();
+        let all: Vec<Uid> = vec![1, 2, 3];
+        v.reconcile(&all, 0, &pins(&[1]), Some(1));
+        v.speaking(2, true, t0);
+        assert_eq!(v.check(&all, 0, &pins(&[1]), t0 + Duration::from_secs(1)), Check::Idle);
     }
 }

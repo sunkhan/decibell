@@ -2,9 +2,10 @@
 //!
 //! ```text
 //!   alone    → our tile, large, with an invite / share prompt
-//!   grid     → streams first, then participants, all equal-sized 16:9 tiles best-fit to the
-//!              stage; past the tile-size floor the tail collapses into "+N more" and hidden
-//!              speakers swap into view
+//!   grid     → streams first (with one tile always reserved for people), then participants, all
+//!              equal-sized 16:9 tiles best-fit to the stage; streams past the rest collapse into
+//!              "+N streams" (watched streams keep tiles first), people past their room collapse
+//!              into "+N more" and hidden speakers swap into view
 //!   focused  → the watched stream covers the stage with only the bottom dock remaining
 //! ```
 //!
@@ -34,7 +35,7 @@ use crate::dock::{Dock, HeaderStats};
 use crate::focus::FocusView;
 use crate::layout::{self, Mode, Stage, TILE_GAP};
 use crate::people::{People, PeopleHost, TileContext};
-use crate::tiles::{StreamData, StreamTile};
+use crate::tiles::{HiddenStreamData, StreamData, StreamOverflowData, StreamOverflowTile, StreamTile};
 
 /// Padding of the stage's scroll box (`px-6 pb-24 pt-6`): the measured content box is inside it.
 const PAD_X: f32 = 24.;
@@ -47,6 +48,7 @@ struct Shown {
     stage: Stage,
     people: Vec<Uid>,
     streams: Vec<Uid>,
+    hidden_streams: Vec<Uid>,
     channel_name: SharedString,
     focused: Option<Uid>,
     fullscreen: bool,
@@ -66,6 +68,7 @@ pub struct VoicePane {
     shown: Shown,
     people: People,
     stream_tiles: HashMap<Uid, Entity<StreamTile>>,
+    stream_overflow: Option<Entity<StreamOverflowTile>>,
     stats: Entity<HeaderStats>,
     dock: Entity<Dock>,
     focus: Option<Entity<FocusView>>,
@@ -121,6 +124,7 @@ impl VoicePane {
                 stage: layout::stage(0, 0, 0., 0.),
                 people: Vec::new(),
                 streams: Vec::new(),
+                hidden_streams: Vec::new(),
                 channel_name: "Voice".into(),
                 focused: None,
                 fullscreen: false,
@@ -133,6 +137,7 @@ impl VoicePane {
             },
             people: People::new(),
             stream_tiles: HashMap::new(),
+            stream_overflow: None,
             stats,
             dock,
             focus: None,
@@ -234,11 +239,15 @@ impl VoicePane {
         // While a stream is focused the stage is not drawn: its tiles go (a watched tile would
         // otherwise keep a viewer, i.e. a decoder, for a picture nobody sees).
         let focused = watching.focused.filter(|u| streamers.contains(u));
-        let visible_streams: Vec<Uid> = streams.iter().take(stage.stream_slots).map(|s| s.owner_uid).collect();
+        let keep: HashSet<Uid> = watching.list().iter().copied().collect();
+        let order: Vec<Uid> = streams.iter().map(|s| s.owner_uid).collect();
+        let (visible_streams, hidden_streams) = layout::split_streams(&order, stage.stream_slots, &keep);
+        let visible_set: HashSet<Uid> = visible_streams.iter().copied().collect();
         if focused.is_some() {
             self.stream_tiles.clear();
+            self.stream_overflow = None;
         } else {
-            for info in streams.iter().take(stage.stream_slots) {
+            for info in streams.iter().filter(|s| visible_set.contains(&s.owner_uid)) {
                 let owner = info.owner_uid;
                 let own = owner == me;
                 let data = StreamData {
@@ -259,7 +268,37 @@ impl VoicePane {
                     }
                 }
             }
-            self.stream_tiles.retain(|uid, _| visible_streams.contains(uid));
+            self.stream_tiles.retain(|uid, _| visible_set.contains(uid));
+            if hidden_streams.is_empty() {
+                self.stream_overflow = None;
+            } else {
+                let hidden_set: HashSet<Uid> = hidden_streams.iter().copied().collect();
+                let rows: Vec<HiddenStreamData> = streams
+                    .iter()
+                    .filter(|s| hidden_set.contains(&s.owner_uid))
+                    .map(|info| {
+                        let owner = info.owner_uid;
+                        let own = owner == me;
+                        HiddenStreamData {
+                            info: info.clone(),
+                            watching: watching.is_watching(owner),
+                            own,
+                            watching_others: watching.list().iter().any(|u| *u != owner),
+                            blocked: if own { None } else { can_watch(info, &decode).err() },
+                        }
+                    })
+                    .collect();
+                let data = StreamOverflowData {
+                    streams: rows,
+                    width: tile_w,
+                    server: tcx.server,
+                    channel_name: channel_name.clone(),
+                };
+                match &self.stream_overflow {
+                    Some(tile) => tile.update(cx, |t, cx| t.set(data, cx)),
+                    None => self.stream_overflow = Some(cx.new(|cx| StreamOverflowTile::new(data, cx))),
+                }
+            }
         }
         // The focused view lives while any stream is watched (its volume and stats toggle are
         // kept across focus changes, as the renderer kept the hidden panel mounted).
@@ -277,6 +316,7 @@ impl VoicePane {
             stage,
             people: placed.shown,
             streams: visible_streams,
+            hidden_streams,
             channel_name,
             focused,
             fullscreen: watching.fullscreen && focused.is_some(),
@@ -494,8 +534,8 @@ impl VoicePane {
         }
     }
 
-    /// Streams first, then participants (and "+N more"), all equal-sized in rows of the layout's
-    /// column count, each row centred (`gap-3` both ways).
+    /// Streams first (and "+N streams"), then participants (and "+N more"), all equal-sized in rows
+    /// of the layout's column count, each row centred (`gap-3` both ways).
     fn grid_rows(&self, s: &Shown, _cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let w = s.stage.tile_w;
         let height = layout::tile_height(w);
@@ -505,6 +545,11 @@ impl VoicePane {
             .filter_map(|uid| self.stream_tiles.get(uid))
             .map(|t| t.clone().cached(StyleRefinement::default().w(px(w)).h(px(height))).into_any_element())
             .collect();
+        if !s.hidden_streams.is_empty()
+            && let Some(overflow) = &self.stream_overflow
+        {
+            tiles.push(overflow.clone().cached(StyleRefinement::default().w(px(w)).h(px(height))).into_any_element());
+        }
         tiles.extend(
             s.people
                 .iter()
