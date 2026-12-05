@@ -214,7 +214,7 @@ drawn); `load_more()` pages (the sidebar calls it when `member_window::near_load
 a missing member up (50 ms batches of ≤ 200, once per generation, 3 tries 1.5 s apart). The window
 arithmetic of the sidebar is `stores/member_window.rs`, roster order `stores/roster_order.rs`.
 
-## 6. The 87 events
+## 6. The 92 events
 
 `events::route` matches every `CoreEvent` variant with no wildcard, and so does `events::users::directory`
 (the users directory sees each event first). Since the two halves landed every variant has a handler: the M2
@@ -238,6 +238,7 @@ listens while it is open (`cx.subscribe(&model.answers, |this, _, event: &CoreEv
 | 11 | `server_list_received` | `events/servers.rs` |
 | 12 | `memberships_received` | `events/servers.rs` |
 | 13 | `membership_added` | `events/servers.rs` |
+| 13b | `membership_removed` | `events/servers.rs` (a19) |
 | 14 | `community_auth_responded` | `events/servers.rs`; dir: community (owner); hooks `m2::reset_send_pacing`, `m2::community_authenticated`, `m2::attachment_target_changed`, `m3::clear_server_presence` |
 | 15 | `message_received` | `events/chat.rs` (channels) / `events/dm.rs` (`context == "dm"`); dir: central (DM) / community (channel) |
 | 16 | `channel_history_received` | `events/chat.rs`; dir: community |

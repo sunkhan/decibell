@@ -79,6 +79,7 @@ pub fn route(model: &Model, event: CoreEvent, cx: &mut App) {
         E::ServerListReceived(p) => servers::server_list_received(model, &p, cx),
         E::MembershipsReceived(p) => servers::memberships_received(model, &p, cx),
         E::MembershipAdded(p) => servers::membership_added(model, &p, cx),
+        E::MembershipRemoved(p) => servers::membership_removed(model, &p, cx),
         E::CommunityAuthResponded(p) => servers::community_auth_responded(model, &p, cx),
 
         // ── Messages and channels ──

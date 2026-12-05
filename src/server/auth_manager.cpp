@@ -2490,6 +2490,19 @@ std::optional<std::pair<uint32_t, std::string>> AuthManager::getE2eeBackup(int64
 // --- Auto-rejoin community memberships ---
 // (see docs/superpowers/specs/2026-05-14-auto-rejoin-communities-design.md)
 
+static chatproj::CommunityServerInfo communityServerInfoFromRow(const pqxx::row& row) {
+    chatproj::CommunityServerInfo info;
+    info.set_id(row[0].as<int>());
+    info.set_name(row[1].as<std::string>());
+    info.set_description(communityDescription(row[2]));
+    info.set_host_ip(row[3].as<std::string>());
+    info.set_port(row[4].as<int>());
+    info.set_member_count(row[5].as<int>());
+    info.set_picture_version(row[6].as<std::string>());
+    info.set_cert_fingerprint(row[7].as<std::string>());
+    return info;
+}
+
 std::optional<chatproj::CommunityServerInfo> AuthManager::registerMembership(int64_t uid, int64_t server_id) {
     try {
         auto lease = pool_.acquire();
@@ -2516,17 +2529,7 @@ std::optional<chatproj::CommunityServerInfo> AuthManager::registerMembership(int
                 "FROM community_servers WHERE id = $1",
                 server_id, static_cast<int>(chatproj::MAX_COMMUNITY_DESCRIPTION));
             if (!rs.empty()) {
-                const auto& row = rs[0];
-                chatproj::CommunityServerInfo info;
-                info.set_id(row[0].as<int>());
-                info.set_name(row[1].as<std::string>());
-                info.set_description(communityDescription(row[2]));
-                info.set_host_ip(row[3].as<std::string>());
-                info.set_port(row[4].as<int>());
-                info.set_member_count(row[5].as<int>());
-                info.set_picture_version(row[6].as<std::string>());
-                info.set_cert_fingerprint(row[7].as<std::string>());
-                joined = std::move(info);
+                joined = communityServerInfoFromRow(rs[0]);
             }
         }
         txn.commit();
@@ -2537,18 +2540,36 @@ std::optional<chatproj::CommunityServerInfo> AuthManager::registerMembership(int
     }
 }
 
-void AuthManager::revokeMembership(int64_t uid, int64_t server_id) {
+std::optional<chatproj::CommunityServerInfo> AuthManager::revokeMembership(int64_t uid, int64_t server_id) {
     try {
         auto lease = pool_.acquire();
         pqxx::connection& conn = *lease;
         pqxx::work txn(conn);
-        txn.exec_params(
+        const pqxx::result deleted = txn.exec_params(
             "DELETE FROM community_memberships "
             "WHERE uid = $1 AND server_id = $2",
             uid, server_id);
+        std::optional<chatproj::CommunityServerInfo> removed;
+        if (deleted.affected_rows() == 1) {
+            // The same columns and caps as registerMembership / getUserCommunities.
+            const pqxx::result rs = txn.exec_params(
+                "SELECT id, name, LEFT(description, $2), host_ip, port, member_count, "
+                "       COALESCE(picture_version, ''), COALESCE(cert_fingerprint, '') "
+                "FROM community_servers WHERE id = $1",
+                server_id, static_cast<int>(chatproj::MAX_COMMUNITY_DESCRIPTION));
+            if (!rs.empty()) {
+                removed = communityServerInfoFromRow(rs[0]);
+            } else {
+                chatproj::CommunityServerInfo info;
+                info.set_id(static_cast<int>(server_id));
+                removed = std::move(info);
+            }
+        }
         txn.commit();
+        return removed;
     } catch (const std::exception& e) {
         std::cerr << "[DB Error] revokeMembership: " << e.what() << "\n";
+        return std::nullopt;
     }
 }
 
@@ -2574,16 +2595,7 @@ AuthManager::getUserCommunities(int64_t uid) {
 
         out.reserve(rs.size());
         for (const auto& row : rs) {
-            chatproj::CommunityServerInfo info;
-            info.set_id(row[0].as<int>());
-            info.set_name(row[1].as<std::string>());
-            info.set_description(communityDescription(row[2]));
-            info.set_host_ip(row[3].as<std::string>());
-            info.set_port(row[4].as<int>());
-            info.set_member_count(row[5].as<int>());
-            info.set_picture_version(row[6].as<std::string>());
-            info.set_cert_fingerprint(row[7].as<std::string>());
-            out.push_back(std::move(info));
+            out.push_back(communityServerInfoFromRow(row));
         }
         return out;
     } catch (const std::exception& e) {

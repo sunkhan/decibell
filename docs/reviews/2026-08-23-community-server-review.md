@@ -5117,3 +5117,28 @@ review).
 Bar: core `cargo test --lib` 469 passed (436 before; 10 ignored, three of them new and run by hand against
 PipeWire null sinks, all removed); addon build with `index.js` / `index.d.ts` unchanged, smoke load, its unit
 test, the renderer's typecheck; golden events + one. Unrun: everything `cfg(windows)` / macOS.
+
+
+### Feature: a membership that ends reaches the account's other devices (`MEMBERSHIP_REMOVED`) (2026-12-05, a19)
+
+- **Problem**: the multi-device design assumed a leave was already pushed because the community closes every live
+  session of the account (`MEMBERSHIP_REVOKED`). Another device not connected to that community (in the 3-second
+  `MEMBERSHIP_ADDED` wait, backing off on reconnect, or mid-sign-in) never saw the leave and could connect without
+  an invite and re-add the account to a public community.
+- **Wire** (`proto/messages.proto`): `Packet.Type.MEMBERSHIP_REMOVED = 179`, `Packet.payload.membership_removed =
+  181`, `message MembershipRemoved { CommunityServerInfo server = 1; }`. No schema change; older servers never send
+  it and older clients ignore it at their wildcard.
+- **Central** (`src/server/auth_manager.{hpp,cpp}`, `src/server/main.cpp`): factored `communityServerInfoFromRow`;
+  `AuthManager::revokeMembership` returns `std::optional<CommunityServerInfo>` when `affected_rows() == 1` (falling
+  back to `server.id` alone if the `community_servers` row is gone). `MEMBERSHIP_REVOKE_REQ` finishes the DB delete
+  first, then calls `deliver_to_user` on the community shared-secret path or `deliver_to_user_except` on the JWT
+  client clean-up path; nothing sent when no row was deleted.
+- **Core & native client**: `net/central.rs::drop_removed_membership` records `left_communities` (unless spared)
+  and applies K2 via `CommunityClient::removed_elsewhere`: spares already-ending sessions, leaves in flight
+  (`leave_sent`), user-opened sessions (`!rejoin`), and core-opened sessions ≥ 10 s old; quietly leaves core-opened
+  sessions < 10 s old or answering mid-sign-in; wakes and stops connect loops before `CommunityAuthReq`; drops
+  stopped clients. Model `events/servers.rs::membership_removed` clears pending/connected/presence, shows an info
+  toast only if the tile was showing, and returns to Home if active.
+- **Not covered / known hazard**: a device cut off from central when the push is sent can still re-add a public
+  community on reconnect (Open point 6); the pre-existing ordering hazard between separate one-shot community TLS
+  connections for register vs revoke is unchanged.

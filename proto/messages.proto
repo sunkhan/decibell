@@ -321,6 +321,8 @@ message Packet {
     DEVICES_CHANGED      = 176;   // central→the account's other sessions
     PASSWORD_CHANGE_REQ  = 177;   // client→central
     PASSWORD_CHANGE_RES  = 178;   // central→requester
+    // Membership ended (a19, the twin of MEMBERSHIP_ADDED): left, kicked, banned, or cleaned up.
+    MEMBERSHIP_REMOVED   = 179;   // central→every session of the account (a device's own clean-up: its other sessions)
   }
 
   Type type = 1;
@@ -542,6 +544,7 @@ message Packet {
     DevicesChanged           devices_changed        = 178;
     PasswordChangeRequest    password_change_req    = 179;
     PasswordChangeResponse   password_change_res    = 180;
+    MembershipRemoved        membership_removed     = 181;
   }
 }
 
@@ -2433,6 +2436,14 @@ message MembershipRevokeReq {
 // To every session of the account when a community registers a membership
 // it didn't have (another device joined): the client connects to it.
 message MembershipAdded {
+  CommunityServerInfo server = 1;
+}
+
+// To the account's sessions when one of its memberships ends (left, kicked, banned: the community's
+// MEMBERSHIP_REVOKE_REQ; or a device's own clean-up, then to its other sessions). A device that isn't in a
+// session with that community stops connecting to it. `server.id` always; the rest while central still
+// lists the community.
+message MembershipRemoved {
   CommunityServerInfo server = 1;
 }
 

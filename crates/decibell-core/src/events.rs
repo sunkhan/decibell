@@ -249,6 +249,9 @@ pub const SERVER_LIST_RECEIVED: &str = "server_list_received";
 pub const MEMBERSHIPS_RECEIVED: &str = "memberships_received";
 /// Another device of the account joined a community (MEMBERSHIP_ADDED).
 pub const MEMBERSHIP_ADDED: &str = "membership_added";
+/// One of the account's memberships ended while this device wasn't in a session
+/// with it (MEMBERSHIP_REMOVED, a19).
+pub const MEMBERSHIP_REMOVED: &str = "membership_removed";
 pub const COMMUNITY_AUTH_RESPONDED: &str = "community_auth_responded";
 pub const MESSAGE_RECEIVED: &str = "message_received";
 pub const CHANNEL_HISTORY_RECEIVED: &str = "channel_history_received";
@@ -877,6 +880,12 @@ pub fn emit_membership_added(server: ServerInfo) {
     emit(CoreEvent::MembershipAdded(server));
 }
 
+/// One of the account's memberships ended while this device wasn't in a session
+/// with it (MEMBERSHIP_REMOVED): drop its tile.
+pub fn emit_membership_removed(server_id: String) {
+    emit(CoreEvent::MembershipRemoved(MembershipRemovedPayload { server_id }));
+}
+
 pub fn emit_community_auth_responded(payload: CommunityAuthRespondedPayload) {
     emit(CoreEvent::CommunityAuthResponded(payload));
 }
@@ -1131,6 +1140,12 @@ pub struct ChannelMessageRejectedPayload {
     /// Slowmode: whole seconds until the user may post here again (0 for
     /// any other refusal).
     pub retry_after_seconds: i32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MembershipRemovedPayload {
+    pub server_id: String,
 }
 
 #[derive(Debug, Clone, Serialize)]

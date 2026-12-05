@@ -15,7 +15,7 @@ use tokio_util::codec::Framed;
 
 use super::connection::build_packet;
 use super::framing::LengthPrefixCodec;
-use super::proto::{packet, CommunityAuthResponse, Packet};
+use super::proto::{packet, CommunityAuthResponse, ModActionResponse, Packet};
 
 /// What the stand-in saw, in order.
 #[derive(Default, Debug)]
@@ -30,6 +30,8 @@ pub(crate) struct Seen {
     pub auths: Vec<String>,
     /// The token of each SESSION_TOKEN_UPDATE.
     pub token_updates: Vec<String>,
+    /// Number of LEAVE_SERVER_REQ packets received.
+    pub leaves: usize,
 }
 
 pub(crate) struct FakeCommunity {
@@ -84,6 +86,21 @@ impl FakeCommunity {
                             }
                             Some(packet::Payload::SessionTokenUpdate(update)) => {
                                 log.lock().unwrap().token_updates.push(update.jwt_token);
+                            }
+                            Some(packet::Payload::LeaveServerReq(_)) => {
+                                log.lock().unwrap().leaves += 1;
+                                let res = ModActionResponse {
+                                    success: true,
+                                    action: "leave".into(),
+                                    ..Default::default()
+                                };
+                                let data = build_packet(
+                                    packet::Type::ModActionRes,
+                                    packet::Payload::ModActionRes(res),
+                                    None,
+                                );
+                                let _ = framed.send(data).await;
+                                break;
                             }
                             _ => {}
                         }

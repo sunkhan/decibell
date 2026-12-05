@@ -129,4 +129,38 @@ mod tests {
         let decoded = Packet::decode(&bytes[..]).unwrap();
         assert_eq!(decoded.auth_token, "my_jwt_token");
     }
+
+    #[test]
+    fn test_membership_removed_roundtrip() {
+        let packet = Packet {
+            r#type: packet::Type::MembershipRemoved as i32,
+            timestamp: 0,
+            auth_token: String::new(),
+            payload: Some(packet::Payload::MembershipRemoved(MembershipRemoved {
+                server: Some(CommunityServerInfo {
+                    id: 9,
+                    name: "Design Lab".into(),
+                    description: "A public lab".into(),
+                    host_ip: "127.0.0.1".into(),
+                    port: 8084,
+                    member_count: 12,
+                    picture_version: "v1".into(),
+                    cert_fingerprint: "abcd".into(),
+                }),
+            })),
+        };
+        let bytes = packet.encode_to_vec();
+        let decoded = Packet::decode(&bytes[..]).unwrap();
+        assert_eq!(decoded.r#type, packet::Type::MembershipRemoved as i32);
+        match decoded.payload {
+            Some(packet::Payload::MembershipRemoved(r)) => {
+                let s = r.server.unwrap();
+                assert_eq!(
+                    (s.id, s.name.as_str(), s.host_ip.as_str(), s.port),
+                    (9, "Design Lab", "127.0.0.1", 8084)
+                );
+            }
+            other => panic!("Expected MembershipRemoved payload, got {:?}", other),
+        }
+    }
 }

@@ -1024,10 +1024,50 @@ fn sign_in_page_states(cx: &mut TestAppContext) {
 fn every_event_name_is_routed(_cx: &mut TestAppContext) {
     // The router's match has no wildcard, so the compiler already holds it to the
     // enum; this pins the count the docs quote.
-    // 91: `voice_studio_mode` (audit 2, C-23: the STUDIO badge follows the engine),
+    // 92: `voice_studio_mode` (audit 2, C-23: the STUDIO badge follows the engine),
     // `connect_failed` (audit 2, A-13 / A-5: why a connect the core made on its own failed),
-    // and `voice_user_studio_mode` (owner, 2026-12-05, a6: who sends in Studio Mode).
-    assert_eq!(CoreEvent::NAMES.len(), 91);
+    // `voice_user_studio_mode` (owner, 2026-12-05, a6: who sends in Studio Mode),
+    // and `membership_removed` (owner, 2026-12-05, a19: central push for an ended membership).
+    assert_eq!(CoreEvent::NAMES.len(), 92);
+}
+
+#[gpui::test]
+fn a_membership_removed_elsewhere_drops_the_tile(cx: &mut TestAppContext) {
+    let model = signed_in_perf2(cx);
+    let design_lab = ServerId::from_central(3);
+
+    // Pending tile from another device's join: removal drops it and shows an info toast.
+    deliver(&model, cx, [CoreEvent::MembershipAdded(server_info(3, "Design Lab", ""))]);
+    cx.read(|cx| assert!(model.connections.read(cx).is_pending(design_lab)));
+    deliver(&model, cx, [CoreEvent::MembershipRemoved(MembershipRemovedPayload { server_id: "3".into() })]);
+    cx.read(|cx| {
+        let c = model.connections.read(cx);
+        assert!(!c.is_pending(design_lab) && !c.is_connected(design_lab));
+    });
+    assert_eq!(
+        toasts(&model, cx),
+        vec![(Severity::Info, "You're no longer a member of Design Lab.".into(), None)]
+    );
+
+    // Open community on screen: navigates back to Home with no active server or channel.
+    deliver(&model, cx, [auth_ok("3", "3", "Design Lab", 3, daily_gaming_channels())]);
+    cx.update(|cx| crate::actions::servers::open_server(design_lab, cx));
+    deliver(&model, cx, [CoreEvent::MembershipRemoved(MembershipRemovedPayload { server_id: "3".into() })]);
+    cx.read(|cx| {
+        let c = model.connections.read(cx);
+        assert!(!c.is_pending(design_lab) && !c.is_connected(design_lab));
+        let nav = model.nav.read(cx);
+        assert_eq!((nav.active_view, nav.active_server, nav.active_channel.clone()), (ActiveView::Home, None, None));
+    });
+
+    // Community with no tile showing: nothing changes and no toast is shown.
+    let model2 = signed_in_perf2(cx);
+    deliver(&model2, cx, [CoreEvent::MembershipRemoved(MembershipRemovedPayload { server_id: "3".into() })]);
+    assert!(toasts(&model2, cx).is_empty());
+    cx.read(|cx| {
+        let c = model2.connections.read(cx);
+        assert!(!c.is_pending(design_lab) && !c.is_connected(design_lab));
+    });
 }
 
 fn auth_refused_rejoin(server_id: &str) -> CoreEvent {

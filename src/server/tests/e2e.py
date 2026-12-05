@@ -1893,6 +1893,53 @@ def test_multi_device_profile():
                         membership_register_req=pb.MembershipRegisterReq(uid=uo, server_id=sid))
     check("re-registering a membership says nothing", no_packet(a1, pb.Packet.MEMBERSHIP_ADDED))
     cm.close()
+    # Ending a membership (a19): community revoke reaches every device; repeated revoke, nobody;
+    # JWT clean-up reaches only the other devices; orphaned row still carries the id with empty host.
+    for u in (a1, a2, p):
+        u.clear()
+    cm = community_send(pb.Packet.MEMBERSHIP_REVOKE_REQ,
+                        membership_revoke_req=pb.MembershipRevokeReq(uid=uo, server_id=sid))
+    r1 = a1.wait(pb.Packet.MEMBERSHIP_REMOVED, timeout=1.5)
+    r2 = a2.wait(pb.Packet.MEMBERSHIP_REMOVED, timeout=1.5)
+    cm.close()
+    check("an ended membership reaches every device, with the community",
+          r1 is not None and r2 is not None
+          and r1.membership_removed.server.id == sid and r1.membership_removed.server.port == 9123
+          and r1.membership_removed.server.name == "Multi Device"
+          and r2.membership_removed.server.id == sid and r2.membership_removed.server.port == 9123
+          and r2.membership_removed.server.name == "Multi Device")
+    check("... and nobody else (removed)", no_packet(p, pb.Packet.MEMBERSHIP_REMOVED, 0.3))
+    cm = community_send(pb.Packet.MEMBERSHIP_REVOKE_REQ,
+                        membership_revoke_req=pb.MembershipRevokeReq(uid=uo, server_id=sid))
+    check("revoking a membership the account doesn't have says nothing",
+          no_packet(a1, pb.Packet.MEMBERSHIP_REMOVED))
+    cm.close()
+    cm = community_send(pb.Packet.MEMBERSHIP_REGISTER_REQ,
+                        membership_register_req=pb.MembershipRegisterReq(uid=uo, server_id=sid))
+    check("re-registering after revoke reaches both devices",
+          a1.wait(pb.Packet.MEMBERSHIP_ADDED, timeout=1.5) is not None
+          and a2.wait(pb.Packet.MEMBERSHIP_ADDED, timeout=1.5) is not None)
+    cm.close()
+    a1.send(pb.Packet.MEMBERSHIP_REVOKE_REQ, membership_revoke_req=pb.MembershipRevokeReq(server_id=sid))
+    r2 = a2.wait(pb.Packet.MEMBERSHIP_REMOVED, timeout=1.5)
+    check("a device's own membership clean-up reaches the other device",
+          r2 is not None and r2.membership_removed.server.id == sid and r2.membership_removed.server.port == 9123)
+    check("... not the device that cleaned it up", no_packet(a1, pb.Packet.MEMBERSHIP_REMOVED))
+    o3 = User("ozzy2", device="o3")
+    check("a fresh sign-in no longer lists the revoked membership",
+          o3.ok and sid not in [m.id for m in o3.login.memberships])
+    o3.close()
+    orphan_sid = 999999
+    sql("INSERT INTO community_memberships (uid, server_id, joined_at) VALUES (%s, %s, 0)", uo, orphan_sid)
+    cm = community_send(pb.Packet.MEMBERSHIP_REVOKE_REQ,
+                        membership_revoke_req=pb.MembershipRevokeReq(uid=uo, server_id=orphan_sid))
+    ro1 = a1.wait(pb.Packet.MEMBERSHIP_REMOVED, timeout=1.5)
+    ro2 = a2.wait(pb.Packet.MEMBERSHIP_REMOVED, timeout=1.5)
+    cm.close()
+    check("revoking an orphaned membership pushes the id with an empty host",
+          ro1 is not None and ro2 is not None
+          and ro1.membership_removed.server.id == orphan_sid and ro1.membership_removed.server.host_ip == ""
+          and ro2.membership_removed.server.id == orphan_sid and ro2.membership_removed.server.host_ip == "")
     for u in (a1, a2, p):
         u.close()
     time.sleep(0.3)

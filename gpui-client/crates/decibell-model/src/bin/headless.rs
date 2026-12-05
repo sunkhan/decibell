@@ -66,6 +66,7 @@ Account and communities:
   wait booted | logged-in | logged-out
   wait username <name>            we are signed in under that name (our own rename, from any device)
   wait connected <community>      it answered our authentication
+  wait gone <community>           neither connected nor pending (e.g. after `leave`)
   wait roster <community>         its first roster page is in
   wait online <community> <user>  that member shows as online (offline: `wait offline …`)
   open-server <community>         as clicking its tile
@@ -136,6 +137,7 @@ enum Wait {
     LoggedOut,
     Username(String),
     Connected(String),
+    Gone(String),
     Roster(String),
     Presence { community: String, user: String, online: bool },
     Live(live::LiveWait),
@@ -188,6 +190,7 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
                     "logged-out" => Wait::LoggedOut,
                     "username" => Wait::Username(next("wait username", &mut it)?),
                     "connected" => Wait::Connected(next("wait connected", &mut it)?),
+                    "gone" => Wait::Gone(next("wait gone", &mut it)?),
                     "roster" => Wait::Roster(next("wait roster", &mut it)?),
                     "online" | "offline" => Wait::Presence {
                         community: next("wait online", &mut it)?,
@@ -325,6 +328,10 @@ fn holds(wait: &Wait, model: &Model, cx: &App) -> bool {
         Wait::Username(name) => model.auth.read(cx).username.as_deref() == Some(name.as_str()),
         Wait::Connected(name) => community_named(model, name, cx)
             .is_some_and(|(id, community)| community.is_some() && model.connections.read(cx).is_connected(id)),
+        Wait::Gone(name) => community_named(model, name, cx).map_or(true, |(id, _)| {
+            let c = model.connections.read(cx);
+            !c.is_connected(id) && !c.is_pending(id)
+        }),
         Wait::Roster(name) => community_named(model, name, cx)
             .and_then(|(_, community)| community)
             .is_some_and(|c| c.roster.read(cx).meta().is_some_and(|m| !m.refetching)),

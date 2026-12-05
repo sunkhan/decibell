@@ -242,6 +242,7 @@ fn emit_samples() {
     emit_server_list_received(vec![server_info(7, "Daily Gaming"), server_info(8, "Rustaceans")]);
     emit_memberships_received(vec![server_info(7, "Daily Gaming")]);
     emit_membership_added(server_info(9, "Design Lab"));
+    emit_membership_removed("9".into());
     emit_community_auth_responded(CommunityAuthRespondedPayload {
         server_id: "7".into(),
         requested_server_id: "203.0.113.7:50052".into(),
@@ -912,6 +913,8 @@ const NOT_LISTENED: &[&str] = &[
     "connect_failed",
     // Native client: who sends in Studio Mode, for the spatial stage (a6).
     "voice_user_studio_mode",
+    // Native client only (a19): Electron's renderer has no listener.
+    "membership_removed",
 ];
 
 /// The renderer's listeners (the committed list) against the core's event

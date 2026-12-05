@@ -167,6 +167,12 @@
     }
   },
   {
+    "name": "membership_removed",
+    "payload": {
+      "serverId": "9"
+    }
+  },
+  {
     "name": "community_auth_responded",
     "payload": {
       "attachmentPort": 50053,

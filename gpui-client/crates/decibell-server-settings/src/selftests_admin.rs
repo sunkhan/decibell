@@ -16,6 +16,9 @@
 //!   session (the throwaway's) sees the new version arrive and then the removal.
 //! - `membership-added-live` (Design Lab): the throwaway signed in on one device; a second device of
 //!   it joins by invite; the first shows the community's tile and connects (`MEMBERSHIP_ADDED`).
+//! - `membership-removed-live` (Design Lab): the throwaway on two devices; one joins and leaves
+//!   inside the other's 3 s grace (`MEMBERSHIP_REMOVED`, a19), and again after the other is
+//!   connected; neither device nor a fresh sign-in re-adds it.
 //! - `server-settings-guard` (Daily Gaming, alice; nothing is sent): an unsaved Overview edit holds
 //!   Server Settings on Esc, ✕, the backdrop and a tab switch (each shakes the save bar).
 
@@ -60,6 +63,12 @@ pub(super) fn selftests() -> Vec<SelfTest> {
             about: "(stack) the throwaway on two devices: the second joins Design Lab by invite, the first shows and connects the \
                     tile (MEMBERSHIP_ADDED)",
             run: |cx| Box::pin(parent_membership_added(cx)),
+        },
+        SelfTest {
+            name: "membership-removed-live",
+            about: "(stack) the throwaway on two devices: one joins and leaves Design Lab inside the other's 3 s grace \
+                    (MEMBERSHIP_REMOVED, a19), and again once connected; neither device nor a fresh sign-in re-adds it",
+            run: |cx| Box::pin(parent_membership_removed(cx)),
         },
         SelfTest {
             name: "channel-settings-more",
@@ -251,6 +260,102 @@ async fn parent_membership_added(cx: TestCx) -> Result<()> {
     .await;
     clean_up(&cx, &stack, Some(&user)).await;
     result.map(|_| ())
+}
+
+async fn assert_design_lab_not_listed(cx: &TestCx, stack: &Stack, user: &str, label: &str) -> Result<()> {
+    let mut fresh = Peer::start_on(
+        label,
+        &stack.central,
+        &[
+            "login-as", user, &stack.password, "wait", "logged-in", "idle", "3",
+            "dump", "connections", "logout", "wait", "logged-out", "print", "out",
+        ],
+    )?
+    .context("decibell-headless vanished")?;
+    let conns = fresh.dump(cx, "connections", Duration::from_secs(60)).await?;
+    fresh.mark(cx, "out", Duration::from_secs(30)).await?;
+    let want = DESIGN_LAB.to_string();
+    let has = |key: &str| {
+        conns[key]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(want.as_str())))
+    };
+    ensure!(!has("connected") && !has("pending"), "fresh sign-in still lists Design Lab ({want}): {conns}");
+    cx.log(format_args!("fresh sign-in ({label}): Design Lab is in neither connected nor pending ({conns})"));
+    Ok(())
+}
+
+async fn parent_membership_removed(cx: TestCx) -> Result<()> {
+    let Some(stack) = stack_for(DESIGN_LAB)? else {
+        skip_down(&cx);
+        return Ok(());
+    };
+    if !Peer::available()? {
+        cx.log("SKIP: decibell-headless is not built next to this binary (cargo build --release -p decibell-model --features local-central --bin decibell-headless)");
+        return Ok(());
+    }
+    let user = throwaway();
+    let dir = TempDir::new("settings-membership-removed")?;
+    // Not a member to begin with (an earlier run may have left it one).
+    clean_up(&cx, &stack, Some(&user)).await;
+    let result = async {
+        // Round 1: device A joins and leaves inside device B's 3 s MEMBERSHIP_ADDED wait.
+        let file1 = dir.0.join("r1.json");
+        let watcher1 = throwaway_child(&cx, &stack, &user, "watch-removal", &file1);
+        let leaver1 = async {
+            wait_file(&cx, &file1.with_extension("ready"), Duration::from_secs(90)).await?;
+            let mut peer = Peer::start_on(
+                "rem-a1",
+                &stack.central,
+                &[
+                    "login-as", &user, &stack.password, "wait", "logged-in",
+                    "join", "Design Lab", "wait", "connected", "Design Lab",
+                    "leave", "Design Lab", "wait", "gone", "Design Lab", "print", "left",
+                    "logout", "wait", "logged-out", "print", "out",
+                ],
+            )?
+            .context("decibell-headless vanished")?;
+            peer.mark(&cx, "left", Duration::from_secs(60)).await?;
+            touch(&file1.with_extension("left"))?;
+            peer.mark(&cx, "out", Duration::from_secs(30)).await?;
+            wait_file(&cx, &file1.with_extension("watched"), Duration::from_secs(60)).await
+        };
+        let (watched1, left1) = futures::join!(watcher1, leaver1);
+        left1?;
+        watched1?;
+        assert_design_lab_not_listed(&cx, &stack, &user, "rem-c1").await?;
+
+        // Round 2: leave after device B is connected (the community's own MEMBERSHIP_REVOKED, unchanged).
+        let file2 = dir.0.join("r2.json");
+        let connected_path = file2.with_extension("connected").display().to_string();
+        let watcher2 = throwaway_child(&cx, &stack, &user, "watch-removal-connected", &file2);
+        let leaver2 = async {
+            wait_file(&cx, &file2.with_extension("ready"), Duration::from_secs(90)).await?;
+            let mut peer = Peer::start_on(
+                "rem-a2",
+                &stack.central,
+                &[
+                    "login-as", &user, &stack.password, "wait", "logged-in",
+                    "join", "Design Lab", "wait", "connected", "Design Lab", "print", "joined",
+                    "wait-file", &connected_path,
+                    "leave", "Design Lab", "wait", "gone", "Design Lab", "print", "left",
+                    "logout", "wait", "logged-out", "print", "out",
+                ],
+            )?
+            .context("decibell-headless vanished")?;
+            peer.mark(&cx, "joined", Duration::from_secs(60)).await?;
+            peer.mark(&cx, "left", Duration::from_secs(90)).await?;
+            touch(&file2.with_extension("left"))?;
+            peer.mark(&cx, "out", Duration::from_secs(30)).await
+        };
+        let (watched2, left2) = futures::join!(watcher2, leaver2);
+        left2?;
+        watched2?;
+        assert_design_lab_not_listed(&cx, &stack, &user, "rem-c2").await
+    }
+    .await;
+    clean_up(&cx, &stack, Some(&user)).await;
+    result
 }
 
 async fn clean_up_with(cx: &TestCx, stack: &Stack, throwaway: Option<&str>, extra: &[(&str, String)]) {
@@ -718,6 +823,78 @@ async fn watch_membership(cx: &TestCx) -> Result<()> {
     Ok(())
 }
 
+// ── membership-removed-live ─────────────────────────────────────────────────────────────────
+
+async fn watch_removal(cx: &TestCx) -> Result<()> {
+    let file = state_file()?;
+    let server = daily_gaming();
+    wait_for(cx, Duration::from_secs(15), "the memberships", |cx| model(cx).auth.read(cx).is_authenticated).await?;
+    cx.sleep(Duration::from_secs(3)).await;
+    ensure!(
+        cx.update(move |_, cx| {
+            let c = model(cx).connections.read(cx);
+            !c.is_connected(server) && !c.is_pending(server)
+        })?,
+        "already a member of the community"
+    );
+    touch(&file.with_extension("ready"))?;
+    let left = file.with_extension("left");
+    let mut tile_appeared = false;
+    let wait_started = Instant::now();
+    while !left.exists() {
+        ensure!(wait_started.elapsed() < Duration::from_secs(90), "timed out waiting for {}", left.display());
+        let shown = cx.update(move |_, cx| {
+            let c = model(cx).connections.read(cx);
+            c.is_connected(server) || c.is_pending(server)
+        })?;
+        tile_appeared |= shown;
+        cx.sleep(Duration::from_millis(50)).await;
+    }
+    let watch_started = Instant::now();
+    while watch_started.elapsed() < Duration::from_secs(10) {
+        let (connected, pending, revoked_toast) = cx.update(move |_, cx| {
+            let m = model(cx);
+            let c = m.connections.read(cx);
+            let revoked = m.toasts.read(cx).toasts().iter().any(|t| t.title == "Membership revoked");
+            (c.is_connected(server), c.is_pending(server), revoked)
+        })?;
+        tile_appeared |= connected || pending;
+        ensure!(!revoked_toast, "unexpected 'Membership revoked' toast while watching removal");
+        if watch_started.elapsed() >= Duration::from_secs(2) {
+            ensure!(!connected && !pending, "Design Lab reappeared (connected={connected}, pending={pending})");
+        }
+        cx.sleep(Duration::from_millis(100)).await;
+    }
+    cx.log(format_args!("watched 10 s after leave: Design Lab stayed gone (tile appeared at all: {tile_appeared})"));
+    touch(&file.with_extension("watched"))
+}
+
+async fn watch_removal_connected(cx: &TestCx) -> Result<()> {
+    let file = state_file()?;
+    let server = daily_gaming();
+    wait_for(cx, Duration::from_secs(15), "the memberships", |cx| model(cx).auth.read(cx).is_authenticated).await?;
+    cx.sleep(Duration::from_secs(3)).await;
+    ensure!(
+        cx.update(move |_, cx| !model(cx).connections.read(cx).is_connected(server))?,
+        "already a member of the community"
+    );
+    touch(&file.with_extension("ready"))?;
+    wait_for(cx, Duration::from_secs(60), "Design Lab to connect on device B", move |cx| {
+        model(cx).connections.read(cx).is_connected(server)
+    })
+    .await?;
+    cx.log("round 2: device B is connected to Design Lab");
+    touch(&file.with_extension("connected"))?;
+    wait_file(cx, &file.with_extension("left"), Duration::from_secs(60)).await?;
+    let t = wait_for(cx, Duration::from_secs(5), "Design Lab to drop after the other device left", move |cx| {
+        let c = model(cx).connections.read(cx);
+        !c.is_connected(server) && !c.is_pending(server)
+    })
+    .await?;
+    cx.log(format_args!("round 2: device B dropped Design Lab ({} ms after .left)", t.as_millis()));
+    Ok(())
+}
+
 /// The throwaway's phases this module adds (`check_throwaway` signs it in first and out after).
 pub(super) async fn throwaway_phase(cx: &TestCx, phase: &str) -> Result<()> {
     match phase {
@@ -744,6 +921,8 @@ pub(super) async fn throwaway_phase(cx: &TestCx, phase: &str) -> Result<()> {
         "give-back" => give_back(cx).await,
         "observe-picture" => observe_picture(cx).await,
         "watch-membership" => watch_membership(cx).await,
+        "watch-removal" => watch_removal(cx).await,
+        "watch-removal-connected" => watch_removal_connected(cx).await,
         other => bail!("unknown phase {other:?}"),
     }
 }

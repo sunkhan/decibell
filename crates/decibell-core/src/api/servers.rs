@@ -522,7 +522,7 @@ async fn forget_leaving(host: &str, port: u16) {
 /// The client this device has for the community `server_id` at host:port: by
 /// id, or by address (an invite join opens under "host:port" until the
 /// community reports its central id).
-fn client_for<'a>(
+pub(crate) fn client_for<'a>(
     communities: &'a std::collections::HashMap<String, CommunityClient>,
     server_id: &str,
     host: &str,

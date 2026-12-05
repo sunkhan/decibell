@@ -520,8 +520,10 @@ public:
 
     /// Idempotent delete. Called by the community-side kick/ban/leave
     /// path (shared secret) and by the client-side stale-membership
-    /// cleanup (JWT auth).
-    void revokeMembership(int64_t uid, int64_t server_id);
+    /// cleanup (JWT auth). Returns the community, as a login lists it
+    /// (or an info with only `id` when no `community_servers` row exists),
+    /// when a row was deleted, or nullopt otherwise (a19).
+    std::optional<chatproj::CommunityServerInfo> revokeMembership(int64_t uid, int64_t server_id);
 
     /// Memberships a login lists (LOGIN_RES): the account's oldest
     /// MAX_LOGIN_MEMBERSHIPS. One entry is at most ~1 KiB (a 512-byte

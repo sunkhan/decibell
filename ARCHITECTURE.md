@@ -240,7 +240,7 @@ HTTPS host is pinned to the same fingerprint.
 | DMs | `DIRECT_MSG` (6), `DM_CONVERSATIONS_*` (68–69), `DM_HISTORY_*` (70–71), `DM_MARK_READ_REQ` (72), `DM_DELETE_*` (76–77), `DM_MESSAGE_DELETED` (78), `DM_EDIT_*` (121–122), `DM_MESSAGE_EDITED` (123), `DM_READ_SYNC` (168) | central |
 | Calls | `CALL_SIGNAL` (128) | central relay |
 | E2EE keys | `E2EE_PUBLISH_KEYS_*` (129–130), `E2EE_FETCH_KEYS_*` (131–132), `E2EE_FETCH_BACKUP_*` (133–134), `E2EE_KEYS_CHANGED` (135) | central |
-| Directory, memberships, invites | `SERVER_LIST_*` (8–9), `INVITE_RESOLVE_*` (48–49), `MEMBERSHIP_REVOKE_REQ` (74, also client→central for stale cleanup), `MEMBERSHIP_ADDED` (170), `FETCH_SERVER_PICTURE_*` (85–86), `SERVER_PICTURE_CHANGED` (87) | central |
+| Directory, memberships, invites | `SERVER_LIST_*` (8–9), `INVITE_RESOLVE_*` (48–49), `MEMBERSHIP_REVOKE_REQ` (74, also client→central for stale cleanup), `MEMBERSHIP_ADDED` (170), `MEMBERSHIP_REMOVED` (179), `FETCH_SERVER_PICTURE_*` (85–86), `SERVER_PICTURE_CHANGED` (87) | central |
 | Community↔central | `SERVER_HEARTBEAT` (30), `SERVER_HEARTBEAT_RES` (75), `INVITE_REGISTER/UNREGISTER_REQ` (46–47), `MEMBERSHIP_REGISTER/REVOKE_REQ` (73–74), `SYNC_SERVER_PICTURE_REQ` (84) | both servers |
 | Community session | `COMMUNITY_AUTH_*` (10–11), `SERVER_META_UPDATE` (44), `MEMBERSHIP_REVOKED` (45), `LEAVE_SERVER_REQ` (43), `SESSION_TOKEN_UPDATE` (163), `PRESENCE_VISIBILITY` (152) | community |
 | Messages | `CHANNEL_MSG` (12), `CHANNEL_MSG_REJECTED` (127), `CHANNEL_HISTORY_*` (50–51), `MESSAGE_EDIT_*` (124–125), `CHANNEL_MESSAGE_EDITED` (126), `MESSAGE_DELETE_*` (79–80), `CHANNEL_MESSAGE_DELETED` (81), `CHANNEL_PRUNED` (54), `CHANNEL_WIPE_*` (55–56), `CHANNEL_WIPED` (57), `MESSAGE_SEARCH_*` (156–157) | community |
@@ -335,7 +335,7 @@ channels the server stores stand-ins; the real metadata and the per-file key rid
   into host:port + cert fingerprint + a preview (name, description, member count, picture version). The
   client joins by `COMMUNITY_AUTH_REQ` with `invite_code`.
 - Communities register memberships with central (`MEMBERSHIP_REGISTER_REQ`), which is how sign-in
-  returns them and how `MEMBERSHIP_ADDED` reaches the account's other devices. `FRIENDS_IN_COMMUNITY_REQ`
+  returns them and how `MEMBERSHIP_ADDED` and `MEMBERSHIP_REMOVED` reach the account's devices. `FRIENDS_IN_COMMUNITY_REQ`
   asks central which friends are already members (the friend list is never sent to a community).
 
 ### 4.5 Message search (community)
@@ -419,7 +419,7 @@ and verified before use (fail closed when the peer has keys). Specs `2026-08-28-
 ### 4.12 Several devices (central)
 
 What one device does reaches the account's others: `OWN_PRESENCE`, DM echoes / edits / deletes,
-`DM_READ_SYNC`, friend list changes, profile pushes, `MEMBERSHIP_ADDED`, `DEVICES_CHANGED`,
+`DM_READ_SYNC`, friend list changes, profile pushes, `MEMBERSHIP_ADDED`, `MEMBERSHIP_REMOVED`, `DEVICES_CHANGED`,
 `E2EE_KEYS_CHANGED` (another device made a new identity: lock), calls (§4.11).
 
 ---

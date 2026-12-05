@@ -95,6 +95,7 @@ pub fn directory(model: &Model, event: &CoreEvent, cx: &mut App) {
         | E::ServerListReceived(_)
         | E::MembershipsReceived(_)
         | E::MembershipAdded(_)
+        | E::MembershipRemoved(_)
         | E::ChannelPruned(_)
         | E::ChannelUpdated(_)
         | E::ChannelWipeResponded(_)

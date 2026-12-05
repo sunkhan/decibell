@@ -8,7 +8,7 @@ use decibell_core::events::{
     BanListReceivedPayload, ConnectFailedPayload, ChannelActionRespondedPayload, ChannelListUpdatedPayload,
     ChannelOverwritesReceivedPayload, ChannelUpdatedPayload, CommunityAuthRespondedPayload, ConnectionEventPayload,
     InviteCreateRespondedPayload, InviteListReceivedPayload, InviteRevokeRespondedPayload, MemberListReceivedPayload,
-    MemberRemovePayload, MemberUpsertPayload, MembershipRevokedPayload, MembershipsReceivedPayload,
+    MemberRemovePayload, MemberUpsertPayload, MembershipRemovedPayload, MembershipRevokedPayload, MembershipsReceivedPayload,
     ModActionRespondedPayload, RoleActionRespondedPayload, RoleListReceivedPayload, ServerInfo,
     ServerListReceivedPayload, ServerMetaUpdatedPayload, ServerPictureChangedPayload, ServerPictureReceivedPayload,
     ServerPictureUpdateRespondedPayload,
@@ -73,6 +73,35 @@ pub fn membership_added(model: &Model, p: &ServerInfo, cx: &mut App) {
         s.set_picture_version(server, &p.picture_version, cx);
     });
     model.connections.update(cx, |c, cx| c.add_pending(server, cx));
+}
+
+/// One of the account's memberships ended while this device wasn't in a session with that
+/// community (MEMBERSHIP_REMOVED: left on another device, kicked or banned while away from
+/// it): the core stopped connecting. A device in a session there hears it from the community
+/// itself (`membership_revoked`).
+pub fn membership_removed(model: &Model, p: &MembershipRemovedPayload, cx: &mut App) {
+    let server = ServerId::from_wire(&p.server_id);
+    let shown = {
+        let c = model.connections.read(cx);
+        c.is_connected(server) || c.is_pending(server)
+    };
+    model.connections.update(cx, |c, cx| {
+        c.remove_pending(server, cx);
+        c.remove_connected(server, cx);
+    });
+    todo::m3::clear_server_presence(model, server, None, cx);
+    if shown {
+        let name = model.servers.read(cx).get(server).map(|s| s.name.to_string());
+        let name = name.as_deref().unwrap_or("a community server");
+        model.toasts.update(cx, |t, cx| t.info(format!("You're no longer a member of {name}."), None, cx));
+    }
+    if model.nav.read(cx).active_server == Some(server) {
+        model.nav.update(cx, |nav, cx| {
+            nav.set_active_server(None, cx);
+            nav.set_active_channel(None, cx);
+            nav.set_active_view(ActiveView::Home, cx);
+        });
+    }
 }
 
 // ── A community answered our authentication ─────────────────────────────────

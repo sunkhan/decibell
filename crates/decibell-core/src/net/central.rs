@@ -836,6 +836,11 @@ impl CentralClient {
                         crate::rt::spawn(join_added_membership(state.clone(), uid, info));
                     }
                 }
+                Some(packet::Payload::MembershipRemoved(removed)) => {
+                    if let Some(info) = removed.server {
+                        drop_removed_membership(&state, info).await;
+                    }
+                }
                 Some(packet::Payload::SessionClosed(closed)) => {
                     let signed_out = closed.reason == session_closed::Reason::SignedOut as i32;
                     let password_changed = closed.reason == session_closed::Reason::PasswordChanged as i32;
@@ -1148,6 +1153,81 @@ async fn join_added_membership(
     crate::api::servers::rejoin_membership_in(&state, server_id, host, port).await;
 }
 
+/// Central told us one of this account's memberships ended (MEMBERSHIP_REMOVED, a19):
+/// remember the address so a stale MEMBERSHIP_ADDED won't reconnect (K1), and stop or
+/// quietly leave any core-opened client for that community (K2).
+pub(crate) async fn drop_removed_membership(
+    state: &Arc<Mutex<AppState>>,
+    info: crate::net::proto::CommunityServerInfo,
+) {
+    use crate::net::community::Removal;
+
+    let id_str = info.id.to_string();
+    let (emit_id, removed_client, leave_tx) = {
+        let mut s = state.lock().await;
+        let found = crate::api::servers::client_for(
+            &s.communities,
+            &id_str,
+            &info.host_ip,
+            info.port as u16,
+        )
+        .map(|c| (c.server_id.clone(), c.host.clone(), c.port, c.removed_elsewhere()));
+
+        let addr = if !info.host_ip.is_empty() && info.port > 0 {
+            Some((info.host_ip.to_ascii_lowercase(), info.port as u16))
+        } else if let Some((_, ref host, port, _)) = found {
+            (!host.is_empty() && port > 0).then(|| (host.to_ascii_lowercase(), port))
+        } else {
+            crate::net::directory::lookup(info.id.into())
+        };
+
+        match found {
+            Some((_, _, _, Removal::Spared)) => (None, None, None),
+            Some((key, _, _, action)) => {
+                if let Some(addr) = addr {
+                    s.left_communities.insert(addr, std::time::Instant::now());
+                }
+                match action {
+                    Removal::Spared => unreachable!(),
+                    Removal::Leave(tx) => (None, None, Some((key, tx))),
+                    Removal::Answering | Removal::Woken => (None, None, None),
+                    Removal::Drop => {
+                        crate::e2ee::channel_keys::forget_server(&mut s, &key);
+                        let client = s.communities.remove(&key);
+                        (Some(key), client, None)
+                    }
+                }
+            }
+            None => {
+                if let Some(addr) = addr {
+                    s.left_communities.insert(addr, std::time::Instant::now());
+                }
+                (Some(id_str), None, None)
+            }
+        }
+    };
+
+    if let Some(mut client) = removed_client {
+        client.disconnect();
+    }
+    if let Some((key, tx)) = leave_tx {
+        let pkt = build_packet(
+            packet::Type::LeaveServerReq,
+            packet::Payload::LeaveServerReq(LeaveServerRequest {}),
+            None,
+        );
+        if !matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(5), tx.send(pkt)).await,
+            Ok(Ok(()))
+        ) {
+            log::warn!("[membership] quiet leave for {} failed to send", key);
+        }
+    }
+    if let Some(key) = emit_id {
+        events::emit_membership_removed(key);
+    }
+}
+
 /// Central refused this password sign-in for good: wrong password or no
 /// such account (it doesn't say which, on purpose). LoginResponse has no
 /// error code, so this matches central's message (src/server/main.cpp
@@ -1251,6 +1331,36 @@ mod tests {
         // Left long ago: a new join elsewhere is real.
         assert!(!stale_after_leaving(Some(now - STALE_ADDED_AFTER_LEAVING), now));
         assert!(!stale_after_leaving(Some(now - std::time::Duration::from_secs(300)), now));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_membership_added_then_removed_never_connects() {
+        use crate::events::{testing, CoreEvent};
+        use crate::net::test_support::state_with_token;
+        use std::time::Duration;
+
+        testing::install_recording_sink();
+        let state = state_with_token("tok");
+        state.lock().await.uid = 42;
+        let info = CommunityServerInfo {
+            id: 777_001,
+            name: "Race Lab".into(),
+            host_ip: "127.0.0.1".into(),
+            port: 19991,
+            ..Default::default()
+        };
+        let _ = testing::take_events(|e| matches!(e, CoreEvent::MembershipAdded(s) if s.id == info.id));
+        let added = tokio::spawn(super::join_added_membership(state.clone(), 42, info.clone()));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        super::drop_removed_membership(&state, info.clone()).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        added.await.expect("join_added_membership task");
+        assert!(
+            !state.lock().await.communities.contains_key("777001"),
+            "a removed membership still opened a client"
+        );
+        let added_events = testing::take_events(|e| matches!(e, CoreEvent::MembershipAdded(s) if s.id == info.id));
+        assert!(added_events.is_empty(), "a removed membership still emitted MembershipAdded");
     }
 
     #[test]

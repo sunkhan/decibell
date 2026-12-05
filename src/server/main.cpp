@@ -1961,14 +1961,17 @@ private:
         // --- AUTO-REJOIN: REVOKE A MEMBERSHIP (dual-origin) ---
         // Two callers can revoke: community server (shared-secret,
         // kick/ban/leave path) or JWT-authed client (stale-membership
-        // cleanup). Community can revoke any user (by uid); client can
-        // only revoke its own (the session's uid).
+        // cleanup). Community can revoke any user (by uid) and central
+        // pushes MEMBERSHIP_REMOVED to every session of the account;
+        // client can only revoke its own (the session's uid) and central
+        // pushes MEMBERSHIP_REMOVED to its other sessions (a19).
         else if (packet.type() == chatproj::Packet::MEMBERSHIP_REVOKE_REQ) {
             const auto& req = packet.membership_revoke_req();
             if (req.server_id() == 0) return;
 
+            const bool from_community = auth_manager_.verifySharedSecret(packet.auth_token());
             int64_t target_uid = 0;
-            if (auth_manager_.verifySharedSecret(packet.auth_token())) {
+            if (from_community) {
                 target_uid = req.uid();
                 if (target_uid <= 0) return;
             } else if (authenticated_) {
@@ -1977,7 +1980,16 @@ private:
                 std::cout << "[Security] Dropped membership_revoke - no valid auth.\n";
                 return;
             }
-            auth_manager_.revokeMembership(target_uid, req.server_id());
+            if (auto removed = auth_manager_.revokeMembership(target_uid, req.server_id())) {
+                chatproj::Packet gone;
+                gone.set_type(chatproj::Packet::MEMBERSHIP_REMOVED);
+                *gone.mutable_membership_removed()->mutable_server() = std::move(*removed);
+                if (from_community) {
+                    manager_.deliver_to_user(target_uid, gone);
+                } else {
+                    manager_.deliver_to_user_except(target_uid, this, gone);
+                }
+            }
         }
 
         // --- SYNC_SERVER_PICTURE_REQ ---

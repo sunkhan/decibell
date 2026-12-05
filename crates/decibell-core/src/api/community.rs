@@ -412,12 +412,29 @@ pub struct LeaveServerArgs {
 
 pub async fn leave_server(args: LeaveServerArgs) -> Result<(), CoreError> {
     crate::rt::run(async move {
-        send_for_server(
+        // Set before sending so a MEMBERSHIP_REMOVED push overtaking the
+        // community's answer leaves this session alone (K2 case 1, a19).
+        {
+            let state = state::shared();
+            let s = state.lock().await;
+            if let Some(client) = s.communities.get(&args.server_id) {
+                client.mark_leaving();
+            }
+        }
+        let res = send_for_server(
             &args.server_id,
             packet::Type::LeaveServerReq,
             packet::Payload::LeaveServerReq(LeaveServerRequest {}),
         )
-        .await
+        .await;
+        if res.is_err() {
+            let state = state::shared();
+            let s = state.lock().await;
+            if let Some(client) = s.communities.get(&args.server_id) {
+                client.clear_leaving();
+            }
+        }
+        res
     })
     .await
 }

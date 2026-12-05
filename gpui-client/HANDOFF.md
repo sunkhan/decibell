@@ -1638,10 +1638,12 @@ private memory) before deciding whether the pin stays.
   account a member. A leave inside that window (or before a late push) therefore did not stick. Fixed in the
   core (`6b9de79`: `AppState::left_communities`; a push for a community this device just left or was removed
   from is ignored for 60 s, until the user joins again; unit test `a_membership_push_right_after_leaving_is_stale`).
-  **Not covered, and it needs a server change**: another device of the account that was online during a join
-  and a leave within that window never saw the leave (central sends no "you left"), so it connects and re-adds
-  the account. Decision for the owner: a MEMBERSHIP_REMOVED push from central, or the community refusing an
-  auto-join for N seconds after a leave. Electron shares the core and the race; not run there.
+  **Closed for online devices by a19** (`MEMBERSHIP_REMOVED` push from central, 2026-12-05): when central deletes
+  a membership row it pushes `MEMBERSHIP_REMOVED` to the account's devices, which record `left_communities`, stop
+  pending/backing-off connects, and quietly leave a core-opened rejoin accepted less than 10 s ago. **Remaining
+  case (accepted, a19 Open point 6)**: a device cut off from central at the moment of the push never receives it
+  and, if its own client reconnects to a public community afterwards, can still re-add the account. Electron shares
+  the core and ignores the new event in its renderer; not run there.
   **Checked live since (`wip/fix-servers`, self-test `servers-leave-rejoin`)**: after a leave by the menu nothing
   joins again for 8 s (the join's MEMBERSHIP_ADDED echo included), and a leave followed at once by a re-join through
   the invite joins and stays (`forget_leaving` clears the 60 s window; the tile and our member row are there 8 s
@@ -1838,7 +1840,10 @@ that changes what is heard needs its sample-exact test and his listening test be
   devices. **The rule "no wire or server changes" is lifted for this change only** (asked twice, his answer:
   "Yes, for this change only"): `proto/messages.proto`, central, the core, the client, with central's e2e suite
   and both sanitizer runs and the client's tests on the local stack. He rebuilds central on the Hetzner box; a
-  server from before the change simply never sends it.
+  server from before the change simply never sends it. **Built** (2026-12-05): `MEMBERSHIP_REMOVED = 179` /
+  `membership_removed = 181`, central `revokeMembership` + `deliver_to_user` / `deliver_to_user_except`, core K1/K2
+  (10 s `REMOVED_REJOIN_GRACE` quiet leave), model `membership_removed` (92 routed events), `e2e.py` checks,
+  core/model unit tests, and `membership-removed-live`. *(Owner deployment: rebuild central on the Hetzner box.)*
 - **a22. Themes** (`docs/audit2-themes.md`; 9.3): **T-6** fix (a track colour that shows on Matinee's surfaces;
   the dark themes unchanged — **built** 2026-12-05: `MATINEE_TRACK` `#d6d2de`, `Theme::color_track`, sliders,
   threshold bar, audio attachment bars, unit test `the_track_shows_on_matinee_and_is_unchanged_elsewhere`). **T-9**

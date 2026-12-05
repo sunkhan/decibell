@@ -241,7 +241,7 @@ push, wait for it to go green, then tag (HANDOFF §5.15).
   licence is undecided and no native release goes out before it is; Sentry may be removed ("I might remove
   Sentry"): don't build more on it. **One wire change is allowed**: a `MEMBERSHIP_REMOVED` push from central to
   the account's other devices (the rule "no wire or server changes" in the native client's work is lifted for
-  that change only).
+  that change only; built 2026-12-05, a19).
 - **Native client: dates, times and numbers follow the system's regional formats** (owner, 2026-11-26:
   "the date system is hardcoded to the US system; it should follow the system's setting"). The UI language
   stays English; the short-date order and separator, 12- / 24-hour time, the first day of the week and
@@ -371,7 +371,8 @@ push, wait for it to go green, then tag (HANDOFF §5.15).
   account's: online until the last device leaves, Away only while every device idles. Whatever one device
   changes reaches the others: `OWN_PRESENCE` (status, message, friends-only DMs, idle), DM echoes / edits /
   deletes to every device, `DM_READ_SYNC`, friend lists, profile pushes to the account's other devices,
-  `MEMBERSHIP_ADDED`. Calls ring every device of the callee; the first answer takes the call
+  `MEMBERSHIP_ADDED`, `MEMBERSHIP_REMOVED` (a membership that ends, by the community's revoke or a device's own
+  clean-up, to every device of the account; a device not in a session with that community stops connecting to it). Calls ring every device of the callee; the first answer takes the call
   (`ANSWERED_ELSEWHERE` / `DECLINED_ELSEWHERE` to the rest), BUSY only when no device can ring, and the
   rest of the call stays between those two connections. A password sign-in needs a device id.
 - **Devices and passwords** (`docs/superpowers/specs/2026-10-19-devices-and-password-design.md`, owner

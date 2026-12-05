@@ -113,6 +113,8 @@ core_events! {
     MembershipsReceived(MembershipsReceivedPayload) => MEMBERSHIPS_RECEIVED;
     /// Another device of the account joined a community we aren't connected to (MEMBERSHIP_ADDED): show its tile; core then connects.
     MembershipAdded(ServerInfo) => MEMBERSHIP_ADDED;
+    /// One of the account's memberships ended while this device wasn't in a session with it (MEMBERSHIP_REMOVED): drop its tile.
+    MembershipRemoved(MembershipRemovedPayload) => MEMBERSHIP_REMOVED;
     /// A community answered our authentication (channels, server meta, limits), or refused it.
     CommunityAuthResponded(CommunityAuthRespondedPayload) => COMMUNITY_AUTH_RESPONDED;
 

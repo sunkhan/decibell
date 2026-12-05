@@ -199,6 +199,17 @@ struct SessionFlags {
     /// auto-rejoin, another device's join, or a reconnect), not by a join
     /// the user asked for: its answer says so (`rejoin`).
     rejoin: AtomicBool,
+    /// This device sent LEAVE_SERVER_REQ on this session (cleared if the
+    /// community refuses the leave): a MEMBERSHIP_REMOVED push arriving
+    /// before the community's answer leaves this session alone (K2 case 1).
+    leave_sent: AtomicBool,
+    /// Central told us this account's membership ended (MEMBERSHIP_REMOVED,
+    /// a19): a running connect loop stops without signing in, and a
+    /// core-opened connection leaves quietly once answered (K2 cases 3–5).
+    removed_elsewhere: AtomicBool,
+    /// When the community accepted this session's authentication (for the
+    /// 10 s grace in K2 case 3). Cleared when its read loop ends.
+    signed_in_at: std::sync::Mutex<Option<std::time::Instant>>,
     /// The token (as this device holds it) presented on the current
     /// connection.
     presented: std::sync::Mutex<Option<String>>,
@@ -231,6 +242,59 @@ pub(crate) fn refusal(error_code: &str) -> Refusal {
     }
 }
 
+/// How old a core-opened live session may be and still count as a race with a
+/// removal (a connect that re-added the account right after another device
+/// left): younger leaves again quietly; older is left alone (K2 case 3, a19).
+pub(crate) const REMOVED_REJOIN_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemovalKind {
+    Spared,
+    Leave,
+    Answering,
+    Woken,
+    Drop,
+}
+
+pub(crate) enum Removal {
+    Spared,
+    Leave(mpsc::Sender<Vec<u8>>),
+    Answering,
+    Woken,
+    Drop,
+}
+
+/// Pure decision for K2 (a19): given a client's state when central pushes
+/// `MEMBERSHIP_REMOVED`, decide whether to leave it alone, quietly leave it,
+/// let its in-flight sign-in answer decide, wake its connect loop, or drop it.
+pub(crate) fn removal(
+    terminated: bool,
+    leave_sent: bool,
+    alive: bool,
+    rejoin: bool,
+    signed_in_for: Option<std::time::Duration>,
+    loop_running: bool,
+) -> RemovalKind {
+    if terminated || leave_sent {
+        return RemovalKind::Spared;
+    }
+    if alive {
+        if !rejoin {
+            return RemovalKind::Spared;
+        }
+        return match signed_in_for {
+            Some(age) if age >= REMOVED_REJOIN_GRACE => RemovalKind::Spared,
+            Some(_) => RemovalKind::Leave,
+            None => RemovalKind::Answering,
+        };
+    }
+    if loop_running {
+        RemovalKind::Woken
+    } else {
+        RemovalKind::Drop
+    }
+}
+
 /// What the connect loop says while it waits for central's next token
 /// (`connect_failed`'s message starts so; the UI reads it).
 pub const WAITING_FOR_TOKEN: &str = "WAITING_FOR_TOKEN: ";
@@ -260,21 +324,46 @@ fn stale_token_seam(jwt: &str) -> String {
 /// Unit tests only: hold a server's connect loop after it connected and
 /// before it looks for its client (audit 2, V-3's window), until released.
 #[cfg(test)]
-pub(crate) static HOLD_BEFORE_STORE: std::sync::Mutex<Option<(String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>> =
-    std::sync::Mutex::new(None);
+static HOLD_BEFORE_STORE: std::sync::Mutex<Vec<(String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>> =
+    std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 async fn hold_before_store(server_id: &str) {
     let hold = HOLD_BEFORE_STORE
         .lock()
         .unwrap()
-        .as_ref()
-        .filter(|(id, _, _)| id == server_id)
+        .iter()
+        .find(|(id, _, _)| id == server_id)
         .map(|(_, reached, release)| (reached.clone(), release.clone()));
     if let Some((reached, release)) = hold {
         reached.notify_one();
         release.notified().await;
     }
+}
+
+/// End a connecting client whose membership was removed on central: remove it
+/// (only if this loop still owns it), forget its channel keys, emit
+/// `membership_removed`, and drop the removed client last (its `Drop` aborts
+/// this task).
+async fn stop_removed(
+    state: &Arc<Mutex<AppState>>,
+    server_id: &str,
+    flags: &Arc<SessionFlags>,
+) {
+    let removed = {
+        let mut s = state.lock().await;
+        match s.communities.get(server_id) {
+            Some(c) if c.owns(flags) => {
+                crate::e2ee::channel_keys::forget_server(&mut s, server_id);
+                s.communities.remove(server_id)
+            }
+            _ => None,
+        }
+    };
+    if removed.is_some() {
+        events::emit_membership_removed(server_id.to_string());
+    }
+    drop(removed);
 }
 
 /// Remember that this account is out of the community at `server_id`'s address (it left, or
@@ -406,6 +495,58 @@ impl CommunityClient {
         if self.reconnect_task.as_ref().is_some_and(|t| !t.is_finished()) {
             self.retry.notify_one();
         }
+    }
+
+    /// Central told us this account's membership ended (`MEMBERSHIP_REMOVED`, a19):
+    /// decide what to do with this client (K2) and flag / wake it accordingly.
+    pub(crate) fn removed_elsewhere(&self) -> Removal {
+        let terminated = self.flags.terminated.load(Ordering::SeqCst);
+        let leave_sent = self.flags.leave_sent.load(Ordering::SeqCst);
+        let alive = self.connection.as_ref().is_some_and(Connection::is_alive);
+        let rejoin = self.flags.rejoin.load(Ordering::SeqCst);
+        let signed_in_for = if self.flags.signed_in.load(Ordering::SeqCst) {
+            Some(
+                self.flags
+                    .signed_in_at
+                    .lock()
+                    .unwrap()
+                    .map_or(std::time::Duration::ZERO, |at| at.elapsed()),
+            )
+        } else {
+            None
+        };
+        let loop_running = self.reconnect_task.as_ref().is_some_and(|t| !t.is_finished());
+
+        let kind = removal(terminated, leave_sent, alive, rejoin, signed_in_for, loop_running);
+        if kind != RemovalKind::Spared {
+            self.flags.removed_elsewhere.store(true, Ordering::SeqCst);
+        }
+        match kind {
+            RemovalKind::Spared => Removal::Spared,
+            RemovalKind::Leave => match self.connection_write_tx() {
+                Some(tx) => Removal::Leave(tx),
+                None => Removal::Drop,
+            },
+            RemovalKind::Answering => {
+                self.retry_now();
+                Removal::Answering
+            }
+            RemovalKind::Woken => {
+                self.retry_now();
+                Removal::Woken
+            }
+            RemovalKind::Drop => Removal::Drop,
+        }
+    }
+
+    /// Note that this device sent `LEAVE_SERVER_REQ` on this session (K2 case 1).
+    pub(crate) fn mark_leaving(&self) {
+        self.flags.leave_sent.store(true, Ordering::SeqCst);
+    }
+
+    /// Clear `leave_sent` if the leave failed to go out.
+    pub(crate) fn clear_leaving(&self) {
+        self.flags.leave_sent.store(false, Ordering::SeqCst);
     }
 
     /// Start the core's connect loop for a client made by
@@ -555,12 +696,20 @@ impl CommunityClient {
             let mut next_step = if first { 0 } else { 1 };
             let mut delay = if first { std::time::Duration::ZERO } else { backoff_duration(0) };
             loop {
+                if flags.removed_elsewhere.load(Ordering::SeqCst) {
+                    stop_removed(&state, &sid_for_task, &flags).await;
+                    return;
+                }
                 if !delay.is_zero() {
                     log::info!("Community {} connect attempt {} in {:?}", sid_for_task, attempt, delay);
                     tokio::select! {
                         _ = tokio::time::sleep(delay) => {}
                         _ = retry.notified() => log::info!("Community {}: retrying now", sid_for_task),
                     }
+                }
+                if flags.removed_elsewhere.load(Ordering::SeqCst) {
+                    stop_removed(&state, &sid_for_task, &flags).await;
+                    return;
                 }
 
                 // Central's next token, should this one not do (registered
@@ -602,6 +751,11 @@ impl CommunityClient {
                 }
                 match Connection::connect_pinned(&host, port).await {
                     Ok((connection, read_rx, fp)) => {
+                        if flags.removed_elsewhere.load(Ordering::SeqCst) {
+                            drop(connection);
+                            stop_removed(&state, &sid_for_task, &flags).await;
+                            return;
+                        }
                         log::info!("Connected to community server {}", sid_for_task);
 
                         // Authenticate. No invite code: the user is already a
@@ -656,12 +810,16 @@ impl CommunityClient {
                         client.auth_jwt = jwt.clone();
                         drop(s);
 
-                        if !first {
+                        if !first && !flags.removed_elsewhere.load(Ordering::SeqCst) {
                             events::emit_connection_restored("community", Some(sid_for_task.clone()));
                         }
                         return;
                     }
                     Err(e) => {
+                        if flags.removed_elsewhere.load(Ordering::SeqCst) {
+                            stop_removed(&state, &sid_for_task, &flags).await;
+                            return;
+                        }
                         log::warn!("Community {} connect attempt {} failed: {}", sid_for_task, attempt, e);
                         if e.starts_with("CERT_MISMATCH:") {
                             events::emit_connect_failed("community", Some(sid_for_task.clone()), e, None);
@@ -711,89 +869,137 @@ impl CommunityClient {
                         .into_iter()
                         .map(channel_info_payload)
                         .collect();
-                    if !resp.success {
-                        // The server closes the socket after any rejection.
-                        // A join the user asked for ends on any of them (they
-                        // see why). The core's own connection ends only when
-                        // the community no longer has us; refused for its
-                        // token, it waits for central's next one; anything
-                        // else is tried again (`refusal`).
-                        match (flags.rejoin.load(Ordering::SeqCst), refusal(&resp.error_code)) {
-                            (false, _) | (true, Refusal::Gone) => flags.terminated.store(true, Ordering::SeqCst),
-                            (true, Refusal::Token) => {
-                                let presented = flags.presented.lock().unwrap().clone();
-                                *flags.refused.lock().unwrap() = presented;
-                            }
-                            (true, Refusal::Retry) => {}
-                        }
-                    } else {
-                        flags.signed_in.store(true, Ordering::SeqCst);
-                    }
                     let requested_server_id = server_id.clone();
                     let (mut host, mut port) = (String::new(), 0u16);
-                    if resp.success {
+                    // Check `removed_elsewhere` and update `signed_in` / re-key
+                    // under one AppState lock so `drop_removed_membership` can
+                    // never miss a sign-in transitioning from Answering to live.
+                    let removed_action = {
                         let mut s = state.lock().await;
-                        // Re-key onto central's id. An invite join only
-                        // knows host:port, so the renderer opened this
-                        // connection under a synthetic "host:port" id; the
-                        // server now tells us the id central's directory
-                        // and membership list use. Without this the same
-                        // server showed up twice (and the invite-joined
-                        // one had no ServerBar tile until re-login).
-                        //
-                        // The server's word alone is not enough: a hostile
-                        // community could name another community's id and
-                        // take its place (its messages, attachment target
-                        // and channel keys). Only central's record decides.
-                        let me = s.communities.get(&server_id).map(|c| (c.host.clone(), c.port));
-                        if let (true, Some((my_host, my_port))) = (resp.server_id > 0, me) {
-                            let real = resp.server_id.to_string();
-                            let occupant = s.communities.get(&real).map(|c| (c.host.clone(), c.port));
-                            match rekey_decision(
-                                &server_id,
-                                &my_host,
-                                my_port,
-                                resp.server_id,
-                                crate::net::directory::lookup(resp.server_id),
-                                occupant,
-                            ) {
-                                Rekey::To(real) => {
-                                    // A stale client under the real id (an
-                                    // earlier attempt at this same address)
-                                    // would shadow this live one.
-                                    if let Some(mut old) = s.communities.remove(&real) {
-                                        old.disconnect();
+                        if flags.removed_elsewhere.load(Ordering::SeqCst) {
+                            if resp.success {
+                                flags.signed_in.store(true, Ordering::SeqCst);
+                                *flags.signed_in_at.lock().unwrap() = Some(std::time::Instant::now());
+                                let tx = s
+                                    .communities
+                                    .get(&server_id)
+                                    .filter(|c| c.owns(&flags))
+                                    .and_then(CommunityClient::connection_write_tx);
+                                Some(tx)
+                            } else {
+                                flags.terminated.store(true, Ordering::SeqCst);
+                                Some(None)
+                            }
+                        } else {
+                            if !resp.success {
+                                // The server closes the socket after any rejection.
+                                // A join the user asked for ends on any of them (they
+                                // see why). The core's own connection ends only when
+                                // the community no longer has us; refused for its
+                                // token, it waits for central's next one; anything
+                                // else is tried again (`refusal`).
+                                match (flags.rejoin.load(Ordering::SeqCst), refusal(&resp.error_code)) {
+                                    (false, _) | (true, Refusal::Gone) => flags.terminated.store(true, Ordering::SeqCst),
+                                    (true, Refusal::Token) => {
+                                        let presented = flags.presented.lock().unwrap().clone();
+                                        *flags.refused.lock().unwrap() = presented;
                                     }
-                                    if let Some(mut client) = s.communities.remove(&server_id) {
-                                        client.server_id = real.clone();
-                                        s.communities.insert(real.clone(), client);
-                                    }
-                                    log::info!(
-                                        "Community {} re-keyed to central id {}",
-                                        server_id,
-                                        real
-                                    );
-                                    server_id = real;
+                                    (true, Refusal::Retry) => {}
                                 }
-                                Rekey::Keep(None) => {}
-                                Rekey::Keep(Some(why)) => log::warn!(
-                                    "Community {} says it is central id {}; not re-keying: {}",
-                                    server_id,
-                                    real,
-                                    why
-                                ),
+                            } else {
+                                flags.signed_in.store(true, Ordering::SeqCst);
+                                *flags.signed_in_at.lock().unwrap() = Some(std::time::Instant::now());
+                                // Re-key onto central's id. An invite join only
+                                // knows host:port, so the renderer opened this
+                                // connection under a synthetic "host:port" id; the
+                                // server now tells us the id central's directory
+                                // and membership list use. Without this the same
+                                // server showed up twice (and the invite-joined
+                                // one had no ServerBar tile until re-login).
+                                //
+                                // The server's word alone is not enough: a hostile
+                                // community could name another community's id and
+                                // take its place (its messages, attachment target
+                                // and channel keys). Only central's record decides.
+                                let me = s.communities.get(&server_id).map(|c| (c.host.clone(), c.port));
+                                if let (true, Some((my_host, my_port))) = (resp.server_id > 0, me) {
+                                    let real = resp.server_id.to_string();
+                                    let occupant = s.communities.get(&real).map(|c| (c.host.clone(), c.port));
+                                    match rekey_decision(
+                                        &server_id,
+                                        &my_host,
+                                        my_port,
+                                        resp.server_id,
+                                        crate::net::directory::lookup(resp.server_id),
+                                        occupant,
+                                    ) {
+                                        Rekey::To(real) => {
+                                            // A stale client under the real id (an
+                                            // earlier attempt at this same address)
+                                            // would shadow this live one.
+                                            if let Some(mut old) = s.communities.remove(&real) {
+                                                old.disconnect();
+                                            }
+                                            if let Some(mut client) = s.communities.remove(&server_id) {
+                                                client.server_id = real.clone();
+                                                s.communities.insert(real.clone(), client);
+                                            }
+                                            log::info!(
+                                                "Community {} re-keyed to central id {}",
+                                                server_id,
+                                                real
+                                            );
+                                            server_id = real;
+                                        }
+                                        Rekey::Keep(None) => {}
+                                        Rekey::Keep(Some(why)) => log::warn!(
+                                            "Community {} says it is central id {}; not re-keying: {}",
+                                            server_id,
+                                            real,
+                                            why
+                                        ),
+                                    }
+                                }
+                                // Cache attachment endpoint on the client so
+                                // upload commands don't have to re-resolve.
+                                if let Some(client) = s.communities.get_mut(&server_id) {
+                                    if resp.attachment_port > 0 {
+                                        client.attachment_port = resp.attachment_port as u16;
+                                    }
+                                    client.max_attachment_bytes = resp.max_attachment_bytes;
+                                    host = client.host.clone();
+                                    port = client.port;
+                                }
                             }
+                            None
                         }
-                        // Cache attachment endpoint on the client so
-                        // upload commands don't have to re-resolve.
-                        if let Some(client) = s.communities.get_mut(&server_id) {
-                            if resp.attachment_port > 0 {
-                                client.attachment_port = resp.attachment_port as u16;
+                    };
+                    if let Some(quiet_leave_tx) = removed_action {
+                        if resp.success {
+                            let sent = match quiet_leave_tx {
+                                Some(tx) => {
+                                    let pkt = build_packet(
+                                        packet::Type::LeaveServerReq,
+                                        packet::Payload::LeaveServerReq(LeaveServerRequest {}),
+                                        None,
+                                    );
+                                    matches!(
+                                        tokio::time::timeout(std::time::Duration::from_secs(5), tx.send(pkt)).await,
+                                        Ok(Ok(()))
+                                    )
+                                }
+                                None => false,
+                            };
+                            if !sent {
+                                flags.terminated.store(true, Ordering::SeqCst);
+                                note_left(&state, &server_id).await;
+                                events::emit_membership_removed(server_id.clone());
+                                break;
                             }
-                            client.max_attachment_bytes = resp.max_attachment_bytes;
-                            host = client.host.clone();
-                            port = client.port;
+                            continue;
                         }
+                        events::emit_membership_removed(server_id.clone());
+                        break;
                     }
                     events::emit_community_auth_responded(events::CommunityAuthRespondedPayload {
                         server_id: server_id.clone(),
@@ -1201,9 +1407,28 @@ impl CommunityClient {
                     });
                 }
                 Some(packet::Payload::ModActionRes(resp)) => {
-                    if resp.success && resp.action == "leave" {
-                        flags.terminated.store(true, Ordering::SeqCst);
-                        note_left(&state, &server_id).await;
+                    if resp.action == "leave" {
+                        if flags.removed_elsewhere.load(Ordering::SeqCst) {
+                            if !resp.success {
+                                log::warn!(
+                                    "Community {}: quiet leave after MEMBERSHIP_REMOVED was refused: {}",
+                                    server_id,
+                                    resp.message
+                                );
+                            }
+                            flags.terminated.store(true, Ordering::SeqCst);
+                            if resp.success {
+                                note_left(&state, &server_id).await;
+                            }
+                            events::emit_membership_removed(server_id.clone());
+                            break;
+                        }
+                        if resp.success {
+                            flags.terminated.store(true, Ordering::SeqCst);
+                            note_left(&state, &server_id).await;
+                        } else {
+                            flags.leave_sent.store(false, Ordering::SeqCst);
+                        }
                     }
                     events::emit_mod_action_responded(events::ModActionRespondedPayload {
                         server_id: server_id.clone(),
@@ -1504,6 +1729,7 @@ impl CommunityClient {
         // processed the corresponding event, and connection_lost lets
         // it clear connectedServers + the attachment registry.
         flags.signed_in.store(false, Ordering::SeqCst);
+        *flags.signed_in_at.lock().unwrap() = None;
         if flags.terminated.load(Ordering::SeqCst) {
             log::info!(
                 "Community {} session ended by server; not reconnecting",
@@ -1526,6 +1752,31 @@ impl CommunityClient {
             drop(removed);
             return;
         }
+        if flags.removed_elsewhere.load(Ordering::SeqCst) {
+            log::info!(
+                "Community {} ended after MEMBERSHIP_REMOVED; not reconnecting",
+                server_id
+            );
+            let removed = {
+                let mut s = state.lock().await;
+                s.pending_thumbnail_fetches.clear();
+                match s.communities.get(&server_id) {
+                    Some(c) if c.owns(&flags) => {
+                        crate::e2ee::channel_keys::forget_server(&mut s, &server_id);
+                        s.communities.remove(&server_id)
+                    }
+                    _ => None,
+                }
+            };
+            if removed.is_none() {
+                return;
+            }
+            events::emit_membership_removed(server_id.clone());
+            events::emit_connection_lost("community", Some(server_id.clone()));
+            drop(removed);
+            return;
+        }
+        flags.leave_sent.store(false, Ordering::SeqCst);
 
         // Connection lost unexpectedly. Pull host/port/jwt from
         // current AppState so a moved client doesn't lose its config.
@@ -1663,9 +1914,29 @@ mod loop_tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{refusal, CommunityClient, Refusal, HOLD_BEFORE_STORE, WAITING_FOR_TOKEN};
+    use super::{
+        refusal, removal, CommunityClient, Refusal, RemovalKind, HOLD_BEFORE_STORE,
+        REMOVED_REJOIN_GRACE, WAITING_FOR_TOKEN,
+    };
     use crate::events::{testing, CoreEvent};
+    use crate::net::proto::CommunityServerInfo;
     use crate::net::test_support::{eventually, state_with_token, token, FakeCommunity};
+
+    fn set_hold(id: &str) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let (reached, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        let mut holds = HOLD_BEFORE_STORE.lock().unwrap();
+        holds.retain(|(k, _, _)| k != id);
+        holds.push((id.to_string(), reached.clone(), release.clone()));
+        (reached, release)
+    }
+
+    fn clear_hold(id: &str) {
+        HOLD_BEFORE_STORE.lock().unwrap().retain(|(k, _, _)| k != id);
+    }
+
+    fn removed_events(id: &str) -> usize {
+        testing::take_events(|e| matches!(e, CoreEvent::MembershipRemoved(p) if p.server_id == id)).len()
+    }
 
     /// A placeholder client for the core's own connect (the auto-rejoin's), started.
     async fn rejoin(state: &Arc<tokio::sync::Mutex<crate::state::AppState>>, id: &str, port: u16) {
@@ -1790,8 +2061,7 @@ mod loop_tests {
         let community = FakeCommunity::accepting().await;
         let state = state_with_token(&token(3600, "t"));
         let id = format!("v3-{}", community.port);
-        let (reached, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
-        *HOLD_BEFORE_STORE.lock().unwrap() = Some((id.clone(), reached.clone(), release.clone()));
+        let (reached, release) = set_hold(&id);
         rejoin(&state, &id, community.port).await;
         tokio::time::timeout(Duration::from_secs(5), reached.notified()).await.expect("the loop never connected");
         let _ = lost(&id);
@@ -1809,8 +2079,7 @@ mod loop_tests {
 
         // The backstop: swap the client out without stopping its loop.
         let backstop = format!("v3b-{}", community.port);
-        let (reached, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
-        *HOLD_BEFORE_STORE.lock().unwrap() = Some((backstop.clone(), reached.clone(), release.clone()));
+        let (reached, release) = set_hold(&backstop);
         rejoin(&state, &backstop, community.port).await;
         tokio::time::timeout(Duration::from_secs(5), reached.notified()).await.expect("the loop never connected");
         let swapped = {
@@ -1829,9 +2098,210 @@ mod loop_tests {
         }
         assert_eq!(community.seen().closed, 2, "the swapped-out loop's connection stayed open");
         assert_eq!(lost(&backstop), 0);
-        *HOLD_BEFORE_STORE.lock().unwrap() = None;
+        clear_hold(&id);
+        clear_hold(&backstop);
         drop(swapped);
         for id in [&id, &backstop] {
+            if let Some(mut c) = state.lock().await.communities.remove(id) {
+                c.disconnect();
+            }
+        }
+    }
+
+    #[test]
+    fn a_removal_is_decided_by_who_opened_the_session() {
+        // Case 1: already ending or this device sent a leave.
+        assert_eq!(removal(true, false, true, true, Some(Duration::from_secs(1)), false), RemovalKind::Spared);
+        assert_eq!(removal(false, true, true, true, Some(Duration::from_secs(1)), false), RemovalKind::Spared);
+        assert_eq!(removal(true, false, false, false, None, true), RemovalKind::Spared);
+        // Case 2: user-opened connection (live or awaiting answer).
+        assert_eq!(removal(false, false, true, false, Some(Duration::from_secs(1)), false), RemovalKind::Spared);
+        assert_eq!(removal(false, false, true, false, None, false), RemovalKind::Spared);
+        // Case 3: core-opened live session within vs past the 10 s grace.
+        assert_eq!(removal(false, false, true, true, Some(Duration::from_secs(9)), false), RemovalKind::Leave);
+        assert_eq!(removal(false, false, true, true, Some(REMOVED_REJOIN_GRACE), false), RemovalKind::Spared);
+        assert_eq!(removal(false, false, true, true, Some(Duration::from_secs(11)), false), RemovalKind::Spared);
+        // Case 4: core-opened connection awaiting its sign-in answer.
+        assert_eq!(removal(false, false, true, true, None, false), RemovalKind::Answering);
+        // Case 5: no live connection, connect loop running.
+        assert_eq!(removal(false, false, false, true, None, true), RemovalKind::Woken);
+        assert_eq!(removal(false, false, false, false, None, true), RemovalKind::Woken);
+        // Case 6: no live connection, no loop (e.g. stopped on cert mismatch).
+        assert_eq!(removal(false, false, false, false, None, false), RemovalKind::Drop);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_stops_the_cores_own_connect_before_it_signs_in() {
+        testing::install_recording_sink();
+        let community = FakeCommunity::start(Arc::new(|_| Some(""))).await;
+        let state = state_with_token(&token(3600, "t"));
+        let num_id = 100_000 + community.port as i32;
+        let id = num_id.to_string();
+        rejoin(&state, &id, community.port).await;
+        assert!(
+            community.wait(Duration::from_secs(3), |s| s.connections == 1 && s.closed == 1).await,
+            "first attempt didn't fail into back-off: {:?}",
+            community.seen()
+        );
+        assert!(
+            eventually(Duration::from_secs(3), || {
+                let state = state.clone();
+                let id = id.clone();
+                async move { state.lock().await.communities.get(&id).is_some_and(CommunityClient::is_connecting) }
+            })
+            .await,
+            "connect loop handle wasn't stored yet"
+        );
+        let _ = removed_events(&id);
+        let info = CommunityServerInfo {
+            id: num_id,
+            host_ip: "127.0.0.1".into(),
+            port: community.port as i32,
+            ..Default::default()
+        };
+        crate::net::central::drop_removed_membership(&state, info).await;
+        let mut got_removed = 0usize;
+        let done = eventually(Duration::from_millis(300), || {
+            got_removed += removed_events(&id);
+            let seen = got_removed;
+            let state = state.clone();
+            let id = id.clone();
+            async move { seen > 0 && !state.lock().await.communities.contains_key(&id) }
+        })
+        .await;
+        assert!(done, "removal didn't stop the connecting loop within 300 ms");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        got_removed += removed_events(&id);
+        assert_eq!(community.seen().connections, 1, "another sign-in was attempted after removal");
+        assert_eq!(got_removed, 1, "expected exactly one MembershipRemoved event");
+        assert!(
+            state.lock().await.left_communities.contains_key(&("127.0.0.1".into(), community.port)),
+            "address wasn't remembered in left_communities"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_answered_mid_sign_in_leaves_again_quietly() {
+        testing::install_recording_sink();
+        let community = FakeCommunity::accepting().await;
+        let state = state_with_token(&token(3600, "t"));
+        let num_id = 200_000 + community.port as i32;
+        let id = num_id.to_string();
+        let (reached, release) = set_hold(&id);
+        rejoin(&state, &id, community.port).await;
+        tokio::time::timeout(Duration::from_secs(5), reached.notified())
+            .await
+            .expect("the loop never sent its sign-in");
+        assert!(
+            eventually(Duration::from_secs(3), || {
+                let state = state.clone();
+                let id = id.clone();
+                async move { state.lock().await.communities.get(&id).is_some_and(CommunityClient::is_connecting) }
+            })
+            .await,
+            "connect loop handle wasn't stored yet"
+        );
+        let _ = removed_events(&id);
+        let _ = testing::take_events(|e| {
+            matches!(
+                e,
+                CoreEvent::CommunityAuthResponded(p) if p.server_id == id
+            ) || matches!(
+                e,
+                CoreEvent::ModActionResponded(p) if p.server_id == id
+            )
+        });
+        let info = CommunityServerInfo {
+            id: num_id,
+            host_ip: "127.0.0.1".into(),
+            port: community.port as i32,
+            ..Default::default()
+        };
+        crate::net::central::drop_removed_membership(&state, info).await;
+        release.notify_one();
+        let gone = eventually(Duration::from_secs(3), || {
+            let state = state.clone();
+            let id = id.clone();
+            async move { !state.lock().await.communities.contains_key(&id) }
+        })
+        .await;
+        clear_hold(&id);
+        assert!(gone, "client wasn't removed after quiet leave: {:?}", community.seen());
+        assert!(
+            community.wait(Duration::from_secs(3), |s| s.leaves == 1 && s.closed == 1).await,
+            "expected one quiet leave and closed connection: {:?}",
+            community.seen()
+        );
+        let auth_ok = testing::take_events(|e| {
+            matches!(e, CoreEvent::CommunityAuthResponded(p) if p.server_id == id && p.success)
+        });
+        let mod_res = testing::take_events(|e| {
+            matches!(e, CoreEvent::ModActionResponded(p) if p.server_id == id)
+        });
+        assert!(auth_ok.is_empty(), "quiet leave emitted CommunityAuthResponded success");
+        assert!(mod_res.is_empty(), "quiet leave emitted ModActionResponded");
+        assert_eq!(removed_events(&id), 1, "expected one MembershipRemoved event");
+        assert!(
+            state.lock().await.left_communities.contains_key(&("127.0.0.1".into(), community.port)),
+            "address wasn't remembered in left_communities"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_spares_the_users_own_session_and_a_leave_in_flight() {
+        testing::install_recording_sink();
+        let state = state_with_token(&token(3600, "t"));
+
+        // 1. Live session opened by the user (connect_with_invite_in): spared.
+        let community = FakeCommunity::accepting().await;
+        let num_id = 300_000 + community.port as i32;
+        let id = num_id.to_string();
+        crate::api::servers::connect_with_invite_in(&state, id.clone(), "127.0.0.1".into(), community.port, None)
+            .await
+            .expect("the user's join");
+        assert!(eventually(Duration::from_secs(3), || live(&state, &id)).await, "user's session isn't live");
+        let _ = removed_events(&id);
+        let info = CommunityServerInfo {
+            id: num_id,
+            host_ip: "127.0.0.1".into(),
+            port: community.port as i32,
+            ..Default::default()
+        };
+        crate::net::central::drop_removed_membership(&state, info).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(live(&state, &id).await, "user's own session was dropped");
+        assert_eq!(community.seen().leaves, 0, "user's own session sent a leave");
+        assert_eq!(removed_events(&id), 0, "user's own session emitted MembershipRemoved");
+        assert!(
+            !state.lock().await.left_communities.contains_key(&("127.0.0.1".into(), community.port)),
+            "K1 ran for a spared user session"
+        );
+
+        // 2. Core-opened session with this device's own leave in flight: spared.
+        let community2 = FakeCommunity::accepting().await;
+        let num_id2 = 400_000 + community2.port as i32;
+        let id2 = num_id2.to_string();
+        rejoin(&state, &id2, community2.port).await;
+        assert!(eventually(Duration::from_secs(3), || live(&state, &id2)).await, "rejoin session isn't live");
+        state.lock().await.communities.get(&id2).expect("client").mark_leaving();
+        let _ = removed_events(&id2);
+        let info2 = CommunityServerInfo {
+            id: num_id2,
+            host_ip: "127.0.0.1".into(),
+            port: community2.port as i32,
+            ..Default::default()
+        };
+        crate::net::central::drop_removed_membership(&state, info2).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(live(&state, &id2).await, "leave-in-flight session was dropped");
+        assert_eq!(community2.seen().leaves, 0, "leave-in-flight session sent another leave");
+        assert_eq!(removed_events(&id2), 0, "leave-in-flight session emitted MembershipRemoved");
+        assert!(
+            !state.lock().await.left_communities.contains_key(&("127.0.0.1".into(), community2.port)),
+            "K1 ran for a leave-in-flight session"
+        );
+
+        for id in [&id, &id2] {
             if let Some(mut c) = state.lock().await.communities.remove(id) {
                 c.disconnect();
             }

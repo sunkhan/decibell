@@ -1268,12 +1268,23 @@ struct Peer {
 }
 
 impl Peer {
+    fn available() -> Result<bool> {
+        Ok(std::env::current_exe()?
+            .parent()
+            .map(|d| d.join("decibell-headless"))
+            .is_some_and(|p| p.exists()))
+    }
+
     fn start(label: &str, steps: &[&str]) -> Result<Option<Peer>> {
+        let central = std::env::var("DECIBELL_CENTRAL").context("DECIBELL_CENTRAL is not set")?;
+        Self::start_on(label, &central, steps)
+    }
+
+    fn start_on(label: &str, central: &str, steps: &[&str]) -> Result<Option<Peer>> {
         let Some(exe) = std::env::current_exe()?.parent().map(|d| d.join("decibell-headless")).filter(|p| p.exists()) else {
             return Ok(None);
         };
         let profile = TempDir::new(&format!("{label}-peer"))?;
-        let central = std::env::var("DECIBELL_CENTRAL").context("DECIBELL_CENTRAL is not set")?;
         let mut process = Command::new(exe)
             .arg("--user-data-dir")
             .arg(&profile.0)
@@ -1309,6 +1320,23 @@ impl Peer {
                 }
             }
             ensure!(started.elapsed() < limit, "the second client never printed {want:?} (it printed {:?})", self.seen);
+            cx.sleep(Duration::from_millis(30)).await;
+        }
+    }
+
+    /// Until the line `DUMP <what> <json>` (a FAILED line fails); returns the parsed JSON.
+    async fn dump(&mut self, cx: &TestCx, what: &str, limit: Duration) -> Result<serde_json::Value> {
+        let started = Instant::now();
+        let prefix = format!("DUMP {what} ");
+        loop {
+            while let Ok(line) = self.lines.try_recv() {
+                self.seen.push(line.clone());
+                ensure!(!line.starts_with("FAILED"), "the second client: {line}");
+                if let Some(rest) = line.strip_prefix(&prefix) {
+                    return serde_json::from_str(rest).with_context(|| format!("parsing {prefix:?}: {rest}"));
+                }
+            }
+            ensure!(started.elapsed() < limit, "the second client never printed {prefix:?} (it printed {:?})", self.seen);
             cx.sleep(Duration::from_millis(30)).await;
         }
     }
@@ -1865,7 +1893,10 @@ async fn check_throwaway(cx: TestCx) -> Result<()> {
     };
     if !sign_in(&cx).await? {
         let error = cx.update(|_, cx| model(cx).auth.read(cx).login_error.clone())?.unwrap_or_default();
-        ensure!(matches!(phase.as_str(), "join" | "watch-membership"), "{user} couldn't sign in: {error}");
+        ensure!(
+            matches!(phase.as_str(), "join" | "watch-membership" | "watch-removal" | "watch-removal-connected"),
+            "{user} couldn't sign in: {error}"
+        );
         cx.log(format_args!("{user} doesn't sign in ({error}): registering it"));
         cx.update(|_, cx| model(cx).auth.update(cx, |a, cx| a.set_login_error(None, cx)))?;
         let (u, p) = (user.clone(), password.clone());
