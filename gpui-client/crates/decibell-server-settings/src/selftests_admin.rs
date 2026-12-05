@@ -18,7 +18,8 @@
 //!   it joins by invite; the first shows the community's tile and connects (`MEMBERSHIP_ADDED`).
 //! - `membership-removed-live` (Design Lab): the throwaway on two devices; one joins and leaves
 //!   inside the other's 3 s grace (`MEMBERSHIP_REMOVED`, a19), and again after the other is
-//!   connected; neither device nor a fresh sign-in re-adds it.
+//!   connected; neither device nor a fresh sign-in re-adds it. Then one joins, leaves and joins
+//!   again at once: the other shows the community (the push after central's removal is a new one).
 //! - `server-settings-guard` (Daily Gaming, alice; nothing is sent): an unsaved Overview edit holds
 //!   Server Settings on Esc, ✕, the backdrop and a tab switch (each shakes the save bar).
 
@@ -351,7 +352,38 @@ async fn parent_membership_removed(cx: TestCx) -> Result<()> {
         let (watched2, left2) = futures::join!(watcher2, leaver2);
         left2?;
         watched2?;
-        assert_design_lab_not_listed(&cx, &stack, &user, "rem-c2").await
+        assert_design_lab_not_listed(&cx, &stack, &user, "rem-c2").await?;
+
+        // Round 3: device A joins, leaves and joins again at once, device B in no session with it.
+        // B hears MEMBERSHIP_ADDED, MEMBERSHIP_REMOVED, MEMBERSHIP_ADDED in central's order: the
+        // last one comes after central's own word of the removal, so it is a new registration and
+        // B shows the community (review F6: it used to ignore every push for a minute).
+        let file3 = dir.0.join("r3.json");
+        let shown_path = file3.with_extension("shown").display().to_string();
+        let watcher3 = throwaway_child(&cx, &stack, &user, "watch-rejoin", &file3);
+        let leaver3 = async {
+            wait_file(&cx, &file3.with_extension("ready"), Duration::from_secs(90)).await?;
+            let mut peer = Peer::start_on(
+                "rem-a3",
+                &stack.central,
+                &[
+                    "login-as", &user, &stack.password, "wait", "logged-in",
+                    "join", "Design Lab", "wait", "connected", "Design Lab",
+                    "leave", "Design Lab", "wait", "gone", "Design Lab",
+                    "join", "Design Lab", "wait", "connected", "Design Lab", "print", "rejoined",
+                    "wait-file", &shown_path,
+                    "logout", "wait", "logged-out", "print", "out",
+                ],
+            )?
+            .context("decibell-headless vanished")?;
+            peer.mark(&cx, "rejoined", Duration::from_secs(60)).await?;
+            touch(&file3.with_extension("rejoined"))?;
+            peer.mark(&cx, "out", Duration::from_secs(90)).await
+        };
+        let (watched3, left3) = futures::join!(watcher3, leaver3);
+        left3?;
+        watched3?;
+        Ok(())
     }
     .await;
     clean_up(&cx, &stack, Some(&user)).await;
@@ -895,6 +927,36 @@ async fn watch_removal_connected(cx: &TestCx) -> Result<()> {
     Ok(())
 }
 
+/// Round 3 of `membership-removed-live`: the other device joined, left and joined again within
+/// seconds; this one, in no session with the community, shows it (connected) soon after.
+async fn watch_rejoin(cx: &TestCx) -> Result<()> {
+    let file = state_file()?;
+    let server = daily_gaming();
+    wait_for(cx, Duration::from_secs(15), "the memberships", |cx| model(cx).auth.read(cx).is_authenticated).await?;
+    cx.sleep(Duration::from_secs(3)).await;
+    ensure!(
+        cx.update(move |_, cx| {
+            let c = model(cx).connections.read(cx);
+            !c.is_connected(server) && !c.is_pending(server)
+        })?,
+        "already a member of the community"
+    );
+    touch(&file.with_extension("ready"))?;
+    wait_file(cx, &file.with_extension("rejoined"), Duration::from_secs(90)).await?;
+    // The push waits 3 s before connecting; the old guard ignored it for 60.
+    let t = wait_for(cx, Duration::from_secs(20), "Design Lab to show after the other device joined it again", move |cx| {
+        let m = model(cx);
+        m.servers.read(cx).get(server).is_some() && m.connections.read(cx).is_connected(server)
+    })
+    .await?;
+    cx.log(format_args!("round 3: device B shows Design Lab {} ms after the re-join", t.as_millis()));
+    ensure!(
+        !cx.update(|_, cx| model(cx).toasts.read(cx).toasts().iter().any(|t| t.title == "Membership revoked"))?,
+        "unexpected 'Membership revoked' toast"
+    );
+    touch(&file.with_extension("shown"))
+}
+
 /// The throwaway's phases this module adds (`check_throwaway` signs it in first and out after).
 pub(super) async fn throwaway_phase(cx: &TestCx, phase: &str) -> Result<()> {
     match phase {
@@ -923,6 +985,7 @@ pub(super) async fn throwaway_phase(cx: &TestCx, phase: &str) -> Result<()> {
         "watch-membership" => watch_membership(cx).await,
         "watch-removal" => watch_removal(cx).await,
         "watch-removal-connected" => watch_removal_connected(cx).await,
+        "watch-rejoin" => watch_rejoin(cx).await,
         other => bail!("unknown phase {other:?}"),
     }
 }

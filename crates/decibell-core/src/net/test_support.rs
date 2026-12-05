@@ -44,7 +44,14 @@ pub(crate) struct FakeCommunity {
 pub(crate) type Answer = Arc<dyn Fn(&str) -> Option<&'static str> + Send + Sync>;
 
 impl FakeCommunity {
+    /// A public community (it adds whoever signs in, as the directory's communities do).
     pub(crate) async fn start(answer: Answer) -> FakeCommunity {
+        FakeCommunity::start_listed(answer, true).await
+    }
+
+    /// `public`: what its sign-in answer says of itself (`public_listing`). A private one
+    /// accepts members only, so a session there never added the account.
+    pub(crate) async fn start_listed(answer: Answer, public: bool) -> FakeCommunity {
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let der = cert.cert.der().clone();
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
@@ -77,6 +84,7 @@ impl FakeCommunity {
                                     success: refused.is_none(),
                                     message: if refused.is_some() { "Refused.".into() } else { String::new() },
                                     error_code: refused.unwrap_or_default().into(),
+                                    public_listing: public,
                                     ..Default::default()
                                 };
                                 let data = build_packet(packet::Type::CommunityAuthRes, packet::Payload::CommunityAuthRes(res), None);

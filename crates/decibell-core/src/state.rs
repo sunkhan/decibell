@@ -65,6 +65,24 @@ pub struct BootConfig {
     pub e2ee_local_key: Option<[u8; 32]>,
 }
 
+/// One entry of [`AppState::left_communities`].
+#[derive(Debug, Clone, Copy)]
+pub struct LeftCommunity {
+    /// When this device learned the membership ended.
+    pub at: std::time::Instant,
+    /// Central said so itself (MEMBERSHIP_REMOVED): its pushes come in order, so a
+    /// MEMBERSHIP_ADDED after it is a new registration. False while only the community's
+    /// answer is known (central's push not seen yet, or a central from before it existed):
+    /// then the 60 s guard alone decides.
+    pub told_by_central: bool,
+}
+
+impl LeftCommunity {
+    pub fn now(told_by_central: bool) -> Self {
+        LeftCommunity { at: std::time::Instant::now(), told_by_central }
+    }
+}
+
 pub struct AppState {
     pub central: Option<CentralClient>,
     pub communities: HashMap<String, CommunityClient>,
@@ -72,8 +90,15 @@ pub struct AppState {
     /// (address → when): the answer to a leave, a kick or a ban. A MEMBERSHIP_ADDED that
     /// central sends for one of them soon after is a stale echo of the join before it, and
     /// connecting on it would join a public community again (`net::central`,
-    /// `join_added_membership`). A join the user asks for clears the entry.
-    pub left_communities: HashMap<(String, u16), std::time::Instant>,
+    /// `join_added_membership`). A join the user asks for clears the entry, and so does a
+    /// MEMBERSHIP_ADDED that arrives after central's own MEMBERSHIP_REMOVED for it (central
+    /// registered the account again after the removal it told us of: that push is no echo).
+    /// The account's, not the device's: emptied at sign-out and when another account signs in.
+    pub left_communities: HashMap<(String, u16), LeftCommunity>,
+    /// Communities (lowercased host, port) a join the user asked for is connecting to right
+    /// now: its client isn't in `communities` until the connection is up, and a
+    /// MEMBERSHIP_REMOVED in between is about the membership before this join.
+    pub joining_communities: std::collections::HashSet<(String, u16)>,
     pub username: Option<String>,
     /// Our account uid (LoginResponse.uid; users by uid). 0 until login,
     /// or against a central from before it was sent.
@@ -220,6 +245,7 @@ impl Default for AppState {
             central: None,
             communities: HashMap::new(),
             left_communities: HashMap::new(),
+            joining_communities: std::collections::HashSet::new(),
             username: None,
             uid: 0,
             token: None,

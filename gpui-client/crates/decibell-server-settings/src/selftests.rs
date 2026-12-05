@@ -1894,7 +1894,7 @@ async fn check_throwaway(cx: TestCx) -> Result<()> {
     if !sign_in(&cx).await? {
         let error = cx.update(|_, cx| model(cx).auth.read(cx).login_error.clone())?.unwrap_or_default();
         ensure!(
-            matches!(phase.as_str(), "join" | "watch-membership" | "watch-removal" | "watch-removal-connected"),
+            matches!(phase.as_str(), "join" | "watch-membership" | "watch-removal" | "watch-removal-connected" | "watch-rejoin"),
             "{user} couldn't sign in: {error}"
         );
         cx.log(format_args!("{user} doesn't sign in ({error}): registering it"));

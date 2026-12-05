@@ -466,6 +466,10 @@ pub(crate) async fn sign_out_locally(reason: Option<&'static str>) {
         let mut s = state_arc.lock().await;
         let central = s.central.take();
         let communities: Vec<_> = s.communities.drain().map(|(_, c)| c).collect();
+        // What this account left is its own: the next account to sign in on this running
+        // client must not ignore a MEMBERSHIP_ADDED for one of those communities.
+        s.left_communities.clear();
+        s.joining_communities.clear();
         // A DM call (punching or connected) dies with the session: stop
         // its punch / watchdog and drop any prepared sockets.
         s.pending_call = None;

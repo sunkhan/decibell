@@ -559,6 +559,7 @@ pub(crate) async fn connect_with_invite_in(
     invite_code: Option<String>,
 ) -> Result<(), String> {
     let state_arc = state_arc.clone();
+    let joining = (host.to_ascii_lowercase(), port);
 
     let (jwt, previous) = {
         let mut s = state_arc.lock().await;
@@ -572,14 +573,18 @@ pub(crate) async fn connect_with_invite_in(
         // reconnect over the session this join makes; the loop also checks it
         // still owns the client before it stores anything). If this connect
         // fails, it goes back and its loop starts again.
+        // Until the new client is in `communities`: a MEMBERSHIP_REMOVED now is about the
+        // membership before this join (`net::central`, `drop_removed_membership`).
+        s.joining_communities.insert(joining.clone());
         (jwt, s.communities.remove(&server_id).map(CommunityClient::stopped))
     };
 
     let client = match CommunityClient::connect(server_id.clone(), host, port, jwt, invite_code, state_arc.clone()).await {
         Ok(client) => client,
         Err(e) => {
+            let mut s = state_arc.lock().await;
+            s.joining_communities.remove(&joining);
             if let Some(previous) = previous {
-                let mut s = state_arc.lock().await;
                 if !s.communities.contains_key(&server_id) {
                     previous.start_connecting(state_arc.clone());
                     s.communities.insert(server_id, previous);
@@ -590,6 +595,7 @@ pub(crate) async fn connect_with_invite_in(
     };
 
     let mut s = state_arc.lock().await;
+    s.joining_communities.remove(&joining);
     crate::e2ee::channel_keys::forget_server(&mut s, &server_id);
     if let Some(mut existing) = s.communities.insert(server_id, client) {
         existing.disconnect();

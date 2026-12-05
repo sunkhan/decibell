@@ -210,6 +210,10 @@ struct SessionFlags {
     /// When the community accepted this session's authentication (for the
     /// 10 s grace in K2 case 3). Cleared when its read loop ends.
     signed_in_at: std::sync::Mutex<Option<std::time::Instant>>,
+    /// The community's last sign-in answer said it is public (`public_listing`): it adds
+    /// whoever signs in without an invite, so a session the core opened may have added the
+    /// account. A private one accepts members only: a session there never did (K2 case 3).
+    public: AtomicBool,
     /// The token (as this device holds it) presented on the current
     /// connection.
     presented: std::sync::Mutex<Option<String>>,
@@ -267,12 +271,16 @@ pub(crate) enum Removal {
 /// Pure decision for K2 (a19): given a client's state when central pushes
 /// `MEMBERSHIP_REMOVED`, decide whether to leave it alone, quietly leave it,
 /// let its in-flight sign-in answer decide, wake its connect loop, or drop it.
+/// `public`: the community said it takes invite-less joins. Only there can a session the
+/// core opened have re-added the account; a private community accepted it as the member it
+/// already was (invited again since the removal), and leaving would need a new invite.
 pub(crate) fn removal(
     terminated: bool,
     leave_sent: bool,
     alive: bool,
     rejoin: bool,
     signed_in_for: Option<std::time::Duration>,
+    public: bool,
     loop_running: bool,
 ) -> RemovalKind {
     if terminated || leave_sent {
@@ -284,6 +292,7 @@ pub(crate) fn removal(
         }
         return match signed_in_for {
             Some(age) if age >= REMOVED_REJOIN_GRACE => RemovalKind::Spared,
+            Some(_) if !public => RemovalKind::Spared,
             Some(_) => RemovalKind::Leave,
             None => RemovalKind::Answering,
         };
@@ -371,7 +380,10 @@ async fn stop_removed(
 async fn note_left(state: &Arc<Mutex<AppState>>, server_id: &str) {
     let mut s = state.lock().await;
     if let Some((host, port)) = s.communities.get(server_id).map(|c| (c.host.to_ascii_lowercase(), c.port)) {
-        s.left_communities.insert((host, port), std::time::Instant::now());
+        // The community's word only: central's MEMBERSHIP_REMOVED for this is still to come (or
+        // never will, from a central before a19), so until it does a MEMBERSHIP_ADDED is taken
+        // for the echo of the join before.
+        s.left_communities.insert((host, port), crate::state::LeftCommunity::now(false));
     }
 }
 
@@ -517,12 +529,14 @@ impl CommunityClient {
         };
         let loop_running = self.reconnect_task.as_ref().is_some_and(|t| !t.is_finished());
 
-        let kind = removal(terminated, leave_sent, alive, rejoin, signed_in_for, loop_running);
-        if kind != RemovalKind::Spared {
-            self.flags.removed_elsewhere.store(true, Ordering::SeqCst);
-        }
+        let public = self.flags.public.load(Ordering::SeqCst);
+        let kind = removal(terminated, leave_sent, alive, rejoin, signed_in_for, public, loop_running);
+        let already = kind != RemovalKind::Spared && self.flags.removed_elsewhere.swap(true, Ordering::SeqCst);
         match kind {
             RemovalKind::Spared => Removal::Spared,
+            // A second push while the quiet leave of the first awaits its answer (the leave
+            // itself makes central push again): one leave is enough.
+            RemovalKind::Leave if already => Removal::Answering,
             RemovalKind::Leave => match self.connection_write_tx() {
                 Some(tx) => Removal::Leave(tx),
                 None => Removal::Drop,
@@ -876,6 +890,19 @@ impl CommunityClient {
                     // never miss a sign-in transitioning from Answering to live.
                     let removed_action = {
                         let mut s = state.lock().await;
+                        if resp.success {
+                            flags.public.store(resp.public_listing, Ordering::SeqCst);
+                            // A private community accepted this sign-in: the account is a
+                            // member there (invited again since the removal central told us
+                            // of; a sign-in can't add anyone to it), so there is nothing to
+                            // undo and the session is an ordinary one.
+                            if !resp.public_listing && flags.removed_elsewhere.swap(false, Ordering::SeqCst) {
+                                let addr = s.communities.get(&server_id).map(|c| (c.host.to_ascii_lowercase(), c.port));
+                                if let Some(addr) = addr {
+                                    s.left_communities.remove(&addr);
+                                }
+                            }
+                        }
                         if flags.removed_elsewhere.load(Ordering::SeqCst) {
                             if resp.success {
                                 flags.signed_in.store(true, Ordering::SeqCst);
@@ -1418,6 +1445,10 @@ impl CommunityClient {
                             }
                             flags.terminated.store(true, Ordering::SeqCst);
                             if resp.success {
+                                // As after any leave (the community's word, not central's
+                                // yet): the MEMBERSHIP_ADDED central sends for the sign-in
+                                // this leave undoes is an echo and is ignored; central's
+                                // MEMBERSHIP_REMOVED for this leave follows it.
                                 note_left(&state, &server_id).await;
                             }
                             events::emit_membership_removed(server_id.clone());
@@ -2111,23 +2142,27 @@ mod loop_tests {
     #[test]
     fn a_removal_is_decided_by_who_opened_the_session() {
         // Case 1: already ending or this device sent a leave.
-        assert_eq!(removal(true, false, true, true, Some(Duration::from_secs(1)), false), RemovalKind::Spared);
-        assert_eq!(removal(false, true, true, true, Some(Duration::from_secs(1)), false), RemovalKind::Spared);
-        assert_eq!(removal(true, false, false, false, None, true), RemovalKind::Spared);
+        assert_eq!(removal(true, false, true, true, Some(Duration::from_secs(1)), true, false), RemovalKind::Spared);
+        assert_eq!(removal(false, true, true, true, Some(Duration::from_secs(1)), true, false), RemovalKind::Spared);
+        assert_eq!(removal(true, false, false, false, None, true, true), RemovalKind::Spared);
         // Case 2: user-opened connection (live or awaiting answer).
-        assert_eq!(removal(false, false, true, false, Some(Duration::from_secs(1)), false), RemovalKind::Spared);
-        assert_eq!(removal(false, false, true, false, None, false), RemovalKind::Spared);
+        assert_eq!(removal(false, false, true, false, Some(Duration::from_secs(1)), true, false), RemovalKind::Spared);
+        assert_eq!(removal(false, false, true, false, None, true, false), RemovalKind::Spared);
         // Case 3: core-opened live session within vs past the 10 s grace.
-        assert_eq!(removal(false, false, true, true, Some(Duration::from_secs(9)), false), RemovalKind::Leave);
-        assert_eq!(removal(false, false, true, true, Some(REMOVED_REJOIN_GRACE), false), RemovalKind::Spared);
-        assert_eq!(removal(false, false, true, true, Some(Duration::from_secs(11)), false), RemovalKind::Spared);
+        assert_eq!(removal(false, false, true, true, Some(Duration::from_secs(9)), true, false), RemovalKind::Leave);
+        assert_eq!(removal(false, false, true, true, Some(REMOVED_REJOIN_GRACE), true, false), RemovalKind::Spared);
+        assert_eq!(removal(false, false, true, true, Some(Duration::from_secs(11)), true, false), RemovalKind::Spared);
+        // Case 3 in a private community: the session never added the account (a private
+        // community accepts members only), so it is left alone whatever its age.
+        assert_eq!(removal(false, false, true, true, Some(Duration::from_secs(1)), false, false), RemovalKind::Spared);
+        assert_eq!(removal(false, false, true, true, Some(Duration::from_secs(11)), false, false), RemovalKind::Spared);
         // Case 4: core-opened connection awaiting its sign-in answer.
-        assert_eq!(removal(false, false, true, true, None, false), RemovalKind::Answering);
+        assert_eq!(removal(false, false, true, true, None, true, false), RemovalKind::Answering);
         // Case 5: no live connection, connect loop running.
-        assert_eq!(removal(false, false, false, true, None, true), RemovalKind::Woken);
-        assert_eq!(removal(false, false, false, false, None, true), RemovalKind::Woken);
+        assert_eq!(removal(false, false, false, true, None, true, true), RemovalKind::Woken);
+        assert_eq!(removal(false, false, false, false, None, true, true), RemovalKind::Woken);
         // Case 6: no live connection, no loop (e.g. stopped on cert mismatch).
-        assert_eq!(removal(false, false, false, false, None, false), RemovalKind::Drop);
+        assert_eq!(removal(false, false, false, false, None, true, false), RemovalKind::Drop);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2305,6 +2340,228 @@ mod loop_tests {
             if let Some(mut c) = state.lock().await.communities.remove(id) {
                 c.disconnect();
             }
+        }
+    }
+
+    fn info(id: i32, port: u16) -> CommunityServerInfo {
+        CommunityServerInfo { id, host_ip: "127.0.0.1".into(), port: port as i32, ..Default::default() }
+    }
+
+    async fn gone(state: &Arc<tokio::sync::Mutex<crate::state::AppState>>, id: &str) -> bool {
+        !state.lock().await.communities.contains_key(id)
+    }
+
+    async fn told_left(state: &Arc<tokio::sync::Mutex<crate::state::AppState>>, port: u16) -> Option<bool> {
+        state.lock().await.left_communities.get(&("127.0.0.1".into(), port)).map(|l| l.told_by_central)
+    }
+
+    /// K2 case 3 itself (review F6): a session the core opened moments ago, live and answered,
+    /// in a public community: exactly one leave goes out, nothing reaches the UI but
+    /// `membership_removed`, and the client is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_leaves_a_session_the_core_opened_moments_ago() {
+        testing::install_recording_sink();
+        let community = FakeCommunity::accepting().await;
+        let state = state_with_token(&token(3600, "t"));
+        let num_id = 500_000 + community.port as i32;
+        let id = num_id.to_string();
+        rejoin(&state, &id, community.port).await;
+        assert!(eventually(Duration::from_secs(3), || live(&state, &id)).await, "the core's session isn't live");
+        let _ = removed_events(&id);
+        let _ = testing::take_events(|e| matches!(e, CoreEvent::ModActionResponded(p) if p.server_id == id));
+        crate::net::central::drop_removed_membership(&state, info(num_id, community.port)).await;
+        assert!(eventually(Duration::from_secs(3), || gone(&state, &id)).await, "the client stayed: {:?}", community.seen());
+        assert!(community.wait(Duration::from_secs(3), |s| s.closed == 1).await);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(community.seen().leaves, 1, "exactly one leave");
+        assert_eq!(community.seen().connections, 1, "it connected again");
+        assert_eq!(removed_events(&id), 1, "exactly one MembershipRemoved");
+        assert!(
+            testing::take_events(|e| matches!(e, CoreEvent::ModActionResponded(p) if p.server_id == id)).is_empty(),
+            "the quiet leave reached the UI as the user's own"
+        );
+        // Remembered as left on the community's answer only: central's push for this session's
+        // own sign-in (it added the account) is still on its way and must count as an echo;
+        // central's push for this leave then makes it central's word.
+        assert_eq!(told_left(&state, community.port).await, Some(false));
+    }
+
+    /// A second push while the quiet leave of the first awaits its answer (the leave itself
+    /// makes central push again) sends no second leave.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_removal_sends_no_second_leave() {
+        let community = FakeCommunity::accepting().await;
+        let state = state_with_token(&token(3600, "t"));
+        let id = format!("{}", 550_000 + community.port as i32);
+        rejoin(&state, &id, community.port).await;
+        assert!(eventually(Duration::from_secs(3), || live(&state, &id)).await, "the core's session isn't live");
+        {
+            let s = state.lock().await;
+            let client = s.communities.get(&id).expect("client");
+            assert!(matches!(client.removed_elsewhere(), super::Removal::Leave(_)), "the first push leaves");
+            assert!(matches!(client.removed_elsewhere(), super::Removal::Answering), "the second waits for the first's answer");
+        }
+        let client = state.lock().await.communities.remove(&id);
+        if let Some(mut c) = client {
+            c.disconnect();
+        }
+    }
+
+    /// K2 case 4, refused: the sign-in was on the wire when the push came and the community
+    /// refuses it (here with the code that is otherwise retried): the client ends, nothing
+    /// is tried again and the UI hears only `membership_removed`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refusal_after_a_removal_ends_the_client_without_a_retry() {
+        testing::install_recording_sink();
+        let community = FakeCommunity::start(Arc::new(|_| Some(""))).await;
+        let state = state_with_token(&token(3600, "t"));
+        let num_id = 600_000 + community.port as i32;
+        let id = num_id.to_string();
+        let (reached, release) = set_hold(&id);
+        rejoin(&state, &id, community.port).await;
+        tokio::time::timeout(Duration::from_secs(5), reached.notified()).await.expect("the loop never sent its sign-in");
+        assert!(
+            eventually(Duration::from_secs(3), || {
+                let (state, id) = (state.clone(), id.clone());
+                async move { state.lock().await.communities.get(&id).is_some_and(CommunityClient::is_connecting) }
+            })
+            .await
+        );
+        let _ = removed_events(&id);
+        let _ = testing::take_events(|e| matches!(e, CoreEvent::CommunityAuthResponded(p) if p.requested_server_id == id));
+        let _ = connect_failed(&id);
+        crate::net::central::drop_removed_membership(&state, info(num_id, community.port)).await;
+        release.notify_one();
+        let ended = eventually(Duration::from_secs(3), || gone(&state, &id)).await;
+        clear_hold(&id);
+        assert!(ended, "the refused client stayed: {:?}", community.seen());
+        // Longer than the first back-off step would be cut to by nothing: a retry would show.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(community.seen().connections, 1, "the refusal was retried");
+        assert_eq!(removed_events(&id), 1, "exactly one MembershipRemoved");
+        assert!(
+            testing::take_events(|e| matches!(e, CoreEvent::CommunityAuthResponded(p) if p.requested_server_id == id)).is_empty(),
+            "the refusal reached the UI (it would toast and ask central to drop the membership)"
+        );
+        assert!(connect_failed(&id).is_empty(), "a failed connect was reported");
+    }
+
+    /// K2 cases 6 and 7: a client with no connection and no loop goes at once; a community
+    /// this device has no client for is still reported (the model drops a stale tile), and
+    /// both are remembered as central's word.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_drops_a_stopped_client_and_reports_one_it_has_no_client_for() {
+        testing::install_recording_sink();
+        let state = state_with_token(&token(3600, "t"));
+        let (stopped, absent) = (700_001, 700_002);
+        {
+            let mut s = state.lock().await;
+            let jwt = s.token.clone().unwrap_or_default();
+            s.communities.insert(stopped.to_string(), CommunityClient::pending(stopped.to_string(), "127.0.0.1".into(), 7001, jwt));
+        }
+        let _ = (removed_events(&stopped.to_string()), removed_events(&absent.to_string()));
+        crate::net::central::drop_removed_membership(&state, info(stopped, 7001)).await;
+        assert!(gone(&state, &stopped.to_string()).await, "a stopped client stayed");
+        assert_eq!(removed_events(&stopped.to_string()), 1);
+        assert_eq!(told_left(&state, 7001).await, Some(true));
+
+        crate::net::central::drop_removed_membership(&state, info(absent, 7002)).await;
+        assert_eq!(removed_events(&absent.to_string()), 1);
+        assert_eq!(told_left(&state, 7002).await, Some(true));
+    }
+
+    /// A private community accepts members only: a session there never added the account, so
+    /// a removal neither leaves a live one the core opened moments ago nor one whose sign-in
+    /// was on the wire (it was invited again since: leaving would cost a new invite).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_never_leaves_a_private_community() {
+        testing::install_recording_sink();
+        let state = state_with_token(&token(3600, "t"));
+
+        let community = FakeCommunity::start_listed(Arc::new(|_| None), false).await;
+        let num_id = 800_000 + community.port as i32;
+        let id = num_id.to_string();
+        rejoin(&state, &id, community.port).await;
+        assert!(eventually(Duration::from_secs(3), || live(&state, &id)).await, "the core's session isn't live");
+        let _ = removed_events(&id);
+        crate::net::central::drop_removed_membership(&state, info(num_id, community.port)).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(live(&state, &id).await, "a member's session in a private community was dropped");
+        assert_eq!(community.seen().leaves, 0);
+        assert_eq!(removed_events(&id), 0);
+        assert_eq!(told_left(&state, community.port).await, None, "K1 ran for a spared session");
+
+        // The sign-in on the wire when the push comes.
+        let community2 = FakeCommunity::start_listed(Arc::new(|_| None), false).await;
+        let num_id2 = 850_000 + community2.port as i32;
+        let id2 = num_id2.to_string();
+        let (reached, release) = set_hold(&id2);
+        rejoin(&state, &id2, community2.port).await;
+        tokio::time::timeout(Duration::from_secs(5), reached.notified()).await.expect("the loop never sent its sign-in");
+        assert!(
+            eventually(Duration::from_secs(3), || {
+                let (state, id) = (state.clone(), id2.clone());
+                async move { state.lock().await.communities.get(&id).is_some_and(CommunityClient::is_connecting) }
+            })
+            .await
+        );
+        let _ = removed_events(&id2);
+        let _ = testing::take_events(|e| matches!(e, CoreEvent::CommunityAuthResponded(p) if p.server_id == id2));
+        crate::net::central::drop_removed_membership(&state, info(num_id2, community2.port)).await;
+        release.notify_one();
+        let in_ = eventually(Duration::from_secs(3), || live(&state, &id2)).await;
+        clear_hold(&id2);
+        assert!(in_, "the member's sign-in didn't become a session: {:?}", community2.seen());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(live(&state, &id2).await);
+        assert_eq!(community2.seen().leaves, 0, "it left a private community");
+        assert_eq!(removed_events(&id2), 0);
+        assert_eq!(
+            testing::take_events(|e| matches!(e, CoreEvent::CommunityAuthResponded(p) if p.server_id == id2 && p.success)).len(),
+            1,
+            "the session wasn't reported to the UI"
+        );
+        assert_eq!(told_left(&state, community2.port).await, None, "the entry of a membership that exists stayed");
+
+        for id in [&id, &id2] {
+            if let Some(mut c) = state.lock().await.communities.remove(id) {
+                c.disconnect();
+            }
+        }
+    }
+
+    /// A push while a join the user asked for is still connecting (its client not yet in
+    /// `communities`) is about the membership before that join: nothing is reported or
+    /// remembered, and the mark goes when the join ends, either way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_removal_during_the_users_own_join_is_left_alone() {
+        testing::install_recording_sink();
+        let state = state_with_token(&token(3600, "t"));
+        let num_id = 900_001;
+        let id = num_id.to_string();
+        state.lock().await.joining_communities.insert(("127.0.0.1".into(), 9001));
+        let _ = removed_events(&id);
+        crate::net::central::drop_removed_membership(&state, info(num_id, 9001)).await;
+        assert_eq!(removed_events(&id), 0, "the join in flight was reported as removed");
+        assert_eq!(told_left(&state, 9001).await, None, "K1 ran over the user's join");
+        state.lock().await.joining_communities.clear();
+
+        let community = FakeCommunity::accepting().await;
+        let joined = format!("{}", 950_000 + community.port as i32);
+        crate::api::servers::connect_with_invite_in(&state, joined.clone(), "127.0.0.1".into(), community.port, None)
+            .await
+            .expect("the user's join");
+        assert!(state.lock().await.joining_communities.is_empty(), "the mark outlived a join that got in");
+        // A port nothing listens on: the join fails.
+        let dead = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        assert!(crate::api::servers::connect_with_invite_in(&state, "950000".into(), "127.0.0.1".into(), dead, None).await.is_err());
+        assert!(state.lock().await.joining_communities.is_empty(), "the mark outlived a join that failed");
+        let client = state.lock().await.communities.remove(&joined);
+        if let Some(mut c) = client {
+            c.disconnect();
         }
     }
 }
