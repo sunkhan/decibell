@@ -60,20 +60,34 @@ fn toasts(cx: &App) -> Option<gpui::Entity<decibell_model::stores::toasts::Toast
 /// Past this a picture isn't copied (`clipboard.ts`' `IMAGE_MAX`).
 const IMAGE_MAX: usize = 128 * 1024 * 1024;
 
-/// The picture as the PNG the clipboard gets (see the module doc).
+/// Why a picture isn't copied when it is too large: a file past [`IMAGE_MAX`], or a picture over
+/// the decode caps (`decibell_attachments::picture_limits`; owner decision a14: Save writes it).
+pub const TOO_LARGE_TO_COPY: &str = "Too large to copy; save it instead";
+
+/// The picture as the PNG the clipboard gets (see the module doc). A picture over the decode caps
+/// isn't copied, a PNG included (it would go as it is, for whoever pastes it to decode whole).
 pub fn as_clipboard_image(bytes: &[u8]) -> Result<Image, String> {
+    use decibell_attachments::{Error, picture_limits};
     if bytes.is_empty() {
         return Err("Not an image".into());
     }
     if bytes.len() > IMAGE_MAX {
-        return Err("Too large to copy; save it instead".into());
+        return Err(TOO_LARGE_TO_COPY.into());
+    }
+    // Refused for its size from the header alone; a header that can't be read is left to the
+    // decoder below (or goes as it is, for a PNG, as it always did).
+    if let Err(Error::PictureTooLarge { .. }) = picture_limits::probe(bytes).and_then(|p| p.check()) {
+        return Err(TOO_LARGE_TO_COPY.into());
     }
     let png = bytes.len() > 4 && bytes[..4] == [0x89, b'P', b'N', b'G'];
     if png {
         return Ok(Image::from_bytes(ImageFormat::Png, bytes.to_vec()));
     }
     // JPEG, WebP, BMP, a GIF's first frame: the pixels, as the viewer shows them.
-    let img = decibell_attachments::picture_limits::decode_network_image(bytes).map_err(|_| "Not an image".to_string())?;
+    let img = picture_limits::decode_network_image(bytes).map_err(|e| match e {
+        Error::PictureTooLarge { .. } => TOO_LARGE_TO_COPY.to_string(),
+        _ => "Not an image".to_string(),
+    })?;
     let mut out = Vec::new();
     img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).map_err(|e| e.to_string())?;
     Ok(Image::from_bytes(ImageFormat::Png, out))
@@ -135,6 +149,17 @@ pub fn copy_image(target: Target, cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// Copy image on a picture known to be too large to copy (the viewer knows before fetching it):
+/// the toast a refused copy shows, nothing fetched.
+pub fn copy_refused(reason: &str, cx: &mut App) {
+    if let Some(t) = toasts(cx) {
+        let reason = SharedString::from(reason.to_string());
+        t.update(cx, |t, cx| {
+            t.error("Copy failed", Some(reason), cx);
+        });
+    }
 }
 
 /// "Copy link": the page a link picture came from, else the picture.
@@ -231,5 +256,42 @@ mod tests {
         assert_eq!(as_clipboard_image(&jpeg).unwrap().format(), ImageFormat::Png);
         assert_eq!(as_clipboard_image(b"not a picture").unwrap_err(), "Not an image");
         assert_eq!(as_clipboard_image(b"").unwrap_err(), "Not an image");
+    }
+
+    /// A PNG whose `IHDR` says `w × h` (RGBA), with a few bytes of image data: what a header over
+    /// the caps costs to send.
+    fn png_claiming(w: u32, h: u32) -> Vec<u8> {
+        let mut real = encode(&rgba(2, 2), image::ImageFormat::Png);
+        // The IHDR's width and height (its CRC is not checked by the header readers here).
+        real[16..20].copy_from_slice(&w.to_be_bytes());
+        real[20..24].copy_from_slice(&h.to_be_bytes());
+        real
+    }
+
+    /// Owner decision a14: a picture over the decode caps is "too large to copy; save it
+    /// instead", like a file past 128 MiB, never "Not an image", in every format (a PNG, which
+    /// otherwise goes as it is, included).
+    #[test]
+    fn a_picture_over_the_caps_is_too_large_to_copy() {
+        assert_eq!(as_clipboard_image(&png_claiming(9000, 9000)).unwrap_err(), TOO_LARGE_TO_COPY);
+        assert_eq!(as_clipboard_image(&png_claiming(40_000, 10)).unwrap_err(), TOO_LARGE_TO_COPY);
+        assert_eq!(TOO_LARGE_TO_COPY, "Too large to copy; save it instead");
+        // A JPEG, a BMP, a GIF claiming 9000 × 9000 in their headers.
+        let mut jpeg = Vec::new();
+        image::DynamicImage::ImageRgb8(image::DynamicImage::ImageRgba8(rgba(16, 16)).to_rgb8()).write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
+        let sof = jpeg.windows(2).position(|m| m == [0xFF, 0xC0]).expect("a baseline JPEG");
+        jpeg[sof + 5..sof + 7].copy_from_slice(&9000u16.to_be_bytes());
+        jpeg[sof + 7..sof + 9].copy_from_slice(&9000u16.to_be_bytes());
+        assert_eq!(as_clipboard_image(&jpeg).unwrap_err(), TOO_LARGE_TO_COPY, "JPEG");
+        let mut bmp = encode(&rgba(4, 4), image::ImageFormat::Bmp);
+        bmp[18..22].copy_from_slice(&9000i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&9000i32.to_le_bytes());
+        assert_eq!(as_clipboard_image(&bmp).unwrap_err(), TOO_LARGE_TO_COPY, "BMP");
+        let mut gif = encode(&rgba(4, 4), image::ImageFormat::Gif);
+        gif[6..8].copy_from_slice(&9000u16.to_le_bytes());
+        gif[8..10].copy_from_slice(&9000u16.to_le_bytes());
+        assert_eq!(as_clipboard_image(&gif).unwrap_err(), TOO_LARGE_TO_COPY, "GIF");
+        // The largest picture within the caps still copies (a PNG goes as it is).
+        assert!(as_clipboard_image(&png_claiming(8192, 8192)).is_ok());
     }
 }

@@ -1,6 +1,8 @@
 //! Painting one picture box: the ThumbHash blur at once, the picture over it when it is decoded
 //! (no fade: the renderer draws the `<img>` over its blurred background and the blur is simply
-//! never seen again), Chromium's broken-image look when it failed.
+//! never seen again), Chromium's broken-image look when it failed or is too large to decode (the
+//! box's own source over the caps: an attachment without thumbnails, an animation past the
+//! player's canvas cap; nothing retries it, and the viewer says why).
 //!
 //! A tile is a `canvas` inside the element the slot laid out: it reads the pipeline while
 //! painting (no element tree per picture), asks for its key if no list did yet (with the view
@@ -59,7 +61,7 @@ impl Tile {
                     p.painted(key, window, cx);
                     (look, None)
                 }
-                Look::Failed(_) => (look, None),
+                Look::Failed(_) | Look::TooLarge => (look, None),
             }
         });
         match look {
@@ -91,7 +93,7 @@ impl Tile {
                     false,
                 );
             }
-            (Look::Failed(_), _) => {
+            (Look::Failed(_) | Look::TooLarge, _) => {
                 self.paint_placeholder(bounds, Some(&pictures), window, cx);
                 self.paint_broken(bounds, window, cx);
             }

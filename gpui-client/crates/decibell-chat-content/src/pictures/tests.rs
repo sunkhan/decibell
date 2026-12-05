@@ -156,17 +156,12 @@ fn a_failure_is_retried_when_the_row_comes_back(cx: &mut TestAppContext) {
     assert!(matches!(pictures.read_with(cx, |p, _| p.look(&k)), Look::Ready(_)));
 }
 
-/// Audit 2, B-16: a picture whose header claims more than the caps (here a 60 byte PNG claiming
-/// 40,000 × 40,000, 6.4 GB of RGBA) ends in the failed state the row draws as "can't show this
-/// picture", with nothing decoded; the header check itself is measured allocation by allocation
-/// in `decibell-attachments/tests/picture_bomb.rs`.
-#[gpui::test]
-fn a_picture_over_the_caps_is_the_failed_state(cx: &mut TestAppContext) {
-    let (fake, pictures) = setup(cx);
+/// A PNG of `w` × `h` (1 × 1 of pixels) whose `IHDR` claims `claims`, its CRC made right.
+fn png_claiming(claims: (u32, u32)) -> Bytes {
     let mut bomb = png(1, 1, [0, 0, 0, 255]).to_vec();
     // IHDR's width and height (after the 8 byte signature, the chunk's length and type), and its CRC.
-    bomb[16..20].copy_from_slice(&40_000u32.to_be_bytes());
-    bomb[20..24].copy_from_slice(&40_000u32.to_be_bytes());
+    bomb[16..20].copy_from_slice(&claims.0.to_be_bytes());
+    bomb[20..24].copy_from_slice(&claims.1.to_be_bytes());
     let mut crc = !0u32;
     for &b in &bomb[12..29] {
         crc ^= b as u32;
@@ -175,16 +170,126 @@ fn a_picture_over_the_caps_is_the_failed_state(cx: &mut TestAppContext) {
         }
     }
     bomb[29..33].copy_from_slice(&(!crc).to_be_bytes());
+    Bytes::from(bomb)
+}
+
+/// Audit 2, B-16 and owner decision a14: a picture whose header claims more than the caps (here
+/// a 60 byte PNG claiming 40,000 × 40,000, 6.4 GB of RGBA) is its own state, [`Look::TooLarge`],
+/// told apart from a failure by type: nothing decoded, the file not kept, every box of it too
+/// large at once, and nothing fetched again for it: not for another box, not when its row comes
+/// back, not on a retry. The header check itself is measured allocation by allocation in
+/// `decibell-attachments/tests/picture_bomb.rs`.
+#[gpui::test]
+fn a_picture_over_the_caps_is_its_own_state_and_never_fetched_again(cx: &mut TestAppContext) {
+    let (fake, pictures) = setup(cx);
+    let bomb = png_claiming((40_000, 40_000));
     let probe = decibell_attachments::picture_limits::probe(&bomb).unwrap();
     assert_eq!((probe.width, probe.height), (40_000, 40_000));
-    fake.files.borrow_mut().insert(attachment(9), Bytes::from(bomb));
+    fake.files.borrow_mut().insert(attachment(9), bomb);
     let list = owner(cx);
     let k = key(9, 300.);
+    let settled: Rc<RefCell<Vec<bool>>> = Rc::default();
+    let record = settled.clone();
+    let _subscription = cx.update(|cx| cx.subscribe(&pictures, move |_, event: &Settled, _| record.borrow_mut().push(event.ok)));
     pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: k.clone(), visible: true }], cx));
     cx.run_until_parked();
-    let Look::Failed(error) = pictures.read_with(cx, |p, _| p.look(&k)) else { panic!("decoded") };
-    assert!(error.contains("too large"), "{error}");
-    assert_eq!(pictures.read_with(cx, |p, _| p.bytes()).0, 0, "nothing decoded");
+    assert!(matches!(pictures.read_with(cx, |p, _| p.look(&k)), Look::TooLarge), "not the too-large state");
+    assert_eq!(*settled.borrow(), vec![false], "the embeds are told it settled without a picture");
+    let (decoded, encoded) = pictures.read_with(cx, |p, _| p.bytes());
+    assert_eq!((decoded, encoded), (0, 0), "nothing decoded, the refused file not kept");
+    assert_eq!(pictures.read_with(cx, |p, _| (p.stats.too_large, p.stats.failed, p.entry_count(), p.pending())), (1, 0, 0, 0));
+    assert_eq!(fake.asked.borrow().len(), 1);
+    // Another box of it: too large at once, not fetched.
+    let bigger = key(9, 600.);
+    assert!(matches!(pictures.read_with(cx, |p, _| p.look(&bigger)), Look::TooLarge));
+    pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: bigger.clone(), visible: true }], cx));
+    cx.run_until_parked();
+    // The row leaves and comes back (a failure would be fetched again then).
+    pictures.update(cx, |p, cx| p.set_wants(list, Vec::new(), cx));
+    pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: k.clone(), visible: true }], cx));
+    cx.run_until_parked();
+    // Retry does nothing for it; nor does a view asking for it as it paints.
+    let view = cx.update(|cx| cx.new(|_| ())).entity_id();
+    pictures.update(cx, |p, cx| {
+        p.retry(&k, Some(view), cx);
+        p.request(&bigger, Some(view), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(fake.asked.borrow().len(), 1, "fetched again: {:?}", fake.asked.borrow());
+    assert!(matches!(pictures.read_with(cx, |p, _| p.look(&k)), Look::TooLarge));
+    assert_eq!(pictures.read_with(cx, |p, _| (p.entry_count(), p.pending(), p.stats.decoded)), (0, 0, 1));
+    // Sign-out forgets it: the next account's client asks again.
+    pictures.update(cx, |p, cx| p.clear(cx));
+    assert!(matches!(pictures.read_with(cx, |p, _| p.look(&k)), Look::Waiting));
+}
+
+/// A failure stays a failure (a damaged file within the caps): told apart from a picture too
+/// large by type, not by its words.
+#[gpui::test]
+fn a_damaged_picture_is_a_failure_not_too_large(cx: &mut TestAppContext) {
+    let (fake, pictures) = setup(cx);
+    let whole = png(100, 50, [9, 9, 9, 255]);
+    fake.files.borrow_mut().insert(attachment(11), whole.slice(..whole.len() / 2));
+    let list = owner(cx);
+    let k = key(11, 100.);
+    pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: k.clone(), visible: true }], cx));
+    cx.run_until_parked();
+    assert!(matches!(pictures.read_with(cx, |p, _| p.look(&k)), Look::Failed(_)));
+    assert!(!pictures.read_with(cx, |p, _| p.is_too_large(&attachment(11))));
+    assert_eq!(pictures.read_with(cx, |p, _| (p.stats.failed, p.stats.too_large)), (1, 0));
+}
+
+/// Every format the client decodes, and an animation past the player's own canvas cap, refused
+/// for size are [`DecodeError::TooLarge`] (the typed refusal reaches the pipeline from both of
+/// its decoders).
+#[test]
+fn every_refusal_for_size_is_typed() {
+    let spec = Spec { width: 100., height: 100., scale: 1., fit: Fit::Contain, upscale: true };
+    let refused = |what: &str, bytes: Bytes| match decode_any(bytes, spec) {
+        Err(DecodeError::TooLarge) => {}
+        Err(DecodeError::Failed(e)) => panic!("{what}: a failure, not too large: {e}"),
+        Ok(_) => panic!("{what}: decoded"),
+    };
+    refused("PNG", png_claiming((9000, 9000)));
+    refused("PNG, too wide", png_claiming((40_000, 1)));
+    let gif = |w: u16, h: u16| {
+        let mut out = Vec::from(&b"GIF89a"[..]);
+        out.extend_from_slice(&w.to_le_bytes());
+        out.extend_from_slice(&h.to_le_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0x3B]);
+        Bytes::from(out)
+    };
+    refused("GIF over the caps", gif(9000, 9000));
+    // 5000 × 4000 = 20 MP: within the still caps, past the player's 16 MP canvas.
+    refused("GIF over the player's canvas", gif(5000, 4000));
+    let mut jpeg = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(16, 16, image::Rgb([1, 2, 3]))).write_to(&mut Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
+    let sof = jpeg.windows(2).position(|m| m == [0xFF, 0xC0]).expect("a baseline JPEG");
+    jpeg[sof + 5..sof + 7].copy_from_slice(&9000u16.to_be_bytes());
+    jpeg[sof + 7..sof + 9].copy_from_slice(&9000u16.to_be_bytes());
+    refused("JPEG", Bytes::from(jpeg));
+    let mut bmp = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3]))).write_to(&mut Cursor::new(&mut bmp), image::ImageFormat::Bmp).unwrap();
+    bmp[18..22].copy_from_slice(&9000i32.to_le_bytes());
+    bmp[22..26].copy_from_slice(&9000i32.to_le_bytes());
+    refused("BMP", Bytes::from(bmp));
+    // A WebP whose `VP8X` canvas is 9000 × 9000.
+    let mut vp8x = vec![0u8, 0, 0, 0];
+    vp8x.extend_from_slice(&[(8999u32 & 0xff) as u8, (8999u32 >> 8) as u8, 0, (8999u32 & 0xff) as u8, (8999u32 >> 8) as u8, 0]);
+    let mut body = Vec::from(&b"WEBP"[..]);
+    body.extend_from_slice(b"VP8X");
+    body.extend_from_slice(&(vp8x.len() as u32).to_le_bytes());
+    body.extend_from_slice(&vp8x);
+    body.extend_from_slice(b"VP8L");
+    body.extend_from_slice(&5u32.to_le_bytes());
+    body.extend_from_slice(&[0x2f, 0, 0, 0, 0, 0]);
+    let mut webp = Vec::from(&b"RIFF"[..]);
+    webp.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    webp.extend_from_slice(&body);
+    refused("WebP", Bytes::from(webp));
+    // Within the caps, damaged: a failure.
+    let whole = png(100, 50, [9, 9, 9, 255]);
+    assert!(matches!(decode_any(whole.slice(..whole.len() / 2), spec), Err(DecodeError::Failed(_))));
 }
 
 type Held = Rc<RefCell<Vec<futures::channel::oneshot::Sender<()>>>>;

@@ -15,6 +15,15 @@
 //! zooms back, steps to another picture or closes (an 8000 × 6000 JPEG costs its 144 MB RGB decode
 //! then, never 192 MB of RGBA on the GPU; Chromium keeps the RGBA decode for as long as it shows).
 //!
+//! **A picture too large to show** (over `decibell_attachments::picture_limits`' caps; owner
+//! decision a14, 2026-12-05): the stage keeps the preview (the chat's thumbnail, scaled up; the
+//! placeholder when there is none) and the header says "Too large to show at full size" with a
+//! "Save original" link that does what the Save tool does (the original file, unchanged). When the
+//! message declares a size over the caps, the original isn't fetched for viewing at all; one that
+//! declares less and whose header says more is refused by the pipeline's header probe and looks
+//! the same. Zoom, pan, the minimap and Rotate work on the preview: no detail render, no fetch, no
+//! decode of the original. Copy image says it is too large to copy.
+//!
 //! **Motion**: the flights (300 ms, `cubic-bezier(0.2, 0.8, 0.2, 1)`), zoom tweens and the glide
 //! draw frames only while they run; reduced motion fades instead of flying. GPUI has no transforms:
 //! the flight is the picture painted in the interpolated box with the thumbnail's crop as a clip,
@@ -257,6 +266,32 @@ pub fn current_stage(cx: &App) -> Option<Bounds<Pixels>> {
     v.read(cx).session.as_ref().map(|s| s.stage)
 }
 
+/// What the open viewer's stage draws now (self-tests): `"original"` (the original's decode),
+/// `"preview"` (the chat's thumbnail, scaled), `"placeholder"` (a picture too large to show with no
+/// thumbnail) or `"nothing"` (still loading).
+pub fn current_stage_picture(cx: &App) -> Option<&'static str> {
+    let v = live(cx)?;
+    let v = v.read(cx);
+    v.session.as_ref()?;
+    Some(if v.ready(cx) {
+        "original"
+    } else if v.level_zero(cx).is_some() {
+        "preview"
+    } else if v.too_large(cx) {
+        "placeholder"
+    } else {
+        "nothing"
+    })
+}
+
+/// What the open viewer renders beside the fit decode (self-tests): (a detail render shown, a
+/// detail render under way, the original's full decode kept, a turned decode shown).
+pub fn current_renders(cx: &App) -> Option<(bool, bool, bool, bool)> {
+    let v = live(cx)?;
+    let s = v.read(cx).session.as_ref()?;
+    Some((s.detail.is_some(), s.detail_job.is_some(), s.full.is_some(), s.turned.is_some()))
+}
+
 /// The viewer's overlay view.
 pub fn overlay(_window: &mut Window, cx: &mut App) -> AnyView {
     cx.new(ImageViewer::new).into()
@@ -324,6 +359,37 @@ struct Session {
     focused: bool,
 }
 
+impl Session {
+    fn new(items: Vec<ViewerImage>, index: usize, origin: Option<ViewerOrigin>, phase: Phase) -> Session {
+        Session {
+            items,
+            index,
+            origin,
+            phase,
+            view: View { scale: 1., x: 0., y: 0., rot: 0 },
+            tween: None,
+            stage: Bounds::default(),
+            idle: false,
+            idle_timer: None,
+            holding: false,
+            drag: None,
+            glide: None,
+            slow: false,
+            slow_timer: None,
+            shown_key: SharedString::default(),
+            step_dir: 0,
+            full: None,
+            detail: None,
+            detail_job: None,
+            detail_wanted: None,
+            turned: None,
+            turn_job: None,
+            wash: None,
+            focused: false,
+        }
+    }
+}
+
 /// See the module doc.
 pub struct ImageViewer {
     session: Option<Session>,
@@ -366,32 +432,7 @@ impl ImageViewer {
                 let now = Instant::now();
                 let key = items.get(index).map(|i| i.key.clone()).unwrap_or_default();
                 let flies = origin.is_some() && !reduce;
-                self.session = Some(Session {
-                    items,
-                    index,
-                    origin,
-                    phase: if flies { Phase::Enter(now) } else { Phase::Open },
-                    view: View { scale: 1., x: 0., y: 0., rot: 0 },
-                    tween: None,
-                    stage: Bounds::default(),
-                    idle: false,
-                    idle_timer: None,
-                    holding: false,
-                    drag: None,
-                    glide: None,
-                    slow: false,
-                    slow_timer: None,
-                    shown_key: SharedString::default(),
-                    step_dir: 0,
-                    full: None,
-                    detail: None,
-                    detail_job: None,
-                    detail_wanted: None,
-                    turned: None,
-                    turn_job: None,
-                    wash: None,
-                    focused: false,
-                });
+                self.session = Some(Session::new(items, index, origin, if flies { Phase::Enter(now) } else { Phase::Open }));
                 if flies {
                     set_hidden(Some(key), cx);
                 }
@@ -569,16 +610,35 @@ impl ImageViewer {
         Pictures::global(cx).is_some_and(|p| matches!(p.read(cx).look(&self.keys(cx).0), Look::Failed(_)))
     }
 
+    /// Whether the current item's original is too large to show: declared so by its message, or
+    /// refused by its header (see the module doc).
+    fn too_large(&self, cx: &App) -> bool {
+        let Some(item) = self.item() else { return false };
+        declared_too_large(item) || Pictures::global(cx).is_some_and(|p| p.read(cx).is_too_large(&source_of(&item.url)))
+    }
+
+    /// Copy image: a picture too large to show is too large to copy (said at once, nothing fetched).
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        if self.too_large(cx) {
+            actions::copy_refused(actions::TOO_LARGE_TO_COPY, cx);
+            return;
+        }
+        if let Some(t) = self.target() {
+            actions::copy_image(t, cx);
+        }
+    }
+
     /// Wants this item's decodes (and its neighbours' originals, so stepping is instant).
     fn want(&self, cx: &mut Context<Self>) {
         let Some(pictures) = Pictures::global(cx) else { return };
         let Some(session) = &self.session else { return };
         let (full, preview) = self.keys(cx);
-        let mut wants = vec![Want { key: full.clone(), visible: true }];
+        // An original the message declares too large to show isn't fetched for viewing.
+        let mut wants: Vec<Want> = self.item().filter(|item| !declared_too_large(item)).map(|_| Want { key: full.clone(), visible: true }).into_iter().collect();
         wants.extend(preview.map(|key| Want { key, visible: true }));
         let spec = full.spec();
         for i in [session.index + 1, session.index.wrapping_sub(1)] {
-            if let Some(item) = session.items.get(i) {
+            if let Some(item) = session.items.get(i).filter(|item| !declared_too_large(item)) {
                 let nat = if item.width > 0 { Size { w: item.width as f32, h: item.height as f32 } } else { self.stage_size() };
                 let (w, h) = self.fit_box(nat);
                 wants.push(Want { key: PicKey::new(source_of(&item.url), Spec { width: w, height: h, ..spec }), visible: false });
@@ -694,11 +754,7 @@ impl ImageViewer {
             "0" => self.apply(View { scale: fit, x: 0., y: 0., ..v }, Duration::from_millis(220), cx),
             "1" => self.zoom_toward(1., (0., 0.), Duration::from_millis(220), cx),
             "r" if !modifier => self.rotate(cx),
-            "c" if modifier => {
-                if let Some(t) = self.target() {
-                    actions::copy_image(t, cx);
-                }
-            }
+            "c" if modifier => self.copy(cx),
             "s" if modifier => {
                 if let Some(t) = self.target().filter(actions::can_save) {
                     actions::save(&t, decibell_attachments::AttachmentKind::Image, false, cx);
@@ -898,6 +954,33 @@ struct MinimapAt(Point<Pixels>);
 
 impl Global for MinimapAt {}
 
+/// What the header says about the current item's original.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Original {
+    /// Shown, or not slow yet: nothing.
+    Shown,
+    /// "Loading original" with a spinner (after [`SLOW`]).
+    Loading,
+    /// "Couldn't load the original · Retry".
+    Failed,
+    /// "Too large to show at full size · Save original" (see the module doc).
+    TooLarge,
+}
+
+/// What stands in the picture's box when there is nothing of it to draw: the ThumbHash blur (with
+/// its size in texels) when the item has one, over a flat fill.
+type StandIn = (Option<(Arc<RenderImage>, (u32, u32))>, Hsla);
+
+/// The header's words for a picture too large to show (owner decision a14).
+pub const TOO_LARGE_MESSAGE: &str = "Too large to show at full size";
+
+/// Whether `item`'s message declares a size over the caps: an attachment, whose size the sender's
+/// client measured from the file. (A link picture's size is the page's word, and one too large
+/// never shows in the chat to be opened: its original is asked for, and its header decides.)
+fn declared_too_large(item: &ViewerImage) -> bool {
+    item.attachment_id.is_some() && decibell_attachments::picture_limits::over_caps(item.width, item.height)
+}
+
 /// The window's scale for the keys (the overlay learns it when it paints).
 struct ScaleHint(f32);
 
@@ -1002,8 +1085,22 @@ impl Render for ImageViewer {
         let pictures = Pictures::global(cx);
         let level0 = self.level_zero(cx);
         let ready = self.ready(cx);
-        let failed = self.failed(cx);
-        let slow = session.slow;
+        let too_large = self.too_large(cx);
+        let original = if too_large {
+            Original::TooLarge
+        } else if self.failed(cx) {
+            Original::Failed
+        } else if session.slow && !ready {
+            Original::Loading
+        } else {
+            Original::Shown
+        };
+        // Nothing of a picture too large to show to draw: its placeholder (the blur, else the
+        // tile's flat fill) stands in the picture's box.
+        let stand_in: Option<StandIn> = (too_large && level0.is_none()).then(|| {
+            let blur = item.as_ref().and_then(|i| i.placeholder.clone()).zip(pictures.clone()).and_then(|(hash, p)| p.update(cx, |p, cx| p.placeholder(&hash, cx)));
+            (blur, cx.theme().color_bg_secondary)
+        });
         let pannable = overflows(view, nat, self.stage_size());
         let origin = session.origin;
         let progress = |start: Instant, length: Duration| ease((now.saturating_duration_since(start).as_secs_f32() / length.as_secs_f32()).min(1.));
@@ -1141,7 +1238,19 @@ impl Render for ImageViewer {
                     let k = 1. - 0.04 * ease((Instant::now().saturating_duration_since(start).as_secs_f32() / 0.2).min(1.));
                     target = centered(picture_box.center(), f32::from(picture_box.size.width) * k, f32::from(picture_box.size.height) * k);
                 }
-                let Some(level0) = &level0 else { return };
+                let Some(level0) = &level0 else {
+                    if let Some((blur, fill)) = &stand_in {
+                        window.with_content_mask(Some(gpui::ContentMask { bounds: clip.unwrap_or(bounds) }), |window| {
+                            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                                window.paint_quad(gpui::fill(target, *fill));
+                                if let Some((image, inner)) = blur {
+                                    crate::tile::paint_cover(image, *inner, target, Corners::default(), window);
+                                }
+                            });
+                        });
+                    }
+                    return;
+                };
                 let turned = entity.read(cx).session.as_ref().and_then(|s| s.turned.clone());
                 let (image, out) = match turned.filter(|(id, rot, _)| *id == level0.image.id.0 as u64 && *rot == view.rot.rem_euclid(360)) {
                     Some((_, _, img)) => {
@@ -1175,7 +1284,7 @@ impl Render for ImageViewer {
 
         // ── Chrome ──
         let chrome_opacity = if chrome_on { 1. } else { 0. };
-        let header = item.as_ref().map(|item| self.header(item, slow && !ready, failed, &style, cx));
+        let header = item.as_ref().map(|item| self.header(item, original, &style, cx));
         let filmstrip = strip.then(|| self.filmstrip(window, cx));
         let minimap = pannable.then(|| self.minimap(view, nat, cx));
         let theme = cx.theme();
@@ -1238,9 +1347,7 @@ impl Render for ImageViewer {
                 if !this.chrome_live() {
                     return;
                 }
-                if let Some(t) = this.target() {
-                    actions::copy_image(t, cx);
-                }
+                this.copy(cx);
             })))
             .child(if can_save {
                 tool("viewer-save", IconName::ViewerDownload, "Save (Ctrl+S)", false)
@@ -1441,7 +1548,7 @@ fn detail_bounds(target: Bounds<Pixels>, nat: Size, rot: i32, region: [f32; 4]) 
 
 impl ImageViewer {
     /// Who posted it, when, where; then the file (`ViewerHeader`).
-    fn header(&self, item: &ViewerImage, loading: bool, failed: bool, style: &Rc<ContentStyle>, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn header(&self, item: &ViewerImage, original: Original, style: &Rc<ContentStyle>, cx: &mut Context<Self>) -> gpui::AnyElement {
         let has_sender = item.sender.is_some();
         let uid = item.sender_uid.unwrap_or(0);
         let name: SharedString = if has_sender {
@@ -1487,42 +1594,88 @@ impl ImageViewer {
         if !meta.is_empty() {
             bottom = bottom.child(div().flex_none().child(label_in(meta, &style.viewer_numbers, Wrapping::NOWRAP, theme.color_text_muted)));
         }
-        if loading && !failed {
-            bottom = bottom.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(label_in("·", &style.invite_meta, Wrapping::NOWRAP, theme.color_text_muted))
-                    .child(Spinner::new().size(px(12.)))
-                    .child(label_in("Loading original", &style.invite_meta, Wrapping::NOWRAP, theme.color_text_muted)),
-            );
-        }
-        if failed {
-            let (error, accent) = (theme.color_error, theme.color_accent);
-            bottom = bottom.child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(label_in("·", &style.invite_meta, Wrapping::NOWRAP, theme.color_text_muted))
-                    .child(label_in("Couldn't load the original", &style.invite_meta, Wrapping::NOWRAP, error))
-                    .child(
-                        div()
-                            .id("viewer-retry")
-                            .cursor_pointer()
-                            .child(label_in("Retry", &style.invite_meta, Wrapping::NOWRAP, accent))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let key = this.keys(cx).0;
-                                let view = cx.entity_id();
-                                if let Some(p) = Pictures::global(cx) {
-                                    p.update(cx, |p, cx| p.retry(&key, Some(view), cx));
-                                }
-                            })),
-                    ),
-            );
+        use decibell_harness::probes::probe;
+        match original {
+            Original::Shown => {}
+            Original::Loading => {
+                bottom = bottom.child(
+                    div()
+                        .id("viewer-loading")
+                        .relative()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(label_in("·", &style.invite_meta, Wrapping::NOWRAP, theme.color_text_muted))
+                        .child(Spinner::new().size(px(12.)))
+                        .child(label_in("Loading original", &style.invite_meta, Wrapping::NOWRAP, theme.color_text_muted))
+                        .children(probe("viewer-loading")),
+                );
+            }
+            Original::Failed => {
+                let (error, accent) = (theme.color_error, theme.color_accent);
+                bottom = bottom.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(label_in("·", &style.invite_meta, Wrapping::NOWRAP, theme.color_text_muted))
+                        .child(label_in("Couldn't load the original", &style.invite_meta, Wrapping::NOWRAP, error))
+                        .child(
+                            div()
+                                .id("viewer-retry")
+                                .relative()
+                                .cursor_pointer()
+                                .child(label_in("Retry", &style.invite_meta, Wrapping::NOWRAP, accent))
+                                .children(probe("viewer-retry"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let key = this.keys(cx).0;
+                                    let view = cx.entity_id();
+                                    if let Some(p) = Pictures::global(cx) {
+                                        p.update(cx, |p, cx| p.retry(&key, Some(view), cx));
+                                    }
+                                })),
+                        ),
+                );
+            }
+            Original::TooLarge => {
+                // Not a failure (muted, not the error colour) and nothing to retry: the file is
+                // there to save as it is.
+                let (muted, accent) = (theme.color_text_muted, theme.color_accent);
+                let message = SharedString::new_static(TOO_LARGE_MESSAGE);
+                decibell_harness::probes::text("viewer-too-large", &message);
+                let can_save = self.target().is_some_and(|t| actions::can_save(&t));
+                bottom = bottom.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(label_in("·", &style.invite_meta, Wrapping::NOWRAP, muted))
+                        .child(div().relative().child(label_in(message, &style.invite_meta, Wrapping::NOWRAP, muted)).children(probe("viewer-too-large")))
+                        .when(can_save, |d| {
+                            d.child(
+                                div()
+                                    .id("viewer-save-original")
+                                    .relative()
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, cx.listener(Self::live_press))
+                                    .child(label_in("Save original", &style.invite_meta, Wrapping::NOWRAP, accent))
+                                    .children(probe("viewer-save-original"))
+                                    // What the Save tool does: the original file, as stored.
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this.chrome_live() {
+                                            return;
+                                        }
+                                        if let Some(t) = this.target() {
+                                            actions::save(&t, decibell_attachments::AttachmentKind::Image, false, cx);
+                                        }
+                                    })),
+                            )
+                        }),
+                );
+            }
         }
         div().flex().min_w_0().items_center().gap_3().child(avatar).child(div().min_w_0().child(top).child(bottom)).into_any_element()
     }
@@ -1537,16 +1690,19 @@ impl ImageViewer {
         let mut wants = Vec::new();
         for (i, item) in session.items.iter().enumerate() {
             let current = i == session.index;
-            let source = source_of(item.thumb_url.as_ref().or(item.preview_url.as_ref()).unwrap_or(&item.url));
-            let key = PicKey::new(source, Spec { width: 44., height: 44., scale: window.scale_factor(), fit: Fit::Cover, upscale: true });
-            wants.push(Want { key: key.clone(), visible: false });
+            let thumb = item.thumb_url.as_ref().or(item.preview_url.as_ref()).unwrap_or(&item.url);
+            // A picture without thumbnails thumbs its original: not one declared too large to show
+            // (never fetched for viewing), whose placeholder shows instead.
+            let key = (!(declared_too_large(item) && thumb == &item.url))
+                .then(|| PicKey::new(source_of(thumb), Spec { width: 44., height: 44., scale: window.scale_factor(), fit: Fit::Cover, upscale: true }));
+            wants.extend(key.clone().map(|key| Want { key, visible: false }));
             // An `<img>` on `bg-bg-lighter`, no blur. The thumb fades as one layer in CSS; GPUI
             // fades each primitive, so nothing is painted under a picture that is in (the
             // background would show through the faded picture).
-            let ready = Pictures::global(cx).is_some_and(|p| matches!(p.read(cx).look(&key), Look::Ready(_)));
+            let ready = key.as_ref().is_some_and(|key| Pictures::global(cx).is_some_and(|p| matches!(p.read(cx).look(key), Look::Ready(_))));
             let tile = crate::tile::Tile {
-                key: Some(key),
-                placeholder: SharedString::default(),
+                placeholder: if key.is_none() { item.placeholder.clone().unwrap_or_default() } else { SharedString::default() },
+                key,
                 corners: Corners::all(theme.radius_md),
                 background: (!ready).then_some(theme.color_bg_lighter),
                 alt: SharedString::default(),
@@ -1735,6 +1891,19 @@ impl ImageViewer {
 
     /// Starts (or restarts) the detail render for `view` when zoomed past the fit decode.
     fn request_detail(&mut self, view: View, nat: Size, window: &mut Window, cx: &mut Context<Self>) {
+        if self.too_large(cx) {
+            // Its preview, scaled, is all there is: the original is neither fetched nor decoded.
+            if let Some(session) = &mut self.session {
+                session.full = None;
+                session.detail_job = None;
+                session.detail_wanted = None;
+                if let Some(old) = session.detail.take() {
+                    let old = old.image;
+                    cx.defer(move |cx| cx.drop_image(old, None));
+                }
+            }
+            return;
+        }
         let Some(level0) = self.level_zero(cx) else { return };
         let scale = window.scale_factor();
         let item_url = self.item().map(|i| i.url.clone()).unwrap_or_default();
@@ -1791,21 +1960,30 @@ impl ImageViewer {
                 Some((_, img)) => Ok(img),
                 None => match bytes.expect("fetched when not kept").await {
                     Ok(bytes) => cx
-                        .background_spawn(async move {
-                            decibell_attachments::picture_limits::decode_network_image(&bytes).map(Arc::new).map_err(|e| e.to_string())
-                        })
+                        .background_spawn(async move { decibell_attachments::picture_limits::decode_network_image(&bytes).map(Arc::new) })
                         .await
-                        .map_err(SharedString::from),
-                    Err(e) => Err(e),
+                        .map_err(crate::pictures::DecodeError::from),
+                    Err(e) => Err(crate::pictures::DecodeError::Failed(e.to_string())),
                 },
             };
-            let Ok(img) = image else {
-                let _ = this.update(cx, |this, _| {
-                    if let Some(s) = &mut this.session {
-                        s.detail_job = None;
-                    }
-                });
-                return;
+            let img = match image {
+                Ok(img) => img,
+                Err(refused) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(s) = &mut this.session {
+                            s.detail_job = None;
+                        }
+                        // Over the caps by its header: the pipeline remembers it, so nothing asks
+                        // for it again and the header says why.
+                        if refused == crate::pictures::DecodeError::TooLarge
+                            && let Some(p) = Pictures::global(cx)
+                        {
+                            p.update(cx, |p, cx| p.refuse(&source_of(&url), cx));
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
             };
             let job_img = img.clone();
             let rendered = cx.background_spawn(async move { render_detail(&job_img, region, out, rot, nearest) }).await;
@@ -1862,13 +2040,24 @@ fn render_detail(img: &image::DynamicImage, region: [f32; 4], out: (u32, u32), r
     crate::pictures::decode::render_image(&rgba)
 }
 
-/// The viewer's screens: `image-viewer` (at fit, over the attachments channel) and
-/// `image-viewer-zoomed` (at actual size, with the minimap).
+/// The viewer's screens: `image-viewer` (at fit, over the attachments channel),
+/// `image-viewer-zoomed` (at actual size, with the minimap) and `image-viewer-too-large` (a
+/// picture declared over the decode caps: its thumbnail and the header's line).
 pub fn screens() -> Vec<decibell_harness::Screen> {
     #[cfg(feature = "fixtures")]
     return vec![
         decibell_harness::Screen { name: "image-viewer", about: "The image viewer at fit over the attachments channel", build: |window, cx| fixture_viewer(false, window, cx) },
         decibell_harness::Screen { name: "image-viewer-zoomed", about: "The image viewer zoomed to actual size, with the minimap", build: |window, cx| fixture_viewer(true, window, cx) },
+        decibell_harness::Screen {
+            name: "image-viewer-too-large",
+            about: "The image viewer on a picture over the decode caps (the gallery's first, declared 9000 × 9000): its thumbnail scaled up, \"Too large to show at full size · Save original\"",
+            build: |window, cx| fixture_viewer_with(false, Some((9000, 9000)), true, window, cx),
+        },
+        decibell_harness::Screen {
+            name: "image-viewer-too-large-bare",
+            about: "The image viewer on a picture over the decode caps that has no thumbnail: its placeholder in the picture's box, the same line",
+            build: |window, cx| fixture_viewer_with(false, Some((9000, 9000)), false, window, cx),
+        },
     ];
     #[cfg(not(feature = "fixtures"))]
     Vec::new()
@@ -1876,6 +2065,13 @@ pub fn screens() -> Vec<decibell_harness::Screen> {
 
 #[cfg(feature = "fixtures")]
 fn fixture_viewer(zoomed: bool, window: &mut Window, cx: &mut App) -> AnyView {
+    fixture_viewer_with(zoomed, None, true, window, cx)
+}
+
+/// The viewer over the gallery, its first picture declaring `declared` when given (and without
+/// its thumbnails unless `thumbnails`).
+#[cfg(feature = "fixtures")]
+fn fixture_viewer_with(zoomed: bool, declared: Option<(u32, u32)>, thumbnails: bool, window: &mut Window, cx: &mut App) -> AnyView {
     let pane: gpui::Entity<crate::screens::ContentPane> = cx.new(|cx| crate::screens::ContentPane::new(crate::fixture::ATTACHMENTS, window, cx));
     let model = Model::global(cx).clone();
     let server = ServerId::from_central(decibell_shell::fixture::DAILY_GAMING);
@@ -1885,6 +2081,19 @@ fn fixture_viewer(zoomed: bool, window: &mut Window, cx: &mut App) -> AnyView {
         && let Some(message) = slice.read(cx).rows().iter().find(|m| m.attachments.len() == 2).cloned()
     {
         let attachment_id = message.attachments[0].id;
+        let message = match declared {
+            Some((width, height)) => {
+                let mut attachments = message.attachments.to_vec();
+                attachments[0].width = width;
+                attachments[0].height = height;
+                if !thumbnails {
+                    attachments[0].thumbnail_size_bytes = 0;
+                    attachments[0].thumbnail_sizes_mask = 0;
+                }
+                Arc::new(Message { attachments: attachments.into(), ..(*message).clone() })
+            }
+            None => message,
+        };
         let list = pane.read(cx).list.entity_id();
         open_attachment(OpenRequest { server, message, attachment_id, bounds: Bounds::default(), cover: true, list }, cx);
         if zoomed {
@@ -1892,4 +2101,96 @@ fn fixture_viewer(zoomed: bool, window: &mut Window, cx: &mut App) -> AnyView {
         }
     }
     pane.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use decibell_attachments::CancellationToken;
+    use gpui::TestAppContext;
+
+    use super::*;
+    use crate::pictures::Fetcher;
+
+    /// Records every source asked for; has nothing (the asking is what the tests read).
+    struct Recording(Rc<RefCell<Vec<Source>>>);
+
+    impl Fetcher for Recording {
+        fn fetch(&self, source: &Source, _: CancellationToken, _: &mut App) -> Task<Result<bytes::Bytes, SharedString>> {
+            self.0.borrow_mut().push(source.clone());
+            Task::ready(Err(SharedString::new_static("not here")))
+        }
+    }
+
+    fn picture(id: i64, (width, height): (u32, u32)) -> ViewerImage {
+        let server = ServerId::from_central(7);
+        ViewerImage {
+            key: attachment_key(server, id),
+            url: att_url(server, id, 0),
+            preview_url: Some(att_url(server, id, 1280)),
+            thumb_url: Some(att_url(server, id, 320)),
+            placeholder: None,
+            filename: "photo.png".into(),
+            width,
+            height,
+            size_bytes: Some(1000),
+            mime: Some("image/png".into()),
+            server: Some(server),
+            attachment_id: Some(id),
+            channel: None,
+            sender_uid: None,
+            sender: None,
+            timestamp: None,
+            page_url: None,
+        }
+    }
+
+    /// What the viewer asks the pipeline to fetch for a session on `items` at `index`.
+    fn fetched_for(items: Vec<ViewerImage>, index: usize, cx: &mut TestAppContext) -> Vec<Source> {
+        let asked: Rc<RefCell<Vec<Source>>> = Rc::default();
+        cx.update(|cx| Pictures::install(Rc::new(Recording(asked.clone())), cx));
+        let viewer = cx.update(|cx| cx.new(ImageViewer::new));
+        viewer.update(cx, |v, cx| {
+            v.session = Some(Session::new(items, index, None, Phase::Open));
+            v.want(cx);
+        });
+        cx.run_until_parked();
+        let mut asked = asked.borrow().clone();
+        asked.sort();
+        asked
+    }
+
+    fn original(id: i64) -> Source {
+        source_of(&att_url(ServerId::from_central(7), id, 0))
+    }
+
+    fn preview(id: i64) -> Source {
+        source_of(&att_url(ServerId::from_central(7), id, 1280))
+    }
+
+    /// Owner decision a14: an original whose message declares a size over the caps isn't fetched
+    /// for viewing (neither the one shown nor a neighbour's ahead of a step); its preview is.
+    #[gpui::test]
+    fn an_original_declared_too_large_is_not_fetched(cx: &mut TestAppContext) {
+        let asked = fetched_for(vec![picture(1, (9000, 9000)), picture(2, (40_000, 100)), picture(3, (12_000, 9_000))], 1, cx);
+        assert_eq!(asked, vec![preview(2)], "asked for {asked:?}");
+    }
+
+    /// The control: within the caps (the largest picture they hold, an unknown size), the original
+    /// of the one shown and its neighbours' are asked for, as before.
+    #[gpui::test]
+    fn an_original_within_the_caps_is_fetched(cx: &mut TestAppContext) {
+        let asked = fetched_for(vec![picture(1, (8192, 8192)), picture(2, (4000, 3000)), picture(3, (0, 0))], 1, cx);
+        assert_eq!(asked, vec![original(1), original(2), preview(2), original(3)], "asked for {asked:?}");
+    }
+
+    #[test]
+    fn only_an_attachment_declares_its_size() {
+        assert!(declared_too_large(&picture(1, (9000, 9000))));
+        assert!(!declared_too_large(&picture(1, (8000, 6000))));
+        // A link picture's size is the page's word: its original is asked for, its header decides.
+        let link = ViewerImage { attachment_id: None, server: None, url: "https://example.invalid/a.png".into(), ..picture(1, (9000, 9000)) };
+        assert!(!declared_too_large(&link));
+    }
 }

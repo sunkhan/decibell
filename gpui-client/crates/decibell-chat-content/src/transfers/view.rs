@@ -768,7 +768,7 @@ fn preview_element(row: &Row, background: Hsla, muted: Hsla, radius: Pixels, cx:
         Preview::Picture(key) => {
             let look = Pictures::global(cx).map(|p| p.read(cx).look(key));
             match look {
-                None | Some(Look::Failed(_)) => base.child(glyph()).into_any_element(),
+                None | Some(Look::Failed(_) | Look::TooLarge) => base.child(glyph()).into_any_element(),
                 Some(_) => {
                     let key = key.clone();
                     base.child(

@@ -56,6 +56,11 @@ pub fn selftests() -> Vec<SelfTest> {
             run: |cx| Box::pin(parent(cx, "content-viewer-tools")),
         },
         SelfTest {
+            name: "content-viewer-too-large",
+            about: "a picture over the decode caps in the viewer (two pictures of a few dozen bytes claiming 9000 × 9000 with real thumbnails, one declaring that size, one declaring 1400 × 1400; uploaded to #off-topic, deleted again): \"Too large to show at full size\" and Save original, no Retry or spinner, the thumbnail on the stage, the declared one's original never fetched for viewing, zoom / pan / rotate fetch and decode nothing, Copy image refused with its toast, Save original and Ctrl+S write the original byte for byte (owner decision a14)",
+            run: |cx| Box::pin(parent(cx, "content-viewer-too-large")),
+        },
+        SelfTest {
             name: "content-embed",
             about: "a link to a loopback page unfurls into a card; the Privacy toggle hides it and brings it back; the same link from a sender without EMBED_LINKS has no card",
             run: |cx| Box::pin(parent(cx, "content-embed")),
@@ -143,6 +148,7 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "content-gif", about: "(in the app)", run: |cx| Box::pin(check_gif(cx)) },
         SelfTest { name: "content-viewer", about: "(in the app)", run: |cx| Box::pin(check_viewer(cx)) },
         SelfTest { name: "content-viewer-tools", about: "(in the app)", run: |cx| Box::pin(crate::viewer_selftests::check_viewer_tools(cx)) },
+        SelfTest { name: "content-viewer-too-large", about: "(in the app)", run: |cx| Box::pin(crate::viewer_selftests::check_viewer_too_large(cx)) },
         SelfTest { name: "content-embed", about: "(in the app)", run: |cx| Box::pin(check_embed(cx)) },
         SelfTest { name: "content-invite", about: "(in the app)", run: |cx| Box::pin(check_invite(cx)) },
         SelfTest { name: "content-rows", about: "(in the app)", run: |cx| Box::pin(check_rows(cx)) },
@@ -762,7 +768,7 @@ fn visible_pictures(cx: &App) -> (usize, usize, usize) {
     let p = pictures.read(cx);
     let keys = p.visible_keys();
     let ready = keys.iter().filter(|k| matches!(p.look(k), Look::Ready(_))).count();
-    let failed = keys.iter().filter(|k| matches!(p.look(k), Look::Failed(_))).count();
+    let failed = keys.iter().filter(|k| matches!(p.look(k), Look::Failed(_) | Look::TooLarge)).count();
     (keys.len(), ready, failed)
 }
 

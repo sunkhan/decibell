@@ -18,6 +18,11 @@
 //! - **Frames.** Nothing here draws or polls. When a picture arrives the owners that want it
 //!   are notified (`cx.notify(list)`): one frame for the swap. Animations advance on one timer
 //!   each, only while some list shows them and the window is visible ([`anim`]).
+//! - **Too large.** A picture over the decode caps (`decibell_attachments::picture_limits`) is
+//!   refused from its header with no pixel buffer ([`decode::DecodeError::TooLarge`]): its source
+//!   is then [`Look::TooLarge`] for every box, never fetched or decoded again and never retried
+//!   (the views say it is too large instead of offering a retry: owner decision a14). The
+//!   sources remembered are bounded ([`TOO_LARGE_KEPT`]) and forgotten at sign-out.
 //! - **Placeholders.** ThumbHashes decode on the UI thread (about 20 µs for the ≤ 32 px bitmap,
 //!   memoised for 400 hashes as the renderer does): the blur must be in the first frame a row
 //!   shows. The bitmap is drawn scaled up by the GPU's bilinear filter, as Chromium scales the
@@ -37,7 +42,7 @@ use bytes::Bytes;
 use decibell_attachments::CancellationToken;
 use gpui::{App, AppContext as _, Context, Entity, EntityId, Global, RenderImage, SharedString, Subscription, Task, Window};
 
-pub use decode::{Fit, Placement, Spec};
+pub use decode::{DecodeError, Fit, Placement, Spec};
 pub use fetch::{Fetcher, Source};
 
 use anim::{FrameSource, Loops};
@@ -102,6 +107,9 @@ struct Decoding {
 pub const ANIM_KEEP_BUDGET: usize = 8 << 20;
 /// ThumbHash bitmaps kept (`thumbhash.ts` `DECODED_MAX`).
 const PLACEHOLDERS: usize = 400;
+/// Sources remembered as over the caps (forgotten all at once past this: one is then fetched and
+/// refused again once, if it shows again).
+pub const TOO_LARGE_KEPT: usize = 1024;
 
 /// A picture decoded for a box.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -150,6 +158,8 @@ pub enum Look {
     Ready(Picture),
     /// The fetch or decode failed.
     Failed(SharedString),
+    /// Over the decode caps (see the module doc): nothing to retry, nothing fetched again.
+    TooLarge,
 }
 
 enum State {
@@ -214,6 +224,8 @@ pub struct Stats {
     pub cancelled: u64,
     pub evicted: u64,
     pub failed: u64,
+    /// Sources refused for their size (see the module doc).
+    pub too_large: u64,
     /// Animation frames shown.
     pub frames: u64,
     /// Frames decoded for animations (kept or streamed).
@@ -261,6 +273,8 @@ struct Anim {
 pub struct Pictures {
     fetcher: Rc<dyn Fetcher>,
     entries: HashMap<PicKey, Entry>,
+    /// Sources refused for their size (see the module doc): no entry, no fetch, no decode.
+    too_large: HashSet<Source>,
     encoded: Encoded,
     local_oversized: HashMap<Source, Bytes>,
     wants: HashMap<Owner, Vec<Want>>,
@@ -314,6 +328,7 @@ impl Pictures {
         Pictures {
             fetcher,
             entries: HashMap::new(),
+            too_large: HashSet::new(),
             encoded: Encoded::default(),
             local_oversized: HashMap::new(),
             wants: HashMap::new(),
@@ -340,11 +355,19 @@ impl Pictures {
 
     /// What `key` looks like now (no side effects: call [`Self::request`] for one not wanted).
     pub fn look(&self, key: &PicKey) -> Look {
+        if self.too_large.contains(&key.source) {
+            return Look::TooLarge;
+        }
         match self.entries.get(key).map(|entry| &entry.state) {
             Some(State::Ready(picture)) => Look::Ready(picture.clone()),
             Some(State::Failed(error)) => Look::Failed(error.clone()),
             _ => Look::Waiting,
         }
+    }
+
+    /// Whether `source` was refused for its size (every box of it is [`Look::TooLarge`]).
+    pub fn is_too_large(&self, source: &Source) -> bool {
+        self.too_large.contains(source)
     }
 
     /// The closest picture of the same source already decoded for another box: shown scaled
@@ -366,10 +389,12 @@ impl Pictures {
         if let Some(bytes) = self.encoded.get(source) {
             return Task::ready(Ok(bytes));
         }
+        note_fetch(source, cx);
         self.fetcher.fetch(source, CancellationToken::new(), cx)
     }
 
-    /// Forgets a failure of `key` and asks again (the viewer's Retry).
+    /// Forgets a failure of `key` and asks again (the viewer's Retry). A picture refused for its
+    /// size stays refused: nothing is fetched.
     pub fn retry(&mut self, key: &PicKey, view: Option<EntityId>, cx: &mut Context<Self>) {
         if self.entries.get(key).is_some_and(|e| matches!(e.state, State::Failed(_))) {
             self.entries.remove(key);
@@ -465,6 +490,10 @@ impl Pictures {
     /// Records `key` as waiting (with `view` to notify) and queues its fetch or decode, without
     /// starting anything yet.
     fn enter(&mut self, key: &PicKey, view: Option<EntityId>) {
+        if self.too_large.contains(&key.source) {
+            // Refused for its size: it looks [`Look::TooLarge`] already, nothing to fetch.
+            return;
+        }
         self.clock += 1;
         let already_wanted = view.is_some_and(|v| {
             self.wants.iter().any(|((entity, _), list)| *entity == v && list.iter().any(|w| &w.key == key))
@@ -679,6 +708,7 @@ impl Pictures {
                 .max_by_key(|(_, job)| (job.visible, std::cmp::Reverse(job.seq)))
                 .map(|(source, _)| source.clone());
             let Some(source) = next else { break };
+            note_fetch(&source, cx);
             if self.sync
                 && let Some(result) = self.fetcher.fetch_sync(&source)
             {
@@ -737,7 +767,7 @@ impl Pictures {
         self.notify_for(key, waiters, cx);
     }
 
-    fn decoded(&mut self, key: PicKey, result: Result<Decoded, String>, took: Duration, cx: &mut Context<Self>) {
+    fn decoded(&mut self, key: PicKey, result: Result<Decoded, DecodeError>, took: Duration, cx: &mut Context<Self>) {
         self.decoding.remove(&key);
         let us = took.as_micros() as u64;
         self.stats.decoded += 1;
@@ -771,12 +801,44 @@ impl Pictures {
                 self.update_animations(cx);
                 self.evict(cx);
             }
-            Err(error) => {
+            Err(DecodeError::TooLarge) => {
+                self.stats.too_large += 1;
+                self.refuse(&key.source, cx);
+            }
+            Err(DecodeError::Failed(error)) => {
                 self.stats.failed += 1;
                 self.fail(&key, error.into(), cx);
             }
         }
         self.pump(cx);
+    }
+
+    /// `source` was refused for its size (by a decode here, or by the viewer's own decode of an
+    /// original): every box of it is [`Look::TooLarge`] from now on, its waiting keys go (their
+    /// views are told), its file leaves the encoded cache, and nothing of it is fetched or decoded
+    /// again.
+    pub fn refuse(&mut self, source: &Source, cx: &mut Context<Self>) {
+        if self.too_large.contains(source) {
+            return;
+        }
+        log::debug!("[pictures] {source:?}: too large to show");
+        if self.too_large.len() >= TOO_LARGE_KEPT {
+            self.too_large.clear();
+        }
+        self.too_large.insert(source.clone());
+        self.encoded.remove(source);
+        self.local_oversized.remove(source);
+        self.decode_queue.retain(|(key, _)| &key.source != source);
+        let keys: Vec<PicKey> = self.entries.keys().filter(|key| &key.source == source).cloned().collect();
+        for key in keys {
+            let Some(entry) = self.entries.remove(&key) else { continue };
+            let waiters = entry.waiters.clone();
+            if matches!(entry.state, State::Ready(_)) {
+                self.release(key.clone(), entry, cx);
+            }
+            self.notify_for(&key, waiters, cx);
+        }
+        cx.emit(Settled { source: source.clone(), ok: false });
     }
 
     /// Redraw whoever shows `key`: the owners that want it and the extra waiters.
@@ -870,6 +932,7 @@ impl Pictures {
         self.decoding.retain(|_, d| d.state.compare_exchange(QUEUED, CANCELLED, Ordering::AcqRel, Ordering::Acquire).is_err());
         self.encoded = Encoded::default();
         self.local_oversized.clear();
+        self.too_large.clear();
         self.wants.clear();
         self.pinned.clear();
         self.visible.clear();
@@ -1079,6 +1142,7 @@ impl Pictures {
             return;
         }
         let cancel = CancellationToken::new();
+        note_fetch(&key.source, cx);
         let fetch = self.fetcher.fetch(&key.source, cancel.clone(), cx);
         let source_key = key.source.clone();
         let key_clone = key.clone();
@@ -1362,6 +1426,21 @@ impl Anim {
     }
 }
 
+/// Self-tests: every fetch the pipeline starts (the queue's, [`Pictures::fetch_now`]'s) records its
+/// source here while the global is set, so a test can tell what was fetched and when.
+#[derive(Default)]
+pub struct FetchLog {
+    pub sources: std::cell::RefCell<Vec<Source>>,
+}
+
+impl Global for FetchLog {}
+
+fn note_fetch(source: &Source, cx: &App) {
+    if let Some(log) = cx.try_global::<FetchLog>() {
+        log.sources.borrow_mut().push(source.clone());
+    }
+}
+
 /// Redraws `view` (a list, the viewer) from inside the store's update.
 fn notify_view(cx: &mut App, view: EntityId) {
     cx.notify(view);
@@ -1403,7 +1482,12 @@ pub fn data_url_key(data: &str, w: f32, h: f32, scale: f32, cx: &mut App) -> Opt
     Some(key)
 }
 
-fn decode_any(bytes: Bytes, spec: Spec) -> Result<Decoded, String> {
+fn decode_any(bytes: Bytes, spec: Spec) -> Result<Decoded, DecodeError> {
+    // Over the caps by its header: refused before either decoder sees it (a header the probe
+    // can't read is left to the decoders, which say what is wrong with it).
+    if let Ok(probe) = decibell_attachments::picture_limits::probe(&bytes) {
+        probe.check()?;
+    }
     if matches!(decode::sniff(&bytes), decode::Kind::Gif | decode::Kind::WebP)
         && let Some(mut source) = FrameSource::open(bytes.clone())?
     {
@@ -1445,11 +1529,15 @@ impl Encoded {
         Some(bytes.clone())
     }
 
-    fn insert(&mut self, source: Source, bytes: Bytes) {
-        if let Some((old, tick)) = self.map.remove(&source) {
+    fn remove(&mut self, source: &Source) {
+        if let Some((old, tick)) = self.map.remove(source) {
             self.order.remove(&tick);
             self.total -= old.len();
         }
+    }
+
+    fn insert(&mut self, source: Source, bytes: Bytes) {
+        self.remove(&source);
         if bytes.len() > MAX_ENCODED_ITEM_BYTES {
             return;
         }

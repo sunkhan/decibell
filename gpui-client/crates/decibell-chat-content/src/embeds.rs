@@ -253,7 +253,8 @@ fn image_frame(image: &LinkPreviewImage, gif: bool, standalone: bool, column: Op
             // `max-w-full`: a card's frame is no wider than its column (the height stays).
             let w = column.map_or(w, |c| w.min(c));
             let key = link_key(&image.url, (w - border, h - border), space.scale);
-            if pictures.is_some_and(|p| matches!(p.read(cx).look(&key), Look::Failed(_))) {
+            // A picture that failed, or is too large to decode, is dropped (`imageFailed`).
+            if pictures.is_some_and(|p| matches!(p.read(cx).look(&key), Look::Failed(_) | Look::TooLarge)) {
                 return None;
             }
             Some((w, h, key))
@@ -265,7 +266,7 @@ fn image_frame(image: &LinkPreviewImage, gif: bool, standalone: bool, column: Op
             let key = link_key(&image.url, caps, space.scale);
             let look = pictures.map(|p| p.read(cx).look(&key));
             match look {
-                Some(Look::Failed(_)) => None,
+                Some(Look::Failed(_) | Look::TooLarge) => None,
                 Some(Look::Ready(picture)) => Some((picture.placement.width + border, picture.placement.height + border, key)),
                 _ => Some((border, border, key)),
             }
@@ -290,7 +291,7 @@ fn site_geometry(site: &SitePreview, space: SlotSpace, style: &ContentStyle, cx:
             image_frame(image, false, false, Some(width - SITE_CHROME), space, cx).is_none()
         } else {
             let key = PicKey::new(Source::Remote(image.url.clone().into()), Spec { width: THUMB, height: THUMB, scale: space.scale, fit: Fit::Cover, upscale: true });
-            pictures.as_ref().is_some_and(|p| matches!(p.read(cx).look(&key), Look::Failed(_)))
+            pictures.as_ref().is_some_and(|p| matches!(p.read(cx).look(&key), Look::Failed(_) | Look::TooLarge))
         };
         !probe
     });

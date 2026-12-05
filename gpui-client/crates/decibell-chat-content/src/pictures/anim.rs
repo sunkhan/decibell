@@ -12,7 +12,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use image::{Rgba, RgbaImage};
 
-use super::decode::{Kind, chromium_delay};
+use super::decode::{DecodeError, Kind, chromium_delay};
 
 /// How often the animation plays (`LoopCount`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,19 +53,25 @@ pub struct FrameSource {
 const MAX_ANIM_SIDE: u32 = 16_384;
 const MAX_ANIM_PIXELS: u64 = 16_000_000;
 
-fn check_anim_dimensions(w: u32, h: u32) -> Result<(), String> {
+/// Over the canvas cap: refused from the header, as [`DecodeError::TooLarge`] (no retry mends it).
+fn check_anim_dimensions(w: u32, h: u32) -> Result<(), DecodeError> {
     if w > MAX_ANIM_SIDE || h > MAX_ANIM_SIDE || (w as u64) * (h as u64) > MAX_ANIM_PIXELS {
-        return Err("an animation too large to decode".into());
+        return Err(DecodeError::TooLarge);
     }
     Ok(())
 }
 
 impl FrameSource {
     /// `None` for a file that is not an animation (a one-frame GIF is still an animation here:
-    /// it simply has one frame).
-    pub fn open(bytes: Bytes) -> Result<Option<FrameSource>, String> {
+    /// it simply has one frame). A canvas over the cap is [`DecodeError::TooLarge`].
+    pub fn open(bytes: Bytes) -> Result<Option<FrameSource>, DecodeError> {
         match super::decode::sniff(&bytes) {
             Kind::Gif => {
+                // The logical screen first, from the header itself: the decoder reads on to the
+                // first image before it says the size (a header alone ends there, unread).
+                if let Some(screen) = bytes.get(6..10) {
+                    check_anim_dimensions(u16::from_le_bytes([screen[0], screen[1]]) as u32, u16::from_le_bytes([screen[2], screen[3]]) as u32)?;
+                }
                 let mut options = gif::DecodeOptions::new();
                 options.set_color_output(gif::ColorOutput::RGBA);
                 let decoder = options.read_info(Cursor::new(bytes.clone())).map_err(|e| e.to_string())?;
@@ -102,7 +108,7 @@ impl FrameSource {
                     image_webp::LoopCount::Times(n) => Loops::Times(n.get() as u32),
                 };
                 let alpha = decoder.has_alpha();
-                let len = decoder.output_buffer_size().ok_or("an animation too large to decode")?;
+                let len = decoder.output_buffer_size().ok_or(DecodeError::TooLarge)?;
                 Ok(Some(FrameSource {
                     decoder: Decoder::WebP { decoder: Box::new(decoder), buffer: vec![0; len], alpha },
                     peeked: None,
@@ -304,20 +310,20 @@ mod tests {
         bomb.extend_from_slice(&u16::MAX.to_le_bytes());
         bomb.extend_from_slice(&u16::MAX.to_le_bytes());
         bomb.extend_from_slice(&[0x00, 0x00, 0x00, 0x3b]);
-        assert!(FrameSource::open(Bytes::from(bomb)).is_err());
+        assert!(matches!(FrameSource::open(Bytes::from(bomb)), Err(DecodeError::TooLarge)));
 
         // Exceeds MAX_ANIM_SIDE (16385×1).
         let mut wide = Vec::from(&b"GIF89a"[..]);
         wide.extend_from_slice(&16_385u16.to_le_bytes());
         wide.extend_from_slice(&1u16.to_le_bytes());
         wide.extend_from_slice(&[0x00, 0x00, 0x00, 0x3b]);
-        assert!(FrameSource::open(Bytes::from(wide)).is_err());
+        assert!(matches!(FrameSource::open(Bytes::from(wide)), Err(DecodeError::TooLarge)));
 
         // Within MAX_ANIM_SIDE, but exceeds MAX_ANIM_PIXELS (4001 × 4000 = 16,004,000 > 16,000,000).
         let mut pixels_over = Vec::from(&b"GIF89a"[..]);
         pixels_over.extend_from_slice(&4_001u16.to_le_bytes());
         pixels_over.extend_from_slice(&4_000u16.to_le_bytes());
         pixels_over.extend_from_slice(&[0x00, 0x00, 0x00, 0x3b]);
-        assert!(FrameSource::open(Bytes::from(pixels_over)).is_err());
+        assert!(matches!(FrameSource::open(Bytes::from(pixels_over)), Err(DecodeError::TooLarge)));
     }
 }

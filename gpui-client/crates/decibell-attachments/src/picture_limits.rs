@@ -25,6 +25,13 @@
 //! Formats: what the client shows (JPEG, PNG, GIF, WebP, BMP) by their magic bytes; anything else
 //! the `image` crate recognises is measured by its own header reader under the same caps, and a
 //! file nobody recognises is refused.
+//!
+//! **A refusal for size is typed**: [`Error::PictureTooLarge`], told apart from a file that is
+//! damaged or not a picture ([`Error::Image`]). It is no failure a retry could mend, so the views
+//! say so instead of offering to try again: the image viewer keeps the thumbnail and says the
+//! picture is too large to show at full size, and Save still writes the original file (owner
+//! decision a14, 2026-12-05). [`over_caps`] answers the same question for a size a message
+//! declares, before anything is fetched.
 
 use std::io::Cursor;
 
@@ -61,17 +68,25 @@ impl Probe {
         Probe { format, width, height, frames: 1, largest_frame: width as u64 * height as u64 }
     }
 
-    /// The picture is within the caps (see the module doc).
+    /// The picture is within the caps (see the module doc): [`Error::PictureTooLarge`] when it
+    /// is over them.
     pub fn check(&self) -> Result<(), Error> {
         let (w, h) = (self.width, self.height);
         if w == 0 || h == 0 {
             return Err(Error::Image(format!("a picture of {w} × {h} pixels")));
         }
-        if w > MAX_SIDE || h > MAX_SIDE || w as u64 * h as u64 > MAX_PIXELS || self.largest_frame > MAX_PIXELS {
-            return Err(Error::Image(format!("a picture too large to show ({w} × {h})")));
+        if over_caps(w, h) || self.largest_frame > MAX_PIXELS {
+            return Err(Error::PictureTooLarge { width: w, height: h });
         }
         Ok(())
     }
+}
+
+/// Whether a picture of `width` × `height` pixels is over the caps ([`MAX_SIDE`], [`MAX_PIXELS`]):
+/// for a size a message declares, so that a picture refused anyway isn't fetched to be decoded.
+/// An unknown size (0) is not over them.
+pub fn over_caps(width: u32, height: u32) -> bool {
+    width > MAX_SIDE || height > MAX_SIDE || width as u64 * height as u64 > MAX_PIXELS
 }
 
 /// The format by the file's first bytes; `None` when it is none of the formats the client shows.
@@ -102,6 +117,29 @@ fn le24(b: &[u8], at: usize) -> Option<u32> {
 
 fn le32(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?))
+}
+
+fn be32(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(b.get(at..at + 4)?.try_into().ok()?))
+}
+
+/// A PNG's size from its `IHDR`, the chunk that must come first. Read here rather than by the
+/// codec, whose header reader refuses a size it couldn't hold before saying what the size is.
+fn probe_png(b: &[u8]) -> Result<Probe, Error> {
+    let bad = || Error::Image("a damaged PNG".into());
+    if b.get(12..16) != Some(&b"IHDR"[..]) {
+        return Err(bad());
+    }
+    Ok(Probe::still(ImageFormat::Png, (be32(b, 16).ok_or_else(bad)?, be32(b, 20).ok_or_else(bad)?)))
+}
+
+/// A codec's header reader failed: refused for size when it said the picture is too large to
+/// hold (its limits), else a damaged file.
+fn header_error(e: image::ImageError) -> Error {
+    match e {
+        image::ImageError::Limits(_) => Error::PictureTooLarge { width: 0, height: 0 },
+        e => Error::Image(e.to_string()),
+    }
 }
 
 /// A GIF's logical screen and its image blocks, walked without decompressing anything.
@@ -200,14 +238,15 @@ pub fn probe(bytes: &[u8]) -> Result<Probe, Error> {
     match sniff(bytes) {
         Some(ImageFormat::Gif) => probe_gif(bytes),
         Some(ImageFormat::WebP) => probe_webp(bytes),
+        Some(ImageFormat::Png) => probe_png(bytes),
         Some(format) => {
-            let dims = ImageReader::with_format(Cursor::new(bytes), format).into_dimensions().map_err(|e| Error::Image(e.to_string()))?;
+            let dims = ImageReader::with_format(Cursor::new(bytes), format).into_dimensions().map_err(header_error)?;
             Ok(Probe::still(format, dims))
         }
         None => {
             let reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format().map_err(|e| Error::Image(e.to_string()))?;
             let format = reader.format().ok_or_else(|| Error::Image("not a picture".into()))?;
-            let dims = reader.into_dimensions().map_err(|e| Error::Image(e.to_string()))?;
+            let dims = reader.into_dimensions().map_err(header_error)?;
             Ok(Probe::still(format, dims))
         }
     }
@@ -243,7 +282,8 @@ pub fn check_for_gpui(bytes: &[u8]) -> Result<Probe, Error> {
     let probe = probe(bytes)?;
     probe.check()?;
     if probe.frames > 1 && probe.frames as u64 * probe.width as u64 * probe.height as u64 * 4 > MAX_GPUI_FRAMES_ALLOC {
-        return Err(Error::Image(format!("an animation too large to show ({} frames of {} × {})", probe.frames, probe.width, probe.height)));
+        log::debug!("[pictures] an animation too large for GPUI's decode: {} frames of {} × {}", probe.frames, probe.width, probe.height);
+        return Err(Error::PictureTooLarge { width: probe.width, height: probe.height });
     }
     Ok(probe)
 }

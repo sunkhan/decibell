@@ -172,11 +172,58 @@ pub fn render_image(rgba: &RgbaImage) -> RenderImage {
     RenderImage::new(vec![Frame::new(bordered_bgra(rgba))])
 }
 
+/// Why a picture wasn't decoded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecodeError {
+    /// Over the caps (`decibell_attachments::picture_limits`, or the animation player's canvas
+    /// cap): refused from its header before any pixel buffer existed. The same file is refused
+    /// for every box and every time, so nothing retries it (owner decision a14).
+    TooLarge,
+    /// Anything else: a damaged file, not a picture.
+    Failed(String),
+}
+
+impl std::fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DecodeError::TooLarge => f.write_str("a picture too large to show"),
+            DecodeError::Failed(e) => f.write_str(e),
+        }
+    }
+}
+
+impl From<String> for DecodeError {
+    fn from(e: String) -> DecodeError {
+        DecodeError::Failed(e)
+    }
+}
+
+impl From<&str> for DecodeError {
+    fn from(e: &str) -> DecodeError {
+        DecodeError::Failed(e.to_string())
+    }
+}
+
+impl From<decibell_attachments::Error> for DecodeError {
+    fn from(e: decibell_attachments::Error) -> DecodeError {
+        match e {
+            decibell_attachments::Error::PictureTooLarge { .. } => DecodeError::TooLarge,
+            e => DecodeError::Failed(e.to_string()),
+        }
+    }
+}
+
+impl From<DecodeError> for String {
+    fn from(e: DecodeError) -> String {
+        e.to_string()
+    }
+}
+
 /// Decodes `bytes` (any still format, EXIF orientation applied) for `spec`. The bytes came from
 /// the network: a picture over the caps is refused from its header, before any pixel buffer
-/// exists (`decibell_attachments::picture_limits`, audit 2 B-16).
-pub fn decode_still(bytes: &[u8], spec: Spec) -> Result<Still, String> {
-    let img = decibell_attachments::picture_limits::decode_network_image(bytes).map_err(|e| e.to_string())?;
+/// exists (`decibell_attachments::picture_limits`, audit 2 B-16), as [`DecodeError::TooLarge`].
+pub fn decode_still(bytes: &[u8], spec: Spec) -> Result<Still, DecodeError> {
+    let img = decibell_attachments::picture_limits::decode_network_image(bytes)?;
     Ok(still_from(img, spec))
 }
 

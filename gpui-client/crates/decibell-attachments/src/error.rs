@@ -45,6 +45,12 @@ pub enum Error {
     /// The picture couldn't be decoded or encoded.
     #[error("image: {0}")]
     Image(String),
+    /// A picture over [`crate::picture_limits`]' caps, refused from its header before any pixel
+    /// buffer existed. Not a failure: the same file is refused every time, so nothing should offer
+    /// to retry it (owner decision a14, 2026-12-05). The size is the header's (0 × 0 when the
+    /// codec's own header reader refused it as too large to hold).
+    #[error("a picture too large to show ({width} × {height})")]
+    PictureTooLarge { width: u32, height: u32 },
     /// Bad input from the caller or a malformed server answer.
     #[error("{0}")]
     Invalid(&'static str),

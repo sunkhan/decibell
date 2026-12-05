@@ -10,7 +10,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::io::Cursor;
 
-use decibell_attachments::picture_limits::{MAX_PIXELS, MAX_SIDE, check_for_gpui, decode_network_image, probe};
+use decibell_attachments::Error;
+use decibell_attachments::picture_limits::{MAX_PIXELS, MAX_SIDE, check_for_gpui, decode_network_image, over_caps, probe};
 use image::{ImageEncoder, Rgb, RgbImage, Rgba, RgbaImage};
 
 // ── The counting allocator ──────────────────────────────────────────────────────────────────
@@ -65,19 +66,23 @@ fn largest_allocation<T>(f: impl FnOnce() -> T) -> (usize, T) {
 /// Every refusal stays under this (the bombs below are all under 1 KiB of file).
 const SMALL: usize = 1 << 20;
 
-/// `bytes` is refused by both paths, from its header, without a large allocation.
+/// `bytes` is refused by both paths, from its header, without a large allocation, and the
+/// refusal says why: [`Error::PictureTooLarge`], never a failure to decode (owner decision a14:
+/// the views tell the two apart by type and offer no retry for a picture refused for its size).
 fn refused(what: &str, bytes: &[u8], claims: (u32, u32)) {
-    // The header is read for its size; a codec's own header reader may already refuse a size this
-    // large (the PNG reader past 512 MiB, before any buffer): that is a refusal from the header too.
-    match probe(bytes) {
-        Ok(p) => assert_eq!((p.width, p.height), claims, "{what}: the header's size"),
-        Err(e) => eprintln!("{what}: the codec's header reader refused it: {e}"),
-    }
+    // The header is read for its size (a PNG's `IHDR` here, not by the codec, whose reader
+    // refuses a size past 512 MiB before it says what the size is).
+    let p = probe(bytes).unwrap_or_else(|e| panic!("{what}: the header unread: {e}"));
+    assert_eq!((p.width, p.height), claims, "{what}: the header's size");
+    assert!(matches!(p.check(), Err(Error::PictureTooLarge { .. })), "{what}: the check said {:?}", p.check());
     let (largest, decoded) = largest_allocation(|| decode_network_image(bytes));
-    assert!(decoded.is_err(), "{what}: decoded");
+    match &decoded {
+        Err(Error::PictureTooLarge { width, height }) => assert_eq!((*width, *height), claims, "{what}: the refusal's size"),
+        other => panic!("{what}: decoded or refused otherwise: {:?}", other.as_ref().map(|i| (i.width(), i.height()))),
+    }
     assert!(largest < SMALL, "{what}: the refused decode allocated {largest} bytes at once");
     let (largest, checked) = largest_allocation(|| check_for_gpui(bytes));
-    assert!(checked.is_err(), "{what}: let through to GPUI");
+    assert!(matches!(checked, Err(Error::PictureTooLarge { .. })), "{what}: let through to GPUI or refused otherwise: {checked:?}");
     assert!(largest < SMALL, "{what}: the refused check allocated {largest} bytes at once");
     eprintln!(
         "{what}: {} bytes claiming {} × {} ({} MB of RGBA): refused, largest allocation {largest} bytes",
@@ -263,11 +268,11 @@ fn gpui_gets_no_animation_whose_frames_together_are_too_large() {
     assert_eq!((p.width, p.height, p.frames), (1000, 1000, 100));
     assert!(p.check().is_ok());
     let (largest, checked) = largest_allocation(|| check_for_gpui(&gif));
-    assert!(checked.is_err() && largest < SMALL, "{checked:?}, {largest} bytes");
+    assert!(matches!(checked, Err(Error::PictureTooLarge { width: 1000, height: 1000 })) && largest < SMALL, "{checked:?}, {largest} bytes");
     let webp = webp_extended(1000, 1000, 100, (1000, 1000));
     let p = probe(&webp).unwrap();
     assert_eq!((p.width, p.height, p.frames), (1000, 1000, 100));
-    assert!(check_for_gpui(&webp).is_err());
+    assert!(matches!(check_for_gpui(&webp), Err(Error::PictureTooLarge { .. })));
     // A GIF search tile's size passes.
     assert!(check_for_gpui(&gif_tile()).is_ok());
 }
@@ -302,9 +307,26 @@ fn pictures_within_the_caps_decode() {
         let p = check_for_gpui(&bytes).unwrap_or_else(|e| panic!("{format:?}: {e}"));
         assert_eq!((p.width, p.height, p.frames), (40, 30, 1), "{format:?}");
     }
-    // Not a picture at all.
-    assert!(decode_network_image(b"<html>not a picture</html>").is_err());
-    assert!(check_for_gpui(b"").is_err());
+    // Not a picture at all, or a damaged one within the caps: a failure, not a refusal for size.
+    assert!(matches!(decode_network_image(b"<html>not a picture</html>"), Err(Error::Image(_))));
+    assert!(matches!(check_for_gpui(b""), Err(Error::Image(_))));
+    let mut png = Vec::new();
+    rgba.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    assert!(matches!(decode_network_image(&png[..png.len() / 2]), Err(Error::Image(_))), "a PNG cut in half");
+    assert!(matches!(decode_network_image(&png[..20]), Err(Error::Image(_))), "a PNG cut inside its IHDR");
+}
+
+/// The caps for a size a message declares (the viewer asks before fetching an original): the
+/// largest picture within them passes, a pixel more on either cap doesn't, an unknown size passes.
+#[test]
+fn a_declared_size_over_the_caps() {
+    assert!(!over_caps(0, 0) && !over_caps(MAX_SIDE, 1) && !over_caps(8192, 8192));
+    assert_eq!(8192u64 * 8192, MAX_PIXELS);
+    assert!(over_caps(MAX_SIDE + 1, 1) && over_caps(1, MAX_SIDE + 1));
+    assert!(over_caps(8193, 8192) && over_caps(9000, 9000));
+    // A 108 MP phone photo, a 200 MP one; the 50 MP and 60 MP ones pass.
+    assert!(over_caps(12_000, 9_000) && over_caps(16_320, 12_240));
+    assert!(!over_caps(8160, 6120) && !over_caps(9504, 6336));
 }
 
 /// What the check replaced: the shared decoder the uploader keeps (a local file, the user's own
