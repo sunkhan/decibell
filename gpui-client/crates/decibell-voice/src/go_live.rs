@@ -1499,7 +1499,7 @@ fn advanced_panel(
         .weight(600.)
         .color(theme.color_text_secondary)
         .into_any_element();
-    let bitrate_hint = hint_text("Higher looks better in motion and needs a faster upload.", cx);
+    let bitrate_hint = hint_text("All the stream sends, loss protection included. Higher looks better in motion and needs a faster upload.", cx);
     let border = theme.color_border_divider;
     div()
         .child(toggle)

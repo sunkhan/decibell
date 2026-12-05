@@ -18,6 +18,8 @@ static ENCODE_NS: AtomicU64 = AtomicU64::new(0);
 static PACED_FRAMES: AtomicU64 = AtomicU64::new(0);
 static PACED_SLEEP_NS: AtomicU64 = AtomicU64::new(0);
 static SEND_NS: AtomicU64 = AtomicU64::new(0);
+static WIRE_BYTES: AtomicU64 = AtomicU64::new(0);
+static PARITY_BYTES: AtomicU64 = AtomicU64::new(0);
 static LAST_SIZE: AtomicU64 = AtomicU64::new(0);
 static NACKS_SENT: AtomicU64 = AtomicU64::new(0);
 static KEYFRAME_REQUESTS_SENT: AtomicU64 = AtomicU64::new(0);
@@ -43,6 +45,10 @@ pub struct StreamCounters {
     pub paced_frames: u64,
     pub paced_sleep_ns: u64,
     pub send_ns: u64,
+    /// Wire bytes sent by `VideoSender::send_wire` (headers included), and the
+    /// share of those bytes that went to loss-recovery parity datagrams (a11).
+    pub wire_bytes: u64,
+    pub parity_bytes: u64,
     /// The size of the last frame the capture delivered.
     pub last_width: u32,
     pub last_height: u32,
@@ -65,6 +71,8 @@ pub fn snapshot() -> StreamCounters {
         paced_frames: get(&PACED_FRAMES),
         paced_sleep_ns: get(&PACED_SLEEP_NS),
         send_ns: get(&SEND_NS),
+        wire_bytes: get(&WIRE_BYTES),
+        parity_bytes: get(&PARITY_BYTES),
         last_width: (size >> 32) as u32,
         last_height: size as u32,
         nacks_sent: get(&NACKS_SENT),
@@ -102,9 +110,18 @@ pub(crate) fn encoded(repeat: bool, took: std::time::Duration, ok: bool) {
     ENCODE_NS.fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
 }
 #[inline]
-pub(crate) fn sent(took: std::time::Duration, paced_sleep: Option<std::time::Duration>) {
+pub(crate) fn sent(
+    took: std::time::Duration,
+    paced_sleep: Option<std::time::Duration>,
+    wire_bytes: u64,
+    parity_bytes: u64,
+) {
     SENT.fetch_add(1, Ordering::Relaxed);
     SEND_NS.fetch_add(took.as_nanos() as u64, Ordering::Relaxed);
+    WIRE_BYTES.fetch_add(wire_bytes, Ordering::Relaxed);
+    if parity_bytes > 0 {
+        PARITY_BYTES.fetch_add(parity_bytes, Ordering::Relaxed);
+    }
     if let Some(slept) = paced_sleep {
         PACED_FRAMES.fetch_add(1, Ordering::Relaxed);
         PACED_SLEEP_NS.fetch_add(slept.as_nanos() as u64, Ordering::Relaxed);

@@ -1330,7 +1330,8 @@ Release build, RTX 4080 (NVIDIA 595), KDE Wayland; other agents' builds ran besi
 
 ### Screen share encode and the malloc pin (audit 2 D-13, D-26, D-14; `wip/fix2-streams-core`, 2026-12-04)
 
-No-LTO release build of the branch, RTX 4080 (NVIDIA 620.85), KDE Wayland. **Not a quiet machine**: other agents'
+No-LTO release build of the branch, RTX 4080 (NVIDIA 620.85), KDE Wayland. *(Taken at the encoder's bitrate
+before a11 (part 1) moved parity inside the chosen total.)* **Not a quiet machine**: other agents'
 builds ran beside every row, and the owner was playing a game (Wow.exe at 230 % of a core, Discord at 77 %:
 load average 8 to 11). Read the CPU columns as rough; the frame counts are what the encoder thread did.
 
@@ -1799,8 +1800,9 @@ that changes what is heard needs its sample-exact test and his listening test be
   in both crates, extended ignored PipeWire routing test, and `output_rate_tests.rs` doc updated (awaits b1 / b7 /
   b10 / b11 / b12 listening).
 - **a11. Stream parity inside the chosen bitrate, and NACKs served** (D-14; 8.9). The number chosen in Go Live is
-  the total sent: the picture gets what is left after parity (about 83 %). Senders keep recent packets and
-  resend the ones a viewer NACKs. Then d2, also under loss.
+  the total sent: the picture gets what is left after parity (about 83 %) — **part 1 built** (2026-12-05:
+  `picture_bitrate_kbps` 5/6 in `start_linux` and `start_windows`, `wire_bytes`/`parity_bytes` counters, Go Live
+  bitrate hint, unit tests). Senders keep recent packets and resend the ones a viewer NACKs. Then d2, also under loss.
 - **a12. 4K at 120 fps stays offered, with a note** (D-13; 8.2): picking it in Go Live shows a short hint that
   this machine may not keep up at that size and rate. **Built** (2026-12-05): `Encoders::may_not_keep_up`, muted
   hint under Go Live's Frame rate field, unit test `the_4k_120_note_follows_the_planned_encoder`, screen

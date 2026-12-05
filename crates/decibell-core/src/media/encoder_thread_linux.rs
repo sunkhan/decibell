@@ -149,6 +149,8 @@ pub struct LinuxEncoderThreadConfig {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// The encoder's target: the picture's share of the chosen total
+    /// (`video_pipeline::picture_bitrate_kbps`).
     pub bitrate_kbps: u32,
     /// A 5 fps stream: tune the encoder for detail (see bitrate_preset).
     pub detail: bool,
@@ -618,7 +620,7 @@ fn run_encode_loop<E: FrameEncoder>(
 
         if last_telemetry.elapsed() >= Duration::from_secs(1) {
             log::debug!(
-                "[encoder-linux] {} codec_byte={} {}x{}@{} {}kbps frames_sent={} thumbs_sent={}",
+                "[encoder-linux] {} codec_byte={} {}x{}@{} picture {} kbps frames_sent={} thumbs_sent={}",
                 current.label,
                 current.codec as u8,
                 cfg.width,

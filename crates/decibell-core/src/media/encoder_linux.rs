@@ -573,6 +573,8 @@ pub struct EncoderConfig {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// The encoder's target: the picture's share of the chosen total
+    /// (`video_pipeline::picture_bitrate_kbps`).
     pub bitrate_kbps: u32,
     pub keyframe_interval_secs: u32,
     /// A 5 fps stream: the encoder's quality preset (bitrate_preset::detail_opts).
@@ -861,7 +863,7 @@ impl H264Encoder {
             (None, Backend::Nvenc) => "BGRA (GPU convert)".to_string(),
             _ => "I420 (CPU convert)".to_string(),
         };
-        log::info!("[encoder] {:?} encoder opened: {} — {}x{} @ {}fps, {}kbps, input={}",
+        log::info!("[encoder] {:?} encoder opened: {} — {}x{} @ {}fps, picture {} kbps, input={}",
                   target_codec, codec_name, config.width, config.height, config.fps, config.bitrate_kbps, input_fmt);
 
         let nv12_frame = if supports_bgra_input || vaapi.as_ref().is_some_and(|v| v.gpu_convert()) {

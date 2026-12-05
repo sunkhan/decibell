@@ -84,6 +84,8 @@ fn since(b: StreamCounters, a: StreamCounters) -> StreamCounters {
         paced_frames: b.paced_frames - a.paced_frames,
         paced_sleep_ns: b.paced_sleep_ns - a.paced_sleep_ns,
         send_ns: b.send_ns - a.send_ns,
+        wire_bytes: b.wire_bytes - a.wire_bytes,
+        parity_bytes: b.parity_bytes - a.parity_bytes,
         last_width: b.last_width,
         last_height: b.last_height,
         nacks_sent: b.nacks_sent - a.nacks_sent,
@@ -94,8 +96,11 @@ fn since(b: StreamCounters, a: StreamCounters) -> StreamCounters {
 fn describe(c: &StreamCounters, secs: f64) -> String {
     let per = |n: u64| n as f64 / secs;
     let ms = |ns: u64, n: u64| if n == 0 { 0.0 } else { ns as f64 / n as f64 / 1e6 };
+    let kbps = |bytes: u64| bytes as f64 * 8.0 / 1000.0 / secs;
+    let picture_bytes = c.wire_bytes.saturating_sub(c.parity_bytes);
     format!(
         "captured {:.1}/s (skipped at the queue {:.1}/s), encoded {:.1}/s ({} repeats), sent {:.1}/s, {} encode errors; \
+         wire {:.0} B/s ({:.0} kbps: picture {:.0} B/s / {:.0} kbps, parity {:.0} B/s / {:.0} kbps); \
          encode {:.2} ms a frame; send {:.2} ms a frame, of which pacing sleeps {:.2} ms ({} of {} frames paced); capture {}x{}",
         per(c.captured),
         per(c.capture_skipped),
@@ -103,6 +108,12 @@ fn describe(c: &StreamCounters, secs: f64) -> String {
         c.repeated,
         per(c.sent),
         c.encode_errors,
+        per(c.wire_bytes),
+        kbps(c.wire_bytes),
+        per(picture_bytes),
+        kbps(picture_bytes),
+        per(c.parity_bytes),
+        kbps(c.parity_bytes),
         ms(c.encode_ns, c.encoded),
         ms(c.send_ns, c.sent),
         ms(c.paced_sleep_ns, c.sent),

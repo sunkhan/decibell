@@ -401,6 +401,8 @@ impl VideoSender {
         let mut datagram_idx = 0usize;
         let mut ok = 0u32;
         let mut err = 0u32;
+        let mut wire_bytes = 0u64;
+        let mut parity_bytes = 0u64;
 
         // What the pauses between bursts cost the sending thread
         // (`stream_counters`).
@@ -452,8 +454,12 @@ impl VideoSender {
                 chunk,
             );
             pkt.packet_type = packet_type;
-            match route.socket.send(pkt.wire_bytes()) {
-                Ok(_) => ok += 1,
+            let bytes = pkt.wire_bytes();
+            match route.socket.send(bytes) {
+                Ok(_) => {
+                    ok += 1;
+                    wire_bytes += bytes.len() as u64;
+                }
                 Err(_) => err += 1,
             }
 
@@ -468,16 +474,33 @@ impl VideoSender {
                     size_xor,
                     &xor_payload,
                 );
-                match route.socket.send(fec.wire_bytes()) {
-                    Ok(_) => ok += 1,
+                let bytes = fec.wire_bytes();
+                match route.socket.send(bytes) {
+                    Ok(_) => {
+                        ok += 1;
+                        wire_bytes += bytes.len() as u64;
+                        parity_bytes += bytes.len() as u64;
+                    }
                     Err(_) => err += 1,
                 }
                 group_count = 0;
             }
         }
-        super::stream_counters::sent(pace_clock::now().saturating_duration_since(started), plan.map(|_| slept.get()));
+        super::stream_counters::sent(
+            pace_clock::now().saturating_duration_since(started),
+            plan.map(|_| slept.get()),
+            wire_bytes,
+            parity_bytes,
+        );
         (ok, err)
     }
+}
+
+/// What the encoder gets of a stream's chosen bitrate: the total less the share one parity
+/// datagram per FEC_GROUP_SIZE takes (5/6). Headers stay outside, as before (a11, D-14).
+pub fn picture_bitrate_kbps(total_kbps: u32) -> u32 {
+    let g = FEC_GROUP_SIZE as u64;
+    ((total_kbps as u64 * g / (g + 1)) as u32).max(1)
 }
 
 /// Hot-path frame sink. The renderer's WebCodecs.VideoEncoder pumps
@@ -1022,5 +1045,28 @@ mod tests {
             submit_renderer_frame(1, false, || panic!("built a frame with no sink")),
             Submit::NoSink
         );
+    }
+
+    #[test]
+    fn the_picture_gets_five_sixths_of_the_chosen_total() {
+        for (total, want) in [
+            (1_000, 833),
+            (3_000, 2_500),
+            (6_000, 5_000),
+            (10_000, 8_333),
+            (12_000, 10_000),
+            (20_000, 16_666),
+            (30_000, 25_000),
+        ] {
+            assert_eq!(picture_bitrate_kbps(total), want, "total={total}");
+        }
+        assert_eq!(picture_bitrate_kbps(1), 1);
+        for total in 1..=200_000 {
+            let picture = picture_bitrate_kbps(total);
+            assert!(
+                (1..=total).contains(&picture),
+                "total={total} gave picture={picture}"
+            );
+        }
     }
 }

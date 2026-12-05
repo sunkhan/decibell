@@ -89,6 +89,8 @@ pub struct EncoderThreadConfig {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// The encoder's target: the picture's share of the chosen total
+    /// (`video_pipeline::picture_bitrate_kbps`).
     pub bitrate_kbps: u32,
     /// A 5 fps stream: tune the encoder for detail (see bitrate_preset).
     pub detail: bool,
@@ -457,7 +459,7 @@ fn run_encode_loop(
 
         if last_telemetry.elapsed() >= Duration::from_secs(1) {
             log::info!(
-                "[encoder] codec={} {}x{}@{} target={}kbps frames_sent={} dropped={} thumbs_sent={}",
+                "[encoder] codec={} {}x{}@{} picture {} kbps frames_sent={} dropped={} thumbs_sent={}",
                 encoder_name,
                 cfg.width,
                 cfg.height,
