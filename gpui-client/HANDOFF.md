@@ -10,7 +10,7 @@ for every behaviour. Owner decision 2026-11-26: GPUI, not Qt (`qt-client/` is th
 (the stream path), `gpui-client/PARITY.md` (the checklist), `docs/FEATURES.md`, `ARCHITECTURE.md` §7.3,
 `electron-client/HANDOFF.md` §5 (native gotchas apply here too).
 
-## Resume here (state on 2026-12-05, night: the owner built his §6 decisions himself in 23 commits; they are reviewed and verified, and what the review found is being closed)
+## Resume here (state on 2026-12-06, 02:30: the owner's 23 commits are reviewed; everything the review found is fixed and stacked locally, unpushed; the final verification waits for his word)
 
 **Read this section, then `PARITY.md` and §6.** Nothing else is needed to continue. The local stack is up
 unless the machine restarted (`tools/dev/local-stack.sh status` / `up`); a reboot also empties `/tmp` and the
@@ -184,29 +184,48 @@ with their stream; FFmpeg enums are range-checked before the transmute.
    6 partial: the six name the review's item (F1 a6's Studio senders after a moderator's move; F2, F3 a11's NACK
    timing at 120 fps and a retarget race; F4 a15's linked GIFs; F5 a24's lost wake; F6 a19's untested quiet
    leave; F9 the toast coverage measurement).
-   **Resumed 2026-12-06 on the owner's word** ("Okay I'm here. 1. You fix it. 2. I did not see it yet."): the
-   code items are fixed here, and he is to be shown a capture of T-12's lilac info toast (he has not seen it;
-   keep or change is his). Running, each in its own worktree on an unpushed branch, all under the rules in
-   `~/.cache/decibell-dev/scratch/owner-review/fix-common.md` (the reviewers were resumed as fixers, with their
-   context):
-   - `.worktrees/land`, `wip/review-tests`: F9, F10 (the two self-tests T-9 broke, the recording helpers that
-     depend on the pipe's size, the toast coverage measurement and `toast-coverage.md`, the same-frame check in
-     `shell-toast-place`), five more runs of `voice-echo-room`, and the T-12 captures into
-     `~/.cache/decibell-dev/scratch/owner-review/t12/`;
-   - `.worktrees/fix-streams`, `wip/fix-streams`: F2, F3, F7, F8, F12 and the minors of `review/streams.md`;
-   - `.worktrees/fix-a19`, `wip/fix-a19`: F6 (the tests and the leave-then-rejoin race), F11 and the minors of
-     `review/a19.md`; no further `proto/` or `src/` change;
-   - `.worktrees/fix-client`, `wip/fix-client`: F1, F13 and the minors of `review/sound.md`.
-   **Not started yet (second wave, in the worktrees as they free up):** F4 with the a1 / a15 minors
-   (`review/toasts-pictures.md`), F5 with the minors of `review/small.md`, the minors of `review/voice-ui.md`.
-   **Then:** stack the branches in `.worktrees/land` (`tools/land.sh pick`), the four checks, clippy, the tests,
-   `tools/win-check.sh`, every self-test once more on the private display, fast-forward, push, the Windows Native
-   Check; set the six partial rows of `PARITY.md` by its header's rule from each agent's sentence; correct
-   `CLAUDE.md`'s `MEMBERSHIP_REMOVED` sentence (the device that asked for its own clean-up is left out); delete
-   the three fix worktrees' build output; write the new head's verification into "Where things stand" (it still
-   describes `7fa1123f`); give the owner the one checklist of his own tests (step 3). The local stack is **up**.
-   If the session was cut off: each agent's last state is in its worktree's `git log` / `git status`; resume it
-   by a message to its id, or brief a new one from `REVIEW.md` and `fix-common.md`.
+   **2026-12-06, about 02:30: every item is fixed and stacked locally; only the final verification is left, and
+   it waits for the owner's word** (he could not keep the machine on for the two hours it takes: "can you cancel
+   the final verification? We will do it tomorrow."). Nothing is running; the local stack is **down**
+   (`tools/dev/local-stack.sh up`). **Nothing of the fixes is pushed: `origin/gpui-client` is still the owner's
+   head plus record commits, and `PARITY.md` there still shows the six partial rows.** What exists, all local:
+   - **`wip/land` in `.worktrees/land`, head `09563a24`: the landing stack**, 39 commits on `6e4c2dd8`: the
+     seven fix branches (`wip/review-tests` F9 F10, `wip/fix-client` F1 F13, `wip/fix-a19` F6 F11,
+     `wip/fix-pictures` F4, `wip/fix-small` F5, `wip/fix-streams` F2 F3 F7 F8 F12, `wip/fix-voice-ui` the
+     voice-interface small points) picked in that order, and one comment fix. Each branch passed its own checks
+     and self-tests. The stack as a whole was read by an independent reviewer
+     (`~/.cache/decibell-dev/scratch/owner-review/fixes-review.md`): two faults in the fixes, both corrected and
+     stacked (a19: following a re-join at once could loop under a slow central, taken out again; a24: one retry
+     for a check near a wake that fails). On the stack before its last 12 commits: the four `cargo check`
+     configurations, clippy, `tools/win-check.sh`, workspace tests 1,026 passed / 0 failed / 68 ignored, core
+     653 / 0 / 14 (`~/.cache/decibell-dev/scratch/owner-review/land1/summary.txt`).
+   - **`wip/docs` in `.worktrees/docs`, head `b95ad936`**: one commit on top of `wip/land` with the documents
+     for the landing (`REVIEW.md` "Fixed on 2026-12-06", `PARITY.md` 57 done / 46 needs owner / 0 partial,
+     `CLAUDE.md`'s `MEMBERSHIP_REMOVED` sentence, the review log, §6 (a) "From the review's fixes": the owner's
+     new open points). Pick it onto `wip/land` after the verification, and correct it first if the verification
+     finds something.
+   - **To do, on his word: the final verification**, brief `~/.cache/decibell-dev/scratch/owner-review/
+     verify-final.md`, started once and stopped a few minutes in (`verify-final-report.md` there: what is done,
+     the 7 real-desktop tests to leave out by name, the release-test wrapper's text, the 12 self-tests whose
+     check code changed). In short: the checks and tests on `09563a24`; the test binary; every self-test once on
+     the private display, failures rerun; `release_e2e.py`'s updater cases three times; `theme_screens` and
+     `toast_coverage` with one open question (does the corrected coverage method under-count?); and **the
+     `voice-echo-room` comparison**: it failed 4 of 8 runs since the owner's commits (its 60 ms rig), always on
+     a loaded machine, and a10 (48 kHz) is in its path: ten runs on the landing binary against ten on the same
+     tree with a10's three code files reverted (they revert cleanly), on a quiet machine. If a10 turns out to
+     weaken echo cancellation there, that is the audio rule: tell the owner before anything lands.
+   - **Then land**: `tools/land.sh pick wip/docs`, fast-forward `gpui-client` to `wip/land`, push, wait for the
+     Windows Native Check; copy `verify-final-report.md` to `docs/decisions-2026-12-05/review/verify-final.md`;
+     write the new head's verification into "Where things stand" (it still describes `7fa1123f`); delete the
+     build output of `.worktrees/fix-a19`, `fix-client`, `fix-streams` (about 40 GB each) and remove those
+     worktrees and `.worktrees/docs`; give the owner the one checklist of his own tests (step 3).
+   - **Waiting for the owner besides** (§6 (a) "From the review's fixes" on `wip/docs`; none blocks the
+     landing): T-12's lilac, shown to him on 2026-12-06 (captures in
+     `~/.cache/decibell-dev/scratch/owner-review/t12/`): keep or change; a19's quiet leave only in public
+     communities, and the race that needs a community-side change to close; a11's two changed numbers (resend
+     dedupe 40 ms, tail quiet 65 ms); a2's question about which pinned people keep the person tiles.
+   If the session was cut off: everything above is on disk; start from `REVIEW.md` on `wip/docs`
+   (`git -C .worktrees/docs show HEAD:gpui-client/docs/decisions-2026-12-05/REVIEW.md`).
 1. **Wait for the owner.** He answered §6 (a) on 2026-12-05 and chose "Wait for my word" before any of it is
    built. Later that day he said how he means to go on: "I was thinking I could implement them and then you could
    review." So: **he implements, the session reviews.** What to build, where and how is written out per decision
