@@ -19,10 +19,17 @@ pub fn hotkeys_status(model: &Model, p: &decibell_core::hotkeys::Status, cx: &mu
 
 /// The account's device list changed: an open Devices tab reloads; a typed sign-in on a
 /// new device is shown in the top notice banner until dismissed.
+///
+/// Only while signed in: a sign-out ends the session in the core on another task than central's
+/// packet router (`sign_out_locally` is spawned when central closes the session), so a
+/// `DEVICES_CHANGED` the router was handling can be emitted just after `LoggedOut`. Noted then, it
+/// would outlive the sign-out (which cleared the notice) and name that account's device and
+/// address to whoever signs in next.
 pub fn devices_changed(model: &Model, p: &DevicesChangedPayload, cx: &mut App) {
+    let signed_in = model.auth.read(cx).is_authenticated;
     let watching = model.live.devices.update(cx, |d, cx| {
         d.bump(cx);
-        if let Some(new_device) = &p.new_device {
+        if let Some(new_device) = p.new_device.as_ref().filter(|_| signed_in) {
             d.note_sign_in(Device::from(new_device), cx);
         }
         d.watching > 0

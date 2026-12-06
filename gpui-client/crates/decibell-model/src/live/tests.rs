@@ -1129,6 +1129,41 @@ fn a_new_device_is_announced_and_sign_out_clears_people(cx: &mut TestAppContext)
     });
 }
 
+/// A new sign-in the core announces just after `LoggedOut` (its router was handling the packet
+/// while the sign-out ran on another task) is not kept: the next account signing in on this
+/// machine sees no banner naming the previous account's device and address.
+#[gpui::test]
+fn a_new_sign_in_announced_after_sign_out_is_not_kept(cx: &mut TestAppContext) {
+    let model = signed_in(cx);
+    let new_device = |id: i64| {
+        CoreEvent::DevicesChanged(DevicesChangedPayload {
+            new_device: Some(DevicePayload {
+                id,
+                name: "Fedora Linux 41".into(),
+                platform: "linux".into(),
+                app_version: "0.9".into(),
+                address: "198.51.100.9".into(),
+                signed_in_at: 0,
+                last_active_at: 0,
+                online: true,
+                current: false,
+            }),
+        })
+    };
+    deliver(&model, cx, [CoreEvent::LoggedOut(LoggedOutPayload { reason: Some("signed_out".into()) }), new_device(7)]);
+    model.live.devices.read_with(cx, |d, _| assert!(d.sign_in_notice.is_none(), "a notice was kept after the sign-out"));
+    // The next account signs in: no banner from before.
+    deliver(
+        &model,
+        cx,
+        [CoreEvent::LoginSucceeded(LoginSucceededPayload { username: "perf3".into(), uid: ME + 1, renames: true, devices: true }), auth_ok()],
+    );
+    model.live.devices.read_with(cx, |d, _| assert!(d.sign_in_notice.is_none(), "the previous account's sign-in shows to the next one"));
+    // Signed in, a new device of this account is announced as before.
+    deliver(&model, cx, [new_device(8)]);
+    model.live.devices.read_with(cx, |d, _| assert_eq!(d.sign_in_notice.as_ref().map(|n| (n.latest.id, n.count)), Some((8, 1))));
+}
+
 /// The membership revocation notice goes after 8 s.
 #[gpui::test]
 fn the_revocation_notice_lives_eight_seconds(cx: &mut TestAppContext) {
