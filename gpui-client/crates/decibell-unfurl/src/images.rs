@@ -94,13 +94,19 @@ impl RemoteImages {
                 return Err(Error::Provider(format!("HTTP {}", res.status)));
             }
             let max = self.inner.max_bytes;
-            let body = match tokio::time::timeout(BODY_TIMEOUT, res.read_body(max + 1, None, |_| false)).await {
+            let mut body = match tokio::time::timeout(BODY_TIMEOUT, res.read_body(max + 1, None, |_| false)).await {
                 Err(_) => return Err(Error::Timeout),
                 Ok(r) => r?,
             };
             if body.len() > max {
                 return Err(Error::Provider("the picture is too large".into()));
             }
+            // The body was gathered piece by piece, so its buffer grew past it (up to about
+            // twice). Callers keep these bytes and count them by length (the picture caches'
+            // budgets, a15), and `Bytes::from` keeps a `Vec`'s whole capacity: hand over
+            // exactly the body. One `realloc` to the length; glibc shrinks in place (an mmapped
+            // buffer by `mremap`), no copy.
+            body.shrink_to_fit();
             return Ok(Bytes::from(body));
         }
         Err(Error::Provider("too many redirects".into()))

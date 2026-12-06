@@ -249,6 +249,23 @@ async fn server_refusals_map_to_errors() {
     assert!(matches!(r, Err(Error::NotConnected)));
 }
 
+/// The picture caches keep what `fetch_all` returns and count it by its length (a15, F4): the
+/// buffer handed over is exactly the file, whether the size came with the response or not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_whole_file_is_handed_over_at_its_length() {
+    let (mock, svc) = setup().await;
+    let data = plaintext(1_000_003);
+    let id = mock.seed(data.clone(), false);
+    let got = svc.fetch_all("srv", id, None).await.unwrap();
+    assert_eq!(got, data);
+    assert_eq!(got.capacity(), got.len(), "with a Content-Length");
+    // Without one the buffer grows as the body arrives (in 64 KiB chunks here).
+    mock.knobs.chunked_gets.store(true, Ordering::SeqCst);
+    let got = svc.fetch_all("srv", id, None).await.unwrap();
+    assert_eq!(got, data);
+    assert_eq!(got.capacity(), got.len(), "without a Content-Length: {} bytes held for a {}-byte file", got.capacity(), got.len());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pinned_to_the_fingerprint() {
     let (mock, svc) = setup().await;

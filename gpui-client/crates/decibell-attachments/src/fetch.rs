@@ -361,6 +361,11 @@ impl Attachments {
         }
         let mut out = Vec::with_capacity(s.total().unwrap_or(0).min(MAX_FETCH_ALL_BYTES as u64) as usize);
         s.read_to_end_capped(&mut out, MAX_FETCH_ALL_BYTES).await?;
+        // Callers keep the file and count it by its length (the picture caches' budgets, a15):
+        // hand over exactly the file. With the size known up front (a sealed file, or a
+        // Content-Length) the buffer already is, and this does nothing; without one it grew past
+        // the file, and the spare capacity goes (one `realloc`, in place under glibc).
+        out.shrink_to_fit();
         Ok(out)
     }
 

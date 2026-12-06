@@ -640,6 +640,34 @@ fn production_client_refuses_loopback() {
     });
 }
 
+/// The picture caches keep a remote picture's bytes and count them by length (a15, F4): the
+/// buffer handed over is exactly the body, though the body arrived in pieces and the reader's
+/// buffer grew past it.
+#[tokio::test]
+async fn a_remote_picture_is_handed_over_at_its_length() {
+    use crate::images::RemoteImages;
+    let pki = server::pki();
+    let body: Vec<u8> = (0..100_000u32).map(|i| (i * 7) as u8).collect();
+    let mut routes = HashMap::new();
+    routes.insert(
+        "/anim.gif".to_string(),
+        Reply::Trickle {
+            headers: vec![("content-type".into(), b"image/gif".to_vec())],
+            body: body.clone(),
+            chunk: 16 * 1024,
+            delay: Duration::from_millis(2),
+            repeat: false,
+        },
+    );
+    let srv = server::start(routes, &pki).await;
+    let images = RemoteImages::for_tests(client(&pki, Dns::with(&[])), 1 << 20);
+    let bytes = images.fetch(&format!("https://127.0.0.1:{}/anim.gif", srv.port)).await.unwrap();
+    assert_eq!(bytes.as_ref(), body.as_slice());
+    // A `Bytes` nobody else holds, turned back into its `Vec`, shows the buffer it keeps.
+    let held = Vec::from(bytes);
+    assert_eq!(held.capacity(), held.len(), "{} bytes held for a {}-byte picture", held.capacity(), held.len());
+}
+
 #[tokio::test]
 async fn remote_images_follow_redirects_within_the_guard_and_the_cap() {
     use crate::images::RemoteImages;

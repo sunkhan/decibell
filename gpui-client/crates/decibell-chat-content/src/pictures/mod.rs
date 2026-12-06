@@ -1542,6 +1542,10 @@ fn decode_any(bytes: Bytes, spec: Spec) -> Result<Decoded, DecodeError> {
 
 // ── The encoded LRU ─────────────────────────────────────────────────────────────────────────
 
+/// Files by source, counted by `len()`. That is what they hold because the fetchers hand over
+/// buffers of exactly the file's size (`Attachments::fetch_all`, `RemoteImages::fetch`; a
+/// `Bytes` made from a `Vec` keeps the whole capacity), local files are copied at their length,
+/// and a kept file shares its buffer with the animation playing it (no copy).
 struct Encoded {
     map: HashMap<Source, (Bytes, u64)>,
     order: BTreeMap<u64, Source>,

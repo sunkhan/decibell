@@ -72,10 +72,9 @@ impl Fetcher for CoreFetcher {
                         let result = if thumb > 0 {
                             svc.fetch_thumbnail(&server, id, thumb, Some(cancel)).await
                         } else {
-                            svc.fetch_all(&server, id, Some(cancel)).await.map(|mut buf| {
-                                buf.shrink_to_fit();
-                                Bytes::from(buf)
-                            })
+                            // `fetch_all` hands over a buffer exactly the file's size, as
+                            // `RemoteImages::fetch` does below: the caches count `len()` (a15).
+                            svc.fetch_all(&server, id, Some(cancel)).await.map(Bytes::from)
                         };
                         let _ = tx.send(result.map_err(|e| SharedString::from(e.to_string())));
                     });

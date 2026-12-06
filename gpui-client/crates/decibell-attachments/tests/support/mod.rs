@@ -143,6 +143,9 @@ pub struct Knobs {
     pub ignore_range: std::sync::atomic::AtomicBool,
     /// Drop the connection of the next GET after this many body bytes.
     pub cut_next_get_after: Mutex<Option<usize>>,
+    /// Answer whole-file GETs without a Content-Length (`Transfer-Encoding: chunked`, 64 KiB
+    /// chunks): the reader learns the size only at the end.
+    pub chunked_gets: std::sync::atomic::AtomicBool,
 }
 
 pub struct Mock {
@@ -478,6 +481,19 @@ impl Mock {
                         "HTTP/1.1 200 OK\r\n".to_string()
                     };
                     let body_len = if total == 0 { 0 } else { end - start + 1 };
+                    if !partial && self.knobs.chunked_gets.load(Ordering::SeqCst) {
+                        head += &format!("Content-Type: {}\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n", f.mime);
+                        io.get_mut().write_all(head.as_bytes()).await?;
+                        for piece in f.data.chunks(64 * 1024) {
+                            io.get_mut().write_all(format!("{:x}\r\n", piece.len()).as_bytes()).await?;
+                            io.get_mut().write_all(piece).await?;
+                            io.get_mut().write_all(b"\r\n").await?;
+                            io.get_mut().flush().await?;
+                        }
+                        io.get_mut().write_all(b"0\r\n\r\n").await?;
+                        io.get_mut().flush().await?;
+                        continue;
+                    }
                     head += &format!("Content-Type: {}\r\nContent-Length: {body_len}\r\nAccept-Ranges: bytes\r\nConnection: keep-alive\r\n\r\n", f.mime);
                     io.get_mut().write_all(head.as_bytes()).await?;
                     let cut = self.knobs.cut_next_get_after.lock().unwrap().take();
