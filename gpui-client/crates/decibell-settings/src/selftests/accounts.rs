@@ -267,6 +267,25 @@ async fn check_new_sign_in(cx: TestCx) -> Result<()> {
     let password = env("DECIBELL_TEST_PASSWORD")?;
     let name = throwaway_sign_in(&cx, true, &password).await?;
     let stop = Cue::new("stop")?;
+    // A first new device: its banner closed with the ✕ (nothing opens, nothing is left).
+    let mut first = other_device("first-device", &name, &password, &stop)?;
+    first.line(&cx, "MARK up", Duration::from_secs(60)).await?;
+    wait_for(&cx, Duration::from_secs(20), "the first new sign-in banner", |cx| {
+        model(cx).live.devices.read(cx).sign_in_notice.is_some()
+    })
+    .await?;
+    draw_pending(&cx)?;
+    let dismiss = wait_probe(&cx, "sign-in-banner-dismiss").await?;
+    cx.click(dismiss.center())?;
+    park(&cx)?;
+    draw_pending(&cx)?;
+    wait_for(&cx, Duration::from_secs(5), "the banner to go by its ✕", |cx| {
+        model(cx).live.devices.read(cx).sign_in_notice.is_none() && !probes::flag_set("sign-in-banner")
+    })
+    .await?;
+    ensure!(!cx.update(|_, cx| settings_open(cx))?, "the banner's ✕ opened Settings");
+    cx.log("the first new sign-in's banner closed by its ✕: gone, Settings not opened");
+    // A second new device: a new banner (one sign-in since the ✕), its Review devices.
     let mut other = other_device("new-device", &name, &password, &stop)?;
     other.line(&cx, "MARK up", Duration::from_secs(60)).await?;
     wait_for(&cx, Duration::from_secs(20), "the new sign-in banner", |cx| {
@@ -295,6 +314,7 @@ async fn check_new_sign_in(cx: TestCx) -> Result<()> {
     wait_for(&cx, Duration::from_secs(20), "the new device in the list", |cx| device_ids(cx).is_some_and(|l| l.iter().any(|d| !d.1))).await?;
     cx.log("Review devices: Settings opened on Devices, banner dismissed, the new device listed");
     stop.give()?;
+    first.done(&cx).await?;
     other.done(&cx).await?;
     log_out(&cx).await
 }
