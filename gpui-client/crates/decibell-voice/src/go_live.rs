@@ -1183,12 +1183,14 @@ fn quality_presets(s: &StreamSettings, disabled: bool, row: bool, cx: &mut Conte
     };
     let note: AnyElement = match active_preset(s) {
         Some(p) => hint_text(p.blurb, cx),
+        // The gap is the space after the colon: a space that starts a flex child's text isn't drawn.
         None => div()
             .flex()
             .flex_wrap()
+            .gap_x_1()
             .child(Label::new("Custom:").size(12.).weight(500.).color(theme.color_text_secondary))
             .child(hint_text(
-                format!(" {} · {} fps · {}, set under Advanced.", s.resolution.label(), s.fps, format_bitrate(s.video_bitrate_kbps)),
+                format!("{} · {} fps · {}, set under Advanced.", s.resolution.label(), s.fps, format_bitrate(s.video_bitrate_kbps)),
                 cx,
             ))
             .into_any_element(),
