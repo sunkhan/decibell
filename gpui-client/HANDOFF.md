@@ -2253,10 +2253,13 @@ tests its `PARITY.md` row names, and none of it has been heard by anyone.
   invite link from the old start reopens; lock the screen right after Restart once: the old version is kept and the
   next start tries the update again (quirk #31). Across a night's sleep (a24 (9), F5): start a candidate from a terminal with
   its log kept (`DECIBELL_LOG=info ./Decibell-<VER>-x86_64.AppImage 2> ~/decibell-update.log`), suspend for some
-  hours, wake: the log has `[update] woke` and one `[update] checking (automatic)` about 30 s later, not at the
-  moment of waking (until a real release exists the check is the 404, "up to date"); once more with the network off
-  for the first minute after waking: `[update] the check failed; the next automatic one in 30 s` and one more check
-  then, not 6 hours later. Windows: the same, `docs/windows-owner-checks.md` §8.
+  hours, wake: the log has `[update] woke: the next automatic check in 30 s`, then about 30 s later (not at the
+  moment of waking) `[update] checking (automatic)` and `[update] the check ended; the next automatic one in 21600
+  s` (until a real release exists the check is the 404, "up to date"). Again with the network off for the first
+  45 s after waking: that check fails, `[update] the check failed; the next automatic one in 30 s`, and the retry
+  about a minute after waking ends as above. Once more with the network off for five minutes: the retry fails too,
+  `[update] the check failed; the next automatic one in 21600 s`, and About keeps "Couldn't check" until then or
+  Check now (one retry per wake, by design). Windows: the same, `docs/windows-owner-checks.md` §8.
 - **c16. A real crash report** (9.14). With the release DSN: a crash, then the next start sends it; the event
   arrives in Sentry and symbolicates (`sentry-cli debug-files upload`).
 
