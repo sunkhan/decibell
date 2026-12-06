@@ -9,7 +9,7 @@ content; the Pure Black pair has no Electron counterpart and stands alone. What 
 Each cell links one JPEG in [`captures/`](captures/): the native window's content area (1280 × 768, the title
 bar left out) shown at 400 × 240, and in the paired themes the native beside Electron's at the same size when
 Electron has the screen. 92 JPEGs at quality 72 (the old contact sheets' compression), 1.2 MB in all; the fixes'
-before / after strips in [`captures/fixes/`](captures/fixes/) add 0.27 MB. The full-size pictures, the
+before / after strips in [`captures/fixes/`](captures/fixes/) add 0.33 MB. The full-size pictures, the
 difference images and a page of them (`index.html`) are written by `tools/electron-captures/final-set.sh` to
 `~/.cache/decibell-dev/captures/final/`; they are not committed.
 
@@ -116,6 +116,9 @@ Each strip is the screen before the fix (left) and after it (right), one row per
 - [T-3](captures/fixes/T-3.jpg): the spatial stage names bob by his nickname, Bobby, as the tiles do.
 - [T-4](captures/fixes/T-4.jpg): `dm-plain` shows the Unencrypted chip and its notice (the capture's fixture).
 - [T-5](captures/fixes/T-5.jpg): Settings → Appearance marks the captured theme's card (the capture tool).
+- [T-9](captures/fixes/T-9.jpg): in voice the user panel gives your name and status their own line, the four
+  buttons below (`main-server`, in voice in Squad; before: this set, 2026-12-04; after: the decision built,
+  drawn by `decibell-capture` from `wip/fix-voice-ui` on 2026-12-06; the panel's lower 242 × 302 px).
 
 ## Regenerate
 

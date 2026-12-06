@@ -2173,7 +2173,10 @@ tests its `PARITY.md` row names, and none of it has been heard by anyone.
 
 - **c1. The four themes on his own screen** (9.3, 4.4, 6.11, 7.3, 7.14, 9.15). The capture set (`docs/captures.md`)
   is drawn headless from fixtures; on the real desktop, in Pure Black, Pure Black (OLED), Nocturne and Matinee: the
-  main view, a voice channel with streams (the unified grid and the dock), Settings (every tab), a modal, the image
+  main view, a voice channel with streams (the unified grid and the dock; with more streams than the grid holds, a
+  narrow window or a wide sidebar, the "+N streams" tile and its list: each hidden stream's row, Watching, Watch too;
+  a2), the user panel in voice and in a call (your name and status on their own line, the four buttons below; T-9),
+  Settings (every tab), a modal, the image
   viewer, a reply (the spine beside Electron's), a toast of each severity over the middle view of each kind, the
   sign-in banner alongside the crash notice, the "You're muted" bubble over the mute
   button (it goes after 3 s). The server bar and the DM list with more communities than fit (a narrow window): the
