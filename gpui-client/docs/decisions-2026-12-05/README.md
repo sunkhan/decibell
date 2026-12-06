@@ -9,8 +9,11 @@ The notes were written by reading the code at `gpui-client` head `0836a57e`. Not
 them: where a number comes from reading and not from a measurement, the note says so. Every file and line they
 cite was checked to exist; line numbers drift as the code changes, so trust the function names over the numbers.
 
-**State:** nothing in this folder is built. One decision is already done and is not here: a14 (a picture too
-large to show, `29e3fe03`).
+**State (2026-12-06):** everything in this folder is built: by the owner on 2026-12-05 (23 commits,
+`41e640aa..8b96259a`), then reviewed, and what the review found fixed on 2026-12-06. `REVIEW.md` has the result
+per decision, what was run, and what was fixed; the notes below are kept as written before the build (two
+numbers of a11 (part 2) changed in the fixes: the resend dedupe is 40 ms and a frame's tail counts as quiet
+after 65 ms). One decision was done before and is not here: a14 (a picture too large to show, `29e3fe03`).
 
 ## Before you start (also for a tool that doesn't know this repository)
 

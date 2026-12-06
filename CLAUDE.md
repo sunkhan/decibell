@@ -371,8 +371,10 @@ push, wait for it to go green, then tag (HANDOFF §5.15).
   account's: online until the last device leaves, Away only while every device idles. Whatever one device
   changes reaches the others: `OWN_PRESENCE` (status, message, friends-only DMs, idle), DM echoes / edits /
   deletes to every device, `DM_READ_SYNC`, friend lists, profile pushes to the account's other devices,
-  `MEMBERSHIP_ADDED`, `MEMBERSHIP_REMOVED` (a membership that ends, by the community's revoke or a device's own
-  clean-up, to every device of the account; a device not in a session with that community stops connecting to it). Calls ring every device of the callee; the first answer takes the call
+  `MEMBERSHIP_ADDED`, `MEMBERSHIP_REMOVED` (a membership that ends: by the community's revoke to every device of
+  the account signed in at that moment, by a device's own clean-up to its other devices; a device not in a
+  session with that community stops connecting to it and ignores a `MEMBERSHIP_ADDED` for it for 60 s, so a
+  re-join within that minute shows on the other devices at their next sign-in). Calls ring every device of the callee; the first answer takes the call
   (`ANSWERED_ELSEWHERE` / `DECLINED_ELSEWHERE` to the rest), BUSY only when no device can ring, and the
   rest of the call stays between those two connections. A password sign-in needs a device id.
 - **Devices and passwords** (`docs/superpowers/specs/2026-10-19-devices-and-password-design.md`, owner

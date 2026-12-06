@@ -72,7 +72,53 @@ No reviewer found a blocker in code. No existing test was weakened or deleted; t
 changed (a9's steady tone, a6's Studio reference, one NACK timing test) changed because the decision changed the
 behaviour, each one stricter or equal.
 
-## To fix
+## Fixed on 2026-12-06
+
+The owner read this page and said of the items below: "You fix it." Each was fixed on its own branch by the
+reviewer who had found it, with tests that fail without the fix; the branches were stacked (39 commits on
+`6e4c2dd8`) and then read as a whole by a reviewer who had seen none of it (`review/fixes-second-review.md`).
+That second reading found two faults in the fixes themselves, both corrected before landing; the final
+verification of the whole stack is `review/verify-final.md`.
+
+| Item | Outcome | Commits |
+|---|---|---|
+| **F1** a6 | Fixed: who sends in Studio Mode is kept per voice engine (each engine numbered, its start and end announced by a new core event, `voice_engine_state`), so a moderator's move keeps it; a late event from the engine just left changes nothing; a call's peer reported before the call shows connected is kept. Events and bookkeeping only: no sample changes, the sample-exact tests pass unchanged. | `bfdf397d`, `ec9f2327` |
+| **F2** a11 | Fixed: a viewer NACKs a frame's tail as soon as a later frame proves it was sent; tests at 120, 60 and 30 fps at every phase of the 25 ms pass. A clean session is unchanged. | `f8577f50`, `7cb58240` |
+| **F3** a11 | Fixed: the history's epoch is read before the route, and a frame sealed before a retarget is refused. | `0446f81d` |
+| **F4** a15 | Fixed: picture files are handed over at their exact size (remote pictures and attachments), so the caches hold what they count. No cost for an attachment; one `realloc` without a copy for a remote picture. | `7c237204` |
+| **F5** a24 (9) | Fixed: a wake during a check is remembered; a timer that fires more than 10 s past its wall-clock deadline waits 30 s; a check near a wake that fails is retried once, 30 s later (the second reading's B2: the first fix retried only for a wake that came during a check). Still one timer, no new thread or wakeup. Rules 5 and 6 tested. | `724238a9`, `dd76f0d5`, `25c45264` |
+| **F6** a19 | Fixed: tests run the quiet-leave path, a refusal while flagged and both emissions; a second push sends no second leave; a push during the user's own join is left alone; the removals a device remembers are cleared at sign-out and account switch; the leave is sent from a task (it could hold every later packet from central for 5 s). **The quiet leave now happens only in a public community** (a private one never adds on sign-in). The race stays open in one form (below). An attempt to follow a re-join at once was taken out again (the second reading's B1: under a slow central two devices would take turns re-adding and leaving). | `38c7d0b4`, `06f5149f` |
+| F7 a11 | Fixed by type: the encoder's target is `PictureKbps`, which only the chosen total can make; a start that hands over the total no longer compiles, on Linux or in the Windows type-check. | `e6175ea2` |
+| F8 a11 | Measured and recorded in `HANDOFF.md` §4: 2 % loss at 60 fps, 15 NACKs, 15 fragments filled, 0 keyframe requests (18 before a11), 59 to 60 pictures a second; picture plus parity 2 to 7 % over the chosen number on noise. Not reproduced: the low-bitrate corner (NVENC stayed under its target), 10 000 kbps at 120 fps (the test source stalled), and loss at 120 fps (the test streams are 60 fps). | `fb3d955b` |
+| F9 a1 | Done: the coverage measured again (`docs/toast-coverage.md`: 57 of 172 placements over a control, never a control of the kit's own dialogs; on the earlier 39 screens 52 of 156 against 53); the harness's stale area and a second fault in its method (it counted controls under a modal) fixed; `shell-toast-place` checks the same-frame move for the member list and the friends rail. | `c2da52dc` |
+| F10 | Done: the voice self-tests bring a sidebar row into view before clicking it; the recording helpers read while `parec` runs (an 8 KiB pipe no longer stalls them). | `b674d356`, `d3e4f05e` |
+| F11 a19 | Done: FEATURES 4.3 / 4.8, `HANDOFF.md` §5 and the review log say which devices the push reaches and what is not covered; `CLAUDE.md` corrected. | `90c5c728`, `be94256a` |
+| F12 a11 | Done: FEATURES 8.1 says "about", with the measured overshoot. | `60b03f74` |
+| F13 a10 | Done: FEATURES 7.6 says "where the device offers it"; `voice-devices` now checks every stream it opens at 48 000 Hz. | `9340cc38`, `0487ab67` |
+
+Also fixed while there, from the reports' small points: a "New sign-in" notice arriving just after a sign-out
+could show the previous account's device and address to the next account (`2df7bd5d`); a timer that woke every
+3 seconds for a hidden speaker while every person tile was pinned (`aca79d3f`); a count formatted by hand in the
+"+N more" list; the sign-in page's version line formatted on every render; several tests that could not fail
+were made able to; the documents and captures the notes asked for.
+
+**Two numbers of a11 (part 2) changed in the fixes**, for the owner to confirm: the sender's resend dedupe is
+40 ms (was 20: several viewers' NACKs for one loss take one resend), and a frame's tail counts as quiet after
+65 ms (was 40: the unsent second burst of a slow 5 fps frame is not NACKed).
+
+**Left for the owner from the fixes** (none blocks; each is in `HANDOFF.md` §6):
+- a19: confirm that the quiet leave only in public communities stands. One race stays open and cannot be closed
+  in the client: central seconds behind the community, a leave and a re-join inside that delay, and another
+  device's own connect accepted in the 10 s before the late push: that device then leaves the membership the
+  person just made again (in a public community, repaired by joining again). Closing it needs the community's
+  sign-in answer to say whether it added the account, a wire change beyond the one he allowed. A re-join within a
+  minute of a leave shows on the account's other devices at their next sign-in.
+- a2: when pinned people overflow the person tiles, do the streamers already shown keep their tiles (as built,
+  the note's recipe) or do they take them in roster order (the note's rule 7)?
+- a24 (9): the overnight-sleep check (c15; on Windows `docs/windows-owner-checks.md` §8).
+- T-12: he had not seen the lilac before it landed; the captures were shown to him on 2026-12-06.
+
+## To fix (as found on 2026-12-05; kept as the record)
 
 Each item: what is wrong, where, a fix, and the test that should exist afterwards. **Bold** ids are code.
 

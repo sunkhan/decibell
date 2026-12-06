@@ -5209,8 +5209,11 @@ Reviewed 2026-12-05 (`gpui-client/docs/decisions-2026-12-05/review/toasts-pictur
 
   All of them passed in the full run on `8b96259a`.
 
-Left on its own branch (F9): the coverage measurement owed to the owner (`gpui-client/docs/toast-coverage.md`),
-and the "same frame" check for the member list and the friends rail in `shell-toast-place`.
+Landed with it (F9, the review's follow-up): the coverage measurement owed to the owner, made again on
+2026-12-06 (`gpui-client/docs/toast-coverage.md`: 57 of 172 placements lie over a control, never a control of the
+kit's own dialogs; on the 39 screens of the earlier measurement 52 of 156 against 53, the toasts having moved
+sideways and not in height), and the "same frame" check for the member list and the friends rail in
+`shell-toast-place`.
 
 ### Change: the last large animations stay encoded; sign-out clears the picture caches (2026-12-05, a15; fixes 2026-12-06)
 
@@ -5240,3 +5243,46 @@ Reviewed 2026-12-05 (`review/toasts-pictures.md`). Fixed on 2026-12-06:
     again from the store with no fetch.
 
   Each fails with the behaviour removed.
+
+### Change: the owner's voice and stream decisions of 2026-12-05, and what their review fixed (2026-12-05 / 06)
+
+Built by the owner in the shared core (`gpui-client/docs/decisions-2026-12-05/` has one note per decision, and
+`REVIEW.md` there the review of his commits with everything that was run):
+
+- **a9** (`b68aef79`, `ea86a7a2`): Opus DTX is off in normal voice; what passes the gate is coded as it is. A
+  keepalive frame is 45 to 46 bytes at 64 kbps (92 the first after speech), bounded by the channel's per-frame
+  budget.
+- **a10** (`226867e6`): Linux audio streams (voice in and out, the separate stream output, attachment playback)
+  open at 48 kHz where the device offers it; nothing about when samples are produced or handed over changed.
+- **a6** (`2c1b5576`): the setting "Ignore spatial position for Studio Mode" (on by default: a stereo sender is
+  heard unplaced and is absent from the stage; off: folded to mono, then placed), with a core event that tells
+  the client who sends in Studio Mode (derived from `FLAG_STEREO`; no wire change).
+- **a11** (`640b489d`, `a45d453f`): the bitrate chosen in Go Live is the total sent, loss-recovery parity
+  included (the encoder gets five sixths); senders keep 500 ms of what they sent (at most about 2.4 MiB,
+  allocated once) and serve viewers' NACKs (at most two resends a packet, 10 % of the bitrate); a viewer NACKs a
+  hole parity can't fill at its next 25 ms pass and holds a frame up to 150 ms for a NACKed predecessor. The
+  relay already routed NACKs: no server change.
+
+Fixed after the review (2026-12-06; each with tests that fail without the fix):
+
+- **a6**: who sends in Studio Mode is kept per voice engine. Every engine has an id that only goes up; its event
+  bridge announces its start before any of its events and its end after the last (`voice_engine_state`, the 93rd
+  routed event), and each Studio report names its engine. A moderator's move (which keeps the engine) no longer
+  forgets a Studio sender, a late event from the engine we just left changes nothing, and a call's peer reported
+  before the call shows connected is kept. Events and bookkeeping only: the receive path is untouched and the
+  sample-exact tests pass unchanged.
+- **a11**: a viewer NACKs a frame's tail as soon as a later frame proves it was sent (before, a hole in the last
+  parity group at 120 fps was given up with no NACK in about a quarter of the cases); the 150 ms hold needs every
+  frame of the gap to have a NACK out (a wholly lost frame is not waited for); a frame's tail counts as quiet
+  after 65 ms, not 40, so the unsent second burst of a slow 5 fps frame is not NACKed; the sender's resend dedupe
+  is 40 ms, not 20, so several viewers' NACKs for one loss take one resend; a frame sealed just before a stream
+  moves channel never enters the send history (the epoch is read before the route); the encoder's target is a
+  type only the chosen total can make (`PictureKbps`), so a start cannot hand the encoder the total again.
+  Measured on the local stack (`gpui-client/HANDOFF.md` §4): 2 % loss at 60 fps, 15 NACKs, 15 fragments filled,
+  0 keyframe requests (18 before a11), 59 to 60 pictures a second; picture plus parity 2 to 7 % over the chosen
+  number on noise (10 000 → 10 352 kbps).
+- A second, independent reading of all the fixes found two things, both corrected before landing: following a
+  re-join at once after central's `MEMBERSHIP_REMOVED` could make two devices take turns re-adding and leaving
+  under a slow central (taken out again: the a19 entry above), and the owner's sleep check described a retry the
+  updater did not make (it now retries once, 30 s later, when a check near a wake fails).
+

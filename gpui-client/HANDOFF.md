@@ -1980,7 +1980,7 @@ that changes what is heard needs its sample-exact test and his listening test be
   and both sanitizer runs and the client's tests on the local stack. He rebuilds central on the Hetzner box; a
   server from before the change simply never sends it. **Built** (2026-12-05): `MEMBERSHIP_REMOVED = 179` /
   `membership_removed = 181`, central `revokeMembership` + `deliver_to_user` / `deliver_to_user_except`, core K1/K2
-  (10 s `REMOVED_REJOIN_GRACE` quiet leave), model `membership_removed` (92 routed events), `e2e.py` checks,
+  (10 s `REMOVED_REJOIN_GRACE` quiet leave), model `membership_removed` (92 routed events then; 93 since the review's a6 fix added `voice_engine_state`), `e2e.py` checks,
   core/model unit tests, and `membership-removed-live`. *(Owner deployment: rebuild central on the Hetzner box.)*
 - **a22. Themes** (`docs/audit2-themes.md`; 9.3): **T-6** fix (a track colour that shows on Matinee's surfaces;
   the dark themes unchanged — **built** 2026-12-05: `MATINEE_TRACK` `#d6d2de`, `Theme::color_track`, sliders,
@@ -2040,6 +2040,23 @@ that changes what is heard needs its sample-exact test and his listening test be
   more on Sentry meanwhile.
 - **The Windows install size** against a quarter of Electron's (99.6 MB; `PACKAGING.md` §9.5, §11 item 13): his
   measurement on Windows, with e1.
+- **From the review's fixes of 2026-12-06** (`docs/decisions-2026-12-05/REVIEW.md`, "Fixed on 2026-12-06";
+  none blocks):
+  - **a19**: the quiet leave was narrowed to **public communities only** (a private one never adds an account on
+    sign-in, so a session there never re-added it, and leaving would cost a new invite): confirm it stands. One
+    race stays open and can't be closed in the client (§5): central seconds behind the community, a leave and a
+    re-join inside that delay, another device's own connect accepted in the 10 s before the late push; that
+    device then leaves the membership the person just made again. Closing it needs the community's sign-in answer
+    to say whether it added the account, a wire change beyond the one he allowed: his to decide. A re-join within
+    a minute of a leave shows on the account's other devices at their next sign-in (following it at once was
+    tried and taken out: under a slow central two devices took turns re-adding and leaving).
+  - **a11 (part 2)**: two numbers changed in the fixes: the sender's resend dedupe is 40 ms (was 20) and a
+    frame's tail counts as quiet after 65 ms (was 40). Confirm, or say what they should be; the 150 ms hold is
+    the one d2 may want tuned.
+  - **a2**: when pinned people overflow the person tiles, do the streamers already shown keep their tiles (as
+    built) or take them in roster order (the note's rule 7)?
+  - **T-12**: he had not seen Nocturne's lilac info toast before it landed; the captures were shown to him on
+    2026-12-06 (`~/.cache/decibell-dev/scratch/owner-review/t12/`): keep or change.
 - Decisions that wait for a listening test: b3 step 3 (the whole-system echo reference for headphone users, C-9)
   and b4 (whether the suppressor switch's doubling matters, C-10).
 

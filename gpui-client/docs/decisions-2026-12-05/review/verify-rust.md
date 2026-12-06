@@ -261,3 +261,172 @@ no `decibell` test process, no private compositor, no `parec`, no null sink (che
     `:3291` (line numbers before the WIP commit). The `open_dm(2, "perf2")` call is in
     `decibell-shell/src/selftests.rs`.
 - **T4** (`voice-echo-room` ×5): not started.
+
+## Follow-up: test repairs and the coverage measurement (resumed 2026-12-06, finished)
+
+Branch `wip/review-tests` in `.worktrees/land`, rebased onto `gpui-client` `6acc0ac9`. Not pushed. Nothing
+uncommitted. No process of mine is running and no null sink of mine is left (the `selftest.sh` / `kwin_wayland`
+processes running at the end are other agents'). The stack was left up.
+
+**Commits**
+- `390abd28` T-9 (F10): voice self-tests bring a sidebar row into the list's view before clicking it.
+- `68b27e8e` F10: `monitor_level` and `monitor_peak` read parec while it records.
+- `6902c5a2` a1 (F9): toast coverage measured again; `shell-toast-place` checks the same-frame move for side
+  columns.
+
+**Checks** on the final tree, all exit 0:
+- the four `cargo check` configurations;
+- `cargo clippy --locked --workspace --all-targets -- -D warnings`;
+- `cargo test --locked --workspace --no-fail-fast`: **1,006 passed, 0 failed, 68 ignored**;
+- `tools/win-check.sh`;
+- the `toast_coverage` measurement (`--features capture`), run twice with identical output;
+- the no-LTO test binary, rebuilt after the last code change.
+
+The core was not touched, so its own tests were not rerun.
+
+### T1: `voice-switch` and `voice-golive-software`, broken by T-9
+
+**Change.** In `crates/decibell-voice/src/selftests.rs`:
+- `reveal_sidebar_row` wheels the channel list until the row lies between the sidebar header and 8 px above the
+  user panel. It uses the same precise wheel step as `scroll_into_view`, now a shared `wheel` helper.
+- `click_sidebar_row` clicks the row once it is in view.
+- Both are used by `join`, `join_with_mic`, `join_on_own_mic`, voice-switch's Squad click, voice-watch's
+  #general click and the gates' refused join.
+- One dev-only probe was added in a product file, `"user-panel"` in `decibell-shell/src/user_panel.rs`. It is
+  instrumentation only: off unless `DECIBELL_TEST_PROBES=1`, compiled out of `ship`.
+
+**Runs.**
+- `voice-switch` and `voice-golive-software`: 3 of 3 each.
+- **The diagnosis is now confirmed by the test's own log:** "voice:voice-lounge-2: laid out at y 610 (36 px
+  tall), outside the list's 190..615; in view after 1 wheel step". Only these two tests ever had to scroll.
+- Neighbours, which click a sidebar row while in a session, passed once each: `voice-watch` (#general) and
+  `call-voice-exclusive` (Lounge during a call).
+- The whole voice / call group (63 names, since `join` changed): **61 of 63**. `voice-studio` failed once with
+  "perf4 hears left -120.0 / -120.0 dB…" (perf4 heard nothing) and then passed 2 of 2; load average was 22–32
+  from the other agents' builds. `voice-echo-room`: see T4.
+
+**Rows visible in the sidebar during a voice session.**
+- These count fully visible rows of the list: category headers, channels, and the people under a voice channel.
+- The numbers are read from captures of `main-server` (in voice in Squad) at both sizes on this head. "Before
+  T-9" at 1300 × 820 is the 2026-12-04 capture. "Before T-9" at 800 × 600 is arithmetic: the panel was exactly
+  40 px shorter, one 32 px control row plus its 8 px gap, as both captures show.
+
+| Window | List's visible span now | Rows now | List's visible span before T-9 | Rows before |
+|---|---|---|---|---|
+| 1300 × 820 (1280 × 800 content) | y 155..615 | **13** | 155..655 | **14** |
+| 800 × 600 minimum | y 155..415 | **7** | 155..455 | **8** |
+
+- **One row fewer** at both sizes.
+- **First launch:** while the crash-report banner shows (until it is dismissed), the list loses 36 px more. The
+  test saw 190..615.
+
+### T2: `monitor_level` and `monitor_peak` drain parec
+
+**Change.**
+- `selftests/streams.rs::monitor_level` now records with `tones::Recorder`, which already drains the pipe on a
+  thread.
+- `decibell-chat-content/src/media_selftests.rs::monitor_peak` (used by `media-output-device`) drains the same
+  way.
+
+**Runs.** The six (`voice-stream-audio`, `voice-stream-sound`, `voice-central-resume`, `voice-stream-menu`,
+`voice-fullscreen-bar`, `call-stream-menu`) and `media-output-device`: **3 of 3 each**.
+
+**The pipe limit was not reached during these runs.** No `wineserver` was running and every probe pipe got
+64 KiB, checked at the start of each pass.
+
+**The fix was checked against the limit outside the app instead** (`verify-rust/09-parec-drain-experiment.txt`).
+parec ran for 1.3 s into an 8 KiB pipe:
+
+| How the pipe was read | Samples |
+|---|---|
+| after the kill (the old way) | 2,880 |
+| as the data came (the new way) | 55,680 |
+
+The helper needs more than 19,200.
+
+### T3: the toast coverage
+
+- **(a) S1, fixed on the test side.** `open()` clears the recorded area. The app can't meet a stale entry: it
+  runs one `App` per process, and GPUI's window ids are versioned slotmap keys, so they are never reused.
+- **(a) A second fault in the measurement, also fixed.** It counted controls laid out *under* a modal (the page
+  behind a settings window or dialog). For example Home's "Add friend" appeared under every user-Settings tab at
+  800 × 600.
+  - The probes and the census now share a clock while a census runs (`decibell-harness/src/probes.rs`; nothing
+    changes for self-tests, where no census runs).
+  - Under a dialog, a settings window or the Go Live card, only what the container lays out counts.
+  - Covered items are sorted, so a rerun prints the same table.
+- **(b) The page and its references.**
+  - `gpui-client/docs/toast-coverage.md` is rewritten: where toasts sit, method, sizes, summary, comparison with
+    the old result, and the new 172-row table.
+  - FEATURES' Toasts row and HANDOFF §6 (a) a1 now state what the measurement shows.
+  - PARITY.md was not edited.
+- **(c) `shell-toast-place`.** The member list and the DM friends rail are now toggled with a toast up. The test
+  requires the toast at the new column's centre, with its top unmoved, in the one frame the toggle draws.
+  - Result: 3 of 3, plus 1 on the final binary.
+  - Every toggle moved the column ±130 px and the toast followed in that frame (0.0 px off, top 0.0).
+- **(d)** The two "158 px" comments in `decibell-voice/src/selftests.rs` now describe where toasts sit since a1.
+  The DM in `shell-toast-place` is opened as bob (uid 2).
+
+**New coverage summary.**
+- 57 of 172 placements (43 screens, 1280 × 800 and 800 × 600, a one-line and a two-line toast) lie over at least
+  one control.
+- What they lie over is mostly the first row of user Settings: Account's card, Appearance's first theme cards,
+  Audio's input select. At 800 × 600 also Account's picture button, Privacy's "Reset keys" while the keys are
+  locked, and Network's "Change…".
+- Also covered: the first row of Server and Channel Settings (Members' search and filter, the role list and its
+  section tabs, Audit Log's search, the channel name field, the permissions "add" target), Go Live's options panel
+  (and parts of its ✕ and presets), and the top of the voice stage's first tiles.
+- Never covered: a control of the kit's own dialogs, the picture editor or the join dialog. Nothing in a text
+  channel or a DM.
+- **Against the old result** (53 of 156): on the same 39 screens it is 52 of 156 now.
+  - Toasts sit at the same height as before (1 px lower) and only moved sideways to the middle view's centre:
+    120 px right over user Settings, which newly covers the four controls above; 10 px left over Server Settings,
+    which is unchanged.
+  - Part of the drop is the corrected method (nothing behind a modal is counted now).
+
+**PARITY 9.15 sentence** (status: needs owner, for the cards by eye in c1):
+> `kit-toast`, `kit-toast-input` (D-22 … D-24, a1: 46 px under the visible top without a shell, centred; a click
+> on a title-only toast closes it and reaches nothing under it; the ✕; the same toast twice is one card; an empty
+> body is no body; Tab, then Escape or Enter), `shell-toast-place` (a1: centred on each middle view 14 px below its
+> header; a toast already up follows the sign-in banner, the member list and the DM friends rail in the very
+> frame they change; stays put over Settings), `settings-new-sign-in-banner` (a1: new sign-ins as a notice
+> banner); unit `decibell-ui` `toast::tests`, `decibell-theme` `info_is_apart_from_warning` (T-12),
+> `decibell-model` toasts and `sign_in_notice_dedupes_counts_and_formats`; `tests/toast_coverage.rs` measured
+> again on 2026-12-06 (`docs/toast-coverage.md`: 57 of 172 placements over a control, never a kit dialog's).
+> **Owner:** HANDOFF §6 c1 (the cards by eye).
+
+### T4: `voice-echo-room` five more times on this build: 2 passed, 3 failed
+
+A fair rig fails if fewer than 6 of the last 6 plays have ≥ 15 dB removed. All three failures are the 60 ms rig:
+
+| Run | Result | 60 ms rig, last 6 plays | Off | On (median / worst) | Removed at median |
+|---|---|---|---|---|---|
+| 1 | FAIL | ≥ 15 dB in **3 of 6** | -19.4 dB | -34.1 / -32.2 dB | 14.7 dB |
+| 2 | FAIL | ≥ 15 dB in **5 of 6** | -17.6 dB | -65.8 / -24.4 dB | 48.1 dB |
+| 3 | PASS | 6 of 6 | | | 39.8 dB |
+| 4 | PASS | 6 of 6 | | | 20.4 dB |
+| 5 | FAIL | ≥ 15 dB in **5 of 6** | -17.0 dB | -39.5 / -31.0 dB | 22.5 dB |
+
+- In every run the 20 ms rig was 6 of 6 (37–78 dB removed) and the 150 ms rig 6 of 6 (43–77 dB).
+- Together with the first verification on `8b96259a` (1 fail, 2 pass), it has failed 4 times in 8 runs since the
+  23 commits; on `7fa1123f` it passed once.
+- The machine was heavily loaded (load average 20–32 from other agents' builds).
+- From this I can't tell whether a10 or load is the cause. It would need a run on a quiet machine, and on the
+  pre-a10 build.
+- The test was not changed.
+
+### T5: T-12's colour (Nocturne's lilac info toast)
+
+Rendered off screen with `decibell-capture`; nothing appeared on the desktop. Files in
+`~/.cache/decibell-dev/scratch/owner-review/t12/`:
+
+| File | What it shows |
+|---|---|
+| `scale1/toasts-main-nocturne.png` | 1300 × 820, scale 1: all four toasts (error, warning, info, success) over Daily Gaming #general in Nocturne |
+| `scale1/toasts-main-{pure-black,pure-black-oled,matinee}.png` | the same screen in the other three themes |
+| `scale2/toasts-main-*.png` | the same four screens at scale 2 (2600 × 1640) |
+| `nocturne-four-toasts-x2.png` | the Nocturne toast stack cropped at 2×: red error, orange warning, lilac info, green success, one above the other |
+| `info-toast-four-themes-x2.png` | the info toast alone at 2× in the four themes, side by side, labelled |
+
+In `info-toast-four-themes-x2.png`, Nocturne's info toast is lilac, the Pure Black pair's is blue (their accent)
+and Matinee's is plum.
