@@ -256,8 +256,10 @@ head `4f1b67fe`'s build.
   (`the_permission_bits_are_the_wires`): the 24 constants read from the model's source against the prost enum's
   `PERM_<NAME>`, and every bit of the enum against the constants. Passes; with `SPEAK` moved one bit it fails.
 - **L-14, PARITY 7.14.** **Done: `voice-fullscreen-bubble`.** perf4 streams in a throwaway channel denying Speak
-  to @everyone; we watch in fullscreen, muted, a tone into the null-sink microphone. Without Speak the bar's
-  bubble shows (C-35 as it stands; the user panel's doesn't; the owner's question a4, and the test fails if it
-  changes — **updated by a4**: step 1 now asserts neither `fs-muted-speaking-shown` nor `user-panel-muted-speaking`
-  shows without Speak); with Speak back it is drawn over the bar's mute button, a click on it unmutes with exactly
-  one change and it goes. 5 of 5 on the private display.
+  to @everyone; we watch in fullscreen, muted, a tone into the null-sink microphone. As written then: without
+  Speak the bar's bubble shows (C-35 as it stood; the user panel's doesn't; the owner's question a4, and the test
+  fails if it changes); with Speak back it is drawn over the bar's mute button, a click on it unmutes with exactly
+  one change and it goes. That version: 5 of 5 on the private display. **Changed by decision a4** (`928b754d`,
+  2026-12-05): step 1 now asserts that neither `fs-muted-speaking-shown` nor `user-panel-muted-speaking` shows
+  without Speak; steps 2 and 3 as before. The changed test: 3 of 3 in the review's verification of 2026-12-05
+  (`decisions-2026-12-05/review/verify-rust.md`).
