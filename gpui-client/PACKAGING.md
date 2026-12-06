@@ -326,11 +326,20 @@ openssl pkeyutl -sign -inkey decibell-update.pem -rawin -in decibell-native.json
 (`packaging/tests/release_e2e.py` uses these exact commands against a test key.)
 
 **When**: 5 s after the main window's first frame (`kickoffInitialCheck`), on Check now / Try again, and every
-6 hours while running (`RECHECK_EVERY = Some(6 h)`, owner decision a24 (9), 2026-12-05). One GPUI `Task` timer is
-stored (re-arming replaces and cancels the pending one); on system wake (`App::on_system_wake`) it compares the
-wall clock against the last check's end and schedules one check after `WAKE_CHECK_DELAY` (30 s) when 6 hours have
-passed, or the remaining duration otherwise. A check while one runs is ignored; a disabled build never checks. The
-check runs on a thread (`decibell-update`) that exists only while it runs.
+6 hours while running (`RECHECK_EVERY = Some(6 h)`, owner decision a24 (9), 2026-12-05): after each check ends, its
+result whatever it is, the next is 6 hours later. One GPUI `Task` timer is stored (re-arming replaces and cancels the
+pending one). On system wake (`App::on_system_wake`: logind's `PrepareForSleep` on Linux, `PBT_APMRESUMEAUTOMATIC`
+on Windows, both registered by GPUI for every app) the timer is armed from the wall clock against the last check's
+end: `WAKE_CHECK_DELAY` (30 s) when 6 hours have passed or no check has run yet, else what is left of the 6 hours,
+but never less than 30 s; a clock that went back counts as "just checked". A wake during a check is remembered: if
+that check fails (it may have started before the network was back), the next one comes 30 s later instead of 6
+hours. A timer that fires more than `LATE_TIMER` (10 s) past its deadline by the wall clock (the machine slept
+through it: Linux's timer doesn't count the time asleep, Windows' thread-pool timer may fire at the resume, before
+the wake notice) waits 30 s instead of checking at once. While a downloaded update waits for Restart the timer
+fetches nothing and goes again in 6 hours. An automatic check doesn't put "Checking…" over a result About shows, and
+its error doesn't hide an update already found (it is logged). The rules are `decibell_release::update::Schedule`'s.
+A check while one runs is ignored; a disabled build never checks. The check runs on a thread (`decibell-update`)
+that exists only while it runs.
 
 **Download**: to `<profile>/update/<file>.partial`, resumed with `Range: bytes=<n>-` (a `206` whose
 `Content-Range` starts there; anything else restarts) up to three times in one check, and at the next
@@ -822,7 +831,7 @@ isn't an `ev*` tag (it failed only on `native-*`); `dlls.py` prints each DLL's s
    SmartScreen warns on a new unsigned installer. An Authenticode certificate would be applied after
    `makensis` (`signtool sign` on `decibell.exe` before packing and on the installer).
 8. **How often to check**: decided 2026-12-05 (a24 (9)): `RECHECK_EVERY = Some(6 h)` with one stored timer and
-   wall-clock wake handling (`WAKE_CHECK_DELAY = 30 s`).
+   wall-clock wake handling (`WAKE_CHECK_DELAY = 30 s`, the least a wake ever waits; "When" above).
 9. **Crash report symbolication**: upload each release's `decibell-<v>-linux-x86_64.debug` (a release /
    workflow asset) with `sentry-cli debug-files upload` (needs `SENTRY_AUTH_TOKEN`, as Electron's source
    map step); keep Sentry's "Prevent storing IP" on. Windows builds write no PDB (`debug = false`); for

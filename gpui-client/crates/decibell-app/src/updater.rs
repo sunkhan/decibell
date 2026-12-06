@@ -7,7 +7,12 @@
 //!   (6 hours) after each check ends, and on "Check now" / "Try again"; a single GPUI one-shot
 //!   timer (re-arming cancels the previous one); on system wake (`App::on_system_wake`), re-armed
 //!   from the wall-clock time the last check ended (after [`decibell_release::update::WAKE_CHECK_DELAY`]
-//!   if the interval has passed); never while a check runs; never in a disabled (development) build.
+//!   if the interval has passed); never while a check runs (a wake during a check that then fails
+//!   brings the next one to the wake delay; a timer that fires long past its deadline, the machine
+//!   having slept through it, waits the wake delay too); never in a disabled (development) build.
+//!   The rules are [`decibell_release::update::Schedule`]'s, unit-tested there.
+//! - **What About shows**: an automatic check doesn't replace a result already shown with
+//!   "Checking…", and its error doesn't hide an update already found (logged instead).
 //! - **Restart** (About's button, the chip): asks first while files upload (the quit guard, as
 //!   Electron's `before-quit`), then the window closes, the core shuts down, and this version starts
 //!   again with `--apply-update` alone (never this start's arguments: an old `decibell://` link
@@ -32,7 +37,7 @@ use std::time::{Duration, Instant, SystemTime};
 use decibell_model::Model;
 use decibell_model::stores::update::{UpdateMode, UpdateStatus, UpdateStore};
 use decibell_release::apply::{Failed, Staged};
-use decibell_release::update::{self, Mode, Settings, Status, Updater};
+use decibell_release::update::{self, Mode, Schedule, Settings, Status, TimerFired, Updater};
 use decibell_settings::{SettingsHooks, UpdateHooks};
 use futures::StreamExt as _;
 use gpui::{AnyWindowHandle, App, Entity, Global, SharedString, Subscription, Task, Window};
@@ -51,8 +56,8 @@ struct Installed {
     dir: PathBuf,
     /// The single pending automatic-check timer (replacing it cancels the previous one).
     timer: Option<Task<()>>,
-    /// Wall-clock time the last check ended, for `on_wake` across suspends.
-    last_check_end: Option<SystemTime>,
+    /// When the automatic checks run: the timer's deadline, the checks under way and ended, wakes.
+    schedule: Schedule,
     _wake: Subscription,
 }
 
@@ -101,7 +106,8 @@ pub fn install(model: &Model, profile: &Path, trial: Option<String>, window: Any
         u.set_failed_notice(notice, cx);
     });
     let wake = cx.on_system_wake(on_wake);
-    cx.set_global(Installed { updater, store, dir, timer: None, last_check_end: None, _wake: wake });
+    let schedule = Schedule::new(recheck_every(), wake_check_delay());
+    cx.set_global(Installed { updater, store, dir, timer: None, schedule, _wake: wake });
     SettingsHooks::set_update_hooks(Rc::new(Hooks), cx);
     cx.on_action(|_: &decibell_shell::RestartToUpdate, cx| quit_and_install(cx));
 
@@ -112,7 +118,7 @@ pub fn install(model: &Model, profile: &Path, trial: Option<String>, window: Any
             }
             if mode != Mode::Disabled {
                 let should_arm = cx.try_global::<Installed>().is_some_and(|i| {
-                    i.timer.is_none() && i.last_check_end.is_none() && !i.updater.busy()
+                    i.timer.is_none() && !i.schedule.has_checked() && !i.updater.busy()
                 });
                 if should_arm {
                     arm(first_check_delay(), cx);
@@ -143,12 +149,18 @@ fn first_check_delay() -> Duration {
     update::FIRST_CHECK_DELAY
 }
 
-fn recheck_every() -> Option<Duration> {
+/// The owner's interval (a24 (9)): `RECHECK_EVERY` is `Some` by his decision, checked at compile time.
+const EVERY: Duration = match update::RECHECK_EVERY {
+    Some(every) => every,
+    None => panic!("a24 (9): the update check repeats while the client runs"),
+};
+
+fn recheck_every() -> Duration {
     #[cfg(feature = "dev")]
     if let Some(ms) = std::env::var("DECIBELL_TEST_UPDATE_RECHECK_MS").ok().and_then(|v| v.parse().ok()) {
-        return Some(Duration::from_millis(ms));
+        return Duration::from_millis(ms);
     }
-    update::RECHECK_EVERY
+    EVERY
 }
 
 fn wake_check_delay() -> Duration {
@@ -169,6 +181,17 @@ fn marker(status: &UpdateStatus) {
     let _ = status;
 }
 
+/// Development builds under the release tests: each arming of the automatic-check timer (its own
+/// prefix, so that the states the tests follow stay as they were).
+fn timer_marker(after: Duration) {
+    #[cfg(feature = "dev")]
+    if std::env::var_os("DECIBELL_TEST_UPDATE_ORIGIN").is_some() {
+        println!("decibell: update-timer {} ms", after.as_millis());
+    }
+    #[cfg(not(feature = "dev"))]
+    let _ = after;
+}
+
 /// Development builds under the release tests: the failed-start notice and its being seen.
 fn notice_marker(text: &str) {
     #[cfg(feature = "dev")]
@@ -179,7 +202,7 @@ fn notice_marker(text: &str) {
     let _ = text;
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Origin {
     Timer,
     User,
@@ -187,47 +210,80 @@ enum Origin {
 
 /// The single one-shot timer: a check `after` from now (replaces and cancels any pending timer).
 fn arm(after: Duration, cx: &mut App) {
+    if !cx.has_global::<Installed>() {
+        return;
+    }
+    timer_marker(after);
     let timer = cx.background_executor().timer(after);
     let task = cx.spawn(async move |cx| {
         timer.await;
         cx.update(timed_check);
     });
-    if cx.has_global::<Installed>() {
-        cx.global_mut::<Installed>().timer = Some(task);
-    }
+    let installed = cx.global_mut::<Installed>();
+    installed.schedule.armed(SystemTime::now(), after);
+    installed.timer = Some(task);
 }
 
-/// The timer fired: skip while a self-update download is already waiting for Restart (keeps the
-/// chip steady; "Check now" still checks).
+/// The timer fired: a check, unless a self-update download is already waiting for Restart (rule 5:
+/// keeps the chip steady; "Check now" still checks) or the machine slept through the deadline (the
+/// check waits for the network: [`Schedule::timer_fired`]).
 fn timed_check(cx: &mut App) {
-    let skip = cx.try_global::<Installed>().is_some_and(|i| {
-        i.updater.mode() == Mode::SelfUpdate && matches!(i.store.read(cx).status, UpdateStatus::Downloaded { .. })
-    });
-    if skip {
-        if let Some(every) = recheck_every() {
-            arm(every, cx);
+    let Some(installed) = cx.try_global::<Installed>() else { return };
+    let downloaded =
+        installed.updater.mode() == Mode::SelfUpdate && matches!(installed.store.read(cx).status, UpdateStatus::Downloaded { .. });
+    match cx.global_mut::<Installed>().schedule.timer_fired(SystemTime::now(), downloaded) {
+        TimerFired::Check => check_from(Origin::Timer, cx),
+        TimerFired::Rearm(after) => {
+            if downloaded {
+                log::info!("[update] an update waits for Restart: no check; the next in {} s", after.as_secs());
+            } else {
+                log::info!("[update] the timer fired long past its deadline (asleep): checking in {} s", after.as_secs());
+            }
+            arm(after, cx)
         }
-        return;
     }
-    check_from(Origin::Timer, cx);
 }
 
 /// System wake (and `dev.rs`'s `update-wake`): re-arm the single timer from the wall-clock time
-/// the last check ended, since Linux's monotonic timer doesn't advance while suspended.
+/// the last check ended, since Linux's monotonic timer doesn't advance while suspended. During a
+/// check, remembered: if that check fails, the next one is a wake delay away ([`Schedule::woke`]).
 pub(crate) fn on_wake(cx: &mut App) {
-    let Some(every) = recheck_every() else { return };
     let Some(installed) = cx.try_global::<Installed>() else { return };
-    if installed.updater.mode() == Mode::Disabled || installed.updater.busy() {
+    if installed.updater.mode() == Mode::Disabled {
         return;
     }
-    let since = installed.last_check_end.map(|t| SystemTime::now().duration_since(t).unwrap_or_default());
-    let delay = update::next_check_in(since, every, wake_check_delay());
-    arm(delay, cx);
+    match cx.global_mut::<Installed>().schedule.woke(SystemTime::now()) {
+        Some(after) => {
+            log::info!("[update] woke: the next automatic check in {} s", after.as_secs());
+            arm(after, cx);
+        }
+        None => log::info!("[update] woke during a check: if it fails, the next one comes after the wake delay"),
+    }
 }
 
 /// "Check now": a check unless one runs; its states go to the store as they come.
 fn check(cx: &mut App) {
     check_from(Origin::User, cx);
+}
+
+/// What a check's state does to the store: `None` leaves what it shows. An automatic check doesn't
+/// replace a result already shown with "Checking…" (About would flicker every 6 hours), and its error
+/// doesn't hide an update already found (rule 6: the error is only logged). The person's own check
+/// shows everything, and so does the first check after the start (About shows nothing yet).
+fn shown(origin: Origin, previous: &UpdateStatus, status: UpdateStatus) -> Option<UpdateStatus> {
+    if origin == Origin::User {
+        return Some(status);
+    }
+    let found = matches!(previous, UpdateStatus::Available { .. } | UpdateStatus::Downloaded { .. });
+    let settled = found || matches!(previous, UpdateStatus::NotAvailable { .. } | UpdateStatus::Error { .. });
+    match status {
+        UpdateStatus::Checking if settled => None,
+        UpdateStatus::Error { message } if found => {
+            log::warn!("[update] scheduled check failed: {message}");
+            None
+        }
+        other => Some(other),
+    }
 }
 
 fn check_from(origin: Origin, cx: &mut App) {
@@ -238,21 +294,27 @@ fn check_from(origin: Origin, cx: &mut App) {
         let _ = tx.unbounded_send(status);
     }));
     if !started {
+        // A timed check behind one under way: that one arms the timer when it ends. One whose
+        // thread could not start: the timer goes again, so the checks don't stop.
+        let busy = installed.updater.busy();
+        if origin == Origin::Timer
+            && let Some(after) = installed.schedule.check_refused(busy)
+        {
+            log::warn!("[update] the scheduled check could not start");
+            arm(after, cx);
+        }
         return;
     }
+    log::info!("[update] checking ({})", if origin == Origin::Timer { "automatic" } else { "asked" });
     let store = installed.store.clone();
-    cx.global_mut::<Installed>().timer = None;
-    let keep_previous = origin == Origin::Timer
-        && matches!(previous, UpdateStatus::Available { .. } | UpdateStatus::Downloaded { .. });
+    let installed = cx.global_mut::<Installed>();
+    installed.timer = None;
+    installed.schedule.check_started();
     cx.spawn(async move |cx| {
+        let mut failed = false;
         while let Some(status) = rx.next().await {
-            let status = match model_status(status) {
-                UpdateStatus::Error { message } if keep_previous => {
-                    log::warn!("[update] scheduled check failed: {message}");
-                    previous.clone()
-                }
-                other => other,
-            };
+            failed = matches!(status, Status::Error { .. });
+            let Some(status) = shown(origin, &previous, model_status(status)) else { continue };
             marker(&status);
             cx.update(|cx| {
                 store.update(cx, |u, cx| {
@@ -264,10 +326,9 @@ fn check_from(origin: Origin, cx: &mut App) {
         // The check is over (the updater dropped its end).
         cx.update(|cx| {
             if cx.has_global::<Installed>() {
-                cx.global_mut::<Installed>().last_check_end = Some(SystemTime::now());
-            }
-            if let Some(every) = recheck_every() {
-                arm(every, cx);
+                let after = cx.global_mut::<Installed>().schedule.check_ended(SystemTime::now(), failed);
+                log::info!("[update] the check {}; the next automatic one in {} s", if failed { "failed" } else { "ended" }, after.as_secs());
+                arm(after, cx);
             }
         });
     })
@@ -413,5 +474,51 @@ pub fn create_shortcut(link: &str) -> ExitCode {
     {
         eprintln!("decibell: --create-shortcut ({link}) is the Windows installer's");
         ExitCode::from(2)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn available() -> UpdateStatus {
+        UpdateStatus::Available { version: "9.9.9".into() }
+    }
+
+    fn error() -> UpdateStatus {
+        UpdateStatus::Error { message: "the update feed: connection refused".into() }
+    }
+
+    /// Rule 6 (a24 (9)): an automatic check that fails leaves an update already found on screen
+    /// (notify-only's "available", self-update's "downloaded"); the person's own check, or an
+    /// automatic one with nothing found before, shows its error.
+    #[test]
+    fn a_timed_checks_error_keeps_the_update_already_found() {
+        let downloaded = UpdateStatus::Downloaded { version: "9.9.9".into() };
+        assert_eq!(shown(Origin::Timer, &available(), error()), None);
+        assert_eq!(shown(Origin::Timer, &downloaded, error()), None);
+        assert_eq!(shown(Origin::User, &available(), error()), Some(error()));
+        let up_to_date = UpdateStatus::NotAvailable { checked_at: 1 };
+        assert_eq!(shown(Origin::Timer, &up_to_date, error()), Some(error()));
+        assert_eq!(shown(Origin::Timer, &UpdateStatus::Idle, error()), Some(error()));
+        // What the check finds still shows: a newer version, or that there is none.
+        let newer = UpdateStatus::Available { version: "9.9.10".into() };
+        assert_eq!(shown(Origin::Timer, &available(), newer.clone()), Some(newer));
+        let checked = UpdateStatus::NotAvailable { checked_at: 2 };
+        assert_eq!(shown(Origin::Timer, &up_to_date, checked.clone()), Some(checked));
+    }
+
+    /// An automatic check doesn't put "Checking…" over a result About already shows (no flicker
+    /// every 6 hours); the first check after the start and the person's own checks do show it.
+    #[test]
+    fn a_timed_check_doesnt_replace_a_shown_result_with_checking() {
+        for previous in [UpdateStatus::NotAvailable { checked_at: 1 }, available(), error(), UpdateStatus::Downloaded { version: "9.9.9".into() }] {
+            assert_eq!(shown(Origin::Timer, &previous, UpdateStatus::Checking), None, "{previous:?}");
+            assert_eq!(shown(Origin::User, &previous, UpdateStatus::Checking), Some(UpdateStatus::Checking), "{previous:?}");
+        }
+        assert_eq!(shown(Origin::Timer, &UpdateStatus::Idle, UpdateStatus::Checking), Some(UpdateStatus::Checking));
+        // A download the check starts shows its progress.
+        let downloading = UpdateStatus::Downloading { pct: 10., version: "9.9.10".into() };
+        assert_eq!(shown(Origin::Timer, &UpdateStatus::NotAvailable { checked_at: 1 }, downloading.clone()), Some(downloading));
     }
 }

@@ -20,7 +20,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -44,6 +44,12 @@ pub const WAKE_CHECK_DELAY: Duration = Duration::from_secs(30);
 /// Resumed attempts within one check before a cut download is reported.
 const DOWNLOAD_ATTEMPTS: usize = 3;
 
+/// How late, by the wall clock, the automatic-check timer may fire before the machine is taken to
+/// have slept through its deadline. Awake, it fires within milliseconds; across a suspend it is late
+/// by the time asleep (Linux's timer doesn't count that time), or right at the resume (Windows'
+/// thread-pool timer, if it does), before the network is back.
+pub const LATE_TIMER: Duration = Duration::from_secs(10);
+
 /// How long until the next automatic check: `since` the last check ended by the wall clock
 /// (`None`: none has ended; `Err` from `SystemTime`: the clock went back, treated as zero).
 pub fn next_check_in(since: Option<Duration>, every: Duration, at_least: Duration) -> Duration {
@@ -51,6 +57,99 @@ pub fn next_check_in(since: Option<Duration>, every: Duration, at_least: Duratio
         None => at_least,
         Some(s) if s >= every => at_least,
         Some(s) => (every - s).max(at_least),
+    }
+}
+
+/// What the automatic-check timer does when it fires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimerFired {
+    /// Check now.
+    Check,
+    /// No check: arm the timer again, this long from now.
+    Rearm(Duration),
+}
+
+/// When the automatic checks run (a24 (9)), apart from the app so that every rule has a test. The
+/// app's updater keeps one, tells it what happened (its single timer was armed or fired, a check
+/// started, ended or could not start, the machine woke) and arms the timer for what it answers.
+/// Times are the wall clock's: the timer itself runs on a clock that may stop while the machine
+/// sleeps.
+#[derive(Debug)]
+pub struct Schedule {
+    every: Duration,
+    wake_delay: Duration,
+    /// A check is under way: from its start until its last state was handled.
+    checking: bool,
+    /// The machine woke while that check was under way.
+    woke_during_check: bool,
+    last_check_end: Option<SystemTime>,
+    /// When the armed timer is due.
+    due: Option<SystemTime>,
+}
+
+impl Schedule {
+    pub fn new(every: Duration, wake_delay: Duration) -> Self {
+        Self { every, wake_delay, checking: false, woke_during_check: false, last_check_end: None, due: None }
+    }
+
+    /// Whether a check is under way, or one has ended since the start.
+    pub fn has_checked(&self) -> bool {
+        self.checking || self.last_check_end.is_some()
+    }
+
+    /// The timer was armed, `after` from `now` (replacing the one before).
+    pub fn armed(&mut self, now: SystemTime, after: Duration) {
+        self.due = now.checked_add(after);
+    }
+
+    /// The timer fired at `now`. Rule 5: while a downloaded update waits for Restart, nothing is
+    /// fetched and the timer goes again in an interval. A timer far past its deadline means the
+    /// machine slept through it: the check waits the wake delay, for the network to come back.
+    pub fn timer_fired(&mut self, now: SystemTime, downloaded: bool) -> TimerFired {
+        let due = self.due.take();
+        if downloaded {
+            return TimerFired::Rearm(self.every);
+        }
+        if due.and_then(|due| now.duration_since(due).ok()).is_some_and(|late| late > LATE_TIMER) {
+            return TimerFired::Rearm(self.wake_delay);
+        }
+        TimerFired::Check
+    }
+
+    /// A check started (an automatic one or the person's): the pending timer is dropped.
+    pub fn check_started(&mut self) {
+        self.checking = true;
+        self.woke_during_check = false;
+        self.due = None;
+    }
+
+    /// An automatic check could not start. `busy`: another check is under way and arms the timer
+    /// when it ends (`None`); otherwise (its thread could not be started) the interval, so the
+    /// checks go on.
+    pub fn check_refused(&self, busy: bool) -> Option<Duration> {
+        (!busy).then_some(self.every)
+    }
+
+    /// The check ended at `now`, `failed` or not: when the next automatic one is due. A check the
+    /// machine woke during may have started before the network was back: if it failed, the next
+    /// one comes after the wake delay, not an interval later.
+    pub fn check_ended(&mut self, now: SystemTime, failed: bool) -> Duration {
+        self.checking = false;
+        self.last_check_end = Some(now);
+        let woke = std::mem::take(&mut self.woke_during_check);
+        if failed && woke { self.wake_delay } else { self.every }
+    }
+
+    /// The machine woke at `now`: when the next automatic check is due by the wall clock (the
+    /// wake delay once an interval has passed, or none has run; else what is left of the
+    /// interval), or `None` while a check is under way (remembered for its end).
+    pub fn woke(&mut self, now: SystemTime) -> Option<Duration> {
+        if self.checking {
+            self.woke_during_check = true;
+            return None;
+        }
+        let since = self.last_check_end.map(|end| now.duration_since(end).unwrap_or_default());
+        Some(next_check_in(since, self.every, self.wake_delay))
     }
 }
 
@@ -766,5 +865,99 @@ mod tests {
         assert_eq!(next_check_in(Some(six_hours), six_hours, wake), wake);
         assert_eq!(next_check_in(Some(Duration::from_secs(9 * 60 * 60)), six_hours, wake), wake);
         assert_eq!(next_check_in(Some(six_hours - Duration::from_secs(10)), six_hours, wake), wake);
+    }
+
+    const HOUR: Duration = Duration::from_secs(60 * 60);
+
+    fn schedule() -> Schedule {
+        Schedule::new(6 * HOUR, WAKE_CHECK_DELAY)
+    }
+
+    fn at(hours: u64, seconds: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + hours * 3600 + seconds)
+    }
+
+    /// F5: a wake that finds a check under way is remembered; if that check fails (it may have
+    /// started before the network was back) the next one comes after the wake delay, not 6 h later.
+    #[test]
+    fn a_failed_check_the_machine_woke_during_is_tried_again_after_the_wake_delay() {
+        let mut s = schedule();
+        s.check_started();
+        assert_eq!(s.woke(at(0, 1)), None, "no timer while a check is under way");
+        assert_eq!(s.check_ended(at(0, 5), true), WAKE_CHECK_DELAY);
+        // Remembered for that check only: the retry that fails again waits the interval.
+        s.check_started();
+        assert_eq!(s.check_ended(at(0, 40), true), 6 * HOUR);
+        // A check the machine woke during that succeeds: the interval.
+        s.check_started();
+        assert_eq!(s.woke(at(1, 0)), None);
+        assert_eq!(s.check_ended(at(1, 3), false), 6 * HOUR);
+        // A failed check without a wake: the interval (no retry, no backoff).
+        s.check_started();
+        assert_eq!(s.check_ended(at(7, 3), true), 6 * HOUR);
+    }
+
+    /// Rule 5: the timer that fires while a downloaded update waits for Restart fetches nothing and
+    /// is armed again for an interval, late or not.
+    #[test]
+    fn the_timer_is_skipped_and_armed_again_while_an_update_waits() {
+        let mut s = schedule();
+        s.armed(at(0, 0), 6 * HOUR);
+        assert_eq!(s.timer_fired(at(6, 0), true), TimerFired::Rearm(6 * HOUR));
+        s.armed(at(6, 0), 6 * HOUR);
+        assert_eq!(s.timer_fired(at(20, 0), true), TimerFired::Rearm(6 * HOUR));
+        s.armed(at(20, 0), 6 * HOUR);
+        assert_eq!(s.timer_fired(at(26, 0), false), TimerFired::Check);
+    }
+
+    /// A wake counts from the last check's end by the wall clock (the timer underneath may not
+    /// have counted the time asleep): an interval or more ago, or no check yet, the wake delay;
+    /// less, what is left; a clock that went back, the whole interval.
+    #[test]
+    fn a_wake_arms_the_timer_from_the_last_checks_end_by_the_wall_clock() {
+        let mut s = schedule();
+        assert!(!s.has_checked());
+        assert_eq!(s.woke(at(0, 0)), Some(WAKE_CHECK_DELAY), "no check has run");
+        s.check_started();
+        assert!(s.has_checked());
+        assert_eq!(s.check_ended(at(10, 0), false), 6 * HOUR);
+        assert_eq!(s.woke(at(17, 0)), Some(WAKE_CHECK_DELAY), "7 h asleep");
+        assert_eq!(s.woke(at(16, 0)), Some(WAKE_CHECK_DELAY), "exactly the interval");
+        assert_eq!(s.woke(at(11, 0)), Some(5 * HOUR));
+        assert_eq!(s.woke(at(15, 3590)), Some(WAKE_CHECK_DELAY), "10 s left: never sooner than the delay");
+        assert_eq!(s.woke(at(9, 0)), Some(6 * HOUR), "the clock went back");
+    }
+
+    /// The Windows case the wake notice may come after: a timer that fires far past its deadline
+    /// (the machine slept through it) waits the wake delay instead of checking at once; one a few
+    /// seconds late, or early by a clock that went back, checks.
+    #[test]
+    fn a_timer_that_fires_long_after_its_deadline_waits_the_wake_delay() {
+        let mut s = schedule();
+        s.armed(at(0, 0), 6 * HOUR);
+        assert_eq!(s.timer_fired(at(6, 2), false), TimerFired::Check);
+        s.armed(at(0, 0), 6 * HOUR);
+        assert_eq!(s.timer_fired(at(6, 0) + LATE_TIMER + Duration::from_secs(1), false), TimerFired::Rearm(WAKE_CHECK_DELAY));
+        s.armed(at(0, 0), 6 * HOUR);
+        assert_eq!(s.timer_fired(at(14, 0), false), TimerFired::Rearm(WAKE_CHECK_DELAY));
+        // Its own timer then fires on time: the check.
+        s.armed(at(14, 0), WAKE_CHECK_DELAY);
+        assert_eq!(s.timer_fired(at(14, 30), false), TimerFired::Check);
+        s.armed(at(10, 0), 6 * HOUR);
+        assert_eq!(s.timer_fired(at(15, 0), false), TimerFired::Check, "the clock went back an hour");
+        // A check drops the pending deadline: a timer that fires anyway is not taken as late.
+        s.armed(at(0, 0), 6 * HOUR);
+        s.check_started();
+        s.check_ended(at(0, 1), false);
+        assert_eq!(s.timer_fired(at(30, 0), false), TimerFired::Check);
+    }
+
+    /// An automatic check that could not start: behind one under way, that one arms the timer; when
+    /// its thread failed to start, the interval, so the checks don't stop.
+    #[test]
+    fn a_timed_check_that_cannot_start_keeps_the_checks_going() {
+        let s = schedule();
+        assert_eq!(s.check_refused(true), None);
+        assert_eq!(s.check_refused(false), Some(6 * HOUR));
     }
 }

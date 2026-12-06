@@ -105,10 +105,11 @@ class FakeGitHub:
     """The native channel's feed for `version`, its download (cut after `cut_at` bytes on the first
     `cuts` requests; `serve` may differ from what the feed hashes), and Electron's releases."""
 
-    def __init__(self, key, version, payload, serve=None, cuts=0, cut_at=0, bad_sig_key=None, feed_status=200):
+    def __init__(self, key, version, payload, serve=None, cuts=0, cut_at=0, bad_sig_key=None, feed_status=200, feed_delay=0.0):
         self.downloads = 0
         self.feed_times = []
         self.feed_status = feed_status
+        self.feed_delay = feed_delay
         name = f"Decibell-{version}-x86_64.AppImage"
         served = serve if serve is not None else payload
         self.server = Server(self.handle)
@@ -126,6 +127,8 @@ class FakeGitHub:
             return 200, {}, b"version: 0.9.9\n", None
         if path == f"/{REPO}/releases/download/native-latest/decibell-native.json":
             self.feed_times.append(time.monotonic())
+            if self.feed_delay:
+                time.sleep(self.feed_delay)
             if self.feed_status != 200:
                 return self.feed_status, {}, b"", None
             return 200, {}, self.feed, None
@@ -443,6 +446,80 @@ def updater_cases(binary, work, key, public):
     check("updater: wake checks once when the interval has passed",
           bool(woke_again) and len(times) == 1 and 0.1 <= delay <= 2.0,
           f"{len(times)} fetches, delay after wake {round(delay, 3)}s")
+    gh.server.close()
+
+    # 12. Rule 5 (a24 (9), F5): while a downloaded update waits for Restart, the timer fetches
+    #     nothing and is armed again each time (the chip stays "Update ready").
+    gh = FakeGitHub(key, "9.9.9", payload)
+    profile, env = profile_env("recheck-downloaded")
+    env["DECIBELL_TEST_UPDATE_ORIGIN"] = gh.server.origin
+    env["DECIBELL_TEST_UPDATE_RECHECK_MS"] = "1500"
+    downloaded_at = []
+
+    def downloaded_and_waited(ls):
+        if not downloaded_at and any(l == 'decibell: update Downloaded { version: "9.9.9" }' for l in ls):
+            downloaded_at.append(time.monotonic())
+        return bool(downloaded_at) and time.monotonic() - downloaded_at[0] >= 4.2
+
+    lines, _ = run_app(binary, profile, env, downloaded_and_waited)
+    s = states(lines)
+    at = lines.index('decibell: update Downloaded { version: "9.9.9" }') if downloaded_at else len(lines)
+    timers = [l for l in lines[at:] if l.startswith("decibell: update-timer ")]
+    after = [x for x in states(lines[at + 1:]) if not x.startswith(("relaunch", "notice"))]
+    check("updater: while a download waits for Restart the timer fetches nothing and goes again",
+          bool(downloaded_at) and len(gh.feed_times) == 1 and gh.downloads == 1 and after == []
+          and len(timers) >= 3 and all(t == "decibell: update-timer 1500 ms" for t in timers),
+          f"{len(gh.feed_times)} feed fetch(es), states after Downloaded {after}, timers after it {timers}")
+    gh.server.close()
+
+    # 13. Rule 6 (F5): a package manager's install has found an update; the automatic checks after
+    #     it fail (the feed answers 500): About keeps "available", and never flickers to "Checking…".
+    gh = FakeGitHub(key, "9.9.9", payload)
+    profile, env = profile_env("recheck-keeps-found", kind="tarball")
+    env["DECIBELL_TEST_UPDATE_ORIGIN"] = gh.server.origin
+    env["DECIBELL_TEST_UPDATE_RECHECK_MS"] = "1500"
+
+    def found_then_failing(ls):
+        if gh.feed_status == 200 and any(x.startswith("Available") for x in states(ls)):
+            gh.feed_status = 500
+        return len(gh.feed_times) >= 3 and time.monotonic() - gh.feed_times[2] >= 0.8
+
+    lines, _ = run_app(binary, profile, env, found_then_failing)
+    s = [x for x in states(lines) if not x.startswith(("relaunch", "notice"))]
+    first = next((i for i, x in enumerate(s) if x.startswith("Available")), len(s))
+    later = s[first + 1:]
+    check("updater: a failed automatic check keeps the update already found, without Checking… between",
+          first < len(s) and len(gh.feed_times) >= 3 and all(x == 'Available { version: "9.9.9" }' for x in later),
+          f"{len(gh.feed_times)} feed fetches; states after the first Available: {later}")
+    gh.server.close()
+
+    # 14. F5: the machine wakes while a check is under way (it began before the network was back);
+    #     that check fails, so the next one comes after the wake delay, not an interval later.
+    gh = FakeGitHub(key, VERSION, payload, feed_status=500, feed_delay=1.5)
+    profile, env = profile_env("recheck-wake-during-check")
+    env["DECIBELL_TEST_UPDATE_ORIGIN"] = gh.server.origin
+    env["DECIBELL_TEST_UPDATE_RECHECK_MS"] = "60000"
+    env["DECIBELL_TEST_UPDATE_WAKE_MS"] = "300"
+    control = work / "recheck-wake-during-check" / "control"
+    os.mkfifo(control)
+    env["DECIBELL_DEV_CONTROL"] = str(control)
+    woke = []
+
+    def wake_during_check(ls):
+        s = states(ls)
+        if not woke and len(gh.feed_times) == 1 and s and s[-1] == "Checking":
+            with open(control, "w") as fifo:
+                fifo.write("update-wake\n")
+            woke.append(time.monotonic())
+        return len(gh.feed_times) >= 2 or (woke and time.monotonic() - woke[0] >= 8)
+
+    lines, _ = run_app(binary, profile, env, wake_during_check)
+    first_error = next((i for i, l in enumerate(lines) if l.startswith("decibell: update Error")), len(lines))
+    timers = [l for l in lines[first_error:] if l.startswith("decibell: update-timer ")]
+    times = list(gh.feed_times)
+    check("updater: a check the machine woke during that fails is tried again after the wake delay",
+          bool(woke) and len(times) >= 2 and timers[:1] == ["decibell: update-timer 300 ms"] and times[1] - times[0] < 4.0,
+          f"{len(times)} fetches, gap {round(times[1] - times[0], 3) if len(times) > 1 else None}s, timers after the error {timers[:2]}")
     gh.server.close()
 
 
