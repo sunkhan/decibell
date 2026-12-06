@@ -858,7 +858,11 @@ fn overflow_list(d: &OverflowData, cx: &mut Context<OverflowTile>) -> impl IntoE
     let model = Model::global(cx).clone();
     let theme = cx.theme();
     let heading = div().px_2().pb_1p5().pt_2().child(
-        Label::new(SharedString::from(format!("{} MORE IN {}", d.hidden.len(), d.channel_name.to_uppercase())))
+        Label::new(SharedString::from(format!(
+            "{} MORE IN {}",
+            decibell_model::regional::Regional::get().group(d.hidden.len() as u64),
+            d.channel_name.to_uppercase()
+        )))
             .font(FontRole::Section)
             .size(theme.scaled.text_section)
             .weight(500.)
@@ -995,7 +999,32 @@ pub struct StreamOverflowTile {
     /// [`OverflowTile`]).
     dismissed: Option<(Point<Pixels>, std::time::Instant)>,
     press_closed: bool,
+    /// The tile's tab stop, and each playable row's while the list is open (handles of their own
+    /// so the self-tests can tell where the keyboard focus is: [`streams_overflow_focused`],
+    /// [`focused_hidden_stream_row`]).
+    focus: gpui::FocusHandle,
+    row_focus: HashMap<Uid, gpui::FocusHandle>,
     _watch: Watch,
+}
+
+thread_local! {
+    /// With test probes on: the "+N streams" tile's focus handle and its list rows', by owner. Weak:
+    /// a test's look must not keep a handle alive past its tile (the root takes the focus back at
+    /// once only when the focused handle is gone with what drew it).
+    static STREAMS_OVERFLOW_FOCUS: std::cell::RefCell<(Option<gpui::WeakFocusHandle>, HashMap<Uid, gpui::WeakFocusHandle>)> =
+        std::cell::RefCell::new((None, HashMap::new()));
+}
+
+/// Whether the "+N streams" tile holds the keyboard focus (with test probes on; false otherwise).
+pub fn streams_overflow_focused(window: &Window) -> bool {
+    STREAMS_OVERFLOW_FOCUS.with(|f| f.borrow().0.as_ref().and_then(|h| h.upgrade()).is_some_and(|h| h.is_focused(window)))
+}
+
+/// The row of the "+N streams" list holding the keyboard focus (with test probes on).
+pub fn focused_hidden_stream_row(window: &Window) -> Option<Uid> {
+    STREAMS_OVERFLOW_FOCUS.with(|f| {
+        f.borrow().1.iter().find(|(_, handle)| handle.upgrade().is_some_and(|h| h.is_focused(window))).map(|(uid, _)| *uid)
+    })
 }
 
 impl StreamOverflowTile {
@@ -1003,6 +1032,10 @@ impl StreamOverflowTile {
         let mut watch = Watch::new();
         watch.people(cx, |this: &Self, uid| this.hidden.contains(&uid));
         let hidden = data.streams.iter().map(|s| s.info.owner_uid).collect();
+        let focus = cx.focus_handle().tab_index(0).tab_stop(true);
+        if decibell_shell::probes::enabled() {
+            STREAMS_OVERFLOW_FOCUS.with(|f| f.borrow_mut().0 = Some(focus.downgrade()));
+        }
         Self {
             data,
             hidden,
@@ -1011,6 +1044,8 @@ impl StreamOverflowTile {
             roster: None,
             dismissed: None,
             press_closed: false,
+            focus,
+            row_focus: HashMap::new(),
             _watch: watch,
         }
     }
@@ -1045,9 +1080,24 @@ impl StreamOverflowTile {
                 self.want_hidden(cx);
                 let community = self.data.server.and_then(|server| Model::global(cx).community(server, cx));
                 self.roster = community.map(|community| cx.observe(&community.roster, |_, _, cx| cx.notify()));
+            } else {
+                self.row_focus.clear();
             }
             cx.notify();
         }
+    }
+
+    /// A focus handle for each playable row of the open list (kept while the row is listed).
+    fn row_focus_handles(&mut self, cx: &mut Context<Self>) -> HashMap<Uid, gpui::FocusHandle> {
+        let playable: HashSet<Uid> = self.data.streams.iter().filter(|s| s.blocked.is_none()).map(|s| s.info.owner_uid).collect();
+        self.row_focus.retain(|uid, _| playable.contains(uid));
+        for uid in playable {
+            self.row_focus.entry(uid).or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true));
+        }
+        if decibell_shell::probes::enabled() {
+            STREAMS_OVERFLOW_FOCUS.with(|f| f.borrow_mut().1 = self.row_focus.iter().map(|(uid, h)| (*uid, h.downgrade())).collect());
+        }
+        self.row_focus.clone()
     }
 }
 
@@ -1063,7 +1113,8 @@ impl Render for StreamOverflowTile {
         let d = self.data.clone();
         let names: Vec<SharedString> =
             d.streams.iter().take(3).map(|s| user_name(s.info.owner_uid, &s.info.owner_name, cx)).collect();
-        let popover = self.open.then(|| {
+        let row_focus = self.open.then(|| self.row_focus_handles(cx));
+        let popover = row_focus.map(|row_focus| {
             let b = self.bounds.get();
             let anchor = point(b.right(), b.top() - px(8.));
             Popover::new("streams-overflow-list", anchor)
@@ -1072,7 +1123,7 @@ impl Render for StreamOverflowTile {
                     this.dismissed = Some((window.mouse_position(), std::time::Instant::now()));
                     this.set_open(false, cx)
                 }))
-                .child(stream_overflow_list(&d, cx))
+                .child(stream_overflow_list(&d, &row_focus, cx))
         });
         let theme = cx.theme();
         let height = crate::layout::tile_height(d.width);
@@ -1108,7 +1159,7 @@ impl Render for StreamOverflowTile {
             .border_color(theme.color_border)
             .bg(theme.color_bg_light)
             .shadow(theme.shadow_raised.clone())
-            .map(|this| tab_stop(this, &theme.shadow_raised, cx))
+            .map(|this| tab_stop(this.track_focus(&self.focus), &theme.shadow_raised, cx))
             .cursor_pointer()
             .tooltip(title_tooltip(SharedString::from(format!("{grouped} more {unit} in {}", d.channel_name))))
             .on_mouse_down(
@@ -1156,7 +1207,7 @@ fn stream_quality_text(info: &StreamInfo) -> Option<SharedString> {
         parts.push(scrim::format_resolution(info.width, info.height));
     }
     if info.fps > 0 {
-        parts.push(format!("{} fps", info.fps));
+        parts.push(format!("{} fps", decibell_model::regional::Regional::get().group(u64::from(info.fps))));
     }
     if let Some(codec) = scrim::short_codec(info.current_codec) {
         parts.push(codec.into());
@@ -1164,14 +1215,24 @@ fn stream_quality_text(info: &StreamInfo) -> Option<SharedString> {
     (!parts.is_empty()).then(|| parts.join(" · ").into())
 }
 
-/// The list of hidden streams: `w-70 p-1.5`, a section heading, one row each.
-fn stream_overflow_list(d: &StreamOverflowData, cx: &mut Context<StreamOverflowTile>) -> impl IntoElement + use<> {
+/// The list of hidden streams: `w-70 p-1.5`, a section heading, one row each. `row_focus`: each
+/// playable row's tab stop.
+fn stream_overflow_list(
+    d: &StreamOverflowData,
+    row_focus: &HashMap<Uid, gpui::FocusHandle>,
+    cx: &mut Context<StreamOverflowTile>,
+) -> impl IntoElement + use<> {
     let theme = cx.theme();
+    let probes_on = decibell_shell::probes::enabled();
     let count = d.streams.len();
     let grouped = decibell_model::regional::Regional::get().group(count as u64);
     let heading_unit = if count == 1 { "STREAM" } else { "STREAMS" };
+    let heading_text = SharedString::from(format!("{grouped} {heading_unit} IN {}", d.channel_name.to_uppercase()));
+    if probes_on {
+        decibell_shell::probes::text("streams-overflow-heading", &heading_text);
+    }
     let heading = div().px_2().pb_1p5().pt_2().child(
-        Label::new(SharedString::from(format!("{grouped} {heading_unit} IN {}", d.channel_name.to_uppercase())))
+        Label::new(heading_text)
             .font(FontRole::Section)
             .size(theme.scaled.text_section)
             .weight(500.)
@@ -1200,9 +1261,27 @@ fn stream_overflow_list(d: &StreamOverflowData, cx: &mut Context<StreamOverflowT
                 });
                 SharedString::from(format!("Can't play {}", codec.unwrap_or("this codec")))
             });
-            let watch_too = (can_watch && !watching && !own && watching_others).then(|| {
+            let offers_watch_too = can_watch && !watching && !own && watching_others;
+            if probes_on {
+                // What the row says, for the self-tests: its name, its second line, "Watch too".
+                let mut said = vec![label.to_string()];
+                said.extend(blocked_label.as_ref().map(|b| b.to_string()));
+                if blocked_label.is_none() {
+                    said.extend(quality.as_ref().map(|q| q.to_string()));
+                    if watching {
+                        said.push("Watching".into());
+                    }
+                }
+                if offers_watch_too {
+                    said.push("Watch too".into());
+                }
+                decibell_shell::probes::text(format!("hidden-stream-text:{owner}"), &SharedString::from(said.join(" · ")));
+            }
+            let watch_too = offers_watch_too.then(|| {
                 div()
                     .id(("hidden-stream-watch-too", owner as u64))
+                    .relative()
+                    .children(decibell_shell::probes::probe(format!("hidden-stream-watch-too:{owner}")))
                     .flex()
                     .flex_none()
                     .h_6()
@@ -1284,6 +1363,7 @@ fn stream_overflow_list(d: &StreamOverflowData, cx: &mut Context<StreamOverflowT
                 .rounded(theme.radius_sm)
                 .px_2()
                 .py_1p5()
+                .when_some(row_focus.get(&owner).filter(|_| can_watch), |this, focus| this.track_focus(focus))
                 .when(can_watch, |this| {
                     this.hover(move |st| st.bg(hover_bg))
                         .map(|this| tab_stop(this, &[], cx))

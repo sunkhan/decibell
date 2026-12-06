@@ -1882,8 +1882,12 @@ that changes what is heard needs its sample-exact test and his listening test be
   unit tests, `shell-toast-place`, `settings-new-sign-in-banner`, and updated `toast_coverage.rs`.
 - **a2. The voice grid reserves tiles** (C-1; 7.3): always one tile for people, carrying the "+N more" count, and
   one "+N streams" tile for the streams that don't fit, so nothing in the channel is missing from the grid.
-  **Built** (2026-12-05): people-reserve layout + `split_streams` + `StreamOverflowTile` and popover + 7 unit tests
-  + `voice-grid` "streams fill the grid" case (look stays in c1).
+  **Built** (2026-12-05, `6b5ef8f3`): people-reserve layout + `split_streams` + `StreamOverflowTile` and popover + 7
+  unit tests + `voice-grid` "streams fill the grid" case (look stays in c1). **A question for him** (the review's
+  minor 1; his words don't say): when more people are pinned (you and the streamers) than there are person tiles,
+  your tile is kept first; then do the streamers already shown keep theirs (built: the note's "Where and how" 4,
+  tiles don't reshuffle) or do the streamers take the tiles in roster order (the note's rule 7)? Unit test
+  `when_pinned_people_overflow_we_stay_and_the_others_keep_their_places` holds what is built.
 - **a3. Studio Mode's dimmed switches are inert** (C-25's second half, D-18; 7.12, 9.5): Echo Cancellation, Noise
   Suppression and Automatic Gain Control take no clicks while Studio Mode is on, like the auto-sensitivity switch.
   **Built** (2026-12-05): `processing_change` in `decibell-settings/src/tabs/audio.rs` gates all three handlers

@@ -8,7 +8,9 @@
 //!   "+N more" tile last;
 //! - every tile the same size, 16:9 (height = width × 9 / 16, whole pixels);
 //! - what is drawn is the layout's answer for the stage as drawn (tile width, how many streams and
-//!   people get a tile, "+N streams", "+N more"), each row centred in the stage and inside it.
+//!   people get a tile, "+N streams", "+N more"), each row centred in the stage and inside it;
+//! - with the streams filling the grid (the sidebar at 480 px): "+2 streams" and its list by the
+//!   keyboard and the mouse, what the list holds, Watch too from it (decision a2).
 
 use super::*;
 use crate::layout;
@@ -16,7 +18,7 @@ use crate::layout;
 pub(super) fn tests() -> Vec<SelfTest> {
     vec![SelfTest {
         name: "voice-grid",
-        about: "(PARITY 7.3) perf4 and perf5 stream in Lounge: the drawn grid (bounds read from a fresh frame) has the streams first, then \"+N streams\", then the people, \"+N more\" last, every tile the same 16:9 size and in centred rows, as the layout computes for the drawn stage; at the window's size, at 800 × 600, with the sidebar at 480 px (\"+2 streams\" opens its list and focuses perf4), and after perf5's stream ends",
+        about: "(PARITY 7.3) perf4 and perf5 stream in Lounge: the drawn grid (bounds read from a fresh frame) has the streams first, then \"+N streams\", then the people, \"+N more\" last, every tile the same 16:9 size and in centred rows, as the layout computes for the drawn stage; at the window's size, at 800 × 600, with the sidebar at 480 px (\"+2 streams\" reached by Tab and opened by Enter; its list names both streams; Tab into it and Space on perf4's row focuses perf4's stream, which stays watched back on the grid; the list then says Watching beside perf4 and offers Watch too beside perf5, which adds it; the sidebar put back as found), and after perf5's stream ends",
         run: |cx| Box::pin(parent(cx, "voice-grid")),
     }]
 }
@@ -193,50 +195,20 @@ async fn check_grid(cx: TestCx) -> Result<()> {
     cx.log(small);
 
     // Streams fill the grid: at 800 × 600 with the sidebar at 480 px the stage holds one column
-    // of two tiles ("+2 streams" then "+3 more").
-    cx.update(|_, cx| {
+    // of two tiles ("+2 streams" then "+3 more"). Whatever happens in it, nothing stays watched
+    // and the sidebar goes back to the width it had.
+    let sidebar = cx.update(|_, cx| model(cx).layout.read(cx).prefs().sidebar_width)?;
+    let case = super::stream_menu::holding_focus(&cx, async |cx| streams_fill_the_grid(cx, a, b, &streams, &people).await).await;
+    cx.update(move |_, cx| {
+        for owner in [a, b] {
+            if model(cx).live.voice.watching.read(cx).is_watching(owner) {
+                actions::voice::stop_watching_stream(owner, cx);
+            }
+        }
         let m = model(cx);
-        m.layout.update(cx, |l, cx| l.set_sidebar_width(480., cx));
+        m.layout.update(cx, |l, cx| l.set_sidebar_width(sidebar as f32, cx));
     })?;
-    cx.sleep(Duration::from_millis(500)).await;
-    let (tiles, stage) = drawn(&cx, &streams, &people).await?;
-    let tight = check("streams fill the grid", &tiles, stage, 3, 2)?;
-    let kinds: Vec<Kind> = tiles.iter().map(|t| t.kind).collect();
-    ensure!(kinds == [Kind::MoreStreams, Kind::More], "streams fill the grid: expected [MoreStreams, More], got {kinds:?}: {tight}");
-    let want = layout::stage(3, 2, f32::from(stage.size.width), f32::from(stage.size.height));
-    ensure!(want.cols == 1, "streams fill the grid: expected 1 column, got {}", want.cols);
-    cx.log(tight);
-
-    // Click "+2 streams", then click perf4's row to focus its stream.
-    let perf4_row = format!("hidden-stream-row:{a}");
-    probes::forget(&perf4_row);
-    draw_pending(&cx)?;
-    click_probe(&cx, "streams-overflow-tile").await?;
-    wait_for(&cx, Duration::from_secs(2), "the hidden streams' list", |_| probes::flag_set("streams-overflow-list")).await?;
-    draw_pending(&cx)?;
-    click_probe(&cx, &perf4_row).await?;
-    wait_for(&cx, Duration::from_secs(10), "perf4's stream focused", move |cx| {
-        model(cx).live.voice.watching.read(cx).focused == Some(a)
-    })
-    .await?;
-    cx.log("\"+2 streams\" opened its list and perf4's row focused perf4's stream");
-
-    // Escape back to the grid, then put the sidebar back to 240 px.
-    draw_pending(&cx)?;
-    cx.keystroke("escape")?;
-    wait_for(&cx, Duration::from_secs(5), "back to the grid", |cx| {
-        model(cx).live.voice.watching.read(cx).focused.is_none()
-    })
-    .await?;
-    ensure!(
-        cx.update(move |_, cx| model(cx).live.voice.watching.read(cx).is_watching(a))?,
-        "returning to the grid without a stream tile stopped watching perf4"
-    );
-    cx.update(|_, cx| {
-        actions::voice::stop_watching_stream(a, cx);
-        let m = model(cx);
-        m.layout.update(cx, |l, cx| l.set_sidebar_width(240., cx));
-    })?;
+    case?;
     cx.sleep(Duration::from_millis(500)).await;
 
     // perf5's stream ends: the grid has one stream, then the people.
@@ -254,5 +226,118 @@ async fn check_grid(cx: TestCx) -> Result<()> {
     pa.cue("quit")?;
     pb.cue("quit")?;
     leave(&cx).await?;
+    Ok(())
+}
+
+/// What a row of the "+N streams" list says (its probe: the name, its second line, "Watch too").
+fn row_says(owner: Uid) -> String {
+    probes::text_of(&format!("hidden-stream-text:{owner}")).map(|t| t.to_string()).unwrap_or_default()
+}
+
+/// Tab pressed until `reached` says the focus got there (at most 120 presses); then drawn focused,
+/// so its keyboard click is this frame's.
+async fn tab_until(cx: &TestCx, what: &str, reached: impl Fn(&gpui::Window) -> bool) -> Result<u32> {
+    for presses in 1..=120 {
+        cx.press("tab")?;
+        cx.sleep(Duration::from_millis(30)).await;
+        if cx.update(|window, _| reached(window))? {
+            cx.sleep(Duration::from_millis(150)).await;
+            draw_pending(cx)?;
+            return Ok(presses);
+        }
+    }
+    bail!("120 Tab presses never reached {what}")
+}
+
+/// Decision a2, the streams filling the grid: at 800 × 600 with the sidebar at 480 px the stage
+/// holds one column of two tiles, "+2 streams" then "+3 more". The keyboard opens the list (Tab to
+/// the tile, Enter) and plays a row (Tab into the list, Space); the list names both streams, says
+/// which one is watched and offers Watch too beside the other; Watch too adds it and the grid
+/// stays. A watched stream without a tile stays watched.
+async fn streams_fill_the_grid(cx: &TestCx, a: Uid, b: Uid, streams: &[Uid], people: &[Uid]) -> Result<()> {
+    cx.update(|_, cx| {
+        let m = model(cx);
+        m.layout.update(cx, |l, cx| l.set_sidebar_width(480., cx));
+    })?;
+    cx.sleep(Duration::from_millis(500)).await;
+    let (tiles, stage) = drawn(cx, streams, people).await?;
+    let tight = check("streams fill the grid", &tiles, stage, 3, 2)?;
+    let kinds: Vec<Kind> = tiles.iter().map(|t| t.kind).collect();
+    ensure!(kinds == [Kind::MoreStreams, Kind::More], "streams fill the grid: expected [MoreStreams, More], got {kinds:?}: {tight}");
+    let want = layout::stage(3, 2, f32::from(stage.size.width), f32::from(stage.size.height));
+    ensure!(want.cols == 1, "streams fill the grid: expected 1 column, got {}", want.cols);
+    cx.log(tight);
+
+    let watching = move |cx: &mut App| {
+        let w = model(cx).live.voice.watching.read(cx);
+        (w.list().to_vec(), w.focused)
+    };
+    let forget_list = move || {
+        for owner in [a, b] {
+            probes::forget_text(&format!("hidden-stream-text:{owner}"));
+            probes::forget(&format!("hidden-stream-watch-too:{owner}"));
+        }
+        probes::forget_text("streams-overflow-heading");
+    };
+
+    // The keyboard: Tab reaches the tile, Enter opens its list.
+    forget_list();
+    park_pointer(cx)?;
+    let presses = tab_until(cx, "the \"+2 streams\" tile", crate::tiles::streams_overflow_focused).await?;
+    cx.press("enter")?;
+    wait_for(cx, Duration::from_secs(2), "Enter on the tile to open the hidden streams' list", |_| probes::flag_set("streams-overflow-list")).await?;
+    // What it holds: both streams by name, neither watched, no Watch too (nothing is watched).
+    let heading = format!("{} STREAMS IN LOUNGE", decibell_model::regional::Regional::get().group(2));
+    wait_for(cx, Duration::from_secs(2), "the list's heading and rows", move |_| {
+        probes::text_of("streams-overflow-heading").as_deref() == Some(heading.as_str()) && !row_says(a).is_empty() && !row_says(b).is_empty()
+    })
+    .await?;
+    for owner in [a, b] {
+        let says = row_says(owner);
+        ensure!(
+            says.contains("'s screen") && !says.contains("Watching") && !says.contains("Watch too"),
+            "with nothing watched, {owner}'s row says {says:?}"
+        );
+    }
+    cx.log(format_args!(
+        "Tab reached \"+2 streams\" after {presses} presses and Enter opened its list: {:?}, {:?}",
+        row_says(a),
+        row_says(b)
+    ));
+
+    // Tab into the list; Space on perf4's row watches its stream and focuses it.
+    let presses = tab_until(cx, "perf4's row in the list", move |window| crate::tiles::focused_hidden_stream_row(window) == Some(a)).await?;
+    cx.press("space")?;
+    wait_for(cx, Duration::from_secs(10), "Space on perf4's row to focus its stream", move |cx| watching(cx).1 == Some(a)).await?;
+    cx.log(format_args!("{presses} Tab presses into the list reached perf4's row; Space focused perf4's stream"));
+
+    // Back to the grid: perf4 stays watched without a tile.
+    draw_pending(cx)?;
+    cx.keystroke("escape")?;
+    wait_for(cx, Duration::from_secs(5), "back to the grid", move |cx| watching(cx).1.is_none()).await?;
+    ensure!(cx.update(move |_, cx| watching(cx).0)? == vec![a], "returning to the grid without a stream tile changed what is watched");
+
+    // The mouse: the list says perf4 is watched and offers Watch too beside perf5 only; Watch too
+    // adds perf5, stays on the grid and closes the list.
+    forget_list();
+    draw_pending(cx)?;
+    click_probe(cx, "streams-overflow-tile").await?;
+    wait_for(cx, Duration::from_secs(2), "the hidden streams' list", |_| probes::flag_set("streams-overflow-list")).await?;
+    wait_for(cx, Duration::from_secs(2), "the rows with perf4 watched", move |_| {
+        row_says(a).contains("Watching") && row_says(b).contains("Watch too")
+    })
+    .await?;
+    let (says_a, says_b) = (row_says(a), row_says(b));
+    ensure!(!says_a.contains("Watch too") && !says_b.contains("Watching"), "with perf4 watched the rows say {says_a:?}, {says_b:?}");
+    ensure!(probes::bounds(&format!("hidden-stream-watch-too:{a}")).is_none(), "perf4's row (watched) offers Watch too");
+    draw_pending(cx)?;
+    click_probe(cx, &format!("hidden-stream-watch-too:{b}")).await?;
+    wait_for(cx, Duration::from_secs(5), "Watch too from the list", move |cx| {
+        let (list, focused) = watching(cx);
+        list.contains(&a) && list.contains(&b) && focused.is_none()
+    })
+    .await?;
+    wait_for(cx, Duration::from_secs(2), "the list to close", |_| !probes::flag_set("streams-overflow-list")).await?;
+    cx.log(format_args!("the list read {says_a:?} and {says_b:?}; Watch too beside perf5 watched it too and kept the grid"));
     Ok(())
 }

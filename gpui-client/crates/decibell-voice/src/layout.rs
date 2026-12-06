@@ -518,6 +518,31 @@ mod tests {
         assert_eq!(v.reconcile(&all, 1, &pins(&[2, 3, 4]), Some(3)), &[3]);
     }
 
+    /// When the pinned people outnumber the person tiles, ours is kept; the other pinned people
+    /// keep the places they had (the note's "Where and how" 4), they are not re-sorted into roster
+    /// order (its rule 7 reads that way: a question for the owner, review minor 1).
+    #[test]
+    fn when_pinned_people_overflow_we_stay_and_the_others_keep_their_places() {
+        let all: Vec<Uid> = vec![1, 2, 3, 4];
+        // Fresh, two tiles, us (3) and streamers 2 and 4: us, then 2 (roster order, both readings).
+        let mut v = Visible::default();
+        assert_eq!(v.reconcile(&all, 2, &pins(&[2, 3, 4]), Some(3)), &[2, 3]);
+        // One tile: ours.
+        assert_eq!(v.reconcile(&all, 1, &pins(&[2, 3, 4]), Some(3)), &[3]);
+        // Back to two: us, then the first pinned in roster order (nobody else was shown).
+        assert_eq!(v.reconcile(&all, 2, &pins(&[2, 3, 4]), Some(3)), &[3, 2]);
+        // 4 was shown before 2 started streaming: 4 keeps its tile, 2 waits in "+N more".
+        let mut v = Visible::default();
+        assert_eq!(v.reconcile(&all, 2, &pins(&[3, 4]), Some(3)), &[3, 4]);
+        assert_eq!(v.reconcile(&all, 2, &pins(&[2, 3, 4]), Some(3)), &[3, 4]);
+        // We had no tile (three others had): pinned now with them, we take the last kept place.
+        let mut v = Visible::default();
+        assert_eq!(v.reconcile(&all, 3, &pins(&[1, 2, 4]), Some(3)), &[1, 2, 4]);
+        assert_eq!(v.reconcile(&all, 2, &pins(&[1, 2, 3, 4]), Some(3)), &[1, 3]);
+        // No person tile: nobody, us included ("+P more" lists everyone).
+        assert!(v.reconcile(&all, 0, &pins(&[1, 2, 3, 4]), Some(3)).is_empty());
+    }
+
     #[test]
     fn no_swap_without_a_person_tile() {
         let t0 = Instant::now();
