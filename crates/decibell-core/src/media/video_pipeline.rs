@@ -541,7 +541,7 @@ impl VideoSender {
 
     /// Resend the requested video packet indices of `frame_id` from the send
     /// history, obeying age (500 ms), per-datagram resend cap (2), dedupe
-    /// spacing (20 ms), per-NACK burst cap (24), and the 10 % resend token
+    /// spacing (`RESEND_DEDUPE`, 40 ms), per-NACK burst cap (24), and the 10 % resend token
     /// bucket. Returns `(resent, refused)`.
     pub(crate) fn resend(
         &self,
