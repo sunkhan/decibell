@@ -277,48 +277,54 @@ async fn check(cx: TestCx) -> Result<()> {
     ensure!(!clipped, "a tone at half scale counts as clipping");
     cx.log("a tone at half scale: no clipping, no badge");
 
-    // Input Volume 50 %: a raw full-scale tone still counts, with the raw-clipping tooltip (C-37, a5).
-    cx.update(|_, cx| actions::voice::set_input_volume(0.5, cx))?;
-    wait_for(&cx, Duration::from_secs(3), "the mic test's capture stream after setting Input Volume to 50%", |_| {
-        test_audio::streams_of(std::process::id()).is_ok_and(|s| !s.sources.is_empty())
-    })
-    .await?;
-    on_mic("the mic test at 50% Input Volume")?;
-    cx.sleep(Duration::from_millis(600)).await;
-    draw_pending(&cx)?;
-    ensure!(!audio::mic_test_clipping(), "at 50% Input Volume the mic test reports clipping on a silent microphone");
-    let tone = Tone::play(&mic, 1.6, 6.)?;
-    let t = wait_for(&cx, Duration::from_secs(3), "the mic test at 50% Input Volume to report clipping", |_| audio::mic_test_clipping()).await?;
-    fill_turns_red(&cx, "the mic test at 50% Input Volume").await?;
-    let found = clipping_badge(&cx, CLIPPING_TIP_RAW, Some(found))
-        .await?
-        .map_err(|why| anyhow::anyhow!("a full-scale tone at 50% Input Volume: no Clipping badge with raw-clipping tooltip ({why})"))?;
-    drop(tone);
-    wait_for(&cx, Duration::from_secs(4), "clipping at 50% Input Volume to clear", |_| !audio::mic_test_clipping()).await?;
-    cx.log(format_args!("at 50% Input Volume: a full-scale tone still reports clipping after {} ms, with the raw-clipping tooltip", t.as_millis()));
+    // Input Volume 50 % and 150 % (C-37, a5). Whatever happens in these steps, Input Volume goes
+    // back to 100 % (a saved setting: a test that failed here must not leave it to the next one).
+    let volumes = async {
+        // Input Volume 50 %: a raw full-scale tone still counts, with the raw-clipping tooltip (C-37, a5).
+        cx.update(|_, cx| actions::voice::set_input_volume(0.5, cx))?;
+        wait_for(&cx, Duration::from_secs(3), "the mic test's capture stream after setting Input Volume to 50%", |_| {
+            test_audio::streams_of(std::process::id()).is_ok_and(|s| !s.sources.is_empty())
+        })
+        .await?;
+        on_mic("the mic test at 50% Input Volume")?;
+        cx.sleep(Duration::from_millis(600)).await;
+        draw_pending(&cx)?;
+        ensure!(!audio::mic_test_clipping(), "at 50% Input Volume the mic test reports clipping on a silent microphone");
+        let tone = Tone::play(&mic, 1.6, 6.)?;
+        let t = wait_for(&cx, Duration::from_secs(3), "the mic test at 50% Input Volume to report clipping", |_| audio::mic_test_clipping()).await?;
+        fill_turns_red(&cx, "the mic test at 50% Input Volume").await?;
+        let found = clipping_badge(&cx, CLIPPING_TIP_RAW, Some(found))
+            .await?
+            .map_err(|why| anyhow::anyhow!("a full-scale tone at 50% Input Volume: no Clipping badge with raw-clipping tooltip ({why})"))?;
+        drop(tone);
+        wait_for(&cx, Duration::from_secs(4), "clipping at 50% Input Volume to clear", |_| !audio::mic_test_clipping()).await?;
+        cx.log(format_args!("at 50% Input Volume: a full-scale tone still reports clipping after {} ms, with the raw-clipping tooltip", t.as_millis()));
 
-    // Input Volume 150 %: a 0.75-amplitude tone clips only from Input Volume (0.75 × 1.5 = 1.125),
-    // showing the Input Volume tooltip; back at 100 %, the same tone shows none (a5).
-    cx.update(|_, cx| actions::voice::set_input_volume(1.5, cx))?;
-    wait_for(&cx, Duration::from_secs(3), "the mic test's capture stream after setting Input Volume to 150%", |_| {
-        test_audio::streams_of(std::process::id()).is_ok_and(|s| !s.sources.is_empty())
-    })
-    .await?;
-    on_mic("the mic test at 150% Input Volume")?;
-    cx.sleep(Duration::from_millis(600)).await;
-    draw_pending(&cx)?;
-    ensure!(!audio::mic_test_clipping(), "at 150% Input Volume the mic test reports clipping on a silent microphone");
-    let tone = Tone::play(&mic, 0.75, 6.)?;
-    let t = wait_for(&cx, Duration::from_secs(3), "the mic test at 150% Input Volume to report clipping", |_| audio::mic_test_clipping()).await?;
-    fill_turns_red(&cx, "the mic test at 150% Input Volume").await?;
-    let found = clipping_badge(&cx, CLIPPING_TIP_GAIN, Some(found))
-        .await?
-        .map_err(|why| anyhow::anyhow!("a 0.75-amplitude tone at 150% Input Volume: no Clipping badge with Input Volume tooltip ({why})"))?;
-    drop(tone);
-    wait_for(&cx, Duration::from_secs(4), "clipping at 150% Input Volume to clear", |_| !audio::mic_test_clipping()).await?;
-    cx.log(format_args!("at 150% Input Volume: a 0.75-amplitude tone reports clipping after {} ms, with the Input Volume tooltip", t.as_millis()));
-
+        // Input Volume 150 %: a 0.75-amplitude tone clips only from Input Volume (0.75 × 1.5 = 1.125),
+        // showing the Input Volume tooltip; back at 100 %, the same tone shows none (a5).
+        cx.update(|_, cx| actions::voice::set_input_volume(1.5, cx))?;
+        wait_for(&cx, Duration::from_secs(3), "the mic test's capture stream after setting Input Volume to 150%", |_| {
+            test_audio::streams_of(std::process::id()).is_ok_and(|s| !s.sources.is_empty())
+        })
+        .await?;
+        on_mic("the mic test at 150% Input Volume")?;
+        cx.sleep(Duration::from_millis(600)).await;
+        draw_pending(&cx)?;
+        ensure!(!audio::mic_test_clipping(), "at 150% Input Volume the mic test reports clipping on a silent microphone");
+        let tone = Tone::play(&mic, 0.75, 6.)?;
+        let t = wait_for(&cx, Duration::from_secs(3), "the mic test at 150% Input Volume to report clipping", |_| audio::mic_test_clipping()).await?;
+        fill_turns_red(&cx, "the mic test at 150% Input Volume").await?;
+        let found = clipping_badge(&cx, CLIPPING_TIP_GAIN, Some(found))
+            .await?
+            .map_err(|why| anyhow::anyhow!("a 0.75-amplitude tone at 150% Input Volume: no Clipping badge with Input Volume tooltip ({why})"))?;
+        drop(tone);
+        wait_for(&cx, Duration::from_secs(4), "clipping at 150% Input Volume to clear", |_| !audio::mic_test_clipping()).await?;
+        cx.log(format_args!("at 150% Input Volume: a 0.75-amplitude tone reports clipping after {} ms, with the Input Volume tooltip", t.as_millis()));
+        anyhow::Ok(found)
+    }
+    .await;
     cx.update(|_, cx| actions::voice::set_input_volume(1.0, cx))?;
+    let found = volumes?;
     wait_for(&cx, Duration::from_secs(3), "the mic test's capture stream after restoring Input Volume to 100%", |_| {
         test_audio::streams_of(std::process::id()).is_ok_and(|s| !s.sources.is_empty())
     })
