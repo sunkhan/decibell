@@ -101,6 +101,11 @@ pub fn screens() -> Vec<Screen> {
         screen!("voice-stage-live", "Voice: two live streams nobody watches (posters) in the unified grid with four people", Scene::Stage { people: 4, streams: 2, watched: 0 }),
         screen!("voice-stage-stream", "Voice: one stream watched in its tile, four people", Scene::Stage { people: 4, streams: 1, watched: 1 }),
         screen!("voice-stage-streams", "Voice: two streams watched (Watch too), nine people", Scene::Stage { people: 9, streams: 2, watched: 2 }),
+        screen!(
+            "voice-stage-more-streams",
+            "Voice: 25 people, 17 streaming: at 1280 × 800, 14 stream tiles, \"+3 streams\" and the tile kept for people (\"+25 more\"; a2)",
+            Scene::Stage { people: 25, streams: 17, watched: 0 }
+        ),
         screen!("voice-focus", "Voice: carol's stream focused over the voice view with bottom dock", Scene::Focus),
         screen!("voice-mini", "The mini-player over #general (carol's stream loaded)", Scene::Mini),
         screen!("go-live", "Go Live: Smooth, hardware encoders (NVENC)", Scene::GoLive { preset: "smooth", advanced: false, software: false }),

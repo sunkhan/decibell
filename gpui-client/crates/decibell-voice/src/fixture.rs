@@ -60,8 +60,8 @@ const PEOPLE: [(&str, i64, bool, bool, bool); 24] = [
 /// What a voice screen shows.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Scene {
-    /// `people` in the channel (us included), `streams` live (carol's, then bob's), the first
-    /// `watched` of them watched.
+    /// `people` in the channel (us included), `streams` live (carol's, then bob's, then the
+    /// others' in roster order), the first `watched` of them watched (two at most).
     Stage { people: usize, streams: usize, watched: usize },
     /// Carol's stream focused, bob's live in the filmstrip, four people.
     Focus,
@@ -115,9 +115,18 @@ fn stream(owner: (&str, i64), w: u32, h: u32, fps: u32, codec: u8, audio: bool, 
     }
 }
 
-/// The live streams: carol's 1080p60 H.264 with sound, bob's 1440p120 AV1.
+/// The live streams: carol's 1080p60 H.264 with sound, bob's 1440p120 AV1; past those two (a crowd,
+/// for "+N streams"), everyone else in the roster's order streams 1080p60 H.264 without sound, no
+/// poster.
 fn streams(count: usize) -> CoreEvent {
-    let all = [stream(("carol", 3), 1920, 1080, 60, 1, true, 2), stream(("bob", 2), 2560, 1440, 120, 4, false, 1)];
+    let mut all = vec![stream(("carol", 3), 1920, 1080, 60, 1, true, 2), stream(("bob", 2), 2560, 1440, 120, 4, false, 1)];
+    all.extend(
+        PEOPLE
+            .iter()
+            .filter(|p| p.1 != 3 && p.1 != 2)
+            .take(count.saturating_sub(2))
+            .map(|p| stream((p.0, p.1), 1920, 1080, 60, 1, false, 0)),
+    );
     CoreEvent::StreamPresenceUpdated(StreamPresenceUpdatedPayload {
         server_id: DAILY_GAMING.to_string(),
         channel_id: CHANNEL.into(),

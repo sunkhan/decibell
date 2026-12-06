@@ -17,6 +17,9 @@
 //!   nickname, the DM header's encryption chip, Matinee's slider, threshold and audio-player tracks
 //!   in its own track colour, and the user panel's two-row voice layout (name/status above the four
 //!   buttons in a session, one row outside).
+//! - What the owner's decisions of 2026-12-05 put on screen: the new sign-in banner in the model's
+//!   words (a1), toasts that are the client's own (four, no action: "New sign-in" is no longer
+//!   one), "+N streams" beside the people's tile (a2), and Go Live's 120 fps note (a12).
 //!
 //! Built with `--features capture` (GPUI's `test-support`); needs a GPU or a software Vulkan / GL
 //! driver: without one the test says so and passes. `DECIBELL_THEME_SCREENS_PNG_DIR` keeps the
@@ -58,6 +61,10 @@ const SCREENS: &[(&str, bool)] = &[
     ("voice-spatial", false),
     ("toasts-main", false),
     ("toasts-dialog", true),
+    // Added 2026-12-06 for the owner's decisions of 2026-12-05: a1's banner, a2's "+N streams", a12's note.
+    ("main-sign-in-banner", false),
+    ("voice-stage-more-streams", false),
+    ("go-live-4k120", true),
     // The chat pane alone (no shell, so no title bar to read): for its voice note's player (T-6).
     ("content-attachments", true),
 ];
@@ -214,16 +221,50 @@ fn check_fixes(name: &str, theme: ThemeId) {
         _ => {}
     }
     match name {
+        // a1: a new sign-in is the banner across the top, in the model's own words, never a toast.
+        "main-sign-in-banner" => {
+            assert_eq!(
+                probes::text_of("sign-in-banner").as_deref(),
+                Some("New sign-in to your account: Windows 11 Pro · 203.0.113.4. If this wasn't you, sign that device out and change your password."),
+                "{name} {theme}: the sign-in banner"
+            );
+        }
+        // The toast samples are the client's own toasts: four cards, none with an action (no toast
+        // of the client has one; "New sign-in" with its "Review devices" is a banner since a1).
+        "toasts-main" | "toasts-dialog" => {
+            let all = probes::all_bounds();
+            let cards = all.iter().filter(|(key, _)| key.starts_with("toast:")).count();
+            assert_eq!(cards, 4, "{name} {theme}: {cards} toast cards drawn");
+            let actions: Vec<_> = all.iter().filter(|(key, _)| key.starts_with("toast-action:")).map(|(key, _)| key.clone()).collect();
+            assert!(actions.is_empty(), "{name} {theme}: a toast with an action: {actions:?}");
+        }
+        // a2: the streams that don't fit go into "+N streams", and one tile stays for people.
+        "voice-stage-more-streams" => {
+            let tiles = probes::all_bounds().iter().filter(|(key, _)| key.starts_with("stream-tile:")).count();
+            assert_eq!(tiles, 14, "{name} {theme}: {tiles} stream tiles (17 streams, 16 tiles at 1280 × 800)");
+            probe("streams-overflow-tile");
+            probe("overflow-tile");
+        }
+        // a12: Source at 120 fps has its note under the frame rate.
+        "go-live-4k120" => {
+            let note = probes::text_of("go-live-fps-note");
+            assert!(note.as_deref().is_some_and(|t| t.starts_with("On a 4K screen")), "{name} {theme}: the 120 fps note is {note:?}");
+        }
+        _ => {}
+    }
+    match name {
         // T-9 (a22): in a voice channel or DM call the name and status take their own line above
         // the four buttons (leaving the name >= 120 px wide); outside a session (`main-home`,
         // `dm-plain`, and `profile-popup`, which uses `shell::Scene::Home`), everything stays on
         // one row. (`image-viewer` renders `ContentPane` without the shell's user panel.)
         "main-server"
+        | "main-sign-in-banner"
         | "toasts-main"
         | "search-results"
         | "voice-stage-4"
         | "voice-stage-live"
         | "voice-stage-streams"
+        | "voice-stage-more-streams"
         | "voice-focus"
         | "voice-spatial"
         | "call-stage" => {
