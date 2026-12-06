@@ -331,11 +331,14 @@ result whatever it is, the next is 6 hours later. One GPUI `Task` timer is store
 pending one). On system wake (`App::on_system_wake`: logind's `PrepareForSleep` on Linux, `PBT_APMRESUMEAUTOMATIC`
 on Windows, both registered by GPUI for every app) the timer is armed from the wall clock against the last check's
 end: `WAKE_CHECK_DELAY` (30 s) when 6 hours have passed or no check has run yet, else what is left of the 6 hours,
-but never less than 30 s; a clock that went back counts as "just checked". A wake during a check is remembered: if
-that check fails (it may have started before the network was back), the next one comes 30 s later instead of 6
-hours. A timer that fires more than `LATE_TIMER` (10 s) past its deadline by the wall clock (the machine slept
-through it: Linux's timer doesn't count the time asleep, Windows' thread-pool timer may fire at the resume, before
-the wake notice) waits 30 s instead of checking at once. While a downloaded update waits for Restart the timer
+but never less than 30 s, and never later than a retry already armed; a clock that went back counts as "just
+checked". After a wake the network may not be back: a check that fails and that the wake interrupted, or that began
+within `WAKE_RETRY_WINDOW` (2 minutes) after it, is tried once more 30 s later; if that fails too, the next check is
+6 hours away (one retry per wake: the first check the wake concerns spends it, failed or not; a clock set back or
+forward between the wake and the check puts the check outside the window). A timer that fires more than
+`LATE_TIMER` (10 s) past its deadline by the wall clock (the machine slept through it: Linux's timer doesn't count
+the time asleep, Windows' thread-pool timer may fire at the resume, before the wake notice) counts as a wake and
+waits 30 s instead of checking at once. While a downloaded update waits for Restart the timer
 fetches nothing and goes again in 6 hours. An automatic check doesn't put "Checking…" over a result About shows, and
 its error doesn't hide an update already found (it is logged). The rules are `decibell_release::update::Schedule`'s.
 A check while one runs is ignored; a disabled build never checks. The check runs on a thread (`decibell-update`)

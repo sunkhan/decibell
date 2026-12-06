@@ -7,9 +7,10 @@
 //!   (6 hours) after each check ends, and on "Check now" / "Try again"; a single GPUI one-shot
 //!   timer (re-arming cancels the previous one); on system wake (`App::on_system_wake`), re-armed
 //!   from the wall-clock time the last check ended (after [`decibell_release::update::WAKE_CHECK_DELAY`]
-//!   if the interval has passed); never while a check runs (a wake during a check that then fails
-//!   brings the next one to the wake delay; a timer that fires long past its deadline, the machine
-//!   having slept through it, waits the wake delay too); never in a disabled (development) build.
+//!   if the interval has passed); never while a check runs; a check that fails and that a wake
+//!   interrupted or that began within 2 minutes after one is tried once more after the wake delay
+//!   (one retry per wake); a timer that fires long past its deadline, the machine having slept
+//!   through it, counts as a wake; never in a disabled (development) build.
 //!   The rules are [`decibell_release::update::Schedule`]'s, unit-tested there.
 //! - **What About shows**: an automatic check doesn't replace a result already shown with
 //!   "Checking…", and its error doesn't hide an update already found (logged instead).
@@ -245,8 +246,8 @@ fn timed_check(cx: &mut App) {
 }
 
 /// System wake (and `dev.rs`'s `update-wake`): re-arm the single timer from the wall-clock time
-/// the last check ended, since Linux's monotonic timer doesn't advance while suspended. During a
-/// check, remembered: if that check fails, the next one is a wake delay away ([`Schedule::woke`]).
+/// the last check ended, since Linux's monotonic timer doesn't advance while suspended; the check
+/// that wake concerns gets one retry if it fails ([`Schedule::woke`], [`Schedule::check_ended`]).
 pub(crate) fn on_wake(cx: &mut App) {
     let Some(installed) = cx.try_global::<Installed>() else { return };
     if installed.updater.mode() == Mode::Disabled {
@@ -257,7 +258,7 @@ pub(crate) fn on_wake(cx: &mut App) {
             log::info!("[update] woke: the next automatic check in {} s", after.as_secs());
             arm(after, cx);
         }
-        None => log::info!("[update] woke during a check: if it fails, the next one comes after the wake delay"),
+        None => log::info!("[update] woke during a check: if it fails, it is tried once more after the wake delay"),
     }
 }
 
@@ -309,7 +310,7 @@ fn check_from(origin: Origin, cx: &mut App) {
     let store = installed.store.clone();
     let installed = cx.global_mut::<Installed>();
     installed.timer = None;
-    installed.schedule.check_started();
+    installed.schedule.check_started(SystemTime::now());
     cx.spawn(async move |cx| {
         let mut failed = false;
         while let Some(status) = rx.next().await {

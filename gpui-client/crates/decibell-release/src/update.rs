@@ -50,6 +50,13 @@ const DOWNLOAD_ATTEMPTS: usize = 3;
 /// thread-pool timer, if it does), before the network is back.
 pub const LATE_TIMER: Duration = Duration::from_secs(10);
 
+/// A check that begins this long after a wake or sooner may have run before the network was back
+/// (Wi-Fi often takes tens of seconds to return after a resume): if it fails, it gets one retry
+/// after the wake delay. It covers the check the wake itself arms (30 s after it) and one whose
+/// time fell due in the first minutes, with room for a busy UI thread; a failure later than this
+/// is an ordinary one and waits the interval.
+pub const WAKE_RETRY_WINDOW: Duration = Duration::from_secs(2 * 60);
+
 /// How long until the next automatic check: `since` the last check ended by the wall clock
 /// (`None`: none has ended; `Err` from `SystemTime`: the clock went back, treated as zero).
 pub fn next_check_in(since: Option<Duration>, every: Duration, at_least: Duration) -> Duration {
@@ -74,22 +81,43 @@ pub enum TimerFired {
 /// started, ended or could not start, the machine woke) and arms the timer for what it answers.
 /// Times are the wall clock's: the timer itself runs on a clock that may stop while the machine
 /// sleeps.
+///
+/// After a wake the network may not be back yet. So a check that fails and that the wake
+/// concerns (one it interrupted, or one that began within [`WAKE_RETRY_WINDOW`] after it) is tried
+/// once more after the wake delay; the retry, or any later failure, waits the interval. Once per
+/// wake: the first such check to end uses it, whether it failed or not.
 #[derive(Debug)]
 pub struct Schedule {
     every: Duration,
     wake_delay: Duration,
     /// A check is under way: from its start until its last state was handled.
     checking: bool,
+    /// When the check under way began.
+    check_start: Option<SystemTime>,
     /// The machine woke while that check was under way.
     woke_during_check: bool,
     last_check_end: Option<SystemTime>,
     /// When the armed timer is due.
     due: Option<SystemTime>,
+    /// The latest wake (a wake notice, or a timer that fired long past its deadline).
+    last_wake: Option<SystemTime>,
+    /// That wake's one retry is spent (or a check it concerns has ended).
+    wake_used: bool,
 }
 
 impl Schedule {
     pub fn new(every: Duration, wake_delay: Duration) -> Self {
-        Self { every, wake_delay, checking: false, woke_during_check: false, last_check_end: None, due: None }
+        Self {
+            every,
+            wake_delay,
+            checking: false,
+            check_start: None,
+            woke_during_check: false,
+            last_check_end: None,
+            due: None,
+            last_wake: None,
+            wake_used: false,
+        }
     }
 
     /// Whether a check is under way, or one has ended since the start.
@@ -102,23 +130,31 @@ impl Schedule {
         self.due = now.checked_add(after);
     }
 
+    fn wake_at(&mut self, now: SystemTime) {
+        self.last_wake = Some(now);
+        self.wake_used = false;
+    }
+
     /// The timer fired at `now`. Rule 5: while a downloaded update waits for Restart, nothing is
     /// fetched and the timer goes again in an interval. A timer far past its deadline means the
-    /// machine slept through it: the check waits the wake delay, for the network to come back.
+    /// machine slept through it (a wake, whether or not its notice has come): the check waits the
+    /// wake delay, for the network to come back.
     pub fn timer_fired(&mut self, now: SystemTime, downloaded: bool) -> TimerFired {
         let due = self.due.take();
         if downloaded {
             return TimerFired::Rearm(self.every);
         }
         if due.and_then(|due| now.duration_since(due).ok()).is_some_and(|late| late > LATE_TIMER) {
+            self.wake_at(now);
             return TimerFired::Rearm(self.wake_delay);
         }
         TimerFired::Check
     }
 
-    /// A check started (an automatic one or the person's): the pending timer is dropped.
-    pub fn check_started(&mut self) {
+    /// A check started at `now` (an automatic one or the person's): the pending timer is dropped.
+    pub fn check_started(&mut self, now: SystemTime) {
         self.checking = true;
+        self.check_start = Some(now);
         self.woke_during_check = false;
         self.due = None;
     }
@@ -130,26 +166,41 @@ impl Schedule {
         (!busy).then_some(self.every)
     }
 
-    /// The check ended at `now`, `failed` or not: when the next automatic one is due. A check the
-    /// machine woke during may have started before the network was back: if it failed, the next
-    /// one comes after the wake delay, not an interval later.
+    /// The check ended at `now`, `failed` or not: when the next automatic one is due. The interval,
+    /// unless it failed and the latest wake concerns it (it woke during the check, or the check began
+    /// at most [`WAKE_RETRY_WINDOW`] after it) and that wake's retry isn't spent: then the wake
+    /// delay. A clock set back or forward between the wake and the check puts the check outside the
+    /// window (no retry); nothing repeats without a new wake.
     pub fn check_ended(&mut self, now: SystemTime, failed: bool) -> Duration {
         self.checking = false;
         self.last_check_end = Some(now);
-        let woke = std::mem::take(&mut self.woke_during_check);
-        if failed && woke { self.wake_delay } else { self.every }
+        let interrupted = std::mem::take(&mut self.woke_during_check);
+        let start = self.check_start.take();
+        let soon_after = match (self.last_wake, start) {
+            (Some(wake), Some(start)) => start.duration_since(wake).is_ok_and(|after| after <= WAKE_RETRY_WINDOW),
+            _ => false,
+        };
+        let concerned = self.last_wake.is_some() && !self.wake_used && (interrupted || soon_after);
+        if concerned {
+            self.wake_used = true;
+        }
+        if failed && concerned { self.wake_delay } else { self.every }
     }
 
     /// The machine woke at `now`: when the next automatic check is due by the wall clock (the
     /// wake delay once an interval has passed, or none has run; else what is left of the
-    /// interval), or `None` while a check is under way (remembered for its end).
+    /// interval; sooner if the armed timer, a retry say, is due sooner, but never sooner than the
+    /// wake delay), or `None` while a check is under way (remembered for its end).
     pub fn woke(&mut self, now: SystemTime) -> Option<Duration> {
+        self.wake_at(now);
         if self.checking {
             self.woke_during_check = true;
             return None;
         }
         let since = self.last_check_end.map(|end| now.duration_since(end).unwrap_or_default());
-        Some(next_check_in(since, self.every, self.wake_delay))
+        let by_interval = next_check_in(since, self.every, self.wake_delay);
+        let armed = self.due.map(|due| due.duration_since(now).unwrap_or_default().max(self.wake_delay));
+        Some(armed.map_or(by_interval, |armed| armed.min(by_interval)))
     }
 }
 
@@ -877,24 +928,133 @@ mod tests {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000 + hours * 3600 + seconds)
     }
 
+    /// As the app does: a check from `start` to `end`, then the timer armed for what it answers.
+    fn check(s: &mut Schedule, start: SystemTime, end: SystemTime, failed: bool) -> Duration {
+        s.check_started(start);
+        let next = s.check_ended(end, failed);
+        s.armed(end, next);
+        next
+    }
+
+    /// As the app does: a wake, then the timer armed for what it answers.
+    fn wake(s: &mut Schedule, now: SystemTime) -> Option<Duration> {
+        let next = s.woke(now);
+        if let Some(next) = next {
+            s.armed(now, next);
+        }
+        next
+    }
+
     /// F5: a wake that finds a check under way is remembered; if that check fails (it may have
     /// started before the network was back) the next one comes after the wake delay, not 6 h later.
     #[test]
     fn a_failed_check_the_machine_woke_during_is_tried_again_after_the_wake_delay() {
         let mut s = schedule();
-        s.check_started();
+        s.check_started(at(0, 0));
         assert_eq!(s.woke(at(0, 1)), None, "no timer while a check is under way");
         assert_eq!(s.check_ended(at(0, 5), true), WAKE_CHECK_DELAY);
-        // Remembered for that check only: the retry that fails again waits the interval.
-        s.check_started();
+        // Once: the retry that fails again waits the interval.
+        s.check_started(at(0, 35));
         assert_eq!(s.check_ended(at(0, 40), true), 6 * HOUR);
         // A check the machine woke during that succeeds: the interval.
-        s.check_started();
+        s.check_started(at(0, 3590));
         assert_eq!(s.woke(at(1, 0)), None);
         assert_eq!(s.check_ended(at(1, 3), false), 6 * HOUR);
-        // A failed check without a wake: the interval (no retry, no backoff).
-        s.check_started();
+        // A failed check without a wake near it: the interval (no retry, no backoff).
+        s.check_started(at(7, 0));
         assert_eq!(s.check_ended(at(7, 3), true), 6 * HOUR);
+    }
+
+    /// The owner's case (fixes review, B2): the wake comes while nothing runs and arms a check 30 s
+    /// later; the network isn't back, the check fails: one retry after the wake delay; that fails
+    /// too: the interval, and nothing more until the next wake.
+    #[test]
+    fn a_check_a_wake_armed_that_fails_is_retried_once_then_waits_the_interval() {
+        let mut s = schedule();
+        s.check_started(at(0, 0));
+        s.check_ended(at(0, 1), false);
+        assert_eq!(s.woke(at(9, 0)), Some(WAKE_CHECK_DELAY));
+        s.check_started(at(9, 30));
+        assert_eq!(s.check_ended(at(9, 31), true), WAKE_CHECK_DELAY, "the check the wake armed failed");
+        s.check_started(at(9, 61));
+        assert_eq!(s.check_ended(at(9, 62), true), 6 * HOUR, "the retry failed too");
+        s.check_started(at(15, 62));
+        assert_eq!(s.check_ended(at(15, 63), true), 6 * HOUR);
+        // The retry that succeeds: the interval.
+        assert_eq!(s.woke(at(30, 0)), Some(WAKE_CHECK_DELAY));
+        s.check_started(at(30, 30));
+        assert_eq!(s.check_ended(at(30, 31), true), WAKE_CHECK_DELAY);
+        s.check_started(at(30, 61));
+        assert_eq!(s.check_ended(at(30, 62), false), 6 * HOUR);
+        // A timer that fired long past its deadline is a wake too (its notice may not come first).
+        s.armed(at(30, 62), 6 * HOUR);
+        assert_eq!(s.timer_fired(at(50, 0), false), TimerFired::Rearm(WAKE_CHECK_DELAY));
+        s.check_started(at(50, 30));
+        assert_eq!(s.check_ended(at(50, 31), true), WAKE_CHECK_DELAY);
+        s.check_started(at(50, 61));
+        assert_eq!(s.check_ended(at(50, 62), true), 6 * HOUR);
+    }
+
+    /// Only a check near a wake gets the retry: one beginning later than the window after it, or
+    /// with no wake at all, waits the interval; and the first check the wake concerns spends it,
+    /// even when it succeeds (the person's Check now failing a minute later waits the interval).
+    #[test]
+    fn a_failure_with_no_wake_near_it_waits_the_interval() {
+        let mut s = schedule();
+        s.check_started(at(0, 0));
+        assert_eq!(s.check_ended(at(0, 0), true), 6 * HOUR, "no wake yet");
+        assert_eq!(s.woke(at(1, 0)), Some(5 * HOUR));
+        s.check_started(at(1, 0) + WAKE_RETRY_WINDOW + Duration::from_secs(1));
+        assert_eq!(s.check_ended(at(1, 200), true), 6 * HOUR, "begun after the window");
+        assert_eq!(s.woke(at(10, 0)), Some(WAKE_CHECK_DELAY));
+        s.check_started(at(10, 30));
+        assert_eq!(s.check_ended(at(10, 31), false), 6 * HOUR);
+        s.check_started(at(10, 90));
+        assert_eq!(s.check_ended(at(10, 91), true), 6 * HOUR, "the wake was spent by the check that succeeded");
+    }
+
+    /// Each wake has its own one retry; a wake while a retry is pending keeps it (never later),
+    /// and gives the retry's check its own one.
+    #[test]
+    fn two_wakes_each_get_their_one_retry() {
+        let mut s = schedule();
+        for w in [at(10, 0), at(20, 0)] {
+            assert_eq!(wake(&mut s, w), Some(WAKE_CHECK_DELAY));
+            let secs = |n| w + Duration::from_secs(n);
+            assert_eq!(check(&mut s, secs(30), secs(31), true), WAKE_CHECK_DELAY);
+            assert_eq!(check(&mut s, secs(61), secs(62), true), 6 * HOUR);
+        }
+        // A second wake 9 s after the first one's check failed: the pending retry stays (in at
+        // least the wake delay), and is that wake's one retry-able check.
+        assert_eq!(wake(&mut s, at(40, 0)), Some(WAKE_CHECK_DELAY));
+        assert_eq!(check(&mut s, at(40, 30), at(40, 31), true), WAKE_CHECK_DELAY);
+        assert_eq!(wake(&mut s, at(40, 40)), Some(WAKE_CHECK_DELAY), "the retry kept, not 6 h");
+        assert_eq!(check(&mut s, at(40, 70), at(40, 71), true), WAKE_CHECK_DELAY);
+        assert_eq!(check(&mut s, at(40, 101), at(40, 102), true), 6 * HOUR);
+        // A wake with a 6-hour timer pending: what is left of it, by the wall clock.
+        assert_eq!(wake(&mut s, at(41, 102)), Some(5 * HOUR));
+    }
+
+    /// A clock set back or forward between a wake and a check puts the check outside the window:
+    /// no retry; and failures without a new wake never chain retries.
+    #[test]
+    fn a_clock_set_back_or_forward_makes_no_retry_storm() {
+        let mut s = schedule();
+        assert_eq!(s.woke(at(10, 0)), Some(WAKE_CHECK_DELAY));
+        s.check_started(at(9, 0));
+        assert_eq!(s.check_ended(at(9, 1), true), 6 * HOUR, "the clock went back an hour");
+        assert_eq!(s.woke(at(20, 0)), Some(WAKE_CHECK_DELAY));
+        s.check_started(at(44, 30));
+        assert_eq!(s.check_ended(at(44, 31), true), 6 * HOUR, "the clock went a day forward");
+        // Many failures in a row with no new wake: every one waits the interval.
+        assert_eq!(s.woke(at(60, 0)), Some(WAKE_CHECK_DELAY));
+        let mut next = Vec::new();
+        for i in 0..10 {
+            s.check_started(at(60, 30 + 2 * i));
+            next.push(s.check_ended(at(60, 31 + 2 * i), true));
+        }
+        assert_eq!(next[0], WAKE_CHECK_DELAY);
+        assert!(next[1..].iter().all(|n| *n == 6 * HOUR), "{next:?}");
     }
 
     /// Rule 5: the timer that fires while a downloaded update waits for Restart fetches nothing and
@@ -918,7 +1078,7 @@ mod tests {
         let mut s = schedule();
         assert!(!s.has_checked());
         assert_eq!(s.woke(at(0, 0)), Some(WAKE_CHECK_DELAY), "no check has run");
-        s.check_started();
+        s.check_started(at(9, 3590));
         assert!(s.has_checked());
         assert_eq!(s.check_ended(at(10, 0), false), 6 * HOUR);
         assert_eq!(s.woke(at(17, 0)), Some(WAKE_CHECK_DELAY), "7 h asleep");
@@ -947,7 +1107,7 @@ mod tests {
         assert_eq!(s.timer_fired(at(15, 0), false), TimerFired::Check, "the clock went back an hour");
         // A check drops the pending deadline: a timer that fires anyway is not taken as late.
         s.armed(at(0, 0), 6 * HOUR);
-        s.check_started();
+        s.check_started(at(0, 0));
         s.check_ended(at(0, 1), false);
         assert_eq!(s.timer_fired(at(30, 0), false), TimerFired::Check);
     }

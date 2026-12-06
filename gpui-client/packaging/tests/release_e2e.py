@@ -522,6 +522,37 @@ def updater_cases(binary, work, key, public):
           f"{len(times)} fetches, gap {round(times[1] - times[0], 3) if len(times) > 1 else None}s, timers after the error {timers[:2]}")
     gh.server.close()
 
+    # 15. F5 (fixes review, B2): the wake arms a check while nothing runs; the network isn't back, so
+    #     that check fails: it is retried once after the wake delay; the retry fails too: then the
+    #     interval, and nothing more.
+    gh = FakeGitHub(key, VERSION, payload, feed_status=500)
+    profile, env = profile_env("recheck-wake-retry-once")
+    env["DECIBELL_TEST_UPDATE_ORIGIN"] = gh.server.origin
+    env["DECIBELL_TEST_UPDATE_DELAY_MS"] = "60000"
+    env["DECIBELL_TEST_UPDATE_RECHECK_MS"] = "60000"
+    env["DECIBELL_TEST_UPDATE_WAKE_MS"] = "300"
+    control = work / "recheck-wake-retry-once" / "control"
+    os.mkfifo(control)
+    env["DECIBELL_DEV_CONTROL"] = str(control)
+    woke = []
+
+    def wake_then_two_failures(ls):
+        if not woke and states(ls)[:1] == ["Idle"]:
+            with open(control, "w") as fifo:
+                fifo.write("update-wake\n")
+            woke.append(time.monotonic())
+        return len(gh.feed_times) >= 2 and time.monotonic() - gh.feed_times[1] >= 2.0
+
+    lines, _ = run_app(binary, profile, env, wake_then_two_failures)
+    first_error = next((i for i, l in enumerate(lines) if l.startswith("decibell: update Error")), len(lines))
+    timers = [l for l in lines[first_error:] if l.startswith("decibell: update-timer ")]
+    times = list(gh.feed_times)
+    check("updater: a check a wake armed that fails is retried once, then waits the interval",
+          bool(woke) and len(times) == 2 and times[1] - times[0] < 2.0
+          and timers == ["decibell: update-timer 300 ms", "decibell: update-timer 60000 ms"],
+          f"{len(times)} fetches, gap {round(times[1] - times[0], 3) if len(times) > 1 else None}s, timers after the first error {timers}")
+    gh.server.close()
+
 
 def apply_cases(binary, work):
     def setup(name, new_bytes):
