@@ -1455,10 +1455,50 @@ desktop: the scenario's window activation was stopped after two pairs). **For th
 `DECIBELL_MALLOC_DEFAULTS=1` against the default for a 1440p60 share and a 30 s #clips scroll (CPU, wakeups,
 private memory) before deciding whether the pin stays.
 
-**NACKs (D-14)**: before a11 (part 2), a viewer sent 0 NACK datagrams in a clean session (`voice-watch`, 10 s) and
-0 with 2 % loss (`voice-watch-lossy`, 20 s: 18 keyframe requests) because `DELIVERY_HOLD` (25 ms) gave up before the
-40 ms NACK timeout. With a11 (part 2), viewers NACK FEC-unrecoverable holes on the next 25 ms pass and hold up to
-150 ms while senders serve NACKs from a 500 ms ring (≤ 2 resends/packet, 10 % bitrate budget).
+**NACKs (D-14, a11 part 2; review F2, F8)**: before a11 (part 2), a viewer sent 0 NACK datagrams in a clean
+session (`voice-watch`, 10 s) and 0 with 2 % loss (`voice-watch-lossy`, 20 s: 18 keyframe requests) because
+`DELIVERY_HOLD` (25 ms) gave up before the 40 ms NACK timeout. Since a11 (part 2) a viewer NACKs a hole parity
+can't fill on the next 25 ms pass and holds the frames behind it up to 150 ms while the streamer serves NACKs from a
+500 ms ring (≤ 2 resends a packet, 40 ms apart, 10 % of the bitrate). **Measured 2026-12-06** (`wip/fix-streams`,
+no-LTO build, private display, `voice-watch-lossy` three times each; the seam is seeded, so the losses are the
+same every run: 26 286 video datagrams in 20 s, 513 or 514 lost, 252 or 253 reordered, 145 or 146 duplicated):
+
+| `voice-watch-lossy`, 1080p60, 20 s | FEC rebuilt | NACK datagrams sent | Fragments a resend filled | Keyframe requests | Frames to the decoder | Pictures a second (three runs) |
+|---|---|---|---|---|---|---|
+| before a11 (part 2) (2026-12-04) | not kept | 0 | 0 | 18 | not kept | 54 to 56 |
+| a11 (part 2) as built (`6acc0ac9`'s media path) | 83 or 84 frames | 15 | 15 | 0 | 1200 of 1200 | 59.2, 59.3, 59.4 |
+| with the review's fixes (F2, M2-1, M2-3, M2-4) | 83 or 84 frames | 15 | 15 | 0 | 1200 of 1200 | 59.1, 59.8, 59.9 |
+
+So on the local stack (a round trip near zero) every hole parity couldn't fill was repaired by one resend and
+no keyframe was asked for. F2 changes nothing here and was not expected to: this stream is 60 fps, where the
+window it closes was open only when frames bunch; its case (a hole at a frame's end at 120 fps) is held by the
+core's `video_receiver_nack_timing_tests.rs` at every phase of the 25 ms cadence, not by a self-test (the test
+streams are 60 fps recordings; a 120 fps lossy self-test is not built). Over a real network: the owner's d2.
+
+**The wire rate against the chosen bitrate (a11 part 1; review F8)**: `voice-golive-nvenc`'s measurement mode with
+`DECIBELL_GOLIVE_PATTERN=snow` (new: the fake portal's source is noise, which no bitrate is enough for, so NVENC
+runs at its target; the tests' moving ball codes to 200 to 400 kbps whatever is chosen, which is what the first
+try measured). 1280×720, NVENC, 10 s counted, `stream_counters`' `wire_bytes` / `parity_bytes` (both include
+their packet headers: 45 bytes a video datagram, 43 a parity one; "payload" below takes them off, counting
+the video datagrams as full ones, so the picture's is a few kbps high):
+
+| Chosen (encoder's 5/6), fps | Picture payload | Parity payload | Picture + parity, against the chosen | On the wire with headers |
+|---|---|---|---|---|
+| 10 000 (8 333), 60 | 8 343 kbps | 2 009 | 10 352: +3.5 % | 10 737: +7.4 % |
+| 20 000 (16 666), 60 | 16 678 | 3 635 | 20 312: +1.6 % | 21 068: +5.3 % |
+| 20 000 (16 666), 120 | 16 692 | 4 005 | 20 697: +3.5 % | 21 467: +7.3 % |
+| 3 000 (2 500), 60 | 2 496 | 674 | 3 170: +5.7 % | 3 287: +9.6 % |
+| 3 000 (2 500), 120 | 2 529 | 687 | 3 216: +7.2 % | 3 335: +11.2 % |
+| 6 000 (5 000), 60 | 4 278: the encoder stayed 14 % under its target | 1 119 | 5 398: −10 % | 5 598 |
+| 1 000 (833), 60 | 421: the encoder stayed at half its target | 105 | 526 | 546 |
+| 10 000, 120 | not measured: the test source delivered no frames (as 4K120 did on 2026-12-04) | | | |
+
+The encoder holds its five sixths where the content fills it (10 000, 20 000, 3 000), and picture plus parity
+then lands 2 to 7 % over the chosen number, more at low bitrates and high frame rates (parity is one full packet
+per group of up to five, so short frames carry more of it). The flat rule's worst case, a stream whose every
+frame is two packets (by arithmetic about +45 % at 1 000 kbps and 60 fps), was not reproduced: on noise NVENC
+coded 1 000 and 6 000 kbps under its target, so those two rows say nothing about the overshoot. A 1920×1080 noise
+source was not tried (the 1080p ball source already stalled once in the first try: "captured 0.0/s").
 
 ## 5. Open items
 

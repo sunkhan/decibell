@@ -21,8 +21,11 @@
 //! and rate, and `DECIBELL_GOLIVE_MEASURE=<kbps>` replaces the checks with one Go Live at the
 //! source's size and rate and that bitrate: 3 s to settle, then 10 s counted (`MEASURE` line:
 //! frames captured / skipped / encoded / sent, the encode time per frame, what pacing costs the
-//! encoder thread); `DECIBELL_GOLIVE_HOLD=<s>` keeps it live that much longer (for a CPU
-//! measurement from outside).
+//! encoder thread, and the bytes sent a second split into picture and parity: a11);
+//! `DECIBELL_GOLIVE_HOLD=<s>` keeps it live that much longer (for a CPU measurement from
+//! outside); `DECIBELL_GOLIVE_PATTERN=snow` makes the source noise, which no bitrate is enough
+//! for, so the encoder runs at its target and the bytes sent can be held against the chosen
+//! bitrate (the default moving ball codes to a few hundred kbps whatever is chosen).
 
 use std::time::Duration;
 

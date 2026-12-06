@@ -3124,12 +3124,18 @@ impl GoLiveRig {
         };
         let node_name = format!("decibell-test-screen-{}", std::process::id());
         let caps = format!("video/x-raw,format=BGRx,width={w},height={h},framerate={fps}/1");
+        // `DECIBELL_GOLIVE_PATTERN` (a measurement's: `snow` is noise no bitrate is enough for,
+        // so the encoder runs at its target; the tests' moving ball codes to a few hundred kbps).
+        let pattern = std::env::var("DECIBELL_GOLIVE_PATTERN")
+            .ok()
+            .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+            .unwrap_or_else(|| "ball".into());
         let source = Command::new("gst-launch-1.0")
             .args([
                 "-q",
                 "videotestsrc",
                 "is-live=true",
-                "pattern=ball",
+                &format!("pattern={pattern}"),
                 "!",
                 &caps,
                 "!",
