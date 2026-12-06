@@ -650,6 +650,121 @@ fn large_animations_are_kept_within_their_budget_oldest_first(cx: &mut TestAppCo
     assert_eq!(pictures.read_with(cx, |p, _| p.playing()), 1);
 }
 
+/// a15 rule 2: showing a kept animation again (scrolled back, or decoded for another box) makes
+/// it the most recently shown, so the next file over the budget pushes out the one shown longest
+/// ago instead.
+#[gpui::test]
+fn showing_a_large_animation_again_makes_it_the_newest(cx: &mut TestAppContext) {
+    let (fake, pictures) = setup(cx);
+    let list = owner(cx);
+    let size = 5 << 20;
+    let sample = padded_bytes(gif(3), size);
+    let src = |id: i64| Source::Attachment { server: "1".into(), id, thumb: 0 };
+    let anim_key = |id: i64, w: f32| PicKey::new(src(id), Spec { width: w, height: w / 2., scale: 1., fit: Fit::Contain, upscale: true });
+    let show = |id: i64, w: f32, cx: &mut TestAppContext| {
+        let k = anim_key(id, w);
+        pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: k, visible: true }], cx));
+        cx.run_until_parked();
+        assert_eq!(pictures.read_with(cx, |p, _| p.playing()), 1, "id {id} plays");
+        pictures.update(cx, |p, cx| p.set_wants(list, Vec::new(), cx));
+    };
+    let kept = |cx: &mut TestAppContext| -> Vec<i64> {
+        pictures.read_with(cx, |p, _| {
+            let mut ids: Vec<i64> = p
+                .large_anims
+                .map
+                .keys()
+                .map(|s| match s {
+                    Source::Attachment { id, .. } => *id,
+                    _ => unreachable!(),
+                })
+                .collect();
+            ids.sort();
+            ids
+        })
+    };
+
+    // Six files, 30 MiB: all kept.
+    for id in 1..=6 {
+        fake.files.borrow_mut().insert(src(id), sample.clone());
+        show(id, 80., cx);
+    }
+    assert_eq!(kept(cx), vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(fake.asked.borrow().len(), 6);
+
+    // The oldest scrolled back into view: played from the store, and now the newest.
+    show(1, 80., cx);
+    assert_eq!(fake.asked.borrow().len(), 6, "scrolled back without a fetch");
+    fake.files.borrow_mut().insert(src(7), sample.clone());
+    show(7, 80., cx);
+    assert_eq!(fake.asked.borrow().len(), 7);
+    assert_eq!(kept(cx), vec![1, 3, 4, 5, 6, 7], "id 2, shown longest ago, went; id 1, shown again, stayed");
+
+    // Decoded for another box (the same file, a bigger tile): the newest too.
+    show(3, 160., cx);
+    assert_eq!(fake.asked.borrow().len(), 7, "another box of a kept file decodes without a fetch");
+    fake.files.borrow_mut().insert(src(8), sample.clone());
+    show(8, 80., cx);
+    assert_eq!(fake.asked.borrow().len(), 8);
+    assert_eq!(kept(cx), vec![1, 3, 5, 6, 7, 8], "id 4 went; id 3, decoded again, stayed");
+    assert_eq!(pictures.read_with(cx, |p, _| p.large_anim_bytes()), 6 * size);
+}
+
+/// a15 rule 3, the second path: the decoded picture of a kept animation was evicted (scrolled
+/// away, then pushed past the idle budget by a bigger picture), so showing it again starts from
+/// nothing, and the file comes from the store (`queue`), not from the network.
+#[gpui::test]
+fn an_evicted_large_animation_decodes_again_from_the_store(cx: &mut TestAppContext) {
+    let (fake, pictures) = setup(cx);
+    let list = owner(cx);
+    let size = 5 << 20;
+    let s = Source::Attachment { server: "1".into(), id: 501, thumb: 0 };
+    fake.files.borrow_mut().insert(s.clone(), padded_bytes(gif(3), size));
+    let k = PicKey::new(s.clone(), Spec { width: 80., height: 40., scale: 1., fit: Fit::Contain, upscale: true });
+
+    pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: k.clone(), visible: true }], cx));
+    cx.run_until_parked();
+    pictures.read_with(cx, |p, _| {
+        assert!(matches!(p.look(&k), Look::Ready(_)));
+        assert_eq!(p.playing(), 1);
+        assert_eq!(p.large_anim_bytes(), size);
+    });
+    assert_eq!(fake.asked.borrow().len(), 1);
+
+    // Scrolled away; a picture of about 4.2 MiB decoded comes and goes: past the idle budget
+    // (4 MiB) the pictures nobody wants are evicted, the one wanted longest ago (the animation's)
+    // first. Its file stays in the store.
+    pictures.update(cx, |p, cx| p.set_wants(list, Vec::new(), cx));
+    fake.files.borrow_mut().insert(attachment(502), png(1100, 1000, [10, 20, 30, 255]));
+    let big = PicKey::new(attachment(502), Spec { width: 1100., height: 1000., scale: 1., fit: Fit::Contain, upscale: true });
+    pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: big, visible: true }], cx));
+    cx.run_until_parked();
+    pictures.update(cx, |p, cx| p.set_wants(list, Vec::new(), cx));
+    pictures.read_with(cx, |p, _| {
+        assert!(!p.entries.contains_key(&k), "the animation's decoded picture was evicted");
+        assert!(!p.anims.contains_key(&k));
+        assert_eq!(p.large_anim_bytes(), size);
+    });
+    assert_eq!(fake.asked.borrow().len(), 2);
+
+    // Shown again: decoded from the kept file, no fetch, and it plays.
+    pictures.update(cx, |p, cx| p.set_wants(list, vec![Want { key: k.clone(), visible: true }], cx));
+    cx.run_until_parked();
+    assert_eq!(fake.asked.borrow().len(), 2, "decoded again from the store, not fetched");
+    let first = match pictures.read_with(cx, |p, _| p.look(&k)) {
+        Look::Ready(picture) => picture.image.id,
+        _ => panic!("not decoded again"),
+    };
+    assert_eq!(pictures.read_with(cx, |p, _| p.playing()), 1);
+    cx.executor().advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+    let next = match pictures.read_with(cx, |p, _| p.look(&k)) {
+        Look::Ready(picture) => picture.image.id,
+        _ => panic!("expected ready"),
+    };
+    assert_ne!(next, first, "it advances past frame 0");
+}
+
 #[gpui::test]
 fn a_large_still_is_not_kept_with_the_animations(cx: &mut TestAppContext) {
     let (fake, pictures) = setup(cx);
