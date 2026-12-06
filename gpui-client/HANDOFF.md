@@ -2204,7 +2204,12 @@ tests its `PARITY.md` row names, and none of it has been heard by anyone.
   picker's GIFs tab, "cat": GIFs show and a pick sends its https URL.
 - **c15. A real AppImage update** (9.11). About → Restart while a file uploads asks first; after the restart no
   invite link from the old start reopens; lock the screen right after Restart once: the old version is kept and the
-  next start tries the update again (quirk #31).
+  next start tries the update again (quirk #31). Across a night's sleep (a24 (9), F5): start a candidate from a terminal with
+  its log kept (`DECIBELL_LOG=info ./Decibell-<VER>-x86_64.AppImage 2> ~/decibell-update.log`), suspend for some
+  hours, wake: the log has `[update] woke` and one `[update] checking (automatic)` about 30 s later, not at the
+  moment of waking (until a real release exists the check is the 404, "up to date"); once more with the network off
+  for the first minute after waking: `[update] the check failed; the next automatic one in 30 s` and one more check
+  then, not 6 hours later. Windows: the same, `docs/windows-owner-checks.md` §8.
 - **c16. A real crash report** (9.14). With the release DSN: a crash, then the next start sends it; the event
   arrives in Sentry and symbolicates (`sentry-cli debug-files upload`).
 
