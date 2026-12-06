@@ -214,7 +214,9 @@ with their stream; FFmpeg enums are range-checked before the transmute.
      a loaded machine, and a10 (48 kHz) is in its path: ten runs on the landing binary against ten on the same
      tree with a10's three code files reverted (they revert cleanly), on a quiet machine. If a10 turns out to
      weaken echo cancellation there, that is the audio rule: tell the owner before anything lands.
-   - **Then land**: `tools/land.sh pick wip/docs`, fast-forward `gpui-client` to `wip/land`, push, wait for the
+   - **Then land**: first `git -C .worktrees/land rebase gpui-client` (`gpui-client` moved past `wip/land`'s
+     base by record commits to this file; never force-push), then `tools/land.sh pick wip/docs`, fast-forward
+     `gpui-client` to `wip/land`, push, wait for the
      Windows Native Check; copy `verify-final-report.md` to `docs/decisions-2026-12-05/review/verify-final.md`;
      write the new head's verification into "Where things stand" (it still describes `7fa1123f`); delete the
      build output of `.worktrees/fix-a19`, `fix-client`, `fix-streams` (about 40 GB each) and remove those
