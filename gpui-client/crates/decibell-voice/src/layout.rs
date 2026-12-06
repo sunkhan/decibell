@@ -309,8 +309,12 @@ impl Visible {
 
     /// The renderer's `check()`: swap a hidden speaker in if one has talked long enough and the
     /// cooldown passed.
+    ///
+    /// No person tile, or only pinned people on them (us, streamers): nobody can be swapped out
+    /// until the layout changes, so `Idle` (no timer while a hidden person talks); the owner checks
+    /// again when the layout changes (`People::place`).
     pub fn check(&mut self, all: &[Uid], slots: usize, pinned: &HashSet<Uid>, now: Instant) -> Check {
-        if slots == 0 || all.len() <= slots {
+        if slots == 0 || all.len() <= slots || self.shown.iter().all(|u| pinned.contains(u)) {
             return Check::Idle;
         }
         let shown: HashSet<Uid> = self.shown.iter().copied().collect();
@@ -541,6 +545,23 @@ mod tests {
         assert_eq!(v.reconcile(&all, 2, &pins(&[1, 2, 3, 4]), Some(3)), &[1, 3]);
         // No person tile: nobody, us included ("+P more" lists everyone).
         assert!(v.reconcile(&all, 0, &pins(&[1, 2, 3, 4]), Some(3)).is_empty());
+    }
+
+    /// Every person tile pinned: a hidden speaker can't be swapped in, so no re-check is asked
+    /// for (no timer), however long they talk; once an unpinned person is shown, the check swaps.
+    #[test]
+    fn no_swap_timer_while_every_person_tile_is_pinned() {
+        let t0 = Instant::now();
+        let mut v = Visible::default();
+        let all: Vec<Uid> = vec![1, 2, 3];
+        assert_eq!(v.reconcile(&all, 2, &pins(&[1, 2]), Some(1)), &[1, 2]);
+        v.speaking(3, true, t0);
+        assert_eq!(v.check(&all, 2, &pins(&[1, 2]), t0 + Duration::from_millis(100)), Check::Idle, "still under 600 ms");
+        assert_eq!(v.check(&all, 2, &pins(&[1, 2]), t0 + Duration::from_secs(5)), Check::Idle, "talking for 5 s");
+        // 2 stops streaming: unpinned, silent, the quietest visible: 3 takes the place.
+        assert_eq!(v.reconcile(&all, 2, &pins(&[1]), Some(1)), &[1, 2]);
+        assert_eq!(v.check(&all, 2, &pins(&[1]), t0 + Duration::from_secs(5)), Check::Swapped);
+        assert_eq!(v.shown(), &[1, 3]);
     }
 
     #[test]
