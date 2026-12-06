@@ -1008,7 +1008,7 @@ async fn check_signout(cx: TestCx) -> Result<()> {
     .await?;
     let expected = cx.update(|_, cx| {
         cx.try_global::<crate::AppVersion>()
-            .map(|v| format!("Decibell {}", v.0))
+            .map(|v| format!("Decibell {}", v.version))
             .context("AppVersion was not set by the app")
     })??;
     let version = probes::text_of("auth-version");

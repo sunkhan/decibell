@@ -90,14 +90,21 @@ pub struct AuthView {
     _watch: Watch,
 }
 
-/// The running client's version, set by the app at start (`decibell_app::VERSION`).
-pub struct AppVersion(pub SharedString);
+/// The running client's version, set by the app at start (`decibell_app::VERSION`), with the
+/// corner's line made once (the page draws it on every keystroke without building it again).
+pub struct AppVersion {
+    pub version: SharedString,
+    /// `Decibell <version>`.
+    pub line: SharedString,
+}
 
 impl gpui::Global for AppVersion {}
 
 /// Sets the running client's version shown in the sign-in page's corner (`Decibell <version>`).
 pub fn set_app_version(version: impl Into<SharedString>, cx: &mut App) {
-    cx.set_global(AppVersion(version.into()));
+    let version = version.into();
+    let line = format!("Decibell {version}").into();
+    cx.set_global(AppVersion { version, line });
 }
 
 /// The form's content width: `max-w-[400px]` less `p-8` and the border (the window is never
@@ -634,9 +641,7 @@ impl Render for AuthView {
             .children(messages)
             .child(switch);
 
-        let line: SharedString = cx
-            .try_global::<AppVersion>()
-            .map_or_else(|| SharedString::new_static("Decibell"), |v| format!("Decibell {}", v.0).into());
+        let line = cx.try_global::<AppVersion>().map_or(SharedString::new_static("Decibell"), |v| v.line.clone());
         crate::probes::text("auth-version", &line);
         let theme = cx.theme();
         div()
@@ -684,5 +689,7 @@ mod tests {
         cx.refresh().unwrap();
         cx.run_until_parked();
         assert_eq!(probes::text_of("auth-version").as_deref(), Some("Decibell 1.2.3"));
+        // Made once, when the version was set (a render clones it: no `format!` per frame).
+        assert_eq!(cx.update(|cx| cx.global::<AppVersion>().line.clone()).as_ref(), "Decibell 1.2.3");
     }
 }
