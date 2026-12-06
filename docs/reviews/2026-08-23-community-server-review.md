@@ -5163,3 +5163,76 @@ test, the renderer's typecheck; golden events + one. Unrun: everything `cfg(wind
   Still open, and why none can be closed without the community's help: `gpui-client/HANDOFF.md` §5, "Leaving a
   community right after joining it" (a device that misses the push; a device signing in while the row is
   deleted; central seconds behind the community with a re-join inside that delay).
+
+### Change: toasts in the middle view; "New sign-in" becomes a banner (2026-12-05, a1; fixes 2026-12-06)
+
+The owner's decision (`gpui-client/HANDOFF.md` §6 a1), built in `18c0a77a`:
+- **Toast placement.** Toasts are centred on the middle view (a text channel's chat column, a DM's conversation,
+  Home, the voice pane, Discover), 14 px under its 48 px header (Discover and an empty DM: 14 px under their top);
+  without the signed-in layout (the sign-in page, test windows) 14 px under the title bar.
+- **Recording the area.** Invisible canvases record the pane (`MainView`) and the narrower column (`ServerPane`,
+  `DmPane`) at prepaint, tagged by view. The stack is placed at its own prepaint, so a banner or a side column
+  moves it in the same frame.
+- **Layering.** Unchanged: toasts stay above every dialog, which the owner accepted for their 5 seconds.
+- **"New sign-in to your account"** is no longer a 20-second toast. It is a notice banner (`Banner::notice`, the
+  crash-report notice's look, which that notice now uses too). It stays until its ✕ or "Review devices":
+  - several sign-ins make one banner, counted through `Regional`;
+  - memory only, cleared at sign-out.
+
+Reviewed 2026-12-05 (`gpui-client/docs/decisions-2026-12-05/review/toasts-pictures.md`). Fixed on 2026-12-06:
+- **A new sign-in announced after a sign-out was kept for the next account.** The core ends a session on another
+  task than central's packet router: when central closes it, the router spawns the sign-out and reads on. A
+  `DEVICES_CHANGED {new_device}` it was handling could therefore be emitted after `LOGGED_OUT`. That notice would
+  sit in the cleared store and show to the next account on the machine, with the previous account's device and
+  address. `devices_changed` now notes a sign-in only while signed in (unit
+  `a_new_sign_in_announced_after_sign_out_is_not_kept`, which fails without the check).
+- **The banner's ✕ had no test.** `settings-new-sign-in-banner` now closes one banner with its ✕ (gone, Settings
+  not opened) before checking a second one's "Review devices".
+- **Multi-device self-tests.** Every self-test that signs in a second device of the app's account while it runs
+  now shows the banner, 36 px over the server bar (with the test profile's crash-report notice, 72 px):
+  - `settings-devices-signout`, `settings-devices-sign-out-all`, `settings-new-sign-in-banner`, `settings-peer`,
+    `settings-password`, `settings-password-wrong`;
+  - `people-friends`, `dm-e2ee-keys`, `dm-read-rules`, `session-lock-away`, `membership-added-live`,
+    `call-elsewhere`;
+  - the `accounts-*` tests that sign in another device of the app's account.
+
+  Read for whether any of them depends on that height, none does:
+  - none compares a position or a height with a fixed number;
+  - clicks use probe bounds from the same drawn frame as the hit test (a mouse event doesn't draw first), and a
+    view the banner moves renders again, so its probes follow;
+  - nothing they click sits at the end of a scrolled list (how T-9 broke `voice-switch`);
+  - a chat list at its bottom stays there when its viewport shrinks.
+
+  All of them passed in the full run on `8b96259a`.
+
+Left on its own branch (F9): the coverage measurement owed to the owner (`gpui-client/docs/toast-coverage.md`),
+and the "same frame" check for the member list and the friends rail in `shell-toast-place`.
+
+### Change: the last large animations stay encoded; sign-out clears the picture caches (2026-12-05, a15; fixes 2026-12-06)
+
+The owner's decision (`gpui-client/HANDOFF.md` §6 a15), built in `0a12756b`:
+- **The store.** The files of GIFs and WebPs over 4 MiB that decoded as animations are kept in a third LRU in
+  memory: 32 MiB in total, the least recently shown dropped first, a single file over 32 MiB never kept. A kept
+  file shares its buffer with the animation playing it. Scrolling back plays it without fetching it again.
+- **Dropped** when the source is refused as too large (a14), and at sign-out.
+- **`Pictures::clear`** was never called by the app before. It now runs at every sign-out (an observer of the auth
+  store), so the encoded and decoded caches and the too-large set are forgotten too.
+
+Reviewed 2026-12-05 (`review/toasts-pictures.md`). Fixed on 2026-12-06:
+- **F4: remote files held up to twice what they counted.** The caches count a file by `len()`, but a `Bytes`
+  made from a `Vec` keeps the whole capacity. A remote picture (a GIF link, a link preview) is read in pieces, so
+  its buffer grew past the body: a 4.1 MiB GIF counted 4.1 MiB and held 8.
+  - `RemoteImages::fetch` and `Attachments::fetch_all` now hand over buffers of exactly the file's size, for every
+    caller.
+  - Cost: nothing for an attachment whose size is known up front (the buffer is reserved exactly; no allocator
+    call); one `realloc` for a remote picture (in place under glibc, no copy).
+  - Tests: `a_remote_picture_is_handed_over_at_its_length` (`decibell-unfurl`) and
+    `a_whole_file_is_handed_over_at_its_length` (`decibell-attachments`, with and without a Content-Length).
+    Both fail without the shrink.
+- **Two tests that could not fail, or that nothing ran.**
+  - `showing_a_large_animation_again_makes_it_the_newest`: a kept file scrolled back, or decoded for another box,
+    outlives one shown earlier.
+  - `an_evicted_large_animation_decodes_again_from_the_store`: the decoded picture evicted, the file decoded
+    again from the store with no fetch.
+
+  Each fails with the behaviour removed.
