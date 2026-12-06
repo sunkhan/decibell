@@ -84,6 +84,10 @@ impl RenderOnce for ToggleRow {
         let title = if self.disabled { theme.color_text_muted } else { theme.color_text_primary };
         let switch = {
             let switch = Switch::new((self.id.clone(), "switch"), self.on).disabled(self.disabled);
+            let switch = match &self.probe {
+                Some(key) => switch.probe(key.clone()),
+                None => switch,
+            };
             match self.on_toggle {
                 Some(handler) => switch.on_toggle(move |on, window, cx| handler(on, window, cx)),
                 None => switch,

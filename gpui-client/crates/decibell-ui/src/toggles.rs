@@ -28,6 +28,7 @@ pub struct Switch {
     checked: bool,
     disabled: bool,
     on_toggle: Option<ToggleHandler>,
+    probe: Option<SharedString>,
 }
 
 impl Switch {
@@ -37,11 +38,19 @@ impl Switch {
             checked,
             disabled: false,
             on_toggle: None,
+            probe: None,
         }
     }
 
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Whether it holds the keyboard focus, for the self-tests: `<key>:focus` reads "yes" or "no"
+    /// (`decibell_harness::probes`, as [`crate::LinkButton`]'s).
+    pub fn probe(mut self, key: impl Into<SharedString>) -> Self {
+        self.probe = Some(key.into());
         self
     }
 
@@ -55,6 +64,10 @@ impl Switch {
 impl RenderOnce for Switch {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let focus = focus_handle(window, cx, (self.id.clone(), "focus"), !self.disabled);
+        if let Some(key) = self.probe.as_ref().filter(|_| decibell_harness::probes::enabled()) {
+            let focused = focus.is_focused(window);
+            decibell_harness::probes::text(format!("{key}:focus"), &SharedString::new_static(if focused { "yes" } else { "no" }));
+        }
         let transition = cx.theme().control_transition();
         let t = motion::transition_flag(
             window,
@@ -329,6 +342,11 @@ impl<T: Clone + PartialEq + 'static> RenderOnce for SegmentedControl<T> {
             let disabled = self.disabled || segment.disabled;
             let is_selected = segment.value == self.selected;
             let focus = focus_handle(window, cx, (id.clone(), "focus"), !disabled);
+            if let Some(key) = self.probe.as_ref().filter(|_| decibell_harness::probes::enabled()) {
+                // `<key>:<index>:focus`: whether the segment holds the keyboard focus.
+                let focused = focus.is_focused(window);
+                decibell_harness::probes::text(format!("{key}:{index}:focus"), &SharedString::new_static(if focused { "yes" } else { "no" }));
+            }
             let transition = cx.theme().control_transition();
             let t = motion::transition_flag(
                 window,

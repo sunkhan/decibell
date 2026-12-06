@@ -8,8 +8,9 @@
 //!   on in Settings → Audio reaches the engine at once (the engine's `voice_studio_mode` answer and
 //!   its log), the STUDIO badge shows, echo cancellation's system loopback goes (the speech
 //!   processing is bypassed), the processing controls are drawn dimmed and clicks on the dimmed
-//!   auto-sensitivity, echo-cancellation, noise-suppression and gain-control controls change
-//!   nothing (C-25, a3); perf4 hears 440 Hz on the left and 660 Hz on the
+//!   auto-sensitivity, echo-cancellation, noise-suppression and gain-control controls, and Space
+//!   and Enter on the last three focused, change nothing (C-25, a3; Space is first shown to flip
+//!   gain control with Studio Mode off); perf4 hears 440 Hz on the left and 660 Hz on the
 //!   right, apart, at the level played (no suppressor or gain control in the way): a client decodes
 //!   a packet in stereo only when it is flagged so. Off again: all of it goes back.
 //! - `voice-stream-stereo`: perf4 streams a recording whose sound is 440 Hz left and 660 Hz right;
@@ -29,7 +30,7 @@ const RIGHT_HZ: f32 = 660.;
 /// The tones' amplitude as played (−12 dBFS).
 pub(super) const AMPLITUDE: f32 = 0.25;
 
-const STUDIO_ABOUT: &str = "Studio Mode in a session (C-26, C-25, a3): our microphone is a two-channel test sink playing 440 Hz left and 660 Hz right; switched on in Settings → Audio it reaches the engine at once (its answer and log), the STUDIO badge shows, echo cancellation's loopback goes, the processing controls are drawn dimmed and clicks on the dimmed auto-sensitivity, echo-cancellation, noise-suppression and gain-control controls change nothing; perf4, listening on a sink of its own, hears 440 Hz left and 660 Hz right apart at the level played; off again, all back";
+const STUDIO_ABOUT: &str = "Studio Mode in a session (C-26, C-25, a3): our microphone is a two-channel test sink playing 440 Hz left and 660 Hz right; switched on in Settings → Audio it reaches the engine at once (its answer and log), the STUDIO badge shows, echo cancellation's loopback goes, the processing controls are drawn dimmed and clicks on the dimmed auto-sensitivity, echo-cancellation, noise-suppression and gain-control controls, and Space and Enter on the last three focused, change nothing (each compared after it; the keyboard first shown to flip gain control with Studio Mode off); perf4, listening on a sink of its own, hears 440 Hz left and 660 Hz right apart at the level played; off again, all back";
 const STEREO_ABOUT: &str = "stereo stream audio (C-14): perf4 streams 440 Hz left / 660 Hz right; watched with the switch off both ears get both tones, switched on in Settings → Audio each ear its own, off again both, and four times more by the setting (C-44); saved on before a session: stereo from its start (C-43)";
 
 pub(super) fn tests() -> Vec<SelfTest> {
@@ -256,6 +257,19 @@ async fn check_studio(cx: TestCx) -> Result<()> {
 
     // On, from its switch in Settings → Audio (the meter follows the tones: the window draws on).
     open_audio_tab_live(&cx).await?;
+    // First, the keyboard reaches a processing switch while Studio Mode is off (what makes the
+    // inert case below mean something): Space on the focused gain-control switch flips it, and
+    // again back.
+    let agc = |cx: &mut App| model(cx).settings.read(cx).get().agc_enabled;
+    let agc0 = cx.update(|_, cx| agc(cx))?;
+    let presses = tab_to_control(&cx, "audio-agc").await?;
+    cx.press("space")?;
+    wait_for(&cx, Duration::from_secs(3), "Space on the focused gain-control switch to flip it", move |cx| agc(cx) != agc0).await?;
+    cx.sleep(Duration::from_millis(300)).await;
+    draw_pending(&cx)?;
+    cx.press("space")?;
+    wait_for(&cx, Duration::from_secs(3), "Space again to flip it back", move |cx| agc(cx) == agc0).await?;
+    cx.log(format_args!("Studio Mode off: {presses} Tab presses reach the gain-control switch, Space flips it and flips it back"));
     let switch = scroll_into_view_live(&cx, "audio-studio-mode").await?;
     log::warn!("selftest-mark: studio on");
     let clicked = Instant::now();
@@ -286,28 +300,34 @@ async fn check_studio(cx: TestCx) -> Result<()> {
     ensure!(after == auto, "a click on the dimmed auto-sensitivity switch changed the saved value ({auto} → {after})");
     ensure!(probes::text_of("audio-auto-sensitivity-drawn").as_deref() == Some("off"), "the auto-sensitivity switch moved");
     cx.log(format_args!("drawn dimmed; the auto-sensitivity switch reads off and two clicks on it left the saved value at {auto}"));
-    // The three dimmed processing controls take no clicks either (C-25's second half, D-18, a3).
-    let (aec_before, ns_before, agc_before) = cx.update(|_, cx| {
-        let s = model(cx).settings.read(cx).get();
-        (s.aec_enabled, s.noise_suppression_level, s.agc_enabled)
-    })?;
-    for probe in ["audio-aec", "audio-ns:0", "audio-ns:2", "audio-agc"] {
+    // The three dimmed processing controls take no clicks either (C-25's second half, D-18, a3):
+    // compared after each click, on segments other than the saved level.
+    let start = cx.update(|_, cx| processing(cx))?;
+    let other_levels: Vec<u8> = (0..=2u8).filter(|l| *l != start.1).collect();
+    let mut controls = vec!["audio-aec".to_string()];
+    controls.extend(other_levels.iter().map(|l| format!("audio-ns:{l}")));
+    controls.push("audio-agc".into());
+    for probe in &controls {
         let control = scroll_into_view_live(&cx, probe).await?;
         cx.click(control.center())?;
         park_pointer(&cx)?;
-        cx.sleep(Duration::from_millis(250)).await;
+        cx.sleep(Duration::from_millis(300)).await;
+        let now = cx.update(|_, cx| processing(cx))?;
+        ensure!(now == start, "a click on the dimmed {probe} changed the saved (aec, ns, agc) {start:?} → {now:?}");
     }
-    cx.sleep(Duration::from_millis(500)).await;
-    let (aec_after, ns_after, agc_after) = cx.update(|_, cx| {
-        let s = model(cx).settings.read(cx).get();
-        (s.aec_enabled, s.noise_suppression_level, s.agc_enabled)
-    })?;
-    ensure!(
-        (aec_after, ns_after, agc_after) == (aec_before, ns_before, agc_before),
-        "a click on the dimmed processing controls changed the saved values: aec {aec_before} → {aec_after}, ns {ns_before} → {ns_after}, agc {agc_before} → {agc_after}"
-    );
+    // And the keyboard: Space and Enter on each of them focused (a3).
+    for key in ["audio-aec".to_string(), format!("audio-ns:{}", other_levels[0]), "audio-agc".to_string()] {
+        let presses = tab_to_control(&cx, &key).await?;
+        for press in ["space", "enter"] {
+            cx.press(press)?;
+            cx.sleep(Duration::from_millis(300)).await;
+            draw_pending(&cx)?;
+            let now = cx.update(|_, cx| processing(cx))?;
+            ensure!(now == start, "{press} on the focused, dimmed {key} ({presses} Tab presses) changed the saved (aec, ns, agc) {start:?} → {now:?}");
+        }
+    }
     cx.log(format_args!(
-        "clicks on the dimmed echo-cancellation, noise-suppression (Off, Enhanced) and gain-control controls left the saved values at ({aec_after}, {ns_after}, {agc_after})"
+        "clicks on the dimmed echo-cancellation, noise-suppression ({other_levels:?}) and gain-control controls, and Space and Enter on each focused, left the saved (aec, ns, agc) at {start:?}"
     ));
     close_settings(&cx).await?;
     wait_probe(&cx, "user-panel-studio").await?;
@@ -354,6 +374,30 @@ async fn check_studio(cx: TestCx) -> Result<()> {
     peer.cue("quit")?;
     leave(&cx).await?;
     Ok(())
+}
+
+/// The saved (echo cancellation, noise suppression level, gain control).
+fn processing(cx: &mut App) -> (bool, u8, bool) {
+    let s = model(cx).settings.read(cx).get();
+    (s.aec_enabled, s.noise_suppression_level, s.agc_enabled)
+}
+
+/// Tab until the settings control `key` holds the keyboard focus (its `<key>:focus` probe; at most
+/// 150 presses), then drawn focused (its keyboard click is registered when it paints focused).
+async fn tab_to_control(cx: &TestCx, key: &str) -> Result<u32> {
+    let focus = format!("{key}:focus");
+    probes::forget_text(&focus);
+    for presses in 1..=150 {
+        cx.press("tab")?;
+        cx.sleep(Duration::from_millis(25)).await;
+        draw_pending(cx)?;
+        if probes::text_of(&focus).as_deref() == Some("yes") {
+            cx.sleep(Duration::from_millis(150)).await;
+            draw_pending(cx)?;
+            return Ok(presses);
+        }
+    }
+    bail!("150 Tab presses never reached {key}")
 }
 
 // ── voice-stream-stereo ─────────────────────────────────────────────────────────────────
