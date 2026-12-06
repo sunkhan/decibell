@@ -575,6 +575,11 @@ fn our_sinks() -> Result<Vec<String>> {
 }
 
 /// The largest sample (0..1) heard on a sink's monitor over `seconds`.
+///
+/// parec's output is read as it comes (a thread drains the pipe), never only after parec is
+/// stopped: a pipe holds 64 KiB, and only 8 KiB once the user's processes hold more than
+/// `fs.pipe-user-pages-soft` pages of pipes, when parec stalls after 80 ms of sound and the peak
+/// would be read from that alone.
 async fn monitor_peak(cx: &TestCx, sink: &str, seconds: f64) -> Result<f32> {
     let monitor = format!("{sink}.monitor");
     let mut child = std::process::Command::new("parec")
@@ -583,10 +588,25 @@ async fn monitor_peak(cx: &TestCx, sink: &str, seconds: f64) -> Result<f32> {
         .stderr(std::process::Stdio::null())
         .spawn()
         .context("running parec")?;
+    let mut out = child.stdout.take().context("parec's output")?;
+    let reader = std::thread::Builder::new().name("media-test-parec".into()).spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut out, &mut bytes);
+        bytes
+    });
+    let reader = match reader {
+        Ok(reader) => reader,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e).context("starting the reader");
+        }
+    };
     cx.sleep(Duration::from_secs_f64(seconds)).await;
     let _ = child.kill();
-    let output = child.wait_with_output()?;
-    Ok(output.stdout.as_chunks::<2>().0.iter().map(|sample| (i16::from_le_bytes(*sample) as f32 / 32768.).abs()).fold(0., f32::max))
+    let _ = child.wait();
+    let bytes = reader.join().unwrap_or_default();
+    Ok(bytes.as_chunks::<2>().0.iter().map(|sample| (i16::from_le_bytes(*sample) as f32 / 32768.).abs()).fold(0., f32::max))
 }
 
 async fn check_output_device(cx: TestCx) -> Result<()> {

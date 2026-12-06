@@ -76,17 +76,15 @@ async fn headless_once(cx: &TestCx, account: &str, list: &[&str]) -> Result<()> 
 /// What plays on `sink` over `seconds`, read from its monitor by `parec` (a process of ours): the
 /// smallest of its 100 ms windows' peaks (a steady tone keeps every window up, a short sound
 /// doesn't) and the loudest sample. The first 300 ms (the recorder starting) are dropped.
+///
+/// The recording is read as it comes ([`super::tones::Recorder`]: a thread drains parec's pipe), never
+/// only after parec is stopped: a pipe holds 64 KiB, and only 8 KiB once the user's processes hold
+/// more than `fs.pipe-user-pages-soft` pages of pipes (2026-12-05: a game under Wine held ~1,200), when
+/// parec stalls after 3,840 samples and the test read "parec read only 3840 samples".
 pub(super) async fn monitor_level(cx: &TestCx, sink: &str, seconds: f64) -> Result<(f32, f32)> {
-    let mut child = Command::new("parec")
-        .args(["--device", &format!("{sink}.monitor"), "--format=s16le", "--rate=48000", "--channels=1", "--raw", "--latency-msec=40"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("running parec")?;
+    let recorder = super::tones::Recorder::start(sink)?;
     cx.sleep(Duration::from_secs_f64(seconds + 0.3)).await;
-    let _ = child.kill();
-    let output = child.wait_with_output()?;
-    let samples: Vec<f32> = output.stdout.as_chunks::<2>().0.iter().map(|s| (i16::from_le_bytes(*s) as f32 / 32768.).abs()).collect();
+    let samples: Vec<f32> = recorder.finish().into_iter().map(f32::abs).collect();
     let skip = (48_000. * 0.3) as usize;
     ensure!(samples.len() > skip + 4_800, "parec read only {} samples from {sink}.monitor", samples.len());
     let kept = &samples[skip..];
