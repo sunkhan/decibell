@@ -25,9 +25,10 @@ session scratchpad (nothing that matters lives there: logs and captures are unde
   `docs/decisions-2026-12-05/review/verify-final.md`): the four `cargo check` configurations, `cargo clippy
   --locked --workspace --all-targets -- -D warnings` and `tools/win-check.sh` pass; `cargo test --locked
   --workspace` 1,034 passed, 0 failed, 68 ignored; the core's `cargo test --locked --lib` 654 passed, 0 failed,
-  14 ignored; **every self-test once on the private display: 319 of 320** (the 7 that need the real desktop left
-  out by name: `content-copy-image`, `composer-paste-image`, `chat-geometry`, `video-two`,
-  `settings-keybinds-record`, `window-state`, `attention`); the 20 self-tests whose code or helpers changed
+  14 ignored; **every self-test once on the private display: 319 of 320**; **the 7 that need the real desktop**
+  (`content-copy-image`, `composer-paste-image`, `chat-geometry`, `video-two`, `settings-keybinds-record`,
+  `window-state`, `attention`) **7 of 7 on the owner's desktop**, with him hands-off, the same day at 15:11
+  (`chat-geometry` among them: T-10 moved no row); the 20 self-tests whose code or helpers changed
   3 of 3 each; `packaging/tests/release_e2e.py`'s updater cases 19 of 19, three times; `theme_screens` and
   `toast_coverage` pass. The one failure, **`chat-live`**, failed 2 of 11 runs ("timed out after 10 s waiting for
   the next older page") and passed the 9 others; no commit of the stack touches chat paging or the servers, the
@@ -48,8 +49,10 @@ session scratchpad (nothing that matters lives there: logs and captures are unde
   hand, (d) two machines, (e) Windows and other GPUs.
 - **Electron is abandoned** (owner, 2026-12-02; CLAUDE.md): its bar gates nothing, the addon is not kept
   building, its released 0.9.4 stays the baseline the resource targets are measured against. **Four themes**
-  (Pure Black the default); the capture set is `docs/captures.md` (23 screens × 4 themes, Nocturne and Matinee
-  beside Electron's).
+  (Pure Black the default); the capture set is `docs/captures.md` (26 screens × 4 themes, Nocturne and Matinee
+  beside Electron's; retaken 2026-12-06 at `dcc29b87`, so it shows the owner's decisions: the two-row user panel
+  in voice, the lilac info toast, the theme cards without badges, toasts over the middle view, the sign-in
+  banner, the "+N streams" tile, Go Live's note for 4K at 120 fps).
 - **The comparison run against Electron is cancelled** (owner, 2026-12-04, recorded in CLAUDE.md: "Cancel
   this. We did some fundamental changes that broke the Electron compilation and it doesn't matter since we're
   abandoning it anyways."). Don't run `tools/final-quiet.sh`; no side-by-side table is owed. The last numbers
@@ -201,8 +204,12 @@ with their stream; FFmpeg enums are range-checked before the transmute.
    older open decisions (§6 (a) "Still open": T-8, the licence, his own update site, Sentry).
 3. **Loose ends an agent can take, when the machine is free**: `chat-live`'s intermittent timeout at the first
    older page (2 of 11 runs; catch one with logging on); a longer `voice-echo-room` comparison with and without
-   a10 if he wants numbers before listening; the capture set (`docs/captures.md`, taken 2026-12-04) shows the
-   screens before T-9, T-12, T-14, a1 and a2: retake it when he wants to check by eye from pictures.
+   a10 if he wants numbers before listening. Seen in the retaken captures and left for his eye (c1): with a
+   toast of each severity up at once, the stack covers three rows of Go Live's options panel
+   (`toasts-dialog-*.jpg`; he accepted a toast covering a dialog for its 5 seconds, this is four at once);
+   `voice-stage-more-streams` shortens the channel's name to "Lou…" beside "17 streams"; Electron's cached
+   Matinee picture of `settings-appearance` marks the Nocturne card (Electron's side, not ours). Not captured:
+   the "+N streams" list opened, the banner's wording for several sign-ins.
    Central is rebuilt on the Hetzner box by him (a19's push); a server from before simply never sends it.
 4. The quiet-desktop comparison run stays cancelled (above); don't start it.
 5. Housekeeping when convenient: the stale `.worktrees/perf` (three uncommitted files from 2026-11, look before
