@@ -192,7 +192,10 @@ with their stream; FFmpeg enums are range-checked before the transmute.
 
 ### What to do next, in order
 
-1. **The owner's own tests** (§6 (b) to (e)): everything an agent can run here is run. What changed for him
+1. **The owner's own tests** (§6 (b) to (e)): everything an agent can run here is run. For them he asked for a
+   new release candidate: **`native-0.9.4-rc6`** is published (2026-12-06, a GitHub pre-release from `f2686400`,
+   never latest; `PACKAGING.md` §5), and he rebuilds central from this branch for the `MEMBERSHIP_REMOVED` push
+   (the change is not on `main`; the community server needs no rebuild). What changed for him
    since §6 was first written: b1 and b3 at 48 kHz and without DTX (b3 step 2 on speakers matters most: see
    "`voice-echo-room` and a10" above); b5 / b6 with the setting "Ignore spatial position for Studio Mode"; d2
    with NACKs served, at 60 and 120 fps under loss; c1 with the toasts in the middle view, the sign-in banner,

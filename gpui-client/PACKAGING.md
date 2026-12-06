@@ -273,6 +273,17 @@ binaural Spatial Audio stage, `"You're muted"` / PTT cues / clipping indicators,
 Discord-style toasts, and `Console` / `ConsoleSplit` theme cleanup. The tarball's binary and AppImage passed
 `check-ship.sh` and `--version` (`0.9.4`).
 
+**`native-0.9.4-rc6`** (2026-12-06): from run 47662695377 on `f2686400`; the owner's decisions of 2026-12-05
+with their review's fixes (`docs/decisions-2026-12-05/REVIEW.md`) and audit 2's fixes: Opus DTX off in normal
+voice, Linux audio streams at 48 kHz, the setting "Ignore spatial position for Studio Mode", the Go Live bitrate
+as the total sent with loss-recovery parity inside it, senders serving viewers' NACKs, the voice grid's reserved
+people tile and "+N streams" tile, the two-row user panel in voice, toasts over the middle view and the
+"New sign-in" banner, message text breaking between words, the "too large to show" picture rule, the 6-hourly
+update check, and central's `MEMBERSHIP_REMOVED` push (it needs central rebuilt from this branch: the change is
+not on `main`). The tarball's binary passed `check-ship.sh` and `--version` (`0.9.4`), the AppImage `--version`,
+and the binary drew its first frame in 167 ms in an empty network namespace on a private profile. Testers
+should all take rc6: a viewer on rc6 watching a streamer on rc5 waits longer for a keyframe after a loss.
+
 ## 6. Updates
 
 `decibell-release` (`update.rs`, `feed.rs`, `apply.rs`, `http.rs`) + `decibell-app/src/updater.rs`:
