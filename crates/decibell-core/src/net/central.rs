@@ -834,11 +834,7 @@ impl CentralClient {
                     if let Some(info) = added.server {
                         crate::net::pins::set_expected(&info.host_ip, info.port as u16, &info.cert_fingerprint);
                         crate::net::directory::record(info.id.into(), &info.host_ip, info.port.into());
-                        let uid = {
-                            let mut s = state.lock().await;
-                            registered_again(&mut s, &info);
-                            s.uid
-                        };
+                        let uid = state.lock().await.uid;
                         crate::rt::spawn(join_added_membership(state.clone(), uid, info));
                     }
                 }
@@ -1116,21 +1112,6 @@ fn stale_after_leaving(left: Option<std::time::Instant>, now: std::time::Instant
     left.is_some_and(|left| now.saturating_duration_since(left) < STALE_ADDED_AFTER_LEAVING)
 }
 
-/// A MEMBERSHIP_ADDED as it arrives, in the router's order (before its 3 s wait starts): if
-/// central itself told this device the membership ended (MEMBERSHIP_REMOVED) and now says it
-/// exists, the account was registered again after that removal (central handles a community's
-/// notices in the order the community sent them: one queue, `src/community/central_sync.hpp`),
-/// so this push is not the echo the guard is for and the entry goes. A removal known only from
-/// the community's answer (central's push not seen yet) stays: the push may be the echo of the
-/// join before it. A MEMBERSHIP_REMOVED that follows (the device that registered it leaving
-/// again) marks it anew, and the waiting `join_added_membership` then doesn't connect.
-fn registered_again(s: &mut AppState, info: &crate::net::proto::CommunityServerInfo) {
-    let addr = (info.host_ip.to_ascii_lowercase(), info.port as u16);
-    if s.left_communities.get(&addr).is_some_and(|l| l.told_by_central) {
-        s.left_communities.remove(&addr);
-    }
-}
-
 /// Another device of this account joined a community (MEMBERSHIP_ADDED):
 /// show its tile and connect, as auto-rejoin does at sign-in. The device that
 /// joined hears it too and is connected already, perhaps still under its
@@ -1154,7 +1135,7 @@ async fn join_added_membership(
         // The account left this community (or was removed) a moment ago: this push is the echo
         // of the join before that, perhaps delivered late. Connecting on it would make a public
         // community add the account again, so a leave within seconds of a join did not stick.
-        let left = s.left_communities.get(&(info.host_ip.to_ascii_lowercase(), info.port as u16)).map(|l| l.at);
+        let left = s.left_communities.get(&(info.host_ip.to_ascii_lowercase(), info.port as u16)).copied();
         if stale_after_leaving(left, std::time::Instant::now()) {
             log::info!("[membership] ignoring a MEMBERSHIP_ADDED for a community this device just left");
             return;
@@ -1203,18 +1184,10 @@ pub(crate) async fn drop_removed_membership(
         };
 
         match found {
-            Some((_, _, _, Removal::Spared)) => {
-                // Left alone, and nothing new is remembered (K1). An entry this device made
-                // itself (its own leave, a kick: the community's answer) now has central's
-                // word too, so a MEMBERSHIP_ADDED after this one is a new registration.
-                if let Some(left) = addr.and_then(|a| s.left_communities.get_mut(&a)) {
-                    left.told_by_central = true;
-                }
-                (None, None, None)
-            }
+            Some((_, _, _, Removal::Spared)) => (None, None, None),
             Some((key, _, _, action)) => {
                 if let Some(addr) = addr {
-                    s.left_communities.insert(addr, crate::state::LeftCommunity::now(true));
+                    s.left_communities.insert(addr, std::time::Instant::now());
                 }
                 match action {
                     Removal::Spared => unreachable!(),
@@ -1233,7 +1206,7 @@ pub(crate) async fn drop_removed_membership(
             None if addr.as_ref().is_some_and(|a| s.joining_communities.contains(a)) => (None, None, None),
             None => {
                 if let Some(addr) = addr {
-                    s.left_communities.insert(addr, crate::state::LeftCommunity::now(true));
+                    s.left_communities.insert(addr, std::time::Instant::now());
                 }
                 (Some(id_str), None, None)
             }
@@ -1401,43 +1374,77 @@ mod tests {
         assert!(added_events.is_empty(), "a removed membership still emitted MembershipAdded");
     }
 
-    /// Central's pushes come in order: a MEMBERSHIP_ADDED after its own MEMBERSHIP_REMOVED is a
-    /// new registration (a re-join within the minute reaches this device), while a removal
-    /// known only from the community's answer still treats the push as the earlier join's echo.
-    #[tokio::test]
-    async fn a_membership_added_after_centrals_removal_is_a_new_one() {
+    async fn followed(state: &std::sync::Arc<tokio::sync::Mutex<crate::state::AppState>>, info: &CommunityServerInfo) -> bool {
+        use crate::events::{testing, CoreEvent};
+        let id = info.id;
+        let _ = testing::take_events(|e| matches!(e, CoreEvent::MembershipAdded(s) if s.id == id));
+        super::join_added_membership(state.clone(), 42, info.clone()).await;
+        let client = state.lock().await.communities.remove(&id.to_string());
+        let connected = client.is_some();
+        if let Some(mut c) = client {
+            c.disconnect();
+        }
+        let shown = !testing::take_events(|e| matches!(e, CoreEvent::MembershipAdded(s) if s.id == id)).is_empty();
+        assert_eq!(shown, connected, "the tile and the connect go together");
+        connected
+    }
+
+    /// The rule of the guard: a MEMBERSHIP_ADDED within 60 s of a removal is ignored, whether
+    /// central told of the removal (MEMBERSHIP_REMOVED) or only the community's answer did;
+    /// after the guard it is followed.
+    #[tokio::test(start_paused = true)]
+    async fn a_membership_added_inside_the_guard_is_ignored_after_either_kind_of_removal() {
         use crate::net::test_support::state_with_token;
-        use crate::state::LeftCommunity;
 
         crate::events::testing::install_recording_sink();
         let state = state_with_token("tok");
-        let info = CommunityServerInfo { id: 777_002, host_ip: "Race.Example".into(), port: 19992, ..Default::default() };
-        let addr = ("race.example".to_string(), 19992u16);
-        let now = std::time::Instant::now();
+        state.lock().await.uid = 42;
+        let info = CommunityServerInfo { id: 777_002, host_ip: "127.0.0.1".into(), port: 19992, ..Default::default() };
+        let addr = ("127.0.0.1".to_string(), 19992u16);
 
-        // Central said it ended (no client here): remembered as central's word, and stale.
+        // Central's own word (no client here).
         super::drop_removed_membership(&state, info.clone()).await;
-        {
-            let mut s = state.lock().await;
-            let left = s.left_communities.get(&addr).copied().expect("K1");
-            assert!(left.told_by_central && stale_after_leaving(Some(left.at), now));
-            // The push after it: registered again, so no longer left.
-            super::registered_again(&mut s, &info);
-            assert!(!s.left_communities.contains_key(&addr), "a re-join after central's removal was still ignored");
+        assert!(!followed(&state, &info).await, "followed inside the guard after central's MEMBERSHIP_REMOVED");
+        assert!(state.lock().await.left_communities.contains_key(&addr), "the entry went with the push");
 
-            // Only the community's answer so far (this device's own leave): the push may be
-            // the echo of the join before, and stays ignored.
-            s.left_communities.insert(addr.clone(), LeftCommunity::now(false));
-            super::registered_again(&mut s, &info);
-            assert!(s.left_communities.contains_key(&addr), "the echo of the earlier join was taken for a new one");
-        }
-        // Central's push for that same leave then arrives (no client any more): from here on
-        // a MEMBERSHIP_ADDED is a new registration.
-        super::drop_removed_membership(&state, info.clone()).await;
-        let mut s = state.lock().await;
-        assert!(s.left_communities.get(&addr).is_some_and(|l| l.told_by_central));
-        super::registered_again(&mut s, &info);
-        assert!(!s.left_communities.contains_key(&addr));
+        // The community's answer only (this device's own leave, as `note_left` records it).
+        state.lock().await.left_communities.insert(addr.clone(), std::time::Instant::now());
+        assert!(!followed(&state, &info).await, "followed inside the guard after this device's own leave");
+
+        // After the guard: a join elsewhere is followed again.
+        let long_ago = std::time::Instant::now().checked_sub(STALE_ADDED_AFTER_LEAVING + std::time::Duration::from_secs(1));
+        let Some(long_ago) = long_ago else { return };
+        state.lock().await.left_communities.insert(addr.clone(), long_ago);
+        assert!(followed(&state, &info).await, "a join after the guard was ignored");
+    }
+
+    /// The chain a slow central makes (review of the fixes, B1): A joins and leaves; B, which
+    /// connected on the late MEMBERSHIP_ADDED#1, leaves again on MEMBERSHIP_REMOVED#1; central
+    /// then pushes ADDED#2 for B's own sign-in. A must not follow it (it would add the account
+    /// again, B would follow ADDED#3 after A's bounce, and so on): one bounce, then it holds.
+    #[tokio::test(start_paused = true)]
+    async fn after_another_devices_bounce_the_device_that_left_does_not_join_again() {
+        use crate::net::test_support::state_with_token;
+
+        crate::events::testing::install_recording_sink();
+        let info = CommunityServerInfo { id: 777_003, host_ip: "127.0.0.1".into(), port: 19993, ..Default::default() };
+        let addr = ("127.0.0.1".to_string(), 19993u16);
+
+        // Device A: its own leave (the community's answer), then central's REMOVED#1 for it.
+        let a = state_with_token("tok");
+        a.lock().await.uid = 42;
+        a.lock().await.left_communities.insert(addr.clone(), std::time::Instant::now());
+        super::drop_removed_membership(&a, info.clone()).await;
+        // ADDED#2 (B's own re-add), after central's REMOVED#1: not a join to follow.
+        assert!(!followed(&a, &info).await, "A followed B's own re-add");
+
+        // Device B, after its quiet leave (the community's answer) and central's REMOVED#2 for
+        // it: an ADDED#3 (were A to re-add) is not followed either.
+        let b = state_with_token("tok");
+        b.lock().await.uid = 42;
+        b.lock().await.left_communities.insert(addr.clone(), std::time::Instant::now());
+        super::drop_removed_membership(&b, info.clone()).await;
+        assert!(!followed(&b, &info).await, "B followed a re-add after its own bounce");
     }
 
     #[test]

@@ -380,10 +380,7 @@ async fn stop_removed(
 async fn note_left(state: &Arc<Mutex<AppState>>, server_id: &str) {
     let mut s = state.lock().await;
     if let Some((host, port)) = s.communities.get(server_id).map(|c| (c.host.to_ascii_lowercase(), c.port)) {
-        // The community's word only: central's MEMBERSHIP_REMOVED for this is still to come (or
-        // never will, from a central before a19), so until it does a MEMBERSHIP_ADDED is taken
-        // for the echo of the join before.
-        s.left_communities.insert((host, port), crate::state::LeftCommunity::now(false));
+        s.left_communities.insert((host, port), std::time::Instant::now());
     }
 }
 
@@ -1445,10 +1442,10 @@ impl CommunityClient {
                             }
                             flags.terminated.store(true, Ordering::SeqCst);
                             if resp.success {
-                                // As after any leave (the community's word, not central's
-                                // yet): the MEMBERSHIP_ADDED central sends for the sign-in
-                                // this leave undoes is an echo and is ignored; central's
-                                // MEMBERSHIP_REMOVED for this leave follows it.
+                                // As after any leave: the MEMBERSHIP_ADDED central sends for
+                                // the sign-in this leave undoes is ignored, here and on the
+                                // account's other devices (they heard central's
+                                // MEMBERSHIP_REMOVED before it).
                                 note_left(&state, &server_id).await;
                             }
                             events::emit_membership_removed(server_id.clone());
@@ -2351,8 +2348,8 @@ mod loop_tests {
         !state.lock().await.communities.contains_key(id)
     }
 
-    async fn told_left(state: &Arc<tokio::sync::Mutex<crate::state::AppState>>, port: u16) -> Option<bool> {
-        state.lock().await.left_communities.get(&("127.0.0.1".into(), port)).map(|l| l.told_by_central)
+    async fn remembered_left(state: &Arc<tokio::sync::Mutex<crate::state::AppState>>, port: u16) -> bool {
+        state.lock().await.left_communities.contains_key(&("127.0.0.1".into(), port))
     }
 
     /// K2 case 3 itself (review F6): a session the core opened moments ago, live and answered,
@@ -2380,10 +2377,9 @@ mod loop_tests {
             testing::take_events(|e| matches!(e, CoreEvent::ModActionResponded(p) if p.server_id == id)).is_empty(),
             "the quiet leave reached the UI as the user's own"
         );
-        // Remembered as left on the community's answer only: central's push for this session's
-        // own sign-in (it added the account) is still on its way and must count as an echo;
-        // central's push for this leave then makes it central's word.
-        assert_eq!(told_left(&state, community.port).await, Some(false));
+        // Remembered as left: central's push for this session's own sign-in (it added the
+        // account) is still on its way and is ignored.
+        assert!(remembered_left(&state, community.port).await);
     }
 
     /// A second push while the quiet leave of the first awaits its answer (the leave itself
@@ -2448,7 +2444,7 @@ mod loop_tests {
 
     /// K2 cases 6 and 7: a client with no connection and no loop goes at once; a community
     /// this device has no client for is still reported (the model drops a stale tile), and
-    /// both are remembered as central's word.
+    /// both are remembered as left.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_removal_drops_a_stopped_client_and_reports_one_it_has_no_client_for() {
         testing::install_recording_sink();
@@ -2463,11 +2459,11 @@ mod loop_tests {
         crate::net::central::drop_removed_membership(&state, info(stopped, 7001)).await;
         assert!(gone(&state, &stopped.to_string()).await, "a stopped client stayed");
         assert_eq!(removed_events(&stopped.to_string()), 1);
-        assert_eq!(told_left(&state, 7001).await, Some(true));
+        assert!(remembered_left(&state, 7001).await);
 
         crate::net::central::drop_removed_membership(&state, info(absent, 7002)).await;
         assert_eq!(removed_events(&absent.to_string()), 1);
-        assert_eq!(told_left(&state, 7002).await, Some(true));
+        assert!(remembered_left(&state, 7002).await);
     }
 
     /// A private community accepts members only: a session there never added the account, so
@@ -2489,7 +2485,7 @@ mod loop_tests {
         assert!(live(&state, &id).await, "a member's session in a private community was dropped");
         assert_eq!(community.seen().leaves, 0);
         assert_eq!(removed_events(&id), 0);
-        assert_eq!(told_left(&state, community.port).await, None, "K1 ran for a spared session");
+        assert!(!remembered_left(&state, community.port).await, "K1 ran for a spared session");
 
         // The sign-in on the wire when the push comes.
         let community2 = FakeCommunity::start_listed(Arc::new(|_| None), false).await;
@@ -2521,7 +2517,7 @@ mod loop_tests {
             1,
             "the session wasn't reported to the UI"
         );
-        assert_eq!(told_left(&state, community2.port).await, None, "the entry of a membership that exists stayed");
+        assert!(!remembered_left(&state, community2.port).await, "the entry of a membership that exists stayed");
 
         for id in [&id, &id2] {
             if let Some(mut c) = state.lock().await.communities.remove(id) {
@@ -2543,7 +2539,7 @@ mod loop_tests {
         let _ = removed_events(&id);
         crate::net::central::drop_removed_membership(&state, info(num_id, 9001)).await;
         assert_eq!(removed_events(&id), 0, "the join in flight was reported as removed");
-        assert_eq!(told_left(&state, 9001).await, None, "K1 ran over the user's join");
+        assert!(!remembered_left(&state, 9001).await, "K1 ran over the user's join");
         state.lock().await.joining_communities.clear();
 
         let community = FakeCommunity::accepting().await;

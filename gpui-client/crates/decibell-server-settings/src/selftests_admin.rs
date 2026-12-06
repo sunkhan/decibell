@@ -19,7 +19,7 @@
 //! - `membership-removed-live` (Design Lab): the throwaway on two devices; one joins and leaves
 //!   inside the other's 3 s grace (`MEMBERSHIP_REMOVED`, a19), and again after the other is
 //!   connected; neither device nor a fresh sign-in re-adds it. Then one joins, leaves and joins
-//!   again at once: the other shows the community (the push after central's removal is a new one).
+//!   again at once: the other does not follow inside the 60 s guard, a fresh sign-in connects.
 //! - `server-settings-guard` (Daily Gaming, alice; nothing is sent): an unsaved Overview edit holds
 //!   Server Settings on Esc, ✕, the backdrop and a tab switch (each shakes the save bar).
 
@@ -286,6 +286,23 @@ async fn assert_design_lab_not_listed(cx: &TestCx, stack: &Stack, user: &str, la
     Ok(())
 }
 
+/// A fresh sign-in of `user` connects to Design Lab (central lists the membership).
+async fn assert_design_lab_listed(cx: &TestCx, stack: &Stack, user: &str, label: &str) -> Result<()> {
+    let mut fresh = Peer::start_on(
+        label,
+        &stack.central,
+        &[
+            "login-as", user, &stack.password, "wait", "logged-in", "wait", "connected", "Design Lab",
+            "print", "in", "logout", "wait", "logged-out", "print", "out",
+        ],
+    )?
+    .context("decibell-headless vanished")?;
+    fresh.mark(cx, "in", Duration::from_secs(60)).await?;
+    fresh.mark(cx, "out", Duration::from_secs(30)).await?;
+    cx.log(format_args!("fresh sign-in ({label}): connected to Design Lab"));
+    Ok(())
+}
+
 async fn parent_membership_removed(cx: TestCx) -> Result<()> {
     let Some(stack) = stack_for(DESIGN_LAB)? else {
         skip_down(&cx);
@@ -355,9 +372,9 @@ async fn parent_membership_removed(cx: TestCx) -> Result<()> {
         assert_design_lab_not_listed(&cx, &stack, &user, "rem-c2").await?;
 
         // Round 3: device A joins, leaves and joins again at once, device B in no session with it.
-        // B hears MEMBERSHIP_ADDED, MEMBERSHIP_REMOVED, MEMBERSHIP_ADDED in central's order: the
-        // last one comes after central's own word of the removal, so it is a new registration and
-        // B shows the community (review F6: it used to ignore every push for a minute).
+        // B ignores every MEMBERSHIP_ADDED for a minute after the removal (the push could as well be
+        // another device's own connect adding the account again, which following would repeat), so
+        // it does not show the community now; a sign-in after that lists it and connects.
         let file3 = dir.0.join("r3.json");
         let shown_path = file3.with_extension("shown").display().to_string();
         let watcher3 = throwaway_child(&cx, &stack, &user, "watch-rejoin", &file3);
@@ -383,7 +400,7 @@ async fn parent_membership_removed(cx: TestCx) -> Result<()> {
         let (watched3, left3) = futures::join!(watcher3, leaver3);
         left3?;
         watched3?;
-        Ok(())
+        assert_design_lab_listed(&cx, &stack, &user, "rem-c3").await
     }
     .await;
     clean_up(&cx, &stack, Some(&user)).await;
@@ -928,7 +945,8 @@ async fn watch_removal_connected(cx: &TestCx) -> Result<()> {
 }
 
 /// Round 3 of `membership-removed-live`: the other device joined, left and joined again within
-/// seconds; this one, in no session with the community, shows it (connected) soon after.
+/// seconds; this one, in no session with the community, does not follow the re-join inside the
+/// guard (it shows the community at its next sign-in, which the parent checks).
 async fn watch_rejoin(cx: &TestCx) -> Result<()> {
     let file = state_file()?;
     let server = daily_gaming();
@@ -943,17 +961,20 @@ async fn watch_rejoin(cx: &TestCx) -> Result<()> {
     );
     touch(&file.with_extension("ready"))?;
     wait_file(cx, &file.with_extension("rejoined"), Duration::from_secs(90)).await?;
-    // The push waits 3 s before connecting; the old guard ignored it for 60.
-    let t = wait_for(cx, Duration::from_secs(20), "Design Lab to show after the other device joined it again", move |cx| {
-        let m = model(cx);
-        m.servers.read(cx).get(server).is_some() && m.connections.read(cx).is_connected(server)
-    })
-    .await?;
-    cx.log(format_args!("round 3: device B shows Design Lab {} ms after the re-join", t.as_millis()));
-    ensure!(
-        !cx.update(|_, cx| model(cx).toasts.read(cx).toasts().iter().any(|t| t.title == "Membership revoked"))?,
-        "unexpected 'Membership revoked' toast"
-    );
+    // Past the push's 3 s wait, with room: nothing connects and no tile shows.
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(8) {
+        let (connected, pending, revoked_toast) = cx.update(move |_, cx| {
+            let m = model(cx);
+            let c = m.connections.read(cx);
+            let revoked = m.toasts.read(cx).toasts().iter().any(|t| t.title == "Membership revoked");
+            (c.is_connected(server), c.is_pending(server), revoked)
+        })?;
+        ensure!(!connected && !pending, "device B followed a re-join inside the guard (connected={connected}, pending={pending})");
+        ensure!(!revoked_toast, "unexpected 'Membership revoked' toast");
+        cx.sleep(Duration::from_millis(100)).await;
+    }
+    cx.log("round 3: device B did not follow the re-join for 8 s (it shows at its next sign-in)");
     touch(&file.with_extension("shown"))
 }
 

@@ -65,24 +65,6 @@ pub struct BootConfig {
     pub e2ee_local_key: Option<[u8; 32]>,
 }
 
-/// One entry of [`AppState::left_communities`].
-#[derive(Debug, Clone, Copy)]
-pub struct LeftCommunity {
-    /// When this device learned the membership ended.
-    pub at: std::time::Instant,
-    /// Central said so itself (MEMBERSHIP_REMOVED): its pushes come in order, so a
-    /// MEMBERSHIP_ADDED after it is a new registration. False while only the community's
-    /// answer is known (central's push not seen yet, or a central from before it existed):
-    /// then the 60 s guard alone decides.
-    pub told_by_central: bool,
-}
-
-impl LeftCommunity {
-    pub fn now(told_by_central: bool) -> Self {
-        LeftCommunity { at: std::time::Instant::now(), told_by_central }
-    }
-}
-
 pub struct AppState {
     pub central: Option<CentralClient>,
     pub communities: HashMap<String, CommunityClient>,
@@ -90,11 +72,12 @@ pub struct AppState {
     /// (address → when): the answer to a leave, a kick or a ban. A MEMBERSHIP_ADDED that
     /// central sends for one of them soon after is a stale echo of the join before it, and
     /// connecting on it would join a public community again (`net::central`,
-    /// `join_added_membership`). A join the user asks for clears the entry, and so does a
-    /// MEMBERSHIP_ADDED that arrives after central's own MEMBERSHIP_REMOVED for it (central
-    /// registered the account again after the removal it told us of: that push is no echo).
+    /// `join_added_membership`). Only a join the user asks for on this device clears the entry:
+    /// a MEMBERSHIP_ADDED inside the guard is ignored whoever told of the removal (the community's
+    /// answer or central's MEMBERSHIP_REMOVED), because it may as well be another device's own
+    /// connect adding the account again, which that device is about to undo.
     /// The account's, not the device's: emptied at sign-out and when another account signs in.
-    pub left_communities: HashMap<(String, u16), LeftCommunity>,
+    pub left_communities: HashMap<(String, u16), std::time::Instant>,
     /// Communities (lowercased host, port) a join the user asked for is connecting to right
     /// now: its client isn't in `communities` until the connection is up, and a
     /// MEMBERSHIP_REMOVED in between is about the membership before this join.
