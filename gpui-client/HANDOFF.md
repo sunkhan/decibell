@@ -1802,8 +1802,12 @@ that changes what is heard needs its sample-exact test and his listening test be
   home area between the side columns), near its top, not over the whole window; the "New sign-in to your
   account" notice is a `Banner::notice` like the crash-report banner (`decibell-shell/src/main_view.rs`), which
   stays until dismissed. While Settings or a dialog is open a toast keeps its place and is drawn **above** the
-  dialog (his answer to the follow-up). Then measure `docs/toast-coverage.md` again and tell him what a toast
-  still covers. **Told on 2026-12-05 that the move changes a toast's height by about nothing** (the middle
+  dialog (his answer to the follow-up). **Measured again on 2026-12-06** (`docs/toast-coverage.md`, with S1 of the
+  review fixed): 57 of 172 placements lie over a control, mostly the first row of user Settings (Account, Appearance,
+  Audio; at 800 × 600 also Privacy's "Reset keys" while locked and Network's "Change…"), of Server and Channel
+  Settings (searches, the role list, the name field) and Go Live's options, never a kit dialog's; on the same 39
+  screens as before the move that is 52 of 156 against 53, because toasts sit at about the same height and only
+  moved sideways to the middle view's centre. **Told on 2026-12-05 that the move changes a toast's height by about nothing** (the middle
   view's content starts where toasts already sit, about 159 px down, so with Settings or a dialog open a toast
   still lies over the first row of its controls), he accepted it: "Okay, just let the toasts cover for 5 seconds
   for now. We can change it later if needed." Build a1 as decided; no second place for toasts while a dialog is

@@ -604,6 +604,41 @@ async fn assert_toast_placed(
     Ok((id, card, area))
 }
 
+/// A toast already up follows its middle column in the very frame the column changes (no new
+/// toast pushed, nothing waited for): `change` moves the column (a side column shown or hidden),
+/// exactly one frame is drawn, and in that frame the toast's centre is the new column's centre and
+/// its top hasn't moved.
+fn assert_follows_column(
+    cx: &TestCx,
+    label: &str,
+    id: decibell_ui::ToastId,
+    before: (Bounds<gpui::Pixels>, Bounds<gpui::Pixels>),
+    change: impl FnOnce(&mut gpui::App),
+) -> Result<Bounds<gpui::Pixels>> {
+    let (card_before, column_before) = before;
+    let toast_key = format!("toast:{}", id.get());
+    probes::forget(&toast_key);
+    probes::forget("toast-area-column");
+    let frames = cx.frames()?;
+    // No await between the change and the draw: no other frame can come between them.
+    cx.update(|_, cx| change(cx))?;
+    draw_pending(cx)?;
+    let drawn = cx.frames()?.since(frames).drawn;
+    let column = probes::bounds("toast-area-column").with_context(|| format!("{label}: the column wasn't drawn in the change's frame"))?;
+    let card = probes::bounds(&toast_key).with_context(|| format!("{label}: the toast wasn't drawn in the column's frame"))?;
+    let moved = f32::from(column.center().x - column_before.center().x);
+    let dx = f32::from(card.center().x - column.center().x);
+    let dy = f32::from(card.top() - card_before.top());
+    cx.log(format_args!(
+        "{label}: in the one frame drawn ({drawn}), the column's centre moved {moved:+.1} px and the toast's centre is {dx:+.1} px off it, its top {dy:+.1} px"
+    ));
+    ensure!(drawn == 1, "{label}: {drawn} frames drawn for the change, not 1");
+    ensure!(moved.abs() > 1., "{label}: the column didn't move ({column_before:?} → {column:?})");
+    ensure!(dx.abs() <= 1., "{label}: the toast's centre x {:?} is not the column's {:?} in the column's frame", card.center().x, column.center().x);
+    ensure!(dy.abs() <= 1., "{label}: the toast's top moved from {:?} to {:?}", card_before.top(), card.top());
+    Ok(card)
+}
+
 async fn check_toast_place(cx: TestCx) -> Result<()> {
     use decibell_model::live::devices::Device;
     use decibell_model::stores::overlays::modal;
@@ -613,20 +648,18 @@ async fn check_toast_place(cx: TestCx) -> Result<()> {
     open_general(&cx).await?;
     draw_pending(&cx)?;
 
-    // #general with the member list on, then off, then back on.
-    let (_, _, col_on) = assert_toast_placed(&cx, "#general (members on)", "toast-area-column", 0.).await?;
+    // #general with the member list on, then off, then back on. Each toggle is made with a toast
+    // up: it follows the column in the toggle's own frame; then a fresh toast is placed there.
+    let toggle_members = |cx: &mut gpui::App| model(cx).layout.update(cx, |l, cx| l.toggle_members_panel(cx));
+    let (id_on, card_on, col_on) = assert_toast_placed(&cx, "#general (members on)", "toast-area-column", 0.).await?;
     let pane = wait_probe(&cx, "toast-area-pane").await?;
     ensure!(col_on.size.width < pane.size.width, "expected the member list to narrow the chat column");
 
-    probes::forget("toast-area-column");
-    cx.update(|_, cx| model(cx).layout.update(cx, |l, cx| l.toggle_members_panel(cx)))?;
-    draw_pending(&cx)?;
-    let (_, _, col_off) = assert_toast_placed(&cx, "#general (members off)", "toast-area-column", 0.).await?;
+    assert_follows_column(&cx, "#general, members hidden with a toast up", id_on, (card_on, col_on), toggle_members)?;
+    let (id_off, card_off, col_off) = assert_toast_placed(&cx, "#general (members off)", "toast-area-column", 0.).await?;
     ensure!(col_off.center().x > col_on.center().x, "hiding members did not shift the chat column right");
 
-    probes::forget("toast-area-column");
-    cx.update(|_, cx| model(cx).layout.update(cx, |l, cx| l.toggle_members_panel(cx)))?;
-    draw_pending(&cx)?;
+    assert_follows_column(&cx, "#general, members shown with a toast up", id_off, (card_off, col_off), toggle_members)?;
     let (id, before, _) = assert_toast_placed(&cx, "#general (members on again)", "toast-area-column", 0.).await?;
     let toast_key = format!("toast:{}", id.get());
 
@@ -687,24 +720,22 @@ async fn check_toast_place(cx: TestCx) -> Result<()> {
     draw_pending(&cx)?;
     cx.settle().await?;
 
-    // DM (rail on, rail off, and empty state).
+    // DM (rail on, rail off, and empty state); the rail toggled with a toast up, as the member list.
+    // Uid 2 on the local stack is bob (the seed registers alice, bob, … in that order).
+    let toggle_rail = |cx: &mut gpui::App| model(cx).layout.update(cx, |l, cx| l.toggle_dm_friends_panel(cx));
     probes::forget("toast-area-column");
-    cx.update(|_, cx| actions::dm::open_dm(2, "perf2".into(), cx))?;
+    cx.update(|_, cx| actions::dm::open_dm(2, "bob".into(), cx))?;
     wait_for(&cx, Duration::from_secs(5), "DM view", |cx| nav(cx).0 == ActiveView::Dm).await?;
     draw_pending(&cx)?;
-    let (_, _, dm_on) = assert_toast_placed(&cx, "DM (rail on)", "toast-area-column", 48.).await?;
+    let (dm_id_on, dm_card_on, dm_on) = assert_toast_placed(&cx, "DM (rail on)", "toast-area-column", 48.).await?;
 
-    probes::forget("toast-area-column");
-    cx.update(|_, cx| model(cx).layout.update(cx, |l, cx| l.toggle_dm_friends_panel(cx)))?;
-    draw_pending(&cx)?;
-    let (_, _, dm_off) = assert_toast_placed(&cx, "DM (rail off)", "toast-area-column", 48.).await?;
+    assert_follows_column(&cx, "DM, friends rail hidden with a toast up", dm_id_on, (dm_card_on, dm_on), toggle_rail)?;
+    let (dm_id_off, dm_card_off, dm_off) = assert_toast_placed(&cx, "DM (rail off)", "toast-area-column", 48.).await?;
     ensure!(dm_off.center().x > dm_on.center().x, "hiding the DM friends rail did not widen the DM column");
 
+    assert_follows_column(&cx, "DM, friends rail shown with a toast up", dm_id_off, (dm_card_off, dm_off), toggle_rail)?;
     probes::forget("toast-area-column");
-    cx.update(|_, cx| {
-        model(cx).layout.update(cx, |l, cx| l.toggle_dm_friends_panel(cx));
-        model(cx).dm.list.update(cx, |l, cx| l.set_active(None, cx));
-    })?;
+    cx.update(|_, cx| model(cx).dm.list.update(cx, |l, cx| l.set_active(None, cx)))?;
     draw_pending(&cx)?;
     assert_toast_placed(&cx, "DM (empty)", "toast-area-column", 0.).await?;
 

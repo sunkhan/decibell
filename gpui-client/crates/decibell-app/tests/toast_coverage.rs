@@ -2,12 +2,20 @@
 //! active middle column 14 px below its header (or 46 px below the visible window's top when
 //! there is no middle view). This measures, for the main views and every dialog and settings tab
 //! the app has a screen of, at the 1280 × 800 default and the 800 × 600 minimum, which of the
-//! kit's controls a one-line toast ("Encryption unlocked") and a two-line one ("New sign-in to
-//! your account" with its device line) lie over: the toast's drawn bounds against each control's
-//! (the census of `decibell_harness::probes`), counting only controls inside the dialog or
-//! settings window the screen shows (what is behind a modal is covered by it already; main views
-//! count every control in the window). A measurement, not a check: it prints a Markdown table (and
-//! writes it to `DECIBELL_TOAST_COVERAGE` when set).
+//! kit's controls a one-line toast ("Encryption unlocked") and a two-line one ("Signed out" with
+//! its "2 other devices were signed out." line, what Settings → Devices raises) lie over: the
+//! toast's drawn bounds against each control's (the census of `decibell_harness::probes`). Under a
+//! dialog card, a settings window or the Go Live card only what that container lays out counts
+//! (laid out after it, on the census's clock; for a dialog or settings window, inside its
+//! rectangle too): what is behind a modal is covered by it already. Main views count every control
+//! in the window. A measurement, not a check: it prints a Markdown table (and writes it to
+//! `DECIBELL_TOAST_COVERAGE` when set); `docs/toast-coverage.md` holds the last one.
+//!
+//! Every screen starts with no recorded toast area: the area is a thread-local keyed by window id
+//! (`decibell_ui::toast`), each screen opens a new app on this thread, and a new app's first window
+//! gets the same id, so a screen without the shell would otherwise be measured at the previous
+//! screen's middle view instead of the 46 px fallback. (In the app, one per process, window ids are
+//! never reused: GPUI's are versioned slotmap keys.)
 //!
 //! Built with `--features capture`; no GPU needed (layout only).
 
@@ -110,6 +118,8 @@ fn open(name: &str, (w, h): (f32, f32)) -> (HeadlessAppContext, AnyWindowHandle)
         .expect("a window")
         .into();
     cx.simulate_window_scale_factor_change(window, 1.);
+    // No area left from the previous screen's app (see the module's doc).
+    cx.update_window(window, |_, window, _| decibell_ui::clear_toast_area(window)).unwrap();
     for _ in 0..3 {
         cx.update_window(window, |_, window, _| window.refresh()).unwrap();
         cx.run_until_parked();
@@ -129,26 +139,37 @@ fn measure(cx: &mut HeadlessAppContext, window: AnyWindowHandle, toast: Toast) -
     cx.run_until_parked();
     let toast = probes::bounds(&format!("toast:{}", id.get())).expect("the toast was drawn");
     // The kit's controls (the census) and what the features probe for their self-tests (links,
-    // rows, tabs, tiles), less the toast's own.
+    // rows, tabs, tiles), less the toast's own, each with when it was laid out: a dialog's or
+    // a settings window's content is laid out after the page behind it, so what was laid out
+    // before the container is under it and isn't counted (before 2026-12-06 the page's own
+    // controls behind a settings window at 800 × 600 were listed as covered).
     let own = format!("({}-", id.get());
-    let mut census: Vec<(String, Bounds<Pixels>)> =
-        probes::census().into_iter().filter(|(what, _)| !what.contains(&own)).map(|(w, b)| (w.to_string(), b)).collect();
+    let mut census: Vec<(String, Bounds<Pixels>, u64)> = probes::census_ordered()
+        .into_iter()
+        .filter(|(what, _, _)| !what.contains(&own))
+        .map(|(w, b, t)| (w.to_string(), b, t))
+        .collect();
     census.extend(
-        probes::all_bounds()
+        probes::all_bounds_ordered()
             .into_iter()
-            .filter(|(key, _)| !key.starts_with("toast"))
-            .map(|(key, b)| (format!("[{key}]"), b)),
+            .filter(|(key, _, _)| !key.starts_with("toast"))
+            .map(|(key, b, t)| (format!("[{key}]"), b, t.unwrap_or(0))),
     );
-    let dialog = census.iter().filter(|(what, _)| what == "dialog").map(|(_, b)| *b).next_back();
-    let frame = census.iter().filter(|(what, _)| what == "settings window").map(|(_, b)| *b).next_back();
-    let (container, area) = match (dialog, frame) {
-        (Some(d), _) => ("dialog", Some(d)),
-        (None, Some(f)) => ("settings window", Some(f)),
-        (None, None) => ("window", None),
+    let last = |name: &str| census.iter().filter(|(what, _, _)| what == name).max_by_key(|(_, _, t)| *t).map(|(_, b, t)| (*b, *t));
+    // The Go Live dialog is a card of its own (its options panel sits beside it): only what it
+    // lays out counts, wherever it is.
+    let (container, area, since) = match (last("dialog"), last("settings window"), last("[go-live-card]")) {
+        (Some((b, t)), _, _) => ("dialog", Some(b), t),
+        (None, Some((b, t)), _) => ("settings window", Some(b), t),
+        (None, None, Some((_, t))) => ("Go Live", None, t),
+        (None, None, None) => ("window", None, 0),
     };
     let mut covered = Vec::new();
-    for (what, bounds) in &census {
-        if what == "dialog" || what == "settings window" || bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+    for (what, bounds, t) in &census {
+        if what == "dialog" || what == "settings window" || what == "[go-live-card]" || bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
+            continue;
+        }
+        if *t <= since && container != "window" {
             continue;
         }
         if let Some(area) = area
@@ -164,6 +185,8 @@ fn measure(cx: &mut HeadlessAppContext, window: AnyWindowHandle, toast: Toast) -
             }
         }
     }
+    // The probes come from a map: sorted, a rerun prints the same table.
+    covered.sort();
     cx.update_window(window, |_, _, cx| Toasts::dismiss_all(cx)).unwrap();
     Measured { toast, container, covered }
 }
@@ -183,7 +206,7 @@ fn what_toasts_cover_in_dialogs_and_settings() {
             let origin = cx.update_window(window, |_, window, cx| decibell_ui::visible_window_bounds(window, cx).origin).unwrap();
             for (label, toast) in [
                 ("one line", Toast::success("Encryption unlocked")),
-                ("two lines", Toast::warning("New sign-in to your account").body("Linux · Decibell 0.9.4 · 127.0.0.1")),
+                ("two lines", Toast::success("Signed out").body("2 other devices were signed out.")),
             ] {
                 let m = measure(&mut cx, window, toast);
                 let rel = |v: Pixels, o: Pixels| f32::from(v - o).round();
