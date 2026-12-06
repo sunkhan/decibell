@@ -123,6 +123,24 @@ fn message_text_breaks_between_words() {
         assert!(line.width <= 100. + 1. / 64., "long line {index} is {} px wide", line.width);
     }
 
+    // Words, then one too long for the line: the long word first goes to a line of its own (the
+    // words' line ends at the space before it), then breaks inside where each line is full.
+    let mixed = format!("short words {}", "x".repeat(200));
+    let start = "short words ".len();
+    let lines = layout(&engine, &mixed, Wrapping::MESSAGE, 100.);
+    assert!(lines.line_count() >= 3, "{} lines", lines.line_count());
+    assert_eq!(lines.line(1).unwrap().text.0 as usize, start, "the long word didn't start the second line");
+    for index in 0..lines.line_count() {
+        let line = lines.line(index).unwrap();
+        assert!(line.width <= 100. + 1. / 64., "mixed line {index} is {} px wide", line.width);
+        if index > 1 {
+            assert!(line.text.0 as usize > start, "line {index} starts before the long word");
+        }
+    }
+    // `break-all` instead fills the first line with the start of the long word.
+    let filled = layout(&engine, &mixed, Wrapping::BREAK_ALL, 100.);
+    assert!(filled.line(1).unwrap().text.0 as usize > start, "BREAK_ALL put the long word on a line of its own");
+
     // `Wrapping::BREAK_ALL` keeps the old `break-all` behaviour for the fidelity corpus and
     // values meant to fill their lines.
     let break_all = layout(&engine, text, Wrapping::BREAK_ALL, 100.);
