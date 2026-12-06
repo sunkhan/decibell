@@ -1735,20 +1735,31 @@ source was not tried (the 1080p ball source already stalled once in the first tr
   **Closed for online devices by a19** (`MEMBERSHIP_REMOVED` push from central, 2026-12-05): when central deletes
   a membership row it pushes `MEMBERSHIP_REMOVED` to the account's devices, which record `left_communities`, stop
   pending/backing-off connects, and quietly leave a core-opened rejoin accepted less than 10 s ago.
-  **Since the review's fixes (2026-12-06, F6)**: (1) a `left_communities` entry says whether central itself told
-  of the removal (`LeftCommunity::told_by_central`); the router looks at a `MEMBERSHIP_ADDED` as it arrives
-  (`registered_again`, before the 3 s wait): after central's own `MEMBERSHIP_REMOVED` it is a new registration and
-  the entry goes, so a re-join within the minute reaches the other devices; after only the community's answer
-  (this device's own leave, central's push not seen yet, or a central from before a19) it is still taken for the
-  earlier join's echo for 60 s. This rests on central handling a community's notices in the order the community
-  sent them (one queue, one exchange at a time, `src/community/central_sync.hpp`; central reads no reply for
-  these, so two could in principle overlap on its database pool: then the device is deaf for the minute, as
-  before, never worse). (2) the quiet leave happens only in a **public** community (`SessionFlags::public`, from
-  the sign-in answer's `public_listing`): a private one lets members in only, so a session there never added the
-  account, and leaving it would cost a new invite. (3) a push while a join the user asked for is still connecting
-  is left alone (`AppState::joining_communities`); a second push sends no second leave; the quiet leave's send no
-  longer waits inside central's router; `left_communities` is emptied at sign-out and on an account switch.
+  **Since the review's fixes (2026-12-06, F6)**: (1) the quiet leave happens only in a **public** community
+  (`SessionFlags::public`, from the sign-in answer's `public_listing`): a private one lets members in only, so a
+  session there never added the account, and leaving it would cost a new invite. (2) a push while a join the user
+  asked for is still connecting is left alone (`AppState::joining_communities`); a second push sends no second
+  leave; the quiet leave's send no longer waits inside central's router; `left_communities` is emptied at sign-out
+  and on an account switch.
+  **The 60 s guard is unchanged: a `MEMBERSHIP_ADDED` inside it is ignored after either kind of removal** (the
+  community's answer or central's `MEMBERSHIP_REMOVED`). So a re-join within a minute of a leave is not followed
+  by the account's other devices until their next sign-in. **Following a re-join at once was tried and taken out
+  again** (first F6 commit, `registered_again`: "an `ADDED` after central's own `REMOVED` is a new registration"):
+  central also sends `MEMBERSHIP_ADDED` for a sign-in a device's core made on its own, which that device is about
+  to undo. With central slow (an exchange of 3 to 13 s): A joins and leaves; B connects on the late `ADDED#1` and
+  adds the account again; `REMOVED#1` makes B leave quietly; `ADDED#2` (B's own sign-in) reached A after
+  `REMOVED#1`, A followed it and added the account again; `REMOVED#2` made A leave; `ADDED#3` reached B; and so
+  on for as long as central stayed slow. With the guard it ends after B's one bounce (unit test
+  `after_another_devices_bounce_the_device_that_left_does_not_join_again`). Central also runs a community's two
+  one-shot notices on its database pool, so two pushes can swap order: a device cannot rely on their order.
+  **Two ways to follow a re-join properly, for the owner to choose later**: the community's sign-in answer saying
+  whether this sign-in added the account, so that only a real join is announced or followed (a wire change); or
+  parking the `MEMBERSHIP_ADDED` and honouring it only if no `MEMBERSHIP_REMOVED` followed by the end of the guard
+  (client only; the tile shows up to a minute late, and it is exposed to central swapping two pushes).
   **Remaining cases** (none can be closed without the community's help, i.e. a wire change):
+  (0) **one bounce under a slow central**: a device connects on a late `MEMBERSHIP_ADDED` before the removal's
+  push arrives, adds the account again, and leaves again when it does (if that push takes longer than the 10 s
+  grace, the re-add stays);
   (a) a device that never gets the push (cut off from central when it is sent, a19 Open point 6) and whose own
   client then reconnects to a public community adds the account again;
   (b) a device **signing in while the row is deleted**: its sign-in reply still listed the membership, the push

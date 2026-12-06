@@ -5152,14 +5152,18 @@ test, the renderer's typecheck; golden events + one. Unrun: everything `cfg(wind
   of 5, the head 4 of 5. The community's suite, rebuilt against the new proto: **780 of 780**. No schema change
   (`central_schema` unchanged), `load.py` not rerun (nothing on the sign-in path, threads, locks or
   per-connection memory changed).
-- **Fixes after the review (2026-12-06, client and core only; no further wire or server change)**: a
-  `MEMBERSHIP_ADDED` that arrives after central's own `MEMBERSHIP_REMOVED` is a new registration (a re-join
-  within the minute reaches the account's other devices; the 60 s guard stays for a removal known only from the
-  community's answer); the quiet leave only in a public community (a private one never adds on sign-in); a push
-  during the connect of a user's own join is left alone; one leave per removal; the leave's send off central's
-  router; `left_communities` emptied at sign-out. New core tests for the quiet leave itself, a refusal while
-  flagged, the stopped-client and no-client cases, the private community, the join in flight and the ordered
-  pushes; `membership-removed-live` gained a third round (join, leave, join again: the other device shows it).
+- **Fixes after the review (2026-12-06, client and core only; no further wire or server change)**: the quiet
+  leave only in a public community (a private one never adds on sign-in); a push during the connect of a user's
+  own join is left alone; one leave per removal; the leave's send off central's router; `left_communities`
+  emptied at sign-out. The 60 s guard stays as built: a `MEMBERSHIP_ADDED` inside it is ignored after either kind
+  of removal, so a re-join within the minute reaches the account's other devices at their next sign-in. A first
+  version of these fixes followed an `ADDED` that arrived after central's own `REMOVED`; it was taken out: such a
+  push is also what another device's own re-add produces, and under a slow central two devices then took turns
+  re-adding and leaving. It also relied on the order of central's pushes, which the hazard above (two one-shot
+  notices on central's database pool) does not guarantee. New core tests for the quiet leave itself, a refusal
+  while flagged, the stopped-client and no-client cases, the private community, the join in flight, the guard's
+  rule and the two-device chain; `membership-removed-live` gained a third round (join, leave, join again: the
+  other device does not follow inside the guard, a fresh sign-in connects).
   Still open, and why none can be closed without the community's help: `gpui-client/HANDOFF.md` §5, "Leaving a
   community right after joining it" (a device that misses the push; a device signing in while the row is
   deleted; central seconds behind the community with a re-join inside that delay).
