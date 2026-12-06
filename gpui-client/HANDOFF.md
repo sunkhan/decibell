@@ -10,7 +10,7 @@ for every behaviour. Owner decision 2026-11-26: GPUI, not Qt (`qt-client/` is th
 (the stream path), `gpui-client/PARITY.md` (the checklist), `docs/FEATURES.md`, `ARCHITECTURE.md` §7.3,
 `electron-client/HANDOFF.md` §5 (native gotchas apply here too).
 
-## Resume here (state on 2026-12-06, 02:30: the owner's 23 commits are reviewed; everything the review found is fixed and stacked locally, unpushed; the final verification waits for his word)
+## Resume here (state on 2026-12-06: the owner's 21 decisions are built, reviewed, fixed and verified; what is left is his own tests and a few small decisions)
 
 **Read this section, then `PARITY.md` and §6.** Nothing else is needed to continue. The local stack is up
 unless the machine restarted (`tools/dev/local-stack.sh status` / `up`); a reboot also empties `/tmp` and the
@@ -18,25 +18,34 @@ session scratchpad (nothing that matters lives there: logs and captures are unde
 
 ### Where things stand
 
-- **Head on 2026-12-05: `7fa1123f` plus record commits and one fix, a14 (`29e3fe03`: a picture too large to
-  show keeps its thumbnail, says "Too large to show at full size" with a "Save original" link, and is never
-  fetched or decoded for viewing; §6 (a) a14).** On the fix's tree: the four `cargo check` configurations,
-  clippy with `-D warnings` and `cargo test --locked --workspace` (976 passed, 0 failed, 68 ignored) by its
-  agent; `tools/win-check.sh`, the two crates' tests, and the self-tests `content-viewer-too-large`,
-  `content-viewer`, `content-viewer-tools`, `content-scroll-images` (4 of 4, the private display) run again
-  before the landing; the Windows Native Check on GitHub is green on its landing (`0836a57e`) and on
-  `c10b48ed`. The full suite was not rerun for it. **The last full verification is `7fa1123f`'s.** On it: the four `cargo check` configurations, `cargo clippy --locked --workspace
-  --all-targets -- -D warnings`, `tools/win-check.sh`, `cargo test --locked --workspace` and the core's
-  `cargo test --locked --lib` (1,569 tests passed, 0 failed, 82 ignored), the Windows Native Check on GitHub
-  (green), and **the whole self-test suite: 322 of 323 passed in one run on the private display** (2026-12-04,
-  20:47–21:57, log `~/.cache/decibell-dev/scratch/full4/run.log`); the one failure, `content-copy-image` (it
-  needs the real desktop's clipboard, and so the focus, while the owner was using the machine), passed 3 of 3
-  when run again.
-- **`PARITY.md`: 103 rows, 56 done, 30 needs owner, 17 partial** (2026-12-05; it was 52 / 51 / 0 the day
-  before). The 17 are not regressions: each is a row where the owner decided a change on 2026-12-05 that is
-  not built yet (the row says what is **Missing**). Four rows closed because he decided to keep what there is.
-  What each `needs owner` row needs is in §6: (b) listening tests, (c) checks by eye or hand, (d) two machines,
-  (e) Windows and other GPUs.
+- **Head on 2026-12-06: the owner's 23 commits of 2026-12-05 (his §6 (a) decisions, built by him) and the 39
+  commits that fix what their review found** (`docs/decisions-2026-12-05/REVIEW.md`: the result per decision,
+  what was fixed, what is left for him). **Verified as a whole on `4b74d960`** (the stack under its last document
+  commits; 2026-12-06, 12:43 to 14:50, a freshly restarted machine with nothing else of this work running;
+  `docs/decisions-2026-12-05/review/verify-final.md`): the four `cargo check` configurations, `cargo clippy
+  --locked --workspace --all-targets -- -D warnings` and `tools/win-check.sh` pass; `cargo test --locked
+  --workspace` 1,034 passed, 0 failed, 68 ignored; the core's `cargo test --locked --lib` 654 passed, 0 failed,
+  14 ignored; **every self-test once on the private display: 319 of 320** (the 7 that need the real desktop left
+  out by name: `content-copy-image`, `composer-paste-image`, `chat-geometry`, `video-two`,
+  `settings-keybinds-record`, `window-state`, `attention`); the 20 self-tests whose code or helpers changed
+  3 of 3 each; `packaging/tests/release_e2e.py`'s updater cases 19 of 19, three times; `theme_screens` and
+  `toast_coverage` pass. The one failure, **`chat-live`**, failed 2 of 11 runs ("timed out after 10 s waiting for
+  the next older page") and passed the 9 others; no commit of the stack touches chat paging or the servers, the
+  cause is not found (§5 open items). The servers' own suites ran on `8b96259a`, and nothing under `src/` or
+  `proto/` changed since: central 427 of 427 plain and under ThreadSanitizer, no report under AddressSanitizer +
+  UBSan (one test of central's suite races there, as it does before a19), the community's 780 of 780
+  (`review/verify-servers.md`).
+- **`voice-echo-room` and a10 (48 kHz), not settled.** The test failed 4 of 8 runs on 2026-12-05 after the
+  owner's commits, so it was run ten times with a10 and ten times with a10's three code files reverted,
+  interleaved, on the quiet machine: 8 of 10 passed either way (with a10 two failures at the 60 ms rig, without
+  it two at the 20 ms rig). At the 60 ms rig a10 removes less echo and less evenly (median of runs 49.8 dB
+  against 75.8 dB; 57 of 60 plays reach 15 dB against 60 of 60; p about 0.09); at 20 ms the difference goes the
+  other way and is not significant. A lean, not a proof: the owner's listening test decides (§6 b3 step 2 on
+  speakers, now at 48 kHz), and a longer comparison would firm it up. The test itself is not reliable enough to
+  gate on at 6-of-6 plays: it fails about one run in five on either binary.
+- **`PARITY.md`: 103 rows, 57 done, 46 needs owner, 0 partial** (2026-12-06). What each `needs owner` row needs
+  is in §6: (a) "From the review's fixes" (four small points for him), (b) listening tests, (c) checks by eye or
+  hand, (d) two machines, (e) Windows and other GPUs.
 - **Electron is abandoned** (owner, 2026-12-02; CLAUDE.md): its bar gates nothing, the addon is not kept
   building, its released 0.9.4 stays the baseline the resource targets are measured against. **Four themes**
   (Pure Black the default); the capture set is `docs/captures.md` (23 screens × 4 themes, Nocturne and Matinee
@@ -103,6 +112,12 @@ session scratchpad (nothing that matters lives there: logs and captures are unde
 - `content-copy-image`, `attention`, `chat-geometry` and a few more need the real desktop (`REAL_DISPLAY` in
   `tools/selftest.sh`, each with its reason); they fail when the owner's own windows hold the focus.
 - The core has about 126 clippy lints left, 36 of them in audio code and left alone on purpose.
+- `chat-live` times out at its first older page about one run in five (2 of 11 on 2026-12-06; it passed the two
+  full runs before); cause not found, no code of 2026-12-05 / 06 touches chat paging. `voice-echo-room` fails
+  about one run in five on any build (its rule is 6 of 6 plays with 15 dB removed at every rig).
+- While a program of the owner's holds many pipes (a Wine game: about 1,300), new pipes get 8 KiB instead of
+  64 KiB (`/proc/sys/fs/pipe-user-pages-soft`). The self-tests' recording helpers no longer depend on it (they
+  read while `parec` records, since 2026-12-06); a new helper that reads a pipe only after its writer ended will.
 - Untracked build products in `aur/decibell-gpui/` (rc2 to rc5 tarballs and packages) are the owner's: not for
   the repository.
 - The KWin helper the window tests use leaves a 2-byte `decibell-perf-kwin-scripts-<id>.json` in
@@ -174,79 +189,21 @@ with their stream; FFmpeg enums are range-checked before the transmute.
 
 ### What to do next, in order
 
-0. **The owner's 23 commits (`41e640aa..8b96259a`, 2026-12-05) are reviewed and verified; what the review found
-   is being closed.** The result per decision, everything that was run and the numbered list of what is left
-   (F1 to F13) are in **`gpui-client/docs/decisions-2026-12-05/REVIEW.md`** (the reviewers' full reports beside it
-   in `review/`). In short: no blocker in code; all four build configurations, clippy, the Windows type-check,
-   1,006 + 633 tests, central's and the community's suites pass; 310 of 320 self-tests passed in one run (two
-   broken by T-9's taller user panel, six by this machine's pipe allowance while the owner's game ran, one flake,
-   the known `video-vaapi`), and the 20 new or changed ones 3 of 3. `PARITY.md` is 57 done / 40 needs owner /
-   6 partial: the six name the review's item (F1 a6's Studio senders after a moderator's move; F2, F3 a11's NACK
-   timing at 120 fps and a retarget race; F4 a15's linked GIFs; F5 a24's lost wake; F6 a19's untested quiet
-   leave; F9 the toast coverage measurement).
-   **2026-12-06, about 02:30: every item is fixed and stacked locally; only the final verification is left, and
-   it waits for the owner's word** (he could not keep the machine on for the two hours it takes: "can you cancel
-   the final verification? We will do it tomorrow."). Nothing is running; the local stack is **down**
-   (`tools/dev/local-stack.sh up`). **Nothing of the fixes is pushed: `origin/gpui-client` is still the owner's
-   head plus record commits, and `PARITY.md` there still shows the six partial rows.** What exists, all local:
-   - **`wip/land` in `.worktrees/land`, head `09563a24`: the landing stack**, 39 commits on `6e4c2dd8`: the
-     seven fix branches (`wip/review-tests` F9 F10, `wip/fix-client` F1 F13, `wip/fix-a19` F6 F11,
-     `wip/fix-pictures` F4, `wip/fix-small` F5, `wip/fix-streams` F2 F3 F7 F8 F12, `wip/fix-voice-ui` the
-     voice-interface small points) picked in that order, and one comment fix. Each branch passed its own checks
-     and self-tests. The stack as a whole was read by an independent reviewer
-     (`~/.cache/decibell-dev/scratch/owner-review/fixes-review.md`): two faults in the fixes, both corrected and
-     stacked (a19: following a re-join at once could loop under a slow central, taken out again; a24: one retry
-     for a check near a wake that fails). On the stack before its last 12 commits: the four `cargo check`
-     configurations, clippy, `tools/win-check.sh`, workspace tests 1,026 passed / 0 failed / 68 ignored, core
-     653 / 0 / 14 (`~/.cache/decibell-dev/scratch/owner-review/land1/summary.txt`).
-   - **`wip/docs` in `.worktrees/docs`, head `b95ad936`**: one commit on top of `wip/land` with the documents
-     for the landing (`REVIEW.md` "Fixed on 2026-12-06", `PARITY.md` 57 done / 46 needs owner / 0 partial,
-     `CLAUDE.md`'s `MEMBERSHIP_REMOVED` sentence, the review log, §6 (a) "From the review's fixes": the owner's
-     new open points). Pick it onto `wip/land` after the verification, and correct it first if the verification
-     finds something.
-   - **To do, on his word: the final verification**, brief `~/.cache/decibell-dev/scratch/owner-review/
-     verify-final.md`, started once and stopped a few minutes in (`verify-final-report.md` there: what is done,
-     the 7 real-desktop tests to leave out by name, the release-test wrapper's text, the 12 self-tests whose
-     check code changed). In short: the checks and tests on `09563a24`; the test binary; every self-test once on
-     the private display, failures rerun; `release_e2e.py`'s updater cases three times; `theme_screens` and
-     `toast_coverage` with one open question (does the corrected coverage method under-count?); and **the
-     `voice-echo-room` comparison**: it failed 4 of 8 runs since the owner's commits (its 60 ms rig), always on
-     a loaded machine, and a10 (48 kHz) is in its path: ten runs on the landing binary against ten on the same
-     tree with a10's three code files reverted (they revert cleanly), on a quiet machine. If a10 turns out to
-     weaken echo cancellation there, that is the audio rule: tell the owner before anything lands.
-   - **Then land**: first `git -C .worktrees/land rebase gpui-client` (`gpui-client` moved past `wip/land`'s
-     base by record commits to this file; never force-push), then `tools/land.sh pick wip/docs`, fast-forward
-     `gpui-client` to `wip/land`, push, wait for the
-     Windows Native Check; copy `verify-final-report.md` to `docs/decisions-2026-12-05/review/verify-final.md`;
-     write the new head's verification into "Where things stand" (it still describes `7fa1123f`); delete the
-     build output of `.worktrees/fix-a19`, `fix-client`, `fix-streams` (about 40 GB each) and remove those
-     worktrees and `.worktrees/docs`; give the owner the one checklist of his own tests (step 3).
-   - **Waiting for the owner besides** (§6 (a) "From the review's fixes" on `wip/docs`; none blocks the
-     landing): T-12's lilac, shown to him on 2026-12-06 (captures in
-     `~/.cache/decibell-dev/scratch/owner-review/t12/`): keep or change; a19's quiet leave only in public
-     communities, and the race that needs a community-side change to close; a11's two changed numbers (resend
-     dedupe 40 ms, tail quiet 65 ms); a2's question about which pinned people keep the person tiles.
-   If the session was cut off: everything above is on disk; start from `REVIEW.md` on `wip/docs`
-   (`git -C .worktrees/docs show HEAD:gpui-client/docs/decisions-2026-12-05/REVIEW.md`).
-1. **Wait for the owner.** He answered §6 (a) on 2026-12-05 and chose "Wait for my word" before any of it is
-   built. Later that day he said how he means to go on: "I was thinking I could implement them and then you could
-   review." So: **he implements, the session reviews.** What to build, where and how is written out per decision
-   in `gpui-client/docs/decisions-2026-12-05/` (start at its `README.md`: the rules, the checks to run before
-   pushing, the table of decisions, six things the reading turned up that he should know first, a sensible order).
-   Start no agent and no build of these until he says so; when he pushes, review each decision against its note,
-   run the checks and the self-tests it names, and report per decision.
-2. **If he hands the building back instead**, build §6 (a)'s "To build" list from those notes, the usual way
-   (agents on `wip/*` branches, landed one at a time with the checks). A split that keeps files apart: voice in the core (a9 DTX, a10 48 kHz, a6's fold to mono, each
-   with its sample-exact tests); streams in the core (a11 parity inside the bitrate and served NACKs); voice
-   UI (a2 the grid, a3, a4, a5's tooltip, a6's setting and stage, a7's texts, T-9); the shell and themes (a1
-   toasts and the banner with a new coverage measurement, T-6, T-10, T-11, T-12, T-14); pictures (a15; a14's
-   message fix he asked for at once, see §6);
-   Go Live and updates (a12's note, a24's 6-hour re-check); and a19 alone (`MEMBERSHIP_REMOVED`: the one wire
-   and central change he allowed, with central's e2e suite and sanitizers). `docs/FEATURES.md` follows each
-   (7.5, 7.15, the "not built" list for a26's spellcheck and zoom, now "never").
-3. **Then his tests**: one updated checklist of (b) to (e), shortest route first, with what changed since §6
-   was written (b1 at 48 kHz and without DTX, b6 with the new setting, d2 with NACKs served, c1 with the new
-   toasts).
+1. **The owner's own tests** (§6 (b) to (e)): everything an agent can run here is run. What changed for him
+   since §6 was first written: b1 and b3 at 48 kHz and without DTX (b3 step 2 on speakers matters most: see
+   "`voice-echo-room` and a10" above); b5 / b6 with the setting "Ignore spatial position for Studio Mode"; d2
+   with NACKs served, at 60 and 120 fps under loss; c1 with the toasts in the middle view, the sign-in banner,
+   the two-row user panel in voice and the "+N streams" tile; c15 with the overnight-sleep check of the update
+   timer.
+2. **His open points from the review's fixes** (§6 (a) "From the review's fixes"; none blocks): T-12's lilac
+   (captures shown to him on 2026-12-06); a19's quiet leave only in public communities, and the race only a
+   community-side change can close; a11's two changed numbers; a2's question about pinned people. Then his
+   older open decisions (§6 (a) "Still open": T-8, the licence, his own update site, Sentry).
+3. **Loose ends an agent can take, when the machine is free**: `chat-live`'s intermittent timeout at the first
+   older page (2 of 11 runs; catch one with logging on); a longer `voice-echo-room` comparison with and without
+   a10 if he wants numbers before listening; the capture set (`docs/captures.md`, taken 2026-12-04) shows the
+   screens before T-9, T-12, T-14, a1 and a2: retake it when he wants to check by eye from pictures.
+   Central is rebuilt on the Hetzner box by him (a19's push); a server from before simply never sends it.
 4. The quiet-desktop comparison run stays cancelled (above); don't start it.
 5. Housekeeping when convenient: the stale `.worktrees/perf` (three uncommitted files from 2026-11, look before
    removing); `wip/*` branches of landed work can be deleted locally (none is pushed); the KWin helper's 2-byte
@@ -2095,6 +2052,9 @@ tests its `PARITY.md` row names, and none of it has been heard by anyone.
   A hears B exactly while B's panel shows B unmuted. Nothing about how B sounds changes.
 - **b3. Echo cancellation** (7.4; C-3 … C-7, C-9, C-46). Echo cancellation on, its reference the whole system's
   output:
+  *(Since a10 the streams open at 48 kHz. The echo self-test, run ten times each way on 2026-12-06, leans
+  towards a10 removing less echo at its 60 ms rig, without proving it ("Where things stand"): listen to step 2 on
+  speakers with that in mind, and say if B hears themselves where they did not before.)*
   1. B's voice on a headset, a game or video playing on B's speakers: A hears none of it through B's microphone.
      B changes the OS default output during the session: the new device's echo is cancelled again within a
      moment; B unplugs and replugs the speakers; B restarts PipeWire (`systemctl --user restart pipewire

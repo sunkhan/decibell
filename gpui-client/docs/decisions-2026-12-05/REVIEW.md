@@ -118,6 +118,23 @@ were made able to; the documents and captures the notes asked for.
 - a24 (9): the overnight-sleep check (c15; on Windows `docs/windows-owner-checks.md` §8).
 - T-12: he had not seen the lilac before it landed; the captures were shown to him on 2026-12-06.
 
+## The final verification (2026-12-06, on `4b74d960`: the owner's commits and all the fixes)
+
+| Check | Result |
+|---|---|
+| The four `cargo check` configurations, `cargo clippy … -D warnings`, `tools/win-check.sh` | pass |
+| `cargo test --locked --workspace --no-fail-fast` | 1,034 passed, 0 failed, 68 ignored |
+| The core's `cargo test --locked --lib` | 654 passed, 0 failed, 14 ignored |
+| Every self-test once, private display (320 of 327; the 7 that need the real desktop left out) | 319 passed, 1 failed (`chat-live`) |
+| `chat-live` again | failed 2 of 11 runs in all ("timed out after 10 s waiting for the next older page"); no commit here touches paging; cause not found |
+| The 20 self-tests whose code or helpers changed, three runs each | 20 of 20 passed 3 of 3 |
+| `release_e2e.py`, the updater cases, three times | 19 of 19 each |
+| `theme_screens`, `toast_coverage` | pass; the coverage table is `docs/toast-coverage.md`'s, and the measurement does not under-count (one full frame per measurement, counted) |
+| `voice-echo-room`, 10 runs with a10 and 10 without, interleaved | 8 of 10 either way; at the 60 ms rig a10 removes less echo (median 49.8 dB against 75.8 dB, p about 0.09): a lean, not a proof; the owner's listening test decides |
+
+The full report, with every run of the echo comparison, is `review/verify-final.md`. The servers' suites were
+not rerun: nothing under `src/` or `proto/` changed after `8b96259a`.
+
 ## To fix (as found on 2026-12-05; kept as the record)
 
 Each item: what is wrong, where, a fix, and the test that should exist afterwards. **Bold** ids are code.
