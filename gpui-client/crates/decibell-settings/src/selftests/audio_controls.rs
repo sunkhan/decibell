@@ -10,14 +10,14 @@
 //!   pressed with Enter (D-20), the ducking amount's with Space.
 //! - The Enhanced segment: saved as level 2 and the test's chain runs DeepFilterNet3 (the core's log,
 //!   read by the parent).
-//! - The Auto badge at rest; the automatic-sensitivity description follows Noise Suppression (Off
-//!   warns it only follows loudness, Standard restores speech detection); Stereo stream audio's
+//! - The Auto badge at rest; the automatic-sensitivity description and the bar's caption follow
+//!   Noise Suppression (Off: it only follows loudness; Standard: speech detection); Stereo stream audio's
 //!   switch saves both ways (what it does to a stream: `voice-stream-stereo`).
 
 use decibell_harness::test_signals::{self, Player};
 
 use super::*;
-use crate::tabs::audio::{AUTO_SENSITIVITY_DESC_DEFAULT, AUTO_SENSITIVITY_DESC_NS_OFF};
+use crate::tabs::audio::{AUTO_SENSITIVITY_DESC_DEFAULT, AUTO_SENSITIVITY_DESC_NS_OFF, SENSITIVITY_CAPTION_DEFAULT, SENSITIVITY_CAPTION_NS_OFF};
 
 const OUT_ENV: &str = "DECIBELL_TEST_OUT_SINK";
 const NAME: &str = "settings-audio-controls";
@@ -28,7 +28,7 @@ const AMPLITUDE: f32 = 0.1;
 pub fn selftests() -> Vec<SelfTest> {
     vec![SelfTest {
         name: NAME,
-        about: "Settings → Audio out of voice, on null sinks: Hear myself plays the mic test's input on the output device; Input Volume 200 % doubles the meter and the loopback, Output Volume 50 % halves the loopback; Reset puts 100 % back (Tab + Enter, Space for the ducking amount's); Enhanced runs DeepFilterNet3 (the log); the Auto badge and automatic-sensitivity description following Noise Suppression; Stereo stream audio's switch saved both ways",
+        about: "Settings → Audio out of voice, on null sinks: Hear myself plays the mic test's input on the output device; Input Volume 200 % doubles the meter and the loopback, Output Volume 50 % halves the loopback; Reset puts 100 % back (Tab + Enter, Space for the ducking amount's); Enhanced runs DeepFilterNet3 (the log); the Auto badge, and the automatic-sensitivity description and the bar's caption following Noise Suppression; Stereo stream audio's switch saved both ways",
         run: |cx| Box::pin(parent(cx)),
     }]
 }
@@ -140,26 +140,28 @@ async fn check(cx: TestCx) -> Result<()> {
 
     // Auto sensitivity's description follows Noise Suppression (a7): Standard uses speech
     // detection; Off warns that it only follows loudness.
-    ensure!(
-        probes::text_of("audio-auto-sensitivity-text").as_deref() == Some(AUTO_SENSITIVITY_DESC_DEFAULT),
-        "with Standard noise suppression, auto-sensitivity text reads {:?}",
-        probes::text_of("audio-auto-sensitivity-text"),
-    );
+    // So does the caption under the bar (a7): "speech" only where the gate listens for it.
+    let texts = || (probes::text_of("audio-auto-sensitivity-text"), probes::text_of("audio-sensitivity-caption"));
+    let reads = move |description: &str, caption: &str| {
+        let (d, c) = texts();
+        d.as_deref() == Some(description) && c.as_deref() == Some(caption)
+    };
+    ensure!(reads(AUTO_SENSITIVITY_DESC_DEFAULT, SENSITIVITY_CAPTION_DEFAULT), "with Standard noise suppression the description and caption read {:?}", texts());
     click_probe(&cx, "audio-ns:0").await?;
     wait_for(&cx, Duration::from_secs(3), "noise suppression off", move |cx| s(cx).noise_suppression_level == 0).await?;
     draw_pending(&cx)?;
-    wait_for(&cx, Duration::from_secs(3), "auto-sensitivity text for Noise Suppression Off", |_| {
-        probes::text_of("audio-auto-sensitivity-text").as_deref() == Some(AUTO_SENSITIVITY_DESC_NS_OFF)
+    wait_for(&cx, Duration::from_secs(3), "the description and caption for Noise Suppression Off", move |_| {
+        reads(AUTO_SENSITIVITY_DESC_NS_OFF, SENSITIVITY_CAPTION_NS_OFF)
     })
     .await?;
     click_probe(&cx, "audio-ns:1").await?;
     wait_for(&cx, Duration::from_secs(3), "noise suppression Standard", move |cx| s(cx).noise_suppression_level == 1).await?;
     draw_pending(&cx)?;
-    wait_for(&cx, Duration::from_secs(3), "auto-sensitivity text restored for Standard", |_| {
-        probes::text_of("audio-auto-sensitivity-text").as_deref() == Some(AUTO_SENSITIVITY_DESC_DEFAULT)
+    wait_for(&cx, Duration::from_secs(3), "the description and caption back for Standard", move |_| {
+        reads(AUTO_SENSITIVITY_DESC_DEFAULT, SENSITIVITY_CAPTION_DEFAULT)
     })
     .await?;
-    cx.log("auto-sensitivity description follows Noise Suppression (Off -> loudness text, Standard -> speech text)");
+    cx.log("the automatic-sensitivity description and the bar's caption follow Noise Suppression (Off: loudness; Standard: speech)");
     // Measured raw: no processing, the gate open.
     cx.update(|_, cx| {
         actions::voice::set_auto_sensitivity(false, cx);

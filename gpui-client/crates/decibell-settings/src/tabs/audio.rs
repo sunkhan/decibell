@@ -427,6 +427,18 @@ fn auto_sensitivity_description(studio: bool, ns: u8) -> &'static str {
     }
 }
 
+/// The caption under the bar in automatic mode with Noise Suppression Off: the gate follows
+/// loudness, not speech (owner decision a7).
+pub(crate) const SENSITIVITY_CAPTION_NS_OFF: &str = "Bar turns green when your mic opens";
+
+/// The caption under the bar in automatic mode with Noise Suppression on.
+pub(crate) const SENSITIVITY_CAPTION_DEFAULT: &str = "Bar turns green when speech opens your mic";
+
+/// The caption under the threshold bar in automatic mode for the suppression level `ns`.
+fn sensitivity_caption(ns: u8) -> &'static str {
+    if NsMode::from_level(ns) == NsMode::Off { SENSITIVITY_CAPTION_NS_OFF } else { SENSITIVITY_CAPTION_DEFAULT }
+}
+
 /// What a click on Echo Cancellation, Noise Suppression or Automatic Gain Control saves. In Studio
 /// Mode the three are bypassed and drawn dimmed, and a click changes nothing: each saved choice
 /// waits, as the person left it, for Studio Mode to end (audit 2, C-25, D-18; owner decision a3).
@@ -957,11 +969,8 @@ impl AudioTab {
                 )
             })
             .when(auto, |this| {
-                let caption = if NsMode::from_level(self.shown.ns) == NsMode::Off {
-                    "Bar turns green when your mic opens"
-                } else {
-                    "Bar turns green when speech opens your mic"
-                };
+                let caption = sensitivity_caption(self.shown.ns);
+                decibell_shell::probes::text("audio-sensitivity-caption", &SharedString::new_static(caption));
                 this.child(
                     div().mt_2p5().child(
                         Label::new(caption)
@@ -1283,6 +1292,15 @@ mod tests {
         assert_eq!(auto_sensitivity_description(false, 0), AUTO_SENSITIVITY_DESC_NS_OFF);
         assert_eq!(auto_sensitivity_description(false, 1), AUTO_SENSITIVITY_DESC_DEFAULT);
         assert_eq!(auto_sensitivity_description(false, 2), AUTO_SENSITIVITY_DESC_DEFAULT);
+    }
+
+    /// The caption under the bar in automatic mode says "speech" only where the gate listens for
+    /// speech: not with Noise Suppression Off (owner decision a7).
+    #[test]
+    fn the_bar_caption_follows_noise_suppression() {
+        assert_eq!(sensitivity_caption(0), "Bar turns green when your mic opens");
+        assert_eq!(sensitivity_caption(1), "Bar turns green when speech opens your mic");
+        assert_eq!(sensitivity_caption(2), "Bar turns green when speech opens your mic");
     }
 
     #[test]
