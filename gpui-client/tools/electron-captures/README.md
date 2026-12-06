@@ -20,7 +20,7 @@ node tools/electron-captures/pairs.mjs                  # GPUI | Electron | diff
 tools/electron-captures/typecheck.sh                    # tsc over runtime/ + pages/ (strict)
 ```
 
-`tools/electron-captures/final-set.sh` makes the capture set: 23 screens in the native client's four themes
+`tools/electron-captures/final-set.sh` makes the capture set: 26 screens in the native client's four themes
 (drawn headless with `decibell-capture --app`, every feature's panes in the shell), Nocturne and Matinee beside
 these pages' captures where Electron has the screen; the pairs and their page under
 `~/.cache/decibell-dev/captures/final/`, the JPEGs and the table in `docs/captures.md`. Electron is abandoned:
