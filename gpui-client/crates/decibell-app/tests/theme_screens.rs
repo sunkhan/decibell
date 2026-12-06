@@ -12,10 +12,11 @@
 //!   colour), no more than a few pixels may have the exact colour of a `--color-bg-*` that belongs
 //!   only to another theme family (Pure Black and its OLED variant are one family; black and white,
 //!   which video and letter avatars draw in every theme, are left out).
-//! - What the set showed wrong and was fixed (T-1 to T-4, T-9): the DM row's unread count at the
-//!   avatar's top-right, the user panel's stream count on one line, the spatial stage's nickname,
-//!   the DM header's encryption chip, and the user panel's two-row voice layout (name/status above
-//!   the four buttons in a session, one row outside).
+//! - What the set showed wrong and was fixed (T-1 to T-4, T-6, T-9): the DM row's unread count at
+//!   the avatar's top-right, the user panel's stream count on one line, the spatial stage's
+//!   nickname, the DM header's encryption chip, Matinee's slider, threshold and audio-player tracks
+//!   in its own track colour, and the user panel's two-row voice layout (name/status above the four
+//!   buttons in a session, one row outside).
 //!
 //! Built with `--features capture` (GPUI's `test-support`); needs a GPU or a software Vulkan / GL
 //! driver: without one the test says so and passes. `DECIBELL_THEME_SCREENS_PNG_DIR` keeps the
@@ -57,6 +58,8 @@ const SCREENS: &[(&str, bool)] = &[
     ("voice-spatial", false),
     ("toasts-main", false),
     ("toasts-dialog", true),
+    // The chat pane alone (no shell, so no title bar to read): for its voice note's player (T-6).
+    ("content-attachments", true),
 ];
 
 /// More pixels than this of another theme's exact surface colour is a colour written by hand.
@@ -248,6 +251,26 @@ fn check_fixes(name: &str, theme: ThemeId) {
     }
 }
 
+/// T-6 (a22): Matinee draws its slider, threshold and audio-player tracks in `ThemeId::track()`
+/// (#d6d2de), a colour nothing else in Matinee has; before, they were its `--color-bg-lighter`, the
+/// pane's colour, and didn't show. (In the other themes the track is their `--color-bg-lighter`, as
+/// before: `decibell-theme`'s `the_track_shows_on_matinee_and_is_unchanged_elsewhere`.)
+fn check_tracks(name: &str, theme: ThemeId, image: &image::RgbaImage) {
+    if theme != ThemeId::Matinee {
+        return;
+    }
+    let what = match name {
+        "settings-appearance" => "the Text size and List density sliders",
+        "settings-audio-processing" => "the Voice Activity Threshold bar",
+        "content-attachments" => "the voice note's seek and volume bars",
+        _ => return,
+    };
+    let track = rgb(theme.track());
+    assert_ne!(track, rgb(theme.palette().color_bg_lighter));
+    let count = image.pixels().filter(|p| [p.0[0], p.0[1], p.0[2]] == track).count();
+    assert!(count >= 200, "{name} {theme}: {count} px of the track colour {}: {what} aren't drawn in it", theme.track());
+}
+
 #[test]
 fn every_screen_of_the_set_draws_in_each_theme_in_its_own_colours() {
     let keep = std::env::var("DECIBELL_THEME_SCREENS_PNG_DIR").ok();
@@ -261,6 +284,7 @@ fn every_screen_of_the_set_draws_in_each_theme_in_its_own_colours() {
                 image.save(format!("{dir}/{name}-{theme}.png")).expect("saving the capture");
             }
             check_fixes(name, theme);
+            check_tracks(name, theme, &image);
             // The title bar's middle, clear of its text: the theme's own colour.
             if !dimmed {
                 let want = rgb(theme.palette().color_bg_titlebar);
