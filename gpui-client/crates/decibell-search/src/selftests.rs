@@ -56,7 +56,7 @@ pub fn selftests() -> Vec<SelfTest> {
         parent!("search-narrow", "(local stack) below 1024 px the results float over the chat; Jump closes them"),
         parent!("search-encrypted", "(local stack) a word search reports #vault (encrypted) as not searched, and the notice says so"),
         parent!("search-nickname", "(local stack) results by a member the roster hasn't loaded show their server nickname (looked up), not their account name"),
-        parent!("search-media", "(local stack) has:image results: the tiles on screen show the community's 320 px thumbnails, wanted on screen; a scroll hands over the rows it brings; closing the panel lets every tile go"),
+        parent!("search-media", "(local stack) has:image results: the tiles on screen show the community's thumbnail for their boxes (320 px at scale 1), wanted on screen; a scroll hands over the rows it brings; closing the panel lets every tile go"),
         SelfTest {
             name: "search-audio",
             about: "(local stack) has:audio in #clips: the result holds the chat's audio card; its play button plays the WAV (to a null output) without jumping; its time moves while the panel shows the card, whatever the message list says, and stops being mirrored once the panel closes",
@@ -1247,9 +1247,9 @@ fn tiles_on_screen(cx: &mut App, scale: f32) -> Result<Vec<PicKey>> {
     let view = crate::shown_results(cx).context("no results")?;
     let view = view.read(cx);
     let (top, height) = (f32::from(view.scroll_handle().offset()), f32::from(view.scroll_handle().viewport_height()));
-    if height <= 0. {
+    let Some(column) = view.column().filter(|_| height > 0.) else {
         return Ok(Vec::new());
-    }
+    };
     let results = model(cx).chat.search.read(cx).results.clone();
     let mut keys = Vec::new();
     for (id, row_top, row_height) in view.row_offsets() {
@@ -1257,7 +1257,7 @@ fn tiles_on_screen(cx: &mut App, scale: f32) -> Result<Vec<PicKey>> {
             continue;
         }
         if let Some(message) = results.iter().find(|m| m.id == id) {
-            keys.extend(crate::result_row::tile_keys(daily_gaming(), message, scale));
+            keys.extend(crate::result_row::tile_keys(daily_gaming(), message, column, scale));
         }
     }
     Ok(keys)
@@ -1309,13 +1309,16 @@ async fn check_media(cx: TestCx) -> Result<()> {
     cx.log(format_args!("has:image in #general: {} results", a.total));
     ensure!(!a.results.is_empty(), "no picture in #general");
     let first = wait_tiles_shown(&cx, "the first screen").await?;
-    // `#general`'s fixture pictures all have 320 / 640 / 1280 thumbnails: a 64 px tile takes the
-    // 320 (`pickThumbnailSize(mask, 160)` in the renderer), never the original.
+    // `#general`'s fixture pictures all have 320 / 640 / 1280 thumbnails: a tile takes the smallest
+    // that covers its box at the device pixels (`tile_box`: at most the column's width and 200 px
+    // tall, so the 320 at scale 1), never the original.
     ensure!(
-        first.iter().all(|k| matches!(k.source, Source::Attachment { thumb: 320, .. })),
-        "a tile asked for something else than the 320 px thumbnail: {:?}",
-        first.iter().map(|k| &k.source).collect::<Vec<_>>()
+        first.iter().all(|k| matches!(k.source, Source::Attachment { thumb, .. } if thumb != 0 && thumb >= k.w.max(k.h) && (thumb == 320 || thumb / 2 < k.w.max(k.h)))),
+        "a tile asked for another picture than the thumbnail its box wants: {:?}",
+        first.iter().map(|k| (&k.source, k.w, k.h)).collect::<Vec<_>>()
     );
+    let sizes: Vec<String> = first.iter().map(|k| format!("{}x{}", k.w, k.h)).collect();
+    cx.log(format_args!("the tiles' boxes in device pixels: {}", sizes.join(", ")));
     // A screen further down: the rows it brings are handed over and shown.
     let list = cx.update(|_, cx| crate::shown_results(cx).map(|v| v.read(cx).scroll_handle().clone()))?.context("no results")?;
     let by = f32::from(list.viewport_height());

@@ -1089,8 +1089,15 @@ The text channel header's search box and the results panel (`features/search/`, 
 - **Media tiles draw through the chat's picture pipeline** (`decibell_chat_content::tile::Tile` over
   `pictures::Pictures`: the same fetches, caches and decode caps as the message list). A tile's picture is the
   renderer's `thumbUrl` (`result_row::tile_source`): a GIF's original (it plays), else the server thumbnail for
-  the 64 px box at the device pixels (320), else an image's original; a video without a poster shows the film
-  icon. The view hands the pipeline the tiles of the rows within 800 px of the viewport as its wants, the ones
+  the tile's box at the device pixels (320 at scale 1), else an image's original; a video without a poster shows
+  the film icon. The boxes are the owner's (2026-12-08, *native only*: the renderer's tiles are 64 px squares;
+  "not original size, but higher"), `result_row::tile_box`: a lone picture keeps its shape, scaled down to fit
+  the column's width and 200 px (never up), at least 64 px a side (cropped to fill then; no recorded size: the
+  chat's 260 × 180 fitted); two to four share the row as equal squares (149 / 97 / 71 px beside the chat while
+  the list scrolls, its column then 305 px; 129 / 84 / 61 floating, 265 px), whole pixels. A tile 100 px or more across draws the play badge and the film icon
+  larger. The tile row's height is its tallest tile; the keys follow the column (`TileWants` tells again when
+  it moves). A tile shows the chat's blur (the attachment's ThumbHash) while its picture loads and under one
+  that failed (the renderer's tiles show only their dark ground). The view hands the pipeline the tiles of the rows within 800 px of the viewport as its wants, the ones
   on screen as visible (`TileWants`, told from `ScrollArea::on_frame` after the frame and only when those rows
   change, as the lists' `RowSlot::near`), and lets them go when the list goes (a new search's skeleton, an
   empty or failed search, the panel's release). `search-media` checks it against the local stack;
@@ -1105,8 +1112,9 @@ The text channel header's search box and the results panel (`features/search/`, 
   rows. `search-audio` plays the stack's `#clips` WAV from a result (to the null output).
 - **Differences from the renderer** (listed, not hidden): no `tabular-nums` (decibell-text has no font
   features); result bodies draw code blocks and display maths as monospace text in the paragraph; a media
-  tile whose picture failed shows the chat's broken-image mark in its corner (the renderer's `<img alt="">`
-  shows nothing over the dark tile); the disabled "Relevant" segment has no title tooltip (the kit's
+  tile whose picture failed shows the chat's broken-image mark in its corner over the blur, and on a tile 100 px
+  or more across the file's name beside it, as the chat does (the renderer's `<img alt="">` shows nothing over
+  the dark tile); the disabled "Relevant" segment has no title tooltip (the kit's
   `Segment` has none); Escape closes the panel when the focus is nowhere, in the panel or on the message list
   (GPUI can't tell whether the focused element is a text field, which the renderer exempts); menu text of
   13 px sits up to 1 px higher than Chromium's (line boxes of 19.5 px).

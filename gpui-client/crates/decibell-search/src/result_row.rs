@@ -1,7 +1,7 @@
 //! One search result (`SearchResult` in `SearchResultsPanel.tsx`): a card with the quoted line of
 //! a reply, the avatar, the sender's name and time, the body with the matched words marked
 //! (`line-clamp-6`), and the attachments' tiles (pictures through the chat's pipeline:
-//! [`tile_source`]) and file rows; "Jump" shows on hover.
+//! [`tile_source`], in the boxes of [`tile_box`]) and file rows; "Jump" shows on hover.
 //!
 //! Heights are computed here, exactly, for every result (the panel's list is windowed: its rows'
 //! offsets must be known up front); the body's layout is built again only for the rows on screen.
@@ -20,6 +20,7 @@ use std::sync::Arc;
 use decibell_attachments::AttachmentKind;
 use decibell_chat_content::attachments::{audio_card_height, endpoint_known, picture_source, poster_source};
 use decibell_chat_content::pictures::{Fit, PicKey, Source, Spec};
+use decibell_chat_content::sizing::{FALLBACK_H, FALLBACK_W};
 use decibell_chat_content::style::ContentStyle;
 use decibell_model::ServerId;
 use decibell_model::chat::{Attachment, DecryptError, Message};
@@ -47,10 +48,17 @@ pub const BODY_TOP: f32 = 2.;
 /// The quoted line: 12 px text (line height 18) and `mb-1`.
 pub const REPLY_LINE: f32 = 18.;
 pub const REPLY_GAP: f32 = 4.;
-/// Media tiles: `mt-2 h-16`; a file row: `mt-2`, `border py-1.5` around a 13 px line.
+/// Media tiles: `mt-2`, then their row ([`tile_box`]); a file row: `mt-2`, `border py-1.5`
+/// around a 13 px line.
 pub const MEDIA_TOP: f32 = 8.;
-pub const TILE: f32 = 64.;
 pub const FILE_TOP: f32 = 8.;
+/// The space between a result's tiles (`gap-1.5`).
+pub const TILE_GAP: f32 = 6.;
+/// The tallest a tile gets: a lone picture's box is at most the column's width and this tall.
+pub const TILE_MAX_H: f32 = 200.;
+/// The least a lone picture's box gets on either side: the renderer's `h-16 w-16` tile (a smaller
+/// picture, or a very wide or tall one, is scaled to fill it and cropped).
+pub const TILE_MIN: f32 = 64.;
 /// A channel's heading over its results: `mt-3`, a 12 px line, `mb-1.5`.
 pub const HEADING: f32 = 12. + 18. + 6.;
 /// The heading's `mt-3` past the card above's `mb-1.5` (the two collapse).
@@ -329,30 +337,57 @@ pub fn split_attachments(message: &Message) -> (Vec<&Attachment>, Vec<&Attachmen
 /// when there are more).
 pub const TILES: usize = 4;
 
-/// The picture a media tile shows (`thumbUrl`): a GIF's original (it plays), else the server
-/// thumbnail picked for the 64 px box at the device pixels, else an image's original. `None`: a
-/// video without a poster (the tile shows the film icon and no play badge).
-pub fn tile_source(server: ServerId, a: &Attachment, scale: f32) -> Option<Source> {
-    match a.kind {
-        AttachmentKind::Video => poster_source(server, a, TILE, TILE, scale),
-        _ => Some(picture_source(server, a, TILE, TILE, scale)),
+/// A tile's box (width, height) when `shown` tiles share the row of a column `column` px wide.
+/// Owner decision 2026-12-08 (*native only*: the renderer's tiles are 64 px squares): bigger
+/// pictures, though not the chat's size. A lone picture keeps its shape, scaled down to fit the
+/// column's width and [`TILE_MAX_H`] (never up), at least [`TILE_MIN`] a side (cropped to fill
+/// then); one with no recorded size gets the chat's 260 × 180 fallback, fitted the same way. Two to
+/// four share the row as equal squares. Whole pixels.
+pub fn tile_box(a: &Attachment, shown: usize, column: f32) -> (f32, f32) {
+    let column = column.max(TILE_MIN);
+    if shown <= 1 {
+        let (w, h) = if a.width == 0 || a.height == 0 { (FALLBACK_W, FALLBACK_H) } else { (a.width as f32, a.height as f32) };
+        let fit = (column / w).min(TILE_MAX_H / h).min(1.);
+        ((w * fit).round().clamp(TILE_MIN, column), (h * fit).round().clamp(TILE_MIN, TILE_MAX_H))
+    } else {
+        let side = ((column - (shown - 1) as f32 * TILE_GAP) / shown as f32).floor().clamp(1., TILE_MAX_H);
+        (side, side)
     }
 }
 
-/// The key a tile's picture is decoded for: the 64 px box, covered (`object-cover`).
-pub fn tile_key(source: Source, scale: f32) -> PicKey {
-    PicKey::new(source, Spec { width: TILE, height: TILE, scale, fit: Fit::Cover, upscale: true })
+/// How many tiles a result with `media` pictures and videos draws.
+pub fn tiles_shown(media: usize) -> usize {
+    media.min(TILES)
 }
 
-/// The keys of `message`'s tiles that have a picture.
-pub fn tile_keys(server: ServerId, message: &Message, scale: f32) -> impl Iterator<Item = PicKey> + '_ {
-    message
-        .attachments
-        .iter()
-        .filter(|a| is_tile(a))
-        .take(TILES)
-        .filter_map(move |a| tile_source(server, a, scale))
-        .map(move |source| tile_key(source, scale))
+/// The height of a result's tile row (its `mt-2` excluded): its tallest tile.
+pub fn tile_row_height(media: &[&Attachment], column: f32) -> f32 {
+    let shown = tiles_shown(media.len());
+    media.iter().take(TILES).map(|a| tile_box(a, shown, column).1).fold(0., f32::max)
+}
+
+/// The picture a media tile shows (`thumbUrl`): a GIF's original (it plays), else the server
+/// thumbnail picked for its `w` × `h` box at the device pixels, else an image's original. `None`:
+/// a video without a poster (the tile shows the film icon and no play badge).
+pub fn tile_source(server: ServerId, a: &Attachment, w: f32, h: f32, scale: f32) -> Option<Source> {
+    match a.kind {
+        AttachmentKind::Video => poster_source(server, a, w, h, scale),
+        _ => Some(picture_source(server, a, w, h, scale)),
+    }
+}
+
+/// The key a tile's picture is decoded for: its `w` × `h` box, covered (`object-cover`).
+pub fn tile_key(source: Source, w: f32, h: f32, scale: f32) -> PicKey {
+    PicKey::new(source, Spec { width: w, height: h, scale, fit: Fit::Cover, upscale: true })
+}
+
+/// The keys of `message`'s tiles that have a picture, in a column `column` px wide.
+pub fn tile_keys(server: ServerId, message: &Message, column: f32, scale: f32) -> impl Iterator<Item = PicKey> + '_ {
+    let shown = tiles_shown(message.attachments.iter().filter(|a| is_tile(a)).count());
+    message.attachments.iter().filter(|a| is_tile(a)).take(TILES).filter_map(move |a| {
+        let (w, h) = tile_box(a, shown, column);
+        tile_source(server, a, w, h, scale).map(|source| tile_key(source, w, h, scale))
+    })
 }
 
 /// Whether a tile can fetch anything yet: the community named its attachment endpoint
@@ -401,8 +436,9 @@ pub fn file_row_height(style: &ResultStyle) -> f32 {
     2. * CARD_BORDER + 12. + style.file_line
 }
 
-/// The card's height for `message` (its `mb-1.5` included), `body` laid out at the column's width.
-pub fn card_height(message: &Message, body: Option<&Body>, decrypt_line: f32, style: &ResultStyle, audio: &AudioSizing) -> f32 {
+/// The card's height for `message` (its `mb-1.5` included), `body` laid out at the column's width
+/// (`column` px).
+pub fn card_height(message: &Message, body: Option<&Body>, decrypt_line: f32, column_w: f32, style: &ResultStyle, audio: &AudioSizing) -> f32 {
     let mut column = style.header_height;
     if message.decrypt_error.is_some() {
         column += BODY_TOP + decrypt_line.max(12.);
@@ -411,7 +447,7 @@ pub fn card_height(message: &Message, body: Option<&Body>, decrypt_line: f32, st
     }
     let (media, files) = split_attachments(message);
     if !media.is_empty() {
-        column += MEDIA_TOP + TILE;
+        column += MEDIA_TOP + tile_row_height(&media, column_w);
     }
     for a in files {
         column += FILE_TOP + if is_audio_card(a) { audio.height(a) } else { file_row_height(style) };
@@ -512,4 +548,84 @@ pub enum Item {
     Heading { channel: gpui::SharedString, first: bool },
     Result(Arc<Message>),
     Sentinel,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn picture(width: u32, height: u32) -> Attachment {
+        Attachment {
+            id: 1,
+            message_id: 1,
+            kind: AttachmentKind::Image,
+            filename: "a.png".into(),
+            mime: "image/png".into(),
+            size_bytes: 1,
+            url: SharedString::default(),
+            position: 0,
+            created_at: 0,
+            purged_at: 0,
+            width,
+            height,
+            thumbnail_size_bytes: 0,
+            thumbnail_sizes_mask: 0,
+            duration_ms: 0,
+            placeholder: SharedString::default(),
+            encrypted: false,
+            key_b64: None,
+            chunk_bytes: 0,
+        }
+    }
+
+    /// The panel's column beside the chat (400 px panel) and floating (360 px), while the list
+    /// scrolls (its 10 px bar taken: 315 and 275 px without).
+    const WIDE: f32 = 305.;
+    const FLOATING: f32 = 265.;
+
+    #[test]
+    fn a_lone_picture_keeps_its_shape_within_the_column_and_200_px() {
+        // A 16:9 screenshot: as wide as the column.
+        assert_eq!(tile_box(&picture(1920, 1080), 1, WIDE), (305., 172.));
+        assert_eq!(tile_box(&picture(1920, 1080), 1, FLOATING), (265., 149.));
+        // A portrait photo: 200 px tall.
+        assert_eq!(tile_box(&picture(1536, 2048), 1, WIDE), (150., 200.));
+        // Smaller than the cap: its own size, never scaled up.
+        assert_eq!(tile_box(&picture(150, 100), 1, WIDE), (150., 100.));
+        // Tiny or a sliver: the renderer's 64 px tile at least, cropped to fill.
+        assert_eq!(tile_box(&picture(16, 16), 1, WIDE), (64., 64.));
+        assert_eq!(tile_box(&picture(4000, 100), 1, WIDE), (305., 64.));
+        assert_eq!(tile_box(&picture(50, 3000), 1, WIDE), (64., 200.));
+        // No recorded size: the chat's 260 × 180 fallback, fitted.
+        assert_eq!(tile_box(&picture(0, 0), 1, WIDE), (260., 180.));
+        assert_eq!(tile_box(&picture(0, 0), 1, 200.), (200., 138.));
+    }
+
+    #[test]
+    fn several_pictures_share_the_row_as_squares() {
+        let p = picture(1920, 1080);
+        assert_eq!(tile_box(&p, 2, WIDE), (149., 149.));
+        assert_eq!(tile_box(&p, 3, WIDE), (97., 97.));
+        assert_eq!(tile_box(&p, 4, WIDE), (71., 71.));
+        assert_eq!(tile_box(&p, 4, FLOATING), (61., 61.));
+        // The squares and their gaps fit the column, the floating one included.
+        for column in [WIDE, FLOATING] {
+            for shown in 2..=TILES {
+                let side = tile_box(&p, shown, column).0;
+                assert!(shown as f32 * side + (shown - 1) as f32 * TILE_GAP <= column, "{shown} tiles in {column}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_row_is_as_tall_as_its_tallest_tile() {
+        let (wide, tall) = (picture(1920, 1080), picture(1536, 2048));
+        assert_eq!(tile_row_height(&[&wide], WIDE), 172.);
+        assert_eq!(tile_row_height(&[&tall], WIDE), 200.);
+        assert_eq!(tile_row_height(&[&wide, &tall], WIDE), 149.);
+        // Past four, the fourth carries "+N": four squares.
+        let five = [&wide, &wide, &wide, &wide, &tall];
+        assert_eq!(tiles_shown(five.len()), TILES);
+        assert_eq!(tile_row_height(&five, WIDE), 71.);
+    }
 }

@@ -5323,3 +5323,20 @@ jump; the time moves while the panel shows the card although the list says its r
 closes it is no longer mirrored, and the audio plays on); screen `search-results-media` shows the card.
 Also found: a scratch worktree built with this tree's `gpui-client/target` left build-script binaries with the
 worktree's path baked in (HANDOFF "A scratch worktree gets a target directory of its own").
+
+### Feature: larger pictures in search results (2026-12-08, branch `gpui-client`, native only)
+
+The owner asked for the results' pictures to be bigger ("not original size, but higher than it is right now")
+and chose the layout from three offered: a lone picture keeps its shape, scaled down to fit the result's column
+(305 px beside the chat while the list scrolls, 265 px with the panel floating) and 200 px of height, never
+scaled up and never under the old 64 px a side (cropped to fill then); two to four share the row as equal squares
+(149 / 97 / 71 px beside the chat). Electron's tiles stay 64 px squares. One rule, `result_row::tile_box`, gives the boxes to the measured
+height (the row is its tallest tile), the drawing and the picture keys, so the prefetched picture is the one
+drawn; the keys follow the column. Each tile asks for the server thumbnail that covers its box at the device
+pixels (the 320 at scale 1, as before; the 640 on a 2× display for a lone picture). The play badge and the film
+icon grow on tiles 100 px or more across. At these sizes a tile still loading, or whose picture failed, was a
+large black box (the renderer's tiles show only their dark ground): tiles now show the chat's blur (the
+attachment's ThumbHash) meanwhile, and a large one that failed shows the file's name beside the broken mark. Also, separately: the owner's report that attachment audio was silent
+in the development build was its profile's setting (separate stream output on, to the HDMI output), not a fault.
+Tests: unit tests of the boxes (`result_row::tests`), self-test `search-media` (each tile takes the thumbnail for
+its box), screen `search-results-media`.

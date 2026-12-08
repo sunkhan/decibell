@@ -63,11 +63,13 @@ struct TileWants {
     told: Cell<Option<Told>>,
 }
 
-/// What [`TileWants`] told last: (search seq, rows, near rows, rows on screen, scale bits).
-type Told = (u32, usize, (usize, usize), (usize, usize), u32);
+/// What [`TileWants`] told last: (search seq, rows, near rows, rows on screen, column and scale
+/// bits: a tile's box follows the column).
+type Told = (u32, usize, (usize, usize), (usize, usize), u32, u32);
 
 impl TileWants {
-    fn tell(&self, frame: decibell_ui::ScrollFrame, items: &[Item], heights: &RowHeights, seq: u32, scale: f32, cx: &mut App) {
+    #[allow(clippy::too_many_arguments)]
+    fn tell(&self, frame: decibell_ui::ScrollFrame, items: &[Item], heights: &RowHeights, seq: u32, column: f32, scale: f32, cx: &mut App) {
         let server = self.server;
         if frame.viewport <= 0. {
             return;
@@ -76,7 +78,7 @@ impl TileWants {
         let (top, bottom) = (frame.offset, frame.offset + frame.viewport);
         let near = heights.range(count, px(top - NEAR_PX), px(bottom + NEAR_PX));
         let visible = heights.range(count, px(top), px(bottom));
-        let told = (seq, count, (near.start, near.end), (visible.start, visible.end), scale.to_bits());
+        let told = (seq, count, (near.start, near.end), (visible.start, visible.end), column.to_bits(), scale.to_bits());
         if self.told.get() == Some(told) {
             return;
         }
@@ -86,7 +88,7 @@ impl TileWants {
             for index in near {
                 if let Item::Result(message) = &items[index] {
                     let on_screen = visible.contains(&index);
-                    wants.extend(result_row::tile_keys(server, message, scale).map(|key| Want { key, visible: on_screen }));
+                    wants.extend(result_row::tile_keys(server, message, column, scale).map(|key| Want { key, visible: on_screen }));
                 }
             }
         }
@@ -458,6 +460,12 @@ impl ResultsView {
         )
     }
 
+    /// The width of the results' text column as last drawn (the tiles' boxes follow it), for the
+    /// self-tests.
+    pub fn column(&self) -> Option<f32> {
+        self.rows.as_ref().map(|rows| rows.column)
+    }
+
     /// Results whose heights are known (one number each).
     pub fn measured(&self) -> usize {
         self.heights.len()
@@ -614,7 +622,7 @@ fn card_height(message: &Message, highlight: Option<&Highlighter>, column: f32, 
     });
     let body = (message.decrypt_error.is_none() && !message.content.is_empty())
         .then(|| result_row::body(message, highlight, column, style, engine));
-    result_row::card_height(message, body.as_ref(), decrypt, style, audio)
+    result_row::card_height(message, body.as_ref(), decrypt, column, style, audio)
 }
 
 impl Render for ResultsView {
@@ -822,7 +830,7 @@ impl ResultsView {
                 if let Some(trigger) = &load_trigger {
                     trigger(frame, window, cx);
                 }
-                tiles.tell(frame, &items, &heights, seq, scale, cx);
+                tiles.tell(frame, &items, &heights, seq, column, scale, cx);
             }
         };
         ScrollArea::new("search-results-list")
@@ -1182,6 +1190,7 @@ fn result_card(message: &Arc<Message>, rows: &Rc<Rows>, ink: &Ink, window: &mut 
     let (media, files) = result_row::split_attachments(message);
     let media_row = (!media.is_empty()).then(|| {
         let more = media.len().saturating_sub(result_row::TILES);
+        let shown = result_row::tiles_shown(media.len());
         let scale = style.scale;
         let fetchable = result_row::tiles_fetchable(server, cx);
         let corners = gpui::Corners::all(ink.radius_md);
@@ -1191,18 +1200,24 @@ fn result_card(message: &Arc<Message>, rows: &Rc<Rows>, ink: &Ink, window: &mut 
             .gap_1p5()
             .children(media.iter().take(result_row::TILES).enumerate().map(|(i, a)| {
                 // `thumbUrl`: the picture through the chat's pipeline (this view hands it the
-                // tiles near the viewport: `TileWants`), drawn over the dark ground with nothing
-                // else while it loads (the `<img>` has no placeholder); a video without a poster
-                // shows the film icon instead.
-                let source = result_row::tile_source(server, a, scale);
+                // tiles near the viewport: `TileWants`), over the dark ground and the blur; a
+                // video without a poster shows the film icon instead.
+                // A lone picture keeps its shape; several share the row as squares (`tile_box`).
+                let (w, h) = result_row::tile_box(a, shown, rows.column);
+                let source = result_row::tile_source(server, a, w, h, scale);
                 let has_source = source.is_some();
                 let video = a.kind == decibell_attachments::AttachmentKind::Video;
+                // The renderer's badge and icon suit its 64 px tile; a tile 100 px or more across
+                // gets them larger.
+                let large = w.min(h) >= 100.;
+                let (badge, glyph, inset, icon) = if large { (24., 12., 6., 24.) } else { (16., 8., 4., 18.) };
                 div()
                     .id(("search-media", a.id as u64))
                     // `title={a.filename}`.
                     .tooltip(decibell_ui::title_tooltip(a.filename.clone()))
                     .relative()
-                    .size_16()
+                    .w(px(w))
+                    .h(px(h))
                     .flex_none()
                     .overflow_hidden()
                     .rounded(ink.radius_md)
@@ -1211,18 +1226,23 @@ fn result_card(message: &Arc<Message>, rows: &Rc<Rows>, ink: &Ink, window: &mut 
                         Some(source) => this.child(
                             div().absolute().inset_0().child(
                                 Tile {
-                                    key: fetchable.then(|| result_row::tile_key(source, scale)),
-                                    placeholder: SharedString::default(),
+                                    key: fetchable.then(|| result_row::tile_key(source, w, h, scale)),
+                                    // The chat's blur while the picture loads (and under one
+                                    // that failed): the renderer's 64 px tiles show their dark
+                                    // ground, too dark a box at these sizes.
+                                    placeholder: a.placeholder.clone(),
                                     corners,
                                     background: None,
-                                    alt: SharedString::default(),
+                                    // A failed picture's name beside the broken mark, as in the
+                                    // chat, where it has the room.
+                                    alt: if large { a.filename.clone() } else { SharedString::default() },
                                     veil: None,
                                 }
                                 .element(),
                             ),
                         ),
                         None => this.flex().items_center().justify_center().child(
-                            Icon::new(if video { IconName::SettingsFilm } else { IconName::SettingsImage }).size(px(18.)).color(ink.muted),
+                            Icon::new(if video { IconName::SettingsFilm } else { IconName::SettingsImage }).size(px(icon)).color(ink.muted),
                         ),
                     })
                     .when(video && has_source, |this| {
@@ -1230,15 +1250,15 @@ fn result_card(message: &Arc<Message>, rows: &Rc<Rows>, ink: &Ink, window: &mut 
                         this.child(
                             div()
                                 .absolute()
-                                .bottom_1()
-                                .left_1()
+                                .bottom(px(inset))
+                                .left(px(inset))
                                 .flex()
-                                .size_4()
+                                .size(px(badge))
                                 .items_center()
                                 .justify_center()
                                 .rounded_full()
                                 .bg(gpui::black().opacity(0.6))
-                                .child(Icon::new(IconName::SearchPlay).size(px(8.)).color(gpui::white())),
+                                .child(Icon::new(IconName::SearchPlay).size(px(glyph)).color(gpui::white())),
                         )
                     })
                     .when(i + 1 == result_row::TILES && more > 0, |this| {
