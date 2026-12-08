@@ -172,13 +172,7 @@ pub fn layout_with(message: &Message, space: SlotSpace, style: &ContentStyle, fa
             pieces.push(Piece::Tombstone { y, w: card_w, h, index });
             y += h;
         } else if a.kind == AttachmentKind::Audio {
-            // `mt-2 p-3 gap-2.5`: a 40 px head (or its text, if taller), a 32 px transport row.
-            let head = (style.line(&style.audio_name) + style.line(&style.meta_105)).max(40.);
-            let mut h = 2. + 24. + head + 10. + 32.;
-            if let Some((_, reason)) = failed.filter(|failed| failed.0 == a.id) {
-                // `gap-2.5`, then `text-[11px]` wrapping in the card's content box.
-                h += 10. + style.height(&audio_error_text(reason), &style.error, decibell_text::Wrapping::NORMAL, card_w - 2. - 24.);
-            }
+            let h = audio_card_height(a, card_w, style, failed);
             pieces.push(Piece::Audio { y: y + MEDIA_MARGIN, w: card_w, h, index });
             y += MEDIA_MARGIN + h;
         } else {
@@ -190,6 +184,19 @@ pub fn layout_with(message: &Message, space: SlotSpace, style: &ContentStyle, fa
         }
     }
     Layout { height: y, pieces, sorted }
+}
+
+/// The audio card's height at `w` px wide, its `mt-2` excluded (`p-3 gap-2.5`): a 40 px head (or its
+/// text, if taller), a 32 px transport row, and while `failed` names this attachment, `gap-2.5` and
+/// the `text-[11px]` "Failed to load" line wrapping in the card's content box. The search results
+/// draw the same card ([`audio_card`]).
+pub fn audio_card_height(a: &Attachment, w: f32, style: &ContentStyle, failed: Option<&(i64, SharedString)>) -> f32 {
+    let head = (style.line(&style.audio_name) + style.line(&style.meta_105)).max(40.);
+    let mut h = 2. + 24. + head + 10. + 32.;
+    if let Some((_, reason)) = failed.filter(|failed| failed.0 == a.id) {
+        h += 10. + style.height(&audio_error_text(reason), &style.error, decibell_text::Wrapping::NORMAL, w - 2. - 24.);
+    }
+    h
 }
 
 /// `Failed to load: {error}`.
@@ -509,7 +516,9 @@ impl AttachmentSlot {
                 }
                 row_div.into_any_element()
             }
-            Piece::Audio { y, w, h, index } => audio_card(message, server, &layout.sorted[*index], *y, *w, *h, style, cx),
+            Piece::Audio { y, w, h, index } => {
+                audio_card(message, server, &layout.sorted[*index], *w, *h, style, cx).absolute().left(px(0.)).top(px(*y)).into_any_element()
+            }
             Piece::Document { y, w, h, index } => document_card(server, &layout.sorted[*index], *y, *w, *h, style, cx),
             Piece::Tombstone { y, w, h, index } => {
                 let a = &layout.sorted[*index];
@@ -884,11 +893,20 @@ fn video_surface(
         .into_any_element()
 }
 
+/// What the audio card's transport row holds besides the seek track and the time: the play button
+/// (`w-10`), the mute button (`h-7 w-7`), the volume track (`w-16`) and four `gap-2.5`.
+const TRANSPORT_FIXED: f32 = 40. + 28. + 64. + 4. * 10.;
+/// The narrowest seek track the volume track leaves beside it.
+const SEEK_MIN: f32 = 48.;
+
 /// The audio card at rest (`AudioItem`): kind icon, name, duration · size, the download button;
 /// play, the scrub track, the time, the volume. Playback is the persistent player's: play sets
-/// `chat.audio`'s active attachment, and the card follows its mirrored state.
-#[allow(clippy::too_many_arguments)]
-fn audio_card(message: &Arc<Message>, server: Option<ServerId>, a: &Attachment, y: f32, w: f32, h: f32, style: &Rc<ContentStyle>, cx: &mut App) -> AnyElement {
+/// `chat.audio`'s active attachment, and the card follows its mirrored state. `w` × `h` px
+/// ([`audio_card_height`]); the caller places it (the slot positions it in the row; the search
+/// results put it in a result's column). A view that draws it outside a message list redraws on
+/// `chat.audio`, the playback entity and the media volume, and tells the playback whether it draws
+/// the active attachment's card (`Playback::show_audio_in`).
+pub fn audio_card(message: &Arc<Message>, server: Option<ServerId>, a: &Attachment, w: f32, h: f32, style: &Rc<ContentStyle>, cx: &mut App) -> gpui::Stateful<gpui::Div> {
     let theme = cx.theme();
     let model = cx.try_global::<Model>().cloned();
     let (_active, playing, time, duration) = model.as_ref().map_or((false, false, 0., 0.), |m| {
@@ -916,6 +934,13 @@ fn audio_card(message: &Arc<Message>, server: Option<ServerId>, a: &Attachment, 
         (focused == Some(a.id)).then(|| handle.clone())
     });
     let (seek_group, volume_group): (SharedString, SharedString) = (format!("audio-seek-{}", a.id).into(), format!("audio-volume-{}", a.id).into());
+    // A card too narrow for its transport row (the search panel floating below 1024 px) gives the
+    // volume track's room to the seek track when that one would get under `SEEK_MIN` beside it; the
+    // mute button stays. The time is measured at its widest ("3:05 / 3:05"), so the row doesn't
+    // change as it plays.
+    let widest_time = format!("{} / {}", fmt(shown), fmt(shown));
+    let time_w = style.engine.label_layout(&widest_time, &style.meta_10, decibell_text::Wrapping::NOWRAP, f32::INFINITY, style.scale).width();
+    let volume_track = w - 2. - 24. - (TRANSPORT_FIXED + time_w) >= SEEK_MIN;
     let id = a.id;
     // `onPlay`: this attachment becomes the playing one, or the playing one toggles.
     let play: Rc<dyn Fn(&mut App)> = {
@@ -936,9 +961,6 @@ fn audio_card(message: &Arc<Message>, server: Option<ServerId>, a: &Attachment, 
     };
     let mut card = div()
         .id(("audio-card", id as u64))
-        .absolute()
-        .left(px(0.))
-        .top(px(y))
         .w(px(w))
         .h(px(h))
         .flex()
@@ -1087,25 +1109,26 @@ fn audio_card(message: &Arc<Message>, server: Option<ServerId>, a: &Attachment, 
                             }
                         }),
                 )
-                .child(
-                    div()
-                        .group(volume_group.clone())
-                        .relative()
-                        .h_3()
-                        .w_16()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .child(div().absolute().left_0().right_0().h(px(3.)).rounded_full().bg(theme.color_track))
-                        .child(div().absolute().left_0().h(px(3.)).w(gpui::relative(shown_volume)).rounded_full().bg(theme.color_accent))
-                        // `h-2.5 w-2.5 … bg-bg-light`, no glow.
-                        .child(crate::playback::thumb(shown_volume, 10., theme.color_bg_light, false, volume_group, cx))
-                        // `onVolumeMouseDown` and the wheel: a setting, so before anything plays too.
-                        .children(crate::playback::audio_volume_track(cx)),
-                ),
+                .when(volume_track, |row| {
+                    row.child(
+                        div()
+                            .group(volume_group.clone())
+                            .relative()
+                            .h_3()
+                            .w_16()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .child(div().absolute().left_0().right_0().h(px(3.)).rounded_full().bg(theme.color_track))
+                            .child(div().absolute().left_0().h(px(3.)).w(gpui::relative(shown_volume)).rounded_full().bg(theme.color_accent))
+                            // `h-2.5 w-2.5 … bg-bg-light`, no glow.
+                            .child(crate::playback::thumb(shown_volume, 10., theme.color_bg_light, false, volume_group, cx))
+                            // `onVolumeMouseDown` and the wheel: a setting, so before anything plays too.
+                            .children(crate::playback::audio_volume_track(cx)),
+                    )
+                }),
         )
         .children(error.map(|reason| label(audio_error_text(&reason), &style.error, decibell_text::Wrapping::NORMAL)))
-        .into_any_element()
 }
 
 /// A document (`DocumentItem`): one button that downloads it through the Transfers manager.

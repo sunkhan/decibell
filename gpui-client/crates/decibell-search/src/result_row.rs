@@ -18,15 +18,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use decibell_attachments::AttachmentKind;
-use decibell_chat_content::attachments::{endpoint_known, picture_source, poster_source};
+use decibell_chat_content::attachments::{audio_card_height, endpoint_known, picture_source, poster_source};
 use decibell_chat_content::pictures::{Fit, PicKey, Source, Spec};
+use decibell_chat_content::style::ContentStyle;
 use decibell_model::ServerId;
 use decibell_model::chat::{Attachment, DecryptError, Message};
 use decibell_richtext::{Document, EmojiAsset, ParseOptions, SpanKind};
 use decibell_text::{Chip, Engine, FontSpec, Layout, LineHeight, OverflowWrap, ParagraphBuilder, TextStyle, WhiteSpace, Wrapping};
 use decibell_ui::{ActiveTheme as _, FontRole, Theme};
 use gpui::{
-    App, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, Style, Window, point, px, size,
+    App, Bounds, Element, ElementId, GlobalElementId, Hsla, InspectorElementId, LayoutId, Pixels, SharedString, Style, Window, point, px, size,
 };
 
 use crate::highlight::Highlighter;
@@ -365,13 +366,43 @@ fn is_tile(a: &Attachment) -> bool {
     matches!(a.kind, AttachmentKind::Image | AttachmentKind::Video) && a.purged_at == 0
 }
 
+/// An attachment drawn as the chat's audio card in its result (play, the seek track, the time, the
+/// volume) instead of a file row: audio still on the server. The owner's decision (2026-12-08); the
+/// renderer's panel draws a file row.
+pub fn is_audio_card(a: &Attachment) -> bool {
+    a.kind == AttachmentKind::Audio && a.purged_at == 0
+}
+
+/// How the results' audio cards are sized: the chat's card ([`audio_card_height`]) as wide as the
+/// result's column (at most the chat's 400 px), with the "Failed to load" line of the attachment
+/// whose player failed.
+pub struct AudioSizing<'a> {
+    pub style: &'a ContentStyle,
+    pub width: f32,
+    pub failed: Option<&'a (i64, SharedString)>,
+}
+
+impl AudioSizing<'_> {
+    /// The card's width in a column `column` px wide.
+    pub fn width_in(column: f32) -> f32 {
+        column.min(AUDIO_CARD_MAX)
+    }
+
+    pub fn height(&self, a: &Attachment) -> f32 {
+        audio_card_height(a, self.width, self.style, self.failed)
+    }
+}
+
+/// The chat's `max-w-[400px]` of an audio card.
+const AUDIO_CARD_MAX: f32 = 400.;
+
 /// A file row's height: `border` + `py-1.5` around the 13 px line.
 pub fn file_row_height(style: &ResultStyle) -> f32 {
     2. * CARD_BORDER + 12. + style.file_line
 }
 
 /// The card's height for `message` (its `mb-1.5` included), `body` laid out at the column's width.
-pub fn card_height(message: &Message, body: Option<&Body>, decrypt_line: f32, style: &ResultStyle) -> f32 {
+pub fn card_height(message: &Message, body: Option<&Body>, decrypt_line: f32, style: &ResultStyle, audio: &AudioSizing) -> f32 {
     let mut column = style.header_height;
     if message.decrypt_error.is_some() {
         column += BODY_TOP + decrypt_line.max(12.);
@@ -382,7 +413,9 @@ pub fn card_height(message: &Message, body: Option<&Body>, decrypt_line: f32, st
     if !media.is_empty() {
         column += MEDIA_TOP + TILE;
     }
-    column += files.len() as f32 * (FILE_TOP + file_row_height(style));
+    for a in files {
+        column += FILE_TOP + if is_audio_card(a) { audio.height(a) } else { file_row_height(style) };
+    }
     let reply = if message.reply.is_some() { REPLY_LINE + REPLY_GAP } else { 0. };
     2. * CARD_BORDER + 2. * CARD_PAD_Y + reply + column.max(AVATAR) + CARD_GAP
 }

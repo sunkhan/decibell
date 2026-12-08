@@ -308,6 +308,11 @@ longer crashes when a member without roles comes under a resting pointer (`CONVE
   stream of the test's process and of everything it starts must sit on a null sink one of them made
   (`decibell-selftest-<pid>…`) or record the stream-audio tap; one on any other device fails the test, whatever
   it checked itself. A test that plays or records makes its own sinks (`test_audio::NullSink`).
+- **A scratch worktree gets a target directory of its own** (2026-12-08): building one with this tree's
+  `gpui-client/target` overwrote `decibell-ui`'s and `decibell-text`'s build-script binaries with ones that bake
+  the worktree's path in (`env!("CARGO_MANIFEST_DIR")`); once the worktree was deleted every debug build here
+  panicked in `decibell-ui/build.rs` ("gpui-client/assets/icons: NotFound"). Repair: `touch
+  gpui-client/crates/*/build.rs`. Symlink the untracked `gpui-client/vendor` into the worktree.
 - **The Windows type-check** keeps one target directory per checkout (`tools/win-check.sh` picks it): a shared
   one let one tree run another's build script.
 - **Landing an agent's commits:** `tools/land.sh pick wip/<name>` stacks them in `.worktrees/land`

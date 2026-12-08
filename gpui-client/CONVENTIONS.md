@@ -795,7 +795,12 @@ matrix, the engine, the no-pop rule and its tests).
   (`Playback::refresh`), never one task per call.
 - **Who owns players**: `playback::Playback` (a global entity), one video and one audio, following
   `model.chat.video.active` / `chat.audio.active`. A view never holds a `Player`. To start something, set the
-  active attachment (`crate::player::play_video` / `play_audio`); to stop, set it to `None`.
+  active attachment (`crate::player::play_video` / `play_audio`); to stop, set it to `None`. The playing audio's
+  time is mirrored into `chat.audio` (what moves a card's track) only while its card is drawn: the message lists
+  say so through `set_visible`, any other view that draws the card (the search results) through
+  `show_audio_in(owner, shown)`, and lets go as it closes. `attachments::audio_card` / `audio_card_height` are
+  the one card both draw; a card too narrow for its transport row drops the volume track (mute stays) when the
+  seek track would get under 48 px beside it.
 - **Where bytes come from**: `MediaReader::blocking()` behind the player's AVIO (range reads, sealed files
   opened in memory). Never a temp file, never a URL handed to FFmpeg. Fixtures and self-tests replace it with
   `Playback::set_source_provider`.
@@ -1090,6 +1095,14 @@ The text channel header's search box and the results panel (`features/search/`, 
   change, as the lists' `RowSlot::near`), and lets them go when the list goes (a new search's skeleton, an
   empty or failed search, the panel's release). `search-media` checks it against the local stack;
   `search-results-media` draws every tile state from the content fixture's `#clips`.
+- **Audio in a result is the chat's audio card** (owner decision 2026-12-08; *native only*: the renderer's panel
+  draws a file row): `attachments::audio_card` in the column, as wide as the column (at most 400 px), its height
+  in the card's measured height (with the "Failed to load" line of a player that failed: that result is
+  measured again when the line comes or goes). A press on it never jumps. The view redraws only when something
+  a drawn card shows changed (`AudioSeen`: the playing one's state while drawn here, the focused card, the
+  failure), never for an audio playing elsewhere or a video's controls, and tells the playback whether the
+  playing one's card is among its rows (`AudioCards`, `show_audio_in`). Documents and purged files stay file
+  rows. `search-audio` plays the stack's `#clips` WAV from a result (to the null output).
 - **Differences from the renderer** (listed, not hidden): no `tabular-nums` (decibell-text has no font
   features); result bodies draw code blocks and display maths as monospace text in the paragraph; a media
   tile whose picture failed shows the chat's broken-image mark in its corner (the renderer's `<img alt="">`

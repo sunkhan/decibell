@@ -5304,3 +5304,22 @@ Tests: self-test `search-media` (local stack: `has:image` tiles show the 320 px 
 scroll hands over the rows it brings; closing lets every tile go), screen `search-results-media` (every tile
 state from the content fixture's `#clips`); `search-live`, `search-paging`, `search-paging-fixture` and
 `search-idle` pass unchanged.
+
+### Feature: a search result's audio plays in place (2026-12-08, branch `gpui-client`, native only)
+
+The owner's decision, asked after the fix above (Electron's panel shows audio as a file row): a result's audio is
+the chat's full audio card. Chat-content's card became one public element with its height
+(`attachments::audio_card` / `audio_card_height`), which the chat slot positions and the search panel puts in a
+result's column (as wide as the column, at most 400 px); its height is part of the result's measured height, and
+a result is measured again when the card's "Failed to load" line comes or goes. The player mirrors the playing
+audio's time only while its card is drawn: besides the message lists' `set_visible`, a view such as the search
+results now says whether it draws that card (`Playback::show_audio_in`), and lets go as it closes. The panel
+redraws only when something a drawn card shows changes (never for audio playing elsewhere or a video's controls);
+a press on the card doesn't jump. A card too narrow for its transport row (the panel floating at 360 px below
+1024 px) drops the volume track when the seek track would get under 48 px; mute stays. No change to what is
+played or heard: the same persistent player and output as in the chat.
+Tests: self-test `search-audio` (local stack: `has:audio in:clips`, play from the result to the null output, no
+jump; the time moves while the panel shows the card although the list says its row isn't drawn; once the panel
+closes it is no longer mirrored, and the audio plays on); screen `search-results-media` shows the card.
+Also found: a scratch worktree built with this tree's `gpui-client/target` left build-script binaries with the
+worktree's path baked in (HANDOFF "A scratch worktree gets a target directory of its own").

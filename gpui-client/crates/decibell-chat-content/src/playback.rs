@@ -87,6 +87,9 @@ pub struct Playback {
     pub fullscreen: bool,
     video_visible: bool,
     audio_visible: bool,
+    /// Views other than the message lists that draw the active audio attachment's card now (the
+    /// search results): its time is mirrored while the lists' verdict or any of these says shown.
+    audio_shown_by: std::collections::HashSet<gpui::EntityId>,
     focus: FocusHandle,
     /// The audio cards' focus (`tabIndex={-1}` on `AudioItem`'s wrapper): one handle, tracked by
     /// the card that was pressed last.
@@ -237,6 +240,7 @@ impl Playback {
                 fullscreen: false,
                 video_visible: true,
                 audio_visible: true,
+                audio_shown_by: std::collections::HashSet::new(),
                 focus: cx.focus_handle(),
                 audio_focus: cx.focus_handle(),
                 audio_focused: None,
@@ -561,7 +565,7 @@ impl Playback {
     /// Starts and stops the tick with its reason.
     fn timers(&mut self, cx: &mut Context<Self>) {
         let video = self.video_playing() && (self.video_visible || self.fullscreen) && self.controls_visible();
-        let audio = self.audio_visible && self.audio.as_ref().is_some_and(|audio| audio.status.phase == Phase::Playing);
+        let audio = self.audio_shown() && self.audio.as_ref().is_some_and(|audio| audio.status.phase == Phase::Playing);
         if video || audio || self.drag.is_some() {
             if self.ticker.is_none() {
                 self.ticker = Some(cx.spawn(async |this, cx| {
@@ -640,12 +644,31 @@ impl Playback {
         if let Some(visible) = audio
             && visible != self.audio_visible
         {
+            let was = self.audio_shown();
             self.audio_visible = visible;
             self.timers(cx);
-            if visible {
+            if self.audio_shown() && !was {
                 self.mirror_audio(cx);
             }
         }
+    }
+
+    /// `owner` (a view other than the message lists: the search results) draws the active audio
+    /// attachment's card now, or no longer does (a closed view says so as it goes).
+    pub fn show_audio_in(&mut self, owner: gpui::EntityId, shown: bool, cx: &mut Context<Self>) {
+        let was = self.audio_shown();
+        let changed = if shown { self.audio_shown_by.insert(owner) } else { self.audio_shown_by.remove(&owner) };
+        if changed && self.audio_shown() != was {
+            self.timers(cx);
+            if self.audio_shown() {
+                self.mirror_audio(cx);
+            }
+        }
+    }
+
+    /// Whether the active audio attachment's card is drawn anywhere (its time is mirrored then).
+    fn audio_shown(&self) -> bool {
+        self.audio_visible || !self.audio_shown_by.is_empty()
     }
 
     pub fn active_ids(&self) -> (Option<i64>, Option<i64>) {

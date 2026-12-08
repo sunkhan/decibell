@@ -22,6 +22,7 @@ use decibell_model::chat::Message;
 use decibell_model::chat::search::{SearchFilter, SearchQuery, SearchSort, SearchStatus, fold};
 use decibell_model::{ChannelId, Model, ServerId, actions};
 use decibell_chat_content::pictures::{Look, PicKey, Pictures, Source};
+use decibell_chat_content::playback::Playback;
 use decibell_shell::probes;
 use gpui::{App, Bounds, Modifiers, Pixels, PlatformInput, ScrollDelta, ScrollEvent, TouchPhase, point, px, size};
 
@@ -56,6 +57,11 @@ pub fn selftests() -> Vec<SelfTest> {
         parent!("search-encrypted", "(local stack) a word search reports #vault (encrypted) as not searched, and the notice says so"),
         parent!("search-nickname", "(local stack) results by a member the roster hasn't loaded show their server nickname (looked up), not their account name"),
         parent!("search-media", "(local stack) has:image results: the tiles on screen show the community's 320 px thumbnails, wanted on screen; a scroll hands over the rows it brings; closing the panel lets every tile go"),
+        SelfTest {
+            name: "search-audio",
+            about: "(local stack) has:audio in #clips: the result holds the chat's audio card; its play button plays the WAV (to a null output) without jumping; its time moves while the panel shows the card, whatever the message list says, and stops being mirrored once the panel closes",
+            run: |cx| Box::pin(audio_parent(cx)),
+        },
         SelfTest {
             name: "search-nothing-stored",
             about: "(local stack) after searching and quitting, nothing about the queries is in the profile",
@@ -179,6 +185,22 @@ async fn parent(cx: TestCx, check: &'static str) -> Result<()> {
     };
     let profile = Profile::new(check)?;
     match run_child(&cx, check, &stack, &profile.0, &[]).await? {
+        Child::Passed => Ok(()),
+        Child::NoDevLogin => {
+            cx.log("SKIP: this binary has no --login (build with --features dev-local)");
+            Ok(())
+        }
+    }
+}
+
+/// `search-audio`: the child plays to the null output (nothing audible, nothing on a device).
+async fn audio_parent(cx: TestCx) -> Result<()> {
+    let Some(stack) = stack()? else {
+        cx.log("SKIP: the local stack is down (tools/dev/local-stack.sh up)");
+        return Ok(());
+    };
+    let profile = Profile::new("search-audio")?;
+    match run_child(&cx, "search-audio", &stack, &profile.0, &[("DECIBELL_MEDIA_OUTPUT", "null".into())]).await? {
         Child::Passed => Ok(()),
         Child::NoDevLogin => {
             cx.log("SKIP: this binary has no --login (build with --features dev-local)");
@@ -418,6 +440,7 @@ pub fn checks() -> Vec<SelfTest> {
         check!("search-encrypted", check_encrypted),
         check!("search-nickname", check_nickname),
         check!("search-media", check_media),
+        check!("search-audio", check_audio),
         check!("search-nothing-stored", check_nothing_stored),
         check!("header-members-toggle", check_members_toggle),
         check!("search-idle", check_idle),
@@ -1314,6 +1337,74 @@ async fn check_media(cx: TestCx) -> Result<()> {
     })?;
     ensure!(still == 0, "{still} of the search's tiles still wanted on screen after the panel closed");
     cx.log("closed: no tile of the search is wanted any more");
+    Ok(())
+}
+
+/// The playing audio attachment's mirrored time, if `id` is the active one.
+fn audio_time(cx: &App, id: i64) -> Option<(bool, f64, f64)> {
+    let audio = model(cx).chat.audio.read(cx);
+    audio.active.as_ref().filter(|a| a.attachment_id == id).map(|_| (audio.playing, audio.time_secs, audio.duration_secs))
+}
+
+/// A result's audio is the chat's audio card (owner decision 2026-12-08): it plays through the
+/// persistent player, a press on it never jumps, and its time moves while the panel draws it.
+async fn check_audio(cx: TestCx) -> Result<()> {
+    ensure!(std::env::var("DECIBELL_MEDIA_OUTPUT").is_ok_and(|v| v == "null"), "search-audio runs with DECIBELL_MEDIA_OUTPUT=null (nothing audible)");
+    ready(&cx).await?;
+    let mut s = Searcher::new();
+    let a = s.run(&cx, SearchQuery { text: "".into(), filters: vec![SearchFilter::Has(decibell_model::chat::search::HasKind::Audio), SearchFilter::In { channel: "clips".into() }] }).await?;
+    let (message, attachment) = a
+        .results
+        .iter()
+        .find_map(|m| m.attachments.iter().find(|a| crate::result_row::is_audio_card(a)).map(|a| (m.id, a.clone())))
+        .context("no audio in #clips (the stack seeds voice-memo.wav)")?;
+    cx.log(format_args!("has:audio in #clips: {} results; {} in message {message}", a.total, attachment.filename));
+    let id = attachment.id;
+    let play = wait_probe(&cx, &format!("audio-play-{id}")).await?;
+    let card = wait_probe(&cx, &format!("audio-card-{id}")).await?;
+    let panel = wait_probe(&cx, "search-results").await?;
+    ensure!(panel.contains(&card.center()), "the audio card isn't in the results panel ({card:?} outside {panel:?})");
+    cx.log(format_args!("the card: {:.0} × {:.0} px in the panel", f32::from(card.size.width), f32::from(card.size.height)));
+    cx.click(play.center())?;
+    park_pointer(&cx)?;
+    wait_for(&cx, Duration::from_secs(10), "the WAV to play", move |cx| audio_time(cx, id).is_some_and(|(playing, time, _)| playing && time > 0.)).await?;
+    let (open, jumped) = cx.update(|_, cx| {
+        let search = model(cx).chat.search.read(cx);
+        (search.open, search.jumped_id)
+    })?;
+    ensure!(open && jumped == 0, "pressing play on the card jumped (open {open}, jumped to {jumped})");
+    // The message list says the row isn't drawn (as it does once that row leaves it): the panel
+    // still draws the card, so its time keeps moving.
+    cx.sleep(Duration::from_millis(300)).await;
+    cx.update(|_, cx| {
+        if let Some(playback) = Playback::global(cx) {
+            playback.update(cx, |p, cx| p.set_visible(None, Some(false), cx));
+        }
+    })?;
+    let t0 = cx.update(|_, cx| audio_time(cx, id))?.context("the WAV stopped")?;
+    cx.sleep(Duration::from_millis(800)).await;
+    let t1 = cx.update(|_, cx| audio_time(cx, id))?.context("the WAV stopped")?;
+    cx.log(format_args!("list says not drawn, panel draws it: {:.2} s → {:.2} s of {:.2} s", t0.1, t1.1, t1.2));
+    ensure!(t1.1 - t0.1 >= 0.4, "the card's time didn't move while the panel showed it ({:.2} → {:.2} s)", t0.1, t1.1);
+    // Closed: nothing draws the card, so the player stops mirroring its time (it plays on).
+    cx.update(|_, cx| {
+        let m = model(cx);
+        m.chat.search.update(cx, |s, cx| s.close(cx));
+    })?;
+    wait_for(&cx, Duration::from_secs(5), "the results panel to go", |cx| crate::shown_results(cx).is_none()).await?;
+    cx.sleep(Duration::from_millis(300)).await;
+    let t2 = cx.update(|_, cx| audio_time(cx, id))?.context("the WAV stopped")?;
+    ensure!(t2.2 <= 0. || t2.1 + 0.8 < t2.2, "too little of the clip left to tell ({:.2} of {:.2} s)", t2.1, t2.2);
+    cx.sleep(Duration::from_millis(600)).await;
+    let t3 = cx.update(|_, cx| audio_time(cx, id))?.context("the WAV stopped")?;
+    let still_active = cx.update(|_, cx| Playback::global(cx).is_some_and(|p| p.read(cx).active_ids().1 == Some(id)))?;
+    cx.log(format_args!("panel closed: mirrored {:.2} s → {:.2} s, still playing: {still_active}", t2.1, t3.1));
+    ensure!(still_active, "closing the panel stopped the audio");
+    ensure!(t3.1 == t2.1, "the time was still mirrored with nothing drawing the card ({:.2} → {:.2} s)", t2.1, t3.1);
+    cx.update(|_, cx| {
+        let m = model(cx);
+        m.chat.audio.update(cx, |a, cx| a.set_active(None, cx));
+    })?;
     Ok(())
 }
 

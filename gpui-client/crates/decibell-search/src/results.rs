@@ -14,7 +14,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use decibell_chat_content::attachments::audio_card;
 use decibell_chat_content::pictures::{Pictures, Want};
+use decibell_chat_content::playback::Playback;
+use decibell_chat_content::style::ContentStyle;
 use decibell_chat_content::tile::Tile;
 use decibell_common::{UserAvatar, Watch, person_name_color};
 use decibell_model::chat::Message;
@@ -32,7 +35,7 @@ use gpui::{
 
 use crate::format::{result_stamp, results_title, today};
 use crate::highlight::Highlighter;
-use crate::result_row::{self, Body, BodyText, Item, ResultStyle};
+use crate::result_row::{self, AudioSizing, Body, BodyText, Item, ResultStyle};
 use crate::runs::Runs;
 
 /// The panel's width beside the chat, and floating below 1024 px (`w-[400px]`,
@@ -119,6 +122,72 @@ impl TileWants {
     }
 }
 
+/// The audio cards the list draws (the chat's card in a result: owner decision 2026-12-08). The
+/// player mirrors the playing attachment's time only while its card is drawn somewhere: the view
+/// tells it whether that card is among the rows it built (`Playback::show_audio_in`), after the
+/// frame and only when that changes, and lets go when the list goes.
+struct AudioCards {
+    view: WeakEntity<ResultsView>,
+    owner: EntityId,
+    /// The attachments whose cards the list built last.
+    drawn: RefCell<Vec<i64>>,
+    /// What the playback was told last.
+    shown: Cell<bool>,
+}
+
+impl AudioCards {
+    /// A frame's rows were built with these cards.
+    fn drew(&self, ids: Vec<i64>, cx: &mut App) {
+        let active = Model::global(cx).chat.audio.read(cx).active.as_ref().map(|a| a.attachment_id);
+        let shown = active.is_some_and(|id| ids.contains(&id));
+        *self.drawn.borrow_mut() = ids;
+        self.tell(shown, cx);
+    }
+
+    /// The list isn't drawn: no card.
+    fn clear(&self, cx: &mut App) {
+        self.drawn.borrow_mut().clear();
+        self.tell(false, cx);
+    }
+
+    fn tell(&self, shown: bool, cx: &mut App) {
+        if self.shown.replace(shown) == shown {
+            return;
+        }
+        let (view, owner) = (self.view.clone(), self.owner);
+        cx.defer(move |cx| {
+            if view.upgrade().is_some()
+                && let Some(playback) = Playback::global(cx)
+            {
+                playback.update(cx, |p, cx| p.show_audio_in(owner, shown, cx));
+            }
+        });
+    }
+
+    /// The view goes: at once.
+    fn release(&self, cx: &mut App) {
+        if self.shown.replace(false)
+            && let Some(playback) = Playback::global(cx)
+        {
+            playback.update(cx, |p, cx| p.show_audio_in(self.owner, false, cx));
+        }
+    }
+}
+
+/// What the audio cards drawn here show of the player, compared on every change of `chat.audio`
+/// and of the playback entity (which also changes for a video's controls): the view draws again
+/// only when one of its cards would look different.
+#[derive(Clone, Default, PartialEq)]
+struct AudioSeen {
+    /// The playing attachment while its card is drawn here: playing, time and duration (bits).
+    active: Option<(i64, bool, u64, u64)>,
+    /// The card that has the keys, if drawn here.
+    focused: Option<i64>,
+    /// The attachment whose player failed, and why: its card is taller by that line, drawn here
+    /// or not (the rows' offsets).
+    failed: Option<(i64, SharedString)>,
+}
+
 /// The panel drawn last, while it lives (the self-tests check it is dropped when closed).
 pub struct ShownResults(pub WeakEntity<ResultsView>);
 
@@ -197,6 +266,8 @@ struct Rows {
     /// Bodies of the rows drawn last (and this) frame, by message id.
     built: RefCell<HashMap<i64, Rc<Body>>>,
     used: RefCell<Vec<i64>>,
+    /// The audio cards built this frame (attachment ids).
+    audio_drawn: RefCell<Vec<i64>>,
     /// The channel heading under the pointer (its text turns `text-text-primary`).
     hovered: RefCell<Option<ChannelId>>,
     view: WeakEntity<ResultsView>,
@@ -219,6 +290,8 @@ pub struct ResultsView {
     /// A page asked for since the last one arrived (the sentinel fires once per page).
     asked: bool,
     tiles: Rc<TileWants>,
+    audio: Rc<AudioCards>,
+    audio_seen: AudioSeen,
     /// Renders so far (the self-tests: the panel at rest draws nothing).
     renders: u64,
     _watch: Watch,
@@ -264,7 +337,18 @@ impl ResultsView {
         let seen = Snapshot::of(model.chat.search.read(cx));
         cx.set_global(ShownResults(cx.weak_entity()));
         let tiles = Rc::new(TileWants { view: cx.weak_entity(), owner: cx.entity_id(), server, told: Cell::new(None) });
-        cx.on_release(|this: &mut ResultsView, cx| this.tiles.release(cx)).detach();
+        let audio = Rc::new(AudioCards { view: cx.weak_entity(), owner: cx.entity_id(), drawn: RefCell::default(), shown: Cell::new(false) });
+        cx.on_release(|this: &mut ResultsView, cx| {
+            this.tiles.release(cx);
+            this.audio.release(cx);
+        })
+        .detach();
+        // The audio cards follow the player (their play button, time, track, "Failed to load").
+        subscriptions.push(cx.observe(&model.chat.audio, |this, _, cx| this.audio_changed(cx)));
+        if let Some(playback) = Playback::global(cx) {
+            subscriptions.push(cx.observe(&playback, |this, _, cx| this.audio_changed(cx)));
+        }
+        let audio_seen = AudioSeen { failed: Playback::global(cx).and_then(|p| p.read(cx).failed_audio().cloned()), ..AudioSeen::default() };
         Self {
             focus: cx.focus_handle(),
             model,
@@ -280,10 +364,48 @@ impl ResultsView {
             query_seq: 0,
             asked: false,
             tiles,
+            audio,
+            audio_seen,
             renders: 0,
             _watch: watch,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// What the audio cards drawn here show of the player now.
+    fn audio_now(&self, cx: &App) -> AudioSeen {
+        let drawn = self.audio.drawn.borrow();
+        let audio = self.model.chat.audio.read(cx);
+        let active = audio
+            .active
+            .as_ref()
+            .map(|a| a.attachment_id)
+            .filter(|id| drawn.contains(id))
+            .map(|id| (id, audio.playing, audio.time_secs.to_bits(), audio.duration_secs.to_bits()));
+        let (focused, failed) = Playback::global(cx).map_or((None, None), |p| {
+            let p = p.read(cx);
+            (p.audio_focus().1.filter(|id| drawn.contains(id)), p.failed_audio().cloned())
+        });
+        AudioSeen { active, focused, failed }
+    }
+
+    /// `chat.audio` or the playback changed: draw again if a card here shows it. A failure line that
+    /// comes or goes changes its result's height: that result is measured again.
+    fn audio_changed(&mut self, cx: &mut Context<Self>) {
+        let now = self.audio_now(cx);
+        if now == self.audio_seen {
+            return;
+        }
+        if now.failed != self.audio_seen.failed {
+            let ids: Vec<i64> = [&now.failed, &self.audio_seen.failed].into_iter().flatten().map(|failed| failed.0).collect();
+            let results = self.model.chat.search.read(cx).results.clone();
+            for message in results.iter().filter(|m| m.attachments.iter().any(|a| ids.contains(&a.id))) {
+                self.heights.remove(&message.id);
+            }
+            self.list = None;
+        }
+        self.audio_seen = now;
+        cx.notify();
     }
 
     fn shows(&self, uid: decibell_model::Uid) -> bool {
@@ -399,6 +521,9 @@ impl ResultsView {
         let results: Vec<Arc<Message>> = results;
         let engine = Engine::global(cx);
         let column = result_row::column_width(width);
+        let content = ContentStyle::get(cx, style.scale);
+        let failed = self.audio_seen.failed.clone();
+        let audio = AudioSizing { style: &content, width: AudioSizing::width_in(column), failed: failed.as_ref() };
         let mut items: Vec<Item> = Vec::with_capacity(results.len() * 2 + 1);
         let mut offsets: Vec<Pixels> = Vec::with_capacity(results.len() * 2 + 2);
         let mut y = 0f32;
@@ -420,7 +545,7 @@ impl ResultsView {
                     if let Some(reply) = message.reply.as_ref().filter(|reply| !reply.sender.is_empty()) {
                         decibell_common::want_member(self.server, reply.sender_uid, cx);
                     }
-                    let height = card_height(message, self.highlighter.as_deref(), column, style, &engine);
+                    let height = card_height(message, self.highlighter.as_deref(), column, style, &audio, &engine);
                     self.heights.insert(message.id, height);
                     height
                 }
@@ -483,13 +608,13 @@ impl ResultsView {
 }
 
 /// One card's height (its `mb-1.5` included).
-fn card_height(message: &Message, highlight: Option<&Highlighter>, column: f32, style: &ResultStyle, engine: &Rc<Engine>) -> f32 {
+fn card_height(message: &Message, highlight: Option<&Highlighter>, column: f32, style: &ResultStyle, audio: &AudioSizing, engine: &Rc<Engine>) -> f32 {
     let decrypt = message.decrypt_error.as_ref().map_or(0., |e| {
         engine.label_layout(result_row::decrypt_text(e), &style.notice, Wrapping::NORMAL, (column - 18.).max(1.), style.scale).height()
     });
     let body = (message.decrypt_error.is_none() && !message.content.is_empty())
         .then(|| result_row::body(message, highlight, column, style, engine));
-    result_row::card_height(message, body.as_ref(), decrypt, style)
+    result_row::card_height(message, body.as_ref(), decrypt, style, audio)
 }
 
 impl Render for ResultsView {
@@ -592,8 +717,9 @@ impl Render for ResultsView {
         }
 
         if !(status == SearchStatus::Done && has_results) {
-            // No list, no tiles.
+            // No list, no tiles, no cards.
             self.tiles.clear(cx);
+            self.audio.clear(cx);
         }
         let body: AnyElement = match status {
             SearchStatus::Loading | SearchStatus::Idle => skeleton(&ink, cx.reduce_motion()),
@@ -679,12 +805,14 @@ impl ResultsView {
                 channels,
                 built: RefCell::new(built),
                 used: RefCell::new(Vec::new()),
+                audio_drawn: RefCell::new(Vec::new()),
                 hovered: RefCell::new(None),
                 view: cx.weak_entity(),
             }));
         }
         let (Some(list), Some(rows)) = (&self.list, self.rows.clone()) else { return div().into_any_element() };
         let items = list.items.clone();
+        let audio = self.audio.clone();
         let heights = RowHeights::Offsets(list.offsets.clone());
         let ink = *ink;
         let on_frame = {
@@ -703,10 +831,12 @@ impl ResultsView {
             .flex_1()
             .windowed(items.len(), heights, move |range, window, cx| {
                 rows.used.borrow_mut().clear();
+                rows.audio_drawn.borrow_mut().clear();
                 let out: Vec<AnyElement> = range.map(|index| row_element(&items[index], &rows, &ink, window, cx)).collect();
                 // Only the rows on screen keep their layouts.
                 let used = rows.used.borrow();
                 rows.built.borrow_mut().retain(|id, _| used.contains(id));
+                audio.drew(rows.audio_drawn.take(), cx);
                 out
             })
             .into_any_element()
@@ -1128,7 +1258,23 @@ fn result_card(message: &Arc<Message>, rows: &Rc<Rows>, ink: &Ink, window: &mut 
                     })
             }))
     });
-    let file_rows = files.iter().map(|a| {
+    // Audio still on the server is the chat's card (owner decision 2026-12-08), sized as `layout`
+    // measured it; the rest are file rows (`ResultAttachments`).
+    let content = ContentStyle::get(cx, style.scale);
+    let failed = Playback::global(cx).and_then(|p| p.read(cx).failed_audio().cloned());
+    let audio_width = AudioSizing::width_in(rows.column);
+    let sizing = AudioSizing { style: &content, width: audio_width, failed: failed.as_ref() };
+    let audio_heights: Vec<f32> = files.iter().map(|a| if result_row::is_audio_card(a) { sizing.height(a) } else { 0. }).collect();
+    let mut file_rows: Vec<AnyElement> = Vec::with_capacity(files.len());
+    for (a, height) in files.iter().zip(audio_heights) {
+        if result_row::is_audio_card(a) {
+            rows.audio_drawn.borrow_mut().push(a.id);
+            let card = audio_card(message, Some(server), a, audio_width, height, &content, cx);
+            // The card's own clicks never reach the result (no Jump), and its ground shows the
+            // arrow, not the result's pointer.
+            file_rows.push(div().mt_2().cursor_default().child(card).into_any_element());
+            continue;
+        }
         let icon = match a.kind {
             decibell_attachments::AttachmentKind::Audio => IconName::SettingsMusic,
             decibell_attachments::AttachmentKind::Video => IconName::SettingsFilm,
@@ -1136,24 +1282,27 @@ fn result_card(message: &Arc<Message>, rows: &Rc<Rows>, ink: &Ink, window: &mut 
             decibell_attachments::AttachmentKind::Document => IconName::SettingsFile,
         };
         let size: SharedString = if a.purged_at > 0 { "removed".into() } else { result_row::format_file_size(a.size_bytes).into() };
-        div()
-            .mt_2()
-            .flex()
-            .max_w_full()
-            .h(px(result_row::file_row_height(style)))
-            .items_center()
-            .gap_2()
-            .rounded(ink.radius_md)
-            .border_1()
-            .border_color(ink.divider)
-            .bg(ink.dark)
-            .px_2p5()
-            .child(Icon::new(icon).size(px(15.)).color(ink.muted))
-            .child(div().min_w_0().flex_1().child(
-                Runs::new(style.file_name, Wrapping::TRUNCATE).runs(result_row::marked_runs(&a.filename, rows.highlighter.as_deref(), style.file_name, style)),
-            ))
-            .child(div().flex_none().child(Label::new(size).size(12.).color(ink.muted).nowrap()))
-    });
+        file_rows.push(
+            div()
+                .mt_2()
+                .flex()
+                .max_w_full()
+                .h(px(result_row::file_row_height(style)))
+                .items_center()
+                .gap_2()
+                .rounded(ink.radius_md)
+                .border_1()
+                .border_color(ink.divider)
+                .bg(ink.dark)
+                .px_2p5()
+                .child(Icon::new(icon).size(px(15.)).color(ink.muted))
+                .child(div().min_w_0().flex_1().child(
+                    Runs::new(style.file_name, Wrapping::TRUNCATE).runs(result_row::marked_runs(&a.filename, rows.highlighter.as_deref(), style.file_name, style)),
+                ))
+                .child(div().flex_none().child(Label::new(size).size(12.).color(ink.muted).nowrap()))
+                .into_any_element(),
+        );
+    }
 
     let column = div().min_w_0().flex_1().child(header).children(text).children(media_row).children(file_rows);
     let (keys_jump, click_jump) = (jump.clone(), jump.clone());
