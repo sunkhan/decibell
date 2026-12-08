@@ -17,7 +17,7 @@ fn font(family: &'static str, style: FontStyle) -> Font {
 
 #[test]
 fn upright_and_italic_katex_faces_resolve_to_themselves() {
-    let platform = gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Inter");
+    let platform = gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Plex");
     let text_system = Arc::new(TextSystem::new(Arc::new(platform)));
     let engine = Engine::new(text_system.clone());
     // The first formula hands the KaTeX faces to the text system.

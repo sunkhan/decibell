@@ -19,6 +19,7 @@
 //! reports a device appearing or going, never on a timer. A saved device that is not in the list
 //! shows as "Not connected" (derived when drawn, so it follows every refresh).
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use decibell_common::Watch;
@@ -28,7 +29,7 @@ use decibell_model::live::voice::devices::AudioDevice;
 use decibell_model::{Model, actions};
 use decibell_ui::{
     ActiveTheme as _, Badge, BadgeTone, Button, ButtonSize, ButtonVariant, Icon, IconName, Label, LinkButton, ScrollHandle,
-    Segment, SegmentedControl, Select, SelectOption, Slider, title_tooltip,
+    Segment, SegmentedControl, Select, SelectOption, Slider, motion, title_tooltip,
 };
 use gpui::{
     AnyElement, App, Bounds, Context, DispatchPhase, IntoElement, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels,
@@ -46,10 +47,15 @@ const MIN_THRESHOLD_DB: f32 = -60.;
 const MAX_THRESHOLD_DB: f32 = 0.;
 /// The threshold before the user picks one (`voice_threshold_db` unset: the core's −50).
 const DEFAULT_THRESHOLD_DB: f64 = -50.;
+const SECONDARY_REVEAL: motion::Transition = motion::Transition::new(240, motion::CubicBezier::new(0.22, 1.0, 0.36, 1.0));
 
 #[derive(Clone, PartialEq)]
 struct Shown {
     input_device: Option<String>,
+    secondary_input_enabled: bool,
+    secondary_input_device: Option<String>,
+    secondary_input_volume: f64,
+    secondary_input_processing: bool,
     output_device: Option<String>,
     input_volume: f64,
     output_volume: f64,
@@ -92,6 +98,10 @@ impl Shown {
             threshold_db,
             auto_sensitivity: self.auto_sensitivity,
             studio_mode: self.studio_mode,
+            secondary_enabled: self.secondary_input_enabled,
+            secondary_device: self.secondary_input_device.clone(),
+            secondary_volume: self.secondary_input_volume.clamp(0.0, 2.0) as f32,
+            secondary_processing: self.secondary_input_processing,
         }
     }
 }
@@ -99,6 +109,10 @@ impl Shown {
 fn shown(s: &AppSettings) -> Shown {
     Shown {
         input_device: s.input_device.clone(),
+        secondary_input_enabled: s.secondary_input_enabled,
+        secondary_input_device: s.secondary_input_device.clone(),
+        secondary_input_volume: s.secondary_input_volume.clamp(0.0, 2.0),
+        secondary_input_processing: s.secondary_input_processing,
         output_device: s.output_device.clone(),
         input_volume: s.input_volume.clamp(0.0, 2.0),
         output_volume: s.output_volume.clamp(0.0, 2.0),
@@ -152,8 +166,10 @@ pub struct AudioTab {
     loopback: bool,
     test: Option<MicTestRun>,
     /// The threshold drag: the bar's bounds as last laid out, and whether a drag runs.
-    bar: Rc<std::cell::Cell<Bounds<Pixels>>>,
+    bar: Rc<Cell<Bounds<Pixels>>>,
     dragging: bool,
+    /// Measured full height of the expanded secondary-input settings block for smooth slide reveal.
+    secondary_h: Rc<Cell<f32>>,
     _subscriptions: Vec<Subscription>,
     _watch: Watch,
 }
@@ -256,6 +272,7 @@ impl AudioTab {
             test: None,
             bar: Rc::default(),
             dragging: false,
+            secondary_h: Rc::new(Cell::new(0.)),
             _subscriptions: subscriptions,
             _watch: watch,
         };
@@ -991,7 +1008,99 @@ impl Render for AudioTab {
         let s = self.shown.clone();
 
         let input_pct = (s.input_volume * 100.0).round() as u32;
+        let secondary_pct = (s.secondary_input_volume * 100.0).round() as u32;
         let output_pct = (s.output_volume * 100.0).round() as u32;
+        let sec_enabled = s.secondary_input_enabled;
+        let sec_processing = s.secondary_input_processing;
+        let studio = s.studio_mode;
+        let sec_matches_primary = sec_enabled && s.input_device == s.secondary_input_device;
+        let warning_color = cx.theme().color_warning;
+        let sec_t = motion::transition_flag(window, cx, "audio-secondary-input-reveal", sec_enabled, SECONDARY_REVEAL);
+        let secondary_controls: Option<AnyElement> = (sec_enabled || sec_t > 0.).then(|| {
+            let h_slot = self.secondary_h.clone();
+            let reveal = ((sec_t - 0.12) / 0.88).clamp(0., 1.);
+            let fallback_h = if sec_matches_primary { 330. } else { 306. };
+            let target_h = {
+                let measured = self.secondary_h.get();
+                if measured > 0. { measured } else { fallback_h }
+            };
+            let record_h = canvas(
+                move |bounds, _, _| {
+                    h_slot.set(f32::from(bounds.size.height));
+                },
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .size_full();
+            let content = div()
+                .relative()
+                .top(px(-8. * (1. - reveal)))
+                .opacity(reveal)
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .child(device_selector(
+                    "audio-secondary-input-device",
+                    "Secondary Input Device",
+                    IconName::SettingsUiMic,
+                    &inputs,
+                    s.secondary_input_device.as_deref(),
+                    actions::voice::set_secondary_input_device,
+                    cx,
+                ))
+                .when(sec_matches_primary, |this| {
+                    this.child(
+                        div().px_1().child(
+                            Label::new("Matches your primary input — pick a different device to mix two inputs")
+                                .size(12.)
+                                .color(warning_color),
+                        ),
+                    )
+                })
+                .child(percent_slider_card(
+                    "audio-secondary-input-volume",
+                    "Secondary Input Volume",
+                    None,
+                    secondary_pct,
+                    200,
+                    Some(100),
+                    cx,
+                    |pct, cx| actions::voice::set_secondary_input_volume(pct as f64 / 100.0, cx),
+                ))
+                .child(
+                    div().when(studio, |this| this.opacity(0.45)).child(
+                        ToggleRow::new(
+                            "audio-secondary-input-processing",
+                            "Apply voice processing to secondary input",
+                            "Run noise suppression and automatic gain on the secondary input — leave off for music, instruments, or soundboards",
+                            sec_processing && !studio,
+                        )
+                        .probe("audio-secondary-input-processing")
+                        .on_toggle(move |_, _, cx| {
+                            if let Some(on) = processing_change(studio, !sec_processing) {
+                                actions::voice::set_secondary_input_processing(on, cx);
+                            }
+                        }),
+                    ),
+                );
+            let inner = div()
+                .flex_none()
+                .relative()
+                .pt_2p5()
+                .child(record_h)
+                .child(content);
+            if sec_t >= 1. {
+                inner.into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .h(px(target_h * sec_t))
+                    .overflow_hidden()
+                    .child(inner)
+                    .into_any_element()
+            }
+        });
         let device_section = div()
             .child(section_label("Devices", true, cx))
             .child(
@@ -1018,6 +1127,22 @@ impl Render for AudioTab {
                         cx,
                         |pct, cx| actions::voice::set_input_volume(pct as f64 / 100.0, cx),
                     ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                ToggleRow::new(
+                                    "audio-secondary-input",
+                                    "Secondary input device",
+                                    "Mix a second audio input (e.g. instrument, soundboard, or second mic) into your voice",
+                                    sec_enabled,
+                                )
+                                .probe("audio-secondary-input")
+                                .on_toggle(move |_, _, cx| actions::voice::set_secondary_input_enabled(!sec_enabled, cx)),
+                            )
+                            .children(secondary_controls),
+                    )
                     .child(device_selector(
                         "audio-output-device",
                         "Output Device",

@@ -47,6 +47,18 @@ pub struct AppSettings {
     pub take_stream_on_channel_switch: bool,
     /// None means "use system default"
     pub input_device: Option<String>,
+    /// Mix a second audio input device alongside `input_device`.
+    #[serde(default)]
+    pub secondary_input_enabled: bool,
+    /// Secondary input device when `secondary_input_enabled` is true (`None` = system default).
+    pub secondary_input_device: Option<String>,
+    /// Software gain for the secondary input device (0.0..=2.0, default 1.0 = 100%).
+    #[serde(default = "default_one")]
+    pub secondary_input_volume: f64,
+    /// Apply voice processing (HPF, noise suppression, AGC) to the secondary input.
+    /// Default false: keep instruments, soundboards, and virtual cables clean.
+    #[serde(default)]
+    pub secondary_input_processing: bool,
     /// None means "use system default"
     pub output_device: Option<String>,
     /// Use a separate output device for stream audio
@@ -144,6 +156,8 @@ pub struct AppSettings {
     pub stream_quality: Option<String>,
     pub stream_video_bitrate_kbps: Option<u32>,
     pub stream_share_audio: Option<bool>,
+    pub stream_include_cursor: Option<bool>,
+    pub stream_advanced_open: Option<bool>,
     pub stream_audio_bitrate_kbps: Option<u32>,
     /// Share-audio application filter: `selected` | `all_except` | `all`
     /// (see `media::stream_audio_filter::StreamAudioMode`) plus the ticked
@@ -1026,5 +1040,26 @@ mod tests {
         .unwrap();
         assert_eq!(v["saved_username"], "alice");
         assert!(!v.to_string().contains("correct horse"));
+    }
+
+    #[test]
+    fn secondary_input_settings_default_and_round_trip() {
+        let defaults: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(!defaults.secondary_input_enabled);
+        assert_eq!(defaults.secondary_input_device, None);
+        assert!((defaults.secondary_input_volume - 1.0).abs() < 1e-6);
+        assert!(!defaults.secondary_input_processing);
+
+        let mut custom = defaults.clone();
+        custom.secondary_input_enabled = true;
+        custom.secondary_input_device = Some("Virtual Cable".into());
+        custom.secondary_input_volume = 1.35;
+        custom.secondary_input_processing = true;
+        let json = serde_json::to_string(&custom).unwrap();
+        let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+        assert!(parsed.secondary_input_enabled);
+        assert_eq!(parsed.secondary_input_device.as_deref(), Some("Virtual Cable"));
+        assert!((parsed.secondary_input_volume - 1.35).abs() < 1e-6);
+        assert!(parsed.secondary_input_processing);
     }
 }

@@ -156,7 +156,7 @@ fn capture(args: &Args) -> anyhow::Result<()> {
     // Only the bundled fonts: text the fonts don't cover shows as missing instead of
     // quietly borrowing a font this machine happens to have.
     let text_system = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts(
-        "Decibell Inter",
+        "Decibell Plex",
     ));
     let mut cx = HeadlessAppContext::with_platform(text_system, Arc::new(Assets), || {
         gpui_platform::current_headless_renderer()

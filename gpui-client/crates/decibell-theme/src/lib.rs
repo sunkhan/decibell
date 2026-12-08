@@ -1,65 +1,25 @@
-//! Decibell's design tokens for the native client.
+//! Decibell's design tokens for the native GPUI client.
 //!
-//! Everything token-shaped is generated from the Electron renderer's
-//! `electron-client/src/styles/globals.css` by `gpui-client/tools/gen-theme/gen-theme.mjs` into
-//! `generated.rs` (never edit it; `gpui-client/tools/gen-theme/check.sh` fails while it is stale). This file holds
-//! the hand-written types the generated data is made of, plus lookups by [`ThemeId`].
-//!
-//! - [`Palette`]: every custom property of one theme, resolved as Chromium resolves it on `<html data-theme=…>`.
-//!   Field names are the CSS names snake-cased (`--color-bg-mid` → `color_bg_mid`), so a token greps both ways.
-//!   Both layers are there: the `--t-*` raw palette and the `--color-*` / `--radius-*` / `--font-*` names the
-//!   Tailwind utilities read (`bg-bg-mid` → `color_bg_mid`, `rounded-md` → `radius_md`, `font-meta` → `font_meta`,
-//!   `shadow-float` → `shadow_float`, `tracking-section` → `tracking_section`, `leading-body` → `leading_body`).
+//! - [`Palette`]: every design token of one theme (`PURE_BLACK` and `PURE_BLACK_OLED`).
 //! - [`scaled`]: the type scale at the user's text size and list density (Settings → Appearance).
 //! - [`scopes`]: component-local tokens (`.image-viewer`, `.picture-editor`, `.dsel-menu`, `.theme-preview`).
-//! - [`tailwind`]: Tailwind's default theme for the utilities that aren't themed (`px-4` = 4 × `SPACING`, `text-sm`,
-//!   `leading-snug`, `ease-out`, the `lg:` breakpoint, …).
+//! - [`tailwind`]: Tailwind's default spacing, type scale, and easing constants.
 //!
-//! What globals.css does that is *not* a token (component rules, base text styles, keyframes, scrollbars) is
-//! listed with line ranges in `gpui-client/docs/css-component-rules.md`.
+//! # Fonts
 //!
-//! # Text, as Chromium sets it
-//!
-//! - Families: the `font_*` fields name the bundled family (`"Inter"`, `"Mona Sans"`, `"JetBrains Mono"`); the
-//!   renderer loads no italic face (Chromium slants the upright one) and no other family. Roles: `font_sans`
-//!   (UI and prose), `font_meta` (timestamps, counts, readouts), `font_mono` (code, fingerprints, `<kbd>`;
-//!   JetBrains Mono in every theme), `font_channel` (channel/member rows), `font_display` (headers), `font_section`
-//!   (uppercase group labels), `font_tile` (server tiles; with `t_tile_stretch`), the wordmark's stretch
-//!   `t_wordmark_stretch`.
-//! - Sizes: the `text_*` roles of [`Scaled`] (`text-body` → `text_body`); Tailwind's fixed steps (`text-sm`) in
-//!   [`tailwind`]; arbitrary `text-[13px]` in the TSX are literal px and do not follow the text-size setting.
-//! - Line height: `leading_body` for message prose, `text_reply_line_height` (whole px) for reply lines, Tailwind's
-//!   `--text-*--line-height` with its size, else the inherited 1.5 (Tailwind preflight on `<html>`). A CSS
-//!   line-height is a multiple of the font size, not of the font's own line gap.
-//! - Weight: 400 for body text (globals.css `body`), labels 500, emphasis `font_weight_emphasis` (600, console 700).
-//! - Letter-spacing (em): body `t_ls_body`, `tracking_title` / `tracking_section` / `tracking_wordmark`, headings
-//!   -0.02em, Tailwind's `tracking-*` in [`tailwind`].
-//! - Axes: the renderer's Inter is fontsource's wght-only cut, i.e. the design at `opsz` 14 at every size
-//!   (`font-optical-sizing` has no axis to drive); the bundled `InterVariable.ttf` also has `opsz` 14–32, so hold
-//!   it at 14 (CoreText applies optical sizing on its own unless pinned). Mona Sans `wdth` = the font-stretch %
-//!   (`t_tile_stretch` 112.5, `t_wordmark_stretch` 125, else 100) and its default instance is wght 200, so always
-//!   pass the weight. JetBrains Mono is bundled as the four static weights 400–700 the renderer loads.
-//! - OpenType features: globals.css asks for `cv11`, `ss01`, `ss03` on `body`, but the renderer's fontsource
-//!   subsets don't contain them (Inter's GSUB there: calt ccmp dnom frac locl numr pnum tnum), so they change
-//!   nothing in the renderer. The bundled full fonts do contain them: leave them off to render the same.
+//! Both Pure Black themes use two bundled families: `"IBM Plex Sans"` (UI and prose) and
+//! `"JetBrains Mono"` (code, fingerprints, `<kbd>`), four static weights 400–700 each.
 
 use std::fmt;
 use std::str::FromStr;
 
-#[rustfmt::skip]
-mod generated;
-#[cfg(test)]
-#[rustfmt::skip]
-mod generated_tests;
 mod native;
+mod tokens;
 
-pub use generated::*;
 pub use native::{PURE_BLACK, PURE_BLACK_OLED, SyntaxColors, ThemeChromeStyle};
+pub use tokens::*;
 
 /// An sRGB colour with straight (not premultiplied) alpha, as `0xRRGGBBAA` — the layout of gpui's `rgba(u32)`.
-///
-/// CSS alphas are quantised to 8 bits when generated (`rgba(…, 0.09)` → `0x17`, 22.95 rounded), which is the only
-/// rounding between the CSS and these values.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Color(pub u32);
 
@@ -132,8 +92,8 @@ impl Color {
         } / 6.0;
         [h as f32, s as f32, l as f32, a as f32]
     }
-    /// CSS `color-mix(in srgb, self <weight×100>%, other)`: premultiplied interpolation in sRGB, rounded to 8 bits
-    /// (the same arithmetic the generator applies to the color-mix() tokens). `weight` is clamped to 0–1.
+    /// CSS `color-mix(in srgb, self <weight×100>%, other)`: premultiplied interpolation in sRGB, rounded to 8 bits.
+    /// `weight` is clamped to 0–1.
     pub fn mix(self, other: Color, weight: f32) -> Color {
         let p = (weight as f64).clamp(0.0, 1.0);
         let q = 1.0 - p;
@@ -191,25 +151,6 @@ pub struct ShadowLayer {
     pub inset: bool,
 }
 
-/// A length that is px in some themes and a percentage of the box in others (`--radius-avatar`: 26% in Nocturne
-/// and Matinee, 6px in the Pure Black native themes).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum LengthPct {
-    Px(f32),
-    /// A CSS percentage as a fraction (26% → 0.26).
-    Fraction(f32),
-}
-
-impl LengthPct {
-    /// The length in px against `basis` (for a border radius: the box's side; avatars are square).
-    pub fn resolve(self, basis: f32) -> f32 {
-        match self {
-            LengthPct::Px(px) => px,
-            LengthPct::Fraction(f) => f * basis,
-        }
-    }
-}
-
 /// One CSS `filter` function.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FilterFn {
@@ -232,127 +173,71 @@ pub enum Easing {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TokenValue {
     Color(Color),
-    /// px, em, a unitless number, a fraction, ms or a wdth value; the field's doc says which.
+    /// px, em, a unitless number, a fraction, or ms.
     Number(f32),
     /// A bundled font family name.
     Family(&'static str),
     Shadow(&'static [ShadowLayer]),
-    LengthPct(LengthPct),
     Filter(&'static [FilterFn]),
     Easing(Easing),
 }
 
-/// How the theme picker labels a theme.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ThemeMode {
-    Dark,
-    Light,
-}
-
-/// A theme, as `data-theme` names it and the settings file stores it (`theme: "pure-black"`).
+/// A theme, as the settings file stores it (`theme: "pure-black"`).
 /// The order is Settings → Appearance's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ThemeId {
     #[default]
     PureBlack,
     PureBlackOled,
-    Nocturne,
-    Matinee,
 }
 
 impl ThemeId {
-    pub const ALL: [ThemeId; 4] = [
-        ThemeId::PureBlack,
-        ThemeId::PureBlackOled,
-        ThemeId::Nocturne,
-        ThemeId::Matinee,
-    ];
+    pub const ALL: [ThemeId; 2] = [ThemeId::PureBlack, ThemeId::PureBlackOled];
 
     pub const fn index(self) -> usize {
         self as usize
     }
 
-    const fn generated_index(self) -> Option<usize> {
-        match self {
-            ThemeId::PureBlack | ThemeId::PureBlackOled => None,
-            ThemeId::Nocturne => Some(0),
-            ThemeId::Matinee => Some(1),
-        }
-    }
-
-    /// The `data-theme` id, which is also the persisted setting value.
+    /// The theme id, which is also the persisted setting value.
     pub const fn as_str(self) -> &'static str {
         match self {
             ThemeId::PureBlack => "pure-black",
             ThemeId::PureBlackOled => "pure-black-oled",
-            ThemeId::Nocturne => "nocturne",
-            ThemeId::Matinee => "matinee",
         }
     }
-    /// A persisted setting value; anything unknown falls back to the default theme, as the renderer's
-    /// `loadSettings` does.
+
+    /// A persisted setting value; anything unknown or removed falls back to the default theme.
     pub fn from_setting(value: &str) -> ThemeId {
         value.parse().unwrap_or_default()
     }
+
     /// The name Settings → Appearance shows.
-    pub fn display_name(self) -> &'static str {
-        match self.generated_index() {
-            Some(i) => THEMES[i].1,
-            None => match self {
-                ThemeId::PureBlack => "Pure Black",
-                ThemeId::PureBlackOled => "Pure Black (OLED)",
-                _ => unreachable!(),
-            },
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            ThemeId::PureBlack => "Pure Black",
+            ThemeId::PureBlackOled => "Pure Black (OLED)",
         }
     }
-    pub fn mode(self) -> ThemeMode {
-        match self.generated_index() {
-            Some(i) => THEME_MODES[i],
-            None => ThemeMode::Dark,
+
+    pub const fn palette(self) -> &'static Palette {
+        match self {
+            ThemeId::PureBlack => &native::PURE_BLACK,
+            ThemeId::PureBlackOled => &native::PURE_BLACK_OLED,
         }
     }
-    pub fn palette(self) -> &'static Palette {
-        match self.generated_index() {
-            Some(i) => THEMES[i].2,
-            None => match self {
-                ThemeId::PureBlack => &native::PURE_BLACK,
-                ThemeId::PureBlackOled => &native::PURE_BLACK_OLED,
-                _ => unreachable!(),
-            },
+
+    pub const fn scopes(self) -> &'static Scopes {
+        match self {
+            ThemeId::PureBlack => &native::PURE_BLACK_SCOPES,
+            ThemeId::PureBlackOled => &native::PURE_BLACK_OLED_SCOPES,
         }
     }
-    pub fn scopes(self) -> &'static Scopes {
-        match self.generated_index() {
-            Some(i) => &SCOPES[i],
-            None => match self {
-                ThemeId::PureBlack => &native::PURE_BLACK_SCOPES,
-                ThemeId::PureBlackOled => &native::PURE_BLACK_OLED_SCOPES,
-                _ => unreachable!(),
-            },
-        }
-    }
-    /// GPUI-only styling hooks for native themes ([`ThemeChromeStyle::LEGACY`] for the
-    /// Electron-parity themes).
+
+    /// GPUI chrome styling parameters for this theme.
     pub const fn chrome_style(self) -> ThemeChromeStyle {
         match self {
             ThemeId::PureBlack => native::PURE_BLACK_STYLE,
             ThemeId::PureBlackOled => native::PURE_BLACK_OLED_STYLE,
-            _ => ThemeChromeStyle::LEGACY,
-        }
-    }
-    /// A slider's or meter's empty track (native only; Electron used `--color-bg-lighter`).
-    pub fn track(self) -> Color {
-        match self {
-            ThemeId::Matinee => native::MATINEE_TRACK,
-            _ => self.palette().color_bg_lighter,
-        }
-    }
-
-    /// An info toast's accent colour (native only; T-12 separates Nocturne's info from warning).
-    pub fn info(self) -> Color {
-        match self {
-            ThemeId::Nocturne => native::NOCTURNE_INFO,
-            _ => self.palette().color_accent_bright,
         }
     }
 }
@@ -385,18 +270,17 @@ impl fmt::Display for ThemeId {
     }
 }
 
-/// The theme's palette (`<html data-theme=…>`).
-pub fn palette(id: ThemeId) -> &'static Palette {
+/// The theme's palette.
+pub const fn palette(id: ThemeId) -> &'static Palette {
     id.palette()
 }
 
 /// The theme's component-local scopes.
-pub fn scopes(id: ThemeId) -> &'static Scopes {
+pub const fn scopes(id: ThemeId) -> &'static Scopes {
     id.scopes()
 }
 
-/// The persisted text size as the renderer applies it (uiStore `clampTextSizePx`): 0, negative or NaN (a config
-/// from before the setting) is the default; otherwise snapped to the 0.5 px grid and clamped to 11–17.
+/// The persisted text size: 0, negative or NaN is the default; otherwise snapped to the 0.5 px grid and clamped to 11–17.
 pub fn clamp_text_size_px(value: f32) -> f32 {
     if value.is_nan() || value <= 0.0 || value.is_infinite() {
         return DEFAULT_TEXT_SIZE_PX;
@@ -406,7 +290,7 @@ pub fn clamp_text_size_px(value: f32) -> f32 {
     snapped.clamp(TEXT_SIZE_MIN_PX as f64, TEXT_SIZE_MAX_PX as f64) as f32
 }
 
-/// The persisted list density as the renderer applies it (uiStore `clampScale`): clamped, then rounded to 2 dp.
+/// The persisted list density: clamped, then rounded to 2 dp.
 pub fn clamp_row_scale(value: f32) -> f32 {
     if !value.is_finite() {
         return DEFAULT_ROW_SCALE;
@@ -433,8 +317,7 @@ pub enum RoundingStrategy {
     ToZero,
 }
 
-/// CSS `round(<strategy>, a, b)`: `a` rounded to a multiple of `b`, as Chromium evaluates it (in f64). For a TSX
-/// inline calc such as MembersList's `round(calc(…), 1px)`, pass `b = 1.0`.
+/// CSS `round(<strategy>, a, b)`: `a` rounded to a multiple of `b` (in f64).
 pub fn css_round(strategy: RoundingStrategy, a: f64, b: f64) -> f64 {
     if b == 0.0 || a.is_nan() || b.is_nan() {
         return f64::NAN;
@@ -469,7 +352,7 @@ pub fn css_round(strategy: RoundingStrategy, a: f64, b: f64) -> f64 {
 mod tests {
     use super::*;
 
-    const FAMILIES: [&str; 4] = ["Inter", "Mona Sans", "IBM Plex Sans", "JetBrains Mono"];
+    const FAMILIES: [&str; 2] = ["IBM Plex Sans", "JetBrains Mono"];
 
     fn all_palettes() -> Vec<(&'static str, &'static Palette)> {
         ThemeId::ALL
@@ -480,7 +363,7 @@ mod tests {
 
     #[test]
     fn every_theme_resolves_every_field() {
-        let reference: Vec<&str> = NOCTURNE.tokens().iter().map(|t| t.0).collect();
+        let reference: Vec<&str> = PURE_BLACK.tokens().iter().map(|t| t.0).collect();
         let unique: std::collections::HashSet<_> = reference.iter().collect();
         assert_eq!(unique.len(), reference.len(), "duplicate token names");
         assert!(reference.len() > 150, "only {} tokens", reference.len());
@@ -505,9 +388,6 @@ mod tests {
                             assert!(l.blur >= 0.0 && l.color.a() > 0, "{name} {css}: {l:?}");
                         }
                     }
-                    TokenValue::LengthPct(LengthPct::Px(x) | LengthPct::Fraction(x)) => {
-                        assert!(x.is_finite() && x >= 0.0, "{name} {css}")
-                    }
                     TokenValue::Filter(f) => assert!(!f.is_empty(), "{name} {css}"),
                     TokenValue::Color(_) | TokenValue::Easing(_) => {}
                 }
@@ -516,15 +396,10 @@ mod tests {
     }
 
     #[test]
-    fn theme_ids_match_the_generated_tables() {
+    fn theme_ids_and_fallbacks() {
         for (i, id) in ThemeId::ALL.into_iter().enumerate() {
             assert_eq!(id.index(), i);
             assert_eq!(id.as_str().parse::<ThemeId>(), Ok(id));
-            if let Some(gi) = id.generated_index() {
-                assert_eq!(id.as_str(), THEMES[gi].0);
-                assert!(std::ptr::eq(palette(id), THEMES[gi].2));
-                assert_eq!(id.chrome_style(), ThemeChromeStyle::LEGACY);
-            }
         }
         assert_eq!(ThemeId::default(), ThemeId::PureBlack);
         assert_eq!(ThemeId::PureBlack.display_name(), "Pure Black");
@@ -535,6 +410,8 @@ mod tests {
         );
         // Removed / unknown themes fall back to the default (Pure Black).
         for removed in [
+            "nocturne",
+            "matinee",
             "graphite",
             "graphite-light",
             "console",
@@ -546,140 +423,22 @@ mod tests {
             assert_eq!(ThemeId::from_setting(removed), ThemeId::PureBlack, "{removed}");
             assert!(removed.parse::<ThemeId>().is_err(), "{removed}");
         }
-        assert_eq!(ThemeId::Nocturne.display_name(), "Nocturne");
-        assert_eq!(ThemeId::Nocturne.mode(), ThemeMode::Dark);
-        assert_eq!(ThemeId::Matinee.display_name(), "Matinee");
-        assert_eq!(ThemeId::Matinee.mode(), ThemeMode::Light);
-        assert_eq!(ThemeId::PureBlack.mode(), ThemeMode::Dark);
-        assert_eq!(ThemeId::PureBlackOled.mode(), ThemeMode::Dark);
     }
 
     #[test]
-    fn modes_agree_with_the_canvas() {
+    fn all_themes_are_dark() {
         for id in ThemeId::ALL {
             let l = id.palette().color_bg_mid.to_hsla()[2];
-            assert_eq!(
-                l < 0.5,
-                id.mode() == ThemeMode::Dark,
-                "{id}: bg-mid lightness {l}"
-            );
+            assert!(l < 0.5, "{id}: bg-mid lightness {l}");
         }
     }
 
     fn rgb(hex: u32) -> Color {
         Color::from_rgb(hex)
     }
-    fn layer(x: f32, y: f32, blur: f32, spread: f32, color: u32, inset: bool) -> ShadowLayer {
-        ShadowLayer {
-            x,
-            y,
-            blur,
-            spread,
-            color: Color(color),
-            inset,
-        }
-    }
-
-    // Values read by hand from globals.css; the comment says which rule decides each.
-    #[test]
-    fn nocturne_spot_checks() {
-        let p = &NOCTURNE;
-        assert_eq!(p.color_bg_darkest, rgb(0x0f0d13)); // @theme var(--t-chrome) → nocturne block
-        assert_eq!(p.color_bg_tertiary, rgb(0x15121a)); // @theme var(--t-sidebar)
-        assert_eq!(p.color_accent_soft, Color(0xffe4b817)); // rgba(255, 228, 184, 0.09): 22.95 → 0x17
-        assert_eq!(p.color_live, rgb(0xd1362e)); // bare :root --t-live, every theme
-        assert_eq!(p.color_danger, rgb(0xf0767e)); // @theme var(--t-error)
-        assert_eq!(p.radius_xl, 18.0);
-        assert_eq!(p.radius_avatar, LengthPct::Fraction(0.26));
-        assert_eq!(p.font_tile, "Mona Sans"); // nocturne restates --t-font-tile over the :root default
-        assert_eq!((p.t_tile_stretch, p.t_wordmark_stretch), (112.5, 125.0));
-        assert_eq!(p.t_ls_body, 0.0); // restated 0em over :root's -0.01em
-        assert_eq!(p.font_section, "Inter");
-        assert_eq!(
-            (p.font_meta, p.font_mono, p.font_display),
-            ("Mona Sans", "JetBrains Mono", "Inter")
-        );
-        assert_eq!(
-            p.shadow_float,
-            &[
-                layer(0.0, 12.0, 32.0, 0.0, 0x0000_0073, false),
-                layer(0.0, 0.0, 0.0, 1.0, 0xe8e0_f814, false),
-                layer(0.0, 1.0, 0.0, 0.0, 0xffff_ff0d, true),
-            ]
-        );
-        assert_eq!(
-            p.shadow_ring,
-            &[layer(0.0, 0.0, 0.0, 2.0, 0xe8b9_6659, false)]
-        );
-        assert_eq!(
-            (p.tile_tint, p.font_weight_emphasis, p.leading_body),
-            (0.16, 600.0, 1.45)
-        );
-        assert_eq!(
-            (p.ui_text_size_default, p.default_transition_duration),
-            (14.5, 0.0)
-        );
-        assert_eq!(p.tracking_section, 0.12);
-    }
 
     #[test]
-    fn matinee_spot_checks() {
-        let p = &MATINEE;
-        assert_eq!(p.color_bg_mid, rgb(0xfaf9fc));
-        assert_eq!(p.color_accent, rgb(0x6e3685));
-        assert_eq!(p.color_accent_mid, Color(0x6e36_8526)); // rgba(110, 54, 133, 0.15)
-        assert_eq!(p.color_on_accent, rgb(0xffffff));
-        assert_eq!(p.color_text_muted, rgb(0x5c5866));
-        assert_eq!(p.radius_xl, 18.0);
-        assert_eq!(p.font_tile, "Mona Sans");
-        assert_eq!(p.t_ls_body, 0.0);
-        // 0.1 × 255 = 25.5 rounds up; an inset hairline as the second layer.
-        assert_eq!(
-            p.shadow_raised,
-            &[
-                layer(0.0, 1.0, 3.0, 0.0, 0x1c14_281a, false),
-                layer(0.0, 0.0, 0.0, 1.0, 0x1c14_2812, true)
-            ]
-        );
-        assert_eq!(p.tile_tint, 0.13);
-        assert_eq!(p.radius_avatar, LengthPct::Fraction(0.26));
-        assert_eq!(p.color_av_1, rgb(0xb75a59)); // :root --color-av-1 → matinee --t-av-1
-    }
-
-    #[test]
-    fn scope_spot_checks() {
-        let v = &scopes(ThemeId::Nocturne).image_viewer;
-        assert_eq!(v.viewer_stage, rgb(0x0f0d13));
-        assert_eq!(
-            (v.viewer_wash, v.viewer_wash_filter),
-            (0.5, &[FilterFn::Blur(64.0), FilterFn::Saturate(1.35)][..])
-        );
-        let v = &scopes(ThemeId::Matinee).image_viewer;
-        assert_eq!(v.viewer_stage, rgb(0xe7e5ed));
-        assert_eq!(v.viewer_wash, 0.34);
-        assert_eq!(
-            v.viewer_wash_filter,
-            &[
-                FilterFn::Blur(64.0),
-                FilterFn::Saturate(1.5),
-                FilterFn::Brightness(1.2)
-            ]
-        );
-        let e = &scopes(ThemeId::Nocturne).picture_editor;
-        assert_eq!(
-            (e.crop_veil, e.crop_edge),
-            (Color(0x0f0d_13c7), Color(0xe8e7_eccc))
-        );
-        let t = &scopes(ThemeId::Matinee).theme_preview;
-        assert_eq!(
-            (t.color_bg_darkest, t.color_bg_mid, t.color_bg_light),
-            (rgb(0xe7e5ed), rgb(0xfaf9fc), rgb(0xfaf9fc))
-        );
-        assert_eq!(scopes(ThemeId::Nocturne).dsel_menu_above.dsel_dy, 4.0);
-    }
-
-    #[test]
-    fn generated_color_mix_agrees_with_color_mix() {
+    fn scope_color_mix_agrees_with_color_mix() {
         for id in ThemeId::ALL {
             let p = id.palette();
             let e = &id.scopes().picture_editor;
@@ -705,11 +464,10 @@ mod tests {
     #[test]
     fn scaled_at_the_default_and_the_extremes() {
         let close = |a: f32, b: f64| (a as f64 - b).abs() < 1e-5;
-        // Mona Sans themes: the scale is 1 at the default 14.5 px.
-        let s = scaled(&NOCTURNE, DEFAULT_TEXT_SIZE_PX, DEFAULT_ROW_SCALE);
+        let s = scaled(&PURE_BLACK, DEFAULT_TEXT_SIZE_PX, DEFAULT_ROW_SCALE);
         assert_eq!(
             (s.ui_text_scale, s.text_title, s.text_body, s.text_section),
-            (1.0, 15.0, 14.5, 11.25)
+            (1.0, 16.0, 14.5, 11.0)
         );
         assert_eq!(
             (s.text_meta, s.text_micro, s.list_row_avatar_scale),
@@ -717,21 +475,20 @@ mod tests {
         );
         assert!(close(s.text_reply, 13.05));
         assert_eq!(s.text_reply_line_height, 18.0); // round(up, 13.05 × 1.375 = 17.94375, 1px)
-        let s = scaled(&NOCTURNE, 11.0, 0.85);
+        let s = scaled(&PURE_BLACK, 11.0, 0.85);
         assert!(
-            close(s.text_title, 15.0 * 11.0 / 14.5) && close(s.text_section, 11.25 * 11.0 / 14.5)
+            close(s.text_title, 16.0 * 11.0 / 14.5) && close(s.text_section, 11.0 * 11.0 / 14.5)
         );
         assert!(close(s.text_body, 11.0) && close(s.text_reply, 9.9));
         assert_eq!(s.text_reply_line_height, 14.0); // 13.6125 → 14
         assert_eq!(s.list_row_avatar_scale, 0.85);
-        let s = scaled(&MATINEE, 17.0, 1.3);
+        let s = scaled(&PURE_BLACK_OLED, 17.0, 1.3);
         assert!(
             close(s.text_body, 17.0)
                 && close(s.text_reply, 15.3)
-                && close(s.text_title, 15.0 * 17.0 / 14.5)
+                && close(s.text_title, 16.0 * 17.0 / 14.5)
         );
         assert_eq!(s.text_reply_line_height, 22.0); // 21.0375 → 22
-        // 16.5 px: 14.85 × 1.375 = 20.41875 → 21 in every theme.
         for id in ThemeId::ALL {
             assert_eq!(
                 scaled(id.palette(), 16.5, 1.0).text_reply_line_height,
@@ -780,10 +537,9 @@ mod tests {
             ),
             (0.85, 1.3, 0.05, 1.0)
         );
-        // The CSS fallback for an unset --ui-text-size-n is uiStore's default.
-        assert!(THEMES
+        assert!(ThemeId::ALL
             .iter()
-            .all(|t| t.2.ui_text_size_default == DEFAULT_TEXT_SIZE_PX));
+            .all(|id| id.palette().ui_text_size_default == DEFAULT_TEXT_SIZE_PX));
     }
 
     #[test]
@@ -804,58 +560,18 @@ mod tests {
         let [h, s, l, a] = rgb(0x00ff00).to_hsla();
         assert!((h - 1.0 / 3.0).abs() < 1e-6 && s == 1.0 && l == 0.5 && a == 1.0);
         assert_eq!(rgb(0x808080).to_hsla(), [0.0, 0.0, 128.0 / 255.0, 1.0]);
-        let [h, s, l, _] = rgb(0xe8b966).to_hsla(); // brass: 38.3°, 73.9 %, 65.5 %
+        let [h, s, l, _] = rgb(0xe8b966).to_hsla();
         assert!(
             (h * 360.0 - 38.3077).abs() < 1e-3
                 && (s - 0.738636).abs() < 1e-5
                 && (l - 0.654902).abs() < 1e-5
         );
-        // color-mix(in srgb, …)
         assert_eq!(rgb(0xff0000).mix(rgb(0x0000ff), 0.5), Color(0x8000_80ff));
-        assert_eq!(rgb(0xbf5e5e).mix(rgb(0x232029), 0.16), Color(0x3c2a_31ff)); // a nocturne voice-tile tint
         assert_eq!(
             Color::TRANSPARENT.mix(Color::TRANSPARENT, 0.3),
             Color::TRANSPARENT
         );
         assert_eq!(format!("{:?}", c), "#11223344");
-    }
-
-    #[test]
-    fn the_track_shows_on_matinee_and_is_unchanged_elsewhere() {
-        let luminance = |c: Color| {
-            let lin = |u: u8| {
-                let s = u as f64 / 255.0;
-                if s <= 0.04045 {
-                    s / 12.92
-                } else {
-                    ((s + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-        };
-        let contrast = |a: Color, b: Color| {
-            let (la, lb) = (luminance(a), luminance(b));
-            (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
-        };
-        for id in ThemeId::ALL {
-            let p = id.palette();
-            if id == ThemeId::Matinee {
-                for (name, surface) in [
-                    ("color_bg_dark", p.color_bg_dark),
-                    ("color_bg_mid", p.color_bg_mid),
-                    ("color_bg_light", p.color_bg_light),
-                ] {
-                    let ratio = contrast(id.track(), surface);
-                    assert!(
-                        ratio >= 1.3,
-                        "Matinee track {} against {name} ({surface}): contrast {ratio:.3} < 1.3",
-                        id.track()
-                    );
-                }
-            } else {
-                assert_eq!(id.track(), p.color_bg_lighter, "{id}");
-            }
-        }
     }
 
     #[test]
@@ -879,15 +595,12 @@ mod tests {
         };
         for id in ThemeId::ALL {
             let p = id.palette();
-            if id != ThemeId::Nocturne {
-                assert_eq!(id.info(), p.color_accent_bright, "{id}");
-            }
-            let diff = (hue(id.info()) - hue(p.color_warning)).abs();
+            let diff = (hue(p.color_accent_bright) - hue(p.color_warning)).abs();
             let dist = diff.min(360.0 - diff);
             assert!(
                 dist >= 60.0,
                 "{id}: info ({}) and warning ({}) hues are only {dist:.1}° apart",
-                id.info(),
+                p.color_accent_bright,
                 p.color_warning
             );
         }

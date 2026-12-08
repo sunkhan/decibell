@@ -462,10 +462,11 @@ pub struct OwnStream {
     pub phase: OwnStreamPhase,
     /// The Go Live dialog's error (what `start_screen_share` refused with).
     pub error: Option<SharedString>,
-    /// Embed the cursor (session-only, not persisted: the renderer's default on).
-    pub include_cursor: bool,
     /// Windows: the source the picker chose (the portal picks on Linux).
     pub source_id: Option<String>,
+    /// Windows: when streaming a window in "Only these" audio mode, the owning app's
+    /// normalized identity automatically included for this stream without mutating saved settings.
+    pub auto_audio_app: Option<String>,
     /// Bumped by every start: a start that finds a newer one when its answer lands
     /// is stale ("Stream ended while starting").
     pub(crate) attempt: u64,
@@ -473,7 +474,13 @@ pub struct OwnStream {
 
 impl Default for OwnStream {
     fn default() -> Self {
-        OwnStream { phase: OwnStreamPhase::Idle, error: None, include_cursor: true, source_id: None, attempt: 0 }
+        OwnStream {
+            phase: OwnStreamPhase::Idle,
+            error: None,
+            source_id: None,
+            auto_audio_app: None,
+            attempt: 0,
+        }
     }
 }
 
@@ -491,8 +498,12 @@ impl OwnStream {
     }
 
     pub fn set_phase(&mut self, phase: OwnStreamPhase, cx: &mut Context<Self>) {
-        if self.phase != phase {
+        let reset_auto = phase == OwnStreamPhase::Idle && self.auto_audio_app.is_some();
+        if self.phase != phase || reset_auto {
             self.phase = phase;
+            if self.phase == OwnStreamPhase::Idle {
+                self.auto_audio_app = None;
+            }
             cx.notify();
         }
     }
@@ -504,11 +515,23 @@ impl OwnStream {
         }
     }
 
-    pub fn set_include_cursor(&mut self, on: bool, cx: &mut Context<Self>) {
-        if self.include_cursor != on {
-            self.include_cursor = on;
+    pub fn set_auto_audio_app(&mut self, app: Option<String>, cx: &mut Context<Self>) {
+        if self.auto_audio_app != app {
+            self.auto_audio_app = app;
             cx.notify();
         }
+    }
+
+    /// Saved audio apps plus the auto-included window owner (if any) for the active stream.
+    pub fn effective_audio_apps(&self, saved: &[String]) -> Vec<String> {
+        let mut apps = saved.to_vec();
+        if let Some(auto) = &self.auto_audio_app
+            && !auto.is_empty()
+            && !apps.contains(auto)
+        {
+            apps.push(auto.clone());
+        }
+        apps
     }
 
     pub fn set_source(&mut self, source: Option<String>, cx: &mut Context<Self>) {
@@ -524,6 +547,26 @@ mod tests {
     use gpui::{AppContext as _, TestAppContext};
 
     use super::*;
+
+    #[gpui::test]
+    fn auto_audio_app_extends_saved_list_and_clears_on_idle(cx: &mut TestAppContext) {
+        let own = cx.new(|_| OwnStream::default());
+        let saved = vec!["spotify".to_string()];
+        own.update(cx, |o, cx| {
+            o.set_phase(OwnStreamPhase::Starting, cx);
+            o.set_auto_audio_app(Some("cyberpunk2077".into()), cx);
+        });
+        own.read_with(cx, |o, _| {
+            assert_eq!(o.effective_audio_apps(&saved), vec!["spotify", "cyberpunk2077"]);
+            // No duplicate if already saved.
+            assert_eq!(o.effective_audio_apps(&["cyberpunk2077".into()]), vec!["cyberpunk2077"]);
+        });
+        own.update(cx, |o, cx| o.set_phase(OwnStreamPhase::Idle, cx));
+        own.read_with(cx, |o, _| {
+            assert_eq!(o.auto_audio_app, None);
+            assert_eq!(o.effective_audio_apps(&saved), vec!["spotify"]);
+        });
+    }
 
     #[test]
     fn a_new_visit_of_the_voice_view_fetches_again_what_came_back_empty() {

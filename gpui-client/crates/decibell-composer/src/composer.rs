@@ -349,6 +349,10 @@ impl Composer {
     pub fn send(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().to_string();
         let reply_to = self.reply.as_ref().map_or(0, |m| m.id);
+        let was_scrolled_up = self.list.as_ref().and_then(WeakEntity::upgrade).is_some_and(|list| {
+            let list = list.read(cx);
+            !list.at_bottom() && !list.shows_windowed(cx)
+        });
         match self.target.send(&text, reply_to, cx) {
             SendOutcome::Sent { .. } => {
                 self.input.update(cx, |input, cx| input.clear(cx));
@@ -357,9 +361,11 @@ impl Composer {
                     // DmChatPanel closes the picker on a send.
                     self.picker = None;
                 }
+                if was_scrolled_up && let Some(list) = self.list.as_ref().and_then(WeakEntity::upgrade) {
+                    list.update(cx, |list, cx| list.scroll_to_bottom(cx));
+                }
             }
-            // Slowmode: the text stays, the pill shakes (SlowmodeEvent::Nudged). A windowed
-            // slice jumped to the present: the draft stays for the next Enter.
+            // Slowmode: the text stays, the pill shakes (SlowmodeEvent::Nudged).
             SendOutcome::HeldBySlowmode | SendOutcome::JumpedToPresent | SendOutcome::Nothing => {}
         }
     }
@@ -368,8 +374,15 @@ impl Composer {
     /// is consumed by it (`sendGif`).
     pub fn send_gif(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
         let reply_to = self.reply.as_ref().map_or(0, |m| m.id);
+        let was_scrolled_up = self.list.as_ref().and_then(WeakEntity::upgrade).is_some_and(|list| {
+            let list = list.read(cx);
+            !list.at_bottom() && !list.shows_windowed(cx)
+        });
         if let SendOutcome::Sent { .. } = self.target.send_gif(url, reply_to, cx) {
             self.set_reply(None, cx);
+            if was_scrolled_up && let Some(list) = self.list.as_ref().and_then(WeakEntity::upgrade) {
+                list.update(cx, |list, cx| list.scroll_to_bottom(cx));
+            }
         }
         self.close_picker(window, cx);
     }
@@ -435,28 +448,83 @@ impl Composer {
 
     // ── Keys from the pane ──────────────────────────────────────────────────────────────────
 
+    /// Whether any modal, popup, context menu, or composer popover is currently active.
+    fn popup_or_modal_open(&self, cx: &mut App) -> bool {
+        if decibell_ui::topmost_modal(cx).is_some() || decibell_ui::any_popover_open() {
+            return true;
+        }
+        if self.picker.is_some() || self.panel.is_some() || !matches!(self.snippet, Snippet::Closed) {
+            return true;
+        }
+        if self.list.as_ref().and_then(WeakEntity::upgrade).is_some_and(|list| list.read(cx).has_open_popover()) {
+            return true;
+        }
+        if let Some(model) = model(cx) {
+            let overlays = model.overlays.read(cx);
+            if overlays.active_modal.is_some()
+                || overlays.profile_popup.is_some()
+                || overlays.context_menu.is_some()
+                || overlays.auth_error.is_some()
+                || overlays.cert_mismatch.is_some()
+                || overlays.membership_revocation.is_some()
+            {
+                return true;
+            }
+            if model.chat.media_menu.read(cx).open.is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// `useTypeToFocusComposer`: a key that reached the pane or the window's root with no text
-    /// field focused. Not with Ctrl / Alt / Super held, a modal up, the composer hidden by its
-    /// host or replaced by a notice, nor for a key the focused hotkey fallback takes (a bare-key
-    /// push to talk: the renderer would press it *and* type it, `docs/electron-quirks.md` #17).
+    /// field focused. Printable keys (without Ctrl / Alt / Super) and paste (`Ctrl+V` / `Cmd+V`)
+    /// focus the composer and insert there; blocked when a modal, popup, or context menu is open,
+    /// the composer is hidden/gated, or a focused hotkey takes the key.
     pub(crate) fn key_from_pane(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let modifiers = event.keystroke.modifiers;
-        if modifiers.control || modifiers.alt || modifiers.platform {
+        let is_paste = event.keystroke.key == "v"
+            && (if cfg!(target_os = "macos") {
+                modifiers.platform && !modifiers.control
+            } else {
+                modifiers.control && !modifiers.platform
+            })
+            && !modifiers.alt
+            && !modifiers.shift;
+        if !is_paste && (modifiers.control || modifiers.alt || modifiers.platform) {
             return false;
         }
         if decibell_text::input::text_field_focused(window) {
             return false;
         }
-        if let Some(model) = model(cx) {
-            // A modal owns the keyboard while it is up.
-            if model.overlays.read(cx).active_modal.is_some() {
-                return false;
-            }
-            if model.live.hotkeys.read(cx).would_take(event.code, &event.keystroke) {
-                return false;
-            }
+        if self.popup_or_modal_open(cx) {
+            return false;
+        }
+        if let Some(model) = model(cx)
+            && model.live.hotkeys.read(cx).would_take(event.code, &event.keystroke)
+        {
+            return false;
         }
         if self.gate_blocks() || self.target.hidden(cx) {
+            return false;
+        }
+        if is_paste {
+            let Some(item) = cx.read_from_clipboard() else {
+                return false;
+            };
+            let non_text = item.entries().iter().any(|entry| !matches!(entry, ClipboardEntry::String(_)));
+            let text = item.text();
+            if !non_text && text.is_none() {
+                return false;
+            }
+            self.input.update(cx, |input, cx| input.focus(window, cx));
+            if non_text && self.paste(&item, window, cx) {
+                return true;
+            }
+            if let Some(text) = text {
+                self.input.update(cx, |input, cx| input.paste_text(&text, cx));
+                return true;
+            }
             return false;
         }
         if event.keystroke.key == "up" {

@@ -93,7 +93,7 @@ pub fn reply_bar(server: Option<ServerId>, parent: &Arc<Message>, on_cancel: OnC
     let uid = parent.sender_uid;
     let shown = display_name(server, uid, &parent.sender, cx);
     let account = user_name(uid, &parent.sender, cx);
-    let name_color = person_name_color(uid, &account, cx);
+    let name_color = person_name_color(server, uid, cx);
     let kinds: Vec<AttachmentKind> = parent.attachments.iter().map(|a| a.kind).collect();
     let has_text = !parent.content.trim().is_empty();
     // MessageText's preview form: one line, markup gone (as the list's reply line draws it).

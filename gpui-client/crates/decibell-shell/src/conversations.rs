@@ -39,7 +39,7 @@ impl Render for ConversationSidebar {
         sidebar_frame("dm-sidebar", self.resize.width(), self.panel.read(cx).list_padding(), &t)
             .on_drag_move(cx.listener(|this, e: &DragMoveEvent<SidebarResize>, window, cx| this.resize.drag_to(e, window, cx)))
             .child(
-                div().flex().flex_none().h_12().items_center().border_b_1().border_color(t.color_border).px_4().child(
+                div().flex().flex_none().h(gpui::px(crate::HEADER_HEIGHT)).items_center().border_b_1().border_color(t.color_border).px_4().child(
                     Label::new("Direct Messages")
                         .font(FontRole::Display)
                         .size(theme.scaled.text_title)

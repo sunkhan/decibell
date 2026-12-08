@@ -7,7 +7,10 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use decibell_common::{AvatarDot, BoundsCell, StatusMessageText, UserAvatar, Watch, open_profile_beside, open_user_menu, presence_of};
+use decibell_common::{
+    AvatarDot, BoundsCell, PopupSide, StatusMessageText, UserAvatar, Watch, open_profile_beside_panel, open_user_menu,
+    presence_of,
+};
 use decibell_model::live::presence::{DisplayStatus, OwnStatus};
 use decibell_model::regional::Regional;
 use decibell_model::stores::community::{Community, Member, RosterMeta};
@@ -53,8 +56,9 @@ enum Item {
 pub struct MembersList {
     model: Model,
     server: Option<ServerId>,
-    community: Option<(ServerId, Subscription)>,
+    community: Option<(ServerId, [Subscription; 2])>,
     scroll: ScrollHandle,
+    list_bounds: BoundsCell,
     _watch: Watch,
 }
 
@@ -72,13 +76,18 @@ impl MembersList {
             .store(&model.live.presence.avatars, cx)
             .store(&model.live.presence.own, cx);
         let server = model.nav.read(cx).active_server;
-        Self { model, server, community: None, scroll: ScrollHandle::new(), _watch: watch }
+        Self { model, server, community: None, scroll: ScrollHandle::new(), list_bounds: BoundsCell::new(), _watch: watch }
     }
 
     fn follow(&mut self, community: Option<&Community>, cx: &mut Context<Self>) {
         let id = community.map(|c| c.id);
         if self.community.as_ref().map(|(id, _)| *id) != id {
-            self.community = community.map(|c| (c.id, cx.observe(&c.roster, |_, _, cx| cx.notify())));
+            self.community = community.map(|c| {
+                (
+                    c.id,
+                    [cx.observe(&c.roster, |_, _, cx| cx.notify()), cx.observe(&c.roles, |_, _, cx| cx.notify())],
+                )
+            });
             self.scroll.scroll_to_top();
         }
     }
@@ -164,6 +173,7 @@ impl Render for MembersList {
 
         let render_rows = {
             let model = model.clone();
+            let list_bounds = self.list_bounds.clone();
             move |range: Range<usize>, _: &mut Window, cx: &mut App| -> Vec<AnyElement> {
                 range
                     .map(|i| match items[i] {
@@ -171,7 +181,7 @@ impl Render for MembersList {
                         Item::Header { online: is_online } => header(is_online, if is_online { online_count } else { offline_count }, cx),
                         Item::Member { online: is_online, index } => {
                             let member = if is_online { &online[index] } else { &offline[index] };
-                            member_row(&model, server, member, is_online, cx)
+                            member_row(&model, server, member, is_online, list_bounds.clone(), cx)
                         }
                         Item::Loading => loading_row(loading, community.clone(), cx),
                         Item::Empty => div()
@@ -195,6 +205,7 @@ impl Render for MembersList {
             .border_l_1()
             .border_color(theme.color_border)
             .bg(theme.color_bg_dark)
+            .child(self.list_bounds.probe())
             .children(crate::probes::probe("member-list"))
             .child(
                 ScrollArea::new("member-list")
@@ -260,8 +271,9 @@ fn loading_row(busy: bool, community: Option<Community>, cx: &App) -> AnyElement
 }
 
 /// One member (`MemberRow`): avatar with its dot (dimmed offline), the name (nickname first),
-/// the status message. A click opens the profile beside the row, a right click the user menu.
-fn member_row(model: &Model, server: Option<ServerId>, member: &Member, online: bool, cx: &mut App) -> AnyElement {
+/// the status message. A click opens the profile in the canvas to the left of the member list,
+/// a right click opens the user menu.
+fn member_row(model: &Model, server: Option<ServerId>, member: &Member, online: bool, list_bounds: BoundsCell, cx: &mut App) -> AnyElement {
     let theme = cx.theme();
     let scale = theme.scaled.list_row_avatar_scale;
     let uid = member.uid;
@@ -288,7 +300,20 @@ fn member_row(model: &Model, server: Option<ServerId>, member: &Member, online: 
     let name = decibell_common::user_name(uid, &member.username, cx);
     let shown = if member.nickname.is_empty() { name.clone() } else { member.nickname.clone() };
     let message = decibell_common::status_message_of(uid, cx);
-    let (text, weight) = if online { (theme.color_text_secondary, 500.) } else { (theme.color_text_muted, 400.) };
+    let role_color = server.and_then(|s| decibell_common::member_role_color(s, uid, cx));
+    let (text, hover_text, weight) = if online {
+        (
+            role_color.unwrap_or(theme.color_text_secondary),
+            role_color.unwrap_or(theme.color_text_primary),
+            500.,
+        )
+    } else {
+        (
+            role_color.map_or(theme.color_text_muted, |c| c.opacity(0.55)),
+            role_color.unwrap_or(theme.color_text_primary),
+            400.,
+        )
+    };
     let group: SharedString = format!("member-{uid}").into();
     let bounds = BoundsCell::new();
     div()
@@ -311,7 +336,9 @@ fn member_row(model: &Model, server: Option<ServerId>, member: &Member, online: 
                 .child(bounds.probe())
                 .on_click({
                     let bounds = bounds.clone();
-                    move |_: &ClickEvent, _, cx| open_profile_beside(uid, bounds.get(), server, cx)
+                    move |_: &ClickEvent, _, cx| {
+                        open_profile_beside_panel(uid, list_bounds.get(), bounds.get(), PopupSide::Left, server, cx)
+                    }
                 })
                 .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| open_user_menu(uid, e.position, server, cx))
                 .child(
@@ -328,10 +355,7 @@ fn member_row(model: &Model, server: Option<ServerId>, member: &Member, online: 
                         .child(
                             div()
                                 .text_color(text)
-                                .group_hover(group.clone(), {
-                                    let c = theme.color_text_primary;
-                                    move |s| s.text_color(c)
-                                })
+                                .group_hover(group.clone(), move |s| s.text_color(hover_text))
                                 .child(
                                     Label::new(shown)
                                         .font(FontRole::Channel)

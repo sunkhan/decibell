@@ -1204,20 +1204,26 @@ async fn check_join(cx: TestCx) -> Result<()> {
     ensure!(cx.update(|_, cx| model(cx).nav.read(cx).active_view == ActiveView::Voice)?, "the voice view didn't open");
     wait_probe(&cx, &format!("participant-tile:{me}")).await?;
     cx.log("our tile is on the stage");
-    // In voice the user panel puts our name and status on their own line above the four controls (a22 T-9).
-    wait_drawn(&cx, "the user panel's two-row voice layout", || {
+    // In voice the user panel puts Disconnect in the voice header above the Camera/Stream row,
+    // keeping username/status on the grounded row beside Mute / Deafen / Settings.
+    wait_drawn(&cx, "the user panel's in-voice layout", || {
         matches!(
-            (probes::bounds("user-panel-name"), probes::bounds("user-panel-mute")),
-            (Some(name), Some(mute)) if mute.top() >= name.bottom() && f32::from(name.size.width) >= 120.
+            (probes::bounds("user-panel-name"), probes::bounds("user-panel-mute"), probes::bounds("user-panel-disconnect")),
+            (Some(name), Some(mute), Some(disc))
+                if mute.center().y >= name.top() && mute.center().y <= name.bottom() && disc.bottom() <= name.top()
         )
     })
     .await?;
-    let (name, mute) = (wait_probe(&cx, "user-panel-name").await?, wait_probe(&cx, "user-panel-mute").await?);
-    ensure!(
-        mute.top() >= name.bottom() && f32::from(name.size.width) >= 120.,
-        "in voice the user panel should place the controls below the full-width name: name={name:?}, mute={mute:?}"
+    let (name, mute, disc) = (
+        wait_probe(&cx, "user-panel-name").await?,
+        wait_probe(&cx, "user-panel-mute").await?,
+        wait_probe(&cx, "user-panel-disconnect").await?,
     );
-    cx.log(format_args!("in voice: user panel name ({:.0} px wide) sits above the controls", f32::from(name.size.width)));
+    ensure!(
+        mute.center().y >= name.top() && mute.center().y <= name.bottom() && disc.bottom() <= name.top(),
+        "in voice the user panel should place Disconnect above the identity row and Mute beside name: name={name:?}, mute={mute:?}, disc={disc:?}"
+    );
+    cx.log(format_args!("in voice: user panel Disconnect sits in header above identity ({:.0} px name)", f32::from(name.size.width)));
     // The header's MLS badge reads the group's phase (its other states: unit `the_mls_badge_reads_the_groups_phase`).
     wait_for(&cx, Duration::from_secs(5), "the header's badge to read Encrypted", |_| {
         probes::text_of("voice-e2ee").as_deref() == Some("Encrypted")
@@ -1785,6 +1791,9 @@ async fn check_golive(cx: TestCx) -> Result<()> {
     })
     .await?;
     cx.log("Smooth was chosen and is greyed: Data saver chosen as the dialog opened");
+    // Open Stream settings sub-view to adjust presets and Advanced controls.
+    click_probe(&cx, "go-live-open-settings").await?;
+    wait_probe(&cx, "preset:slides").await?;
     // Slides and Data saver encode in software: they switch.
     for preset in ["slides", "saver"] {
         click_probe(&cx, &format!("preset:{preset}")).await?;
@@ -1820,7 +1829,7 @@ async fn check_golive(cx: TestCx) -> Result<()> {
     })?;
     draw_pending(&cx)?;
     settle_drawn(&cx).await?;
-    click_probe(&cx, "go-live-resolution:2").await?;
+    click_probe(&cx, "go-live-resolution:3").await?;
     wait_for(&cx, Duration::from_secs(3), "Advanced's Source saved", move |cx| settings(cx).resolution == StreamResolution::Source).await?;
     draw_pending(&cx)?;
     settle_drawn(&cx).await?;
@@ -3345,8 +3354,12 @@ async fn check_golive_software(cx: TestCx) -> Result<()> {
         cx.sleep(Duration::from_millis(500)).await;
         ensure!(cx.update(|_, cx| settings(cx).preset().map(|p| p.id))? == Some("smooth"), "Smooth moved although this CPU can encode it");
         cx.log("this CPU encodes Smooth in software: nothing greyed, Smooth kept; Data saver chosen for the 720p30 test pattern");
+        click_probe(&cx, "go-live-open-settings").await?;
+        wait_probe(&cx, "preset:saver").await?;
         click_probe(&cx, "preset:saver").await?;
         wait_for(&cx, Duration::from_secs(3), "Data saver", move |cx| settings(cx).preset().is_some_and(|p| p.id == "saver")).await?;
+        click_probe(&cx, "go-live-back").await?;
+        wait_probe(&cx, "go-live-start").await?;
     } else {
         let t = wait_for(&cx, Duration::from_secs(5), "the greyed Smooth to give way", move |cx| settings(cx).preset().is_some_and(|p| p.id == "saver")).await?;
         cx.log(format_args!("Smooth is past the software encoder: Data saver chosen {} ms after the dialog opened", t.as_millis()));

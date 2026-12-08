@@ -522,7 +522,7 @@ mod tests {
 
     #[gpui::test]
     fn the_arrow_keys_move_over_a_menus_rows_and_its_slider_and_enter_presses_a_row(cx: &mut TestAppContext) {
-        cx.update(|cx| crate::Theme::init(cx, decibell_theme::ThemeId::Nocturne));
+        cx.update(|cx| crate::Theme::init(cx, decibell_theme::ThemeId::PureBlack));
         let value = Rc::new(Cell::new(50.));
         let clicks = Rc::new(Cell::new(0));
         let mut rows = None;

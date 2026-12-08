@@ -31,8 +31,8 @@ use crate::tokens::{
     start_op, toggle_inside, trailing_token,
 };
 
-/// The box's top in the header (see `render`).
-const BOX_TOP: f32 = 8.;
+/// The box's top in the header (32 px box centred in the 55 px inner height of the 56 px header).
+const BOX_TOP: f32 = 10.;
 /// Typing settles this long before the member lookup asks again (`useMemberSearch`'s debounce).
 const LOOKUP_DEBOUNCE: Duration = Duration::from_millis(250);
 /// The member lookup's seqs: apart from other member searches' (server settings count from 1).
@@ -813,7 +813,7 @@ impl Render for SearchBox {
         let menu = self.menu.then(|| self.render_menu(&engine, window, cx));
         decibell_shell::probes::flag("search-box-focused", self.focused);
         decibell_shell::probes::flag("search-menu-open", self.menu);
-        // Chromium centres the 32 px box in the header's 47 px at 7.5 and draws it from 8.
+        // Centred vertically in the 52 px header (`BOX_TOP = 10`).
         div().relative().size_full().flex().items_start().pt(px(BOX_TOP)).child(box_).children(menu)
     }
 }

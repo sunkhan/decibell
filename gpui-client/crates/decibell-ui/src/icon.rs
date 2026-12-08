@@ -102,7 +102,7 @@ pub fn scaled_icon_path(name: IconName, scale: Option<f32>) -> SharedString {
 /// The path an [`Icon`] without a width of its own paints `name` with in the current theme: for
 /// elements that paint icons themselves (`window.paint_svg`).
 pub fn themed_icon_path(name: IconName, cx: &App) -> SharedString {
-    scaled_icon_path(name, cx.try_global::<crate::Theme>().and_then(|theme| theme.style.icon_stroke_scale))
+    scaled_icon_path(name, cx.try_global::<crate::Theme>().map(|theme| theme.style.icon_stroke_scale))
 }
 
 impl RenderOnce for Icon {

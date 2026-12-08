@@ -104,6 +104,8 @@ pub enum PanelAction {
     StreamAudio,
     /// The spatial audio button on the voice session row.
     SpatialAudio,
+    /// The mic test & noise cancelling button on the voice session row.
+    MicControl,
     /// A right click on mute: the input devices.
     InputDevices,
     /// A right click on deafen: the output devices.

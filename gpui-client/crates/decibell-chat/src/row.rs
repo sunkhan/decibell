@@ -60,6 +60,7 @@ impl RowPos {
 /// A row action button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowAction {
+    Copy,
     Reply,
     Edit,
     Delete,
@@ -315,6 +316,39 @@ fn code_label(lang: Option<decibell_richtext::Lang>) -> String {
     lang.map_or("CODE".to_string(), |lang| lang.tag().to_uppercase())
 }
 
+/// Geometry of a hovered row's floating action dock (row-local coordinates).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActionBar {
+    /// Outer frame `[x, y, w, h]` of the floating dock.
+    pub bounds: [f32; 4],
+    /// Row-local x coordinate of the 1 px vertical hairline before Delete, when safe actions and
+    /// Delete are both present.
+    pub divider_x: Option<f32>,
+    buttons: [Option<(RowAction, [f32; 4])>; 4],
+    len: usize,
+}
+
+impl ActionBar {
+    pub fn buttons(&self) -> impl Iterator<Item = (RowAction, [f32; 4])> + '_ {
+        self.buttons[..self.len].iter().filter_map(|slot| *slot)
+    }
+
+    /// Hit-test `(x, y)` against the floating dock: `None` if outside the dock, `Some(Some(a))`
+    /// if on a button, `Some(None)` if on the dock's padding/divider (keeps hover sticky).
+    pub fn hit(&self, x: f32, y: f32) -> Option<Option<RowAction>> {
+        let [bx, by, bw, bh] = self.bounds;
+        if x < bx || x >= bx + bw || y < by || y >= by + bh {
+            return None;
+        }
+        for (action, [ax, ay, aw, ah]) in self.buttons() {
+            if x >= ax && x < ax + aw && y >= ay && y < ay + ah {
+                return Some(Some(action));
+            }
+        }
+        Some(None)
+    }
+}
+
 impl RowLayout {
     /// Lays the row out at `width` (the list's content width). `ready` is called on the UI
     /// thread when a code block's colours arrive (the row is then built again; its height does
@@ -333,6 +367,7 @@ impl RowLayout {
         let divider = facts.new_day.then(|| label(&day_label(message.day), &style.day, Wrapping::NOWRAP, f32::INFINITY));
         let mut y = match &divider {
             Some(layout) => DIVIDER_PAD_TOP + layout.height() + DIVIDER_PAD_BOTTOM,
+            None if !grouped && spec.notice.is_none() => GROUP_MARGIN_TOP,
             None => 0.,
         };
         let bubble_y = y;
@@ -434,7 +469,7 @@ impl RowLayout {
         let mut body_y = 0.;
         let mut trailing_margin = 0.;
         let body = if spec.editing {
-            cy += BODY_MARGIN_TOP;
+            cy += EDITOR_MARGIN_TOP;
             body_y = cy;
             cy += spec.editor_height;
             Body::Editor { height: spec.editor_height }
@@ -740,8 +775,9 @@ impl RowLayout {
     fn time_origin(&self) -> (f32, f32) {
         let Some(time) = &self.time else { return (0., 0.) };
         if self.grouped {
-            // `justify-end` in the 38 px gutter, at the top (`leading-none`).
-            (ROW_PAD_LEFT + AVATAR - time.width(), self.bubble_y + GROUPED_PAD_Y)
+            // `justify-end` in the 38 px gutter, vertically centred in the message bubble.
+            let bubble_h = self.height - self.bubble_y;
+            (ROW_PAD_LEFT + AVATAR - time.width(), self.bubble_y + (bubble_h - time.height()) / 2.)
         } else {
             let name_width = self.name.as_ref().map_or(0., |name| name.width());
             (self.content_x + name_width + HEADER_GAP, self.bubble_y + self.header_y + self.header_baseline - time.first_baseline())
@@ -753,23 +789,70 @@ impl RowLayout {
         (self.name_x(), self.bubble_y + self.header_y + self.header_baseline - baseline)
     }
 
-    /// The action buttons' boxes, right to left as they are laid out: (action, [x, y, w, h]).
-    pub fn actions(&self, width: f32, can_delete: bool, has_reply: bool, has_edit: bool) -> impl Iterator<Item = (RowAction, [f32; 4])> {
-        let shown = [
-            (RowAction::Reply, self.facts.can_reply && has_reply),
-            (RowAction::Edit, self.facts.can_edit && has_edit),
-            (RowAction::Delete, can_delete),
-        ];
-        let count = shown.iter().filter(|(_, on)| *on).count() as f32;
-        let top = self.bubble_y + if self.grouped { 0. } else { 4. };
-        let mut x = width - ACTION_RIGHT - count * ACTION - (count - 1.).max(0.) * ACTION_GAP;
-        // The inline editor and a notice card have no actions.
-        let editing = matches!(self.body, Body::Editor { .. } | Body::Card { .. });
-        shown.into_iter().filter(move |(_, on)| *on && !editing).map(move |(action, _)| {
-            let bounds = [x, top, ACTION, ACTION];
-            x += ACTION + ACTION_GAP;
-            (action, bounds)
-        })
+    /// Whether this message has copyable text (neither empty nor an undecrypted placeholder).
+    pub fn can_copy(&self) -> bool {
+        self.message.decrypt_error.is_none() && !self.message.content.is_empty()
+    }
+
+    /// The floating hover action dock, straddling the top-right edge of the message bubble
+    /// (`bubble_y - ACTION_OVERHANG`, clamped to at least `min_top` so it never clips above the
+    /// viewport). `None` when the row has no actions or is an editor / notice card.
+    pub fn action_bar(&self, width: f32, can_delete: bool, min_top: f32) -> Option<ActionBar> {
+        if matches!(self.body, Body::Editor { .. } | Body::Card { .. }) {
+            return None;
+        }
+        let mut safe = [None; 3];
+        let mut safe_len = 0usize;
+        if self.can_copy() {
+            safe[safe_len] = Some(RowAction::Copy);
+            safe_len += 1;
+        }
+        if self.facts.can_reply {
+            safe[safe_len] = Some(RowAction::Reply);
+            safe_len += 1;
+        }
+        if self.facts.can_edit {
+            safe[safe_len] = Some(RowAction::Edit);
+            safe_len += 1;
+        }
+        let total = safe_len + usize::from(can_delete);
+        if total == 0 {
+            return None;
+        }
+        let has_divider = safe_len > 0 && can_delete;
+        let inner_w = total as f32 * ACTION_W
+            + safe_len.saturating_sub(1) as f32 * ACTION_GAP
+            + if has_divider { ACTION_DIVIDER_GAP * 2. + ACTION_DIVIDER_W } else { 0. };
+        let bar_w = inner_w + 2. * ACTION_BAR_PAD;
+        let bar_h = ACTION_BAR_H;
+        let bar_x = (width - ACTION_RIGHT - bar_w).max(0.);
+        let bar_y = (self.bubble_y - ACTION_OVERHANG).max(min_top);
+        let btn_y = bar_y + ACTION_BAR_PAD;
+
+        let mut buttons = [None; 4];
+        let mut len = 0usize;
+        let mut x = bar_x + ACTION_BAR_PAD;
+        for (i, action) in safe[..safe_len].iter().flatten().enumerate() {
+            if i > 0 {
+                x += ACTION_GAP;
+            }
+            buttons[len] = Some((*action, [x, btn_y, ACTION_W, ACTION_H]));
+            len += 1;
+            x += ACTION_W;
+        }
+        let divider_x = if has_divider {
+            x += ACTION_DIVIDER_GAP;
+            let dx = x;
+            x += ACTION_DIVIDER_W + ACTION_DIVIDER_GAP;
+            Some(dx)
+        } else {
+            None
+        };
+        if can_delete {
+            buttons[len] = Some((RowAction::Delete, [x, btn_y, ACTION_W, ACTION_H]));
+            len += 1;
+        }
+        Some(ActionBar { bounds: [bar_x, bar_y, bar_w, bar_h], divider_x, buttons, len })
     }
 
     /// The box (`[x, y, w, h]`, the row's own coordinates) of the element that a [`Target::Sender`]
@@ -789,8 +872,12 @@ impl RowLayout {
             }
             Target::ReplyName => {
                 let reply = self.reply.as_ref()?;
-                let name = reply.name.as_ref()?;
                 let line = self.header_y - ROW_PAD_TOP - REPLY_MARGIN_BOTTOM;
+                let avatar = [self.content_x, self.bubble_y + ROW_PAD_TOP + (line - REPLY_AVATAR) / 2., REPLY_AVATAR, REPLY_AVATAR];
+                if x >= avatar[0] && x < avatar[0] + avatar[2] && y >= avatar[1] && y < avatar[1] + avatar[3] {
+                    return Some(avatar);
+                }
+                let name = reply.name.as_ref()?;
                 Some([self.content_x + reply.name_x, self.bubble_y + ROW_PAD_TOP, name.width(), line])
             }
             _ => None,
@@ -801,16 +888,16 @@ impl RowLayout {
     pub fn hit(&self, x: f32, y: f32, width: f32, hovered: bool, can_delete: bool) -> RowHit {
         let inside = |b: [f32; 4]| x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + b[3];
         let body_start = RowPos { part: Part::Body, pos: RichPos::default() };
-        if y < self.bubble_y {
-            // The day divider: the selection treats it as the row's start.
-            return RowHit { target: Target::None, pos: RowPos::START };
+        if hovered
+            && let Some(bar) = self.action_bar(width, can_delete, f32::NEG_INFINITY)
+            && let Some(hit) = bar.hit(x, y)
+        {
+            let target = hit.map_or(Target::None, Target::Action);
+            return RowHit { target, pos: body_start };
         }
-        if hovered {
-            for (action, bounds) in self.actions(width, can_delete, true, true) {
-                if inside(bounds) {
-                    return RowHit { target: Target::Action(action), pos: body_start };
-                }
-            }
+        if y < self.bubble_y {
+            // The day divider or inter-group gap: the selection treats it as the row's start.
+            return RowHit { target: Target::None, pos: RowPos::START };
         }
         if let Some(reply) = &self.reply {
             let top = self.bubble_y + ROW_PAD_TOP;
@@ -819,8 +906,8 @@ impl RowLayout {
                 let local = x - self.content_x;
                 let end = reply.glyph_x + if reply.glyph.is_some() { ACTION_GLYPH } else { 0. };
                 let target = match &reply.name {
-                    Some(name) if local >= reply.name_x && local < reply.name_x + name.width() && reply.author != 0 => Target::ReplyName,
-                    Some(_) if local < end => Target::ReplyLine,
+                    Some(name) if local < reply.name_x + name.width() && reply.author != 0 => Target::ReplyName,
+                    Some(_) if local >= reply.snippet_x && local < end => Target::ReplyLine,
                     _ => Target::None,
                 };
                 return RowHit { target, pos: RowPos::START };
@@ -1301,6 +1388,8 @@ pub struct RowPaint<'a> {
     pub selection: Option<(RowPos, RowPos)>,
     /// The code block whose "copied" tick shows.
     pub copied: Option<u32>,
+    /// The message copy action's "copied" tick shows.
+    pub message_copied: bool,
     /// Scroll offsets (x, y) of the row's code blocks, by span.
     pub code_scroll: &'a [(u32, f32, f32)],
     pub avatar: Option<&'a Arc<RenderImage>>,
@@ -1365,6 +1454,16 @@ impl RowLayout {
     /// name to fall back on), for the list to see whether a nickname change made it stale.
     pub fn reply_author(&self) -> Option<(Uid, &SharedString, &SharedString)> {
         self.reply.as_ref().filter(|line| line.author != 0).map(|line| (line.author, &line.shown, &line.account))
+    }
+
+    /// The sender name colour baked into this row (so role changes can invalidate stale rows).
+    pub fn name_color(&self) -> Hsla {
+        self.name_color
+    }
+
+    /// The quoted reply author's name colour baked into this row.
+    pub fn reply_name_color(&self) -> Option<Hsla> {
+        self.reply.as_ref().map(|line| line.name_color)
     }
 
     /// Paints the row with its top-left corner at `origin` (a whole device pixel), `width` wide.
@@ -1434,7 +1533,7 @@ impl RowLayout {
                 style.spine,
                 BorderStyle::default(),
             ));
-            let hovered = matches!(paint.target, Target::ReplyLine | Target::ReplyName);
+            let hovered = paint.target == Target::ReplyLine;
             let text = if hovered && reply.name.is_some() { style.text_primary } else { style.text_muted };
             let mini = Bounds::new(at(self.content_x, top + (line - REPLY_AVATAR) / 2.), size(px(REPLY_AVATAR), px(REPLY_AVATAR)));
             match &reply.name {
@@ -1604,34 +1703,101 @@ impl RowLayout {
             }
         }
 
-        // The hover actions (above other crates' slot elements when those draw: the list paints
-        // them after the slots then, as the renderer's toolbar sits over the media).
-        if !paint.slots_filled {
-            self.paint_actions(origin, width, paint, style, window, cx);
-        }
+        // Hover actions are painted in the list's top-most pass (`MessageList::paint_hover_actions`)
+        // so the overhanging floating dock always renders above neighbouring rows and media slots.
     }
 
-    /// The hover action bar (`MessageBubble.tsx`' `renderActions`).
-    pub fn paint_actions(&self, origin: Point<Pixels>, width: f32, paint: &RowPaint<'_>, style: &ChatStyle, window: &mut Window, cx: &mut App) {
-        if paint.hovered {
-            for (action, bounds) in self.actions(width, paint.can_delete, true, true) {
-                let over = paint.target == Target::Action(action);
-                let (name, color, background) = match action {
-                    RowAction::Reply => (IconName::ChatReply, style.text_muted, style.row_hover),
-                    RowAction::Edit => (IconName::ChatEdit, style.text_muted, style.row_hover),
-                    // `text-error hover:bg-error/10`.
-                    RowAction::Delete => (IconName::ChatTrash, style.error, Hsla { a: style.error.a * 0.1, ..style.error }),
+    /// The 3D overhanging floating action dock straddling the hovered message's top-right edge.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_actions(
+        &self,
+        origin: Point<Pixels>,
+        width: f32,
+        min_top: f32,
+        appear: f32,
+        paint: &RowPaint<'_>,
+        style: &ChatStyle,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if !paint.hovered || appear <= 0. {
+            return;
+        }
+        let Some(bar) = self.action_bar(width, paint.can_delete, min_top) else { return };
+        let alpha = appear.clamp(0., 1.);
+        let lift_y = 3. * (1. - alpha);
+        let shift = point(origin.x, origin.y + px(lift_y));
+        let fade = |c: Hsla| Hsla { a: c.a * alpha, ..c };
+
+        let bar_rect = rect(shift, bar.bounds);
+        let bar_radius = Corners::all(style.radius_lg);
+
+        // 3D elevation drop shadow so the dock clearly lifts off the message and previous row.
+        let shadows = [
+            gpui::BoxShadow {
+                color: Hsla { h: 0., s: 0., l: 0., a: 0.72 * alpha },
+                offset: point(px(0.), px(8.)),
+                blur_radius: px(20.),
+                spread_radius: px(-2.),
+                inset: false,
+            },
+            gpui::BoxShadow {
+                color: Hsla { h: 0., s: 0., l: 0., a: 0.55 * alpha },
+                offset: point(px(0.), px(2.)),
+                blur_radius: px(6.),
+                spread_radius: px(0.),
+                inset: false,
+            },
+        ];
+        window.paint_drop_shadows(bar_rect, bar_radius, &shadows);
+
+        // Elevated dock card + crisp 1 px border.
+        let dock_bg = fade(style.bg_lighter);
+        let dock_border = fade(Hsla { l: (style.border.l + 0.04).min(1.), ..style.border });
+        window.paint_quad(quad(bar_rect, bar_radius, dock_bg, Edges::all(px(1.)), dock_border, BorderStyle::default()));
+
+        // Subtle 1 px inner top specular edge for tactile 3D polish.
+        let inset_x = f32::from(style.radius_lg).min(bar.bounds[2] / 4.);
+        let specular = Bounds::new(
+            point(bar_rect.origin.x + px(inset_x), bar_rect.origin.y + px(1.)),
+            size(bar_rect.size.width - px(inset_x * 2.), px(1.)),
+        );
+        let sheen = Hsla { h: 0., s: 0., l: 1., a: 0.06 * alpha };
+        window.paint_quad(fill(specular, sheen));
+
+        // Vertical hairline divider separating safe actions (Reply/Edit) from Delete.
+        if let Some(dx) = bar.divider_x {
+            let dy = bar.bounds[1] + (bar.bounds[3] - ACTION_DIVIDER_H) / 2.;
+            let divider = rect(shift, [dx, dy, ACTION_DIVIDER_W, ACTION_DIVIDER_H]);
+            window.paint_quad(fill(divider, fade(style.border_divider)));
+        }
+
+        // Action buttons.
+        let btn_radius = Corners::all(px(5.));
+        for (action, bounds) in bar.buttons() {
+            let over = paint.target == Target::Action(action);
+            let button = rect(shift, bounds);
+            if over {
+                let hover_bg = match action {
+                    RowAction::Delete => fade(Hsla { a: style.error.a * 0.14, ..style.error }),
+                    _ => fade(style.surface_active),
                 };
-                let button = rect(origin, bounds);
-                window.paint_quad(quad(button, Corners::all(style.radius_sm), style.bg_secondary, Edges::default(), transparent_black(), BorderStyle::default()));
-                if over {
-                    window.paint_quad(quad(button, Corners::all(style.radius_sm), background, Edges::default(), transparent_black(), BorderStyle::default()));
-                }
-                let color = if over && action != RowAction::Delete { style.text_primary } else { color };
-                let inset = (ACTION - ACTION_GLYPH) / 2.;
-                let glyph = Bounds::new(button.origin + point(px(inset), px(inset)), size(px(ACTION_GLYPH), px(ACTION_GLYPH)));
-                icon(name, glyph, color, window, cx);
+                window.paint_quad(quad(button, btn_radius, hover_bg, Edges::default(), transparent_black(), BorderStyle::default()));
             }
+            let (name, color) = match action {
+                RowAction::Copy if paint.message_copied => (IconName::ChatCopied, style.success),
+                RowAction::Copy => (IconName::ChatCopy, if over { style.text_bright } else { style.text_secondary }),
+                RowAction::Reply => (IconName::ChatReply, if over { style.text_bright } else { style.text_secondary }),
+                RowAction::Edit => (IconName::ChatEdit, if over { style.text_bright } else { style.text_secondary }),
+                RowAction::Delete => (
+                    IconName::ChatTrash,
+                    if over { style.error } else { Hsla { a: style.error.a * 0.72, ..style.error } },
+                ),
+            };
+            let gx = (ACTION_W - ACTION_ICON) / 2.;
+            let gy = (ACTION_H - ACTION_ICON) / 2.;
+            let glyph = Bounds::new(button.origin + point(px(gx), px(gy)), size(px(ACTION_ICON), px(ACTION_ICON)));
+            icon(name, glyph, fade(color), window, cx);
         }
     }
 }

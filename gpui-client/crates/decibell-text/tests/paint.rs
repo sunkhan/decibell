@@ -84,7 +84,7 @@ impl Render for Rows {
 
 #[test]
 fn painting_cached_rows_allocates_nothing() {
-    let platform = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Inter"));
+    let platform = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Plex"));
     let mut cx = HeadlessAppContext::with_platform(platform, Arc::new(()), gpui_platform::current_headless_renderer);
     let fonts = std::fs::read_dir(common::assets().join("fonts/static"))
         .unwrap()
@@ -100,7 +100,7 @@ fn painting_cached_rows_allocates_nothing() {
             let engine = Engine::global(cx);
             let grey = |l| Hsla { h: 0., s: 0., l, a: 1. };
             let style = RichStyle {
-                family: "Decibell Sans".into(),
+                family: "Decibell Plex".into(),
                 mono_family: "Decibell Mono".into(),
                 size: 14.5,
                 leading: 1.45,

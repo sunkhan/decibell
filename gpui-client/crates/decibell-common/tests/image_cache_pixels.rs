@@ -140,7 +140,7 @@ struct Fixture {
 impl Fixture {
     /// `None` when this machine has no headless renderer.
     fn new(budget: usize, pane_picture: Arc<Image>) -> Option<Self> {
-        let platform = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Inter"));
+        let platform = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Plex"));
         let mut cx = HeadlessAppContext::with_platform(platform, Arc::new(decibell_ui::Assets), gpui_platform::current_headless_renderer);
         let cache = cx.update(|cx| BoundedImageCache::with_byte_budget(400, budget, cx));
         let (pane, gallery) = cx.update(|cx| {

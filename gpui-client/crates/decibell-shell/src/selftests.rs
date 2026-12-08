@@ -518,7 +518,7 @@ async fn step(cx: &TestCx, what: &str, act: impl AsyncFnOnce(&TestCx) -> Result<
         frames.drawn, frames.presented, idle.drawn, idle.presented
     ));
     ensure!(idle.drawn == 0, "{what}: frames drawn after it settled");
-    ensure!(idle.presented as f32 <= crate::glow::BREATHE_FPS + 2., "{what}: more presents than the glow's cap");
+    ensure!(idle.presented == 0, "{what}: frames presented after it settled");
     Ok(())
 }
 
@@ -946,7 +946,7 @@ async fn check_idle(cx: TestCx) -> Result<()> {
         return Err(decibell_harness::inconclusive(format_args!("unfocused, #general open: no undisturbed try in five ({last})")));
     }
 
-    // Focused: the glow breathes by re-presenting, at most BREATHE_FPS a second; nothing drawn.
+    // Focused and quiet: nothing drawn or presented.
     let mut last = String::new();
     let mut measured = false;
     for attempt in 1..=5 {
@@ -965,21 +965,16 @@ async fn check_idle(cx: TestCx) -> Result<()> {
         let events = core_events(&cx)? - events_before;
         let still_focused = cx.update(|window, _| window.is_window_active())?;
         last = format!(
-            "try {attempt}: {} drawn, {} presented in 5 s focused ({:.1} presents/s, cap {}); main-thread wakeups {}; {events} core events{disturbed}",
+            "try {attempt}: {} drawn, {} presented in 5 s focused; main-thread wakeups {}; {events} core events{disturbed}",
             frames.drawn,
             frames.presented,
-            frames.presented as f64 / 5.,
-            crate::glow::BREATHE_FPS,
             wakeups.map_or("?".into(), |w| w.to_string())
         );
         cx.log(&last);
         if events > 0 || !still_focused || !disturbed.is_empty() {
             continue;
         }
-        // Presents can be 0 while focused: a compositor sends no frame callbacks to a covered
-        // window, and the scene's animation waits for them.
-        ensure!(frames.drawn == 0, "focused and quiet, yet it drew: {last}");
-        ensure!(frames.presented as f32 <= 5. * (crate::glow::BREATHE_FPS + 2.), "the glow presented above its cap: {last}");
+        ensure!(frames.drawn == 0 && frames.presented == 0, "focused and quiet, yet it drew or presented: {last}");
         measured = true;
         break;
     }

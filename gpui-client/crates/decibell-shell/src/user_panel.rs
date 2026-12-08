@@ -54,6 +54,7 @@ pub struct UserPanel {
     /// The voice controls' bounds, for what they open ([`PanelAction`]).
     latency_bounds: BoundsCell,
     spatial_bounds: BoundsCell,
+    mic_control_bounds: BoundsCell,
     stream_bounds: BoundsCell,
     audio_bounds: BoundsCell,
     mute_bounds: BoundsCell,
@@ -62,6 +63,8 @@ pub struct UserPanel {
     latency: Option<u32>,
     /// Whether Spatial Audio is enabled (highlights the Spatial button in voice).
     spatial_audio: bool,
+    /// Saved noise suppression level (0 = off, >0 shows subtle dot on Mic & Noise button).
+    noise_suppression: u8,
     /// The DM call's peer at the last render (their name is drawn: renames redraw).
     call_peer: Option<Uid>,
     _watch: Watch,
@@ -82,7 +85,9 @@ impl UserPanel {
             .store(&model.update, cx)
             .store_if(&model.settings, cx, |this, s, _| {
                 let cfg = s.get();
-                std::mem::replace(&mut this.spatial_audio, cfg.spatial_audio_enabled) != cfg.spatial_audio_enabled
+                let sp = std::mem::replace(&mut this.spatial_audio, cfg.spatial_audio_enabled) != cfg.spatial_audio_enabled;
+                let ns = std::mem::replace(&mut this.noise_suppression, cfg.noise_suppression_level) != cfg.noise_suppression_level;
+                sp || ns
             })
             .store_if(&voice.stats, cx, |this, stats, _| std::mem::replace(&mut this.latency, stats.latency_ms) != stats.latency_ms)
             .event(&voice.speaking, cx, move |_, e: &decibell_model::live::voice::speaking::SpeakingChanged| e.uid == me || e.uid == 0)
@@ -91,19 +96,24 @@ impl UserPanel {
             // The connected channel's name and our SPEAK there.
             .store(&model.communities, cx);
         let latency = voice.stats.read(cx).latency_ms;
-        let spatial_audio = model.settings.read(cx).get().spatial_audio_enabled;
+        let (spatial_audio, noise_suppression) = {
+            let cfg = model.settings.read(cx).get();
+            (cfg.spatial_audio_enabled, cfg.noise_suppression_level)
+        };
         Self {
             height,
             status_menu: None,
             identity_bounds: BoundsCell::new(),
             latency_bounds: BoundsCell::new(),
             spatial_bounds: BoundsCell::new(),
+            mic_control_bounds: BoundsCell::new(),
             stream_bounds: BoundsCell::new(),
             audio_bounds: BoundsCell::new(),
             mute_bounds: BoundsCell::new(),
             deafen_bounds: BoundsCell::new(),
             latency,
             spatial_audio,
+            noise_suppression,
             call_peer: None,
             _watch: watch,
         }
@@ -232,10 +242,9 @@ pub fn muted_speech_bubble(id: &'static str, cx: &App) -> impl IntoElement {
     decibell_ui::layer(2, Placed::new(Placement::AboveCentered { gap: px(4.) }).child(bubble))
 }
 
-/// `PanelButton`: 32 × 32 `rounded-sm`, danger `bg-error/15 text-error hover:bg-error/25`, active
-/// `bg-accent-soft text-accent-bright`, else `text-text-secondary hover:bg-surface-hover
-/// hover:text-text-primary`.
-#[allow(clippy::too_many_arguments)] // the renderer's PanelButton props, one per argument
+/// Background-free 32 × 32 icon button for Row 3 (`Mute`, `Deafen`, `Settings`).
+/// Transparent at rest; semantic icon colour when danger/active, soft hover on interaction.
+#[allow(clippy::too_many_arguments)]
 fn panel_button<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(
     id: &'static str,
     icon: IconName,
@@ -247,12 +256,12 @@ fn panel_button<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(
     right_click: Option<(PanelAction, BoundsCell)>,
     on_click: F,
 ) -> gpui::Stateful<gpui::Div> {
-    let (bg, bg_hover, fg, fg_hover) = if danger {
-        (t.color_error.opacity(0.15), t.color_error.opacity(0.25), t.color_error, t.color_error)
+    let (bg_hover, fg, fg_hover) = if danger {
+        (t.color_error.opacity(0.14), t.color_error, t.color_error)
     } else if active {
-        (t.color_accent_soft, t.color_accent_soft, t.color_accent_bright, t.color_accent_bright)
+        (t.color_surface_hover, t.color_accent_bright, t.color_accent_bright)
     } else {
-        (gpui::transparent_black(), t.color_surface_hover, t.color_text_secondary, t.color_text_primary)
+        (t.color_surface_hover, t.color_text_secondary, t.color_text_bright)
     };
     div()
         .id(id)
@@ -262,8 +271,7 @@ fn panel_button<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(
         .size_8()
         .items_center()
         .justify_center()
-        .rounded(t.radius_sm)
-        .bg(bg)
+        .rounded(t.radius_md)
         .hover(move |s| s.bg(bg_hover))
         .map(|this| as_button(this, ring))
         .cursor_pointer()
@@ -278,7 +286,7 @@ fn panel_button<F: Fn(&ClickEvent, &mut Window, &mut App) + 'static>(
                 user_panel_action(action, bounds.get(), window, cx);
             })
         })
-        .child(Icon::new(icon).size(px(16.)).color(fg).group_hover(id, fg_hover))
+        .child(Icon::new(icon).size(px(18.)).color(fg).group_hover(id, fg_hover))
 }
 
 impl Render for UserPanel {
@@ -301,7 +309,7 @@ impl Render for UserPanel {
         // The STUDIO badge says what the engine runs, not what the setting asks (audit 2, C-23:
         // a stereo encoder that couldn't be made left the session mono under the badge).
         let studio_running = session.studio_active;
-        let in_session = connected.is_some() || call_peer.is_some();
+        let text_faint = cx.theme().color_text_faint;
         // No SPEAK in the connected channel (permissions v3): the mic reads as muted.
         let speak_blocked = speak_blocked(&model, cx);
         let mic_off = muted || speak_blocked;
@@ -374,218 +382,330 @@ impl Render for UserPanel {
                 .child(Label::new("RESTART").font(FontRole::Meta).size(cx.theme().scaled.text_micro).weight(600.).tracking(0.1).color(t.color_accent_bright))
         });
 
-        let session_row = channel_name.map(|name| {
+        let voice_block = channel_name.map(|name| {
             use decibell_model::live::voice::stats::{LatencyLevel, latency_level};
-            let latency_color = match self.latency.map(latency_level) {
-                Some(LatencyLevel::Good) | None => t.color_success,
-                Some(LatencyLevel::Fair) => t.color_warning,
-                Some(LatencyLevel::Poor) => t.color_error,
+            let (wifi_icon, wifi_color) = match self.latency.map(latency_level) {
+                Some(LatencyLevel::Good) | None => (IconName::StageWifi, t.color_success),
+                Some(LatencyLevel::Fair) => (IconName::StageWifiFair, t.color_warning),
+                Some(LatencyLevel::Poor) => (IconName::StageWifiPoor, t.color_error),
             };
-            let latency: SharedString = match self.latency {
-                Some(ms) => format!("{ms}ms").into(),
-                None => "Connected".into(),
+            let latency_tip = match self.latency {
+                Some(ms) => format!("Connection stats · {ms}ms"),
+                None => "Connection stats".into(),
             };
-            div()
-                .mb_2()
+            let spatial_bounds = self.spatial_bounds.clone();
+            let mic_control_bounds = self.mic_control_bounds.clone();
+            let latency_bounds = self.latency_bounds.clone();
+            let (stream_bounds, audio_bounds) = (self.stream_bounds.clone(), self.audio_bounds.clone());
+            let spatial_on = self.spatial_audio;
+            let ns_active = self.noise_suppression > 0 && !studio_running;
+            let is_call = call_peer.is_some();
+
+            // Row 1: [1] Wi-Fi + channel name | [2] Spatial [3] Mic & Noise [4] Disconnect
+            let session_row = div()
                 .flex()
                 .items_center()
-                .gap_1p5()
-                .px_0p5()
+                .gap_1()
                 .child(
-                    Icon::new(if call_peer.is_some() { IconName::ShellPhone } else { IconName::ShellVoiceMic })
-                        .size(px(14.))
-                        .color(t.color_text_muted),
-                )
-                // The name gives way (truncates) before the badges do: the Spatial Audio button
-                // (native only) leaves the row less room than the renderer's, and a chip that
-                // shrank wrapped "2 streams" onto two lines (audit2-themes T-2).
-                .child(
-                    div().min_w_0().child(
-                        Label::new(name)
-                            .font(FontRole::Display)
-                            .size(cx.theme().scaled.text_member)
-                            .weight(cx.theme().palette.font_weight_emphasis)
-                            .color(t.color_text_primary)
-                            .truncate(),
-                    ),
-                )
-                .when(studio_running, |this| {
-                    this.child(
-                        div()
-                            .id("user-panel-studio-badge")
-                            .flex_none()
-                            .relative()
-                            .children(crate::probes::probe("user-panel-studio"))
-                            .rounded(t.radius_sm)
-                            .bg(t.color_accent.opacity(0.14))
-                            .px_1p5()
-                            .py_0p5()
-                            .tooltip(title_tooltip("Music / Studio Mode — unprocessed stereo audio"))
-                            .child(
-                                Label::new("STUDIO")
-                                    .font(FontRole::Meta)
-                                    .size(9.5)
-                                    .weight(700.)
-                                    .tracking(0.06)
-                                    .color(t.color_accent_bright),
-                            ),
-                    )
-                })
-                .when(stream_count > 0, |this| {
-                    this.child(
-                        div()
-                            .relative()
-                            .flex_none()
-                            .children(crate::probes::probe("user-panel-streams"))
-                            .rounded(t.radius_sm)
-                            .bg(t.color_accent.opacity(0.12))
-                            .px_1p5()
-                            .py_0p5()
-                            .child(
-                                Label::new(SharedString::from(format!(
-                                    "{stream_count} stream{}",
-                                    if stream_count > 1 { "s" } else { "" }
-                                )))
-                                .size(10.)
-                                .weight(600.)
-                                .color(t.color_accent)
-                                .nowrap(),
-                            ),
-                    )
-                })
-                .child({
-                    let spatial_bounds = self.spatial_bounds.clone();
-                    let on = self.spatial_audio;
-                    div()
-                        .id("user-panel-spatial")
-                        .relative()
-                        .ml_auto()
-                        .flex()
-                        .size_6()
-                        .items_center()
-                        .justify_center()
-                        .rounded(t.radius_sm)
-                        .when(on, |this| this.bg(t.color_accent.opacity(0.16)))
-                        .hover(|s| s.bg(if on { t.color_accent.opacity(0.24) } else { t.color_surface_hover }))
-                        .map(|this| as_button(this, &ring))
-                        .cursor_pointer()
-                        .tooltip(title_tooltip("Spatial Audio"))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_: &ClickEvent, window, cx| {
-                            user_panel_action(PanelAction::SpatialAudio, spatial_bounds.get(), window, cx)
-                        })
-                        .child(self.spatial_bounds.probe())
-                        .child(
-                            Icon::new(IconName::StageSpatial)
-                                .size(px(13.))
-                                .color(if on { t.color_accent_bright } else { t.color_text_muted }),
-                        )
-                })
-                .child(
-                    // The connection-stats popover opens here (voice feature).
                     div()
                         .id("user-panel-latency")
                         .relative()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap_1p5()
+                        .rounded(t.radius_sm)
+                        .px_1()
+                        .py_0p5()
+                        .ml(px(-2.))
+                        .hover(|s| s.bg(t.color_surface_hover))
                         .map(|this| as_button(this, &ring))
                         .cursor_pointer()
-                        .tooltip(title_tooltip("Click for connection stats"))
+                        .tooltip(title_tooltip(latency_tip))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click({
-                            let bounds = self.latency_bounds.clone();
-                            move |_: &ClickEvent, window, cx| user_panel_action(PanelAction::Latency, bounds.get(), window, cx)
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            user_panel_action(PanelAction::Latency, latency_bounds.get(), window, cx)
                         })
                         .child(self.latency_bounds.probe())
                         .children(crate::probes::probe("user-panel-latency"))
-                        .child(Label::new(latency).size(11.).weight(500.).color(latency_color)),
+                        .child(Icon::new(wifi_icon).size(px(17.)).color(wifi_color))
+                        .child(
+                            div().min_w_0().flex_1().child(
+                                Label::new(name)
+                                    .font(FontRole::Display)
+                                    .size(13.)
+                                    .weight(600.)
+                                    .color(t.color_text_bright)
+                                    .truncate(),
+                            ),
+                        )
+                        .when(studio_running, |this| {
+                            this.child(
+                                div()
+                                    .id("user-panel-studio-badge")
+                                    .flex_none()
+                                    .relative()
+                                    .children(crate::probes::probe("user-panel-studio"))
+                                    .rounded(t.radius_sm)
+                                    .bg(t.color_accent.opacity(0.14))
+                                    .px_1()
+                                    .py(px(1.))
+                                    .tooltip(title_tooltip("Music / Studio Mode — unprocessed stereo audio"))
+                                    .child(
+                                        Label::new("STUDIO")
+                                            .font(FontRole::Meta)
+                                            .size(8.5)
+                                            .weight(700.)
+                                            .tracking(0.05)
+                                            .color(t.color_accent_bright),
+                                    ),
+                            )
+                        }),
                 )
-        });
+                .child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_0p5()
+                        // [2] Spatial audio
+                        .child(
+                            div()
+                                .id("user-panel-spatial")
+                                .group("user-panel-spatial")
+                                .relative()
+                                .flex()
+                                .size(px(30.))
+                                .items_center()
+                                .justify_center()
+                                .rounded(t.radius_md)
+                                .hover(|s| s.bg(t.color_surface_hover))
+                                .map(|this| as_button(this, &ring))
+                                .cursor_pointer()
+                                .tooltip(title_tooltip("Spatial Audio"))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_: &ClickEvent, window, cx| {
+                                    user_panel_action(PanelAction::SpatialAudio, spatial_bounds.get(), window, cx)
+                                })
+                                .child(self.spatial_bounds.probe())
+                                .children(crate::probes::probe("user-panel-spatial"))
+                                .child(
+                                    Icon::new(IconName::StageSpatial)
+                                        .size(px(17.))
+                                        .color(if spatial_on { t.color_accent_bright } else { t.color_text_secondary })
+                                        .group_hover(
+                                            "user-panel-spatial",
+                                            if spatial_on { t.color_accent_bright } else { t.color_text_bright },
+                                        ),
+                                ),
+                        )
+                        // [3] Mic test & noise cancelling
+                        .child(
+                            div()
+                                .id("user-panel-mic-control")
+                                .group("user-panel-mic-control")
+                                .relative()
+                                .flex()
+                                .size(px(30.))
+                                .items_center()
+                                .justify_center()
+                                .rounded(t.radius_md)
+                                .hover(|s| s.bg(t.color_surface_hover))
+                                .map(|this| as_button(this, &ring))
+                                .cursor_pointer()
+                                .tooltip(title_tooltip("Mic test & noise cancelling"))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(move |_: &ClickEvent, window, cx| {
+                                    user_panel_action(PanelAction::MicControl, mic_control_bounds.get(), window, cx)
+                                })
+                                .child(self.mic_control_bounds.probe())
+                                .children(crate::probes::probe("user-panel-mic-control"))
+                                .child(
+                                    Icon::new(IconName::SettingsWaves)
+                                        .size(px(17.))
+                                        .color(t.color_text_secondary)
+                                        .group_hover("user-panel-mic-control", t.color_text_bright),
+                                )
+                                .when(ns_active, |this| {
+                                    this.child(div().absolute().top(px(5.)).right(px(5.)).size(px(4.)).rounded_full().bg(t.color_accent))
+                                }),
+                        )
+                        // [4] Disconnect
+                        .child(
+                            div()
+                                .id("user-panel-disconnect")
+                                .group("user-panel-disconnect")
+                                .relative()
+                                .flex()
+                                .size(px(30.))
+                                .items_center()
+                                .justify_center()
+                                .rounded(t.radius_md)
+                                .hover(|s| s.bg(t.color_error.opacity(0.14)))
+                                .map(|this| as_button(this, &ring))
+                                .cursor_pointer()
+                                .tooltip(title_tooltip(if is_call { "Hang up" } else { "Disconnect" }))
+                                .on_click(move |_, _, cx| {
+                                    let in_call = Model::global(cx).live.calls.read(cx).status != CallStatus::Idle;
+                                    if in_call {
+                                        actions::calls::end_call(Some("Call ended"), true, cx);
+                                    } else {
+                                        actions::voice::leave_voice_channel(cx);
+                                    }
+                                })
+                                .children(crate::probes::probe("user-panel-disconnect"))
+                                .child(Icon::new(IconName::StageLeave).size(px(17.)).color(t.color_error)),
+                        ),
+                );
 
-        let error_row = error.filter(|_| in_session).map(|error| {
-            div()
-                .mb_2()
-                .rounded(t.radius_sm)
-                .bg(t.color_error.opacity(0.1))
-                .px_2()
-                .py_1()
-                .child(Label::new(error).size(11.).color(t.color_error))
-        });
+            let error_row = error.map(|error| {
+                div()
+                    .rounded(t.radius_sm)
+                    .bg(t.color_error.opacity(0.1))
+                    .px_2()
+                    .py_1()
+                    .child(Label::new(error).size(11.).color(t.color_error))
+            });
 
-        let (stream_bounds, audio_bounds) = (self.stream_bounds.clone(), self.audio_bounds.clone());
-        let stream_row = (in_session && call_peer.is_none()).then(|| {
+            // Row 2: [ Camera (placeholder) ]  [ Stream / Stop ]  (+ [ Stream sound ] when live with audio)
             let accent = t.color_accent;
-            let (bg, bg_hover, border) = if streaming {
-                (accent.opacity(0.12), accent.opacity(0.18), accent.opacity(0.25))
-            } else {
-                (accent.opacity(0.08), accent.opacity(0.15), accent.opacity(0.2))
-            };
-            div()
-                .mb_2()
+            let accent_bright = t.color_accent_bright;
+            let media_row = div()
                 .flex()
                 .items_center()
                 .gap_1p5()
                 .child(
                     div()
-                        .id("user-panel-stream")
-                        .group("user-panel-stream")
-                        .relative()
+                        .id("user-panel-camera")
+                        .group("user-panel-camera")
                         .flex()
                         .flex_1()
-                        .h_8()
+                        .min_w_0()
+                        .h(px(36.))
                         .items_center()
                         .justify_center()
-                        .gap(px(6.))
+                        .gap(px(7.))
                         .rounded(t.radius_md)
                         .border_1()
-                        .border_color(border)
-                        .bg(bg)
-                        .hover(move |s| s.bg(bg_hover))
-                        .map(|this| as_button(this, &ring))
-                        .cursor_pointer()
-                        .tooltip(title_tooltip(if streaming { "Stop sharing" } else { "Share screen" }))
-                        .child(stream_bounds.probe())
-                        .on_click({
-                            let bounds = stream_bounds.clone();
-                            move |_: &ClickEvent, window, cx| {
-                                if streaming {
-                                    actions::voice::stop_stream(cx);
-                                } else {
-                                    user_panel_action(PanelAction::GoLive, bounds.get(), window, cx);
-                                }
-                            }
-                        })
+                        .border_color(t.color_border_divider)
+                        .px_2p5()
+                        .hover(|s| s.bg(t.color_surface_hover).border_color(t.color_border))
+                        .cursor_default()
+                        .tooltip(title_tooltip("Camera — coming soon"))
                         .child(
-                            Icon::new(if streaming { IconName::StageStopShare } else { IconName::StageScreen })
-                                .size(px(13.))
-                                .color(accent),
+                            Icon::new(IconName::StageCameraOff)
+                                .size(px(16.5))
+                                .color(text_faint)
+                                .group_hover("user-panel-camera", t.color_text_muted),
                         )
-                        .child(Label::new(if streaming { "Stop" } else { "Stream" }).size(12.).weight(500.).color(accent)),
+                        .child(
+                            Label::new("Camera")
+                                .size(12.5)
+                                .weight(500.)
+                                .color(text_faint)
+                                .truncate(),
+                        ),
                 )
-                .when(audio_button, |this| this.child(
-                    // The stream-audio popover's button (voice feature).
-                    div()
-                        .id("user-panel-stream-audio")
-                        .relative()
-                        .flex()
-                        .flex_none()
-                        .map(|this| as_button(this, &ring))
-                        .cursor_pointer()
-                        .tooltip(title_tooltip("Stream sound"))
-                        .hover(move |s| s.bg(accent.opacity(0.15)))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click({
-                            let bounds = audio_bounds.clone();
-                            move |_: &ClickEvent, window, cx| user_panel_action(PanelAction::StreamAudio, bounds.get(), window, cx)
-                        })
-                        .child(audio_bounds.probe())
-                        .size_8()
-                        .items_center()
-                        .justify_center()
-                        .rounded(t.radius_md)
-                        .border_1()
-                        .border_color(accent.opacity(0.2))
-                        .bg(accent.opacity(0.08))
-                        .child(Icon::new(IconName::SettingsSpeaker).size(px(13.)).color(accent)),
-                ))
+                .when(!is_call, |this| {
+                    let live_border = accent.opacity(0.35);
+                    this.child(
+                        div()
+                            .id("user-panel-stream")
+                            .group("user-panel-stream")
+                            .relative()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(36.))
+                            .items_center()
+                            .justify_center()
+                            .gap(px(7.))
+                            .overflow_hidden()
+                            .rounded(t.radius_md)
+                            .border_1()
+                            .border_color(if streaming { live_border } else { t.color_border })
+                            .px_2p5()
+                            .hover(move |s| {
+                                if streaming {
+                                    s.bg(t.color_accent_soft)
+                                } else {
+                                    s.bg(t.color_surface_hover)
+                                }
+                            })
+                            .map(|this| as_button(this, &ring))
+                            .cursor_pointer()
+                            .tooltip(title_tooltip(if streaming { "Stop sharing" } else { "Share screen" }))
+                            .child(stream_bounds.probe())
+                            .when(stream_count > 0, |this| this.children(crate::probes::probe("user-panel-streams")))
+                            .on_click({
+                                let bounds = stream_bounds.clone();
+                                move |_: &ClickEvent, window, cx| {
+                                    if streaming {
+                                        actions::voice::stop_stream(cx);
+                                    } else {
+                                        user_panel_action(PanelAction::GoLive, bounds.get(), window, cx);
+                                    }
+                                }
+                            })
+                            .child(
+                                Icon::new(if streaming { IconName::StageStopShare } else { IconName::StageScreen })
+                                    .size(px(16.5))
+                                    .color(if streaming { accent_bright } else { t.color_text_primary })
+                                    .group_hover("user-panel-stream", if streaming { accent_bright } else { t.color_text_bright }),
+                            )
+                            .child(
+                                Label::new(if streaming { "Stop" } else { "Stream" })
+                                    .size(12.5)
+                                    .weight(500.)
+                                    .color(if streaming { accent_bright } else { t.color_text_primary })
+                                    .truncate(),
+                            )
+                            .when(streaming, |this| {
+                                this.child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(accent))
+                            }),
+                    )
+                    .when(audio_button, |this| {
+                        this.child(
+                            div()
+                                .id("user-panel-stream-audio")
+                                .relative()
+                                .flex()
+                                .flex_none()
+                                .size(px(36.))
+                                .items_center()
+                                .justify_center()
+                                .rounded(t.radius_md)
+                                .border_1()
+                                .border_color(live_border)
+                                .hover(|s| s.bg(t.color_accent_soft))
+                                .map(|this| as_button(this, &ring))
+                                .cursor_pointer()
+                                .tooltip(title_tooltip("Stream sound"))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click({
+                                    let bounds = audio_bounds.clone();
+                                    move |_: &ClickEvent, window, cx| {
+                                        user_panel_action(PanelAction::StreamAudio, bounds.get(), window, cx)
+                                    }
+                                })
+                                .child(audio_bounds.probe())
+                                .child(Icon::new(IconName::SettingsSpeaker).size(px(16.5)).color(accent_bright)),
+                        )
+                    })
+                });
+
+            div()
+                .mb_2()
+                .pb_2()
+                .border_b_1()
+                .border_color(t.color_border_divider)
+                .flex()
+                .flex_col()
+                .gap(px(7.))
+                .child(session_row)
+                .children(error_row)
+                .child(media_row)
         });
 
         // Our avatar, name and status line; a button opening the status menu where central
@@ -656,11 +776,9 @@ impl Render for UserPanel {
                 .flex()
                 .flex_1()
                 .min_w_0()
-                .my(px(-4.))
-                .ml(px(-4.))
-                .py_1()
-                .pl_1()
-                .when(in_session, |this| this.mr(px(-4.)).pr_1())
+                .my(px(-3.))
+                .ml(px(-3.))
+                .p(px(3.))
                 .rounded(t.radius_md)
                 .hover(|s| s.bg(t.color_surface_hover))
                 .cursor_pointer()
@@ -679,31 +797,12 @@ impl Render for UserPanel {
             identity_body.into_any_element()
         };
 
-        let controls = if in_session {
-            div().flex().w_full().items_center().justify_between()
-        } else {
-            div().flex().flex_none().items_center().gap_1()
-        }
-        .when(in_session, |this| {
-                this.child(panel_button(
-                    "user-panel-disconnect",
-                    IconName::SettingsLogout,
-                    if call_peer.is_some() { "Hang up" } else { "Disconnect" },
-                    true,
-                    false,
-                    &t,
-                    &ring,
-                    None,
-                    move |_, _, cx| {
-                        let in_call = Model::global(cx).live.calls.read(cx).status != CallStatus::Idle;
-                        if in_call {
-                            actions::calls::end_call(Some("Call ended"), true, cx);
-                        } else {
-                            actions::voice::leave_voice_channel(cx);
-                        }
-                    },
-                ))
-            })
+        // Row 3 right cluster: [5] Mute, [6] Deafen, [7] Settings (always on the same row as identity).
+        let controls = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_0p5()
             .child(
                 panel_button(
                     "user-panel-mute",
@@ -743,17 +842,19 @@ impl Render for UserPanel {
             }));
 
         let height = self.height.clone();
-        let menu = self.status_menu.map(|at| status_menu(at, own_status, message.clone(), cx));
+        let identity_bounds = self.identity_bounds.get();
+        let menu = self.status_menu.map(|at| status_menu(at, identity_bounds, own_status, message.clone(), cx));
 
         div()
             .relative()
             .w_full()
+            .min_h(px(PanelHeight::RESTING))
             .rounded(t.radius_lg)
             .border_1()
             .border_color(t.color_border)
             .bg(t.color_bg_light)
-            .px_3()
-            .py_2p5()
+            .px_2()
+            .py(px(9.))
             .shadow(cx.theme().shadow_float.clone())
             // Where the self-tests read the panel's top: the sidebars' lists end 8 px above it.
             .children(crate::probes::probe("user-panel"))
@@ -776,18 +877,8 @@ impl Render for UserPanel {
                 .size_full(),
             )
             .children(chip)
-            .children(session_row)
-            .children(error_row)
-            .children(stream_row)
-            .map(|this| {
-                // In voice or a DM call the fourth button leaves the name room for only "…" on a
-                // shared row, so name/status take their own line above the four controls (a22 T-9).
-                if in_session {
-                    this.child(div().flex().mb_2().child(identity)).child(controls)
-                } else {
-                    this.child(div().flex().items_center().gap_2().child(identity).child(controls))
-                }
-            })
+            .children(voice_block)
+            .child(div().flex().items_center().gap_1p5().child(identity).child(controls))
             .children(menu)
     }
 }
@@ -804,12 +895,19 @@ const STATUS_OPTIONS: [(OwnStatus, &str, Option<&str>); 4] = [
 /// shadow-modal`, opening above the user panel.
 fn status_menu(
     at: Point<Pixels>,
+    trigger: gpui::Bounds<Pixels>,
     current: OwnStatus,
     message: Option<decibell_model::live::presence::StatusMessage>,
     cx: &Context<UserPanel>,
 ) -> impl IntoElement + use<> {
     let t = crate::ink::base(cx);
-    let close = cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| this.close_status_menu(cx));
+    let close = cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
+        // The identity button toggles the menu itself on click.
+        if e.button == MouseButton::Left && trigger.contains(&e.position) {
+            return;
+        }
+        this.close_status_menu(cx);
+    });
     let row = |id: &'static str| {
         div()
             .id(id)

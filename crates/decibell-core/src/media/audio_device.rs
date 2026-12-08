@@ -215,6 +215,40 @@ fn resolve_capture_device(host: &cpal::Host, device_name: Option<&str>) -> Optio
     }
 }
 
+/// Returns true if `primary` and `secondary` resolve to the same physical capture
+/// device (so we don't open two streams on the same mic, which causes +6 dB
+/// comb-filtering or exclusive-mode driver errors).
+pub(crate) fn same_capture_device(host: &cpal::Host, primary: Option<&str>, secondary: Option<&str>) -> bool {
+    if primary == secondary {
+        return true;
+    }
+    let default_name = || -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = host;
+            let out = std::process::Command::new("pactl")
+                .args(["get-default-source"])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            (!s.is_empty()).then_some(s)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            get_default_device(host, true).and_then(|d| d.name().ok())
+        }
+    };
+    match (primary, secondary) {
+        (None, Some(explicit)) | (Some(explicit), None) => {
+            default_name().is_some_and(|def| def == explicit)
+        }
+        _ => false,
+    }
+}
+
 /// Resolve a stored output-device name to a CPAL playback device. On Linux this
 /// routes the pactl node name through Pulse/PipeWire; elsewhere it matches
 /// CPAL's own device names directly.

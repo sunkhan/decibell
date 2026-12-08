@@ -326,8 +326,9 @@ impl ResultsView {
                 this.rows = None;
                 cx.notify();
             }));
-            // Nicknames.
+            // Nicknames and role colours.
             subscriptions.push(cx.observe(&community.roster, |_, _, cx| cx.notify()));
+            subscriptions.push(cx.observe(&community.roles, |_, _, cx| cx.notify()));
         }
         // Esc closes the panel unless something above it (a menu, a modal) took the key, or a
         // text field has the focus (`SearchResultsPanel`'s window listener).
@@ -1094,7 +1095,7 @@ fn result_card(message: &Arc<Message>, rows: &Rc<Rows>, ink: &Ink, window: &mut 
     if decibell_shell::probes::enabled() {
         decibell_shell::probes::text(format!("search-result-author:{}", message.id), &name);
     }
-    let name_color = person_name_color(message.sender_uid, &sender, cx);
+    let name_color = person_name_color(Some(server), message.sender_uid, cx);
     let stamp = message.timestamp.map(|secs| result_stamp(secs, rows.today, rows.time_format)).unwrap_or_default();
     let jumped = message.id == rows.jumped;
     rows.used.borrow_mut().push(message.id);
@@ -1141,7 +1142,7 @@ fn result_card(message: &Arc<Message>, rows: &Rc<Rows>, ink: &Ink, window: &mut 
             line = line.child(Label::new("Original message was deleted").size(12.).italic().color(ink.muted).nowrap());
         } else {
             let reply_name = decibell_common::display_name(Some(server), reply.sender_uid, &reply.sender, cx);
-            let color = person_name_color(reply.sender_uid, &reply.sender, cx);
+            let color = person_name_color(Some(server), reply.sender_uid, cx);
             let document = decibell_richtext::plain::preview(&reply.content);
             let preview = decibell_richtext::plain::as_displayed(&document, &reply.content).replace('\n', " ");
             line = line

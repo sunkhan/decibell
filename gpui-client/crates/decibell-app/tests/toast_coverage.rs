@@ -94,7 +94,7 @@ struct Measured {
 
 fn open(name: &str, (w, h): (f32, f32)) -> (HeadlessAppContext, AnyWindowHandle) {
     decibell_model::regional::Regional::pin(Some(decibell_model::regional::Regional::en_us()));
-    let text = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Inter"));
+    let text = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Plex"));
     let mut cx = HeadlessAppContext::with_platform(text, Arc::new(Assets), || Ok(None));
     let screen = registry::screen(name).expect("a registered screen");
     cx.update(|cx| {

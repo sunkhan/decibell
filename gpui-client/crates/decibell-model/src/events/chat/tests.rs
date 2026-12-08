@@ -253,6 +253,22 @@ fn a_refusal_withdraws_the_bubble_and_corrects_slowmode(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn sending_a_reply_while_windowed_sends_without_jumping(cx: &mut TestAppContext) {
+    let model = signed_in(cx, vec![channel("general", 0, SEND)]);
+    deliver(&model, cx, [history(1..=10, 0, false)]);
+    let slice = general(&model, cx).unwrap();
+    // Mark the slice windowed (as after scrolling far up into history or jumping to an old message).
+    slice.update(cx, |s, cx| s.mark_windowed(cx));
+    assert!(slice.read_with(cx, |s, _| s.list_windowed()));
+    let outcome = cx.update(|cx| crate::actions::chat::send_message(gaming(), "general".into(), "replying from afar", 4, cx));
+    assert!(matches!(outcome, crate::actions::chat::SendOutcome::Sent { .. }), "{outcome:?}");
+    slice.read_with(cx, |s, _| {
+        assert!(s.list_windowed(), "stays in the history window instead of jumping to the bottom");
+        assert_eq!(s.rows().len(), 10, "does not insert a bubble past the hidden gap");
+    });
+}
+
+#[gpui::test]
 fn a_refusal_withdraws_exactly_its_bubble(cx: &mut TestAppContext) {
     // Two sends pending in one channel (CLAUDE.md: "exactly that optimistic bubble is withdrawn").
     let model = signed_in(cx, vec![channel("general", 0, SEND)]);

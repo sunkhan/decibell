@@ -6,17 +6,46 @@
 use decibell_common::Watch;
 use decibell_model::stores::layout::LayoutEvent;
 use decibell_model::{ChannelId, Model, ServerId};
+use decibell_ui::motion::{self, CubicBezier, Transition};
 use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, title_tooltip};
 use gpui::{
-    AnyView, App, AppContext as _, ClickEvent, Context, Entity, IntoElement, Render, SharedString, StyleRefinement,
-    Subscription, Window, div, prelude::*, px,
+    AnyElement, AnyView, App, AppContext as _, ClickEvent, Context, Entity, IntoElement, Render, SharedString,
+    StyleRefinement, Subscription, Window, div, prelude::*, px,
 };
 
 use crate::members::MembersList;
 use crate::slots::{PaneHost, Slot};
 
+/// Height of the top workspace header bar across sidebars, channels, DMs, Home, and voice.
+pub const HEADER_HEIGHT: f32 = 52.;
 /// The members toggle's place and the search box: `w-[244px]`.
 pub const SEARCH_BOX_WIDTH: f32 = 244.;
+
+/// Slide animation for right-edge side panels (members list and DM friends rail).
+pub const RIGHT_PANEL_SLIDE: Transition = Transition::new(220, CubicBezier::new(0.16, 1.0, 0.3, 1.0));
+
+/// Clips a fixed-width right-hand panel (`MembersList`, `FriendsRail`) to `width * t` so it
+/// glides smoothly into and out of the right edge without squishing or reflowing its rows.
+pub fn slide_right_panel(width: f32, t: f32, child: AnyElement) -> AnyElement {
+    let shown_w = (width * t).round().clamp(0., width);
+    div()
+        .relative()
+        .flex_none()
+        .w(px(shown_w))
+        .h_full()
+        .overflow_hidden()
+        .child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .w(px(width))
+                .h_full()
+                .opacity(0.2 + 0.8 * t)
+                .child(child),
+        )
+        .into_any_element()
+}
 
 pub struct ServerPane {
     model: Model,
@@ -79,10 +108,15 @@ impl Render for ServerPane {
         // width; a registered panel sizes itself and is drawn uncached.)
         let right: Option<gpui::AnyElement> = if crate::slots::pane_builder(cx, Slot::RightPanel).is_some() {
             Some(self.right.view(Slot::RightPanel, window, cx, None).into_any_element())
-        } else if self.members_panel {
-            Some(self.members(cx).cached(StyleRefinement::default().w(px(crate::members::MEMBERS_WIDTH)).h_full()).into_any_element())
         } else {
-            None
+            let t = motion::transition_flag(window, cx, "members-panel-slide", self.members_panel, RIGHT_PANEL_SLIDE);
+            if self.members_panel || t > 0. {
+                let members = self.members(cx).cached(StyleRefinement::default().w(px(crate::members::MEMBERS_WIDTH)).h_full()).into_any_element();
+                Some(slide_right_panel(crate::members::MEMBERS_WIDTH, t, members))
+            } else {
+                self.members = None;
+                None
+            }
         };
         let theme = cx.theme();
         let channel = self
@@ -108,9 +142,9 @@ impl Render for ServerPane {
             div()
                 .flex()
                 .flex_none()
-                .h_12()
+                .h(px(HEADER_HEIGHT))
                 .items_center()
-                .when(theme.style.header_uses_sidebar_bg, |this| this.bg(theme.color_bg_dark))
+                .bg(theme.color_bg_dark)
                 .border_b_1()
                 .border_color(theme.color_border_divider)
                 .pl_4()

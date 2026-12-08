@@ -577,15 +577,18 @@ impl AttachmentSlot {
             veil: None,
         };
         let bounds: Rc<Cell<Bounds<Pixels>>> = Rc::default();
-        let painted = bounds.clone();
+        let clip: Rc<Cell<Bounds<Pixels>>> = Rc::default();
+        let (painted, painted_clip) = (bounds.clone(), clip.clone());
         let viewer_key = server.map(|s| crate::viewer::attachment_key(s, a.id));
         let probe_id = a.id;
         let canvas = gpui::canvas(
             |_, _, _| {},
             move |b, _, window, cx| {
+                let mask = window.content_mask().bounds;
                 painted.set(b);
+                painted_clip.set(mask);
                 if let Some(key) = &viewer_key {
-                    crate::viewer::target_drawn(key.clone(), b, cx);
+                    crate::viewer::target_drawn(key.clone(), b, mask, cx);
                 }
                 crate::probes::record(probe_id, b);
                 if !hidden {
@@ -610,12 +613,13 @@ impl AttachmentSlot {
             tile_div = tile_div.opacity(0.);
         }
         let attachment = a.clone();
-        let (open_message, open_bounds) = (message.clone(), bounds.clone());
+        let (open_message, open_bounds, open_clip) = (message.clone(), bounds.clone(), clip.clone());
         tile_div
             .child(canvas)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, _, cx| {
                 if let Some(server) = server {
+                    crate::viewer::record_origin_clip(open_clip.get(), cx);
                     crate::viewer::open_attachment(
                         OpenRequest { server, message: open_message.clone(), attachment_id: attachment.id, bounds: open_bounds.get(), cover: cell, list },
                         cx,

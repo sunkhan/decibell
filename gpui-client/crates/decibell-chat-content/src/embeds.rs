@@ -566,13 +566,16 @@ impl EmbedsSlot {
         let viewer_key: SharedString = format!("u:{}:{}", message.id.max(0), image.url).into();
         let hidden = crate::viewer::hides_key(&viewer_key, cx);
         let bounds: Rc<std::cell::Cell<Bounds<Pixels>>> = Rc::default();
-        let painted = bounds.clone();
+        let clip: Rc<std::cell::Cell<Bounds<Pixels>>> = Rc::default();
+        let (painted, painted_clip) = (bounds.clone(), clip.clone());
         let target_key = viewer_key.clone();
         let canvas = gpui::canvas(
             |_, _, _| {},
             move |b, _, window, cx| {
+                let mask = window.content_mask().bounds;
                 painted.set(b);
-                crate::viewer::target_drawn(target_key.clone(), b, cx);
+                painted_clip.set(mask);
+                crate::viewer::target_drawn(target_key.clone(), b, mask, cx);
                 if !hidden {
                     tile.paint(b, window, cx);
                 }
@@ -597,6 +600,7 @@ impl EmbedsSlot {
                 .child(canvas)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
+                    crate::viewer::record_origin_clip(clip.get(), cx);
                     crate::viewer::open_link(
                         crate::viewer::LinkOpen {
                             key: viewer_key.clone(),

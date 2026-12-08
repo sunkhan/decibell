@@ -25,7 +25,7 @@ mod linux {
 
     pub fn main() {
         let engine = common::engine();
-        let face = engine.face(&FontSpec::new("Decibell Sans", 400));
+        let face = engine.face(&FontSpec::new("Decibell Plex", 400));
         let style = TextStyle::new(face, 14.5, gpui::Hsla::default());
         for text in std::env::args().skip(1) {
             let mut builder = ParagraphBuilder::new(&engine, &style, Wrapping::NOWRAP, 1.);

@@ -441,15 +441,13 @@ impl Render for ChatPane {
             }
         };
         let confirm = self.confirm_delete;
-        // "Type anywhere to compose": a key that reaches the pane from the list (or with nothing
-        // focused) goes to the composer (`useTypeToFocusComposer`).
+        // "Type anywhere to compose": a key that reaches the pane (with no text field or popup
+        // taking it) goes to the composer (`useTypeToFocusComposer`).
         let type_to_focus = shown.composer.as_ref().map(|composer| composer.type_to_focus.clone());
-        let list_focus = shown.list.read(cx).focus_handle().clone();
         root.relative()
             .when_some(type_to_focus, |root, hook| {
                 root.on_key_down(move |event, window, cx| {
-                    let focused = window.focused(cx);
-                    if (focused.is_none() || focused.as_ref() == Some(&list_focus)) && hook(event, window, cx) {
+                    if hook(event, window, cx) {
                         cx.stop_propagation();
                     }
                 })

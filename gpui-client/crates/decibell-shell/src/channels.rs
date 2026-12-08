@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use decibell_common::{BoundsCell, UserAvatar, Watch, display_name, open_profile_beside, open_user_menu};
+use decibell_common::{BoundsCell, PopupSide, UserAvatar, Watch, display_name, open_profile_beside_panel, open_user_menu};
 use decibell_core::api;
 use decibell_model::live::voice::gain;
 use decibell_model::live::voice::rosters::{VoiceRosterEvent, VoiceUserState};
@@ -98,6 +98,7 @@ pub struct ChannelSidebar {
     speakers: HashSet<Uid>,
     scroll: ScrollHandle,
     header_bounds: BoundsCell,
+    sidebar_bounds: BoundsCell,
     panel: Entity<PanelHeight>,
     resize: ResizeDrag,
     /// The active community's own subscriptions (replaced when it changes).
@@ -166,6 +167,7 @@ impl ChannelSidebar {
             speakers: HashSet::new(),
             scroll: ScrollHandle::new(),
             header_bounds: BoundsCell::new(),
+            sidebar_bounds: BoundsCell::new(),
             panel,
             resize: ResizeDrag::new(width),
             community: None,
@@ -350,14 +352,11 @@ fn participant_badges(live: bool, local_mute: bool, state: VoiceUserState, t: &I
             )
         })
         .children(server_badge)
-        .map(|this| {
-            if state.deafened {
-                this.child(Icon::new(IconName::VoiceDeafen).size(px(14.)).color(t.color_error))
-            } else if state.muted {
-                this.child(Icon::new(IconName::VoiceMute).size(px(14.)).color(t.color_error))
-            } else {
-                this
-            }
+        .when(state.muted || state.deafened, |this| {
+            this.child(Icon::new(IconName::VoiceMute).size(px(14.)).color(t.color_error))
+        })
+        .when(state.deafened, |this| {
+            this.child(Icon::new(IconName::VoiceDeafen).size(px(14.)).color(t.color_error))
         })
 }
 
@@ -440,9 +439,6 @@ impl Render for ChannelSidebar {
             let p = cx.theme().palette;
             (p.font_weight_emphasis, p.tracking_title, p.tracking_section)
         };
-        let style = cx.theme().style;
-        let channel_rail = style.channel_active_rail;
-        let voice_guide = style.voice_tree_guide;
         let (view, server, active_channel) = self.nav.clone();
         let community = server.and_then(|id| model.community(id, cx));
         self.follow(community.as_ref(), cx);
@@ -525,7 +521,7 @@ impl Render for ChannelSidebar {
             let is_connected = connected.as_deref() == Some(&*c.id);
             let active_voice = is_connected && view == ActiveView::Voice;
             let (bg, fg, icon, weight) = if active_voice {
-                (Some(if channel_rail { t.color_surface_active } else { t.color_accent_soft }), t.color_text_bright, t.color_accent, 600.)
+                (Some(t.color_surface_active), t.color_text_bright, t.color_accent, 600.)
             } else if is_connected {
                 (None, t.color_success, t.color_success, 600.)
             } else {
@@ -547,7 +543,7 @@ impl Render for ChannelSidebar {
                 .group(group.clone())
                 .when_some(bg, |this, bg| this.bg(bg))
                 .when(bg.is_none(), |this| this.hover(|s| s.bg(t.color_surface_hover)))
-                .when(active_voice && channel_rail, |this| {
+                .when(active_voice, |this| {
                     this.child(div().absolute().left_0().top(px(4.)).bottom(px(4.)).w(px(2.)).rounded(px(1.)).bg(t.color_accent))
                 })
                 .when(drop_open, |this| this.child(drop_pulse(t.color_accent, t.radius_sm)))
@@ -653,7 +649,10 @@ impl Render for ChannelSidebar {
                     .children(crate::probes::probe(format!("voice-member:{uid}")))
                     .on_click({
                         let bounds = bounds.clone();
-                        move |_: &ClickEvent, _, cx| open_profile_beside(uid, bounds.get(), Some(server), cx)
+                        let sidebar_bounds = self.sidebar_bounds.clone();
+                        move |_: &ClickEvent, _, cx| {
+                            open_profile_beside_panel(uid, sidebar_bounds.get(), bounds.get(), PopupSide::Right, Some(server), cx)
+                        }
                     })
                     .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
@@ -731,13 +730,10 @@ impl Render for ChannelSidebar {
                     .flex_col()
                     .gap_0p5()
                     .pb_1()
-                    .map(|this| {
-                        if voice_guide {
-                            this.ml_3().pl_2().border_l_1().border_color(t.color_border_divider)
-                        } else {
-                            this.pl_5()
-                        }
-                    })
+                    .ml_3()
+                    .pl_2()
+                    .border_l_1()
+                    .border_color(t.color_border_divider)
                     .on_drop::<MemberDrag>(member_drop(server, target))
                     .children(items)
                     .into_any_element(),
@@ -755,10 +751,8 @@ impl Render for ChannelSidebar {
                 .group(group.clone())
                 .map(|this| {
                     if active {
-                        this.bg(if channel_rail { t.color_surface_active } else { t.color_accent_soft })
-                            .when(channel_rail, |this| {
-                                this.child(div().absolute().left_0().top(px(4.)).bottom(px(4.)).w(px(2.)).rounded(px(1.)).bg(t.color_accent))
-                            })
+                        this.bg(t.color_surface_active)
+                            .child(div().absolute().left_0().top(px(4.)).bottom(px(4.)).w(px(2.)).rounded(px(1.)).bg(t.color_accent))
                     } else {
                         this.hover(|s| s.bg(t.color_surface_hover))
                     }
@@ -966,7 +960,7 @@ impl Render for ChannelSidebar {
             .relative()
             .flex()
             .flex_none()
-            .h_12()
+            .h(px(crate::HEADER_HEIGHT))
             .items_center()
             .gap_2()
             .border_b_1()
@@ -1042,28 +1036,36 @@ impl Render for ChannelSidebar {
                 this.child(server_menu(server.unwrap(), self.shown.invite, self.header_bounds.clone(), cx))
             });
 
-        let list = ScrollArea::new("channel-list")
-            .track_scroll(&self.scroll)
+        let list = div()
+            .id("channel-list-area")
             .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                if let Some(server) = server
+                    && this.shown.manage_channels
+                {
+                    this.open_context_menu(e.position, ChannelMenuTarget::Empty { server }, cx);
+                }
+            }))
             .child(
-                div()
-                    .id("channel-list-content")
-                    .px_2()
-                    .py_2p5()
-                    .min_h_full()
-                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                        if let Some(server) = server
-                            && this.shown.manage_channels
-                        {
-                            this.open_context_menu(e.position, ChannelMenuTarget::Empty { server }, cx);
-                        }
-                    }))
-                    .children(rows)
-                    // `dropBefore === "END"`: the line under the last row.
-                    .when_some(reorder.as_ref().and_then(|r| r.end_line(cx)), |this, line| this.child(div().relative().child(line)))
-                    .when(empty, |this| {
-                        this.child(div().px_2().child(Label::new("No channels").size(12.).color(t.color_text_muted)))
-                    }),
+                ScrollArea::new("channel-list")
+                    .track_scroll(&self.scroll)
+                    .flex_1()
+                    .child(
+                        div()
+                            .id("channel-list-content")
+                            .px_2()
+                            .py_2p5()
+                            .min_h_full()
+                            .children(rows)
+                            // `dropBefore === "END"`: the line under the last row.
+                            .when_some(reorder.as_ref().and_then(|r| r.end_line(cx)), |this, line| this.child(div().relative().child(line)))
+                            .when(empty, |this| {
+                                this.child(div().px_2().child(Label::new("No channels").size(12.).color(t.color_text_muted)))
+                            }),
+                    ),
             );
 
         let delete = self.delete.clone().map(|(id, name, category)| {
@@ -1101,6 +1103,7 @@ impl Render for ChannelSidebar {
             .on_drag_move(cx.listener(|this, e: &DragMoveEvent<crate::sidebar::SidebarResize>, window, cx| {
                 this.resize.drag_to(e, window, cx);
             }))
+            .child(self.sidebar_bounds.probe())
             .child(header)
             .child(list)
             .child(resize_handle("server-sidebar-resize", &t))

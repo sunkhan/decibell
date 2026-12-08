@@ -120,6 +120,10 @@ pub struct InputState {
     pub(crate) scale: f32,
     /// The caret rectangle last reported to the IME.
     pub(crate) reported_caret: Option<Bounds<Pixels>>,
+    /// Whether `InputElement::paint` has registered our `PlatformInputHandler` since the last
+    /// focus transition (while `false`, `key_down` handles plain printable keys directly so fast
+    /// typing right after `type_to_focus` never drops a character before the next frame paints).
+    pub(crate) input_handler_ready: bool,
     pub(crate) caret_on: bool,
     last_activity: Instant,
     blink: Option<Task<()>>,
@@ -181,6 +185,7 @@ impl InputState {
             width: f32::INFINITY,
             scale: window.scale_factor(),
             reported_caret: None,
+            input_handler_ready: false,
             caret_on: false,
             last_activity: Instant::now(),
             blink: None,
@@ -473,6 +478,7 @@ impl InputState {
             return;
         }
         if !self.focus.is_focused(window) {
+            self.input_handler_ready = false;
             let end = self.buffer.text().len();
             self.buffer.move_to(end, false);
             self.after_move(cx);
@@ -612,6 +618,7 @@ impl InputState {
     /// then too): the typing step stays open over that, as in Chromium, where only a selection
     /// change ends it (a burst typed across a window switch is undone at once).
     fn blurred(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input_handler_ready = false;
         self.buffer.unmark();
         if !self.focus.is_focused(window) {
             self.buffer.close_undo_step();
@@ -680,6 +687,29 @@ impl InputState {
     /// update, then the command inside.
     pub(crate) fn key_down(state: &Entity<Self>, event: &KeyDownEvent, window: &mut Window, cx: &mut App) {
         let Some(command) = keymap::command(&event.keystroke) else {
+            // Focus just landed here (e.g. via `type_to_focus`) before the next paint installed
+            // our `PlatformInputHandler`: handle plain printable characters directly so rapid
+            // typing never drops a keystroke across the focus transition.
+            let m = event.keystroke.modifiers;
+            if !m.control
+                && !m.alt
+                && !m.platform
+                && let Some(typed) = event.keystroke.key_char.as_deref().filter(|t| !t.chars().any(char::is_control))
+            {
+                let needs_fallback = {
+                    let this = state.read(cx);
+                    !this.disabled && !this.input_handler_ready
+                };
+                if needs_fallback {
+                    state.update(cx, |this, cx| {
+                        if this.buffer.insert(typed, EditKind::Typing) {
+                            cx.emit(InputEvent::Change);
+                            this.after_change(cx);
+                        }
+                    });
+                    cx.stop_propagation();
+                }
+            }
             return;
         };
         let (disabled, pass, on_escape, on_paste) = {
@@ -717,6 +747,14 @@ impl InputState {
         if handled {
             cx.stop_propagation();
         }
+    }
+
+    /// Inserts `text` at the caret as a paste (`EditKind::Other`) and emits [`InputEvent::Change`].
+    pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        if self.disabled {
+            return;
+        }
+        self.paste(text, cx);
     }
 
     fn paste(&mut self, text: &str, cx: &mut Context<Self>) {

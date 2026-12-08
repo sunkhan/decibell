@@ -146,26 +146,16 @@ fn code_palette(cx: &mut App) -> decibell_text::CodeStyle {
     let text = TextField::input_style(FontRole::Mono, 12.5, 1.5, cx).text;
     let theme = cx.theme();
     let family = theme.font(FontRole::Mono);
-    let (keyword, title, string, number, comment, deletion, operator) = match theme.style.syntax {
-        Some(syn) => (
-            decibell_ui::hsla(syn.keyword),
-            decibell_ui::hsla(syn.title),
-            decibell_ui::hsla(syn.string),
-            decibell_ui::hsla(syn.number),
-            decibell_ui::hsla(syn.comment),
-            decibell_ui::hsla(syn.deletion),
-            decibell_ui::hsla(syn.operator),
-        ),
-        None => (
-            theme.color_accent_bright,
-            theme.color_accent,
-            theme.color_success,
-            theme.color_warning,
-            theme.color_text_muted,
-            theme.color_error,
-            theme.color_text_secondary,
-        ),
-    };
+    let syn = theme.style.syntax;
+    let (keyword, title, string, number, comment, deletion, operator) = (
+        decibell_ui::hsla(syn.keyword),
+        decibell_ui::hsla(syn.title),
+        decibell_ui::hsla(syn.string),
+        decibell_ui::hsla(syn.number),
+        decibell_ui::hsla(syn.comment),
+        decibell_ui::hsla(syn.deletion),
+        decibell_ui::hsla(syn.operator),
+    );
     let italic = Engine::global(cx).face(&decibell_text::FontSpec { family, weight: 400, italic: true });
     decibell_text::CodeStyle { text, italic, keyword, title, string, number, comment, deletion, operator }
 }

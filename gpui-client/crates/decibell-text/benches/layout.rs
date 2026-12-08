@@ -34,7 +34,7 @@ fn main() {
     let engine = common::engine();
     let grey = |l| Hsla { h: 0., s: 0., l, a: 1. };
     let style = RichStyle {
-        family: "Decibell Sans".into(),
+        family: "Decibell Plex".into(),
         mono_family: "Decibell Mono".into(),
         size: 14.5,
         leading: 1.45,
@@ -141,7 +141,7 @@ fn main() {
 
     // Fallback: the first text in a script the bundled fonts lack (fontconfig is loaded, the
     // system's font for it is mapped and added, the text is shaped again), then a second.
-    let plain = decibell_text::TextStyle::new(engine.face(&decibell_text::FontSpec::new("Decibell Sans", 400)), 14.5, grey(0.9));
+    let plain = decibell_text::TextStyle::new(engine.face(&decibell_text::FontSpec::new("Decibell Plex", 400)), 14.5, grey(0.9));
     for (name, text) in [("first fallback (CJK)", "中文文本"), ("same font again", "日本語"), ("another font (Arabic)", "مرحبا"), ("emoji font", "🫨"), ("known characters", "中文 مرحبا")] {
         let started = Instant::now();
         let layout = engine.label_layout(text, &plain, decibell_text::Wrapping::NOWRAP, f32::INFINITY, 1.);
@@ -189,22 +189,17 @@ fn main() {
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 fn fixture_from_vectors() -> Vec<String> {
-    use std::io::Read as _;
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/fidelity.json.gz");
-    let mut packed = Vec::new();
-    flate2::read::GzDecoder::new(std::fs::File::open(path).unwrap())
-        .read_to_end(&mut packed)
-        .unwrap();
-    let vectors: serde_json::Value = serde_json::from_slice(&packed).unwrap();
-    let texts = vectors["texts"].as_array().unwrap();
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for case in vectors["cases"].as_array().unwrap() {
-        if !case[4].as_str().unwrap().starts_with('f') || !seen.insert(case[0].as_u64().unwrap()) {
-            continue;
-        }
-        let segs = texts[case[0].as_u64().unwrap() as usize].as_array().unwrap();
-        out.push(segs.iter().filter_map(|seg| seg[1].as_str()).collect::<String>());
-    }
-    out
+    [
+        "Hey everyone, ready for the release build tonight?",
+        "Check out **bold**, *italic*, ~~strike~~, and `inline_code()` in one message.",
+        "Here is a longer paragraph that wraps across multiple lines at standard chat widths so the benchmark exercises line breaking, shaping, and cache hits across paragraphs.",
+        "Link test: https://example.com/some/really/long/path?with=query&params=123",
+        "Emoji test: 😀 🔥 🎉 👍 ❤️",
+        "```rust\nfn main() {\n    println!(\"hello world\");\n}\n```",
+    ]
+    .into_iter()
+    .cycle()
+    .take(200)
+    .map(String::from)
+    .collect()
 }

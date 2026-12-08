@@ -17,7 +17,6 @@ mod device_tests;
 mod dm_rows;
 #[cfg(feature = "fixtures")]
 pub mod fixture;
-mod glow;
 mod ink;
 mod main_view;
 mod members;
@@ -41,14 +40,13 @@ pub use auth::{AppVersion, AuthField, AuthMode, AuthView, set_app_version};
 pub use channels::{ChannelSidebar, MemberDrag};
 pub use conversations::ConversationSidebar;
 pub use dm_rows::{DmRows, UnreadDmTiles};
-pub use glow::{BREATHE_FPS, BREATHE_PERIOD};
 pub use main_view::MainView;
 pub use members::{MEMBERS_WIDTH, MembersList, member_row_height};
 pub use user_panel::RestartToUpdate;
 pub use overlays::{CertMismatchOverlay, ToastMirror};
 pub use requests::{CreateChannelRequest, ShellRequests};
 pub use server_bar::{BAR_HEIGHT, ServerBar, TILE_HEIGHT, TILE_WIDTH};
-pub use server_pane::ServerPane;
+pub use server_pane::{HEADER_HEIGHT, RIGHT_PANEL_SLIDE, ServerPane, slide_right_panel};
 pub use shell::{Shell, titlebar_title, window_title};
 pub use slots::{
     ChannelMenuTarget, ChannelReorder, PaneBuilder, PanelAction, PanelActionHandler, Placeholder, Slot, build_slot,

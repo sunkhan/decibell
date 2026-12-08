@@ -14,9 +14,10 @@ pub mod watch;
 pub use image_cache::{
     BoundedImageCache, DEFAULT_IMAGE_CACHE_BYTES, DEFAULT_IMAGE_CACHE_CAPACITY, evict_cached_image, shared_image_cache,
 };
-pub use open::{BoundsCell, open_profile_at, open_profile_beside, open_user_menu};
+pub use decibell_model::stores::overlays::PopupSide;
+pub use open::{BoundsCell, open_profile_at, open_profile_beside, open_profile_beside_panel, open_user_menu};
 pub use person::{
-    AvatarDot, NicknameWatch, StatusMessageText, UNKNOWN_USER, UserAvatar, display_name, dot_presence, person_name_color,
-    presence_of, role_color, status_line, status_message_of, user_name, want_member,
+    AvatarDot, NicknameWatch, StatusMessageText, UNKNOWN_USER, UserAvatar, display_name, dot_presence, highest_role_color,
+    member_role_color, person_name_color, presence_of, role_color, status_line, status_message_of, user_name, want_member,
 };
 pub use watch::Watch;

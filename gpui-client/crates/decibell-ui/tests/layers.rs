@@ -26,12 +26,12 @@ fn near(a: [u8; 3], b: [u8; 3]) -> bool {
 
 #[test]
 fn what_opens_in_a_modal_is_drawn_above_it() {
-    let platform = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Inter"));
+    let platform = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Plex"));
     let mut cx = HeadlessAppContext::with_platform(platform, Arc::new(decibell_ui::Assets), gpui_platform::current_headless_renderer);
-    // A light theme: the backdrop's 65 % black is far from every popup colour there.
+    // Pure Black (OLED): its bg-light popup surface contrasts clearly with the black backdrop.
     cx.update(|cx| {
         cx.set_global(AssumeClientDecorations);
-        decibell_ui::init(cx, ThemeId::Matinee)
+        decibell_ui::init(cx, ThemeId::PureBlackOled)
     })
     .expect("the kit's init");
     cx.update(|cx| cx.set_reduce_motion(true));

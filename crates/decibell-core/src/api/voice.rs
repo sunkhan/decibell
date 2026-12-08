@@ -570,6 +570,23 @@ pub async fn set_agc_enabled(args: SetAgcEnabledArgs) -> Result<(), CoreError> {
 }
 
 #[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct SetMicLoopbackArgs {
+    pub enabled: bool,
+}
+
+pub async fn set_mic_loopback(args: SetMicLoopbackArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let state_arc = state::shared();
+        let s = state_arc.lock().await;
+        if let Some(ref engine) = s.voice_engine {
+            engine.set_mic_loopback(args.enabled);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
 pub struct SetAutoSensitivityArgs {
     pub enabled: bool,
 }
@@ -721,6 +738,75 @@ pub async fn set_input_device(args: SetInputDeviceArgs) -> Result<(), CoreError>
         let s = state_arc.lock().await;
         if let Some(ref engine) = s.voice_engine {
             engine.set_input_device(args.name);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct SetSecondaryInputArgs {
+    pub enabled: bool,
+    pub device: Option<String>,
+}
+
+pub async fn set_secondary_input(args: SetSecondaryInputArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let state_arc = state::shared();
+        let s = state_arc.lock().await;
+        if let Some(ref engine) = s.voice_engine {
+            engine.set_secondary_input(args.enabled, args.device);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct SetSecondaryInputDeviceArgs {
+    pub name: Option<String>,
+}
+
+pub async fn set_secondary_input_device(args: SetSecondaryInputDeviceArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let state_arc = state::shared();
+        let s = state_arc.lock().await;
+        if let Some(ref engine) = s.voice_engine {
+            engine.set_secondary_input_device(args.name);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct SetSecondaryInputVolumeArgs {
+    pub gain: f64,
+}
+
+pub async fn set_secondary_input_volume(args: SetSecondaryInputVolumeArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let state_arc = state::shared();
+        let s = state_arc.lock().await;
+        if let Some(ref engine) = s.voice_engine {
+            engine.set_secondary_input_volume(args.gain.clamp(0.0, 2.0) as f32);
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct SetSecondaryInputProcessingArgs {
+    pub enabled: bool,
+}
+
+pub async fn set_secondary_input_processing(args: SetSecondaryInputProcessingArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let state_arc = state::shared();
+        let s = state_arc.lock().await;
+        if let Some(ref engine) = s.voice_engine {
+            engine.set_secondary_input_processing(args.enabled);
         }
         Ok(())
     })

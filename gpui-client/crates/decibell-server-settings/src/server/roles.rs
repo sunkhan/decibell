@@ -1009,6 +1009,7 @@ impl Render for RolesTab {
         let color_picker = self.color_picker.as_ref().map(|(picker, at, _)| {
             let at = if tile.size.width > px(0.) { point(tile.right() - px(PICKER_W), tile.bottom() + px(8.)) } else { *at };
             Popover::new("role-color-picker", at)
+                .trigger(tile)
                 .on_dismiss(cx.listener(|this, _: &DismissEvent, _, cx| {
                     this.color_picker = None;
                     cx.notify();
@@ -1257,7 +1258,7 @@ impl RolesTab {
                 .when(editable, |this| this.cursor_pointer().on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_color_picker(window, cx)))),
         );
         let theme = cx.theme();
-        let name_color = if fields.color != 0 { role_color(fields.color, cx) } else { theme.color_text_primary };
+        let name_color = if fields.color != 0 { role_color(fields.color, cx) } else { theme.color_text_bright };
         let chip_name: SharedString = if fields.name.trim().is_empty() { "New role".into() } else { fields.name.trim().to_string().into() };
         div()
             .flex()
@@ -1654,6 +1655,7 @@ impl RolesTab {
         let b = self.add_button.get();
         let anchor = if b.size.width > px(0.) { point(b.right() - px(288.), b.bottom() + px(4.)) } else { p.anchor };
         Popover::new("add-members", anchor)
+            .trigger(b)
             .on_dismiss(cx.listener(|this, _: &DismissEvent, _, cx| {
                 this.add_picker = None;
                 cx.notify();

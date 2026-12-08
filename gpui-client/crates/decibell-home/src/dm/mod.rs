@@ -26,7 +26,8 @@ use decibell_common::Watch;
 use decibell_model::dm::DmEvent;
 use decibell_model::stores::layout::LayoutEvent;
 use decibell_model::{Model, Uid};
-use decibell_ui::{ActiveTheme as _, Label};
+use decibell_shell::{RIGHT_PANEL_SLIDE, slide_right_panel};
+use decibell_ui::{ActiveTheme as _, Label, motion};
 use gpui::{
     App, AppContext as _, Context, Entity, Global, IntoElement, Render, StyleRefinement, Window, div, prelude::*, px,
 };
@@ -92,7 +93,8 @@ impl Render for DmPane {
             self.shown = active.map(|peer| (peer, cx.new(|cx| Conversation::new(peer, window, cx))));
         }
         self.rail_on = model.layout.read(cx).prefs().dm_friends_panel;
-        if self.rail_on {
+        let rail_t = motion::transition_flag(window, cx, "friends-rail-slide", self.rail_on, RIGHT_PANEL_SLIDE);
+        if self.rail_on || rail_t > 0. {
             if self.rail.is_none() {
                 self.rail = Some(cx.new(|cx| FriendsRail::new(window, cx)));
             }
@@ -107,7 +109,7 @@ impl Render for DmPane {
                 .min_w_0()
                 .h_full()
                 .child(conversation.clone().cached(StyleRefinement::default().size_full()))
-                .child(decibell_ui::toast_column("dm", px(48.)))
+                .child(decibell_ui::toast_column("dm", px(decibell_shell::HEADER_HEIGHT)))
                 .children(decibell_shell::probes::probe("toast-area-column"))
                 .into_any_element(),
             None => div()
@@ -123,7 +125,8 @@ impl Render for DmPane {
                 .into_any_element(),
         };
         div().size_full().flex().child(main).children(self.rail.clone().map(|rail| {
-            div().flex_none().w(px(RAIL_WIDTH)).h_full().child(rail.cached(StyleRefinement::default().size_full()))
+            let view = rail.cached(StyleRefinement::default().w(px(RAIL_WIDTH)).h_full()).into_any_element();
+            slide_right_panel(RAIL_WIDTH, rail_t, view)
         }))
     }
 }

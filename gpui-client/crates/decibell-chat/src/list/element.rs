@@ -12,8 +12,8 @@ use decibell_model::Model;
 use decibell_text::PaintOptions;
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, CursorStyle, DispatchPhase, Element, ElementId, Entity, GlobalElementId,
-    Hitbox, HitboxBehavior, InspectorElementId, LayoutId, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    ScrollEvent, Style, Window, fill, point, px, relative, size,
+    Hitbox, HitboxBehavior, InspectorElementId, IntoElement as _, LayoutId, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
+    Pixels, ScrollEvent, Style, Styled as _, Window, canvas, div, fill, point, px, relative, size,
 };
 
 use super::view::MessageList;
@@ -36,6 +36,8 @@ impl ListElement {
 
 pub struct ListPrepaint {
     hitbox: Hitbox,
+    /// Newly-appended rows painting inside opacity wrappers while their entrance runs.
+    fades: Vec<AnyElement>,
     /// Elements other crates draw in rows' slots, already laid out at their boxes.
     slots: Vec<AnyElement>,
 }
@@ -106,16 +108,17 @@ impl Element for ListElement {
 
     fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) -> ListPrepaint {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-        let slots = self.view.update(cx, |list, cx| {
+        let (fades, slots) = self.view.update(cx, |list, cx| {
             list.frame_prepaint(bounds, window, cx);
             list.after_autoscroll(cx);
+            let fades = list.fade_elements(bounds, window, cx);
             let slots = list.slot_elements(window, cx);
             if let Some(bench) = &mut list.bench {
                 bench.phase(0);
             }
-            slots
+            (fades, slots)
         });
-        ListPrepaint { hitbox, slots }
+        ListPrepaint { hitbox, fades, slots }
     }
 
     fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), prepaint: &mut ListPrepaint, window: &mut Window, cx: &mut App) {
@@ -167,6 +170,11 @@ impl Element for ListElement {
                 view.update(cx, |list, cx| list.scroll_wheel(event, &target, window, cx));
             }
         });
+        if !prepaint.fades.is_empty() {
+            for fade in &mut prepaint.fades {
+                fade.paint(window, cx);
+            }
+        }
         if !prepaint.slots.is_empty() {
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 for slot in &mut prepaint.slots {
@@ -174,11 +182,9 @@ impl Element for ListElement {
                 }
             });
         }
-        if slots_filled(cx) {
-            // The hovered row's action bar over what the slots drew (and for text-only viewports
-            // where `RowLayout::paint_bubble` deferred it because `slots_filled` was true).
-            self.view.update(cx, |list, cx| list.paint_hover_actions(bounds, window, cx));
-        }
+        // Paint the hovered row's overhanging floating action dock last so it always renders
+        // above neighbouring rows and any media/embed slots.
+        self.view.update(cx, |list, cx| list.paint_hover_actions(bounds, window, cx));
         self.view.update(cx, |list, _| {
             list.stats.paint_us = started.elapsed().as_micros() as u32;
             if let Some(bench) = &mut list.bench {
@@ -196,6 +202,33 @@ impl MessageList {
         point(bounds.left(), bounds.top() + px(device as f32 / scale + self.drawn.slide))
     }
 
+    /// Opacity-wrapped overlays for newly-appended rows currently playing their entrance (empty
+    /// outside the brief appear window: zero elements built on normal frames).
+    fn fade_elements(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut gpui::Context<Self>) -> Vec<AnyElement> {
+        let now = cx.background_executor().now();
+        let active = self.appearing_rows(now);
+        if active.is_empty() {
+            return Vec::new();
+        }
+        let view = cx.entity();
+        let space = size(AvailableSpace::Definite(bounds.size.width), AvailableSpace::Definite(bounds.size.height));
+        let mut elements = Vec::with_capacity(active.len());
+        for (index, opacity, extra_lift) in active {
+            if index < self.drawn.first || index >= self.drawn.last {
+                continue;
+            }
+            let view = view.clone();
+            let mut element = div()
+                .size_full()
+                .opacity(opacity)
+                .child(canvas(|_, _, _| {}, move |_, _, window, cx| view.update(cx, |list, cx| list.paint_appearing_row(index, extra_lift, window, cx))).size_full())
+                .into_any_element();
+            element.prepaint_as_root(bounds.origin, space, window, cx);
+            elements.push(element);
+        }
+        elements
+    }
+
     /// The elements of filled slots for the rows on screen (none while no crate registered a
     /// slot and nothing is edited: the common frame builds no element at all).
     fn slot_elements(&mut self, window: &mut Window, cx: &mut gpui::Context<Self>) -> Vec<AnyElement> {
@@ -206,6 +239,7 @@ impl MessageList {
             return Vec::new();
         }
         let Some(style) = self.style.clone() else { return Vec::new() };
+        let now = cx.background_executor().now();
         let server = self.source.server();
         let bounds = self.bounds;
         // The same space `height` was asked with (the pane's size), so a slot lays out at the box
@@ -215,8 +249,16 @@ impl MessageList {
         for index in self.drawn.first..self.drawn.last.min(self.core.len()) {
             let entry = &self.core.entries[index];
             let Some(layout) = entry.layout.clone() else { continue };
-            let origin = self.row_origin(index, bounds, style.scale);
-            let mut place = |mut element: AnyElement, b: [f32; 4], window: &mut Window, cx: &mut App| {
+            let appear = self.appearing_for_row(index, now);
+            let mut origin = self.row_origin(index, bounds, style.scale);
+            if let Some((_, extra_lift)) = appear {
+                origin.y += px(extra_lift);
+            }
+            let mut place = |element: AnyElement, b: [f32; 4], window: &mut Window, cx: &mut App| {
+                let mut element = match appear {
+                    Some((opacity, _)) => div().size_full().opacity(opacity).child(element).into_any_element(),
+                    None => element,
+                };
                 let space = size(AvailableSpace::Definite(px(b[2])), AvailableSpace::Definite(px(b[3])));
                 element.prepaint_as_root(point(origin.x + px(b[0]), origin.y + px(b[1])), space, window, cx);
                 elements.push(element);
@@ -244,16 +286,42 @@ impl MessageList {
         elements
     }
 
-    /// The hovered row's action bar, painted over the slots' elements.
+    /// The hovered row's 3D floating action dock, painted above neighbouring rows and slots.
     fn paint_hover_actions(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        const APPEAR_MS: f32 = 110.;
+        const EASE_OUT: decibell_ui::motion::CubicBezier = decibell_ui::motion::CubicBezier::new(0.16, 1.0, 0.3, 1.0);
         let Some(style) = self.style.clone() else { return };
         let Some((index, target)) = self.hover else { return };
         let Some(entry) = self.core.entries.get(index) else { return };
         let Some(layout) = entry.layout.clone() else { return };
         let origin = self.row_origin(index, bounds, style.scale);
-        let paint = RowPaint { hovered: true, target, can_delete: entry.facts.can_delete(self.source.can_delete_others(cx)), ..RowPaint::default() };
+        let min_top = f32::from(bounds.top() + px(4.) - origin.y);
+        let appear = if cx.reduce_motion() {
+            1.
+        } else if let Some((row, started)) = self.hover_started
+            && row == index
+        {
+            let elapsed = cx.background_executor().now().saturating_duration_since(started).as_secs_f32() * 1000.;
+            if elapsed < APPEAR_MS {
+                window.request_animation_frame();
+                EASE_OUT.y((elapsed / APPEAR_MS) as f64) as f32
+            } else {
+                1.
+            }
+        } else {
+            1.
+        };
+        let paint = RowPaint {
+            hovered: true,
+            target,
+            can_delete: entry.facts.can_delete(self.source.can_delete_others(cx)),
+            message_copied: self.copied_message.as_ref() == Some(&entry.key),
+            ..RowPaint::default()
+        };
         let width = self.width;
-        window.with_content_mask(Some(ContentMask { bounds }), |window| layout.paint_actions(origin, width, &paint, &style, window, cx));
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            layout.paint_actions(origin, width, min_top, appear, &paint, &style, window, cx)
+        });
     }
 
     pub(super) fn frame_paint(&mut self, bounds: Bounds<Pixels>, hitbox: &Hitbox, window: &mut Window, cx: &mut gpui::Context<Self>) {
@@ -298,15 +366,17 @@ impl MessageList {
                         }
                     }
                 }
-                // A sender's picture, once the avatar store has decoded it.
-                let avatar = match (&avatars, &image_cache, layout.grouped) {
-                    (Some(avatars), Some(image_cache), false) => avatars
+                // A sender's (and quoted author's) picture, once the avatar store has decoded it.
+                let load_avatar = |uid, window: &mut Window, cx: &mut gpui::Context<Self>| {
+                    let (Some(avatars), Some(image_cache)) = (&avatars, &image_cache) else { return None };
+                    avatars
                         .read(cx)
-                        .image(layout.sender())
+                        .image(uid)
                         .cloned()
-                        .and_then(|image| image_cache.update(cx, |cache, cx| cache.load_image(&image, window, cx)).and_then(Result::ok)),
-                    _ => None,
+                        .and_then(|image| image_cache.update(cx, |cache, cx| cache.load_image(&image, window, cx)).and_then(Result::ok))
                 };
+                let avatar = if !layout.grouped { load_avatar(layout.sender(), window, cx) } else { None };
+                let reply_avatar = layout.reply_author().and_then(|(uid, ..)| load_avatar(uid, window, cx));
                 let paint = RowPaint {
                     hovered: hover.is_some(),
                     target: hover.map_or(Target::None, |(_, target)| target),
@@ -315,9 +385,10 @@ impl MessageList {
                     can_delete: entry.facts.can_delete(can_delete_others),
                     selection: self.selection_in(index),
                     copied: self.copied.as_ref().filter(|(key, _)| key == &entry.key).map(|(_, span)| *span),
+                    message_copied: false,
                     code_scroll: &code_scroll[..scrolled],
                     avatar: avatar.as_ref(),
-                    reply_avatar: None,
+                    reply_avatar: reply_avatar.as_ref(),
                     slots_filled,
                 };
                 layout.paint(origin, width, &paint, &style, window, cx);

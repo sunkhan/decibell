@@ -87,12 +87,10 @@ fn main() {
     };
 
     let styles = json!({
-        // Nocturne / Matinee (the default look): Mona Sans.
-        "n":   { "family": "Decibell Sans", "size": 14.5, "lh": 1.45, "ls_em": -0.01, "mono": "Decibell Mono", "meta": 11.5 },
-        "n13": { "family": "Decibell Sans", "size": 13.0, "lh": 1.45, "ls_em": -0.01, "mono": "Decibell Mono", "meta": 10.31 },
-        "n16": { "family": "Decibell Sans", "size": 16.0, "lh": 1.45, "ls_em": -0.01, "mono": "Decibell Mono", "meta": 12.69 },
-        // Graphite: Inter.
-        "g":   { "family": "Decibell Inter", "size": 13.0, "lh": 1.4, "ls_em": 0.0, "mono": "Decibell Mono", "meta": 10.0 },
+        // Pure Black: IBM Plex Sans.
+        "n":   { "family": "Decibell Plex", "size": 14.5, "lh": 1.42, "ls_em": 0.0, "mono": "Decibell Mono", "meta": 11.5 },
+        "n13": { "family": "Decibell Plex", "size": 13.0, "lh": 1.42, "ls_em": 0.0, "mono": "Decibell Mono", "meta": 10.31 },
+        "n16": { "family": "Decibell Plex", "size": 16.0, "lh": 1.42, "ls_em": 0.0, "mono": "Decibell Mono", "meta": 12.69 },
     });
 
     let mut cases = Vec::new();

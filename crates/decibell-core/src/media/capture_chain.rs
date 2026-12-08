@@ -714,6 +714,37 @@ impl CaptureChain {
         Some(frame)
     }
 
+    /// Number of resampled 48 kHz mono samples buffered.
+    #[cfg(test)]
+    pub fn buffered_samples(&self) -> usize {
+        self.buf_48k.len()
+    }
+
+    /// Cap buffered 48 kHz samples to `keep_samples` by dropping the oldest excess
+    /// (bounds latency when a secondary device's hardware clock runs faster than primary).
+    pub fn trim_to_max_samples(&mut self, max_samples: usize, keep_samples: usize) -> bool {
+        if self.buf_48k.len() > max_samples {
+            let drop = self.buf_48k.len() - keep_samples.min(max_samples);
+            self.buf_48k.drain(..drop);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Take up to one 20 ms frame, zero-padding the tail if `< FRAME_SIZE` samples
+    /// are available (used for drift tolerance on an already-primed secondary input).
+    pub fn take_frame_padded(&mut self) -> Option<[i16; FRAME_SIZE]> {
+        if self.buf_48k.is_empty() {
+            return None;
+        }
+        let n = self.buf_48k.len().min(FRAME_SIZE);
+        let mut frame = [0i16; FRAME_SIZE];
+        frame[..n].copy_from_slice(&self.buf_48k[..n]);
+        self.buf_48k.drain(..n);
+        Some(frame)
+    }
+
     /// Input gain → 80 Hz HPF → Primary AEC3 → (Optional Cascaded Secondary AEC3)
     /// → Noise Suppression (RNNoise or DeepFilterNet3) → post-NS AGC → soft peak
     /// limiter, in place. Runs before the level is measured so the gate sees the
@@ -1467,6 +1498,31 @@ impl StereoCaptureChain {
         let mut frame = [0i16; STEREO_FRAME_SAMPLES];
         frame.copy_from_slice(&self.accum[..STEREO_FRAME_SAMPLES]);
         self.accum.drain(..STEREO_FRAME_SAMPLES);
+        Some(frame)
+    }
+
+    /// Cap buffered stereo samples (preserving even L/R pair alignment).
+    pub fn trim_to_max_samples(&mut self, max_samples: usize, keep_samples: usize) -> bool {
+        if self.accum.len() > max_samples {
+            let keep = (keep_samples.min(max_samples)) & !1;
+            let drop = (self.accum.len() - keep) & !1;
+            self.accum.drain(..drop);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Take up to one 20 ms interleaved stereo frame, zero-padding the tail on short reads.
+    pub fn take_frame_padded(&mut self) -> Option<[i16; STEREO_FRAME_SAMPLES]> {
+        let avail = self.accum.len() & !1;
+        if avail == 0 {
+            return None;
+        }
+        let n = avail.min(STEREO_FRAME_SAMPLES);
+        let mut frame = [0i16; STEREO_FRAME_SAMPLES];
+        frame[..n].copy_from_slice(&self.accum[..n]);
+        self.accum.drain(..n);
         Some(frame)
     }
 

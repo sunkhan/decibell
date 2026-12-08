@@ -10,7 +10,7 @@ use futures::FutureExt as _;
 use gpui::{App, SharedString, Task};
 
 use crate::Model;
-use crate::actions::chat::{Asked, DELETE_WATCHDOG, ECHO_TIMEOUT, SendOutcome, ask_server, new_nonce, request_history};
+use crate::actions::chat::{Asked, DELETE_WATCHDOG, ECHO_TIMEOUT, SendOutcome, ask_server, new_nonce, reply_preview, request_history};
 use crate::call::call;
 use crate::chat::drafts::DraftKey;
 use crate::chat::history::{AROUND_LIMIT, HistoryRequest, LATEST_ATTEMPTS, LatestLoad, PAGE_LIMIT, REPLY_TIMEOUT, RETRY_DELAY, WaitKey};
@@ -316,11 +316,9 @@ fn send(peer: Uid, content: &str, reply_to: i64, gif: bool, cx: &mut App) -> Sen
     if content.is_empty() || peer <= 0 {
         return SendOutcome::Nothing;
     }
-    // Windowed: snap to the present first; the next send goes through.
-    if slice_of(&model, peer, cx).is_some_and(|s| s.read(cx).list_windowed()) {
-        jump_to_present(peer, cx);
-        return SendOutcome::JumpedToPresent;
-    }
+    // Windowed: send without jumping away from the user's place in history or inserting a bubble
+    // past a hidden gap.
+    let windowed = slice_of(&model, peer, cx).is_some_and(|s| s.read(cx).list_windowed());
     let content: SharedString = content.to_string().into();
     let nonce = new_nonce();
     let (own, username) = {
@@ -328,10 +326,14 @@ fn send(peer: Uid, content: &str, reply_to: i64, gif: bool, cx: &mut App) -> Sen
         (a.uid, a.username.clone())
     };
     let name = peer_name(&model, peer, cx);
-    if let Some(username) = username {
+    if !windowed && let Some(username) = username {
+        let quoted = slice_of(&model, peer, cx).and_then(|s| reply_preview(&s, reply_to, cx));
         let sent_after = slice_of(&model, peer, cx).map_or(0, |s| s.read(cx).newest_stored_id());
-        let bubble = Arc::new(Message::optimistic(username, own, content.clone(), now_secs(), nonce.clone(), reply_to, sent_after));
-        model.dm.list.update(cx, |l, cx| l.add_message(peer, bubble, true, name.clone().into(), true, cx));
+        let mut bubble = Message::optimistic(username, own, content.clone(), now_secs(), nonce.clone(), reply_to, sent_after);
+        if let Some(quoted) = quoted {
+            bubble.reply = Some(quoted);
+        }
+        model.dm.list.update(cx, |l, cx| l.add_message(peer, Arc::new(bubble), true, name.clone().into(), true, cx));
     }
     if !gif {
         model.chat.drafts.update(cx, |d, cx| d.clear(&DraftKey::Dm(peer), cx));
@@ -387,9 +389,8 @@ fn send(peer: Uid, content: &str, reply_to: i64, gif: bool, cx: &mut App) -> Sen
                 // Shown under the composer (`setSendError(String(err))`).
                 model.dm.list.update(cx, |l, cx| l.set_send_error(Some((peer, e.js_string())), cx));
                 // The text back, unless something new was typed since.
-                if let Some(bubble) = bubble {
-                    model.chat.drafts.update(cx, |d, cx| d.restore(DraftKey::Dm(peer), bubble.content.clone(), cx));
-                }
+                let restored = bubble.map_or_else(|| content.clone(), |b| b.content.clone());
+                model.chat.drafts.update(cx, |d, cx| d.restore(DraftKey::Dm(peer), restored, cx));
             }
         });
     })

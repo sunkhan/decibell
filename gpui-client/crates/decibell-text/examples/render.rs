@@ -60,7 +60,7 @@ mod linux {
         let scale: f32 = args.iter().position(|arg| arg == "--scale").map_or(1., |at| args[at + 1].parse().unwrap());
         std::fs::create_dir_all(&out_dir).unwrap();
 
-        let platform = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Inter"));
+        let platform = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Plex"));
         let mut cx = HeadlessAppContext::with_platform(platform, Arc::new(()), gpui_platform::current_headless_renderer);
         let fonts = std::fs::read_dir(common::assets().join("fonts/static"))
             .unwrap()

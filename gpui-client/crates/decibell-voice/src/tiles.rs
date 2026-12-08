@@ -160,13 +160,6 @@ impl Render for ParticipantTile {
                         .color(on_error),
                 )
         });
-        let state_icon = if d.deafened {
-            Some((IconName::StageHeadphonesOff, "Deafened"))
-        } else if d.muted {
-            Some((IconName::StageMicOff, "Muted"))
-        } else {
-            None
-        };
         let chip = div()
             .absolute()
             .bottom_2()
@@ -195,9 +188,14 @@ impl Render for ParticipantTile {
                 )
             })
             .children(badge)
-            .when_some(state_icon, |this, (name, title)| {
+            .when(d.muted || d.deafened, |this| {
                 this.child(
-                    div().id(title).tooltip(title_tooltip(title)).child(Icon::new(name).size(px(icon)).stroke_width(2.5).color(error)),
+                    div().id("Muted").tooltip(title_tooltip("Muted")).child(Icon::new(IconName::StageMicOff).size(px(icon)).stroke_width(2.5).color(error)),
+                )
+            })
+            .when(d.deafened, |this| {
+                this.child(
+                    div().id("Deafened").tooltip(title_tooltip("Deafened")).child(Icon::new(IconName::StageHeadphonesOff).size(px(icon)).stroke_width(2.5).color(error)),
                 )
             })
             .when(d.locally_muted, |this| {
@@ -947,11 +945,11 @@ fn overflow_list(d: &OverflowData, cx: &mut Context<OverflowTile>) -> impl IntoE
                                     ),
                             )
                         })
+                        .when(state.muted || state.deafened, |this| {
+                            this.child(Icon::new(IconName::StageMicOff).size(px(14.)).stroke_width(2.5).color(theme.color_error))
+                        })
                         .when(state.deafened, |this| {
                             this.child(Icon::new(IconName::StageHeadphonesOff).size(px(14.)).stroke_width(2.5).color(theme.color_error))
-                        })
-                        .when(!state.deafened && state.muted, |this| {
-                            this.child(Icon::new(IconName::StageMicOff).size(px(14.)).stroke_width(2.5).color(theme.color_error))
                         })
                         .when(local_mute, |this| {
                             this.child(Icon::new(IconName::StageSpeakerMuted).size(px(14.)).stroke_width(2.5).color(theme.color_accent))

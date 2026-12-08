@@ -34,6 +34,7 @@ use super::voice_gate::Gate as VoiceGate;
 use super::capture_chain::{
     self, CaptureChain, ClipDetector, MutedSpeechDetector, StereoCaptureChain, StereoTxGate, TxGate,
 };
+use super::secondary_input::{mix_frames_i16, SecondaryInput};
 
 // ── Control / Event messages ──────────────────────────────────────────────────
 
@@ -49,6 +50,14 @@ pub enum ControlMessage {
     SetStreamStereo(bool),  // true = preserve L/R stereo in stream audio
     SetUserVolume(String, f32), // username, linear gain (dB-converted on frontend)
     SetInputDevice(Option<String>),  // None = system default
+    /// (enabled, device_name) — when enabled, mix a secondary input device into voice
+    SetSecondaryInput(bool, Option<String>),
+    /// Change the secondary input device (effective when secondary input is enabled)
+    SetSecondaryInputDevice(Option<String>),
+    /// Software gain for the secondary input device (0.0..=2.0)
+    SetSecondaryInputVolume(f32),
+    /// Toggle voice processing (HPF/NS/AGC) on the secondary input
+    SetSecondaryInputProcessing(bool),
     SetOutputDevice(Option<String>), // None = system default
     /// (enabled, device_name) — when enabled, stream audio goes to a separate output device
     SetSeparateStreamOutput(bool, Option<String>),
@@ -70,6 +79,8 @@ pub enum ControlMessage {
     SetInputVolume(f32),
     SetOutputVolume(f32),
     SetStreamDucking(bool, u8),
+    /// In-voice "Hear myself" local loopback of the post-processing microphone frame.
+    SetMicLoopback(bool),
     /// The OS default capture / render device became a different device
     /// (default_device_watch.rs). Followed only by what's on "Default".
     /// Never sent on Linux, where PipeWire / PulseAudio follow by themselves.
@@ -633,12 +644,14 @@ pub fn run_audio_pipeline(
     let mut output_volume: f32 = 1.0; // 0.0–2.0 master voice output volume
     let mut stream_volume: f32 = 1.0; // 0.0–1.0 viewer-side stream audio volume
     let mut stream_ducker = StreamDucker::new();
+    let mut mic_loopback: Option<super::mic_test::LoopbackOut> = None;
     let mut user_volumes: HashMap<String, f32> = HashMap::new(); // media id (uid) → linear gain
 
     // The transmit gate (hysteresis, hang, fade tail, pre-roll): capture_chain.rs.
     let mut tx_gate = TxGate::new();
     let mut stereo_chain = StereoCaptureChain::new(input_sample_rate, 1.0);
     let mut stereo_tx_gate = StereoTxGate::new();
+    let mut secondary_input = SecondaryInput::new(1.0, false, studio_mode, 0, false);
     let mut clip_detector = ClipDetector::new();
     let mut muted_speech = MutedSpeechDetector::new();
 
@@ -813,6 +826,9 @@ pub fn run_audio_pipeline(
                     if input_device_name.is_none() {
                         log::info!("[pipeline] System default input changed — following it");
                         follow_default.push_back(ControlMessage::SetInputDevice(None));
+                    } else if secondary_input.is_enabled() && secondary_input.device_name().is_none() {
+                        log::info!("[pipeline] System default input changed — following it for secondary input");
+                        secondary_input.reopen(&host, input_device_name.as_deref(), None);
                     }
                 }
                 Ok(ControlMessage::DefaultOutputChanged) => {
@@ -907,6 +923,39 @@ pub fn run_audio_pipeline(
                     if chain.reset_processor() {
                         if let Ok(mut c) = render_ref_cons.lock() { while c.try_pop().is_some() {} }
                     }
+                    // Re-evaluate duplicate-device guard on secondary input.
+                    if secondary_input.is_enabled() {
+                        secondary_input.reopen(&host, input_device_name.as_deref(), None);
+                    }
+                }
+                Ok(ControlMessage::SetSecondaryInput(enabled, device)) => {
+                    log::info!("[pipeline] Secondary input: enabled={}, device={:?}", enabled, device);
+                    secondary_input.configure(
+                        &host,
+                        enabled,
+                        device,
+                        input_device_name.as_deref(),
+                        studio_mode,
+                        None,
+                    );
+                }
+                Ok(ControlMessage::SetSecondaryInputDevice(device)) => {
+                    log::info!("[pipeline] Secondary input device: {:?}", device);
+                    secondary_input.configure(
+                        &host,
+                        secondary_input.is_enabled(),
+                        device,
+                        input_device_name.as_deref(),
+                        studio_mode,
+                        None,
+                    );
+                }
+                Ok(ControlMessage::SetSecondaryInputVolume(gain)) => {
+                    secondary_input.set_volume(gain);
+                }
+                Ok(ControlMessage::SetSecondaryInputProcessing(enabled)) => {
+                    log::info!("[pipeline] Secondary input processing={}", enabled);
+                    secondary_input.set_processing(enabled);
                 }
                 Ok(ControlMessage::SetOutputDevice(name)) => {
                     log::info!("[pipeline] Hot-swapping output device to: {:?}", name);
@@ -948,6 +997,9 @@ pub fn run_audio_pipeline(
                     if !separate_stream_enabled {
                         stream_output_sample_rate = output_sample_rate;
                         stream_out.set_rate(output_sample_rate);
+                    }
+                    if mic_loopback.is_some() {
+                        mic_loopback = super::mic_test::LoopbackOut::open(output_device_name.as_deref(), output_volume);
                     }
                 }
                 Ok(ControlMessage::SetSeparateStreamOutput(enabled, device)) => {
@@ -1045,12 +1097,14 @@ pub fn run_audio_pipeline(
                     if chain.set_ns_level(level) {
                         if let Ok(mut c) = render_ref_cons.lock() { while c.try_pop().is_some() {} }
                     }
+                    secondary_input.set_primary_ns_level(level);
                 }
                 Ok(ControlMessage::SetAgcEnabled(enabled)) => {
                     log::info!("[pipeline] AGC enabled={}", enabled);
                     if chain.set_agc(enabled) {
                         if let Ok(mut c) = render_ref_cons.lock() { while c.try_pop().is_some() {} }
                     }
+                    secondary_input.set_primary_agc(enabled);
                 }
                 Ok(ControlMessage::SetAutoSensitivity(enabled)) => {
                     log::info!("[pipeline] Auto sensitivity={}", enabled);
@@ -1140,6 +1194,16 @@ pub fn run_audio_pipeline(
                             aec.request(aec_want!(), Restart::All, &mut aec_cx!());
                         }
                         let _ = event_tx.send(VoiceEvent::StudioMode(studio_mode));
+                        // Rebuild secondary input stream in the matching mono/stereo layout.
+                        let sec_dev = secondary_input.device_name().map(str::to_string);
+                        secondary_input.configure(
+                            &host,
+                            secondary_input.is_enabled(),
+                            sec_dev,
+                            input_device_name.as_deref(),
+                            studio_mode,
+                            None,
+                        );
                     }
                 }
                 Ok(ControlMessage::SetInputVolume(gain)) => {
@@ -1168,10 +1232,21 @@ pub fn run_audio_pipeline(
                 }
                 Ok(ControlMessage::SetOutputVolume(gain)) => {
                     output_volume = gain.clamp(0.0, 2.0);
+                    if let Some(ref mut lb) = mic_loopback {
+                        lb.set_gain(output_volume);
+                    }
                 }
                 Ok(ControlMessage::SetStreamDucking(enabled, amount)) => {
                     log::info!("[pipeline] Stream ducking enabled={} amount={}%", enabled, amount);
                     stream_ducker.set(enabled, amount);
+                }
+                Ok(ControlMessage::SetMicLoopback(enabled)) => {
+                    log::info!("[pipeline] Mic loopback enabled={}", enabled);
+                    mic_loopback = if enabled {
+                        super::mic_test::LoopbackOut::open(output_device_name.as_deref(), output_volume)
+                    } else {
+                        None
+                    };
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => break 'main,
@@ -1208,14 +1283,16 @@ pub fn run_audio_pipeline(
                 stereo_chain.pull(&mut cons);
             }
             if let Some(mut frame) = stereo_chain.next_frame() {
+                let testing = mic_loopback.is_some();
+                let gate_muted = muted && !testing;
                 let gain = stereo_chain.input_gain();
-                let mic_clipping = if !muted {
+                let mic_clipping = if !gate_muted {
                     clip_detector.step_slice(&frame, gain)
                 } else {
                     clip_detector.reset();
                     false
                 };
-                if muted && !deafened {
+                if muted && !deafened && !testing {
                     if let Some(state) = muted_speech.step_stereo(&frame, gain) {
                         let _ = event_tx.send(VoiceEvent::MutedSpeaking(state));
                     }
@@ -1232,31 +1309,60 @@ pub fn run_audio_pipeline(
                     &mut frame,
                     rms_db,
                     voice_threshold_db,
-                    muted,
+                    gate_muted,
                     hotkey_gate,
                 );
-                let transmit_voice = tx.transmit_voice;
-                let tail_index = tx.tail_index;
-                let pre_roll_frame = tx.pre_roll;
+                let primary_transmit = tx.transmit_voice;
+                let primary_tail = tx.tail_index;
+                let primary_carries = primary_transmit || primary_tail.is_some();
+
+                let sec = secondary_input.step_stereo_for_mix(gate_muted, hotkey_gate);
+                let (sec_active, sec_tail, sec_carries) = match &sec {
+                    Some((sec_frame, sec_tx)) => {
+                        mix_frames_i16(&mut frame, primary_carries, sec_frame, sec_tx.carries_audio());
+                        (sec_tx.is_active(), sec_tx.tail_index(), sec_tx.carries_audio())
+                    }
+                    None => (false, None, false),
+                };
+
+                let transmit_voice = primary_transmit || sec_active;
+                let tail_index = if transmit_voice { None } else { primary_tail.or(sec_tail) };
+                let pre_roll_frame = if sec_carries { None } else { tx.pre_roll };
+                let meter_db = if sec_carries { capture_chain::rms_db(&frame) } else { rms_db };
 
                 input_level_counter += 1;
                 if input_level_counter >= 3 {
                     input_level_counter = 0;
                     if crate::events::input_level_reporting_enabled() {
-                        let _ = event_tx.send(VoiceEvent::InputLevel(rms_db, mic_clipping));
+                        let _ = event_tx.send(VoiceEvent::InputLevel(meter_db, mic_clipping));
                     }
                 }
 
-                let local_voice = match hotkey_gate {
-                    VoiceGate::Vad => rms_db >= voice_threshold_db,
-                    VoiceGate::Open => rms_db >= -50.0,
-                    VoiceGate::Closed => false,
-                };
-                if let Some(state) = local_speaking.process_threshold(!muted && local_voice) {
+                if let Some(ref mut lb) = mic_loopback {
+                    if transmit_voice || tail_index.is_some() {
+                        let mut mono = [0i16; FRAME_SIZE];
+                        for (i, m) in mono.iter_mut().enumerate() {
+                            *m = ((frame[i * 2] as i32 + frame[i * 2 + 1] as i32) / 2) as i16;
+                        }
+                        lb.push_frame(&mono);
+                    }
+                }
+
+                let local_voice = sec_active
+                    || match hotkey_gate {
+                        VoiceGate::Vad => rms_db >= voice_threshold_db,
+                        VoiceGate::Open => rms_db >= -50.0,
+                        VoiceGate::Closed => false,
+                    };
+                if let Some(state) = local_speaking.process_threshold(!muted && !testing && local_voice) {
                     let _ = event_tx.send(VoiceEvent::SpeakingChanged("__local__".to_string(), state));
                 }
 
-                let should_send = if transmit_voice || tail_index.is_some() {
+                let net_transmit = !testing && !muted && transmit_voice;
+                let net_tail = (!testing && !muted).then_some(tail_index).flatten();
+                let net_pre_roll = (!testing && !muted).then_some(pre_roll_frame).flatten();
+
+                let should_send = if net_transmit || net_tail.is_some() {
                     last_voice_send = loop_start;
                     true
                 } else if last_voice_send.elapsed() >= KEEPALIVE_INTERVAL {
@@ -1269,12 +1375,12 @@ pub fn run_audio_pipeline(
                 if should_send {
                     if let Some(ref se) = stereo_encoder {
                         let flags = FLAG_STEREO
-                            | if muted { FLAG_MUTED } else { 0 }
-                            | if deafened { FLAG_DEAFENED } else { 0 }
-                            | if transmit_voice { 0 } else { FLAG_SILENCE };
+                            | if muted || testing { FLAG_MUTED } else { 0 }
+                            | if deafened || testing { FLAG_DEAFENED } else { 0 }
+                            | if net_transmit { 0 } else { FLAG_SILENCE };
                         let frames_to_send: [Option<(&[i16; STEREO_FRAME_SAMPLES], bool)>; 2] = [
-                            pre_roll_frame.as_ref().map(|f| (f, true)),
-                            Some((&frame, transmit_voice || tail_index.is_some())),
+                            net_pre_roll.as_ref().map(|f| (f, true)),
+                            Some((&frame, net_transmit || net_tail.is_some())),
                         ];
                         for (f, carries_audio) in frames_to_send.into_iter().flatten() {
                             let mut opus_out = [0u8; MAX_OPUS_FRAME_SIZE];
@@ -1303,7 +1409,69 @@ pub fn run_audio_pipeline(
                     }
                 }
             } else if input_stream_opt.is_none() {
-                if last_voice_send.elapsed() >= KEEPALIVE_INTERVAL {
+                let testing = mic_loopback.is_some();
+                let gate_muted = muted && !testing;
+                let hotkey_gate = crate::media::voice_gate::gate();
+                if let Some((frame, sec_tx)) = secondary_input.step_stereo_standalone(gate_muted, hotkey_gate) {
+                    let transmit_voice = sec_tx.is_active();
+                    let tail_index = sec_tx.tail_index();
+                    let meter_db = capture_chain::rms_db(&frame);
+                    input_level_counter += 1;
+                    if input_level_counter >= 3 {
+                        input_level_counter = 0;
+                        if crate::events::input_level_reporting_enabled() {
+                            let _ = event_tx.send(VoiceEvent::InputLevel(meter_db, false));
+                        }
+                    }
+                    if let Some(ref mut lb) = mic_loopback {
+                        if transmit_voice || tail_index.is_some() {
+                            let mut mono = [0i16; FRAME_SIZE];
+                            for (i, m) in mono.iter_mut().enumerate() {
+                                *m = ((frame[i * 2] as i32 + frame[i * 2 + 1] as i32) / 2) as i16;
+                            }
+                            lb.push_frame(&mono);
+                        }
+                    }
+                    if let Some(state) = local_speaking.process_threshold(!muted && !testing && transmit_voice) {
+                        let _ = event_tx.send(VoiceEvent::SpeakingChanged("__local__".to_string(), state));
+                    }
+                    let net_transmit = !testing && !muted && transmit_voice;
+                    let net_tail = (!testing && !muted).then_some(tail_index).flatten();
+                    let should_send = if net_transmit || net_tail.is_some() {
+                        last_voice_send = loop_start;
+                        true
+                    } else if last_voice_send.elapsed() >= KEEPALIVE_INTERVAL {
+                        last_voice_send = loop_start;
+                        true
+                    } else {
+                        false
+                    };
+                    if should_send {
+                        if let Some(ref se) = stereo_encoder {
+                            let flags = FLAG_STEREO
+                                | if muted || testing { FLAG_MUTED } else { 0 }
+                                | if deafened || testing { FLAG_DEAFENED } else { 0 }
+                                | if net_transmit { 0 } else { FLAG_SILENCE };
+                            let mut opus_out = [0u8; MAX_OPUS_FRAME_SIZE];
+                            let encode_result = if net_transmit || net_tail.is_some() {
+                                se.encode(&frame, &mut opus_out)
+                            } else {
+                                se.encode_silence(&mut opus_out)
+                            };
+                            if let Ok(len) = encode_result {
+                                let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
+                                flagged[0] = flags;
+                                flagged[1..1 + len].copy_from_slice(&opus_out[..len]);
+                                if frame_oversize(1 + len, ring.is_some()) {
+                                    oversize.note(1 + len, ring.is_some(), loop_start);
+                                } else if let Some(packet) = make_audio_packet(sequence, &flagged[..1 + len]) {
+                                    let _ = socket.send(&packet.to_bytes());
+                                }
+                                sequence = sequence.wrapping_add(1);
+                            }
+                        }
+                    }
+                } else if !secondary_input.has_stream() && last_voice_send.elapsed() >= KEEPALIVE_INTERVAL {
                     last_voice_send = loop_start;
                     if let Some(ref se) = stereo_encoder {
                         let mut opus_out = [0u8; MAX_OPUS_FRAME_SIZE];
@@ -1330,15 +1498,17 @@ pub fn run_audio_pipeline(
 
             // A full Opus frame (960 samples at 48kHz = 20ms), when captured.
             if let Some(mut frame) = chain.next_frame() {
+                let testing = mic_loopback.is_some();
+                let gate_muted = muted && !testing;
                 // Detect raw/pre-limiter mic clipping and speaking-while-muted
                 // before DSP modifies the frame.
-                let mic_clipping = if !muted {
+                let mic_clipping = if !gate_muted {
                     clip_detector.step(&frame, chain.input_gain())
                 } else {
                     clip_detector.reset();
                     false
                 };
-                if muted && !deafened {
+                if muted && !deafened && !testing {
                     if let Some(state) = muted_speech.step(&frame, chain.input_gain()) {
                         let _ = event_tx.send(VoiceEvent::MutedSpeaking(state));
                     }
@@ -1351,7 +1521,7 @@ pub fn run_audio_pipeline(
                 // the threshold sees. Previous order caused AGC to boost quiet
                 // audio after the gate had already decided to fade it out,
                 // producing robotic popping artifacts.
-                if tx_gate.wants_processing(muted) {
+                if tx_gate.wants_processing(gate_muted) {
                     chain.process(&mut frame);
                 }
 
@@ -1367,13 +1537,27 @@ pub fn run_audio_pipeline(
                     voice_threshold_db,
                     auto_sensitivity,
                     vad_prob,
-                    muted,
+                    gate_muted,
                     hotkey_gate,
                 );
-                let transmit_voice = tx.transmit_voice;
-                let tail_index = tx.tail_index;
+                let primary_transmit = tx.transmit_voice;
+                let primary_tail = tx.tail_index;
+                let primary_carries = primary_transmit || primary_tail.is_some();
                 let gate_opened = tx.opened;
-                let pre_roll_frame = tx.pre_roll;
+
+                let sec = secondary_input.step_mono_for_mix(gate_muted, hotkey_gate);
+                let (sec_active, sec_tail, sec_carries) = match &sec {
+                    Some((sec_frame, sec_tx)) => {
+                        mix_frames_i16(&mut frame, primary_carries, sec_frame, sec_tx.carries_audio());
+                        (sec_tx.is_active(), sec_tx.tail_index(), sec_tx.carries_audio())
+                    }
+                    None => (false, None, false),
+                };
+
+                let transmit_voice = primary_transmit || sec_active;
+                let tail_index = if transmit_voice { None } else { primary_tail.or(sec_tail) };
+                let pre_roll_frame = if sec_carries { None } else { tx.pre_roll };
+                let meter_db = if sec_carries { capture_chain::rms_db(&frame) } else { rms_db };
 
                 // Emit input level + clipping for the UI meter (~every 60ms) —
                 // only while Settings → Audio's meter has reporting switched on
@@ -1382,35 +1566,44 @@ pub fn run_audio_pipeline(
                 if input_level_counter >= 3 {
                     input_level_counter = 0;
                     if crate::events::input_level_reporting_enabled() {
-                        let _ = event_tx.send(VoiceEvent::InputLevel(rms_db, mic_clipping));
+                        let _ = event_tx.send(VoiceEvent::InputLevel(meter_db, mic_clipping));
+                    }
+                }
+
+                if let Some(ref mut lb) = mic_loopback {
+                    if transmit_voice || tail_index.is_some() {
+                        lb.push_frame(&frame);
                     }
                 }
 
                 // Speaking detection for the UI speaking ring: follows auto-sensitivity
                 // gate when enabled, otherwise reacts immediately to the threshold.
-                let local_voice = match hotkey_gate {
-                    VoiceGate::Vad if auto_sensitivity => transmit_voice,
-                    VoiceGate::Vad => rms_db >= voice_threshold_db,
-                    VoiceGate::Open => rms_db >= -50.0,
-                    VoiceGate::Closed => false,
-                };
-                if let Some(state) = local_speaking.process_threshold(!muted && local_voice) {
+                let local_voice = sec_active
+                    || match hotkey_gate {
+                        VoiceGate::Vad if auto_sensitivity => primary_transmit,
+                        VoiceGate::Vad => rms_db >= voice_threshold_db,
+                        VoiceGate::Open => rms_db >= -50.0,
+                        VoiceGate::Closed => false,
+                    };
+                if let Some(state) = local_speaking.process_threshold(!muted && !testing && local_voice) {
                     let _ =
                         event_tx.send(VoiceEvent::SpeakingChanged("__local__".to_string(), state));
                 }
+
+                let net_transmit = !testing && !muted && transmit_voice;
+                let net_tail = (!testing && !muted).then_some(tail_index).flatten();
+                let net_pre_roll = (!testing && !muted).then_some(pre_roll_frame).flatten();
 
                 // ── Silence-transmission gating ──────────────────────────
                 // When actively transmitting voice, send every 20ms frame.
                 // Otherwise (muted, VAD gate closed, or the speech tail ended)
                 // fall back to one keepalive per KEEPALIVE_INTERVAL so we stop
-                // spraying the relay with silent packets. `transmit_voice`
-                // already accounts for mute (the gate is forced closed while
-                // muted) and the 200ms gate-hang, so brief inter-word pauses
-                // keep transmitting and only sustained silence throttles.
-                let should_send = if transmit_voice {
+                // spraying the relay with silent packets. `net_transmit`
+                // already accounts for mute and mic loopback testing.
+                let should_send = if net_transmit {
                     last_voice_send = loop_start;
                     true
-                } else if tail_index.is_some() {
+                } else if net_tail.is_some() {
                     last_voice_send = loop_start;
                     true
                 } else if last_voice_send.elapsed() >= KEEPALIVE_INTERVAL {
@@ -1422,17 +1615,17 @@ pub fn run_audio_pipeline(
 
                 if should_send {
                     if let Some(d) = audio_dump.as_mut() {
-                        if gate_opened { d.event(&format!("TX gate open rms={:.0}dB pre_roll={}", rms_db, pre_roll_frame.is_some())); }
-                        if tail_index == Some(0) { d.event(&format!("TX gate close (60ms fade) rms={:.0}dB", rms_db)); }
+                        if gate_opened && !testing { d.event(&format!("TX gate open rms={:.0}dB pre_roll={}", rms_db, net_pre_roll.is_some())); }
+                        if net_tail == Some(0) { d.event(&format!("TX gate close (60ms fade) rms={:.0}dB", rms_db)); }
                     }
                     // Flags byte: muted | deafened | silence (tail / keepalive)
-                    let flags = if muted { FLAG_MUTED } else { 0 }
-                        | if deafened { FLAG_DEAFENED } else { 0 }
-                        | if transmit_voice { 0 } else { FLAG_SILENCE };
+                    let flags = if muted || testing { FLAG_MUTED } else { 0 }
+                        | if deafened || testing { FLAG_DEAFENED } else { 0 }
+                        | if net_transmit { 0 } else { FLAG_SILENCE };
                     // Pre-roll goes out first, then this frame; both as voice.
                     let frames_to_send: [Option<(&[i16; FRAME_SIZE], bool)>; 2] = [
-                        pre_roll_frame.as_ref().map(|f| (f, true)),
-                        Some((&frame, transmit_voice || tail_index.is_some())),
+                        net_pre_roll.as_ref().map(|f| (f, true)),
+                        Some((&frame, net_transmit || net_tail.is_some())),
                     ];
                     for (f, carries_audio) in frames_to_send.into_iter().flatten() {
                         // Encode real audio for voice and tail frames; true
@@ -1472,21 +1665,78 @@ pub fn run_audio_pipeline(
                     }
                 }
             } else if input_stream_opt.is_none() {
-                // No mic — send a keepalive at KEEPALIVE_INTERVAL (NOT every
-                // ~5ms loop iteration) so the server keeps our endpoint mapping
-                // and we can still hear other participants.
-                if last_voice_send.elapsed() >= KEEPALIVE_INTERVAL {
-                    last_voice_send = loop_start;
-                    let mut opus_out = [0u8; MAX_OPUS_FRAME_SIZE];
-                    if let Ok(len) = encoder.encode_silence(&mut opus_out) {
-                        let flags = FLAG_MUTED | FLAG_SILENCE; // no mic = effectively muted
-                        let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
-                        flagged[0] = flags;
-                        flagged[1..1 + len].copy_from_slice(&opus_out[..len]);
-                        if let Some(packet) = make_audio_packet(sequence, &flagged[..1 + len]) {
-                            let _ = socket.send(&packet.to_bytes());
+                let testing = mic_loopback.is_some();
+                let gate_muted = muted && !testing;
+                let hotkey_gate = crate::media::voice_gate::gate();
+                if let Some((frame, sec_tx)) = secondary_input.step_mono_standalone(gate_muted, hotkey_gate) {
+                    let transmit_voice = sec_tx.is_active();
+                    let tail_index = sec_tx.tail_index();
+                    let meter_db = capture_chain::rms_db(&frame);
+                    input_level_counter += 1;
+                    if input_level_counter >= 3 {
+                        input_level_counter = 0;
+                        if crate::events::input_level_reporting_enabled() {
+                            let _ = event_tx.send(VoiceEvent::InputLevel(meter_db, false));
                         }
-                        sequence = sequence.wrapping_add(1);
+                    }
+                    if let Some(ref mut lb) = mic_loopback {
+                        if transmit_voice || tail_index.is_some() {
+                            lb.push_frame(&frame);
+                        }
+                    }
+                    if let Some(state) = local_speaking.process_threshold(!muted && !testing && transmit_voice) {
+                        let _ = event_tx.send(VoiceEvent::SpeakingChanged("__local__".to_string(), state));
+                    }
+                    let net_transmit = !testing && !muted && transmit_voice;
+                    let net_tail = (!testing && !muted).then_some(tail_index).flatten();
+                    let should_send = if net_transmit || net_tail.is_some() {
+                        last_voice_send = loop_start;
+                        true
+                    } else if last_voice_send.elapsed() >= KEEPALIVE_INTERVAL {
+                        last_voice_send = loop_start;
+                        true
+                    } else {
+                        false
+                    };
+                    if should_send {
+                        let flags = if muted || testing { FLAG_MUTED } else { 0 }
+                            | if deafened || testing { FLAG_DEAFENED } else { 0 }
+                            | if net_transmit { 0 } else { FLAG_SILENCE };
+                        let mut opus_out = [0u8; MAX_OPUS_FRAME_SIZE];
+                        let encode_result = if net_transmit || net_tail.is_some() {
+                            encoder.encode(&frame, &mut opus_out)
+                        } else {
+                            encoder.encode_silence(&mut opus_out)
+                        };
+                        if let Ok(len) = encode_result {
+                            let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
+                            flagged[0] = flags;
+                            flagged[1..1 + len].copy_from_slice(&opus_out[..len]);
+                            if frame_oversize(1 + len, ring.is_some()) {
+                                oversize.note(1 + len, ring.is_some(), loop_start);
+                            } else if let Some(packet) = make_audio_packet(sequence, &flagged[..1 + len]) {
+                                let _ = socket.send(&packet.to_bytes());
+                            }
+                            sequence = sequence.wrapping_add(1);
+                        }
+                    }
+                } else if !secondary_input.has_stream() {
+                    // No mic — send a keepalive at KEEPALIVE_INTERVAL (NOT every
+                    // ~5ms loop iteration) so the server keeps our endpoint mapping
+                    // and we can still hear other participants.
+                    if last_voice_send.elapsed() >= KEEPALIVE_INTERVAL {
+                        last_voice_send = loop_start;
+                        let mut opus_out = [0u8; MAX_OPUS_FRAME_SIZE];
+                        if let Ok(len) = encoder.encode_silence(&mut opus_out) {
+                            let flags = FLAG_MUTED | FLAG_SILENCE; // no mic = effectively muted
+                            let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
+                            flagged[0] = flags;
+                            flagged[1..1 + len].copy_from_slice(&opus_out[..len]);
+                            if let Some(packet) = make_audio_packet(sequence, &flagged[..1 + len]) {
+                                let _ = socket.send(&packet.to_bytes());
+                            }
+                            sequence = sequence.wrapping_add(1);
+                        }
                     }
                 }
             }

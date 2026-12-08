@@ -35,6 +35,17 @@ pub struct Anchor {
     pub y: f32,
 }
 
+/// Which side of the anchor a profile popup prefers to open on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PopupSide {
+    /// Open to the right of `anchor.x` (left edge at `anchor.x`).
+    #[default]
+    Right,
+    /// Open to the left of `anchor.x` (right edge at `anchor.x`), e.g. from a right-hand list
+    /// into the canvas beside it.
+    Left,
+}
+
 /// Whom an anchored popup (profile popup, user context menu) is for.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UserPopup {
@@ -42,6 +53,10 @@ pub struct UserPopup {
     pub anchor: Anchor,
     /// The community it was opened in, so it can show the nickname and roles.
     pub server: Option<ServerId>,
+    /// Preferred side relative to `anchor.x` (used by `ProfilePopup`).
+    pub side: PopupSide,
+    /// Optional x coordinate on the opposite side to flip to if the preferred side overflows.
+    pub flip_x: Option<f32>,
 }
 
 /// A community refused our authentication (`community_auth_responded` without success).
@@ -122,7 +137,19 @@ impl Overlays {
     }
 
     pub fn open_profile_popup(&mut self, uid: Uid, anchor: Anchor, server: Option<ServerId>, cx: &mut Context<Self>) {
-        self.profile_popup = Some(UserPopup { uid, anchor, server });
+        self.open_profile_popup_placed(uid, anchor, PopupSide::Right, None, server, cx);
+    }
+
+    pub fn open_profile_popup_placed(
+        &mut self,
+        uid: Uid,
+        anchor: Anchor,
+        side: PopupSide,
+        flip_x: Option<f32>,
+        server: Option<ServerId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.profile_popup = Some(UserPopup { uid, anchor, server, side, flip_x });
         cx.notify();
     }
 
@@ -133,7 +160,7 @@ impl Overlays {
     }
 
     pub fn open_context_menu(&mut self, uid: Uid, anchor: Anchor, server: Option<ServerId>, cx: &mut Context<Self>) {
-        self.context_menu = Some(UserPopup { uid, anchor, server });
+        self.context_menu = Some(UserPopup { uid, anchor, server, side: PopupSide::Right, flip_x: None });
         cx.notify();
     }
 

@@ -4,7 +4,7 @@ use decibell_theme::ThemeId;
 const USAGE_COMMON: &str = "\
 usage: decibell [options]
 
-  --theme <id>          pure-black (default), pure-black-oled, nocturne, matinee
+  --theme <id>          pure-black (default), pure-black-oled
   --perf                print the first-frame time and frame counters on stderr
                         (also DECIBELL_PERF=1)
   --hotkey=<action>     run a keybind action in the running Decibell and exit (for desktops

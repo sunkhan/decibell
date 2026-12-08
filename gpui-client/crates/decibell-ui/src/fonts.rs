@@ -6,10 +6,6 @@
 //!
 //! | Family | Is | Weights |
 //! |---|---|---|
-//! | `Decibell Inter` | Inter at optical size 14 | 400 500 600 700 |
-//! | `Decibell Sans` | Mona Sans, width 100 | 400 500 600 700 |
-//! | `Decibell Sans Plus` | Mona Sans, width 112.5 (server tiles) | 400 500 600 700 |
-//! | `Decibell Sans Max` | Mona Sans, width 125 (the wordmark) | 600 |
 //! | `Decibell Plex` | IBM Plex Sans, width 100 | 400 500 600 700 |
 //! | `Decibell Mono` | JetBrains Mono | 400 500 600 700 |
 //!
@@ -62,18 +58,13 @@ pub fn register(cx: &App) -> Result<()> {
         .add_fonts(FACES.iter().map(|face| Cow::Borrowed(face.bytes)).collect())
 }
 
-/// The bundled family for a theme token's family (`"Inter"`, `"Mona Sans"`,
-/// `"IBM Plex Sans"`, `"JetBrains Mono"`) at a CSS `font-stretch` percentage. Only Mona Sans has widths.
-pub fn family(token_family: &str, stretch: f32) -> &'static str {
+/// The bundled family for a theme token's family (`"IBM Plex Sans"` or `"JetBrains Mono"`).
+pub fn family(token_family: &str) -> &'static str {
     match token_family {
-        "Mona Sans" if stretch >= 118.75 => "Decibell Sans Max",
-        "Mona Sans" if stretch >= 106.25 => "Decibell Sans Plus",
-        "Mona Sans" => "Decibell Sans",
-        "IBM Plex Sans" => "Decibell Plex",
         "JetBrains Mono" => "Decibell Mono",
         other => {
-            debug_assert_eq!(other, "Inter", "a theme names a family that is not bundled");
-            "Decibell Inter"
+            debug_assert_eq!(other, "IBM Plex Sans", "a theme names a family that is not bundled");
+            "Decibell Plex"
         }
     }
 }
@@ -91,7 +82,7 @@ mod tests {
     };
 
     fn text_system() -> gpui_wgpu::CosmicTextSystem {
-        let text_system = gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Inter");
+        let text_system = gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Plex");
         text_system
             .add_fonts(FACES.iter().map(|face| Cow::Borrowed(face.bytes)).collect())
             .unwrap();
@@ -189,47 +180,27 @@ mod tests {
     #[test]
     fn other_weights_snap_to_the_nearest_face_and_italic_is_a_slanted_twin() {
         let text_system = text_system();
-        let regular = resolve(&text_system, "Decibell Inter", 400., FontStyle::Normal);
-        let bold = resolve(&text_system, "Decibell Inter", 700., FontStyle::Normal);
+        let regular = resolve(&text_system, "Decibell Plex", 400., FontStyle::Normal);
+        let bold = resolve(&text_system, "Decibell Plex", 700., FontStyle::Normal);
         assert_eq!(
-            resolve(&text_system, "Decibell Inter", 300., FontStyle::Normal),
+            resolve(&text_system, "Decibell Plex", 300., FontStyle::Normal),
             regular
         );
         assert_eq!(
-            resolve(&text_system, "Decibell Inter", 900., FontStyle::Normal),
+            resolve(&text_system, "Decibell Plex", 900., FontStyle::Normal),
             bold
         );
         // No italic face is bundled: italic is a slanted twin of the upright face (patch 0010),
         // a different font id so the glyph cache keeps the two apart.
         assert_ne!(
-            resolve(&text_system, "Decibell Inter", 400., FontStyle::Italic),
+            resolve(&text_system, "Decibell Plex", 400., FontStyle::Italic),
             regular
-        );
-        // The wordmark family has one weight; every request lands on it.
-        let wordmark = resolve(
-            &text_system,
-            "Decibell Sans Max",
-            600.,
-            FontStyle::Normal,
-        );
-        assert_eq!(
-            resolve(
-                &text_system,
-                "Decibell Sans Max",
-                400.,
-                FontStyle::Normal
-            ),
-            wordmark
         );
     }
 
     #[test]
     fn theme_families_map_to_bundled_ones() {
-        assert_eq!(family("Inter", 100.), "Decibell Inter");
-        assert_eq!(family("Mona Sans", 100.), "Decibell Sans");
-        assert_eq!(family("Mona Sans", 112.5), "Decibell Sans Plus");
-        assert_eq!(family("Mona Sans", 125.), "Decibell Sans Max");
-        assert_eq!(family("IBM Plex Sans", 100.), "Decibell Plex");
-        assert_eq!(family("JetBrains Mono", 112.5), "Decibell Mono");
+        assert_eq!(family("IBM Plex Sans"), "Decibell Plex");
+        assert_eq!(family("JetBrains Mono"), "Decibell Mono");
     }
 }

@@ -396,6 +396,8 @@ pub(crate) enum EnginePref {
     StudioMode(bool),
     SpatialAudio(bool),
     InputVolume(f64),
+    SecondaryInputVolume(f64),
+    SecondaryInputProcessing(bool),
     OutputVolume(f64),
     StreamDucking(bool, u8),
     StreamStereo(bool),
@@ -410,7 +412,7 @@ pub(crate) enum EnginePref {
 /// not an engine's; the push-to-talk cues are played here. Every engine starts with "Stereo
 /// stream audio" off: until audit 2's C-43 it wasn't in this list, so a saved "on" played
 /// stream sound in mono in every session until the switch was clicked again.
-pub(crate) fn engine_prefs(s: &decibell_core::config::AppSettings) -> [EnginePref; 12] {
+pub(crate) fn engine_prefs(s: &decibell_core::config::AppSettings) -> [EnginePref; 14] {
     [
         EnginePref::Threshold(core_threshold_db(s.voice_threshold_db)),
         EnginePref::EchoCancellation(s.aec_enabled),
@@ -420,6 +422,8 @@ pub(crate) fn engine_prefs(s: &decibell_core::config::AppSettings) -> [EnginePre
         EnginePref::StudioMode(s.studio_mode),
         EnginePref::SpatialAudio(s.spatial_audio_enabled),
         EnginePref::InputVolume(s.input_volume.clamp(0.0, 2.0)),
+        EnginePref::SecondaryInputVolume(s.secondary_input_volume.clamp(0.0, 2.0)),
+        EnginePref::SecondaryInputProcessing(s.secondary_input_processing),
         EnginePref::OutputVolume(s.output_volume.clamp(0.0, 2.0)),
         EnginePref::StreamDucking(s.stream_ducking_enabled, s.stream_ducking_amount.min(100)),
         EnginePref::StreamStereo(s.stream_stereo),
@@ -444,6 +448,12 @@ fn send_pref(pref: EnginePref, cx: &mut App) {
             fire("set_spatial_audio_enabled", v::set_spatial_audio_enabled(v::SetSpatialAudioEnabledArgs { enabled }), cx)
         }
         EnginePref::InputVolume(gain) => fire("set_input_volume", v::set_input_volume(v::SetInputVolumeArgs { gain }), cx),
+        EnginePref::SecondaryInputVolume(gain) => {
+            fire("set_secondary_input_volume", v::set_secondary_input_volume(v::SetSecondaryInputVolumeArgs { gain }), cx)
+        }
+        EnginePref::SecondaryInputProcessing(enabled) => {
+            fire("set_secondary_input_processing", v::set_secondary_input_processing(v::SetSecondaryInputProcessingArgs { enabled }), cx)
+        }
         EnginePref::OutputVolume(gain) => fire("set_output_volume", v::set_output_volume(v::SetOutputVolumeArgs { gain }), cx),
         EnginePref::StreamDucking(enabled, amount) => {
             fire("set_stream_ducking", v::set_stream_ducking(v::SetStreamDuckingArgs { enabled, amount }), cx)
@@ -495,6 +505,16 @@ pub fn apply_voice_prefs(model: &Model, cx: &mut App) {
             }
             _ => {}
         }
+    }
+    if s.secondary_input_enabled {
+        let device = s.secondary_input_device.clone();
+        #[cfg(test)]
+        pushed::record(pushed::Push::SecondaryInput(true, device.clone()));
+        fire(
+            "set_secondary_input",
+            api::voice::set_secondary_input(api::voice::SetSecondaryInputArgs { enabled: true, device }),
+            cx,
+        );
     }
     // A new engine plays streams at full volume: the stream volume and its mute, as the voice
     // view last set them (audit 2, L-4: they were handed only to the engine running when they
@@ -554,6 +574,7 @@ pub(crate) mod pushed {
         StreamGain(f64),
         UserGain(Uid, f64),
         SeparateStreamOutput(bool, Option<String>),
+        SecondaryInput(bool, Option<String>),
         OutputDevice(Option<String>),
         StreamOutputDevice(Option<String>),
         SpatialPosition(Uid, [f32; 2]),
@@ -895,6 +916,48 @@ pub fn set_input_device(name: Option<String>, cx: &mut App) {
     fire("set_input_device", api::voice::set_input_device(api::voice::SetInputDeviceArgs { name }), cx);
 }
 
+pub fn set_secondary_input_enabled(enabled: bool, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    change(&model, |s| s.secondary_input_enabled = enabled, cx);
+    let device = model.settings.read(cx).get().secondary_input_device.clone();
+    fire(
+        "set_secondary_input",
+        api::voice::set_secondary_input(api::voice::SetSecondaryInputArgs { enabled, device }),
+        cx,
+    );
+}
+
+pub fn set_secondary_input_device(name: Option<String>, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    change(&model, |s| s.secondary_input_device = name.clone(), cx);
+    fire(
+        "set_secondary_input_device",
+        api::voice::set_secondary_input_device(api::voice::SetSecondaryInputDeviceArgs { name }),
+        cx,
+    );
+}
+
+pub fn set_secondary_input_volume(gain: f64, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    let gain = gain.clamp(0.0, 2.0);
+    change(&model, |s| s.secondary_input_volume = gain, cx);
+    fire(
+        "set_secondary_input_volume",
+        api::voice::set_secondary_input_volume(api::voice::SetSecondaryInputVolumeArgs { gain }),
+        cx,
+    );
+}
+
+pub fn set_secondary_input_processing(enabled: bool, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    change(&model, |s| s.secondary_input_processing = enabled, cx);
+    fire(
+        "set_secondary_input_processing",
+        api::voice::set_secondary_input_processing(api::voice::SetSecondaryInputProcessingArgs { enabled }),
+        cx,
+    );
+}
+
 pub fn set_output_device(name: Option<String>, cx: &mut App) {
     let Some(model) = model(cx) else { return };
     change(&model, |s| s.output_device = name.clone(), cx);
@@ -944,6 +1007,10 @@ pub fn set_agc_enabled(enabled: bool, cx: &mut App) {
     let Some(model) = model(cx) else { return };
     change(&model, |s| s.agc_enabled = enabled, cx);
     fire("set_agc_enabled", api::voice::set_agc_enabled(api::voice::SetAgcEnabledArgs { enabled }), cx);
+}
+
+pub fn set_mic_loopback(enabled: bool, cx: &mut App) {
+    fire("set_mic_loopback", api::voice::set_mic_loopback(api::voice::SetMicLoopbackArgs { enabled }), cx);
 }
 
 pub fn set_auto_sensitivity(enabled: bool, cx: &mut App) {
@@ -1193,15 +1260,17 @@ pub fn update_stream_settings(f: impl FnOnce(&mut StreamSettings), cx: &mut App)
 
 /// While live, the same filter goes to the running capture so it re-plans at once.
 fn push_live_audio_filter(model: &Model, cx: &mut App) {
-    if !model.live.voice.own_stream.read(cx).is_live() {
+    let own = model.live.voice.own_stream.read(cx);
+    if !own.is_live() {
         return;
     }
     let st = StreamSettings::of(model.settings.read(cx).get());
+    let apps = own.effective_audio_apps(&st.audio_apps);
     fire(
         "set_stream_audio_filter",
         api::stream_audio::set_stream_audio_filter(api::stream_audio::SetStreamAudioFilterArgs {
             mode: st.audio_mode.as_setting().to_string(),
-            apps: st.audio_apps,
+            apps,
         }),
         cx,
     );
@@ -1219,16 +1288,26 @@ pub fn toggle_stream_audio_app(id: &str, cx: &mut App) {
     if norm.is_empty() {
         return;
     }
-    update_stream_settings(
-        |s| {
-            if let Some(i) = s.audio_apps.iter().position(|a| *a == norm) {
-                s.audio_apps.remove(i);
-            } else {
-                s.audio_apps.push(norm);
-            }
-        },
-        cx,
-    );
+    let cleared_auto = model.live.voice.own_stream.update(cx, |o, cx| {
+        if o.auto_audio_app.as_deref() == Some(norm.as_str()) {
+            o.set_auto_audio_app(None, cx);
+            true
+        } else {
+            false
+        }
+    });
+    if !cleared_auto {
+        update_stream_settings(
+            |s| {
+                if let Some(i) = s.audio_apps.iter().position(|a| *a == norm) {
+                    s.audio_apps.remove(i);
+                } else {
+                    s.audio_apps.push(norm);
+                }
+            },
+            cx,
+        );
+    }
     push_live_audio_filter(&model, cx);
 }
 
@@ -1251,11 +1330,12 @@ pub fn go_live(cx: &mut App) {
     if key.is_none() && !in_call {
         return;
     }
-    let (include_cursor, source_id, attempt) = model.live.voice.own_stream.update(cx, |o, cx| {
+    let (source_id, attempt) = model.live.voice.own_stream.update(cx, |o, cx| {
         o.attempt += 1;
         o.set_error(None, cx);
+        o.set_auto_audio_app(None, cx);
         o.set_phase(OwnStreamPhase::Starting, cx);
-        (o.include_cursor, o.source_id.clone(), o.attempt)
+        (o.source_id.clone(), o.attempt)
     });
     if cfg!(target_os = "windows") && source_id.is_none() {
         model.live.voice.own_stream.update(cx, |o, cx| {
@@ -1266,11 +1346,60 @@ pub fn go_live(cx: &mut App) {
     }
     let st = StreamSettings::of(model.settings.read(cx).get());
     let share_audio = can_pick_stream_audio_apps() && st.share_audio;
+
+    // On Windows, when streaming a window with sound on in "Only these" mode, automatically
+    // include the chosen window's owning app for this stream if it has an audio identity.
+    let resolve_window_audio = cfg!(target_os = "windows")
+        && share_audio
+        && st.audio_mode == StreamAudioMode::Selected
+        && source_id.as_deref().is_some_and(|id| id.starts_with("window:"));
+    if resolve_window_audio {
+        let model_for_task = model.clone();
+        let source_for_lookup = source_id.clone();
+        cx.spawn(async move |cx| {
+            let owner_id = list_stream_audio_apps(source_for_lookup)
+                .await
+                .ok()
+                .and_then(|(_, apps)| apps.into_iter().find(|a| a.owns_window_source).map(|a| normalize_app_id(&a.id)))
+                .filter(|id| !id.is_empty());
+            let _ = cx.update(|cx| {
+                let current = model_for_task.live.voice.own_stream.read(cx).attempt == attempt
+                    && model_for_task.live.voice.own_stream.read(cx).phase == OwnStreamPhase::Starting;
+                if !current {
+                    return;
+                }
+                let latest = StreamSettings::of(model_for_task.settings.read(cx).get());
+                if let Some(id) = owner_id
+                    && !latest.audio_apps.contains(&id)
+                {
+                    model_for_task.live.voice.own_stream.update(cx, |o, cx| o.set_auto_audio_app(Some(id), cx));
+                }
+                launch_screen_share(&model_for_task, key, source_id, attempt, latest, share_audio, cx);
+            });
+        })
+        .detach();
+        return;
+    }
+
+    launch_screen_share(&model, key, source_id, attempt, st, share_audio, cx);
+}
+
+fn launch_screen_share(
+    model: &Model,
+    key: Option<VoiceKey>,
+    source_id: Option<String>,
+    attempt: u64,
+    st: StreamSettings,
+    share_audio: bool,
+    cx: &mut App,
+) {
+    let model = model.clone();
     // Auto doesn't pin the codec, so a machine without a hardware encoder for it still
     // streams, in software (`StreamSettings::start_codecs`).
     let first_probed = model.live.voice.codecs.read(cx).encoders.first().map(|e| e.codec);
     let (initial, enforced) = st.start_codecs(first_probed);
     let (width, height) = st.resolution.request_size();
+    let audio_apps = model.live.voice.own_stream.read(cx).effective_audio_apps(&st.audio_apps);
     let args = api::streaming::StartScreenShareArgs {
         server_id: key.as_ref().map(|k| k.0.wire()),
         channel_id: key.as_ref().map(|k| k.1.to_string()),
@@ -1284,10 +1413,10 @@ pub fn go_live(cx: &mut App) {
         enforced_codec: enforced.wire(),
         source_id,
         native_encode: Some(true),
-        include_cursor: Some(include_cursor),
+        include_cursor: Some(st.include_cursor),
         detail: Some(st.detail()),
         audio_mode: Some(st.audio_mode.as_setting().to_string()),
-        audio_apps: Some(st.audio_apps.clone()),
+        audio_apps: Some(audio_apps),
     };
     let fps = st.fps;
     let unnamed = st.start_codec();

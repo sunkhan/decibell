@@ -6,26 +6,15 @@ snaps to named instances; gpui-client/docs/gpui-notes.md §5.3) and its font que
 So every (family, width, weight) the renderer draws becomes one static TTF here, and each width
 gets its own family name, with ordinary weight classes inside:
 
-    Decibell Inter              Inter at opsz 14 (the renderer never varies opsz)   400 500 600 700
-    Decibell Sans               Mona Sans at wdth 100                               400 500 600 700
-    Decibell Sans Plus  Mona Sans at wdth 112.5 (server tiles)              400 500 600 700
-    Decibell Sans Max      Mona Sans at wdth 125 (the wordmark)                600
-    Decibell Plex               IBM Plex Sans at wdth 100 (GPUI-native themes)      400 500 600 700
+    Decibell Plex               IBM Plex Sans at wdth 100                           400 500 600 700
     Decibell Mono               JetBrains Mono (already static), renamed            400 500 600 700
 
-The two wide families are "Plus" and "Max", not "SemiExpanded" and "Expanded": DirectWrite sorts
-faces into weight-stretch-style families by reading the family name, takes a word it knows as
-a width ("Expanded", "Condensed", "Wide", …) out of the name and makes it the face's stretch.
-"Decibell Sans SemiExpanded" was therefore no family on Windows: its faces were "Decibell Sans"
-at stretch semi-expanded, which GPUI (always asking for normal stretch) never selects, and
-every wide label fell back to another font (first seen on the Windows CI runner, 2026-11-26).
 A family name must not contain a weight, width or slope word; OS/2 fsSelection bit 8 (the
 names already are a weight-stretch-style family) is set as well.
 
-The families are renamed because (a) Mona Sans reserves the font name "Mona" for unmodified
-copies (OFL-MonaSans.txt), and an instance is a modified copy, and (b) a font of the same name
-installed on the system would win ties against the embedded one in GPUI's Linux matcher
-(gpui-notes §5.2). Outlines, metrics and layout tables are untouched.
+The families are renamed so a font of the same name installed on the system cannot win ties
+against the embedded one in GPUI's Linux matcher (gpui-notes §5.2). Outlines, metrics and
+layout tables are untouched.
 
 Writes gpui-client/assets/fonts/static/*.ttf and the table GPUI registers them from,
 gpui-client/crates/decibell-ui/src/fonts_generated.rs. Deterministic: `--check` regenerates
@@ -49,10 +38,6 @@ UI_WEIGHTS = (400, 500, 600, 700)
 
 # (family, file stem, source file, pinned axes or None for a static source, weights)
 FAMILIES = [
-    ("Decibell Inter", "DecibellInter", "InterVariable.ttf", {"opsz": 14}, UI_WEIGHTS),
-    ("Decibell Sans", "DecibellSans", "MonaSansVariable.ttf", {"wdth": 100}, UI_WEIGHTS),
-    ("Decibell Sans Plus", "DecibellSansPlus", "MonaSansVariable.ttf", {"wdth": 112.5}, UI_WEIGHTS),
-    ("Decibell Sans Max", "DecibellSansMax", "MonaSansVariable.ttf", {"wdth": 125}, (600,)),
     ("Decibell Plex", "DecibellPlex", "IBMPlexSansVariable.ttf", {"wdth": 100}, UI_WEIGHTS),
     ("Decibell Mono", "DecibellMono", "JetBrainsMono-{style}.ttf", None, UI_WEIGHTS),
 ]

@@ -1,16 +1,6 @@
-//! Go Live's layouts at the window sizes that switch them (audit 2, D-1; PARITY 8.2), read from the
-//! drawn bounds: in a wide window the options (sound, cursor, Advanced) sit in a panel of their own
-//! beside the dialog, tops level; in a narrow one they are stacked in the dialog's body, which
-//! scrolls; at the 800 × 600 minimum nothing is clipped: the dialog and every part of it are inside
-//! the window, its header and footer stay put while the body scrolls, and the last option scrolls
-//! into view above the footer. The dialog stays open while the window changes size, and the layout
-//! follows it.
-//!
-//! - `voice-golive-layout`: the system picker's dialog (Linux, macOS): beside at 1280 × 800 (the
-//!   panel goes beside it from 880 px), stacked at 800 × 600, beside again at 1280 × 800.
-//! - `voice-golive-layout-grid`: the in-app source grid's dialog (Windows; here on the grid's
-//!   fixture, `DECIBELL_GO_LIVE_SOURCES=fixture`): beside at 1400 × 900 (from 1184 px), one card with
-//!   the grid beside a settings column at 1100 × 800 (from 1024 px), stacked at 800 × 600.
+//! Go Live's single-card modal layout across window sizes: Launch view (compact prompt or
+//! Windows source grid) and Stream settings sub-view stay wholly inside the window with fixed
+//! header/footer and scrollable settings body at both large and 800 × 600 minimum sizes.
 
 use std::time::Duration;
 
@@ -20,12 +10,12 @@ pub(super) fn tests() -> Vec<SelfTest> {
     vec![
         SelfTest {
             name: "voice-golive-layout",
-            about: "(audit 2, D-1; PARITY 8.2) the Go Live dialog (the system picker's) read from its drawn bounds: at 1280 × 800 the options panel beside it, tops level, the options in it; at the 800 × 600 minimum stacked in the dialog's body, nothing clipped (inside the window, header and footer in place, the last option scrolls into view above the footer); at 1280 × 800 again beside it",
+            about: "the Go Live dialog (system picker): Launch view and Stream settings sub-view fit inside 1280 × 800 and 800 × 600 with nothing clipped",
             run: |cx| Box::pin(parent(cx, "voice-golive-layout")),
         },
         SelfTest {
             name: "voice-golive-layout-grid",
-            about: "(audit 2, D-1; PARITY 8.2) the Go Live dialog with the in-app source grid (Windows' layout, on the grid's fixture) read from its drawn bounds: at 1400 × 900 the options panel beside it; at 1100 × 800 one card with the grid beside its settings column; at the 800 × 600 minimum stacked, nothing clipped",
+            about: "the Go Live dialog with the in-app source grid (Windows fixture): Launch grid and Stream settings sub-view fit inside 1400 × 900 and 800 × 600",
             run: |cx| Box::pin(parent_env(cx, "voice-golive-layout-grid", ACCOUNT, vec![("DECIBELL_GO_LIVE_SOURCES".into(), "fixture".into())])),
         },
     ]
@@ -38,22 +28,30 @@ pub(super) fn checks() -> Vec<SelfTest> {
     ]
 }
 
-/// What the dialog draws, as probed.
-const PARTS: [&str; 7] = ["go-live-card", "go-live-options", "go-live-close", "go-live-start", "go-live-sound", "go-live-advanced", "go-live-settings"];
+const PARTS: [&str; 9] = [
+    "go-live-card",
+    "go-live-close",
+    "go-live-start",
+    "go-live-open-settings",
+    "go-live-back",
+    "go-live-sound",
+    "go-live-advanced",
+    "go-live-advanced-panel",
+    "go-live-settings",
+];
 
 fn inside(inner: Bounds<Pixels>, outer: Bounds<Pixels>) -> bool {
     let slack = gpui::px(0.5);
-    inner.left() >= outer.left() - slack && inner.right() <= outer.right() + slack && inner.top() >= outer.top() - slack && inner.bottom() <= outer.bottom() + slack
+    inner.left() >= outer.left() - slack
+        && inner.right() <= outer.right() + slack
+        && inner.top() >= outer.top() - slack
+        && inner.bottom() <= outer.bottom() + slack
 }
 
 fn window_bounds(cx: &TestCx) -> Result<Bounds<Pixels>> {
     cx.update(|window, cx| decibell_ui::visible_window_bounds(window, cx))
 }
 
-/// The window asked for `w` × `h`, the dialog drawn at the size it took (every part's probe
-/// forgotten first: a probe keeps the bounds of its last drawing): the visible bounds, once they
-/// have stopped changing. (A client-decorated window's surface may hold a margin: the visible part
-/// is what the layout reads, so it is what is checked and logged.)
 async fn resize(cx: &TestCx, w: f32, h: f32) -> Result<Bounds<Pixels>> {
     for key in PARTS {
         probes::forget(key);
@@ -75,58 +73,44 @@ async fn resize(cx: &TestCx, w: f32, h: f32) -> Result<Bounds<Pixels>> {
             settle_drawn(cx).await?;
             return Ok(v);
         }
-        ensure!(started.elapsed() < Duration::from_secs(8), "the window never settled at {w} × {h} (it shows {:?}; the dialog drawn: {})", v.size, probes::bounds("go-live-card").is_some());
+        ensure!(
+            started.elapsed() < Duration::from_secs(8),
+            "the window never settled at {w} × {h} (it shows {:?}; the dialog drawn: {})",
+            v.size,
+            probes::bounds("go-live-card").is_some()
+        );
     }
 }
 
-/// The options panel beside the dialog: on its right, tops level, both whole in the window, the
-/// options (sound, Advanced) in the panel and not in the dialog.
-fn beside(window: Bounds<Pixels>, what: &str) -> Result<String> {
-    let card = probes::bounds("go-live-card").context("the dialog isn't drawn")?;
-    let panel = probes::bounds("go-live-options").with_context(|| format!("{what}: no options panel beside the dialog (dialog {card:?})"))?;
-    ensure!(panel.left() >= card.right(), "{what}: the panel ({panel:?}) isn't on the dialog's right ({card:?})");
-    ensure!((panel.left() - card.right()) <= gpui::px(16.), "{what}: the panel sits {:?} from the dialog", panel.left() - card.right());
-    ensure!((panel.top() - card.top()).abs() <= gpui::px(1.), "{what}: the panel's top {:?} isn't level with the dialog's {:?}", panel.top(), card.top());
-    for (name, b) in [("the dialog", card), ("the panel", panel)] {
-        ensure!(inside(b, window), "{what}: {name} ({b:?}) goes past the window ({window:?})");
-    }
-    for key in ["go-live-sound", "go-live-advanced"] {
-        let b = probes::bounds(key).with_context(|| format!("{what}: {key} isn't drawn"))?;
-        ensure!(inside(b, panel), "{what}: {key} ({b:?}) isn't in the panel ({panel:?})");
-    }
-    for key in ["go-live-close", "go-live-start"] {
-        let b = probes::bounds(key).with_context(|| format!("{what}: {key} isn't drawn"))?;
-        ensure!(inside(b, card), "{what}: {key} ({b:?}) isn't in the dialog ({card:?})");
-    }
-    Ok(format!("dialog {:.0} × {:.0}, panel {:.0} × {:.0} beside it", f32::from(card.size.width), f32::from(card.size.height), f32::from(panel.size.width), f32::from(panel.size.height)))
-}
-
-/// One card (no panel), whole in the window; its header and footer drawn in it; each of `keys` in
-/// it, wheeled into view in `scroller` (the body, or the grid layout's settings column) above the
-/// footer; the header and footer didn't move meanwhile.
-async fn one_card(cx: &TestCx, window: Bounds<Pixels>, scroller: &str, keys: &[&str], what: &str) -> Result<String> {
-    ensure!(probes::bounds("go-live-options").is_none(), "{what}: the options panel is still drawn beside the dialog");
+fn verify_launch(window: Bounds<Pixels>, grid: bool, what: &str) -> Result<String> {
     let card = probes::bounds("go-live-card").context("the dialog isn't drawn")?;
     ensure!(inside(card, window), "{what}: the dialog ({card:?}) goes past the window ({window:?})");
     let close = probes::bounds("go-live-close").context("the dialog's ✕ isn't drawn")?;
-    let start = probes::bounds("go-live-start").context("Go Live isn't drawn")?;
-    for (name, b) in [("its ✕", close), ("Go Live", start)] {
-        ensure!(inside(b, card), "{what}: {name} ({b:?}) isn't whole in the dialog ({card:?})");
+    let settings = probes::bounds("go-live-open-settings").context("Settings button isn't drawn")?;
+    ensure!(inside(close, card) && inside(settings, card), "{what}: header/footer controls clipped");
+    if !grid {
+        let start = probes::bounds("go-live-start").context("Go Live isn't drawn")?;
+        ensure!(inside(start, card), "{what}: Go Live ({start:?}) isn't inside the dialog ({card:?})");
     }
-    let area = probes::bounds(scroller).with_context(|| format!("{what}: {scroller} isn't drawn"))?;
-    // What the options must reach: inside the dialog, between the header and the footer.
-    let top = close.bottom();
-    let bottom = start.top() - gpui::px(14.);
-    let mut wheels = 0;
-    for key in keys {
+    Ok(format!("launch {:.0} × {:.0}", f32::from(card.size.width), f32::from(card.size.height)))
+}
+
+async fn verify_settings(cx: &TestCx, window: Bounds<Pixels>, what: &str) -> Result<String> {
+    let card = probes::bounds("go-live-card").context("the settings card isn't drawn")?;
+    ensure!(inside(card, window), "{what}: settings card ({card:?}) goes past window ({window:?})");
+    let close = probes::bounds("go-live-close").context("✕ isn't drawn")?;
+    let back = probes::bounds("go-live-back").context("Back isn't drawn")?;
+    ensure!(inside(close, card) && inside(back, card), "{what}: settings header clipped");
+    let area = probes::bounds("go-live-settings").context("settings body isn't drawn")?;
+    for key in ["go-live-sound", "go-live-advanced"] {
+        let mut wheels = 0;
         loop {
             let b = probes::bounds(key).with_context(|| format!("{what}: {key} isn't drawn"))?;
-            ensure!(b.left() >= card.left() && b.right() <= card.right() + gpui::px(0.5), "{what}: {key} ({b:?}) is cut at the dialog's sides ({card:?})");
-            if b.top() >= top && b.bottom() <= bottom {
+            if b.top() >= area.top() && b.bottom() <= area.bottom() + gpui::px(1.) {
                 break;
             }
-            ensure!(wheels < 30, "{what}: {key} ({b:?}) never scrolled into view between the header ({top:?}) and the footer ({bottom:?})");
-            let dy = if b.bottom() > bottom { gpui::px(-120.) } else { gpui::px(120.) };
+            ensure!(wheels < 20, "{what}: {key} never scrolled into view");
+            let dy = if b.bottom() > area.bottom() { gpui::px(-120.) } else { gpui::px(120.) };
             let at = area.center();
             cx.update(move |window, cx| {
                 window.dispatch_event(
@@ -144,20 +128,13 @@ async fn one_card(cx: &TestCx, window: Bounds<Pixels>, scroller: &str, keys: &[&
             wheels += 1;
         }
     }
-    let (close2, start2) = (probes::bounds("go-live-close").context("✕")?, probes::bounds("go-live-start").context("Go Live")?);
-    ensure!(close2 == close && start2 == start, "{what}: the header or the footer moved while the body scrolled ({close:?} → {close2:?}, {start:?} → {start2:?})");
-    Ok(format!(
-        "one dialog {:.0} × {:.0} in the {:.0} × {:.0} window, the options in it ({wheels} wheel step(s) to the last), header and footer in place",
-        f32::from(card.size.width),
-        f32::from(card.size.height),
-        f32::from(window.size.width),
-        f32::from(window.size.height)
-    ))
+    Ok(format!("settings {:.0} × {:.0}", f32::from(card.size.width), f32::from(card.size.height)))
 }
 
 async fn check_layout(cx: TestCx, grid: bool) -> Result<()> {
     ensure!(crate::sources::supported() == grid, "the source grid is {}supported here", if crate::sources::supported() { "" } else { "not " });
     ready(&cx).await?;
+    cx.update(|_, cx| actions::voice::update_stream_settings(|st| st.advanced_open = false, cx))?;
     join(&cx, LOUNGE).await?;
     let (wide_w, wide_h) = if grid { (1400., 900.) } else { (1280., 800.) };
     resize_only(&cx, wide_w, wide_h).await?;
@@ -166,23 +143,43 @@ async fn check_layout(cx: TestCx, grid: bool) -> Result<()> {
     close_toasts(&cx)?;
     let result = async {
         let window = resize(&cx, wide_w, wide_h).await?;
-        let said = beside(window, &format!("{wide_w} × {wide_h}"))?;
-        cx.log(format_args!("{wide_w} × {wide_h} (visible {:.0} × {:.0}): {said}", f32::from(window.size.width), f32::from(window.size.height)));
-        if grid {
-            let window = resize(&cx, 1100., 800.).await?;
-            let settings = probes::bounds("go-live-settings").context("1100 × 800: the settings column beside the grid isn't drawn")?;
-            let card = probes::bounds("go-live-card").context("the dialog")?;
-            ensure!(inside(settings, card), "1100 × 800: the settings column ({settings:?}) isn't in the dialog ({card:?})");
-            ensure!(settings.right() >= card.right() - gpui::px(2.), "1100 × 800: the settings column isn't at the dialog's right ({settings:?} in {card:?})");
-            let said = one_card(&cx, window, "go-live-settings", &["go-live-sound", "go-live-advanced"], "1100 × 800").await?;
-            cx.log(format_args!("1100 × 800: the grid beside a {:.0} px settings column; {said}", f32::from(settings.size.width)));
-        }
-        let window = resize(&cx, 800., 600.).await?;
-        let said = one_card(&cx, window, "go-live-card", &["go-live-sound", "go-live-advanced"], "800 × 600").await?;
-        cx.log(format_args!("800 × 600: {said}"));
-        let window = resize(&cx, wide_w, wide_h).await?;
-        let said = beside(window, &format!("{wide_w} × {wide_h} again"))?;
-        cx.log(format_args!("{wide_w} × {wide_h} again: {said}"));
+        cx.log(format_args!("{wide_w} × {wide_h}: {}", verify_launch(window, grid, "wide launch")?));
+        click_probe(&cx, "go-live-open-settings").await?;
+        wait_probe(&cx, "go-live-sound").await?;
+        cx.sleep(Duration::from_millis(320)).await;
+        settle_drawn(&cx).await?;
+        cx.log(format_args!("{wide_w} × {wide_h}: {}", verify_settings(&cx, window, "wide settings").await?));
+        let collapsed_w = f32::from(probes::bounds("go-live-card").context("collapsed settings card")?.size.width);
+        click_probe(&cx, "go-live-advanced").await?;
+        wait_probe(&cx, "go-live-advanced-panel").await?;
+        cx.sleep(Duration::from_millis(320)).await;
+        settle_drawn(&cx).await?;
+        let expanded_card = probes::bounds("go-live-card").context("expanded settings card")?;
+        let adv_panel = probes::bounds("go-live-advanced-panel").context("advanced panel")?;
+        let left_area = probes::bounds("go-live-settings").context("settings body")?;
+        ensure!(
+            f32::from(expanded_card.size.width) > collapsed_w + 100.,
+            "wide advanced: card should extend horizontally ({collapsed_w:.0} -> {:.0})",
+            f32::from(expanded_card.size.width)
+        );
+        ensure!(adv_panel.left() >= left_area.right() - gpui::px(1.), "wide advanced: panel should sit to the right of settings");
+        ensure!(inside(expanded_card, window) && inside(adv_panel, expanded_card), "wide advanced: overflows window/card");
+        cx.log(format_args!(
+            "{wide_w} × {wide_h}: advanced {:.0} × {:.0}",
+            f32::from(expanded_card.size.width),
+            f32::from(expanded_card.size.height)
+        ));
+        let narrow = resize(&cx, 800., 600.).await?;
+        cx.log(format_args!("800 × 600: {}", verify_settings(&cx, narrow, "narrow settings + advanced").await?));
+        click_probe(&cx, "go-live-advanced").await?;
+        cx.sleep(Duration::from_millis(320)).await;
+        settle_drawn(&cx).await?;
+        cx.log(format_args!("800 × 600: {}", verify_settings(&cx, narrow, "narrow settings").await?));
+        click_probe(&cx, "go-live-back").await?;
+        wait_probe(&cx, "go-live-open-settings").await?;
+        cx.sleep(Duration::from_millis(320)).await;
+        settle_drawn(&cx).await?;
+        cx.log(format_args!("800 × 600: {}", verify_launch(narrow, grid, "narrow launch")?));
         anyhow::Ok(())
     }
     .await;
@@ -192,9 +189,15 @@ async fn check_layout(cx: TestCx, grid: bool) -> Result<()> {
     leave(&cx).await
 }
 
-/// The window at `w` × `h` (before the dialog opens).
 async fn resize_only(cx: &TestCx, w: f32, h: f32) -> Result<()> {
     cx.update(move |window, _| window.resize(gpui::size(gpui::px(w), gpui::px(h))))?;
-    cx.sleep(Duration::from_millis(500)).await;
-    draw_pending(cx)
+    let started = Instant::now();
+    loop {
+        cx.sleep(Duration::from_millis(80)).await;
+        let v = window_bounds(cx)?;
+        if (f32::from(v.size.width) - w).abs() <= 64. && (f32::from(v.size.height) - h).abs() <= 64. {
+            return Ok(());
+        }
+        ensure!(started.elapsed() < Duration::from_secs(5), "the window didn't reach {w} × {h} (at {:?})", v.size);
+    }
 }

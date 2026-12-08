@@ -1,6 +1,5 @@
-//! Settings → Appearance (`AppearanceTab.tsx`): the seven theme cards (each drawn in its own
-//! palette from the generated `.theme-preview` scope), text size and list density (the generated
-//! ranges and steps; applied live through the model's `Settings`, which the app turns into
+//! Settings → Appearance: theme cards (`Pure Black` and `Pure Black (OLED)`), text size and list
+//! density (applied live through the model's `Settings`, which the app turns into
 //! `Theme::set_scale`, and mirrored into `ui.json` so the next start opens with them), and the
 //! time format.
 //!
@@ -16,7 +15,6 @@ use decibell_theme::{
     DEFAULT_ROW_SCALE, DEFAULT_TEXT_SIZE_PX, ROW_SCALE_MAX, ROW_SCALE_MIN, ROW_SCALE_STEP, TEXT_SIZE_MAX_PX,
     TEXT_SIZE_MIN_PX, TEXT_SIZE_STEP_PX, ThemeId,
 };
-use decibell_ui::identity::person_slot;
 use decibell_ui::{
     ActiveTheme as _, FontRole, Icon, IconName, Label, LetterAvatar, Presence, ScrollHandle, Segment,
     SegmentedControl, Slider, StatusDot, hsla,
@@ -130,7 +128,6 @@ fn theme_card(this: &AppearanceTab, id: ThemeId, window: &mut Window, cx: &mut C
     );
     let ring = theme.shadow_ring.clone();
     let focus_ring = ring.clone();
-    let native_black = matches!(id, ThemeId::PureBlack | ThemeId::PureBlackOled);
     let preview = div()
         .relative()
         .flex()
@@ -138,7 +135,8 @@ fn theme_card(this: &AppearanceTab, id: ThemeId, window: &mut Window, cx: &mut C
         .w_full()
         .overflow_hidden()
         .rounded(theme.radius_md)
-        .when(native_black, |this| this.border_1().border_color(hsla(id.palette().color_border)))
+        .border_1()
+        .border_color(hsla(id.palette().color_border))
         .child(div().w(px(10.)).flex_none().bg(chrome))
         .child(div().w(px(26.)).flex_none().border_r_1().border_color(divider).bg(sidebar))
         .child(
@@ -302,7 +300,7 @@ impl Render for AppearanceTab {
             .children(cards);
 
         // Text size: a real message row (the sample scales as the chat will).
-        let name_color = decibell_ui::identity::name_color(theme, person_slot(me, username.as_deref().unwrap_or("?")));
+        let name_color = theme.color_text_bright;
         let time_label = format!("Today at {}", sample_time(s.time_format));
         let scaled = theme.scaled;
         let avatar: AnyElement = match &username {

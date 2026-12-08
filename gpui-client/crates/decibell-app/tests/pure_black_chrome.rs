@@ -46,7 +46,7 @@ impl Screen {
     fn open(theme: ThemeId) -> Option<Screen> {
         probes::enable_for_selftest();
         decibell_model::regional::Regional::pin(Some(decibell_model::regional::Regional::en_us()));
-        let text = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Inter"));
+        let text = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Plex"));
         let mut cx = HeadlessAppContext::with_platform(text, Arc::new(Assets), gpui_platform::current_headless_renderer);
         cx.update(|cx| {
             cx.set_global(decibell_ui::AssumeClientDecorations);
@@ -128,7 +128,6 @@ fn the_pure_black_pair_draws_its_own_chrome() {
         let (style, accent, divider, darkest, surface_active, bar_bg) = screen.theme(|t| {
             (t.style, rgb(t.color_accent), rgb(t.color_border_divider), rgb(t.color_bg_darkest), rgb(t.color_surface_active), rgb(t.color_bg_darkest))
         });
-        assert!(style.zed_server_tiles && style.channel_active_rail && style.voice_tree_guide, "{theme}: not the Pure Black chrome");
         let active_border = rgb_of(style.server_tile_active_border);
 
         // ── The active server tile: flat, a 1 px border of its own, the 2 px accent bar, no glow.

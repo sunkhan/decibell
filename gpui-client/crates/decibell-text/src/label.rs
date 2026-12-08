@@ -547,7 +547,7 @@ mod tests {
     use crate::FontSpec;
 
     fn engine() -> Rc<Engine> {
-        let platform = gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Inter");
+        let platform = gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Plex");
         let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/static");
         let mut files: Vec<_> = std::fs::read_dir(fonts)
             .expect("gpui-client/assets/fonts/static")
@@ -569,7 +569,7 @@ mod tests {
             return;
         }
         let engine = engine();
-        let face = engine.face(&FontSpec::new("Decibell Inter", 400));
+        let face = engine.face(&FontSpec::new("Decibell Plex", 400));
         let style = TextStyle::new(face, 11., Hsla::default());
         let text = "🎮 playing 🙂 now";
         let with = label_layout(&engine, 1, text, &style, Wrapping::TRUNCATE, Some(13.), f32::INFINITY, 1.);

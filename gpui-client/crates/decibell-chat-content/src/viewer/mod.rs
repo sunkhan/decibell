@@ -73,6 +73,49 @@ pub struct LinkOpen {
     pub list: EntityId,
 }
 
+/// Where a thumbnail was painted last and the chat canvas clip that masked it.
+#[derive(Clone, Copy, PartialEq)]
+struct FlightTarget {
+    bounds: Bounds<Pixels>,
+    clip: Bounds<Pixels>,
+}
+
+fn has_area(b: Bounds<Pixels>) -> bool {
+    f32::from(b.size.width) > 0. && f32::from(b.size.height) > 0.
+}
+
+/// Clip mask for the flying picture so thumbnails scrolled partially outside the chat canvas
+/// slide cleanly behind the header, composer, and side panels instead of painting in front of them.
+fn flight_viewport_clip(
+    stage: Bounds<Pixels>,
+    picture_box: Bounds<Pixels>,
+    thumb: Bounds<Pixels>,
+    canvas_clip: Bounds<Pixels>,
+    t: f32,
+) -> Bounds<Pixels> {
+    let k = (t * 2.5).clamp(0., 1.);
+    let lerp = |a: f32, b: f32, u: f32| a + (b - a) * u;
+    let clip_min = |stage_min: f32, pic_min: f32, thumb_min: f32, canvas_min: f32| -> f32 {
+        if thumb_min >= canvas_min {
+            return stage_min;
+        }
+        let start = pic_min.max(stage_min);
+        if start >= canvas_min { canvas_min } else { lerp(start, canvas_min, k) }
+    };
+    let clip_max = |stage_max: f32, pic_max: f32, thumb_max: f32, canvas_max: f32| -> f32 {
+        if thumb_max <= canvas_max {
+            return stage_max;
+        }
+        let start = pic_max.min(stage_max);
+        if start <= canvas_max { canvas_max } else { lerp(start, canvas_max, k) }
+    };
+    let left = clip_min(f32::from(stage.left()), f32::from(picture_box.left()), f32::from(thumb.left()), f32::from(canvas_clip.left()));
+    let top = clip_min(f32::from(stage.top()), f32::from(picture_box.top()), f32::from(thumb.top()), f32::from(canvas_clip.top()));
+    let right = clip_max(f32::from(stage.right()), f32::from(picture_box.right()), f32::from(thumb.right()), f32::from(canvas_clip.right()));
+    let bottom = clip_max(f32::from(stage.bottom()), f32::from(picture_box.bottom()), f32::from(thumb.bottom()), f32::from(canvas_clip.bottom()));
+    Bounds::new(point(px(left), px(top)), size(px((right - left).max(0.)), px((bottom - top).max(0.))))
+}
+
 /// What the viewer shares with the tiles: the thumbnail it hides while flying, the list to redraw
 /// when that changes, and where each thumbnail was painted last (to fly home to).
 #[derive(Default)]
@@ -81,7 +124,9 @@ struct Shared {
     initial_scale: Option<f32>,
     hidden: Option<SharedString>,
     list: Option<EntityId>,
-    targets: RefCell<HashMap<SharedString, Bounds<Pixels>>>,
+    /// The chat canvas clip around the thumbnail that opened the next session (for enter flight).
+    origin_clip: Option<Bounds<Pixels>>,
+    targets: RefCell<HashMap<SharedString, FlightTarget>>,
 }
 
 impl Global for Shared {}
@@ -99,10 +144,15 @@ pub fn hides_key(key: &str, cx: &App) -> bool {
     cx.try_global::<Shared>().and_then(|s| s.hidden.as_deref()).is_some_and(|hidden| hidden == key)
 }
 
-/// A thumbnail was painted at `bounds` (the flight home goes there).
-pub fn target_drawn(key: SharedString, bounds: Bounds<Pixels>, cx: &mut App) {
+/// Records the chat canvas clip around the thumbnail about to open the viewer.
+pub fn record_origin_clip(clip: Bounds<Pixels>, cx: &mut App) {
+    shared(cx).origin_clip = has_area(clip).then_some(clip);
+}
+
+/// A thumbnail was painted at `bounds` within chat viewport `clip` (the flight home goes there).
+pub fn target_drawn(key: SharedString, bounds: Bounds<Pixels>, clip: Bounds<Pixels>, cx: &mut App) {
     if cx.try_global::<Model>().is_some_and(|m| m.chat.viewer.read(cx).is_open()) || cx.try_global::<Shared>().is_some_and(|s| s.hidden.is_some()) {
-        shared(cx).targets.borrow_mut().insert(key, bounds);
+        shared(cx).targets.borrow_mut().insert(key, FlightTarget { bounds, clip });
     }
 }
 
@@ -302,7 +352,7 @@ enum Phase {
     Enter(Instant),
     Open,
     /// Flying home to the thumbnail (`Some`) or fading out (`None`).
-    Exit(Instant, Option<Bounds<Pixels>>),
+    Exit(Instant, Option<FlightTarget>),
 }
 
 struct Tween {
@@ -334,6 +384,7 @@ struct Session {
     items: Vec<ViewerImage>,
     index: usize,
     origin: Option<ViewerOrigin>,
+    enter_clip: Option<Bounds<Pixels>>,
     phase: Phase,
     view: View,
     tween: Option<Tween>,
@@ -360,11 +411,12 @@ struct Session {
 }
 
 impl Session {
-    fn new(items: Vec<ViewerImage>, index: usize, origin: Option<ViewerOrigin>, phase: Phase) -> Session {
+    fn new(items: Vec<ViewerImage>, index: usize, origin: Option<ViewerOrigin>, enter_clip: Option<Bounds<Pixels>>, phase: Phase) -> Session {
         Session {
             items,
             index,
             origin,
+            enter_clip,
             phase,
             view: View { scale: 1., x: 0., y: 0., rot: 0 },
             tween: None,
@@ -431,8 +483,9 @@ impl ImageViewer {
             (None, true) => {
                 let now = Instant::now();
                 let key = items.get(index).map(|i| i.key.clone()).unwrap_or_default();
+                let enter_clip = if cx.has_global::<Shared>() { shared(cx).origin_clip.take() } else { None }.filter(|_| origin.is_some());
                 let flies = origin.is_some() && !reduce;
-                self.session = Some(Session::new(items, index, origin, if flies { Phase::Enter(now) } else { Phase::Open }));
+                self.session = Some(Session::new(items, index, origin, enter_clip, if flies { Phase::Enter(now) } else { Phase::Open }));
                 if flies {
                     set_hidden(Some(key), cx);
                 }
@@ -450,12 +503,13 @@ impl ImageViewer {
                     let key = session.shown_key.clone();
                     let target = cx.try_global::<Shared>().and_then(|s| s.targets.borrow().get(&key).copied());
                     let window_bounds = window.viewport_size();
-                    let visible = target.filter(|b| {
-                        f32::from(b.size.width) > 0.
-                            && f32::from(b.bottom()) > f32::from(session.stage.top())
-                            && f32::from(b.top()) < f32::from(window_bounds.height)
-                            && f32::from(b.right()) > 0.
-                            && f32::from(b.left()) < f32::from(window_bounds.width)
+                    let visible = target.filter(|t| {
+                        let clipped = if has_area(t.clip) { t.bounds.intersect(&t.clip) } else { t.bounds };
+                        has_area(clipped)
+                            && f32::from(clipped.bottom()) > f32::from(session.stage.top())
+                            && f32::from(clipped.top()) < f32::from(window_bounds.height)
+                            && f32::from(clipped.right()) > 0.
+                            && f32::from(clipped.left()) < f32::from(window_bounds.width)
                     });
                     let fly = visible.filter(|_| !reduce);
                     if fly.is_some() {
@@ -1110,9 +1164,18 @@ impl Render for ImageViewer {
             Phase::Open => 1.,
             Phase::Exit(start, fly) => 1. - progress(start, if fly.is_some() { FLY } else { Duration::from_millis(200) }),
         };
-        let flight: Option<(Bounds<Pixels>, bool, f32)> = match phase {
-            Phase::Enter(start) => origin.map(|o| (Bounds::new(point(px(o.left), px(o.top)), size(px(o.width), px(o.height))), o.cover, 1. - progress(start, FLY))),
-            Phase::Exit(start, Some(to)) => Some((to, origin.is_some_and(|o| o.cover), progress(start, FLY))),
+        let flight: Option<(Bounds<Pixels>, Option<Bounds<Pixels>>, bool, f32)> = match phase {
+            Phase::Enter(start) => origin.map(|o| {
+                (
+                    Bounds::new(point(px(o.left), px(o.top)), size(px(o.width), px(o.height))),
+                    session.enter_clip,
+                    o.cover,
+                    1. - progress(start, FLY),
+                )
+            }),
+            Phase::Exit(start, Some(to)) => {
+                Some((to.bounds, has_area(to.clip).then_some(to.clip), origin.is_some_and(|o| o.cover), progress(start, FLY)))
+            }
             _ => None,
         };
         let picture_box = self.picture_bounds(view, nat);
@@ -1223,7 +1286,8 @@ impl Render for ImageViewer {
                 // The picture: in its box, or flying between the thumbnail and its box.
                 let mut target = picture_box;
                 let mut clip: Option<Bounds<Pixels>> = None;
-                if let Some((thumb, cover, t)) = flight {
+                let mut outer_clip = bounds;
+                if let Some((thumb, canvas_clip, cover, t)) = flight {
                     // `t` = 1 at the thumbnail, 0 at the box.
                     let (tw, th) = (f32::from(thumb.size.width), f32::from(thumb.size.height));
                     let (pw, ph) = (f32::from(picture_box.size.width).max(1.), f32::from(picture_box.size.height).max(1.));
@@ -1233,20 +1297,22 @@ impl Render for ImageViewer {
                     if cover {
                         clip = Some(lerp_bounds(picture_box, thumb, t));
                     }
+                    if let Some(canvas_clip) = canvas_clip {
+                        outer_clip = bounds.intersect(&flight_viewport_clip(bounds, picture_box, thumb, canvas_clip, t));
+                    }
                 } else if let Phase::Exit(start, None) = phase {
                     // Fades out, shrinking to 96 %.
                     let k = 1. - 0.04 * ease((Instant::now().saturating_duration_since(start).as_secs_f32() / 0.2).min(1.));
                     target = centered(picture_box.center(), f32::from(picture_box.size.width) * k, f32::from(picture_box.size.height) * k);
                 }
+                let picture_clip = clip.map_or(outer_clip, |c| c.intersect(&outer_clip));
                 let Some(level0) = &level0 else {
                     if let Some((blur, fill)) = &stand_in {
-                        window.with_content_mask(Some(gpui::ContentMask { bounds: clip.unwrap_or(bounds) }), |window| {
-                            window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                                window.paint_quad(gpui::fill(target, *fill));
-                                if let Some((image, inner)) = blur {
-                                    crate::tile::paint_cover(image, *inner, target, Corners::default(), window);
-                                }
-                            });
+                        window.with_content_mask(Some(gpui::ContentMask { bounds: picture_clip }), |window| {
+                            window.paint_quad(gpui::fill(target, *fill));
+                            if let Some((image, inner)) = blur {
+                                crate::tile::paint_cover(image, *inner, target, Corners::default(), window);
+                            }
                         });
                     }
                     return;
@@ -1259,22 +1325,20 @@ impl Render for ImageViewer {
                     }
                     None => (level0.image.clone(), level0.placement.out),
                 };
-                window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
+                window.with_content_mask(Some(gpui::ContentMask { bounds: outer_clip }), |window| {
                     let shadowed = clip.map_or(target, |c| c.intersect(&target));
                     window.paint_drop_shadows(shadowed, Corners::default(), &picture_shadow);
                 });
-                window.with_content_mask(Some(gpui::ContentMask { bounds: clip.unwrap_or(bounds) }), |window| {
-                    window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                        crate::tile::paint_fill(&image, out, target, Corners::default(), window);
-                        if let Some((image, region, rot)) = &detail_image
-                            && *rot == view.rot
-                            && flight.is_none()
-                        {
-                            let d = detail_bounds(target, nat, view.rot, *region);
-                            let sz = image.size(0);
-                            crate::tile::paint_fill(image, (sz.width.0 as u32 - 2, sz.height.0 as u32 - 2), d, Corners::default(), window);
-                        }
-                    });
+                window.with_content_mask(Some(gpui::ContentMask { bounds: picture_clip }), |window| {
+                    crate::tile::paint_fill(&image, out, target, Corners::default(), window);
+                    if let Some((image, region, rot)) = &detail_image
+                        && *rot == view.rot
+                        && flight.is_none()
+                    {
+                        let d = detail_bounds(target, nat, view.rot, *region);
+                        let sz = image.size(0);
+                        crate::tile::paint_fill(image, (sz.width.0 as u32 - 2, sz.height.0 as u32 - 2), d, Corners::default(), window);
+                    }
                 });
             },
         )
@@ -2152,7 +2216,7 @@ mod tests {
         cx.update(|cx| Pictures::install(Rc::new(Recording(asked.clone())), cx));
         let viewer = cx.update(|cx| cx.new(ImageViewer::new));
         viewer.update(cx, |v, cx| {
-            v.session = Some(Session::new(items, index, None, Phase::Open));
+            v.session = Some(Session::new(items, index, None, None, Phase::Open));
             v.want(cx);
         });
         cx.run_until_parked();
@@ -2192,5 +2256,43 @@ mod tests {
         // A link picture's size is the page's word: its original is asked for, its header decides.
         let link = ViewerImage { attachment_id: None, server: None, url: "https://example.invalid/a.png".into(), ..picture(1, (9000, 9000)) };
         assert!(!declared_too_large(&link));
+    }
+
+    #[test]
+    fn flight_viewport_clip_masks_partially_scrolled_thumbnails() {
+        let stage = Bounds::new(point(px(0.), px(36.)), size(px(1280.), px(764.)));
+        let canvas_clip = Bounds::new(point(px(300.), px(120.)), size(px(740.), px(600.)));
+
+        // Thumbnail fully inside the canvas area: no extra clipping on any edge.
+        let inside_thumb = Bounds::new(point(px(360.), px(260.)), size(px(320.), px(200.)));
+        let tall_pic = Bounds::new(point(px(400.), px(72.)), size(px(480.), px(680.)));
+        assert_eq!(flight_viewport_clip(stage, tall_pic, inside_thumb, canvas_clip, 0.5), stage);
+
+        // Thumbnail scrolled partially above the channel header + landscape picture below header:
+        // top clip locks immediately to canvas_clip.top() from t = 0.
+        let top_clipped_thumb = Bounds::new(point(px(360.), px(60.)), size(px(320.), px(200.)));
+        let wide_pic = Bounds::new(point(px(240.), px(180.)), size(px(800.), px(450.)));
+        let clip_start = flight_viewport_clip(stage, wide_pic, top_clipped_thumb, canvas_clip, 0.0);
+        assert_eq!(clip_start.top(), px(120.));
+        assert_eq!(clip_start.bottom(), stage.bottom());
+
+        // Tall portrait picture whose top (72) starts above the header (120): starts at 72 at t = 0
+        // (no jump) and reaches canvas_clip.top() (120) by t = 0.4 while the backdrop is still dark.
+        let clip_t0 = flight_viewport_clip(stage, tall_pic, top_clipped_thumb, canvas_clip, 0.0);
+        assert_eq!(clip_t0.top(), px(72.));
+        let clip_t20 = flight_viewport_clip(stage, tall_pic, top_clipped_thumb, canvas_clip, 0.2);
+        assert_eq!(clip_t20.top(), px(96.));
+        let clip_t40 = flight_viewport_clip(stage, tall_pic, top_clipped_thumb, canvas_clip, 0.4);
+        assert_eq!(clip_t40.top(), px(120.));
+
+        // Thumbnail scrolled partially below the composer (bottom = 760 > 720): bottom clip locks to 720.
+        let bottom_clipped_thumb = Bounds::new(point(px(360.), px(580.)), size(px(320.), px(180.)));
+        let clip_bottom = flight_viewport_clip(stage, wide_pic, bottom_clipped_thumb, canvas_clip, 0.0);
+        assert_eq!(clip_bottom.bottom(), px(720.));
+        assert_eq!(clip_bottom.top(), stage.top());
+
+        // Thumbnail completely scrolled above the header has no visible area inside canvas_clip.
+        let offscreen_thumb = Bounds::new(point(px(360.), px(10.)), size(px(320.), px(100.)));
+        assert!(!has_area(offscreen_thumb.intersect(&canvas_clip)));
     }
 }

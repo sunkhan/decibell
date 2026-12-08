@@ -9,8 +9,8 @@
 use decibell_model::live::presence::DisplayStatus;
 use decibell_model::live::presence::avatars::AvatarStatus;
 use decibell_model::live::presence::statuses::StatusMessage;
+use decibell_model::stores::community::Role;
 use decibell_model::{Model, ServerId, Uid, actions};
-use decibell_ui::identity::{name_color, person_slot};
 use decibell_ui::{ActiveTheme as _, FontRole, Label, LetterAvatar, Presence, StatusDot};
 use gpui::{
     App, Context, Hsla, ImageSource, IntoElement, ObjectFit, RenderOnce, SharedString, Window, div, img, prelude::*,
@@ -82,9 +82,35 @@ impl NicknameWatch {
     }
 }
 
-/// A person's name colour (`userColor`: the uid's slot of the `--color-name-*` ramp).
-pub fn person_name_color(uid: Uid, name: &str, cx: &App) -> Hsla {
-    name_color(cx.theme(), person_slot(uid, name))
+/// Picks the colour of the highest-positioned role with a non-zero colour held by `role_ids`.
+pub fn highest_role_color(roles: &[Role], role_ids: &[i64]) -> Option<Hsla> {
+    if role_ids.is_empty() {
+        return None;
+    }
+    let top = roles
+        .iter()
+        .filter(|r| r.color != 0 && role_ids.contains(&r.id))
+        .max_by_key(|r| r.position)
+        .map(|r| r.color)?;
+    role_color(top)
+}
+
+/// The colour of `uid`'s highest coloured role in `server`, if any.
+pub fn member_role_color(server: ServerId, uid: Uid, cx: &App) -> Option<Hsla> {
+    let model = cx.try_global::<Model>()?;
+    let community = model.community(server, cx)?;
+    let roster = community.roster.read(cx);
+    let member = roster.member(uid)?;
+    let roles = community.roles.read(cx);
+    highest_role_color(roles.list(), &member.role_ids)
+}
+
+/// A person's username colour: their highest coloured role in `server`, otherwise white
+/// (`color_text_bright`).
+pub fn person_name_color(server: Option<ServerId>, uid: Uid, cx: &App) -> Hsla {
+    server
+        .and_then(|s| member_role_color(s, uid, cx))
+        .unwrap_or(cx.theme().color_text_bright)
 }
 
 /// A role's colour (`roleColor`, Server Settings): `0xRRGGBB`, `None` for "no colour" (the caller
@@ -351,5 +377,35 @@ impl RenderOnce for StatusMessageText {
             .min_w_0()
             .when_some(title, |this, title| this.tooltip(decibell_ui::title_tooltip(title)))
             .child(label)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn role(id: i64, position: i32, color: u32) -> Role {
+        Role {
+            id,
+            name: format!("role-{id}").into(),
+            color,
+            position,
+            permissions: 0,
+            is_default: position == 0,
+            manage_each_other: false,
+            member_count: 1,
+        }
+    }
+
+    #[test]
+    fn highest_role_color_picks_most_senior_colored_role() {
+        let roles = vec![role(3, 30, 0), role(2, 20, 0x3b82f6), role(1, 10, 0xef4444), role(0, 0, 0)];
+        // Uncolored role at position 30 is skipped in favor of colored role at position 20.
+        assert_eq!(highest_role_color(&roles, &[1, 2, 3]), role_color(0x3b82f6));
+        // Only uncolored roles (or no roles): None (caller falls back to white).
+        assert_eq!(highest_role_color(&roles, &[3]), None);
+        assert_eq!(highest_role_color(&roles, &[]), None);
+        // Single colored role: picks its color.
+        assert_eq!(highest_role_color(&roles, &[1]), role_color(0xef4444));
     }
 }

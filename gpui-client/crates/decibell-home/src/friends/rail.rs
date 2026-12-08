@@ -5,7 +5,10 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use decibell_common::{AvatarDot, BoundsCell, StatusMessageText, UserAvatar, Watch, open_profile_beside, open_user_menu, presence_of};
+use decibell_common::{
+    AvatarDot, BoundsCell, PopupSide, StatusMessageText, UserAvatar, Watch, open_profile_beside_panel, open_user_menu,
+    presence_of,
+};
 use decibell_model::live::friends::{Friend, FriendAction, FriendStatus};
 use decibell_model::{Model, Uid, actions};
 use decibell_text::input::{InputEvent, InputState};
@@ -31,6 +34,7 @@ pub struct FriendsRail {
     busy: HashSet<Uid>,
     row_errors: HashMap<Uid, SharedString>,
     shown: HashSet<Uid>,
+    rail_bounds: BoundsCell,
     _watch: Watch,
     _subscriptions: Vec<Subscription>,
 }
@@ -69,6 +73,7 @@ impl FriendsRail {
             busy: HashSet::new(),
             row_errors: HashMap::new(),
             shown,
+            rail_bounds: BoundsCell::new(),
             _watch: watch,
             _subscriptions: subscriptions,
         }
@@ -200,7 +205,12 @@ impl FriendsRail {
             .cursor_pointer()
             .hover(move |s| s.bg(hover))
             .child(bounds.probe())
-            .on_click(move |_: &ClickEvent, _, cx| open_profile_beside(uid, bounds.get(), None, cx))
+            .on_click({
+                let rail_bounds = self.rail_bounds.clone();
+                move |_: &ClickEvent, _, cx| {
+                    open_profile_beside_panel(uid, rail_bounds.get(), bounds.get(), PopupSide::Left, None, cx)
+                }
+            })
             .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| open_user_menu(uid, e.position, None, cx))
             .child(avatar)
             .child(
@@ -284,17 +294,19 @@ impl Render for FriendsRail {
             (theme.color_accent, theme.color_on_accent, theme.color_error, theme.radius_sm, theme.radius_md);
         let (text_title, weight, tracking) = (theme.scaled.text_title, theme.palette.font_weight_emphasis, theme.palette.tracking_title);
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
             .border_l_1()
             .border_color(border)
             .bg(bg_dark)
+            .child(self.rail_bounds.probe())
             .child(
                 div()
                     .flex()
                     .flex_none()
-                    .h_12()
+                    .h(gpui::px(decibell_shell::HEADER_HEIGHT))
                     .items_center()
                     .justify_between()
                     .border_b_1()

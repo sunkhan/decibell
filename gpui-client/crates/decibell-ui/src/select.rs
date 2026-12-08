@@ -7,11 +7,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use decibell_text::input::{InputState, TextInput};
-use decibell_theme::ThemeId;
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, Bounds, DispatchPhase, ElementId, Entity, Focusable as _, Hsla,
     IntoElement, MouseButton, Pixels, RenderOnce, ScrollEvent, SharedString, Transformation,
-    Window, canvas, div, linear_color_stop, linear_gradient, prelude::*, px,
+    Window, canvas, div, prelude::*, px,
     radians, svg,
 };
 
@@ -33,14 +32,6 @@ const SEARCH_ROW_H: f32 = 16. + 13. * 1.2109 + 1.;
 const GROUP_LABEL_H: f32 = 12. + 16.5;
 /// "No matches": `px-2.5 py-2 text-[12px]`.
 const EMPTY_H: f32 = 16. + 18.;
-/// nocturne's `.dsel-menu` sheen: `linear-gradient(to bottom, rgb(255 244 228 / 0.035), transparent 56px)`
-/// (globals.css, a component rule rather than a token).
-const NOCTURNE_SHEEN: Hsla = Hsla {
-    h: 35. / 360.,
-    s: 1.,
-    l: 0.947,
-    a: 0.035,
-};
 
 /// A leading glyph on an option or the trigger.
 #[derive(Debug, Clone, Copy)]
@@ -934,21 +925,6 @@ fn render_menu<T: Clone + PartialEq + 'static>(args: MenuArgs<T>, window: &mut W
             }
         })
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-        .when(theme.id == ThemeId::Nocturne, |this| {
-            this.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(56.))
-                    .bg(linear_gradient(
-                        180.,
-                        linear_color_stop(NOCTURNE_SHEEN, 0.),
-                        linear_color_stop(NOCTURNE_SHEEN.opacity(0.), 1.),
-                    )),
-            )
-        })
         .children(search)
         .child(
             ScrollArea::new(ElementId::NamedChild(Arc::new(id.clone()), SharedString::new_static("list")))

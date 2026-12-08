@@ -76,7 +76,7 @@ fn header(cx: &App) -> impl IntoElement {
                         .weight(700.),
                 )
                 .child(
-                    Label::new(format!("{} · {:?}", theme.id, theme.id.mode()))
+                    Label::new(theme.id.as_str())
                         .font(FontRole::Meta)
                         .size(theme.scaled.text_meta)
                         .color(theme.color_text_muted),

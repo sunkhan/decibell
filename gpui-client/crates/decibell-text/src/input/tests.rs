@@ -14,7 +14,7 @@ use super::history::EditKind;
 use crate::{Affinity, Engine, FontSpec, TextStyle};
 
 fn engine() -> Rc<Engine> {
-    let platform = gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Inter");
+    let platform = gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Plex");
     let fonts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/fonts/static");
     let mut files: Vec<_> = std::fs::read_dir(fonts)
         .expect("gpui-client/assets/fonts/static")
@@ -30,7 +30,7 @@ fn engine() -> Rc<Engine> {
 }
 
 fn style(engine: &Engine) -> InputStyle {
-    let face = engine.face(&FontSpec::new("Decibell Inter", 400));
+    let face = engine.face(&FontSpec::new("Decibell Plex", 400));
     InputStyle::new(TextStyle::new(face, 13., Hsla::default()))
 }
 

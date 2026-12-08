@@ -3,9 +3,9 @@
 //!
 //! A plain text area over the raw wire string (no emoji atoms, no shortcode expansion, no
 //! preview), `rounded-md border bg-bg-lighter px-3 py-2 text-body leading-body`, focused with the
-//! caret at the end, and the hint under it: "escape to **cancel** • enter to **save**". Enter saves
-//! the trimmed text (nothing when it is empty: no delete prompt), Shift+Enter breaks the line,
-//! Escape cancels. The list asks for the editor's height before it lays the row out
+//! caret at the end, and the hint under it: "escape to **cancel** • enter to **save**" (or
+//! **delete** when the field is empty). Enter saves the trimmed text — or triggers the delete
+//! action when empty — Shift+Enter breaks the line, Escape cancels. The list asks for the editor's height before it lays the row out
 //! ([`InlineEditorSlot::height`]): it is computed from the text exactly as the field lays it out
 //! (one paragraph per hard line, an empty line as a space), so the row never jumps; when an edit
 //! changes the number of lines the list is asked to measure again (`invalidate_slots`).
@@ -165,6 +165,8 @@ pub struct InlineEditor {
     saving: Option<Task<()>>,
     /// Why the last save couldn't go out (shown under the field until the text changes).
     error: Option<SharedString>,
+    /// Whether the trimmed input is currently empty (switches the hint from "save" to "delete").
+    empty: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -177,13 +179,17 @@ impl InlineEditor {
         let subscriptions = vec![cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| match event {
             InputEvent::Submit => {
                 let trimmed = input.read(cx).value().trim().to_string();
-                if !trimmed.is_empty() {
-                    this.finish(Some(trimmed), window, cx);
-                }
+                this.finish(Some(trimmed), window, cx);
             }
             InputEvent::Escape => this.finish(None, window, cx),
             InputEvent::Change => {
-                if this.error.take().is_some() {
+                let empty = input.read(cx).value().trim().is_empty();
+                let mut dirty = this.error.take().is_some();
+                if this.empty != empty {
+                    this.empty = empty;
+                    dirty = true;
+                }
+                if dirty {
                     cx.notify();
                 }
                 this.text_changed(window, cx)
@@ -200,6 +206,7 @@ impl InlineEditor {
             told: Cell::new(0.),
             saving: None,
             error: None,
+            empty: message.content.trim().is_empty(),
             _subscriptions: subscriptions,
         }
     }
@@ -326,7 +333,21 @@ impl Render for InlineEditor {
                     )
                     .child(hint("•", ink.color_text_muted))
                     .child(hint("enter to", ink.color_text_muted))
-                    .child(hint("save", ink.color_accent)),
+                    .child(
+                        div()
+                            .id("edit-submit")
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let trimmed = this.input.read(cx).value().trim().to_string();
+                                this.finish(Some(trimmed), window, cx);
+                            }))
+                            .child(
+                                Label::new(if self.empty { "delete" } else { "save" })
+                                    .size(ink.text_meta)
+                                    .color(if self.empty { ink.color_error } else { ink.color_accent })
+                                    .nowrap(),
+                            ),
+                    ),
             )
             .when_some(self.error.clone(), |this, error| {
                 this.child(

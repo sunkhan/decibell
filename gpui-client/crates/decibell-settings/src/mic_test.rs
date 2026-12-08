@@ -52,6 +52,10 @@ pub struct Processing {
     pub threshold_db: Option<f32>,
     pub auto_sensitivity: bool,
     pub studio_mode: bool,
+    pub secondary_enabled: bool,
+    pub secondary_device: Option<String>,
+    pub secondary_volume: f32,
+    pub secondary_processing: bool,
 }
 
 impl Default for Processing {
@@ -67,6 +71,10 @@ impl Default for Processing {
             threshold_db: None,
             auto_sensitivity: false,
             studio_mode: false,
+            secondary_enabled: false,
+            secondary_device: None,
+            secondary_volume: 1.0,
+            secondary_processing: false,
         }
     }
 }
@@ -118,6 +126,10 @@ impl MicTest for CoreMicTest {
             threshold_db: processing.threshold_db,
             auto_sensitivity: processing.auto_sensitivity,
             studio_mode: processing.studio_mode,
+            secondary_enabled: processing.secondary_enabled,
+            secondary_device: processing.secondary_device,
+            secondary_volume: processing.secondary_volume,
+            secondary_processing: processing.secondary_processing,
         };
         // Refused while a voice session or call holds the microphone. A device that can't be
         // opened is not an error here: it opens on the test's thread and is only logged.

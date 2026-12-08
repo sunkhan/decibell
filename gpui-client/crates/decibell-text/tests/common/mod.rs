@@ -25,7 +25,7 @@ pub fn assets() -> std::path::PathBuf {
 
 /// GPUI's cosmic-text system with the bundled static faces and nothing else.
 pub fn engine() -> Rc<Engine> {
-    let platform = gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Inter");
+    let platform = gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Plex");
     let mut fonts = Vec::new();
     let mut files: Vec<_> = std::fs::read_dir(assets().join("fonts/static"))
         .expect("gpui-client/assets/fonts/static")

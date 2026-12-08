@@ -31,7 +31,6 @@ use gpui::{
     KeyDownEvent, ObjectFit, Render, SharedString, Window, div, img, linear_color_stop, linear_gradient, prelude::*, px,
 };
 
-use crate::glow::{GLOW_MARGIN, active_tile_glow, glow_svg};
 use crate::slots::{PaneHost, Slot};
 
 /// Focus handles a view fills as it renders, in drawn order, for the arrow keys of the view
@@ -91,8 +90,6 @@ pub struct ServerBar {
     /// Picture versions asked for (the renderer's module-level `inflightFetches`).
     asked: HashMap<ServerId, SharedString>,
     pictures: HashMap<ServerId, Picture>,
-    /// The glow's SVG for the theme's tile radius.
-    glow: Option<(f32, Vec<u8>)>,
     unread_dms: PaneHost,
     /// The scroll position of the tiles between Home and Browse.
     strip: StripHandle,
@@ -108,7 +105,6 @@ pub struct ServerBar {
     /// The tile that had the focus at the last render (a newly focused one is brought into view).
     focused_tile: Option<FocusTarget>,
     _watch: Watch,
-    _activation: gpui::Subscription,
 }
 
 /// What of the strip holds the focus.
@@ -119,7 +115,7 @@ enum FocusTarget {
 }
 
 impl ServerBar {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = Model::global(cx).clone();
         let mut watch = Watch::new();
         watch.store(&model.servers, cx).store(&model.connections, cx).store_if(&model.nav, cx, |this, nav, _| {
@@ -135,7 +131,6 @@ impl ServerBar {
             nav: (nav.active_view, nav.active_server),
             asked: HashMap::new(),
             pictures: HashMap::new(),
-            glow: None,
             unread_dms: PaneHost::default(),
             strip: StripHandle::new(),
             reveal_active: true,
@@ -146,8 +141,6 @@ impl ServerBar {
             unread_focus: FocusList::default(),
             focused_tile: None,
             _watch: watch,
-            // The glow breathes only while the window is focused.
-            _activation: cx.observe_window_activation(window, |_, _, cx| cx.notify()),
         }
     }
 
@@ -205,13 +198,6 @@ impl ServerBar {
         self.pictures.insert(server, Picture { version: version.clone(), image: image.clone() });
         image
     }
-
-    fn glow_data(&mut self, radius: f32) -> &[u8] {
-        if self.glow.as_ref().is_none_or(|(r, _)| *r != radius) {
-            self.glow = Some((radius, glow_svg(TILE_WIDTH, TILE_HEIGHT, radius)));
-        }
-        &self.glow.as_ref().expect("just set").1
-    }
 }
 
 /// `data:image/<type>;base64,<bytes>` → an image GPUI decodes when drawn, through the bound every
@@ -249,8 +235,6 @@ impl Render for ServerBar {
         let model = Model::global(cx).clone();
         let chrome = crate::ink::base(cx);
         let (view, active_server) = self.nav;
-        let breathing = window.is_window_active();
-        log::debug!("[server bar] render, window active: {breathing}");
 
         // The tiles: memberships connected or still connecting, in the order central listed them.
         let tiles: Vec<(ServerId, SharedString, Pending, SharedString)> = {
@@ -333,7 +317,6 @@ impl Render for ServerBar {
         }
 
         let ring = ring(cx);
-        let zed_tiles = cx.theme().style.zed_server_tiles;
         let home_active = view == ActiveView::Home;
         let home = square("server-bar-home")
             .track_focus(&self.home_focus)
@@ -343,18 +326,15 @@ impl Render for ServerBar {
             })
             .relative()
             .children(crate::probes::probe("home"))
-            .rounded(if zed_tiles { chrome.radius_md } else { chrome.radius_sm })
+            .rounded(chrome.radius_md)
             .map(|this| {
                 if home_active {
                     this.bg(chrome.color_accent)
-                } else if zed_tiles {
+                } else {
                     this.bg(chrome.color_bg_dark)
                         .border_1()
                         .border_color(chrome.color_border_divider)
                         .hover(|s| s.bg(chrome.color_surface_hover).border_color(chrome.color_border))
-                } else {
-                    this.bg(chrome.color_surface_active)
-                        .hover(|s| s.bg(chrome.color_accent))
                 }
             })
             .group("server-bar-home")
@@ -366,23 +346,19 @@ impl Render for ServerBar {
                     .color(if home_active { chrome.color_on_accent } else { chrome.color_text_secondary })
                     .group_hover(
                         "server-bar-home",
-                        if home_active || !zed_tiles { chrome.color_on_accent } else { chrome.color_text_primary },
+                        if home_active { chrome.color_on_accent } else { chrome.color_text_primary },
                     ),
             );
 
         let image_cache = decibell_common::shared_image_cache(cx);
-        let radius = f32::from(chrome.radius_md);
         let mut tile_elements: Vec<AnyElement> = Vec::with_capacity(tiles.len());
         for (id, name, state, version) in tiles {
-            let pending = state != Pending::No;
             // Active only while the user looks at it (server or voice view): on home / browse /
             // dm the active community is remembered but not shown as active.
             let active = active_server == Some(id) && matches!(view, ActiveView::Server | ActiveView::Voice);
             let picture = if version.is_empty() { None } else { Some(self.picture(id, &version, cx)) };
-            // Zed-style server tiles use a crisp static active border + bottom accent bar (0 idle FPS).
-            let glow = (!zed_tiles && active && !pending).then(|| self.glow_data(radius).to_vec());
             let focus = self.tile_focus[&id].clone();
-            tile_elements.push(tile(id, name, state, active, picture, glow, breathing, &image_cache, focus, cx));
+            tile_elements.push(tile(id, name, state, active, picture, &image_cache, focus, cx));
         }
         let any_tiles = !tile_elements.is_empty();
 
@@ -397,15 +373,10 @@ impl Render for ServerBar {
             .map(|this| {
                 if browse_active {
                     this.bg(chrome.color_success)
-                } else if zed_tiles {
+                } else {
                     this.border_1()
                         .border_dashed()
                         .border_color(chrome.color_border)
-                        .hover(|s| s.border_color(chrome.color_accent).bg(chrome.color_accent_soft))
-                } else {
-                    this.border(px(1.5))
-                        .border_dashed()
-                        .border_color(chrome.color_text_muted)
                         .hover(|s| s.border_color(chrome.color_accent).bg(chrome.color_accent_soft))
                 }
             })
@@ -417,7 +388,6 @@ impl Render for ServerBar {
             .child(
                 Icon::new(IconName::SettingsPlus)
                     .size(px(20.))
-                    .when(!zed_tiles, |icon| icon.stroke_width(2.5))
                     .color(if browse_active { chrome.color_on_accent } else { chrome.color_text_muted })
                     .group_hover("server-bar-browse", if browse_active { chrome.color_on_accent } else { chrome.color_accent }),
             );
@@ -442,7 +412,7 @@ impl Render for ServerBar {
             .item_gap(px(8.))
             .item_padding(px(8.))
             .fade(chrome.color_bg_darkest)
-            .bleed(px(GLOW_MARGIN))
+            .bleed(px(4.))
             .child(unread)
             .children(tile_elements);
 
@@ -462,21 +432,8 @@ impl Render for ServerBar {
     }
 }
 
-/// The 20 × 3 px accent bar 9 px under an active tile, centred (`-bottom-[9px] left-1/2 h-[3px]
-/// w-5 -translate-x-1/2 rounded-t`).
-fn active_indicator(accent: Hsla) -> impl IntoElement + use<> {
-    div()
-        .absolute()
-        .bottom(px(-9.))
-        .left(px((TILE_WIDTH - 20.) / 2.))
-        .w_5()
-        .h(px(3.))
-        .rounded_t(px(4.))
-        .bg(accent)
-}
-
-/// Zed-style crisp 2 px bottom accent bar flush inside an active server tile.
-fn zed_active_rail(accent: Hsla) -> impl IntoElement + use<> {
+/// Crisp 2 px bottom accent bar flush inside an active server tile.
+fn active_rail(accent: Hsla) -> impl IntoElement + use<> {
     div()
         .absolute()
         .bottom_0()
@@ -529,15 +486,12 @@ fn tile(
     state: Pending,
     active: bool,
     picture: Option<Option<Arc<Image>>>,
-    glow: Option<Vec<u8>>,
-    breathing: bool,
     image_cache: &gpui::Entity<decibell_common::BoundedImageCache>,
     focus: FocusHandle,
     cx: &App,
 ) -> AnyElement {
     let chrome = crate::ink::base(cx);
     let style = cx.theme().style;
-    let zed_tiles = style.zed_server_tiles;
     let group: SharedString = format!("server-tile-{}", id.get()).into();
     let pending = state != Pending::No;
     let title: SharedString = state.title(&name).unwrap_or_else(|| name.clone());
@@ -589,14 +543,12 @@ fn tile(
             }
             button
                 .justify_center()
-                .when(zed_tiles, |this| {
-                    this.overflow_hidden()
-                        .border_1()
-                        .border_color(if active && !pending {
-                            hsla(style.server_tile_active_border)
-                        } else {
-                            chrome.color_border_divider
-                        })
+                .overflow_hidden()
+                .border_1()
+                .border_color(if active && !pending {
+                    hsla(style.server_tile_active_border)
+                } else {
+                    chrome.color_border_divider
                 })
                 .when(pending, |this| this.opacity(0.6))
                 .child(face)
@@ -620,28 +572,16 @@ fn tile(
                         );
                     this.child(if pending { label } else { label.group_hover(group.clone(), |s| s.opacity(0.)) })
                 })
-                .when(active && !pending, |this| {
-                    if zed_tiles {
-                        this.child(zed_active_rail(chrome.color_accent))
-                    } else {
-                        this.child(active_indicator(chrome.color_accent))
-                    }
-                })
+                .when(active && !pending, |this| this.child(active_rail(chrome.color_accent)))
         }
         // The letter branch.
         None => {
             let (bg, text) = if pending {
                 (chrome.color_surface_hover, chrome.color_text_muted)
-            } else if zed_tiles {
-                if active {
-                    (hsla(style.server_tile_active_bg), chrome.color_text_bright)
-                } else {
-                    (hsla(style.server_tile_bg), chrome.color_text_secondary)
-                }
             } else if active {
-                (chrome.color_accent, chrome.color_on_accent)
+                (hsla(style.server_tile_active_bg), chrome.color_text_bright)
             } else {
-                (chrome.color_surface_active, chrome.color_text_secondary)
+                (hsla(style.server_tile_bg), chrome.color_text_secondary)
             };
             let base = {
                 let t = cx.theme();
@@ -653,22 +593,16 @@ fn tile(
             button
                 .gap_2()
                 .bg(bg)
-                .when(zed_tiles, |this| {
-                    this.overflow_hidden()
-                        .border_1()
-                        .border_color(if active && !pending {
-                            hsla(style.server_tile_active_border)
-                        } else {
-                            chrome.color_border_divider
-                        })
+                .overflow_hidden()
+                .border_1()
+                .border_color(if active && !pending {
+                    hsla(style.server_tile_active_border)
+                } else {
+                    chrome.color_border_divider
                 })
                 .when(pending, |this| this.opacity(0.6))
                 .when(!pending && !active, |this| {
-                    if zed_tiles {
-                        this.hover(|s| s.bg(chrome.color_surface_hover).border_color(chrome.color_border))
-                    } else {
-                        this.hover(|s| s.bg(chrome.color_accent))
-                    }
+                    this.hover(|s| s.bg(chrome.color_surface_hover).border_color(chrome.color_border))
                 })
                 .child(
                     div()
@@ -688,18 +622,12 @@ fn tile(
                         .min_w_0()
                         .text_color(text)
                         .when(!pending && !active, |this| {
-                            let hover_fg = if zed_tiles { chrome.color_text_primary } else { chrome.color_on_accent };
+                            let hover_fg = chrome.color_text_primary;
                             this.group_hover(group.clone(), move |s| s.text_color(hover_fg))
                         })
-                        .child(Label::new(name).font(FontRole::Tile).size(13.).weight(if zed_tiles { 500. } else { 600. }).truncate()),
+                        .child(Label::new(name).font(FontRole::Tile).size(13.).weight(500.).truncate()),
                 )
-                .when(active && !pending, |this| {
-                    if zed_tiles {
-                        this.child(zed_active_rail(chrome.color_accent))
-                    } else {
-                        this.child(active_indicator(chrome.color_accent))
-                    }
-                })
+                .when(active && !pending, |this| this.child(active_rail(chrome.color_accent)))
         }
     };
 
@@ -708,9 +636,6 @@ fn tile(
         .flex_none()
         .w(px(TILE_WIDTH))
         .h(px(TILE_HEIGHT))
-        .when_some(glow, |this, data| {
-            this.child(active_tile_glow(&data, TILE_WIDTH, TILE_HEIGHT, chrome.color_accent, breathing))
-        })
         .child(button)
         .into_any_element()
 }

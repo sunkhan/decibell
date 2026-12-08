@@ -1,20 +1,21 @@
-//! The Go Live dialog (`CaptureSourcePicker.tsx`, `goLive/*`): the destination, what will be
-//! shared (on Linux the desktop's own portal dialog picks it after Go Live: there is no in-app
-//! source grid), four quality presets, the options (share sound with the app picker, show the
-//! cursor) and Advanced (resolution incl. "Source", frame rate 5–120, bitrate, codec, sound
-//! bitrate). On a wide window the options sit in a panel beside the dialog.
+//! The Go Live dialog (`GoLiveDialog`): a single GPUI Pure Black modal with two views.
 //!
-//! Go Live calls the model's `go_live` (the core opens the portal and the encoder); the dialog
-//! shows "Starting…", the core's refusal, and closes once the stream is live. Presets the probe
-//! says this machine can't encode (software-only encoders past their CPU ceiling) are greyed out.
-//!
-//! On Windows the dialog has its own grid of screens and windows (`goLive/SourceGrid.tsx`
-//! over `desktopCapturer`): [`crate::sources`] lists them with a still each, on a background
-//! thread, now and every [`SOURCES_POLL`] while the dialog is open and never otherwise; the
-//! tile picked becomes `OwnStream::source_id`, which `go_live` hands to the core.
+//! - **Launch** (default):
+//!   - On Windows (`sources::supported()`), shows the Screens / Windows thumbnail grid; clicking
+//!     any tile starts streaming that source immediately. A compact footer strip shows the active
+//!     saved setup, a quick Sound toggle, and a `Settings` button.
+//!   - On Linux / macOS (desktop portal picker), shows a compact prompt with the active saved
+//!     setup + `Settings` button, a quick Sound toggle, `Cancel`, and `Go Live` (also `Enter`).
+//! - **Stream settings** (in-modal sub-view):
+//!   - Quality presets (`Smooth`, `Sharp`, `Slides`, `Data saver`), Options (`Share sound` with
+//!     the `All apps` / `Only these` app picker, `Show my cursor`), and collapsible `Advanced`
+//!     (resolution, frame rate, video bitrate, codec with encoder/compatibility notes, sound
+//!     bitrate). Every change persists immediately to `config.json`.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::hash::{Hash as _, Hasher as _};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,27 +29,60 @@ use decibell_model::live::voice::streams::OwnStreamPhase;
 use decibell_model::{Model, actions};
 use decibell_ui::{
     ActiveTheme as _, CloseRequest, FontRole, Icon, IconName, Label, Modal, SectionLabel, Segment, SegmentedControl,
-    Slider, Spinner, Switch, title_tooltip,
+    Slider, Spinner, Switch, hsla, motion, title_tooltip,
 };
 use gpui::{
     AnyElement, App, ClickEvent, Context, Entity, ImageSource, IntoElement, ObjectFit, Render, RenderImage,
-    SharedString, Subscription, Task, Window, div, img, prelude::*, px,
+    SharedString, Subscription, Task, Window, canvas, div, img, prelude::*, px,
 };
 
-use crate::sources::{self, ListedSource, SourceKind};
-
 use crate::codecs::Encoders;
+use crate::sources::{self, ListedSource, SourceKind};
 use crate::state::VoiceUi;
 
 const BITRATE_MIN: f32 = 1000.;
 const BITRATE_MAX: f32 = 30000.;
-/// Shown under Advanced's frame rate when Source at 120 fps plans a 4K-capable hardware encoder (a12, D-13).
+/// Shown under Advanced's frame rate when Source at 120 fps plans a 4K-capable hardware encoder.
 pub(crate) const FPS_NOTE: &str = "On a 4K screen, this computer may not keep up with 120 fps: viewers would see fewer frames.";
 /// The picker re-lists apps this often while it is on screen (apps start and stop playing).
 pub const APPS_POLL: Duration = Duration::from_millis(2000);
-/// The source grid lists again this often while the dialog is open (`SourceGrid.tsx`
-/// `REFRESH_MS`): windows open and close, and the stills go stale.
+/// The source grid lists again this often while the dialog is open (`REFRESH_MS`).
 pub const SOURCES_POLL: Duration = Duration::from_millis(5000);
+/// Fast-start, velvety deceleration curve for dialog morphs and drawer reveals.
+const SHEET_EASE: motion::CubicBezier = motion::CubicBezier::new(0.22, 1.0, 0.36, 1.0);
+const VIEW_ENTER: motion::Transition = motion::Transition::new(220, SHEET_EASE);
+const CARD_WIDTH: motion::Transition = motion::Transition::new(240, SHEET_EASE);
+const ADV_DRAWER: motion::Transition = motion::Transition::new(260, SHEET_EASE);
+const SOUND_REVEAL: motion::Transition = motion::Transition::new(240, SHEET_EASE);
+const APPS_REVEAL: motion::Transition = motion::Transition::new(220, SHEET_EASE);
+
+/// Maps a `0..1` transition onto a sub-window `[start, end]` for subtle staggered entrances.
+fn stagger(t: f32, start: f32, end: f32) -> f32 {
+    if end <= start {
+        return 1.;
+    }
+    ((t - start) / (end - start)).clamp(0., 1.)
+}
+
+/// Non-interactive observer that records the rendered card height for smooth Launch → Settings unfurls.
+fn record_height(slot: Rc<Cell<f32>>) -> impl IntoElement {
+    canvas(
+        move |bounds, _, _| {
+            slot.set(f32::from(bounds.size.height));
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoLiveView {
+    Launch,
+    Settings,
+}
 
 /// A screen or window in the grid.
 struct GridSource {
@@ -79,9 +113,29 @@ fn render_image(bitmap: sources::Bitmap) -> Option<Arc<RenderImage>> {
 pub struct GoLiveDialog {
     ui: Entity<VoiceUi>,
     open: bool,
+    view: GoLiveView,
     advanced: bool,
     /// The attempt this dialog started (closes when it goes live).
     started: bool,
+    /// Bumped on every fresh open so width/drawer transitions begin settled.
+    open_gen: u64,
+    /// Bumped on each Launch ↔ Settings navigation to trigger a directional entrance.
+    view_gen: u64,
+    /// `+1.0` pushing into Settings, `-1.0` popping back to Launch, `0.0` initial open.
+    view_dir: f32,
+    /// Last painted outer card height (pixels).
+    last_card_h: Rc<Cell<f32>>,
+    /// Card height captured when entering Settings, to smoothly unfurl Launch → Settings.
+    morph_from_h: f32,
+    /// Last painted height of the Share sound picker body, for pixel-exact accordion reveal.
+    sound_picker_h: Rc<Cell<f32>>,
+    /// Last painted height of the stream-audio apps list, for pixel-exact list reveal.
+    apps_list_h: Rc<Cell<f32>>,
+    /// Unclipped natural heights of Settings header/footer/left/advanced panes for exact unfurl.
+    settings_header_h: Rc<Cell<f32>>,
+    settings_footer_h: Rc<Cell<f32>>,
+    settings_left_h: Rc<Cell<f32>>,
+    settings_adv_h: Rc<Cell<f32>>,
     apps_timer: Option<Task<()>>,
     /// The source grid (Windows): which tab shows, what was listed last, and the task that
     /// lists while the dialog is open.
@@ -108,18 +162,28 @@ impl GoLiveDialog {
             .store_if(&model.live.voice.stream_audio_apps, cx, |this: &mut Self, _, _| this.open)
             .store_if(&encoders, cx, |this: &mut Self, _, _| this.open)
             .store_if(&model.live.voice.session, cx, |this: &mut Self, _, _| this.open);
-        // Caps that arrive while the dialog is open may grey the chosen preset out.
         let fit = cx.observe(&encoders, |this, _, cx| {
             if this.open {
                 fit_to_encoders(cx);
             }
         });
-        // Closed until the first render sees it open (so an open-at-creation runs the opening).
         Self {
             ui,
             open: false,
+            view: GoLiveView::Launch,
             advanced: false,
             started: false,
+            open_gen: 0,
+            view_gen: 0,
+            view_dir: 0.,
+            last_card_h: Rc::new(Cell::new(0.)),
+            morph_from_h: 0.,
+            sound_picker_h: Rc::new(Cell::new(0.)),
+            apps_list_h: Rc::new(Cell::new(0.)),
+            settings_header_h: Rc::new(Cell::new(0.)),
+            settings_footer_h: Rc::new(Cell::new(0.)),
+            settings_left_h: Rc::new(Cell::new(0.)),
+            settings_adv_h: Rc::new(Cell::new(0.)),
             apps_timer: None,
             source_tab: SourceKind::Screen,
             sources: Vec::new(),
@@ -131,9 +195,8 @@ impl GoLiveDialog {
         }
     }
 
-    /// Lists the sources now and every [`SOURCES_POLL`] while `on` (the dialog is open on a
-    /// platform with the grid). Off: the task is dropped and the stills are released, so a
-    /// closed dialog costs no thread, no timer and no texture.
+    /// Lists the sources now and every [`SOURCES_POLL`] while `on` (the dialog is on its Launch
+    /// view on a platform with the grid). Off: the task is dropped and the stills are released.
     fn keep_sources_fresh(&mut self, on: bool, cx: &mut Context<Self>) {
         let on = on && sources::supported();
         if on == self.sources_task.is_some() {
@@ -152,7 +215,6 @@ impl GoLiveDialog {
         }
         self.sources_task = Some(cx.spawn(async |this, cx| {
             loop {
-                // Stills for the tab on screen only; icons for windows not asked yet.
                 let Ok((tab, asked)) = this.update(cx, |this, _| {
                     let asked: HashSet<String> =
                         this.sources.iter().filter(|s| s.icon_asked).map(|s| s.id.to_string()).collect();
@@ -171,8 +233,7 @@ impl GoLiveDialog {
         }));
     }
 
-    /// A listing arrived: the grid becomes it, keeping the stills and icons it did not bring
-    /// (the other tab's, an unchanged one's) and releasing the ones it replaced.
+    /// A listing arrived: update the grid, keeping unchanged stills/icons and releasing dropped ones.
     fn sources_listed(&mut self, listed: Result<Vec<ListedSource>, String>, cx: &mut Context<Self>) {
         let listed = match listed {
             Ok(listed) => listed,
@@ -218,7 +279,6 @@ impl GoLiveDialog {
                 }
             }
             if source.kind == SourceKind::Window && !entry.icon_asked {
-                // This listing was asked for the icon, whether or not the window has one.
                 entry.icon_asked = true;
                 if let Some(icon) = source.icon.and_then(render_image) {
                     entry.icon = Some(icon);
@@ -226,10 +286,8 @@ impl GoLiveDialog {
                 }
             }
             self.sources.push(entry);
-            // The order is the listing's (screens, then windows front to back).
             changed |= self.sources.len() - 1 != position;
         }
-        // What is left of the old list is gone from the desktop.
         changed |= !old.is_empty();
         for gone in old {
             dropped.extend(gone.still);
@@ -246,18 +304,44 @@ impl GoLiveDialog {
     fn show_source_tab(&mut self, tab: SourceKind, cx: &mut Context<Self>) {
         if self.source_tab != tab {
             self.source_tab = tab;
-            // List again at once, with stills for this tab.
             self.sources_task = None;
             self.keep_sources_fresh(true, cx);
             cx.notify();
         }
     }
 
+    fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.view = GoLiveView::Settings;
+        self.view_gen = self.view_gen.wrapping_add(1);
+        self.view_dir = 1.;
+        self.morph_from_h = self.last_card_h.get();
+        cx.notify();
+    }
+
+    fn back_to_launch(&mut self, cx: &mut Context<Self>) {
+        self.view = GoLiveView::Launch;
+        self.view_gen = self.view_gen.wrapping_add(1);
+        self.view_dir = -1.;
+        self.morph_from_h = 0.;
+        cx.notify();
+    }
+
+    fn start_stream(&mut self, cx: &mut Context<Self>) {
+        self.started = true;
+        actions::voice::go_live(cx);
+    }
+
+    fn start_with_source(&mut self, id: String, cx: &mut Context<Self>) {
+        let model = Model::global(cx).clone();
+        model.live.voice.own_stream.update(cx, |own, cx| own.set_source(Some(id), cx));
+        self.start_stream(cx);
+    }
+
     fn close(&mut self, cx: &mut Context<Self>) {
         self.ui.update(cx, |u, cx| u.close_go_live(cx));
     }
 
-    /// Re-list the stream-audio apps now and every [`APPS_POLL`] while the picker shows.
+    /// Re-list the stream-audio apps now and every [`APPS_POLL`] while the settings picker shows.
     fn keep_apps_fresh(&mut self, on: bool, cx: &mut Context<Self>) {
         if on == self.apps_timer.is_some() {
             return;
@@ -287,11 +371,8 @@ fn settings(cx: &App) -> StreamSettings {
     StreamSettings::of(Model::global(cx).settings.read(cx).get())
 }
 
-/// On a machine whose only encoder is software, settings past its ceiling are greyed out (the
-/// presets, Advanced's resolution and frame rate) and can't stay chosen: they become the
-/// encodable preset with the most pixels a second (Data saver on a typical CPU), as a click on
-/// that card would make them. The renderer has no software encoder and greys nothing; with
-/// hardware encoders this does nothing.
+/// On a machine whose only encoder is software, settings past its ceiling are greyed out and
+/// can't stay chosen: they become the encodable preset with the most pixels a second.
 fn fit_to_encoders(cx: &mut App) {
     let entity = Encoders::global(cx);
     let target = {
@@ -308,8 +389,7 @@ fn fit_to_encoders(cx: &mut App) {
     }
 }
 
-/// The encodable preset with the most pixels a second ("Source" judged at 1440p, as
-/// [`Encoders::can_encode`] does).
+/// The encodable preset with the most pixels a second ("Source" judged at 1440p).
 fn best_encodable_preset(can_encode: impl Fn(StreamResolution, u32) -> bool) -> Option<&'static StreamPreset> {
     STREAM_PRESETS.iter().filter(|p| can_encode(p.resolution, p.fps)).max_by_key(|p| {
         let (w, h) = match p.resolution.request_size() {
@@ -320,9 +400,35 @@ fn best_encodable_preset(can_encode: impl Fn(StreamResolution, u32) -> bool) -> 
     })
 }
 
-/// The preset the settings match (`matchPreset`).
+/// The preset the settings match.
 fn active_preset(s: &StreamSettings) -> Option<&'static StreamPreset> {
     s.preset()
+}
+
+fn quality_summary(s: &StreamSettings) -> String {
+    match active_preset(s) {
+        Some(p) => format!("{} · {}", p.label, p.spec),
+        None => format!("Custom · {} · {} fps", s.resolution.label(), s.fps),
+    }
+}
+
+fn audio_short(s: &StreamSettings, sound_available: bool) -> String {
+    if !sound_available || !s.share_audio {
+        return "Sound off".into();
+    }
+    match s.audio_mode {
+        StreamAudioMode::All => "All apps".into(),
+        StreamAudioMode::Selected => {
+            let n = s.audio_apps.len();
+            if n == 0 {
+                "Only selected".into()
+            } else if n == 1 {
+                "1 app".into()
+            } else {
+                format!("{n} apps")
+            }
+        }
+    }
 }
 
 impl Render for GoLiveDialog {
@@ -330,11 +436,14 @@ impl Render for GoLiveDialog {
         crate::trace("GoLiveDialog");
         let open = self.ui.read(cx).go_live;
         if open && !self.open {
-            // Settings that match no preset open Advanced, where they were made.
             let forced = self.ui.read(cx).advanced_on_open;
-            self.advanced = forced.unwrap_or_else(|| active_preset(&settings(cx)).is_none());
+            self.view = if forced == Some(true) { GoLiveView::Settings } else { GoLiveView::Launch };
+            self.advanced = forced.unwrap_or_else(|| settings(cx).advanced_open);
             self.started = false;
-            // A greyed preset can't stay the choice.
+            self.open_gen = self.open_gen.wrapping_add(1);
+            self.view_gen = 0;
+            self.view_dir = 0.;
+            self.morph_from_h = 0.;
             cx.defer(fit_to_encoders);
         }
         self.open = open;
@@ -342,7 +451,6 @@ impl Render for GoLiveDialog {
         let model = Model::global(cx).clone();
         let phase = model.live.voice.own_stream.read(cx).phase.clone();
         if open && self.started && matches!(phase, OwnStreamPhase::Live(_)) {
-            // It went live: the dialog's job is done.
             self.started = false;
             let ui = self.ui.clone();
             cx.defer(move |cx| ui.update(cx, |u, cx| u.close_go_live(cx)));
@@ -350,380 +458,125 @@ impl Render for GoLiveDialog {
         let s = settings(cx);
         let sound_available = actions::voice::can_pick_stream_audio_apps();
         let share_audio = sound_available && s.share_audio;
-        self.keep_apps_fresh(open && share_audio, cx);
+        let split = sources::supported();
+        let starting = phase == OwnStreamPhase::Starting;
+        self.keep_apps_fresh(open && sound_available, cx);
         self.keep_sources_fresh(open, cx);
-        let modal = Modal::new("go-live", open)
+
+        let mut modal = Modal::new("go-live", open)
             .padding(24., 24.)
-            .on_close(cx.listener(|this, _: &CloseRequest, _, cx| this.close(cx)));
+            .on_close(cx.listener(|this, req: &CloseRequest, _, cx| {
+                if *req == CloseRequest::Escape && this.view == GoLiveView::Settings {
+                    this.back_to_launch(cx);
+                } else {
+                    this.close(cx);
+                }
+            }));
+        if open && !split && !starting && self.view == GoLiveView::Launch {
+            let entity = cx.entity();
+            modal = modal.on_enter(move |_, cx| {
+                entity.update(cx, |this, cx| this.start_stream(cx));
+            });
+        }
         if !open {
             return modal.into_any_element();
         }
-        let starting = phase == OwnStreamPhase::Starting;
+
         let error = model.live.voice.own_stream.read(cx).error.clone();
-        // Windows (our own source grid, `NEEDS_CUSTOM_PICKER`): the renderer's `split` layout.
-        let split = sources::supported();
-        let viewport = f32::from(decibell_ui::visible_window_bounds(window, cx).size.width);
-        // The options panel fits beside the dialog (`withPanel`: 74rem with the grid, 55rem without).
-        let wide = viewport >= if split { 1184. } else { 880. };
-        // Tailwind's `lg:` (the grid fills its column, three window columns, side by side).
-        let lg = viewport >= 1024.;
-        let picked = split.then(|| model.live.voice.own_stream.read(cx).source_id.clone()).flatten();
-        let picked_source = picked.as_deref().and_then(|id| self.sources.iter().find(|s| s.id.as_ref() == id)).map(|s| (s.name.clone(), s.still.clone()));
-        let this = cx.entity().downgrade();
+        let visible = decibell_ui::visible_window_bounds(window, cx);
+        let max_h = visible.size.height - px(48.);
+        let avail_w = (f32::from(visible.size.width) - 48.).max(320.);
+        let pane_w = (avail_w / 2.).min(440.);
+        let left_collapsed_w = 440.0_f32.min(avail_w);
 
-        let presets = quality_presets(&s, starting, false, cx);
-        let presets_row = (wide && split).then(|| quality_presets(&s, starting, true, cx));
-        let options = option_rows(&s, sound_available, starting, cx);
-        let advanced = advanced(&s, self.advanced, share_audio, starting, wide, this.clone(), cx);
-        let panel_rows = wide.then(|| {
-            let rows = options_for_panel(&s, sound_available, starting, cx);
-            let advanced = advanced_panel(&s, self.advanced, share_audio, starting, this.clone(), cx);
-            (options_divided(rows, cx), advanced)
-        });
-        let go_live_click = cx.listener(|this, _: &ClickEvent, _, cx| {
-            this.started = true;
-            actions::voice::go_live(cx);
-        });
-        let close_click = cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx));
-        let cancel_click = cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx));
-        let source = if split {
-            self.source_grid(starting, lg, cx)
-        } else {
-            system_picker_note(cx).into_any_element()
+        let adv_open = self.view == GoLiveView::Settings && self.advanced;
+        let adv_t = motion::transition_flag(
+            window,
+            cx,
+            SharedString::from(format!("go-live-adv-{}", self.open_gen)),
+            adv_open,
+            ADV_DRAWER,
+        );
+        let left_w = left_collapsed_w + (pane_w - left_collapsed_w) * adv_t;
+        let target_base_w = match self.view {
+            GoLiveView::Launch if split => 640.0_f32.min(avail_w),
+            GoLiveView::Launch => 404.0_f32.min(avail_w),
+            GoLiveView::Settings => left_w,
         };
-        let theme = cx.theme();
-        let summary = {
-            let mut text = match active_preset(&s) {
-                Some(p) => format!("{} · {}", p.label, p.spec),
-                None => format!("Custom · {} · {} fps", s.resolution.label(), s.fps),
-            };
-            if share_audio {
-                text.push_str(" · with sound");
+        let base_w = motion::transition(
+            window,
+            cx,
+            SharedString::from(format!("go-live-w-{}", self.open_gen)),
+            target_base_w,
+            CARD_WIDTH,
+        );
+        let card_w = (base_w + pane_w * adv_t).min(avail_w);
+        let view_t = if self.view_dir == 0. {
+            1.
+        } else {
+            motion::transition_from(
+                window,
+                cx,
+                SharedString::from(format!("go-live-view-{}-{}", self.open_gen, self.view_gen)),
+                0.,
+                1.,
+                VIEW_ENTER,
+            )
+        };
+
+        let card = match self.view {
+            GoLiveView::Launch if split => {
+                self.render_windows_launch(&s, sound_available, share_audio, starting, error, card_w, max_h, view_t, cx)
             }
-            text
+            GoLiveView::Launch => {
+                self.render_portal_launch(&s, sound_available, share_audio, starting, error, card_w, max_h, view_t, cx)
+            }
+            GoLiveView::Settings => self.render_settings_view(
+                &s,
+                split,
+                sound_available,
+                share_audio,
+                starting,
+                error,
+                card_w,
+                pane_w,
+                max_h,
+                view_t,
+                adv_t,
+                window,
+                cx,
+            ),
         };
 
-        let header = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_3p5()
-            .px_5()
-            .pt_5()
-            .pb_4()
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .size_10()
-                    .items_center()
-                    .justify_center()
-                    .rounded(theme.radius_lg)
-                    .bg(theme.color_accent_soft)
-                    .child(Icon::new(IconName::SettingsScreenShare).size(px(19.)).color(theme.color_accent)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Label::new("Go live").font(FontRole::Display).size(16.).line_height(lh(16., cx)).weight(600.).color(theme.color_text_bright))
-                    .children(destination(cx)),
-            )
-            .child(
-                div()
-                    .id("go-live-close")
-                    .group("go-live-close")
-                    .flex()
-                    .flex_none()
-                    .self_start()
-                    .size_8()
-                    .items_center()
-                    .justify_center()
-                    .rounded(theme.radius_sm)
-                    .hover(|st| st.bg(theme.color_surface_hover))
-                    .cursor_pointer()
-                    .tooltip(title_tooltip("Close"))
-                    .on_click(close_click)
-                    .relative()
-                    .children(decibell_shell::probes::probe("go-live-close"))
-                    .child(
-                        Icon::new(IconName::SettingsX)
-                            .size(px(16.))
-                            .color(theme.color_text_muted)
-                            .group_hover("go-live-close", theme.color_text_secondary),
-                    ),
-            );
-
-        let body: AnyElement = if wide && split {
-            // The grid over a row of the four quality cards; only the grid scrolls.
-            div()
-                .id("go-live-body")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .border_t_1()
-                .border_color(theme.color_border_divider)
-                .child(source)
-                .child(
-                    div()
-                        .flex_none()
-                        .border_t_1()
-                        .border_color(theme.color_border_divider)
-                        .px_5()
-                        .pt_4()
-                        .pb_5()
-                        .child(field("Quality", None, None, presets_row.expect("wide split"), cx)),
-                )
-                .into_any_element()
-        } else if split && lg {
-            // One card, the grid beside a 400 px column of settings (`lg:flex-row`).
-            div()
-                .id("go-live-body")
-                .flex()
-                .flex_1()
-                .min_h_0()
-                .border_t_1()
-                .border_color(theme.color_border_divider)
-                .child(source)
-                .child(
-                    div()
-                        .id("go-live-settings")
-                        .relative()
-                        .children(decibell_shell::probes::probe("go-live-settings"))
-                        .flex()
-                        .flex_none()
-                        .flex_col()
-                        .gap_5()
-                        .w(px(400.))
-                        .px_5()
-                        .pt_5()
-                        .pb_5()
-                        .border_l_1()
-                        .border_color(theme.color_border_divider)
-                        .overflow_y_scroll()
-                        .child(field("Quality", None, None, presets, cx))
-                        .child(group("Options", options.into_iter().map(|r| r.into_any_element()).collect(), cx))
-                        .child(advanced),
-                )
-                .into_any_element()
-        } else if wide {
-            div()
-                .id("go-live-body")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .child(source)
-                .child(div().flex_none().px_5().pb_5().child(field("Quality", None, None, presets, cx)))
-                .into_any_element()
-        } else {
-            div()
-                .id("go-live-body")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .child(source)
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .flex_col()
-                        .gap_5()
-                        .px_5()
-                        .pb_5()
-                        .child(field("Quality", None, None, presets, cx))
-                        .child(group("Options", options.into_iter().map(|r| r.into_any_element()).collect(), cx))
-                        .child(advanced),
-                )
-                .into_any_element()
-        };
-
-        let go_live_button = div()
-            .id("go-live-start")
-            .relative()
-            .children(decibell_shell::probes::probe("go-live-start"))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .rounded(theme.radius_sm)
-            .bg(theme.color_accent)
-            .px_4()
-            .py_2()
-            // `disabled={starting || (NEEDS_CUSTOM_PICKER && !picked)}`.
-            .when(starting || (split && picked.is_none()), |this| this.opacity(0.5))
-            .when(!starting && !(split && picked.is_none()), |this| {
-                this.hover(|st| st.bg(theme.color_accent_hover)).cursor_pointer().on_click(go_live_click)
-            })
-            .child(if starting {
-                Spinner::ring().size(px(14.)).color(theme.color_on_accent).into_any_element()
-            } else {
-                Icon::new(IconName::SettingsBroadcast).size(px(15.)).color(theme.color_on_accent).into_any_element()
-            })
-            .child(Label::new(if starting { "Starting…" } else { "Go Live" }).size(13.).weight(600.).color(theme.color_on_accent));
-        let footer = div()
-            .flex_none()
-            .border_t_1()
-            .border_color(theme.color_border_divider)
-            .px_5()
-            .py_3p5()
-            .when_some(error, |this, error| {
-                this.child(
-                    div()
-                        .id("go-live-error")
-                        .mb_3()
-                        .flex()
-                        .items_start()
-                        .gap_2()
-                        .rounded(theme.radius_md)
-                        .bg(theme.color_error.opacity(0.1))
-                        .px_3()
-                        .py_2()
-                        .tooltip(title_tooltip(error.clone()))
-                        .child(div().mt(px(1.)).child(Icon::new(IconName::SettingsAlert).size(px(14.)).color(theme.color_error)))
-                        .child(div().min_w_0().child(Label::new(error).size(12.).color(theme.color_error).clamp(3))),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().flex().flex_1().min_w_0().items_center().gap_2p5().map(|this| {
-                        if !split {
-                            this.child(Label::new(SharedString::from(summary)).size(12.).line_height(lh(12., cx)).color(theme.color_text_muted).truncate())
-                        } else if let Some((name, still)) = picked_source {
-                            // The picked source: its still (`h-7 w-12 object-contain`), its name over the summary.
-                            this.when_some(still, |this, still| {
-                                this.child(
-                                    div()
-                                        .flex_none()
-                                        .w_12()
-                                        .h_7()
-                                        .rounded(theme.radius_sm)
-                                        .bg(theme.color_bg_darkest)
-                                        .overflow_hidden()
-                                        .child(img(ImageSource::Render(still)).size_full().object_fit(ObjectFit::Contain)),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .id("go-live-picked")
-                                    .min_w_0()
-                                    .tooltip(title_tooltip(name.clone()))
-                                    .relative()
-                                    .children(decibell_shell::probes::probe("go-live-picked"))
-                                    .child(Label::new(name).size(13.).weight(500.).color(theme.color_text_primary).truncate())
-                                    .child(Label::new(SharedString::from(summary)).size(12.).color(theme.color_text_muted).truncate()),
-                            )
-                        } else {
-                            this.child(Label::new("Pick a screen or window to share.").size(12.).line_height(lh(12., cx)).color(theme.color_text_muted).truncate())
-                        }
-                    }))
-                    .child(
-                        div()
-                            .id("go-live-cancel")
-                            .flex_none()
-                            .rounded(theme.radius_sm)
-                            .border_1()
-                            .border_color(theme.color_border)
-                            .px_4()
-                            .py_2()
-                            .hover(|st| st.bg(theme.color_surface_hover))
-                            .cursor_pointer()
-                            .on_click(cancel_click)
-                            .child(Label::new("Cancel").size(13.).weight(500.).color(theme.color_text_primary)),
-                    )
-                    .child(go_live_button),
-            );
-
-        let max_h = decibell_ui::visible_window_bounds(window, cx).size.height - px(48.);
-        let card = div()
-            .id("go-live-card")
-            .relative()
-            .children(decibell_shell::probes::probe("go-live-card"))
-            .occlude()
-            .flex()
-            .flex_col()
-            .max_h(max_h)
-            .overflow_hidden()
-            .rounded(theme.radius_xl)
-            .border_1()
-            .border_color(theme.color_border)
-            .bg(theme.color_bg_secondary)
-            .shadow(theme.shadow_modal.clone())
-            .map(|this| match (wide, split) {
-                // `w-[760px] h-[min(720px,calc(100vh-3rem))]`
-                (true, true) => this.w(px(760.)).h(max_h.min(px(720.))),
-                (true, false) => this.w(px(460.)),
-                // `w-full max-w-[560px] lg:h-[min(760px,calc(100vh-3rem))] lg:max-w-[1040px]`
-                (false, true) if lg => this.w_full().max_w(px(1040.)).h(max_h.min(px(760.))),
-                (false, true) => this.w_full().max_w(px(560.)),
-                (false, false) => this.w_full().max_w(px(520.)),
-            })
-            .child(header)
-            .child(body)
-            .child(footer);
-        let panel = panel_rows.map(|(rows, advanced)| {
-            div()
-                .id("go-live-options")
-                .relative()
-                .children(decibell_shell::probes::probe("go-live-options"))
-                .occlude()
-                .flex()
-                .flex_col()
-                .flex_none()
-                .w(px(336.))
-                // Never taller than the Windows card beside it.
-                .max_h(if split { max_h.min(px(720.)) } else { max_h })
-                .overflow_hidden()
-                .rounded(theme.radius_xl)
-                .border_1()
-                .border_color(theme.color_border)
-                .bg(theme.color_bg_secondary)
-                .shadow(theme.shadow_float.clone())
-                .child(
-                    div()
-                        .flex_none()
-                        .px_4()
-                        .pt_4()
-                        .pb_3()
-                        .child(Label::new("Options").font(FontRole::Display).size(14.).weight(600.).color(theme.color_text_bright))
-                        .child(div().mt_0p5().child(Label::new("Optional. The defaults suit most streams.").size(12.).color(theme.color_text_muted))),
-                )
-                .child(
-                    div()
-                        .id("go-live-options-body")
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .border_t_1()
-                        .border_color(theme.color_border_divider)
-                        .children(rows)
-                        .child(div().border_t_1().border_color(theme.color_border_divider).child(advanced)),
-                )
-        });
         modal
-            .child(div().flex().w_full().items_start().justify_center().gap_3().child(card).children(panel))
+            .child(div().flex().w_full().items_center().justify_center().child(card))
             .into_any_element()
     }
 }
 
 impl GoLiveDialog {
-    /// "What to share" (`goLive/SourceGrid.tsx`): the Screens / Windows tabs and a grid of
-    /// tiles, each a still in a 16:9 frame over the source's name. A click picks the source.
-    fn source_grid(&self, disabled: bool, lg: bool, cx: &mut Context<Self>) -> AnyElement {
+    /// Windows launch view: recessed source grid where clicking any tile starts streaming at once.
+    #[allow(clippy::too_many_arguments)]
+    fn render_windows_launch(
+        &self,
+        s: &StreamSettings,
+        sound_available: bool,
+        share_audio: bool,
+        starting: bool,
+        error: Option<SharedString>,
+        card_w: f32,
+        max_h: gpui::Pixels,
+        view_t: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let close_click = cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx));
+        let open_settings = cx.listener(|this, _: &ClickEvent, _, cx| this.open_settings(cx));
         let mut to_tab = [SourceKind::Screen, SourceKind::Window]
             .map(|kind| Some(cx.listener(move |this, _: &ClickEvent, _, cx| this.show_source_tab(kind, cx))));
+
         let theme = cx.theme();
         let tab = self.source_tab;
-        let picked = Model::global(cx).live.voice.own_stream.read(cx).source_id.clone();
-        let count = |kind: SourceKind| self.sources.iter().filter(|s| s.kind == kind).count();
+        let count = |kind: SourceKind| self.sources.iter().filter(|src| src.kind == kind).count();
         let mut tab_button = |kind: SourceKind, label: &'static str, icon: IconName| {
             let click = to_tab[kind as usize].take();
             let active = tab == kind;
@@ -735,26 +588,21 @@ impl GoLiveDialog {
                 .items_center()
                 .gap_1p5()
                 .rounded(theme.radius_sm)
-                .px_3()
+                .px_2p5()
                 .py_1()
                 .when(active, |this| this.bg(theme.color_accent_mid))
                 .when(!active, |this| this.cursor_pointer())
                 .when_some(click, |this, click| this.on_click(click))
                 .relative()
                 .children(decibell_shell::probes::probe(format!("source-tab:{label}")))
-                .child(Icon::new(icon).size(px(13.)).color(color).when(!active, |icon| icon.group_hover(label, theme.color_text_secondary)))
-                .child(
-                    Label::new(label)
-                        .size(12.)
-                        .weight(600.)
-                        .color(color),
-                )
+                .child(Icon::new(icon).size(px(13.)).color(color).when(!active, |ic| ic.group_hover(label, theme.color_text_secondary)))
+                .child(Label::new(label).size(11.5).weight(600.).color(color))
                 .when(self.sources_loaded, |this| {
                     this.child(
-                        div().opacity(0.7).child(
+                        div().opacity(0.65).child(
                             Label::new(SharedString::from(count(kind).to_string()))
                                 .font(FontRole::Meta)
-                                .size(12.)
+                                .size(11.5)
                                 .weight(500.)
                                 .color(color),
                         ),
@@ -763,52 +611,599 @@ impl GoLiveDialog {
         };
         let tabs = div()
             .flex()
+            .flex_none()
             .rounded(theme.radius_md)
+            .border_1()
+            .border_color(theme.color_border_divider)
             .bg(theme.color_bg_darkest)
-            .p(px(3.))
+            .p(px(2.))
+            .gap(px(2.))
             .child(tab_button(SourceKind::Screen, "Screens", IconName::SettingsMonitor))
             .child(tab_button(SourceKind::Window, "Windows", IconName::SettingsAppWindow));
+
         let header = div()
             .flex()
             .flex_none()
-            .h_8()
+            .h(px(52.))
             .items_center()
             .justify_between()
             .gap_3()
-            .child(SectionLabel::new("What to share"))
-            .child(tabs);
+            .border_b_1()
+            .border_color(theme.color_border_divider)
+            .px_4()
+            .child(
+                div()
+                    .flex()
+                    .min_w_0()
+                    .flex_1()
+                    .items_baseline()
+                    .gap_2p5()
+                    .child(
+                        Label::new("Go live")
+                            .font(FontRole::Display)
+                            .size(15.)
+                            .weight(600.)
+                            .tracking(theme.palette.tracking_title)
+                            .color(theme.color_text_bright),
+                    )
+                    .children(destination_inline(cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_2()
+                    .child(tabs)
+                    .child(close_button(close_click, cx)),
+            );
 
+        let body = self.source_grid(starting, cx);
+        let summary_text = format!(
+            "{} · {}",
+            quality_summary(s),
+            if share_audio { format!("Sound ({})", audio_short(s, sound_available)) } else { "Muted".into() }
+        );
+        let theme = cx.theme();
+        let footer = div()
+            .relative()
+            .child(record_height(self.settings_footer_h.clone()))
+            .flex_none()
+            .border_t_1()
+            .border_color(theme.color_border_divider)
+            .bg(theme.color_bg_secondary)
+            .px_4()
+            .py_2p5()
+            .children(error.map(|e| error_banner(e, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .min_w_0()
+                            .flex_1()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .size(px(6.))
+                                    .rounded_full()
+                                    .bg(if share_audio { theme.color_accent } else { theme.color_text_faint }),
+                            )
+                            .child(
+                                Label::new(SharedString::from(summary_text))
+                                    .font(FontRole::Meta)
+                                    .size(12.)
+                                    .color(theme.color_text_secondary)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1p5()
+                            .child(quick_sound_button(sound_available, share_audio, starting, cx))
+                            .child(settings_button(true, starting, open_settings, cx)),
+                    ),
+            );
+
+        let slide_x = 16. * self.view_dir * (1. - view_t);
+        div()
+            .id("go-live-card")
+            .relative()
+            .children(decibell_shell::probes::probe("go-live-card"))
+            .child(record_height(self.last_card_h.clone()))
+            .occlude()
+            .flex()
+            .flex_col()
+            .w(px(card_w))
+            .max_h(max_h.min(px(620.)))
+            .overflow_hidden()
+            .rounded(theme.radius_xl)
+            .border_1()
+            .border_color(theme.color_border)
+            .bg(theme.color_bg_secondary)
+            .shadow(theme.shadow_modal.clone())
+            .child(header)
+            .child(
+                div()
+                    .relative()
+                    .left(px(slide_x))
+                    .opacity(view_t)
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .flex_col()
+                    .child(body),
+            )
+            .child(footer)
+            .into_any_element()
+    }
+
+    /// Linux / macOS launch view: compact prompt triggering the system desktop picker on Go Live.
+    #[allow(clippy::too_many_arguments)]
+    fn render_portal_launch(
+        &self,
+        s: &StreamSettings,
+        sound_available: bool,
+        share_audio: bool,
+        starting: bool,
+        error: Option<SharedString>,
+        card_w: f32,
+        max_h: gpui::Pixels,
+        view_t: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let close_click = cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx));
+        let cancel_click = cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx));
+        let open_settings = cx.listener(|this, _: &ClickEvent, _, cx| this.open_settings(cx));
+        let go_live_click = cx.listener(|this, _: &ClickEvent, _, cx| this.start_stream(cx));
+
+        let theme = cx.theme();
+        let header = div()
+            .relative()
+            .child(record_height(self.settings_header_h.clone()))
+            .flex()
+            .flex_none()
+            .h(px(52.))
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .border_b_1()
+            .border_color(theme.color_border_divider)
+            .px_4()
+            .child(
+                div()
+                    .flex()
+                    .min_w_0()
+                    .flex_1()
+                    .items_baseline()
+                    .gap_2()
+                    .child(
+                        Label::new("Go live")
+                            .font(FontRole::Display)
+                            .size(15.)
+                            .weight(600.)
+                            .tracking(theme.palette.tracking_title)
+                            .color(theme.color_text_bright),
+                    )
+                    .children(destination_inline(cx)),
+            )
+            .child(close_button(close_click, cx));
+
+        let detail_line = format!(
+            "{} · {}",
+            if share_audio { format!("Sound: {}", audio_short(s, sound_available)) } else { "Sound off".into() },
+            if s.include_cursor { "Cursor shown" } else { "Cursor hidden" }
+        );
+        let body = div()
+            .id("go-live-body")
+            .p_4()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .rounded(theme.radius_md)
+                    .border_1()
+                    .border_color(theme.color_border_divider)
+                    .bg(theme.color_bg_light)
+                    .px_3p5()
+                    .py_3()
+                    .child(
+                        div()
+                            .flex()
+                            .min_w_0()
+                            .flex_1()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                Label::new(SharedString::from(quality_summary(s)))
+                                    .size(13.)
+                                    .weight(500.)
+                                    .color(theme.color_text_bright)
+                                    .truncate(),
+                            )
+                            .child(
+                                Label::new(SharedString::from(detail_line))
+                                    .size(12.)
+                                    .color(theme.color_text_muted)
+                                    .truncate(),
+                            ),
+                    )
+                    .child(settings_button(false, starting, open_settings, cx)),
+            );
+
+        let footer = div()
+            .relative()
+            .child(record_height(self.settings_footer_h.clone()))
+            .flex_none()
+            .border_t_1()
+            .border_color(theme.color_border_divider)
+            .px_4()
+            .py_3()
+            .children(error.map(|e| error_banner(e, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(quick_sound_button(sound_available, share_audio, starting, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_2()
+                            .child(cancel_button("Cancel", cancel_click, cx))
+                            .child(go_live_primary_button(starting, go_live_click, cx)),
+                    ),
+            );
+
+        let slide_x = 16. * self.view_dir * (1. - view_t);
+        div()
+            .id("go-live-card")
+            .relative()
+            .children(decibell_shell::probes::probe("go-live-card"))
+            .child(record_height(self.last_card_h.clone()))
+            .occlude()
+            .flex()
+            .flex_col()
+            .w(px(card_w))
+            .max_h(max_h)
+            .overflow_hidden()
+            .rounded(theme.radius_xl)
+            .border_1()
+            .border_color(theme.color_border)
+            .bg(theme.color_bg_secondary)
+            .shadow(theme.shadow_modal.clone())
+            .child(header)
+            .child(div().relative().left(px(slide_x)).opacity(view_t).child(body))
+            .child(footer)
+            .into_any_element()
+    }
+
+    /// Stream settings sub-view: Quality presets, compact Options, sideways-expanding Advanced pane.
+    #[allow(clippy::too_many_arguments)]
+    fn render_settings_view(
+        &self,
+        s: &StreamSettings,
+        split: bool,
+        sound_available: bool,
+        share_audio: bool,
+        starting: bool,
+        error: Option<SharedString>,
+        card_w: f32,
+        pane_w: f32,
+        max_h: gpui::Pixels,
+        view_t: f32,
+        adv_t: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let back_header = cx.listener(|this, _: &ClickEvent, _, cx| this.back_to_launch(cx));
+        let back_footer = cx.listener(|this, _: &ClickEvent, _, cx| this.back_to_launch(cx));
+        let done_click = cx.listener(|this, _: &ClickEvent, _, cx| this.back_to_launch(cx));
+        let close_click = cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx));
+        let go_live_click = cx.listener(|this, _: &ClickEvent, _, cx| this.start_stream(cx));
+        let this = cx.entity().downgrade();
+
+        let sound_t = motion::transition_flag(
+            window,
+            cx,
+            SharedString::from(format!("go-live-sound-{}-{}", self.open_gen, self.view_gen)),
+            share_audio,
+            SOUND_REVEAL,
+        );
+
+        let presets = quality_presets(s, starting, cx);
+        let options = option_rows(
+            s,
+            sound_available,
+            starting,
+            sound_t,
+            &format!("golive-{}-{}", self.open_gen, self.view_gen),
+            self.sound_picker_h.clone(),
+            self.apps_list_h.clone(),
+            window,
+            cx,
+        );
+        let adv_toggle = advanced_toggle(s, self.advanced, adv_t, this, cx);
+        let show_adv = self.advanced || adv_t > 0.001;
+        let adv_drawer = if show_adv {
+            Some(advanced_panel(
+                s,
+                share_audio,
+                starting || !self.advanced,
+                self.advanced,
+                pane_w,
+                adv_t,
+                self.settings_adv_h.clone(),
+                cx,
+            ))
+        } else {
+            decibell_shell::probes::text("go-live-fps-note", &SharedString::new_static(""));
+            None
+        };
+
+        let header_p = stagger(view_t, 0.0, 0.78);
+        let q_p = stagger(view_t, 0.0, 0.72);
+        let opt_p = stagger(view_t, 0.08, 0.84);
+        let adv_btn_p = stagger(view_t, 0.16, 0.96);
+        let dir = self.view_dir;
+
+        let theme = cx.theme();
+        let header = div()
+            .relative()
+            .child(record_height(self.settings_header_h.clone()))
+            .flex()
+            .flex_none()
+            .h(px(52.))
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .border_b_1()
+            .border_color(theme.color_border_divider)
+            .px_3p5()
+            .child(
+                div()
+                    .relative()
+                    .left(px(10. * dir * (1. - header_p)))
+                    .opacity(header_p)
+                    .flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("go-live-back")
+                            .group("go-live-back")
+                            .relative()
+                            .children(decibell_shell::probes::probe("go-live-back"))
+                            .flex()
+                            .flex_none()
+                            .size_7()
+                            .items_center()
+                            .justify_center()
+                            .rounded(theme.radius_sm)
+                            .hover(|st| st.bg(theme.color_surface_hover))
+                            .cursor_pointer()
+                            .tooltip(title_tooltip("Back"))
+                            .on_click(back_header)
+                            .child(
+                                Icon::new(IconName::SearchChevronLeft)
+                                    .size(px(15.))
+                                    .color(theme.color_text_muted)
+                                    .group_hover("go-live-back", theme.color_text_primary),
+                            ),
+                    )
+                    .child(
+                        Label::new("Stream settings")
+                            .font(FontRole::Display)
+                            .size(15.)
+                            .weight(600.)
+                            .tracking(theme.palette.tracking_title)
+                            .color(theme.color_text_bright),
+                    ),
+            )
+            .child(close_button(close_click, cx));
+
+        let left_content = div()
+            .flex_none()
+            .relative()
+            .child(record_height(self.settings_left_h.clone()))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .p_4()
+            .child(
+                div()
+                    .relative()
+                    .left(px(14. * dir * (1. - q_p)))
+                    .opacity(q_p)
+                    .child(field("Quality", None, None, presets, cx)),
+            )
+            .child(
+                div()
+                    .relative()
+                    .left(px(14. * dir * (1. - opt_p)))
+                    .opacity(opt_p)
+                    .child(group("Options", options, cx)),
+            )
+            .child(
+                div()
+                    .relative()
+                    .left(px(14. * dir * (1. - adv_btn_p)))
+                    .opacity(adv_btn_p)
+                    .child(adv_toggle),
+            );
+
+        let left_pane = div()
+            .id("go-live-settings-body")
+            .relative()
+            .children(decibell_shell::probes::probe("go-live-settings"))
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex_col()
+            .overflow_y_scroll()
+            .child(left_content);
+
+        let body = div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(left_pane)
+            .when_some(adv_drawer, |this, panel| this.child(panel));
+
+        let right_action: AnyElement = if split {
+            div()
+                .id("go-live-done")
+                .flex()
+                .flex_none()
+                .items_center()
+                .rounded(theme.radius_sm)
+                .bg(theme.color_accent)
+                .px_4()
+                .py_1p5()
+                .hover(|st| st.bg(theme.color_accent_hover))
+                .cursor_pointer()
+                .on_click(done_click)
+                .child(Label::new("Done").size(13.).weight(600.).color(theme.color_on_accent))
+                .into_any_element()
+        } else {
+            go_live_primary_button(starting, go_live_click, cx).into_any_element()
+        };
+
+        let footer = div()
+            .relative()
+            .child(record_height(self.settings_footer_h.clone()))
+            .flex_none()
+            .border_t_1()
+            .border_color(theme.color_border_divider)
+            .bg(theme.color_bg_secondary)
+            .px_4()
+            .py_3()
+            .children(error.map(|e| error_banner(e, cx)))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("go-live-back-footer")
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1p5()
+                            .rounded(theme.radius_sm)
+                            .border_1()
+                            .border_color(theme.color_border)
+                            .px_3()
+                            .py_1p5()
+                            .hover(|st| st.bg(theme.color_surface_hover))
+                            .cursor_pointer()
+                            .on_click(back_footer)
+                            .child(Icon::new(IconName::SearchChevronLeft).size(px(14.)).color(theme.color_text_secondary))
+                            .child(Label::new("Back").size(13.).weight(500.).color(theme.color_text_primary)),
+                    )
+                    .child(right_action),
+            );
+
+        let natural_body_h = if self.advanced {
+            self.settings_left_h.get().max(self.settings_adv_h.get())
+        } else {
+            self.settings_left_h.get()
+        };
+        let chrome_h = {
+            let h = self.settings_header_h.get() + self.settings_footer_h.get();
+            if h > 1. { h } else { 108. }
+        };
+        let target_card_h = if natural_body_h > 1. {
+            (chrome_h + natural_body_h + 2.).min(f32::from(max_h))
+        } else {
+            440.0_f32.min(f32::from(max_h))
+        };
+        let card_max_h = if self.view_dir > 0. && self.morph_from_h > 0. && self.morph_from_h < target_card_h && view_t < 1. {
+            px(self.morph_from_h + (target_card_h - self.morph_from_h) * view_t).min(max_h)
+        } else {
+            max_h
+        };
+
+        div()
+            .id("go-live-card")
+            .relative()
+            .children(decibell_shell::probes::probe("go-live-card"))
+            .child(record_height(self.last_card_h.clone()))
+            .occlude()
+            .flex()
+            .flex_col()
+            .w(px(card_w))
+            .max_h(card_max_h)
+            .overflow_hidden()
+            .rounded(theme.radius_xl)
+            .border_1()
+            .border_color(theme.color_border)
+            .bg(theme.color_bg_secondary)
+            .shadow(theme.shadow_modal.clone())
+            .child(header)
+            .child(body)
+            .child(footer)
+            .into_any_element()
+    }
+
+    /// Windows source grid: clicking any tile immediately starts streaming that source.
+    fn source_grid(&self, starting: bool, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let style = theme.style;
+        let tab = self.source_tab;
+        let picked = Model::global(cx).live.voice.own_stream.read(cx).source_id.clone();
         let shown: Vec<&GridSource> = self.sources.iter().filter(|s| s.kind == tab).collect();
-        // `grid-cols-2` for screens (few and wide), `grid-cols-2 lg:grid-cols-3` for windows.
-        let columns = if tab == SourceKind::Window && lg { 3 } else { 2 };
+        let columns = if tab == SourceKind::Window { 3 } else { 2 };
+
         let content: AnyElement = if !self.sources_loaded {
-            // The renderer's skeleton: two tiles for screens, six for windows.
             let tiles = if tab == SourceKind::Screen { 2 } else { 6 };
             div()
                 .grid()
                 .grid_cols(columns)
-                .gap_2()
+                .gap_2p5()
                 .children((0..tiles).map(|_| {
                     div()
                         .flex()
                         .flex_col()
-                        .gap_2()
-                        .p_1p5()
-                        .child(div().w_full().aspect_ratio(16. / 9.).rounded(theme.radius_md).bg(theme.color_bg_light))
-                        .child(div().mx_1().h_3().w_2_3().rounded(theme.radius_sm).bg(theme.color_bg_light))
+                        .overflow_hidden()
+                        .rounded(theme.radius_md)
+                        .border_1()
+                        .border_color(theme.color_border_divider)
+                        .bg(theme.color_bg_light)
+                        .child(div().w_full().aspect_ratio(16. / 9.).bg(theme.color_bg_darkest))
+                        .child(div().p_2().child(div().h_3().w_2_3().rounded(theme.radius_sm).bg(theme.color_bg_lighter)))
                 }))
                 .into_any_element()
         } else if let Some(error) = &self.sources_error {
             div()
-                .py_6()
+                .py_8()
                 .flex()
                 .justify_center()
                 .child(Label::new(error.clone()).size(12.).color(theme.color_error).clamp(3))
                 .into_any_element()
         } else if shown.is_empty() {
             let (icon, text) = match tab {
-                SourceKind::Screen => (IconName::SettingsMonitor, "No screens to share"),
-                SourceKind::Window => (IconName::SettingsAppWindow, "No windows to share"),
+                SourceKind::Screen => (IconName::SettingsMonitor, "No screens available"),
+                SourceKind::Window => (IconName::SettingsAppWindow, "No windows available"),
             };
             div()
                 .flex()
@@ -817,66 +1212,55 @@ impl GoLiveDialog {
                 .gap_2()
                 .px_6()
                 .py_10()
-                .child(Icon::new(icon).size(px(22.)).color(theme.color_text_muted))
+                .child(Icon::new(icon).size(px(20.)).color(theme.color_text_muted))
                 .child(Label::new(text).size(13.).weight(500.).color(theme.color_text_secondary))
-                .when(tab == SourceKind::Window, |this| {
-                    this.child(
-                        Label::new("Open the app you want to show. It turns up here in a few seconds.")
-                            .size(12.)
-                            .color(theme.color_text_muted),
-                    )
-                })
                 .into_any_element()
         } else {
+            let hover_bg = hsla(style.server_tile_active_bg);
+            let hover_border = hsla(style.server_tile_active_border);
+            let accent = theme.color_accent;
+            let accent_bright = theme.color_accent_bright;
+            let bright = theme.color_text_bright;
+            let on_accent = theme.color_text_bright;
+            let this_entity = cx.entity().downgrade();
+
             div()
-                .id("go-live-sources")
                 .grid()
                 .grid_cols(columns)
-                .gap_2()
-                // `max-h-[300px] … lg:max-h-none lg:min-h-0 lg:flex-1`: the column's height, only
-                // the grid scrolling, where the dialog lays it out side by side.
-                .map(|this| if lg { this.min_h_0().flex_1() } else { this.max_h(px(300.)) })
-                .overflow_y_scroll()
-                .pr_1()
-                .when(disabled, |this| this.opacity(0.6))
+                .gap_2p5()
                 .children(shown.into_iter().map(|source| {
-                    let on = picked.as_deref() == Some(source.id.as_ref());
+                    let is_starting_this = starting && picked.as_deref() == Some(source.id.as_ref());
+                    let dimmed = starting && !is_starting_this;
                     let id = source.id.clone();
                     let group = SharedString::from(format!("source:{id}"));
+                    let this_entity = this_entity.clone();
+
                     let frame = div()
                         .relative()
                         .w_full()
                         .aspect_ratio(16. / 9.)
                         .overflow_hidden()
-                        .rounded(theme.radius_md)
-                        .border_2()
+                        .border_b_1()
+                        .border_color(theme.color_border_divider)
                         .bg(theme.color_bg_darkest)
-                        .map(|this| {
-                            if on {
-                                this.border_color(theme.color_accent)
-                            } else {
-                                this.border_color(theme.color_border_divider)
-                                    .group_hover(group.clone(), |st| st.border_color(theme.color_border))
-                            }
-                        })
                         .when_some(source.still.clone(), |this, still| {
                             this.child(img(ImageSource::Render(still)).size_full().object_fit(ObjectFit::Contain))
                         })
-                        .when(on, |this| {
+                        .when(is_starting_this, |this| {
                             this.child(
                                 div()
                                     .absolute()
-                                    .top_1p5()
-                                    .right_1p5()
+                                    .inset_0()
                                     .flex()
-                                    .size_5()
                                     .items_center()
                                     .justify_center()
-                                    .rounded_full()
-                                    .bg(theme.color_accent)
-                                    .child(Icon::new(IconName::SettingsCheck).size(px(12.)).color(theme.color_on_accent)),
+                                    .gap_2()
+                                    .bg(gpui::black().opacity(0.75))
+                                    .child(Spinner::ring().size(px(14.)).color(on_accent))
+                                    .child(Label::new("Starting…").size(12.).weight(500.).color(on_accent)),
                             )
                         });
+
                     let mark: AnyElement = match source.icon.clone() {
                         Some(icon) => img(ImageSource::Render(icon)).flex_none().size_4().into_any_element(),
                         None => div()
@@ -887,37 +1271,35 @@ impl GoLiveDialog {
                                 } else {
                                     IconName::SettingsAppWindow
                                 })
-                                .size(px(14.))
-                                .color(if on { theme.color_accent } else { theme.color_text_muted }),
+                                .size(px(13.))
+                                .color(if is_starting_this { accent } else { theme.color_text_muted }),
                             )
                             .into_any_element(),
                     };
-                    let name = Label::new(source.name.clone()).size(13.).truncate();
-                    let name = if on {
-                        name.weight(600.).color(theme.color_text_bright)
-                    } else {
-                        name.weight(500.).color(theme.color_text_secondary)
-                    };
+
+                    let tile_id = id.clone();
                     div()
                         .id(SharedString::from(format!("source-tile:{id}")))
                         .group(group.clone())
+                        .relative()
                         .flex()
-                        .flex_col()
                         .min_w_0()
-                        .gap_2()
-                        .rounded(theme.radius_lg)
-                        .p_1p5()
-                        .map(|this| if on { this.bg(theme.color_accent_soft) } else { this.hover(|st| st.bg(theme.color_surface_hover)) })
-                        .when(!disabled, |this| {
-                            this.cursor_pointer().on_click(move |_: &ClickEvent, _, cx| {
-                                let model = Model::global(cx).clone();
-                                model.live.voice.own_stream.update(cx, |own, cx| own.set_source(Some(id.to_string()), cx));
-                                // The app list marks the app that owns the picked window.
-                                refresh_apps(cx);
-                            })
+                        .flex_col()
+                        .overflow_hidden()
+                        .rounded(theme.radius_md)
+                        .border_1()
+                        .border_color(if is_starting_this { hover_border } else { theme.color_border_divider })
+                        .bg(if is_starting_this { hover_bg } else { theme.color_bg_light })
+                        .when(dimmed, |this| this.opacity(0.45))
+                        .when(!starting, |this| {
+                            this.cursor_pointer()
+                                .hover(move |st| st.bg(hover_bg).border_color(hover_border))
+                                .on_click(move |_: &ClickEvent, _, cx| {
+                                    let id = tile_id.to_string();
+                                    let _ = this_entity.update(cx, |dialog, cx| dialog.start_with_source(id, cx));
+                                })
                         })
                         .tooltip(title_tooltip(source.name.clone()))
-                        .relative()
                         .children(decibell_shell::probes::probe(format!("source:{}", source.id)))
                         .child(frame)
                         .child(
@@ -926,136 +1308,262 @@ impl GoLiveDialog {
                                 .w_full()
                                 .min_w_0()
                                 .items_center()
+                                .justify_between()
                                 .gap_2()
-                                .px_1()
-                                .pb_0p5()
-                                .child(mark)
-                                .child(div().min_w_0().child(name)),
+                                .px_2p5()
+                                .py_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(mark)
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .text_color(if is_starting_this { bright } else { theme.color_text_primary })
+                                                .group_hover(group.clone(), move |st| st.text_color(bright))
+                                                .child(Label::new(source.name.clone()).size(12.5).weight(500.).truncate()),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_color(if is_starting_this { accent_bright } else { theme.color_text_faint })
+                                        .group_hover(group.clone(), move |st| st.text_color(accent_bright))
+                                        .child(Label::new("Share").size(11.).weight(500.)),
+                                ),
+                        )
+                        // Flush 2 px bottom accent rail on hover or while starting (matching server tiles).
+                        .child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.))
+                                .bg(accent)
+                                .when(!is_starting_this, |this| this.opacity(0.).group_hover(group.clone(), |st| st.opacity(1.))),
                         )
                 }))
                 .into_any_element()
         };
+
         div()
-            .flex()
-            .flex_none()
-            .flex_col()
-            .gap_3()
-            .px_5()
-            .pb_5()
-            // `lg:min-w-0 lg:flex-1 lg:pt-5`
-            .when(lg, |this| this.min_w_0().flex_1().min_h_0().pt_5())
-            .child(header)
+            .id("go-live-sources")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .bg(theme.color_bg_primary)
+            .p_4()
             .child(content)
-            .when(tab == SourceKind::Screen && self.sources_loaded && self.sources_error.is_none(), |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap_2()
-                        .child(Icon::new(IconName::SettingsAppWindow).size(px(14.)).color(theme.color_text_muted))
-                        .child(
-                            Label::new("Sharing one window keeps notifications and other apps out of view.")
-                                .size(12.)
-                                .color(theme.color_text_muted),
-                        ),
-                )
-            })
             .into_any_element()
     }
 }
 
-fn system_picker_note(cx: &App) -> impl IntoElement {
+fn close_button(on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
-    let system = if cfg!(target_os = "macos") { "macOS" } else { "your system" };
     div()
-        .mx_5()
-        .mb_5()
+        .id("go-live-close")
+        .group("go-live-close")
+        .relative()
+        .children(decibell_shell::probes::probe("go-live-close"))
         .flex()
         .flex_none()
+        .size_7()
         .items_center()
-        .gap_4()
-        .rounded(theme.radius_lg)
-        .border_1()
-        .border_color(theme.color_border_divider)
-        .bg(theme.color_bg_light)
-        .px_4()
-        .py_3()
-        .child(system_picker_art(cx))
+        .justify_center()
+        .rounded(theme.radius_sm)
+        .hover(|st| st.bg(theme.color_surface_hover))
+        .cursor_pointer()
+        .tooltip(title_tooltip("Close"))
+        .on_click(on_click)
         .child(
-            div()
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .child(Label::new("You'll pick a screen or window next").size(14.).line_height(lh(14., cx)).weight(500.).color(theme.color_text_primary))
-                .child(
-                    div().mt_0p5().child(
-                        Label::new(SharedString::from(format!("After you press Go Live, {system} asks what to share.")))
-                            .size(12.)
-                            .line_height(18.6)
-                            .color(theme.color_text_muted),
-                    ),
-                ),
+            Icon::new(IconName::SettingsX)
+                .size(px(15.))
+                .color(theme.color_text_muted)
+                .group_hover("go-live-close", theme.color_text_primary),
         )
 }
 
-/// `SystemPickerArt`: a screen with a window in front of it, in four single-colour layers (the
-/// SVG's fills and strokes in their tokens).
-fn system_picker_art(cx: &App) -> impl IntoElement {
+fn quick_sound_button(sound_available: bool, share_audio: bool, disabled: bool, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
-    // The 56 × 44 drawing sits in a 56-unit square box, 6 units down.
-    let layer = |name: IconName, color| div().absolute().top(px(-6.)).left_0().child(Icon::new(name).size(px(56.)).color(color));
+    let off = !sound_available || disabled;
+    let icon = if share_audio { IconName::StageSpeaker } else { IconName::StageSpeakerMuted };
+    let icon_color = if share_audio { theme.color_accent } else { theme.color_text_muted };
+    let hover_bg = theme.color_surface_hover;
+    let hover_fg = theme.color_text_primary;
     div()
+        .id("go-live-quick-sound")
         .relative()
+        .children(decibell_shell::probes::probe("go-live-quick-sound"))
+        .flex()
         .flex_none()
-        .w(px(56.))
-        .h(px(44.))
-        .child(layer(IconName::VoicePickerScreenFill, theme.color_bg_lighter))
-        .child(layer(IconName::VoicePickerScreen, theme.color_text_muted))
-        .child(layer(IconName::VoicePickerWindowFill, theme.color_bg_light))
-        .child(layer(IconName::VoicePickerWindow, theme.color_accent))
+        .items_center()
+        .gap_1p5()
+        .rounded(theme.radius_sm)
+        .border_1()
+        .border_color(theme.color_border)
+        .px_2p5()
+        .py_1p5()
+        .text_color(theme.color_text_secondary)
+        .when(off, |this| this.opacity(0.5))
+        .when(!sound_available, |this| {
+            this.tooltip(title_tooltip(if cfg!(target_os = "macos") {
+                "Not available on macOS yet."
+            } else {
+                "Needs hardware video encoding."
+            }))
+        })
+        .when(!off, |this| {
+            this.cursor_pointer()
+                .hover(move |st| st.bg(hover_bg).text_color(hover_fg))
+                .on_click(|_: &ClickEvent, _, cx| {
+                    actions::voice::update_stream_settings(|st| st.share_audio = !st.share_audio, cx)
+                })
+        })
+        .child(Icon::new(icon).size(px(14.)).color(icon_color))
+        .child(Label::new(if share_audio { "Sound on" } else { "Sound off" }).size(12.).weight(500.))
 }
 
-/// The destination under the title (`Destination`): "Lounge · Daily Gaming", or the call.
-fn destination(cx: &App) -> Option<impl IntoElement + use<>> {
+fn settings_button(
+    chevron: bool,
+    disabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let hover_bg = theme.color_surface_hover;
+    let hover_fg = theme.color_text_primary;
+    div()
+        .id("go-live-open-settings")
+        .relative()
+        .children(decibell_shell::probes::probe("go-live-open-settings"))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_1p5()
+        .rounded(theme.radius_sm)
+        .border_1()
+        .border_color(theme.color_border)
+        .px_2p5()
+        .py_1p5()
+        .text_color(theme.color_text_secondary)
+        .when(disabled, |this| this.opacity(0.5))
+        .when(!disabled, |this| {
+            this.cursor_pointer()
+                .hover(move |st| st.bg(hover_bg).text_color(hover_fg))
+                .on_click(on_click)
+        })
+        .child(Icon::new(IconName::SettingsSliders).size(px(13.)).color(theme.color_text_secondary))
+        .child(Label::new("Settings").size(12.).weight(500.))
+        .when(chevron, |this| this.child(Icon::new(IconName::ChevronRight).size(px(12.)).color(theme.color_text_muted)))
+}
+
+fn cancel_button(
+    label: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    div()
+        .id("go-live-cancel")
+        .flex_none()
+        .rounded(theme.radius_sm)
+        .border_1()
+        .border_color(theme.color_border)
+        .px_3p5()
+        .py_1p5()
+        .hover(|st| st.bg(theme.color_surface_hover))
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(Label::new(label).size(13.).weight(500.).color(theme.color_text_primary))
+}
+
+fn go_live_primary_button(
+    starting: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    div()
+        .id("go-live-start")
+        .relative()
+        .children(decibell_shell::probes::probe("go-live-start"))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .rounded(theme.radius_sm)
+        .bg(theme.color_accent)
+        .px_3p5()
+        .py_1p5()
+        .when(starting, |this| this.opacity(0.5))
+        .when(!starting, |this| {
+            this.hover(|st| st.bg(theme.color_accent_hover)).cursor_pointer().on_click(on_click)
+        })
+        .child(if starting {
+            Spinner::ring().size(px(14.)).color(theme.color_on_accent).into_any_element()
+        } else {
+            Icon::new(IconName::SettingsBroadcast).size(px(14.)).color(theme.color_on_accent).into_any_element()
+        })
+        .child(Label::new(if starting { "Starting…" } else { "Go Live" }).size(13.).weight(600.).color(theme.color_on_accent))
+}
+
+fn error_banner(error: SharedString, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    div()
+        .id("go-live-error")
+        .mb_2p5()
+        .flex()
+        .items_start()
+        .gap_2()
+        .rounded(theme.radius_md)
+        .bg(theme.color_error.opacity(0.1))
+        .px_3()
+        .py_2()
+        .tooltip(title_tooltip(error.clone()))
+        .child(div().mt(px(1.)).child(Icon::new(IconName::SettingsAlert).size(px(14.)).color(theme.color_error)))
+        .child(div().min_w_0().child(Label::new(error).size(12.).color(theme.color_error).clamp(3)))
+}
+
+/// Quiet inline destination beside the title: "Lounge · Daily Gaming", or the DM call peer.
+fn destination_inline(cx: &App) -> Option<impl IntoElement + use<>> {
     let model = Model::global(cx);
     let session = model.live.voice.session.read(cx);
     let theme = cx.theme();
-    let (icon, text): (IconName, SharedString) = if let Some((server, channel)) = session.connected() {
+    let text: SharedString = if let Some((server, channel)) = session.connected() {
         let server_name = model.servers.read(cx).get(server).map(|s| s.name.clone());
         let channel_name = model.community(server, cx).and_then(|c| c.channels.read(cx).get(&channel).map(|c| c.name.clone()));
         let parts: Vec<String> = [channel_name, server_name].into_iter().flatten().map(|s| s.to_string()).collect();
-        (IconName::SettingsSpeaker, parts.join(" · ").into())
+        parts.join(" · ").into()
     } else {
         let peer = session.call_peer?;
         let name = model.name_of(peer, &SharedString::default(), cx);
         if name.is_empty() {
             return None;
         }
-        (IconName::SettingsUser, format!("In your call with {name}").into())
+        format!("Call with {name}").into()
     };
     if text.is_empty() {
         return None;
     }
     Some(
         div()
-            .mt_0p5()
-            .flex()
             .min_w_0()
-            .items_center()
-            .gap_1p5()
-            .child(Icon::new(icon).size(px(13.)).color(theme.color_text_muted))
-            .child(div().min_w_0().child(Label::new(text).size(12.).line_height(lh(12., cx)).color(theme.color_text_muted).truncate())),
+            .child(Label::new(text).size(12.).color(theme.color_text_muted).truncate()),
     )
 }
 
-/// `Field`: a section label (with an optional aside) over the control, an optional hint.
+/// `Field`: a `SectionLabel` (with an optional aside) over the control, and an optional hint.
 fn field(label: &'static str, aside: Option<AnyElement>, hint: Option<AnyElement>, child: impl IntoElement, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     div()
         .child(
             div()
-                .mb_2p5()
+                .mb_2()
                 .flex()
                 .h_3()
                 .items_center()
@@ -1069,15 +1577,15 @@ fn field(label: &'static str, aside: Option<AnyElement>, hint: Option<AnyElement
         .text_color(theme.color_text_muted)
 }
 
-/// `Group`: a labelled card of rows split by hairlines.
+/// `Group`: a labelled card of compact rows split by hairlines.
 fn group(label: &'static str, rows: Vec<AnyElement>, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     div()
-        .child(div().mb_2p5().flex().h_3().items_center().child(SectionLabel::new(label)))
+        .child(div().mb_2().flex().h_3().items_center().child(SectionLabel::new(label)))
         .child(
             div()
                 .overflow_hidden()
-                .rounded(theme.radius_lg)
+                .rounded(theme.radius_md)
                 .border_1()
                 .border_color(theme.color_border_divider)
                 .bg(theme.color_bg_light)
@@ -1085,7 +1593,6 @@ fn group(label: &'static str, rows: Vec<AnyElement>, cx: &App) -> impl IntoEleme
         )
 }
 
-/// Rows with a hairline between each (`divide-y divide-border-divider`).
 fn options_divided(rows: Vec<AnyElement>, cx: &App) -> Vec<AnyElement> {
     let divider = cx.theme().color_border_divider;
     rows.into_iter()
@@ -1094,23 +1601,19 @@ fn options_divided(rows: Vec<AnyElement>, cx: &App) -> Vec<AnyElement> {
         .collect()
 }
 
-/// The body's line height at `size` (`leading-body`: what a label without its own leading
-/// inherits in the renderer; GPUI's default is 1.5).
 fn lh(size: f32, cx: &App) -> f32 {
     size * cx.theme().palette.leading_body
 }
 
 fn hint_text(text: impl Into<SharedString>, cx: &App) -> AnyElement {
-    Label::new(text).size(12.).line_height(18.6).color(cx.theme().color_text_muted).into_any_element()
+    Label::new(text).size(12.).line_height(18.0).color(cx.theme().color_text_muted).into_any_element()
 }
 
-/// `QualityPresets`: four cards, two by two; the sentence under them is the picked preset's
-/// blurb, or "Custom: …, set under Advanced." Presets this machine can't encode are greyed.
-/// `QualityPresets`: two by two, or the four in one row (`row`: the Windows card beside its
-/// options panel).
-fn quality_presets(s: &StreamSettings, disabled: bool, row: bool, cx: &mut Context<GoLiveDialog>) -> impl IntoElement + use<> {
+/// 2×2 quality presets with Pure Black 2 px left accent rail on the active preset.
+fn quality_presets(s: &StreamSettings, disabled: bool, cx: &mut Context<GoLiveDialog>) -> impl IntoElement + use<> {
     let encoders = Encoders::global(cx).read(cx);
     let theme = cx.theme();
+    let style = theme.style;
     let active = active_preset(s).map(|p| p.id);
     let cards: Vec<AnyElement> = STREAM_PRESETS
         .iter()
@@ -1124,21 +1627,27 @@ fn quality_presets(s: &StreamSettings, disabled: bool, row: bool, cx: &mut Conte
                 "presentation" => IconName::SettingsPresentation,
                 _ => IconName::SettingsGauge,
             };
-            let (border, bg) = if on { (theme.color_accent, theme.color_accent_soft) } else { (theme.color_border_divider, theme.color_bg_light) };
+            let (border, bg) = if on {
+                (hsla(style.server_tile_active_border), theme.color_surface_active)
+            } else {
+                (theme.color_border_divider, theme.color_bg_light)
+            };
             let hover = theme.color_bg_lighter;
             let preset: &'static StreamPreset = p;
             div()
                 .id(p.id)
+                .relative()
                 .flex()
                 .min_w_0()
                 .items_center()
-                .gap_3()
-                .rounded(theme.radius_lg)
+                .gap_2p5()
+                .overflow_hidden()
+                .rounded(theme.radius_md)
                 .border_1()
                 .border_color(border)
                 .bg(bg)
                 .px_3()
-                .py_2p5()
+                .py_2()
                 .when(off, |this| this.opacity(0.6))
                 .when(!possible, |this| {
                     this.tooltip(title_tooltip("This computer can't encode this quality: its only encoder is software."))
@@ -1148,15 +1657,16 @@ fn quality_presets(s: &StreamSettings, disabled: bool, row: bool, cx: &mut Conte
                         .when(!on, |this| this.hover(move |st| st.bg(hover)))
                         .on_click(move |_: &ClickEvent, _, cx| actions::voice::update_stream_settings(|st| st.apply_preset(preset), cx))
                 })
-                .relative()
+                .when(on, |this| {
+                    this.child(div().absolute().left_0().top(px(5.)).bottom(px(5.)).w(px(2.)).rounded(px(1.)).bg(theme.color_accent))
+                })
                 .children(decibell_shell::probes::probe(format!("preset:{}", p.id)))
-                .child(Icon::new(icon).size(px(18.)).color(if on { theme.color_accent } else { theme.color_text_muted }))
+                .child(Icon::new(icon).size(px(16.)).color(if on { theme.color_accent } else { theme.color_text_muted }))
                 .child(
                     div()
                         .flex()
                         .flex_col()
                         .min_w_0()
-                        .gap_0p5()
                         .child(
                             Label::new(p.label)
                                 .size(13.)
@@ -1165,96 +1675,123 @@ fn quality_presets(s: &StreamSettings, disabled: bool, row: bool, cx: &mut Conte
                                 .color(if on { theme.color_text_bright } else { theme.color_text_primary })
                                 .truncate(),
                         )
-                        .child(Label::new(p.spec).size(12.).line_height(lh(12., cx)).color(theme.color_text_muted).truncate()),
+                        .child(Label::new(p.spec).size(11.5).line_height(lh(11.5, cx)).color(theme.color_text_muted).truncate()),
                 )
                 .into_any_element()
         })
         .collect();
-    let grid: AnyElement = if row {
-        div().flex().gap_2().children(cards.into_iter().map(|c| div().flex_1().min_w_0().child(c))).into_any_element()
-    } else {
-        let mut cards = cards.into_iter();
-        let pair = |a: Option<AnyElement>, b: Option<AnyElement>| {
-            div().flex().gap_2().child(div().flex_1().min_w_0().children(a)).child(div().flex_1().min_w_0().children(b))
-        };
-        let first = pair(cards.next(), cards.next());
-        let second = pair(cards.next(), cards.next());
-        div().flex().flex_col().gap_2().child(first).child(second).into_any_element()
+    let mut cards = cards.into_iter();
+    let pair = |a: Option<AnyElement>, b: Option<AnyElement>| {
+        div().flex().gap_2().child(div().flex_1().min_w_0().children(a)).child(div().flex_1().min_w_0().children(b))
     };
-    let note: AnyElement = match active_preset(s) {
-        Some(p) => hint_text(p.blurb, cx),
-        // The gap is the space after the colon: a space that starts a flex child's text isn't drawn.
-        None => div()
-            .flex()
-            .flex_wrap()
-            .gap_x_1()
-            .child(Label::new("Custom:").size(12.).weight(500.).color(theme.color_text_secondary))
-            .child(hint_text(
-                format!("{} · {} fps · {}, set under Advanced.", s.resolution.label(), s.fps, format_bitrate(s.video_bitrate_kbps)),
-                cx,
-            ))
-            .into_any_element(),
-    };
-    div().child(grid).child(div().mt_2p5().child(note))
+    let first = pair(cards.next(), cards.next());
+    let second = pair(cards.next(), cards.next());
+    div().flex().flex_col().gap_2().child(first).child(second)
 }
 
-/// `Row`: an icon tile, the title and description, the control; `below` spans the width.
-fn option_row(icon: IconName, title: &'static str, description: SharedString, control: AnyElement, below: Option<AnyElement>, cx: &App) -> impl IntoElement {
+/// Compact single-line option row: icon + title on left, control on right; optional body below.
+fn compact_option_row(
+    icon: IconName,
+    icon_color: gpui::Hsla,
+    title: &'static str,
+    control: AnyElement,
+    below: Option<AnyElement>,
+    cx: &App,
+) -> impl IntoElement {
     let theme = cx.theme();
     div()
-        .px_4()
-        .py_3p5()
+        .px_3p5()
+        .py_2p5()
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap_3p5()
+                .justify_between()
+                .gap_3()
                 .child(
                     div()
                         .flex()
-                        .flex_none()
-                        .size_9()
-                        .items_center()
-                        .justify_center()
-                        .rounded(theme.radius_md)
-                        .bg(theme.color_bg_lighter)
-                        .child(Icon::new(icon).size(px(17.)).color(theme.color_text_secondary)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
                         .min_w_0()
-                        .child(Label::new(title).size(14.).line_height(lh(14., cx)).weight(500.).color(theme.color_text_primary))
-                        .child(div().mt_0p5().child(hint_text(description, cx))),
+                        .flex_1()
+                        .items_center()
+                        .gap_2p5()
+                        .child(Icon::new(icon).size(px(15.)).color(icon_color))
+                        .child(Label::new(title).size(13.5).weight(500.).color(theme.color_text_primary).truncate()),
                 )
                 .child(control),
         )
         .children(below)
 }
 
-/// The two option rows: Share sound (with the app picker under it) and Show my cursor.
-fn option_rows(s: &StreamSettings, sound_available: bool, starting: bool, cx: &mut Context<GoLiveDialog>) -> Vec<AnyElement> {
-    options_for_panel(s, sound_available, starting, cx)
-}
-
-fn options_for_panel(s: &StreamSettings, sound_available: bool, starting: bool, cx: &mut Context<GoLiveDialog>) -> Vec<AnyElement> {
-    let model = Model::global(cx).clone();
-    let include_cursor = model.live.voice.own_stream.read(cx).include_cursor;
+/// Compact option rows: Share sound (with speaker icon + animated app picker) and Show my cursor (with pointer icon).
+#[allow(clippy::too_many_arguments)]
+fn option_rows(
+    s: &StreamSettings,
+    sound_available: bool,
+    starting: bool,
+    sound_t: f32,
+    key: &str,
+    sound_picker_h: Rc<Cell<f32>>,
+    apps_list_h: Rc<Cell<f32>>,
+    window: &mut Window,
+    cx: &mut Context<GoLiveDialog>,
+) -> Vec<AnyElement> {
     let share_audio = sound_available && s.share_audio;
-    let sound_description: SharedString = if !sound_available {
-        if cfg!(target_os = "macos") { "Not available on macOS yet." } else { "Needs hardware video encoding, which isn't available here." }.into()
-    } else if s.share_audio {
-        "Your apps, never your voice chat.".into()
-    } else {
-        "Viewers get video only.".into()
-    };
-    let picker = share_audio.then(|| div().mt_3p5().child(audio_app_picker(false, cx)).into_any_element());
-    let sound = option_row(
+    let theme = cx.theme();
+    let divider = theme.color_border_divider;
+    let speaker_color = motion::mix(theme.color_text_secondary, theme.color_accent, sound_t);
+    let pointer_color = theme.color_text_secondary;
+
+    let picker_below = (share_audio || sound_t > 0.001).then(|| {
+        let picker = audio_app_picker_inner(false, sound_t, share_audio, key, Some(apps_list_h), window, cx);
+        let measured = sound_picker_h.get();
+        let est_h = {
+            let apps = Model::global(cx).live.voice.stream_audio_apps.read(cx);
+            let list_est = if s.audio_mode == StreamAudioMode::All {
+                0.
+            } else {
+                let n = apps.apps.len();
+                10. + if n == 0 { 50. } else { (10. + n as f32 * 31.).min(200.) }
+            };
+            58. + list_est
+        };
+        let target_h = if measured > 1. { measured } else { est_h };
+        let inner_reveal = stagger(sound_t, 0.10, 0.96);
+        let inner = div()
+            .flex_none()
+            .relative()
+            .child(record_height(sound_picker_h))
+            .pt_2p5()
+            .child(
+                div()
+                    .pt_2p5()
+                    .border_t_1()
+                    .border_color(divider.opacity(sound_t))
+                    .child(
+                        div()
+                            .relative()
+                            .top(px(-8. * (1. - inner_reveal)))
+                            .opacity(inner_reveal)
+                            .child(picker),
+                    ),
+            );
+        if sound_t >= 1. {
+            inner.into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .h(px(target_h * sound_t))
+                .overflow_hidden()
+                .child(inner)
+                .into_any_element()
+        }
+    });
+
+    let sound = compact_option_row(
         IconName::SettingsSpeaker,
+        speaker_color,
         "Share sound",
-        sound_description,
         div()
             .relative()
             .children(decibell_shell::probes::probe("go-live-sound"))
@@ -1264,19 +1801,18 @@ fn options_for_panel(s: &StreamSettings, sound_available: bool, starting: bool, 
                     .on_toggle(|_, _, cx| actions::voice::update_stream_settings(|st| st.share_audio = !st.share_audio, cx)),
             )
             .into_any_element(),
-        picker,
+        picker_below,
         cx,
     );
-    let cursor = option_row(
+    let cursor = compact_option_row(
         IconName::SettingsPointer,
+        pointer_color,
         "Show my cursor",
-        "Viewers see where you point.".into(),
-        Switch::new("go-live-cursor", include_cursor)
+        Switch::new("go-live-cursor", s.include_cursor)
             .disabled(starting)
             .on_toggle(|on, _, cx| {
-                let model = Model::global(cx).clone();
                 let on = *on;
-                model.live.voice.own_stream.update(cx, |o, cx| o.set_include_cursor(on, cx));
+                actions::voice::update_stream_settings(|st| st.include_cursor = on, cx);
             })
             .into_any_element(),
         None,
@@ -1295,40 +1831,116 @@ fn codec_label(c: VideoCodec) -> &'static str {
     }
 }
 
-/// `AdvancedSettings` as a card of its own (the one-card dialog).
-fn advanced(
+/// Toggle row at the bottom of the Settings column that expands the Advanced pane to the right.
+fn advanced_toggle(
     s: &StreamSettings,
     open: bool,
-    show_sound_bitrate: bool,
-    disabled: bool,
-    flat: bool,
+    adv_t: f32,
     this: gpui::WeakEntity<GoLiveDialog>,
     cx: &mut Context<GoLiveDialog>,
 ) -> AnyElement {
-    if flat {
-        // On the wide layout Advanced lives in the options panel.
-        return div().into_any_element();
-    }
     let theme = cx.theme();
-    let (border, bg) = (theme.color_border_divider, theme.color_bg_light);
-    let radius = theme.radius_lg;
+    let style = theme.style;
+    let forced = s.enforced_codec != VideoCodec::Unknown;
+    let summary = [
+        s.resolution.label().to_string(),
+        format!("{} fps", s.fps),
+        format_bitrate(s.video_bitrate_kbps),
+        if forced { codec_label(s.enforced_codec).to_string() } else { "Auto".into() },
+    ]
+    .join(" · ");
+
+    let active_bg = hsla(style.server_tile_active_bg);
+    let active_border = hsla(style.server_tile_active_border);
+    let bg = motion::mix(theme.color_bg_light, active_bg, adv_t);
+    let border = motion::mix(theme.color_border_divider, active_border, adv_t);
+    let icon_color = motion::mix(theme.color_text_secondary, theme.color_accent, adv_t);
+    let label_color = motion::mix(theme.color_text_primary, theme.color_text_bright, adv_t);
+
     div()
-        .overflow_hidden()
-        .rounded(radius)
+        .id("go-live-advanced")
+        .relative()
+        .children(decibell_shell::probes::probe("go-live-advanced"))
+        .flex()
+        .w_full()
+        .items_center()
+        .justify_between()
+        .gap_3()
+        .rounded(theme.radius_md)
         .border_1()
         .border_color(border)
         .bg(bg)
-        .child(advanced_panel(s, open, show_sound_bitrate, disabled, this, cx))
+        .px_3p5()
+        .py_2p5()
+        .hover(|st| st.bg(if open { active_bg } else { theme.color_surface_hover }))
+        .cursor_pointer()
+        .on_click(move |_: &ClickEvent, _, cx| {
+            let mut next = false;
+            let _ = this.update(cx, |d, cx| {
+                d.advanced = !d.advanced;
+                next = d.advanced;
+                cx.notify();
+            });
+            actions::voice::update_stream_settings(|st| st.advanced_open = next, cx);
+        })
+        .child(
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap_2p5()
+                .child(Icon::new(IconName::SettingsSliders).size(px(15.)).color(icon_color))
+                .child(Label::new("Advanced").size(13.5).weight(500.).color(label_color)),
+        )
+        .child(
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .child(Label::new(SharedString::from(summary)).font(FontRole::Meta).size(12.).color(theme.color_text_muted).truncate())
+                .child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .size(px(14.))
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .left(px(3. * adv_t))
+                                .opacity((1. - adv_t * 1.4).clamp(0., 1.))
+                                .child(Icon::new(IconName::ChevronRight).size(px(14.)).color(theme.color_text_muted)),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .left(px(-3. * (1. - adv_t)))
+                                .opacity(((adv_t - 0.3) / 0.7).clamp(0., 1.))
+                                .child(Icon::new(IconName::SearchChevronLeft).size(px(14.)).color(theme.color_accent)),
+                        ),
+                ),
+        )
         .into_any_element()
 }
 
-/// The disclosure and, open, the raw stream knobs.
+/// Side-by-side Advanced settings pane that clips and sweeps horizontally to the right with zero reflow.
+#[allow(clippy::too_many_arguments)]
 fn advanced_panel(
     s: &StreamSettings,
-    open: bool,
     show_sound_bitrate: bool,
     disabled: bool,
-    this: gpui::WeakEntity<GoLiveDialog>,
+    probe_active: bool,
+    pane_w: f32,
+    adv_t: f32,
+    content_h: Rc<Cell<f32>>,
     cx: &mut Context<GoLiveDialog>,
 ) -> AnyElement {
     let model = Model::global(cx).clone();
@@ -1336,71 +1948,23 @@ fn advanced_panel(
     let encode_caps = codecs.encode.clone();
     let encoders = Encoders::global(cx);
     let planned = encoders.read(cx).planned(s).map(|e| e.label.clone());
-    let may_not_keep_up = open && encoders.read(cx).may_not_keep_up(s);
+    let may_not_keep_up = probe_active && encoders.read(cx).may_not_keep_up(s);
     decibell_shell::probes::text("go-live-fps-note", &SharedString::new_static(if may_not_keep_up { FPS_NOTE } else { "" }));
     let theme = cx.theme();
     let forced = s.enforced_codec != VideoCodec::Unknown;
-    let summary = [
-        s.resolution.label().to_string(),
-        format!("{} fps", s.fps),
-        format_bitrate(s.video_bitrate_kbps),
-        if forced { codec_label(s.enforced_codec).to_string() } else { "Auto codec".into() },
-    ]
-    .join(" · ");
-    let toggle = div()
-        .id("go-live-advanced")
-        .relative()
-        .children(decibell_shell::probes::probe("go-live-advanced"))
-        .flex()
-        .w_full()
-        .items_center()
-        .gap_3p5()
-        .px_4()
-        .py_3()
-        .hover(|st| st.bg(theme.color_surface_hover))
-        .cursor_pointer()
-        .on_click(move |_: &ClickEvent, _, cx| {
-            let _ = this.update(cx, |d, cx| {
-                d.advanced = !d.advanced;
-                cx.notify();
-            });
-        })
-        .child(
-            div()
-                .flex()
-                .flex_none()
-                .size_9()
-                .items_center()
-                .justify_center()
-                .rounded(theme.radius_md)
-                .bg(theme.color_bg_lighter)
-                .child(Icon::new(IconName::SettingsSliders).size(px(17.)).color(theme.color_text_secondary)),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .child(Label::new("Advanced").size(14.).line_height(lh(14., cx)).weight(500.).color(theme.color_text_primary))
-                .child(div().mt_0p5().child(Label::new(SharedString::from(summary)).size(12.).line_height(lh(12., cx)).color(theme.color_text_muted).truncate())),
-        )
-        // `rotate-180` while open: GPUI can't rotate a box, so the glyph is swapped.
-        .child(div().flex_none().child(
-            Icon::new(if open { IconName::VoiceChevronUp } else { IconName::SettingsChevronDown }).size(px(16.)).color(theme.color_text_muted),
-        ));
-    if !open {
-        return toggle.into_any_element();
-    }
+
     let mut codec_segments = vec![Segment::new(VideoCodec::Unknown, "Auto")];
     for c in &encode_caps {
         let sw = c.codec != VideoCodec::H264Sw && !c.hardware;
-        codec_segments.push(Segment::new(c.codec, SharedString::from(format!("{}{}", codec_label(c.codec), if sw { " SW" } else { "" }))));
+        codec_segments.push(Segment::new(
+            c.codec,
+            SharedString::from(format!("{}{}", codec_label(c.codec), if sw { " SW" } else { "" })),
+        ));
     }
-    // A software-only machine greys what its encoder can't keep up with, as the presets do.
+
     let resolution = SegmentedControl::new(
         "go-live-resolution",
-        [StreamResolution::P720, StreamResolution::P1080, StreamResolution::Source]
+        [StreamResolution::P720, StreamResolution::P1080, StreamResolution::P1440, StreamResolution::Source]
             .into_iter()
             .map(|r| Segment::new(r, r.label()).disabled(!encoders.read(cx).can_encode(r, s.fps)))
             .collect(),
@@ -1420,6 +1984,7 @@ fn advanced_panel(
             cx,
         )
     });
+
     let fps = SegmentedControl::new(
         "go-live-fps",
         [5u32, 15, 30, 60, 120]
@@ -1434,7 +1999,9 @@ fn advanced_panel(
         let v = *v;
         actions::voice::update_stream_settings(|st| st.fps = v, cx)
     });
+
     let fps_note = may_not_keep_up.then(|| hint_text(FPS_NOTE, cx));
+
     let bitrate = Slider::new("go-live-bitrate", s.video_bitrate_kbps as f32, BITRATE_MIN, BITRATE_MAX)
         .step(500.)
         .fill()
@@ -1449,12 +2016,14 @@ fn advanced_panel(
                 cx,
             )
         });
+
     let codec = SegmentedControl::new("go-live-codec", codec_segments, s.enforced_codec)
         .disabled(disabled)
         .on_change(|v, _, cx| {
             let v = *v;
             actions::voice::update_stream_settings(|st| st.enforced_codec = v, cx)
         });
+
     let codec_hint: AnyElement = if forced {
         div()
             .flex()
@@ -1467,15 +2036,15 @@ fn advanced_panel(
                     codec_label(s.enforced_codec)
                 )))
                 .size(12.)
-                .line_height(18.6)
+                .line_height(18.0)
                 .color(theme.color_warning),
             )
             .into_any_element()
     } else {
         hint_text("Auto streams in a codec every viewer can play.", cx)
     };
-    // Which encoder the stream will use (the core's probe): shown under the codec choice.
     let encoder_hint = planned.map(|label| hint_text(format!("Encoder: {label}"), cx));
+
     let sound_bitrate = show_sound_bitrate.then(|| {
         field(
             "Sound bitrate",
@@ -1494,6 +2063,7 @@ fn advanced_panel(
             cx,
         )
     });
+
     let theme = cx.theme();
     let aside = Label::new(SharedString::from(format_bitrate(s.video_bitrate_kbps)))
         .font(FontRole::Meta)
@@ -1501,82 +2071,132 @@ fn advanced_panel(
         .weight(600.)
         .color(theme.color_text_secondary)
         .into_any_element();
-    let bitrate_hint = hint_text("All the stream sends, loss protection included. Higher looks better in motion and needs a faster upload.", cx);
     let border = theme.color_border_divider;
+
+    let reveal = |start: f32, end: f32, child: AnyElement| {
+        let p = stagger(adv_t, start, end);
+        div().relative().left(px(-10. * (1. - p))).opacity(p).child(child)
+    };
+
+    let adv_content = div()
+        .flex_none()
+        .relative()
+        .child(record_height(content_h))
+        .flex()
+        .flex_col()
+        .gap_3p5()
+        .p_4()
+        .when(disabled, |this| this.opacity(0.6))
+        .child(reveal(0.06, 0.72, field("Resolution", None, None, resolution, cx).into_any_element()))
+        .child(reveal(0.12, 0.78, field("Frame rate (fps)", None, fps_note, fps, cx).into_any_element()))
+        .child(reveal(0.18, 0.84, field("Video bitrate", Some(aside), None, div().my_1().child(bitrate), cx).into_any_element()))
+        .child(reveal(
+            0.24,
+            0.90,
+            field(
+                "Codec",
+                None,
+                Some(div().flex().flex_col().gap_1().child(codec_hint).children(encoder_hint).into_any_element()),
+                codec,
+                cx,
+            )
+            .into_any_element(),
+        ))
+        .children(sound_bitrate.map(|el| reveal(0.30, 0.96, el.into_any_element())));
+
+    let inner = div()
+        .id("go-live-advanced-panel")
+        .relative()
+        .when(probe_active, |this| this.children(decibell_shell::probes::probe("go-live-advanced-panel")))
+        .flex()
+        .flex_1()
+        .min_h_0()
+        .w(px(pane_w))
+        .flex_col()
+        .overflow_y_scroll()
+        .child(adv_content);
+
     div()
-        .child(toggle)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_5()
-                .border_t_1()
-                .border_color(border)
-                .px_4()
-                .pt_4()
-                .pb_5()
-                .when(disabled, |this| this.opacity(0.6))
-                .child(field("Resolution", None, None, resolution, cx))
-                .child(field("Frame rate (fps)", None, fps_note, fps, cx))
-                .child(field("Video bitrate", Some(aside), Some(bitrate_hint), div().my_1p5().child(bitrate), cx))
-                .child(field(
-                    "Codec",
-                    None,
-                    Some(div().flex().flex_col().gap_1().child(codec_hint).children(encoder_hint).into_any_element()),
-                    codec,
-                    cx,
-                ))
-                .children(sound_bitrate),
-        )
+        .flex()
+        .flex_none()
+        .flex_col()
+        .w(px(pane_w * adv_t))
+        .min_h_0()
+        .overflow_hidden()
+        .border_l_1()
+        .border_color(border.opacity(adv_t))
+        .child(inner)
         .into_any_element()
 }
 
 // ── the stream-audio app picker ─────────────────────────────────────────────────────────
 
-/// `StreamAudioAppPicker`: the mode (All apps / Only these / All except) and, unless all apps,
-/// the apps with sound as tick rows (remembered ticks of apps not running greyed). The owner
-/// keeps the list fresh ([`refresh_apps`] every [`APPS_POLL`] while it shows).
-pub fn audio_app_picker(dense: bool, cx: &App) -> AnyElement {
+/// `StreamAudioAppPicker`: `All apps` / `Only these` mode and, in `Only these`, the running apps
+/// with checkboxes, the 3-bar active audio indicator, and smooth accordion + staggered row motion.
+pub fn audio_app_picker(dense: bool, window: &mut Window, cx: &mut App) -> AnyElement {
+    audio_app_picker_inner(dense, 1., true, "popover", None, window, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audio_app_picker_inner(
+    dense: bool,
+    parent_t: f32,
+    interactive: bool,
+    key: &str,
+    list_h: Option<Rc<Cell<f32>>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     let model = Model::global(cx);
     let apps = model.live.voice.stream_audio_apps.read(cx);
     if !apps.supported {
         return div().into_any_element();
     }
     let s = StreamSettings::of(model.settings.read(cx).get());
-    let theme = cx.theme();
+    let own = model.live.voice.own_stream.read(cx);
     let all_mode = s.audio_mode == StreamAudioMode::All;
-    let ticked: Vec<String> = s.audio_apps.clone();
+    let ticked: Vec<String> = own.effective_audio_apps(&s.audio_apps);
     let listed: Vec<String> = apps.apps.iter().map(|a| a.id.to_string()).collect();
-    let not_running: Vec<String> = if all_mode { Vec::new() } else { ticked.iter().filter(|id| !listed.contains(id)).cloned().collect() };
-    let hint: Option<String> = if all_mode {
-        let playing: Vec<String> = apps.apps.iter().filter(|a| a.active).map(|a| a.name.to_string()).collect();
-        Some(if playing.is_empty() { "Nothing is playing right now.".into() } else { format!("Playing now: {}.", list_names(&playing)) })
-    } else if s.audio_mode == StreamAudioMode::Selected && ticked.is_empty() {
-        Some("Tick the apps viewers should hear. Until then the stream is silent.".into())
-    } else if s.audio_mode == StreamAudioMode::AllExcept && ticked.is_empty() {
-        Some("Tick the apps to leave out.".into())
+    let app_items = apps.apps.clone();
+    let not_running: Vec<String> = if all_mode {
+        Vec::new()
     } else {
-        None
+        s.audio_apps.iter().filter(|id| !listed.contains(id)).cloned().collect()
     };
+
+    let list_t = motion::transition_flag(
+        window,
+        cx,
+        SharedString::from(format!("stream-audio-list-{key}")),
+        !all_mode,
+        APPS_REVEAL,
+    );
+
+    let theme = cx.theme();
     let mode = SegmentedControl::new(
         "stream-audio-mode",
         vec![
             Segment::new(StreamAudioMode::All, "All apps"),
             Segment::new(StreamAudioMode::Selected, "Only these"),
-            Segment::new(StreamAudioMode::AllExcept, "All except"),
         ],
         s.audio_mode,
     )
+    .disabled(!interactive)
     .probe("stream-audio-mode")
     .on_change(|m, _, cx| actions::voice::set_stream_audio_mode(*m, cx));
-    let row = |id: SharedString, name: SharedString, checked: bool, active: bool, owns_window: bool, gone: bool| {
+
+    let list_active = interactive && !all_mode;
+    let row_reveal = (parent_t * list_t).clamp(0., 1.);
+    let row = |index: usize, id: SharedString, name: SharedString, checked: bool, active: bool, owns_window: bool, gone: bool| {
         let app_id = id.clone();
-        // `stream-audio-app:<id>` for an app that is running, `stream-audio-gone:<id>` for a
-        // remembered tick of one that isn't.
-        let probe = decibell_shell::probes::probe(format!("stream-audio-{}:{id}", if gone { "gone" } else { "app" }));
+        let probe = list_active.then(|| decibell_shell::probes::probe(format!("stream-audio-{}:{id}", if gone { "gone" } else { "app" }))).flatten();
+        let slot = index.min(6) as f32;
+        let p = stagger(row_reveal, 0.05 * slot, (0.58 + 0.06 * slot).min(1.0));
         div()
             .id(SharedString::from(format!("app-{id}")))
             .relative()
+            .top(px(-6. * (1. - p)))
+            .opacity(p)
             .children(probe)
             .flex()
             .items_center()
@@ -1584,9 +2204,11 @@ pub fn audio_app_picker(dense: bool, cx: &App) -> AnyElement {
             .rounded(theme.radius_sm)
             .px_2()
             .py_1p5()
-            .hover(|st| st.bg(theme.color_surface_hover))
-            .cursor_pointer()
-            .on_click(move |_: &ClickEvent, _, cx| actions::voice::toggle_stream_audio_app(&app_id, cx))
+            .when(list_active, |this| {
+                this.hover(|st| st.bg(theme.color_surface_hover))
+                    .cursor_pointer()
+                    .on_click(move |_: &ClickEvent, _, cx| actions::voice::toggle_stream_audio_app(&app_id, cx))
+            })
             .child(
                 div()
                     .flex()
@@ -1603,11 +2225,16 @@ pub fn audio_app_picker(dense: bool, cx: &App) -> AnyElement {
                             this.border_color(theme.color_text_muted.opacity(0.5)).bg(theme.color_bg_lighter)
                         }
                     })
-                    .when(checked, |this| this.child(Icon::new(IconName::SettingsCheck).size(px(11.)).stroke_width(3.5).color(theme.color_on_accent))),
+                    .when(checked, |this| {
+                        this.child(Icon::new(IconName::SettingsCheck).size(px(11.)).stroke_width(3.5).color(theme.color_on_accent))
+                    }),
             )
             .child(
                 div().flex_1().min_w_0().child(
-                    Label::new(name).size(13.).color(if gone { theme.color_text_muted } else { theme.color_text_primary }).truncate(),
+                    Label::new(name)
+                        .size(13.)
+                        .color(if gone { theme.color_text_muted } else { theme.color_text_primary })
+                        .truncate(),
                 ),
             )
             .when(owns_window, |this| {
@@ -1625,7 +2252,7 @@ pub fn audio_app_picker(dense: bool, cx: &App) -> AnyElement {
                 if gone {
                     this.child(Label::new("not running").size(11.).color(theme.color_text_muted))
                 } else {
-                    // Three bars while the app is making sound; the slot is kept so badges line up.
+                    // Three-bar audio activity indicator when the app is actively outputting audio.
                     this.child(div().flex().flex_none().h_3().w(px(14.)).items_end().justify_center().gap_0p5().when(active, |this| {
                         this.children([0.55f32, 1., 0.7].map(|h| div().w_0p5().h(px(12. * h)).rounded_full().bg(theme.color_success)))
                     }))
@@ -1633,23 +2260,29 @@ pub fn audio_app_picker(dense: bool, cx: &App) -> AnyElement {
             })
             .into_any_element()
     };
-    if let Some(hint) = &hint {
-        decibell_shell::probes::text("stream-audio-hint", &SharedString::from(hint.clone()));
-    }
-    let list = (!all_mode).then(|| {
-        let mut rows: Vec<AnyElement> = apps
-            .apps
+
+    let max_list_h = if dense { 180. } else { 200. };
+    let list = (!all_mode || list_t > 0.001).then(|| {
+        let mut rows: Vec<AnyElement> = app_items
             .iter()
-            .map(|a| row(a.id.clone(), a.name.clone(), ticked.iter().any(|t| *t == *a.id), a.active, a.owns_window_source, false))
+            .enumerate()
+            .map(|(i, a)| row(i, a.id.clone(), a.name.clone(), ticked.iter().any(|t| *t == *a.id), a.active, a.owns_window_source, false))
             .collect();
-        rows.extend(not_running.iter().map(|id| row(id.clone().into(), id.clone().into(), true, false, false, true)));
+        let base_idx = rows.len();
+        rows.extend(
+            not_running
+                .iter()
+                .enumerate()
+                .map(|(i, id)| row(base_idx + i, id.clone().into(), id.clone().into(), true, false, false, true)),
+        );
+        let row_count = rows.len();
         let empty = rows.is_empty();
-        let list = div()
+        let list_box = div()
             .id("stream-audio-apps")
             .flex()
             .flex_col()
             .gap(px(1.))
-            .max_h(px(if dense { 180. } else { 200. }))
+            .max_h(px(max_list_h))
             .overflow_y_scroll()
             .rounded(theme.radius_md)
             .border_1()
@@ -1658,30 +2291,55 @@ pub fn audio_app_picker(dense: bool, cx: &App) -> AnyElement {
             .p_1()
             .when(empty, |this| {
                 this.child(
-                    div().px_2().py_3().flex().justify_center().child(Label::new("No apps are playing sound").size(12.).color(theme.color_text_muted)),
+                    div()
+                        .px_2()
+                        .py_3()
+                        .flex()
+                        .justify_center()
+                        .child(Label::new("No apps playing sound").size(12.).color(theme.color_text_muted)),
                 )
             })
             .children(rows);
-        // The list's visible box, for the self-tests (a probe inside it would scroll with the rows).
-        div().relative().child(list).children(decibell_shell::probes::probe("stream-audio-apps"))
+
+        let gap_top = if dense { 8. } else { 10. };
+        let measured = list_h.as_ref().map(|h| h.get()).unwrap_or(0.);
+        let est_h = gap_top + if empty { 50. } else { (10. + row_count as f32 * 31.).min(max_list_h) };
+        let target_h = if measured > 1. { measured } else { est_h };
+        let list_fade = stagger(list_t, 0.08, 0.95);
+
+        let wrapped = div()
+            .flex_none()
+            .relative()
+            .when_some(list_h, |this, slot| this.child(record_height(slot)))
+            .pt(px(gap_top))
+            .child(
+                div()
+                    .relative()
+                    .top(px(-6. * (1. - list_fade)))
+                    .opacity(list_fade)
+                    .child(list_box)
+                    .when(list_active, |this| this.children(decibell_shell::probes::probe("stream-audio-apps"))),
+            );
+
+        if list_t >= 1. {
+            wrapped.into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .h(px(target_h * list_t))
+                .overflow_hidden()
+                .child(wrapped)
+                .into_any_element()
+        }
     });
+
     div()
         .flex()
         .flex_col()
-        .map(|this| if dense { this.gap_2() } else { this.gap_2p5() })
         .child(mode)
         .children(list)
-        .when_some(hint, |this, hint| this.child(hint_text(hint, cx)))
         .into_any_element()
-}
-
-/// `listNames`: "a", "a and b", "a, b and c".
-fn list_names(names: &[String]) -> String {
-    match names {
-        [] => String::new(),
-        [one] => one.clone(),
-        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-    }
 }
 
 #[cfg(test)]
@@ -1707,11 +2365,5 @@ mod tests {
         assert_eq!(best, Some("saver"), "720p30 (27.6 Mpx/s) over Slides (1440p5: 18.4 Mpx/s)");
         assert!(best_encodable_preset(|_, _| false).is_none());
         assert_eq!(best_encodable_preset(|_, _| true).map(|p| p.id), Some("smooth"));
-    }
-
-    #[test]
-    fn names_are_listed_as_the_renderer_does() {
-        assert_eq!(super::list_names(&["a".into()]), "a");
-        assert_eq!(super::list_names(&["a".into(), "b".into(), "c".into()]), "a, b and c");
     }
 }

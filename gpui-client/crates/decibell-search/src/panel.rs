@@ -9,9 +9,9 @@
 use decibell_common::Watch;
 use decibell_model::stores::layout::LayoutEvent;
 use decibell_model::{Model, ServerId};
-use decibell_shell::{MEMBERS_WIDTH, MembersList};
-use decibell_ui::ActiveTheme as _;
-use gpui::{AnyElement, AppContext as _, Context, Entity, IntoElement, Render, StyleRefinement, Window, div, prelude::*, px};
+use decibell_shell::{MEMBERS_WIDTH, MembersList, RIGHT_PANEL_SLIDE, slide_right_panel};
+use decibell_ui::{ActiveTheme as _, motion};
+use gpui::{AppContext as _, Context, Entity, IntoElement, Render, StyleRefinement, Window, div, prelude::*, px};
 
 use crate::results::{FLOATING_WIDTH, PANEL_WIDTH, ResultsView, is_narrow};
 
@@ -63,27 +63,73 @@ impl RightPanel {
 impl Render for RightPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.shown = shown(&self.model, cx);
-        if let Some(server) = self.shown.search {
+        let active_server = self.model.nav.read(cx).active_server;
+        // Switching communities drops the previous community's results immediately so they
+        // never slide out over a different server's chat.
+        if self.results.as_ref().is_some_and(|r| Some(r.read(cx).server()) != active_server) {
+            self.results = None;
+        }
+        let search_open = self.shown.search.is_some();
+        if let Some(server) = self.shown.search
+            && self.results.as_ref().is_none_or(|r| r.read(cx).server() != server)
+        {
+            self.results = Some(cx.new(|cx| ResultsView::new(server, cx)));
+        }
+        let search_t = motion::transition_flag(window, cx, "search-panel-slide", search_open, RIGHT_PANEL_SLIDE);
+        let show_search = search_open || (search_t > 0. && self.results.is_some());
+        if !show_search {
+            self.results = None;
+        }
+
+        let narrow = is_narrow(window, cx);
+        let members_open = !search_open && self.shown.members_panel;
+        let members_t = motion::transition_flag(window, cx, "members-panel-slide", members_open, RIGHT_PANEL_SLIDE);
+
+        if show_search && narrow {
             self.members = None;
-            if self.results.as_ref().is_none_or(|r| r.read(cx).server() != server) {
-                self.results = Some(cx.new(|cx| ResultsView::new(server, cx)));
-            }
-            let results = self.results.clone().expect("just made").cached(StyleRefinement::default().size_full());
-            let panel: AnyElement = if is_narrow(window, cx) {
-                // Floating over the chat from the row's right edge.
-                let shadow = cx.theme().shadow_float.clone();
-                div().absolute().top_0().bottom_0().right_0().w(px(FLOATING_WIDTH)).shadow(shadow).child(results).into_any_element()
-            } else {
-                div().flex_none().w(px(PANEL_WIDTH)).h_full().child(results).into_any_element()
-            };
-            return panel;
+            let results = self.results.clone().expect("just made").cached(StyleRefinement::default().w(px(FLOATING_WIDTH)).h_full());
+            let shadow = cx.theme().shadow_float.clone();
+            let shown_w = (FLOATING_WIDTH * search_t).round().clamp(0., FLOATING_WIDTH);
+            return div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .right_0()
+                .w(px(shown_w))
+                .overflow_hidden()
+                .shadow(shadow)
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .w(px(FLOATING_WIDTH))
+                        .h_full()
+                        .opacity(0.2 + 0.8 * search_t)
+                        .child(results),
+                )
+                .into_any_element();
         }
-        self.results = None;
-        if self.shown.members_panel {
+
+        let search_el = show_search.then(|| {
+            let results = self.results.clone().expect("just made").cached(StyleRefinement::default().w(px(PANEL_WIDTH)).h_full()).into_any_element();
+            slide_right_panel(PANEL_WIDTH, search_t, results)
+        });
+
+        let members_el = if members_open || (members_t > 0. && self.members.is_some()) {
             let members = self.members.get_or_insert_with(|| cx.new(MembersList::new)).clone();
-            return members.cached(StyleRefinement::default().w(px(MEMBERS_WIDTH)).h_full()).into_any_element();
+            let view = members.cached(StyleRefinement::default().w(px(MEMBERS_WIDTH)).h_full()).into_any_element();
+            Some(slide_right_panel(MEMBERS_WIDTH, members_t, view))
+        } else {
+            self.members = None;
+            None
+        };
+
+        match (members_el, search_el) {
+            (Some(m), Some(s)) => div().flex().flex_none().h_full().child(m).child(s).into_any_element(),
+            (Some(m), None) => m,
+            (None, Some(s)) => s,
+            (None, None) => div().into_any_element(),
         }
-        self.members = None;
-        div().into_any_element()
     }
 }

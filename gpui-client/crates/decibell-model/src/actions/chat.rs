@@ -21,7 +21,7 @@ use crate::chat::drafts::DraftKey;
 use crate::chat::history::{
     AROUND_LIMIT, ECHO_PAGE_LIMIT, HistoryReply, HistoryRequest, LATEST_ATTEMPTS, LatestLoad, Outcome, PAGE_LIMIT, REPLY_TIMEOUT, RETRY_DELAY, Unanswered, WaitKey,
 };
-use crate::chat::message::{Attachment, Message};
+use crate::chat::message::{Attachment, Message, Reply};
 use crate::chat::pacing::pace;
 use crate::chat::search::SearchArgs;
 use crate::chat::slice::{MessageSlice, ScrollPosition};
@@ -436,9 +436,27 @@ pub enum SendOutcome {
     Sent { nonce: SharedString },
 }
 
-/// Send what the composer holds (`handleSend`): the optimistic bubble, the queued uploads
-/// started, then (once every upload ended) the message, paced to the community's bucket.
-/// Failures withdraw the bubble and put the text back.
+/// Snapshot the quoted parent's preview fields from the currently loaded slice before any jump
+/// drops the old window, so optimistic reply bubbles still render the real author and snippet.
+pub(crate) fn reply_preview(slice: &Entity<MessageSlice>, reply_to: i64, cx: &App) -> Option<Arc<Reply>> {
+    if reply_to <= 0 {
+        return None;
+    }
+    let parent = slice.read(cx).find(reply_to)?;
+    Some(Arc::new(Reply {
+        id: reply_to,
+        sender: parent.sender.clone(),
+        sender_uid: parent.sender_uid,
+        content: parent.content.clone(),
+        attachment_kinds: parent.attachments.iter().map(|a| a.kind).collect(),
+    }))
+}
+
+/// Send what the composer holds (`handleSend`): the optimistic bubble (when at the live tail),
+/// the queued uploads started, then (once every upload ended) the message, paced to the
+/// community's bucket. When the slice is windowed (scrolled far up into history), the send goes
+/// out without jumping away from the user's place in history or inserting a bubble past a gap.
+/// Failures withdraw any bubble and put the text back.
 pub fn send_message(server: ServerId, channel: ChannelId, text: &str, reply_to: i64, cx: &mut App) -> SendOutcome {
     let Some(model) = model(cx) else { return SendOutcome::Nothing };
     let content: SharedString = text.trim().to_string().into();
@@ -448,12 +466,6 @@ pub fn send_message(server: ServerId, channel: ChannelId, text: &str, reply_to: 
     };
     let Some(username) = username else { return SendOutcome::Nothing };
     let slice = ensure_slice(&model, server, &channel, cx);
-    // Sending into a windowed slice would drop the message past a hidden gap: snap to the
-    // present first (a re-sync's newest page is already coming, and settles the send).
-    if slice.read(cx).list_windowed() {
-        jump_to_present(server, channel, cx);
-        return SendOutcome::JumpedToPresent;
-    }
     // The live attachments not claimed by a send in flight (a second Enter while uploads
     // run must not send them twice).
     let pending: Vec<SharedString> = model
@@ -475,12 +487,19 @@ pub fn send_message(server: ServerId, channel: ChannelId, text: &str, reply_to: 
         model.chat.slowmode.update(cx, |s, cx| s.nudge(key, cx));
         return SendOutcome::HeldBySlowmode;
     }
+    let windowed = slice.read(cx).list_windowed();
     model.chat.composer.update(cx, |c, cx| c.claim(&pending, true, cx));
     let nonce = new_nonce();
-    let mut bubble = Message::optimistic(username, own, content.clone(), now_secs(), nonce.clone(), reply_to, slice.read(cx).newest_stored_id());
-    bubble.channel = channel.clone();
-    bubble.pending_attachments = pending.iter().cloned().collect();
-    slice.update(cx, |s, cx| s.push_bubble(Arc::new(bubble), cx));
+    if !windowed {
+        let quoted = reply_preview(&slice, reply_to, cx);
+        let mut bubble = Message::optimistic(username, own, content.clone(), now_secs(), nonce.clone(), reply_to, slice.read(cx).newest_stored_id());
+        if let Some(quoted) = quoted {
+            bubble.reply = Some(quoted);
+        }
+        bubble.channel = channel.clone();
+        bubble.pending_attachments = pending.iter().cloned().collect();
+        slice.update(cx, |s, cx| s.push_bubble(Arc::new(bubble), cx));
+    }
     model.chat.drafts.update(cx, |d, cx| d.clear(&DraftKey::Channel(server, channel.clone()), cx));
     // Bytes leave only now, on the user's send.
     model.chat.composer.update(cx, |c, cx| {
@@ -627,10 +646,6 @@ pub fn send_gif(server: ServerId, channel: ChannelId, url: &str, reply_to: i64, 
     };
     let Some(username) = username else { return SendOutcome::Nothing };
     let slice = ensure_slice(&model, server, &channel, cx);
-    if slice.read(cx).list_windowed() {
-        jump_to_present(server, channel, cx);
-        return SendOutcome::JumpedToPresent;
-    }
     let key = (server, channel.clone());
     let interval = slowmode_interval(&model, server, &channel, cx);
     let now = cx.background_executor().now();
@@ -638,11 +653,18 @@ pub fn send_gif(server: ServerId, channel: ChannelId, url: &str, reply_to: i64, 
         model.chat.slowmode.update(cx, |s, cx| s.nudge(key, cx));
         return SendOutcome::HeldBySlowmode;
     }
+    let windowed = slice.read(cx).list_windowed();
     let content: SharedString = url.to_string().into();
     let nonce = new_nonce();
-    let mut bubble = Message::optimistic(username, own, content.clone(), now_secs(), nonce.clone(), reply_to, slice.read(cx).newest_stored_id());
-    bubble.channel = channel.clone();
-    slice.update(cx, |s, cx| s.push_bubble(Arc::new(bubble), cx));
+    if !windowed {
+        let quoted = reply_preview(&slice, reply_to, cx);
+        let mut bubble = Message::optimistic(username, own, content.clone(), now_secs(), nonce.clone(), reply_to, slice.read(cx).newest_stored_id());
+        if let Some(quoted) = quoted {
+            bubble.reply = Some(quoted);
+        }
+        bubble.channel = channel.clone();
+        slice.update(cx, |s, cx| s.push_bubble(Arc::new(bubble), cx));
+    }
     let args = api::channels::SendChannelMessageArgs {
         server_id: server.wire(),
         channel_id: channel.to_string(),

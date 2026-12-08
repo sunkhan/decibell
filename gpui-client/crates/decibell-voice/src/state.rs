@@ -17,6 +17,8 @@ pub enum PanelPopover {
     StreamAudio(Bounds<Pixels>),
     /// The 2D spatial audio stage over the Spatial Audio button.
     SpatialAudio(Bounds<Pixels>),
+    /// Quick mic test & noise cancelling popover over the mic-control button.
+    MicControl(Bounds<Pixels>),
     /// The device menu on a right click of mute (input) or deafen (output).
     Devices { input: bool, anchor: Bounds<Pixels> },
     /// Right-click context menu on a watched stream tile.
@@ -101,6 +103,7 @@ impl VoiceUi {
             (Some(PanelPopover::Stats(_)), PanelPopover::Stats(_))
                 | (Some(PanelPopover::StreamAudio(_)), PanelPopover::StreamAudio(_))
                 | (Some(PanelPopover::SpatialAudio(_)), PanelPopover::SpatialAudio(_))
+                | (Some(PanelPopover::MicControl(_)), PanelPopover::MicControl(_))
         ) || self.popover == Some(popover);
         self.popover = if same { None } else { Some(popover) };
         cx.notify();
@@ -116,6 +119,7 @@ impl VoiceUi {
                 PanelPopover::Stats(_)
                     | PanelPopover::StreamAudio(_)
                     | PanelPopover::SpatialAudio(_)
+                    | PanelPopover::MicControl(_)
                     | PanelPopover::StreamMenu { .. }
             )
         );
@@ -225,6 +229,7 @@ pub fn panel_action(action: PanelAction, anchor: Bounds<Pixels>, cx: &mut App) {
         PanelAction::Latency => ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::Stats(anchor), cx)),
         PanelAction::StreamAudio => ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::StreamAudio(anchor), cx)),
         PanelAction::SpatialAudio => ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::SpatialAudio(anchor), cx)),
+        PanelAction::MicControl => ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::MicControl(anchor), cx)),
         PanelAction::InputDevices | PanelAction::OutputDevices => {
             // The menu holds a watch on the device lists while it is open (`menus::PanelPopovers`):
             // they are read again as it opens and follow the devices meanwhile.

@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use decibell_common::{display_name, person_name_color, user_name, want_member};
 use decibell_model::chat::{Changes, MessageSlice, RowKey, ScrollPosition};
+use decibell_model::live::presence::avatars::AvatarsChanged;
 use decibell_model::stores::settings::TimeFormat;
 use decibell_model::stores::users::NamesChanged;
 use decibell_model::{Model, Uid, actions};
@@ -22,9 +23,9 @@ use decibell_text::Engine;
 use decibell_ui::identity::{avatar_color, person_slot};
 use decibell_ui::scroll::{LINE_STEP_PX, ScrollAnimator, ScrollKind};
 use decibell_ui::motion::{self, Transition};
-use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, Placed, Placement as LayerPlacement, title_tooltip};
+use decibell_ui::{ActiveTheme as _, ContextMenu, DismissEvent, FontRole, Icon, IconName, Label, MenuEntry, MenuItem, Placed, Placement as LayerPlacement, title_tooltip};
 use gpui::{
-    AnyTooltip, AnyView, App, Bounds, ClipboardItem, ContentMask, Context, DispatchPhase, Entity, EventEmitter, FocusHandle, Hitbox, IntoElement,
+    AnyTooltip, AnyView, App, Bounds, ClickEvent, ClipboardItem, ContentMask, Context, DispatchPhase, Entity, EventEmitter, FocusHandle, Hitbox, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent,
     SharedString, Subscription, Task, Window, canvas, div, point, prelude::*, px,
 };
@@ -51,11 +52,31 @@ const RETRY_DELAY: Duration = Duration::from_secs(1);
 /// How long the pointer rests on a button before its `title` shows (GPUI's own tooltip delay,
 /// `DEFAULT_TOOLTIP_SHOW_DELAY`, which `title_tooltip` elsewhere in the app uses).
 const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
-/// The last row's entrance (`animate-[fadeUp_0.3s_ease_both]`: opacity 0 → 1 and 6 px up).
-const FADE_UP: Duration = Duration::from_millis(300);
-const FADE_UP_PX: f32 = 6.;
+/// New-message appear animation: the feed glides smoothly upward to make room while the
+/// incoming row rises from the bottom edge and fades in.
+const APPEAR_DURATION: Duration = Duration::from_millis(220);
+const APPEAR_EASE: motion::CubicBezier = motion::CubicBezier::new(0.16, 1.0, 0.3, 1.0);
+/// Cap the whole-feed glide so tall images/code blocks don't fly in from far off-screen.
+const MAX_APPEAR_SLIDE_PX: f32 = 76.;
+/// Minimum local rise for a new row (used when the channel isn't overflowing yet, so older rows
+/// stay anchored at the top while the new row still rises gently into place).
+const MIN_APPEAR_LIFT_PX: f32 = 14.;
 /// The pill's entrance (`animate-[fadeUp_0.18s_ease_both]`).
+const PILL_LIFT_PX: f32 = 6.;
 const PILL_IN: Transition = Transition::new(180, motion::EASE);
+
+/// One newly-appended row fading/rising into place.
+#[derive(Clone)]
+struct Appearing {
+    key: RowKey,
+    /// Preserved across optimistic-bubble → stored-echo replacement so our own messages never
+    /// blink or restart their entrance when the server confirms them.
+    nonce: Option<SharedString>,
+    start: Instant,
+    /// Extra local upward lift (px) on top of the feed glide (non-zero when the feed shifted by
+    /// less than `MIN_APPEAR_LIFT_PX`, e.g. in a short non-overflowing channel).
+    extra_lift: f32,
+}
 
 /// A hover action's or code button's `title=` tooltip: pending (its delay running) or shown.
 struct Tip {
@@ -86,6 +107,18 @@ pub(super) struct EmojiPopover {
     _escape: Subscription,
 }
 
+/// Right-click context menu anchored to a message row.
+#[derive(Clone)]
+struct MessageMenu {
+    at: Point<Pixels>,
+    key: RowKey,
+    id: i64,
+    content: Option<SharedString>,
+    can_reply: bool,
+    can_edit: bool,
+    can_delete: bool,
+}
+
 /// Above the window's content, as the renderer's portal at `z-50`.
 const EMOJI_POPOVER_PRIORITY: usize = 2;
 
@@ -94,11 +127,12 @@ const EMOJI_POPOVER_PRIORITY: usize = 2;
 /// message's time (`formatFullDateTime`, through the regional formats).
 fn title_of(target: Target, message: &decibell_model::chat::Message, time_format: TimeFormat) -> Option<SharedString> {
     Some(match target {
+        Target::Action(RowAction::Copy) => SharedString::new_static("Copy message"),
         Target::Action(RowAction::Reply) => SharedString::new_static("Reply"),
         Target::Action(RowAction::Edit) => SharedString::new_static("Edit message"),
         Target::Action(RowAction::Delete) => SharedString::new_static("Delete message (Shift+click to skip confirmation)"),
         Target::CodeCopy(_) => SharedString::new_static("Copy code"),
-        Target::ReplyLine | Target::ReplyName => SharedString::new_static("Jump to message"),
+        Target::ReplyLine => SharedString::new_static("Jump to message"),
         Target::Time => decibell_model::regional::Regional::get().full_date_time(message.timestamp?, time_format).into(),
         _ => return None,
     })
@@ -187,6 +221,8 @@ pub struct MessageList {
     placement: Placement,
     pub(super) focus: FocusHandle,
     pub(super) hover: Option<(usize, Target)>,
+    /// Row index and start time of the current hovered row (drives the floating dock's 110 ms pop-up).
+    pub(super) hover_started: Option<(usize, Instant)>,
     pub(super) selection: Option<(Caret, Caret)>,
     drag: Drag,
     pressed: Option<(RowKey, Target)>,
@@ -196,17 +232,23 @@ pub struct MessageList {
     pub(super) editing: Option<i64>,
     pub(super) copied: Option<(RowKey, u32)>,
     copied_task: Option<Task<()>>,
+    pub(super) copied_message: Option<RowKey>,
+    copied_message_task: Option<Task<()>>,
     /// Scroll offsets of code blocks that were scrolled: (row, span, x, y).
     pub(super) code_scroll: Vec<(RowKey, u32, f32, f32)>,
     tip: Option<Tip>,
     pub(super) emoji_popover: Option<EmojiPopover>,
     /// Popovers opened so far (the self-tests: one that opened and closed at once).
     emoji_popover_opens: u32,
+    message_menu: Option<MessageMenu>,
     /// A press on a button hides its tooltip until the pointer leaves it (Chromium's).
     tip_suppressed: Option<(RowKey, Target)>,
-    /// The last row as last seen, and the one fading in (`isLast`'s entrance) since when.
-    last_key: Option<RowKey>,
-    fade: Option<(RowKey, Instant)>,
+    /// Rows currently fading/rising in at the tail of the list.
+    appearing: Vec<Appearing>,
+    /// Whole-feed upward glide when new rows arrive while pinned at the bottom: `(start, from_px)`.
+    feed_slide: Option<(Instant, f32)>,
+    /// Smoothly scrolling to the absolute bottom (re-aimed if newly measured rows shift `max`).
+    auto_scroll_bottom: bool,
     pending_jump: Option<i64>,
     pending_slide_from: Option<f32>,
     jump_task: Option<Task<()>>,
@@ -295,6 +337,11 @@ impl MessageList {
                     cx.notify();
                 }
             }));
+            subscriptions.push(cx.subscribe(&model.live.presence.avatars, |this, _, changed: &AvatarsChanged, cx| {
+                if changed.0.iter().any(|uid| this.retained.contains(uid)) {
+                    cx.notify();
+                }
+            }));
             subscriptions.push(cx.observe(&model.settings, |this, settings, cx| {
                 let format = settings.read(cx).time_format();
                 if format != this.time_format {
@@ -304,17 +351,22 @@ impl MessageList {
                 }
             }));
         }
-        // Nicknames live in the community's roster, which notifies for every delta: only rows
-        // whose shown name really changed (the author's or the quoted reply's) are built again.
+        // Nicknames and role colours live in the community's roster and roles: only rows whose
+        // shown name or name colour really changed (the author's or the quoted reply's) are built again.
         if let Some(server) = source.server()
             && let Some(community) = cx.try_global::<Model>().cloned().and_then(|model| model.community(server, cx))
         {
-            subscriptions.push(cx.observe(&community.roster, move |this, _, cx| {
+            let refresh_members = move |this: &mut MessageList, cx: &mut Context<MessageList>| {
                 let mut any = false;
                 for entry in &mut this.core.entries {
                     let stale = entry.layout.as_ref().is_some_and(|layout| {
-                        (!layout.grouped && display_name(Some(server), entry.message.sender_uid, &entry.message.sender, cx) != layout.shown_name)
-                            || layout.reply_author().is_some_and(|(uid, shown, account)| display_name(Some(server), uid, account, cx) != *shown)
+                        (!layout.grouped
+                            && (display_name(Some(server), entry.message.sender_uid, &entry.message.sender, cx) != layout.shown_name
+                                || person_name_color(Some(server), entry.message.sender_uid, cx) != layout.name_color()))
+                            || layout.reply_author().is_some_and(|(uid, shown, account)| {
+                                display_name(Some(server), uid, account, cx) != *shown
+                                    || layout.reply_name_color().is_some_and(|c| c != person_name_color(Some(server), uid, cx))
+                            })
                     });
                     if stale {
                         entry.invalidate();
@@ -325,7 +377,9 @@ impl MessageList {
                     this.core.inexact = this.core.entries.iter().filter(|entry| !entry.exact).count();
                     cx.notify();
                 }
-            }));
+            };
+            subscriptions.push(cx.observe(&community.roster, move |this, _, cx| refresh_members(this, cx)));
+            subscriptions.push(cx.observe(&community.roles, move |this, _, cx| refresh_members(this, cx)));
         }
         let epoch = slot_epoch(cx);
         subscriptions.push(cx.observe(&epoch, |this, _, cx| {
@@ -356,6 +410,7 @@ impl MessageList {
             placement,
             focus: cx.focus_handle(),
             hover: None,
+            hover_started: None,
             selection: None,
             drag: Drag::None,
             pressed: None,
@@ -365,13 +420,17 @@ impl MessageList {
             editing: None,
             copied: None,
             copied_task: None,
+            copied_message: None,
+            copied_message_task: None,
             code_scroll: Vec::new(),
             tip: None,
             emoji_popover: None,
             emoji_popover_opens: 0,
+            message_menu: None,
             tip_suppressed: None,
-            last_key: None,
-            fade: None,
+            appearing: Vec::new(),
+            feed_slide: None,
+            auto_scroll_bottom: false,
             pending_jump: None,
             pending_slide_from: None,
             jump_task: None,
@@ -571,8 +630,8 @@ impl MessageList {
         self.asked_older = 0;
         self.asked_newer = 0;
         self.relocate_selection();
-        self.note_last(now, cx);
         self.hover = None;
+        self.hover_started = None;
         self.code_scroll.retain(|(key, ..)| self.core.entries.iter().any(|entry| &entry.key == key));
         true
     }
@@ -633,7 +692,7 @@ impl MessageList {
             let author = (!sender.is_empty()).then(|| (uid, display_name(server, uid, &sender, cx), user_name(uid, &sender, cx)));
             ReplySpec { parent: reply.id, author, content, kinds }
         });
-        let colors = |uid: Uid, name: &str, cx: &App| (person_name_color(uid, name, cx), avatar_color(cx.theme(), person_slot(uid, name)));
+        let colors = |uid: Uid, name: &str, cx: &App| (person_name_color(server, uid, cx), avatar_color(cx.theme(), person_slot(uid, name)));
         let (name_color, av_color) = colors(message.sender_uid, &account, cx);
         let reply_colors = match reply.as_ref().and_then(|reply| reply.author.as_ref()) {
             Some((uid, _, account)) => colors(*uid, account, cx),
@@ -815,6 +874,16 @@ impl MessageList {
             self.invalidate_where(|_| true);
         }
         self.bounds = bounds;
+        let prev_placement_hold = matches!(self.placement, Placement::Hold);
+        let prev_was_bottom = self.core.at_bottom;
+        let prev_last = self.core.entries.last().map(|entry| entry.key.clone()).map(|key| {
+            let idx = self.core.len() - 1;
+            let top = self.core.top(idx);
+            let scroll = self.core.scroller.position(now);
+            (key, top - scroll)
+        });
+        let prev_feed_slide = self.feed_slide_offset(now);
+
         let changed = self.sync(now, cx);
         let pinned = !self.windowed(cx);
 
@@ -843,7 +912,48 @@ impl MessageList {
             self.measure_visible(now, cx);
         }
 
-        self.prepare_fade(now, window);
+        // New rows appended at the tail while pinned at the bottom: glide the feed smoothly upward
+        // from its exact previous pixel while the incoming row(s) rise and fade in.
+        if changed && prev_placement_hold && matches!(self.placement, Placement::Hold) && prev_was_bottom && pinned && !cx.reduce_motion() {
+            if let Some((prev_key, prev_screen_y)) = &prev_last
+                && let Some(prev_idx) = self.core.index_of(prev_key)
+                && prev_idx + 1 < self.core.len()
+            {
+                let new_screen_y = self.core.top(prev_idx) - self.core.scroller.position(now);
+                let scroll_delta = (*prev_screen_y - new_screen_y).max(0.) as f32;
+                let slide_from = (prev_feed_slide + scroll_delta).min(MAX_APPEAR_SLIDE_PX);
+                if slide_from > 0.5 {
+                    self.feed_slide = Some((now, slide_from));
+                }
+                let extra_lift = (MIN_APPEAR_LIFT_PX - scroll_delta).max(0.);
+                for entry in &self.core.entries[prev_idx + 1..] {
+                    if !self.appearing.iter().any(|a| a.key == entry.key) {
+                        self.appearing.push(Appearing {
+                            key: entry.key.clone(),
+                            nonce: entry.message.nonce.clone(),
+                            start: now,
+                            extra_lift,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Smooth scroll to the exact bottom (re-aimed if newly appended/measured rows shift `max`).
+        if self.auto_scroll_bottom {
+            if self.windowed(cx) {
+                self.auto_scroll_bottom = false;
+            } else {
+                let (_, max) = self.core.scroller.range();
+                let delta = max - self.core.scroller.target();
+                if delta.abs() > 0.5 {
+                    self.core.scroller.input(now, delta, ScrollKind::Key);
+                } else if !self.core.scroller.is_animating() {
+                    self.core.scroller.jump_to(max);
+                    self.auto_scroll_bottom = false;
+                }
+            }
+        }
 
         // A placement holds until its rows are measured; then the anchor rule takes over.
         if !matches!(self.placement, Placement::Hold) && !self.core.is_empty() {
@@ -855,11 +965,12 @@ impl MessageList {
             self.placement = Placement::Hold;
         }
 
+        self.prepare_appear(now, window);
+
         let edges = self.core.edges(now);
         let position = self.core.scroller.position(now);
         let snapped = self.core.snap(position, scale as f64);
-        let range = self.core.rows_between(snapped, snapped + height);
-        let slide = match self.slide {
+        let jump_slide = match self.slide {
             Some((start, from)) => {
                 let t = now.saturating_duration_since(start).as_secs_f32() / SLIDE.as_secs_f32();
                 if t >= 1. {
@@ -871,13 +982,41 @@ impl MessageList {
             }
             None => 0.,
         };
+        let feed_slide = match self.feed_slide {
+            Some((start, from)) => {
+                let t = now.saturating_duration_since(start).as_secs_f32() / APPEAR_DURATION.as_secs_f32();
+                if t >= 1. {
+                    self.feed_slide = None;
+                    0.
+                } else {
+                    let value = from * (1. - APPEAR_EASE.y(t as f64) as f32);
+                    if value.abs() < 0.25 / scale {
+                        self.feed_slide = None;
+                        0.
+                    } else {
+                        value
+                    }
+                }
+            }
+            None => 0.,
+        };
+        let slide = jump_slide + feed_slide;
+        let visible_top = snapped - slide.max(0.) as f64;
+        let visible_bottom = snapped + height - slide.min(0.) as f64;
+        let range = self.core.rows_between(visible_top, visible_bottom);
         let moved = range.start != self.drawn.first || range.end != self.drawn.last || changed;
         self.drawn = Drawn { position: snapped, first: range.start, last: range.end, slide, exact: position };
         if moved {
             self.watch_senders(cx);
         }
         self.tell_near(snapped, height, range.clone(), cx);
-        if self.core.scroller.is_animating() || self.slide.is_some() || self.drag == Drag::Select && self.autoscrolling() {
+        if self.core.scroller.is_animating()
+            || self.auto_scroll_bottom
+            || self.slide.is_some()
+            || self.feed_slide.is_some()
+            || !self.appearing.is_empty()
+            || self.drag == Drag::Select && self.autoscrolling()
+        {
             window.request_animation_frame();
         }
         self.last_frame = Some(now);
@@ -968,6 +1107,15 @@ impl MessageList {
             if uid > 0 && !entry.facts.grouped && !now.contains(&uid) {
                 now.push(uid);
             }
+            let reply_uid = entry
+                .layout
+                .as_ref()
+                .and_then(|layout| layout.reply_author().map(|(uid, ..)| uid))
+                .or_else(|| entry.message.reply.as_ref().map(|reply| reply.sender_uid))
+                .unwrap_or(0);
+            if reply_uid > 0 && !entry.facts.grouped && !now.contains(&reply_uid) {
+                now.push(reply_uid);
+            }
         }
         if now.iter().all(|uid| self.retained.contains(uid)) && now.len() == self.retained.len() {
             self.senders_scratch = now;
@@ -1036,6 +1184,8 @@ impl MessageList {
         self.pending_jump = Some(id);
         self.pending_slide_from = None;
         self.slide = None;
+        self.auto_scroll_bottom = false;
+        self.clear_appear();
         self.jump_task = None;
         let source = self.source.clone();
         match source.jump_to_message(id, cx) {
@@ -1066,6 +1216,7 @@ impl MessageList {
 
     fn landed(&mut self, id: i64, now: Instant, cx: &mut Context<Self>) {
         self.pending_jump = None;
+        self.clear_appear();
         if let Some(from) = self.pending_slide_from.take() {
             self.slide = (!cx.reduce_motion()).then_some((now, from));
         }
@@ -1085,21 +1236,32 @@ impl MessageList {
         }));
     }
 
+    /// Whether the list's slice is currently windowed (older history detached from the present).
+    pub fn shows_windowed(&self, cx: &App) -> bool {
+        self.windowed(cx)
+    }
+
+    /// Smoothly scrolls to the absolute bottom of a contiguous list, re-aiming as newly appended
+    /// or unmeasured bottom rows settle so it always lands at the exact bottom.
+    pub fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
+        if !self.windowed(cx) {
+            self.auto_scroll_bottom = true;
+            cx.notify();
+        }
+    }
+
     /// "Jump to present": the bottom when the history below is contiguous, else the newest page.
     pub fn jump_to_present(&mut self, cx: &mut Context<Self>) {
         if self.windowed(cx) {
             self.pending_jump = None;
+            self.auto_scroll_bottom = false;
+            self.clear_appear();
             self.pending_slide_from = None;
             self.placement = Placement::Bottom;
             let source = self.source.clone();
             source.jump_to_present(cx);
         } else {
-            // `scrollTo({ behavior: "smooth" })`: Chromium's programmatic smooth scroll, here the
-            // key curve to the end.
-            let now = Self::now(cx);
-            let (_, max) = self.core.scroller.range();
-            let delta = max - self.core.scroller.target();
-            self.core.scroller.input(now, delta, ScrollKind::Key);
+            self.auto_scroll_bottom = true;
         }
         cx.notify();
     }
@@ -1307,9 +1469,11 @@ impl MessageList {
     pub fn action_point(&self, id: i64, action: RowAction, cx: &App) -> Option<Point<Pixels>> {
         let index = self.core.index_of_id(id)?;
         let layout = self.core.entries[index].layout.as_ref()?;
-        let (_, [x, y, w, h]) = layout.actions(self.width, self.can_delete(index, cx), true, true).find(|(a, _)| *a == action)?;
         let row_y = self.row_screen_y(id)?;
-        Some(point(self.bounds.left() + px(x + w / 2.), self.bounds.top() + px(row_y + y + h / 2.)))
+        let min_top = 4. - (row_y + self.drawn.slide);
+        let bar = layout.action_bar(self.width, self.can_delete(index, cx), min_top)?;
+        let (_, [x, y, w, h]) = bar.buttons().find(|(a, _)| *a == action)?;
+        Some(point(self.bounds.left() + px(x + w / 2.), self.bounds.top() + px(row_y + self.drawn.slide + y + h / 2.)))
     }
 
     /// The window position of a point on the first link in row `id`'s body (where a click opens
@@ -1361,7 +1525,11 @@ impl MessageList {
 
     /// The row whose entrance is running, by id.
     pub fn fading(&self, cx: &App) -> Option<i64> {
-        self.fade_now(Self::now(cx)).map(|(index, ..)| self.core.entries[index].message.id)
+        let now = Self::now(cx);
+        self.appearing
+            .iter()
+            .rev()
+            .find_map(|a| self.appearing_state(now, a).map(|(index, ..)| self.core.entries[index].message.id))
     }
 
     pub fn scroll_range(&self) -> (f64, f64) {
@@ -1437,7 +1605,30 @@ impl MessageList {
         self.core.entries[index].facts.can_delete(self.source.can_delete_others(cx))
     }
 
+    fn row_top_in_viewport(&self, index: usize) -> Option<f32> {
+        let scale = self.style.as_ref()?.scale as f64;
+        let row_top = ((self.core.top(index) * scale).round() - (self.drawn.position * scale).round()) / scale;
+        Some(row_top as f32 + self.drawn.slide)
+    }
+
+    /// Sticky overhang hit-test for the currently hovered row's floating action dock, so gliding
+    /// up from the message onto the protruding dock never drops hover onto the row above.
+    fn hit_hovered_action_bar(&self, position: Point<Pixels>, cx: &App) -> Option<(usize, Target)> {
+        let (index, _) = self.hover?;
+        let layout = self.core.entries.get(index)?.layout.as_ref()?;
+        let row_top = self.row_top_in_viewport(index)?;
+        let x = f32::from(position.x - self.bounds.left());
+        let y = f32::from(position.y - self.bounds.top()) - row_top;
+        let min_top = 4. - row_top;
+        let bar = layout.action_bar(self.width, self.can_delete(index, cx), min_top)?;
+        let hit = bar.hit(x, y)?;
+        Some((index, hit.map_or(Target::None, Target::Action)))
+    }
+
     fn hit(&self, position: Point<Pixels>, cx: &App) -> Option<(usize, crate::row::RowHit)> {
+        if let Some((index, target)) = self.hit_hovered_action_bar(position, cx) {
+            return Some((index, crate::row::RowHit { target, pos: RowPos { part: crate::row::Part::Body, pos: decibell_text::RichPos::default() } }));
+        }
         let (index, x, y) = self.locate(position)?;
         let layout = self.core.entries[index].layout.as_ref()?;
         let hovered = self.hover.is_some_and(|(row, _)| row == index);
@@ -1457,16 +1648,23 @@ impl MessageList {
     pub(super) fn update_hover(&mut self, position: Point<Pixels>, inside: bool, cx: &mut Context<Self>) -> bool {
         self.pointer = position;
         let hover = if inside && !self.in_bar(position) {
-            // First which row (the actions exist only on the hovered one), then what in it.
-            self.locate(position).and_then(|(index, x, y)| {
-                let layout = self.core.entries[index].layout.as_ref()?;
-                (y >= layout.bubble_top()).then(|| (index, layout.hit(x, y, self.width, true, self.can_delete(index, cx)).target))
+            self.hit_hovered_action_bar(position, cx).or_else(|| {
+                // First which row (the actions exist only on the hovered one), then what in it.
+                self.locate(position).and_then(|(index, x, y)| {
+                    let layout = self.core.entries[index].layout.as_ref()?;
+                    (y >= layout.bubble_top()).then(|| (index, layout.hit(x, y, self.width, true, self.can_delete(index, cx)).target))
+                })
             })
         } else {
             None
         };
         if hover == self.hover {
             return false;
+        }
+        let prev_row = self.hover.map(|(row, _)| row);
+        let next_row = hover.map(|(row, _)| row);
+        if next_row != prev_row {
+            self.hover_started = next_row.map(|row| (row, cx.background_executor().now()));
         }
         self.hover = hover;
         self.retarget_tip(cx);
@@ -1509,54 +1707,91 @@ impl MessageList {
         self.tip = Some(Tip { row, target, label, at: None, view: None, _show: Some(show) });
     }
 
-    /// The last row changed: it fades in (`isLast`: the last row of the list, unless it is our
-    /// own stored message — the echo that replaces our bubble would blink — and only a row that
-    /// opens a group, as the renderer's grouped rows have no entrance). As in the renderer this
-    /// includes the last row of a channel just opened, a jump's window, and the row before one
-    /// that was deleted.
-    fn note_last(&mut self, now: Instant, cx: &mut Context<Self>) {
-        let Some(last) = self.core.entries.last() else {
-            self.last_key = None;
-            return;
-        };
-        if self.last_key.as_ref() == Some(&last.key) {
-            return;
-        }
-        self.last_key = Some(last.key.clone());
-        let eligible = !last.facts.grouped && !(last.message.id > 0 && last.facts.own);
-        self.fade = (eligible && !cx.reduce_motion()).then(|| (last.key.clone(), now));
+    fn feed_slide_offset(&self, now: Instant) -> f32 {
+        let Some((start, from)) = self.feed_slide else { return 0. };
+        let t = now.saturating_duration_since(start).as_secs_f32() / APPEAR_DURATION.as_secs_f32();
+        if t >= 1. { 0. } else { from * (1. - APPEAR_EASE.y(t as f64) as f32) }
     }
 
-    /// Opacity and lift of the row fading in, if one is (0 → 1, 6 px → 0 on CSS `ease`).
-    fn fade_now(&self, now: Instant) -> Option<(usize, f32, f32)> {
-        let (key, start) = self.fade.as_ref()?;
-        let t = now.saturating_duration_since(*start).as_secs_f32() / FADE_UP.as_secs_f32();
+    fn clear_appear(&mut self) {
+        self.feed_slide = None;
+        for a in std::mem::take(&mut self.appearing) {
+            if let Some(index) = self.resolve_appearing_index(&a)
+                && let Some(layout) = self.core.entries[index].layout.as_ref()
+            {
+                layout.overlaid.set(false);
+            }
+        }
+    }
+
+    fn resolve_appearing_index(&self, a: &Appearing) -> Option<usize> {
+        self.core.index_of(&a.key).or_else(|| {
+            let nonce = a.nonce.as_ref()?;
+            self.core.entries.iter().rposition(|entry| entry.message.nonce.as_ref() == Some(nonce))
+        })
+    }
+
+    /// `(index, opacity, extra_lift)` for an active appearing row, or `None` once finished.
+    fn appearing_state(&self, now: Instant, a: &Appearing) -> Option<(usize, f32, f32)> {
+        let t = now.saturating_duration_since(a.start).as_secs_f32() / APPEAR_DURATION.as_secs_f32();
         if t >= 1. {
             return None;
         }
-        let eased = motion::EASE.y(t as f64) as f32;
-        Some((self.core.index_of(key)?, eased, FADE_UP_PX * (1. - eased)))
+        let index = self.resolve_appearing_index(a)?;
+        let lift_eased = APPEAR_EASE.y(t as f64) as f32;
+        let opacity_t = (t / 0.72).min(1.);
+        let opacity = APPEAR_EASE.y(opacity_t as f64) as f32;
+        Some((index, opacity, a.extra_lift * (1. - lift_eased)))
     }
 
-    /// Before a frame: the fading row draws through [`Self::paint_fade`] until its entrance ends.
-    fn prepare_fade(&mut self, now: Instant, window: &mut Window) {
-        let Some((key, _)) = self.fade.clone() else { return };
-        let index = self.core.index_of(&key);
-        let running = self.fade_now(now).is_some();
-        if let Some(layout) = index.and_then(|index| self.core.entries[index].layout.as_ref()) {
-            layout.overlaid.set(running);
+    /// Active appearing rows in index order: `(index, opacity, extra_lift)`.
+    pub(super) fn appearing_rows(&self, now: Instant) -> Vec<(usize, f32, f32)> {
+        if self.appearing.is_empty() {
+            return Vec::new();
         }
-        if running {
+        self.appearing.iter().filter_map(|a| self.appearing_state(now, a)).collect()
+    }
+
+    /// `(opacity, extra_lift)` if row `index` is currently fading/rising in.
+    pub(super) fn appearing_for_row(&self, index: usize, now: Instant) -> Option<(f32, f32)> {
+        if self.appearing.is_empty() {
+            return None;
+        }
+        self.appearing
+            .iter()
+            .find_map(|a| self.appearing_state(now, a).filter(|(i, ..)| *i == index).map(|(_, opacity, lift)| (opacity, lift)))
+    }
+
+    /// Before a frame: mark active appearing rows as overlaid so they paint with opacity in the
+    /// appear overlay pass, and clear finished ones.
+    fn prepare_appear(&mut self, now: Instant, window: &mut Window) {
+        if self.appearing.is_empty() {
+            return;
+        }
+        let mut kept = Vec::with_capacity(self.appearing.len());
+        for mut a in std::mem::take(&mut self.appearing) {
+            let index = self.resolve_appearing_index(&a);
+            let running = now.saturating_duration_since(a.start) < APPEAR_DURATION && index.is_some();
+            if let Some(index) = index {
+                if let Some(layout) = self.core.entries[index].layout.as_ref() {
+                    layout.overlaid.set(running);
+                }
+                if running {
+                    // Follow optimistic-bubble → stored-echo key transition seamlessly.
+                    a.key = self.core.entries[index].key.clone();
+                    kept.push(a);
+                }
+            }
+        }
+        self.appearing = kept;
+        if !self.appearing.is_empty() {
             window.request_animation_frame();
-        } else {
-            self.fade = None;
         }
     }
 
-    /// The fading row's bubble, from the overlay `render` adds (whose opacity is the fade's).
-    fn paint_fade(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Paints one appearing row's bubble inside its opacity wrapper (clipped to the viewport).
+    pub(super) fn paint_appearing_row(&mut self, index: usize, extra_lift: f32, window: &mut Window, cx: &mut Context<Self>) {
         let Some(style) = self.style.clone() else { return };
-        let Some((index, _, lift)) = self.fade_now(Self::now(cx)) else { return };
         let Some(entry) = self.core.entries.get(index) else { return };
         let Some(layout) = entry.layout.clone() else { return };
         if !layout.overlaid.get() {
@@ -1564,18 +1799,22 @@ impl MessageList {
         }
         let scale = style.scale;
         let device = (self.core.top(index) * scale as f64).round() - (self.drawn.position * scale as f64).round();
-        let origin = point(self.bounds.left(), self.bounds.top() + px(device as f32 / scale + self.drawn.slide + lift));
+        let origin = point(self.bounds.left(), self.bounds.top() + px(device as f32 / scale + self.drawn.slide + extra_lift));
         let hover = self.hover.filter(|(row, _)| *row == index);
         let can_delete_others = self.source.can_delete_others(cx);
         let slots_filled = cx.try_global::<crate::media::ChatSlots>().is_some_and(|slots| slots.attachments.is_some());
-        let avatar = match cx.try_global::<decibell_model::Model>().map(|model| model.live.presence.avatars.clone()) {
-            Some(avatars) if !layout.grouped => avatars.read(cx).image(layout.sender()).cloned().and_then(|image| {
-                decibell_common::shared_image_cache(cx)
-                    .update(cx, |cache, cx| cache.load_image(&image, window, cx))
-                    .and_then(Result::ok)
-            }),
-            _ => None,
+        let avatars = cx.try_global::<decibell_model::Model>().map(|model| model.live.presence.avatars.clone());
+        let image_cache = avatars.as_ref().map(|_| decibell_common::shared_image_cache(cx));
+        let load_avatar = |uid: Uid, window: &mut Window, cx: &mut Context<Self>| {
+            let (Some(avatars), Some(image_cache)) = (&avatars, &image_cache) else { return None };
+            avatars
+                .read(cx)
+                .image(uid)
+                .cloned()
+                .and_then(|image| image_cache.update(cx, |cache, cx| cache.load_image(&image, window, cx)).and_then(Result::ok))
         };
+        let avatar = if !layout.grouped { load_avatar(layout.sender(), window, cx) } else { None };
+        let reply_avatar = layout.reply_author().and_then(|(uid, ..)| load_avatar(uid, window, cx));
         let paint = crate::row::RowPaint {
             hovered: hover.is_some(),
             target: hover.map_or(Target::None, |(_, target)| target),
@@ -1584,9 +1823,10 @@ impl MessageList {
             can_delete: entry.facts.can_delete(can_delete_others),
             selection: self.selection_in(index),
             copied: self.copied.as_ref().filter(|(key, _)| key == &entry.key).map(|(_, span)| *span),
+            message_copied: false,
             code_scroll: &[],
             avatar: avatar.as_ref(),
-            reply_avatar: None,
+            reply_avatar: reply_avatar.as_ref(),
             slots_filled,
         };
         let width = self.width;
@@ -1599,6 +1839,7 @@ impl MessageList {
                 let geometry = super::element::BarGeometry::of(self);
                 let thumb_top = f32::from(event.position.y - self.bounds.top()) - grab;
                 let (min, max) = self.core.scroller.range();
+                self.auto_scroll_bottom = false;
                 self.core.scroller.jump_to(min + geometry.position_for(thumb_top) as f64 * (max - min));
                 cx.notify();
             }
@@ -1642,6 +1883,7 @@ impl MessageList {
         // 15 px/s for every px outside, at least 120 px/s, at most two viewports a second.
         let speed = (out.abs() * 15.).clamp(120., 2. * self.core.viewport_height as f32) * out.signum();
         let dt = now.saturating_duration_since(last).as_secs_f32().min(0.05);
+        self.auto_scroll_bottom = false;
         self.core.scroller.precise(now, (speed * dt) as f64);
     }
 
@@ -1748,7 +1990,7 @@ impl MessageList {
             Target::Sender | Target::ReplyName => {
                 let uid = match target {
                     Target::Sender => message.sender_uid,
-                    _ => message.reply.as_ref().map_or(0, |reply| reply.sender_uid),
+                    _ => layout.reply_author().map_or_else(|| message.reply.as_ref().map_or(0, |reply| reply.sender_uid), |(uid, ..)| uid),
                 };
                 if uid == 0 {
                     return;
@@ -1766,6 +2008,11 @@ impl MessageList {
             Target::ReplyLine => {
                 if let Some(reply) = &message.reply {
                     self.jump_to_message(reply.id, cx);
+                }
+            }
+            Target::Action(RowAction::Copy) => {
+                if message.decrypt_error.is_none() && !message.content.is_empty() {
+                    self.copy_message(key, message.content.to_string(), cx);
                 }
             }
             Target::Action(RowAction::Reply) => cx.emit(ListEvent::Reply(message.id)),
@@ -1845,6 +2092,11 @@ impl MessageList {
         }
     }
 
+    /// Whether an inline message popover or context menu is currently open over the list.
+    pub fn has_open_popover(&self) -> bool {
+        self.emoji_popover.is_some() || self.message_menu.is_some()
+    }
+
     /// Closes the emoji info popover (a press outside it, Escape, a scroll).
     pub fn close_emoji_popover(&mut self, cx: &mut Context<Self>) {
         if self.emoji_popover.take().is_some() {
@@ -1893,12 +2145,52 @@ impl MessageList {
     /// A right click: the sender's user menu on the name or the avatar (`MessageBubble`'s
     /// `handleSenderContextMenu`); the renderer has no other menu on a message (the browser's own
     /// is suppressed), so elsewhere nothing happens.
+    fn copy_message(&mut self, key: RowKey, content: String, cx: &mut Context<Self>) {
+        self.copy(content, cx);
+        self.copied_message = Some(key);
+        self.copied_message_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED).await;
+            let _ = this.update(cx, |this, cx| {
+                this.copied_message = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     fn context_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let Some((index, hit)) = self.hit(position, cx) else { return };
         let entry = &self.core.entries[index];
         if hit.target == Target::Sender && entry.message.sender_uid != 0 {
+            if self.message_menu.take().is_some() {
+                cx.notify();
+            }
             decibell_common::open_user_menu(entry.message.sender_uid, position, self.source.server(), cx);
+            return;
         }
+        let Some((_, _, y)) = self.locate(position).filter(|(row, ..)| *row == index) else { return };
+        let Some(layout) = entry.layout.as_ref() else { return };
+        if y < layout.bubble_top() || layout.is_card() || self.editing == Some(entry.message.id) {
+            return;
+        }
+        let content = layout.can_copy().then(|| entry.message.content.clone());
+        let can_reply = entry.facts.can_reply;
+        let can_edit = entry.facts.can_edit;
+        let can_delete = self.can_delete(index, cx);
+        if content.is_none() && !can_reply && !can_edit && !can_delete {
+            return;
+        }
+        self.emoji_popover = None;
+        self.message_menu = Some(MessageMenu {
+            at: position,
+            key: entry.key.clone(),
+            id: entry.message.id,
+            content,
+            can_reply,
+            can_edit,
+            can_delete,
+        });
+        cx.notify();
     }
 
     pub(super) fn scroll_wheel(&mut self, event: &ScrollEvent, hitbox: &Hitbox, window: &mut Window, cx: &mut Context<Self>) {
@@ -1920,6 +2212,7 @@ impl MessageList {
         if delta == 0. || !self.core.scroller.can_scroll(delta) {
             return;
         }
+        self.auto_scroll_bottom = false;
         self.last_input = Some(now);
         if precise {
             self.core.scroller.precise(now, delta);
@@ -1957,6 +2250,7 @@ impl MessageList {
         let y = f32::from(position.y - self.bounds.top());
         let now = Self::now(cx);
         let page = ScrollAnimator::page_step(self.core.viewport_height);
+        self.auto_scroll_bottom = false;
         if y >= geometry.thumb_top && y < geometry.thumb_top + geometry.thumb_len {
             self.drag = Drag::Bar(y - geometry.thumb_top);
         } else {
@@ -2014,6 +2308,7 @@ impl MessageList {
             _ => return,
         };
         let now = Self::now(cx);
+        self.auto_scroll_bottom = false;
         self.last_input = Some(now);
         self.core.scroller.input(now, delta, ScrollKind::Key);
         cx.stop_propagation();
@@ -2083,14 +2378,19 @@ impl MessageList {
         self.set_editing(None, cx);
     }
 
-    /// Saves an edit (the editor slot's `submit`). Edit mode ends once the edit went out; one
-    /// that can't go out keeps it, the editor showing why (audit 2, A-9): the returned task says
-    /// which. `None`: nothing to send, edit mode ended.
+    /// Saves an edit (the editor slot's `submit`). An empty (trimmed) edit ends edit mode and
+    /// triggers the delete action ([`ListEvent::Delete`], with confirmation). Otherwise edit mode
+    /// ends once the edit went out; one that can't go out keeps it, the editor showing why
+    /// (audit 2, A-9): the returned task says which. `None`: nothing to send, edit mode ended.
     pub fn submit_edit(&mut self, text: &str, cx: &mut Context<Self>) -> Option<crate::EditSent> {
         let id = self.editing?;
         let text = text.trim();
-        let sent = if text.is_empty() { None } else { self.source.clone().edit(id, text, cx) };
-        let Some(sent) = sent else {
+        if text.is_empty() {
+            self.set_editing(None, cx);
+            cx.emit(ListEvent::Delete { id, skip_confirm: false });
+            return None;
+        }
+        let Some(sent) = self.source.clone().edit(id, text, cx) else {
             self.set_editing(None, cx);
             return None;
         };
@@ -2135,7 +2435,7 @@ impl MessageList {
         div()
             .id("jump-to-present")
             .absolute()
-            .bottom(px(12. - FADE_UP_PX * (1. - t)))
+            .bottom(px(12. - PILL_LIFT_PX * (1. - t)))
             .right_4()
             .opacity(t)
             .flex()
@@ -2252,12 +2552,53 @@ impl Render for MessageList {
                 .child(listeners);
             decibell_ui::layer(EMOJI_POPOVER_PRIORITY, Placed::new(LayerPlacement::Beside { anchor, gap: px(8.) }).child(card))
         });
-        // The last row's entrance: its bubble drawn over the list at the fade's opacity.
-        let fade = self.fade_now(Self::now(cx)).map(|(_, opacity, _)| {
-            let view = cx.entity();
-            div().absolute().top_0().left_0().size_full().opacity(opacity).child(
-                canvas(|_, _, _| {}, move |_, _, window, cx| view.update(cx, |list, cx| list.paint_fade(window, cx))).size_full(),
-            )
+        let message_menu = self.message_menu.clone().map(|open| {
+            let mut menu = ContextMenu::new("message-menu", open.at)
+                .width(px(184.))
+                .on_dismiss(cx.listener(|this, _: &DismissEvent, _, cx| {
+                    this.message_menu = None;
+                    cx.notify();
+                }));
+            let mut has_safe = false;
+            if let Some(content) = open.content {
+                let key = open.key.clone();
+                menu = menu.entry(MenuItem::new("Copy Message").icon(IconName::ChatCopy).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.copy_message(key.clone(), content.to_string(), cx);
+                    },
+                )));
+                has_safe = true;
+            }
+            if open.can_reply {
+                let id = open.id;
+                menu = menu.entry(MenuItem::new("Reply").icon(IconName::ChatReply).on_click(cx.listener(
+                    move |_, _: &ClickEvent, _, cx| {
+                        cx.emit(ListEvent::Reply(id));
+                    },
+                )));
+                has_safe = true;
+            }
+            if open.can_edit {
+                let id = open.id;
+                menu = menu.entry(MenuItem::new("Edit Message").icon(IconName::ChatEdit).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.start_edit(id, cx);
+                    },
+                )));
+                has_safe = true;
+            }
+            if open.can_delete {
+                if has_safe {
+                    menu = menu.entry(MenuEntry::Separator);
+                }
+                let id = open.id;
+                menu = menu.entry(MenuItem::new("Delete Message").icon(IconName::ChatTrash).danger().on_click(cx.listener(
+                    move |_, event: &ClickEvent, _, cx| {
+                        cx.emit(ListEvent::Delete { id, skip_confirm: event.modifiers().shift });
+                    },
+                )));
+            }
+            menu
         });
         div()
             .size_full()
@@ -2265,10 +2606,10 @@ impl Render for MessageList {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
             .child(ListElement::new(cx.entity()))
-            .children(fade)
             .children(pill)
             .children(tip)
             .children(emoji_popover)
+            .children(message_menu)
     }
 }
 
@@ -2465,5 +2806,25 @@ mod midnight_tests {
         list.update(cx, |list, cx| list.start_edit(7, cx));
         assert!(list.update(cx, |list, cx| list.submit_edit("same", cx)).is_none());
         assert_eq!(list.read_with(cx, |list, _| list.editing()), None);
+    }
+
+    #[gpui::test]
+    fn editing_to_empty_triggers_delete(cx: &mut TestAppContext) {
+        let slice = cx.new(|_| MessageSlice::new(SliceKind::Dm { peer: 2 }, 1, false));
+        let source = Rc::new(Editing(slice, std::cell::RefCell::new(Some(Ok(())))));
+        let list = cx.new(|cx| MessageList::new(source, cx));
+        let deleted: Rc<std::cell::RefCell<Vec<(i64, bool)>>> = Rc::default();
+        let seen = deleted.clone();
+        let _sub = cx.update(|cx| {
+            cx.subscribe(&list, move |_, event: &super::ListEvent, _| {
+                if let super::ListEvent::Delete { id, skip_confirm } = *event {
+                    seen.borrow_mut().push((id, skip_confirm));
+                }
+            })
+        });
+        list.update(cx, |list, cx| list.start_edit(7, cx));
+        assert!(list.update(cx, |list, cx| list.submit_edit("   \n\t ", cx)).is_none());
+        assert_eq!(list.read_with(cx, |list, _| list.editing()), None);
+        assert_eq!(*deleted.borrow(), vec![(7, false)]);
     }
 }

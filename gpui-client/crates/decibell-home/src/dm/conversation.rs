@@ -390,7 +390,7 @@ impl Render for Conversation {
                 .child(button("dm-retry", "Retry", Look::primary(cx), false).on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.retry(cx))))
                 .into_any_element(),
             Body::Beginning => {
-                let name_color = person_name_color(peer, &name, cx);
+                let name_color = person_name_color(None, peer, cx);
                 div()
                     .flex_1()
                     .pr_4()
@@ -431,10 +431,9 @@ impl Render for Conversation {
             Body::List => div().flex_1().min_h_0().child(self.list.clone().cached(StyleRefinement::default().size_full())).into_any_element(),
         };
         let confirm = self.confirm_delete;
-        // "Type anywhere to compose": a key that reaches the conversation from the list (or with
-        // nothing focused) goes to the composer (`useTypeToFocusComposer`), as in the chat pane.
+        // "Type anywhere to compose": a key that reaches the conversation (with no text field or
+        // popup taking it) goes to the composer (`useTypeToFocusComposer`), as in the chat pane.
         let type_to_focus = self.composer.as_ref().map(|c| c.type_to_focus.clone());
-        let list_focus = self.list.read(cx).focus_handle().clone();
         div()
             .relative()
             .size_full()
@@ -444,8 +443,7 @@ impl Render for Conversation {
             .bg(bg_mid)
             .when_some(type_to_focus, |root, hook| {
                 root.on_key_down(move |event, window, cx| {
-                    let focused = window.focused(cx);
-                    if (focused.is_none() || focused.as_ref() == Some(&list_focus)) && hook(event, window, cx) {
+                    if hook(event, window, cx) {
                         cx.stop_propagation();
                     }
                 })

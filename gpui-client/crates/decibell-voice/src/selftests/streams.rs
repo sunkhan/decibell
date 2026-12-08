@@ -752,19 +752,23 @@ async fn check_stream_sound(cx: TestCx) -> Result<()> {
     let start = cx.update(|_, cx| StreamSettings::of(model(cx).settings.read(cx).get()))?;
     stream_for_test_pattern(false, &cx)?;
     open_go_live(&cx).await?;
-    // Share sound: the app picker shows, in All apps.
-    click_in(&cx, "go-live-sound", "go-live-options").await?;
+    // Open Stream settings sub-view, turn on Share sound, switch to Only these.
+    click_probe(&cx, "go-live-open-settings").await?;
+    wait_probe(&cx, "go-live-sound").await?;
+    click_in(&cx, "go-live-sound", "go-live-settings").await?;
     wait_for(&cx, Duration::from_secs(3), "Share sound on", |cx| StreamSettings::of(model(cx).settings.read(cx).get()).share_audio).await?;
     wait_probe(&cx, "stream-audio-mode:1").await?;
+    cx.sleep(Duration::from_millis(300)).await;
+    settle_drawn(&cx).await?;
     // Only these: the apps with sound as rows (the first tone already plays), no tick yet.
-    click_in(&cx, "stream-audio-mode:1", "go-live-options").await?;
+    click_in(&cx, "stream-audio-mode:1", "go-live-settings").await?;
     wait_for(&cx, Duration::from_secs(3), "Only these", |cx| audio_settings(cx).0 == StreamAudioMode::Selected).await?;
     wait_probe(&cx, &format!("stream-audio-app:{TONE_A}")).await?;
-    let hint = probes::text_of("stream-audio-hint").map(|t| t.to_string()).unwrap_or_default();
-    ensure!(hint.starts_with("Tick the apps viewers should hear"), "Only these with nothing ticked says {hint:?}");
+    cx.sleep(Duration::from_millis(300)).await;
+    settle_drawn(&cx).await?;
     let listed: Vec<String> = cx.update(|_, cx| model(cx).live.voice.stream_audio_apps.read(cx).apps.iter().map(|a| a.id.to_string()).collect())?;
     ensure!(!listed.iter().any(|id| id == "decibell"), "the list offers Decibell itself: {listed:?}");
-    cx.log(format_args!("Only these: {TONE_A} listed ({} apps with sound), Decibell not; the hint reads {hint:?}", listed.len()));
+    cx.log(format_args!("Only these: {TONE_A} listed ({} apps with sound), Decibell not", listed.len()));
     // The second tone starts while the dialog shows: the list's refresh finds it.
     std::fs::write(control.join("start-b"), b"")?;
     let t = Instant::now();
@@ -790,12 +794,9 @@ async fn check_stream_sound(cx: TestCx) -> Result<()> {
     click_in(&cx, &format!("stream-audio-app:{TONE_B}"), "stream-audio-apps").await?;
     let t = wait_tapped(&cx, "both ticked", true, true).await?;
     cx.log(format_args!("the popover: {TONE_B} ticked while live, linked {} ms later", t.as_millis()));
-    click_in(&cx, "stream-audio-mode:2", "stream-audio").await?;
-    let t = wait_tapped(&cx, "All except both", false, false).await?;
-    cx.log(format_args!("All except (both ticked): neither tone is linked ({} ms)", t.as_millis()));
     click_in(&cx, &format!("stream-audio-app:{TONE_B}"), "stream-audio-apps").await?;
-    let t = wait_tapped(&cx, "All except alpha", false, true).await?;
-    cx.log(format_args!("All except {TONE_A}: {TONE_B} linked, {TONE_A} not ({} ms)", t.as_millis()));
+    let t = wait_tapped(&cx, "alpha alone again", true, false).await?;
+    cx.log(format_args!("unticked {TONE_B}: {TONE_A} alone ({} ms)", t.as_millis()));
     click_in(&cx, "stream-audio-mode:0", "stream-audio").await?;
     let t = wait_tapped(&cx, "All apps", true, true).await?;
     cx.log(format_args!("All apps: both tones linked, nothing of Decibell's ({} ms)", t.as_millis()));

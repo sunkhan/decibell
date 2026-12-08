@@ -641,7 +641,7 @@ impl Render for FriendsPage {
                 div()
                     .flex()
                     .flex_none()
-                    .h_12()
+                    .h(gpui::px(decibell_shell::HEADER_HEIGHT))
                     .items_center()
                     .gap_3()
                     .border_b_1()

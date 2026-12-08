@@ -21,19 +21,27 @@ const BODY_FONT_SIZE: f32 = 16.;
 pub const ROW_PAD_LEFT: f32 = 12.;
 /// `pr-2`.
 pub const ROW_PAD_RIGHT: f32 = 8.;
-/// `pt-2.5` / `pb-0.5` of a row that opens a group.
-pub const ROW_PAD_TOP: f32 = 10.;
-pub const ROW_PAD_BOTTOM: f32 = 2.;
-/// `py-px` of a grouped row.
-pub const GROUPED_PAD_Y: f32 = 1.;
-/// `UserAvatar size={38}` and the grouped row's `w-[38px]` time gutter.
-pub const AVATAR: f32 = 38.;
-/// `gap-3` between the avatar and the content.
-pub const GUTTER: f32 = 12.;
+/// Transparent vertical gap above a new message group (outside the hover highlight).
+pub const GROUP_MARGIN_TOP: f32 = 8.;
+/// Symmetric vertical padding inside a group-opening message's hover highlight.
+pub const ROW_PAD_TOP: f32 = 5.;
+pub const ROW_PAD_BOTTOM: f32 = 5.;
+/// Vertical padding of a grouped continuation row.
+pub const GROUPED_PAD_Y: f32 = 2.;
+/// Message avatar size and the grouped row's time gutter width.
+pub const AVATAR: f32 = 42.;
+/// Horizontal gap between the avatar and the message content column.
+pub const GUTTER: f32 = 14.;
 /// `gap-2` between the name and the time.
 pub const HEADER_GAP: f32 = 8.;
-/// `mt-0.5` of the body under the header.
-pub const BODY_MARGIN_TOP: f32 = 2.;
+/// Vertical gap between the sender header and the message body (keeps the username crisp near
+/// the top of the 42 px avatar and the first body line cleanly framed above its bottom edge).
+pub const BODY_MARGIN_TOP: f32 = 4.;
+/// Vertical gap between the sender header and the inline edit card while editing.
+pub const EDITOR_MARGIN_TOP: f32 = 4.;
+/// Slight scale-up for chat message typography relative to the UI base scale (~15.5 px body /
+/// ~16 px sender at default text size, still scaling proportionally with Settings -> Appearance).
+const CHAT_TEXT_SCALE: f32 = 1.07;
 /// DayDivider: `pt-5 pb-1 pl-3 pr-2 gap-3`.
 pub const DIVIDER_PAD_TOP: f32 = 20.;
 pub const DIVIDER_PAD_BOTTOM: f32 = 4.;
@@ -43,11 +51,21 @@ pub const REPLY_AVATAR: f32 = 16.;
 pub const REPLY_MARGIN_BOTTOM: f32 = 4.;
 pub const REPLY_GAP: f32 = 6.;
 pub const REPLY_NAME_MAX: f32 = 224.;
-/// The hover actions: `h-6 w-6` buttons, `gap-1`, `right-2`, `top-1` (`top-0` when grouped),
-/// a `h-3.5 w-3.5` glyph.
-pub const ACTION: f32 = 24.;
-pub const ACTION_GAP: f32 = 4.;
-pub const ACTION_RIGHT: f32 = 8.;
+/// The floating hover action dock: straddles the top-right edge of the hovered message (`-16 px`
+/// above `bubble_y`, clamped inside the viewport), housing `30 × 28 px` icon buttons in `3 px`
+/// bar padding with a vertical hairline before Delete.
+pub const ACTION_W: f32 = 30.;
+pub const ACTION_H: f32 = 28.;
+pub const ACTION_GAP: f32 = 2.;
+pub const ACTION_BAR_PAD: f32 = 3.;
+pub const ACTION_DIVIDER_W: f32 = 1.;
+pub const ACTION_DIVIDER_GAP: f32 = 4.;
+pub const ACTION_DIVIDER_H: f32 = 16.;
+pub const ACTION_RIGHT: f32 = 14.;
+pub const ACTION_OVERHANG: f32 = 16.;
+pub const ACTION_BAR_H: f32 = ACTION_H + 2. * ACTION_BAR_PAD;
+pub const ACTION_ICON: f32 = 15.;
+/// Inline reply preview attachment glyph (`14 × 14 px`).
 pub const ACTION_GLYPH: f32 = 14.;
 /// The rail of a reply to me: `before:inset-y-1 before:left-0 before:w-0.5`.
 pub const RAIL_INSET_Y: f32 = 4.;
@@ -125,6 +143,7 @@ pub struct ChatStyle {
     pub reply_line: f32,
 
     pub text_primary: Hsla,
+    pub text_bright: Hsla,
     pub text_secondary: Hsla,
     pub text_muted: Hsla,
     pub accent: Hsla,
@@ -142,8 +161,10 @@ pub struct ChatStyle {
     pub code_bg: Hsla,
     pub code_header_bg: Option<Hsla>,
     pub bg_light: Hsla,
+    pub bg_lighter: Hsla,
     pub surface_hover: Hsla,
     pub surface_active: Hsla,
+    pub shadow_float: Vec<gpui::BoxShadow>,
     pub spine: Hsla,
     pub av_fg: Hsla,
     pub scrollbar: Hsla,
@@ -181,18 +202,23 @@ impl ChatStyle {
             style
         };
         let scaled = &theme.scaled;
-        let code_bg = theme.style.code_block_bg.map(hsla).unwrap_or(theme.color_bg_darkest);
-        let code_header_bg = theme.style.code_block_header_bg.map(hsla);
+        let body_size = scaled.text_body * CHAT_TEXT_SCALE;
+        let sender_size = scaled.text_sender * CHAT_TEXT_SCALE;
+        let meta_size = scaled.text_meta * CHAT_TEXT_SCALE;
+        let reply_size = scaled.text_reply * CHAT_TEXT_SCALE;
+        let reply_lh = (scaled.text_reply_line_height * CHAT_TEXT_SCALE).ceil();
+        let code_bg = hsla(theme.style.code_block_bg);
+        let code_header_bg = Some(hsla(theme.style.code_block_header_bg));
         let rich = RichStyle {
             family: theme.font(FontRole::Sans),
             mono_family: theme.font(FontRole::Mono),
-            size: scaled.text_body,
+            size: body_size,
             leading: theme.palette.t_lh_body,
             letter_spacing: tracking,
             color: theme.color_text_primary,
             link: theme.color_accent,
             muted: theme.color_text_muted,
-            meta_size: scaled.text_meta,
+            meta_size,
             error: theme.color_error,
             code_background: code_bg,
             code_radius: theme.radius_sm.into(),
@@ -206,38 +232,29 @@ impl ChatStyle {
             ..rich.clone()
         };
         let mono = |italic| face(FontRole::Mono, 400., italic);
-        let code = match theme.style.syntax {
-            Some(syn) => CodeStyle {
-                text: TextStyle::new(mono(false), CODE_FONT, theme.color_text_primary).leading(1.5),
-                italic: mono(true),
-                keyword: hsla(syn.keyword),
-                title: hsla(syn.title),
-                string: hsla(syn.string),
-                number: hsla(syn.number),
-                comment: hsla(syn.comment),
-                deletion: hsla(syn.deletion),
-                operator: hsla(syn.operator),
-            },
-            None => CodeStyle {
-                text: TextStyle::new(mono(false), CODE_FONT, theme.color_text_primary).leading(1.5),
-                italic: mono(true),
-                keyword: theme.color_accent_bright,
-                title: theme.color_accent,
-                string: theme.color_success,
-                number: theme.color_warning,
-                comment: theme.color_text_muted,
-                deletion: theme.color_error,
-                operator: theme.color_text_secondary,
-            },
+        let syn = theme.style.syntax;
+        let code = CodeStyle {
+            text: TextStyle::new(mono(false), CODE_FONT, theme.color_text_primary).leading(1.5),
+            italic: mono(true),
+            keyword: hsla(syn.keyword),
+            title: hsla(syn.title),
+            string: hsla(syn.string),
+            number: hsla(syn.number),
+            comment: hsla(syn.comment),
+            deletion: hsla(syn.deletion),
+            operator: hsla(syn.operator),
         };
-        let time = text(FontRole::Meta, scaled.text_meta, 400.);
+        let mut name = text(FontRole::Channel, sender_size, 500.);
+        name.line_height = LineHeight::Factor(1.0);
+        let mut time = text(FontRole::Meta, meta_size, 400.);
+        time.line_height = LineHeight::Factor(1.0);
         let mut hover_time = time;
         hover_time.line_height = LineHeight::Factor(1.);
-        let mut reply = text(FontRole::Sans, scaled.text_reply, 400.);
-        reply.line_height = LineHeight::Px(scaled.text_reply_line_height);
-        let mut reply_name = text(FontRole::Channel, scaled.text_reply, theme.palette.font_weight_emphasis);
+        let mut reply = text(FontRole::Sans, reply_size, 400.);
+        reply.line_height = LineHeight::Px(reply_lh);
+        let mut reply_name = text(FontRole::Channel, reply_size, 500.);
         reply_name.line_height = reply.line_height;
-        let mut notice = TextStyle::new(face(FontRole::Sans, 400., true), scaled.text_body, theme.color_text_muted)
+        let mut notice = TextStyle::new(face(FontRole::Sans, 400., true), body_size, theme.color_text_muted)
             .leading(theme.palette.t_lh_body)
             .letter_spacing(tracking);
         notice.selectable = true;
@@ -270,7 +287,7 @@ impl ChatStyle {
             rich_pending,
             code,
             math: MathColors { text: theme.color_text_primary, error: theme.color_error },
-            name: text(FontRole::Channel, scaled.text_sender, theme.palette.font_weight_emphasis),
+            name,
             time,
             hover_time,
             day: text(FontRole::Meta, scaled.text_meta, 500.),
@@ -285,8 +302,9 @@ impl ChatStyle {
             code_label,
             code_foot,
             caption: text(FontRole::Meta, scaled.text_meta, 400.),
-            reply_line: scaled.text_reply_line_height.max(REPLY_AVATAR),
+            reply_line: reply_lh.max(REPLY_AVATAR),
             text_primary: theme.color_text_primary,
+            text_bright: theme.color_text_bright,
             text_secondary: theme.color_text_secondary,
             text_muted: muted,
             accent: theme.color_accent,
@@ -303,8 +321,10 @@ impl ChatStyle {
             code_bg,
             code_header_bg,
             bg_light: theme.color_bg_light,
+            bg_lighter: theme.color_bg_lighter,
             surface_hover: theme.color_surface_hover,
             surface_active: theme.color_surface_active,
+            shadow_float: theme.shadow_float.clone(),
             // `border-text-muted/35`.
             spine: Hsla { a: muted.a * 0.35, ..muted },
             av_fg: theme.color_av_fg,

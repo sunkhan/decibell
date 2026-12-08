@@ -249,12 +249,12 @@ mod tests {
         });
 
         // Loading applies the appearance and saves nothing.
-        let loaded = AppSettings { theme: "matinee".into(), text_size_px: 0.0, ..AppSettings::default() };
+        let loaded = AppSettings { theme: "pure-black-oled".into(), text_size_px: 0.0, ..AppSettings::default() };
         settings.update(cx, |s, cx| s.apply_loaded(loaded, cx));
         cx.run_until_parked();
         assert_eq!(*appearance.borrow(), 1);
         settings.read_with(cx, |s, _| {
-            assert_eq!(s.theme(), ThemeId::Matinee);
+            assert_eq!(s.theme(), ThemeId::PureBlackOled);
             assert_eq!(s.text_size_px(), 14.5);
             assert_eq!(s.row_scale(), 1.0);
             assert!(!s.save_pending());
@@ -274,7 +274,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(saved.borrow().len(), 1);
         assert_eq!(saved.borrow()[0]["media_audio_volume"], 0.95);
-        assert_eq!(saved.borrow()[0]["theme"], "matinee");
+        assert_eq!(saved.borrow()[0]["theme"], "pure-black-oled");
         assert_eq!(*appearance.borrow(), 1, "a volume change is not an appearance change");
         settings.read_with(cx, |s, _| assert!(!s.save_pending(), "no timer at rest"));
 

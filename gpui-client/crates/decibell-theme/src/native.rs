@@ -1,10 +1,7 @@
-//! GPUI-native appearance themes that do not originate from Electron's `globals.css`.
-//!
-//! Kept beside `generated.rs` so the seven Electron-parity themes stay byte-for-byte
-//! identical and `gpui-client/tools/gen-theme/check.sh` remains green.
+//! Pure Black appearance themes (`pure-black` and `pure-black-oled`).
 
 use crate::{
-    Color, DselMenuAboveScope, FilterFn, ImageViewerScope, LengthPct, Palette, PictureEditorScope,
+    Color, DselMenuAboveScope, FilterFn, ImageViewerScope, Palette, PictureEditorScope,
     Scopes, ShadowLayer, ThemePreviewScope,
 };
 
@@ -20,55 +17,26 @@ pub struct SyntaxColors {
     pub operator: Color,
 }
 
-/// GPUI-only styling hooks for native themes. All seven legacy themes use [`ThemeChromeStyle::LEGACY`],
-/// which leaves every existing paint path untouched.
+/// GPUI chrome styling parameters for the Pure Black themes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ThemeChromeStyle {
     /// Multiplier on each icon's authored `stroke-width` when no explicit `.stroke_width(...)`
     /// is given (e.g. `0.75` turns `24×24` `2.0` strokes into `1.5` and `12×12` titlebar `1.0`
-    /// strokes into `0.75`). `None` keeps every SVG's authored stroke unchanged.
-    pub icon_stroke_scale: Option<f32>,
-    /// Use Zed-inspired flat tab server tiles (1 px border + 2 px bottom accent bar on active,
-    /// no 30 fps breathing glow → 0 idle GPU redraws).
-    pub zed_server_tiles: bool,
+    /// strokes into `0.75`).
+    pub icon_stroke_scale: f32,
     pub server_tile_bg: Color,
     pub server_tile_active_bg: Color,
     pub server_tile_active_border: Color,
-    /// Active channel rows show a crisp 2 px left accent rail and active surface tint.
-    pub channel_active_rail: bool,
-    /// Channel and voice headers use `color_bg_dark` (matching the sidebars) instead of `color_bg_mid`.
-    pub header_uses_sidebar_bg: bool,
-    /// Voice channel participant lists show a 1 px left tree indent guide.
-    pub voice_tree_guide: bool,
-    /// Text selection highlight `(background, optional foreground)`. `None` uses Chromium's
-    /// default solid `#0538a4` + `#ffffff`.
-    pub selection: Option<(Color, Option<Color>)>,
-    /// Code block body background (`None` = `color_bg_darkest`).
-    pub code_block_bg: Option<Color>,
-    /// Code block header strip background (`None` = same as body).
-    pub code_block_header_bg: Option<Color>,
-    /// Custom syntax colors (`None` = legacy highlight.js mapping from accent/semantic tokens).
-    pub syntax: Option<SyntaxColors>,
-    /// Interactive control transition duration in ms (`None` = Tailwind's 150 ms).
-    pub control_transition_ms: Option<u64>,
-}
-
-impl ThemeChromeStyle {
-    pub const LEGACY: Self = Self {
-        icon_stroke_scale: None,
-        zed_server_tiles: false,
-        server_tile_bg: Color::TRANSPARENT,
-        server_tile_active_bg: Color::TRANSPARENT,
-        server_tile_active_border: Color::TRANSPARENT,
-        channel_active_rail: false,
-        header_uses_sidebar_bg: false,
-        voice_tree_guide: false,
-        selection: None,
-        code_block_bg: None,
-        code_block_header_bg: None,
-        syntax: None,
-        control_transition_ms: None,
-    };
+    /// Text selection highlight `(background, optional foreground)`.
+    pub selection: (Color, Option<Color>),
+    /// Code block body background.
+    pub code_block_bg: Color,
+    /// Code block header strip background.
+    pub code_block_header_bg: Color,
+    /// Syntax highlight colors.
+    pub syntax: SyntaxColors,
+    /// Interactive control transition duration in ms.
+    pub control_transition_ms: u64,
 }
 
 const ZED_ONE_DARK_SYNTAX: SyntaxColors = SyntaxColors {
@@ -294,10 +262,7 @@ pub static PURE_BLACK: Palette = Palette {
     t_font_tile: "IBM Plex Sans",
     t_font_section: "IBM Plex Sans",
     t_ls_body: 0.0,
-    t_tile_stretch: 100.0,
-    t_wordmark_stretch: 100.0,
     font_stack_ui: "IBM Plex Sans",
-    font_stack_mona: "Mona Sans",
     font_stack_jetbrains: "JetBrains Mono",
     color_av_fg: Color(0xffff_ffff),
     color_av_1: Color(0x3454_7dff),
@@ -375,7 +340,7 @@ pub static PURE_BLACK: Palette = Palette {
     t_ls_section: 0.06,
     t_ls_wordmark: 0.16,
     t_fw_emphasis: 600.0,
-    radius_avatar: LengthPct::Px(6.0),
+    radius_avatar: 6.0,
     t_av_fg: Color(0xffff_ffff),
     t_av_1: Color(0x3454_7dff),
     t_av_2: Color(0x784f_2eff),
@@ -439,12 +404,6 @@ pub static PURE_BLACK_OLED: Palette = Palette {
     ..PURE_BLACK
 };
 
-/// T-6, owner 2026-12-05: Matinee's `bg-lighter` is its pane's colour.
-pub const MATINEE_TRACK: Color = Color(0xd6d2_deff);
-
-/// T-12, owner 2026-12-05: Nocturne's info toast colour (lilac, apart from warning's orange).
-pub const NOCTURNE_INFO: Color = Color(0xbdbc_fdff);
-
 pub static PURE_BLACK_SCOPES: Scopes = Scopes {
     image_viewer: ImageViewerScope {
         viewer_stage: Color(0x0000_00ff),
@@ -496,33 +455,25 @@ pub static PURE_BLACK_OLED_SCOPES: Scopes = Scopes {
 };
 
 pub const PURE_BLACK_STYLE: ThemeChromeStyle = ThemeChromeStyle {
-    icon_stroke_scale: Some(0.75),
-    zed_server_tiles: true,
+    icon_stroke_scale: 0.75,
     server_tile_bg: Color::from_rgb(0x060608),
     server_tile_active_bg: Color::from_rgb(0x0b1019),
     server_tile_active_border: Color::from_rgb(0x284066),
-    channel_active_rail: true,
-    header_uses_sidebar_bg: true,
-    voice_tree_guide: true,
-    selection: Some((Color(0x74ad_e838), None)),
-    code_block_bg: Some(Color::from_rgb(0x050507)),
-    code_block_header_bg: Some(Color::from_rgb(0x0a0b0f)),
-    syntax: Some(ZED_ONE_DARK_SYNTAX),
-    control_transition_ms: Some(110),
+    selection: (Color(0x74ad_e838), None),
+    code_block_bg: Color::from_rgb(0x050507),
+    code_block_header_bg: Color::from_rgb(0x0a0b0f),
+    syntax: ZED_ONE_DARK_SYNTAX,
+    control_transition_ms: 110,
 };
 
 pub const PURE_BLACK_OLED_STYLE: ThemeChromeStyle = ThemeChromeStyle {
-    icon_stroke_scale: Some(0.75),
-    zed_server_tiles: true,
+    icon_stroke_scale: 0.75,
     server_tile_bg: Color::from_rgb(0x0b0c10),
     server_tile_active_bg: Color::from_rgb(0x101622),
     server_tile_active_border: Color::from_rgb(0x314e7a),
-    channel_active_rail: true,
-    header_uses_sidebar_bg: true,
-    voice_tree_guide: true,
-    selection: Some((Color(0x74ad_e838), None)),
-    code_block_bg: Some(Color::from_rgb(0x07080b)),
-    code_block_header_bg: Some(Color::from_rgb(0x0f1117)),
-    syntax: Some(ZED_ONE_DARK_SYNTAX),
-    control_transition_ms: Some(110),
+    selection: (Color(0x74ad_e838), None),
+    code_block_bg: Color::from_rgb(0x07080b),
+    code_block_header_bg: Color::from_rgb(0x0f1117),
+    syntax: ZED_ONE_DARK_SYNTAX,
+    control_transition_ms: 110,
 };

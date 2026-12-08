@@ -217,6 +217,7 @@ impl Element for InputElement {
         let scale = window.scale_factor();
         let snap = |value: Pixels| px((f32::from(value) * scale).round() / scale);
         let caret_moved = self.state.update(cx, |state, cx| {
+            state.input_handler_ready = focused;
             let Some(style) = state.style else { return false };
             let engine = Engine::global(cx);
             let origin = point(bounds.origin.x - px(state.scroll_x), bounds.origin.y);

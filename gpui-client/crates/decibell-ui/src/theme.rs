@@ -12,7 +12,7 @@
 use std::ops::Deref;
 
 use decibell_theme::{
-    Color, DEFAULT_ROW_SCALE, DEFAULT_TEXT_SIZE_PX, LengthPct, Palette, Scaled, ShadowLayer,
+    Color, DEFAULT_ROW_SCALE, DEFAULT_TEXT_SIZE_PX, Palette, Scaled, ShadowLayer,
     ThemeChromeStyle, ThemeId, clamp_row_scale, clamp_text_size_px, scaled,
 };
 use gpui::{App, BoxShadow, Global, Hsla, Pixels, Rgba, SharedString, px};
@@ -103,12 +103,12 @@ pub struct Theme {
     pub id: ThemeId,
     /// The raw tokens: numbers, font families, anything [`Tokens`] doesn't carry.
     pub palette: &'static Palette,
-    /// GPUI-only styling hooks for native themes (`LEGACY` for Electron-derived themes).
+    /// GPUI chrome styling parameters for this theme.
     pub style: ThemeChromeStyle,
     tokens: Tokens,
-    /// A slider's or meter's empty track (native only; darker than `color_bg_lighter` in Matinee).
+    /// A slider's or meter's empty track.
     pub color_track: Hsla,
-    /// An info toast's accent colour (native only; lilac in Nocturne, `color_accent_bright` elsewhere).
+    /// An info toast's accent colour.
     pub color_info: Hsla,
     /// The type scale at the user's text size and list density.
     pub scaled: Scaled,
@@ -134,14 +134,14 @@ impl Global for Theme {}
 impl Theme {
     fn new(id: ThemeId, text_size: f32, row_scale: f32) -> Self {
         let palette = id.palette();
-        let family = |token, stretch| SharedString::new_static(fonts::family(token, stretch));
+        let family = |token| SharedString::new_static(fonts::family(token));
         Self {
             id,
             palette,
             style: id.chrome_style(),
             tokens: Tokens::new(palette),
-            color_track: hsla(id.track()),
-            color_info: hsla(id.info()),
+            color_track: hsla(palette.color_bg_lighter),
+            color_info: hsla(palette.color_accent_bright),
             scaled: scaled(palette, text_size, row_scale),
             radius_sm: px(palette.radius_sm),
             radius_md: px(palette.radius_md),
@@ -151,14 +151,14 @@ impl Theme {
             row_scale,
             // Indexed by `FontRole as usize`.
             fonts: [
-                family(palette.font_sans, 100.),
-                family(palette.font_meta, 100.),
-                family(palette.font_mono, 100.),
-                family(palette.font_channel, 100.),
-                family(palette.font_display, 100.),
-                family(palette.font_section, 100.),
-                family(palette.font_tile, palette.t_tile_stretch),
-                family(palette.font_tile, palette.t_wordmark_stretch),
+                family(palette.font_sans),
+                family(palette.font_meta),
+                family(palette.font_mono),
+                family(palette.font_channel),
+                family(palette.font_display),
+                family(palette.font_section),
+                family(palette.font_tile),
+                family(palette.font_tile),
             ],
         }
     }
@@ -208,30 +208,20 @@ impl Theme {
         self.fonts[role as usize].clone()
     }
 
-    /// `rounded-avatar` for a box of `size`: a share of the box in Nocturne/Matinee, a fixed
-    /// radius in the Pure Black native themes.
-    pub fn avatar_radius(&self, size: Pixels) -> Pixels {
-        match self.palette.radius_avatar {
-            LengthPct::Px(radius) => px(radius),
-            LengthPct::Fraction(fraction) => size * fraction,
-        }
+    /// `rounded-avatar` radius for an avatar box.
+    pub fn avatar_radius(&self, _size: Pixels) -> Pixels {
+        px(self.palette.radius_avatar)
     }
 
-    /// Interactive control transition (toggles, segmented controls): 110 ms `POP` for native
-    /// Zed-inspired themes, Tailwind's 150 ms for Nocturne/Matinee.
+    /// Interactive control transition (toggles, segmented controls).
     pub fn control_transition(&self) -> crate::motion::Transition {
-        match self.style.control_transition_ms {
-            Some(ms) => crate::motion::Transition::new(ms, crate::motion::POP),
-            None => crate::motion::Transition::TAILWIND,
-        }
+        crate::motion::Transition::new(self.style.control_transition_ms, crate::motion::POP)
     }
 
     /// Text selection `(background, optional foreground)` for chat and text inputs.
     pub fn selection_colors(&self) -> (Hsla, Option<Hsla>) {
-        match self.style.selection {
-            Some((bg, fg)) => (hsla(bg), fg.map(hsla)),
-            None => (gpui::rgb(0x0538a4).into(), Some(gpui::rgb(0xffffff).into())),
-        }
+        let (bg, fg) = self.style.selection;
+        (hsla(bg), fg.map(hsla))
     }
 }
 
@@ -278,7 +268,7 @@ mod tests {
 
     #[test]
     fn tokens_cover_every_colour_of_the_palette() {
-        let in_palette: Vec<String> = ThemeId::Nocturne
+        let in_palette: Vec<String> = ThemeId::PureBlack
             .palette()
             .tokens()
             .into_iter()
@@ -304,8 +294,8 @@ mod tests {
 
     #[test]
     fn shadows_follow_css() {
-        // nocturne's shadow-float: a blurred drop shadow, a 1px ring, an inset highlight.
-        let css = ThemeId::Nocturne.palette().shadow_float;
+        // Pure Black's shadow-float: a blurred drop shadow, a 1px ring, an inset highlight.
+        let css = ThemeId::PureBlack.palette().shadow_float;
         let shadows = box_shadows(css);
         assert_eq!(shadows.len(), css.len());
         let (top, bottom) = (shadows.last().unwrap(), &shadows[0]);

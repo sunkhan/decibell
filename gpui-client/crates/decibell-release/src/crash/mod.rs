@@ -799,7 +799,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("config.json"),
-            r#"{"credentials_v2":"sealed","settings":{"theme":"matinee","crash_reporting_enabled":true}}"#,
+            r#"{"credentials_v2":"sealed","settings":{"theme":"pure-black-oled","crash_reporting_enabled":true}}"#,
         )
         .unwrap();
         assert_eq!(boot_settings(dir.path()), (true, None));
@@ -808,7 +808,7 @@ mod tests {
         assert_eq!(&id[14..15], "4");
         let json: Value = serde_json::from_slice(&std::fs::read(dir.path().join("config.json")).unwrap()).unwrap();
         assert_eq!(json["credentials_v2"], "sealed", "other fields kept");
-        assert_eq!(json["settings"]["theme"], "matinee");
+        assert_eq!(json["settings"]["theme"], "pure-black-oled");
         assert_eq!(boot_settings(dir.path()), (true, Some(id)));
         std::fs::write(dir.path().join("config.json"), r#"{"settings":{"crash_reporting_enabled":false}}"#).unwrap();
         assert!(!boot_settings(dir.path()).0, "the toggle off");

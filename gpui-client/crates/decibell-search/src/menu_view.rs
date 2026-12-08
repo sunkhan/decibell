@@ -387,9 +387,9 @@ impl SearchBox {
     }
 }
 
-/// The menu's top, from the view's top: the box is centred in the 47 px of the header above its
-/// border, so its bottom is at 39.5; `Math.round(r.bottom + 6)` lands 46 px down.
-const MENU_TOP: f32 = 46.;
+/// The menu's top, from the view's top: the 32 px box sits at `BOX_TOP = 10` in the 52 px
+/// header (bottom at 42); 6 px below lands 48 px down.
+const MENU_TOP: f32 = 48.;
 
 /// "Search for" (`text-text-secondary`, 13 px) and the words (`font-semibold text-text-bright`), with
 /// the body's letter-spacing the menu inherits.

@@ -64,7 +64,7 @@ fn median(values: &mut [f64]) -> f64 {
 #[test]
 fn typing_a_message_costs_one_line_per_key() {
     assert_eq!(MESSAGE.chars().count(), 200);
-    let platform = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Inter"));
+    let platform = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Plex"));
     let mut cx = HeadlessAppContext::with_platform(platform, Arc::new(()), gpui_platform::current_headless_renderer);
     let fonts = std::fs::read_dir(common::assets().join("fonts/static"))
         .unwrap()
@@ -75,7 +75,7 @@ fn typing_a_message_costs_one_line_per_key() {
     let mut input = None;
     let window = cx.open_window(size(px(900.), px(600.)), |window, cx| {
         let engine = Engine::global(cx);
-        let face = engine.face(&FontSpec::new("Decibell Sans", 400));
+        let face = engine.face(&FontSpec::new("Decibell Plex", 400));
         let grey = |l| Hsla { h: 0., s: 0., l, a: 1. };
         let mut text = TextStyle::new(face, 14.5, grey(0.9));
         text = text.leading(1.4);

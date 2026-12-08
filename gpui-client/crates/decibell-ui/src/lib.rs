@@ -64,7 +64,7 @@ pub use toast::{
 pub use tooltip::{TITLE_TOOLTIP_PROBE, Tooltip, title_tooltip};
 pub use layer::layer;
 pub use popover::{
-    DismissEvent, Placed, Placement, Popover, Side, place_menu, visible_window_bounds,
+    DismissEvent, Placed, Placement, Popover, Side, any_popover_open, place_menu, visible_window_bounds,
 };
 pub use scroll::{
     HorizontalScrollbar, RowHeights, STRIP_FADE, ScrollAlign, ScrollArea, ScrollFrame, ScrollHandle, ScrollStrip, StripHandle,

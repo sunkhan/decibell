@@ -201,6 +201,28 @@ fn the_separate_stream_output_reaches_every_new_engine(cx: &mut TestAppContext) 
     assert!(outputs.is_empty(), "{outputs:?}");
 }
 
+/// Secondary input (enabled, device, volume, processing): reaches every newly started engine.
+#[gpui::test]
+fn the_secondary_input_reaches_every_new_engine(cx: &mut TestAppContext) {
+    let model = signed_in(cx);
+    settings(&model, cx, |s| {
+        s.secondary_input_enabled = true;
+        s.secondary_input_device = Some("soundboard-in".into());
+        s.secondary_input_volume = 0.75;
+        s.secondary_input_processing = true;
+    });
+    every_engine(&model, cx, "secondary input", |p, what| {
+        assert!(p.contains(&Push::Pref(EnginePref::SecondaryInputVolume(0.75))), "{what}");
+        assert!(p.contains(&Push::Pref(EnginePref::SecondaryInputProcessing(true))), "{what}");
+        assert!(p.contains(&Push::SecondaryInput(true, Some("soundboard-in".into()))), "{what}");
+    });
+    settings(&model, cx, |s| s.secondary_input_enabled = false);
+    pushed::take();
+    join(&model, "lounge", &[2], cx);
+    let sec: Vec<Push> = pushed::take().into_iter().filter(|p| matches!(p, Push::SecondaryInput(..))).collect();
+    assert!(sec.is_empty(), "{sec:?}");
+}
+
 /// The spatial positions (the stage, saved by uid; the others on the default arc): everyone in
 /// the session once, Spatial Audio switched on first.
 #[gpui::test]

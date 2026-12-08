@@ -172,10 +172,10 @@ impl Render for MainView {
         };
 
         let (toast_view, toast_header) = match view {
-            ActiveView::Server => ("server", px(48.)),
-            ActiveView::Dm => ("dm", px(48.)),
-            ActiveView::Home => ("home", px(48.)),
-            ActiveView::Voice => ("voice", px(48.)),
+            ActiveView::Server => ("server", px(crate::HEADER_HEIGHT)),
+            ActiveView::Dm => ("dm", px(crate::HEADER_HEIGHT)),
+            ActiveView::Home => ("home", px(crate::HEADER_HEIGHT)),
+            ActiveView::Voice => ("voice", px(crate::HEADER_HEIGHT)),
             ActiveView::Browse => ("browse", px(0.)),
         };
 
@@ -202,9 +202,9 @@ impl Render for MainView {
                         .child(
                             div()
                                 .absolute()
-                                .bottom_2()
-                                .left_2()
-                                .right_2()
+                                .bottom(px(8.))
+                                .left(px(6.))
+                                .right(px(6.))
                                 .h(px(panel_height))
                                 .child(self.user_panel.clone().cached(StyleRefinement::default().size_full())),
                         ),

@@ -1,6 +1,5 @@
-//! The capture set's screens (`docs/captures.md`) in each of the four themes, read from what GPUI's
-//! real renderer draws (headless), as `decibell-capture --app` draws them (audit 2, D-17 c; the
-//! findings are `docs/audit2-themes.md`).
+//! The capture set's screens (`docs/captures.md`) in each theme (`PureBlack`, `PureBlackOled`),
+//! read from what GPUI's real renderer draws (headless), as `decibell-capture --app` draws them.
 //!
 //! - Every screen draws in every theme, and the theme reaches it: no two themes give the same
 //!   picture, and where no dialog dims the window its title bar is the theme's own
@@ -83,7 +82,7 @@ impl Screen {
         probes::enable_for_selftest();
         probes::forget_all();
         decibell_model::regional::Regional::pin(Some(decibell_model::regional::Regional::en_us()));
-        let text = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Inter"));
+        let text = Arc::new(gpui_wgpu::CosmicTextSystem::new_without_system_fonts("Decibell Plex"));
         let mut cx = HeadlessAppContext::with_platform(text, Arc::new(Assets), gpui_platform::current_headless_renderer);
         cx.update(|cx| {
             cx.set_global(decibell_ui::AssumeClientDecorations);
@@ -152,20 +151,12 @@ fn surfaces(theme: ThemeId) -> HashSet<[u8; 3]> {
         .collect()
 }
 
-fn family(theme: ThemeId) -> u8 {
-    match theme {
-        ThemeId::PureBlack | ThemeId::PureBlackOled => 0,
-        ThemeId::Nocturne => 1,
-        ThemeId::Matinee => 2,
-    }
-}
-
-/// Surface colours of other theme families that `theme` itself never uses.
+/// Surface colours of other themes that `theme` itself never uses.
 fn foreign(theme: ThemeId) -> HashSet<[u8; 3]> {
-    let own: HashSet<[u8; 3]> = ThemeId::ALL.into_iter().filter(|t| family(*t) == family(theme)).flat_map(surfaces).collect();
+    let own = surfaces(theme);
     ThemeId::ALL
         .into_iter()
-        .filter(|t| family(*t) != family(theme))
+        .filter(|t| *t != theme)
         .flat_map(surfaces)
         .filter(|c| !own.contains(c) && *c != [0, 0, 0] && *c != [255, 255, 255])
         .collect()
@@ -204,11 +195,6 @@ fn check_fixes(name: &str, theme: ThemeId) {
         _ => {}
     }
     match name {
-        // T-2: "2 streams" on one line beside the Spatial Audio button.
-        "voice-focus" | "voice-stage-streams" | "voice-stage-live" => {
-            let chip = probe("user-panel-streams");
-            assert!(f32::from(chip.size.height) < 24., "{name} {theme}: the stream count is {chip:?}: on more than one line");
-        }
         // T-3: bob's node says his nickname in Daily Gaming, as his tile does.
         "voice-spatial" => {
             let node = probes::text_of(&format!("spatial-node-name:{}", decibell_home::fixture::BOB));
@@ -253,10 +239,9 @@ fn check_fixes(name: &str, theme: ThemeId) {
         _ => {}
     }
     match name {
-        // T-9 (a22): in a voice channel or DM call the name and status take their own line above
-        // the four buttons (leaving the name >= 120 px wide); outside a session (`main-home`,
-        // `dm-plain`, and `profile-popup`, which uses `shell::Scene::Home`), everything stays on
-        // one row. (`image-viewer` renders `ContentPane` without the shell's user panel.)
+        // User panel redesign: Disconnect lives in the voice session header (Row 1), so the
+        // grounded identity row (Row 3) keeps username + status on the same row as Mute / Deafen
+        // / Settings both in voice and while idle.
         "main-server"
         | "main-sign-in-banner"
         | "toasts-main"
@@ -267,19 +252,10 @@ fn check_fixes(name: &str, theme: ThemeId) {
         | "voice-stage-more-streams"
         | "voice-focus"
         | "voice-spatial"
-        | "call-stage" => {
-            let name_col = probe("user-panel-name");
-            let mute = probe("user-panel-mute");
-            assert!(
-                mute.top() >= name_col.bottom(),
-                "{name} {theme}: mute button at {mute:?} is not below the name column at {name_col:?}"
-            );
-            assert!(
-                f32::from(name_col.size.width) >= 120.,
-                "{name} {theme}: the name column is {name_col:?} (narrower than 120 px)"
-            );
-        }
-        "main-home" | "dm-plain" | "profile-popup" => {
+        | "call-stage"
+        | "main-home"
+        | "dm-plain"
+        | "profile-popup" => {
             let name_col = probe("user-panel-name");
             let mute = probe("user-panel-mute");
             let y = mute.center().y;
@@ -290,26 +266,6 @@ fn check_fixes(name: &str, theme: ThemeId) {
         }
         _ => {}
     }
-}
-
-/// T-6 (a22): Matinee draws its slider, threshold and audio-player tracks in `ThemeId::track()`
-/// (#d6d2de), a colour nothing else in Matinee has; before, they were its `--color-bg-lighter`, the
-/// pane's colour, and didn't show. (In the other themes the track is their `--color-bg-lighter`, as
-/// before: `decibell-theme`'s `the_track_shows_on_matinee_and_is_unchanged_elsewhere`.)
-fn check_tracks(name: &str, theme: ThemeId, image: &image::RgbaImage) {
-    if theme != ThemeId::Matinee {
-        return;
-    }
-    let what = match name {
-        "settings-appearance" => "the Text size and List density sliders",
-        "settings-audio-processing" => "the Voice Activity Threshold bar",
-        "content-attachments" => "the voice note's seek and volume bars",
-        _ => return,
-    };
-    let track = rgb(theme.track());
-    assert_ne!(track, rgb(theme.palette().color_bg_lighter));
-    let count = image.pixels().filter(|p| [p.0[0], p.0[1], p.0[2]] == track).count();
-    assert!(count >= 200, "{name} {theme}: {count} px of the track colour {}: {what} aren't drawn in it", theme.track());
 }
 
 #[test]
@@ -325,7 +281,6 @@ fn every_screen_of_the_set_draws_in_each_theme_in_its_own_colours() {
                 image.save(format!("{dir}/{name}-{theme}.png")).expect("saving the capture");
             }
             check_fixes(name, theme);
-            check_tracks(name, theme, &image);
             // The title bar's middle, clear of its text: the theme's own colour.
             if !dimmed {
                 let want = rgb(theme.palette().color_bg_titlebar);

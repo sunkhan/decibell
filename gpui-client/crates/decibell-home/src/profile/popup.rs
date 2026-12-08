@@ -15,7 +15,7 @@ use decibell_common::{StatusMessageText, UserAvatar, Watch, dot_presence, presen
 use decibell_model::live::voice::codecs::can_watch;
 use decibell_model::live::voice::streams::StreamsChanged;
 use decibell_model::stores::navigation::ActiveView;
-use decibell_model::stores::overlays::UserPopup;
+use decibell_model::stores::overlays::{PopupSide, UserPopup};
 use decibell_model::{Model, ServerId, Uid, actions};
 use decibell_text::input::{InputEvent, InputState};
 use decibell_ui::{ActiveTheme as _, FontRole, Label, StatusDot, title_tooltip};
@@ -552,11 +552,24 @@ impl Render for ProfilePopup {
                 this.child(div().mx_4().my_3().h(px(1.)).bg(divider))
                     .child(div().px_4().pb_4().when(sending, |this| this.opacity(0.5)).child(field))
             });
-        let entrance = card.with_animation(
-            ("profile-popup-in", self.opened),
-            Animation::new(Duration::from_millis(250)).with_easing(decibell_ui::motion::EASE.easing()),
-            |card, t| card.opacity(t).top(px(6. * (1. - t))),
-        );
+        let slide_x = match open.side {
+            PopupSide::Right => -12.,
+            PopupSide::Left => 12.,
+        };
+        let entrance: AnyElement = if cx.reduce_motion() {
+            card.into_any_element()
+        } else {
+            // Smooth directional slide out from the anchor side + subtle lift + opacity fade.
+            // Wrapped in a stationary `div()` inside `Clamped` below so `Clamped::prepaint`
+            // positions the wrapper and does not cancel the card's animated `left`/`top` offset.
+            const EASE_OUT: decibell_ui::motion::CubicBezier = decibell_ui::motion::CubicBezier::new(0.16, 1.0, 0.3, 1.0);
+            card.with_animation(
+                ("profile-popup-in", self.opened),
+                Animation::new(Duration::from_millis(180)).with_easing(EASE_OUT.easing()),
+                move |card, t| card.opacity(t).left(px(slide_x * (1. - t))).top(px(4. * (1. - t))),
+            )
+            .into_any_element()
+        };
         let anchor = point(px(open.anchor.x), px(open.anchor.y));
         decibell_ui::layer(
             5,
@@ -567,7 +580,7 @@ impl Render for ProfilePopup {
                 .occlude()
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &MouseDownEvent, window, cx| this.close(window, cx)))
                 .on_mouse_down(gpui::MouseButton::Right, cx.listener(|this, _: &MouseDownEvent, window, cx| this.close(window, cx)))
-                .child(Clamped::new(anchor).child(entrance)),
+                .child(Clamped::new(anchor, open.side, open.flip_x).child(div().child(entrance))),
         )
         .into_any_element()
     }

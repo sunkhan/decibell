@@ -21,11 +21,14 @@ use decibell_model::live::voice::stats::StatsSample;
 use decibell_model::stores::community::ChannelKind;
 use decibell_model::stores::permissions::{Hierarchy, has_bits, perm};
 use decibell_model::{ChannelId, Model, ServerId, Uid, actions};
-use decibell_ui::{ActiveTheme as _, DismissEvent, Icon, IconName, Label, LinkButton, Placed, Placement, Popover, Side, Slider};
+use decibell_ui::{
+    ActiveTheme as _, DismissEvent, Icon, IconName, Label, LinkButton, Placed, Placement, Popover, SectionLabel, Segment,
+    SegmentedControl, Side, Slider, Switch, hsla,
+};
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, Div, Entity, FocusHandle, IntoElement, KeyDownEvent, PathBuilder, Pixels,
-    Render, SharedString, Stateful, Subscription, Task, Window, canvas, div, linear_color_stop, linear_gradient, point,
-    prelude::*, px,
+    AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase, Div, Entity, FocusHandle, IntoElement, KeyDownEvent,
+    MouseButton, PathBuilder, Pixels, Render, SharedString, Stateful, Subscription, Task, Window, canvas, div,
+    linear_color_stop, linear_gradient, point, prelude::*, px, relative,
 };
 
 use crate::spatial::SpatialStage;
@@ -310,6 +313,15 @@ pub struct PanelPopovers {
     /// The device menu is open: the model's device lists are watched (read again as it opens,
     /// then on every device change the core reports; nothing while it is closed).
     devices_watched: bool,
+    /// The Mic & Noise popover is open: `InputLevel` reporting is retained while open.
+    mic_meter_held: bool,
+    /// In-voice "Hear myself" loopback active while the Mic & Noise popover is open.
+    mic_loopback: bool,
+    /// True if starting "Hear myself" deafened the user (so stopping restores undeafened).
+    mic_test_deafened: bool,
+    /// Smoothed input level (dBFS) for the Mic & Noise popover meter.
+    mic_level_db: f32,
+    mic_clipping: bool,
     /// The open stream menu's keyboard focus.
     stream_menu_focus: Option<StreamMenuFocus>,
     _watch: Watch,
@@ -332,6 +344,9 @@ impl PanelPopovers {
             .store_if(&model.live.voice.stream_audio_apps, cx, |this: &mut Self, _, cx| {
                 matches!(this.ui.read(cx).popover, Some(PanelPopover::StreamAudio(_)))
             })
+            .store_if(&model.live.voice.speaking, cx, |this: &mut Self, _, cx| {
+                matches!(this.ui.read(cx).popover, Some(PanelPopover::MicControl(_)))
+            })
             .store_if(&model.live.voice.own_stream, cx, |this: &mut Self, own, cx| {
                 // The stream ended: its sound picker goes.
                 if !own.is_live() && matches!(this.ui.read(cx).popover, Some(PanelPopover::StreamAudio(_))) {
@@ -342,8 +357,18 @@ impl PanelPopovers {
             });
         let subscriptions = vec![
             cx.observe(&ui, |this: &mut Self, ui, cx| {
-                let open = matches!(ui.read(cx).popover, Some(PanelPopover::Devices { .. }));
-                this.watch_devices(open, cx);
+                let popover = ui.read(cx).popover;
+                this.watch_devices(matches!(popover, Some(PanelPopover::Devices { .. })), cx);
+                this.watch_mic_meter(matches!(popover, Some(PanelPopover::MicControl(_))), cx);
+            }),
+            cx.observe(&model.live.voice.input_level, |this: &mut Self, level, cx| {
+                if !this.mic_meter_held {
+                    return;
+                }
+                let l = level.read(cx);
+                this.mic_level_db = smooth_db(this.mic_level_db, l.db);
+                this.mic_clipping = l.clipping;
+                cx.notify();
             }),
             cx.observe(&model.overlays, |this: &mut Self, overlays, cx| {
                 if overlays.read(cx).context_menu.is_some()
@@ -352,12 +377,28 @@ impl PanelPopovers {
                     this.ui.update(cx, |u, cx| u.close_popover(cx));
                 }
             }),
-            cx.on_release(|this: &mut Self, cx| this.watch_devices(false, cx)),
+            cx.on_release(|this: &mut Self, cx| {
+                this.watch_devices(false, cx);
+                this.watch_mic_meter(false, cx);
+            }),
         ];
-        let mut this =
-            Self { ui, spatial, apps_timer: None, devices_watched: false, stream_menu_focus: None, _watch: watch, _subscriptions: subscriptions };
-        let open = matches!(this.ui.read(cx).popover, Some(PanelPopover::Devices { .. }));
-        this.watch_devices(open, cx);
+        let mut this = Self {
+            ui,
+            spatial,
+            apps_timer: None,
+            devices_watched: false,
+            mic_meter_held: false,
+            mic_loopback: false,
+            mic_test_deafened: false,
+            mic_level_db: -96.,
+            mic_clipping: false,
+            stream_menu_focus: None,
+            _watch: watch,
+            _subscriptions: subscriptions,
+        };
+        let popover = this.ui.read(cx).popover;
+        this.watch_devices(matches!(popover, Some(PanelPopover::Devices { .. })), cx);
+        this.watch_mic_meter(matches!(popover, Some(PanelPopover::MicControl(_))), cx);
         this
     }
 
@@ -368,6 +409,51 @@ impl PanelPopovers {
         self.devices_watched = on;
         let devices = Model::global(cx).live.voice.devices.clone();
         devices.update(cx, |d, cx| if on { d.watch(cx) } else { d.unwatch() });
+    }
+
+    fn stop_mic_loopback(&mut self, cx: &mut App) {
+        if !self.mic_loopback {
+            return;
+        }
+        self.mic_loopback = false;
+        actions::voice::set_mic_loopback(false, cx);
+        if std::mem::take(&mut self.mic_test_deafened) {
+            let session = Model::global(cx).live.voice.session.read(cx);
+            if session.media_session_active() && session.deafened {
+                actions::voice::set_deafen(false, cx);
+            }
+        }
+    }
+
+    fn watch_mic_meter(&mut self, on: bool, cx: &mut App) {
+        if on == self.mic_meter_held {
+            return;
+        }
+        self.mic_meter_held = on;
+        let input_level = Model::global(cx).live.voice.input_level.clone();
+        input_level.update(cx, |l, cx| if on { l.retain_meter() } else { l.release_meter(cx) });
+        if !on {
+            self.mic_level_db = -96.;
+            self.mic_clipping = false;
+            self.stop_mic_loopback(cx);
+        }
+    }
+
+    fn toggle_mic_loopback(&mut self, cx: &mut Context<Self>) {
+        if self.mic_loopback {
+            self.stop_mic_loopback(cx);
+        } else {
+            let already_deafened = Model::global(cx).live.voice.session.read(cx).deafened;
+            self.mic_loopback = true;
+            if !already_deafened {
+                self.mic_test_deafened = true;
+                actions::voice::set_deafen(true, cx);
+            } else {
+                self.mic_test_deafened = false;
+            }
+            actions::voice::set_mic_loopback(true, cx);
+        }
+        cx.notify();
     }
 }
 
@@ -416,10 +502,12 @@ impl Render for PanelPopovers {
             Some(PanelPopover::SpatialAudio(anchor)) => Some(
                 Popover::new("spatial-audio", point(anchor.left(), anchor.top() - px(8.)))
                     .prefer(Side::Above)
+                    .trigger(anchor)
                     .on_dismiss(|_: &DismissEvent, _, cx| close_popover(cx))
                     .child(self.spatial.clone())
                     .into_any_element(),
             ),
+            Some(PanelPopover::MicControl(anchor)) => Some(self.mic_control_popover(anchor, window, cx).into_any_element()),
             Some(PanelPopover::StreamMenu { owner, anchor, seq }) => {
                 if self.stream_menu_focus.as_ref().is_none_or(|f| f.seq != seq) {
                     self.stream_menu_focus = Some(StreamMenuFocus::new(seq, cx));
@@ -676,13 +764,24 @@ fn stats_popover(anchor: Bounds<Pixels>, cx: &mut Context<PanelPopovers>) -> imp
         });
     Popover::new("connection-stats", point(anchor.left(), anchor.top() - px(6.)))
         .prefer(Side::Above)
+        .trigger(anchor)
         .on_dismiss(|_: &DismissEvent, _, cx| close_popover(cx))
         .child(content)
 }
 
 /// A floating card that a press outside closes (the device menu, the stream-audio picker):
 /// `rounded-lg border border-border bg-bg-secondary shadow-modal`.
-fn floating(id: &'static str, anchor: gpui::Point<Pixels>, prefer: Side, content: AnyElement, cx: &App) -> impl IntoElement + use<> {
+///
+/// When `trigger` is set, a press of that button inside the trigger bounds is left to the button's
+/// own handler so clicking the trigger again toggles the popover closed instead of reopening it.
+fn floating(
+    id: &'static str,
+    anchor: gpui::Point<Pixels>,
+    prefer: Side,
+    trigger: Option<(Bounds<Pixels>, MouseButton)>,
+    content: AnyElement,
+    cx: &App,
+) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let card = div()
         .id(id)
@@ -692,7 +791,12 @@ fn floating(id: &'static str, anchor: gpui::Point<Pixels>, prefer: Side, content
         .border_color(theme.color_border)
         .bg(theme.color_bg_secondary)
         .shadow(theme.shadow_modal.clone())
-        .on_mouse_down_out(|_, _, cx| close_popover(cx))
+        .on_mouse_down_out(move |e: &gpui::MouseDownEvent, _, cx| {
+            if trigger.is_some_and(|(b, btn)| e.button == btn && b.contains(&e.position)) {
+                return;
+            }
+            close_popover(cx);
+        })
         .relative()
         .children(decibell_shell::probes::probe(id))
         .child(content);
@@ -761,7 +865,14 @@ fn device_menu(input: bool, anchor: Bounds<Pixels>, cx: &mut Context<PanelPopove
                 .children(decibell_shell::probes::probe("device-list")),
         )
         .into_any_element();
-    floating("device-menu", point(anchor.left(), anchor.top()), Side::Above, content, cx)
+    floating(
+        "device-menu",
+        point(anchor.left(), anchor.top()),
+        Side::Above,
+        Some((anchor, MouseButton::Right)),
+        content,
+        cx,
+    )
 }
 
 /// `StreamAudioPopover`: "STREAM SOUND" over the app picker, 300 px wide, above its button when
@@ -778,10 +889,258 @@ fn stream_audio_popover(anchor: Bounds<Pixels>, window: &mut Window, cx: &mut Co
         .flex_col()
         .gap_2()
         .child(Label::new("STREAM SOUND").size(11.).weight(600.).tracking(0.07).color(theme.color_text_muted))
-        .child(crate::go_live::audio_app_picker(true, cx))
+        .child(crate::go_live::audio_app_picker(true, window, cx))
         .into_any_element();
     let at = if above { point(anchor.left(), anchor.top() - px(8.)) } else { point(anchor.left(), anchor.bottom() + px(8.)) };
-    floating("stream-audio", at, if above { Side::Above } else { Side::Below }, content, cx)
+    floating(
+        "stream-audio",
+        at,
+        if above { Side::Above } else { Side::Below },
+        Some((anchor, MouseButton::Left)),
+        content,
+        cx,
+    )
+}
+
+/// Fast-attack / slow-decay dB meter smoothing at ~16 Hz (`mic_test::smooth`).
+fn smooth_db(previous: f32, target: f32) -> f32 {
+    let per_report = |k: f32| 1. - (1. - k).powf(60. / 16.);
+    if (target - previous).abs() < 0.001 {
+        return target;
+    }
+    let speed = if target > previous { per_report(0.5) } else { per_report(0.15) };
+    previous + (target - previous) * speed
+}
+
+impl PanelPopovers {
+    /// Quick Mic Test & Noise Cancelling popover anchored above the user panel's voice row.
+    fn mic_control_popover(&self, anchor: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let model = Model::global(cx);
+        let cfg = model.settings.read(cx).get();
+        let (ns_level, aec, agc, studio) = (cfg.noise_suppression_level, cfg.aec_enabled, cfg.agc_enabled, cfg.studio_mode);
+        let me = model.auth.read(cx).uid;
+        let speaking = model.live.voice.speaking.read(cx).is_speaking(me);
+        let loopback = self.mic_loopback;
+        let level_frac = ((self.mic_level_db + 60.) / 60.).clamp(0., 1.);
+        let clipping = self.mic_clipping;
+        let toggle_loopback = cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_mic_loopback(cx));
+
+        let ns_mode = ns_level.min(2);
+        let ns_desc = match ns_mode {
+            0 => "Raw microphone input — no background noise filtering.",
+            1 => "RNNoise — lightweight filtering with lowest latency.",
+            _ => "DeepFilterNet3 — AI removal for keyboards, fans, and room noise.",
+        };
+
+        let theme = cx.theme();
+        let style = theme.style;
+        let active_bg = hsla(style.server_tile_active_bg);
+        let active_border = hsla(style.server_tile_active_border);
+
+        let meter_color = if clipping {
+            theme.color_error
+        } else if speaking || level_frac > 0.12 {
+            theme.color_success
+        } else {
+            theme.color_text_muted
+        };
+
+        let test_btn = div()
+            .id("mic-control-loopback")
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1p5()
+            .rounded(theme.radius_sm)
+            .border_1()
+            .border_color(if loopback { active_border } else { theme.color_border })
+            .bg(if loopback { active_bg } else { theme.color_bg_light })
+            .px_2()
+            .py_1()
+            .hover(|s| s.bg(if loopback { active_bg } else { theme.color_surface_hover }))
+            .cursor_pointer()
+            .on_click(toggle_loopback)
+            .child(
+                Icon::new(IconName::StageMic)
+                    .size(px(12.))
+                    .color(if loopback { theme.color_accent_bright } else { theme.color_text_secondary }),
+            )
+            .child(
+                Label::new(if loopback { "Stop test" } else { "Hear myself" })
+                    .size(11.)
+                    .weight(500.)
+                    .color(if loopback { theme.color_accent_bright } else { theme.color_text_primary }),
+            );
+
+        let meter_box = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded(theme.radius_md)
+            .border_1()
+            .border_color(theme.color_border_divider)
+            .bg(theme.color_bg_darkest)
+            .p_2p5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(Label::new("Input level").size(12.).weight(500.).color(theme.color_text_primary))
+                            .when(clipping, |this| {
+                                this.child(
+                                    Label::new("Clipping")
+                                        .size(10.5)
+                                        .weight(600.)
+                                        .color(theme.color_error),
+                                )
+                            }),
+                    )
+                    .child(test_btn),
+            )
+            .child(
+                div()
+                    .h(px(7.))
+                    .w_full()
+                    .overflow_hidden()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.color_border_divider)
+                    .bg(theme.color_bg_lighter)
+                    .child(div().h_full().w(relative(level_frac)).rounded_full().bg(meter_color)),
+            );
+
+        let ns_seg = SegmentedControl::new(
+            "mic-control-ns",
+            vec![
+                Segment::new(0u8, "Off"),
+                Segment::new(1u8, "Standard"),
+                Segment::new(2u8, "Enhanced"),
+            ],
+            ns_mode,
+        )
+        .disabled(studio)
+        .on_change(move |next: &u8, _, cx| {
+            if !studio {
+                actions::voice::set_noise_suppression_level(*next, cx);
+            }
+        });
+
+        let toggle_row = |id: &'static str, label: &'static str, on: bool, on_toggle: fn(bool, &mut App)| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .rounded(theme.radius_md)
+                .border_1()
+                .border_color(theme.color_border_divider)
+                .bg(theme.color_bg_light)
+                .px_2p5()
+                .py_1p5()
+                .child(Label::new(label).size(12.).weight(500.).color(theme.color_text_primary))
+                .child(
+                    Switch::new(id, on).disabled(studio).on_toggle(move |val, _, cx| {
+                        if !studio {
+                            on_toggle(*val, cx);
+                        }
+                    }),
+                )
+        };
+
+        let content = div()
+            .id("mic-control-card")
+            .w(px(268.))
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(Icon::new(IconName::SettingsWaves).size(px(14.)).color(theme.color_accent))
+                            .child(Label::new("Mic & noise cancelling").size(12.5).weight(600.).color(theme.color_text_bright)),
+                    )
+                    .child(
+                        div()
+                            .id("mic-control-close")
+                            .flex()
+                            .size_5()
+                            .items_center()
+                            .justify_center()
+                            .rounded(theme.radius_sm)
+                            .hover(|s| s.bg(theme.color_surface_hover))
+                            .cursor_pointer()
+                            .on_click(|_, _, cx| close_popover(cx))
+                            .child(Icon::new(IconName::SettingsX).size(px(12.)).color(theme.color_text_muted)),
+                    ),
+            )
+            .child(meter_box)
+            .when(studio, |this| {
+                this.child(
+                    div()
+                        .rounded(theme.radius_sm)
+                        .border_1()
+                        .border_color(theme.color_warning.opacity(0.25))
+                        .bg(theme.color_warning.opacity(0.08))
+                        .px_2()
+                        .py_1p5()
+                        .child(
+                            Label::new("Processing is bypassed while Studio Mode is active.")
+                                .size(11.)
+                                .line_height(15.)
+                                .color(theme.color_warning),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .when(studio, |this| this.opacity(0.45))
+                    .child(SectionLabel::new("Noise suppression"))
+                    .child(ns_seg)
+                    .child(Label::new(ns_desc).size(11.).line_height(15.).color(theme.color_text_muted)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .when(studio, |this| this.opacity(0.45))
+                    .child(toggle_row("mic-control-aec", "Echo cancellation", aec, actions::voice::set_aec_enabled))
+                    .child(toggle_row("mic-control-agc", "Auto gain control", agc, actions::voice::set_agc_enabled)),
+            )
+            .into_any_element();
+
+        let viewport = decibell_ui::visible_window_bounds(window, cx);
+        let est = px(320.);
+        let above = anchor.bottom() + est + px(8.) > viewport.bottom() && anchor.top() - viewport.top() > est;
+        let at = if above { point(anchor.left(), anchor.top() - px(8.)) } else { point(anchor.left(), anchor.bottom() + px(8.)) };
+        floating(
+            "mic-control",
+            at,
+            if above { Side::Above } else { Side::Below },
+            Some((anchor, MouseButton::Left)),
+            content,
+            cx,
+        )
+    }
 }
 
 /// The stream menu's keyboard focus, as the kit's menus have it (`decibell_ui::ContextMenu`): a

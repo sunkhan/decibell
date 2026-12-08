@@ -49,6 +49,7 @@ pub mod media_socket;
 pub mod mic_state;
 pub mod mic_test;
 pub mod packet;
+pub(crate) mod secondary_input;
 pub mod spatial;
 pub mod peer;
 pub mod source_id;
@@ -613,6 +614,22 @@ impl VoiceEngine {
         let _ = self.control_tx.send(ControlMessage::SetInputDevice(name));
     }
 
+    pub fn set_secondary_input(&self, enabled: bool, device: Option<String>) {
+        let _ = self.control_tx.send(ControlMessage::SetSecondaryInput(enabled, device));
+    }
+
+    pub fn set_secondary_input_device(&self, name: Option<String>) {
+        let _ = self.control_tx.send(ControlMessage::SetSecondaryInputDevice(name));
+    }
+
+    pub fn set_secondary_input_volume(&self, volume: f32) {
+        let _ = self.control_tx.send(ControlMessage::SetSecondaryInputVolume(volume));
+    }
+
+    pub fn set_secondary_input_processing(&self, enabled: bool) {
+        let _ = self.control_tx.send(ControlMessage::SetSecondaryInputProcessing(enabled));
+    }
+
     pub fn set_output_device(&self, name: Option<String>) {
         let _ = self.control_tx.send(ControlMessage::SetOutputDevice(name));
     }
@@ -642,6 +659,10 @@ impl VoiceEngine {
 
     pub fn set_agc_enabled(&self, enabled: bool) {
         let _ = self.control_tx.send(ControlMessage::SetAgcEnabled(enabled));
+    }
+
+    pub fn set_mic_loopback(&self, enabled: bool) {
+        let _ = self.control_tx.send(ControlMessage::SetMicLoopback(enabled));
     }
 
     pub fn set_studio_mode(&self, enabled: bool) {

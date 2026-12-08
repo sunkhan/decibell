@@ -3,6 +3,8 @@
 //! [`Popover`], a dismissable panel at a point.
 
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gpui::{
@@ -290,6 +292,42 @@ pub(crate) type DismissHandler = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DismissEvent;
 
+static OPEN_DISMISSALS: AtomicUsize = AtomicUsize::new(0);
+
+/// Whether any [`Popover`] or [`ContextMenu`] is currently open.
+pub fn any_popover_open() -> bool {
+    OPEN_DISMISSALS.load(Ordering::Relaxed) > 0
+}
+
+struct DismissalGuard {
+    active: Arc<AtomicBool>,
+}
+
+impl DismissalGuard {
+    fn new() -> Self {
+        OPEN_DISMISSALS.fetch_add(1, Ordering::Relaxed);
+        Self { active: Arc::new(AtomicBool::new(true)) }
+    }
+
+    fn activate(&self) {
+        if !self.active.swap(true, Ordering::Relaxed) {
+            OPEN_DISMISSALS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn release(active: &AtomicBool) {
+        if active.swap(false, Ordering::Relaxed) {
+            OPEN_DISMISSALS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for DismissalGuard {
+    fn drop(&mut self) {
+        Self::release(&self.active);
+    }
+}
+
 /// What every floating layer does to go away (the renderer's menus and popovers): a press
 /// outside it, Escape (kept from whatever is underneath, such as a modal), and the window losing
 /// focus. Focus moves into the layer as it opens and back to where it was as it closes.
@@ -311,13 +349,18 @@ impl Dismissal {
         // Active as a self-test may hold it (`decibell_harness::focus`): other windows share the
         // desktop, and a layer would close whenever one took the focus.
         let opened = window.use_keyed_state((id.clone(), "layer-opened"), cx, |window, cx| {
-            (window.focused(cx), decibell_harness::focus::window_active(window, cx), false)
+            (window.focused(cx), decibell_harness::focus::window_active(window, cx), false, DismissalGuard::new())
         });
-        let (restore, was_active, focused_once) = opened.read(cx).clone();
+        let (restore, was_active, focused_once, guard_active) = {
+            let state = opened.read(cx);
+            state.3.activate();
+            (state.0.clone(), state.1, state.2, state.3.active.clone())
+        };
         let active = decibell_harness::focus::window_active(window, cx);
         let dismiss: DismissHandler = {
             let on_dismiss = on_dismiss.clone();
             Rc::new(move |window: &mut Window, cx: &mut App| {
+                DismissalGuard::release(&guard_active);
                 if let Some(restore) = &restore {
                     restore.focus(window, cx);
                 }
@@ -348,11 +391,23 @@ impl Dismissal {
 
     /// Wires the outside press and Escape onto the layer's root.
     pub fn attach<E: InteractiveElement>(&self, element: E) -> E {
+        self.attach_with_trigger(element, None)
+    }
+
+    /// Like [`Self::attach`], except a primary press inside `trigger` is left to the trigger
+    /// button's own click handler so clicking the trigger again toggles the popover closed
+    /// instead of dismissing on mouse-down and reopening on click.
+    pub fn attach_with_trigger<E: InteractiveElement>(&self, element: E, trigger: Option<Bounds<Pixels>>) -> E {
         let outside = self.dismiss.clone();
         let escape = self.dismiss.clone();
         element
             .track_focus(&self.focus)
-            .on_mouse_down_out(move |_, window, cx| outside(window, cx))
+            .on_mouse_down_out(move |event, window, cx| {
+                if event.button == gpui::MouseButton::Left && trigger.is_some_and(|b| b.contains(&event.position)) {
+                    return;
+                }
+                outside(window, cx)
+            })
             .on_key_down(move |event, window, cx| {
                 if event.keystroke.key == "escape" {
                     cx.stop_propagation();
@@ -378,6 +433,7 @@ pub struct Popover {
     id: ElementId,
     anchor: Point<Pixels>,
     prefer: Side,
+    trigger: Option<Bounds<Pixels>>,
     on_dismiss: Option<DismissHandler>,
     content: Vec<AnyElement>,
     priority: usize,
@@ -392,6 +448,7 @@ impl Popover {
             id: id.into(),
             anchor,
             prefer: Side::Below,
+            trigger: None,
             on_dismiss: None,
             content: Vec::new(),
             priority: 2,
@@ -400,6 +457,16 @@ impl Popover {
 
     pub fn prefer(mut self, side: Side) -> Self {
         self.prefer = side;
+        self
+    }
+
+    /// Bounds of the button that toggles this popover open and closed. Primary presses inside
+    /// `bounds` are ignored by outside-press dismissal so the button's own click handler closes
+    /// it instead of reopening it.
+    pub fn trigger(mut self, bounds: Bounds<Pixels>) -> Self {
+        if bounds.size.width > px(0.) && bounds.size.height > px(0.) {
+            self.trigger = Some(bounds);
+        }
         self
     }
 
@@ -441,7 +508,7 @@ impl RenderOnce for Popover {
                 anchor: self.anchor,
                 prefer: self.prefer,
             })
-            .child(drop_in(self.id, dismissal.attach(panel))),
+            .child(drop_in(self.id, dismissal.attach_with_trigger(panel, self.trigger))),
         )
     }
 }

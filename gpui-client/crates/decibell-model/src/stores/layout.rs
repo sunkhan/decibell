@@ -405,7 +405,7 @@ mod tests {
             l.toggle_members_panel(cx);
             l.set_call_stage_height(CallStageMode::Stream, f32::NAN, cx);
             l.set_extra("native_encoder_caps.v2", Some(&vec![1u32, 3]), cx);
-            l.mirror_appearance("matinee", 15.0, 1.1, cx);
+            l.mirror_appearance("pure-black-oled", 15.0, 1.1, cx);
             assert!(l.write_pending());
             l.flush();
             assert!(!l.write_pending());
@@ -415,14 +415,14 @@ mod tests {
         assert_eq!(file["members_panel"], false);
         assert_eq!(file["call_stage_stream_height"], CALL_STAGE_STREAM_DEFAULT);
         assert_eq!(file["extra"]["native_encoder_caps.v2"], serde_json::json!([1, 3]));
-        assert_eq!(file["theme"], "matinee");
+        assert_eq!(file["theme"], "pure-black-oled");
         layout.read_with(cx, |l, _| assert_eq!(l.extra::<Vec<u32>>("native_encoder_caps.v2"), Some(vec![1, 3])));
 
         // The next start reads it back.
         let again = cx.new(|_| Layout::new(Some(path.clone())));
         again.read_with(cx, |l, _| {
             assert_eq!(l.prefs().sidebar_width, 299);
-            assert_eq!(l.prefs().theme, "matinee");
+            assert_eq!(l.prefs().theme, "pure-black-oled");
             assert!(!l.prefs().members_panel);
         });
     }

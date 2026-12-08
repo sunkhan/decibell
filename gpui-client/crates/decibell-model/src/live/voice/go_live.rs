@@ -2,9 +2,8 @@
 //! `loadSettings.ts`' stream block, `streamAudioFilter.ts`).
 //!
 //! The values live in `Settings` (the core's `config.json`, the `stream_*` fields): this
-//! module reads them with the renderer's validation and defaults ([`StreamSettings::of`])
-//! and writes them back ([`StreamSettings::store`]), so there is no second copy. Only the
-//! cursor option is session state (`OwnStream::include_cursor`), as in the renderer.
+//! module reads them with validation and defaults ([`StreamSettings::of`]) and writes them
+//! back ([`StreamSettings::store`]), so there is no second copy.
 
 use decibell_core::config::AppSettings;
 
@@ -17,6 +16,8 @@ pub enum StreamResolution {
     P1080,
     #[serde(rename = "720p")]
     P720,
+    #[serde(rename = "1440p")]
+    P1440,
     /// The source's own size (announced as 1440p until capture reports it).
     Source,
 }
@@ -26,6 +27,7 @@ impl StreamResolution {
         match s {
             "1080p" => Some(Self::P1080),
             "720p" => Some(Self::P720),
+            "1440p" => Some(Self::P1440),
             "source" => Some(Self::Source),
             _ => None,
         }
@@ -35,6 +37,7 @@ impl StreamResolution {
         match self {
             Self::P1080 => "1080p",
             Self::P720 => "720p",
+            Self::P1440 => "1440p",
             Self::Source => "source",
         }
     }
@@ -45,6 +48,7 @@ impl StreamResolution {
         match self {
             Self::P720 => (1280, 720),
             Self::P1080 => (1920, 1080),
+            Self::P1440 => (2560, 1440),
             Self::Source => (0, 0),
         }
     }
@@ -93,8 +97,6 @@ impl StreamQuality {
 pub enum StreamAudioMode {
     /// Only the ticked apps.
     Selected,
-    /// Everything but the ticked apps.
-    AllExcept,
     All,
 }
 
@@ -102,7 +104,6 @@ impl StreamAudioMode {
     pub fn parse(s: &str) -> Option<Self> {
         match s {
             "selected" => Some(Self::Selected),
-            "all_except" => Some(Self::AllExcept),
             "all" => Some(Self::All),
             _ => None,
         }
@@ -111,7 +112,6 @@ impl StreamAudioMode {
     pub fn as_setting(self) -> &'static str {
         match self {
             Self::Selected => "selected",
-            Self::AllExcept => "all_except",
             Self::All => "all",
         }
     }
@@ -137,6 +137,8 @@ pub struct StreamSettings {
     pub quality: StreamQuality,
     pub video_bitrate_kbps: u32,
     pub share_audio: bool,
+    pub include_cursor: bool,
+    pub advanced_open: bool,
     pub audio_bitrate_kbps: u32,
     pub audio_mode: StreamAudioMode,
     pub audio_apps: Vec<String>,
@@ -152,6 +154,8 @@ impl Default for StreamSettings {
             quality: StreamQuality::High,
             video_bitrate_kbps: 10_000,
             share_audio: false,
+            include_cursor: true,
+            advanced_open: false,
             audio_bitrate_kbps: 128,
             audio_mode: StreamAudioMode::All,
             audio_apps: Vec::new(),
@@ -181,6 +185,8 @@ impl StreamSettings {
                 .filter(|b| *b > 0 && *b < 200_000)
                 .unwrap_or(d.video_bitrate_kbps),
             share_audio: s.stream_share_audio.unwrap_or(d.share_audio),
+            include_cursor: s.stream_include_cursor.unwrap_or(d.include_cursor),
+            advanced_open: s.stream_advanced_open.unwrap_or(d.advanced_open),
             audio_bitrate_kbps: s
                 .stream_audio_bitrate_kbps
                 .filter(|b| VALID_AUDIO_BITRATES.contains(b))
@@ -202,6 +208,8 @@ impl StreamSettings {
         s.stream_quality = Some(self.quality.as_setting().to_string());
         s.stream_video_bitrate_kbps = Some(self.video_bitrate_kbps);
         s.stream_share_audio = Some(self.share_audio);
+        s.stream_include_cursor = Some(self.include_cursor);
+        s.stream_advanced_open = Some(self.advanced_open);
         s.stream_audio_bitrate_kbps = Some(self.audio_bitrate_kbps);
         s.stream_audio_mode = Some(self.audio_mode.as_setting().to_string());
         s.stream_audio_apps = Some(self.audio_apps.clone());
@@ -245,6 +253,17 @@ impl StreamSettings {
             .find(|p| p.resolution == self.resolution && p.fps == self.fps && p.quality == self.quality)
     }
 
+    /// Ensure `raw_id` (normalized) is present in `audio_apps` (up to [`MAX_AUDIO_APPS`]).
+    /// Returns `true` if the list changed.
+    pub fn ensure_audio_app(&mut self, raw_id: &str) -> bool {
+        let id = normalize_app_id(raw_id);
+        if id.is_empty() || self.audio_apps.contains(&id) || self.audio_apps.len() >= MAX_AUDIO_APPS {
+            return false;
+        }
+        self.audio_apps.push(id);
+        true
+    }
+
     /// Apply a preset (`presetSettings`).
     pub fn apply_preset(&mut self, p: &StreamPreset) {
         self.resolution = p.resolution;
@@ -267,9 +286,9 @@ impl StreamSettings {
     }
 }
 
-/// Video bitrate (kbps) of a quality step; "Source" gets the larger column.
+/// Video bitrate (kbps) of a quality step; 1440p and "Source" get the larger column.
 pub fn step_bitrate(resolution: StreamResolution, quality: StreamQuality) -> u32 {
-    let big = resolution == StreamResolution::Source;
+    let big = matches!(resolution, StreamResolution::P1440 | StreamResolution::Source);
     match quality {
         StreamQuality::Low => if big { 6000 } else { 3000 },
         StreamQuality::Medium => if big { 12_000 } else { 6000 },
@@ -354,6 +373,8 @@ mod tests {
             stream_video_bitrate_kbps: Some(500_000),
             stream_audio_bitrate_kbps: Some(160),
             stream_audio_mode: Some("all_except".into()),
+            stream_include_cursor: Some(false),
+            stream_advanced_open: Some(true),
             stream_audio_apps: Some(vec![" Firefox.EXE ".into(), "firefox".into(), "".into(), "Spotify".into()]),
             stream_enforced_codec: Some(9),
             ..AppSettings::default()
@@ -364,17 +385,28 @@ mod tests {
         assert_eq!(st.quality, StreamQuality::Medium);
         assert_eq!(st.video_bitrate_kbps, 10_000);
         assert_eq!(st.audio_bitrate_kbps, 128);
-        assert_eq!(st.audio_mode, StreamAudioMode::AllExcept);
+        assert_eq!(st.audio_mode, StreamAudioMode::All, "removed all_except falls back to All");
+        assert!(!st.include_cursor);
+        assert!(st.advanced_open);
         assert_eq!(st.audio_apps, ["firefox", "spotify"]);
         assert_eq!(st.enforced_codec, VideoCodec::Unknown);
         assert!(st.detail());
+        // Auto-include window audio app.
+        let mut st2 = st.clone();
+        assert!(st2.ensure_audio_app("Cyberpunk2077.exe"));
+        assert!(!st2.ensure_audio_app("cyberpunk2077"));
+        assert_eq!(st2.audio_apps, ["firefox", "spotify", "cyberpunk2077"]);
         // Round trip.
         let mut back = StreamSettings::default();
         back.apply_preset(&STREAM_PRESETS[1]);
+        back.include_cursor = false;
+        back.audio_mode = StreamAudioMode::Selected;
         back.store(&mut s);
         let again = StreamSettings::of(&s);
         assert_eq!(again.preset().map(|p| p.id), Some("sharp"));
         assert_eq!(again.video_bitrate_kbps, 12_000);
+        assert!(!again.include_cursor);
+        assert_eq!(again.audio_mode, StreamAudioMode::Selected);
         assert_eq!(again.summary(true), "Sharp · Full res · 30 fps · with sound");
     }
 
@@ -386,6 +418,10 @@ mod tests {
         assert!(st.preset().is_none());
         assert_eq!(st.summary(false), "Custom · 1080p · 15 fps");
         assert_eq!(step_bitrate(StreamResolution::P720, StreamQuality::Low), 3000);
+        assert_eq!(step_bitrate(StreamResolution::P1440, StreamQuality::High), 20_000);
+        assert_eq!(StreamResolution::parse("1440p"), Some(StreamResolution::P1440));
+        assert_eq!(StreamResolution::P1440.request_size(), (2560, 1440));
+        assert_eq!(StreamResolution::P1440.label(), "1440p");
         assert_eq!(format_bitrate(800), "800 kbps");
         assert_eq!(format_bitrate(12_000), "12 Mbps");
         assert_eq!(format_bitrate(2_500), "2.5 Mbps");

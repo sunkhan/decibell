@@ -22,6 +22,7 @@ use super::aec_loopback::AecLoopback;
 use super::audio_device::make_sinc_resampler;
 use super::capture_chain::{rms_db, CaptureChain, ClipDetector, TxGate};
 use super::codec::{FRAME_SIZE, SAMPLE_RATE};
+use super::secondary_input::{mix_frames_i16, SecondaryInput};
 use super::voice_gate::Gate as VoiceGate;
 
 /// Where the level goes: dB, from the test's thread.
@@ -48,6 +49,11 @@ pub struct Processing {
     pub auto_sensitivity: bool,
     /// Music / Studio Mode: bypass AEC, NS, AGC, HPF, and auto sensitivity.
     pub studio_mode: bool,
+    /// Secondary input device mixing during mic test / loopback.
+    pub secondary_enabled: bool,
+    pub secondary_device: Option<String>,
+    pub secondary_volume: f32,
+    pub secondary_processing: bool,
 }
 
 impl Default for Processing {
@@ -63,6 +69,10 @@ impl Default for Processing {
             threshold_db: None,
             auto_sensitivity: false,
             studio_mode: false,
+            secondary_enabled: false,
+            secondary_device: None,
+            secondary_volume: 1.0,
+            secondary_processing: false,
         }
     }
 }
@@ -173,7 +183,7 @@ fn opener() -> Opener {
     tests::TEST_OPENER.lock().unwrap().unwrap_or(open_device)
 }
 
-struct LoopbackOut {
+pub(crate) struct LoopbackOut {
     _stream: cpal::Stream,
     prod: HeapProd<i16>,
     resampler: Option<SincFixedOut<f64>>,
@@ -184,7 +194,7 @@ struct LoopbackOut {
 }
 
 impl LoopbackOut {
-    fn open(device: Option<&str>, gain: f32) -> Option<Self> {
+    pub(crate) fn open(device: Option<&str>, gain: f32) -> Option<Self> {
         let (prod, cons) = HeapRb::<i16>::new(FRAME_SIZE * 12).split();
         let cons = Arc::new(Mutex::new(cons));
         let host = cpal::default_host();
@@ -202,7 +212,11 @@ impl LoopbackOut {
         })
     }
 
-    fn push_frame(&mut self, frame: &[i16; FRAME_SIZE]) {
+    pub(crate) fn set_gain(&mut self, gain: f32) {
+        self.gain = gain.clamp(0.0, 2.0);
+    }
+
+    pub(crate) fn push_frame(&mut self, frame: &[i16; FRAME_SIZE]) {
         // Keep loopback latency bounded (~120 ms max) if playback stalls briefly.
         if self.prod.vacant_len() < FRAME_SIZE * 2 {
             return;
@@ -261,6 +275,24 @@ fn run(device: Option<String>, processing: Processing, level: LevelSink, stop: A
     }
     let mut gate = TxGate::new();
     let mut clip_detector = ClipDetector::new();
+    let mut secondary = SecondaryInput::new(
+        processing.secondary_volume,
+        processing.secondary_processing,
+        processing.studio_mode,
+        processing.noise_suppression_level,
+        processing.auto_gain,
+    );
+    if processing.secondary_enabled {
+        let host = cpal::default_host();
+        secondary.configure(
+            &host,
+            true,
+            processing.secondary_device.clone(),
+            device.as_deref(),
+            false,
+            Some(std::thread::current()),
+        );
+    }
     let silence = [0i16; FRAME_SIZE];
     GATE_OPEN.store(false, Ordering::Release);
     MIC_CLIPPING.store(false, Ordering::Release);
@@ -307,12 +339,26 @@ fn run(device: Option<String>, processing: Processing, level: LevelSink, stop: A
                 false,
                 VoiceGate::Vad,
             );
-            GATE_OPEN.store(tx.transmit_voice, Ordering::Release);
-            if let Some(ref mut out) = loopback {
-                if let Some(ref pre) = tx.pre_roll {
-                    out.push_frame(pre);
+            let primary_carries = tx.transmit_voice || tx.tail_index.is_some();
+            let sec = secondary.step_mono_for_mix(false, VoiceGate::Vad);
+            let (sec_active, sec_carries) = match &sec {
+                Some((sec_frame, sec_tx)) => {
+                    mix_frames_i16(&mut frame, primary_carries, sec_frame, sec_tx.carries_audio());
+                    (sec_tx.is_active(), sec_tx.carries_audio())
                 }
-                if tx.transmit_voice || tx.tail_index.is_some() {
+                None => (false, false),
+            };
+            let combined_open = tx.transmit_voice || sec_active;
+            let combined_carries = primary_carries || sec_carries;
+            let meter_db = if sec_carries { rms_db(&frame) } else { db };
+            GATE_OPEN.store(combined_open, Ordering::Release);
+            if let Some(ref mut out) = loopback {
+                if !sec_carries {
+                    if let Some(ref pre) = tx.pre_roll {
+                        out.push_frame(pre);
+                    }
+                }
+                if combined_carries {
                     out.push_frame(&frame);
                 } else {
                     out.push_frame(&silence);
@@ -321,7 +367,7 @@ fn run(device: Option<String>, processing: Processing, level: LevelSink, stop: A
             frames += 1;
             if frames >= 3 {
                 frames = 0;
-                level(db);
+                level(meter_db);
             }
         }
         // Until the capture callback queues more, or `stop`.

@@ -187,7 +187,7 @@ pub fn header(f: &HeaderFacts, cx: &mut App) -> impl IntoElement + use<> {
     div()
         .flex()
         .flex_none()
-        .h_12()
+        .h(px(decibell_shell::HEADER_HEIGHT))
         .items_center()
         .gap_2p5()
         .border_b_1()
