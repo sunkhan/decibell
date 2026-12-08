@@ -284,6 +284,18 @@ not on `main`). The tarball's binary passed `check-ship.sh` and `--version` (`0.
 and the binary drew its first frame in 167 ms in an empty network namespace on a private profile. Testers
 should all take rc6: a viewer on rc6 watching a streamer on rc5 waits longer for a keyframe after a loss.
 
+**`native-0.9.4-rc7`** (2026-12-08): from run 48168908399 on `220d11ac`; adds Secondary Audio Input in
+`decibell-core` and Settings → Audio (dual-device capture, 48 kHz resampling, drift-bounded mixing,
+independent activity gating, 0–200% volume, optional HPF/NS/AGC, Studio Mode stereo support, and mic test /
+loopback integration), the redesigned 3-row user panel island aligned with the message composer with the new
+Mic & Noise popover and in-voice "Hear myself" loopback, both mute and deafen icons shown for deafened
+users, the redesigned Go Live dialog with `1440p` and sideways-expanding Advanced settings, Pure Black &
+OLED theme polish with bundled IBM Plex Sans and floating message hover actions, role-only username colors
+(white in chat, slate-gray in member lists), larger search result image/video thumbnails and inline playable
+audio cards, and viewport-clipped image viewer enter/exit flight animations. The tarball's binary passed
+`check-ship.sh` (`0.9.4`), both the tarball binary and AppImage reported `decibell 0.9.4`, and the binary
+drew its first frame in 212.3 ms in an empty network namespace on a private profile.
+
 ## 6. Updates
 
 `decibell-release` (`update.rs`, `feed.rs`, `apply.rs`, `http.rs`) + `decibell-app/src/updater.rs`:
