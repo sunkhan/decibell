@@ -1081,10 +1081,19 @@ The text channel header's search box and the results panel (`features/search/`, 
   (`bg-accent-mid text-text-bright rounded-sm`), `line-clamp-6`; file names are marked too (`runs::Runs`, a
   label of several styled runs). The next page is asked for when the end is 400 px away (the renderer's
   sentinel). Below 1024 px (`is_narrow`) the panel floats 360 px wide over the chat; Jump closes it there.
+- **Media tiles draw through the chat's picture pipeline** (`decibell_chat_content::tile::Tile` over
+  `pictures::Pictures`: the same fetches, caches and decode caps as the message list). A tile's picture is the
+  renderer's `thumbUrl` (`result_row::tile_source`): a GIF's original (it plays), else the server thumbnail for
+  the 64 px box at the device pixels (320), else an image's original; a video without a poster shows the film
+  icon. The view hands the pipeline the tiles of the rows within 800 px of the viewport as its wants, the ones
+  on screen as visible (`TileWants`, told from `ScrollArea::on_frame` after the frame and only when those rows
+  change, as the lists' `RowSlot::near`), and lets them go when the list goes (a new search's skeleton, an
+  empty or failed search, the panel's release). `search-media` checks it against the local stack;
+  `search-results-media` draws every tile state from the content fixture's `#clips`.
 - **Differences from the renderer** (listed, not hidden): no `tabular-nums` (decibell-text has no font
-  features); result bodies draw code blocks and display maths as monospace text in the paragraph; media
-  tiles are the placeholder (dark tile, or the kind's icon when the renderer has no source) until the
-  attachments crate draws pictures here; the disabled "Relevant" segment has no title tooltip (the kit's
+  features); result bodies draw code blocks and display maths as monospace text in the paragraph; a media
+  tile whose picture failed shows the chat's broken-image mark in its corner (the renderer's `<img alt="">`
+  shows nothing over the dark tile); the disabled "Relevant" segment has no title tooltip (the kit's
   `Segment` has none); Escape closes the panel when the focus is nowhere, in the panel or on the message list
   (GPUI can't tell whether the focused element is a text field, which the renderer exempts); menu text of
   13 px sits up to 1 px higher than Chromium's (line boxes of 19.5 px).
@@ -1093,10 +1102,12 @@ The text channel header's search box and the results panel (`features/search/`, 
   from the shared stack redrew the list is repeated).
 - **Screens** (`header-text`, `header-encrypted`, `header-long-topic`, `search-box-empty`, `search-box-suggest`
   (`-from`, `-in`, `-has`), `search-box-chips`, `date-picker`, `search-results`, `-empty`, `-refused`,
-  `-narrow` at `--size 900x700`) are the shell on the chat fixture plus `decibell_search::fixture` (a store
-  whose sender goes nowhere: `SearchStore::set_sender`; the answer routed through the real router; "today"
-  pinned with `format::PinnedToday`). `decibell-search-fixture <dir>` exports them for the Electron pages
-  (`pages/_search.tsx`: the same events, the draft, the search and its answer, `Date` pinned to the same day).
+  `-narrow` at `--size 900x700`, `-media`) are the shell on the chat fixture plus `decibell_search::fixture` (a
+  store whose sender goes nowhere: `SearchStore::set_sender`; the answer routed through the real router; "today"
+  pinned with `format::PinnedToday`). `search-results-media` installs the content fixture's memory fetcher and
+  shows `#clips` behind the panel (its pictures are served too). `decibell-search-fixture <dir>` exports the
+  others for the Electron pages (`pages/_search.tsx`: the same events, the draft, the search and its answer,
+  `Date` pinned to the same day); `-media` has no Electron page.
 - **Self-tests** (`search-*`, `header-members-toggle`) run the app as a child signed in as perf1 against the
   local stack, read-only, pacing searches to the community's bucket (6, then 1 a second). Probes inside
   padded elements go through `crate::probe` (the shell's canvas has no insets: in a padded flex container

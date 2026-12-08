@@ -2102,6 +2102,7 @@ dependencies = [
  "chrono",
  "decibell-attachments",
  "decibell-chat",
+ "decibell-chat-content",
  "decibell-common",
  "decibell-core",
  "decibell-harness",

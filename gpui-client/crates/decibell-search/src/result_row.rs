@@ -1,6 +1,7 @@
 //! One search result (`SearchResult` in `SearchResultsPanel.tsx`): a card with the quoted line of
 //! a reply, the avatar, the sender's name and time, the body with the matched words marked
-//! (`line-clamp-6`), and the attachments' tiles and file rows; "Jump" shows on hover.
+//! (`line-clamp-6`), and the attachments' tiles (pictures through the chat's pipeline:
+//! [`tile_source`]) and file rows; "Jump" shows on hover.
 //!
 //! Heights are computed here, exactly, for every result (the panel's list is windowed: its rows'
 //! offsets must be known up front); the body's layout is built again only for the rows on screen.
@@ -17,6 +18,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use decibell_attachments::AttachmentKind;
+use decibell_chat_content::attachments::{endpoint_known, picture_source, poster_source};
+use decibell_chat_content::pictures::{Fit, PicKey, Source, Spec};
+use decibell_model::ServerId;
 use decibell_model::chat::{Attachment, DecryptError, Message};
 use decibell_richtext::{Document, EmojiAsset, ParseOptions, SpanKind};
 use decibell_text::{Chip, Engine, FontSpec, Layout, LineHeight, OverflowWrap, ParagraphBuilder, TextStyle, WhiteSpace, Wrapping};
@@ -317,10 +321,48 @@ pub fn has_text(message: &Message) -> bool {
 
 /// Media tiles (`kind image | video`, not purged) and file rows (the rest).
 pub fn split_attachments(message: &Message) -> (Vec<&Attachment>, Vec<&Attachment>) {
+    message.attachments.iter().partition(|a| is_tile(a))
+}
+
+/// The tiles a result draws: its first four media (`media.slice(0, 4)`; the fourth under "+N"
+/// when there are more).
+pub const TILES: usize = 4;
+
+/// The picture a media tile shows (`thumbUrl`): a GIF's original (it plays), else the server
+/// thumbnail picked for the 64 px box at the device pixels, else an image's original. `None`: a
+/// video without a poster (the tile shows the film icon and no play badge).
+pub fn tile_source(server: ServerId, a: &Attachment, scale: f32) -> Option<Source> {
+    match a.kind {
+        AttachmentKind::Video => poster_source(server, a, TILE, TILE, scale),
+        _ => Some(picture_source(server, a, TILE, TILE, scale)),
+    }
+}
+
+/// The key a tile's picture is decoded for: the 64 px box, covered (`object-cover`).
+pub fn tile_key(source: Source, scale: f32) -> PicKey {
+    PicKey::new(source, Spec { width: TILE, height: TILE, scale, fit: Fit::Cover, upscale: true })
+}
+
+/// The keys of `message`'s tiles that have a picture.
+pub fn tile_keys(server: ServerId, message: &Message, scale: f32) -> impl Iterator<Item = PicKey> + '_ {
     message
         .attachments
         .iter()
-        .partition(|a| matches!(a.kind, AttachmentKind::Image | AttachmentKind::Video) && a.purged_at == 0)
+        .filter(|a| is_tile(a))
+        .take(TILES)
+        .filter_map(move |a| tile_source(server, a, scale))
+        .map(move |source| tile_key(source, scale))
+}
+
+/// Whether a tile can fetch anything yet: the community named its attachment endpoint
+/// (`buildAttachmentUrl` gives null until then; the tiles show their dark ground meanwhile).
+pub fn tiles_fetchable(server: ServerId, cx: &App) -> bool {
+    endpoint_known(server, cx)
+}
+
+/// A media tile's attachment (`kind image | video`, not purged); the rest are file rows.
+fn is_tile(a: &Attachment) -> bool {
+    matches!(a.kind, AttachmentKind::Image | AttachmentKind::Video) && a.purged_at == 0
 }
 
 /// A file row's height: `border` + `py-1.5` around the 13 px line.

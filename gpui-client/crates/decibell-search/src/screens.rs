@@ -41,5 +41,10 @@ pub fn screens() -> Vec<Screen> {
         screen!("search-results-empty", "No results", Stage::ResultsEmpty),
         screen!("search-results-refused", "The server refused the search: the error and Try again", Stage::ResultsRefused),
         screen!("search-results-narrow", "search-results below 1024 px (capture at --size 900x700): the panel floats over the chat", Stage::Results),
+        screen!(
+            "search-results-media",
+            "in:clips: the results' media tiles drawn (pictures, a GIF, video posters with the play badge, \"+1\" over the fourth of five, a video without a poster, one still loading, one that failed) and the file rows",
+            Stage::ResultsMedia
+        ),
     ]
 }

@@ -5286,3 +5286,21 @@ Fixed after the review (2026-12-06; each with tests that fail without the fix):
   under a slow central (taken out again: the a19 entry above), and the owner's sleep check described a retry the
   updater did not make (it now retries once, 30 s later, when a check near a wake fails).
 
+
+### Fix: search results show their pictures in the native client (2026-12-08, branch `gpui-client`)
+
+Reported by the owner: in the GPUI client's search results, image and video attachments showed only a black box.
+The port had drawn the results' 64 px media tiles as placeholders (their dark ground) and left the picture for
+"when the attachments crate draws here", which never happened; `CONVENTIONS.md` listed it as a difference from
+the renderer while PARITY 6.15 read done. The tiles now draw through the chat's picture pipeline
+(`decibell_chat_content::tile::Tile` over `pictures::Pictures`): the renderer's `thumbUrl` (a GIF's original, else
+the server's 320 px thumbnail, else an image's original; a video without a poster keeps the film icon), the same
+fetches, caches and decode caps as the message list, sealed attachments included (search answers already
+registered their keys). The results view hands the pipeline the tiles of the rows within 800 px of the viewport,
+the visible ones first and only those animated, told after the frame and only when those rows change, and lets
+them go when the list goes or the panel closes. The "+N" veil over the fourth tile is cut to the tile's corners.
+Audio and documents stay file rows (name and size), as in Electron's panel.
+Tests: self-test `search-media` (local stack: `has:image` tiles show the 320 px thumbnails, wanted on screen; a
+scroll hands over the rows it brings; closing lets every tile go), screen `search-results-media` (every tile
+state from the content fixture's `#clips`); `search-live`, `search-paging`, `search-paging-fixture` and
+`search-idle` pass unchanged.

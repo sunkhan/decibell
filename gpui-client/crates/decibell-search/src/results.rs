@@ -8,12 +8,14 @@
 //! list is windowed: every result's height is computed when its page arrives (one paragraph
 //! layout, then dropped), and only the rows on screen hold their layouts and elements.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
+use decibell_chat_content::pictures::{Pictures, Want};
+use decibell_chat_content::tile::Tile;
 use decibell_common::{UserAvatar, Watch, person_name_color};
 use decibell_model::chat::Message;
 use decibell_model::chat::search::{SearchSort, SearchStatus, SearchStore, search_words};
@@ -24,7 +26,7 @@ use decibell_text::{Engine, FontSpec, TextStyle, Wrapping};
 use decibell_ui::popover::visible_window_bounds;
 use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, RowHeights, ScrollArea, ScrollHandle, Segment, SegmentedControl, title_tooltip};
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, ClickEvent, Context, FocusHandle, Hsla, IntoElement, KeyDownEvent, Pixels, Render,
+    Animation, AnimationExt as _, AnyElement, App, ClickEvent, Context, EntityId, FocusHandle, Hsla, IntoElement, KeyDownEvent, Pixels, Render,
     SharedString, Subscription, WeakEntity, Window, div, prelude::*, px,
 };
 
@@ -41,6 +43,81 @@ pub const FLOATING_WIDTH: f32 = 360.;
 const BAR: f32 = 10.;
 /// The sentinel's `rootMargin: "400px 0px"`: the next page is asked for this near the end.
 pub(crate) const LOAD_AHEAD: f32 = 400.;
+
+/// How far past the viewport the tiles' pictures are fetched ahead (the chat lists' `NEAR_PX`).
+const NEAR_PX: f32 = 800.;
+
+/// The media tiles' pictures, handed to the chat's picture pipeline as this view's wants (what the
+/// message lists' slots do, `RowSlot::near`): the tiles of the rows within [`NEAR_PX`] of the
+/// viewport, the ones on screen fetched first (and only they animate). Told after a frame in
+/// which the rows near the viewport, or those on screen, changed: a scroll within the same rows
+/// costs a comparison. Let go when the list goes (a new search's skeleton, an empty or failed
+/// search, the panel closing), so its fetches are cancelled and its pictures become evictable.
+struct TileWants {
+    view: WeakEntity<ResultsView>,
+    owner: EntityId,
+    server: ServerId,
+    told: Cell<Option<Told>>,
+}
+
+/// What [`TileWants`] told last: (search seq, rows, near rows, rows on screen, scale bits).
+type Told = (u32, usize, (usize, usize), (usize, usize), u32);
+
+impl TileWants {
+    fn tell(&self, frame: decibell_ui::ScrollFrame, items: &[Item], heights: &RowHeights, seq: u32, scale: f32, cx: &mut App) {
+        let server = self.server;
+        if frame.viewport <= 0. {
+            return;
+        }
+        let count = items.len();
+        let (top, bottom) = (frame.offset, frame.offset + frame.viewport);
+        let near = heights.range(count, px(top - NEAR_PX), px(bottom + NEAR_PX));
+        let visible = heights.range(count, px(top), px(bottom));
+        let told = (seq, count, (near.start, near.end), (visible.start, visible.end), scale.to_bits());
+        if self.told.get() == Some(told) {
+            return;
+        }
+        self.told.set(Some(told));
+        let mut wants = Vec::new();
+        if result_row::tiles_fetchable(server, cx) {
+            for index in near {
+                if let Item::Result(message) = &items[index] {
+                    let on_screen = visible.contains(&index);
+                    wants.extend(result_row::tile_keys(server, message, scale).map(|key| Want { key, visible: on_screen }));
+                }
+            }
+        }
+        self.send(wants, cx);
+    }
+
+    /// The list isn't drawn: nothing is wanted any more.
+    fn clear(&self, cx: &mut App) {
+        if self.told.take().is_some() {
+            self.send(Vec::new(), cx);
+        }
+    }
+
+    /// After the frame (`ScrollArea::on_frame` changes state only through `cx.defer`). A view
+    /// released meanwhile let go already, in [`Self::release`].
+    fn send(&self, wants: Vec<Want>, cx: &mut App) {
+        let (view, owner) = (self.view.clone(), self.owner);
+        cx.defer(move |cx| {
+            if view.upgrade().is_some()
+                && let Some(pictures) = Pictures::global(cx)
+            {
+                pictures.update(cx, |p, cx| p.set_wants((owner, 0), wants, cx));
+            }
+        });
+    }
+
+    /// The view goes (the panel closed): at once.
+    fn release(&self, cx: &mut App) {
+        self.told.take();
+        if let Some(pictures) = Pictures::global(cx) {
+            pictures.update(cx, |p, cx| p.set_wants((self.owner, 0), Vec::new(), cx));
+        }
+    }
+}
 
 /// The panel drawn last, while it lives (the self-tests check it is dropped when closed).
 pub struct ShownResults(pub WeakEntity<ResultsView>);
@@ -141,6 +218,7 @@ pub struct ResultsView {
     focus: FocusHandle,
     /// A page asked for since the last one arrived (the sentinel fires once per page).
     asked: bool,
+    tiles: Rc<TileWants>,
     /// Renders so far (the self-tests: the panel at rest draws nothing).
     renders: u64,
     _watch: Watch,
@@ -185,6 +263,8 @@ impl ResultsView {
         }));
         let seen = Snapshot::of(model.chat.search.read(cx));
         cx.set_global(ShownResults(cx.weak_entity()));
+        let tiles = Rc::new(TileWants { view: cx.weak_entity(), owner: cx.entity_id(), server, told: Cell::new(None) });
+        cx.on_release(|this: &mut ResultsView, cx| this.tiles.release(cx)).detach();
         Self {
             focus: cx.focus_handle(),
             model,
@@ -199,6 +279,7 @@ impl ResultsView {
             highlighter: None,
             query_seq: 0,
             asked: false,
+            tiles,
             renders: 0,
             _watch: watch,
             _subscriptions: subscriptions,
@@ -510,6 +591,10 @@ impl Render for ResultsView {
             notices.push(notice(IconName::SettingsHourglass, text, &ink));
         }
 
+        if !(status == SearchStatus::Done && has_results) {
+            // No list, no tiles.
+            self.tiles.clear(cx);
+        }
         let body: AnyElement = match status {
             SearchStatus::Loading | SearchStatus::Idle => skeleton(&ink, cx.reduce_motion()),
             SearchStatus::Error => {
@@ -600,12 +685,23 @@ impl ResultsView {
         }
         let (Some(list), Some(rows)) = (&self.list, self.rows.clone()) else { return div().into_any_element() };
         let items = list.items.clone();
+        let heights = RowHeights::Offsets(list.offsets.clone());
         let ink = *ink;
+        let on_frame = {
+            let (items, heights, tiles) = (items.clone(), heights.clone(), self.tiles.clone());
+            let (seq, scale) = (list.seq, style.scale);
+            move |frame: decibell_ui::ScrollFrame, window: &mut Window, cx: &mut App| {
+                if let Some(trigger) = &load_trigger {
+                    trigger(frame, window, cx);
+                }
+                tiles.tell(frame, &items, &heights, seq, scale, cx);
+            }
+        };
         ScrollArea::new("search-results-list")
             .track_scroll(&self.scroll)
-            .when_some(load_trigger, |area, trigger| area.on_frame(trigger))
+            .on_frame(on_frame)
             .flex_1()
-            .windowed(items.len(), RowHeights::Offsets(list.offsets.clone()), move |range, window, cx| {
+            .windowed(items.len(), heights, move |range, window, cx| {
                 rows.used.borrow_mut().clear();
                 let out: Vec<AnyElement> = range.map(|index| row_element(&items[index], &rows, &ink, window, cx)).collect();
                 // Only the rows on screen keep their layouts.
@@ -955,16 +1051,21 @@ fn result_card(message: &Arc<Message>, rows: &Rc<Rows>, ink: &Ink, window: &mut 
 
     let (media, files) = result_row::split_attachments(message);
     let media_row = (!media.is_empty()).then(|| {
-        let more = media.len().saturating_sub(4);
+        let more = media.len().saturating_sub(result_row::TILES);
+        let scale = style.scale;
+        let fetchable = result_row::tiles_fetchable(server, cx);
+        let corners = gpui::Corners::all(ink.radius_md);
         div()
             .mt_2()
             .flex()
             .gap_1p5()
-            .children(media.iter().take(4).enumerate().map(|(i, a)| {
-                // The picture itself is the attachments feature's: until it draws here, the
-                // tile is its placeholder (a thumbnail with a source shows the dark tile while it
-                // loads; one without shows the kind's icon, as the renderer does).
-                let has_source = a.kind == decibell_attachments::AttachmentKind::Image || a.thumbnail_size_bytes > 0;
+            .children(media.iter().take(result_row::TILES).enumerate().map(|(i, a)| {
+                // `thumbUrl`: the picture through the chat's pipeline (this view hands it the
+                // tiles near the viewport: `TileWants`), drawn over the dark ground with nothing
+                // else while it loads (the `<img>` has no placeholder); a video without a poster
+                // shows the film icon instead.
+                let source = result_row::tile_source(server, a, scale);
+                let has_source = source.is_some();
                 let video = a.kind == decibell_attachments::AttachmentKind::Video;
                 div()
                     .id(("search-media", a.id as u64))
@@ -976,10 +1077,23 @@ fn result_card(message: &Arc<Message>, rows: &Rc<Rows>, ink: &Ink, window: &mut 
                     .overflow_hidden()
                     .rounded(ink.radius_md)
                     .bg(ink.darkest)
-                    .when(!has_source, |this| {
-                        this.flex().items_center().justify_center().child(
+                    .map(|this| match source {
+                        Some(source) => this.child(
+                            div().absolute().inset_0().child(
+                                Tile {
+                                    key: fetchable.then(|| result_row::tile_key(source, scale)),
+                                    placeholder: SharedString::default(),
+                                    corners,
+                                    background: None,
+                                    alt: SharedString::default(),
+                                    veil: None,
+                                }
+                                .element(),
+                            ),
+                        ),
+                        None => this.flex().items_center().justify_center().child(
                             Icon::new(if video { IconName::SettingsFilm } else { IconName::SettingsImage }).size(px(18.)).color(ink.muted),
-                        )
+                        ),
                     })
                     .when(video && has_source, |this| {
                         // A literal of the renderer's: `bg-black/60 text-white`.
@@ -997,8 +1111,9 @@ fn result_card(message: &Arc<Message>, rows: &Rc<Rows>, ink: &Ink, window: &mut 
                                 .child(Icon::new(IconName::SearchPlay).size(px(8.)).color(gpui::white())),
                         )
                     })
-                    .when(i == 3 && more > 0, |this| {
-                        // `bg-black/55 text-white`.
+                    .when(i + 1 == result_row::TILES && more > 0, |this| {
+                        // `bg-black/55 text-white`, cut to the tile's corners (GPUI's
+                        // `overflow_hidden` clips to a rectangle).
                         this.child(
                             div()
                                 .absolute()
@@ -1006,6 +1121,7 @@ fn result_card(message: &Arc<Message>, rows: &Rc<Rows>, ink: &Ink, window: &mut 
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .rounded(ink.radius_md)
                                 .bg(gpui::black().opacity(0.55))
                                 .child(Label::new(format!("+{more}")).size(13.).weight(600.).color(gpui::white()).nowrap()),
                         )

@@ -210,8 +210,9 @@ impl RowHeights {
         }
     }
 
-    /// The rows that intersect `top..bottom`.
-    fn range(&self, count: usize, top: Pixels, bottom: Pixels) -> Range<usize> {
+    /// The rows that intersect `top..bottom` (also what a windowed list's owner tells about the
+    /// rows near its viewport: the search results' pictures).
+    pub fn range(&self, count: usize, top: Pixels, bottom: Pixels) -> Range<usize> {
         match self {
             RowHeights::Uniform(height) if *height > px(0.) => {
                 let first = (f32::from(top) / f32::from(*height)).floor().max(0.) as usize;

@@ -245,8 +245,8 @@ pub fn poster_source(server: ServerId, a: &Attachment, box_w: f32, box_h: f32, s
 }
 
 /// Whether the community's attachment endpoint is known (`buildAttachmentUrl` gives null until
-/// `COMMUNITY_AUTH_RES` named it): screens and tests say yes.
-fn endpoint_known(server: ServerId, cx: &App) -> bool {
+/// `COMMUNITY_AUTH_RES` named it): screens and tests say yes. The search results' tiles ask it too.
+pub fn endpoint_known(server: ServerId, cx: &App) -> bool {
     if crate::fixture_mode(cx) {
         return true;
     }

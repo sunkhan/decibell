@@ -7,8 +7,9 @@ publish.workspace = true
 
 [features]
 # The deterministic search state the screens are drawn from (the shell's and the chat's fixtures
-# plus a seeded search store), its JSON export for the Electron captures, and the screens.
-fixtures = ["decibell-shell/fixtures", "dep:decibell-chat", "decibell-chat/fixtures", "decibell-model/fixtures", "dep:serde_json"]
+# plus a seeded search store), its JSON export for the Electron captures, and the screens (the
+# media results' pictures come from the content fixture's memory fetcher).
+fixtures = ["decibell-shell/fixtures", "dep:decibell-chat", "decibell-chat/fixtures", "decibell-chat-content/fixtures", "decibell-model/fixtures", "dep:serde_json"]
 
 [[bin]]
 name = "decibell-search-fixture"
@@ -28,6 +29,9 @@ decibell-shell.workspace = true
 decibell-chat = { workspace = true, optional = true }
 decibell-richtext = { path = "../decibell-richtext" }
 decibell-attachments = { path = "../decibell-attachments" }
+# The results' media tiles draw through the chat's picture pipeline (`pictures::Pictures`,
+# `tile::Tile`): the same fetches, caches and decode caps as the message list.
+decibell-chat-content.workspace = true
 # The member lookup of `from:` (`search_members`) and the event payloads of the fixtures. zbus on
 # async-io, as every crate of this client takes the core (HANDOFF.md §5).
 decibell-core = { path = "../../../crates/decibell-core", default-features = false, features = ["zbus-async-io"] }

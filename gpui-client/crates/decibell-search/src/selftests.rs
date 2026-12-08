@@ -21,6 +21,7 @@ use decibell_harness::{Frames, SelfTest, TestCx};
 use decibell_model::chat::Message;
 use decibell_model::chat::search::{SearchFilter, SearchQuery, SearchSort, SearchStatus, fold};
 use decibell_model::{ChannelId, Model, ServerId, actions};
+use decibell_chat_content::pictures::{Look, PicKey, Pictures, Source};
 use decibell_shell::probes;
 use gpui::{App, Bounds, Modifiers, Pixels, PlatformInput, ScrollDelta, ScrollEvent, TouchPhase, point, px, size};
 
@@ -54,6 +55,7 @@ pub fn selftests() -> Vec<SelfTest> {
         parent!("search-narrow", "(local stack) below 1024 px the results float over the chat; Jump closes them"),
         parent!("search-encrypted", "(local stack) a word search reports #vault (encrypted) as not searched, and the notice says so"),
         parent!("search-nickname", "(local stack) results by a member the roster hasn't loaded show their server nickname (looked up), not their account name"),
+        parent!("search-media", "(local stack) has:image results: the tiles on screen show the community's 320 px thumbnails, wanted on screen; a scroll hands over the rows it brings; closing the panel lets every tile go"),
         SelfTest {
             name: "search-nothing-stored",
             about: "(local stack) after searching and quitting, nothing about the queries is in the profile",
@@ -415,6 +417,7 @@ pub fn checks() -> Vec<SelfTest> {
         check!("search-narrow", check_narrow),
         check!("search-encrypted", check_encrypted),
         check!("search-nickname", check_nickname),
+        check!("search-media", check_media),
         check!("search-nothing-stored", check_nothing_stored),
         check!("header-members-toggle", check_members_toggle),
         check!("search-idle", check_idle),
@@ -1213,6 +1216,105 @@ async fn check_narrow(cx: TestCx) -> Result<()> {
     .await;
     cx.update(|window, _| window.resize(original))?;
     result
+}
+
+/// The tiles' picture keys of the results whose rows are on the list's screen now (from the
+/// list's own geometry, as last drawn); none before the list's first frame.
+fn tiles_on_screen(cx: &mut App, scale: f32) -> Result<Vec<PicKey>> {
+    let view = crate::shown_results(cx).context("no results")?;
+    let view = view.read(cx);
+    let (top, height) = (f32::from(view.scroll_handle().offset()), f32::from(view.scroll_handle().viewport_height()));
+    if height <= 0. {
+        return Ok(Vec::new());
+    }
+    let results = model(cx).chat.search.read(cx).results.clone();
+    let mut keys = Vec::new();
+    for (id, row_top, row_height) in view.row_offsets() {
+        if id == 0 || row_top + row_height <= top || row_top >= top + height {
+            continue;
+        }
+        if let Some(message) = results.iter().find(|m| m.id == id) {
+            keys.extend(crate::result_row::tile_keys(daily_gaming(), message, scale));
+        }
+    }
+    Ok(keys)
+}
+
+/// Waits until the tiles on screen (some, at least) show their pictures, each one wanted as on
+/// screen by the pipeline; returns them.
+async fn wait_tiles_shown(cx: &TestCx, what: &str) -> Result<Vec<PicKey>> {
+    let scale = cx.update(|window, _| window.scale_factor())?;
+    let started = Instant::now();
+    loop {
+        let state = cx.update(|_, cx| -> Result<(Vec<PicKey>, usize, usize)> {
+            let keys = tiles_on_screen(cx, scale)?;
+            let pictures = Pictures::global(cx).context("no picture pipeline")?;
+            let pictures = pictures.read(cx);
+            let ready = keys.iter().filter(|k| matches!(pictures.look(k), Look::Ready(_))).count();
+            let visible = pictures.visible_keys();
+            let wanted = keys.iter().filter(|k| visible.contains(k)).count();
+            if let Some((key, why)) = keys.iter().find_map(|k| match pictures.look(k) {
+                Look::Failed(why) => Some((k.clone(), why.to_string())),
+                Look::TooLarge => Some((k.clone(), "too large".into())),
+                _ => None,
+            }) {
+                bail!("{what}: {:?} failed: {why}", key.source);
+            }
+            Ok((keys, ready, wanted))
+        })??;
+        let (keys, ready, wanted) = state;
+        if !keys.is_empty() && ready == keys.len() && wanted == keys.len() {
+            cx.log(format_args!("{what}: {} tiles on screen, all shown, all wanted on screen after {} ms", keys.len(), started.elapsed().as_millis()));
+            return Ok(keys);
+        }
+        ensure!(
+            started.elapsed() < Duration::from_secs(20),
+            "{what}: after 20 s, {} tiles on screen, {ready} shown, {wanted} wanted on screen",
+            keys.len()
+        );
+        cx.sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// The results' media tiles (`SearchResultsPanel`'s `ResultAttachments`) draw the pictures the
+/// renderer's `<img>` shows, through the chat's picture pipeline: the server's 320 px thumbnail
+/// of a picture that has them, fetched for the rows near the viewport, and let go with the panel.
+async fn check_media(cx: TestCx) -> Result<()> {
+    ready(&cx).await?;
+    let mut s = Searcher::new();
+    let a = s.type_search(&cx, "has:image in:general").await?;
+    cx.log(format_args!("has:image in #general: {} results", a.total));
+    ensure!(!a.results.is_empty(), "no picture in #general");
+    let first = wait_tiles_shown(&cx, "the first screen").await?;
+    // `#general`'s fixture pictures all have 320 / 640 / 1280 thumbnails: a 64 px tile takes the
+    // 320 (`pickThumbnailSize(mask, 160)` in the renderer), never the original.
+    ensure!(
+        first.iter().all(|k| matches!(k.source, Source::Attachment { thumb: 320, .. })),
+        "a tile asked for something else than the 320 px thumbnail: {:?}",
+        first.iter().map(|k| &k.source).collect::<Vec<_>>()
+    );
+    // A screen further down: the rows it brings are handed over and shown.
+    let list = cx.update(|_, cx| crate::shown_results(cx).map(|v| v.read(cx).scroll_handle().clone()))?.context("no results")?;
+    let by = f32::from(list.viewport_height());
+    scroll_list(&cx, &list, by)?;
+    wait_for(&cx, Duration::from_secs(5), "the list to move", |_| f32::from(list.offset()) > 0.).await?;
+    let second = wait_tiles_shown(&cx, "a screen down").await?;
+    let moved: Vec<&PicKey> = second.iter().filter(|k| !first.contains(k)).collect();
+    cx.log(format_args!("scrolled {by:.0} px: {} tiles on screen were not on the first", moved.len()));
+    // Closing the panel lets every tile go: none is wanted on screen any more.
+    cx.update(|_, cx| {
+        let m = model(cx);
+        m.chat.search.update(cx, |s, cx| s.close(cx));
+    })?;
+    wait_for(&cx, Duration::from_secs(5), "the results panel to go", |cx| crate::shown_results(cx).is_none()).await?;
+    cx.sleep(Duration::from_millis(100)).await;
+    let still = cx.update(|_, cx| {
+        let visible = Pictures::global(cx).map(|p| p.read(cx).visible_keys()).unwrap_or_default();
+        first.iter().chain(second.iter()).filter(|k| visible.contains(k)).count()
+    })?;
+    ensure!(still == 0, "{still} of the search's tiles still wanted on screen after the panel closed");
+    cx.log("closed: no tile of the search is wanted any more");
+    Ok(())
 }
 
 async fn check_encrypted(cx: TestCx) -> Result<()> {
