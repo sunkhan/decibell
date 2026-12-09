@@ -106,6 +106,7 @@ fn a_steady_sealed_stream_allocates_nothing_to_seal() {
     let (ring, key) = keys();
     let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
     rx.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    crate::media::configure_udp_socket(&rx);
     let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
     tx.connect(rx.local_addr().unwrap()).unwrap();
     let sender = VideoSender::new(
@@ -497,7 +498,9 @@ fn resends_stay_inside_a_tenth_of_the_bitrate() {
         let _ = drain_nonblocking(&rx);
     }
 
-    // Flood NACKs at t0 (no time passing): bytes resent must stay inside the 1 s bucket.
+    // Flood NACKs starting at t0: bytes resent must stay inside the bounded
+    // 250 ms burst bucket (+ tiny refill during resend mini-burst pacing).
+    let burst_cap = ((budget_bps as u128) * RESEND_BUCKET_BURST_MS / 1_000) as usize;
     let mut total_resent = 0u32;
     let mut total_refused = 0u32;
     let mut burst_count = 0usize;
@@ -513,18 +516,20 @@ fn resends_stay_inside_a_tenth_of_the_bitrate() {
             }
         }
     }
+    let pace_elapsed = clock.now().saturating_duration_since(t0);
+    let pace_refill = ((budget_bps as u128) * pace_elapsed.as_nanos() / 1_000_000_000) as usize;
     assert_eq!(burst_count, total_resent as usize);
     assert!(total_refused > 0, "flood must hit the 10 % resend cap");
     assert!(
-        burst_bytes <= budget_bps,
-        "resent {burst_bytes} B > 1 s bucket {budget_bps} B"
+        burst_bytes <= burst_cap + pace_refill,
+        "resent {burst_bytes} B > burst cap {burst_cap} B (+ {pace_refill} B pacing refill)"
     );
     assert!(
-        burst_bytes + VIDEO_DATAGRAM_MAX > budget_bps,
-        "bucket should allow up to one datagram short of {budget_bps} B, got {burst_bytes} B"
+        burst_bytes + VIDEO_DATAGRAM_MAX > burst_cap,
+        "bucket should allow up to one datagram short of {burst_cap} B, got {burst_bytes} B"
     );
 
-    // Advance 250 ms (still inside the 500 ms history): bucket refills by 25 % of budget_bps.
+    // Advance 250 ms from t0 (still inside the 500 ms history): bucket refills up to 250 ms of budget_bps.
     clock.set(t0 + Duration::from_millis(250));
     let mut refill_resent = 0u32;
     let mut after_count = 0usize;
@@ -537,13 +542,15 @@ fn resends_stay_inside_a_tenth_of_the_bitrate() {
             after_bytes += d.len();
         }
     }
+    let total_elapsed = clock.now().saturating_duration_since(t0);
+    let total_refill = ((budget_bps as u128) * total_elapsed.as_nanos() / 1_000_000_000) as usize;
     assert_eq!(after_count, refill_resent as usize);
     assert!(after_bytes > 0, "bucket refills as time advances");
     assert!(
-        burst_bytes + after_bytes <= budget_bps + budget_bps / 4,
-        "cumulative resends {} B exceeded 1.25 s budget {}",
+        burst_bytes + after_bytes <= burst_cap + total_refill + VIDEO_DATAGRAM_MAX,
+        "cumulative resends {} B exceeded burst+refill {} B",
         burst_bytes + after_bytes,
-        budget_bps + budget_bps / 4
+        burst_cap + total_refill
     );
 }
 
@@ -700,8 +707,9 @@ fn no_offered_frame_rate_pauses_longer_than_max_pace_gap() {
 }
 
 /// M2-4: several viewers' NACKs for one loss upstream of the relay arrive up to a
-/// maintenance pass (25 ms) apart; they are one request (the relay sends the resend to all
-/// of them), and a viewer's own retry (70 ms after its first NACK) must still be served.
+/// maintenance pass (10 ms) apart plus path difference; they are one request (the relay sends the
+/// resend to all of them), and a viewer's own retry (50 ms after its first NACK) must still be
+/// served.
 #[test]
 fn several_viewers_nacks_for_one_loss_take_one_resend() {
     let (rx, sock) = plain_pair();
@@ -712,16 +720,48 @@ fn several_viewers_nacks_for_one_loss_take_one_resend() {
     sender.send_frame(1, true, &frame(1, UDP_MAX_PAYLOAD * 3));
     let _ = drain_nonblocking(&rx);
 
-    // Viewer A's NACK, then B's and C's from passes 12 and 25 ms later, with 10 ms more of path.
+    // Viewer A's NACK, then B's and C's arriving within RESEND_DEDUPE (35 ms).
     assert_eq!(sender.resend(0, [1u16].into_iter()), (1, 0));
-    for later_ms in [12, 25, 35] {
+    for later_ms in [10, 20, 34] {
         clock.set(t0 + Duration::from_millis(later_ms));
         assert_eq!(sender.resend(0, [1u16].into_iter()), (0, 1), "{later_ms} ms later");
     }
-    // A's retry, 70 ms after its first NACK (the viewer's NACK_RETRY), gets the second resend.
-    clock.set(t0 + Duration::from_millis(70));
+    // A's retry, 50 ms after its first NACK (the viewer's NACK_RETRY), gets the second resend.
+    clock.set(t0 + Duration::from_millis(50));
     assert_eq!(sender.resend(0, [1u16].into_iter()), (1, 0));
     assert_eq!(drain_nonblocking(&rx).len(), 2);
+}
+
+#[test]
+fn resends_are_paced_in_mini_bursts() {
+    let (rx, sock) = plain_pair();
+    let sender = VideoSender::new(sock, KEY.into(), None);
+    sender.set_total_bitrate(10_000);
+    let clock = super::pace_clock::Virtual::start();
+    let t0 = clock.start_instant();
+
+    sender.send_frame(1, true, &frame(1, UDP_MAX_PAYLOAD * 20));
+    let _ = drain_nonblocking(&rx);
+
+    // Small repair (<= RESEND_PACE_BURST): zero sleeps, zero latency added.
+    let (resent, refused) = sender.resend(0, 0..RESEND_PACE_BURST as u16);
+    assert_eq!((resent as usize, refused), (RESEND_PACE_BURST, 0));
+    assert_eq!(clock.now(), t0, "small NACK resend must not sleep");
+    let _ = drain_nonblocking(&rx);
+
+    // Full per-NACK burst (MAX_RESENDS_PER_NACK = 16): 4 mini-bursts of 4,
+    // spaced by 3 * RESEND_PACE_GAP so resends don't slam the relay socket.
+    let t1 = t0 + Duration::from_millis(100);
+    clock.set(t1);
+    let (resent, refused) = sender.resend(0, 0..MAX_RESENDS_PER_NACK as u16);
+    assert_eq!((resent as usize, refused), (MAX_RESENDS_PER_NACK, 0));
+    let expected_pauses = (MAX_RESENDS_PER_NACK - 1) / RESEND_PACE_BURST;
+    assert_eq!(
+        clock.now().duration_since(t1),
+        RESEND_PACE_GAP * expected_pauses as u32,
+        "full resend burst must be paced into mini-bursts"
+    );
+    assert_eq!(drain_nonblocking(&rx).len(), MAX_RESENDS_PER_NACK);
 }
 
 /// M2-6: a frame with more chunks than the history has slots wraps onto itself. The indices

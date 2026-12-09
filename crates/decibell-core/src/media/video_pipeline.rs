@@ -76,13 +76,26 @@ const DEFAULT_TOTAL_KBPS: u32 = 10_000;
 const MAX_RESENDS_PER_PACKET: u8 = 2;
 /// Minimum time between two resends of the same datagram: several viewers'
 /// NACKs for one loss upstream of the relay are one request (the relay sends
-/// a resend to all of them). They arrive up to a maintenance pass (25 ms)
-/// apart plus the difference of their paths, so 20 ms let two viewers take
-/// both resends in the first round; a viewer's own retry comes 70 ms after
-/// its first NACK and still passes.
-const RESEND_DEDUPE: Duration = Duration::from_millis(40);
-/// Maximum datagrams sent in response to a single NACK.
-const MAX_RESENDS_PER_NACK: usize = PACE_BURST;
+/// a resend to all of them). They arrive up to a maintenance pass (10 ms)
+/// apart plus the difference of their paths; a viewer's own retry comes 50 ms
+/// (`video_receiver::NACK_RETRY`) after its first NACK and still passes.
+const RESEND_DEDUPE: Duration = Duration::from_millis(35);
+/// Maximum datagrams sent in response to a single NACK. Shared with
+/// `video_receiver` so the viewer never requests more indices per pass than
+/// the sender will serve.
+pub(crate) const MAX_RESENDS_PER_NACK: usize = 16;
+/// Mini-burst size and spacing for pacing multi-packet NACK resends so a
+/// burst recovery never dumps dozens of datagrams back-to-back onto the
+/// uplink and community relay. Small repairs (1–4 packets) pay zero sleeps.
+const RESEND_PACE_BURST: usize = 4;
+const RESEND_PACE_GAP: Duration = Duration::from_micros(500);
+/// Burst capacity of the 10 % resend token bucket (milliseconds of the
+/// sustained resend rate), with a floor of 8 full datagrams so even a low-
+/// bitrate stream (e.g. 1 Mbps) can repair a small multi-packet loss in one
+/// NACK while higher-bitrate streams stay capped at 250 ms (~31 KB at 10 Mbps
+/// instead of a 1-second 125 KB burst).
+const RESEND_BUCKET_BURST_MS: u128 = 250;
+const RESEND_BUCKET_MIN_BURST_BYTES: u128 = 8 * VIDEO_DATAGRAM_MAX as u128;
 
 fn history_capacity(total_kbps: u32) -> usize {
     if total_kbps == 0 {
@@ -130,8 +143,9 @@ struct FrameRecord {
 }
 
 /// Token bucket capping resends to 10 % of the stream's chosen bitrate with a
-/// 1 s burst capacity. Stored in byte-nanoseconds so sub-millisecond calls
-/// never drop fractional refill tokens.
+/// bounded burst capacity (`RESEND_BUCKET_BURST_MS`). Stored in
+/// byte-nanoseconds so sub-millisecond calls never drop fractional refill
+/// tokens.
 struct ResendBucket {
     tokens_ns: u128,
     last_refill: Option<Instant>,
@@ -151,7 +165,8 @@ impl ResendBucket {
     }
 
     fn take(&mut self, bytes: usize, rate_bps: u64, now: Instant) -> bool {
-        let cap_ns = (rate_bps as u128) * 1_000_000_000;
+        let cap_ns = ((rate_bps as u128) * RESEND_BUCKET_BURST_MS * 1_000_000)
+            .max(RESEND_BUCKET_MIN_BURST_BYTES * 1_000_000_000);
         match self.last_refill {
             None => {
                 self.tokens_ns = cap_ns;
@@ -541,18 +556,20 @@ impl VideoSender {
 
     /// Resend the requested video packet indices of `frame_id` from the send
     /// history, obeying age (500 ms), per-datagram resend cap (2), dedupe
-    /// spacing (`RESEND_DEDUPE`, 40 ms), per-NACK burst cap (24), and the 10 % resend token
-    /// bucket. Returns `(resent, refused)`.
+    /// spacing (`RESEND_DEDUPE`, 35 ms), per-NACK burst cap
+    /// (`MAX_RESENDS_PER_NACK`, 16), mini-burst pacing (`RESEND_PACE_BURST` /
+    /// `RESEND_PACE_GAP`), and the 10 % resend token bucket. Returns
+    /// `(resent, refused)`.
     pub(crate) fn resend(
         &self,
         frame_id: u32,
         indices: impl Iterator<Item = u16>,
     ) -> (u32, u32) {
-        let now = pace_clock::now();
         let rate_bps = resend_budget_bytes_per_sec(self.total_kbps.load(Ordering::Relaxed));
         let mut buf = [0u8; VIDEO_DATAGRAM_MAX];
         let mut resent = 0u32;
         let mut refused = 0u32;
+        let mut now = pace_clock::now();
 
         for idx in indices {
             if resent as usize >= MAX_RESENDS_PER_NACK {
@@ -583,6 +600,10 @@ impl VideoSender {
                 buf[..len].copy_from_slice(&h.slots[slot_idx][..len]);
                 (self.route.load_full(), len)
             };
+            if resent > 0 && (resent as usize) % RESEND_PACE_BURST == 0 {
+                pace_clock::sleep(RESEND_PACE_GAP);
+                now = pace_clock::now();
+            }
             match route.socket.send(&buf[..len]) {
                 Ok(_) => resent += 1,
                 Err(_) => refused += 1,
@@ -734,6 +755,7 @@ impl VideoSender {
         };
 
         let mut xor_payload = [0u8; UDP_MAX_PAYLOAD];
+        let mut wire_buf = [0u8; VIDEO_DATAGRAM_MAX];
         let mut group_start = 0usize;
         let mut group_count = 0u16;
         let mut size_xor = 0u16;
@@ -755,21 +777,26 @@ impl VideoSender {
             pace_next(datagram_idx);
             datagram_idx += 1;
 
-            let send_res = {
+            // Build the wire datagram on the stack, record it into the resend
+            // history under a brief copy-only lock, and release the lock before
+            // calling `socket.send` so NACK resends on `decibell-video-recv`
+            // never block on the send thread's socket syscall.
+            let n = write_video_datagram(
+                &mut wire_buf,
+                packet_type,
+                &self.sender_id_wire,
+                frame_id,
+                i as u16,
+                total,
+                is_keyframe,
+                codec_byte,
+                chunk,
+            );
+            if let Some(first_slot) = first_slot {
                 let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(first_slot) = first_slot.filter(|_| h.epoch == history_epoch) {
+                if h.epoch == history_epoch {
                     let (slot, meta) = h.slot_for_write(first_slot, i);
-                    let n = write_video_datagram(
-                        slot,
-                        packet_type,
-                        &self.sender_id_wire,
-                        frame_id,
-                        i as u16,
-                        total,
-                        is_keyframe,
-                        codec_byte,
-                        chunk,
-                    );
+                    slot[..n].copy_from_slice(&wire_buf[..n]);
                     *meta = SlotMeta {
                         frame_id,
                         packet_index: i as u16,
@@ -777,24 +804,9 @@ impl VideoSender {
                         resends: 0,
                         last_resend: None,
                     };
-                    route.socket.send(&slot[..n]).map(|_| n)
-                } else {
-                    drop(h);
-                    let mut tmp = [0u8; VIDEO_DATAGRAM_MAX];
-                    let n = write_video_datagram(
-                        &mut tmp,
-                        packet_type,
-                        &self.sender_id_wire,
-                        frame_id,
-                        i as u16,
-                        total,
-                        is_keyframe,
-                        codec_byte,
-                        chunk,
-                    );
-                    route.socket.send(&tmp[..n]).map(|_| n)
                 }
-            };
+            }
+            let send_res = route.socket.send(&wire_buf[..n]).map(|_| n);
             match send_res {
                 Ok(n) => {
                     ok += 1;

@@ -790,12 +790,12 @@ fn run_video_recv_thread(
     #[cfg(feature = "media-impair")]
     let mut impair = impair::Impairment::from_env();
     let mut last_maintenance = Instant::now();
-    // 25 ms cadence: a hole parity can't fill is NACKed on the first pass
-    // after it became certain (a later fragment group or a later frame
-    // arrived), so within 25 ms. Only while the receiver has something to act on
-    // (`VideoReceiver::has_pending`): a frame in reassembly, a held frame,
-    // a keyframe request waiting out its throttle.
-    const MAINTENANCE_EVERY: Duration = Duration::from_millis(25);
+    // 10 ms cadence: a hole parity can't fill is NACKed on the first pass
+    // after `REORDER_GRACE` (6 ms), so within 6–16 ms, and `DELIVERY_HOLD`
+    // / `NACK_HOLD` expire promptly. Only runs while the receiver has
+    // something to act on (`VideoReceiver::has_pending`): zero wakeups on a
+    // clean stream.
+    const MAINTENANCE_EVERY: Duration = Duration::from_millis(10);
 
     // Periodic media-socket PING — binds + keeps this client's media UDP
     // endpoint on the server. Without this, pure watchers (who never send

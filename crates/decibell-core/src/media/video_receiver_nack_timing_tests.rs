@@ -1,11 +1,11 @@
-//! The viewer's NACK and hold timing against the receive loop's cadence (a11, review F2):
-//! a maintenance pass every 25 ms at every phase, at 120, 60 and 30 fps, plus a 5 fps frame
+//! The viewer's NACK and hold timing against the receive loop's cadence:
+//! a maintenance pass every 10 ms at every phase, at 120, 60 and 30 fps, plus a 5 fps frame
 //! sent in two bursts. The receiver runs on a clock the test sets, so the checks read the rules
 //! and not how busy the machine is.
 
 use super::*;
 
-const PASS_EVERY_US: u64 = 25_000;
+const PASS_EVERY_US: u64 = 10_000;
 const STREAMER: &str = "streamer1";
 
 fn packet(frame_id: u32, index: u16, total: u16, keyframe: bool) -> UdpVideoPacket {
@@ -80,9 +80,9 @@ impl Sim {
 
 /// The frame intervals of 120, 60 and 30 fps, in microseconds.
 const INTERVALS_US: [(u32, u64); 3] = [(120, 8_333), (60, 16_667), (30, 33_333)];
-/// Every phase of the 25 ms cadence, a millisecond apart.
+/// Every phase of the 10 ms cadence, a millisecond apart.
 fn phases() -> impl Iterator<Item = u64> {
-    (0..25u64).map(|ms| ms * 1_000)
+    (0..10u64).map(|ms| ms * 1_000)
 }
 
 /// Frame 1 (9 fragments: groups 0..=4 and 5..=8) arrives at 0 without its last two, a hole
@@ -138,9 +138,9 @@ fn a_tail_hole_with_a_held_successor_is_nacked_and_repaired() {
     }
 }
 
-/// The same hole when no resend ever comes: two NACKs 75 ms apart (the first pass at least
-/// 70 ms after the first), then exactly one keyframe request, 150 ms after the first NACK,
-/// which is 150 to 175 ms after the successor arrived.
+/// The same hole when no resend ever comes: two NACKs 50 ms apart (the first pass at least
+/// 50 ms after the first), then exactly one keyframe request, 100 ms after the first NACK,
+/// which is 100 to 110 ms after the successor arrived.
 #[test]
 fn a_tail_that_never_comes_ends_in_one_keyframe_request() {
     for (fps, interval_us) in INTERVALS_US {
@@ -152,11 +152,11 @@ fn a_tail_that_never_comes_ends_in_one_keyframe_request() {
             assert_eq!(sim.nacks.len(), 2, "{at}: {:?}", sim.nacks);
             let first = sim.nacks[0].0;
             assert!(first > interval_us && first <= interval_us + PASS_EVERY_US, "{at}");
-            assert_eq!(sim.nacks[1].0, first + 75_000, "{at}");
+            assert_eq!(sim.nacks[1].0, first + 50_000, "{at}");
             for n in &sim.nacks {
                 assert_eq!((n.1, n.2.as_slice()), (1, &[7u16, 8][..]), "{at}");
             }
-            assert_eq!(sim.plis, vec![first + 150_000], "{at}");
+            assert_eq!(sim.plis, vec![first + 100_000], "{at}");
             assert!(sim.delivered.is_empty(), "{at}");
             assert_eq!(sim.held(), 0, "{at}: the held frame was given up with the chain");
             assert!(!sim.r.has_pending(), "{at}: nothing left to wake the loop for");
@@ -256,7 +256,7 @@ fn a_wholly_lost_frame_beside_a_nacked_one_is_not_waited_for() {
         sim.advance_to(8_333 + 1_000_000);
         assert_eq!(sim.plis.len(), 1, "{at}: {:?}", sim.plis);
         let asked = sim.plis[0] - 8_333;
-        assert!(asked > 25_000 && asked <= 50_000, "{at}: keyframe asked {asked} us after the held frame");
+        assert!(asked > 25_000 && asked <= 35_000, "{at}: keyframe asked {asked} us after the held frame");
         assert!(sim.delivered.is_empty(), "{at}");
     }
 }

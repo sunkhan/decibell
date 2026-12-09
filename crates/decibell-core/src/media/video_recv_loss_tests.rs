@@ -302,7 +302,8 @@ fn a_lost_pair_in_a_group_is_repaired_by_a_resend() {
         }
         assert_eq!(delivered.len(), 1, "frame 2 held until frame 1 completes");
 
-        // Viewer's maintenance pass NACKs [1, 2] immediately, with 0 PLIs.
+        // Wait past the viewer's reorder grace (6 ms): maintenance pass NACKs [1, 2], with 0 PLIs.
+        std::thread::sleep(Duration::from_millis(8));
         let (nacks, plis) = viewer.receiver().check_missing();
         assert!(plis.is_empty(), "sealed={sealed}: no keyframe request");
         assert_eq!(nacks.len(), 1);
