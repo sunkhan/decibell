@@ -6,7 +6,7 @@
 # aur/decibell-native-bin, which replaces decibell-bin instead.
 pkgname=decibell-gpui
 _ver=0.9.4
-_rc=7
+_rc=8
 pkgver="${_ver}rc${_rc}"
 pkgrel=1
 pkgdesc="Decentralized text, voice chat, and streaming app (native GPUI client, release candidate)"
@@ -37,7 +37,7 @@ optdepends=(
 options=('!strip' '!debug')
 
 source=("decibell-${pkgver}-linux-x86_64.tar.xz::https://github.com/sunkhan/decibell/releases/download/native-${_ver}-rc${_rc}/decibell-${_ver}-linux-x86_64.tar.xz")
-sha256sums=('f75e5ed6994bc1f9c676169cc81876b52818eb8813adc0f3795e4e898e7d5392')
+sha256sums=('17ded1a609de1448c0e6d5489cf0c82b2ec37465b1494e5f775f0889bc06b19e')
 
 package() {
     local src="${srcdir}/decibell-${_ver}-linux-x86_64"

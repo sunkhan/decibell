@@ -1,6 +1,6 @@
 pkgbase = decibell-gpui
 	pkgdesc = Decentralized text, voice chat, and streaming app (native GPUI client, release candidate)
-	pkgver = 0.9.4rc7
+	pkgver = 0.9.4rc8
 	pkgrel = 1
 	url = https://github.com/sunkhan/decibell
 	arch = x86_64
@@ -23,7 +23,7 @@ pkgbase = decibell-gpui
 	optdepends = intel-media-driver: VA-API video on Intel
 	options = !strip
 	options = !debug
-	source = decibell-0.9.4rc7-linux-x86_64.tar.xz::https://github.com/sunkhan/decibell/releases/download/native-0.9.4-rc7/decibell-0.9.4-linux-x86_64.tar.xz
-	sha256sums = f75e5ed6994bc1f9c676169cc81876b52818eb8813adc0f3795e4e898e7d5392
+	source = decibell-0.9.4rc8-linux-x86_64.tar.xz::https://github.com/sunkhan/decibell/releases/download/native-0.9.4-rc8/decibell-0.9.4-linux-x86_64.tar.xz
+	sha256sums = 17ded1a609de1448c0e6d5489cf0c82b2ec37465b1494e5f775f0889bc06b19e
 
 pkgname = decibell-gpui

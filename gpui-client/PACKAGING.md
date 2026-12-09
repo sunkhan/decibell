@@ -296,6 +296,18 @@ audio cards, and viewport-clipped image viewer enter/exit flight animations. The
 `check-ship.sh` (`0.9.4`), both the tarball binary and AppImage reported `decibell 0.9.4`, and the binary
 drew its first frame in 212.3 ms in an empty network namespace on a private profile.
 
+**`native-0.9.4-rc8`** (2026-12-09): from run 48362991759 on `871e2765`; fixes remote stream stutters and
+freezes in `decibell-core`'s NACK/PLI recovery path: prunes superseded incomplete keyframes behind the
+delivery cursor (stopping zombie NACKs and delayed 500 ms PLI loops), suppresses duplicate delta-driven
+PLIs while a recovery IDR is actively assembling or repairing (`pli_interval_warm` `280 ms` → `600 ms`),
+adds a `6 ms` reorder grace against spurious NACKs on minor UDP/FEC reordering, aligns viewer NACK batching
+with the sender's per-NACK resend cap (`16`) without burning retries on unrequested indices, fails fast at
+`DELIVERY_HOLD` (`25 ms`) on shattered deltas (>16 lost packets), tightens receive maintenance (`10 ms`),
+`NACK_RETRY` (`50 ms`), and `NACK_HOLD` (`100 ms`), releases `VideoSender`'s history lock before
+`socket.send()`, paces multi-packet resends in 4-datagram mini-bursts (`500 µs` gap), and caps the 10%
+resend bucket burst at `250 ms`. CI checked the Linux packages (`check-ship.sh`, `--version`) and Windows
+installer (install, `--version`, uninstall).
+
 ## 6. Updates
 
 `decibell-release` (`update.rs`, `feed.rs`, `apply.rs`, `http.rs`) + `decibell-app/src/updater.rs`:
