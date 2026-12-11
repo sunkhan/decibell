@@ -2712,7 +2712,7 @@ void SessionManager::sign_out_locked(const std::shared_ptr<Session>& session, Co
     unwatch_all_locked(session.get(), conn);
     call_leave_locked(session.get(), conn.device_id, out);
     conn.uid = 0;
-    conn.activity = Activity{};
+    conn.activities.clear();
     conn.activity_seq = 0;
     if (uid <= 0) return;
     auto acc = accounts_.find(uid);
@@ -2833,7 +2833,7 @@ namespace {
 bool login_view_differs(const Presence& a, const Presence& b) {
     return a.username != b.username || a.status != b.status || a.status_text != b.status_text ||
            a.status_emoji != b.status_emoji || a.status_expires_at != b.status_expires_at ||
-           a.dm_friends_only != b.dm_friends_only || a.activity != b.activity;
+           a.dm_friends_only != b.dm_friends_only || a.activities != b.activities;
 }
 }  // namespace
 
@@ -2878,7 +2878,7 @@ SessionManager::Bound SessionManager::bind(const std::shared_ptr<Session>& sessi
         conn.uid = uid;
         conn.device_id = device_id;
         conn.idle = false;
-        conn.activity = Activity{};
+        conn.activities.clear();
         conn.activity_seq = 0;
         account.sessions.push_back(session);
         Frame answer = reply;
@@ -2887,7 +2887,7 @@ SessionManager::Bound SessionManager::bind(const std::shared_ptr<Session>& sessi
             // an invisible user never flashes online.
             account.presence = std::move(presence);
             account.presence.idle = false;
-            account.presence.activity = Activity{};
+            account.presence.activities.clear();
             if (account.presence.visible()) {
                 out.add(watcher_sessions_locked(uid),
                         make_frame(presence_delta(uid, account.presence.username, &account.presence)));
