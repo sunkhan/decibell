@@ -68,6 +68,7 @@ pub fn logged_out(model: &Model, cx: &mut App) {
     live.voice.session.update(cx, |s, cx| s.reset(cx));
     live.presence.statuses.update(cx, |s, cx| s.mark_disconnected(cx));
     live.presence.messages.update(cx, |m, cx| m.clear(cx));
+    live.presence.activities.update(cx, |a, cx| a.clear(cx));
     live.presence.own.update(cx, |o, cx| o.reset(cx));
     live.presence.auto_away.update(cx, |a, cx| a.reset(cx));
     live.presence.avatars.update(cx, |a, cx| a.clear(cx));

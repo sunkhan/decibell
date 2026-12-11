@@ -7,7 +7,7 @@
 //! panic must still end the process, as it did when the profile aborted: a thread that died
 //! silently would leave a half-alive app (a window that looks connected with nothing behind it).
 //!
-//! The panic hook (`decibell_release::crash`) cannot see who will catch a panic, so this crate
+//! The panic hook ([`install_hook`]) cannot see who will catch a panic, so this crate
 //! says it: [`here`] answers for the panicking thread, from
 //! - a section of our own code run through [`catch`] (a `catch_unwind` that marks the thread while
 //!   it runs: decibell-media's FFmpeg read / seek callbacks);
@@ -17,7 +17,8 @@
 //!   guarded test encodes run, and whose other panics tokio hands to the waiting core code as an error
 //!   (every `rt::spawn_blocking` result is mapped to one).
 //!
-//! Anything else is fatal: the hook writes the crash report and aborts. That includes the runtime's
+//! Anything else is fatal: the hook logs the usual panic message to stderr and aborts. That
+//! includes the runtime's
 //! **async workers** ([`RUNTIME_WORKER`]): tokio would catch a task's panic there too, but a task
 //! nobody awaits would vanish leaving the app half alive, and one that `decibell_core::rt::run`
 //! awaits resumes the panic on the UI thread, and unwinding GPUI's stack from there crashed the
@@ -63,7 +64,7 @@ pub enum Catcher {
 }
 
 impl Catcher {
-    /// For a report's tags.
+    /// Short label for log output.
     pub fn as_str(self) -> &'static str {
         match self {
             Catcher::Guarded => "guarded",
@@ -77,8 +78,8 @@ thread_local! {
     static DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
-/// `catch_unwind`, telling the panic hook that a panic inside `f` is caught here (so it is
-/// reported as recovered and the process carries on).
+/// `catch_unwind`, telling the panic hook that a panic inside `f` is caught here (so the process
+/// carries on).
 pub fn catch<R>(f: impl FnOnce() -> R) -> std::thread::Result<R> {
     struct Leave;
     impl Drop for Leave {
@@ -102,6 +103,39 @@ pub fn here() -> Option<Catcher> {
         return Some(Catcher::Runtime);
     }
     CORE_GUARDED_THREADS.iter().find(|t| **t == name).map(|t| Catcher::CoreThread(t))
+}
+
+/// Installs the panic hook (idempotent): prints the usual message on stderr, then either logs a
+/// warning and lets a guarded catcher unwind ([`here`] decides) or aborts the process so no
+/// unguarded thread dies silently.
+pub fn install_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            previous(info);
+            match here() {
+                Some(catcher) => {
+                    let thread = std::thread::current();
+                    let name = thread.name().unwrap_or("<unnamed>");
+                    log::warn!("[panic] a panic on {name} is caught there ({}); the app carries on", catcher.as_str());
+                }
+                None => std::process::abort(),
+            }
+        }));
+    });
+}
+
+/// Ends the process when a panic unwinds the UI thread to the bottom of its stack (e.g. a panic
+/// resumed via `resume_unwind`, which skips the panic hook). Held by `boot::run` for its whole run.
+pub struct AbortOnUnwind;
+
+impl Drop for AbortOnUnwind {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            std::process::abort();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -139,7 +173,11 @@ mod tests {
             // A thread name, then its body's first statements: a guarded body opens with the catch.
             for (at, _) in text.match_indices(".name(\"") {
                 let name: String = text[at + 7..].chars().take_while(|c| *c != '"').collect();
-                let body = &text[at..(at + 1600).min(text.len())];
+                let mut end = (at + 1600).min(text.len());
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let body = &text[at..end];
                 let guarded = body.find("catch_unwind").is_some_and(|c| body[..c].matches(".spawn(").count() == 1);
                 if guarded {
                     found.push(name);
@@ -150,5 +188,48 @@ mod tests {
         let mut listed: Vec<String> = CORE_GUARDED_THREADS.iter().map(|s| s.to_string()).collect();
         listed.sort();
         assert_eq!(found, listed, "the core's guarded threads changed: update CORE_GUARDED_THREADS");
+    }
+
+    /// Runs the panic hook in a child process (it aborts on an unguarded panic): panics on guarded
+    /// core threads, the runtime's blocking pool, and inside `catch` unwind cleanly while the
+    /// process carries on; a panic on any other thread aborts the process.
+    #[test]
+    fn caught_panics_carry_on_and_the_rest_end_the_process() {
+        const TEST: &str = "tests::caught_panics_carry_on_and_the_rest_end_the_process";
+        if let Some(mode) = std::env::var_os("DECIBELL_PANIC_TEST_CHILD") {
+            install_hook();
+            let on = |name: &str, f: fn()| std::thread::Builder::new().name(name.into()).spawn(f).unwrap().join();
+            if mode == "caught" {
+                let core = on("decibell-video-recv", || {
+                    assert!(std::panic::catch_unwind(|| panic!("core worker")).is_err());
+                });
+                let runtime = on("decibell-rt-blocking", || {
+                    assert!(std::panic::catch_unwind(|| panic!("runtime task")).is_err());
+                });
+                let ours = on("decibell-media", || {
+                    assert!(catch(|| panic!("guarded section")).is_err());
+                });
+                assert!(core.is_ok() && runtime.is_ok() && ours.is_ok());
+                println!("ALIVE");
+                std::process::exit(0);
+            }
+            let _ = on("decibell-media", || panic!("unguarded"));
+            println!("STILL RUNNING");
+            std::process::exit(0);
+        }
+        let run = |mode: &str| {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                .env("DECIBELL_PANIC_TEST_CHILD", mode)
+                .output()
+                .unwrap()
+        };
+        let out = run("caught");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains("ALIVE"), "the process carried on: {} {stdout}", out.status);
+
+        let out = run("fatal");
+        assert!(!out.status.success(), "an unguarded panic ends the process: {}", out.status);
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("STILL RUNNING"));
     }
 }

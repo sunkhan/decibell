@@ -11,7 +11,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use decibell_common::{StatusMessageText, UserAvatar, Watch, dot_presence, presence_of, status_message_of, want_member};
+use decibell_common::{
+    ActivityCard, StatusMessageText, UserAvatar, Watch, activity_of, dot_presence, now_unix_secs, presence_of,
+    status_message_of, want_member,
+};
+use decibell_model::live::presence::ActivitiesChanged;
 use decibell_model::live::voice::codecs::can_watch;
 use decibell_model::live::voice::streams::StreamsChanged;
 use decibell_model::stores::navigation::ActiveView;
@@ -43,6 +47,8 @@ pub struct ProfilePopup {
     thumbnail: Option<Arc<gpui::Image>>,
     /// Re-fetches the poster while the popup shows a live person.
     thumbnail_task: Option<Task<()>>,
+    /// 1 s ticker for elapsed / progress bar ONLY while open and showing an activity with `started_at > 0`.
+    activity_timer: Option<Task<()>>,
     /// Where the polled stream is (a stream that moves to another channel or community is
     /// polled there anew: `UserProfilePopup`'s effect on `streamEntry`).
     polled: Option<(ServerId, decibell_model::ChannelId)>,
@@ -86,6 +92,17 @@ impl ProfilePopup {
                     this.follow_name(cx);
                 }
             }),
+            // Activity updates: arm/disarm the elapsed timer only while open and needed.
+            cx.subscribe(&model.live.presence.activities, |this, _, changed: &ActivitiesChanged, cx| {
+                if this.open.as_ref().is_some_and(|o| changed.0.contains(&o.uid)) {
+                    this.follow_activity_timer(cx);
+                }
+            }),
+            cx.observe(&model.live.presence.own, |this, _, cx| {
+                if this.open.is_some() {
+                    this.follow_activity_timer(cx);
+                }
+            }),
         ];
         let mut this = Self {
             open: None,
@@ -94,6 +111,7 @@ impl ProfilePopup {
             sending: false,
             thumbnail: None,
             thumbnail_task: None,
+            activity_timer: None,
             polled: None,
             placeholder_name: SharedString::default(),
             focus: cx.focus_handle(),
@@ -123,6 +141,7 @@ impl ProfilePopup {
             decibell_common::evict_cached_image(&old, cx);
         }
         self.thumbnail_task = None;
+        self.activity_timer = None;
         self.polled = None;
         self.placeholder_name = SharedString::default();
         self.community.clear();
@@ -155,8 +174,32 @@ impl ProfilePopup {
                 window.focus(&self.focus, cx);
             }
             self.follow_stream(cx);
+            self.follow_activity_timer(cx);
         }
         cx.notify();
+    }
+
+    fn follow_activity_timer(&mut self, cx: &mut Context<Self>) {
+        let needs_tick = self
+            .open
+            .as_ref()
+            .and_then(|o| activity_of(o.uid, cx))
+            .is_some_and(|a| a.started_at > 0);
+        if !needs_tick {
+            self.activity_timer = None;
+            return;
+        }
+        if self.activity_timer.is_some() {
+            return;
+        }
+        self.activity_timer = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        }));
     }
 
     fn close(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -435,6 +478,13 @@ impl Render for ProfilePopup {
         let nickname = member.as_ref().map(|m| m.nickname.clone()).filter(|n| !n.is_empty());
         let presence = presence_of(uid, member.as_ref().is_some_and(|m| m.is_online), cx);
         let message = status_message_of(uid, cx);
+        let activity = activity_of(uid, cx);
+        let activity_section = activity.map(|act| {
+            let divider = cx.theme().color_border_divider;
+            div()
+                .child(div().mx_4().my_3().h(px(1.)).bg(divider))
+                .child(div().mx_4().child(ActivityCard::new(act, now_unix_secs())))
+        });
         let stream = self.stream_section(uid, &name, cx);
         let quick_dm = (uid > 0 && uid != own).then(|| {
             let mut look = BoxLook::new(cx.theme().color_bg_mid, cx);
@@ -538,6 +588,7 @@ impl Render for ProfilePopup {
                         this.child(div().mt_2().child(StatusMessageText::new(message).font(FontRole::Sans).size(13.).line_height(13. * 1.375).color(secondary).emoji_size(16.).wrap()))
                     }),
             )
+            .children(activity_section)
             .children(stream)
             .when_some(chips, |this, chips| {
                 this.child(div().mx_4().my_3().h(px(1.)).bg(divider)).child(

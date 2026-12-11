@@ -11,6 +11,7 @@
 
 mod account_tests;
 mod auth;
+mod boot;
 mod channels;
 mod conversations;
 mod device_tests;

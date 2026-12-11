@@ -2,7 +2,7 @@
 //!
 //! - `DECIBELL_VERSION`: the one version the repository has, `electron-client/package.json`'s
 //!   `"version"` (CLAUDE.md: "the only version site"), until the Electron client retires. About,
-//!   the device list, the updater and crash reports all show it. A build without that file fails:
+//!   the device list and the updater all show it. A build without that file fails:
 //!   there is no second place to take a version from.
 //! - `DECIBELL_UPDATE_PUBLIC_KEY` (optional, from the environment): the Ed25519 public key the
 //!   update feed must be signed with, as base64 of the 32 raw bytes. Baked in, the updater refuses

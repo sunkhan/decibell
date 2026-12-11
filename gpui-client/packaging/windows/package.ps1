@@ -29,7 +29,7 @@ New-Item -ItemType Directory -Force -Path "$stage\resources", "$stage\licenses" 
 Copy-Item $Binary "$stage\decibell.exe"
 
 [IO.File]::WriteAllText("$stage\resources\install.json", "{`"kind`":`"nsis`",`"version`":`"$version`"}`n")
-foreach ($f in 'sentry.json', 'gifs.json') {
+foreach ($f in @('gifs.json')) {
   if ($Resources -and (Test-Path "$Resources\$f")) { Copy-Item "$Resources\$f" "$stage\resources\$f" }
 }
 

@@ -13,68 +13,68 @@ or exported from an `icons.tsx`. `Svg` wrappers in an `icons.tsx` supply the vie
 
 | Component | File | Draws | viewBox | Paint | Stroke width | Size | Notes |
 |---|---|---|---|---|---|---|---|
-| `BellMark` | components/BellMark.tsx | rounded <div> bars on a Gaussian (no SVG) |  |  |  |  | The Decibell mark: level bars traced along a bell curve — the app icon's drawing, in the theme's accent. Bars brighten toward the centre the way the icon's do.  |
-| `defaultIcon` (local) | components/ErrorCard.tsx | path, 2 line | 0 0 24 24 | stroke currentColor | 2 |  |  |
-| `Chevron` (local) | components/Select.tsx | path | 0 0 24 24 | stroke currentColor | 2.5 | px |  |
-| `CheckGlyph` (local) | components/Select.tsx | path | 0 0 24 24 | stroke currentColor | 2.75 | 14 |  |
-| `StatusDot` | components/StatusDot.tsx | 3 circle, rect | 0 0 20 20 |  |  |  |  |
-| `SeverityIcon` (local) | components/ToastStack.tsx | 2 circle, 4 line, polyline | 0 0 24 24 | stroke currentColor | 2.5 | 16 |  |
-| `ZoomOutIcon` | components/pictureEditor/icons.tsx | circle, 2 line | 0 0 24 24 | stroke currentColor | 2 | size |  |
-| `ZoomInIcon` | components/pictureEditor/icons.tsx | circle, 3 line | 0 0 24 24 | stroke currentColor | 2 | size |  |
-| `ResetIcon` | components/pictureEditor/icons.tsx | path, polyline | 0 0 24 24 | stroke currentColor | 2 | size |  |
-| `ImageIcon` | components/pictureEditor/icons.tsx | rect, circle, path | 0 0 24 24 | stroke currentColor | 2 | 16 |  |
-| `CameraIcon` | components/pictureEditor/icons.tsx | path, circle | 0 0 24 24 | stroke currentColor | 2 | 18 |  |
-| `PencilIcon` | components/pictureEditor/icons.tsx | path | 0 0 24 24 | stroke currentColor | 2 | 12 |  |
-| `AlertIcon` | components/pictureEditor/icons.tsx | circle, 2 line | 0 0 24 24 | stroke currentColor | 2 | size |  |
-| `TheaterIcon` (local) | features/call/CallStage.tsx | 2 polyline, 2 line | 0 0 24 24 | stroke currentColor | 2 | size | Theater: the stage takes the whole DM panel (maximize-2). |
-| `AudioIcon` (local) | features/chat/AttachmentList.tsx | 5 line | 0 0 24 24 | stroke currentColor | 2 | 18 |  |
-| `LockGlyph` | features/chat/MessageBubble.tsx | rect, path | 0 0 24 24 | stroke currentColor | 2.2 | size | Small padlock used by the E2EE indicators (bubble + placeholder). |
-| `ReplyGlyph` (local) | features/chat/ReplyPreview.tsx | polyline, path | 0 0 24 24 | stroke currentColor | 2 |  |  |
-| `AttachmentGlyph` (local) | features/chat/ReplyPreview.tsx | 2 rect, 3 circle, 5 path, polyline | 0 0 24 24 | stroke currentColor | 2 |  | One glyph for the parent's attachments: the kind's own when they all match, a paperclip for a mix. |
-| `ZoomOutIcon` | features/chat/imageViewer/icons.tsx | circle, 2 line | 0 0 24 24 | stroke currentColor | 2 | size |  |
-| `ZoomInIcon` | features/chat/imageViewer/icons.tsx | circle, 3 line | 0 0 24 24 | stroke currentColor | 2 | size |  |
-| `RotateIcon` | features/chat/imageViewer/icons.tsx | path, polyline | 0 0 24 24 | stroke currentColor | 2 | size |  |
-| `CopyIcon` | features/chat/imageViewer/icons.tsx | rect, path | 0 0 24 24 | stroke currentColor | 2 | size |  |
-| `DownloadIcon` | features/chat/imageViewer/icons.tsx | path, polyline, line | 0 0 24 24 | stroke currentColor | 2 | size |  |
-| `ExternalIcon` | features/chat/imageViewer/icons.tsx | path, polyline, line | 0 0 24 24 | stroke currentColor | 2 | size |  |
-| `LinkIcon` | features/chat/imageViewer/icons.tsx | 2 path | 0 0 24 24 | stroke currentColor | 2 | 18 |  |
-| `CloseIcon` | features/chat/imageViewer/icons.tsx | 2 line | 0 0 24 24 | stroke currentColor | 2 | size |  |
-| `ChevronIcon` | features/chat/imageViewer/icons.tsx | polyline | 0 0 24 24 | stroke currentColor | 2 | size |  |
-| `FitIcon` | features/chat/imageViewer/icons.tsx | 4 polyline | 0 0 24 24 | stroke currentColor | 2 | size |  |
-| `Spinner` | features/chat/imageViewer/icons.tsx | circle, path | 0 0 24 24 | stroke currentColor | 3 | 14 |  |
-| `Icon` (local) | features/friends/FriendsPage.tsx | SVG markup strings passed in (dangerouslySetInnerHTML) | 0 0 24 24 | stroke currentColor | 1.8 | 16 |  |
-| `Icon` | features/servers/tabs/settingsUi.tsx | children passed in | 0 0 24 24 | stroke currentColor | strokeWidth | 16 |  |
-| `MonitorGlyph` (local) | features/settings/tabs/DevicesTab.tsx | rect, path | 0 0 24 24 | stroke currentColor | 2 | 18 |  |
-| `PauseIcon` | features/transfers/icons.tsx | 2 line | 0 0 24 24 | stroke currentColor | 2 | size |  |
-| `PlayIcon` | features/transfers/icons.tsx | polygon | 0 0 24 24 | stroke currentColor | 2 | size |  |
-| `CloseIcon` | features/transfers/icons.tsx | 2 line | 0 0 24 24 | stroke currentColor | 2 | size |  |
-| `RetryIcon` | features/transfers/icons.tsx | polyline, path | 0 0 24 24 | stroke currentColor | 2 | size |  |
-| `FolderIcon` | features/transfers/icons.tsx | path | 0 0 24 24 | stroke currentColor | 2 | size |  |
-| `KindIcon` | features/transfers/icons.tsx | 2 rect, 3 circle, 2 polyline, polygon, 2 path | 0 0 24 24 | stroke currentColor | 2 | 16 |  |
-| `SystemPickerArt` (local) | features/voice/CaptureSourcePicker.tsx | 2 rect, 2 path, 2 circle | 0 0 56 44 |  | 1.5 | 56 | A screen with a window in front of it: what the system dialog offers. |
-| `MuteIcon` (local) | features/voice/VoiceParticipantList.tsx | 3 line, 2 path | 0 0 24 24 | stroke currentColor | 2.5 |  |  |
-| `LocalMuteIcon` (local) | features/voice/VoiceParticipantList.tsx | path, 2 line | 0 0 24 24 | stroke currentColor | 2.5 |  |  |
-| `DeafenIcon` (local) | features/voice/VoiceParticipantList.tsx | path, line | 0 0 24 24 | stroke currentColor | 2.5 |  |  |
-| `MicIcon` | features/voice/stage/icons.tsx | 2 path, 2 line | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
-| `MicOffIcon` | features/voice/stage/icons.tsx | 3 line, 2 path | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
-| `HeadphonesIcon` | features/voice/stage/icons.tsx | path | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
-| `HeadphonesOffIcon` | features/voice/stage/icons.tsx | path, line | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
-| `ScreenIcon` | features/voice/stage/icons.tsx | rect, 2 line | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
-| `StopShareIcon` | features/voice/stage/icons.tsx | 2 rect | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
-| `LeaveIcon` | features/voice/stage/icons.tsx | path, line | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
-| `SpeakerIcon` | features/voice/stage/icons.tsx | polygon, 2 line, 2 path | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
-| `UsersIcon` | features/voice/stage/icons.tsx | 3 path, circle | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
-| `UserPlusIcon` | features/voice/stage/icons.tsx | path, circle, 2 line | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
-| `SignalIcon` | features/voice/stage/icons.tsx | 3 rect | 0 0 24 24 | fill currentColor |  | 13 | Three ascending bars, filled. |
-| `EyeIcon` | features/voice/stage/icons.tsx | path, circle | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
-| `PlayIcon` | features/voice/stage/icons.tsx | polygon | 0 0 24 24 | fill currentColor |  | 12 |  |
-| `PlusIcon` | features/voice/stage/icons.tsx | 2 line | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
-| `CloseIcon` | features/voice/stage/icons.tsx | 2 line | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
-| `ExpandIcon` | features/voice/stage/icons.tsx | path | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
-| `CollapseIcon` | features/voice/stage/icons.tsx | path | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
-| `StatsIcon` | features/voice/stage/icons.tsx | 3 line | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
-| `ChevronRightIcon` | features/voice/stage/icons.tsx | polyline | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
-| `LockIcon` | features/voice/stage/icons.tsx | rect, path | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
+| `BellMark` | components\BellMark.tsx | rounded <div> bars on a Gaussian (no SVG) |  |  |  |  | The Decibell mark: level bars traced along a bell curve — the app icon's drawing, in the theme's accent. Bars brighten toward the centre the way the icon's do.  |
+| `defaultIcon` (local) | components\ErrorCard.tsx | path, 2 line | 0 0 24 24 | stroke currentColor | 2 |  |  |
+| `Chevron` (local) | components\Select.tsx | path | 0 0 24 24 | stroke currentColor | 2.5 | px |  |
+| `CheckGlyph` (local) | components\Select.tsx | path | 0 0 24 24 | stroke currentColor | 2.75 | 14 |  |
+| `StatusDot` | components\StatusDot.tsx | 3 circle, rect | 0 0 20 20 |  |  |  |  |
+| `SeverityIcon` (local) | components\ToastStack.tsx | 2 circle, 4 line, polyline | 0 0 24 24 | stroke currentColor | 2.5 | 16 |  |
+| `ZoomOutIcon` | components\pictureEditor\icons.tsx | circle, 2 line | 0 0 24 24 | stroke currentColor | 2 | size |  |
+| `ZoomInIcon` | components\pictureEditor\icons.tsx | circle, 3 line | 0 0 24 24 | stroke currentColor | 2 | size |  |
+| `ResetIcon` | components\pictureEditor\icons.tsx | path, polyline | 0 0 24 24 | stroke currentColor | 2 | size |  |
+| `ImageIcon` | components\pictureEditor\icons.tsx | rect, circle, path | 0 0 24 24 | stroke currentColor | 2 | 16 |  |
+| `CameraIcon` | components\pictureEditor\icons.tsx | path, circle | 0 0 24 24 | stroke currentColor | 2 | 18 |  |
+| `PencilIcon` | components\pictureEditor\icons.tsx | path | 0 0 24 24 | stroke currentColor | 2 | 12 |  |
+| `AlertIcon` | components\pictureEditor\icons.tsx | circle, 2 line | 0 0 24 24 | stroke currentColor | 2 | size |  |
+| `TheaterIcon` (local) | features\call\CallStage.tsx | 2 polyline, 2 line | 0 0 24 24 | stroke currentColor | 2 | size | Theater: the stage takes the whole DM panel (maximize-2).  |
+| `AudioIcon` (local) | features\chat\AttachmentList.tsx | 5 line | 0 0 24 24 | stroke currentColor | 2 | 18 |  |
+| `LockGlyph` | features\chat\MessageBubble.tsx | rect, path | 0 0 24 24 | stroke currentColor | 2.2 | size | Small padlock used by the E2EE indicators (bubble + placeholder).  |
+| `ReplyGlyph` (local) | features\chat\ReplyPreview.tsx | polyline, path | 0 0 24 24 | stroke currentColor | 2 |  |  |
+| `AttachmentGlyph` (local) | features\chat\ReplyPreview.tsx | 2 rect, 3 circle, 5 path, polyline | 0 0 24 24 | stroke currentColor | 2 |  | One glyph for the parent's attachments: the kind's own when they all match, a paperclip for a mix.  |
+| `ZoomOutIcon` | features\chat\imageViewer\icons.tsx | circle, 2 line | 0 0 24 24 | stroke currentColor | 2 | size |  |
+| `ZoomInIcon` | features\chat\imageViewer\icons.tsx | circle, 3 line | 0 0 24 24 | stroke currentColor | 2 | size |  |
+| `RotateIcon` | features\chat\imageViewer\icons.tsx | path, polyline | 0 0 24 24 | stroke currentColor | 2 | size |  |
+| `CopyIcon` | features\chat\imageViewer\icons.tsx | rect, path | 0 0 24 24 | stroke currentColor | 2 | size |  |
+| `DownloadIcon` | features\chat\imageViewer\icons.tsx | path, polyline, line | 0 0 24 24 | stroke currentColor | 2 | size |  |
+| `ExternalIcon` | features\chat\imageViewer\icons.tsx | path, polyline, line | 0 0 24 24 | stroke currentColor | 2 | size |  |
+| `LinkIcon` | features\chat\imageViewer\icons.tsx | 2 path | 0 0 24 24 | stroke currentColor | 2 | 18 |  |
+| `CloseIcon` | features\chat\imageViewer\icons.tsx | 2 line | 0 0 24 24 | stroke currentColor | 2 | size |  |
+| `ChevronIcon` | features\chat\imageViewer\icons.tsx | polyline | 0 0 24 24 | stroke currentColor | 2 | size |  |
+| `FitIcon` | features\chat\imageViewer\icons.tsx | 4 polyline | 0 0 24 24 | stroke currentColor | 2 | size |  |
+| `Spinner` | features\chat\imageViewer\icons.tsx | circle, path | 0 0 24 24 | stroke currentColor | 3 | 14 |  |
+| `Icon` (local) | features\friends\FriendsPage.tsx | SVG markup strings passed in (dangerouslySetInnerHTML) | 0 0 24 24 | stroke currentColor | 1.8 | 16 |  |
+| `Icon` | features\servers\tabs\settingsUi.tsx | children passed in | 0 0 24 24 | stroke currentColor | strokeWidth | 16 |  |
+| `MonitorGlyph` (local) | features\settings\tabs\DevicesTab.tsx | rect, path | 0 0 24 24 | stroke currentColor | 2 | 18 |  |
+| `PauseIcon` | features\transfers\icons.tsx | 2 line | 0 0 24 24 | stroke currentColor | 2 | size |  |
+| `PlayIcon` | features\transfers\icons.tsx | polygon | 0 0 24 24 | stroke currentColor | 2 | size |  |
+| `CloseIcon` | features\transfers\icons.tsx | 2 line | 0 0 24 24 | stroke currentColor | 2 | size |  |
+| `RetryIcon` | features\transfers\icons.tsx | polyline, path | 0 0 24 24 | stroke currentColor | 2 | size |  |
+| `FolderIcon` | features\transfers\icons.tsx | path | 0 0 24 24 | stroke currentColor | 2 | size |  |
+| `KindIcon` | features\transfers\icons.tsx | 2 rect, 3 circle, 2 polyline, polygon, 2 path | 0 0 24 24 | stroke currentColor | 2 | 16 |  |
+| `SystemPickerArt` (local) | features\voice\CaptureSourcePicker.tsx | 2 rect, 2 path, 2 circle | 0 0 56 44 |  | 1.5 | 56 | A screen with a window in front of it: what the system dialog offers.  |
+| `MuteIcon` (local) | features\voice\VoiceParticipantList.tsx | 3 line, 2 path | 0 0 24 24 | stroke currentColor | 2.5 |  |  |
+| `LocalMuteIcon` (local) | features\voice\VoiceParticipantList.tsx | path, 2 line | 0 0 24 24 | stroke currentColor | 2.5 |  |  |
+| `DeafenIcon` (local) | features\voice\VoiceParticipantList.tsx | path, line | 0 0 24 24 | stroke currentColor | 2.5 |  |  |
+| `MicIcon` | features\voice\stage\icons.tsx | 2 path, 2 line | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
+| `MicOffIcon` | features\voice\stage\icons.tsx | 3 line, 2 path | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
+| `HeadphonesIcon` | features\voice\stage\icons.tsx | path | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
+| `HeadphonesOffIcon` | features\voice\stage\icons.tsx | path, line | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
+| `ScreenIcon` | features\voice\stage\icons.tsx | rect, 2 line | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
+| `StopShareIcon` | features\voice\stage\icons.tsx | 2 rect | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
+| `LeaveIcon` | features\voice\stage\icons.tsx | path, line | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
+| `SpeakerIcon` | features\voice\stage\icons.tsx | polygon, 2 line, 2 path | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
+| `UsersIcon` | features\voice\stage\icons.tsx | 3 path, circle | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
+| `UserPlusIcon` | features\voice\stage\icons.tsx | path, circle, 2 line | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
+| `SignalIcon` | features\voice\stage\icons.tsx | 3 rect | 0 0 24 24 | fill currentColor |  | 13 | Three ascending bars, filled.  |
+| `EyeIcon` | features\voice\stage\icons.tsx | path, circle | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
+| `PlayIcon` | features\voice\stage\icons.tsx | polygon | 0 0 24 24 | fill currentColor |  | 12 |  |
+| `PlusIcon` | features\voice\stage\icons.tsx | 2 line | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
+| `CloseIcon` | features\voice\stage\icons.tsx | 2 line | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
+| `ExpandIcon` | features\voice\stage\icons.tsx | path | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
+| `CollapseIcon` | features\voice\stage\icons.tsx | path | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
+| `StatsIcon` | features\voice\stage\icons.tsx | 3 line | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
+| `ChevronRightIcon` | features\voice\stage\icons.tsx | polyline | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
+| `LockIcon` | features\voice\stage\icons.tsx | rect, path | 0 0 24 24 | stroke currentColor | bold ? 2.5 : 2 | 18 |  |
 
 ## Inline `<svg>` inside larger components (150 in 64 components)
 
@@ -82,70 +82,70 @@ Glyphs drawn in place (buttons, menus, headers). Port them with the component th
 
 | Component | File | `<svg>` count |
 |---|---|---|
-| `CrashReportingBanner` | components/CrashReportingBanner.tsx | 1 |
-| `ImageContextMenu` | components/ImageContextMenu.tsx | 4 |
-| `Select` | components/Select.tsx | 1 |
-| `SettingsPaneHeader` | components/SettingsWindow.tsx | 1 |
-| `ToastCard` | components/ToastStack.tsx | 1 |
-| `LoginPage` | features/auth/LoginPage.tsx | 1 |
-| `IncomingCallModal` | features/call/IncomingCallModal.tsx | 3 |
-| `ServerChannelsSidebar` | features/channels/ServerChannelsSidebar.tsx | 3 |
-| `TextChannelRow` | features/channels/ServerChannelsSidebar.tsx | 2 |
-| `VoiceRow` | features/channels/ServerChannelsSidebar.tsx | 2 |
-| `UserPanel` | features/channels/UserPanel.tsx | 9 |
-| `MediaWithDownload` | features/chat/AttachmentList.tsx | 2 |
-| `VideoItem` | features/chat/AttachmentList.tsx | 1 |
-| `AudioItem` | features/chat/AttachmentList.tsx | 6 |
-| `DocumentItem` | features/chat/AttachmentList.tsx | 1 |
-| `BubbleInflightAttachments` | features/chat/BubbleInflightAttachments.tsx | 1 |
-| `MembersPanelToggle` | features/chat/ChannelHeader.tsx | 1 |
-| `ChatPanel` | features/chat/ChatPanel.tsx | 4 |
-| `SendButton` | features/chat/ChatPanel.tsx | 1 |
-| `CodeBlock` | features/chat/CodeBlock.tsx | 3 |
-| `EmojiPicker` | features/chat/EmojiPicker.tsx | 3 |
-| `GifPicker` | features/chat/GifPicker.tsx | 2 |
-| `MessageBubble` | features/chat/MessageBubble.tsx | 3 |
-| `MessagePreview` | features/chat/MessagePreview.tsx | 1 |
-| `PendingAttachmentsRow` | features/chat/PendingAttachmentsRow.tsx | 1 |
-| `PersistentPlayer` | features/chat/PersistentVideoLayer.tsx | 7 |
-| `ReplyHeader` | features/chat/ReplyPreview.tsx | 1 |
-| `ReplyComposerBar` | features/chat/ReplyPreview.tsx | 1 |
-| `RichComposer` | features/chat/RichComposer.tsx | 3 |
-| `DmChatPanel` | features/dm/DmChatPanel.tsx | 6 |
-| `DmSendButton` | features/dm/DmChatPanel.tsx | 1 |
-| `EncryptionBadge` | features/e2ee/EncryptionBadge.tsx | 1 |
-| `SwallowBadge` | features/hotkeys/KeybindDisplay.tsx | 1 |
-| `CustomStatusForm` | features/presence/CustomStatusModal.tsx | 2 |
-| `StatusMenu` | features/presence/StatusMenu.tsx | 3 |
-| `ProfileScreen` | features/profile/UserProfileModal.tsx | 1 |
-| `DatePicker` | features/search/DatePicker.tsx | 2 |
-| `SearchResult` | features/search/SearchResultsPanel.tsx | 1 |
-| `ResultAttachments` | features/search/SearchResultsPanel.tsx | 1 |
-| `FriendRow` | features/servers/InviteFriendsModal.tsx | 1 |
-| `InviteFriendsModal` | features/servers/InviteFriendsModal.tsx | 1 |
-| `InviteModal` | features/servers/InviteModal.tsx | 8 |
-| `MembershipRevokedToast` | features/servers/MembershipRevokedToast.tsx | 1 |
-| `ServerActionsDropdown` | features/servers/ServerActionsDropdown.tsx | 3 |
-| `ServerBar` | features/servers/ServerBar.tsx | 2 |
-| `ServerBrowseCard` | features/servers/ServerBrowseView.tsx | 1 |
-| `ServerSettingsModal` | features/servers/ServerSettingsModal.tsx | 7 |
-| `BansTab` | features/servers/tabs/BansTab.tsx | 1 |
-| `DisplaySection` | features/servers/tabs/RolesTab.tsx | 1 |
-| `TABS` | features/settings/SettingsModal.tsx | 9 |
-| `AboutTab` | features/settings/tabs/AboutTab.tsx | 1 |
-| `AppearanceTab` | features/settings/tabs/AppearanceTab.tsx | 1 |
-| `VoiceThresholdBar` | features/settings/tabs/AudioTab.tsx | 1 |
-| `AudioTab` | features/settings/tabs/AudioTab.tsx | 3 |
-| `BindingRow` | features/settings/tabs/KeybindsTab.tsx | 1 |
-| `TransfersButton` | features/transfers/TransfersButton.tsx | 2 |
-| `CodecBadge` | features/voice/CodecBadge.tsx | 1 |
-| `ConnectionStatsPopover` | features/voice/ConnectionStatsPopover.tsx | 1 |
-| `DeviceContextMenu` | features/voice/DeviceContextMenu.tsx | 2 |
-| `MiniStreamPlayer` | features/voice/MiniStreamPlayer.tsx | 3 |
-| `StreamAudioButton` | features/voice/StreamAudioPopover.tsx | 1 |
-| `StreamVideoPlayer` | features/voice/StreamVideoPlayer.tsx | 2 |
-| `UserContextMenu` | features/voice/UserContextMenu.tsx | 3 |
-| `Titlebar` | layouts/Titlebar.tsx | 4 |
+| `CrashReportingBanner` | components\CrashReportingBanner.tsx | 1 |
+| `ImageContextMenu` | components\ImageContextMenu.tsx | 4 |
+| `Select` | components\Select.tsx | 1 |
+| `SettingsPaneHeader` | components\SettingsWindow.tsx | 1 |
+| `ToastCard` | components\ToastStack.tsx | 1 |
+| `LoginPage` | features\auth\LoginPage.tsx | 1 |
+| `IncomingCallModal` | features\call\IncomingCallModal.tsx | 3 |
+| `ServerChannelsSidebar` | features\channels\ServerChannelsSidebar.tsx | 3 |
+| `TextChannelRow` | features\channels\ServerChannelsSidebar.tsx | 2 |
+| `VoiceRow` | features\channels\ServerChannelsSidebar.tsx | 2 |
+| `UserPanel` | features\channels\UserPanel.tsx | 9 |
+| `MediaWithDownload` | features\chat\AttachmentList.tsx | 2 |
+| `VideoItem` | features\chat\AttachmentList.tsx | 1 |
+| `AudioItem` | features\chat\AttachmentList.tsx | 6 |
+| `DocumentItem` | features\chat\AttachmentList.tsx | 1 |
+| `BubbleInflightAttachments` | features\chat\BubbleInflightAttachments.tsx | 1 |
+| `MembersPanelToggle` | features\chat\ChannelHeader.tsx | 1 |
+| `ChatPanel` | features\chat\ChatPanel.tsx | 4 |
+| `SendButton` | features\chat\ChatPanel.tsx | 1 |
+| `CodeBlock` | features\chat\CodeBlock.tsx | 3 |
+| `EmojiPicker` | features\chat\EmojiPicker.tsx | 3 |
+| `GifPicker` | features\chat\GifPicker.tsx | 2 |
+| `MessageBubble` | features\chat\MessageBubble.tsx | 3 |
+| `MessagePreview` | features\chat\MessagePreview.tsx | 1 |
+| `PendingAttachmentsRow` | features\chat\PendingAttachmentsRow.tsx | 1 |
+| `PersistentPlayer` | features\chat\PersistentVideoLayer.tsx | 7 |
+| `ReplyHeader` | features\chat\ReplyPreview.tsx | 1 |
+| `ReplyComposerBar` | features\chat\ReplyPreview.tsx | 1 |
+| `RichComposer` | features\chat\RichComposer.tsx | 3 |
+| `DmChatPanel` | features\dm\DmChatPanel.tsx | 6 |
+| `DmSendButton` | features\dm\DmChatPanel.tsx | 1 |
+| `EncryptionBadge` | features\e2ee\EncryptionBadge.tsx | 1 |
+| `SwallowBadge` | features\hotkeys\KeybindDisplay.tsx | 1 |
+| `CustomStatusForm` | features\presence\CustomStatusModal.tsx | 2 |
+| `StatusMenu` | features\presence\StatusMenu.tsx | 3 |
+| `ProfileScreen` | features\profile\UserProfileModal.tsx | 1 |
+| `DatePicker` | features\search\DatePicker.tsx | 2 |
+| `SearchResult` | features\search\SearchResultsPanel.tsx | 1 |
+| `ResultAttachments` | features\search\SearchResultsPanel.tsx | 1 |
+| `FriendRow` | features\servers\InviteFriendsModal.tsx | 1 |
+| `InviteFriendsModal` | features\servers\InviteFriendsModal.tsx | 1 |
+| `InviteModal` | features\servers\InviteModal.tsx | 8 |
+| `MembershipRevokedToast` | features\servers\MembershipRevokedToast.tsx | 1 |
+| `ServerActionsDropdown` | features\servers\ServerActionsDropdown.tsx | 3 |
+| `ServerBar` | features\servers\ServerBar.tsx | 2 |
+| `ServerBrowseCard` | features\servers\ServerBrowseView.tsx | 1 |
+| `ServerSettingsModal` | features\servers\ServerSettingsModal.tsx | 7 |
+| `BansTab` | features\servers\tabs\BansTab.tsx | 1 |
+| `DisplaySection` | features\servers\tabs\RolesTab.tsx | 1 |
+| `TABS` | features\settings\SettingsModal.tsx | 9 |
+| `AboutTab` | features\settings\tabs\AboutTab.tsx | 1 |
+| `AppearanceTab` | features\settings\tabs\AppearanceTab.tsx | 1 |
+| `VoiceThresholdBar` | features\settings\tabs\AudioTab.tsx | 1 |
+| `AudioTab` | features\settings\tabs\AudioTab.tsx | 3 |
+| `BindingRow` | features\settings\tabs\KeybindsTab.tsx | 1 |
+| `TransfersButton` | features\transfers\TransfersButton.tsx | 2 |
+| `CodecBadge` | features\voice\CodecBadge.tsx | 1 |
+| `ConnectionStatsPopover` | features\voice\ConnectionStatsPopover.tsx | 1 |
+| `DeviceContextMenu` | features\voice\DeviceContextMenu.tsx | 2 |
+| `MiniStreamPlayer` | features\voice\MiniStreamPlayer.tsx | 3 |
+| `StreamAudioButton` | features\voice\StreamAudioPopover.tsx | 1 |
+| `StreamVideoPlayer` | features\voice\StreamVideoPlayer.tsx | 2 |
+| `UserContextMenu` | features\voice\UserContextMenu.tsx | 3 |
+| `Titlebar` | layouts\Titlebar.tsx | 4 |
 
 ## Stroke widths written on inline SVGs
 

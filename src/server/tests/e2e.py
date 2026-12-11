@@ -1711,6 +1711,144 @@ def test_multi_device_presence():
     time.sleep(0.3)
 
 
+def test_activity_presence():
+    print("activity presence")
+    um = uid_of("mira")
+    w = User("noel")
+    w.watch(um)
+    a1 = User("mira", device="act1")
+    w.wait(pb.Packet.PRESENCE_DELTA, pred=lambda p: p.presence_delta.user.uid == um)
+    w.clear()
+    a1.clear()
+
+    def delta(timeout=1.5):
+        p = w.wait(pb.Packet.PRESENCE_DELTA, timeout=timeout,
+                   pred=lambda p: p.presence_delta.user.uid == um)
+        return p.presence_delta if p else None
+
+    # Set a Playing activity; watcher gets PRESENCE_DELTA and own session gets OWN_PRESENCE.
+    now = int(time.time())
+    a1.send(pb.Packet.SET_ACTIVITY_REQ, set_activity_req=pb.SetActivityRequest(
+        activity=pb.UserActivity(
+            type=pb.ACTIVITY_PLAYING,
+            name="Elden Ring",
+            details="Limgrave",
+            state="In Party",
+            started_at=now,
+            app_id="steam:1245620",
+        )))
+    d = delta()
+    own = a1.wait(pb.Packet.OWN_PRESENCE, timeout=1.5)
+    check("activity reaches watcher via PRESENCE_DELTA",
+          d is not None and d.online and d.user.HasField("activity")
+          and d.user.activity.type == pb.ACTIVITY_PLAYING
+          and d.user.activity.name == "Elden Ring"
+          and d.user.activity.details == "Limgrave"
+          and d.user.activity.state == "In Party"
+          and d.user.activity.started_at == now
+          and d.user.activity.app_id == "steam:1245620", d)
+    check("activity reaches own device via OWN_PRESENCE",
+          own is not None and own.own_presence.HasField("activity")
+          and own.own_presence.activity.name == "Elden Ring", own)
+
+    # Fresh PRESENCE_SUBSCRIBE returns the activity in PRESENCE_UPDATE.
+    w.watch()
+    ans = w.watch(um)
+    check("fresh watch sees current activity",
+          ans is not None and len(ans.users) == 1
+          and ans.users[0].HasField("activity")
+          and ans.users[0].activity.name == "Elden Ring", ans)
+
+    # Second device signs in and sees the active device's activity in LoginResponse.
+    a2 = User("mira", device="act2")
+    check("second device sees activity in LOGIN_RES",
+          a2.ok and a2.login.HasField("activity")
+          and a2.login.activity.name == "Elden Ring", a2.login)
+    w.clear(); a1.clear(); a2.clear()
+
+    # Second device sets a Listening activity: most recent SET_ACTIVITY_REQ wins.
+    a2.send(pb.Packet.SET_ACTIVITY_REQ, set_activity_req=pb.SetActivityRequest(
+        activity=pb.UserActivity(
+            type=pb.ACTIVITY_LISTENING,
+            name="Spotify",
+            details="Time",
+            state="Pink Floyd",
+            started_at=now,
+            ends_at=now + 413,
+        )))
+    d = delta()
+    own1 = a1.wait(pb.Packet.OWN_PRESENCE, timeout=1.5)
+    check("second device activity takes precedence",
+          d is not None and d.user.HasField("activity")
+          and d.user.activity.type == pb.ACTIVITY_LISTENING
+          and d.user.activity.name == "Spotify"
+          and d.user.activity.ends_at == now + 413, d)
+    check("first device hears second device activity",
+          own1 is not None and own1.own_presence.HasField("activity")
+          and own1.own_presence.activity.name == "Spotify", own1)
+
+    # Disconnecting the second device falls back to the first device's activity.
+    w.clear(); a1.clear()
+    a2.close()
+    d = delta()
+    own1 = a1.wait(pb.Packet.OWN_PRESENCE, timeout=1.5)
+    check("disconnecting active device falls back to other device's activity",
+          d is not None and d.user.HasField("activity")
+          and d.user.activity.name == "Elden Ring", d)
+    check("remaining device sees fallback in OWN_PRESENCE",
+          own1 is not None and own1.own_presence.HasField("activity")
+          and own1.own_presence.activity.name == "Elden Ring", own1)
+
+    # Invisible hides activity from watchers while keeping own state.
+    w.clear(); a1.clear()
+    a1.send(pb.Packet.SET_STATUS_REQ, set_status_req=pb.SetStatusRequest(status=pb.PRESENCE_INVISIBLE))
+    d = delta()
+    check("invisible hides user and activity", d is not None and not d.online)
+    w.clear()
+    a1.send(pb.Packet.SET_ACTIVITY_REQ, set_activity_req=pb.SetActivityRequest(
+        activity=pb.UserActivity(type=pb.ACTIVITY_PLAYING, name="Secret Game")))
+    check("activity change while invisible sends nothing to watchers", delta(0.5) is None)
+    a1.send(pb.Packet.SET_STATUS_REQ, set_status_req=pb.SetStatusRequest(status=pb.PRESENCE_ONLINE))
+    d = delta()
+    check("coming back online reveals current activity",
+          d is not None and d.online and d.user.HasField("activity")
+          and d.user.activity.name == "Secret Game", d)
+
+    # Normalization: trims whitespace, collapses newlines, clamps length, drops invalid timestamps.
+    w.clear()
+    a1.send(pb.Packet.SET_ACTIVITY_REQ, set_activity_req=pb.SetActivityRequest(
+        activity=pb.UserActivity(
+            type=pb.ACTIVITY_WATCHING,
+            name="  Line1\nLine2  ",
+            details="x" * 200,
+            started_at=-5,
+            ends_at=10,
+            app_id="a" * 100,
+        )))
+    d = delta()
+    check("normalization trims, collapses newlines, clamps length, and sanitizes timestamps",
+          d is not None and d.user.HasField("activity")
+          and d.user.activity.type == pb.ACTIVITY_WATCHING
+          and d.user.activity.name == "Line1 Line2"
+          and len(d.user.activity.details) == 128
+          and len(d.user.activity.app_id) == 64
+          and d.user.activity.started_at == 0
+          and d.user.activity.ends_at == 0, d)
+
+    # Clearing activity with empty request removes the activity field.
+    w.clear(); a1.clear()
+    a1.send(pb.Packet.SET_ACTIVITY_REQ, set_activity_req=pb.SetActivityRequest())
+    d = delta()
+    own = a1.wait(pb.Packet.OWN_PRESENCE, timeout=1.5)
+    check("empty SET_ACTIVITY_REQ clears activity for watchers",
+          d is not None and d.online and not d.user.HasField("activity"), d)
+    check("empty SET_ACTIVITY_REQ clears activity in OWN_PRESENCE",
+          own is not None and not own.own_presence.HasField("activity"), own)
+
+    a1.close(); w.close()
+    time.sleep(0.3)
+
+
 def test_multi_device_calls():
     print("multi-device: calls")
     um, un = uid_of("mira"), uid_of("noel")
@@ -2660,6 +2798,7 @@ def main():
         test_revocations_reach_communities()
         test_multi_device_dms()
         test_multi_device_presence()
+        test_activity_presence()
         test_multi_device_calls()
         test_multi_device_profile()
         test_dm_pacing()

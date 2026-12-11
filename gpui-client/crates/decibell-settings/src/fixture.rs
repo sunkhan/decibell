@@ -241,7 +241,6 @@ pub fn settings(base: &AppSettings) -> AppSettings {
     s.away_after_minutes = 10;
     s.link_previews_enabled = true;
     s.gif_unfiltered = false;
-    s.crash_reporting_enabled = true;
     s.upload_limit_bps = (5.0 * 1024. * 1024.) as u64;
     s.download_limit_bps = (7.5 * 1024. * 1024.) as u64;
     s.download_dir = String::new();

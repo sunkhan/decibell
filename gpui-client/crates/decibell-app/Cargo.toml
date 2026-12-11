@@ -40,7 +40,7 @@ required-features = ["capture"]
 # - development, the default: every screen, self-test and fixture, the scroll benchmark and the
 #   release crate's test hooks; `dev-local` and `capture` add to it;
 # - ship: `cargo build --release -p decibell-app --no-default-features --features ship`, none of
-#   that; the updater and crash reports run (in a package). `src/lib.rs` refuses a mix.
+#   that; the updater runs (in a package). `src/lib.rs` refuses a mix.
 default = ["dev"]
 dev = [
     "dep:decibell-text-gallery",
@@ -94,8 +94,9 @@ decibell-picture-editor.workspace = true
 decibell-search.workspace = true
 decibell-servers.workspace = true
 decibell-platform.workspace = true
-# The version, the updater, crash reports, the install facts.
+# The version, the updater, the install facts.
 decibell-release.workspace = true
+decibell-panic.workspace = true
 anyhow.workspace = true
 futures.workspace = true
 log.workspace = true

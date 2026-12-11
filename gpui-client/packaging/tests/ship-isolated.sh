@@ -43,7 +43,7 @@ kill "$app"; wait "$app" 2>/dev/null || true
 app=""
 
 echo "== first frame / log"
-grep -E 'first-frame|ERROR|WARN|\[update\]|\[sentry\]|\[e2ee\]' "$dir/out.log" | head -20 || true
+grep -E 'first-frame|ERROR|WARN|\[update\]|\[e2ee\]' "$dir/out.log" | head -20 || true
 echo "== sockets and connections (netlog)"
 sort "$dir/net.log" | uniq -c | sort -rn | sed 's/^/  /' | head -30
 inet="$(grep -E '^(socket (inet|inet6)|connect [0-9]+ inet|sendto|sendmsg [0-9]+ inet|getaddrinfo)' "$dir/net.log" || true)"

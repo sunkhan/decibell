@@ -7,11 +7,14 @@
 //! a central reconnect). Lock-free so the connect paths never take AppState.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
-use crate::net::proto::PresenceStatus;
+use crate::events::UserActivityPayload;
+use crate::net::proto::{ActivityType, PresenceStatus, UserActivity};
 
 static HIDDEN: AtomicBool = AtomicBool::new(false);
 static IDLE: AtomicBool = AtomicBool::new(false);
+static CURRENT_ACTIVITY: Mutex<Option<UserActivity>> = Mutex::new(None);
 
 pub fn hidden() -> bool {
     HIDDEN.load(Ordering::SeqCst)
@@ -31,10 +34,81 @@ pub fn set_idle(idle: bool) -> bool {
     IDLE.swap(idle, Ordering::SeqCst)
 }
 
-/// Logout: the next account starts visible and active.
+/// Current session-local activity replayed on central reconnect.
+pub fn current_activity() -> Option<UserActivity> {
+    CURRENT_ACTIVITY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Replace the session-local activity. Returns `true` if it changed.
+pub fn set_current_activity(next: Option<UserActivity>) -> bool {
+    let mut guard = CURRENT_ACTIVITY.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard == next {
+        return false;
+    }
+    *guard = next;
+    true
+}
+
+/// Logout: the next account starts visible, active, and with no activity.
 pub fn reset() {
     HIDDEN.store(false, Ordering::SeqCst);
     IDLE.store(false, Ordering::SeqCst);
+    *CURRENT_ACTIVITY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+pub fn activity_type_name(raw: i32) -> &'static str {
+    match ActivityType::try_from(raw) {
+        Ok(ActivityType::ActivityListening) => "listening",
+        Ok(ActivityType::ActivityWatching) => "watching",
+        Ok(ActivityType::ActivityCompeting) => "competing",
+        _ => "playing",
+    }
+}
+
+pub fn parse_activity_type(name: &str) -> ActivityType {
+    match name {
+        "listening" => ActivityType::ActivityListening,
+        "watching" => ActivityType::ActivityWatching,
+        "competing" => ActivityType::ActivityCompeting,
+        _ => ActivityType::ActivityPlaying,
+    }
+}
+
+pub fn activity_from_proto(a: Option<UserActivity>) -> Option<UserActivityPayload> {
+    let a = a?;
+    if a.name.is_empty() {
+        return None;
+    }
+    Some(UserActivityPayload {
+        activity_type: activity_type_name(a.r#type).to_string(),
+        name: a.name,
+        details: a.details,
+        state: a.state,
+        started_at: a.started_at,
+        ends_at: a.ends_at,
+        large_text: a.large_text,
+        app_id: a.app_id,
+    })
+}
+
+pub fn activity_to_proto(a: &UserActivityPayload) -> Option<UserActivity> {
+    let name = a.name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some(UserActivity {
+        r#type: parse_activity_type(&a.activity_type) as i32,
+        name: name.to_string(),
+        details: a.details.clone(),
+        state: a.state.clone(),
+        started_at: a.started_at.max(0),
+        ends_at: if a.ends_at > a.started_at.max(0) { a.ends_at } else { 0 },
+        large_text: a.large_text.clone(),
+        app_id: a.app_id.clone(),
+    })
 }
 
 /// Wire value → the renderer's name. INVISIBLE only ever describes the

@@ -1,9 +1,7 @@
-//! A small blocking HTTP/1.1 client for the updater and the crash reporter: one connection per
-//! request (`Connection: close`, nothing pooled, nothing left running), TLS by rustls with
-//! Mozilla's roots (the store `decibell-unfurl` uses), and **only the hosts its owner names**: the
-//! updater GitHub's release hosts, the crash reporter its DSN's host. Blocking on purpose: both
-//! run on a thread that exists only while they work, and the crash reporter runs inside a panic
-//! hook, where no async runtime can be trusted.
+//! A small blocking HTTP/1.1 client for the updater: one connection per request
+//! (`Connection: close`, nothing pooled, nothing left running), TLS by rustls with Mozilla's roots
+//! (the store `decibell-unfurl` uses), and **only the hosts its owner names** (GitHub's release
+//! hosts). Blocking on purpose: the updater runs on a thread that exists only while it works.
 //!
 //! Redirects are followed only to allowed hosts over HTTPS; bodies are length-delimited,
 //! chunked or read to the end, never decompressed (`Accept-Encoding: identity`).
@@ -100,13 +98,6 @@ impl Client {
         }
     }
 
-    /// Shorter waits (the crash reporter's budget).
-    pub fn timeouts(mut self, connect: Duration, io: Duration) -> Client {
-        self.connect_timeout = connect;
-        self.io_timeout = io;
-        self
-    }
-
     #[cfg(test)]
     pub(crate) fn trust(mut self, root: rustls::pki_types::CertificateDer<'static>) -> Client {
         self.extra_root = Some(root);
@@ -117,7 +108,7 @@ impl Client {
     pub fn get(&self, url: &Url, headers: &[(&str, &str)]) -> Result<(Url, Response), Error> {
         let mut url = url.clone();
         for _ in 0..=5 {
-            let response = self.send("GET", &url, headers, None)?;
+            let response = self.send(&url, headers)?;
             if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
                 let location = response
                     .header("location")
@@ -130,12 +121,7 @@ impl Client {
         Err(Error::Protocol("too many redirects".into()))
     }
 
-    /// POST `body` (no redirects).
-    pub fn post(&self, url: &Url, headers: &[(&str, &str)], body: &[u8]) -> Result<Response, Error> {
-        self.send("POST", url, headers, Some(body))
-    }
-
-    fn send(&self, method: &str, url: &Url, headers: &[(&str, &str)], body: Option<&[u8]>) -> Result<Response, Error> {
+    fn send(&self, url: &Url, headers: &[(&str, &str)]) -> Result<Response, Error> {
         if !self.rule.allows(url) {
             return Err(Error::Refused(url.host_str().unwrap_or("a URL without a host").to_string()));
         }
@@ -161,7 +147,7 @@ impl Client {
             None => host.to_string(),
         };
         let mut head = format!(
-            "{method} {target} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {}\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
+            "GET {target} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {}\r\nAccept-Encoding: identity\r\nConnection: close\r\n",
             self.user_agent
         );
         for (name, value) in headers {
@@ -170,20 +156,14 @@ impl Client {
             }
             head.push_str(&format!("{name}: {value}\r\n"));
         }
-        if let Some(body) = body {
-            head.push_str(&format!("Content-Length: {}\r\n", body.len()));
-        }
         head.push_str("\r\n");
         stream.write_all(head.as_bytes()).map_err(net)?;
-        if let Some(body) = body {
-            stream.write_all(body).map_err(net)?;
-        }
         stream.flush().map_err(net)?;
 
         let mut reader = BufReader::with_capacity(16 * 1024, stream);
         let (status, headers) = read_head(&mut reader)?;
         let find = |name: &str| headers.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str());
-        let body = if method == "HEAD" || status == 204 || status == 304 || (100..200).contains(&status) {
+        let body = if status == 204 || status == 304 || (100..200).contains(&status) {
             Body::Fixed(reader, 0)
         } else if find("transfer-encoding").is_some_and(|te| te.to_ascii_lowercase().contains("chunked")) {
             Body::Chunked { reader, left: 0, done: false }

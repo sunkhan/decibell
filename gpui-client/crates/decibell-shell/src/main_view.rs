@@ -4,7 +4,6 @@
 //!   [Connection lost. Reconnecting...]          central's link is down
 //!   [certificate changed · Review]              central's reconnect stopped on a changed certificate
 //!   [new sign-in notice · Review devices]       until dismissed (memory only)
-//!   [crash-report notice]                       until dismissed once
 //!   ServerBar (home · unread DMs · tiles · +)
 //!   ╭─ sidebar group ─┬─ pane ──────────────────────────╮   in an 8 px chrome gutter, rounded,
 //!   │ channels / DMs  │ server: header + chat + right   │   bordered; browse fills it alone
@@ -44,7 +43,6 @@ struct Shown {
     cert_changed: bool,
     /// Unread typed sign-ins on other devices: `(latest device id, count)`.
     sign_in_notice: Option<(i64, u32)>,
-    consent_shown: bool,
 }
 
 pub struct MainView {
@@ -66,7 +64,6 @@ fn shown(model: &Model, cx: &gpui::App) -> Shown {
         reconnecting: model.connections.read(cx).central == CentralStatus::Reconnecting,
         cert_changed: model.connections.read(cx).central_trouble.as_ref().is_some_and(|t| t.cert.is_some()),
         sign_in_notice: model.live.devices.read(cx).sign_in_notice.as_ref().map(|n| (n.latest.id, n.count)),
-        consent_shown: model.settings.read(cx).get().crash_reporting_consent_shown,
     }
 }
 
@@ -82,7 +79,6 @@ impl MainView {
         watch
             .store_if(&model.nav, cx, move |this, _, cx| check(this, cx))
             .store_if(&model.connections, cx, move |this, _, cx| check(this, cx))
-            .store_if(&model.settings, cx, move |this, _, cx| check(this, cx))
             .store_if(&model.live.devices, cx, move |this, _, cx| check(this, cx))
             // The sidebar's and the user panel's sizes (their cached views are laid out at them).
             .event(&model.layout, cx, |_, e: &decibell_model::stores::layout::LayoutEvent| {
@@ -118,7 +114,7 @@ impl MainView {
 
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let Shown { view, reconnecting, cert_changed, sign_in_notice, consent_shown } = self.shown;
+        let Shown { view, reconnecting, cert_changed, sign_in_notice } = self.shown;
         let sign_in_text = sign_in_notice.and_then(|_| {
             Model::global(cx)
                 .live
@@ -295,23 +291,6 @@ impl Render for MainView {
                 } else {
                     crate::probes::forget_text("sign-in-banner");
                 }
-                this
-            })
-            .when(!consent_shown, |this| {
-                this.child(
-                    Banner::notice(
-                        "crash-banner",
-                        "Decibell sends anonymous crash reports to help us fix bugs. You can disable this in Settings → Privacy.",
-                    )
-                    .on_dismiss(|_, _, cx| {
-                        let settings = Model::global(cx).settings.clone();
-                        settings.update(cx, |s, cx| s.change(|v| v.crash_reporting_consent_shown = true, cx));
-                    })
-                    .probe("crash-banner"),
-                )
-            })
-            .map(|this| {
-                crate::probes::flag("crash-banner", !consent_shown);
                 this
             })
             .child(self.server_bar.clone().cached(StyleRefinement::default().w_full().h(px(BAR_HEIGHT))))

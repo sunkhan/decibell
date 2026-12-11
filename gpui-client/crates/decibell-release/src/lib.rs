@@ -4,16 +4,13 @@
 //! - [`install`]: the install's directory, its `resources/`, the package kind stamped into it,
 //!   and whether this is a packaged build (Electron's `app.isPackaged`).
 //! - [`update`] / [`feed`] / [`apply`]: the updater (`electron/main/update.ts`).
-//! - [`crash`]: crash reports (`electron/main/sentry.ts`, `lib/sentry.ts`).
-//! - [`http`]: the blocking HTTPS client both use, limited to the hosts each names.
+//! - [`http`]: the blocking HTTPS client the updater uses, limited to the hosts it names.
 //!
 //! GPUI-free: `decibell-app` drives it (its `updater` module feeds the model's `UpdateStore`
-//! and Settings → About). Nothing here runs at rest: the updater's and the crash reporter's
-//! threads exist only while they work, and no timer lives here (the app's one-shot timer starts a
-//! check).
+//! and Settings → About). Nothing here runs at rest: the updater's thread exists only while it
+//! works, and no timer lives here (the app's one-shot timer starts a check).
 
 pub mod apply;
-pub mod crash;
 pub mod feed;
 pub mod http;
 pub mod install;

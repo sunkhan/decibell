@@ -163,6 +163,7 @@ fn presence(name: &str, uid: Uid, status: &str, text: &str, emoji: &str) -> User
         status: status.into(),
         status_text: text.into(),
         status_emoji: emoji.into(),
+        activity: None,
     }
 }
 
@@ -345,6 +346,7 @@ pub fn events(scene: Scene) -> Vec<CoreEvent> {
             status_clear_in: 4. * 3600.,
             dm_friends_only: false,
             account_idle: false,
+            activity: None,
         }));
     }
     events

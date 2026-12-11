@@ -368,6 +368,7 @@ fn friends_only_dms_has_one_copy(cx: &mut TestAppContext) {
             status_clear_in: 0.0,
             dm_friends_only: friends_only,
             account_idle: false,
+            activity: None,
         })
     };
     deliver(&model, cx, [own(true)]);

@@ -15,6 +15,7 @@
 //! ([`state::init`] once, then [`state::set_boot`]); the crate never builds a
 //! tokio runtime: it runs on the host's.
 
+pub mod activity;
 pub mod api;
 pub mod config;
 pub mod e2ee;

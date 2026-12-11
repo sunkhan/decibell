@@ -7,7 +7,10 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
-use decibell_common::{AvatarDot, BoundsCell, StatusMessageText, UserAvatar, Watch, open_profile_at, open_user_menu, presence_of};
+use decibell_common::{
+    ActivityLine, AvatarDot, BoundsCell, StatusMessageText, UserAvatar, Watch, open_profile_at, open_user_menu,
+    presence_of,
+};
 use decibell_model::live::friends::{Friend, FriendAction, FriendStatus};
 use decibell_model::{Model, Uid, actions};
 use decibell_text::input::{InputEvent, InputState};
@@ -352,6 +355,7 @@ fn friend_row(friend: &Friend, cx: &mut App) -> AnyElement {
     let presence = presence_of(uid, false, cx);
     let accepted = status.is_accepted();
     let message = accepted.then(|| decibell_common::status_message_of(uid, cx)).flatten();
+    let activity = accepted.then(|| decibell_common::activity_of(uid, cx)).flatten();
     let theme = cx.theme();
     let scale = theme.scaled.list_row_avatar_scale;
     let (text_body, text_micro) = (theme.scaled.text_body, theme.scaled.text_micro);
@@ -420,10 +424,11 @@ fn friend_row(friend: &Friend, cx: &mut App) -> AnyElement {
             ]
         }
     };
-    let subline: AnyElement = match message {
-        // A friend's custom status stands in for "Online" / "Away", as Discord's page reads.
-        Some(message) => StatusMessageText::new(message).size(text_micro).color(muted).emoji_size(13.).into_any_element(),
-        None => Label::new(if accepted { presence.label() } else { status_label(status) })
+    let subline: AnyElement = match (message, activity) {
+        // A friend's custom status or live activity stands in for "Online" / "Away".
+        (Some(message), _) => StatusMessageText::new(message).size(text_micro).color(muted).emoji_size(13.).into_any_element(),
+        (None, Some(activity)) => ActivityLine::new(activity).size(text_micro).color(muted).icon_size(11.).into_any_element(),
+        (None, None) => Label::new(if accepted { presence.label() } else { status_label(status) })
             .font(FontRole::Meta)
             .size(text_micro)
             .color(muted)

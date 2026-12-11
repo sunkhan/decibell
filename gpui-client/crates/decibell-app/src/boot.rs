@@ -36,8 +36,8 @@ enum Mode {
 
 /// Runs the app until its last window closes (or its self-tests finish).
 pub fn run(args: Args) -> ExitCode {
-    // A panic that unwinds the UI thread to here ends the process with a report (see the guard).
-    let _abort_on_unwind = crate::crash::AbortOnUnwind;
+    // A panic that unwinds the UI thread to here ends the process (see the guard).
+    let _abort_on_unwind = decibell_panic::AbortOnUnwind;
     if args.help {
         println!("{}", usage());
         return ExitCode::SUCCESS;
@@ -103,10 +103,8 @@ pub fn run(args: Args) -> ExitCode {
         },
         None => None,
     };
-    if let Some(app) = &app {
+    if app.is_some() {
         decibell_release::apply::clean_up_after_update();
-        // Crash reports (packaged ship builds with a DSN and the Privacy toggle on).
-        crate::crash::start(&app.profile);
     }
     // `--login` exists in development builds only, and only for the local test stack.
     let login = match &args.login {
@@ -281,10 +279,6 @@ fn start(
             if args.check.is_some() {
                 decibell_core::api::audio::set_stream_tap_scope(Some(std::os::unix::process::parent_id()));
             }
-            // The names a crash report must never carry (the account, the communities).
-            crate::crash::watch_names(&model, cx);
-            #[cfg(feature = "dev")]
-            crate::crash::panic_in_app_for_test(cx);
             #[cfg(feature = "dev-local")]
             {
                 crate::dev::print_markers(cx);

@@ -335,6 +335,7 @@ fn emit_samples() {
             status: "dnd".into(),
             status_text: "busy".into(),
             status_emoji: "🎮".into(),
+            activity: None,
         }],
         vec![1002, 1003],
         vec![AvatarVersionPayload { uid: 1003, version: "abc".into() }],
@@ -347,6 +348,7 @@ fn emit_samples() {
         avatar_version: "abc".into(),
         status_text: "".into(),
         status_emoji: "".into(),
+        activity: None,
     });
     emit_own_presence(OwnPresencePayload {
         supported: true,
@@ -356,6 +358,7 @@ fn emit_samples() {
         status_clear_in: 3599.5,
         dm_friends_only: true,
         account_idle: false,
+        activity: None,
     });
     emit_friend_list_received(vec![FriendInfoPayload {
         username: "bob".into(),

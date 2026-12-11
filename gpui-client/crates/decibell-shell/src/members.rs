@@ -8,8 +8,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use decibell_common::{
-    AvatarDot, BoundsCell, PopupSide, StatusMessageText, UserAvatar, Watch, open_profile_beside_panel, open_user_menu,
-    presence_of,
+    ActivityLine, AvatarDot, BoundsCell, PopupSide, StatusMessageText, UserAvatar, Watch, activity_icon,
+    open_profile_beside_panel, open_user_menu, presence_of,
 };
 use decibell_model::live::presence::{DisplayStatus, OwnStatus};
 use decibell_model::regional::Regional;
@@ -73,6 +73,7 @@ impl MembersList {
             .store(&model.users, cx)
             .store(&model.live.presence.statuses, cx)
             .store(&model.live.presence.messages, cx)
+            .store(&model.live.presence.activities, cx)
             .store(&model.live.presence.avatars, cx)
             .store(&model.live.presence.own, cx);
         let server = model.nav.read(cx).active_server;
@@ -300,6 +301,7 @@ fn member_row(model: &Model, server: Option<ServerId>, member: &Member, online: 
     let name = decibell_common::user_name(uid, &member.username, cx);
     let shown = if member.nickname.is_empty() { name.clone() } else { member.nickname.clone() };
     let message = decibell_common::status_message_of(uid, cx);
+    let activity = online.then(|| decibell_common::activity_of(uid, cx)).flatten();
     let role_color = server.and_then(|s| decibell_common::member_role_color(s, uid, cx));
     let (text, hover_text, weight) = if online {
         (
@@ -366,14 +368,39 @@ fn member_row(model: &Model, server: Option<ServerId>, member: &Member, online: 
                                 ),
                         )
                         .when_some(message, |this, message| {
+                            let act_icon = activity.as_ref().map(|a| activity_icon(a.activity_type));
                             this.child(
-                                StatusMessageText::new(message)
-                                    .size(theme.scaled.text_micro)
-                                    .line_height(16.)
-                                    .emoji_size(13.)
-                                    .color(theme.color_text_muted),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .min_w_0()
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            StatusMessageText::new(message)
+                                                .size(theme.scaled.text_micro)
+                                                .line_height(16.)
+                                                .emoji_size(13.)
+                                                .color(theme.color_text_muted),
+                                        ),
+                                    )
+                                    .when_some(act_icon, |row, icon| {
+                                        row.child(decibell_ui::Icon::new(icon).size(px(11.)).color(theme.color_text_muted))
+                                    }),
                             )
-                        }),
+                        })
+                        .when_some(
+                            activity.filter(|_| decibell_common::status_message_of(uid, cx).is_none()),
+                            |this, activity| {
+                                this.child(
+                                    ActivityLine::new(activity)
+                                        .size(theme.scaled.text_micro)
+                                        .line_height(16.)
+                                        .icon_size(11.)
+                                        .color(theme.color_text_muted),
+                                )
+                            },
+                        ),
                 ),
         )
         .into_any_element()

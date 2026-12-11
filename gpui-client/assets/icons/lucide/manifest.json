@@ -21,11 +21,11 @@
         "Settings"
       ],
       "importedBy": [
-        "features/chat/WelcomeState.tsx"
+        "electron-client\\src\\features\\chat\\WelcomeState.tsx"
       ],
       "uses": [
         {
-          "file": "features/chat/WelcomeState.tsx",
+          "file": "electron-client\\src\\features\\chat\\WelcomeState.tsx",
           "as": "Settings",
           "size": "15",
           "strokeWidth": "2 (default)",
@@ -39,11 +39,11 @@
         "UserPlus"
       ],
       "importedBy": [
-        "features/chat/WelcomeState.tsx"
+        "electron-client\\src\\features\\chat\\WelcomeState.tsx"
       ],
       "uses": [
         {
-          "file": "features/chat/WelcomeState.tsx",
+          "file": "electron-client\\src\\features\\chat\\WelcomeState.tsx",
           "as": "UserPlus",
           "size": "15",
           "strokeWidth": "2 (default)",

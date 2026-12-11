@@ -19,6 +19,27 @@ class AuthManager;
 using Frame = std::shared_ptr<const std::vector<uint8_t>>;
 Frame make_frame(const chatproj::Packet& packet);
 
+/// Session-only activity presence ("Playing ...", "Listening to ...", IPC).
+/// Never persisted; lives on each Connection and aggregated onto Presence.
+struct Activity {
+    chatproj::ActivityType type = chatproj::ACTIVITY_PLAYING;
+    std::string name;
+    std::string details;
+    std::string state;
+    int64_t started_at = 0;
+    int64_t ends_at = 0;
+    std::string large_text;
+    std::string app_id;
+
+    bool empty() const { return name.empty(); }
+    bool operator==(const Activity& o) const {
+        return type == o.type && name == o.name && details == o.details && state == o.state &&
+               started_at == o.started_at && ends_at == o.ends_at &&
+               large_text == o.large_text && app_id == o.app_id;
+    }
+    bool operator!=(const Activity& o) const { return !(*this == o); }
+};
+
 /// What others can see of a signed-in account, and what fan-out needs to
 /// know about it. Lives in the directory, never read off a Session. One per
 /// account, whatever number of devices it is signed in on.
@@ -31,6 +52,7 @@ struct Presence {
     std::string status_emoji;
     int64_t status_expires_at = 0;  // unix seconds; 0 = never (or no message)
     bool dm_friends_only = false;
+    Activity activity;           // session-only: most recently updated non-empty activity across devices
 
     bool visible() const { return status != chatproj::PRESENCE_INVISIBLE; }
     /// What others see: the chosen status, AWAY while an ONLINE user idles.
@@ -134,6 +156,10 @@ public:
     /// Auto-away for one connection. The account is idle while all of its
     /// connections are.
     void set_idle(const std::shared_ptr<Session>& session, bool idle);
+    /// Activity presence for one connection (session-only). Empty `name` clears
+    /// this connection's activity; the account shows the most recently updated
+    /// active connection's activity.
+    void set_activity(const std::shared_ptr<Session>& session, Activity activity);
     /// Replace the set of accounts `session` (signed in as `uid`) shows;
     /// the newly watched are answered with a PRESENCE_UPDATE: presence for
     /// the visible, the avatar version for the rest (read from the
@@ -183,6 +209,8 @@ private:
         int64_t uid = 0;  // 0 before login
         std::string device_id;
         bool idle = false;
+        Activity activity;
+        uint64_t activity_seq = 0;
         std::unordered_set<int64_t> watching;
     };
     struct Account {
@@ -234,6 +262,7 @@ private:
     void presence_changed_locked(int64_t uid, const Account& account, const Presence& before,
                                  const Session* except, Fanout& out);
     void recompute_idle_locked(Account& account);
+    void recompute_activity_locked(Account& account);
     /// The account's connection from `device`, other than `except`.
     std::shared_ptr<Session> device_session_locked(int64_t uid, const std::string& device,
                                                    const Session* except = nullptr) const;
@@ -244,6 +273,7 @@ private:
     void erase_call_locked(const std::string& id);
     void index_call_locked(Session* session, const std::string& id);
     void unindex_call_locked(Session* session, const std::string& id);
+    static void fill_activity(chatproj::UserActivity* out, const Activity& a);
     static void fill_presence(chatproj::UserPresence* entry, int64_t uid, const Presence& p);
     /// A PresenceDelta for `uid`: online with `p` when given, else offline.
     static chatproj::Packet presence_delta(int64_t uid, const std::string& username, const Presence* p);
@@ -261,5 +291,6 @@ private:
     /// Connection → the calls it is in (sparse: only connections in a call).
     std::unordered_map<Session*, std::vector<std::string>> call_index_;
     std::atomic<uint64_t> rename_epoch_{0};
+    uint64_t next_activity_seq_ = 0;
     std::mutex mutex_;
 };

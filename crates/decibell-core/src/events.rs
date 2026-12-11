@@ -936,6 +936,27 @@ pub struct AvatarVersionPayload {
     pub version: String,
 }
 
+/// One user's current activity ("Playing Elden Ring", "Listening to Spotify", etc.).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserActivityPayload {
+    /// "playing" | "listening" | "watching" | "competing"
+    pub activity_type: String,
+    pub name: String,
+    #[serde(default)]
+    pub details: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub started_at: i64,
+    #[serde(default)]
+    pub ends_at: i64,
+    #[serde(default)]
+    pub large_text: String,
+    #[serde(default)]
+    pub app_id: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserPresencePayload {
@@ -950,6 +971,8 @@ pub struct UserPresencePayload {
     /// Custom status message; '' when none.
     pub status_text: String,
     pub status_emoji: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<UserActivityPayload>,
 }
 
 /// One user's presence changed (central PresenceDelta): the full current
@@ -964,6 +987,8 @@ pub struct PresenceDeltaPayload {
     pub avatar_version: String,
     pub status_text: String,
     pub status_emoji: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<UserActivityPayload>,
 }
 
 /// The local user's saved status from LoginResponse, and whether this
@@ -984,6 +1009,8 @@ pub struct OwnPresencePayload {
     pub dm_friends_only: bool,
     /// Every device of the account is idle: others see Online as Away.
     pub account_idle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<UserActivityPayload>,
 }
 
 #[derive(Debug, Clone, Serialize)]

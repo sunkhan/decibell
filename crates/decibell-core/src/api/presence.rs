@@ -8,8 +8,8 @@
 use crate::api::CoreError;
 use crate::net::connection::build_packet;
 use crate::net::proto::{
-    packet, PresenceSubscribe, PresenceVisibility, SetIdleRequest, SetStatusMessageRequest,
-    SetStatusRequest,
+    packet, PresenceSubscribe, PresenceVisibility, SetActivityRequest, SetIdleRequest,
+    SetStatusMessageRequest, SetStatusRequest, UserActivity,
 };
 use crate::state;
 
@@ -89,6 +89,7 @@ pub async fn set_status(args: SetStatusArgs) -> Result<(), CoreError> {
         .await;
 
         if hidden != was_hidden {
+            crate::activity::set_hidden(hidden);
             crate::api::presence::tell_communities_hidden(hidden).await;
         }
         Ok(())
@@ -119,6 +120,54 @@ pub async fn set_status_message(args: SetStatusMessageArgs) -> Result<(), CoreEr
         )
         .await;
         Ok(())
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct SetActivityArgs {
+    /// None clears the session's activity.
+    pub activity: Option<crate::events::UserActivityPayload>,
+}
+
+/// Update this device's live activity on central (ephemeral per-session; never persisted).
+pub async fn set_activity(args: SetActivityArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let proto = args.activity.as_ref().and_then(crate::presence::activity_to_proto);
+        send_activity_to_central(proto).await;
+        Ok(())
+    })
+    .await
+}
+
+/// Deduplicated central send shared by `api::presence::set_activity` and the
+/// automatic activity supervisor.
+pub(crate) async fn send_activity_to_central(activity: Option<UserActivity>) {
+    if !crate::presence::set_current_activity(activity.clone()) {
+        return;
+    }
+    send_to_central(
+        packet::Type::SetActivityReq,
+        packet::Payload::SetActivityReq(SetActivityRequest { activity }),
+    )
+    .await;
+}
+
+/// Update the core's live activity detection config (called whenever Settings → Activity changes).
+pub async fn update_activity_config(config: crate::activity::ActivityConfig) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        crate::activity::configure(config);
+        Ok(())
+    })
+    .await
+}
+
+/// Snapshot of currently running non-system applications for Settings → Activity's "Add Game" picker.
+pub async fn list_running_apps() -> Result<Vec<crate::activity::RunningApp>, CoreError> {
+    crate::rt::run(async move {
+        crate::rt::spawn_blocking(crate::activity::list_running_apps_snapshot)
+            .await
+            .map_err(|e| CoreError::other(e.to_string()))
     })
     .await
 }
@@ -183,6 +232,7 @@ pub async fn set_idle(args: SetIdleArgs) -> Result<(), CoreError> {
 /// follow it too.
 pub(crate) async fn apply_hidden(hidden: bool) {
     if crate::presence::set_hidden(hidden) != hidden {
+        crate::activity::set_hidden(hidden);
         tell_communities_hidden(hidden).await;
     }
 }

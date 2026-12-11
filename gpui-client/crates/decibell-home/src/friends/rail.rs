@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use decibell_common::{
-    AvatarDot, BoundsCell, PopupSide, StatusMessageText, UserAvatar, Watch, open_profile_beside_panel, open_user_menu,
-    presence_of,
+    ActivityLine, AvatarDot, BoundsCell, PopupSide, StatusMessageText, UserAvatar, Watch, open_profile_beside_panel,
+    open_user_menu, presence_of,
 };
 use decibell_model::live::friends::{Friend, FriendAction, FriendStatus};
 use decibell_model::{Model, Uid, actions};
@@ -141,6 +141,7 @@ impl FriendsRail {
         let status = presence_of(uid, false, cx);
         let accepted = friend.status.is_accepted();
         let message = accepted.then(|| decibell_common::status_message_of(uid, cx)).flatten();
+        let activity = accepted.then(|| decibell_common::activity_of(uid, cx)).flatten();
         let busy = self.busy.contains(&uid);
         let error = self.row_errors.get(&uid).cloned();
         let theme = cx.theme();
@@ -220,8 +221,14 @@ impl FriendsRail {
                     .text_color(secondary)
                     .group_hover(group, move |s| s.text_color(primary))
                     .child(Label::new(name).font(FontRole::Channel).size(14.).line_height(18.).truncate())
-                    .when_some(message, |this, message| {
-                        this.child(StatusMessageText::new(message).size(micro).line_height(14.).color(muted).emoji_size(13.))
+                    .children(match (message, activity) {
+                        (Some(message), _) => {
+                            Some(StatusMessageText::new(message).size(micro).line_height(14.).color(muted).emoji_size(13.).into_any_element())
+                        }
+                        (None, Some(activity)) => {
+                            Some(ActivityLine::new(activity).size(micro).line_height(14.).color(muted).icon_size(11.).into_any_element())
+                        }
+                        (None, None) => None,
                     }),
             )
             .children(trailing)

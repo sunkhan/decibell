@@ -4,15 +4,15 @@
 #   decibell-<v>-linux-x86_64.tar.xz   a relocatable directory (what aur/decibell-native-bin consumes)
 #   Decibell-<v>-x86_64.AppImage       updates itself (needs --appimagetool and --runtime)
 #   decibell-native_<v>_amd64.deb      Debian / Ubuntu
-#   decibell-<v>-linux-x86_64.debug    the binary's symbols (crash report symbolication; not shipped)
+#   decibell-<v>-linux-x86_64.debug    the binary's detached symbols (not shipped)
 #
 #   packaging/linux/package.sh --binary target/release/decibell --out target/packages \
-#       [--resources <dir with sentry.json / gifs.json>] [--appimagetool <path> --runtime <path>] \
+#       [--resources <dir with gifs.json>] [--appimagetool <path> --runtime <path>] \
 #       [--kinds tarball,appimage,deb]
 #
 # From gpui-client/. The binary is checked first (packaging/check-ship.sh); the version is
 # electron-client/package.json's. Each package carries resources/install.json with its kind (the
-# updater's mode and the crash reports' tag come from it), the desktop entry, the hicolor icons and
+# updater's mode comes from it), the desktop entry, the hicolor icons and
 # THIRD_PARTY_LICENSES.md. Nothing here registers anything on the build machine.
 set -euo pipefail
 
@@ -58,7 +58,7 @@ stage() {
   mkdir -p "$dir/resources" "$dir/licenses"
   install -m 0755 "$work/decibell" "$dir/decibell"
   printf '{"kind":"%s","version":"%s"}\n' "$kind" "$version" > "$dir/resources/install.json"
-  for f in sentry.json gifs.json; do
+  for f in gifs.json; do
     if [ -n "$resources" ] && [ -f "$resources/$f" ]; then install -m 0644 "$resources/$f" "$dir/resources/$f"; fi
   done
   install -m 0644 "$work/THIRD_PARTY_LICENSES.md" "$dir/licenses/THIRD_PARTY_LICENSES.md"

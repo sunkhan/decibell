@@ -188,8 +188,7 @@ impl MiniPlayer {
         let main = self.main.get();
         let reconnecting =
             model.connections.read(cx).central == decibell_model::stores::connections::CentralStatus::Reconnecting;
-        let consent = model.settings.read(cx).get().crash_reporting_consent_shown;
-        let top = (if reconnecting { 32. } else { 0. }) + (if consent { 0. } else { 36. }) + decibell_shell::BAR_HEIGHT;
+        let top = (if reconnecting { 32. } else { 0. }) + decibell_shell::BAR_HEIGHT;
         Bounds::new(
             point(main.left() + px(8.), main.top() + px(top)),
             size(main.size.width - px(16.), main.size.height - px(top + 8.)),

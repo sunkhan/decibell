@@ -8,7 +8,7 @@ use gpui::{App, SharedString};
 
 use crate::Model;
 use crate::ids::Uid;
-use crate::live::presence::StatusMessage;
+use crate::live::presence::{StatusMessage, UserActivity};
 
 /// A subscription answer: the newly watched users' presence (those not in `users` are
 /// offline) and every one's picture (the presence entry's, else `avatars`', else none).
@@ -19,6 +19,7 @@ pub fn user_list_updated(model: &Model, p: &UserListUpdatedPayload, cx: &mut App
         s.apply_covered(&p.covered, &p.users, cx);
     });
     presence.messages.update(cx, |m, cx| m.apply_covered(&p.covered, &p.users, cx));
+    presence.activities.update(cx, |a, cx| a.apply_covered(&p.covered, &p.users, cx));
     let versions: Vec<(Uid, SharedString)> = p
         .covered
         .iter()
@@ -52,6 +53,7 @@ pub fn presence_delta(model: &Model, p: &PresenceDeltaPayload, cx: &mut App) {
         s.apply_delta(p.uid, p.online, &p.status, cx);
     });
     presence.messages.update(cx, |m, cx| m.apply_delta(p.uid, p.online, &p.status_text, &p.status_emoji, cx));
+    presence.activities.update(cx, |a, cx| a.apply_delta(p.uid, p.online, p.activity.as_ref(), cx));
     if p.online {
         presence.avatars.update(cx, |a, cx| a.set_versions([(p.uid, p.avatar_version.clone().into())], cx));
     }
@@ -75,6 +77,7 @@ pub fn presence_delta(model: &Model, p: &PresenceDeltaPayload, cx: &mut App) {
 /// sign in used to win): `Settings::friends_only_dms` takes central's value.
 pub fn own_presence(model: &Model, p: &OwnPresencePayload, cx: &mut App) {
     let message = StatusMessage::of(&p.status_text, &p.status_emoji);
+    let activity = p.activity.as_ref().and_then(UserActivity::from_payload);
     let clears_in = if p.status_clear_in.is_finite() && p.status_clear_in > 0.0 {
         Duration::from_secs_f64(p.status_clear_in)
     } else {
@@ -85,7 +88,7 @@ pub fn own_presence(model: &Model, p: &OwnPresencePayload, cx: &mut App) {
         .live
         .presence
         .own
-        .update(cx, |o, cx| o.apply_account(p.supported, &p.status, message, clears_in, p.account_idle, now, cx));
+        .update(cx, |o, cx| o.apply_account(p.supported, &p.status, message, activity, clears_in, p.account_idle, now, cx));
     if model.settings.read(cx).get().friends_only_dms != p.dm_friends_only {
         let value = p.dm_friends_only;
         model.settings.update(cx, |s, cx| s.change(|v| v.friends_only_dms = value, cx));

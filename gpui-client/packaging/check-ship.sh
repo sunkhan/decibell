@@ -27,7 +27,7 @@ forbidden=(
   DECIBELL_CENTRAL            # decibell-core's local-central, the self-tests' stack address
   DECIBELL_MEDIA_IMPAIR       # decibell-core's media-impair test seam (lossy-stream self-test)
   DECIBELL_MALLOC_DEFAULTS    # main.rs: glibc's defaults instead of the pin, for a measurement
-  DECIBELL_TEST_              # decibell-release's test hooks (feed, DSN, install kind, panic)
+  DECIBELL_TEST_              # decibell-release's test hooks (feed, install kind)
   DECIBELL_TEST_PROBES        # self-test probes
   DECIBELL_DEV_PASSWORD       # --login (dev-local)
   DECIBELL_DEV_CONTROL        # the perf control pipe (dev-local)
@@ -64,7 +64,7 @@ esac
 
 if [ "$(uname -s)" = Linux ]; then
   command -v readelf >/dev/null || fail "readelf not found"
-  readelf -n "$bin" | grep -q 'Build ID' || fail "no GNU build id (crash reports could not be symbolicated)"
+  readelf -n "$bin" | grep -q 'Build ID' || fail "no GNU build id"
   if readelf -d "$bin" | grep -q -E 'RPATH|RUNPATH'; then fail "the binary has an RPATH / RUNPATH"; fi
   # The shared libraries it may need: the system's, never something from the build machine.
   allowed='^(libc|libm|libgcc_s|libxkbcommon|libxkbcommon-x11|libxcb|libxcb-xkb|libva|libva-drm|libdrm|libopus|libpipewire-0\.3|libasound|ld-linux-x86-64)\.so'

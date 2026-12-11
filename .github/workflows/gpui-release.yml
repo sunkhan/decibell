@@ -165,15 +165,13 @@ jobs:
       - name: Build the ship binary
         run: cargo build --locked --release -p decibell-app --no-default-features --features ship
 
-      - name: Bake Sentry DSN and GIF key (releases only)
+      - name: Bake GIF key (releases only)
         if: env.PUBLISH == 'true'
         env:
-          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
           GIF_API_KEY: ${{ secrets.GIF_API_KEY }}
           GIF_API_PROVIDER: ${{ vars.GIF_API_PROVIDER || 'klipy' }}
         run: |
           mkdir -p target/resources
-          if [ -n "$SENTRY_DSN" ]; then echo "{\"dsn\":\"$SENTRY_DSN\"}" > target/resources/sentry.json; echo "[sentry] DSN baked"; fi
           if [ -n "$GIF_API_KEY" ]; then echo "{\"provider\":\"$GIF_API_PROVIDER\",\"key\":\"$GIF_API_KEY\"}" > target/resources/gifs.json; echo "[gifs] $GIF_API_PROVIDER key baked"; fi
 
       # appimagetool and the type-2 runtime: a release requires their SHA-256 pinned in repository
@@ -344,16 +342,14 @@ jobs:
           CMAKE_POLICY_VERSION_MINIMUM: "3.5"
         run: cargo build --locked --release -p decibell-app --no-default-features --features ship
 
-      - name: Bake Sentry DSN and GIF key (releases only)
+      - name: Bake GIF key (releases only)
         if: env.PUBLISH == 'true'
         shell: bash
         env:
-          SENTRY_DSN: ${{ secrets.SENTRY_DSN }}
           GIF_API_KEY: ${{ secrets.GIF_API_KEY }}
           GIF_API_PROVIDER: ${{ vars.GIF_API_PROVIDER || 'klipy' }}
         run: |
           mkdir -p target/resources
-          if [ -n "$SENTRY_DSN" ]; then echo "{\"dsn\":\"$SENTRY_DSN\"}" > target/resources/sentry.json; fi
           if [ -n "$GIF_API_KEY" ]; then echo "{\"provider\":\"$GIF_API_PROVIDER\",\"key\":\"$GIF_API_KEY\"}" > target/resources/gifs.json; fi
 
       - name: Package (installer)

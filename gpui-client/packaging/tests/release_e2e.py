@@ -1,17 +1,13 @@
 #!/usr/bin/env python3
-"""The updater and the crash reporter end to end, through a real `decibell` binary of a development
-build (the `dev` feature: decibell-release's test hooks), against loopback fixtures: a fake GitHub
-(the native channel's feed and its signature, the release download with ranges and cut connections,
-Electron's `releases/latest` and `latest*.yml` beside them) and a fake Sentry envelope endpoint.
-Never GitHub, never Sentry, never the owner's profile or keyring: every run has its own temporary
-profile, HOME-independent, on a private D-Bus session.
+"""The updater end to end, through a real `decibell` binary of a development build (the `dev`
+feature: decibell-release's test hooks), against a loopback fixture: a fake GitHub (the native
+channel's feed and its signature, the release download with ranges and cut connections, Electron's
+`releases/latest` and `latest*.yml` beside them). Never GitHub, never the owner's profile or
+keyring: every run has its own temporary profile, HOME-independent, on a private D-Bus session.
 
-    python3 -I packaging/tests/release_e2e.py --binary target/release/decibell [--only updater,apply,crash]
+    python3 -I packaging/tests/release_e2e.py --binary target/release/decibell [--only updater,apply]
 
-The updater cases open the app's window for a few seconds (the first check follows the first frame);
-most crash cases panic before any window (the recovered ones open it). A release (optimised) build
-is needed for the crash cases: its profile unwinds as a shipped build's does, and the panic hook ends
-the process on a panic nothing catches.
+The updater cases open the app's window for a few seconds (the first check follows the first frame).
 
 Signing uses the owner's documented commands (`openssl genpkey` / `pkeyutl -sign -rawin`), so the
 test also proves them (gpui-client/PACKAGING.md, "Signing key")."""
@@ -156,7 +152,7 @@ def run_app(binary, profile, env_extra, until, timeout=60, cwd=None, bus=True, a
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DECIBELL_", "APPIMAGE"))}
     env.update({"DECIBELL_USER_DATA_DIR": str(profile), "DECIBELL_LOG": "info", "DECIBELL_TEST_UPDATE_DELAY_MS": "200"})
     env.update(env_extra)
-    # A private session bus for runs that reach the UI; the crash cases end before GPUI starts.
+    # A private session bus for runs that reach the UI.
     cmd = ["dbus-run-session", "--", str(binary)] if bus and shutil.which("dbus-run-session") else [str(binary)]
     cmd += [str(a) for a in args]
     proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True, cwd=cwd)
@@ -606,125 +602,10 @@ def apply_cases(binary, work):
           seen_before == [False] and failed.get("shown") is True, f"shown after the check: {seen_before}, after About: {failed.get('shown')}")
 
 
-def crash_cases(binary, work):
-    binary = pathlib.Path(binary)
-    received = []
-
-    def sentry(method, path, headers, body):
-        received.append((path, headers, body))
-        return 200, {}, b'{"id":"x"}', None
-
-    server = Server(sentry)
-    dsn = f"http://0123456789abcdef@127.0.0.1:{server.httpd.server_address[1]}/42"
-    home = os.environ.get("HOME", "/home/x")
-    token = "eyJhbGciOiJFZERTQSJ9.eyJ1aWQiOjF9.c2lnbmF0dXJlLXNpZ25hdHVyZQ"
-    message = f'cannot open {home}/.config/decibell/secret.txt for perf1 with token {token} at 10.1.2.3:8080: "hello, private message"'
-
-    def run(name, env, config=None, panic=message):
-        profile = work / name
-        profile.mkdir(parents=True)
-        if config is not None:
-            (profile / "config.json").write_text(json.dumps(config))
-        e = {"DECIBELL_TEST_INSTALL_KIND": "tarball", **env}
-        if panic is not None:
-            e["DECIBELL_TEST_PANIC"] = panic
-        before = len(received)
-        lines, code = run_app(binary, profile, e, lambda ls: False, timeout=20, bus=False)
-        time.sleep(0.3)
-        return profile, lines, code, received[before:]
-
-    # The account's and communities' names are known to the scrubber once signed in: registered here.
-    profile, lines, code, got = run("panic", {"DECIBELL_TEST_CRASH_DSN": dsn, "DECIBELL_TEST_CRASH_NAMES": "perf1,Daily Gaming"})
-    ok = len(got) == 1
-    detail = f"{len(got)} envelope(s), exit {code}"
-    if ok:
-        path, headers, body = got[0]
-        parts = body.split(b"\n")
-        event = json.loads(parts[2])
-        value = event["exception"]["values"][0]["value"]
-        install_id = json.loads((profile / "config.json").read_text())["settings"]["crash_reporting_install_id"]
-        leaks = [s for s in [home, "perf1", token, "10.1.2.3", "hello, private message", "secret.txt"] if s in body.decode(errors="replace")]
-        ok = (path == "/api/42/envelope/" and "sentry_key=0123456789abcdef" in headers.get("X-Sentry-Auth", "")
-              and event["release"] == f"decibell@{VERSION}" and event["level"] == "fatal" and event["environment"] == "production"
-              and event["user"] == {"id": install_id} and event["tags"]["is_packaged"] == "true" and event["tags"]["thread"] == "decibell-test-panic"
-              and "server_name" not in event and "breadcrumbs" not in event and not leaks
-              and event["debug_meta"]["images"][0]["code_file"] == binary.name
-              and len(event["debug_meta"]["images"][0].get("debug_id", "")) == 36
-              and event["exception"]["values"][0]["stacktrace"]["frames"])
-        detail = f'value "{value}", tags {event["tags"]}, leaks {leaks}'
-    check("crash: a panic sends exactly one envelope, scrubbed, with Electron's tags", ok, detail)
-    check("crash: a panic nothing catches still ends the process (SIGABRT)", code in (-6, 134), f"exit {code}")
-
-    # The main thread: the same.
-    _, _, code, got = run("main", {"DECIBELL_TEST_CRASH_DSN": dsn}, panic="main:on the main thread")
-    events = [json.loads(b.split(b"\n")[2]) for (_, _, b) in got]
-    check("crash: a panic on the main thread ends the process with one fatal report",
-          code in (-6, 134) and len(events) == 1 and events[0]["level"] == "fatal" and events[0]["tags"]["thread"] == "main",
-          f"exit {code}, {[(e['level'], e['tags']['thread']) for e in events]}")
-
-    def recovered(name, panic, marker, thread, catcher):
-        profile = work / name
-        profile.mkdir(parents=True)
-        e = {"DECIBELL_TEST_INSTALL_KIND": "tarball", "DECIBELL_TEST_CRASH_DSN": dsn, "DECIBELL_TEST_PANIC": panic, "DECIBELL_PERF": "1"}
-        before = len(received)
-        alive = []
-        lines, code = run_app(binary, profile, e, lambda ls: any(marker in l for l in ls), timeout=40, alive=alive)
-        time.sleep(0.5)
-        events = [json.loads(b.split(b"\n")[2]) for (_, _, b) in received[before:]]
-        ok = (alive == [True] and len(events) == 1 and events[0]["level"] == "error"
-              and events[0]["tags"]["thread"] == thread and events[0]["tags"].get("recovered") == catcher
-              and events[0]["exception"]["values"][0]["mechanism"]["handled"] is True)
-        detail = f"alive {alive}, {[(e['level'], e['tags'].get('thread'), e['tags'].get('recovered')) for e in events]}"
-        return ok, detail
-
-    # Caught: the app carries on (its window opens), one report at level error, handled.
-    ok, detail = recovered("guarded", "guarded:read failed in a guarded section", "first-frame", "decibell-test-panic", "guarded")
-    check("crash: a panic in a section of ours that catches it is reported as recovered, the app carries on", ok, detail)
-    ok, detail = recovered("runtime", "runtime:a blocking task of the core panicked", "crash-test alive after the runtime panic", "decibell-rt-blocking", "runtime")
-    check("crash: a panic on the core runtime's blocking pool (where the encoder probe runs) is caught there, reported as recovered, the app carries on", ok, detail)
-
-    # An async task of the core's runtime: fatal, as before (tokio would swallow it, or rt::run would
-    # resume it on the UI thread, whose unwinding crashed the process).
-    profile = work / "runtime-task"
-    profile.mkdir(parents=True)
-    before = len(received)
-    lines, code = run_app(binary, profile, {"DECIBELL_TEST_INSTALL_KIND": "tarball", "DECIBELL_TEST_CRASH_DSN": dsn,
-                                            "DECIBELL_TEST_PANIC": "runtime-task:an async task of the core panicked"}, lambda ls: False, timeout=40)
-    time.sleep(0.5)
-    events = [json.loads(b.split(b"\n")[2]) for (_, _, b) in received[before:]]
-    check("crash: a panic in an async task of the core's runtime ends the process with one fatal report",
-          code in (-6, 134) and len(events) == 1 and events[0]["level"] == "fatal" and events[0]["tags"]["thread"] == "decibell-rt"
-          and not any("crash-test alive" in l for l in lines),
-          f"exit {code}, {[(e['level'], e['tags'].get('thread')) for e in events]}")
-
-    _, _, _, got = run("toggle-off", {"DECIBELL_TEST_CRASH_DSN": dsn}, config={"settings": {"crash_reporting_enabled": False}})
-    check("crash: Privacy toggle off → nothing sent, no connection", len(got) == 0 and not any(p for p, _, _ in got))
-    connections_before = len(server.requests)
-    profile, _, _, got = run("no-dsn", {})
-    check("crash: no DSN baked → nothing sent, no connection", len(got) == 0 and len(server.requests) == connections_before and not (profile / "crash-reports").exists())
-
-    profile, lines, code, got = run("native", {"DECIBELL_TEST_CRASH_DSN": dsn}, panic="segv")
-    records = list((profile / "crash-reports").glob("*.native"))
-    check("crash: a segfault leaves a record and dies as SIGSEGV", code in (-11, 139) and len(records) == 1 and len(got) == 0, f"exit {code}, {len(records)} record(s)")
-    profile2 = profile
-    before = len(received)
-    lines, _ = run_app(binary, profile2, {"DECIBELL_TEST_INSTALL_KIND": "tarball", "DECIBELL_TEST_CRASH_DSN": dsn, "DECIBELL_TEST_PANIC": "wait-pending"}, lambda ls: False, timeout=20, bus=False)
-    got = received[before:]
-    ok = len(got) == 1
-    if ok:
-        event = json.loads(got[0][2].split(b"\n")[2])
-        ok = event["exception"]["values"][0]["type"] == "SIGSEGV" and event["tags"].get("native_crash") == "true" and not list((profile2 / "crash-reports").glob("*"))
-        detail = event["exception"]["values"][0]["value"]
-    else:
-        detail = f"{len(got)} envelope(s)"
-    check("crash: the next start sends the native crash, once", ok, detail)
-    server.close()
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", required=True, type=pathlib.Path)
-    parser.add_argument("--only", default="updater,apply,crash")
+    parser.add_argument("--only", default="updater,apply")
     args = parser.parse_args()
     binary = args.binary.resolve()
     with tempfile.TemporaryDirectory(prefix="decibell-release-e2e-", dir=os.environ.get("DECIBELL_E2E_TMP")) as tmp:
@@ -736,8 +617,6 @@ def main():
             updater_cases(binary, work / "updater", key, public)
         if "apply" in only:
             apply_cases(binary, work / "apply")
-        if "crash" in only:
-            crash_cases(binary, work / "crash")
     failed = [r for r in RESULTS if not r[1]]
     print(f"\n{len(RESULTS) - len(failed)} passed, {len(failed)} failed")
     return 1 if failed else 0

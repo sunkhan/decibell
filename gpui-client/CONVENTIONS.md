@@ -858,25 +858,25 @@ What a released build does on its own and how it is packed: `PACKAGING.md`.
   allow(dead_code))]` with a comment saying so (`decibell-chat/src/live.rs`).
 - **The version** is `decibell_release::VERSION` (`crate::VERSION` in the app): never `CARGO_PKG_VERSION`.
 - **The release crate is GPUI-free** and blocking (its HTTP client runs on threads that exist only while
-  they work, and in a panic hook); the app's `updater` / `crash` modules are the GPUI glue. Nothing in it
-  runs at rest: no timer, no thread between checks or reports.
-- **Hosts**: the updater may contact `github.com` and its two download hosts only, the crash reporter the
-  DSN's host only (`http::Rule`); tests use loopback fixtures through `test-hooks` (plain HTTP to
-  127.0.0.0/8, compiled out of `ship`). Never GitHub's API, Sentry or a real feed from a test.
+  they work); the app's `updater` module is the GPUI glue. Nothing in it runs at rest: no timer, no thread
+  between checks.
+- **Hosts**: the updater may contact `github.com` and its two download hosts only (`http::Rule`); tests use
+  loopback fixtures through `test-hooks` (plain HTTP to 127.0.0.0/8, compiled out of `ship`). Never
+  GitHub's API or a real feed from a test.
 - **Windows**: the executable's resources are written by `build/winres.rs` (no resource compiler); a new
   resource goes there. The AppUserModelID is `decibell_release::APP_USER_MODEL_ID`, set at start and
   carried by the installer's shortcut (`--create-shortcut`): change both together.
 - **Panics**: the release profile unwinds (as the Electron addon), so the core's guarded workers recover;
-  the one panic hook (`decibell_release::crash::install_panic_hook`, first thing in `main`, every build)
+  the one panic hook (`decibell_panic::install_hook`, first thing in `main`, every build)
   asks `decibell_panic::here()` who catches: a guarded core thread (by name), the core runtime's blocking
   pool (`decibell-rt-blocking`; its async workers `decibell-rt` are fatal), or a section of ours run through
-  `decibell_panic::catch` → a recovered report and the unwind goes on to the catch; anything else → the
-  fatal report, then `abort`. A `catch_unwind` of ours that
-  recovers must be `decibell_panic::catch` (a bare one is overruled: the hook aborts first). A new guarded
-  core thread goes in `CORE_GUARDED_THREADS` (a test reads the core's sources and fails until it does).
-  `boot::run` holds `crash::AbortOnUnwind` for a panic resumed on the UI thread.
-- **Tests**: `cargo test -p decibell-release`; `packaging/tests/release_e2e.py --binary <dev release build>`
-  (the updater, apply and crash reports through the real binary); `packaging/tests/ship-isolated.sh`
+  `decibell_panic::catch` → logs a warning and the unwind goes on to the catch; anything else → `abort`.
+  A `catch_unwind` of ours that recovers must be `decibell_panic::catch` (a bare one is overruled: the hook
+  aborts first). A new guarded core thread goes in `CORE_GUARDED_THREADS` (a test reads the core's sources
+  and fails until it does). `boot::run` holds `decibell_panic::AbortOnUnwind` for a panic resumed on the UI
+  thread.
+- **Tests**: `cargo test -p decibell-release -p decibell-panic`; `packaging/tests/release_e2e.py --binary <dev release build>`
+  (the updater and apply through the real binary); `packaging/tests/ship-isolated.sh`
   (a ship binary on a private bus and keyring, network calls logged).
 
 ## GPUI gotchas met so far

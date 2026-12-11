@@ -44,7 +44,7 @@ package() {
     install -Dm0755 "${src}/decibell" "${pkgdir}/usr/lib/${_pkgname}/decibell"
     # pacman owns these files: the updater reports "notify-only" (About links the release page).
     install -Dm0644 /dev/stdin "${pkgdir}/usr/lib/${_pkgname}/resources/install.json" <<< "{\"kind\":\"aur\",\"version\":\"${pkgver}\"}"
-    for f in sentry.json gifs.json; do
+    for f in gifs.json; do
         if [ -f "${src}/resources/${f}" ]; then
             install -Dm0644 "${src}/resources/${f}" "${pkgdir}/usr/lib/${_pkgname}/resources/${f}"
         fi

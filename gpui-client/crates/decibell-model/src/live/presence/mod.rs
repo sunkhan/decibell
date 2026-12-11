@@ -22,7 +22,10 @@ use gpui::{App, AppContext as _, Entity};
 pub use auto_away::{AutoAway, IdleReading, IdleSource};
 pub use avatars::Avatars;
 pub use interest::PresenceInterest;
-pub use statuses::{DisplayStatus, OwnPresence, OwnStatus, Presence, PresenceStatus, StatusMessage, StatusMessages};
+pub use statuses::{
+    Activities, ActivitiesChanged, ActivityType, DisplayStatus, OwnPresence, OwnStatus, Presence, PresenceStatus,
+    StatusMessage, StatusMessages, UserActivity,
+};
 
 use crate::ids::Uid;
 
@@ -30,6 +33,7 @@ use crate::ids::Uid;
 pub struct PresenceStores {
     pub statuses: Entity<Presence>,
     pub messages: Entity<StatusMessages>,
+    pub activities: Entity<Activities>,
     pub own: Entity<OwnPresence>,
     pub interest: Entity<PresenceInterest>,
     pub auto_away: Entity<AutoAway>,
@@ -45,6 +49,7 @@ impl PresenceStores {
         PresenceStores {
             statuses: cx.new(|_| Presence::default()),
             messages: cx.new(|_| StatusMessages::default()),
+            activities: cx.new(|_| Activities::default()),
             own,
             interest,
             auto_away,
@@ -69,5 +74,14 @@ impl PresenceStores {
             return self.own.read(cx).message.as_ref();
         }
         self.messages.read(cx).get(uid)
+    }
+
+    /// One user's live activity: ours shows to us when not invisible; others' only while visible.
+    pub fn activity<'a>(&self, me: Uid, uid: Uid, cx: &'a App) -> Option<&'a UserActivity> {
+        if uid > 0 && uid == me {
+            let own = self.own.read(cx);
+            return (own.status != OwnStatus::Invisible).then_some(own.activity.as_ref()).flatten();
+        }
+        self.activities.read(cx).get(uid)
     }
 }

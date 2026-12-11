@@ -1,10 +1,10 @@
 //! What this install is: the executable's directory, its `resources/` (the files a release bakes
-//! in: `install.json`, `sentry.json`, `gifs.json`; Electron's `process.resourcesPath`), and the
+//! in: `install.json`, `gifs.json`; Electron's `process.resourcesPath`), and the
 //! package kind the packaging step stamped into `resources/install.json`.
 //!
 //! "Packaged" is Electron's `app.isPackaged`: a ship build (feature `ship`) running from a package,
 //! i.e. with an install stamp. A development build, or a ship binary run straight from `target/`,
-//! is not packaged: no updater, no crash reports.
+//! is not packaged: no updater.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -107,7 +107,7 @@ pub fn packaged() -> bool {
 }
 
 /// A file of `resources/` with a UTF-8 BOM taken off (a hand-written file on Windows: PowerShell's
-/// `Out-File -Encoding utf8` writes one; `sentry.ts` strips it too).
+/// `Out-File -Encoding utf8` writes one).
 pub fn resource(name: &str) -> Option<Vec<u8>> {
     let bytes = std::fs::read(current().resources.join(name)).ok()?;
     Some(strip_bom(&bytes).to_vec())
@@ -123,40 +123,6 @@ pub fn platform() -> &'static str {
         "windows" => "win32",
         "macos" => "darwin",
         other => other,
-    }
-}
-
-/// The CPU as Electron's `process.arch` names it.
-pub fn arch() -> &'static str {
-    match std::env::consts::ARCH {
-        "x86_64" => "x64",
-        "aarch64" => "arm64",
-        "x86" => "ia32",
-        other => other,
-    }
-}
-
-/// Electron's `process.getSystemVersion()`: the kernel release on Linux, `major.minor.build` on
-/// Windows.
-pub fn os_release() -> String {
-    #[cfg(unix)]
-    {
-        // SAFETY: `uname` fills the zeroed struct; `release` is NUL-terminated within it.
-        unsafe {
-            let mut name: libc::utsname = std::mem::zeroed();
-            if libc::uname(&mut name) == 0 {
-                return std::ffi::CStr::from_ptr(name.release.as_ptr()).to_string_lossy().into_owned();
-            }
-        }
-        "unknown".into()
-    }
-    #[cfg(windows)]
-    {
-        crate::win::os_version().unwrap_or_else(|| "unknown".into())
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        "unknown".into()
     }
 }
 
@@ -181,6 +147,5 @@ mod tests {
     #[test]
     fn names_the_platform_as_electron() {
         assert!(["linux", "win32", "darwin"].contains(&platform()) || !platform().is_empty());
-        assert!(!os_release().is_empty());
     }
 }

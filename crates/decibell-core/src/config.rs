@@ -194,24 +194,6 @@ pub struct AppSettings {
     #[serde(default = "default_time_format")]
     pub time_format: String,
 
-    /// Crash reporting (Sentry) opt-out. Defaults to `true` (opt-out
-    /// posture). Existing 0.6.5 configs without this field deserialize
-    /// to the default via #[serde(default = "default_true")], so users
-    /// upgrading get auto-opted-in.
-    #[serde(default = "default_true")]
-    pub crash_reporting_enabled: bool,
-    /// Anonymous per-install identifier (UUID v4). Generated once on
-    /// first boot of a Sentry-enabled build and persisted forever.
-    /// Lets Sentry group multiple crashes from the same install without
-    /// identifying the user.
-    #[serde(default)]
-    pub crash_reporting_install_id: Option<String>,
-    /// Whether the first-launch disclosure banner has been shown.
-    /// Flips true on dismiss; never reverted. Independent of `_enabled`
-    /// (have we told the user? vs. is it on?).
-    #[serde(default)]
-    pub crash_reporting_consent_shown: bool,
-
     /// Unfurl links in messages into preview cards (title, description,
     /// thumbnail fetched by the client). Default on; a config written
     /// before the field existed deserialises to on.
@@ -248,6 +230,41 @@ pub struct AppSettings {
     /// How long push-to-talk keeps transmitting after release, in ms.
     /// None = the default (100).
     pub ptt_release_delay_ms: Option<u32>,
+
+    /// Activity Presence (Settings → Activity): share what you're playing,
+    /// listening to, or running via local Rich Presence IPC. Default on.
+    #[serde(default = "default_true")]
+    pub activity_enabled: bool,
+    /// Auto-detect running games ("Playing {game}"). Default on.
+    #[serde(default = "default_true")]
+    pub activity_games_enabled: bool,
+    /// Share currently playing music/media ("Listening to {track}"). Default on.
+    #[serde(default = "default_true")]
+    pub activity_media_enabled: bool,
+    /// Listen for local Rich Presence IPC apps (Decibell native IPC). Default on.
+    #[serde(default = "default_true")]
+    pub activity_ipc_enabled: bool,
+    /// Also bind a Discord-compatible local IPC endpoint (`discord-ipc-0..9`). Default off.
+    #[serde(default)]
+    pub activity_discord_ipc_compat: bool,
+    /// Include web browsers as media sources for "Listening to". Default off.
+    #[serde(default)]
+    pub activity_media_allow_browsers: bool,
+    /// User-added, renamed, or hidden games keyed by normalized executable name.
+    #[serde(default)]
+    pub registered_games: Vec<RegisteredGame>,
+}
+
+/// One user-configured game override in Settings → Activity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisteredGame {
+    /// Normalized lowercase executable filename without `.exe` (e.g. `"eldenring"`).
+    pub exe_key: String,
+    /// Display title shown in "Playing {display_name}".
+    pub display_name: String,
+    /// When true, suppresses automatic detection for this executable.
+    #[serde(default)]
+    pub hidden: bool,
 }
 
 /// One persisted keybind. `action` stays a string so a config written by
@@ -826,7 +843,6 @@ mod tests {
         assert_eq!(d.noise_suppression_level, 1);
         assert!(d.agc_enabled);
         assert!(d.use_av1 && d.use_h265);
-        assert!(d.crash_reporting_enabled);
         assert!(d.link_previews_enabled);
         assert_eq!(d.away_after_minutes, 10);
         assert_eq!(d.theme, "");
@@ -1061,5 +1077,33 @@ mod tests {
         assert_eq!(parsed.secondary_input_device.as_deref(), Some("Virtual Cable"));
         assert!((parsed.secondary_input_volume - 1.35).abs() < 1e-6);
         assert!(parsed.secondary_input_processing);
+    }
+
+    #[test]
+    fn activity_presence_settings_default_and_round_trip() {
+        let defaults: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(defaults.activity_enabled);
+        assert!(defaults.activity_games_enabled);
+        assert!(defaults.activity_media_enabled);
+        assert!(defaults.activity_ipc_enabled);
+        assert!(!defaults.activity_discord_ipc_compat);
+        assert!(!defaults.activity_media_allow_browsers);
+        assert!(defaults.registered_games.is_empty());
+
+        let mut custom = defaults.clone();
+        custom.activity_discord_ipc_compat = true;
+        custom.activity_media_allow_browsers = true;
+        custom.registered_games.push(RegisteredGame {
+            exe_key: "eldenring".into(),
+            display_name: "Elden Ring".into(),
+            hidden: false,
+        });
+        let json = serde_json::to_string(&custom).unwrap();
+        let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+        assert!(parsed.activity_discord_ipc_compat);
+        assert!(parsed.activity_media_allow_browsers);
+        assert_eq!(parsed.registered_games.len(), 1);
+        assert_eq!(parsed.registered_games[0].exe_key, "eldenring");
+        assert!(!parsed.registered_games[0].hidden);
     }
 }

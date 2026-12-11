@@ -21,6 +21,9 @@ pub struct AuthStore {
     pub devices: bool,
     pub is_authenticated: bool,
     pub is_logging_in: bool,
+    /// Saved-credential sign-in started at boot is still awaiting central's answer. While
+    /// true, the shell stays on the startup screen instead of flashing the sign-in form.
+    pub auto_logging_in: bool,
     pub login_error: Option<SharedString>,
     /// Why the sign-in page is showing when it wasn't our own Log out (this device was
     /// signed out elsewhere, or the password changed). Cleared by the next sign-in attempt.
@@ -43,6 +46,7 @@ impl AuthStore {
         self.devices = devices;
         self.is_authenticated = true;
         self.is_logging_in = false;
+        self.auto_logging_in = false;
         self.login_error = None;
         self.login_notice = None;
         cx.notify();
@@ -55,6 +59,7 @@ impl AuthStore {
         self.uid = 0;
         self.is_authenticated = false;
         self.is_logging_in = false;
+        self.auto_logging_in = false;
         self.login_error = None;
         self.register_result = None;
         cx.notify();
@@ -62,14 +67,40 @@ impl AuthStore {
 
     pub fn set_logging_in(&mut self, on: bool, cx: &mut Context<Self>) {
         self.is_logging_in = on;
+        if !on {
+            self.auto_logging_in = false;
+        }
         self.login_error = None;
         self.login_notice = None;
         cx.notify();
     }
 
+    /// `load_config` found a saved sign-in at boot: mark the store booted and enter the
+    /// auto-login phase atomically so the shell moves smoothly from the startup screen into
+    /// the main view without flashing the login form.
+    pub fn start_auto_login(&mut self, username: SharedString, cx: &mut Context<Self>) {
+        self.saved_username = Some(username);
+        self.booted = true;
+        self.is_logging_in = true;
+        self.auto_logging_in = true;
+        self.login_error = None;
+        self.login_notice = None;
+        cx.notify();
+    }
+
+    /// Leave the boot auto-login screen and show the manual sign-in form.
+    pub fn cancel_auto_login(&mut self, cx: &mut Context<Self>) {
+        if self.auto_logging_in || self.is_logging_in {
+            self.auto_logging_in = false;
+            self.is_logging_in = false;
+            cx.notify();
+        }
+    }
+
     pub fn set_login_error(&mut self, message: Option<SharedString>, cx: &mut Context<Self>) {
         self.login_error = message;
         self.is_logging_in = false;
+        self.auto_logging_in = false;
         cx.notify();
     }
 

@@ -10,7 +10,7 @@
 
 use crate::ink::Ink;
 use crate::slots::{PanelAction, user_panel_action};
-use decibell_common::{BoundsCell, StatusMessageText, UserAvatar, Watch, dot_presence};
+use decibell_common::{ActivityLine, BoundsCell, StatusMessageText, UserAvatar, Watch, dot_presence};
 use decibell_model::Uid;
 use decibell_model::live::calls::CallStatus;
 use decibell_model::live::presence::{DisplayStatus, OwnStatus};
@@ -348,6 +348,7 @@ impl Render for UserPanel {
         let status = own.display();
         let own_status = own.status;
         let message = own.message.clone();
+        let activity = (own_status != OwnStatus::Invisible).then(|| own.activity.clone()).flatten();
         let speaking = voice.speaking.read(cx).is_speaking(me);
 
         // The update chip ("Update ready — <version>  RESTART"): restarting is the updater's
@@ -730,14 +731,19 @@ impl Render for UserPanel {
                     ),
                 )
             });
-        // The custom status (`StatusMessageText`, 13 px Twemoji), else the status's name.
-        let status_line = match message.clone() {
-            Some(message) => StatusMessageText::new(message)
+        // The custom status (`StatusMessageText`, 13 px Twemoji), else live activity, else the status's name.
+        let status_line = match (message.clone(), activity) {
+            (Some(message), _) => StatusMessageText::new(message)
                 .size(cx.theme().scaled.text_micro)
                 .color(t.color_text_muted)
                 .emoji_size(13.)
                 .into_any_element(),
-            None => Label::new(SharedString::new_static(status.label()))
+            (None, Some(activity)) => ActivityLine::new(activity)
+                .size(cx.theme().scaled.text_micro)
+                .color(t.color_text_muted)
+                .icon_size(11.)
+                .into_any_element(),
+            (None, None) => Label::new(SharedString::new_static(status.label()))
                 .font(FontRole::Meta)
                 .size(cx.theme().scaled.text_micro)
                 .color(t.color_text_muted)

@@ -8,10 +8,10 @@
 
 use decibell_model::live::presence::DisplayStatus;
 use decibell_model::live::presence::avatars::AvatarStatus;
-use decibell_model::live::presence::statuses::StatusMessage;
+use decibell_model::live::presence::statuses::{ActivityType, StatusMessage, UserActivity};
 use decibell_model::stores::community::Role;
 use decibell_model::{Model, ServerId, Uid, actions};
-use decibell_ui::{ActiveTheme as _, FontRole, Label, LetterAvatar, Presence, StatusDot};
+use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, LetterAvatar, Presence, StatusDot};
 use gpui::{
     App, Context, Hsla, ImageSource, IntoElement, ObjectFit, RenderOnce, SharedString, Window, div, img, prelude::*,
     px, rgb,
@@ -143,6 +143,44 @@ pub fn status_message_of(uid: Uid, cx: &App) -> Option<StatusMessage> {
     let model = Model::global(cx);
     let me = model.auth.read(cx).uid;
     model.live.presence.message(me, uid, cx).cloned()
+}
+
+/// Live activity for `uid`: ours when not invisible, others' while visible.
+pub fn activity_of(uid: Uid, cx: &App) -> Option<UserActivity> {
+    let model = Model::global(cx);
+    let me = model.auth.read(cx).uid;
+    model.live.presence.activity(me, uid, cx).cloned()
+}
+
+/// Icon representing an activity's category.
+pub fn activity_icon(kind: ActivityType) -> IconName {
+    match kind {
+        ActivityType::Playing => IconName::SettingsGamepad,
+        ActivityType::Listening => IconName::SettingsMusic,
+        ActivityType::Watching => IconName::SettingsMonitor,
+        ActivityType::Competing => IconName::SettingsCrown,
+    }
+}
+
+/// Current wall-clock time as Unix seconds.
+pub fn now_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Formats an elapsed or total duration in seconds as `MM:SS` or `HH:MM:SS`.
+pub fn format_activity_duration(secs: i64) -> String {
+    let total = secs.max(0);
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
 }
 
 /// The avatar's status dot: on a disc of `ring` (the surface behind it), `size` px
@@ -380,9 +418,253 @@ impl RenderOnce for StatusMessageText {
     }
 }
 
+/// Compact single-line activity indicator for member rows, friends, user panel, and DM headers:
+/// subtle category icon + muted verb + emphasized activity name (`Playing Elden Ring`).
+#[derive(IntoElement)]
+pub struct ActivityLine {
+    activity: UserActivity,
+    font: FontRole,
+    size: f32,
+    line_height: Option<f32>,
+    color: Option<Hsla>,
+    icon_size: f32,
+}
+
+impl ActivityLine {
+    pub fn new(activity: UserActivity) -> Self {
+        Self {
+            activity,
+            font: FontRole::Meta,
+            size: 11.,
+            line_height: None,
+            color: None,
+            icon_size: 11.,
+        }
+    }
+
+    pub fn font(mut self, font: FontRole) -> Self {
+        self.font = font;
+        self
+    }
+
+    pub fn size(mut self, size: f32) -> Self {
+        self.size = size;
+        self
+    }
+
+    pub fn line_height(mut self, px: f32) -> Self {
+        self.line_height = Some(px);
+        self
+    }
+
+    pub fn color(mut self, color: Hsla) -> Self {
+        self.color = Some(color);
+        self
+    }
+
+    pub fn icon_size(mut self, px: f32) -> Self {
+        self.icon_size = px;
+        self
+    }
+}
+
+impl RenderOnce for ActivityLine {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.theme();
+        let muted = self.color.unwrap_or(theme.color_text_muted);
+        let strong = theme.color_text_secondary;
+        let verb = self.activity.activity_type.verb();
+        let mut tip = format!("{verb} {}", self.activity.name);
+        if !self.activity.details.is_empty() {
+            tip.push('\n');
+            tip.push_str(&self.activity.details);
+        }
+        if !self.activity.state.is_empty() {
+            tip.push('\n');
+            tip.push_str(&self.activity.state);
+        }
+        let mut verb_label = Label::new(SharedString::from(format!("{verb}\u{a0}")))
+            .font(self.font)
+            .size(self.size)
+            .color(muted)
+            .nowrap();
+        let mut name_label = Label::new(self.activity.name.clone())
+            .font(self.font)
+            .size(self.size)
+            .weight(600.)
+            .color(strong)
+            .truncate();
+        if let Some(lh) = self.line_height {
+            verb_label = verb_label.line_height(lh);
+            name_label = name_label.line_height(lh);
+        }
+        div()
+            .id("activity-line")
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .tooltip(decibell_ui::title_tooltip(tip))
+            .child(Icon::new(activity_icon(self.activity.activity_type)).size(px(self.icon_size)).color(muted))
+            .child(div().flex_none().child(verb_label))
+            .child(div().min_w_0().flex_1().child(name_label))
+    }
+}
+
+/// Rich activity card for profile popups, full profile modals, and the Settings → Activity live preview.
+#[derive(IntoElement)]
+pub struct ActivityCard {
+    activity: UserActivity,
+    now_unix: i64,
+}
+
+impl ActivityCard {
+    pub fn new(activity: UserActivity, now_unix: i64) -> Self {
+        Self { activity, now_unix }
+    }
+}
+
+impl RenderOnce for ActivityCard {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let t = cx.theme();
+        let a = &self.activity;
+        let is_listening = a.activity_type == ActivityType::Listening;
+
+        let header: SharedString = if is_listening {
+            format!("LISTENING TO {}", a.name.to_uppercase()).into()
+        } else {
+            SharedString::new_static(a.activity_type.header())
+        };
+        let title: SharedString = if is_listening && !a.details.is_empty() {
+            a.details.clone()
+        } else {
+            a.name.clone()
+        };
+        let line2: Option<SharedString> = if is_listening && !a.details.is_empty() {
+            (!a.state.is_empty()).then(|| SharedString::from(format!("by {}", a.state)))
+        } else {
+            (!a.details.is_empty()).then(|| a.details.clone())
+        };
+        let line3: Option<SharedString> = if is_listening {
+            (!a.large_text.is_empty()).then(|| SharedString::from(format!("on {}", a.large_text)))
+        } else {
+            (!a.state.is_empty()).then(|| a.state.clone())
+        };
+
+        let has_progress = a.started_at > 0 && a.ends_at > a.started_at;
+        let elapsed_secs = if a.started_at > 0 {
+            (self.now_unix - a.started_at).max(0)
+        } else {
+            0
+        };
+
+        let progress_el = if has_progress {
+            let total = (a.ends_at - a.started_at).max(1);
+            let clamped = elapsed_secs.min(total);
+            let ratio = (clamped as f32 / total as f32).clamp(0.0, 1.0);
+            Some(
+                div()
+                    .mt_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .h(px(3.))
+                            .w_full()
+                            .overflow_hidden()
+                            .rounded_full()
+                            .bg(t.color_border_divider)
+                            .child(div().h_full().w(gpui::relative(ratio)).rounded_full().bg(t.color_accent)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(Label::new(format_activity_duration(clamped)).font(FontRole::Meta).size(10.5).color(t.color_text_muted))
+                            .child(Label::new(format_activity_duration(total)).font(FontRole::Meta).size(10.5).color(t.color_text_muted)),
+                    ),
+            )
+        } else {
+            None
+        };
+
+        let elapsed_el = (!has_progress && a.started_at > 0).then(|| {
+            Label::new(SharedString::from(format!("{} elapsed", format_activity_duration(elapsed_secs))))
+                .font(FontRole::Meta)
+                .size(11.)
+                .color(t.color_text_muted)
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded(t.radius_md)
+            .border_1()
+            .border_color(t.color_border_divider)
+            .bg(t.color_bg_mid)
+            .px_3()
+            .py_2p5()
+            .child(
+                Label::new(header)
+                    .font(FontRole::Section)
+                    .size(10.)
+                    .weight(600.)
+                    .tracking(0.07)
+                    .color(t.color_text_muted),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .size(px(36.))
+                            .items_center()
+                            .justify_center()
+                            .rounded(t.radius_md)
+                            .border_1()
+                            .border_color(t.color_accent.opacity(0.25))
+                            .bg(t.color_accent_soft)
+                            .child(Icon::new(activity_icon(a.activity_type)).size(px(18.)).color(t.color_accent_bright)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(Label::new(title).font(FontRole::Sans).size(13.).weight(600.).color(t.color_text_primary).truncate())
+                            .when_some(line2, |this, s| {
+                                this.child(Label::new(s).font(FontRole::Sans).size(11.5).color(t.color_text_secondary).truncate())
+                            })
+                            .when_some(line3, |this, s| {
+                                this.child(Label::new(s).font(FontRole::Sans).size(11.).color(t.color_text_muted).truncate())
+                            })
+                            .children(elapsed_el),
+                    ),
+            )
+            .children(progress_el)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_duration_formats_cleanly() {
+        assert_eq!(format_activity_duration(-5), "00:00");
+        assert_eq!(format_activity_duration(0), "00:00");
+        assert_eq!(format_activity_duration(65), "01:05");
+        assert_eq!(format_activity_duration(3661), "01:01:01");
+    }
 
     fn role(id: i64, position: i32, color: u32) -> Role {
         Role {

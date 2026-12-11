@@ -14,7 +14,7 @@ use crate::Model;
 use crate::error::UiError;
 use crate::ids::Uid;
 use crate::live::presence::statuses::{STATUS_TEXT_MAX, normalize_status_text};
-use crate::live::presence::{IdleReading, IdleSource, OwnStatus, StatusMessage};
+use crate::live::presence::{IdleReading, IdleSource, OwnStatus, StatusMessage, UserActivity};
 
 fn model(cx: &App) -> Option<Model> {
     cx.try_global::<Model>().cloned()
@@ -108,6 +108,25 @@ pub fn save_status_message(message: Option<StatusMessage>, clear_after: u32, cx:
         api::presence::set_status_message(api::presence::SetStatusMessageArgs { text, emoji, clear_after: after }),
         cx,
     );
+}
+
+/// Update our current live activity (optimistic; central broadcasts to watchers and our other devices).
+pub fn set_activity(activity: Option<UserActivity>, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    let payload = activity.as_ref().map(UserActivity::to_payload);
+    model.live.presence.own.update(cx, |o, cx| o.set_activity(activity, cx));
+    fire("set_activity", api::presence::set_activity(api::presence::SetActivityArgs { activity: payload }), cx);
+}
+
+/// Push the user's Activity Presence settings to the core supervisor.
+pub fn sync_activity_config(settings: &decibell_core::config::AppSettings, cx: &mut App) {
+    let config = decibell_core::activity::ActivityConfig::from_settings(settings);
+    fire("update_activity_config", api::presence::update_activity_config(config), cx);
+}
+
+/// List currently running non-system applications for Settings → Activity's "Add Game" picker.
+pub fn list_running_apps() -> LocalBoxFuture<'static, Result<Vec<decibell_core::activity::RunningApp>, UiError>> {
+    Box::pin(async move { core(api::presence::list_running_apps()).await })
 }
 
 /// A view shows these users: watch them while it does. Pair with [`release`].

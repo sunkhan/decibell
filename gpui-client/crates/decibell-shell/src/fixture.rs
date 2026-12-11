@@ -142,6 +142,7 @@ fn presence(name: &str, uid: i64, status: &str, text: &str) -> UserPresencePaylo
         status: status.into(),
         status_text: text.into(),
         status_emoji: String::new(),
+        activity: None,
     }
 }
 
@@ -176,6 +177,7 @@ pub fn events() -> Vec<CoreEvent> {
             status_clear_in: 0.,
             dm_friends_only: false,
             account_idle: false,
+            activity: None,
         }),
         CoreEvent::MembershipsReceived(MembershipsReceivedPayload {
             memberships: vec![
@@ -345,12 +347,6 @@ pub fn apply(scene: Scene, cx: &mut App) -> Model {
         Some(model) => model.clone(),
         None => Model::init(cx, None),
     };
-    // The crash-report notice was dismissed long ago (as on any machine that signed in before).
-    model.settings.update(cx, |s, cx| {
-        let mut settings = s.get().clone();
-        settings.crash_reporting_consent_shown = true;
-        s.apply_loaded(settings, cx);
-    });
     model.auth.update(cx, |a, cx| a.set_booted(Some(ME_NAME.into()), cx));
     for event in events() {
         decibell_model::events::route(&model, event, cx);

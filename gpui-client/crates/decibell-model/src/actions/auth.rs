@@ -32,15 +32,34 @@ pub(crate) async fn boot(model: &Model, core_running: bool, cx: &mut AsyncApp) {
             Err(e) => log::warn!("[loadSettings] load_config failed; using defaults: {e}"),
         }
     }
-    if saved_username.is_some() {
-        model.auth.update(cx, |a, cx| a.set_logging_in(true, cx));
-        match api::auth::auto_login().await {
-            Ok(true) => {}
-            Ok(false) => model.auth.update(cx, |a, cx| a.set_logging_in(false, cx)),
-            Err(_) => model.auth.update(cx, |a, cx| a.set_login_error(None, cx)),
+    if let Some(name) = saved_username {
+        model.auth.update(cx, |a, cx| a.start_auto_login(name, cx));
+        let result = api::auth::auto_login().await;
+        let still_auto = model.auth.read_with(cx, |a, _| a.auto_logging_in);
+        match result {
+            Ok(true) if still_auto => {}
+            Ok(true) => {
+                // User switched to manual sign-in while the connection was still opening.
+                let _ = api::auth::cancel_pending_login().await;
+            }
+            Ok(false) if still_auto => model.auth.update(cx, |a, cx| a.set_logging_in(false, cx)),
+            Err(_) if still_auto => model.auth.update(cx, |a, cx| a.set_login_error(None, cx)),
+            Ok(false) | Err(_) => {}
         }
+    } else {
+        model.auth.update(cx, |a, cx| a.set_booted(None, cx));
     }
-    model.auth.update(cx, |a, cx| a.set_booted(saved_username, cx));
+}
+
+/// Cancel an in-flight saved auto-login and show the manual sign-in page instead.
+pub fn cancel_auto_login(cx: &mut App) {
+    let Some(model) = cx.try_global::<Model>().cloned() else { return };
+    model.auth.update(cx, |a, cx| a.cancel_auto_login(cx));
+    call(cx, api::auth::cancel_pending_login(), |result, _| {
+        if let Err(e) = result {
+            log::warn!("[auth] cancel_pending_login: {e}");
+        }
+    });
 }
 
 /// The sign-in page's submit (`handleLogin`). Success is the `login_succeeded` event.

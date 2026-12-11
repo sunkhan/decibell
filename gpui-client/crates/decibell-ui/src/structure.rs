@@ -348,16 +348,16 @@ pub enum BannerKind {
     /// "Connection lost. Reconnecting...": `h-8 bg-warning text-xs font-semibold text-bg-primary`,
     /// centred.
     Reconnecting,
-    /// The crash-reporting disclosure: `h-9 border-b border-border-divider bg-accent-soft px-4
+    /// A dismissible notice strip: `h-9 border-b border-border-divider bg-accent-soft px-4
     /// text-[12px] text-accent-bright`, with a dismiss button.
     Notice,
 }
 
-/// A strip across the top of the window (`layouts/MainLayout.tsx`, `CrashReportingBanner.tsx`).
+/// A strip across the top of the window (`layouts/MainLayout.tsx`).
 ///
 /// ```ignore
 /// Banner::reconnecting()
-/// Banner::notice("banner", "Decibell sends anonymous crash reports…").on_dismiss(…)
+/// Banner::notice("banner", "New sign-in to your account…").on_dismiss(…)
 /// ```
 #[derive(IntoElement)]
 pub struct Banner {

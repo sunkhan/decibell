@@ -5,6 +5,7 @@
 
 pub mod about;
 pub mod account;
+pub mod activity;
 pub mod appearance;
 pub mod audio;
 pub mod codecs;
@@ -34,6 +35,7 @@ pub enum TabId {
     Devices,
     Appearance,
     Privacy,
+    Activity,
     Audio,
     Keybinds,
     Network,
@@ -42,11 +44,12 @@ pub enum TabId {
 }
 
 impl TabId {
-    pub const ALL: [TabId; 9] = [
+    pub const ALL: [TabId; 10] = [
         TabId::Account,
         TabId::Devices,
         TabId::Appearance,
         TabId::Privacy,
+        TabId::Activity,
         TabId::Audio,
         TabId::Keybinds,
         TabId::Network,
@@ -60,6 +63,7 @@ impl TabId {
             TabId::Devices => "devices",
             TabId::Appearance => "appearance",
             TabId::Privacy => "privacy",
+            TabId::Activity => "activity",
             TabId::Audio => "audio",
             TabId::Keybinds => "keybinds",
             TabId::Network => "network",
@@ -78,6 +82,7 @@ impl TabId {
             TabId::Devices => "Devices",
             TabId::Appearance => "Appearance",
             TabId::Privacy => "Privacy",
+            TabId::Activity => "Activity",
             TabId::Audio => "Audio",
             TabId::Keybinds => "Keybinds",
             TabId::Network => "Network",
@@ -92,6 +97,7 @@ impl TabId {
             TabId::Devices => IconName::SettingsTabDevices,
             TabId::Appearance => IconName::SettingsTabAppearance,
             TabId::Privacy => IconName::SettingsTabPrivacy,
+            TabId::Activity => IconName::SettingsGamepad,
             TabId::Audio => IconName::SettingsTabAudio,
             TabId::Keybinds => IconName::SettingsTabKeybinds,
             TabId::Network => IconName::SettingsTabNetwork,
@@ -107,6 +113,7 @@ pub enum TabView {
     Devices(Entity<devices::DevicesTab>),
     Appearance(Entity<appearance::AppearanceTab>),
     Privacy(Entity<privacy::PrivacyTab>),
+    Activity(Entity<activity::ActivityTab>),
     Audio(Entity<audio::AudioTab>),
     Keybinds(Entity<keybinds::KeybindsTab>),
     Network(Entity<network::NetworkTab>),
@@ -121,6 +128,7 @@ impl TabView {
             TabId::Devices => TabView::Devices(cx.new(|cx| devices::DevicesTab::new(close, window, cx))),
             TabId::Appearance => TabView::Appearance(cx.new(|cx| appearance::AppearanceTab::new(close, window, cx))),
             TabId::Privacy => TabView::Privacy(cx.new(|cx| privacy::PrivacyTab::new(close, window, cx))),
+            TabId::Activity => TabView::Activity(cx.new(|cx| activity::ActivityTab::new(close, window, cx))),
             TabId::Audio => TabView::Audio(cx.new(|cx| audio::AudioTab::new(close, window, cx))),
             TabId::Keybinds => TabView::Keybinds(cx.new(|cx| keybinds::KeybindsTab::new(close, window, cx))),
             TabId::Network => TabView::Network(cx.new(|cx| network::NetworkTab::new(close, window, cx))),
@@ -135,6 +143,7 @@ impl TabView {
             TabView::Devices(_) => TabId::Devices,
             TabView::Appearance(_) => TabId::Appearance,
             TabView::Privacy(_) => TabId::Privacy,
+            TabView::Activity(_) => TabId::Activity,
             TabView::Audio(_) => TabId::Audio,
             TabView::Keybinds(_) => TabId::Keybinds,
             TabView::Network(_) => TabId::Network,
@@ -149,6 +158,7 @@ impl TabView {
             TabView::Devices(v) => v.clone().into(),
             TabView::Appearance(v) => v.clone().into(),
             TabView::Privacy(v) => v.clone().into(),
+            TabView::Activity(v) => v.clone().into(),
             TabView::Audio(v) => v.clone().into(),
             TabView::Keybinds(v) => v.clone().into(),
             TabView::Network(v) => v.clone().into(),

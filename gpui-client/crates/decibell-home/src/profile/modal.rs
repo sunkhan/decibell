@@ -5,10 +5,16 @@
 //! encryption — our own fingerprint, or for someone else the conversation's safety number, their
 //! fingerprint, the pin and the last key change.
 
-use decibell_common::{StatusMessageText, UserAvatar, Watch, dot_presence, presence_of, status_message_of, want_member};
+use std::time::Duration;
+
+use decibell_common::{
+    ActivityCard, StatusMessageText, UserAvatar, Watch, activity_of, dot_presence, now_unix_secs, presence_of,
+    status_message_of, want_member,
+};
 use decibell_core::api;
 use decibell_model::live::e2ee::E2eeStatus;
 use decibell_model::live::friends::{Friend, FriendAction, FriendStatus};
+use decibell_model::live::presence::ActivitiesChanged;
 use decibell_model::stores::community::{Member, Role};
 use decibell_model::stores::overlays::modal;
 use decibell_model::{Model, ServerId, Uid, actions};
@@ -16,7 +22,7 @@ use decibell_text::input::{InputState, InputStyle, TextArea, TextInput};
 use decibell_ui::{ActiveTheme as _, CloseRequest, FontRole, Icon, IconName, Label, Modal, ScrollArea, StatusDot};
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, Global, IntoElement, Render, SharedString,
-    Subscription, Window, div, prelude::*, px,
+    Subscription, Task, Window, div, prelude::*, px,
 };
 
 use super::role_chips;
@@ -54,6 +60,8 @@ pub struct ProfileModal {
     /// The `select-text` values drawn (About's values, the safety number's groups, fingerprints):
     /// read-only fields, by place, made when first drawn and dropped when the screen closes.
     values: std::collections::HashMap<SharedString, Entity<InputState>>,
+    /// 1 s ticker for elapsed / progress bar ONLY while open and showing an activity with `started_at > 0`.
+    activity_timer: Option<Task<()>>,
     community: Vec<Subscription>,
     _watch: Watch,
     _subscriptions: Vec<Subscription>,
@@ -82,6 +90,16 @@ impl ProfileModal {
             }),
             // Our status reaching "ready" asks for the safety number.
             cx.observe(&model.live.e2ee, |this, _, cx| this.want_info(cx)),
+            cx.subscribe(&model.live.presence.activities, |this, _, changed: &ActivitiesChanged, cx| {
+                if this.open && this.shown.is_some_and(|(u, _)| changed.0.contains(&u)) {
+                    this.follow_activity_timer(cx);
+                }
+            }),
+            cx.observe(&model.live.presence.own, |this, _, cx| {
+                if this.open {
+                    this.follow_activity_timer(cx);
+                }
+            }),
         ];
         let mut this = Self {
             shown: None,
@@ -89,6 +107,7 @@ impl ProfileModal {
             tab: ProfileTab::Profile,
             busy: false,
             values: Default::default(),
+            activity_timer: None,
             community: Vec::new(),
             _watch: watch,
             _subscriptions: subscriptions,
@@ -113,13 +132,39 @@ impl ProfileModal {
             self.follow_community(cx);
             self.open = true;
             self.want_info(cx);
+            self.follow_activity_timer(cx);
             cx.notify();
         } else if !open && self.open {
             self.open = false;
+            self.activity_timer = None;
             self.community.clear();
             self.values.clear();
             cx.notify();
         }
+    }
+
+    fn follow_activity_timer(&mut self, cx: &mut Context<Self>) {
+        let needs_tick = self
+            .open
+            .then_some(self.shown)
+            .flatten()
+            .and_then(|(uid, _)| activity_of(uid, cx))
+            .is_some_and(|a| a.started_at > 0);
+        if !needs_tick {
+            self.activity_timer = None;
+            return;
+        }
+        if self.activity_timer.is_some() {
+            return;
+        }
+        self.activity_timer = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        }));
     }
 
     fn follow_community(&mut self, cx: &mut Context<Self>) {
@@ -324,7 +369,11 @@ impl ProfileModal {
             .child(div().flex().flex_col().flex_none().gap_2().children(rows.iter().map(|(l, _)| Label::new(l.clone()).size(13.).color(muted))))
             .child(div().flex().flex_col().flex_1().min_w_0().gap_2().children(values))
             .into_any_element();
-        let mut cards = vec![card("About".into(), None, false, None, vec![about], cx)];
+        let mut cards = Vec::new();
+        if let Some(act) = activity_of(s.uid, cx) {
+            cards.push(ActivityCard::new(act, now_unix_secs()).into_any_element());
+        }
+        cards.push(card("About".into(), None, false, None, vec![about], cx));
         if s.server.is_some() {
             let title: SharedString = s.server_name.as_ref().map_or_else(|| "Roles".into(), |n| format!("Roles in {n}").into());
             let chips = role_chips(&s.roles, s.member.as_ref().map_or(&[][..], |m| &m.role_ids[..]), s.member.as_ref().is_some_and(|m| m.is_owner), cx);

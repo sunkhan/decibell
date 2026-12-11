@@ -194,6 +194,8 @@ pub async fn shutdown() -> Result<(), CoreError> {
                 let _ = tokio::time::timeout(std::time::Duration::from_millis(500), tx.send(pkt)).await;
             }
         }
+        crate::activity::stop();
+        crate::presence::reset();
         media::watched_streams_clear();
 
         // Drop in reverse start-up order: media engines first (they may

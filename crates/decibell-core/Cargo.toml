@@ -170,7 +170,10 @@ windows = { version = "0.61", features = [
     # GraphicsCaptureSession.IsBorderRequired exists (Win11+): if yes,
     # WGC captures borderless and stays preferred; if no (Win10),
     # monitors go through DXGI duplication instead.
+    "Foundation",
+    "Foundation_Collections",
     "Foundation_Metadata",
+    "Media_Control",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
     "Win32_Graphics_Direct3D",

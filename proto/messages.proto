@@ -323,6 +323,8 @@ message Packet {
     PASSWORD_CHANGE_RES  = 178;   // central→requester
     // Membership ended (a19, the twin of MEMBERSHIP_ADDED): left, kicked, banned, or cleaned up.
     MEMBERSHIP_REMOVED   = 179;   // central→every session of the account (a device's own clean-up: its other sessions)
+    // Activity presence (Playing {game}, Listening to {track}, Rich Presence IPC): session-only.
+    SET_ACTIVITY_REQ     = 180;   // client→central
   }
 
   Type type = 1;
@@ -545,6 +547,7 @@ message Packet {
     PasswordChangeRequest    password_change_req    = 179;
     PasswordChangeResponse   password_change_res    = 180;
     MembershipRemoved        membership_removed     = 181;
+    SetActivityRequest       set_activity_req       = 182;
   }
 }
 
@@ -651,6 +654,8 @@ message LoginResponse {
   // This central serves the device list, signing devices out and password
   // changes (devices design); without it the client hides them.
   bool devices = 21;
+  // Active session activity on another already-signed-in device of this account, if any.
+  UserActivity activity = 22;
 }
 
 // --- Devices and passwords (docs/superpowers/specs/2026-10-19-devices-and-password-design.md) ---
@@ -796,6 +801,32 @@ enum PresenceStatus {
   PRESENCE_INVISIBLE = 3;
 }
 
+enum ActivityType {
+  ACTIVITY_PLAYING   = 0;
+  ACTIVITY_LISTENING = 1;
+  ACTIVITY_WATCHING  = 2;
+  ACTIVITY_COMPETING = 3;
+}
+
+// Session-only activity presence ("Playing Elden Ring", "Listening to Spotify",
+// external Rich Presence IPC). Never persisted; cleared when the reporting session
+// disconnects or sends an empty `name`.
+message UserActivity {
+  ActivityType type = 1;
+  string name = 2;        // app / game / player name (<= 128 chars)
+  string details = 3;     // track title, workspace, match mode (<= 128 chars)
+  string state = 4;       // artist, party state (<= 128 chars)
+  int64 started_at = 5;   // unix seconds; 0 = none
+  int64 ends_at = 6;      // unix seconds; 0 = none (progress bar for Listening)
+  string large_text = 7;  // optional tooltip / album name (<= 128 chars)
+  string app_id = 8;      // optional IPC application id (<= 64 chars)
+}
+
+// Client→central: report this session's current activity (absent or empty `name` clears it).
+message SetActivityRequest {
+  UserActivity activity = 1;
+}
+
 message UserPresence {
   string username = 1;
   string avatar_version = 2;   // '' when no avatar set
@@ -806,6 +837,8 @@ message UserPresence {
   string status_text = 4;
   string status_emoji = 5;
   int64 uid = 6;
+  // Current activity ("Playing ...", "Listening to ...", etc.); absent when none.
+  UserActivity activity = 7;
 }
 
 // The answer to a PRESENCE_SUBSCRIBE, for the accounts it newly watches:
@@ -875,6 +908,8 @@ message OwnPresence {
   bool   dm_friends_only = 5;
   // Every device of the account is idle: others see an Online user as Away.
   bool   idle = 6;
+  // Current winning activity across the account's connected sessions.
+  UserActivity activity = 7;
 }
 
 // Client→community: while true, the community reports this member as

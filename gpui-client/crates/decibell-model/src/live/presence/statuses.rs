@@ -24,7 +24,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use decibell_core::events::UserPresencePayload;
+use decibell_core::events::{UserActivityPayload, UserPresencePayload};
 use gpui::{Context, EventEmitter, SharedString, Task};
 
 use crate::ids::Uid;
@@ -333,6 +333,173 @@ impl StatusMessages {
     }
 }
 
+/// Activity category ("Playing Elden Ring", "Listening to Spotify", …).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ActivityType {
+    #[default]
+    Playing,
+    Listening,
+    Watching,
+    Competing,
+}
+
+impl ActivityType {
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "listening" => Self::Listening,
+            "watching" => Self::Watching,
+            "competing" => Self::Competing,
+            _ => Self::Playing,
+        }
+    }
+
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::Playing => "playing",
+            Self::Listening => "listening",
+            Self::Watching => "watching",
+            Self::Competing => "competing",
+        }
+    }
+
+    pub fn verb(self) -> &'static str {
+        match self {
+            Self::Playing => "Playing",
+            Self::Listening => "Listening to",
+            Self::Watching => "Watching",
+            Self::Competing => "Competing in",
+        }
+    }
+
+    pub fn header(self) -> &'static str {
+        match self {
+            Self::Playing => "PLAYING",
+            Self::Listening => "LISTENING TO",
+            Self::Watching => "WATCHING",
+            Self::Competing => "COMPETING IN",
+        }
+    }
+}
+
+/// One user's live activity (game, music/media, or Rich Presence IPC).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct UserActivity {
+    pub activity_type: ActivityType,
+    pub name: SharedString,
+    pub details: SharedString,
+    pub state: SharedString,
+    pub started_at: i64,
+    pub ends_at: i64,
+    pub large_text: SharedString,
+    pub app_id: SharedString,
+}
+
+impl UserActivity {
+    pub fn from_payload(p: &UserActivityPayload) -> Option<Self> {
+        if p.name.is_empty() {
+            return None;
+        }
+        Some(UserActivity {
+            activity_type: ActivityType::parse(&p.activity_type),
+            name: p.name.clone().into(),
+            details: p.details.clone().into(),
+            state: p.state.clone().into(),
+            started_at: p.started_at,
+            ends_at: p.ends_at,
+            large_text: p.large_text.clone().into(),
+            app_id: p.app_id.clone().into(),
+        })
+    }
+
+    pub fn to_payload(&self) -> UserActivityPayload {
+        UserActivityPayload {
+            activity_type: self.activity_type.as_wire().to_string(),
+            name: self.name.to_string(),
+            details: self.details.to_string(),
+            state: self.state.to_string(),
+            started_at: self.started_at,
+            ends_at: self.ends_at,
+            large_text: self.large_text.to_string(),
+            app_id: self.app_id.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActivitiesChanged(pub Vec<Uid>);
+
+/// Visible online users' current activities. Separate from `Presence` so
+/// activity updates never regroup member lists.
+#[derive(Default)]
+pub struct Activities {
+    activities: HashMap<Uid, UserActivity>,
+}
+
+impl EventEmitter<ActivitiesChanged> for Activities {}
+
+impl Activities {
+    pub fn get(&self, uid: Uid) -> Option<&UserActivity> {
+        self.activities.get(&uid)
+    }
+
+    pub fn apply_covered(&mut self, covered: &[Uid], users: &[UserPresencePayload], cx: &mut Context<Self>) {
+        let mut changed = Vec::new();
+        let listed: HashMap<Uid, Option<UserActivity>> = users
+            .iter()
+            .map(|u| (u.uid, u.activity.as_ref().and_then(UserActivity::from_payload)))
+            .collect();
+        for uid in covered.iter().copied().filter(|u| *u > 0) {
+            let next = listed.get(&uid).cloned().flatten();
+            if self.set(uid, next) {
+                changed.push(uid);
+            }
+        }
+        for u in users.iter().filter(|u| u.uid > 0 && !covered.contains(&u.uid)) {
+            if self.set(u.uid, u.activity.as_ref().and_then(UserActivity::from_payload)) {
+                changed.push(u.uid);
+            }
+        }
+        if !changed.is_empty() {
+            cx.emit(ActivitiesChanged(changed));
+            cx.notify();
+        }
+    }
+
+    pub fn apply_delta(
+        &mut self,
+        uid: Uid,
+        online: bool,
+        activity: Option<&UserActivityPayload>,
+        cx: &mut Context<Self>,
+    ) {
+        let next = if online { activity.and_then(UserActivity::from_payload) } else { None };
+        if self.set(uid, next) {
+            cx.emit(ActivitiesChanged(vec![uid]));
+            cx.notify();
+        }
+    }
+
+    fn set(&mut self, uid: Uid, next: Option<UserActivity>) -> bool {
+        if self.activities.get(&uid) == next.as_ref() {
+            return false;
+        }
+        match next {
+            Some(a) => self.activities.insert(uid, a),
+            None => self.activities.remove(&uid),
+        };
+        true
+    }
+
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        if !self.activities.is_empty() {
+            let uids = self.activities.drain().map(|(u, _)| u).collect();
+            cx.emit(ActivitiesChanged(uids));
+            cx.notify();
+        }
+    }
+}
+
 /// Our own presence (the sign-in reply and `own_presence`, any device's change).
 #[derive(Default)]
 pub struct OwnPresence {
@@ -344,6 +511,8 @@ pub struct OwnPresence {
     /// Every device of the account is idle: others then see Online as Away, and so do we.
     pub account_idle: bool,
     pub message: Option<StatusMessage>,
+    /// Current live activity across our signed-in devices.
+    pub activity: Option<UserActivity>,
     /// When central clears it; none = never.
     pub clears_at: Option<Instant>,
     /// Hides our message at `clears_at` (central clears it for everyone else on its own
@@ -373,16 +542,25 @@ impl OwnPresence {
         supported: bool,
         status: &str,
         message: Option<StatusMessage>,
+        activity: Option<UserActivity>,
         clears_in: Duration,
         account_idle: bool,
         now: Instant,
         cx: &mut Context<Self>,
     ) {
         let status = OwnStatus::parse(status);
+        let mut notify = false;
         if (self.supported, self.status, self.account_idle) != (supported, status, account_idle) {
             self.supported = supported;
             self.status = status;
             self.account_idle = account_idle;
+            notify = true;
+        }
+        if self.activity != activity {
+            self.activity = activity;
+            notify = true;
+        }
+        if notify {
             cx.notify();
         }
         let clears_at = (message.is_some() && !clears_in.is_zero()).then(|| now + clears_in);
@@ -396,6 +574,13 @@ impl OwnPresence {
         };
         if self.message != message || !same_deadline {
             self.set_message(message, clears_at, cx);
+        }
+    }
+
+    pub fn set_activity(&mut self, activity: Option<UserActivity>, cx: &mut Context<Self>) {
+        if self.activity != activity {
+            self.activity = activity;
+            cx.notify();
         }
     }
 
@@ -469,6 +654,7 @@ mod tests {
             status: status.into(),
             status_text: text.into(),
             status_emoji: String::new(),
+            activity: None,
         }
     }
 
@@ -514,7 +700,7 @@ mod tests {
         let own = cx.new(|_| OwnPresence::default());
         let msg = StatusMessage::of("brb", "☕");
         let t0 = cx.executor().now();
-        own.update(cx, |o, cx| o.apply_account(true, "online", msg.clone(), Duration::from_secs(1800), false, t0, cx));
+        own.update(cx, |o, cx| o.apply_account(true, "online", msg.clone(), None, Duration::from_secs(1800), false, t0, cx));
         own.read_with(cx, |o, _| {
             assert!(o.clear_pending());
             assert_eq!(o.display(), DisplayStatus::Online);
@@ -522,7 +708,7 @@ mod tests {
         cx.executor().advance_clock(Duration::from_secs(600));
         // The echo, 600 s later, says "1200 s left": the same deadline.
         let t1 = cx.executor().now();
-        own.update(cx, |o, cx| o.apply_account(true, "online", msg.clone(), Duration::from_secs(1200), true, t1, cx));
+        own.update(cx, |o, cx| o.apply_account(true, "online", msg.clone(), None, Duration::from_secs(1200), true, t1, cx));
         own.read_with(cx, |o, _| {
             assert_eq!(o.clears_at, Some(t0 + Duration::from_secs(1800)));
             assert_eq!(o.display(), DisplayStatus::Away, "every device idle: Away");
@@ -539,11 +725,52 @@ mod tests {
         // A message with no deadline holds no timer.
         own.update(cx, |o, cx| o.set_message(StatusMessage::of("x", ""), None, cx));
         own.read_with(cx, |o, _| assert!(!o.clear_pending()));
-        own.update(cx, |o, cx| o.apply_account(true, "invisible", None, Duration::ZERO, false, t1, cx));
+        own.update(cx, |o, cx| o.apply_account(true, "invisible", None, None, Duration::ZERO, false, t1, cx));
         own.read_with(cx, |o, _| {
             assert_eq!(o.display(), DisplayStatus::Invisible);
             assert!(o.message.is_none());
         });
+    }
+
+    #[gpui::test]
+    fn activities_ride_presence(cx: &mut TestAppContext) {
+        let a = cx.new(|_| Activities::default());
+        let mut u2 = user(2, "online", "");
+        u2.activity = Some(UserActivityPayload {
+            activity_type: "playing".into(),
+            name: "Elden Ring".into(),
+            details: "Limgrave".into(),
+            state: String::new(),
+            started_at: 1000,
+            ends_at: 0,
+            large_text: String::new(),
+            app_id: "steam:1245620".into(),
+        });
+        a.update(cx, |a, cx| a.apply_covered(&[2, 3], &[u2], cx));
+        a.read_with(cx, |a, _| {
+            let act = a.get(2).expect("activity set");
+            assert_eq!(act.activity_type, ActivityType::Playing);
+            assert_eq!(act.name.as_ref(), "Elden Ring");
+            assert!(a.get(3).is_none());
+        });
+        let spotify = UserActivityPayload {
+            activity_type: "listening".into(),
+            name: "Spotify".into(),
+            details: "Time".into(),
+            state: "Pink Floyd".into(),
+            started_at: 2000,
+            ends_at: 2413,
+            large_text: String::new(),
+            app_id: String::new(),
+        };
+        a.update(cx, |a, cx| a.apply_delta(2, true, Some(&spotify), cx));
+        a.read_with(cx, |a, _| {
+            let act = a.get(2).expect("updated");
+            assert_eq!(act.activity_type, ActivityType::Listening);
+            assert_eq!(act.name.as_ref(), "Spotify");
+        });
+        a.update(cx, |a, cx| a.apply_delta(2, false, Some(&spotify), cx));
+        a.read_with(cx, |a, _| assert!(a.get(2).is_none(), "offline clears activity"));
     }
 
     #[test]

@@ -10,7 +10,7 @@
 //! - [`hotkeys`]: the focused hotkey fallback the root feeds, and its self-test.
 //! - [`registry`]: every screen and self-test of the workspace.
 //! - [`updater`]: the updater (`decibell-release`) driven from the app: Settings → About, the
-//!   one-shot check timer, Restart; [`crash`]: crash reports started and fed the names to scrub.
+//!   one-shot check timer, Restart.
 //! - [`video`]: the video crate wired to the model and the core.
 //!
 //! Development builds only (feature `dev`, the default; never the `ship` build):
@@ -32,7 +32,6 @@ pub mod boot;
 pub mod capture_screens;
 #[cfg(feature = "dev")]
 pub mod copy_image;
-pub mod crash;
 #[cfg(feature = "dev-local")]
 pub mod dev;
 pub mod hotkeys;

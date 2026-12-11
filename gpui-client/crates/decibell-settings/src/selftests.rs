@@ -126,11 +126,6 @@ pub fn selftests() -> Vec<SelfTest> {
             about: "Settings → Codecs: the AV1 and H.265 switches (where this machine encodes them) and Take stream with me, clicked, reach the core and outlive a restart; Refresh probes both again (Refreshing…, then the lists)",
             run: |cx| Box::pin(perf1(cx, "settings-codecs", Phases::Restart)),
         },
-        SelfTest {
-            name: "settings-crash-banner",
-            about: "a new profile's main view shows the crash reports banner (\"… You can disable this in Settings → Privacy.\"); its ✕ hides it, and after a restart it stays hidden",
-            run: |cx| Box::pin(perf1(cx, "settings-crash-banner", Phases::Restart)),
-        },
     ]
     .into_iter()
     .chain(accounts::selftests())
@@ -503,7 +498,6 @@ pub fn checks() -> Vec<SelfTest> {
         SelfTest { name: "settings-network-leave", about: "(in the app) leaving Network applies a typed speed", run: |cx| Box::pin(check_network_leave(cx)) },
         SelfTest { name: "settings-idle", about: "(in the app) every tab at rest", run: |cx| Box::pin(check_idle(cx)) },
         SelfTest { name: "settings-close-ways", about: "(in the app) ✕, the backdrop, About's notice", run: |cx| Box::pin(check_close_ways(cx)) },
-        SelfTest { name: "settings-crash-banner", about: "(in the app) the first-run crash reports banner", run: |cx| Box::pin(check_crash_banner(cx)) },
         SelfTest { name: "settings-codecs", about: "(in the app) Settings → Codecs", run: |cx| Box::pin(check_codecs(cx)) },
         SelfTest { name: "settings-audio-in-voice", about: "(in the app) the Audio tab's meter in a voice session", run: |cx| Box::pin(check_audio_in_voice(cx)) },
     ]
@@ -2091,34 +2085,6 @@ async fn forgot_passphrase(cx: &TestCx) -> Result<()> {
     cx.log(format_args!("reset from the unlock prompt: key {key_before} → {key_after}, ready; the toast: {toast}"));
     ensure!(toast, "no \"Encryption keys reset\" toast");
     log_out(cx).await
-}
-
-/// The first-run disclosure (`CrashReportingBanner`): on a new profile it shows over the main view
-/// until its ✕, and never again (the flag is saved; the restart reads it).
-async fn check_crash_banner(cx: TestCx) -> Result<()> {
-    signed_in(&cx).await?;
-    let shown_flag = |cx: &App| model(cx).settings.read(cx).get().crash_reporting_consent_shown;
-    if phase() == 2 {
-        cx.settle().await?;
-        draw_pending(&cx)?;
-        let (flag, banner) = cx.update(|_, cx| (shown_flag(cx), probes::flag_set("crash-banner")))?;
-        cx.log(format_args!("after the restart: dismissed {flag}, the banner drawn {banner}"));
-        ensure!(flag && !banner, "the banner came back after a restart (dismissed {flag}, drawn {banner})");
-        return log_out(&cx).await;
-    }
-    ensure!(!cx.update(|_, cx| shown_flag(cx))?, "a new profile starts with the banner already dismissed");
-    let banner = wait_probe(&cx, "crash-banner").await?;
-    cx.log(format_args!("a new profile: the banner is drawn ({:.0} × {:.0} px)", f32::from(banner.size.width), f32::from(banner.size.height)));
-    step(&cx, "the banner's ✕", async |cx| click_probe(cx, "crash-banner-dismiss").await, |cx| {
-        model(cx).settings.read(cx).get().crash_reporting_consent_shown
-    })
-    .await?;
-    draw_pending(&cx)?;
-    ensure!(!probes::flag_set("crash-banner"), "the main view still draws the banner after its ✕");
-    cx.log("✕: dismissed and gone");
-    // Let the debounced save reach config.json before the restart.
-    cx.sleep(Duration::from_millis(800)).await;
-    Ok(())
 }
 
 /// "Show me as Away": the select, by the keyboard as a person would (open, arrows, Enter), sets

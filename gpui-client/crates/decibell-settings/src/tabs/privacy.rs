@@ -1,13 +1,11 @@
 //! Settings → Privacy (`PrivacyTab.tsx`, `features/e2ee/E2eeSection.tsx`): the encryption card,
-//! friends-only DMs, "Show me as Away" with its threshold, link previews, unfiltered GIF search and
-//! anonymous crash reports. Every control applies at once (the renderer saves on each change).
+//! friends-only DMs, "Show me as Away" with its threshold, link previews and unfiltered GIF
+//! search. Every control applies at once (the renderer saves on each change).
 //!
 //! Friends-only DMs is the account's (CLAUDE.md "User statuses"): the toggle flips the one copy
 //! (`Settings::friends_only_dms`) and asks central (`actions::dm::set_friends_only_dms`); central's
 //! answer comes back as `own_presence`, which the model adopts when it differs, so the switch
-//! settles on the account's value. Crash reports take effect at the next start (the renderer's
-//! words); reporting itself is a later task: the choice is kept where the renderer keeps it
-//! (`crash_reporting_enabled` in `config.json`).
+//! settles on the account's value.
 
 use decibell_common::Watch;
 use decibell_model::live::e2ee::{E2eeStatus, PassphraseMode};
@@ -32,7 +30,6 @@ struct Shown {
     away_after: u32,
     link_previews: bool,
     gif_unfiltered: bool,
-    crash_reports: bool,
 }
 
 fn shown(s: &decibell_core::config::AppSettings) -> Shown {
@@ -41,7 +38,6 @@ fn shown(s: &decibell_core::config::AppSettings) -> Shown {
         away_after: s.away_after_minutes,
         link_previews: s.link_previews_enabled,
         gif_unfiltered: s.gif_unfiltered,
-        crash_reports: s.crash_reporting_enabled,
     }
 }
 
@@ -114,16 +110,6 @@ impl Render for PrivacyTab {
                     s.gif_unfiltered,
                 )
                 .on_toggle(move |_, _, cx| change(cx, |v| v.gif_unfiltered = !s.gif_unfiltered)),
-            )
-            .child(
-                ToggleRow::new(
-                    "privacy-crash-reports",
-                    "Send anonymous crash reports",
-                    "Helps fix bugs that happen in the field. No usernames, no message contents, no server names. Restart required for changes to apply.",
-                    s.crash_reports,
-                )
-                // No live SDK teardown: takes effect on the next launch.
-                .on_toggle(move |_, _, cx| change(cx, |v| v.crash_reporting_enabled = !s.crash_reports)),
             );
         super::pane(TabId::Privacy, &self.scroll, &self.close).child(body)
     }

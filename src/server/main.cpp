@@ -465,6 +465,7 @@ private:
             case P::SET_STATUS_REQ:
             case P::SET_IDLE_REQ:
             case P::SET_STATUS_MESSAGE_REQ:
+            case P::SET_ACTIVITY_REQ:
             case P::DM_PRIVACY:
                 return &status_bucket_;
             case P::E2EE_PUBLISH_KEYS_REQ:
@@ -1834,6 +1835,32 @@ private:
             manager_.set_idle(shared_from_this(), idle);
         }
 
+        // --- ACTIVITY PRESENCE ---
+        // Session-only ("Playing ...", "Listening to ...", Rich Presence IPC).
+        // Never persisted; cleared when the reporting connection disconnects or
+        // sends an empty name.
+        else if (packet.type() == chatproj::Packet::SET_ACTIVITY_REQ) {
+            if (!authenticated_ || !packet.has_set_activity_req()) return;
+            Activity act;
+            if (packet.set_activity_req().has_activity()) {
+                const auto& req = packet.set_activity_req().activity();
+                act.name = normalize_status_line(req.name(), STATUS_TEXT_MAX_CHARS);
+                if (!act.name.empty()) {
+                    act.type = chatproj::ActivityType_IsValid(req.type()) ? req.type() : chatproj::ACTIVITY_PLAYING;
+                    act.details = normalize_status_line(req.details(), STATUS_TEXT_MAX_CHARS);
+                    act.state = normalize_status_line(req.state(), STATUS_TEXT_MAX_CHARS);
+                    act.started_at = std::max<int64_t>(0, req.started_at());
+                    act.ends_at = std::max<int64_t>(0, req.ends_at());
+                    if (act.ends_at > 0 && act.started_at > 0 && act.ends_at < act.started_at) {
+                        act.ends_at = 0;
+                    }
+                    act.large_text = normalize_status_line(req.large_text(), STATUS_TEXT_MAX_CHARS);
+                    act.app_id = normalize_status_line(req.app_id(), 64);
+                }
+            }
+            manager_.set_activity(shared_from_this(), std::move(act));
+        }
+
         // --- CUSTOM STATUS MESSAGE ---
         // Text + emoji shown under the user's name, saved on the account
         // and cleared by the sweep after the chosen time. Others see it
@@ -2322,6 +2349,17 @@ private:
             resp->set_status_clear_in(std::max<int64_t>(1, p.status_expires_at - unix_now()));
         }
         resp->set_dm_friends_only(p.dm_friends_only);
+        if (!p.activity.empty()) {
+            auto* a = resp->mutable_activity();
+            a->set_type(p.activity.type);
+            a->set_name(p.activity.name);
+            a->set_details(p.activity.details);
+            a->set_state(p.activity.state);
+            a->set_started_at(p.activity.started_at);
+            a->set_ends_at(p.activity.ends_at);
+            a->set_large_text(p.activity.large_text);
+            a->set_app_id(p.activity.app_id);
+        }
         return make_frame(resp_packet);
     }
 
@@ -2428,11 +2466,12 @@ struct PresenceView {
     chatproj::PresenceStatus status;
     std::string text;
     std::string emoji;
+    Activity activity;
     explicit PresenceView(const Presence& p)
-        : visible(p.visible()), status(p.effective()), text(p.status_text), emoji(p.status_emoji) {}
+        : visible(p.visible()), status(p.effective()), text(p.status_text), emoji(p.status_emoji), activity(p.activity) {}
     bool operator!=(const PresenceView& o) const {
         return visible != o.visible ||
-               (visible && (status != o.status || text != o.text || emoji != o.emoji));
+               (visible && (status != o.status || text != o.text || emoji != o.emoji || activity != o.activity));
     }
 };
 
@@ -2440,7 +2479,7 @@ struct PresenceView {
 bool own_view_differs(const Presence& a, const Presence& b) {
     return a.status != b.status || a.status_text != b.status_text || a.status_emoji != b.status_emoji ||
            a.status_expires_at != b.status_expires_at || a.dm_friends_only != b.dm_friends_only ||
-           a.idle != b.idle;
+           a.idle != b.idle || a.activity != b.activity;
 }
 
 void deliver_all(const std::vector<std::shared_ptr<Session>>& targets, const Frame& frame) {
@@ -2489,6 +2528,17 @@ void SessionManager::Fanout::run() {
     for (const auto& [to, frame] : sends) deliver_all(to, frame);
 }
 
+void SessionManager::fill_activity(chatproj::UserActivity* out, const Activity& a) {
+    out->set_type(a.type);
+    out->set_name(a.name);
+    out->set_details(a.details);
+    out->set_state(a.state);
+    out->set_started_at(a.started_at);
+    out->set_ends_at(a.ends_at);
+    out->set_large_text(a.large_text);
+    out->set_app_id(a.app_id);
+}
+
 void SessionManager::fill_presence(chatproj::UserPresence* entry, int64_t uid, const Presence& p) {
     entry->set_uid(uid);
     entry->set_username(p.username);
@@ -2496,6 +2546,7 @@ void SessionManager::fill_presence(chatproj::UserPresence* entry, int64_t uid, c
     entry->set_status(p.effective());
     entry->set_status_text(p.status_text);
     entry->set_status_emoji(p.status_emoji);
+    if (!p.activity.empty()) fill_activity(entry->mutable_activity(), p.activity);
 }
 
 chatproj::Packet SessionManager::presence_delta(int64_t uid, const std::string& username, const Presence* p) {
@@ -2524,6 +2575,7 @@ chatproj::Packet SessionManager::own_presence(const Presence& p) {
     if (p.status_expires_at > 0) o->set_status_clear_in(std::max<int64_t>(1, p.status_expires_at - unix_now()));
     o->set_dm_friends_only(p.dm_friends_only);
     o->set_idle(p.idle);
+    if (!p.activity.empty()) fill_activity(o->mutable_activity(), p.activity);
     return packet;
 }
 
@@ -2566,6 +2618,24 @@ void SessionManager::recompute_idle_locked(Account& account) {
     account.presence.idle = all;
 }
 
+void SessionManager::recompute_activity_locked(Account& account) {
+    uint64_t best_seq = 0;
+    const Activity* best = nullptr;
+    for (const auto& s : account.sessions) {
+        auto it = sessions_.find(s);
+        if (it == sessions_.end() || it->second.activity.empty()) continue;
+        if (!best || it->second.activity_seq > best_seq) {
+            best = &it->second.activity;
+            best_seq = it->second.activity_seq;
+        }
+    }
+    if (best) {
+        account.presence.activity = *best;
+    } else {
+        account.presence.activity = Activity{};
+    }
+}
+
 void SessionManager::presence_changed_locked(int64_t uid, const Account& account, const Presence& before,
                                              const Session* except, Fanout& out) {
     const Presence& p = account.presence;
@@ -2599,6 +2669,8 @@ void SessionManager::sign_out_locked(const std::shared_ptr<Session>& session, Co
     unwatch_all_locked(session.get(), conn);
     call_leave_locked(session.get(), conn.device_id, out);
     conn.uid = 0;
+    conn.activity = Activity{};
+    conn.activity_seq = 0;
     if (uid <= 0) return;
     auto acc = accounts_.find(uid);
     if (acc == accounts_.end()) return;
@@ -2620,6 +2692,7 @@ void SessionManager::sign_out_locked(const std::shared_ptr<Session>& session, Co
     // everywhere it still is.
     const Presence before = account.presence;
     recompute_idle_locked(account);
+    recompute_activity_locked(account);
     presence_changed_locked(uid, account, before, nullptr, out);
 }
 
@@ -2717,7 +2790,7 @@ namespace {
 bool login_view_differs(const Presence& a, const Presence& b) {
     return a.username != b.username || a.status != b.status || a.status_text != b.status_text ||
            a.status_emoji != b.status_emoji || a.status_expires_at != b.status_expires_at ||
-           a.dm_friends_only != b.dm_friends_only;
+           a.dm_friends_only != b.dm_friends_only || a.activity != b.activity;
 }
 }  // namespace
 
@@ -2762,6 +2835,8 @@ SessionManager::Bound SessionManager::bind(const std::shared_ptr<Session>& sessi
         conn.uid = uid;
         conn.device_id = device_id;
         conn.idle = false;
+        conn.activity = Activity{};
+        conn.activity_seq = 0;
         account.sessions.push_back(session);
         Frame answer = reply;
         if (fresh) {
@@ -2769,6 +2844,7 @@ SessionManager::Bound SessionManager::bind(const std::shared_ptr<Session>& sessi
             // an invisible user never flashes online.
             account.presence = std::move(presence);
             account.presence.idle = false;
+            account.presence.activity = Activity{};
             if (account.presence.visible()) {
                 out.add(watcher_sessions_locked(uid),
                         make_frame(presence_delta(uid, account.presence.username, &account.presence)));
@@ -2776,9 +2852,10 @@ SessionManager::Bound SessionManager::bind(const std::shared_ptr<Session>& sessi
         } else {
             // Already online elsewhere (or swapping its only device): the
             // live presence stands. An active device ends auto-away.
-            if (login_view_differs(account.presence, presence)) answer = rebuild(account.presence);
             const Presence before = account.presence;
             recompute_idle_locked(account);
+            recompute_activity_locked(account);
+            if (login_view_differs(account.presence, presence)) answer = rebuild(account.presence);
             presence_changed_locked(uid, account, before, session.get(), out);
         }
         // Posted under the lock: a change from another device takes the lock
@@ -2909,6 +2986,23 @@ void SessionManager::set_idle(const std::shared_ptr<Session>& session, bool idle
         if (acc == accounts_.end()) return;
         const Presence before = acc->second.presence;
         recompute_idle_locked(acc->second);
+        presence_changed_locked(it->second.uid, acc->second, before, nullptr, out);
+    }
+    out.run();
+}
+
+void SessionManager::set_activity(const std::shared_ptr<Session>& session, Activity activity) {
+    Fanout out;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = sessions_.find(session);
+        if (it == sessions_.end() || it->second.uid <= 0 || it->second.activity == activity) return;
+        it->second.activity = std::move(activity);
+        it->second.activity_seq = it->second.activity.empty() ? 0 : ++next_activity_seq_;
+        auto acc = accounts_.find(it->second.uid);
+        if (acc == accounts_.end()) return;
+        const Presence before = acc->second.presence;
+        recompute_activity_locked(acc->second);
         presence_changed_locked(it->second.uid, acc->second, before, nullptr, out);
     }
     out.run();

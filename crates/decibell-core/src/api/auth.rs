@@ -59,6 +59,31 @@ pub async fn auto_login() -> Result<bool, CoreError> {
     .await
 }
 
+/// Drop an in-flight unauthenticated login connection (e.g. the user clicked
+/// "Sign in manually" during a slow auto-login). Leaves saved credentials on
+/// disk untouched and is a no-op if the session is already authenticated.
+pub async fn cancel_pending_login() -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let state_arc = state::shared();
+        let old_central = {
+            let mut s = state_arc.lock().await;
+            if s.token.is_some() {
+                return Ok(());
+            }
+            s.credentials = None;
+            s.save_credentials_on_login = false;
+            s.resume_token = None;
+            s.resume_pending = false;
+            s.central.take()
+        };
+        if let Some(mut old) = old_central {
+            old.disconnect();
+        }
+        Ok(())
+    })
+    .await
+}
+
 /// `save`: the user typed these; persist them once central accepts them.
 async fn password_login(username: String, password: String, save: bool) -> Result<(), CoreError> {
     let state_arc = state::shared();
@@ -479,6 +504,8 @@ pub(crate) async fn sign_out_locally(reason: Option<&'static str>) {
                 h.abort();
             }
         }
+        crate::activity::stop();
+        crate::presence::reset();
         crate::media::watched_streams_clear();
         let voice = s.voice_engine.take();
         let video = s.video_engine.take();

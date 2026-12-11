@@ -240,6 +240,7 @@ pub fn install(model: &Model, cx: &mut App) {
             let supported = model.live.presence.own.read(cx).supported;
             let minutes = settings.away_after_minutes;
             model.live.presence.auto_away.update(cx, |a, cx| a.configure(minutes, supported, cx));
+            crate::actions::presence::sync_activity_config(&settings, cx);
         }
     };
     subs.push(cx.observe(&model.settings, {
@@ -274,6 +275,7 @@ pub fn install(model: &Model, cx: &mut App) {
             if connections.read(cx).central == crate::stores::connections::CentralStatus::Reconnecting {
                 model.live.presence.statuses.update(cx, |s, cx| s.mark_disconnected(cx));
                 model.live.presence.messages.update(cx, |m, cx| m.clear(cx));
+                model.live.presence.activities.update(cx, |a, cx| a.clear(cx));
             }
         }
     }));

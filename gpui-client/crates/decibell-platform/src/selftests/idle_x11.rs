@@ -432,7 +432,7 @@ pub(super) async fn check(cx: TestCx) -> Result<()> {
     cx.sleep(Duration::from_millis(500)).await;
     cx.app().update(|cx| {
         let now = cx.background_executor().now();
-        model.live.presence.own.update(cx, |o, cx| o.apply_account(true, "online", None, Duration::ZERO, false, now, cx));
+        model.live.presence.own.update(cx, |o, cx| o.apply_account(true, "online", None, None, Duration::ZERO, false, now, cx));
     });
     say(format_args!("statuses on"));
     // `DECIBELL_CHECK_HOLD_SECS`: longer, to measure the child from outside (`tools/perf/measure.sh`).

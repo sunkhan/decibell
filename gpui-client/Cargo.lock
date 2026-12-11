@@ -1741,6 +1741,7 @@ dependencies = [
  "decibell-harness",
  "decibell-home",
  "decibell-model",
+ "decibell-panic",
  "decibell-picture-editor",
  "decibell-platform",
  "decibell-release",
@@ -2026,6 +2027,9 @@ dependencies = [
 [[package]]
 name = "decibell-panic"
 version = "0.1.0"
+dependencies = [
+ "log",
+]
 
 [[package]]
 name = "decibell-picture-editor"
@@ -2065,16 +2069,12 @@ dependencies = [
 name = "decibell-release"
 version = "0.1.0"
 dependencies = [
- "backtrace",
  "base64 0.22.1",
- "decibell-panic",
  "ed25519-dalek",
  "httparse",
  "libc",
  "log",
  "rcgen",
- "regex",
- "ring",
  "rustls",
  "serde",
  "serde_json",

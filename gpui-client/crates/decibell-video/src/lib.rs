@@ -165,8 +165,8 @@ impl VideoDevice {
     }
 
     /// The renderer's GPU, once a window drew: its name, PCI vendor id and driver (with the
-    /// driver's own version string), for crash reports' `contexts.gpu`. `None` before the first
-    /// window and where the renderer isn't wgpu's (Windows' Direct3D 11).
+    /// driver's own version string). `None` before the first window and where the renderer isn't
+    /// wgpu's (Windows' Direct3D 11).
     pub fn adapter() -> Option<(String, u32, String)> {
         #[cfg(vk)]
         {

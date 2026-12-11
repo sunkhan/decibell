@@ -69,6 +69,7 @@ mod tests {
             device_limit: false,
             signed_out: false,
             devices: true,
+            activity: None,
         };
         let bytes = resp.encode_to_vec();
         let decoded = LoginResponse::decode(&bytes[..]).unwrap();
@@ -99,6 +100,16 @@ mod tests {
                     status_text: "deep work".into(),
                     status_emoji: String::new(),
                     uid: 7,
+                    activity: Some(UserActivity {
+                        r#type: ActivityType::ActivityPlaying as i32,
+                        name: "Elden Ring".into(),
+                        details: "Limgrave".into(),
+                        state: String::new(),
+                        started_at: 1_700_000_000,
+                        ends_at: 0,
+                        large_text: String::new(),
+                        app_id: "steam:1245620".into(),
+                    }),
                 }),
                 online: true,
             })),
@@ -112,6 +123,9 @@ mod tests {
                 assert_eq!(u.uid, 7);
                 assert_eq!(crate::presence::status_name(u.status), "dnd");
                 assert_eq!(u.status_text, "deep work");
+                let act = u.activity.expect("activity round-tripped");
+                assert_eq!(act.name, "Elden Ring");
+                assert_eq!(act.app_id, "steam:1245620");
             }
             other => panic!("Expected PresenceDelta payload, got {:?}", other),
         }

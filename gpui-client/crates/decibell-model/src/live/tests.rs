@@ -713,6 +713,7 @@ fn dnd_silences_only_the_ring(cx: &mut TestAppContext) {
             status_clear_in: 0.0,
             dm_friends_only: false,
             account_idle: false,
+            activity: None,
         })],
     );
     let cues = cues(&model, cx);
@@ -753,6 +754,7 @@ fn presence_routing(cx: &mut TestAppContext) {
         status: status.into(),
         status_text: text.into(),
         status_emoji: String::new(),
+        activity: None,
     };
     deliver(
         &model,
@@ -777,6 +779,7 @@ fn presence_routing(cx: &mut TestAppContext) {
                 status_clear_in: 0.0,
                 dm_friends_only: true,
                 account_idle: true,
+                activity: None,
             }),
         ],
     );
@@ -804,6 +807,7 @@ fn presence_routing(cx: &mut TestAppContext) {
             avatar_version: String::new(),
             status_text: String::new(),
             status_emoji: String::new(),
+            activity: None,
         })],
     );
     cx.read(|cx| {
@@ -847,6 +851,7 @@ fn system_idle_edges_drive_auto_away(cx: &mut TestAppContext) {
             status_clear_in: 0.0,
             dm_friends_only: false,
             account_idle: false,
+            activity: None,
         })],
     );
     let threshold_seconds = model.settings.read_with(cx, |s, _| s.get().away_after_minutes) * 60;

@@ -451,7 +451,9 @@ impl CentralClient {
                         // central, so a reconnect re-reports it.
                         let invisible =
                             resp.status == crate::net::proto::PresenceStatus::PresenceInvisible as i32;
-                        crate::presence::set_hidden(resp.presence_statuses && invisible);
+                        let hidden = resp.presence_statuses && invisible;
+                        crate::presence::set_hidden(hidden);
+                        crate::activity::set_hidden(hidden);
                         let central_tx = s.central.as_ref().and_then(|c| c.connection_write_tx());
                         let mut resend = Vec::new();
                         if resp.presence_statuses && crate::presence::idle() {
@@ -462,6 +464,17 @@ impl CentralClient {
                                 }),
                                 Some(&resp.jwt_token),
                             ));
+                        }
+                        if resp.presence_statuses {
+                            if let Some(activity) = crate::presence::current_activity() {
+                                resend.push(build_packet(
+                                    packet::Type::SetActivityReq,
+                                    packet::Payload::SetActivityReq(crate::net::proto::SetActivityRequest {
+                                        activity: Some(activity),
+                                    }),
+                                    Some(&resp.jwt_token),
+                                ));
+                            }
                         }
                         // The renderer's watch set outlives a reconnect;
                         // central starts every login with an empty one.
@@ -499,8 +512,12 @@ impl CentralClient {
                             dm_friends_only: resp.dm_friends_only,
                             // A device signing in is active, so the account isn't idle.
                             account_idle: false,
+                            activity: crate::presence::activity_from_proto(resp.activity),
                         });
                         events::emit_login_succeeded(username, resp.uid, resp.renames, resp.devices);
+                        if resp.presence_statuses {
+                            crate::activity::start_signed_in();
+                        }
                         crate::rt::spawn(crate::e2ee::session::bootstrap(state.clone()));
 
                         // Auto-rejoin: ship memberships to the renderer
@@ -685,6 +702,7 @@ impl CentralClient {
                             status: crate::presence::status_name(u.status).to_string(),
                             status_text: u.status_text,
                             status_emoji: u.status_emoji,
+                            activity: crate::presence::activity_from_proto(u.activity),
                         })
                         .collect();
                     let avatars = update
@@ -704,6 +722,7 @@ impl CentralClient {
                         avatar_version: user.avatar_version,
                         status_text: user.status_text,
                         status_emoji: user.status_emoji,
+                        activity: crate::presence::activity_from_proto(user.activity),
                     });
                 }
                 Some(packet::Payload::FriendListRes(resp)) => {
@@ -1086,6 +1105,7 @@ fn own_presence_payload(own: &crate::net::proto::OwnPresence) -> events::OwnPres
         status_clear_in: own.status_clear_in.max(0) as f64,
         dm_friends_only: own.dm_friends_only,
         account_idle: own.idle,
+        activity: crate::presence::activity_from_proto(own.activity.clone()),
     }
 }
 
@@ -1316,6 +1336,7 @@ mod tests {
             status_clear_in: 1800,
             dm_friends_only: true,
             idle: true,
+            activity: None,
         });
         assert!(p.supported);
         assert_eq!(p.status, "dnd");
