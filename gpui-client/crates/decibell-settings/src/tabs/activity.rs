@@ -20,7 +20,7 @@ use gpui::{
 };
 
 use super::TabId;
-use crate::rows::{ToggleRow, card};
+use crate::rows::{ToggleRow, card, section_label};
 use crate::window::CloseLink;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -100,7 +100,7 @@ impl ActivityTab {
     fn follow_activity_timer(&mut self, cx: &mut Context<Self>) {
         let own = Model::global(cx).live.presence.own.read(cx);
         let needs_tick = own.status != OwnStatus::Invisible
-            && own.activity.as_ref().is_some_and(|a| a.started_at > 0);
+            && own.activities.iter().any(|a| a.started_at > 0);
         if !needs_tick {
             self.activity_timer = None;
             return;
@@ -218,7 +218,7 @@ impl Render for ActivityTab {
         let s = self.shown.clone();
         let own = Model::global(cx).live.presence.own.read(cx);
         let invisible = own.status == OwnStatus::Invisible;
-        let own_activity = own.activity.clone();
+        let own_activities = own.activities.clone();
         let theme = cx.theme();
         let (primary, secondary, muted, divider, bg_dark, radius_md, radius_sm, accent, hover_bg, err) = (
             theme.color_text_primary,
@@ -233,47 +233,59 @@ impl Render for ActivityTab {
             theme.color_error,
         );
 
-        // 1. Currently detected preview card
-        let preview_body: AnyElement = if !s.enabled {
-            Label::new("Activity sharing is turned off. Nothing is being detected or sent.")
-                .size(12.5)
-                .color(muted)
-                .into_any_element()
-        } else if invisible {
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(Icon::new(IconName::SettingsUiEyeOff).size(px(15.)).color(muted))
-                .child(
-                    Label::new("Your activity is hidden while your status is set to Invisible.")
-                        .size(12.5)
-                        .color(muted),
-                )
-                .into_any_element()
-        } else if let Some(act) = own_activity {
-            ActivityCard::new(act, now_unix_secs()).into_any_element()
-        } else {
-            Label::new("No activity detected right now. Launch a game, play music, or connect a Rich Presence app.")
-                .size(12.5)
-                .line_height(12.5 * 1.5)
-                .color(muted)
-                .into_any_element()
-        };
-
-        let preview_card = card(cx)
+        // 1. Currently detected section
+        let preview_section = div()
             .flex()
             .flex_col()
-            .gap_2p5()
-            .child(
-                Label::new("CURRENTLY DETECTED")
-                    .font(FontRole::Section)
-                    .size(11.)
-                    .weight(600.)
-                    .tracking(0.06)
-                    .color(muted),
-            )
-            .child(preview_body);
+            .child(section_label("Currently detected", true, cx))
+            .child(if !s.enabled {
+                card(cx)
+                    .px_4()
+                    .py_3p5()
+                    .child(
+                        Label::new("Activity sharing is turned off. Nothing is being detected or sent.")
+                            .size(12.5)
+                            .line_height(12.5 * 1.5)
+                            .color(muted),
+                    )
+                    .into_any_element()
+            } else if invisible {
+                card(cx)
+                    .px_4()
+                    .py_3p5()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Icon::new(IconName::SettingsUiEyeOff).size(px(15.)).color(muted))
+                    .child(
+                        Label::new("Your activity is hidden while your status is set to Invisible.")
+                            .size(12.5)
+                            .line_height(12.5 * 1.5)
+                            .color(muted),
+                    )
+                    .into_any_element()
+            } else if !own_activities.is_empty() {
+                let now = now_unix_secs();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(own_activities.into_iter().map(|act| ActivityCard::new(act, now)))
+                    .into_any_element()
+            } else {
+                card(cx)
+                    .px_4()
+                    .py_3p5()
+                    .child(
+                        Label::new(
+                            "No activity detected right now. Launch a game, play music, or connect a Rich Presence app.",
+                        )
+                        .size(12.5)
+                        .line_height(12.5 * 1.5)
+                        .color(muted),
+                    )
+                    .into_any_element()
+            });
 
         // 2. Registered Games section
         let options: Vec<SelectOption<String>> = self
@@ -282,7 +294,9 @@ impl Render for ActivityTab {
             .filter(|app| !s.registered_games.iter().any(|g| g.exe_key == app.exe_key))
             .map(|app| {
                 let label = if app.already_detected {
-                    format!("{} (auto-detected)", app.display_name)
+                    format!("{} · Auto-detected", app.display_name)
+                } else if app.display_name.eq_ignore_ascii_case(&app.exe_key) {
+                    app.display_name.clone()
                 } else {
                     format!("{} ({})", app.display_name, app.exe_key)
                 };
@@ -400,8 +414,8 @@ impl Render for ActivityTab {
                     .border_1()
                     .border_color(divider)
                     .bg(bg_dark)
-                    .px_3()
-                    .py_2()
+                    .px_3p5()
+                    .py_2p5()
                     .child(name_el)
                     .when(!is_editing, |this| {
                         this.child(
@@ -457,94 +471,120 @@ impl Render for ActivityTab {
             })
             .collect();
 
-        let registered_card = card(cx)
+        let registered_section = div()
+            .mt_2()
             .flex()
             .flex_col()
-            .gap_3()
+            .child(section_label("Registered Games", true, cx))
+            .child(
+                card(cx)
+                    .px_4()
+                    .py_3p5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(Label::new("Add or customize games").size(14.).weight(500.).color(primary))
+                            .child(
+                                Label::new(
+                                    "Steam games and popular launchers are detected automatically. Add custom apps, rename titles, or hide games you don't want shown.",
+                                )
+                                .size(12.)
+                                .line_height(12. * 1.55)
+                                .color(muted),
+                            ),
+                    )
+                    .child(picker_row)
+                    .when(!game_rows.is_empty(), |this| {
+                        this.child(div().flex().flex_col().gap_2().pt_1().children(game_rows))
+                    }),
+            );
+
+        let sources_section = div()
+            .mt_2()
+            .flex()
+            .flex_col()
+            .child(section_label("Activity Sources", true, cx))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .child(Label::new("Registered Games").size(14.).weight(500.).color(primary))
+                    .gap_3()
                     .child(
-                        Label::new(
-                            "Steam games and popular launchers are detected automatically. Add custom games, rename titles, or hide apps you don't want shown.",
+                        ToggleRow::new(
+                            "activity-enabled",
+                            "Display current activity as a status",
+                            "Share what game you're playing, music you're listening to, or Rich Presence from supported apps. Always hidden while Invisible.",
+                            s.enabled,
                         )
-                        .size(12.)
-                        .line_height(12. * 1.55)
-                        .color(muted),
-                    ),
-            )
-            .child(picker_row)
-            .when(!game_rows.is_empty(), |this| {
-                this.child(div().flex().flex_col().gap_1p5().children(game_rows))
-            });
+                        .on_toggle(move |_, _, cx| change(cx, |v| v.activity_enabled = !s.enabled)),
+                    )
+                    .child(
+                        ToggleRow::new(
+                            "activity-games",
+                            "Auto-detect running games",
+                            "Automatically detects Steam games, popular launchers, and your registered games below.",
+                            s.games_enabled,
+                        )
+                        .on_toggle(move |_, _, cx| change(cx, |v| v.activity_games_enabled = !s.games_enabled)),
+                    )
+                    .child(
+                        ToggleRow::new(
+                            "activity-media",
+                            "Share currently playing music",
+                            "Shows \"Listening to\" with track title, artist, and progress from Spotify, Apple Music, VLC, and other native media players.",
+                            s.media_enabled,
+                        )
+                        .on_toggle(move |_, _, cx| change(cx, |v| v.activity_media_enabled = !s.media_enabled)),
+                    )
+                    .when(s.media_enabled, |this| {
+                        this.child(
+                            ToggleRow::new(
+                                "activity-media-browsers",
+                                "Include web browsers as media sources",
+                                "Allow browser tabs (Chrome, Firefox, Edge, etc.) to appear as \"Listening to\" activity.",
+                                s.media_allow_browsers,
+                            )
+                            .on_toggle(move |_, _, cx| {
+                                change(cx, |v| v.activity_media_allow_browsers = !s.media_allow_browsers)
+                            }),
+                        )
+                    })
+                    .child(
+                        ToggleRow::new(
+                            "activity-ipc",
+                            "Allow external Rich Presence apps",
+                            "Listen on the local Decibell IPC endpoint so supported games, IDEs, and tools can send rich activity details.",
+                            s.ipc_enabled,
+                        )
+                        .on_toggle(move |_, _, cx| change(cx, |v| v.activity_ipc_enabled = !s.ipc_enabled)),
+                    )
+                    .when(s.ipc_enabled, |this| {
+                        this.child(
+                            ToggleRow::new(
+                                "activity-discord-ipc",
+                                "Discord-compatible Rich Presence IPC",
+                                "Also bind an available local discord-ipc socket/pipe so existing Discord Rich Presence plugins and games work with Decibell automatically.",
+                                s.discord_ipc_compat,
+                            )
+                            .on_toggle(move |_, _, cx| {
+                                change(cx, |v| v.activity_discord_ipc_compat = !s.discord_ipc_compat)
+                            }),
+                        )
+                    }),
+            );
 
         let body = div()
             .flex()
             .flex_col()
             .gap_3()
-            .child(preview_card)
-            .child(
-                ToggleRow::new(
-                    "activity-enabled",
-                    "Display current activity as a status",
-                    "Share what game you're playing, music you're listening to, or Rich Presence from supported apps. Always hidden while Invisible.",
-                    s.enabled,
-                )
-                .on_toggle(move |_, _, cx| change(cx, |v| v.activity_enabled = !s.enabled)),
-            )
-            .child(
-                ToggleRow::new(
-                    "activity-games",
-                    "Auto-detect running games",
-                    "Automatically detects Steam games, popular launchers, and your registered games below.",
-                    s.games_enabled,
-                )
-                .on_toggle(move |_, _, cx| change(cx, |v| v.activity_games_enabled = !s.games_enabled)),
-            )
-            .child(
-                ToggleRow::new(
-                    "activity-media",
-                    "Share currently playing music",
-                    "Shows \"Listening to\" with track title, artist, and progress from Spotify, Apple Music, VLC, and other native media players.",
-                    s.media_enabled,
-                )
-                .on_toggle(move |_, _, cx| change(cx, |v| v.activity_media_enabled = !s.media_enabled)),
-            )
-            .when(s.media_enabled, |this| {
-                this.child(
-                    ToggleRow::new(
-                        "activity-media-browsers",
-                        "Include web browsers as media sources",
-                        "Allow browser tabs (Chrome, Firefox, Edge, etc.) to appear as \"Listening to\" activity.",
-                        s.media_allow_browsers,
-                    )
-                    .on_toggle(move |_, _, cx| change(cx, |v| v.activity_media_allow_browsers = !s.media_allow_browsers)),
-                )
-            })
-            .child(
-                ToggleRow::new(
-                    "activity-ipc",
-                    "Allow external Rich Presence apps",
-                    "Listen on the local Decibell IPC endpoint so supported games, IDEs, and tools can send rich activity details.",
-                    s.ipc_enabled,
-                )
-                .on_toggle(move |_, _, cx| change(cx, |v| v.activity_ipc_enabled = !s.ipc_enabled)),
-            )
-            .when(s.ipc_enabled, |this| {
-                this.child(
-                    ToggleRow::new(
-                        "activity-discord-ipc",
-                        "Discord-compatible Rich Presence IPC",
-                        "Also bind an available local discord-ipc socket/pipe so existing Discord Rich Presence plugins and games work with Decibell automatically.",
-                        s.discord_ipc_compat,
-                    )
-                    .on_toggle(move |_, _, cx| change(cx, |v| v.activity_discord_ipc_compat = !s.discord_ipc_compat)),
-                )
-            })
-            .child(registered_card);
+            .child(preview_section)
+            .child(sources_section)
+            .child(registered_section);
 
         super::pane(TabId::Activity, &self.scroll, &self.close).child(body)
     }

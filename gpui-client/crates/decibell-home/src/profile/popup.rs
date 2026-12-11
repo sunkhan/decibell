@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use decibell_common::{
-    ActivityCard, StatusMessageText, UserAvatar, Watch, activity_of, dot_presence, now_unix_secs, presence_of,
+    ActivityCard, StatusMessageText, UserAvatar, Watch, activities_of, dot_presence, now_unix_secs, presence_of,
     status_message_of, want_member,
 };
 use decibell_model::live::presence::ActivitiesChanged;
@@ -183,8 +183,7 @@ impl ProfilePopup {
         let needs_tick = self
             .open
             .as_ref()
-            .and_then(|o| activity_of(o.uid, cx))
-            .is_some_and(|a| a.started_at > 0);
+            .is_some_and(|o| activities_of(o.uid, cx).iter().any(|a| a.started_at > 0));
         if !needs_tick {
             self.activity_timer = None;
             return;
@@ -227,7 +226,15 @@ impl ProfilePopup {
     fn follow_stream(&mut self, cx: &mut Context<Self>) {
         let Some(open) = self.open.clone() else { return };
         let model = Model::global(cx).clone();
-        let Some((server, channel)) = model.live.voice.streams.read(cx).of_user(open.uid).map(|s| (s.server, s.channel.clone())) else {
+        let Some((server, channel)) = model
+            .live
+            .voice
+            .streams
+            .read(cx)
+            .of_user(open.uid)
+            .filter(|s| model.channel_permission(s.server, &s.channel, decibell_model::stores::permissions::perm::VIEW_CHANNEL, cx))
+            .map(|s| (s.server, s.channel.clone()))
+        else {
             self.thumbnail_task = None;
             self.polled = None;
             if let Some(old) = self.thumbnail.take() {
@@ -350,7 +357,14 @@ impl ProfilePopup {
 
     fn stream_section(&self, uid: Uid, name: &SharedString, cx: &mut Context<Self>) -> Option<AnyElement> {
         let model = Model::global(cx).clone();
-        let location = model.live.voice.streams.read(cx).of_user(uid).cloned()?;
+        let location = model
+            .live
+            .voice
+            .streams
+            .read(cx)
+            .of_user(uid)
+            .filter(|s| model.channel_permission(s.server, &s.channel, decibell_model::stores::permissions::perm::VIEW_CHANNEL, cx))
+            .cloned()?;
         let channel_name = model
             .community(location.server, cx)
             .and_then(|c| c.channels.read(cx).get(&location.channel).map(|ch| ch.name.clone()))
@@ -478,12 +492,20 @@ impl Render for ProfilePopup {
         let nickname = member.as_ref().map(|m| m.nickname.clone()).filter(|n| !n.is_empty());
         let presence = presence_of(uid, member.as_ref().is_some_and(|m| m.is_online), cx);
         let message = status_message_of(uid, cx);
-        let activity = activity_of(uid, cx);
-        let activity_section = activity.map(|act| {
+        let activities = activities_of(uid, cx);
+        let activity_section = (!activities.is_empty()).then(|| {
             let divider = cx.theme().color_border_divider;
+            let now = now_unix_secs();
             div()
                 .child(div().mx_4().my_3().h(px(1.)).bg(divider))
-                .child(div().mx_4().child(ActivityCard::new(act, now_unix_secs())))
+                .child(
+                    div()
+                        .mx_4()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(activities.into_iter().map(|act| ActivityCard::new(act, now))),
+                )
         });
         let stream = self.stream_section(uid, &name, cx);
         let quick_dm = (uid > 0 && uid != own).then(|| {
@@ -588,8 +610,8 @@ impl Render for ProfilePopup {
                         this.child(div().mt_2().child(StatusMessageText::new(message).font(FontRole::Sans).size(13.).line_height(13. * 1.375).color(secondary).emoji_size(16.).wrap()))
                     }),
             )
-            .children(activity_section)
             .children(stream)
+            .children(activity_section)
             .when_some(chips, |this, chips| {
                 this.child(div().mx_4().my_3().h(px(1.)).bg(divider)).child(
                     div()

@@ -362,6 +362,7 @@ async fn handle_native_stream<S: AsyncRead + AsyncWrite + Unpin>(
                         ends_at: if ends_at > started_at && started_at > 0 { ends_at } else { 0 },
                         large_text: a.large_text,
                         app_id,
+                        icon: Vec::new(),
                     })
                 });
                 publish_client_update(table, tx, client_id, mapped);
@@ -536,6 +537,7 @@ fn parse_discord_activity(v: &serde_json::Value, app_id: &str) -> Option<UserAct
         } else {
             format!("discord:{app_id}")
         },
+        icon: Vec::new(),
     })
 }
 

@@ -8,8 +8,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use decibell_common::{
-    ActivityLine, AvatarDot, BoundsCell, StatusMessageText, UserAvatar, Watch, open_profile_at, open_user_menu,
-    presence_of,
+    ActivityBadge, ActivityLine, AvatarDot, BoundsCell, StatusMessageText, StreamingBadge, StreamingLine, UserAvatar,
+    Watch, open_profile_at, open_user_menu, presence_of,
 };
 use decibell_model::live::friends::{Friend, FriendAction, FriendStatus};
 use decibell_model::{Model, Uid, actions};
@@ -356,6 +356,7 @@ fn friend_row(friend: &Friend, cx: &mut App) -> AnyElement {
     let accepted = status.is_accepted();
     let message = accepted.then(|| decibell_common::status_message_of(uid, cx)).flatten();
     let activity = accepted.then(|| decibell_common::activity_of(uid, cx)).flatten();
+    let streaming = accepted && decibell_common::is_streaming(uid, cx);
     let theme = cx.theme();
     let scale = theme.scaled.list_row_avatar_scale;
     let (text_body, text_micro) = (theme.scaled.text_body, theme.scaled.text_micro);
@@ -424,11 +425,22 @@ fn friend_row(friend: &Friend, cx: &mut App) -> AnyElement {
             ]
         }
     };
-    let subline: AnyElement = match (message, activity) {
-        // A friend's custom status or live activity stands in for "Online" / "Away".
-        (Some(message), _) => StatusMessageText::new(message).size(text_micro).color(muted).emoji_size(13.).into_any_element(),
-        (None, Some(activity)) => ActivityLine::new(activity).size(text_micro).color(muted).icon_size(11.).into_any_element(),
-        (None, None) => Label::new(if accepted { presence.label() } else { status_label(status) })
+    let subline: AnyElement = match (message, streaming, activity) {
+        // A friend's custom status (with at most one icon: Stream > Game > Music) or live streaming/activity stands in for "Online" / "Away".
+        (Some(message), streaming, activity) => div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .min_w_0()
+            .when(streaming, |row| row.child(StreamingBadge::new(("friend-live", uid as u64)).size(12.)))
+            .when_some((!streaming).then_some(activity).flatten(), |row, act| {
+                row.child(ActivityBadge::new(("friend-act", uid as u64), act).size(13.).glyph_size(11.))
+            })
+            .child(div().min_w_0().child(StatusMessageText::new(message).size(text_micro).color(muted).emoji_size(13.)))
+            .into_any_element(),
+        (None, true, _) => StreamingLine::new().size(text_micro).icon_size(12.).into_any_element(),
+        (None, false, Some(activity)) => ActivityLine::new(activity).size(text_micro).color(muted).icon_size(11.).into_any_element(),
+        (None, false, None) => Label::new(if accepted { presence.label() } else { status_label(status) })
             .font(FontRole::Meta)
             .size(text_micro)
             .color(muted)

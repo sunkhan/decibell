@@ -455,6 +455,7 @@ impl CentralClient {
                         crate::presence::set_hidden(hidden);
                         crate::activity::set_hidden(hidden);
                         let central_tx = s.central.as_ref().and_then(|c| c.connection_write_tx());
+                        crate::presence::mark_central_disconnected();
                         let mut resend = Vec::new();
                         if resp.presence_statuses && crate::presence::idle() {
                             resend.push(build_packet(
@@ -465,12 +466,16 @@ impl CentralClient {
                                 Some(&resp.jwt_token),
                             ));
                         }
+                        let mut replayed_activities = Vec::new();
                         if resp.presence_statuses {
-                            if let Some(activity) = crate::presence::current_activity() {
+                            let activities = crate::presence::current_activities();
+                            if !activities.is_empty() {
+                                replayed_activities = activities.clone();
                                 resend.push(build_packet(
                                     packet::Type::SetActivityReq,
                                     packet::Payload::SetActivityReq(crate::net::proto::SetActivityRequest {
-                                        activity: Some(activity),
+                                        activity: activities.first().cloned(),
+                                        activities,
                                     }),
                                     Some(&resp.jwt_token),
                                 ));
@@ -496,13 +501,19 @@ impl CentralClient {
                         }
                         if let (Some(tx), false) = (central_tx, resend.is_empty()) {
                             crate::rt::spawn(async move {
+                                let mut all_ok = true;
                                 for pkt in resend {
                                     if tx.send(pkt).await.is_err() {
+                                        all_ok = false;
                                         break;
                                     }
                                 }
+                                if all_ok && !replayed_activities.is_empty() {
+                                    crate::presence::mark_activities_sent(replayed_activities);
+                                }
                             });
                         }
+                        let own_activities = crate::presence::activities_from_proto(resp.activity, resp.activities);
                         events::emit_own_presence(events::OwnPresencePayload {
                             supported: resp.presence_statuses,
                             status: crate::presence::status_name(resp.status).to_string(),
@@ -512,7 +523,8 @@ impl CentralClient {
                             dm_friends_only: resp.dm_friends_only,
                             // A device signing in is active, so the account isn't idle.
                             account_idle: false,
-                            activity: crate::presence::activity_from_proto(resp.activity),
+                            activity: own_activities.first().cloned(),
+                            activities: own_activities,
                         });
                         events::emit_login_succeeded(username, resp.uid, resp.renames, resp.devices);
                         if resp.presence_statuses {
@@ -695,14 +707,18 @@ impl CentralClient {
                     let users: Vec<events::UserPresencePayload> = update
                         .users
                         .into_iter()
-                        .map(|u| events::UserPresencePayload {
-                            username: u.username,
-                            uid: u.uid,
-                            avatar_version: u.avatar_version,
-                            status: crate::presence::status_name(u.status).to_string(),
-                            status_text: u.status_text,
-                            status_emoji: u.status_emoji,
-                            activity: crate::presence::activity_from_proto(u.activity),
+                        .map(|u| {
+                            let activities = crate::presence::activities_from_proto(u.activity, u.activities);
+                            events::UserPresencePayload {
+                                username: u.username,
+                                uid: u.uid,
+                                avatar_version: u.avatar_version,
+                                status: crate::presence::status_name(u.status).to_string(),
+                                status_text: u.status_text,
+                                status_emoji: u.status_emoji,
+                                activity: activities.first().cloned(),
+                                activities,
+                            }
                         })
                         .collect();
                     let avatars = update
@@ -714,6 +730,7 @@ impl CentralClient {
                 }
                 Some(packet::Payload::PresenceDelta(delta)) => {
                     let user = delta.user.unwrap_or_default();
+                    let activities = crate::presence::activities_from_proto(user.activity, user.activities);
                     events::emit_presence_delta(events::PresenceDeltaPayload {
                         username: user.username,
                         uid: user.uid,
@@ -722,7 +739,8 @@ impl CentralClient {
                         avatar_version: user.avatar_version,
                         status_text: user.status_text,
                         status_emoji: user.status_emoji,
-                        activity: crate::presence::activity_from_proto(user.activity),
+                        activity: activities.first().cloned(),
+                        activities,
                     });
                 }
                 Some(packet::Payload::FriendListRes(resp)) => {
@@ -1079,6 +1097,7 @@ impl CentralClient {
 
         // Read loop ended — connection lost, start reconnect
         log::warn!("Central server read loop ended, starting reconnect");
+        crate::presence::mark_central_disconnected();
         let mut s = state.lock().await;
         // Fail in-flight request/response pairs immediately: dropping
         // the oneshot senders wakes every waiter with RecvError right
@@ -1097,6 +1116,7 @@ impl CentralClient {
 /// OWN_PRESENCE as the renderer's `own_presence` event (the same one a
 /// sign-in emits).
 fn own_presence_payload(own: &crate::net::proto::OwnPresence) -> events::OwnPresencePayload {
+    let activities = crate::presence::activities_from_proto(own.activity.clone(), own.activities.clone());
     events::OwnPresencePayload {
         supported: true,
         status: crate::presence::status_name(own.status).to_string(),
@@ -1105,7 +1125,8 @@ fn own_presence_payload(own: &crate::net::proto::OwnPresence) -> events::OwnPres
         status_clear_in: own.status_clear_in.max(0) as f64,
         dm_friends_only: own.dm_friends_only,
         account_idle: own.idle,
-        activity: crate::presence::activity_from_proto(own.activity.clone()),
+        activity: activities.first().cloned(),
+        activities,
     }
 }
 
@@ -1337,6 +1358,7 @@ mod tests {
             dm_friends_only: true,
             idle: true,
             activity: None,
+            activities: Vec::new(),
         });
         assert!(p.supported);
         assert_eq!(p.status, "dnd");

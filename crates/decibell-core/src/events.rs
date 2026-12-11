@@ -262,6 +262,8 @@ pub const CHANNEL_WIPED: &str = "channel_wiped";
 pub const USER_LIST_UPDATED: &str = "user_list_updated";
 pub const PRESENCE_DELTA: &str = "presence_delta";
 pub const OWN_PRESENCE: &str = "own_presence";
+/// This device's locally detected activity changed (optimistic update before central's OWN_PRESENCE echo).
+pub const LOCAL_ACTIVITY_CHANGED: &str = "local_activity_changed";
 /// The system went idle past the subscribed threshold, or input resumed
 /// (`system_idle::subscribe`; Wayland's ext-idle-notify).
 pub const SYSTEM_IDLE_CHANGED: &str = "system_idle_changed";
@@ -955,6 +957,9 @@ pub struct UserActivityPayload {
     pub large_text: String,
     #[serde(default)]
     pub app_id: String,
+    /// Optional small PNG/JPEG game/app icon (<= 24 KiB).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub icon: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -973,6 +978,8 @@ pub struct UserPresencePayload {
     pub status_emoji: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<UserActivityPayload>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activities: Vec<UserActivityPayload>,
 }
 
 /// One user's presence changed (central PresenceDelta): the full current
@@ -989,6 +996,8 @@ pub struct PresenceDeltaPayload {
     pub status_emoji: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<UserActivityPayload>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activities: Vec<UserActivityPayload>,
 }
 
 /// The local user's saved status from LoginResponse, and whether this
@@ -1011,6 +1020,8 @@ pub struct OwnPresencePayload {
     pub account_idle: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<UserActivityPayload>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activities: Vec<UserActivityPayload>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1047,8 +1058,22 @@ pub fn emit_presence_delta(payload: PresenceDeltaPayload) {
     emit(CoreEvent::PresenceDelta(payload));
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalActivityChangedPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity: Option<UserActivityPayload>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub activities: Vec<UserActivityPayload>,
+}
+
 pub fn emit_own_presence(payload: OwnPresencePayload) {
     emit(CoreEvent::OwnPresence(payload));
+}
+
+pub fn emit_local_activity_changed(activities: Vec<UserActivityPayload>) {
+    let activity = activities.first().cloned();
+    emit(CoreEvent::LocalActivityChanged(LocalActivityChangedPayload { activity, activities }));
 }
 
 pub fn emit_friend_list_received(friends: Vec<FriendInfoPayload>) {

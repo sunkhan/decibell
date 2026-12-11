@@ -48,6 +48,11 @@ impl SteamIndex {
         }
     }
 
+    /// Discovered Steam installation roots (for local `appcache/librarycache` icon lookup).
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
     /// Lookup a Steam game by `SteamAppId` / `STEAM_COMPAT_APP_ID`.
     pub fn find_by_app_id(&self, app_id: u32) -> Option<&SteamGame> {
         self.by_app_id.get(&app_id)

@@ -70,6 +70,7 @@ mod tests {
             signed_out: false,
             devices: true,
             activity: None,
+            activities: vec![],
         };
         let bytes = resp.encode_to_vec();
         let decoded = LoginResponse::decode(&bytes[..]).unwrap();
@@ -109,7 +110,9 @@ mod tests {
                         ends_at: 0,
                         large_text: String::new(),
                         app_id: "steam:1245620".into(),
+                        icon: Vec::new(),
                     }),
+                    activities: vec![],
                 }),
                 online: true,
             })),

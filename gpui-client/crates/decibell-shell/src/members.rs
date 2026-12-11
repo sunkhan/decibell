@@ -8,8 +8,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use decibell_common::{
-    ActivityLine, AvatarDot, BoundsCell, PopupSide, StatusMessageText, UserAvatar, Watch, activity_icon,
-    open_profile_beside_panel, open_user_menu, presence_of,
+    ActivityBadge, ActivityLine, AvatarDot, BoundsCell, PopupSide, StatusMessageText, StreamingBadge, StreamingLine,
+    UserAvatar, Watch, open_profile_beside_panel, open_user_menu, presence_of,
 };
 use decibell_model::live::presence::{DisplayStatus, OwnStatus};
 use decibell_model::regional::Regional;
@@ -302,6 +302,7 @@ fn member_row(model: &Model, server: Option<ServerId>, member: &Member, online: 
     let shown = if member.nickname.is_empty() { name.clone() } else { member.nickname.clone() };
     let message = decibell_common::status_message_of(uid, cx);
     let activity = online.then(|| decibell_common::activity_of(uid, cx)).flatten();
+    let streaming = online && decibell_common::is_streaming(uid, cx);
     let role_color = server.and_then(|s| decibell_common::member_role_color(s, uid, cx));
     let (text, hover_text, weight) = if online {
         (
@@ -367,16 +368,25 @@ fn member_row(model: &Model, server: Option<ServerId>, member: &Member, online: 
                                         .truncate(),
                                 ),
                         )
-                        .when_some(message, |this, message| {
-                            let act_icon = activity.as_ref().map(|a| activity_icon(a.activity_type));
-                            this.child(
+                        .children(match (message, streaming, activity) {
+                            (Some(message), streaming, activity) => Some(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_1()
                                     .min_w_0()
+                                    .when(streaming, |row| {
+                                        row.child(StreamingBadge::new(("member-live", uid as u64)).size(12.))
+                                    })
+                                    .when_some((!streaming).then_some(activity).flatten(), |row, act| {
+                                        row.child(
+                                            ActivityBadge::new(("member-act", uid as u64), act)
+                                                .size(13.)
+                                                .glyph_size(11.),
+                                        )
+                                    })
                                     .child(
-                                        div().flex_1().min_w_0().child(
+                                        div().min_w_0().child(
                                             StatusMessageText::new(message)
                                                 .size(theme.scaled.text_micro)
                                                 .line_height(16.)
@@ -384,23 +394,25 @@ fn member_row(model: &Model, server: Option<ServerId>, member: &Member, online: 
                                                 .color(theme.color_text_muted),
                                         ),
                                     )
-                                    .when_some(act_icon, |row, icon| {
-                                        row.child(decibell_ui::Icon::new(icon).size(px(11.)).color(theme.color_text_muted))
-                                    }),
-                            )
-                        })
-                        .when_some(
-                            activity.filter(|_| decibell_common::status_message_of(uid, cx).is_none()),
-                            |this, activity| {
-                                this.child(
-                                    ActivityLine::new(activity)
-                                        .size(theme.scaled.text_micro)
-                                        .line_height(16.)
-                                        .icon_size(11.)
-                                        .color(theme.color_text_muted),
-                                )
-                            },
-                        ),
+                                    .into_any_element(),
+                            ),
+                            (None, true, _) => Some(
+                                StreamingLine::new()
+                                    .size(theme.scaled.text_micro)
+                                    .line_height(16.)
+                                    .icon_size(12.)
+                                    .into_any_element(),
+                            ),
+                            (None, false, Some(activity)) => Some(
+                                ActivityLine::new(activity)
+                                    .size(theme.scaled.text_micro)
+                                    .line_height(16.)
+                                    .icon_size(11.)
+                                    .color(theme.color_text_muted)
+                                    .into_any_element(),
+                            ),
+                            (None, false, None) => None,
+                        }),
                 ),
         )
         .into_any_element()

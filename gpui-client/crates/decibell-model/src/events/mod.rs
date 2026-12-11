@@ -97,6 +97,7 @@ pub fn route(model: &Model, event: CoreEvent, cx: &mut App) {
         E::UserListUpdated(p) => todo::m3::user_list_updated(model, &p, cx),
         E::PresenceDelta(p) => todo::m3::presence_delta(model, &p, cx),
         E::OwnPresence(p) => todo::m3::own_presence(model, &p, cx),
+        E::LocalActivityChanged(p) => presence::local_activity_changed(model, &p, cx),
         // The compositor's idle edges, after `CoreIdleSource` subscribed (Wayland).
         E::SystemIdleChanged(p) => {
             let threshold = std::time::Duration::from_secs(u64::from(p.threshold_seconds));

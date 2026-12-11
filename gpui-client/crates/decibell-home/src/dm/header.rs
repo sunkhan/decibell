@@ -3,7 +3,7 @@
 //! chat" while the call stage fills the panel, search (inert, as in the renderer) and the friends
 //! rail toggle.
 
-use decibell_common::{ActivityLine, StatusMessageText, UserAvatar, dot_presence};
+use decibell_common::{ActivityBadge, ActivityLine, StatusMessageText, StreamingBadge, StreamingLine, UserAvatar, dot_presence};
 use decibell_model::live::calls::CallStatus;
 use decibell_model::live::e2ee::E2eeStatus;
 use decibell_model::live::presence::{DisplayStatus, StatusMessage, UserActivity};
@@ -21,6 +21,7 @@ pub struct HeaderFacts {
     pub presence: DisplayStatus,
     pub message: Option<StatusMessage>,
     pub activity: Option<UserActivity>,
+    pub streaming: bool,
     pub status: E2eeStatus,
     pub info: Option<PeerInfo>,
     pub call_status: CallStatus,
@@ -203,22 +204,44 @@ pub fn header(f: &HeaderFacts, cx: &mut App) -> impl IntoElement + use<> {
         )
         .child(div().flex_none().child(Label::new(f.name.clone()).font(FontRole::Display).size(title_size).weight(weight).tracking(tracking).color(bright).nowrap()))
         .child(status_pill(f.presence, FontRole::Channel, cx))
-        .children(match (f.message.clone(), f.activity.clone()) {
-            (Some(message), _) => Some(
+        .children(match (f.message.clone(), f.streaming, f.activity.clone()) {
+            (Some(message), streaming, activity) => Some(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .min_w_0()
+                    .max_w(px(384.))
+                    .when(streaming, |row| row.child(StreamingBadge::new(("dm-header-live", peer as u64)).size(14.)))
+                    .when_some((!streaming).then_some(activity).flatten(), |row, act| {
+                        row.child(ActivityBadge::new(("dm-header-act", peer as u64), act).size(15.).glyph_size(13.))
+                    })
+                    .child(
+                        div().min_w_0().child(
+                            StatusMessageText::new(message)
+                                .font(FontRole::Channel)
+                                .size(13.)
+                                .color(muted)
+                                .emoji_size(16.),
+                        ),
+                    )
+                    .into_any_element(),
+            ),
+            (None, true, _) => Some(
                 div()
                     .min_w_0()
                     .max_w(px(384.))
-                    .child(StatusMessageText::new(message).font(FontRole::Channel).size(13.).color(muted).emoji_size(16.))
+                    .child(StreamingLine::new().font(FontRole::Channel).size(13.).icon_size(14.))
                     .into_any_element(),
             ),
-            (None, Some(activity)) => Some(
+            (None, false, Some(activity)) => Some(
                 div()
                     .min_w_0()
                     .max_w(px(384.))
                     .child(ActivityLine::new(activity).font(FontRole::Channel).size(13.).color(muted).icon_size(13.))
                     .into_any_element(),
             ),
-            (None, None) => None,
+            (None, false, None) => None,
         })
         .children(badge)
         .child(div().flex_1())

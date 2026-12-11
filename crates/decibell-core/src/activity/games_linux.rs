@@ -61,6 +61,10 @@ impl ProcessScanner {
         self.cache.retain(|pid, _| seen.contains(pid));
         self.cache.values().cloned().collect()
     }
+
+    pub fn scan_with_windows(&mut self) -> Vec<ProcessInfo> {
+        self.scan()
+    }
 }
 
 fn inspect_linux_pid(pid: u32, proc_dir: &Path) -> Option<ProcessInfo> {
@@ -100,11 +104,22 @@ fn inspect_linux_pid(pid: u32, proc_dir: &Path) -> Option<ProcessInfo> {
         .to_string();
     let exe_key = normalize_exe_key(&effective_path);
 
+    let has_display = environ_bytes.split(|&b| b == 0).any(|entry| {
+        entry.starts_with(b"DISPLAY=") || entry.starts_with(b"WAYLAND_DISPLAY=")
+    });
+    let is_system_helper_path = exe_path.starts_with("/usr/libexec/")
+        || exe_path.starts_with("/usr/lib/systemd/")
+        || exe_path.starts_with("/lib/systemd/")
+        || exe_path.starts_with("/usr/lib/xdg-")
+        || exe_path.starts_with("/usr/lib/gvfs")
+        || exe_path.starts_with("/usr/lib/at-spi");
+
     Some(ProcessInfo {
         pid,
         exe_key,
         exe_path: effective_path,
         display_hint,
         steam_app_id,
+        has_visible_window: has_display && !is_system_helper_path,
     })
 }

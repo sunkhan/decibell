@@ -656,6 +656,8 @@ message LoginResponse {
   bool devices = 21;
   // Active session activity on another already-signed-in device of this account, if any.
   UserActivity activity = 22;
+  // All concurrent active session activities in precedence order (primary first).
+  repeated UserActivity activities = 23;
 }
 
 // --- Devices and passwords (docs/superpowers/specs/2026-10-19-devices-and-password-design.md) ---
@@ -820,11 +822,15 @@ message UserActivity {
   int64 ends_at = 6;      // unix seconds; 0 = none (progress bar for Listening)
   string large_text = 7;  // optional tooltip / album name (<= 128 chars)
   string app_id = 8;      // optional IPC application id (<= 64 chars)
+  bytes icon = 9;         // optional small PNG/JPEG app icon (<= 24 KiB)
 }
 
 // Client→central: report this session's current activity (absent or empty `name` clears it).
+// Newer clients also populate `activities` with all concurrent activities in precedence order
+// (e.g. game + music); `activity` always holds the primary winner for backward compatibility.
 message SetActivityRequest {
   UserActivity activity = 1;
+  repeated UserActivity activities = 2;
 }
 
 message UserPresence {
@@ -837,8 +843,10 @@ message UserPresence {
   string status_text = 4;
   string status_emoji = 5;
   int64 uid = 6;
-  // Current activity ("Playing ...", "Listening to ...", etc.); absent when none.
+  // Current primary activity ("Playing ...", "Listening to ...", etc.); absent when none.
   UserActivity activity = 7;
+  // All concurrent activities in precedence order (primary first).
+  repeated UserActivity activities = 8;
 }
 
 // The answer to a PRESENCE_SUBSCRIBE, for the accounts it newly watches:
@@ -910,6 +918,8 @@ message OwnPresence {
   bool   idle = 6;
   // Current winning activity across the account's connected sessions.
   UserActivity activity = 7;
+  // All concurrent activities from the winning session in precedence order.
+  repeated UserActivity activities = 8;
 }
 
 // Client→community: while true, the community reports this member as

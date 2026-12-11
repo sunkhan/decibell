@@ -383,7 +383,7 @@ impl ActivityType {
 }
 
 /// One user's live activity (game, music/media, or Rich Presence IPC).
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct UserActivity {
     pub activity_type: ActivityType,
     pub name: SharedString,
@@ -393,6 +393,38 @@ pub struct UserActivity {
     pub ends_at: i64,
     pub large_text: SharedString,
     pub app_id: SharedString,
+    /// Decodable PNG/JPEG game or app icon, constructed once from payload bytes.
+    #[serde(skip)]
+    pub icon: Option<std::sync::Arc<gpui::Image>>,
+    #[serde(skip)]
+    icon_bytes: std::sync::Arc<[u8]>,
+}
+
+impl PartialEq for UserActivity {
+    fn eq(&self, other: &Self) -> bool {
+        self.activity_type == other.activity_type
+            && self.name == other.name
+            && self.details == other.details
+            && self.state == other.state
+            && self.started_at == other.started_at
+            && self.ends_at == other.ends_at
+            && self.large_text == other.large_text
+            && self.app_id == other.app_id
+            && self.icon_bytes == other.icon_bytes
+    }
+}
+
+impl Eq for UserActivity {}
+
+fn image_from_icon_bytes(bytes: &[u8]) -> Option<std::sync::Arc<gpui::Image>> {
+    let format = if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        gpui::ImageFormat::Png
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        gpui::ImageFormat::Jpeg
+    } else {
+        return None;
+    };
+    Some(std::sync::Arc::new(gpui::Image::from_bytes(format, bytes.to_vec())))
 }
 
 impl UserActivity {
@@ -400,6 +432,12 @@ impl UserActivity {
         if p.name.is_empty() {
             return None;
         }
+        let icon = image_from_icon_bytes(&p.icon);
+        let icon_bytes: std::sync::Arc<[u8]> = if icon.is_some() {
+            p.icon.as_slice().into()
+        } else {
+            (&[][..]).into()
+        };
         Some(UserActivity {
             activity_type: ActivityType::parse(&p.activity_type),
             name: p.name.clone().into(),
@@ -409,6 +447,8 @@ impl UserActivity {
             ends_at: p.ends_at,
             large_text: p.large_text.clone().into(),
             app_id: p.app_id.clone().into(),
+            icon,
+            icon_bytes,
         })
     }
 
@@ -422,6 +462,7 @@ impl UserActivity {
             ends_at: self.ends_at,
             large_text: self.large_text.to_string(),
             app_id: self.app_id.to_string(),
+            icon: self.icon_bytes.to_vec(),
         }
     }
 }
@@ -429,34 +470,51 @@ impl UserActivity {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActivitiesChanged(pub Vec<Uid>);
 
-/// Visible online users' current activities. Separate from `Presence` so
-/// activity updates never regroup member lists.
+/// Visible online users' current activities (in precedence order, primary first).
+/// Separate from `Presence` so activity updates never regroup member lists.
 #[derive(Default)]
 pub struct Activities {
-    activities: HashMap<Uid, UserActivity>,
+    activities: HashMap<Uid, Vec<UserActivity>>,
 }
 
 impl EventEmitter<ActivitiesChanged> for Activities {}
 
+fn activities_from_payloads(
+    primary: Option<&UserActivityPayload>,
+    all: &[UserActivityPayload],
+) -> Vec<UserActivity> {
+    if !all.is_empty() {
+        all.iter().filter_map(UserActivity::from_payload).collect()
+    } else {
+        primary.and_then(UserActivity::from_payload).into_iter().collect()
+    }
+}
+
 impl Activities {
+    /// Primary (highest-precedence) activity for `uid`.
     pub fn get(&self, uid: Uid) -> Option<&UserActivity> {
-        self.activities.get(&uid)
+        self.activities.get(&uid).and_then(|v| v.first())
+    }
+
+    /// All concurrent activities for `uid` in precedence order.
+    pub fn all(&self, uid: Uid) -> &[UserActivity] {
+        self.activities.get(&uid).map_or(&[], Vec::as_slice)
     }
 
     pub fn apply_covered(&mut self, covered: &[Uid], users: &[UserPresencePayload], cx: &mut Context<Self>) {
         let mut changed = Vec::new();
-        let listed: HashMap<Uid, Option<UserActivity>> = users
+        let listed: HashMap<Uid, Vec<UserActivity>> = users
             .iter()
-            .map(|u| (u.uid, u.activity.as_ref().and_then(UserActivity::from_payload)))
+            .map(|u| (u.uid, activities_from_payloads(u.activity.as_ref(), &u.activities)))
             .collect();
         for uid in covered.iter().copied().filter(|u| *u > 0) {
-            let next = listed.get(&uid).cloned().flatten();
+            let next = listed.get(&uid).cloned().unwrap_or_default();
             if self.set(uid, next) {
                 changed.push(uid);
             }
         }
         for u in users.iter().filter(|u| u.uid > 0 && !covered.contains(&u.uid)) {
-            if self.set(u.uid, u.activity.as_ref().and_then(UserActivity::from_payload)) {
+            if self.set(u.uid, activities_from_payloads(u.activity.as_ref(), &u.activities)) {
                 changed.push(u.uid);
             }
         }
@@ -471,23 +529,30 @@ impl Activities {
         uid: Uid,
         online: bool,
         activity: Option<&UserActivityPayload>,
+        activities: &[UserActivityPayload],
         cx: &mut Context<Self>,
     ) {
-        let next = if online { activity.and_then(UserActivity::from_payload) } else { None };
+        let next = if online {
+            activities_from_payloads(activity, activities)
+        } else {
+            Vec::new()
+        };
         if self.set(uid, next) {
             cx.emit(ActivitiesChanged(vec![uid]));
             cx.notify();
         }
     }
 
-    fn set(&mut self, uid: Uid, next: Option<UserActivity>) -> bool {
-        if self.activities.get(&uid) == next.as_ref() {
+    fn set(&mut self, uid: Uid, next: Vec<UserActivity>) -> bool {
+        let current = self.activities.get(&uid).map_or(&[][..], Vec::as_slice);
+        if current == next.as_slice() {
             return false;
         }
-        match next {
-            Some(a) => self.activities.insert(uid, a),
-            None => self.activities.remove(&uid),
-        };
+        if next.is_empty() {
+            self.activities.remove(&uid);
+        } else {
+            self.activities.insert(uid, next);
+        }
         true
     }
 
@@ -511,8 +576,10 @@ pub struct OwnPresence {
     /// Every device of the account is idle: others then see Online as Away, and so do we.
     pub account_idle: bool,
     pub message: Option<StatusMessage>,
-    /// Current live activity across our signed-in devices.
+    /// Current primary live activity across our signed-in devices.
     pub activity: Option<UserActivity>,
+    /// All concurrent live activities in precedence order (primary first).
+    pub activities: Vec<UserActivity>,
     /// When central clears it; none = never.
     pub clears_at: Option<Instant>,
     /// Hides our message at `clears_at` (central clears it for everyone else on its own
@@ -542,7 +609,8 @@ impl OwnPresence {
         supported: bool,
         status: &str,
         message: Option<StatusMessage>,
-        activity: Option<UserActivity>,
+        mut activities: Vec<UserActivity>,
+        has_full_list: bool,
         clears_in: Duration,
         account_idle: bool,
         now: Instant,
@@ -556,8 +624,35 @@ impl OwnPresence {
             self.account_idle = account_idle;
             notify = true;
         }
-        if self.activity != activity {
-            self.activity = activity;
+        // If an older central only echoes the single primary `activity` field and it matches
+        // our locally detected primary activity, keep our local secondary activities too.
+        if !has_full_list
+            && activities.len() == 1
+            && self.activities.len() > 1
+            && self.activities[0].activity_type == activities[0].activity_type
+            && self.activities[0].name == activities[0].name
+            && self.activities[0].app_id == activities[0].app_id
+        {
+            activities.extend(self.activities[1..].iter().cloned());
+        }
+        // Preserve locally extracted icons when central echoes matching activities without
+        // icon bytes (e.g. a server build predating `UserActivity.icon`).
+        for next in &mut activities {
+            if next.icon.is_none()
+                && let Some(prev) = self.activities.iter().find(|p| {
+                    p.icon.is_some()
+                        && p.activity_type == next.activity_type
+                        && p.name == next.name
+                        && p.app_id == next.app_id
+                })
+            {
+                next.icon = prev.icon.clone();
+                next.icon_bytes = prev.icon_bytes.clone();
+            }
+        }
+        if self.activities != activities {
+            self.activity = activities.first().cloned();
+            self.activities = activities;
             notify = true;
         }
         if notify {
@@ -577,11 +672,16 @@ impl OwnPresence {
         }
     }
 
-    pub fn set_activity(&mut self, activity: Option<UserActivity>, cx: &mut Context<Self>) {
-        if self.activity != activity {
-            self.activity = activity;
+    pub fn set_activities(&mut self, activities: Vec<UserActivity>, cx: &mut Context<Self>) {
+        if self.activities != activities {
+            self.activity = activities.first().cloned();
+            self.activities = activities;
             cx.notify();
         }
+    }
+
+    pub fn set_activity(&mut self, activity: Option<UserActivity>, cx: &mut Context<Self>) {
+        self.set_activities(activity.into_iter().collect(), cx);
     }
 
     pub fn set_status(&mut self, status: OwnStatus, cx: &mut Context<Self>) {
@@ -655,6 +755,7 @@ mod tests {
             status_text: text.into(),
             status_emoji: String::new(),
             activity: None,
+            activities: Vec::new(),
         }
     }
 
@@ -700,7 +801,7 @@ mod tests {
         let own = cx.new(|_| OwnPresence::default());
         let msg = StatusMessage::of("brb", "☕");
         let t0 = cx.executor().now();
-        own.update(cx, |o, cx| o.apply_account(true, "online", msg.clone(), None, Duration::from_secs(1800), false, t0, cx));
+        own.update(cx, |o, cx| o.apply_account(true, "online", msg.clone(), Vec::new(), false, Duration::from_secs(1800), false, t0, cx));
         own.read_with(cx, |o, _| {
             assert!(o.clear_pending());
             assert_eq!(o.display(), DisplayStatus::Online);
@@ -708,7 +809,7 @@ mod tests {
         cx.executor().advance_clock(Duration::from_secs(600));
         // The echo, 600 s later, says "1200 s left": the same deadline.
         let t1 = cx.executor().now();
-        own.update(cx, |o, cx| o.apply_account(true, "online", msg.clone(), None, Duration::from_secs(1200), true, t1, cx));
+        own.update(cx, |o, cx| o.apply_account(true, "online", msg.clone(), Vec::new(), false, Duration::from_secs(1200), true, t1, cx));
         own.read_with(cx, |o, _| {
             assert_eq!(o.clears_at, Some(t0 + Duration::from_secs(1800)));
             assert_eq!(o.display(), DisplayStatus::Away, "every device idle: Away");
@@ -725,7 +826,7 @@ mod tests {
         // A message with no deadline holds no timer.
         own.update(cx, |o, cx| o.set_message(StatusMessage::of("x", ""), None, cx));
         own.read_with(cx, |o, _| assert!(!o.clear_pending()));
-        own.update(cx, |o, cx| o.apply_account(true, "invisible", None, None, Duration::ZERO, false, t1, cx));
+        own.update(cx, |o, cx| o.apply_account(true, "invisible", None, Vec::new(), false, Duration::ZERO, false, t1, cx));
         own.read_with(cx, |o, _| {
             assert_eq!(o.display(), DisplayStatus::Invisible);
             assert!(o.message.is_none());
@@ -735,8 +836,7 @@ mod tests {
     #[gpui::test]
     fn activities_ride_presence(cx: &mut TestAppContext) {
         let a = cx.new(|_| Activities::default());
-        let mut u2 = user(2, "online", "");
-        u2.activity = Some(UserActivityPayload {
+        let elden = UserActivityPayload {
             activity_type: "playing".into(),
             name: "Elden Ring".into(),
             details: "Limgrave".into(),
@@ -745,7 +845,10 @@ mod tests {
             ends_at: 0,
             large_text: String::new(),
             app_id: "steam:1245620".into(),
-        });
+            icon: Vec::new(),
+        };
+        let mut u2 = user(2, "online", "");
+        u2.activity = Some(elden.clone());
         a.update(cx, |a, cx| a.apply_covered(&[2, 3], &[u2], cx));
         a.read_with(cx, |a, _| {
             let act = a.get(2).expect("activity set");
@@ -762,15 +865,24 @@ mod tests {
             ends_at: 2413,
             large_text: String::new(),
             app_id: String::new(),
+            icon: Vec::new(),
         };
-        a.update(cx, |a, cx| a.apply_delta(2, true, Some(&spotify), cx));
+        a.update(cx, |a, cx| a.apply_delta(2, true, Some(&elden), &[elden.clone(), spotify.clone()], cx));
+        a.read_with(cx, |a, _| {
+            assert_eq!(a.get(2).expect("primary").name.as_ref(), "Elden Ring");
+            let all = a.all(2);
+            assert_eq!(all.len(), 2);
+            assert_eq!(all[0].name.as_ref(), "Elden Ring");
+            assert_eq!(all[1].name.as_ref(), "Spotify");
+        });
+        a.update(cx, |a, cx| a.apply_delta(2, true, Some(&spotify), &[], cx));
         a.read_with(cx, |a, _| {
             let act = a.get(2).expect("updated");
             assert_eq!(act.activity_type, ActivityType::Listening);
             assert_eq!(act.name.as_ref(), "Spotify");
         });
-        a.update(cx, |a, cx| a.apply_delta(2, false, Some(&spotify), cx));
-        a.read_with(cx, |a, _| assert!(a.get(2).is_none(), "offline clears activity"));
+        a.update(cx, |a, cx| a.apply_delta(2, false, Some(&spotify), &[], cx));
+        a.read_with(cx, |a, _| assert!(a.get(2).is_none() && a.all(2).is_empty(), "offline clears activity"));
     }
 
     #[test]

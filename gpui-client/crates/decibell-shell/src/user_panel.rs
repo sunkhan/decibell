@@ -10,7 +10,10 @@
 
 use crate::ink::Ink;
 use crate::slots::{PanelAction, user_panel_action};
-use decibell_common::{ActivityLine, BoundsCell, StatusMessageText, UserAvatar, Watch, dot_presence};
+use decibell_common::{
+    ActivityBadge, ActivityLine, BoundsCell, StatusMessageText, StreamingBadge, StreamingLine, UserAvatar, Watch,
+    dot_presence,
+};
 use decibell_model::Uid;
 use decibell_model::live::calls::CallStatus;
 use decibell_model::live::presence::{DisplayStatus, OwnStatus};
@@ -731,19 +734,37 @@ impl Render for UserPanel {
                     ),
                 )
             });
-        // The custom status (`StatusMessageText`, 13 px Twemoji), else live activity, else the status's name.
-        let status_line = match (message.clone(), activity) {
-            (Some(message), _) => StatusMessageText::new(message)
-                .size(cx.theme().scaled.text_micro)
-                .color(t.color_text_muted)
-                .emoji_size(13.)
+        // The custom status (`StatusMessageText`, 13 px Twemoji) + at most one badge (Stream > Game > Music),
+        // else live streaming / activity, else the status's name.
+        let status_line = match (message.clone(), streaming, activity) {
+            (Some(message), streaming, activity) => div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .min_w_0()
+                .when(streaming, |row| row.child(StreamingBadge::new("user-panel-live").size(12.)))
+                .when_some((!streaming).then_some(activity).flatten(), |row, act| {
+                    row.child(ActivityBadge::new("user-panel-act", act).size(13.).glyph_size(11.))
+                })
+                .child(
+                    div().min_w_0().child(
+                        StatusMessageText::new(message)
+                            .size(cx.theme().scaled.text_micro)
+                            .color(t.color_text_muted)
+                            .emoji_size(13.),
+                    ),
+                )
                 .into_any_element(),
-            (None, Some(activity)) => ActivityLine::new(activity)
+            (None, true, _) => StreamingLine::new()
+                .size(cx.theme().scaled.text_micro)
+                .icon_size(12.)
+                .into_any_element(),
+            (None, false, Some(activity)) => ActivityLine::new(activity)
                 .size(cx.theme().scaled.text_micro)
                 .color(t.color_text_muted)
                 .icon_size(11.)
                 .into_any_element(),
-            (None, None) => Label::new(SharedString::new_static(status.label()))
+            (None, false, None) => Label::new(SharedString::new_static(status.label()))
                 .font(FontRole::Meta)
                 .size(cx.theme().scaled.text_micro)
                 .color(t.color_text_muted)

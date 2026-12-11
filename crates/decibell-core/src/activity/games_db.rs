@@ -310,6 +310,45 @@ pub fn is_ignored_helper_exe(exe_key: &str) -> bool {
     SUBSTRINGS.iter().any(|s| exe_key.contains(s))
 }
 
+/// Additional OS shell / overlay / desktop-chrome executables that may own a visible
+/// top-level window on Windows or Linux but should not clutter Settings → Activity's
+/// "Add Game" picker.
+pub fn is_ignored_picker_app(exe_key: &str) -> bool {
+    if is_ignored_helper_exe(exe_key) {
+        return true;
+    }
+    const PICKER_IGNORE: &[&str] = &[
+        "systemsettings",
+        "lockapp",
+        "widgets",
+        "widgetboard",
+        "phoneexperiencehost",
+        "msedgewebview2",
+        "nvidia overlay",
+        "nvcontainer",
+        "nvdisplay.container",
+        "radeonsoftware",
+        "rtss",
+        "msiafterburner",
+        "taskmgr",
+        "snippingtool",
+        "screenclippinghost",
+        "crossdeviceresume",
+        "gamebar",
+        "gamebarftserver",
+        "xboxgamebar",
+        "plasmashell",
+        "gnome-shell",
+        "kwin_wayland",
+        "kwin_x11",
+        "waybar",
+        "mako",
+        "dunst",
+        "swaync",
+    ];
+    PICKER_IGNORE.contains(&exe_key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

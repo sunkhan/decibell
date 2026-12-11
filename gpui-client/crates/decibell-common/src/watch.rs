@@ -24,6 +24,7 @@ use std::rc::Rc;
 
 use decibell_model::live::presence::avatars::AvatarsChanged;
 use decibell_model::live::presence::statuses::{ActivitiesChanged, MessagesChanged, PresenceChanged};
+use decibell_model::live::voice::streams::StreamsChanged;
 use decibell_model::stores::users::NamesChanged;
 use decibell_model::{Model, Uid};
 use gpui::{App, Context, Entity, EventEmitter, Subscription};
@@ -95,12 +96,15 @@ impl Watch {
         let statuses = any(&shows);
         let messages = any(&shows);
         let activities = any(&shows);
+        let streams = any(&shows);
         self.event(&model.users, cx, move |this, e: &NamesChanged| names(this, &e.0))
             .event(&model.live.presence.avatars, cx, move |this, e: &AvatarsChanged| avatars(this, &e.0))
             .event(&model.live.presence.statuses, cx, move |this, e: &PresenceChanged| statuses(this, &e.0))
             .event(&model.live.presence.messages, cx, move |this, e: &MessagesChanged| messages(this, &e.0))
             .event(&model.live.presence.activities, cx, move |this, e: &ActivitiesChanged| activities(this, &e.0))
+            .event(&model.live.voice.streams, cx, move |this, e: &StreamsChanged| streams(this, &e.uids))
             .store(&model.live.presence.own, cx)
+            .store(&model.live.voice.own_stream, cx)
     }
 
     /// How many subscriptions the view holds (tests).

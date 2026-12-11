@@ -30,12 +30,13 @@ struct Activity {
     int64_t ends_at = 0;
     std::string large_text;
     std::string app_id;
+    std::string icon;  // validated PNG/JPEG bytes (<= 24 KiB), ephemeral
 
     bool empty() const { return name.empty(); }
     bool operator==(const Activity& o) const {
         return type == o.type && name == o.name && details == o.details && state == o.state &&
                started_at == o.started_at && ends_at == o.ends_at &&
-               large_text == o.large_text && app_id == o.app_id;
+               large_text == o.large_text && app_id == o.app_id && icon == o.icon;
     }
     bool operator!=(const Activity& o) const { return !(*this == o); }
 };
@@ -52,7 +53,7 @@ struct Presence {
     std::string status_emoji;
     int64_t status_expires_at = 0;  // unix seconds; 0 = never (or no message)
     bool dm_friends_only = false;
-    Activity activity;           // session-only: most recently updated non-empty activity across devices
+    std::vector<Activity> activities;  // session-only: most recently updated non-empty activities across devices (primary first)
 
     bool visible() const { return status != chatproj::PRESENCE_INVISIBLE; }
     /// What others see: the chosen status, AWAY while an ONLINE user idles.
@@ -156,10 +157,10 @@ public:
     /// Auto-away for one connection. The account is idle while all of its
     /// connections are.
     void set_idle(const std::shared_ptr<Session>& session, bool idle);
-    /// Activity presence for one connection (session-only). Empty `name` clears
+    /// Activity presence for one connection (session-only). An empty vector clears
     /// this connection's activity; the account shows the most recently updated
-    /// active connection's activity.
-    void set_activity(const std::shared_ptr<Session>& session, Activity activity);
+    /// active connection's activities.
+    void set_activity(const std::shared_ptr<Session>& session, std::vector<Activity> activities);
     /// Replace the set of accounts `session` (signed in as `uid`) shows;
     /// the newly watched are answered with a PRESENCE_UPDATE: presence for
     /// the visible, the avatar version for the rest (read from the
@@ -209,7 +210,7 @@ private:
         int64_t uid = 0;  // 0 before login
         std::string device_id;
         bool idle = false;
-        Activity activity;
+        std::vector<Activity> activities;
         uint64_t activity_seq = 0;
         std::unordered_set<int64_t> watching;
     };

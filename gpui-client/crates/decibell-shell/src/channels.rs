@@ -10,8 +10,11 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use decibell_common::{BoundsCell, PopupSide, UserAvatar, Watch, display_name, open_profile_beside_panel, open_user_menu};
+use decibell_common::{
+    ActivityBadge, BoundsCell, PopupSide, UserAvatar, Watch, display_name, open_profile_beside_panel, open_user_menu,
+};
 use decibell_core::api;
+use decibell_model::live::presence::UserActivity;
 use decibell_model::live::voice::gain;
 use decibell_model::live::voice::rosters::{VoiceRosterEvent, VoiceUserState};
 use decibell_model::live::voice::speaking::SpeakingChanged;
@@ -304,8 +307,16 @@ fn channel_icon(text_size: f32, color: Hsla, voice: bool) -> AnyElement {
     div().flex().flex_none().size(px(slot)).items_center().justify_center().child(inner).into_any_element()
 }
 
-/// A participant's badges: LIVE, muted by us, server mute / deafen / no speak, deafened / muted.
-fn participant_badges(live: bool, local_mute: bool, state: VoiceUserState, t: &Ink) -> impl IntoElement + use<> {
+/// A participant's badges: LIVE, muted by us, server mute / deafen / no speak, deafened / muted,
+/// and their current activity icon at the right end.
+fn participant_badges(
+    uid: Uid,
+    live: bool,
+    local_mute: bool,
+    state: VoiceUserState,
+    activity: Option<UserActivity>,
+    t: &Ink,
+) -> impl IntoElement + use<> {
     let server_badge = (state.server_muted || state.server_deafened || state.suppressed).then(|| {
         let (text, title) = if state.server_deafened {
             ("SRV DEAF", "Server deafened by a moderator")
@@ -329,20 +340,6 @@ fn participant_badges(live: bool, local_mute: bool, state: VoiceUserState, t: &I
         .flex_none()
         .items_center()
         .gap_1p5()
-        .when(live, |this| {
-            this.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .rounded(t.radius_sm)
-                    .bg(t.color_error.opacity(0.2))
-                    .px_1p5()
-                    .py_0p5()
-                    .child(div().size_1p5().rounded_full().bg(t.color_error))
-                    .child(Label::new("LIVE").size(10.).weight(600.).color(t.color_error)),
-            )
-        })
         .when(local_mute, |this| {
             this.child(
                 div()
@@ -357,6 +354,34 @@ fn participant_badges(live: bool, local_mute: bool, state: VoiceUserState, t: &I
         })
         .when(state.deafened, |this| {
             this.child(Icon::new(IconName::VoiceDeafen).size(px(14.)).color(t.color_error))
+        })
+        .when(live, |this| {
+            this.child(
+                div()
+                    .id(("voice-live", uid as u64))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .h(px(16.))
+                    .rounded(t.radius_sm)
+                    .bg(t.color_live)
+                    .px(px(5.))
+                    .tooltip(title_tooltip("Streaming live"))
+                    .child(div().size(px(5.)).flex_none().rounded_full().bg(gpui::white()))
+                    .child(
+                        Label::new("LIVE")
+                            .font(FontRole::Meta)
+                            .size(9.5)
+                            .line_height(9.5)
+                            .weight(700.)
+                            .tracking(0.06)
+                            .color(gpui::white()),
+                    ),
+            )
+        })
+        .when_some(activity, |this, act| {
+            this.child(ActivityBadge::new(("voice-act", uid as u64), act).size(15.).glyph_size(13.))
         })
 }
 
@@ -717,7 +742,14 @@ impl Render for ChannelSidebar {
                             })
                             .child(Label::new(name).font(FontRole::Channel).size(text_member).truncate()),
                     )
-                    .child(participant_badges(live, local_mute, state, &t));
+                    .child(participant_badges(
+                        uid,
+                        live,
+                        local_mute,
+                        state,
+                        decibell_common::activity_of(uid, cx),
+                        &t,
+                    ));
                 items.push(row.into_any_element());
             }
             // The member list is part of the channel's drop zone (`memberDropHandlers` on the row

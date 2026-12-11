@@ -164,6 +164,7 @@ fn presence(name: &str, uid: Uid, status: &str, text: &str, emoji: &str) -> User
         status_text: text.into(),
         status_emoji: emoji.into(),
         activity: None,
+        activities: Vec::new(),
     }
 }
 
@@ -347,6 +348,7 @@ pub fn events(scene: Scene) -> Vec<CoreEvent> {
             dm_friends_only: false,
             account_idle: false,
             activity: None,
+            activities: Vec::new(),
         }));
     }
     events

@@ -10,6 +10,7 @@ use decibell_model::live::presence::DisplayStatus;
 use decibell_model::live::presence::avatars::AvatarStatus;
 use decibell_model::live::presence::statuses::{ActivityType, StatusMessage, UserActivity};
 use decibell_model::stores::community::Role;
+use decibell_model::stores::permissions::perm;
 use decibell_model::{Model, ServerId, Uid, actions};
 use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, LetterAvatar, Presence, StatusDot};
 use gpui::{
@@ -145,11 +146,34 @@ pub fn status_message_of(uid: Uid, cx: &App) -> Option<StatusMessage> {
     model.live.presence.message(me, uid, cx).cloned()
 }
 
-/// Live activity for `uid`: ours when not invisible, others' while visible.
+/// Primary live activity for `uid`: ours when not invisible, others' while visible.
 pub fn activity_of(uid: Uid, cx: &App) -> Option<UserActivity> {
     let model = Model::global(cx);
     let me = model.auth.read(cx).uid;
     model.live.presence.activity(me, uid, cx).cloned()
+}
+
+/// All concurrent live activities for `uid` in precedence order (primary first).
+pub fn activities_of(uid: Uid, cx: &App) -> Vec<UserActivity> {
+    let model = Model::global(cx);
+    let me = model.auth.read(cx).uid;
+    model.live.presence.activities(me, uid, cx).to_vec()
+}
+
+/// Whether `uid` is currently streaming in a channel the local user is allowed to view
+/// (or in our active DM call, or our own live stream).
+pub fn is_streaming(uid: Uid, cx: &App) -> bool {
+    let model = Model::global(cx);
+    if uid != 0 && model.auth.read(cx).uid == uid && model.live.voice.own_stream.read(cx).is_live() {
+        return true;
+    }
+    let streams = model.live.voice.streams.read(cx);
+    if streams.is_live_in_call(uid) {
+        return true;
+    }
+    streams
+        .of_user(uid)
+        .is_some_and(|loc| model.channel_permission(loc.server, &loc.channel, perm::VIEW_CHANNEL, cx))
 }
 
 /// Icon representing an activity's category.
@@ -157,8 +181,8 @@ pub fn activity_icon(kind: ActivityType) -> IconName {
     match kind {
         ActivityType::Playing => IconName::SettingsGamepad,
         ActivityType::Listening => IconName::SettingsMusic,
-        ActivityType::Watching => IconName::SettingsMonitor,
-        ActivityType::Competing => IconName::SettingsCrown,
+        ActivityType::Watching => IconName::ActivityWatching,
+        ActivityType::Competing => IconName::ActivityCompeting,
     }
 }
 
@@ -469,12 +493,18 @@ impl ActivityLine {
 }
 
 impl RenderOnce for ActivityLine {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = cx.theme();
-        let muted = self.color.unwrap_or(theme.color_text_muted);
-        let strong = theme.color_text_secondary;
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let (muted, strong, accent) = {
+            let theme = cx.theme();
+            (self.color.unwrap_or(theme.color_text_muted), theme.color_text_secondary, theme.color_accent)
+        };
+        let show_verb = self.activity.activity_type != ActivityType::Playing;
         let verb = self.activity.activity_type.verb();
-        let mut tip = format!("{verb} {}", self.activity.name);
+        let mut tip = if show_verb {
+            format!("{verb} {}", self.activity.name)
+        } else {
+            self.activity.name.to_string()
+        };
         if !self.activity.details.is_empty() {
             tip.push('\n');
             tip.push_str(&self.activity.details);
@@ -483,11 +513,6 @@ impl RenderOnce for ActivityLine {
             tip.push('\n');
             tip.push_str(&self.activity.state);
         }
-        let mut verb_label = Label::new(SharedString::from(format!("{verb}\u{a0}")))
-            .font(self.font)
-            .size(self.size)
-            .color(muted)
-            .nowrap();
         let mut name_label = Label::new(self.activity.name.clone())
             .font(self.font)
             .size(self.size)
@@ -495,9 +520,18 @@ impl RenderOnce for ActivityLine {
             .color(strong)
             .truncate();
         if let Some(lh) = self.line_height {
-            verb_label = verb_label.line_height(lh);
             name_label = name_label.line_height(lh);
         }
+        let icon_el = activity_icon_element(
+            self.activity.icon.as_ref(),
+            activity_icon(self.activity.activity_type),
+            self.icon_size,
+            self.icon_size + 2.,
+            px(3.),
+            accent,
+            window,
+            cx,
+        );
         div()
             .id("activity-line")
             .min_w_0()
@@ -505,10 +539,230 @@ impl RenderOnce for ActivityLine {
             .items_center()
             .gap_1()
             .tooltip(decibell_ui::title_tooltip(tip))
-            .child(Icon::new(activity_icon(self.activity.activity_type)).size(px(self.icon_size)).color(muted))
-            .child(div().flex_none().child(verb_label))
+            .child(icon_el)
+            .when(show_verb, |this| {
+                let mut verb_label = Label::new(SharedString::from(format!("{verb}\u{a0}")))
+                    .font(self.font)
+                    .size(self.size)
+                    .color(muted)
+                    .nowrap();
+                if let Some(lh) = self.line_height {
+                    verb_label = verb_label.line_height(lh);
+                }
+                this.child(div().flex_none().child(verb_label))
+            })
             .child(div().min_w_0().flex_1().child(name_label))
     }
+}
+
+/// Compact activity icon badge (game/app icon when available, else category glyph) with a
+/// hover tooltip naming the activity. Used at the right end of voice channel rows and next
+/// to custom status messages.
+#[derive(IntoElement)]
+pub struct ActivityBadge {
+    id: gpui::ElementId,
+    activity: UserActivity,
+    size: f32,
+    glyph_size: f32,
+    color: Option<Hsla>,
+}
+
+impl ActivityBadge {
+    pub fn new(id: impl Into<gpui::ElementId>, activity: UserActivity) -> Self {
+        Self {
+            id: id.into(),
+            activity,
+            size: 14.,
+            glyph_size: 12.,
+            color: None,
+        }
+    }
+
+    /// Size of the extracted game/app icon in px.
+    pub fn size(mut self, px: f32) -> Self {
+        self.size = px;
+        self
+    }
+
+    /// Size of the fallback category glyph in px when no game icon is available.
+    pub fn glyph_size(mut self, px: f32) -> Self {
+        self.glyph_size = px;
+        self
+    }
+
+    pub fn color(mut self, color: Hsla) -> Self {
+        self.color = Some(color);
+        self
+    }
+}
+
+fn activity_tooltip_text(activity: &UserActivity) -> String {
+    let mut tip = if activity.activity_type == ActivityType::Playing {
+        activity.name.to_string()
+    } else {
+        format!("{} {}", activity.activity_type.verb(), activity.name)
+    };
+    if !activity.details.is_empty() {
+        tip.push('\n');
+        tip.push_str(&activity.details);
+    }
+    if !activity.state.is_empty() {
+        tip.push('\n');
+        tip.push_str(&activity.state);
+    }
+    tip
+}
+
+impl RenderOnce for ActivityBadge {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let color = self.color.unwrap_or_else(|| cx.theme().color_accent);
+        let tip = activity_tooltip_text(&self.activity);
+        let icon_el = activity_icon_element(
+            self.activity.icon.as_ref(),
+            activity_icon(self.activity.activity_type),
+            self.glyph_size,
+            self.size,
+            px(3.),
+            color,
+            window,
+            cx,
+        );
+        div()
+            .id(self.id)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .tooltip(decibell_ui::title_tooltip(tip))
+            .child(icon_el)
+    }
+}
+
+/// Compact blue broadcast-waves badge for lists and user panels when a user is streaming
+/// live in a voice channel or DM call.
+#[derive(IntoElement)]
+pub struct StreamingBadge {
+    id: gpui::ElementId,
+    size: f32,
+}
+
+impl StreamingBadge {
+    pub fn new(id: impl Into<gpui::ElementId>) -> Self {
+        Self { id: id.into(), size: 12. }
+    }
+
+    pub fn size(mut self, px: f32) -> Self {
+        self.size = px;
+        self
+    }
+}
+
+impl RenderOnce for StreamingBadge {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        div()
+            .id(self.id)
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .tooltip(decibell_ui::title_tooltip("Streaming"))
+            .child(Icon::new(IconName::ActivityStreaming).size(px(self.size)).color(cx.theme().color_accent))
+    }
+}
+
+/// Compact single-line `"Streaming"` indicator for member rows, friends, user panel, and DM headers
+/// when a user is live without a custom status or detected activity.
+#[derive(IntoElement)]
+pub struct StreamingLine {
+    font: FontRole,
+    size: f32,
+    line_height: Option<f32>,
+    icon_size: f32,
+}
+
+impl StreamingLine {
+    pub fn new() -> Self {
+        Self { font: FontRole::Meta, size: 11., line_height: None, icon_size: 12. }
+    }
+
+    pub fn font(mut self, font: FontRole) -> Self {
+        self.font = font;
+        self
+    }
+
+    pub fn size(mut self, size: f32) -> Self {
+        self.size = size;
+        self
+    }
+
+    pub fn line_height(mut self, px: f32) -> Self {
+        self.line_height = Some(px);
+        self
+    }
+
+    pub fn icon_size(mut self, px: f32) -> Self {
+        self.icon_size = px;
+        self
+    }
+}
+
+impl Default for StreamingLine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RenderOnce for StreamingLine {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let theme = cx.theme();
+        let mut label = Label::new("Streaming")
+            .font(self.font)
+            .size(self.size)
+            .weight(600.)
+            .color(theme.color_text_secondary)
+            .truncate();
+        if let Some(lh) = self.line_height {
+            label = label.line_height(lh);
+        }
+        div()
+            .id("streaming-line")
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .tooltip(decibell_ui::title_tooltip("Streaming"))
+            .child(Icon::new(IconName::ActivityStreaming).size(px(self.icon_size)).color(theme.color_accent))
+            .child(div().min_w_0().flex_1().child(label))
+    }
+}
+
+/// Renders the activity's extracted game/app icon through the shared GPUI image cache,
+/// falling back cleanly to the category glyph while decoding or when no icon is present.
+#[allow(clippy::too_many_arguments)]
+fn activity_icon_element(
+    image: Option<&std::sync::Arc<gpui::Image>>,
+    fallback: IconName,
+    glyph_size: f32,
+    image_size: f32,
+    radius: gpui::Pixels,
+    glyph_color: Hsla,
+    window: &mut Window,
+    cx: &mut App,
+) -> gpui::AnyElement {
+    if let Some(image) = image {
+        let cache = crate::shared_image_cache(cx);
+        let decoded = cache.update(cx, |cache, cx| cache.load_image(image, window, cx));
+        if matches!(decoded, Some(Ok(_))) {
+            return img(ImageSource::Image(image.clone()))
+                .image_cache(&cache)
+                .size(px(image_size))
+                .flex_none()
+                .object_fit(ObjectFit::Contain)
+                .rounded(radius)
+                .into_any_element();
+        }
+    }
+    Icon::new(fallback).size(px(glyph_size)).color(glyph_color).into_any_element()
 }
 
 /// Rich activity card for profile popups, full profile modals, and the Settings → Activity live preview.
@@ -525,15 +779,22 @@ impl ActivityCard {
 }
 
 impl RenderOnce for ActivityCard {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let t = cx.theme();
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let a = &self.activity;
+        let cached_icon = a.icon.as_ref().and_then(|image| {
+            let cache = crate::shared_image_cache(cx);
+            let decoded = cache.update(cx, |cache, cx| cache.load_image(image, window, cx));
+            matches!(decoded, Some(Ok(_))).then(|| (image.clone(), cache))
+        });
+        let t = cx.theme();
         let is_listening = a.activity_type == ActivityType::Listening;
 
-        let header: SharedString = if is_listening {
-            format!("LISTENING TO {}", a.name.to_uppercase()).into()
+        let header: Option<SharedString> = if is_listening {
+            Some(format!("LISTENING TO {}", a.name.to_uppercase()).into())
+        } else if a.activity_type == ActivityType::Playing {
+            None
         } else {
-            SharedString::new_static(a.activity_type.header())
+            Some(SharedString::new_static(a.activity_type.header()))
         };
         let title: SharedString = if is_listening && !a.details.is_empty() {
             a.details.clone()
@@ -597,6 +858,39 @@ impl RenderOnce for ActivityCard {
                 .color(t.color_text_muted)
         });
 
+        let badge = if let Some((image, cache)) = cached_icon {
+            div()
+                .flex_none()
+                .flex()
+                .size(px(40.))
+                .items_center()
+                .justify_center()
+                .overflow_hidden()
+                .rounded(t.radius_md)
+                .border_1()
+                .border_color(t.color_border_divider)
+                .bg(t.color_bg_dark)
+                .child(
+                    img(ImageSource::Image(image))
+                        .image_cache(&cache)
+                        .size(px(36.))
+                        .object_fit(ObjectFit::Contain)
+                        .rounded(t.radius_sm),
+                )
+        } else {
+            div()
+                .flex_none()
+                .flex()
+                .size(px(40.))
+                .items_center()
+                .justify_center()
+                .rounded(t.radius_md)
+                .border_1()
+                .border_color(t.color_accent.opacity(0.25))
+                .bg(t.color_accent_soft)
+                .child(Icon::new(activity_icon(a.activity_type)).size(px(19.)).color(t.color_accent_bright))
+        };
+
         div()
             .flex()
             .flex_col()
@@ -607,32 +901,22 @@ impl RenderOnce for ActivityCard {
             .bg(t.color_bg_mid)
             .px_3()
             .py_2p5()
-            .child(
-                Label::new(header)
-                    .font(FontRole::Section)
-                    .size(10.)
-                    .weight(600.)
-                    .tracking(0.07)
-                    .color(t.color_text_muted),
-            )
+            .when_some(header, |this, header| {
+                this.child(
+                    Label::new(header)
+                        .font(FontRole::Section)
+                        .size(10.)
+                        .weight(600.)
+                        .tracking(0.07)
+                        .color(t.color_text_muted),
+                )
+            })
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2p5()
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .size(px(36.))
-                            .items_center()
-                            .justify_center()
-                            .rounded(t.radius_md)
-                            .border_1()
-                            .border_color(t.color_accent.opacity(0.25))
-                            .bg(t.color_accent_soft)
-                            .child(Icon::new(activity_icon(a.activity_type)).size(px(18.)).color(t.color_accent_bright)),
-                    )
+                    .child(badge)
                     .child(
                         div()
                             .flex_1()
@@ -689,5 +973,65 @@ mod tests {
         assert_eq!(highest_role_color(&roles, &[]), None);
         // Single colored role: picks its color.
         assert_eq!(highest_role_color(&roles, &[1]), role_color(0xef4444));
+    }
+
+    #[gpui::test]
+    fn is_streaming_respects_channel_view_permission(cx: &mut gpui::TestAppContext) {
+        use decibell_model::live::voice::codecs::VideoCodec;
+        use decibell_model::live::voice::streams::StreamInfo;
+        use decibell_model::stores::community::{Channel, ChannelKind};
+
+        let model = cx.update(|cx| Model::init(cx, None));
+        let server = ServerId::from_central(1);
+        let mk_channel = |id: &str, perms: u64| Channel {
+            id: id.to_owned().into(),
+            name: id.to_owned().into(),
+            kind: ChannelKind::Voice,
+            voice_bitrate_kbps: 0,
+            retention_days_text: 0,
+            retention_days_image: 0,
+            retention_days_video: 0,
+            retention_days_document: 0,
+            retention_days_audio: 0,
+            my_permissions: perms,
+            slowmode_seconds: 0,
+            encrypted: false,
+            permissions_synced: false,
+            category_sync: false,
+            topic: "".into(),
+        };
+        let mk_stream = |owner: Uid| StreamInfo {
+            stream_id: format!("{owner}_screen").into(),
+            owner_uid: owner,
+            owner_name: "user".into(),
+            has_audio: false,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            current_codec: VideoCodec::H264Hw,
+            enforced_codec: VideoCodec::Unknown,
+            watcher_count: 0,
+        };
+
+        cx.update(|cx| {
+            let community = model.communities.update(cx, |c, cx| c.ensure(server, cx));
+            community.channels.update(cx, |ch, cx| {
+                ch.upsert(mk_channel("public-vc", perm::VIEW_CHANNEL | perm::CONNECT_VOICE), cx);
+                ch.upsert(mk_channel("private-vc", 0), cx);
+            });
+            model.live.voice.streams.update(cx, |s, cx| {
+                s.apply((server, "public-vc".into()), vec![mk_stream(10)], cx);
+                s.apply((server, "private-vc".into()), vec![mk_stream(20)], cx);
+                s.apply((server, "unlisted-vc".into()), vec![mk_stream(30)], cx);
+                s.call_started(mk_stream(40), cx);
+            });
+        });
+
+        cx.update(|cx| {
+            assert!(is_streaming(10, cx), "visible voice channel stream is shown");
+            assert!(!is_streaming(20, cx), "channel without VIEW_CHANNEL hides streaming status");
+            assert!(!is_streaming(30, cx), "unlisted/hidden channel hides streaming status");
+            assert!(is_streaming(40, cx), "active DM call stream is shown");
+        });
     }
 }

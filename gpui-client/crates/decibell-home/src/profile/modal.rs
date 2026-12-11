@@ -8,15 +8,18 @@
 use std::time::Duration;
 
 use decibell_common::{
-    ActivityCard, StatusMessageText, UserAvatar, Watch, activity_of, dot_presence, now_unix_secs, presence_of,
-    status_message_of, want_member,
+    ActivityCard, StatusMessageText, UserAvatar, Watch, activities_of, dot_presence, is_streaming, now_unix_secs,
+    presence_of, status_message_of, want_member,
 };
 use decibell_core::api;
 use decibell_model::live::e2ee::E2eeStatus;
 use decibell_model::live::friends::{Friend, FriendAction, FriendStatus};
 use decibell_model::live::presence::ActivitiesChanged;
+use decibell_model::live::voice::codecs::can_watch;
 use decibell_model::stores::community::{Member, Role};
+use decibell_model::stores::navigation::ActiveView;
 use decibell_model::stores::overlays::modal;
+use decibell_model::stores::permissions::perm;
 use decibell_model::{Model, ServerId, Uid, actions};
 use decibell_text::input::{InputState, InputStyle, TextArea, TextInput};
 use decibell_ui::{ActiveTheme as _, CloseRequest, FontRole, Icon, IconName, Label, Modal, ScrollArea, StatusDot};
@@ -148,8 +151,7 @@ impl ProfileModal {
             .open
             .then_some(self.shown)
             .flatten()
-            .and_then(|(uid, _)| activity_of(uid, cx))
-            .is_some_and(|a| a.started_at > 0);
+            .is_some_and(|(uid, _)| activities_of(uid, cx).iter().any(|a| a.started_at > 0));
         if !needs_tick {
             self.activity_timer = None;
             return;
@@ -370,8 +372,116 @@ impl ProfileModal {
             .child(div().flex().flex_col().flex_1().min_w_0().gap_2().children(values))
             .into_any_element();
         let mut cards = Vec::new();
-        if let Some(act) = activity_of(s.uid, cx) {
-            cards.push(ActivityCard::new(act, now_unix_secs()).into_any_element());
+        if is_streaming(s.uid, cx) {
+            let model = Model::global(cx).clone();
+            let loc = model
+                .live
+                .voice
+                .streams
+                .read(cx)
+                .of_user(s.uid)
+                .filter(|l| model.channel_permission(l.server, &l.channel, perm::VIEW_CHANNEL, cx))
+                .cloned();
+            let (title, detail, watch_target): (SharedString, Option<SharedString>, Option<(ServerId, decibell_model::ChannelId, bool)>) =
+                if let Some(loc) = loc {
+                    let ch_name = model
+                        .community(loc.server, cx)
+                        .and_then(|c| c.channels.read(cx).get(&loc.channel).map(|ch| ch.name.clone()))
+                        .unwrap_or_else(|| "voice".into());
+                    let detail = (loc.info.height > 0 && loc.info.fps > 0)
+                        .then(|| SharedString::from(format!("{}p · {} fps", loc.info.height, loc.info.fps)));
+                    let can = !s.own && can_watch(&loc.info, &model.live.voice.codecs.read(cx).decode).is_ok();
+                    (SharedString::from(format!("Live in #{ch_name}")), detail, (!s.own).then_some((loc.server, loc.channel, can)))
+                } else {
+                    (SharedString::new_static("Live in call"), None, None)
+                };
+            let t = cx.theme();
+            let (accent, accent_soft, accent_bright, border, bg_mid, primary, secondary, muted, radius_md) = (
+                t.color_accent,
+                t.color_accent_soft,
+                t.color_accent_bright,
+                t.color_border_divider,
+                t.color_bg_mid,
+                t.color_text_primary,
+                t.color_text_secondary,
+                t.color_text_muted,
+                t.radius_md,
+            );
+            let watch_btn = watch_target.map(|(server, channel, can)| {
+                let uid = s.uid;
+                let look = Look::primary(cx);
+                button("profile-watch-stream", "Watch", look, !can).on_click(move |_: &ClickEvent, _, cx| {
+                    ProfileModal::close(cx);
+                    let model = Model::global(cx).clone();
+                    model.nav.update(cx, |n, cx| {
+                        n.active_view = ActiveView::Server;
+                        n.active_server = Some(server);
+                        cx.notify();
+                    });
+                    if model.live.voice.session.read(cx).connected().is_some_and(|(s, c)| s == server && c == channel) {
+                        actions::voice::focus_stream(uid, cx);
+                        return;
+                    }
+                    let task = actions::voice::join_voice_channel(server, channel.clone(), cx);
+                    cx.spawn(async move |cx| {
+                        if let Ok(()) = task.await {
+                            let _ = cx.update(|cx| actions::voice::focus_stream(uid, cx));
+                        }
+                    })
+                    .detach();
+                })
+            });
+            cards.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2p5()
+                    .rounded(radius_md)
+                    .border_1()
+                    .border_color(border)
+                    .bg(bg_mid)
+                    .px_3()
+                    .py_2p5()
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .size(px(40.))
+                            .items_center()
+                            .justify_center()
+                            .rounded(radius_md)
+                            .border_1()
+                            .border_color(accent.opacity(0.25))
+                            .bg(accent_soft)
+                            .child(Icon::new(IconName::ActivityStreaming).size(px(19.)).color(accent_bright)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                Label::new("STREAMING LIVE")
+                                    .font(FontRole::Section)
+                                    .size(10.)
+                                    .weight(700.)
+                                    .tracking(0.06)
+                                    .color(muted),
+                            )
+                            .child(Label::new(title).font(FontRole::Sans).size(13.).weight(600.).color(primary).truncate())
+                            .when_some(detail, |this, d| {
+                                this.child(Label::new(d).font(FontRole::Sans).size(11.5).color(secondary).truncate())
+                            }),
+                    )
+                    .children(watch_btn)
+                    .into_any_element(),
+            );
+        }
+        let now = now_unix_secs();
+        for act in activities_of(s.uid, cx) {
+            cards.push(ActivityCard::new(act, now).into_any_element());
         }
         cards.push(card("About".into(), None, false, None, vec![about], cx));
         if s.server.is_some() {

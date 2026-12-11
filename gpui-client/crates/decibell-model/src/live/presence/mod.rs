@@ -76,12 +76,17 @@ impl PresenceStores {
         self.messages.read(cx).get(uid)
     }
 
-    /// One user's live activity: ours shows to us when not invisible; others' only while visible.
+    /// One user's primary live activity: ours shows to us when not invisible; others' only while visible.
     pub fn activity<'a>(&self, me: Uid, uid: Uid, cx: &'a App) -> Option<&'a UserActivity> {
+        self.activities(me, uid, cx).first()
+    }
+
+    /// All concurrent live activities for `uid` in precedence order (primary first).
+    pub fn activities<'a>(&self, me: Uid, uid: Uid, cx: &'a App) -> &'a [UserActivity] {
         if uid > 0 && uid == me {
             let own = self.own.read(cx);
-            return (own.status != OwnStatus::Invisible).then_some(own.activity.as_ref()).flatten();
+            return if own.status != OwnStatus::Invisible { own.activities.as_slice() } else { &[] };
         }
-        self.activities.read(cx).get(uid)
+        self.activities.read(cx).all(uid)
     }
 }

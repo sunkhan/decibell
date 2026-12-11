@@ -223,6 +223,7 @@ fn presence(name: &str, uid: i64, status: &str) -> UserPresencePayload {
         status_text: String::new(),
         status_emoji: String::new(),
         activity: None,
+        activities: Vec::new(),
     }
 }
 

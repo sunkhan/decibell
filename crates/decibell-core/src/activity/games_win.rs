@@ -9,13 +9,17 @@
 
 use std::collections::{HashMap, HashSet};
 
-use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::core::{BOOL, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+    GetWindowThreadProcessId, IsWindowVisible, GWL_EXSTYLE, GW_OWNER, WS_EX_TOOLWINDOW,
 };
 
 use super::games::ProcessInfo;
@@ -79,6 +83,7 @@ impl ProcessScanner {
                             exe_path,
                             display_hint,
                             steam_app_id: None,
+                            has_visible_window: false,
                         },
                     );
                 }
@@ -89,6 +94,58 @@ impl ProcessScanner {
         self.cache.retain(|pid, _| seen.contains(pid));
         self.cache.values().cloned().collect()
     }
+
+    /// Scan running processes and mark which PIDs currently own a visible top-level
+    /// desktop window (used by Settings → Activity's "Add Game" picker so background
+    /// services and OS daemons are excluded).
+    pub fn scan_with_windows(&mut self) -> Vec<ProcessInfo> {
+        let visible_pids = visible_window_pids();
+        let mut procs = self.scan();
+        for p in &mut procs {
+            p.has_visible_window = visible_pids.contains(&p.pid);
+        }
+        procs
+    }
+}
+
+/// Collect PIDs that own at least one visible, unowned, non-toolwindow, non-empty
+/// top-level window. Only checks `GetWindowTextLengthW > 0` — never reads title text.
+fn visible_window_pids() -> HashSet<u32> {
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+            return BOOL(1);
+        }
+        if let Ok(owner) = unsafe { GetWindow(hwnd, GW_OWNER) } {
+            if !owner.is_invalid() {
+                return BOOL(1);
+            }
+        }
+        let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) };
+        if (ex_style & WS_EX_TOOLWINDOW.0 as i32) != 0 {
+            return BOOL(1);
+        }
+        if unsafe { GetWindowTextLengthW(hwnd) } <= 0 {
+            return BOOL(1);
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err()
+            || rect.right <= rect.left
+            || rect.bottom <= rect.top
+        {
+            return BOOL(1);
+        }
+        let mut pid: u32 = 0;
+        let _ = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid > 4 {
+            let set = unsafe { &mut *(lparam.0 as *mut HashSet<u32>) };
+            set.insert(pid);
+        }
+        BOOL(1)
+    }
+
+    let mut pids = HashSet::new();
+    let _ = unsafe { EnumWindows(Some(enum_cb), LPARAM(&mut pids as *mut HashSet<u32> as isize)) };
+    pids
 }
 
 fn utf16_nul_to_string(slice: &[u16]) -> String {

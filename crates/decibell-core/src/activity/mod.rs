@@ -15,6 +15,7 @@ pub mod games_db;
 mod games_linux;
 #[cfg(target_os = "windows")]
 mod games_win;
+pub mod icon;
 pub mod ipc;
 pub mod media;
 #[cfg(target_os = "linux")]
@@ -96,33 +97,49 @@ pub struct ActivityArbiter {
 }
 
 impl ActivityArbiter {
-    pub fn resolve(&self, cfg: &ActivityConfig, hidden: bool) -> Option<UserActivity> {
+    /// Returns all active activities in strict precedence order (`Native IPC > Discord IPC > Game > Media`),
+    /// deduplicated case-insensitively by activity name so an IPC-enhanced game is not listed twice.
+    pub fn resolve_all(&self, cfg: &ActivityConfig, hidden: bool) -> Vec<UserActivity> {
         if !cfg.enabled || hidden {
-            return None;
+            return Vec::new();
         }
+        let mut out: Vec<UserActivity> = Vec::new();
+        let mut push_unique = |act: UserActivity| {
+            let key = act.name.trim().to_ascii_lowercase();
+            if key.is_empty() {
+                return;
+            }
+            if !out.iter().any(|existing| existing.name.trim().to_ascii_lowercase() == key) {
+                out.push(act);
+            }
+        };
         if cfg.ipc_enabled {
             if let Some(act) = &self.native_ipc {
-                return Some(act.clone());
+                push_unique(act.clone());
             }
             if cfg.discord_ipc_compat {
                 if let Some(act) = &self.discord_ipc {
-                    return Some(act.clone());
+                    push_unique(act.clone());
                 }
             }
         }
         if cfg.games_enabled {
             if let Some(act) = &self.game {
-                return Some(act.clone());
+                push_unique(act.clone());
             }
         }
         if cfg.media_enabled {
             if let Some(snap) = &self.media {
                 if let Some(act) = snap.to_activity(cfg.media_allow_browsers) {
-                    return Some(act);
+                    push_unique(act);
                 }
             }
         }
-        None
+        out
+    }
+
+    pub fn resolve(&self, cfg: &ActivityConfig, hidden: bool) -> Option<UserActivity> {
+        self.resolve_all(cfg, hidden).into_iter().next()
     }
 }
 
@@ -142,6 +159,9 @@ struct SupervisorState {
 
 struct SupervisorSlot {
     tx: watch::Sender<SupervisorState>,
+    /// Keeps at least one receiver alive so `watch::Sender::send` never drops updates
+    /// before `run_supervisor` subscribes (or after `stop()`).
+    _keep_alive: watch::Receiver<SupervisorState>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -154,8 +174,12 @@ fn slot() -> &'static Mutex<SupervisorSlot> {
             hidden: crate::presence::hidden(),
             config: ActivityConfig::default(),
         };
-        let (tx, _rx) = watch::channel(initial);
-        Mutex::new(SupervisorSlot { tx, task: None })
+        let (tx, keep_alive) = watch::channel(initial);
+        Mutex::new(SupervisorSlot {
+            tx,
+            _keep_alive: keep_alive,
+            task: None,
+        })
     })
 }
 
@@ -172,10 +196,13 @@ pub fn start_signed_in() {
     if next.config == ActivityConfig::default() && loaded != ActivityConfig::default() {
         next.config = loaded;
     }
-    let _ = guard.tx.send(next);
+    guard.tx.send_replace(next);
     if guard.task.as_ref().is_none_or(|t| t.is_finished()) {
+        log::info!("[activity] starting activity supervisor");
         let rx = guard.tx.subscribe();
         guard.task = Some(crate::rt::spawn(run_supervisor(rx)));
+    } else {
+        log::info!("[activity] waking activity supervisor after sign-in");
     }
 }
 
@@ -185,7 +212,7 @@ pub fn stop() {
         let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
         let mut next = guard.tx.borrow().clone();
         next.signed_in = false;
-        let _ = guard.tx.send(next);
+        guard.tx.send_replace(next);
         guard.task.take()
     };
     if let Some(t) = task {
@@ -201,7 +228,7 @@ pub fn configure(config: ActivityConfig) {
         return;
     }
     next.config = config;
-    let _ = guard.tx.send(next);
+    guard.tx.send_replace(next);
 }
 
 /// Notify the supervisor that our Invisible visibility flag changed.
@@ -212,7 +239,7 @@ pub fn set_hidden(hidden: bool) {
         return;
     }
     next.hidden = hidden;
-    let _ = guard.tx.send(next);
+    guard.tx.send_replace(next);
 }
 
 /// Return current running non-system apps using the active `registered_games` config.
@@ -388,8 +415,8 @@ async fn publish_if_changed(arbiter: &ActivityArbiter, st: &SupervisorState) {
     if !st.signed_in {
         return;
     }
-    let next = arbiter.resolve(&st.config, st.hidden);
-    crate::api::presence::send_activity_to_central(next).await;
+    let next = arbiter.resolve_all(&st.config, st.hidden);
+    crate::api::presence::send_activities_to_central(next).await;
 }
 
 fn spawn_game_loop(
@@ -414,6 +441,10 @@ fn spawn_game_loop(
                 Ok((det, act)) => {
                     detector = Some(det);
                     if act != last {
+                        match &act {
+                            Some(a) => log::info!("[activity/games] detected {} ({})", a.name, a.app_id),
+                            None => log::info!("[activity/games] game closed"),
+                        }
                         last = act.clone();
                         if tx.send(act).is_err() {
                             break;
@@ -483,14 +514,69 @@ mod tests {
         arbiter.native_ipc = None;
         assert_eq!(arbiter.resolve(&cfg, false).unwrap().name, "Blender");
 
-        // With compat off, Game wins over Media.
+        // With compat off, Game wins over Media, and resolve_all returns both in order.
         cfg.discord_ipc_compat = false;
         assert_eq!(arbiter.resolve(&cfg, false).unwrap().name, "ELDEN RING");
+        let all = arbiter.resolve_all(&cfg, false);
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].name, "ELDEN RING");
+        assert_eq!(all[1].name, "Spotify");
 
         // Without game (or games disabled), Media wins.
         cfg.games_enabled = false;
         let media = arbiter.resolve(&cfg, false).unwrap();
         assert_eq!(media.name, "Spotify");
         assert_eq!(media.details, "Time");
+    }
+
+    #[tokio::test]
+    async fn supervisor_detects_registered_process_and_emits_local_activity() {
+        crate::state::init();
+        crate::state::set_boot(crate::state::BootConfig {
+            user_data_dir: std::env::temp_dir().join("decibell-activity-test"),
+            app_version: "0.0.0-test".into(),
+            e2ee_local_key: None,
+        });
+        crate::events::testing::install_recording_sink();
+        crate::presence::reset();
+        let _ = crate::events::testing::take_events(|e| {
+            matches!(e, crate::events::CoreEvent::LocalActivityChanged(_))
+        });
+
+        // Register the test binary itself so GameDetector MUST match it on any OS
+        // (custom overrides rank above any real Steam/DB game running on the host).
+        let self_exe = std::env::current_exe().unwrap();
+        let self_key = games_db::normalize_exe_key(&self_exe.to_string_lossy());
+
+        configure(ActivityConfig {
+            registered_games: vec![RegisteredGame {
+                exe_key: self_key.clone(),
+                display_name: "Self Test Game".into(),
+                hidden: false,
+            }],
+            ..Default::default()
+        });
+        start_signed_in();
+
+        let mut got = None;
+        for _ in 0..40 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let evts = crate::events::testing::take_events(|e| {
+                matches!(e, crate::events::CoreEvent::LocalActivityChanged(_))
+            });
+            for e in evts {
+                if let crate::events::CoreEvent::LocalActivityChanged(p) = e {
+                    if let Some(a) = p.activity {
+                        got = Some(a);
+                        break;
+                    }
+                }
+            }
+            if got.is_some() {
+                break;
+            }
+        }
+        stop();
+        assert_eq!(got.as_ref().map(|a| a.name.as_str()), Some("Self Test Game"));
     }
 }

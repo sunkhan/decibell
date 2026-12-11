@@ -14,7 +14,10 @@ use crate::net::proto::{ActivityType, PresenceStatus, UserActivity};
 
 static HIDDEN: AtomicBool = AtomicBool::new(false);
 static IDLE: AtomicBool = AtomicBool::new(false);
-static CURRENT_ACTIVITY: Mutex<Option<UserActivity>> = Mutex::new(None);
+static CURRENT_ACTIVITIES: Mutex<Vec<UserActivity>> = Mutex::new(Vec::new());
+/// Last activity list successfully queued on the active central connection.
+/// `None` means nothing has been sent on this connection yet (cleared on disconnect/reset).
+static LAST_SENT_ACTIVITIES: Mutex<Option<Vec<UserActivity>>> = Mutex::new(None);
 
 pub fn hidden() -> bool {
     HIDDEN.load(Ordering::SeqCst)
@@ -34,17 +37,17 @@ pub fn set_idle(idle: bool) -> bool {
     IDLE.swap(idle, Ordering::SeqCst)
 }
 
-/// Current session-local activity replayed on central reconnect.
-pub fn current_activity() -> Option<UserActivity> {
-    CURRENT_ACTIVITY
+/// Current session-local activities replayed on central reconnect (primary first).
+pub fn current_activities() -> Vec<UserActivity> {
+    CURRENT_ACTIVITIES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone()
 }
 
-/// Replace the session-local activity. Returns `true` if it changed.
-pub fn set_current_activity(next: Option<UserActivity>) -> bool {
-    let mut guard = CURRENT_ACTIVITY.lock().unwrap_or_else(|e| e.into_inner());
+/// Replace the desired session-local activities. Returns `true` if the list changed.
+pub fn set_current_activities(next: Vec<UserActivity>) -> bool {
+    let mut guard = CURRENT_ACTIVITIES.lock().unwrap_or_else(|e| e.into_inner());
     if *guard == next {
         return false;
     }
@@ -52,11 +55,31 @@ pub fn set_current_activity(next: Option<UserActivity>) -> bool {
     true
 }
 
+/// True when `activities` was already successfully queued on the current central connection.
+pub fn is_activities_sent(activities: &[UserActivity]) -> bool {
+    LAST_SENT_ACTIVITIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        == Some(activities)
+}
+
+/// Record that `activities` was successfully queued on the current central connection.
+pub fn mark_activities_sent(activities: Vec<UserActivity>) {
+    *LAST_SENT_ACTIVITIES.lock().unwrap_or_else(|e| e.into_inner()) = Some(activities);
+}
+
+/// Central connection dropped or re-signed in: forget what was sent on the old socket.
+pub fn mark_central_disconnected() {
+    *LAST_SENT_ACTIVITIES.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// Logout: the next account starts visible, active, and with no activity.
 pub fn reset() {
     HIDDEN.store(false, Ordering::SeqCst);
     IDLE.store(false, Ordering::SeqCst);
-    *CURRENT_ACTIVITY.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    CURRENT_ACTIVITIES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    *LAST_SENT_ACTIVITIES.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 pub fn activity_type_name(raw: i32) -> &'static str {
@@ -82,6 +105,11 @@ pub fn activity_from_proto(a: Option<UserActivity>) -> Option<UserActivityPayloa
     if a.name.is_empty() {
         return None;
     }
+    let icon = if crate::activity::icon::is_valid_icon_bytes(&a.icon) {
+        a.icon
+    } else {
+        Vec::new()
+    };
     Some(UserActivityPayload {
         activity_type: activity_type_name(a.r#type).to_string(),
         name: a.name,
@@ -91,7 +119,18 @@ pub fn activity_from_proto(a: Option<UserActivity>) -> Option<UserActivityPayloa
         ends_at: a.ends_at,
         large_text: a.large_text,
         app_id: a.app_id,
+        icon,
     })
+}
+
+/// Decode all concurrent activities from wire fields: uses `all` when non-empty,
+/// falling back to singular `primary` for older central servers.
+pub fn activities_from_proto(primary: Option<UserActivity>, all: Vec<UserActivity>) -> Vec<UserActivityPayload> {
+    if !all.is_empty() {
+        all.into_iter().filter_map(|a| activity_from_proto(Some(a))).collect()
+    } else {
+        activity_from_proto(primary).into_iter().collect()
+    }
 }
 
 pub fn activity_to_proto(a: &UserActivityPayload) -> Option<UserActivity> {
@@ -99,6 +138,11 @@ pub fn activity_to_proto(a: &UserActivityPayload) -> Option<UserActivity> {
     if name.is_empty() {
         return None;
     }
+    let icon = if crate::activity::icon::is_valid_icon_bytes(&a.icon) {
+        a.icon.clone()
+    } else {
+        Vec::new()
+    };
     Some(UserActivity {
         r#type: parse_activity_type(&a.activity_type) as i32,
         name: name.to_string(),
@@ -108,6 +152,7 @@ pub fn activity_to_proto(a: &UserActivityPayload) -> Option<UserActivity> {
         ends_at: if a.ends_at > a.started_at.max(0) { a.ends_at } else { 0 },
         large_text: a.large_text.clone(),
         app_id: a.app_id.clone(),
+        icon,
     })
 }
 

@@ -55,6 +55,7 @@ impl MediaSnapshot {
             ends_at,
             large_text: self.album.trim().to_string(),
             app_id: format!("media:{}", self.source_id.to_lowercase()),
+            icon: Vec::new(),
         })
     }
 }

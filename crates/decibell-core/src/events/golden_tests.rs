@@ -336,6 +336,7 @@ fn emit_samples() {
             status_text: "busy".into(),
             status_emoji: "🎮".into(),
             activity: None,
+            activities: Vec::new(),
         }],
         vec![1002, 1003],
         vec![AvatarVersionPayload { uid: 1003, version: "abc".into() }],
@@ -349,6 +350,7 @@ fn emit_samples() {
         status_text: "".into(),
         status_emoji: "".into(),
         activity: None,
+        activities: Vec::new(),
     });
     emit_own_presence(OwnPresencePayload {
         supported: true,
@@ -359,7 +361,9 @@ fn emit_samples() {
         dm_friends_only: true,
         account_idle: false,
         activity: None,
+        activities: Vec::new(),
     });
+    emit_local_activity_changed(Vec::new());
     emit_friend_list_received(vec![FriendInfoPayload {
         username: "bob".into(),
         uid: 1002,
@@ -922,6 +926,8 @@ const NOT_LISTENED: &[&str] = &[
     "voice_engine_state",
     // Native client only (a19): Electron's renderer has no listener.
     "membership_removed",
+    // Native client only: optimistic local update from the activity detector.
+    "local_activity_changed",
 ];
 
 /// The renderer's listeners (the committed list) against the core's event

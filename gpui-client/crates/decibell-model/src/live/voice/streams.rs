@@ -70,6 +70,7 @@ pub struct StreamLocation {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StreamsChanged {
     pub key: Option<VoiceKey>,
+    pub uids: Vec<Uid>,
 }
 
 #[derive(Default)]
@@ -87,6 +88,16 @@ impl StreamPresence {
     /// Is `uid` live anywhere, and where (the profile popup's O(1) lookup).
     pub fn of_user(&self, uid: Uid) -> Option<&StreamLocation> {
         self.by_user.get(&uid)
+    }
+
+    /// Whether `uid` is currently streaming in any voice channel or DM call.
+    pub fn is_live(&self, uid: Uid) -> bool {
+        self.by_user.contains_key(&uid) || self.is_live_in_call(uid)
+    }
+
+    /// Whether `uid` is currently streaming in the active DM call.
+    pub fn is_live_in_call(&self, uid: Uid) -> bool {
+        self.call.iter().any(|s| s.owner_uid == uid)
     }
 
     /// The streams live in one channel.
@@ -117,20 +128,29 @@ impl StreamPresence {
     pub fn apply(&mut self, key: VoiceKey, streams: Vec<StreamInfo>, cx: &mut Context<Self>) -> HashSet<Uid> {
         let owners: HashSet<Uid> = streams.iter().map(|s| s.owner_uid).collect();
         let order: Vec<Uid> = streams.iter().map(|s| s.owner_uid).collect();
-        let before = self.by_user.len();
         let mut changed = self.order.get(&key) != Some(&order);
+        let mut changed_uids: Vec<Uid> = Vec::new();
         self.order.insert(key.clone(), order);
-        self.by_user.retain(|uid, l| !(l.server == key.0 && l.channel == key.1 && !owners.contains(uid)));
-        changed |= self.by_user.len() != before;
+        self.by_user.retain(|uid, l| {
+            let remove = l.server == key.0 && l.channel == key.1 && !owners.contains(uid);
+            if remove {
+                changed_uids.push(*uid);
+                changed = true;
+            }
+            !remove
+        });
         for info in streams {
             let location = StreamLocation { server: key.0, channel: key.1.clone(), info };
             if self.by_user.get(&location.info.owner_uid) != Some(&location) {
+                changed_uids.push(location.info.owner_uid);
                 self.by_user.insert(location.info.owner_uid, location);
                 changed = true;
             }
         }
         if changed {
-            cx.emit(StreamsChanged { key: Some(key) });
+            changed_uids.sort_unstable();
+            changed_uids.dedup();
+            cx.emit(StreamsChanged { key: Some(key), uids: changed_uids });
             cx.notify();
         }
         owners
@@ -138,9 +158,10 @@ impl StreamPresence {
 
     /// A DM call's stream started (ours or the peer's).
     pub fn call_started(&mut self, info: StreamInfo, cx: &mut Context<Self>) {
-        self.call.retain(|s| s.owner_uid != info.owner_uid);
+        let owner = info.owner_uid;
+        self.call.retain(|s| s.owner_uid != owner);
         self.call.push(info);
-        cx.emit(StreamsChanged { key: None });
+        cx.emit(StreamsChanged { key: None, uids: vec![owner] });
         cx.notify();
     }
 
@@ -150,7 +171,7 @@ impl StreamPresence {
         self.call.retain(|s| s.owner_uid != owner);
         let had = self.call.len() != before;
         if had {
-            cx.emit(StreamsChanged { key: None });
+            cx.emit(StreamsChanged { key: None, uids: vec![owner] });
             cx.notify();
         }
         had
@@ -158,8 +179,9 @@ impl StreamPresence {
 
     pub fn clear_call(&mut self, cx: &mut Context<Self>) {
         if !self.call.is_empty() {
+            let uids: Vec<Uid> = self.call.iter().map(|s| s.owner_uid).collect();
             self.call.clear();
-            cx.emit(StreamsChanged { key: None });
+            cx.emit(StreamsChanged { key: None, uids });
             cx.notify();
         }
     }
@@ -167,18 +189,22 @@ impl StreamPresence {
     /// Drop one community's streams (all, or only those of channels not in `keep`).
     pub fn clear_server(&mut self, server: ServerId, keep: Option<&HashSet<ChannelId>>, cx: &mut Context<Self>) {
         let mut keys: Vec<VoiceKey> = Vec::new();
-        self.by_user.retain(|_, l| {
+        let mut uids: Vec<Uid> = Vec::new();
+        self.by_user.retain(|uid, l| {
             let drop = l.server == server && !keep.is_some_and(|k| k.contains(&l.channel));
             if drop {
                 keys.push((l.server, l.channel.clone()));
+                uids.push(*uid);
             }
             !drop
         });
         keys.sort();
         keys.dedup();
+        uids.sort_unstable();
+        uids.dedup();
         self.order.retain(|k, _| !(k.0 == server && !keep.is_some_and(|keep| keep.contains(&k.1))));
         for key in &keys {
-            cx.emit(StreamsChanged { key: Some(key.clone()) });
+            cx.emit(StreamsChanged { key: Some(key.clone()), uids: uids.clone() });
         }
         if !keys.is_empty() {
             cx.notify();
@@ -186,10 +212,13 @@ impl StreamPresence {
     }
 
     pub fn reset(&mut self, cx: &mut Context<Self>) {
+        let mut uids: Vec<Uid> = self.by_user.keys().copied().chain(self.call.iter().map(|s| s.owner_uid)).collect();
+        uids.sort_unstable();
+        uids.dedup();
         self.by_user.clear();
         self.order.clear();
         self.call.clear();
-        cx.emit(StreamsChanged { key: None });
+        cx.emit(StreamsChanged { key: None, uids });
         cx.notify();
     }
 }

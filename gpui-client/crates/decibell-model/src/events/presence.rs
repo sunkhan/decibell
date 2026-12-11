@@ -3,7 +3,10 @@
 
 use std::time::Duration;
 
-use decibell_core::events::{AvatarChangedPayload, OwnPresencePayload, PresenceDeltaPayload, UserListUpdatedPayload};
+use decibell_core::events::{
+    AvatarChangedPayload, LocalActivityChangedPayload, OwnPresencePayload, PresenceDeltaPayload,
+    UserListUpdatedPayload,
+};
 use gpui::{App, SharedString};
 
 use crate::Model;
@@ -53,7 +56,7 @@ pub fn presence_delta(model: &Model, p: &PresenceDeltaPayload, cx: &mut App) {
         s.apply_delta(p.uid, p.online, &p.status, cx);
     });
     presence.messages.update(cx, |m, cx| m.apply_delta(p.uid, p.online, &p.status_text, &p.status_emoji, cx));
-    presence.activities.update(cx, |a, cx| a.apply_delta(p.uid, p.online, p.activity.as_ref(), cx));
+    presence.activities.update(cx, |a, cx| a.apply_delta(p.uid, p.online, p.activity.as_ref(), &p.activities, cx));
     if p.online {
         presence.avatars.update(cx, |a, cx| a.set_versions([(p.uid, p.avatar_version.clone().into())], cx));
     }
@@ -77,7 +80,12 @@ pub fn presence_delta(model: &Model, p: &PresenceDeltaPayload, cx: &mut App) {
 /// sign in used to win): `Settings::friends_only_dms` takes central's value.
 pub fn own_presence(model: &Model, p: &OwnPresencePayload, cx: &mut App) {
     let message = StatusMessage::of(&p.status_text, &p.status_emoji);
-    let activity = p.activity.as_ref().and_then(UserActivity::from_payload);
+    let has_full_list = !p.activities.is_empty();
+    let activities: Vec<UserActivity> = if has_full_list {
+        p.activities.iter().filter_map(UserActivity::from_payload).collect()
+    } else {
+        p.activity.as_ref().and_then(UserActivity::from_payload).into_iter().collect()
+    };
     let clears_in = if p.status_clear_in.is_finite() && p.status_clear_in > 0.0 {
         Duration::from_secs_f64(p.status_clear_in)
     } else {
@@ -88,11 +96,21 @@ pub fn own_presence(model: &Model, p: &OwnPresencePayload, cx: &mut App) {
         .live
         .presence
         .own
-        .update(cx, |o, cx| o.apply_account(p.supported, &p.status, message, activity, clears_in, p.account_idle, now, cx));
+        .update(cx, |o, cx| o.apply_account(p.supported, &p.status, message, activities, has_full_list, clears_in, p.account_idle, now, cx));
     if model.settings.read(cx).get().friends_only_dms != p.dm_friends_only {
         let value = p.dm_friends_only;
         model.settings.update(cx, |s, cx| s.change(|v| v.friends_only_dms = value, cx));
     }
+}
+
+/// Optimistic local update when the core's activity supervisor detects or clears activities.
+pub fn local_activity_changed(model: &Model, p: &LocalActivityChangedPayload, cx: &mut App) {
+    let activities: Vec<UserActivity> = if !p.activities.is_empty() {
+        p.activities.iter().filter_map(UserActivity::from_payload).collect()
+    } else {
+        p.activity.as_ref().and_then(UserActivity::from_payload).into_iter().collect()
+    };
+    model.live.presence.own.update(cx, |o, cx| o.set_activities(activities, cx));
 }
 
 /// A user's picture changed (a watcher's push, or our own upload).

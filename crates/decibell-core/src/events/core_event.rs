@@ -139,6 +139,8 @@ core_events! {
     PresenceDelta(PresenceDeltaPayload) => PRESENCE_DELTA;
     /// Our own status, from the sign-in reply or OWN_PRESENCE (any device's change).
     OwnPresence(OwnPresencePayload) => OWN_PRESENCE;
+    /// This device's locally detected activity changed (optimistic local update before central's echo).
+    LocalActivityChanged(LocalActivityChangedPayload) => LOCAL_ACTIVITY_CHANGED;
     /// The system went idle past the subscribed threshold / input resumed (`system_idle::subscribe`; only after a client subscribed: Electron never does).
     SystemIdleChanged(SystemIdleChangedPayload) => SYSTEM_IDLE_CHANGED;
     /// An audio device appeared or went, or a default device changed (after `api::audio::watch_devices`).

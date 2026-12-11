@@ -143,6 +143,7 @@ fn presence(name: &str, uid: i64, status: &str, text: &str) -> UserPresencePaylo
         status_text: text.into(),
         status_emoji: String::new(),
         activity: None,
+        activities: Vec::new(),
     }
 }
 
@@ -178,6 +179,7 @@ pub fn events() -> Vec<CoreEvent> {
             dm_friends_only: false,
             account_idle: false,
             activity: None,
+            activities: Vec::new(),
         }),
         CoreEvent::MembershipsReceived(MembershipsReceivedPayload {
             memberships: vec![

@@ -365,6 +365,7 @@ impl Render for Conversation {
                 presence: presence_of(peer, false, cx),
                 message: status_message_of(peer, cx),
                 activity: decibell_common::activity_of(peer, cx),
+                streaming: decibell_common::is_streaming(peer, cx),
                 status: e2ee.status,
                 info: info.clone(),
                 call_status: calls.status,

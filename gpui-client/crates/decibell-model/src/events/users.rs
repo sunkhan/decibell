@@ -101,6 +101,7 @@ pub fn directory(model: &Model, event: &CoreEvent, cx: &mut App) {
         | E::ChannelWipeResponded(_)
         | E::ChannelWiped(_)
         | E::OwnPresence(_)
+        | E::LocalActivityChanged(_)
         | E::SystemIdleChanged(_)
         | E::FriendActionResponded(_)
         | E::ModActionResponded(_)

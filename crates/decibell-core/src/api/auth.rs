@@ -106,17 +106,35 @@ async fn password_login(username: String, password: String, save: bool) -> Resul
     let client = CentralClient::connect(state_arc.clone())
         .await
         .map_err(CoreError::other)?;
+    let write_tx = client
+        .connection_write_tx()
+        .ok_or_else(|| CoreError::other("Central connection closed before sign-in"))?;
     // Not typed: central accepts it only on a device the account has.
-    client
-        .login(&username, &password, !save)
-        .await
-        .map_err(CoreError::other)?;
+    let request = crate::net::central::ThisDevice::read().login(username, password, !save);
+    let data = build_packet(packet::Type::LoginReq, packet::Payload::LoginReq(request), None);
 
-    let mut s = state_arc.lock().await;
-    s.central = Some(client);
-    drop(s);
+    // Store the client BEFORE sending LoginReq so route_packets and tasks spawned
+    // on LoginRes (PresenceSubscribe, Activity Presence) always see `s.central`.
+    {
+        let mut s = state_arc.lock().await;
+        s.central = Some(client);
+    }
 
-    Ok(())
+    match tokio::time::timeout(std::time::Duration::from_secs(5), write_tx.send(data)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => {
+            if let Some(mut old) = state_arc.lock().await.central.take() {
+                old.disconnect();
+            }
+            Err(CoreError::other("Central connection closed while sending login"))
+        }
+        Err(_) => {
+            if let Some(mut old) = state_arc.lock().await.central.take() {
+                old.disconnect();
+            }
+            Err(CoreError::other("Timed out sending login request"))
+        }
+    }
 }
 
 #[cfg_attr(feature = "napi", napi_derive::napi(object))]

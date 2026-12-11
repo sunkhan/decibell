@@ -5,12 +5,12 @@
 //!
 //! Runs a lightweight 5-second PID-cached scan ONLY while enabled and visible.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use crate::config::RegisteredGame;
 use crate::net::proto::{ActivityType, UserActivity};
 
-use super::games_db::{is_ignored_helper_exe, lookup_known_game, normalize_exe_key};
+use super::games_db::{is_ignored_helper_exe, is_ignored_picker_app, lookup_known_game, normalize_exe_key};
 use super::steam::SteamIndex;
 use super::{now_unix_secs, RunningApp};
 
@@ -30,6 +30,9 @@ impl ProcessScanner {
     fn scan(&mut self) -> Vec<ProcessInfo> {
         Vec::new()
     }
+    fn scan_with_windows(&mut self) -> Vec<ProcessInfo> {
+        Vec::new()
+    }
 }
 
 /// Snapshot of one running process owned by the current user.
@@ -40,21 +43,28 @@ pub struct ProcessInfo {
     pub exe_path: String,
     pub display_hint: String,
     pub steam_app_id: Option<u32>,
+    /// True when this PID owns a visible top-level desktop window (Windows) or runs
+    /// inside a graphical session outside system helper paths (Linux).
+    pub has_visible_window: bool,
 }
 
 /// Result of matching a single process against overrides, Steam, and the curated DB.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DetectedGame {
     pub exe_key: String,
+    pub exe_path: String,
     pub name: String,
     pub app_id: String,
+    pub steam_app_id: Option<u32>,
 }
 
-/// Stateful detector that preserves `started_at` across scans for the same running game.
+/// Stateful detector that preserves `started_at` across scans for the same running game
+/// and caches extracted game icons so each game's icon is read at most once.
 pub struct GameDetector {
     scanner: ProcessScanner,
     steam: SteamIndex,
     current: Option<(DetectedGame, i64)>,
+    icon_cache: HashMap<String, Option<Vec<u8>>>,
 }
 
 impl Default for GameDetector {
@@ -69,6 +79,7 @@ impl GameDetector {
             scanner: ProcessScanner::new(),
             steam: SteamIndex::new(),
             current: None,
+            icon_cache: HashMap::new(),
         }
     }
 
@@ -85,6 +96,7 @@ impl GameDetector {
                     }
                     _ => now_unix_secs(),
                 };
+                let icon = self.cached_icon(&game);
                 self.current = Some((game.clone(), started_at));
                 Some(UserActivity {
                     r#type: ActivityType::ActivityPlaying as i32,
@@ -95,6 +107,7 @@ impl GameDetector {
                     ends_at: 0,
                     large_text: String::new(),
                     app_id: game.app_id,
+                    icon,
                 })
             }
             None => {
@@ -104,41 +117,107 @@ impl GameDetector {
         }
     }
 
+    fn cached_icon(&mut self, game: &DetectedGame) -> Vec<u8> {
+        let cache_key = if !game.exe_path.is_empty() {
+            game.exe_path.clone()
+        } else {
+            game.app_id.clone()
+        };
+        if let Some(cached) = self.icon_cache.get(&cache_key) {
+            return cached.clone().unwrap_or_default();
+        }
+        let extracted = super::icon::extract_game_icon(
+            &game.exe_path,
+            &game.exe_key,
+            game.steam_app_id,
+            self.steam.roots(),
+        );
+        if self.icon_cache.len() >= 32 {
+            self.icon_cache.clear();
+        }
+        let out = extracted.clone().unwrap_or_default();
+        self.icon_cache.insert(cache_key, extracted);
+        out
+    }
+
     pub fn clear(&mut self) {
         self.current = None;
     }
 }
 
-/// One-shot list of non-system running apps for Settings → Activity's "Add Game" picker.
+/// One-shot list of user-facing running applications for Settings → Activity's "Add Game" picker.
+/// Only includes processes that own a visible top-level desktop window or are already
+/// auto-detected as a game, excluding OS shell/system chrome and background services.
 pub fn list_running_apps(registered: &[RegisteredGame]) -> Vec<RunningApp> {
     let mut scanner = ProcessScanner::new();
     let mut steam = SteamIndex::new();
     steam.refresh_if_needed();
-    let procs = scanner.scan();
+    let procs = scanner.scan_with_windows();
+    filter_running_apps(&procs, registered, &steam)
+}
 
-    let mut seen_keys = HashSet::new();
-    let mut apps = Vec::new();
-    for p in procs {
-        if p.exe_key.is_empty() || is_ignored_helper_exe(&p.exe_key) {
-            continue;
-        }
-        if !seen_keys.insert(p.exe_key.clone()) {
-            continue;
-        }
-        let detected = match_process(&p, registered, &steam);
-        let display_name = detected
-            .as_ref()
-            .map(|d| d.name.clone())
-            .or_else(|| lookup_known_game(&p.exe_key).map(str::to_string))
-            .unwrap_or_else(|| prettify_exe_hint(&p.display_hint));
-        apps.push(RunningApp {
-            exe_key: p.exe_key,
-            display_name,
-            exe_path: p.exe_path,
-            already_detected: detected.is_some(),
-        });
+/// Pure aggregation + filtering for the "Add Game" picker: merges multi-process apps
+/// (like Chromium/Electron/games with helper processes) by `exe_key`, keeping an app
+/// only if at least one of its PIDs owns a visible window or matches a known/Steam game.
+pub fn filter_running_apps(
+    procs: &[ProcessInfo],
+    registered: &[RegisteredGame],
+    steam: &SteamIndex,
+) -> Vec<RunningApp> {
+    struct Entry<'a> {
+        proc: &'a ProcessInfo,
+        has_window: bool,
+        detected: Option<DetectedGame>,
     }
-    apps.sort_by(|a, b| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()));
+
+    let mut by_key: HashMap<&str, Entry<'_>> = HashMap::new();
+    for p in procs {
+        if p.exe_key.is_empty() || is_ignored_picker_app(&p.exe_key) {
+            continue;
+        }
+        let detected = match_process(p, registered, steam);
+        by_key
+            .entry(p.exe_key.as_str())
+            .and_modify(|e| {
+                e.has_window |= p.has_visible_window;
+                if e.detected.is_none() && detected.is_some() {
+                    e.detected = detected.clone();
+                }
+                if p.has_visible_window && !e.proc.has_visible_window {
+                    e.proc = p;
+                }
+            })
+            .or_insert(Entry {
+                proc: p,
+                has_window: p.has_visible_window,
+                detected,
+            });
+    }
+
+    let mut apps: Vec<RunningApp> = by_key
+        .into_values()
+        .filter(|e| e.has_window || e.detected.is_some())
+        .map(|e| {
+            let display_name = e
+                .detected
+                .as_ref()
+                .map(|d| d.name.clone())
+                .or_else(|| lookup_known_game(&e.proc.exe_key).map(str::to_string))
+                .unwrap_or_else(|| prettify_exe_hint(&e.proc.display_hint));
+            RunningApp {
+                exe_key: e.proc.exe_key.clone(),
+                display_name,
+                exe_path: e.proc.exe_path.clone(),
+                already_detected: e.detected.is_some(),
+            }
+        })
+        .collect();
+
+    apps.sort_by(|a, b| {
+        b.already_detected
+            .cmp(&a.already_detected)
+            .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+    });
     apps
 }
 
@@ -169,6 +248,12 @@ pub fn match_process(
         return None;
     }
 
+    let steam_game = p
+        .steam_app_id
+        .and_then(|id| steam.find_by_app_id(id))
+        .or_else(|| steam.find_by_exe_path(&p.exe_path));
+    let steam_app_id = steam_game.map(|sg| sg.app_id).or(p.steam_app_id);
+
     // 1. User override (hidden suppresses everything; visible wins with user's display name).
     if let Some(reg) = registered
         .iter()
@@ -181,22 +266,22 @@ pub fn match_process(
         if !name.is_empty() {
             return Some(DetectedGame {
                 exe_key: p.exe_key.clone(),
+                exe_path: p.exe_path.clone(),
                 name: name.to_string(),
                 app_id: format!("custom:{}", p.exe_key),
+                steam_app_id,
             });
         }
     }
 
     // 2. Steam game by env var (`SteamAppId` / `STEAM_COMPAT_APP_ID`) or install path.
-    let steam_game = p
-        .steam_app_id
-        .and_then(|id| steam.find_by_app_id(id))
-        .or_else(|| steam.find_by_exe_path(&p.exe_path));
     if let Some(sg) = steam_game {
         return Some(DetectedGame {
             exe_key: p.exe_key.clone(),
+            exe_path: p.exe_path.clone(),
             name: sg.name.clone(),
             app_id: format!("steam:{}", sg.app_id),
+            steam_app_id: Some(sg.app_id),
         });
     }
 
@@ -204,8 +289,10 @@ pub fn match_process(
     if let Some(known) = lookup_known_game(&p.exe_key) {
         return Some(DetectedGame {
             exe_key: p.exe_key.clone(),
+            exe_path: p.exe_path.clone(),
             name: known.to_string(),
             app_id: format!("db:{}", p.exe_key),
+            steam_app_id,
         });
     }
 
@@ -294,7 +381,37 @@ mod tests {
             exe_path: path.to_string(),
             display_hint: exe.to_string(),
             steam_app_id,
+            has_visible_window: false,
         }
+    }
+
+    #[test]
+    fn picker_keeps_only_visible_desktop_apps_and_detected_games() {
+        let steam = SteamIndex::new();
+        let mut chrome_bg = proc_info("chrome.exe", r"C:\Program Files\Google\Chrome\chrome.exe", None);
+        chrome_bg.pid = 10;
+        chrome_bg.has_visible_window = false;
+        let mut chrome_ui = proc_info("chrome.exe", r"C:\Program Files\Google\Chrome\chrome.exe", None);
+        chrome_ui.pid = 11;
+        chrome_ui.has_visible_window = true;
+
+        let mut daemon = proc_info("some_service.exe", r"C:\Windows\System32\some_service.exe", None);
+        daemon.pid = 12;
+        daemon.has_visible_window = false;
+
+        let mut shell_ui = proc_info("SystemSettings.exe", r"C:\Windows\ImmersiveControlPanel\SystemSettings.exe", None);
+        shell_ui.pid = 13;
+        shell_ui.has_visible_window = true;
+
+        let mut game = proc_info("dota2.exe", r"C:\Games\dota2.exe", None);
+        game.pid = 14;
+        game.has_visible_window = false;
+
+        let apps = filter_running_apps(&[chrome_bg, chrome_ui, daemon, shell_ui, game], &[], &steam);
+        let keys: Vec<&str> = apps.iter().map(|a| a.exe_key.as_str()).collect();
+        assert_eq!(keys, vec!["dota2", "chrome"]);
+        assert!(apps[0].already_detected);
+        assert!(!apps[1].already_detected);
     }
 
     #[test]

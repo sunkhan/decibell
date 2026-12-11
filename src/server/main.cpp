@@ -1838,12 +1838,11 @@ private:
         // --- ACTIVITY PRESENCE ---
         // Session-only ("Playing ...", "Listening to ...", Rich Presence IPC).
         // Never persisted; cleared when the reporting connection disconnects or
-        // sends an empty name.
+        // sends an empty list / empty name.
         else if (packet.type() == chatproj::Packet::SET_ACTIVITY_REQ) {
             if (!authenticated_ || !packet.has_set_activity_req()) return;
-            Activity act;
-            if (packet.set_activity_req().has_activity()) {
-                const auto& req = packet.set_activity_req().activity();
+            auto parse_one = [](const chatproj::UserActivity& req) -> Activity {
+                Activity act;
                 act.name = normalize_status_line(req.name(), STATUS_TEXT_MAX_CHARS);
                 if (!act.name.empty()) {
                     act.type = chatproj::ActivityType_IsValid(req.type()) ? req.type() : chatproj::ACTIVITY_PLAYING;
@@ -1856,9 +1855,40 @@ private:
                     }
                     act.large_text = normalize_status_line(req.large_text(), STATUS_TEXT_MAX_CHARS);
                     act.app_id = normalize_status_line(req.app_id(), 64);
+                    // Optional small PNG/JPEG game/app icon (<= 24 KiB).
+                    const auto& icon = req.icon();
+                    if (!icon.empty() && icon.size() <= 24 * 1024) {
+                        const bool is_png = icon.size() >= 8 &&
+                            static_cast<uint8_t>(icon[0]) == 0x89 && icon[1] == 'P' &&
+                            icon[2] == 'N' && icon[3] == 'G' &&
+                            static_cast<uint8_t>(icon[4]) == 0x0D && static_cast<uint8_t>(icon[5]) == 0x0A &&
+                            static_cast<uint8_t>(icon[6]) == 0x1A && static_cast<uint8_t>(icon[7]) == 0x0A;
+                        const bool is_jpeg = icon.size() >= 3 &&
+                            static_cast<uint8_t>(icon[0]) == 0xFF &&
+                            static_cast<uint8_t>(icon[1]) == 0xD8 &&
+                            static_cast<uint8_t>(icon[2]) == 0xFF;
+                        if (is_png || is_jpeg) {
+                            act.icon = icon;
+                        }
+                    }
                 }
+                return act;
+            };
+            constexpr int kMaxConcurrentActivities = 4;
+            std::vector<Activity> acts;
+            const auto& set_req = packet.set_activity_req();
+            if (set_req.activities_size() > 0) {
+                const int n = std::min(set_req.activities_size(), kMaxConcurrentActivities);
+                acts.reserve(static_cast<size_t>(n));
+                for (int i = 0; i < n; ++i) {
+                    Activity a = parse_one(set_req.activities(i));
+                    if (!a.empty()) acts.push_back(std::move(a));
+                }
+            } else if (set_req.has_activity()) {
+                Activity a = parse_one(set_req.activity());
+                if (!a.empty()) acts.push_back(std::move(a));
             }
-            manager_.set_activity(shared_from_this(), std::move(act));
+            manager_.set_activity(shared_from_this(), std::move(acts));
         }
 
         // --- CUSTOM STATUS MESSAGE ---
@@ -2349,16 +2379,22 @@ private:
             resp->set_status_clear_in(std::max<int64_t>(1, p.status_expires_at - unix_now()));
         }
         resp->set_dm_friends_only(p.dm_friends_only);
-        if (!p.activity.empty()) {
-            auto* a = resp->mutable_activity();
-            a->set_type(p.activity.type);
-            a->set_name(p.activity.name);
-            a->set_details(p.activity.details);
-            a->set_state(p.activity.state);
-            a->set_started_at(p.activity.started_at);
-            a->set_ends_at(p.activity.ends_at);
-            a->set_large_text(p.activity.large_text);
-            a->set_app_id(p.activity.app_id);
+        if (!p.activities.empty()) {
+            auto fill = [](chatproj::UserActivity* a, const Activity& src) {
+                a->set_type(src.type);
+                a->set_name(src.name);
+                a->set_details(src.details);
+                a->set_state(src.state);
+                a->set_started_at(src.started_at);
+                a->set_ends_at(src.ends_at);
+                a->set_large_text(src.large_text);
+                a->set_app_id(src.app_id);
+                if (!src.icon.empty()) a->set_icon(src.icon);
+            };
+            fill(resp->mutable_activity(), p.activities.front());
+            for (const auto& act : p.activities) {
+                fill(resp->add_activities(), act);
+            }
         }
         return make_frame(resp_packet);
     }
@@ -2466,12 +2502,12 @@ struct PresenceView {
     chatproj::PresenceStatus status;
     std::string text;
     std::string emoji;
-    Activity activity;
+    std::vector<Activity> activities;
     explicit PresenceView(const Presence& p)
-        : visible(p.visible()), status(p.effective()), text(p.status_text), emoji(p.status_emoji), activity(p.activity) {}
+        : visible(p.visible()), status(p.effective()), text(p.status_text), emoji(p.status_emoji), activities(p.activities) {}
     bool operator!=(const PresenceView& o) const {
         return visible != o.visible ||
-               (visible && (status != o.status || text != o.text || emoji != o.emoji || activity != o.activity));
+               (visible && (status != o.status || text != o.text || emoji != o.emoji || activities != o.activities));
     }
 };
 
@@ -2479,7 +2515,7 @@ struct PresenceView {
 bool own_view_differs(const Presence& a, const Presence& b) {
     return a.status != b.status || a.status_text != b.status_text || a.status_emoji != b.status_emoji ||
            a.status_expires_at != b.status_expires_at || a.dm_friends_only != b.dm_friends_only ||
-           a.idle != b.idle || a.activity != b.activity;
+           a.idle != b.idle || a.activities != b.activities;
 }
 
 void deliver_all(const std::vector<std::shared_ptr<Session>>& targets, const Frame& frame) {
@@ -2537,6 +2573,7 @@ void SessionManager::fill_activity(chatproj::UserActivity* out, const Activity& 
     out->set_ends_at(a.ends_at);
     out->set_large_text(a.large_text);
     out->set_app_id(a.app_id);
+    if (!a.icon.empty()) out->set_icon(a.icon);
 }
 
 void SessionManager::fill_presence(chatproj::UserPresence* entry, int64_t uid, const Presence& p) {
@@ -2546,7 +2583,10 @@ void SessionManager::fill_presence(chatproj::UserPresence* entry, int64_t uid, c
     entry->set_status(p.effective());
     entry->set_status_text(p.status_text);
     entry->set_status_emoji(p.status_emoji);
-    if (!p.activity.empty()) fill_activity(entry->mutable_activity(), p.activity);
+    if (!p.activities.empty()) {
+        fill_activity(entry->mutable_activity(), p.activities.front());
+        for (const auto& a : p.activities) fill_activity(entry->add_activities(), a);
+    }
 }
 
 chatproj::Packet SessionManager::presence_delta(int64_t uid, const std::string& username, const Presence* p) {
@@ -2575,7 +2615,10 @@ chatproj::Packet SessionManager::own_presence(const Presence& p) {
     if (p.status_expires_at > 0) o->set_status_clear_in(std::max<int64_t>(1, p.status_expires_at - unix_now()));
     o->set_dm_friends_only(p.dm_friends_only);
     o->set_idle(p.idle);
-    if (!p.activity.empty()) fill_activity(o->mutable_activity(), p.activity);
+    if (!p.activities.empty()) {
+        fill_activity(o->mutable_activity(), p.activities.front());
+        for (const auto& a : p.activities) fill_activity(o->add_activities(), a);
+    }
     return packet;
 }
 
@@ -2620,19 +2663,19 @@ void SessionManager::recompute_idle_locked(Account& account) {
 
 void SessionManager::recompute_activity_locked(Account& account) {
     uint64_t best_seq = 0;
-    const Activity* best = nullptr;
+    const std::vector<Activity>* best = nullptr;
     for (const auto& s : account.sessions) {
         auto it = sessions_.find(s);
-        if (it == sessions_.end() || it->second.activity.empty()) continue;
+        if (it == sessions_.end() || it->second.activities.empty()) continue;
         if (!best || it->second.activity_seq > best_seq) {
-            best = &it->second.activity;
+            best = &it->second.activities;
             best_seq = it->second.activity_seq;
         }
     }
     if (best) {
-        account.presence.activity = *best;
+        account.presence.activities = *best;
     } else {
-        account.presence.activity = Activity{};
+        account.presence.activities.clear();
     }
 }
 
@@ -2991,14 +3034,14 @@ void SessionManager::set_idle(const std::shared_ptr<Session>& session, bool idle
     out.run();
 }
 
-void SessionManager::set_activity(const std::shared_ptr<Session>& session, Activity activity) {
+void SessionManager::set_activity(const std::shared_ptr<Session>& session, std::vector<Activity> activities) {
     Fanout out;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto it = sessions_.find(session);
-        if (it == sessions_.end() || it->second.uid <= 0 || it->second.activity == activity) return;
-        it->second.activity = std::move(activity);
-        it->second.activity_seq = it->second.activity.empty() ? 0 : ++next_activity_seq_;
+        if (it == sessions_.end() || it->second.uid <= 0 || it->second.activities == activities) return;
+        it->second.activities = std::move(activities);
+        it->second.activity_seq = it->second.activities.empty() ? 0 : ++next_activity_seq_;
         auto acc = accounts_.find(it->second.uid);
         if (acc == accounts_.end()) return;
         const Presence before = acc->second.presence;

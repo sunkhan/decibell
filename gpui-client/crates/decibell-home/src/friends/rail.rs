@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use decibell_common::{
-    ActivityLine, AvatarDot, BoundsCell, PopupSide, StatusMessageText, UserAvatar, Watch, open_profile_beside_panel,
-    open_user_menu, presence_of,
+    ActivityBadge, ActivityLine, AvatarDot, BoundsCell, PopupSide, StatusMessageText, StreamingBadge, StreamingLine,
+    UserAvatar, Watch, open_profile_beside_panel, open_user_menu, presence_of,
 };
 use decibell_model::live::friends::{Friend, FriendAction, FriendStatus};
 use decibell_model::{Model, Uid, actions};
@@ -142,6 +142,7 @@ impl FriendsRail {
         let accepted = friend.status.is_accepted();
         let message = accepted.then(|| decibell_common::status_message_of(uid, cx)).flatten();
         let activity = accepted.then(|| decibell_common::activity_of(uid, cx)).flatten();
+        let streaming = accepted && decibell_common::is_streaming(uid, cx);
         let busy = self.busy.contains(&uid);
         let error = self.row_errors.get(&uid).cloned();
         let theme = cx.theme();
@@ -221,14 +222,37 @@ impl FriendsRail {
                     .text_color(secondary)
                     .group_hover(group, move |s| s.text_color(primary))
                     .child(Label::new(name).font(FontRole::Channel).size(14.).line_height(18.).truncate())
-                    .children(match (message, activity) {
-                        (Some(message), _) => {
-                            Some(StatusMessageText::new(message).size(micro).line_height(14.).color(muted).emoji_size(13.).into_any_element())
-                        }
-                        (None, Some(activity)) => {
-                            Some(ActivityLine::new(activity).size(micro).line_height(14.).color(muted).icon_size(11.).into_any_element())
-                        }
-                        (None, None) => None,
+                    .children(match (message, streaming, activity) {
+                        (Some(message), streaming, activity) => Some(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .min_w_0()
+                                .when(streaming, |row| {
+                                    row.child(StreamingBadge::new(("rail-live", uid as u64)).size(12.))
+                                })
+                                .when_some((!streaming).then_some(activity).flatten(), |row, act| {
+                                    row.child(ActivityBadge::new(("rail-act", uid as u64), act).size(13.).glyph_size(11.))
+                                })
+                                .child(
+                                    div().min_w_0().child(
+                                        StatusMessageText::new(message)
+                                            .size(micro)
+                                            .line_height(14.)
+                                            .color(muted)
+                                            .emoji_size(13.),
+                                    ),
+                                )
+                                .into_any_element(),
+                        ),
+                        (None, true, _) => Some(
+                            StreamingLine::new().size(micro).line_height(14.).icon_size(12.).into_any_element(),
+                        ),
+                        (None, false, Some(activity)) => Some(
+                            ActivityLine::new(activity).size(micro).line_height(14.).color(muted).icon_size(11.).into_any_element(),
+                        ),
+                        (None, false, None) => None,
                     }),
             )
             .children(trailing)

@@ -467,6 +467,10 @@
     }
   },
   {
+    "name": "local_activity_changed",
+    "payload": {}
+  },
+  {
     "name": "friend_list_received",
     "payload": {
       "friends": [
