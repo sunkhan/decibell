@@ -1,0 +1,43 @@
+﻿tools/perf/windows/row.ps1 on the runner
+settling 20 s
+sampling decibell every 1 s, 20 samples
+
+| 20261211-191942 | gpui | ci gallery at rest | 24.23 | 61.45 | 0 | 0 | 0 / 0 | 0 | 0 | 0 | 11 | 1 |
+appended to D:\a\decibell\decibell\gpui-client\perf-results\windows-table.md (process decibell 3012; samples 
+D:\a\decibell\decibell\gpui-client\perf-results\gpui-ci-gallery-at-rest-20261211-191942.csv, threads 
+D:\a\decibell\decibell\gpui-client\perf-results\gpui-ci-gallery-at-rest-20261211-191942-threads.txt)
+--- the results file
+# Windows measurements: the native client against Electron
+
+Rows appended by tools/perf/windows/row.ps1 (20 s windows after a settle; columns explained in the script). Machine: AMD EPYC 9V74 80-Core Processor                ; Microsoft Hyper-V Video; Microsoft Windows Server 2025 Datacenter 10.0.26100.0.
+
+| run | client | scenario | private_ws_mb | commit_mb | cpu_core_pct | wakeups_s | frames drawn / presented | gpu_3d_pct | gpu_decode_pct | gpu_mb | threads | procs |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 20261211-191942 | gpui | ci gallery at rest | 24.23 | 61.45 | 0 | 0 | 0 / 0 | 0 | 0 | 0 | 11 | 1 |
+--- who wakes (threads.ps1)
+decibell: 0 context switches/s over 10 s
+  main                      0/s
+
+Proc  Pid  Tid PerSec Name                   Module                 Offset    
+----  ---  --- ------ ----                   ------                 ------    
+main 3012 7036      0 VSyncProvider          decibell.exe           +0x5307250
+main 3012 3164      0 DManip Delegate Thread directmanipulation.dll +0x59d30  
+main 3012 8332      0                        ntdll.dll              +0x845d0  
+main 3012 8612      0                        ntdll.dll              +0x845d0  
+main 3012 9148      0                        ntdll.dll              +0x845d0  
+main 3012 1392      0                        ntdll.dll              +0x845d0  
+main 3012 4584      0                        combase.dll            +0x11c410 
+main 3012 8868      0                        combase.dll            +0x11c410 
+main 3012 7108      0 decibell-perf          decibell.exe           +0x5307250
+main 5768 8024      0                        combase.dll            +0x11c410 
+
+
+
+--- install size
+     127.6 MB       1 files  target\debug\decibell.exe
+     127.6 MB       1 files  total
+--- the client's stderr
+decibell: first-frame 417.7 ms since start monotonic_ns=1838790846100
+decibell: frames drawn=2 presented=1
+decibell: frames drawn=2 presented=1
+alive: True
