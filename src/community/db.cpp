@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <random>
@@ -285,6 +286,9 @@ void CommunityDb::init_schema_() {
 
     // --- v17: key checks + refused key senders (review S14) ---
     migrate_to_v17_key_checks_();
+
+    // --- v18: threads & forum channels ---
+    migrate_to_v18_threads_forums_();
 }
 
 void CommunityDb::migrate_to_v17_key_checks_() {
@@ -2736,7 +2740,7 @@ std::vector<DbChannel> CommunityDb::list_channels() const {
         "SELECT id, name, type, position, voice_bitrate_kbps, "
         "  retention_days_text, retention_days_image, retention_days_video, "
         "  retention_days_document, retention_days_audio, slowmode_seconds, encrypted, perm_synced, "
-        "  category_sync, topic "
+        "  category_sync, topic, default_auto_archive_minutes, default_forum_sort, require_forum_tag "
         "FROM channels ORDER BY position ASC, id ASC;");
     if (!q.s) return out;
     while (q.step() == SQLITE_ROW) {
@@ -2756,6 +2760,9 @@ std::vector<DbChannel> CommunityDb::list_channels() const {
         c.perm_synced             = q.col_int(12) != 0;
         c.category_sync           = q.col_int(13) != 0;
         c.topic                   = q.col_text(14);
+        c.default_auto_archive_minutes = q.col_int(15);
+        c.default_forum_sort      = q.col_int(16);
+        c.require_forum_tag       = q.col_int(17) != 0;
         out.push_back(std::move(c));
     }
     return out;
@@ -2767,7 +2774,7 @@ std::optional<DbChannel> CommunityDb::get_channel(const std::string& channel_id)
         "SELECT id, name, type, position, voice_bitrate_kbps, "
         "  retention_days_text, retention_days_image, retention_days_video, "
         "  retention_days_document, retention_days_audio, slowmode_seconds, encrypted, perm_synced, "
-        "  category_sync, topic "
+        "  category_sync, topic, default_auto_archive_minutes, default_forum_sort, require_forum_tag "
         "FROM channels WHERE id=?;");
     if (!q.s) return std::nullopt;
     q.bind_text(1, channel_id);
@@ -2788,6 +2795,9 @@ std::optional<DbChannel> CommunityDb::get_channel(const std::string& channel_id)
     c.perm_synced             = q.col_int(12) != 0;
     c.category_sync           = q.col_int(13) != 0;
     c.topic                   = q.col_text(14);
+    c.default_auto_archive_minutes = q.col_int(15);
+    c.default_forum_sort      = q.col_int(16);
+    c.require_forum_tag       = q.col_int(17) != 0;
     return c;
 }
 
@@ -2826,7 +2836,7 @@ std::optional<DbChannel> CommunityDb::create_channel(const std::string& raw_name
                                                      const std::string& category_id,
                                                      bool encrypted) {
     const std::string name = clamp_utf8(raw_name, kMaxChannelNameBytes);
-    if (name.empty() || (type != 0 && type != 1 && type != 2)) return std::nullopt;
+    if (name.empty() || (type != 0 && type != 1 && type != 2 && type != 3)) return std::nullopt;
     std::lock_guard<std::mutex> lock(mutex_);
 
     // Unique id: the slug, or slug-2, slug-3... on collision (at most
@@ -2960,10 +2970,10 @@ void CommunityDb::normalize_channel_order_() {
     out.reserve(rows.size());
     auto flush_group = [&](size_t start, size_t end) {
         for (size_t j = start; j < end; ++j) {
-            if (rows[j].type == 0) out.push_back(rows[j].id);
+            if (rows[j].type == 0 || rows[j].type == 3) out.push_back(rows[j].id);
         }
         for (size_t j = start; j < end; ++j) {
-            if (rows[j].type != 0 && rows[j].type != 2) out.push_back(rows[j].id);
+            if (rows[j].type == 1) out.push_back(rows[j].id);
         }
     };
     size_t group_start = 0;
@@ -3099,18 +3109,30 @@ std::optional<CommunityDb::WipeChannelResult> CommunityDb::delete_channel(
     if (!orphans.empty()) category_rows = overwrites_unlocked_(channel_id);
 
     WipeChannelResult out;
-    // Collect blob paths before the rows go (mirrors wipe_channel).
+    // Collect child thread ids so their messages, attachments, members, and tags cascade cleanly.
+    std::vector<std::string> child_threads;
     {
+        Stmt q(db_, "SELECT id FROM threads WHERE parent_channel_id=?;");
+        if (q.s) {
+            q.bind_text(1, channel_id);
+            while (q.step() == SQLITE_ROW) child_threads.push_back(q.col_text(0));
+        }
+    }
+    // Collect blob paths before the rows go (mirrors wipe_channel), including child threads.
+    auto collect_blobs = [&](const std::string& cid) {
         Stmt q(db_,
             "SELECT COALESCE(storage_path, '') FROM attachments "
             "WHERE channel_id=?;");
-        if (!q.s) return std::nullopt;
-        q.bind_text(1, channel_id);
+        if (!q.s) return false;
+        q.bind_text(1, cid);
         while (q.step() == SQLITE_ROW) {
             std::string p = q.col_text(0);
             if (!p.empty()) out.unlink_paths.push_back(std::move(p));
         }
-    }
+        return true;
+    };
+    if (!collect_blobs(channel_id)) return std::nullopt;
+    for (const auto& tid : child_threads) collect_blobs(tid);
 
     if (!exec_sql(db_, "BEGIN IMMEDIATE;")) return std::nullopt;
     bool ok = true;
@@ -3152,6 +3174,24 @@ std::optional<CommunityDb::WipeChannelResult> CommunityDb::delete_channel(
         }
     }
     if (ok) {
+        for (const auto& tid : child_threads) {
+            for (const char* sql : {
+                    "DELETE FROM attachments WHERE channel_id=?;",
+                    "DELETE FROM messages WHERE channel_id=?;",
+                    "DELETE FROM thread_members WHERE thread_id=?;",
+                    "DELETE FROM thread_tags WHERE thread_id=?;"}) {
+                Stmt del(db_, sql);
+                if (del.s) { del.bind_text(1, tid); del.step(); }
+            }
+        }
+        for (const char* sql : {
+                "DELETE FROM threads WHERE parent_channel_id=?;",
+                "DELETE FROM forum_tags WHERE channel_id=?;"}) {
+            Stmt del(db_, sql);
+            if (del.s) { del.bind_text(1, channel_id); del.step(); }
+        }
+    }
+    if (ok) {
         Stmt del(db_, "DELETE FROM channel_overwrites WHERE channel_id=?;");
         ok = del.s != nullptr;
         if (ok) {
@@ -3190,7 +3230,7 @@ bool CommunityDb::set_channel_slowmode(const std::string& channel_id, int32_t se
     if (seconds < 0) seconds = 0;
     if (seconds > 21600) seconds = 21600;
     std::lock_guard<std::mutex> lock(mutex_);
-    Stmt q(db_, "UPDATE channels SET slowmode_seconds=? WHERE id=? AND type=0;");
+    Stmt q(db_, "UPDATE channels SET slowmode_seconds=? WHERE id=? AND type IN (0, 3);");
     if (!q.s) return false;
     q.bind_int(1, seconds);
     q.bind_text(2, channel_id);
@@ -3200,7 +3240,7 @@ bool CommunityDb::set_channel_slowmode(const std::string& channel_id, int32_t se
 
 bool CommunityDb::set_channel_topic(const std::string& channel_id, const std::string& topic) {
     std::lock_guard<std::mutex> lock(mutex_);
-    Stmt q(db_, "UPDATE channels SET topic=? WHERE id=? AND type=0;");
+    Stmt q(db_, "UPDATE channels SET topic=? WHERE id=? AND type IN (0, 3);");
     if (!q.s) return false;
     q.bind_text(1, topic);
     q.bind_text(2, channel_id);
@@ -3300,11 +3340,14 @@ constexpr const char* kMessageSelect =
     // not a reply) — parsed by parse_kind_list below.
     "COALESCE((SELECT GROUP_CONCAT(kind, ',') FROM "
     "  (SELECT kind FROM attachments WHERE message_id = p.id ORDER BY position)), ''), "
-    "m.envelope, p.envelope, m.suppress_embeds "
+    "m.envelope, p.envelope, m.suppress_embeds, "
+    "COALESCE(th.id, ''), COALESCE(th.name, ''), COALESCE(th.message_count, 0), "
+    "COALESCE(th.last_activity_at, 0), COALESCE(th.archived, 0), COALESCE(th.locked, 0) "
     "FROM messages m LEFT JOIN messages p "
     "ON p.id = m.reply_to AND p.channel_id = m.channel_id "
     "LEFT JOIN members sm ON sm.uid = m.sender_uid "
-    "LEFT JOIN members pm ON pm.uid = p.sender_uid ";
+    "LEFT JOIN members pm ON pm.uid = p.sender_uid "
+    "LEFT JOIN threads th ON th.parent_message_id = m.id AND th.parent_channel_id = m.channel_id ";
 
 // "0,1,3" → {0,1,3}; "" → {}. Digits only, so a malformed token is skipped.
 std::vector<int32_t> parse_kind_list(const std::string& s) {
@@ -3345,6 +3388,12 @@ DbMessage read_message_row(Stmt& q) {
     m.envelope = q.col_blob(14);
     m.reply_to_envelope = q.col_blob(15);
     m.suppress_embeds = q.col_int(16) != 0;
+    m.thread_id = q.col_text(17);
+    m.thread_name = q.col_text(18);
+    m.thread_message_count = q.col_int(19);
+    m.thread_last_activity_at = q.col_int64(20);
+    m.thread_archived = q.col_int(21) != 0;
+    m.thread_locked = q.col_int(22) != 0;
     return m;
 }
 } // namespace
@@ -4701,6 +4750,848 @@ std::vector<PurgedAttachmentInfo> CommunityDb::prune_attachments(
         return out;
     }
     for (auto& p : out) p.purged_at = now;
+    return out;
+}
+
+// --- v18: threads & forum channels ---
+
+namespace {
+int32_t clamp_auto_archive(int32_t mins) {
+    if (mins <= 0) return 1440;
+    if (mins <= 60) return 60;
+    if (mins <= 1440) return 1440;
+    if (mins <= 4320) return 4320;
+    return 10080;
+}
+
+std::string generate_thread_id(sqlite3* db) {
+    // Compact 20-byte filesystem-safe id (`thr_` + 16 hex chars) well within kMaxChannelIdBytes.
+    uint64_t seed = static_cast<uint64_t>(
+        std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    seed ^= reinterpret_cast<uintptr_t>(db) * 0x9e3779b97f4a7c15ULL;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "thr_%016llx", static_cast<unsigned long long>(seed));
+        std::string id(buf);
+        Stmt q(db, "SELECT 1 FROM threads WHERE id=? UNION SELECT 1 FROM channels WHERE id=?;");
+        if (!q.s) return id;
+        q.bind_text(1, id);
+        q.bind_text(2, id);
+        if (q.step() != SQLITE_ROW) return id;
+    }
+    return "thr_" + std::to_string(seed);
+}
+
+DbThread hydrate_thread_unlocked(sqlite3* db, Stmt& q) {
+    DbThread t;
+    t.id = q.col_text(0);
+    t.parent_channel_id = q.col_text(1);
+    t.parent_message_id = q.col_int64(2);
+    t.name = q.col_text(3);
+    t.creator_uid = q.col_int64(4);
+    t.creator_name = q.col_text(5);
+    t.created_at = q.col_int64(6);
+    t.archived = q.col_int(7) != 0;
+    t.archived_at = q.col_int64(8);
+    t.locked = q.col_int(9) != 0;
+    t.pinned = q.col_int(10) != 0;
+    t.auto_archive_minutes = q.col_int(11);
+    t.starter_message_id = q.col_int64(12);
+    t.message_count = q.col_int(13);
+    t.last_message_id = q.col_int64(14);
+    t.last_activity_at = q.col_int64(15);
+    t.member_count = q.col_int(16);
+    t.starter_preview = utf8_prefix(q.col_text(17), 220);
+    t.parent_message_sender = q.col_text(18);
+    t.parent_message_preview = utf8_prefix(q.col_text(19), 220);
+
+    // Load applied tag ids.
+    {
+        Stmt tq(db,
+            "SELECT tt.tag_id FROM thread_tags tt "
+            "LEFT JOIN forum_tags ft ON ft.id = tt.tag_id "
+            "WHERE tt.thread_id=? ORDER BY COALESCE(ft.position, 0) ASC, tt.tag_id ASC;");
+        if (tq.s) {
+            tq.bind_text(1, t.id);
+            while (tq.step() == SQLITE_ROW) t.tag_ids.push_back(tq.col_int64(0));
+        }
+    }
+    // Starter message attachment summary for Forum post cards.
+    if (t.starter_message_id > 0) {
+        Stmt aq(db,
+            "SELECT id, kind FROM attachments WHERE message_id=? AND purged_at=0 ORDER BY position ASC;");
+        if (aq.s) {
+            aq.bind_int64(1, t.starter_message_id);
+            while (aq.step() == SQLITE_ROW) {
+                t.starter_attachment_count++;
+                if (!t.starter_thumbnail_attachment_id && aq.col_int(1) == 0) {
+                    t.starter_thumbnail_attachment_id = aq.col_int64(0);
+                }
+            }
+        }
+    }
+    return t;
+}
+
+constexpr const char* kThreadSelect =
+    "SELECT th.id, th.parent_channel_id, th.parent_message_id, th.name, th.creator_uid, "
+    "  COALESCE(cm.username, ''), th.created_at, th.archived, th.archived_at, th.locked, "
+    "  th.pinned, th.auto_archive_minutes, th.starter_message_id, th.message_count, "
+    "  th.last_message_id, th.last_activity_at, "
+    "  (SELECT COUNT(*) FROM thread_members tm WHERE tm.thread_id = th.id), "
+    "  COALESCE(sm.content, ''), COALESCE(pm_u.username, pm.sender, ''), COALESCE(pm.content, '') "
+    "FROM threads th "
+    "LEFT JOIN members cm ON cm.uid = th.creator_uid "
+    "LEFT JOIN messages sm ON sm.id = th.starter_message_id "
+    "LEFT JOIN messages pm ON pm.id = th.parent_message_id "
+    "LEFT JOIN members pm_u ON pm_u.uid = pm.sender_uid ";
+} // namespace
+
+void CommunityDb::migrate_to_v18_threads_forums_() {
+    if (!column_exists(db_, "channels", "default_auto_archive_minutes")) {
+        exec_sql(db_, "ALTER TABLE channels ADD COLUMN default_auto_archive_minutes INTEGER NOT NULL DEFAULT 1440;");
+    }
+    if (!column_exists(db_, "channels", "default_forum_sort")) {
+        exec_sql(db_, "ALTER TABLE channels ADD COLUMN default_forum_sort INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!column_exists(db_, "channels", "require_forum_tag")) {
+        exec_sql(db_, "ALTER TABLE channels ADD COLUMN require_forum_tag INTEGER NOT NULL DEFAULT 0;");
+    }
+
+    exec_sql(db_,
+        "CREATE TABLE IF NOT EXISTS threads ("
+        "  id TEXT PRIMARY KEY,"
+        "  parent_channel_id TEXT NOT NULL,"
+        "  parent_message_id INTEGER NOT NULL DEFAULT 0,"
+        "  name TEXT NOT NULL,"
+        "  creator_uid INTEGER NOT NULL,"
+        "  created_at INTEGER NOT NULL,"
+        "  archived INTEGER NOT NULL DEFAULT 0,"
+        "  archived_at INTEGER NOT NULL DEFAULT 0,"
+        "  locked INTEGER NOT NULL DEFAULT 0,"
+        "  pinned INTEGER NOT NULL DEFAULT 0,"
+        "  auto_archive_minutes INTEGER NOT NULL DEFAULT 1440,"
+        "  starter_message_id INTEGER NOT NULL DEFAULT 0,"
+        "  message_count INTEGER NOT NULL DEFAULT 0,"
+        "  last_message_id INTEGER NOT NULL DEFAULT 0,"
+        "  last_activity_at INTEGER NOT NULL DEFAULT 0"
+        ");");
+    exec_sql(db_,
+        "CREATE INDEX IF NOT EXISTS idx_threads_parent_activity "
+        "ON threads(parent_channel_id, archived, pinned DESC, last_activity_at DESC);");
+    exec_sql(db_,
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_threads_parent_msg "
+        "ON threads(parent_message_id) WHERE parent_message_id > 0;");
+
+    exec_sql(db_,
+        "CREATE TABLE IF NOT EXISTS thread_members ("
+        "  thread_id TEXT NOT NULL,"
+        "  uid INTEGER NOT NULL,"
+        "  joined_at INTEGER NOT NULL,"
+        "  PRIMARY KEY (thread_id, uid)"
+        ");");
+    exec_sql(db_,
+        "CREATE INDEX IF NOT EXISTS idx_thread_members_uid "
+        "ON thread_members(uid, thread_id);");
+
+    exec_sql(db_,
+        "CREATE TABLE IF NOT EXISTS forum_tags ("
+        "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "  channel_id TEXT NOT NULL,"
+        "  name TEXT NOT NULL,"
+        "  color INTEGER NOT NULL DEFAULT 0,"
+        "  emoji TEXT NOT NULL DEFAULT '',"
+        "  moderated INTEGER NOT NULL DEFAULT 0,"
+        "  position INTEGER NOT NULL DEFAULT 0"
+        ");");
+    exec_sql(db_,
+        "CREATE INDEX IF NOT EXISTS idx_forum_tags_channel "
+        "ON forum_tags(channel_id, position ASC, id ASC);");
+
+    exec_sql(db_,
+        "CREATE TABLE IF NOT EXISTS thread_tags ("
+        "  thread_id TEXT NOT NULL,"
+        "  tag_id INTEGER NOT NULL,"
+        "  PRIMARY KEY (thread_id, tag_id)"
+        ");");
+
+    if (get_meta_("perm_bits_threads").empty()) {
+        Stmt q(db_, "UPDATE roles SET permissions = permissions | ? WHERE is_default = 1;");
+        if (q.s) {
+            q.bind_int64(1, static_cast<int64_t>(perms::kThreadBits));
+            q.step();
+        }
+        set_meta_("perm_bits_threads", "1");
+    }
+    set_meta_("schema_version", "18");
+}
+
+bool CommunityDb::set_channel_thread_settings(const std::string& channel_id,
+                                              std::optional<int32_t> default_auto_archive_minutes,
+                                              std::optional<int32_t> default_forum_sort,
+                                              std::optional<bool> require_forum_tag) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    bool ok = true;
+    if (default_auto_archive_minutes) {
+        Stmt q(db_, "UPDATE channels SET default_auto_archive_minutes=? WHERE id=? AND type IN (0, 3);");
+        if (!q.s) return false;
+        q.bind_int(1, clamp_auto_archive(*default_auto_archive_minutes));
+        q.bind_text(2, channel_id);
+        ok = ok && q.step() == SQLITE_DONE;
+    }
+    if (default_forum_sort) {
+        Stmt q(db_, "UPDATE channels SET default_forum_sort=? WHERE id=? AND type=3;");
+        if (!q.s) return false;
+        q.bind_int(1, *default_forum_sort == 1 ? 1 : 0);
+        q.bind_text(2, channel_id);
+        ok = ok && q.step() == SQLITE_DONE;
+    }
+    if (require_forum_tag) {
+        Stmt q(db_, "UPDATE channels SET require_forum_tag=? WHERE id=? AND type=3;");
+        if (!q.s) return false;
+        q.bind_int(1, *require_forum_tag ? 1 : 0);
+        q.bind_text(2, channel_id);
+        ok = ok && q.step() == SQLITE_DONE;
+    }
+    return ok;
+}
+
+std::vector<DbForumTag> CommunityDb::list_forum_tags(const std::string& channel_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<DbForumTag> out;
+    Stmt q(db_,
+        "SELECT id, channel_id, name, color, emoji, moderated, position "
+        "FROM forum_tags WHERE channel_id=? ORDER BY position ASC, id ASC;");
+    if (!q.s) return out;
+    q.bind_text(1, channel_id);
+    while (q.step() == SQLITE_ROW) {
+        DbForumTag tag;
+        tag.id = q.col_int64(0);
+        tag.channel_id = q.col_text(1);
+        tag.name = q.col_text(2);
+        tag.color = static_cast<uint32_t>(q.col_int64(3) & 0xFFFFFF);
+        tag.emoji = q.col_text(4);
+        tag.moderated = q.col_int(5) != 0;
+        tag.position = q.col_int(6);
+        out.push_back(std::move(tag));
+    }
+    return out;
+}
+
+std::optional<DbForumTag> CommunityDb::upsert_forum_tag(const std::string& channel_id,
+                                                        int64_t tag_id,
+                                                        const std::string& raw_name,
+                                                        uint32_t color,
+                                                        const std::string& raw_emoji,
+                                                        bool moderated) {
+    const std::string name = clamp_utf8(raw_name, kMaxForumTagNameBytes);
+    if (name.empty()) return std::nullopt;
+    const std::string emoji = clamp_utf8(raw_emoji, 32);
+    const uint32_t masked_color = color & 0xFFFFFF;
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    // Ensure channel exists and is a Forum (type == 3).
+    {
+        Stmt c(db_, "SELECT type FROM channels WHERE id=?;");
+        if (!c.s) return std::nullopt;
+        c.bind_text(1, channel_id);
+        if (c.step() != SQLITE_ROW || c.col_int(0) != 3) return std::nullopt;
+    }
+
+    if (tag_id > 0) {
+        Stmt u(db_,
+            "UPDATE forum_tags SET name=?, color=?, emoji=?, moderated=? "
+            "WHERE id=? AND channel_id=?;");
+        if (!u.s) return std::nullopt;
+        u.bind_text(1, name);
+        u.bind_int64(2, static_cast<int64_t>(masked_color));
+        u.bind_text(3, emoji);
+        u.bind_int(4, moderated ? 1 : 0);
+        u.bind_int64(5, tag_id);
+        u.bind_text(6, channel_id);
+        if (u.step() != SQLITE_DONE || sqlite3_changes(db_) == 0) return std::nullopt;
+    } else {
+        int count = 0;
+        {
+            Stmt cnt(db_, "SELECT COUNT(*) FROM forum_tags WHERE channel_id=?;");
+            if (!cnt.s) return std::nullopt;
+            cnt.bind_text(1, channel_id);
+            if (cnt.step() == SQLITE_ROW) count = cnt.col_int(0);
+        }
+        if (count >= static_cast<int>(kMaxForumTagsPerChannel)) return std::nullopt;
+        Stmt ins(db_,
+            "INSERT INTO forum_tags(channel_id, name, color, emoji, moderated, position) "
+            "VALUES(?, ?, ?, ?, ?, ?);");
+        if (!ins.s) return std::nullopt;
+        ins.bind_text(1, channel_id);
+        ins.bind_text(2, name);
+        ins.bind_int64(3, static_cast<int64_t>(masked_color));
+        ins.bind_text(4, emoji);
+        ins.bind_int(5, moderated ? 1 : 0);
+        ins.bind_int(6, count);
+        if (ins.step() != SQLITE_DONE) return std::nullopt;
+        tag_id = sqlite3_last_insert_rowid(db_);
+    }
+
+    Stmt sel(db_,
+        "SELECT id, channel_id, name, color, emoji, moderated, position "
+        "FROM forum_tags WHERE id=?;");
+    if (!sel.s) return std::nullopt;
+    sel.bind_int64(1, tag_id);
+    if (sel.step() != SQLITE_ROW) return std::nullopt;
+    DbForumTag out;
+    out.id = sel.col_int64(0);
+    out.channel_id = sel.col_text(1);
+    out.name = sel.col_text(2);
+    out.color = static_cast<uint32_t>(sel.col_int64(3) & 0xFFFFFF);
+    out.emoji = sel.col_text(4);
+    out.moderated = sel.col_int(5) != 0;
+    out.position = sel.col_int(6);
+    return out;
+}
+
+bool CommunityDb::delete_forum_tag(const std::string& channel_id, int64_t tag_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!exec_sql(db_, "BEGIN IMMEDIATE;")) return false;
+    bool ok = true;
+    {
+        Stmt del(db_, "DELETE FROM thread_tags WHERE tag_id=?;");
+        if (del.s) { del.bind_int64(1, tag_id); del.step(); }
+    }
+    int changed = 0;
+    {
+        Stmt del(db_, "DELETE FROM forum_tags WHERE id=? AND channel_id=?;");
+        ok = del.s != nullptr;
+        if (ok) {
+            del.bind_int64(1, tag_id);
+            del.bind_text(2, channel_id);
+            ok = del.step() == SQLITE_DONE;
+            changed = sqlite3_changes(db_);
+        }
+    }
+    exec_sql(db_, ok ? "COMMIT;" : "ROLLBACK;");
+    return ok && changed > 0;
+}
+
+std::optional<DbThread> CommunityDb::get_thread(const std::string& thread_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::string sql = std::string(kThreadSelect) + "WHERE th.id=?;";
+    Stmt q(db_, sql.c_str());
+    if (!q.s) return std::nullopt;
+    q.bind_text(1, thread_id);
+    if (q.step() != SQLITE_ROW) return std::nullopt;
+    return hydrate_thread_unlocked(db_, q);
+}
+
+std::optional<DbThread> CommunityDb::get_thread_by_parent_message(int64_t parent_message_id) const {
+    if (parent_message_id <= 0) return std::nullopt;
+    std::lock_guard<std::mutex> lock(mutex_);
+    const std::string sql = std::string(kThreadSelect) + "WHERE th.parent_message_id=?;";
+    Stmt q(db_, sql.c_str());
+    if (!q.s) return std::nullopt;
+    q.bind_int64(1, parent_message_id);
+    if (q.step() != SQLITE_ROW) return std::nullopt;
+    return hydrate_thread_unlocked(db_, q);
+}
+
+std::optional<DbThread> CommunityDb::create_thread(const std::string& parent_channel_id,
+                                                   int64_t parent_message_id,
+                                                   const std::string& raw_name,
+                                                   int64_t creator_uid,
+                                                   int32_t auto_archive_minutes,
+                                                   const std::vector<int64_t>& tag_ids,
+                                                   int64_t now_ts) {
+    const std::string name = clamp_utf8(raw_name, kMaxThreadNameBytes);
+    if (name.empty() || creator_uid <= 0) return std::nullopt;
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    int32_t parent_type = -1;
+    int32_t default_archive = 1440;
+    {
+        Stmt c(db_, "SELECT type, default_auto_archive_minutes FROM channels WHERE id=?;");
+        if (!c.s) return std::nullopt;
+        c.bind_text(1, parent_channel_id);
+        if (c.step() != SQLITE_ROW) return std::nullopt;
+        parent_type = c.col_int(0);
+        default_archive = c.col_int(1);
+    }
+    if (parent_type != 0 && parent_type != 3) return std::nullopt;
+    if (parent_type == 3) parent_message_id = 0; // Forum posts don't attach to a text message.
+
+    // Verify parent message belongs to parent_channel_id and doesn't already have a thread.
+    if (parent_message_id > 0) {
+        Stmt m(db_, "SELECT 1 FROM messages WHERE id=? AND channel_id=?;");
+        if (!m.s) return std::nullopt;
+        m.bind_int64(1, parent_message_id);
+        m.bind_text(2, parent_channel_id);
+        if (m.step() != SQLITE_ROW) return std::nullopt;
+
+        Stmt ex(db_, "SELECT 1 FROM threads WHERE parent_message_id=?;");
+        if (!ex.s) return std::nullopt;
+        ex.bind_int64(1, parent_message_id);
+        if (ex.step() == SQLITE_ROW) return std::nullopt;
+    }
+
+    const int32_t archive_mins = clamp_auto_archive(auto_archive_minutes > 0 ? auto_archive_minutes : default_archive);
+    const std::string id = generate_thread_id(db_);
+
+    if (!exec_sql(db_, "BEGIN IMMEDIATE;")) return std::nullopt;
+    bool ok = true;
+    {
+        Stmt ins(db_,
+            "INSERT INTO threads("
+            "  id, parent_channel_id, parent_message_id, name, creator_uid, created_at, "
+            "  archived, archived_at, locked, pinned, auto_archive_minutes, "
+            "  starter_message_id, message_count, last_message_id, last_activity_at"
+            ") VALUES(?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, 0, 0, 0, ?);");
+        ok = ins.s != nullptr;
+        if (ok) {
+            ins.bind_text(1, id);
+            ins.bind_text(2, parent_channel_id);
+            ins.bind_int64(3, parent_message_id);
+            ins.bind_text(4, name);
+            ins.bind_int64(5, creator_uid);
+            ins.bind_int64(6, now_ts);
+            ins.bind_int(7, archive_mins);
+            ins.bind_int64(8, now_ts);
+            ok = ins.step() == SQLITE_DONE;
+        }
+    }
+    if (ok) {
+        Stmt mem(db_, "INSERT OR IGNORE INTO thread_members(thread_id, uid, joined_at) VALUES(?, ?, ?);");
+        ok = mem.s != nullptr;
+        if (ok) {
+            mem.bind_text(1, id);
+            mem.bind_int64(2, creator_uid);
+            mem.bind_int64(3, now_ts);
+            ok = mem.step() == SQLITE_DONE;
+        }
+    }
+    if (ok && parent_type == 3 && !tag_ids.empty()) {
+        size_t added = 0;
+        for (int64_t tid : tag_ids) {
+            if (added >= kMaxTagsPerThread) break;
+            Stmt chk(db_, "SELECT 1 FROM forum_tags WHERE id=? AND channel_id=?;");
+            if (!chk.s) continue;
+            chk.bind_int64(1, tid);
+            chk.bind_text(2, parent_channel_id);
+            if (chk.step() != SQLITE_ROW) continue;
+            Stmt ins(db_, "INSERT OR IGNORE INTO thread_tags(thread_id, tag_id) VALUES(?, ?);");
+            if (ins.s) {
+                ins.bind_text(1, id);
+                ins.bind_int64(2, tid);
+                if (ins.step() == SQLITE_DONE) ++added;
+            }
+        }
+    }
+    exec_sql(db_, ok ? "COMMIT;" : "ROLLBACK;");
+    if (!ok) return std::nullopt;
+
+    const std::string sql = std::string(kThreadSelect) + "WHERE th.id=?;";
+    Stmt sel(db_, sql.c_str());
+    if (!sel.s) return std::nullopt;
+    sel.bind_text(1, id);
+    if (sel.step() != SQLITE_ROW) return std::nullopt;
+    return hydrate_thread_unlocked(db_, sel);
+}
+
+bool CommunityDb::set_thread_starter_message(const std::string& thread_id, int64_t message_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Stmt q(db_, "UPDATE threads SET starter_message_id=? WHERE id=?;");
+    if (!q.s) return false;
+    q.bind_int64(1, message_id);
+    q.bind_text(2, thread_id);
+    return q.step() == SQLITE_DONE;
+}
+
+std::optional<DbThread> CommunityDb::note_thread_message(const std::string& thread_id,
+                                                         int64_t message_id,
+                                                         int64_t timestamp,
+                                                         int64_t sender_uid,
+                                                         bool* out_joined_now) {
+    if (out_joined_now) *out_joined_now = false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    {
+        Stmt upd(db_,
+            "UPDATE threads SET "
+            "  message_count = (SELECT COUNT(*) FROM messages WHERE channel_id = ?), "
+            "  last_message_id = ?, "
+            "  last_activity_at = ?, "
+            "  archived = CASE WHEN locked = 0 THEN 0 ELSE archived END, "
+            "  archived_at = CASE WHEN locked = 0 THEN 0 ELSE archived_at END "
+            "WHERE id = ?;");
+        if (!upd.s) return std::nullopt;
+        upd.bind_text(1, thread_id);
+        upd.bind_int64(2, message_id);
+        upd.bind_int64(3, timestamp);
+        upd.bind_text(4, thread_id);
+        if (upd.step() != SQLITE_DONE || sqlite3_changes(db_) == 0) return std::nullopt;
+    }
+    if (sender_uid > 0) {
+        Stmt mem(db_, "INSERT OR IGNORE INTO thread_members(thread_id, uid, joined_at) VALUES(?, ?, ?);");
+        if (mem.s) {
+            mem.bind_text(1, thread_id);
+            mem.bind_int64(2, sender_uid);
+            mem.bind_int64(3, timestamp);
+            if (mem.step() == SQLITE_DONE && sqlite3_changes(db_) > 0 && out_joined_now) {
+                *out_joined_now = true;
+            }
+        }
+    }
+    const std::string sql = std::string(kThreadSelect) + "WHERE th.id=?;";
+    Stmt sel(db_, sql.c_str());
+    if (!sel.s) return std::nullopt;
+    sel.bind_text(1, thread_id);
+    if (sel.step() != SQLITE_ROW) return std::nullopt;
+    return hydrate_thread_unlocked(db_, sel);
+}
+
+void CommunityDb::recompute_thread_stats(const std::string& thread_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Stmt upd(db_,
+        "UPDATE threads SET "
+        "  message_count = (SELECT COUNT(*) FROM messages WHERE channel_id = ?), "
+        "  last_message_id = COALESCE((SELECT MAX(id) FROM messages WHERE channel_id = ?), 0) "
+        "WHERE id = ?;");
+    if (!upd.s) return;
+    upd.bind_text(1, thread_id);
+    upd.bind_text(2, thread_id);
+    upd.bind_text(3, thread_id);
+    upd.step();
+}
+
+std::vector<DbThread> CommunityDb::list_threads(const std::string& parent_channel_id,
+                                                bool archived,
+                                                int64_t before_timestamp,
+                                                int32_t limit,
+                                                int32_t sort,
+                                                const std::vector<int64_t>& filter_tag_ids,
+                                                const std::string& query,
+                                                bool* has_more) const {
+    if (has_more) *has_more = false;
+    if (limit <= 0) limit = 50;
+    if (limit > 100) limit = 100;
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    std::string sql = std::string(kThreadSelect) + "WHERE th.parent_channel_id=? AND th.archived=? ";
+    const char* order_col = (sort == 1) ? "th.created_at" : "th.last_activity_at";
+    if (before_timestamp > 0) {
+        sql += std::string("AND ") + order_col + " < ? ";
+    }
+    for (size_t i = 0; i < filter_tag_ids.size(); ++i) {
+        sql += "AND EXISTS (SELECT 1 FROM thread_tags ft_f WHERE ft_f.thread_id = th.id AND ft_f.tag_id = ?) ";
+    }
+    if (!query.empty()) {
+        sql += "AND (LOWER(th.name) LIKE LOWER(?) OR LOWER(COALESCE(sm.content, '')) LIKE LOWER(?)) ";
+    }
+    sql += std::string("ORDER BY th.pinned DESC, ") + order_col + " DESC, th.id DESC LIMIT ?;";
+
+    Stmt q(db_, sql.c_str());
+    std::vector<DbThread> out;
+    if (!q.s) return out;
+    int idx = 1;
+    q.bind_text(idx++, parent_channel_id);
+    q.bind_int(idx++, archived ? 1 : 0);
+    if (before_timestamp > 0) q.bind_int64(idx++, before_timestamp);
+    for (int64_t tid : filter_tag_ids) q.bind_int64(idx++, tid);
+    if (!query.empty()) {
+        std::string pattern = "%" + query + "%";
+        q.bind_text(idx++, pattern);
+        q.bind_text(idx++, pattern);
+    }
+    q.bind_int(idx++, limit + 1);
+
+    while (q.step() == SQLITE_ROW) {
+        out.push_back(hydrate_thread_unlocked(db_, q));
+    }
+    if (static_cast<int32_t>(out.size()) > limit) {
+        out.pop_back();
+        if (has_more) *has_more = true;
+    }
+    return out;
+}
+
+std::vector<DbThread> CommunityDb::list_active_joined_threads(int64_t uid) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<DbThread> out;
+    const std::string sql = std::string(kThreadSelect) +
+        "INNER JOIN thread_members tm_self ON tm_self.thread_id = th.id AND tm_self.uid = ? "
+        "WHERE th.archived = 0 "
+        "ORDER BY th.pinned DESC, th.last_activity_at DESC;";
+    Stmt q(db_, sql.c_str());
+    if (!q.s) return out;
+    q.bind_int64(1, uid);
+    while (q.step() == SQLITE_ROW) {
+        out.push_back(hydrate_thread_unlocked(db_, q));
+    }
+    return out;
+}
+
+std::vector<DbThread> CommunityDb::list_active_threads_for_channels(
+    const std::vector<std::string>& channel_ids) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<DbThread> out;
+    if (channel_ids.empty()) return out;
+    std::string sql = std::string(kThreadSelect) + "WHERE th.archived = 0 AND th.parent_channel_id IN (";
+    for (size_t i = 0; i < channel_ids.size(); ++i) {
+        if (i > 0) sql += ",";
+        sql += "?";
+    }
+    sql += ") ORDER BY th.pinned DESC, th.last_activity_at DESC;";
+    Stmt q(db_, sql.c_str());
+    if (!q.s) return out;
+    for (size_t i = 0; i < channel_ids.size(); ++i) {
+        q.bind_text(static_cast<int>(i + 1), channel_ids[i]);
+    }
+    while (q.step() == SQLITE_ROW) {
+        out.push_back(hydrate_thread_unlocked(db_, q));
+    }
+    return out;
+}
+
+std::optional<DbThread> CommunityDb::update_thread(const std::string& thread_id,
+                                                   std::optional<std::string> raw_name,
+                                                   std::optional<bool> archived,
+                                                   std::optional<bool> locked,
+                                                   std::optional<bool> pinned,
+                                                   std::optional<int32_t> auto_archive_minutes,
+                                                   bool replace_tags,
+                                                   const std::vector<int64_t>& tag_ids,
+                                                   int64_t now_ts) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::string parent_channel_id;
+    int32_t parent_type = -1;
+    {
+        Stmt q(db_,
+            "SELECT th.parent_channel_id, c.type FROM threads th "
+            "JOIN channels c ON c.id = th.parent_channel_id WHERE th.id=?;");
+        if (!q.s) return std::nullopt;
+        q.bind_text(1, thread_id);
+        if (q.step() != SQLITE_ROW) return std::nullopt;
+        parent_channel_id = q.col_text(0);
+        parent_type = q.col_int(1);
+    }
+
+    if (!exec_sql(db_, "BEGIN IMMEDIATE;")) return std::nullopt;
+    bool ok = true;
+    if (ok && raw_name) {
+        const std::string name = clamp_utf8(*raw_name, kMaxThreadNameBytes);
+        if (name.empty()) ok = false;
+        else {
+            Stmt u(db_, "UPDATE threads SET name=? WHERE id=?;");
+            ok = u.s && (u.bind_text(1, name), u.bind_text(2, thread_id), u.step() == SQLITE_DONE);
+        }
+    }
+    if (ok && archived) {
+        Stmt u(db_, "UPDATE threads SET archived=?, archived_at=? WHERE id=?;");
+        ok = u.s && (u.bind_int(1, *archived ? 1 : 0),
+                     u.bind_int64(2, *archived ? now_ts : 0),
+                     u.bind_text(3, thread_id),
+                     u.step() == SQLITE_DONE);
+    }
+    if (ok && locked) {
+        Stmt u(db_, "UPDATE threads SET locked=? WHERE id=?;");
+        ok = u.s && (u.bind_int(1, *locked ? 1 : 0), u.bind_text(2, thread_id), u.step() == SQLITE_DONE);
+    }
+    if (ok && pinned && parent_type == 3) {
+        Stmt u(db_, "UPDATE threads SET pinned=? WHERE id=?;");
+        ok = u.s && (u.bind_int(1, *pinned ? 1 : 0), u.bind_text(2, thread_id), u.step() == SQLITE_DONE);
+    }
+    if (ok && auto_archive_minutes) {
+        Stmt u(db_, "UPDATE threads SET auto_archive_minutes=? WHERE id=?;");
+        ok = u.s && (u.bind_int(1, clamp_auto_archive(*auto_archive_minutes)),
+                     u.bind_text(2, thread_id),
+                     u.step() == SQLITE_DONE);
+    }
+    if (ok && replace_tags && parent_type == 3) {
+        Stmt del(db_, "DELETE FROM thread_tags WHERE thread_id=?;");
+        ok = del.s && (del.bind_text(1, thread_id), del.step() == SQLITE_DONE);
+        size_t added = 0;
+        for (int64_t tid : tag_ids) {
+            if (!ok || added >= kMaxTagsPerThread) break;
+            Stmt chk(db_, "SELECT 1 FROM forum_tags WHERE id=? AND channel_id=?;");
+            if (!chk.s) continue;
+            chk.bind_int64(1, tid);
+            chk.bind_text(2, parent_channel_id);
+            if (chk.step() != SQLITE_ROW) continue;
+            Stmt ins(db_, "INSERT OR IGNORE INTO thread_tags(thread_id, tag_id) VALUES(?, ?);");
+            if (ins.s) {
+                ins.bind_text(1, thread_id);
+                ins.bind_int64(2, tid);
+                if (ins.step() == SQLITE_DONE) ++added;
+            }
+        }
+    }
+    exec_sql(db_, ok ? "COMMIT;" : "ROLLBACK;");
+    if (!ok) return std::nullopt;
+
+    const std::string sql = std::string(kThreadSelect) + "WHERE th.id=?;";
+    Stmt sel(db_, sql.c_str());
+    if (!sel.s) return std::nullopt;
+    sel.bind_text(1, thread_id);
+    if (sel.step() != SQLITE_ROW) return std::nullopt;
+    return hydrate_thread_unlocked(db_, sel);
+}
+
+std::optional<CommunityDb::DeleteThreadResult> CommunityDb::delete_thread(const std::string& thread_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    DeleteThreadResult out;
+    {
+        Stmt q(db_, "SELECT parent_channel_id, parent_message_id FROM threads WHERE id=?;");
+        if (!q.s) return std::nullopt;
+        q.bind_text(1, thread_id);
+        if (q.step() != SQLITE_ROW) return std::nullopt;
+        out.parent_channel_id = q.col_text(0);
+        out.parent_message_id = q.col_int64(1);
+    }
+    {
+        Stmt q(db_,
+            "SELECT COALESCE(storage_path, '') FROM attachments "
+            "WHERE channel_id=? OR message_id IN (SELECT id FROM messages WHERE channel_id=?);");
+        if (q.s) {
+            q.bind_text(1, thread_id);
+            q.bind_text(2, thread_id);
+            while (q.step() == SQLITE_ROW) {
+                std::string p = q.col_text(0);
+                if (!p.empty()) out.unlink_paths.push_back(std::move(p));
+            }
+        }
+    }
+    if (!exec_sql(db_, "BEGIN IMMEDIATE;")) return std::nullopt;
+    bool ok = true;
+    {
+        Stmt del(db_,
+            "DELETE FROM attachments "
+            "WHERE channel_id=? OR message_id IN (SELECT id FROM messages WHERE channel_id=?);");
+        if (!del.s) { ok = false; }
+        else {
+            del.bind_text(1, thread_id);
+            del.bind_text(2, thread_id);
+            if (del.step() != SQLITE_DONE) ok = false;
+        }
+    }
+    if (ok) {
+        for (const char* sql : {
+                "DELETE FROM messages WHERE channel_id=?;",
+                "DELETE FROM thread_members WHERE thread_id=?;",
+                "DELETE FROM thread_tags WHERE thread_id=?;",
+                "DELETE FROM threads WHERE id=?;"}) {
+            Stmt del(db_, sql);
+            if (!del.s) { ok = false; break; }
+            del.bind_text(1, thread_id);
+            if (del.step() != SQLITE_DONE) { ok = false; break; }
+        }
+    }
+    exec_sql(db_, ok ? "COMMIT;" : "ROLLBACK;");
+    if (!ok) return std::nullopt;
+    return out;
+}
+
+std::pair<bool, int32_t> CommunityDb::join_thread(const std::string& thread_id, int64_t uid, int64_t now_ts) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    bool changed = false;
+    {
+        Stmt ins(db_, "INSERT OR IGNORE INTO thread_members(thread_id, uid, joined_at) VALUES(?, ?, ?);");
+        if (ins.s) {
+            ins.bind_text(1, thread_id);
+            ins.bind_int64(2, uid);
+            ins.bind_int64(3, now_ts);
+            if (ins.step() == SQLITE_DONE) changed = sqlite3_changes(db_) > 0;
+        }
+    }
+    int32_t count = 0;
+    {
+        Stmt q(db_, "SELECT COUNT(*) FROM thread_members WHERE thread_id=?;");
+        if (q.s) {
+            q.bind_text(1, thread_id);
+            if (q.step() == SQLITE_ROW) count = q.col_int(0);
+        }
+    }
+    return { changed, count };
+}
+
+std::pair<bool, int32_t> CommunityDb::leave_thread(const std::string& thread_id, int64_t uid) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    bool changed = false;
+    {
+        Stmt del(db_, "DELETE FROM thread_members WHERE thread_id=? AND uid=?;");
+        if (del.s) {
+            del.bind_text(1, thread_id);
+            del.bind_int64(2, uid);
+            if (del.step() == SQLITE_DONE) changed = sqlite3_changes(db_) > 0;
+        }
+    }
+    int32_t count = 0;
+    {
+        Stmt q(db_, "SELECT COUNT(*) FROM thread_members WHERE thread_id=?;");
+        if (q.s) {
+            q.bind_text(1, thread_id);
+            if (q.step() == SQLITE_ROW) count = q.col_int(0);
+        }
+    }
+    return { changed, count };
+}
+
+bool CommunityDb::is_thread_member(const std::string& thread_id, int64_t uid) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Stmt q(db_, "SELECT 1 FROM thread_members WHERE thread_id=? AND uid=?;");
+    if (!q.s) return false;
+    q.bind_text(1, thread_id);
+    q.bind_int64(2, uid);
+    return q.step() == SQLITE_ROW;
+}
+
+std::vector<int64_t> CommunityDb::list_thread_members(const std::string& thread_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<int64_t> out;
+    Stmt q(db_, "SELECT uid FROM thread_members WHERE thread_id=? ORDER BY joined_at ASC;");
+    if (!q.s) return out;
+    q.bind_text(1, thread_id);
+    while (q.step() == SQLITE_ROW) out.push_back(q.col_int64(0));
+    return out;
+}
+
+std::unordered_set<std::string> CommunityDb::joined_thread_ids(int64_t uid) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::unordered_set<std::string> out;
+    Stmt q(db_, "SELECT thread_id FROM thread_members WHERE uid=?;");
+    if (!q.s) return out;
+    q.bind_int64(1, uid);
+    while (q.step() == SQLITE_ROW) out.insert(q.col_text(0));
+    return out;
+}
+
+std::vector<DbThread> CommunityDb::sweep_inactive_threads(int64_t now_ts) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> ids;
+    {
+        Stmt q(db_,
+            "SELECT id FROM threads "
+            "WHERE archived = 0 AND pinned = 0 AND auto_archive_minutes > 0 "
+            "  AND (? - last_activity_at) >= (auto_archive_minutes * 60);");
+        if (!q.s) return {};
+        q.bind_int64(1, now_ts);
+        while (q.step() == SQLITE_ROW) ids.push_back(q.col_text(0));
+    }
+    std::vector<DbThread> out;
+    for (const auto& id : ids) {
+        Stmt u(db_, "UPDATE threads SET archived=1, archived_at=? WHERE id=? AND archived=0;");
+        if (u.s) {
+            u.bind_int64(1, now_ts);
+            u.bind_text(2, id);
+            if (u.step() == SQLITE_DONE && sqlite3_changes(db_) > 0) {
+                const std::string sql = std::string(kThreadSelect) + "WHERE th.id=?;";
+                Stmt sel(db_, sql.c_str());
+                if (sel.s) {
+                    sel.bind_text(1, id);
+                    if (sel.step() == SQLITE_ROW) out.push_back(hydrate_thread_unlocked(db_, sel));
+                }
+            }
+        }
+    }
     return out;
 }
 

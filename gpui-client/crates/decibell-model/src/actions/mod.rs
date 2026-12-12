@@ -13,5 +13,6 @@ pub mod hotkeys;
 pub mod presence;
 pub mod servers;
 pub mod settings;
+pub mod threads;
 pub mod transfers;
 pub mod voice;

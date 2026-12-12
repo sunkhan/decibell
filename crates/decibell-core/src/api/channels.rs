@@ -181,8 +181,14 @@ pub struct UpdateChannelRetentionArgs {
     pub voice_bitrate_kbps: Option<i32>,
     /// Text channels: slowmode seconds (0 = off). None = leave unchanged.
     pub slowmode_seconds: Option<i32>,
-    /// Text channels: the topic ("" clears it). None = leave unchanged.
+    /// Text / Forum channels: the topic or forum guidelines ("" clears it). None = leave unchanged.
     pub topic: Option<String>,
+    /// Text / Forum channels: default auto-archive duration in minutes. None = leave unchanged.
+    pub default_auto_archive_minutes: Option<i32>,
+    /// Forum channels: default post sort (0 = recent activity, 1 = creation date). None = leave unchanged.
+    pub default_forum_sort: Option<i32>,
+    /// Forum channels: require at least one tag per post. None = leave unchanged.
+    pub require_forum_tag: Option<bool>,
 }
 
 /// MANAGE_CHANNELS edit. All five retention values are sent as a
@@ -201,6 +207,9 @@ pub async fn update_channel_retention(args: UpdateChannelRetentionArgs) -> Resul
             voice_bitrate_kbps,
             slowmode_seconds,
             topic,
+            default_auto_archive_minutes,
+            default_forum_sort,
+            require_forum_tag,
         } = args;
         send_for_server(
             &server_id,
@@ -215,6 +224,9 @@ pub async fn update_channel_retention(args: UpdateChannelRetentionArgs) -> Resul
                 voice_bitrate_kbps,
                 slowmode_seconds,
                 topic,
+                default_auto_archive_minutes,
+                default_forum_sort,
+                require_forum_tag,
             }),
         )
         .await
@@ -381,6 +393,12 @@ pub async fn send_channel_message(args: SendChannelMessageArgs) -> Result<(), Co
                     reply_to_sender_uid: 0,
                     sealed_sender: String::new(),
                     reply_to_sealed_sender: String::new(),
+                    thread_id: String::new(),
+                    thread_name: String::new(),
+                    thread_message_count: 0,
+                    thread_last_activity_at: 0,
+                    thread_archived: false,
+                    thread_locked: false,
                 }),
                 None,
             );
@@ -513,6 +531,7 @@ pub async fn create_channel(args: CreateChannelArgs) -> Result<(), CoreError> {
         let r#type = match channel_type.as_str() {
             "voice" => channel_info::Type::Voice,
             "category" => channel_info::Type::Category,
+            "forum" => channel_info::Type::Forum,
             _ => channel_info::Type::Text,
         };
         send_for_server(
@@ -713,6 +732,268 @@ pub async fn delete_channel(args: DeleteChannelArgs) -> Result<(), CoreError> {
             &server_id,
             packet::Type::ChannelDeleteReq,
             packet::Payload::ChannelDeleteReq(ChannelDeleteRequest { channel_id }),
+        )
+        .await
+    })
+    .await
+}
+
+// ── Threads & Forum Channels ─────────────────────────────────────
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct CreateThreadArgs {
+    pub server_id: String,
+    pub parent_channel_id: String,
+    pub parent_message_id: Option<i64>,
+    pub name: String,
+    pub content: Option<String>,
+    pub attachment_ids: Option<Vec<i64>>,
+    pub tag_ids: Option<Vec<i64>>,
+    pub auto_archive_minutes: Option<i32>,
+    pub encrypted: Option<bool>,
+    pub encrypted_attachments: Option<Vec<EncryptedAttachmentArg>>,
+    pub nonce: Option<String>,
+}
+
+pub async fn create_thread(args: CreateThreadArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let CreateThreadArgs {
+            server_id,
+            parent_channel_id,
+            parent_message_id,
+            name,
+            content,
+            attachment_ids,
+            tag_ids,
+            auto_archive_minutes,
+            encrypted,
+            encrypted_attachments,
+            nonce,
+        } = args;
+        let raw_content = content.unwrap_or_default();
+        let has_initial = !raw_content.is_empty()
+            || attachment_ids.as_ref().is_some_and(|v| !v.is_empty());
+        let (final_content, envelope) = if has_initial && encrypted.unwrap_or(false) {
+            // Note: starter message in an encrypted parent text channel uses parent_channel_id
+            // keyring; wait — since the thread_id doesn't exist yet on client before create,
+            // only plaintext starter messages or post-creation messages use thread_id AAD.
+            // For E2EE text channels, the UI creates the thread (metadata only) and then sends
+            // the first message with send_channel_message once the thread_id is returned!
+            let state_arc = state::shared();
+            let metas = attachment_metas(encrypted_attachments);
+            let wire = crate::e2ee::channel_keys::seal_message(
+                &state_arc,
+                &server_id,
+                &parent_channel_id,
+                &raw_content,
+                &metas,
+            )
+            .await
+            .map_err(CoreError::other)?;
+            (crate::e2ee::channel_keys::PLACEHOLDER.to_string(), wire)
+        } else {
+            (raw_content, Vec::new())
+        };
+        send_for_server(
+            &server_id,
+            packet::Type::ThreadCreateReq,
+            packet::Payload::ThreadCreateReq(ThreadCreateRequest {
+                parent_channel_id,
+                parent_message_id: parent_message_id.unwrap_or(0),
+                name,
+                content: final_content,
+                attachment_ids: attachment_ids.unwrap_or_default(),
+                tag_ids: tag_ids.unwrap_or_default(),
+                auto_archive_minutes: auto_archive_minutes.unwrap_or(0),
+                envelope,
+                nonce: nonce.unwrap_or_default(),
+            }),
+        )
+        .await
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct ListThreadsArgs {
+    pub server_id: String,
+    pub parent_channel_id: String,
+    pub archived: bool,
+    pub before_timestamp: Option<i64>,
+    pub limit: Option<i32>,
+    pub sort: Option<i32>,
+    pub tag_ids: Option<Vec<i64>>,
+    pub query: Option<String>,
+}
+
+pub async fn list_threads(args: ListThreadsArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        send_for_server(
+            &args.server_id,
+            packet::Type::ThreadListReq,
+            packet::Payload::ThreadListReq(ThreadListRequest {
+                parent_channel_id: args.parent_channel_id,
+                archived: args.archived,
+                before_timestamp: args.before_timestamp.unwrap_or(0),
+                limit: args.limit.unwrap_or(50),
+                sort: args.sort.unwrap_or(0),
+                tag_ids: args.tag_ids.unwrap_or_default(),
+                query: args.query.unwrap_or_default(),
+            }),
+        )
+        .await
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct UpdateThreadArgs {
+    pub server_id: String,
+    pub thread_id: String,
+    pub name: Option<String>,
+    pub archived: Option<bool>,
+    pub locked: Option<bool>,
+    pub pinned: Option<bool>,
+    pub auto_archive_minutes: Option<i32>,
+    pub replace_tags: Option<bool>,
+    pub tag_ids: Option<Vec<i64>>,
+}
+
+pub async fn update_thread(args: UpdateThreadArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        send_for_server(
+            &args.server_id,
+            packet::Type::ThreadUpdateReq,
+            packet::Payload::ThreadUpdateReq(ThreadUpdateRequest {
+                thread_id: args.thread_id,
+                name: args.name,
+                archived: args.archived,
+                locked: args.locked,
+                pinned: args.pinned,
+                auto_archive_minutes: args.auto_archive_minutes,
+                replace_tags: args.replace_tags.unwrap_or(false),
+                tag_ids: args.tag_ids.unwrap_or_default(),
+            }),
+        )
+        .await
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct DeleteThreadArgs {
+    pub server_id: String,
+    pub thread_id: String,
+}
+
+pub async fn delete_thread(args: DeleteThreadArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        send_for_server(
+            &args.server_id,
+            packet::Type::ThreadDeleteReq,
+            packet::Payload::ThreadDeleteReq(ThreadDeleteRequest {
+                thread_id: args.thread_id,
+            }),
+        )
+        .await
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct ThreadMembershipArgs {
+    pub server_id: String,
+    pub thread_id: String,
+}
+
+pub async fn join_thread(args: ThreadMembershipArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        send_for_server(
+            &args.server_id,
+            packet::Type::ThreadJoinReq,
+            packet::Payload::ThreadJoinReq(ThreadMembershipRequest {
+                thread_id: args.thread_id,
+            }),
+        )
+        .await
+    })
+    .await
+}
+
+pub async fn leave_thread(args: ThreadMembershipArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        send_for_server(
+            &args.server_id,
+            packet::Type::ThreadLeaveReq,
+            packet::Payload::ThreadLeaveReq(ThreadMembershipRequest {
+                thread_id: args.thread_id,
+            }),
+        )
+        .await
+    })
+    .await
+}
+
+pub async fn list_thread_members(args: ThreadMembershipArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        send_for_server(
+            &args.server_id,
+            packet::Type::ThreadMembersReq,
+            packet::Payload::ThreadMembersReq(ThreadMembersRequest {
+                thread_id: args.thread_id,
+            }),
+        )
+        .await
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct UpsertForumTagArgs {
+    pub server_id: String,
+    pub channel_id: String,
+    pub id: i64,
+    pub name: String,
+    pub color: u32,
+    pub emoji: Option<String>,
+    pub moderated: bool,
+}
+
+pub async fn upsert_forum_tag(args: UpsertForumTagArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        send_for_server(
+            &args.server_id,
+            packet::Type::ForumTagUpsertReq,
+            packet::Payload::ForumTagUpsertReq(ForumTagUpsertRequest {
+                channel_id: args.channel_id,
+                id: args.id,
+                name: args.name,
+                color: args.color,
+                emoji: args.emoji.unwrap_or_default(),
+                moderated: args.moderated,
+            }),
+        )
+        .await
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct DeleteForumTagArgs {
+    pub server_id: String,
+    pub channel_id: String,
+    pub tag_id: i64,
+}
+
+pub async fn delete_forum_tag(args: DeleteForumTagArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        send_for_server(
+            &args.server_id,
+            packet::Type::ForumTagDeleteReq,
+            packet::Payload::ForumTagDeleteReq(ForumTagDeleteRequest {
+                channel_id: args.channel_id,
+                tag_id: args.tag_id,
+            }),
         )
         .await
     })

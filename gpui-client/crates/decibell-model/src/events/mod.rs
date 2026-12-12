@@ -220,5 +220,32 @@ pub fn route(model: &Model, event: CoreEvent, cx: &mut App) {
         E::CallConnected(p) => todo::m3::call_connected(model, &p, cx),
         E::CallFailed(p) => todo::m3::call_failed(model, &p, cx),
         E::CallDropped(p) => todo::m3::call_dropped(model, &p, cx),
+
+        // ── Threads & Forums ──
+        E::ThreadCreateResponded(p) => {
+            servers::thread_create_responded(model, &p, cx);
+            answer(model, E::ThreadCreateResponded(p), cx);
+        }
+        E::ThreadCreated(p) => servers::thread_created(model, &p, cx),
+        E::ThreadListReceived(p) => {
+            servers::thread_list_received(model, &p, cx);
+            answer(model, E::ThreadListReceived(p), cx);
+        }
+        E::ThreadUpdateResponded(p) => {
+            servers::thread_update_responded(model, &p, cx);
+            answer(model, E::ThreadUpdateResponded(p), cx);
+        }
+        E::ThreadUpdated(p) => servers::thread_updated(model, &p, cx),
+        E::ThreadDeleteResponded(p) => {
+            servers::thread_delete_responded(model, &p, cx);
+            answer(model, E::ThreadDeleteResponded(p), cx);
+        }
+        E::ThreadDeleted(p) => servers::thread_deleted(model, &p, cx),
+        E::ThreadMembersReceived(p) => {
+            servers::thread_members_received(model, &p, cx);
+            answer(model, E::ThreadMembersReceived(p), cx);
+        }
+        E::ThreadMemberUpdated(p) => servers::thread_member_updated(model, &p, cx),
+        E::ForumTagsUpdated(p) => servers::forum_tags_updated(model, &p, cx),
     }
 }

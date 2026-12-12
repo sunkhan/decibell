@@ -79,6 +79,10 @@ fn channel(id: &str, name: &str, kind: &str, perms: u64, topic: &str, encrypted:
         permissions_synced: synced,
         category_sync,
         topic: topic.into(),
+        forum_tags: vec![],
+        default_auto_archive_minutes: 0,
+        default_forum_sort: 0,
+        require_forum_tag: false,
     }
 }
 

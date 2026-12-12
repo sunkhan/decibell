@@ -124,6 +124,10 @@ fn channel_info(id: &str, topic: &str, encrypted: bool) -> ChannelInfoPayload {
         permissions_synced: false,
         category_sync: false,
         topic: topic.into(),
+        forum_tags: vec![],
+        default_auto_archive_minutes: 0,
+        default_forum_sort: 0,
+        require_forum_tag: false,
     }
 }
 
@@ -212,6 +216,12 @@ fn payload(id: i64, sender: (&str, i64), channel: &str, content: &str, timestamp
         decrypt_error: String::new(),
         encrypted_attachments: Vec::new(),
         suppress_embeds: false,
+        thread_id: String::new(),
+        thread_name: String::new(),
+        thread_message_count: 0,
+        thread_archived: false,
+        thread_last_activity_at: 0,
+        thread_locked: false,
     }
 }
 

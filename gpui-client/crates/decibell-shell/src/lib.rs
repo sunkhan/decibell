@@ -46,7 +46,7 @@ pub use members::{MEMBERS_WIDTH, MembersList, member_row_height};
 pub use user_panel::RestartToUpdate;
 pub use overlays::{CertMismatchOverlay, ToastMirror};
 pub use requests::{CreateChannelRequest, ShellRequests};
-pub use server_bar::{BAR_HEIGHT, ServerBar, TILE_HEIGHT, TILE_WIDTH};
+pub use server_bar::{BAR_HEIGHT, ServerBar, TILE_HEIGHT, TILE_WIDTH, decode_data_url};
 pub use server_pane::{HEADER_HEIGHT, RIGHT_PANEL_SLIDE, ServerPane, slide_right_panel};
 pub use shell::{Shell, titlebar_title, window_title};
 pub use slots::{

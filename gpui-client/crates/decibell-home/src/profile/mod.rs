@@ -13,23 +13,22 @@ use decibell_model::stores::community::Role;
 use decibell_ui::{ActiveTheme as _, Label};
 use gpui::{App, Hsla, IntoElement, SharedString, div, prelude::*, px};
 
-/// One chip: `inline-flex items-center gap-[5px] rounded-sm border border-border-divider
-/// bg-bg-lighter px-2 py-[3px] text-[11px] font-medium text-text-secondary`, a 8 px dot.
+/// One chip: softly tinted translucent pill derived from the role's colour, with a crisp 7 px dot.
 fn chip(color: Hsla, label: SharedString, cx: &App) -> impl IntoElement + use<> {
     let t = cx.theme();
     div()
         .flex()
         .flex_none()
         .items_center()
-        .gap(px(5.))
-        .rounded(t.radius_sm)
+        .gap_1p5()
+        .rounded(px(5.))
         .border_1()
-        .border_color(t.color_border_divider)
-        .bg(t.color_bg_lighter)
+        .border_color(color.opacity(0.26))
+        .bg(color.opacity(0.11))
         .px_2()
         .py(px(3.))
-        .child(div().size_2().rounded_full().bg(color))
-        .child(Label::new(label).size(11.).weight(500.).color(t.color_text_secondary))
+        .child(div().size(px(7.)).rounded_full().bg(color))
+        .child(Label::new(label).size(11.).weight(500.).color(t.color_text_primary))
 }
 
 /// `RoleChips`: Owner first, then the member's roles in the order they hold them, or "Member"

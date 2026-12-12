@@ -219,6 +219,9 @@ pub struct AppState {
     /// One ordered worker per community (review A4).
     pub channel_crypto_tx: HashMap<String, tokio::sync::mpsc::UnboundedSender<crate::e2ee::channel_keys::ChannelJob>>,
     pub channel_key_loads: HashMap<crate::e2ee::channel_keys::KeyId, Arc<crate::e2ee::channel_keys::LoadSlot>>,
+    /// (server_id, thread_id) -> parent_channel_id so threads inside E2EE text
+    /// channels inherit their parent channel's epoch keys seamlessly.
+    pub thread_parents: HashMap<(String, String), String>,
 }
 
 impl Default for AppState {
@@ -272,6 +275,7 @@ impl Default for AppState {
             pending_channel_keys_publish: HashMap::new(),
             channel_crypto_tx: HashMap::new(),
             channel_key_loads: HashMap::new(),
+            thread_parents: HashMap::new(),
         }
     }
 }

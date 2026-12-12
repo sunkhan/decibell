@@ -15,8 +15,8 @@ use std::path::{Path, PathBuf};
 /// Hard cap on activity icon bytes (matches Central's validation limit).
 pub const MAX_ACTIVITY_ICON_BYTES: usize = 24 * 1024;
 
-/// Maximum icon edge length when encoding extracted RGBA icons (48×48 RGBA PNG ≈ 9.3 KiB).
-const MAX_ENCODED_EDGE: u32 = 48;
+/// Maximum icon edge length when encoding extracted RGBA icons (64×64 RGBA PNG ≈ 16.5 KiB).
+const MAX_ENCODED_EDGE: u32 = 64;
 
 /// Returns `true` when `bytes` is a non-empty PNG or JPEG within `MAX_ACTIVITY_ICON_BYTES`.
 pub fn is_valid_icon_bytes(bytes: &[u8]) -> bool {
@@ -145,7 +145,7 @@ fn extract_windows_exe_icon(exe_path: &str) -> Option<Vec<u8>> {
     let mut hicon = HICON::default();
     let mut icon_id: u32 = 0;
     let mut count = 0u32;
-    for desired in [48i32, 32i32] {
+    for desired in [64i32, 48i32, 32i32] {
         count = unsafe {
             PrivateExtractIconsW(
                 &path_buf,
@@ -362,7 +362,7 @@ fn extract_linux_desktop_icon(exe_path: &str, exe_key: &str) -> Option<Vec<u8>> 
     icon_roots.push(PathBuf::from("/usr/share/icons/hicolor"));
 
     for root in &icon_roots {
-        for size in ["48x48", "64x64", "32x32", "128x128"] {
+        for size in ["64x64", "128x128", "48x48", "32x32"] {
             let candidate = root.join(size).join("apps").join(format!("{icon_name}.png"));
             if let Some(bytes) = read_valid_icon_file(&candidate) {
                 return Some(bytes);
@@ -539,15 +539,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encodes_valid_48x48_rgba_png_within_budget() {
-        let rgba = vec![0x42u8; 48 * 48 * 4];
-        let png = encode_rgba_png(48, 48, &rgba);
+    fn encodes_valid_64x64_rgba_png_within_budget() {
+        let rgba = vec![0x42u8; 64 * 64 * 4];
+        let png = encode_rgba_png(64, 64, &rgba);
         assert!(is_valid_icon_bytes(&png));
-        assert!(png.len() < 10 * 1024, "expected < 10 KiB, got {}", png.len());
+        assert!(png.len() < 18 * 1024, "expected < 18 KiB, got {}", png.len());
         // Verify IHDR width/height bytes.
         assert_eq!(&png[12..16], b"IHDR");
-        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 48);
-        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 48);
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 64);
+        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 64);
         assert_eq!(png[24], 8);
         assert_eq!(png[25], 6);
     }

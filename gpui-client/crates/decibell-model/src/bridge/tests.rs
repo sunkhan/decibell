@@ -51,6 +51,10 @@ fn channel(id: &str) -> ChannelInfoPayload {
         permissions_synced: false,
         category_sync: false,
         topic: String::new(),
+        forum_tags: vec![],
+        default_auto_archive_minutes: 0,
+        default_forum_sort: 0,
+        require_forum_tag: false,
     }
 }
 
@@ -91,6 +95,7 @@ fn signed_in(cx: &mut TestAppContext) -> Model {
                 max_attachment_bytes: 0,
                 public_listing: true,
                 rejoin: false,
+                threads: vec![],
             }),
         ],
     );
@@ -152,6 +157,12 @@ fn stored(id: i64, sender_uid: Uid, attachments: Vec<AttachmentPayload>) -> Chan
         decrypt_error: String::new(),
         encrypted_attachments: vec![],
         suppress_embeds: false,
+        thread_id: String::new(),
+        thread_name: String::new(),
+        thread_message_count: 0,
+        thread_archived: false,
+        thread_last_activity_at: 0,
+        thread_locked: false,
     }
 }
 

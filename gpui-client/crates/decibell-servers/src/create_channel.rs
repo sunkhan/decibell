@@ -139,6 +139,7 @@ fn kind_name(kind: ChannelKind) -> &'static str {
     match kind {
         ChannelKind::Voice => "voice",
         ChannelKind::Category => "category",
+        ChannelKind::Forum => "forum",
         _ => "text",
     }
 }
@@ -166,7 +167,9 @@ impl CreateChannelOverlay {
         let description = if category {
             "A collapsible group for channels. Drag channels into it to organize the sidebar."
         } else if kind == ChannelKind::Text {
-            "A new place for messages. The channel id is derived from the name."
+            "A new place for messages and threads. The channel id is derived from the name."
+        } else if kind == ChannelKind::Forum {
+            "A structured board for posts with custom tags, search, and guidelines."
         } else {
             "A new place to talk. The channel id is derived from the name."
         };
@@ -174,6 +177,8 @@ impl CreateChannelOverlay {
             "Gaming"
         } else if kind == ChannelKind::Text {
             "bug-reports"
+        } else if kind == ChannelKind::Forum {
+            "help-forum"
         } else {
             "Game Night"
         };
@@ -227,6 +232,7 @@ impl CreateChannelOverlay {
                 .bg(bg_light)
                 .p_1()
                 .child(choice(ChannelKind::Text, "Text", cx))
+                .child(choice(ChannelKind::Forum, "Forum", cx))
                 .child(choice(ChannelKind::Voice, "Voice", cx))
         });
         let t = cx.theme();

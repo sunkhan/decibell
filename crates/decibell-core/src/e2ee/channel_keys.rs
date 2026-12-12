@@ -1129,10 +1129,21 @@ pub async fn rotate(state: &Arc<Mutex<AppState>>, server_id: &str, channel_id: &
 pub fn forget_server(s: &mut AppState, server_id: &str) {
     s.channel_keys.retain(|(sid, _), _| sid != server_id);
     s.channel_key_loads.retain(|(sid, _), _| sid != server_id);
+    s.thread_parents.retain(|(sid, _), _| sid != server_id);
     // Its worker finishes what's queued and ends.
     s.channel_crypto_tx.remove(server_id);
     s.pending_channel_keys.retain(|(sid, ..), _| sid != server_id);
     s.pending_channel_keys_publish.retain(|(sid, _), _| sid != server_id);
+}
+
+/// Resolves the channel whose epoch keyring governs `channel_id`: for a thread
+/// inside an encrypted text channel, that's the parent text channel; otherwise
+/// `channel_id` itself.
+fn resolve_key_channel(s: &AppState, server_id: &str, channel_id: &str) -> String {
+    s.thread_parents
+        .get(&(server_id.to_string(), channel_id.to_string()))
+        .cloned()
+        .unwrap_or_else(|| channel_id.to_string())
 }
 
 /// Encrypted attachment metadata as the renderer hands it over / gets it
@@ -1181,7 +1192,11 @@ pub async fn seal_message(
     attachments: &[AttachmentMeta],
 ) -> Result<Vec<u8>, String> {
     use base64::Engine as _;
-    let ring = ensure(state, server_id, channel_id).await?;
+    let key_channel = {
+        let s = state.lock().await;
+        resolve_key_channel(&s, server_id, channel_id)
+    };
+    let ring = ensure(state, server_id, &key_channel).await?;
     if !ring.encrypted {
         return Err("This channel isn't encrypted.".into());
     }
@@ -1191,7 +1206,7 @@ pub async fn seal_message(
         .ok_or("You don't have this channel's current key yet — another member has to share it. Try again in a moment.")?;
     let me = state.lock().await.uid;
     if attachments.is_empty() {
-        return channel_envelope::seal(ring.current_epoch, key, channel_id, me, text);
+        return channel_envelope::seal(ring.current_epoch, key, &key_channel, me, text);
     }
     let mut body = EncryptedMessageBody { text: text.to_string(), attachments: Vec::new() };
     for a in attachments {
@@ -1218,7 +1233,7 @@ pub async fn seal_message(
     channel_envelope::seal_tagged(
         ring.current_epoch,
         key,
-        channel_id,
+        &key_channel,
         me,
         channel_envelope::CONTENT_BODY,
         &body.encode_to_vec(),
@@ -1234,12 +1249,11 @@ pub async fn open_message(
     wire: &[u8],
 ) -> Result<(String, Vec<AttachmentMeta>), DecryptError> {
     let epoch = channel_envelope::parse_epoch(wire).map_err(|_| DecryptError::Bad)?;
-    let lookup = |s: &AppState| -> Option<[u8; KEY_LEN]> {
-        s.channel_keys.get(&key_id(server_id, channel_id)).and_then(|r| r.keys.get(&epoch).copied())
-    };
-    let (ready, key) = {
+    let (ready, key_channel, key) = {
         let s = state.lock().await;
-        (s.e2ee.status == Status::Ready, lookup(&s))
+        let kc = resolve_key_channel(&s, server_id, channel_id);
+        let k = s.channel_keys.get(&key_id(server_id, &kc)).and_then(|r| r.keys.get(&epoch).copied());
+        (s.e2ee.status == Status::Ready, kc, k)
     };
     if !ready {
         return Err(DecryptError::Locked);
@@ -1247,13 +1261,16 @@ pub async fn open_message(
     let key = match key {
         Some(k) => k,
         None => {
-            load_for_open(state, server_id, channel_id).await;
+            load_for_open(state, server_id, &key_channel).await;
             let s = state.lock().await;
-            lookup(&s).ok_or(DecryptError::NoKey)?
+            s.channel_keys
+                .get(&key_id(server_id, &key_channel))
+                .and_then(|r| r.keys.get(&epoch).copied())
+                .ok_or(DecryptError::NoKey)?
         }
     };
     use base64::Engine as _;
-    let (tag, plain) = channel_envelope::open_tagged(&key, channel_id, sender, wire).map_err(|_| DecryptError::Bad)?;
+    let (tag, plain) = channel_envelope::open_tagged(&key, &key_channel, sender, wire).map_err(|_| DecryptError::Bad)?;
     match tag {
         channel_envelope::CONTENT_TEXT => Ok((String::from_utf8(plain).map_err(|_| DecryptError::Bad)?, Vec::new())),
         channel_envelope::CONTENT_BODY => {
@@ -1464,6 +1481,12 @@ async fn handle_msg(state: &Arc<Mutex<AppState>>, server_id: &str, msg: ChannelM
         decrypt_error: err,
         encrypted_attachments: metas,
         suppress_embeds: msg.suppress_embeds,
+        thread_id: msg.thread_id,
+        thread_name: msg.thread_name,
+        thread_message_count: msg.thread_message_count,
+        thread_last_activity_at: msg.thread_last_activity_at,
+        thread_archived: msg.thread_archived,
+        thread_locked: msg.thread_locked,
     });
 }
 
@@ -1496,6 +1519,12 @@ fn message_payload(
         decrypt_error,
         encrypted_attachments: metas,
         suppress_embeds: m.suppress_embeds,
+        thread_id: m.thread_id,
+        thread_name: m.thread_name,
+        thread_message_count: m.thread_message_count,
+        thread_last_activity_at: m.thread_last_activity_at,
+        thread_archived: m.thread_archived,
+        thread_locked: m.thread_locked,
     }
 }
 

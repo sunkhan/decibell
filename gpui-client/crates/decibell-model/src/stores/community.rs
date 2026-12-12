@@ -19,11 +19,12 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use decibell_core::events::{
-    BanInfoPayload, ChannelInfoPayload, ChannelOverwritePayload, InviteInfoPayload, MemberInfoPayload,
-    RoleInfoPayload,
+    BanInfoPayload, ChannelInfoPayload, ChannelOverwritePayload, ForumTagPayload, InviteInfoPayload,
+    MemberInfoPayload, RoleInfoPayload, ThreadInfoPayload,
 };
 use gpui::{App, AppContext as _, Context, Entity, SharedString, Task};
 
+use crate::chat::message::{Attachment, ThreadSummary};
 use crate::ids::{ChannelId, ServerId, Uid};
 use crate::stores::permissions::has_bits;
 use crate::stores::roster_order::RosterKey;
@@ -36,6 +37,7 @@ pub struct Community {
     pub id: ServerId,
     pub meta: Entity<CommunityMeta>,
     pub channels: Entity<Channels>,
+    pub threads: Entity<Threads>,
     pub roles: Entity<Roles>,
     pub roster: Entity<Roster>,
     pub moderation: Entity<Moderation>,
@@ -72,6 +74,7 @@ impl Communities {
             id,
             meta: cx.new(|_| CommunityMeta::default()),
             channels: cx.new(|_| Channels::default()),
+            threads: cx.new(|_| Threads::default()),
             roles: cx.new(|_| Roles::default()),
             roster: cx.new(|_| {
                 let mut roster = Roster::new(id);
@@ -136,7 +139,33 @@ pub enum ChannelKind {
     /// channel belongs to the nearest category above it; channels before the first
     /// category are uncategorized.
     Category,
+    /// A dedicated forum board whose posts are threads with custom tags.
+    Forum,
     Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ForumTag {
+    pub id: i64,
+    pub name: SharedString,
+    /// 0xRRGGBB; 0 = default accent.
+    pub color: u32,
+    pub emoji: SharedString,
+    pub moderated: bool,
+    pub position: i32,
+}
+
+impl From<&ForumTagPayload> for ForumTag {
+    fn from(t: &ForumTagPayload) -> Self {
+        Self {
+            id: t.id,
+            name: t.name.clone().into(),
+            color: t.color,
+            emoji: t.emoji.clone().into(),
+            moderated: t.moderated,
+            position: t.position,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -156,7 +185,7 @@ pub struct Channel {
     /// answer: a category header listed only because a channel under it is visible
     /// resolves to nothing.
     pub my_permissions: u64,
-    /// Text channels: seconds between messages per member (0 = off).
+    /// Text / Forum channels: seconds between messages per member (0 = off).
     pub slowmode_seconds: i32,
     /// Text channels: end-to-end encrypted. Chosen at creation, fixed for life.
     pub encrypted: bool,
@@ -164,8 +193,16 @@ pub struct Channel {
     pub permissions_synced: bool,
     /// Category rows: channels may follow its overwrites.
     pub category_sync: bool,
-    /// Text channels: what the channel is for; empty = none.
+    /// Text / Forum channels: what the channel is for / forum guidelines; empty = none.
     pub topic: SharedString,
+    /// Forum channels: custom tags defined on this forum.
+    pub forum_tags: Vec<ForumTag>,
+    /// Text / Forum channels: default inactivity auto-archive duration in minutes.
+    pub default_auto_archive_minutes: i32,
+    /// Forum channels: 0 = recent activity, 1 = newest created.
+    pub default_forum_sort: i32,
+    /// Forum channels: require at least one tag when creating a post.
+    pub require_forum_tag: bool,
 }
 
 impl From<&ChannelInfoPayload> for Channel {
@@ -177,6 +214,7 @@ impl From<&ChannelInfoPayload> for Channel {
                 "text" => ChannelKind::Text,
                 "voice" => ChannelKind::Voice,
                 "category" => ChannelKind::Category,
+                "forum" => ChannelKind::Forum,
                 _ => ChannelKind::Unknown,
             },
             voice_bitrate_kbps: c.voice_bitrate_kbps,
@@ -191,6 +229,14 @@ impl From<&ChannelInfoPayload> for Channel {
             permissions_synced: c.permissions_synced,
             category_sync: c.category_sync,
             topic: c.topic.clone().into(),
+            forum_tags: c.forum_tags.iter().map(ForumTag::from).collect(),
+            default_auto_archive_minutes: if c.default_auto_archive_minutes > 0 {
+                c.default_auto_archive_minutes
+            } else {
+                1440
+            },
+            default_forum_sort: c.default_forum_sort,
+            require_forum_tag: c.require_forum_tag,
         }
     }
 }
@@ -296,6 +342,15 @@ impl Channels {
         cx.notify();
     }
 
+    pub fn set_forum_tags(&mut self, channel_id: &str, tags: Vec<ForumTag>, cx: &mut Context<Self>) {
+        if let Some(ch) = self.channels.iter_mut().find(|c| &*c.id == channel_id) {
+            if ch.forum_tags != tags {
+                ch.forum_tags = tags;
+                cx.notify();
+            }
+        }
+    }
+
     /// Whether the local user holds `perm` (every bit of it) in `channel`, from the
     /// server-resolved `my_permissions` (`useChannelPermission`). `is_owner`: the local
     /// user owns the community, which always passes. A channel we don't hold is "no".
@@ -304,6 +359,247 @@ impl Channels {
             return true;
         }
         self.get(channel).is_some_and(|c| has_bits(c.my_permissions, perm))
+    }
+}
+
+// ── Threads & Forum Posts ───────────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Thread {
+    pub id: ChannelId,
+    pub parent_channel_id: ChannelId,
+    pub parent_message_id: i64,
+    pub name: SharedString,
+    pub creator_uid: Uid,
+    pub creator_name: SharedString,
+    pub created_at: i64,
+    pub archived: bool,
+    pub archived_at: i64,
+    pub locked: bool,
+    pub pinned: bool,
+    pub auto_archive_minutes: i32,
+    pub message_count: i32,
+    pub last_message_id: i64,
+    pub last_activity_at: i64,
+    pub member_count: i32,
+    pub joined: bool,
+    pub tag_ids: Vec<i64>,
+    pub starter_message_id: i64,
+    pub starter_preview: SharedString,
+    pub starter_attachment_count: i32,
+    pub starter_thumbnail: Option<Attachment>,
+    pub encrypted: bool,
+    pub parent_message_sender: SharedString,
+    pub parent_message_preview: SharedString,
+}
+
+impl Thread {
+    pub fn summary(&self) -> ThreadSummary {
+        ThreadSummary {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            message_count: self.message_count,
+            last_activity_at: self.last_activity_at,
+            archived: self.archived,
+            locked: self.locked,
+        }
+    }
+}
+
+impl From<&ThreadInfoPayload> for Thread {
+    fn from(t: &ThreadInfoPayload) -> Self {
+        Self {
+            id: t.id.clone().into(),
+            parent_channel_id: t.parent_channel_id.clone().into(),
+            parent_message_id: t.parent_message_id,
+            name: t.name.clone().into(),
+            creator_uid: t.creator_uid,
+            creator_name: t.creator_name.clone().into(),
+            created_at: t.created_at,
+            archived: t.archived,
+            archived_at: t.archived_at,
+            locked: t.locked,
+            pinned: t.pinned,
+            auto_archive_minutes: t.auto_archive_minutes,
+            message_count: t.message_count,
+            last_message_id: t.last_message_id,
+            last_activity_at: t.last_activity_at,
+            member_count: t.member_count,
+            joined: t.joined,
+            tag_ids: t.tag_ids.clone(),
+            starter_message_id: t.starter_message_id,
+            starter_preview: t.starter_preview.clone().into(),
+            starter_attachment_count: t.starter_attachment_count,
+            starter_thumbnail: t.starter_thumbnail.as_ref().map(|a| Attachment::from_payload(a, &[])),
+            encrypted: t.encrypted,
+            parent_message_sender: t.parent_message_sender.clone().into(),
+            parent_message_preview: t.parent_message_preview.clone().into(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Threads {
+    by_id: HashMap<ChannelId, Thread>,
+    /// Joined member uids fetched via `THREAD_MEMBERS_REQ` per thread.
+    members: HashMap<ChannelId, Vec<Uid>>,
+}
+
+impl Threads {
+    pub fn get(&self, id: &str) -> Option<&Thread> {
+        self.by_id.get(id)
+    }
+
+    pub fn parent_channel_of(&self, thread_id: &str) -> Option<&ChannelId> {
+        self.by_id.get(thread_id).map(|t| &t.parent_channel_id)
+    }
+
+    pub fn all_ids(&self) -> impl Iterator<Item = &ChannelId> {
+        self.by_id.keys()
+    }
+
+    /// Threads belonging to `parent_channel_id` matching `archived`, sorted pinned-first then
+    /// by `sort` (`0` = last activity desc, `1` = created_at desc).
+    pub fn for_parent(&self, parent_channel_id: &str, archived: bool, sort: i32) -> Vec<&Thread> {
+        let mut out: Vec<&Thread> = self
+            .by_id
+            .values()
+            .filter(|t| &*t.parent_channel_id == parent_channel_id && t.archived == archived)
+            .collect();
+        out.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| {
+                    if sort == 1 {
+                        b.created_at.cmp(&a.created_at)
+                    } else {
+                        b.last_activity_at.cmp(&a.last_activity_at)
+                    }
+                })
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
+        out
+    }
+
+    /// Text-channel sidebar threads: active (non-archived) threads the user has joined, PLUS
+    /// `active_thread` ephemerally while the user is viewing it (disappears as soon as they
+    /// stop looking if they haven't joined).
+    pub fn sidebar_threads(&self, parent_channel_id: &str, active_thread: Option<&str>) -> Vec<&Thread> {
+        let mut out: Vec<&Thread> = self
+            .by_id
+            .values()
+            .filter(|t| {
+                &*t.parent_channel_id == parent_channel_id
+                    && ((!t.archived && t.joined) || active_thread == Some(&*t.id))
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.joined
+                .cmp(&a.joined)
+                .then_with(|| b.last_activity_at.cmp(&a.last_activity_at))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        out
+    }
+
+    pub fn active_count(&self, parent_channel_id: &str) -> usize {
+        self.by_id
+            .values()
+            .filter(|t| &*t.parent_channel_id == parent_channel_id && !t.archived)
+            .count()
+    }
+
+    pub fn thread_members(&self, thread_id: &str) -> Option<&[Uid]> {
+        self.members.get(thread_id).map(Vec::as_slice)
+    }
+
+    pub fn set_initial(&mut self, list: Vec<Thread>, cx: &mut Context<Self>) {
+        self.by_id.clear();
+        for t in list {
+            self.by_id.insert(t.id.clone(), t);
+        }
+        cx.notify();
+    }
+
+    pub fn merge_list(&mut self, parent_channel_id: &str, archived: bool, list: Vec<Thread>, replace_bucket: bool, cx: &mut Context<Self>) {
+        if replace_bucket {
+            let incoming: HashSet<ChannelId> = list.iter().map(|t| t.id.clone()).collect();
+            self.by_id.retain(|id, existing| {
+                &*existing.parent_channel_id != parent_channel_id
+                    || existing.archived != archived
+                    || incoming.contains(id)
+            });
+        }
+        for t in list {
+            self.by_id.insert(t.id.clone(), t);
+        }
+        cx.notify();
+    }
+
+    /// Upsert a single thread. When `preserve_joined` is true (broadcasts carry `joined=false`),
+    /// keep any existing local `joined` flag unless `t.joined` is true or `own_uid == t.creator_uid`
+    /// on a newly created thread.
+    pub fn upsert(&mut self, mut thread: Thread, preserve_joined: bool, cx: &mut Context<Self>) {
+        if preserve_joined {
+            if let Some(existing) = self.by_id.get(&thread.id) {
+                thread.joined = existing.joined || thread.joined;
+            }
+        }
+        self.by_id.insert(thread.id.clone(), thread);
+        cx.notify();
+    }
+
+    pub fn remove(&mut self, thread_id: &str, cx: &mut Context<Self>) -> Option<Thread> {
+        self.members.remove(thread_id);
+        let removed = self.by_id.remove(thread_id);
+        if removed.is_some() {
+            cx.notify();
+        }
+        removed
+    }
+
+    pub fn set_members(&mut self, thread_id: ChannelId, uids: Vec<Uid>, cx: &mut Context<Self>) {
+        if let Some(t) = self.by_id.get_mut(&thread_id) {
+            t.member_count = uids.len() as i32;
+        }
+        self.members.insert(thread_id, uids);
+        cx.notify();
+    }
+
+    pub fn note_member_updated(
+        &mut self,
+        thread_id: &str,
+        uid: Uid,
+        is_self: bool,
+        joined: bool,
+        member_count: i32,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        if let Some(t) = self.by_id.get_mut(thread_id) {
+            if t.member_count != member_count {
+                t.member_count = member_count;
+                changed = true;
+            }
+            if is_self && t.joined != joined {
+                t.joined = joined;
+                changed = true;
+            }
+        }
+        if let Some(list) = self.members.get_mut(thread_id) {
+            if joined {
+                if !list.contains(&uid) {
+                    list.push(uid);
+                    changed = true;
+                }
+            } else if let Some(pos) = list.iter().position(|u| *u == uid) {
+                list.remove(pos);
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
     }
 }
 
@@ -1272,6 +1568,10 @@ mod tests {
             permissions_synced: false,
             category_sync: false,
             topic: "".into(),
+            forum_tags: vec![],
+            default_auto_archive_minutes: 0,
+            default_forum_sort: 0,
+            require_forum_tag: false,
         };
         let view_send = perm::VIEW_CHANNEL | perm::SEND_MESSAGES;
         channels.update(cx, |c, cx| {

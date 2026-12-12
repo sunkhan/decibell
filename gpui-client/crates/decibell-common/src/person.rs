@@ -186,6 +186,23 @@ pub fn activity_icon(kind: ActivityType) -> IconName {
     }
 }
 
+/// Resolved vector glyph for an activity, honoring any user-chosen `|icon=<kind>` tag
+/// carried on `activity.app_id` (for registered software/apps) before falling back to
+/// [`activity_icon`].
+pub fn activity_glyph(activity: &UserActivity) -> IconName {
+    if let Some((_, tag)) = activity.app_id.rsplit_once("|icon=") {
+        match tag {
+            "app" => return IconName::ActivityApp,
+            "code" => return IconName::ActivityCode,
+            "creative" => return IconName::ActivityCreative,
+            "music" => return IconName::SettingsMusic,
+            "game" => return IconName::SettingsGamepad,
+            _ => {}
+        }
+    }
+    activity_icon(activity.activity_type)
+}
+
 /// Current wall-clock time as Unix seconds.
 pub fn now_unix_secs() -> i64 {
     std::time::SystemTime::now()
@@ -462,7 +479,7 @@ impl ActivityLine {
             size: 11.,
             line_height: None,
             color: None,
-            icon_size: 11.,
+            icon_size: 14.,
         }
     }
 
@@ -493,7 +510,7 @@ impl ActivityLine {
 }
 
 impl RenderOnce for ActivityLine {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let (muted, strong, accent) = {
             let theme = cx.theme();
             (self.color.unwrap_or(theme.color_text_muted), theme.color_text_secondary, theme.color_accent)
@@ -522,16 +539,9 @@ impl RenderOnce for ActivityLine {
         if let Some(lh) = self.line_height {
             name_label = name_label.line_height(lh);
         }
-        let icon_el = activity_icon_element(
-            self.activity.icon.as_ref(),
-            activity_icon(self.activity.activity_type),
-            self.icon_size,
-            self.icon_size + 2.,
-            px(3.),
-            accent,
-            window,
-            cx,
-        );
+        let icon_el = Icon::new(activity_glyph(&self.activity))
+            .size(px(self.icon_size))
+            .color(accent);
         div()
             .id("activity-line")
             .min_w_0()
@@ -555,9 +565,9 @@ impl RenderOnce for ActivityLine {
     }
 }
 
-/// Compact activity icon badge (game/app icon when available, else category glyph) with a
-/// hover tooltip naming the activity. Used at the right end of voice channel rows and next
-/// to custom status messages.
+/// Compact activity icon badge with a hover tooltip naming the activity.
+/// Draws the category glyph by default (for list rows and user panels); call
+/// [`ActivityBadge::show_app_icon`] (voice channel rows) to show the extracted game/app icon.
 #[derive(IntoElement)]
 pub struct ActivityBadge {
     id: gpui::ElementId,
@@ -565,6 +575,7 @@ pub struct ActivityBadge {
     size: f32,
     glyph_size: f32,
     color: Option<Hsla>,
+    show_app_icon: bool,
 }
 
 impl ActivityBadge {
@@ -572,19 +583,20 @@ impl ActivityBadge {
         Self {
             id: id.into(),
             activity,
-            size: 14.,
-            glyph_size: 12.,
+            size: 18.,
+            glyph_size: 14.,
             color: None,
+            show_app_icon: false,
         }
     }
 
-    /// Size of the extracted game/app icon in px.
+    /// Size of the extracted game/app icon in px (when [`Self::show_app_icon`] is enabled).
     pub fn size(mut self, px: f32) -> Self {
         self.size = px;
         self
     }
 
-    /// Size of the fallback category glyph in px when no game icon is available.
+    /// Size of the category glyph in px.
     pub fn glyph_size(mut self, px: f32) -> Self {
         self.glyph_size = px;
         self
@@ -592,6 +604,12 @@ impl ActivityBadge {
 
     pub fn color(mut self, color: Hsla) -> Self {
         self.color = Some(color);
+        self
+    }
+
+    /// Show the extracted game/app image when available (used in voice channel rows).
+    pub fn show_app_icon(mut self) -> Self {
+        self.show_app_icon = true;
         self
     }
 }
@@ -617,16 +635,22 @@ impl RenderOnce for ActivityBadge {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let color = self.color.unwrap_or_else(|| cx.theme().color_accent);
         let tip = activity_tooltip_text(&self.activity);
-        let icon_el = activity_icon_element(
-            self.activity.icon.as_ref(),
-            activity_icon(self.activity.activity_type),
-            self.glyph_size,
-            self.size,
-            px(3.),
-            color,
-            window,
-            cx,
-        );
+        let glyph = activity_glyph(&self.activity);
+        let radius = if self.size >= 16. { px(4.) } else { px(3.) };
+        let icon_el = if self.show_app_icon {
+            activity_icon_element(
+                self.activity.icon.as_ref(),
+                glyph,
+                self.glyph_size,
+                self.size,
+                radius,
+                color,
+                window,
+                cx,
+            )
+        } else {
+            Icon::new(glyph).size(px(self.glyph_size)).color(color).into_any_element()
+        };
         div()
             .id(self.id)
             .flex_none()
@@ -648,7 +672,7 @@ pub struct StreamingBadge {
 
 impl StreamingBadge {
     pub fn new(id: impl Into<gpui::ElementId>) -> Self {
-        Self { id: id.into(), size: 12. }
+        Self { id: id.into(), size: 14. }
     }
 
     pub fn size(mut self, px: f32) -> Self {
@@ -682,7 +706,7 @@ pub struct StreamingLine {
 
 impl StreamingLine {
     pub fn new() -> Self {
-        Self { font: FontRole::Meta, size: 11., line_height: None, icon_size: 12. }
+        Self { font: FontRole::Meta, size: 11., line_height: None, icon_size: 14. }
     }
 
     pub fn font(mut self, font: FontRole) -> Self {
@@ -789,12 +813,12 @@ impl RenderOnce for ActivityCard {
         let t = cx.theme();
         let is_listening = a.activity_type == ActivityType::Listening;
 
-        let header: Option<SharedString> = if is_listening {
-            Some(format!("LISTENING TO {}", a.name.to_uppercase()).into())
+        let header: SharedString = if is_listening {
+            format!("LISTENING TO {}", a.name.to_uppercase()).into()
         } else if a.activity_type == ActivityType::Playing {
-            None
+            SharedString::new_static("ACTIVE")
         } else {
-            Some(SharedString::new_static(a.activity_type.header()))
+            SharedString::new_static(a.activity_type.header())
         };
         let title: SharedString = if is_listening && !a.details.is_empty() {
             a.details.clone()
@@ -825,13 +849,13 @@ impl RenderOnce for ActivityCard {
             let ratio = (clamped as f32 / total as f32).clamp(0.0, 1.0);
             Some(
                 div()
-                    .mt_2()
+                    .pt_0p5()
                     .flex()
                     .flex_col()
                     .gap_1()
                     .child(
                         div()
-                            .h(px(3.))
+                            .h(px(3.5))
                             .w_full()
                             .overflow_hidden()
                             .rounded_full()
@@ -843,79 +867,83 @@ impl RenderOnce for ActivityCard {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(Label::new(format_activity_duration(clamped)).font(FontRole::Meta).size(10.5).color(t.color_text_muted))
-                            .child(Label::new(format_activity_duration(total)).font(FontRole::Meta).size(10.5).color(t.color_text_muted)),
+                            .child(Label::new(format_activity_duration(clamped)).font(FontRole::Mono).size(10.).color(t.color_text_muted))
+                            .child(Label::new(format_activity_duration(total)).font(FontRole::Mono).size(10.).color(t.color_text_muted)),
                     ),
             )
         } else {
             None
         };
 
-        let elapsed_el = (!has_progress && a.started_at > 0).then(|| {
-            Label::new(SharedString::from(format!("{} elapsed", format_activity_duration(elapsed_secs))))
-                .font(FontRole::Meta)
-                .size(11.)
-                .color(t.color_text_muted)
+        let elapsed_badge = (!has_progress && a.started_at > 0).then(|| {
+            Label::new(format_activity_duration(elapsed_secs))
+                .font(FontRole::Mono)
+                .size(10.5)
+                .color(t.color_accent)
         });
 
         let badge = if let Some((image, cache)) = cached_icon {
             div()
                 .flex_none()
                 .flex()
-                .size(px(40.))
+                .size(px(42.))
                 .items_center()
                 .justify_center()
                 .overflow_hidden()
-                .rounded(t.radius_md)
-                .border_1()
-                .border_color(t.color_border_divider)
-                .bg(t.color_bg_dark)
+                .rounded(t.radius_lg)
                 .child(
                     img(ImageSource::Image(image))
                         .image_cache(&cache)
-                        .size(px(36.))
+                        .size(px(42.))
                         .object_fit(ObjectFit::Contain)
-                        .rounded(t.radius_sm),
+                        .rounded(t.radius_lg),
                 )
         } else {
             div()
                 .flex_none()
                 .flex()
-                .size(px(40.))
+                .size(px(42.))
                 .items_center()
                 .justify_center()
-                .rounded(t.radius_md)
+                .rounded(t.radius_lg)
                 .border_1()
-                .border_color(t.color_accent.opacity(0.25))
+                .border_color(t.color_accent.opacity(0.24))
                 .bg(t.color_accent_soft)
-                .child(Icon::new(activity_icon(a.activity_type)).size(px(19.)).color(t.color_accent_bright))
+                .child(Icon::new(activity_glyph(a)).size(px(22.)).color(t.color_accent_bright))
         };
 
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .rounded(t.radius_md)
+            .rounded(t.radius_lg)
             .border_1()
             .border_color(t.color_border_divider)
-            .bg(t.color_bg_mid)
+            .bg(t.color_bg_dark)
             .px_3()
             .py_2p5()
-            .when_some(header, |this, header| {
-                this.child(
-                    Label::new(header)
-                        .font(FontRole::Section)
-                        .size(10.)
-                        .weight(600.)
-                        .tracking(0.07)
-                        .color(t.color_text_muted),
-                )
-            })
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2p5()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        Label::new(header)
+                            .font(FontRole::Section)
+                            .size(10.)
+                            .weight(600.)
+                            .tracking(0.07)
+                            .color(t.color_text_muted)
+                            .truncate(),
+                    )
+                    .children(elapsed_badge),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
                     .child(badge)
                     .child(
                         div()
@@ -924,14 +952,13 @@ impl RenderOnce for ActivityCard {
                             .flex()
                             .flex_col()
                             .gap(px(1.))
-                            .child(Label::new(title).font(FontRole::Sans).size(13.).weight(600.).color(t.color_text_primary).truncate())
+                            .child(Label::new(title).font(FontRole::Sans).size(13.).weight(600.).color(t.color_text_bright).truncate())
                             .when_some(line2, |this, s| {
                                 this.child(Label::new(s).font(FontRole::Sans).size(11.5).color(t.color_text_secondary).truncate())
                             })
                             .when_some(line3, |this, s| {
                                 this.child(Label::new(s).font(FontRole::Sans).size(11.).color(t.color_text_muted).truncate())
-                            })
-                            .children(elapsed_el),
+                            }),
                     ),
             )
             .children(progress_el)
@@ -999,6 +1026,10 @@ mod tests {
             permissions_synced: false,
             category_sync: false,
             topic: "".into(),
+            forum_tags: vec![],
+            default_auto_archive_minutes: 0,
+            default_forum_sort: 0,
+            require_forum_tag: false,
         };
         let mk_stream = |owner: Uid| StreamInfo {
             stream_id: format!("{owner}_screen").into(),

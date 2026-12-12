@@ -30,6 +30,8 @@ pub enum Slot {
     Dm,
     /// The text channel's chat (`ChatPanel`): under the channel header, left of the right panel.
     Chat,
+    /// A forum channel's board + split-view post reader: under the channel header, full width.
+    Forum,
     /// Right of the chat, under the channel header (default: the member list while
     /// `members_panel` is on). Message search replaces it with a view that shows its results
     /// while a search of this community is open and the member list otherwise
@@ -60,6 +62,7 @@ impl Slot {
             Slot::Home => "Home",
             Slot::Dm => "Direct message",
             Slot::Chat => "Chat",
+            Slot::Forum => "Forum",
             Slot::RightPanel => "Right panel",
             Slot::HeaderSearch => "Search",
             Slot::Voice => "Voice",

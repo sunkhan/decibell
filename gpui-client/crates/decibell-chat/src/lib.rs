@@ -12,6 +12,7 @@
 pub mod bench;
 #[cfg(feature = "fixtures")]
 pub mod fixture;
+pub mod forum;
 pub mod list;
 mod live;
 pub mod media;
@@ -26,6 +27,7 @@ pub mod style;
 #[cfg(test)]
 pub(crate) mod testing;
 
+pub use forum::ForumPane;
 pub use list::{ListEvent, ListStats, MessageList};
 pub use media::{
     CancelEdit, ChatSlots, ComposerBuilder, ComposerParts, EditSent, EditorSlot, RowSlot, SlotSpace, SubmitEdit, TextHidden, TypeToFocus,
@@ -44,6 +46,7 @@ pub fn init(cx: &mut gpui::App) {
         return;
     }
     decibell_shell::register_pane(cx, decibell_shell::Slot::Chat, |window, cx| cx.new(|cx| ChatPane::for_active_channel(window, cx)).into());
+    decibell_shell::register_pane(cx, decibell_shell::Slot::Forum, |window, cx| cx.new(|cx| ForumPane::for_active_channel(window, cx)).into());
 }
 
 /// The message list of the chat pane that was shown last, while it lives (search's jump checks it

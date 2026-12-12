@@ -61,6 +61,10 @@ fn channel(id: &str, name: &str, kind: &str, perms: u64, topic: &str, encrypted:
         permissions_synced: false,
         category_sync: false,
         topic: topic.into(),
+        forum_tags: vec![],
+        default_auto_archive_minutes: 0,
+        default_forum_sort: 0,
+        require_forum_tag: false,
     }
 }
 
@@ -82,6 +86,7 @@ fn auth(id: i32, name: &str, description: &str, host: &str, owner: (&str, i64), 
         max_attachment_bytes: 100 << 20,
         public_listing: true,
         rejoin: false,
+        threads: vec![],
     })
 }
 

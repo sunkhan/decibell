@@ -69,6 +69,10 @@ fn channel(id: &str, kind: &str) -> ChannelInfoPayload {
         permissions_synced: false,
         category_sync: false,
         topic: String::new(),
+        forum_tags: vec![],
+        default_auto_archive_minutes: 0,
+        default_forum_sort: 0,
+        require_forum_tag: false,
     }
 }
 
@@ -90,6 +94,7 @@ fn auth_ok() -> CoreEvent {
         max_attachment_bytes: 0,
         public_listing: true,
         rejoin: false,
+        threads: vec![],
     })
 }
 

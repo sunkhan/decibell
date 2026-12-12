@@ -249,7 +249,7 @@ impl Render for DmRows {
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .child(Label::new(name).font(FontRole::Channel).size(text_member).weight(500.).truncate())
+                            .child(Label::new(name).font(FontRole::Channel).size(text_member + 1.5).weight(400.).truncate())
                             .when_some(preview, |this, preview| {
                                 // `MessageText preview emojiSize={13}`: Twemoji in the line.
                                 this.child(Label::new(preview).font(FontRole::Channel).size(11.).color(ink.color_text_muted).emoji(13.).truncate())

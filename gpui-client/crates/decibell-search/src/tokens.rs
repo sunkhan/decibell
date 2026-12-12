@@ -185,10 +185,10 @@ pub fn chip_tokens(q: &SearchQuery, ctx: &TokenContext, today: Day) -> SearchQue
     query
 }
 
-/// Text channels a member can search: VIEW + READ_HISTORY there (`isSearchableChannel`; the
-/// renderer's `hasBits` asks for both bits, the administrator bit alone doesn't do).
+/// Text and forum channels a member can search: VIEW + READ_HISTORY there (`isSearchableChannel`;
+/// the renderer's `hasBits` asks for both bits, the administrator bit alone doesn't do).
 pub fn is_searchable_channel(channel: &Channel, is_owner: bool) -> bool {
-    if channel.kind != ChannelKind::Text {
+    if !matches!(channel.kind, ChannelKind::Text | ChannelKind::Forum) {
         return false;
     }
     if is_owner {

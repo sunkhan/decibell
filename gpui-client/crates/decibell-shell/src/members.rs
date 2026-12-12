@@ -13,8 +13,8 @@ use decibell_common::{
 };
 use decibell_model::live::presence::{DisplayStatus, OwnStatus};
 use decibell_model::regional::Regional;
-use decibell_model::stores::community::{Community, Member, RosterMeta};
-use decibell_model::{Model, ServerId, Uid};
+use decibell_model::stores::community::{ChannelKind, Community, Member, RosterMeta};
+use decibell_model::{ChannelId, Model, ServerId, Uid};
 use decibell_ui::{ActiveTheme as _, FontRole, Label, RowHeights, ScrollArea, ScrollHandle};
 use gpui::{
     AnyElement, App, ClickEvent, Context, IntoElement, MouseButton, MouseDownEvent, Pixels, Render, SharedString,
@@ -56,7 +56,9 @@ enum Item {
 pub struct MembersList {
     model: Model,
     server: Option<ServerId>,
-    community: Option<(ServerId, [Subscription; 2])>,
+    channel: Option<ChannelId>,
+    thread: Option<ChannelId>,
+    community: Option<(ServerId, [Subscription; 4])>,
     scroll: ScrollHandle,
     list_bounds: BoundsCell,
     _watch: Watch,
@@ -67,7 +69,15 @@ impl MembersList {
         let model = Model::global(cx).clone();
         let mut watch = Watch::new();
         watch
-            .store_if(&model.nav, cx, |this, nav, _| std::mem::replace(&mut this.server, nav.active_server) != nav.active_server)
+            .store_if(&model.nav, cx, |this, nav, _| {
+                let changed = this.server != nav.active_server
+                    || this.channel != nav.active_channel
+                    || this.thread != nav.active_thread;
+                this.server = nav.active_server;
+                this.channel = nav.active_channel.clone();
+                this.thread = nav.active_thread.clone();
+                changed
+            })
             .store(&model.communities, cx)
             // A list that shows many people observes the stores whole.
             .store(&model.users, cx)
@@ -76,8 +86,9 @@ impl MembersList {
             .store(&model.live.presence.activities, cx)
             .store(&model.live.presence.avatars, cx)
             .store(&model.live.presence.own, cx);
-        let server = model.nav.read(cx).active_server;
-        Self { model, server, community: None, scroll: ScrollHandle::new(), list_bounds: BoundsCell::new(), _watch: watch }
+        let nav = model.nav.read(cx);
+        let (server, channel, thread) = (nav.active_server, nav.active_channel.clone(), nav.active_thread.clone());
+        Self { model, server, channel, thread, community: None, scroll: ScrollHandle::new(), list_bounds: BoundsCell::new(), _watch: watch }
     }
 
     fn follow(&mut self, community: Option<&Community>, cx: &mut Context<Self>) {
@@ -86,7 +97,12 @@ impl MembersList {
             self.community = community.map(|c| {
                 (
                     c.id,
-                    [cx.observe(&c.roster, |_, _, cx| cx.notify()), cx.observe(&c.roles, |_, _, cx| cx.notify())],
+                    [
+                        cx.observe(&c.roster, |_, _, cx| cx.notify()),
+                        cx.observe(&c.roles, |_, _, cx| cx.notify()),
+                        cx.observe(&c.threads, |_, _, cx| cx.notify()),
+                        cx.observe(&c.channels, |_, _, cx| cx.notify()),
+                    ],
                 )
             });
             self.scroll.scroll_to_top();
@@ -102,22 +118,80 @@ impl Render for MembersList {
         let theme = cx.theme();
         let server = self.server;
 
-        let (online, offline, meta): (Rc<[Member]>, Rc<[Member]>, Option<RosterMeta>) = match &community {
-            Some(c) => {
+        // When viewing a thread inside a text channel, switch the right-hand members list to
+        // show the members joined/subscribed to that thread.
+        let thread_mode: Option<(ChannelId, i32)> = match (&community, &self.channel, &self.thread) {
+            (Some(c), Some(ch_id), Some(tid))
+                if c.channels.read(cx).get(ch_id).is_some_and(|ch| ch.kind == ChannelKind::Text) =>
+            {
+                let count = c.threads.read(cx).get(tid).map_or(0, |t| t.member_count);
+                Some((tid.clone(), count))
+            }
+            _ => None,
+        };
+
+        let (online, offline, online_count, offline_count, online_done, has_more, loading): (
+            Rc<[Member]>,
+            Rc<[Member]>,
+            i64,
+            i64,
+            bool,
+            bool,
+            bool,
+        ) = match (&community, &thread_mode) {
+            (Some(c), Some((tid, _))) => {
+                let uids = c.threads.read(cx).thread_members(tid).map(|s| s.to_vec());
+                let roster = c.roster.read(cx);
+                let users = model.users.read(cx);
+                let mut on = Vec::new();
+                let mut off = Vec::new();
+                if let Some(uids) = uids {
+                    for uid in uids {
+                        let member = roster.member(uid).cloned().unwrap_or_else(|| {
+                            let fallback = SharedString::from(format!("User {uid}"));
+                            let username = users.name_of(uid, &fallback);
+                            let empty = SharedString::default();
+                            Member {
+                                key: decibell_model::stores::roster_order::RosterKey::new(&empty, &username, uid),
+                                uid,
+                                username,
+                                joined_at: 0,
+                                nickname: SharedString::default(),
+                                is_owner: false,
+                                is_online: false,
+                                role_ids: Rc::from([]),
+                                timed_out_until: 0,
+                            }
+                        });
+                        if member.is_online {
+                            on.push(member);
+                        } else {
+                            off.push(member);
+                        }
+                    }
+                }
+                let on_n = on.len() as i64;
+                let off_n = off.len() as i64;
+                (on.into(), off.into(), on_n, off_n, true, false, false)
+            }
+            (Some(c), None) => {
                 let roster = c.roster.read(cx);
                 let visible = roster.visible();
                 let pick = |uids: &[Uid]| -> Rc<[Member]> { uids.iter().filter_map(|u| roster.member(*u).cloned()).collect() };
-                (pick(&visible.online), pick(&visible.offline), roster.meta().cloned())
+                let on = pick(&visible.online);
+                let off = pick(&visible.offline);
+                let meta: Option<RosterMeta> = roster.meta().cloned();
+                let on_count = meta.as_ref().map_or(on.len() as i64, |m| m.online_count);
+                let off_count = meta.as_ref().map_or(off.len() as i64, |m| (m.total_members - m.online_count).max(0));
+                let on_done = meta.as_ref().is_none_or(|m| m.online_complete);
+                let more = meta.as_ref().is_some_and(|m| m.has_more);
+                let busy = meta.as_ref().is_some_and(|m| m.loading_more || m.refetching);
+                (on, off, on_count, off_count, on_done, more, busy)
             }
-            None => (Rc::from([]), Rc::from([]), None),
+            (None, _) => (Rc::from([]), Rc::from([]), 0, 0, true, false, false),
         };
-        let online_count = meta.as_ref().map_or(online.len() as i64, |m| m.online_count);
-        let offline_count = meta.as_ref().map_or(offline.len() as i64, |m| (m.total_members - m.online_count).max(0));
-        let online_done = meta.as_ref().is_none_or(|m| m.online_complete);
         let show_offline = online_done && (!offline.is_empty() || offline_count > 0);
-        let has_more = meta.as_ref().is_some_and(|m| m.has_more);
         let has_loading_row = has_more && (!online_done || show_offline);
-        let loading = meta.as_ref().is_some_and(|m| m.loading_more || m.refetching);
         let empty = online.is_empty() && offline.is_empty() && !has_more;
 
         // The list as items of fixed heights: the window builds only those near the viewport.
@@ -196,6 +270,27 @@ impl Render for MembersList {
             }
         };
 
+        let thread_banner = thread_mode.map(|(_, count)| {
+            let label: SharedString = format!("THREAD MEMBERS — {}", Regional::get().group_signed(count as i64)).into();
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_1p5()
+                .border_b_1()
+                .border_color(theme.color_border_divider)
+                .px_4()
+                .py_2()
+                .child(
+                    Label::new(label)
+                        .font(FontRole::Section)
+                        .size(theme.scaled.text_section)
+                        .weight(600.)
+                        .tracking(theme.palette.tracking_section)
+                        .color(theme.color_text_secondary),
+                )
+        });
+
         div()
             .relative()
             .flex()
@@ -208,6 +303,7 @@ impl Render for MembersList {
             .bg(theme.color_bg_dark)
             .child(self.list_bounds.probe())
             .children(crate::probes::probe("member-list"))
+            .children(thread_banner)
             .child(
                 ScrollArea::new("member-list")
                     .track_scroll(&self.scroll)
@@ -308,7 +404,7 @@ fn member_row(model: &Model, server: Option<ServerId>, member: &Member, online: 
         (
             role_color.unwrap_or(theme.color_text_secondary),
             role_color.unwrap_or(theme.color_text_primary),
-            500.,
+            400.,
         )
     } else {
         (
@@ -362,8 +458,8 @@ fn member_row(model: &Model, server: Option<ServerId>, member: &Member, online: 
                                 .child(
                                     Label::new(shown)
                                         .font(FontRole::Channel)
-                                        .size(theme.scaled.text_member)
-                                        .line_height(18.)
+                                        .size(theme.scaled.text_member + 1.5)
+                                        .line_height(20.)
                                         .weight(weight)
                                         .truncate(),
                                 ),
@@ -376,13 +472,13 @@ fn member_row(model: &Model, server: Option<ServerId>, member: &Member, online: 
                                     .gap_1()
                                     .min_w_0()
                                     .when(streaming, |row| {
-                                        row.child(StreamingBadge::new(("member-live", uid as u64)).size(12.))
+                                        row.child(StreamingBadge::new(("member-live", uid as u64)).size(14.))
                                     })
                                     .when_some((!streaming).then_some(activity).flatten(), |row, act| {
                                         row.child(
                                             ActivityBadge::new(("member-act", uid as u64), act)
-                                                .size(13.)
-                                                .glyph_size(11.),
+                                                .size(16.)
+                                                .glyph_size(14.),
                                         )
                                     })
                                     .child(
@@ -400,14 +496,14 @@ fn member_row(model: &Model, server: Option<ServerId>, member: &Member, online: 
                                 StreamingLine::new()
                                     .size(theme.scaled.text_micro)
                                     .line_height(16.)
-                                    .icon_size(12.)
+                                    .icon_size(14.)
                                     .into_any_element(),
                             ),
                             (None, false, Some(activity)) => Some(
                                 ActivityLine::new(activity)
                                     .size(theme.scaled.text_micro)
                                     .line_height(16.)
-                                    .icon_size(11.)
+                                    .icon_size(14.)
                                     .color(theme.color_text_muted)
                                     .into_any_element(),
                             ),

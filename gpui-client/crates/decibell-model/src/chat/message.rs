@@ -146,6 +146,17 @@ pub struct Reply {
     pub attachment_kinds: Arc<[AttachmentKind]>,
 }
 
+/// Inline child thread summary attached to a text-channel message.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadSummary {
+    pub id: SharedString,
+    pub name: SharedString,
+    pub message_count: i32,
+    pub last_activity_at: i64,
+    pub archived: bool,
+    pub locked: bool,
+}
+
 /// An edit as the broadcast carries it (`applyEdit` / `applyDmEdit`). `suppress_embeds`
 /// is re-evaluated at edit time for channels; `None` (DMs) keeps the row's.
 #[derive(Debug, Clone, PartialEq)]
@@ -207,6 +218,8 @@ pub struct Message {
     /// DMs: synthesised from the conversation list's preview (its text may be cut); the
     /// first history page replaces it.
     pub preview: bool,
+    /// Inline child thread summary when a thread was started from this message.
+    pub thread: Option<Arc<ThreadSummary>>,
 }
 
 impl Message {
@@ -248,6 +261,7 @@ impl Message {
             decrypt_error: None,
             suppress_embeds: false,
             preview: false,
+            thread: None,
         }
     }
 
@@ -299,6 +313,12 @@ impl Message {
             decrypt_error,
             encrypted_attachments,
             suppress_embeds,
+            thread_id,
+            thread_name,
+            thread_message_count,
+            thread_last_activity_at,
+            thread_archived,
+            thread_locked,
             ..
         } = p;
         let mut m = Message::base(sender.into(), sender_uid, content.into(), timestamp.trim().parse::<i64>().ok());
@@ -313,6 +333,16 @@ impl Message {
         m.encrypted = encrypted;
         m.decrypt_error = DecryptError::from_wire(&decrypt_error);
         m.suppress_embeds = suppress_embeds;
+        if !thread_id.is_empty() {
+            m.thread = Some(Arc::new(ThreadSummary {
+                id: thread_id.into(),
+                name: thread_name.into(),
+                message_count: thread_message_count,
+                last_activity_at: thread_last_activity_at,
+                archived: thread_archived,
+                locked: thread_locked,
+            }));
+        }
         m
     }
 
@@ -337,6 +367,12 @@ impl Message {
             decrypt_error,
             encrypted_attachments,
             suppress_embeds,
+            thread_id,
+            thread_name,
+            thread_message_count,
+            thread_last_activity_at,
+            thread_archived,
+            thread_locked,
         } = p;
         let mut m = Message::base(sender.into(), sender_uid, content.into(), Some(timestamp));
         m.id = id.max(0);
@@ -348,6 +384,16 @@ impl Message {
         m.encrypted = encrypted;
         m.decrypt_error = DecryptError::from_wire(&decrypt_error);
         m.suppress_embeds = suppress_embeds;
+        if !thread_id.is_empty() {
+            m.thread = Some(Arc::new(ThreadSummary {
+                id: thread_id.into(),
+                name: thread_name.into(),
+                message_count: thread_message_count,
+                last_activity_at: thread_last_activity_at,
+                archived: thread_archived,
+                locked: thread_locked,
+            }));
+        }
         m
     }
 
@@ -413,6 +459,13 @@ impl Message {
     pub fn settled(&self) -> Message {
         let mut m = self.clone();
         m.pending = false;
+        m
+    }
+
+    /// Update or clear the inline child thread summary on this message.
+    pub fn with_thread(&self, thread: Option<Arc<ThreadSummary>>) -> Message {
+        let mut m = self.clone();
+        m.thread = thread;
         m
     }
 }

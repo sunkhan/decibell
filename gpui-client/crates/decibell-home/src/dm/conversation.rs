@@ -28,7 +28,7 @@ use decibell_model::dm::DmEvent;
 use decibell_model::live::calls::CallStatus;
 use decibell_model::stores::layout::LayoutEvent;
 use decibell_model::{Model, Uid, actions};
-use decibell_shell::Slot;
+use decibell_shell::{RIGHT_PANEL_SLIDE, Slot, slide_right_panel};
 use decibell_ui::{ActiveTheme as _, ConfirmModal, ConfirmTone, FontRole, Label, motion};
 use gpui::{
     Animation, AnimationExt as _, AnyView, App, AppContext as _, ClickEvent, Context, Entity, IntoElement, Render,
@@ -36,6 +36,7 @@ use gpui::{
 };
 
 use super::header::{HeaderFacts, header};
+use super::profile_sidebar::{DmProfileSidebar, PROFILE_SIDEBAR_WIDTH};
 use super::source::DmSource;
 use super::{banner, dm_composer};
 use crate::e2ee::{PeerInfoChanged, PeerInfos, current_key};
@@ -64,6 +65,8 @@ pub struct Conversation {
     /// The composer crate's, when the app registered it (`set_dm_composer`).
     composer: Option<ComposerParts>,
     stage: Option<AnyView>,
+    profile_sidebar: Option<Entity<DmProfileSidebar>>,
+    rail_on: bool,
     failed: bool,
     load: Option<Task<()>>,
     confirm_delete: Option<i64>,
@@ -158,6 +161,8 @@ impl Conversation {
             list,
             composer,
             stage: None,
+            profile_sidebar: None,
+            rail_on: false,
             failed: false,
             load: None,
             confirm_delete: None,
@@ -303,7 +308,7 @@ impl Conversation {
                 self.list_bottom = *at;
                 self.update_reading(cx);
             }
-            ListEvent::OpenMedia(_) => {}
+            ListEvent::OpenMedia(_) | ListEvent::CreateThread(_) | ListEvent::OpenThread(_) => {}
         }
     }
 
@@ -376,6 +381,15 @@ impl Render for Conversation {
         };
         let notice = banner::banner(peer, &name, info.as_ref(), cx);
         let head = header(&facts, cx);
+        self.rail_on = facts.rail_on;
+        let rail_t = motion::transition_flag(window, cx, "friends-rail-slide", self.rail_on, RIGHT_PANEL_SLIDE);
+        if self.rail_on || rail_t > 0. {
+            if self.profile_sidebar.is_none() {
+                self.profile_sidebar = Some(cx.new(|cx| DmProfileSidebar::new(peer, cx)));
+            }
+        } else {
+            self.profile_sidebar = None;
+        }
 
         let theme = cx.theme();
         let (bg_mid, muted, border, bright, secondary) =
@@ -451,27 +465,49 @@ impl Render for Conversation {
                 })
             })
             .child(head)
-            .children(notice)
-            .children(self.stage.clone().map(|stage| stage.into_any_element()))
-            .when(theater.is_none(), |this| {
-                // Under the compact call stage the chat keeps at least `CHAT_MIN` (`CallStage.tsx`):
-                // the stage is drawn shorter, never this.
-                let chat_min = if self.stage.is_some() { CHAT_MIN } else { 0. };
-                // The composer draws the inline send error above its card (`sendError`).
-                this.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h(px(chat_min))
-                        .child(div().relative().flex().flex_col().flex_1().min_h_0().overflow_hidden().child(body))
-                        .children(
-                            self.composer
-                                .as_ref()
-                                .map(|c| div().relative().children(decibell_shell::probes::probe("dm-composer")).child(c.view.clone())),
-                        ),
-                )
-            })
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .children(notice)
+                            .children(self.stage.clone().map(|stage| stage.into_any_element()))
+                            .when(theater.is_none(), |this| {
+                                // Under the compact call stage the chat keeps at least `CHAT_MIN` (`CallStage.tsx`):
+                                // the stage is drawn shorter, never this.
+                                let chat_min = if self.stage.is_some() { CHAT_MIN } else { 0. };
+                                // The composer draws the inline send error above its card (`sendError`).
+                                this.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .flex_1()
+                                        .min_h(px(chat_min))
+                                        .child(div().relative().flex().flex_col().flex_1().min_h_0().overflow_hidden().child(body))
+                                        .children(
+                                            self.composer
+                                                .as_ref()
+                                                .map(|c| div().relative().children(decibell_shell::probes::probe("dm-composer")).child(c.view.clone())),
+                                        ),
+                                )
+                            })
+                            .child(decibell_ui::toast_column("dm", px(0.)))
+                            .children(decibell_shell::probes::probe("toast-area-column")),
+                    )
+                    .children(self.profile_sidebar.clone().map(|sidebar| {
+                        let view = sidebar.cached(StyleRefinement::default().w(px(PROFILE_SIDEBAR_WIDTH)).h_full()).into_any_element();
+                        slide_right_panel(PROFILE_SIDEBAR_WIDTH, rail_t, view)
+                    })),
+            )
             .child(
                 ConfirmModal::new("delete-dm", confirm.is_some(), "Delete message", "Delete")
                     .message("Delete this message? This cannot be undone.")

@@ -298,4 +298,16 @@ core_events! {
     CallFailed(CallFailedPayload) => CALL_FAILED;
     /// An active call lost its peer (no authenticated datagram for 15 s).
     CallDropped(CallDroppedPayload) => CALL_DROPPED;
+
+    // ── Threads & Forums ──
+    ThreadCreateResponded(ThreadCreateRespondedPayload) => THREAD_CREATE_RESPONDED;
+    ThreadCreated(ThreadCreatedPayload) => THREAD_CREATED;
+    ThreadListReceived(ThreadListReceivedPayload) => THREAD_LIST_RECEIVED;
+    ThreadUpdateResponded(ThreadUpdateRespondedPayload) => THREAD_UPDATE_RESPONDED;
+    ThreadUpdated(ThreadUpdatedPayload) => THREAD_UPDATED;
+    ThreadDeleteResponded(ThreadDeleteRespondedPayload) => THREAD_DELETE_RESPONDED;
+    ThreadDeleted(ThreadDeletedPayload) => THREAD_DELETED;
+    ThreadMembersReceived(ThreadMembersReceivedPayload) => THREAD_MEMBERS_RECEIVED;
+    ThreadMemberUpdated(ThreadMemberUpdatedPayload) => THREAD_MEMBER_UPDATED;
+    ForumTagsUpdated(ForumTagsUpdatedPayload) => FORUM_TAGS_UPDATED;
 }

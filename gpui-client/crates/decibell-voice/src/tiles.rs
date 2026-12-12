@@ -12,6 +12,8 @@
 //! dark scrim of [`crate::scrim`].
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use decibell_common::{BoundsCell, NicknameWatch, UserAvatar, Watch, display_name, open_profile_beside, open_user_menu, user_name, want_member};
 use decibell_model::live::voice::speaking::SpeakingChanged;
@@ -22,8 +24,8 @@ use decibell_ui::motion::mix;
 use decibell_ui::{ActiveTheme as _, DismissEvent, FontRole, Icon, IconName, Label, Popover, Side, Spinner, title_tooltip};
 use decibell_video::{Fit, VideoView, Viewer};
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Hsla, ImageSource, IntoElement, MouseButton, MouseDownEvent, ObjectFit, Pixels, Point,
-    Render, SharedString, Window, div, img, point, prelude::*, px,
+    Animation, AnimationExt as _, AnyElement, App, ClickEvent, Context, Hsla, ImageSource, IntoElement, MouseButton,
+    MouseDownEvent, ObjectFit, Pixels, Point, Render, SharedString, Window, div, img, point, prelude::*, px,
 };
 
 use crate::layout::avatar_for;
@@ -71,9 +73,13 @@ pub struct PersonData {
     pub width: f32,
 }
 
+static PARTICIPANT_ENTER_SEQ: AtomicU64 = AtomicU64::new(1);
+
 pub struct ParticipantTile {
     data: PersonData,
     bounds: BoundsCell,
+    /// Monotonic id for the one-shot entrance animation when a participant joins the stage.
+    entered: u64,
     /// Their nickname in the voice session's community (looked up, followed).
     nickname: NicknameWatch,
     _watch: Watch,
@@ -88,7 +94,8 @@ impl ParticipantTile {
             .people(cx, |this: &Self, uid| uid == this.data.uid);
         let mut nickname = NicknameWatch::default();
         nickname.follow(data.server, data.uid, cx);
-        Self { data, bounds: BoundsCell::new(), nickname, _watch: watch }
+        let entered = PARTICIPANT_ENTER_SEQ.fetch_add(1, Ordering::Relaxed);
+        Self { data, bounds: BoundsCell::new(), entered, nickname, _watch: watch }
     }
 
     /// The width the stage gave it.
@@ -210,7 +217,7 @@ impl Render for ParticipantTile {
         let uid = d.uid;
         let server = d.server;
         let bounds = self.bounds.clone();
-        div()
+        let tile = div()
             .id(("participant-tile", uid as u64))
             .group("participant-tile")
             .relative()
@@ -252,7 +259,38 @@ impl Render for ParticipantTile {
             )
             .when(d.streaming, |this| this.child(div().absolute().left_2().top_2().child(scrim::live_pill(LiveSize::Md, cx))))
             .child(chip)
-            .when(speaking, |this| this.child(inset_outline(success, radius)))
+            .when(speaking, |this| this.child(inset_outline(success, radius)));
+
+        if cx.reduce_motion() {
+            tile.into_any_element()
+        } else {
+            const TILE_EASE: decibell_ui::motion::CubicBezier =
+                decibell_ui::motion::CubicBezier::new(0.16, 1.0, 0.3, 1.0);
+            div()
+                .relative()
+                .rounded(radius)
+                .child(tile)
+                .with_animation(
+                    ("participant-tile-in", self.entered),
+                    Animation::new(Duration::from_millis(260)).with_easing(TILE_EASE.easing()),
+                    move |el, progress| {
+                        let inv = 1. - progress;
+                        let el = el.opacity(progress).top(px(10. * inv));
+                        if progress < 0.99 {
+                            el.shadow(vec![gpui::BoxShadow {
+                                color: accent.opacity(0.45 * inv * inv),
+                                offset: point(px(0.), px(0.)),
+                                blur_radius: px(8. * inv),
+                                spread_radius: px(1.5 * inv),
+                                inset: false,
+                            }])
+                        } else {
+                            el
+                        }
+                    },
+                )
+                .into_any_element()
+        }
     }
 }
 

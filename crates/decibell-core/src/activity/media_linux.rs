@@ -15,7 +15,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use zbus::zvariant::OwnedValue;
 use zbus::{Connection, MatchRule, MessageStream};
 
-use super::media::MediaSnapshot;
+use super::media::{supported_music_player, MediaSnapshot};
 use super::now_unix_secs;
 
 const MPRIS_PREFIX: &str = "org.mpris.MediaPlayer2.";
@@ -138,10 +138,12 @@ async fn inspect_player(conn: &Connection, bus_name: &str) -> Option<MediaSnapsh
         return None;
     }
 
+    let source_id = bus_name.trim_start_matches(MPRIS_PREFIX);
     let identity: String = get_dbus_prop(conn, bus_name, MPRIS_ROOT_IFACE, "Identity")
         .await
         .and_then(|v| String::try_from(v).ok())
-        .unwrap_or_else(|| bus_name.trim_start_matches(MPRIS_PREFIX).to_string());
+        .unwrap_or_else(|| source_id.to_string());
+    let player_name = supported_music_player(source_id, &identity)?;
 
     let meta_val = get_dbus_prop(conn, bus_name, MPRIS_PLAYER_IFACE, "Metadata").await?;
     let meta: HashMap<String, OwnedValue> = HashMap::try_from(meta_val).ok()?;
@@ -178,8 +180,8 @@ async fn inspect_player(conn: &Connection, bus_name: &str) -> Option<MediaSnapsh
     };
 
     Some(MediaSnapshot {
-        source_id: bus_name.trim_start_matches(MPRIS_PREFIX).to_string(),
-        player_name: identity,
+        source_id: source_id.to_string(),
+        player_name: player_name.to_string(),
         title,
         artist,
         album,

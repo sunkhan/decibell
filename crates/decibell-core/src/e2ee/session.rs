@@ -1417,6 +1417,12 @@ async fn handle_direct(state: &Arc<Mutex<AppState>>, msg: DirectMessage) {
         decrypt_error: err,
         encrypted_attachments: Vec::new(),
         suppress_embeds: false,
+        thread_id: String::new(),
+        thread_name: String::new(),
+        thread_message_count: 0,
+        thread_last_activity_at: 0,
+        thread_archived: false,
+        thread_locked: false,
     });
 }
 

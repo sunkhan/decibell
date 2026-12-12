@@ -177,7 +177,7 @@ pub fn header(f: &HeaderFacts, cx: &mut App) -> impl IntoElement + use<> {
     });
     let search = header_button("search", IconName::HomeDmSearch, "", false, cx);
     // On looks the same as off, like the members toggle (owner, 2026-10-14).
-    let rail = header_button("friends-rail", IconName::ShellPanel, if f.rail_on { "Hide friends" } else { "Show friends" }, false, cx)
+    let rail = header_button("friends-rail", IconName::ShellPanel, if f.rail_on { "Hide user profile" } else { "Show user profile" }, false, cx)
         .on_click(|_: &ClickEvent, _, cx| {
             let layout = Model::global(cx).layout.clone();
             layout.update(cx, |l, cx| l.toggle_dm_friends_panel(cx));
@@ -212,9 +212,9 @@ pub fn header(f: &HeaderFacts, cx: &mut App) -> impl IntoElement + use<> {
                     .gap_1p5()
                     .min_w_0()
                     .max_w(px(384.))
-                    .when(streaming, |row| row.child(StreamingBadge::new(("dm-header-live", peer as u64)).size(14.)))
+                    .when(streaming, |row| row.child(StreamingBadge::new(("dm-header-live", peer as u64)).size(16.)))
                     .when_some((!streaming).then_some(activity).flatten(), |row, act| {
-                        row.child(ActivityBadge::new(("dm-header-act", peer as u64), act).size(15.).glyph_size(13.))
+                        row.child(ActivityBadge::new(("dm-header-act", peer as u64), act).size(20.).glyph_size(16.))
                     })
                     .child(
                         div().min_w_0().child(
@@ -231,14 +231,14 @@ pub fn header(f: &HeaderFacts, cx: &mut App) -> impl IntoElement + use<> {
                 div()
                     .min_w_0()
                     .max_w(px(384.))
-                    .child(StreamingLine::new().font(FontRole::Channel).size(13.).icon_size(14.))
+                    .child(StreamingLine::new().font(FontRole::Channel).size(13.).icon_size(16.))
                     .into_any_element(),
             ),
             (None, false, Some(activity)) => Some(
                 div()
                     .min_w_0()
                     .max_w(px(384.))
-                    .child(ActivityLine::new(activity).font(FontRole::Channel).size(13.).color(muted).icon_size(13.))
+                    .child(ActivityLine::new(activity).font(FontRole::Channel).size(13.).color(muted).icon_size(16.))
                     .into_any_element(),
             ),
             (None, false, None) => None,

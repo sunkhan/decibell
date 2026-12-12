@@ -1,12 +1,36 @@
 //! Channel settings → Overview (`channelSettings/OverviewTab.tsx`): the name, a text channel's
 //! topic, slowmode and encryption (chosen at creation, fixed), a voice channel's bitrate.
 
+use decibell_model::actions::threads as thread_actions;
 use decibell_model::stores::community::{Channel, ChannelKind};
-use decibell_ui::{ActiveTheme as _, Field, FontRole, Icon, IconName, Label, Select, SelectOption, SelectSize, Slider, TextField};
-use gpui::{AnyElement, ClickEvent, Context, IntoElement, ParentElement as _, Styled as _, div, prelude::*, px};
+use decibell_ui::{ActiveTheme as _, Field, FontRole, Icon, IconName, Label, Select, SelectOption, SelectSize, Slider, Switch, TextField};
+use gpui::{AnyElement, ClickEvent, Context, IntoElement, ParentElement as _, SharedString, Styled as _, div, prelude::*, px, rgb};
 
 use super::{ChannelSettingsWindow, TOPIC_MAX_BYTES, channel_icon};
 use crate::ui::{InputBox, Tone, description, group, notice, pill, row};
+
+pub const AUTO_ARCHIVE: [(i32, &str); 4] = [
+    (60, "1 hour"),
+    (1440, "24 hours"),
+    (4320, "3 days"),
+    (10080, "1 week"),
+];
+
+pub const FORUM_SORT: [(i32, &str); 2] = [
+    (0, "Recent activity"),
+    (1, "Newest posts"),
+];
+
+pub const TAG_COLORS: [u32; 8] = [
+    0x3b82f6, // blue
+    0x22c55e, // green
+    0xf59e0b, // amber
+    0xef4444, // red
+    0xa855f7, // purple
+    0xec4899, // pink
+    0x06b6d4, // cyan
+    0x64748b, // slate
+];
 
 pub const SLOWMODE: [(i32, &str); 9] = [
     (0, "Off"),
@@ -38,6 +62,7 @@ impl ChannelSettingsWindow {
         self.topic.update(cx, |s, cx| s.set_disabled(!editable, cx));
         let theme = cx.theme();
         let is_text = channel.kind == ChannelKind::Text;
+        let is_forum = channel.kind == ChannelKind::Forum;
         let is_voice = channel.kind == ChannelKind::Voice;
         let left = TOPIC_MAX_BYTES as i64 - draft.topic.len() as i64;
         let mut out = div().flex().flex_col().gap_7();
@@ -48,10 +73,16 @@ impl ChannelSettingsWindow {
             Field::new(if channel.kind == ChannelKind::Category { "Category name" } else { "Channel name" })
                 .child(TextField::new("channel-name").editor(&self.name).leading_icon(channel_icon(channel.kind)).disabled(!editable)),
         );
-        if is_text {
+        if is_text || is_forum {
             let theme = cx.theme();
             decibell_harness::probes::flag("channel-topic-unencrypted-note", channel.encrypted);
-            let hint: AnyElement = if channel.encrypted {
+            let hint: AnyElement = if is_forum {
+                Label::new("Shown to members when browsing or creating a post in this forum.")
+                    .size(12.)
+                    .line_height(12. * 1.55)
+                    .color(theme.color_text_muted)
+                    .into_any_element()
+            } else if channel.encrypted {
                 div()
                     .flex()
                     .items_center()
@@ -62,7 +93,7 @@ impl ChannelSettingsWindow {
             } else {
                 Label::new("Shown next to the channel name at the top of the chat.").size(12.).line_height(12. * 1.55).color(theme.color_text_muted).into_any_element()
             };
-            let mut field = Field::new("Topic");
+            let mut field = Field::new(if is_forum { "Post guidelines" } else { "Topic" });
             if left < 100 {
                 field = field.aside(
                     Label::new(decibell_model::regional::Regional::get().group_signed(left))
@@ -89,25 +120,47 @@ impl ChannelSettingsWindow {
                 let v = *v;
                 this.change(cx, |d| d.slowmode = v);
             }));
-            let enc_text = if channel.encrypted {
-                "Messages and attachments are sealed on members' devices with keys the server never holds. Set when the channel was created; it can't be changed."
-            } else {
-                "Messages are stored on the server as plain text. Set when the channel was created; it can't be changed."
-            };
-            out = out.child(group(
-                "Messages",
-                None,
-                vec![
-                    row(
-                        Some(IconName::SettingsHourglass),
-                        Tone::Neutral,
-                        "Slowmode",
-                        Some(description("Members wait this long between messages. Anyone who can Manage Messages here is exempt.", cx)),
-                        Some(div().w(px(160.)).flex_none().child(slowmode).into_any_element()),
-                        None,
-                        cx,
-                    )
-                    .into_any_element(),
+            let auto_archive = Select::options(
+                "channel-auto-archive",
+                Some(draft.auto_archive_minutes),
+                AUTO_ARCHIVE.iter().map(|(v, l)| SelectOption::new(*v, *l)).collect(),
+            )
+            .size(SelectSize::Sm)
+            .disabled(!editable)
+            .searchable(false)
+            .on_change(cx.listener(|this, v: &i32, _, cx| {
+                let v = *v;
+                this.change(cx, |d| d.auto_archive_minutes = v);
+            }));
+            let mut msg_rows = vec![
+                row(
+                    Some(IconName::SettingsHourglass),
+                    Tone::Neutral,
+                    "Slowmode",
+                    Some(description("Members wait this long between messages. Anyone who can Manage Messages here is exempt.", cx)),
+                    Some(div().w(px(160.)).flex_none().child(slowmode).into_any_element()),
+                    None,
+                    cx,
+                )
+                .into_any_element(),
+                row(
+                    Some(IconName::ChatArchive),
+                    Tone::Neutral,
+                    if is_forum { "Hide inactive posts after" } else { "Auto-archive threads after" },
+                    Some(description("Inactive threads and posts automatically archive after this duration.", cx)),
+                    Some(div().w(px(160.)).flex_none().child(auto_archive).into_any_element()),
+                    None,
+                    cx,
+                )
+                .into_any_element(),
+            ];
+            if is_text {
+                let enc_text = if channel.encrypted {
+                    "Messages and attachments are sealed on members' devices with keys the server never holds. Set when the channel was created; it can't be changed."
+                } else {
+                    "Messages are stored on the server as plain text. Set when the channel was created; it can't be changed."
+                };
+                msg_rows.push(
                     row(
                         Some(if channel.encrypted { IconName::SettingsLock } else { IconName::SettingsLockOpen }),
                         if channel.encrypted { Tone::Good } else { Tone::Neutral },
@@ -120,9 +173,221 @@ impl ChannelSettingsWindow {
                         cx,
                     )
                     .into_any_element(),
-                ],
-                cx,
-            ));
+                );
+            }
+            out = out.child(group(if is_forum { "Posting & Threads" } else { "Messages" }, None, msg_rows, cx));
+
+            if is_forum {
+                let sort_select = Select::options(
+                    "forum-default-sort",
+                    Some(draft.forum_sort),
+                    FORUM_SORT.iter().map(|(v, l)| SelectOption::new(*v, *l)).collect(),
+                )
+                .size(SelectSize::Sm)
+                .disabled(!editable)
+                .searchable(false)
+                .on_change(cx.listener(|this, v: &i32, _, cx| {
+                    let v = *v;
+                    this.change(cx, |d| d.forum_sort = v);
+                }));
+                let require_switch = Switch::new("forum-require-tag", draft.require_forum_tag)
+                    .disabled(!editable)
+                    .on_toggle(cx.listener(|this, on: &bool, _, cx| {
+                        let on = *on;
+                        this.change(cx, |d| d.require_forum_tag = on);
+                    }));
+                out = out.child(group(
+                    "Forum Defaults",
+                    None,
+                    vec![
+                        row(
+                            Some(IconName::SettingsSliders),
+                            Tone::Neutral,
+                            "Default sort order",
+                            Some(description("How posts are ordered by default when opening this forum.", cx)),
+                            Some(div().w(px(160.)).flex_none().child(sort_select).into_any_element()),
+                            None,
+                            cx,
+                        )
+                        .into_any_element(),
+                        row(
+                            Some(IconName::ChatForum),
+                            Tone::Neutral,
+                            "Require a tag on new posts",
+                            Some(description("Members must pick at least one tag before posting.", cx)),
+                            Some(require_switch.into_any_element()),
+                            None,
+                            cx,
+                        )
+                        .into_any_element(),
+                    ],
+                    cx,
+                ));
+
+                // Live Forum Tags manager
+                let theme = cx.theme();
+                let (bg_light, border, text_primary, text_muted, accent, on_accent, danger, surface_hover, radius_sm, radius_md) = (
+                    theme.color_bg_light,
+                    theme.color_border_divider,
+                    theme.color_text_primary,
+                    theme.color_text_muted,
+                    theme.color_accent,
+                    theme.color_on_accent,
+                    theme.color_danger,
+                    theme.color_surface_hover,
+                    theme.radius_sm,
+                    theme.radius_md,
+                );
+                let mut tag_chips = div().flex().flex_wrap().gap_2();
+                if channel.forum_tags.is_empty() {
+                    tag_chips = tag_chips.child(
+                        Label::new("No tags yet. Add tags below so members can categorize and filter posts.")
+                            .size(12.)
+                            .color(text_muted),
+                    );
+                } else {
+                    let server = self.server;
+                    let ch_id = channel.id.clone();
+                    for tag in &channel.forum_tags {
+                        let tag_id = tag.id;
+                        let dot_color = if tag.color == 0 { accent } else { rgb(tag.color).into() };
+                        let ch_del = ch_id.clone();
+                        tag_chips = tag_chips.child(
+                            div()
+                                .id(SharedString::from(format!("settings-forum-tag-{tag_id}")))
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(border)
+                                .bg(bg_light)
+                                .px_2p5()
+                                .py_1()
+                                .child(div().size(px(8.)).rounded_full().bg(dot_color))
+                                .child(Label::new(tag.name.clone()).size(12.).weight(500.).color(text_primary))
+                                .when(tag.moderated, |this| {
+                                    this.child(Label::new("MOD").size(10.).weight(600.).color(text_muted))
+                                })
+                                .when(editable, |this| {
+                                    this.child(
+                                        div()
+                                            .id(SharedString::from(format!("del-forum-tag-{tag_id}")))
+                                            .ml_0p5()
+                                            .flex()
+                                            .size_4()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(surface_hover))
+                                            .child(Icon::new(IconName::Close).size(px(10.)).color(danger))
+                                            .on_click(move |_, _, cx| {
+                                                thread_actions::delete_forum_tag(server, ch_del.clone(), tag_id, cx);
+                                            }),
+                                    )
+                                }),
+                        );
+                    }
+                }
+                let mut tags_box = div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .rounded(radius_md)
+                    .border_1()
+                    .border_color(border)
+                    .bg(bg_light)
+                    .p_3()
+                    .child(tag_chips);
+
+                if editable && channel.forum_tags.len() < 20 {
+                    let can_add = !self.new_tag_name.read(cx).value().trim().is_empty();
+                    let mut swatches = div().flex().items_center().gap_1p5();
+                    for &c in &TAG_COLORS {
+                        let selected = self.new_tag_color == c;
+                        swatches = swatches.child(
+                            div()
+                                .id(SharedString::from(format!("tag-color-{c:06x}")))
+                                .size(px(18.))
+                                .rounded_full()
+                                .bg(rgb(c))
+                                .cursor_pointer()
+                                .when(selected, |this| this.border_2().border_color(text_primary))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.new_tag_color = c;
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    let mod_toggle = div()
+                        .id("new-tag-moderated")
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .cursor_pointer()
+                        .child(
+                            Switch::new("new-tag-mod-switch", self.new_tag_moderated).on_toggle(cx.listener(
+                                |this, on: &bool, _, cx| {
+                                    this.new_tag_moderated = *on;
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(Label::new("Mods only").size(12.).color(text_muted));
+                    let add_btn = div()
+                        .id("add-forum-tag-btn")
+                        .rounded(radius_sm)
+                        .bg(if can_add { accent } else { surface_hover })
+                        .px_3()
+                        .py_1p5()
+                        .when(can_add, |this| this.cursor_pointer())
+                        .child(
+                            Label::new("Add Tag")
+                                .size(12.)
+                                .weight(600.)
+                                .color(if can_add { on_accent } else { text_muted }),
+                        )
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            let name = this.new_tag_name.read(cx).value().trim().to_string();
+                            if name.is_empty() {
+                                return;
+                            }
+                            thread_actions::upsert_forum_tag(
+                                this.server,
+                                this.channel_id.clone(),
+                                0,
+                                name,
+                                this.new_tag_color,
+                                String::new(),
+                                this.new_tag_moderated,
+                                cx,
+                            );
+                            this.new_tag_name.update(cx, |s, cx| s.clear(cx));
+                            this.new_tag_moderated = false;
+                            cx.notify();
+                        }));
+                    tags_box = tags_box.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2p5()
+                            .border_t_1()
+                            .border_color(border)
+                            .pt_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().flex_1().child(TextField::new("new-forum-tag").editor(&self.new_tag_name)))
+                                    .child(add_btn),
+                            )
+                            .child(div().flex().items_center().justify_between().gap_2().child(swatches).child(mod_toggle)),
+                    );
+                }
+                out = out.child(Field::new("Forum Tags").child(tags_box));
+            }
         }
         if is_voice {
             let shown = if draft.bitrate == 0 { BITRATE_DEFAULT } else { draft.bitrate };

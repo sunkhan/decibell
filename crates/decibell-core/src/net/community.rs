@@ -19,8 +19,48 @@ use super::proto::*;
 use crate::events;
 use crate::state::AppState;
 
-/// Map a wire-format Attachment to the bus-side AttachmentPayload.
-/// Handles the protobuf enum → string conversion for `kind`.
+fn forum_tag_payload(t: ForumTag) -> events::ForumTagPayload {
+    events::ForumTagPayload {
+        id: t.id,
+        name: t.name,
+        color: t.color,
+        emoji: t.emoji,
+        moderated: t.moderated,
+        position: t.position,
+    }
+}
+
+fn thread_info_payload(t: ThreadInfo) -> events::ThreadInfoPayload {
+    events::ThreadInfoPayload {
+        id: t.id,
+        parent_channel_id: t.parent_channel_id,
+        parent_message_id: t.parent_message_id,
+        name: t.name,
+        creator_uid: t.creator_uid,
+        creator_name: t.creator_name,
+        created_at: t.created_at,
+        archived: t.archived,
+        archived_at: t.archived_at,
+        locked: t.locked,
+        pinned: t.pinned,
+        auto_archive_minutes: t.auto_archive_minutes,
+        message_count: t.message_count,
+        last_message_id: t.last_message_id,
+        last_activity_at: t.last_activity_at,
+        member_count: t.member_count,
+        joined: t.joined,
+        tag_ids: t.tag_ids,
+        starter_message_id: t.starter_message_id,
+        starter_preview: t.starter_preview,
+        starter_attachment_count: t.starter_attachment_count,
+        starter_thumbnail: t.starter_thumbnail.map(map_attachment),
+        encrypted: t.encrypted,
+        parent_message_sender: t.parent_message_sender,
+        parent_message_preview: t.parent_message_preview,
+    }
+}
+
+/// Map a wire-format ChannelInfo to the bus-side ChannelInfoPayload.
 fn channel_info_payload(c: ChannelInfo) -> events::ChannelInfoPayload {
     events::ChannelInfoPayload {
         id: c.id,
@@ -29,6 +69,7 @@ fn channel_info_payload(c: ChannelInfo) -> events::ChannelInfoPayload {
             Ok(channel_info::Type::Text) => "text",
             Ok(channel_info::Type::Voice) => "voice",
             Ok(channel_info::Type::Category) => "category",
+            Ok(channel_info::Type::Forum) => "forum",
             Err(_) => "unknown",
         }
         .to_string(),
@@ -44,6 +85,10 @@ fn channel_info_payload(c: ChannelInfo) -> events::ChannelInfoPayload {
         permissions_synced: c.permissions_synced,
         category_sync: c.category_sync,
         topic: c.topic,
+        forum_tags: c.forum_tags.into_iter().map(forum_tag_payload).collect(),
+        default_auto_archive_minutes: c.default_auto_archive_minutes,
+        default_forum_sort: c.default_forum_sort,
+        require_forum_tag: c.require_forum_tag,
     }
 }
 
@@ -880,6 +925,11 @@ impl CommunityClient {
                         .into_iter()
                         .map(channel_info_payload)
                         .collect();
+                    let threads: Vec<events::ThreadInfoPayload> = resp
+                        .threads
+                        .into_iter()
+                        .map(thread_info_payload)
+                        .collect();
                     let requested_server_id = server_id.clone();
                     let (mut host, mut port) = (String::new(), 0u16);
                     // Check `removed_elsewhere` and update `signed_in` / re-key
@@ -1025,6 +1075,15 @@ impl CommunityClient {
                         events::emit_membership_removed(server_id.clone());
                         break;
                     }
+                    if !threads.is_empty() {
+                        let mut s = state.lock().await;
+                        for th in &threads {
+                            s.thread_parents.insert(
+                                (server_id.clone(), th.id.clone()),
+                                th.parent_channel_id.clone(),
+                            );
+                        }
+                    }
                     events::emit_community_auth_responded(events::CommunityAuthRespondedPayload {
                         server_id: server_id.clone(),
                         requested_server_id,
@@ -1042,6 +1101,7 @@ impl CommunityClient {
                         max_attachment_bytes: resp.max_attachment_bytes,
                         public_listing: resp.public_listing,
                         rejoin: flags.rejoin.load(Ordering::SeqCst),
+                        threads,
                     });
                 }
                 // Channel messages go through the ordered channel-crypto
@@ -1743,6 +1803,140 @@ impl CommunityClient {
                     events::emit_channel_list_updated(events::ChannelListUpdatedPayload {
                         server_id: server_id.clone(),
                         channels,
+                    });
+                }
+                Some(packet::Payload::ThreadCreateRes(resp)) => {
+                    let thread = resp.thread.map(thread_info_payload);
+                    if let Some(ref th) = thread {
+                        let mut s = state.lock().await;
+                        s.thread_parents.insert(
+                            (server_id.clone(), th.id.clone()),
+                            th.parent_channel_id.clone(),
+                        );
+                    }
+                    events::emit_thread_create_responded(events::ThreadCreateRespondedPayload {
+                        server_id: server_id.clone(),
+                        success: resp.success,
+                        message: resp.message,
+                        thread,
+                    });
+                }
+                Some(packet::Payload::ThreadCreated(b)) => {
+                    if let Some(th) = b.thread.map(thread_info_payload) {
+                        {
+                            let mut s = state.lock().await;
+                            s.thread_parents.insert(
+                                (server_id.clone(), th.id.clone()),
+                                th.parent_channel_id.clone(),
+                            );
+                        }
+                        events::emit_thread_created(events::ThreadCreatedPayload {
+                            server_id: server_id.clone(),
+                            thread: th,
+                        });
+                    }
+                }
+                Some(packet::Payload::ThreadListRes(resp)) => {
+                    let threads: Vec<events::ThreadInfoPayload> = resp
+                        .threads
+                        .into_iter()
+                        .map(thread_info_payload)
+                        .collect();
+                    if !threads.is_empty() {
+                        let mut s = state.lock().await;
+                        for th in &threads {
+                            s.thread_parents.insert(
+                                (server_id.clone(), th.id.clone()),
+                                th.parent_channel_id.clone(),
+                            );
+                        }
+                    }
+                    events::emit_thread_list_received(events::ThreadListReceivedPayload {
+                        server_id: server_id.clone(),
+                        parent_channel_id: resp.parent_channel_id,
+                        archived: resp.archived,
+                        success: resp.success,
+                        message: resp.message,
+                        threads,
+                        has_more: resp.has_more,
+                    });
+                }
+                Some(packet::Payload::ThreadUpdateRes(resp)) => {
+                    let thread = resp.thread.map(thread_info_payload);
+                    if let Some(ref th) = thread {
+                        let mut s = state.lock().await;
+                        s.thread_parents.insert(
+                            (server_id.clone(), th.id.clone()),
+                            th.parent_channel_id.clone(),
+                        );
+                    }
+                    events::emit_thread_update_responded(events::ThreadUpdateRespondedPayload {
+                        server_id: server_id.clone(),
+                        success: resp.success,
+                        message: resp.message,
+                        thread,
+                    });
+                }
+                Some(packet::Payload::ThreadUpdated(b)) => {
+                    if let Some(th) = b.thread.map(thread_info_payload) {
+                        {
+                            let mut s = state.lock().await;
+                            s.thread_parents.insert(
+                                (server_id.clone(), th.id.clone()),
+                                th.parent_channel_id.clone(),
+                            );
+                        }
+                        events::emit_thread_updated(events::ThreadUpdatedPayload {
+                            server_id: server_id.clone(),
+                            thread: th,
+                        });
+                    }
+                }
+                Some(packet::Payload::ThreadDeleteRes(resp)) => {
+                    events::emit_thread_delete_responded(events::ThreadDeleteRespondedPayload {
+                        server_id: server_id.clone(),
+                        success: resp.success,
+                        message: resp.message,
+                        thread_id: resp.thread_id,
+                    });
+                }
+                Some(packet::Payload::ThreadDeleted(b)) => {
+                    {
+                        let mut s = state.lock().await;
+                        s.thread_parents.remove(&(server_id.clone(), b.thread_id.clone()));
+                    }
+                    events::emit_thread_deleted(events::ThreadDeletedPayload {
+                        server_id: server_id.clone(),
+                        thread_id: b.thread_id,
+                        parent_channel_id: b.parent_channel_id,
+                        parent_message_id: b.parent_message_id,
+                    });
+                }
+                Some(packet::Payload::ThreadMembersRes(resp)) => {
+                    events::emit_thread_members_received(events::ThreadMembersReceivedPayload {
+                        server_id: server_id.clone(),
+                        thread_id: resp.thread_id,
+                        success: resp.success,
+                        message: resp.message,
+                        member_uids: resp.member_uids,
+                    });
+                }
+                Some(packet::Payload::ThreadMemberUpdated(b)) => {
+                    events::emit_thread_member_updated(events::ThreadMemberUpdatedPayload {
+                        server_id: server_id.clone(),
+                        thread_id: b.thread_id,
+                        parent_channel_id: b.parent_channel_id,
+                        uid: b.uid,
+                        joined: b.joined,
+                        member_count: b.member_count,
+                    });
+                }
+                Some(packet::Payload::ForumTagsUpdated(b)) => {
+                    let tags = b.tags.into_iter().map(forum_tag_payload).collect();
+                    events::emit_forum_tags_updated(events::ForumTagsUpdatedPayload {
+                        server_id: server_id.clone(),
+                        channel_id: b.channel_id,
+                        tags,
                     });
                 }
                 _ => {

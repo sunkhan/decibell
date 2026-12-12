@@ -59,6 +59,7 @@ pub fn channel_icon(kind: ChannelKind) -> IconName {
     match kind {
         ChannelKind::Voice => IconName::SettingsSpeaker,
         ChannelKind::Category => IconName::SettingsFolder,
+        ChannelKind::Forum => IconName::ChatForum,
         _ => IconName::SettingsHash,
     }
 }
@@ -68,6 +69,7 @@ fn type_label(kind: ChannelKind) -> &'static str {
         ChannelKind::Text => "Text channel",
         ChannelKind::Voice => "Voice channel",
         ChannelKind::Category => "Category",
+        ChannelKind::Forum => "Forum channel",
         ChannelKind::Unknown => "Channel",
     }
 }
@@ -83,6 +85,12 @@ pub struct ChannelDraft {
     pub bitrate: i32,
     /// Text, image, video, document, audio.
     pub retention: [i32; 5],
+    /// Text / Forum: default thread auto-archive duration in minutes.
+    pub auto_archive_minutes: i32,
+    /// Forum: 0 = recent activity, 1 = newest created.
+    pub forum_sort: i32,
+    /// Forum: require at least one tag per post.
+    pub require_forum_tag: bool,
 }
 
 impl ChannelDraft {
@@ -99,6 +107,13 @@ impl ChannelDraft {
                 c.retention_days_document.max(0),
                 c.retention_days_audio.max(0),
             ],
+            auto_archive_minutes: if c.default_auto_archive_minutes > 0 {
+                c.default_auto_archive_minutes
+            } else {
+                1440
+            },
+            forum_sort: c.default_forum_sort,
+            require_forum_tag: c.require_forum_tag,
         }
     }
 }
@@ -112,23 +127,28 @@ pub struct Changes {
     pub slowmode: bool,
     pub bitrate: bool,
     pub retention: bool,
+    pub thread_settings: bool,
 }
 
 impl Changes {
     pub fn of(c: &Channel, d: &ChannelDraft) -> Changes {
         let s = ChannelDraft::of(c);
         let text = c.kind == ChannelKind::Text;
+        let forum = c.kind == ChannelKind::Forum;
+        let text_or_forum = text || forum;
         Changes {
             name: !d.name.trim().is_empty() && d.name.trim() != s.name,
-            topic: text && d.topic.trim() != s.topic,
-            slowmode: text && d.slowmode != s.slowmode,
+            topic: text_or_forum && d.topic.trim() != s.topic,
+            slowmode: text_or_forum && d.slowmode != s.slowmode,
             bitrate: c.kind == ChannelKind::Voice && d.bitrate != s.bitrate,
             retention: text && d.retention != s.retention,
+            thread_settings: (text_or_forum && d.auto_archive_minutes != s.auto_archive_minutes)
+                || (forum && (d.forum_sort != s.forum_sort || d.require_forum_tag != s.require_forum_tag)),
         }
     }
 
     pub fn any(self) -> bool {
-        self.name || self.topic || self.slowmode || self.bitrate || self.retention
+        self.name || self.topic || self.slowmode || self.bitrate || self.retention || self.thread_settings
     }
 }
 
@@ -160,6 +180,9 @@ pub struct ChannelSettingsWindow {
     pub(crate) draft: Option<ChannelDraft>,
     pub(crate) name: Entity<InputState>,
     pub(crate) topic: Entity<InputState>,
+    pub(crate) new_tag_name: Entity<InputState>,
+    pub(crate) new_tag_color: u32,
+    pub(crate) new_tag_moderated: bool,
     syncing: bool,
     pub(crate) perms: PermDraft,
     scroll: ScrollHandle,
@@ -252,6 +275,17 @@ impl ChannelSettingsWindow {
         let tab = if can_manage || !can_roles { Tab::Overview } else { Tab::Permissions };
         let perms = PermDraft::default();
         requests::fire(Request::ListOverwrites { server, channel: channel_id.clone() }, cx);
+        let new_tag_name = cx.new(|cx| {
+            InputState::single_line(window, cx)
+                .max_length(32)
+                .max_bytes(32)
+                .placeholder("Tag name (e.g. Bug, Question)")
+        });
+        subs.push(cx.subscribe(&new_tag_name, |_, _, e: &InputEvent, cx| {
+            if *e == InputEvent::Change {
+                cx.notify();
+            }
+        }));
         ChannelSettingsWindow {
             server,
             channel_id,
@@ -260,6 +294,9 @@ impl ChannelSettingsWindow {
             draft: None,
             name,
             topic,
+            new_tag_name,
+            new_tag_color: 0x3b82f6,
+            new_tag_moderated: false,
             syncing: false,
             perms,
             scroll: ScrollHandle::new(),
@@ -432,7 +469,9 @@ impl ChannelSettingsWindow {
         if settings_dirty && changes.name {
             out.push(Request::RenameChannel { server, channel: id.clone(), name: fields.name.trim().to_string() });
         }
-        if settings_dirty && (changes.retention || changes.topic || changes.bitrate || changes.slowmode) {
+        if settings_dirty
+            && (changes.retention || changes.topic || changes.bitrate || changes.slowmode || changes.thread_settings)
+        {
             out.push(Request::UpdateChannel {
                 server,
                 channel: id.clone(),
@@ -441,6 +480,11 @@ impl ChannelSettingsWindow {
                 voice_bitrate_kbps: (channel.kind == ChannelKind::Voice).then_some(fields.bitrate),
                 slowmode_seconds: changes.slowmode.then_some(fields.slowmode),
                 topic: changes.topic.then(|| fields.topic.trim().to_string()),
+                default_auto_archive_minutes: changes.thread_settings.then_some(fields.auto_archive_minutes),
+                default_forum_sort: (channel.kind == ChannelKind::Forum && changes.thread_settings)
+                    .then_some(fields.forum_sort),
+                require_forum_tag: (channel.kind == ChannelKind::Forum && changes.thread_settings)
+                    .then_some(fields.require_forum_tag),
             });
         }
         if perms_dirty {
@@ -541,7 +585,9 @@ impl Render for ChannelSettingsWindow {
         }
         let active = if tabs.contains(&self.tab) { self.tab } else { Tab::Overview };
         let tab_dirty = |t: Tab| match t {
-            Tab::Overview => can_manage && (changes.name || changes.topic || changes.slowmode || changes.bitrate),
+            Tab::Overview => {
+                can_manage && (changes.name || changes.topic || changes.slowmode || changes.bitrate || changes.thread_settings)
+            }
             Tab::Retention => can_manage && changes.retention,
             Tab::Permissions => perms_dirty,
         };

@@ -461,6 +461,51 @@ pub struct MembershipsReceivedPayload {
     pub memberships: Vec<ServerInfo>,
 }
 
+fn is_false(b: &bool) -> bool { !*b }
+fn is_zero_i32(v: &i32) -> bool { *v == 0 }
+fn is_zero_i64(v: &i64) -> bool { *v == 0 }
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForumTagPayload {
+    pub id: i64,
+    pub name: String,
+    pub color: u32,
+    pub emoji: String,
+    pub moderated: bool,
+    pub position: i32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadInfoPayload {
+    pub id: String,
+    pub parent_channel_id: String,
+    pub parent_message_id: i64,
+    pub name: String,
+    pub creator_uid: i64,
+    pub creator_name: String,
+    pub created_at: i64,
+    pub archived: bool,
+    pub archived_at: i64,
+    pub locked: bool,
+    pub pinned: bool,
+    pub auto_archive_minutes: i32,
+    pub message_count: i32,
+    pub last_message_id: i64,
+    pub last_activity_at: i64,
+    pub member_count: i32,
+    pub joined: bool,
+    pub tag_ids: Vec<i64>,
+    pub starter_message_id: i64,
+    pub starter_preview: String,
+    pub starter_attachment_count: i32,
+    pub starter_thumbnail: Option<AttachmentPayload>,
+    pub encrypted: bool,
+    pub parent_message_sender: String,
+    pub parent_message_preview: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelInfoPayload {
@@ -487,8 +532,16 @@ pub struct ChannelInfoPayload {
     /// Category rows: channels may follow its overwrites. Off = the
     /// category only groups channels.
     pub category_sync: bool,
-    /// Text channels: what the channel is for ("" = none).
+    /// Text / Forum channels: what the channel is for / forum guidelines ("" = none).
     pub topic: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forum_tags: Vec<ForumTagPayload>,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub default_auto_archive_minutes: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub default_forum_sort: i32,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub require_forum_tag: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -582,6 +635,18 @@ pub struct ChannelMessagePayload {
     pub encrypted_attachments: Vec<EncryptedAttachmentMetaPayload>,
     /// The sender lacked EMBED_LINKS: render no link previews / GIF media.
     pub suppress_embeds: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thread_name: String,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub thread_message_count: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub thread_last_activity_at: i64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub thread_archived: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub thread_locked: bool,
 }
 
 /// One entry of `EncryptedMessageBody.attachments`, opened for the
@@ -643,6 +708,18 @@ pub struct MessageReceivedPayload {
     /// Channel messages: the sender lacked EMBED_LINKS (no link previews /
     /// GIF media). Always false for DMs.
     pub suppress_embeds: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thread_name: String,
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub thread_message_count: i32,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub thread_last_activity_at: i64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub thread_archived: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub thread_locked: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -753,6 +830,8 @@ pub struct CommunityAuthRespondedPayload {
     /// means the membership is gone (kicked or banned, or left elsewhere,
     /// while this device was away).
     pub rejoin: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub threads: Vec<ThreadInfoPayload>,
 }
 
 // ── Emit helpers ──────────────────────────────────────────────────
@@ -2297,3 +2376,118 @@ pub fn emit_call_signal(p: CallSignalPayload) { emit(CoreEvent::CallSignal(p)); 
 pub fn emit_call_connected(p: CallConnectedPayload) { emit(CoreEvent::CallConnected(p)); }
 pub fn emit_call_failed(p: CallFailedPayload) { emit(CoreEvent::CallFailed(p)); }
 pub fn emit_call_dropped(p: CallDroppedPayload) { emit(CoreEvent::CallDropped(p)); }
+
+// ── Threads & Forums ─────────────────────────────────────────────
+
+pub const THREAD_CREATE_RESPONDED: &str = "thread_create_responded";
+pub const THREAD_CREATED: &str = "thread_created";
+pub const THREAD_LIST_RECEIVED: &str = "thread_list_received";
+pub const THREAD_UPDATE_RESPONDED: &str = "thread_update_responded";
+pub const THREAD_UPDATED: &str = "thread_updated";
+pub const THREAD_DELETE_RESPONDED: &str = "thread_delete_responded";
+pub const THREAD_DELETED: &str = "thread_deleted";
+pub const THREAD_MEMBERS_RECEIVED: &str = "thread_members_received";
+pub const THREAD_MEMBER_UPDATED: &str = "thread_member_updated";
+pub const FORUM_TAGS_UPDATED: &str = "forum_tags_updated";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadCreateRespondedPayload {
+    pub server_id: String,
+    pub success: bool,
+    pub message: String,
+    pub thread: Option<ThreadInfoPayload>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadCreatedPayload {
+    pub server_id: String,
+    pub thread: ThreadInfoPayload,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadListReceivedPayload {
+    pub server_id: String,
+    pub parent_channel_id: String,
+    pub archived: bool,
+    pub success: bool,
+    pub message: String,
+    pub threads: Vec<ThreadInfoPayload>,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadUpdateRespondedPayload {
+    pub server_id: String,
+    pub success: bool,
+    pub message: String,
+    pub thread: Option<ThreadInfoPayload>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadUpdatedPayload {
+    pub server_id: String,
+    pub thread: ThreadInfoPayload,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadDeleteRespondedPayload {
+    pub server_id: String,
+    pub success: bool,
+    pub message: String,
+    pub thread_id: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadDeletedPayload {
+    pub server_id: String,
+    pub thread_id: String,
+    pub parent_channel_id: String,
+    pub parent_message_id: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadMembersReceivedPayload {
+    pub server_id: String,
+    pub thread_id: String,
+    pub success: bool,
+    pub message: String,
+    pub member_uids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadMemberUpdatedPayload {
+    pub server_id: String,
+    pub thread_id: String,
+    pub parent_channel_id: String,
+    pub uid: i64,
+    pub joined: bool,
+    pub member_count: i32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForumTagsUpdatedPayload {
+    pub server_id: String,
+    pub channel_id: String,
+    pub tags: Vec<ForumTagPayload>,
+}
+
+pub fn emit_thread_create_responded(p: ThreadCreateRespondedPayload) { emit(CoreEvent::ThreadCreateResponded(p)); }
+pub fn emit_thread_created(p: ThreadCreatedPayload) { emit(CoreEvent::ThreadCreated(p)); }
+pub fn emit_thread_list_received(p: ThreadListReceivedPayload) { emit(CoreEvent::ThreadListReceived(p)); }
+pub fn emit_thread_update_responded(p: ThreadUpdateRespondedPayload) { emit(CoreEvent::ThreadUpdateResponded(p)); }
+pub fn emit_thread_updated(p: ThreadUpdatedPayload) { emit(CoreEvent::ThreadUpdated(p)); }
+pub fn emit_thread_delete_responded(p: ThreadDeleteRespondedPayload) { emit(CoreEvent::ThreadDeleteResponded(p)); }
+pub fn emit_thread_deleted(p: ThreadDeletedPayload) { emit(CoreEvent::ThreadDeleted(p)); }
+pub fn emit_thread_members_received(p: ThreadMembersReceivedPayload) { emit(CoreEvent::ThreadMembersReceived(p)); }
+pub fn emit_thread_member_updated(p: ThreadMemberUpdatedPayload) { emit(CoreEvent::ThreadMemberUpdated(p)); }
+pub fn emit_forum_tags_updated(p: ForumTagsUpdatedPayload) { emit(CoreEvent::ForumTagsUpdated(p)); }

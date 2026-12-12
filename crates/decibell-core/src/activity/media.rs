@@ -1,17 +1,18 @@
-//! Music & media presence ("Listening to {player}") across Windows SMTC and Linux MPRIS2.
+//! Music presence ("Listening to Spotify" / "Listening to Apple Music") across Windows SMTC and Linux MPRIS2.
 //!
 //! Purely event-driven: no polling loops. Rapid track changes (e.g. skipping songs)
-//! are debounced by 500 ms before emitting a `UserActivity`. Browsers are skipped by
-//! default unless `allow_browsers` is enabled in Settings → Activity.
+//! are debounced by 500 ms before emitting a `UserActivity`. Strictly allowlisted to
+//! Spotify and Apple Music so web browsers (including opaque AUMID hashes such as
+//! Firefox's) and video players never appear as music presence.
 
 use crate::net::proto::{ActivityType, UserActivity};
 
-/// Normalized snapshot of the active system media player.
+/// Normalized snapshot of an active supported music player (Spotify or Apple Music).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaSnapshot {
-    /// Raw app identifier (Windows AUMID or MPRIS bus name suffix), used for browser filtering.
+    /// Raw app identifier (Windows AUMID or MPRIS bus name suffix).
     pub source_id: String,
-    /// Human-friendly player name (e.g. `"Spotify"`, `"Apple Music"`, `"VLC"`).
+    /// Human-friendly player name (`"Spotify"` or `"Apple Music"`).
     pub player_name: String,
     pub title: String,
     pub artist: String,
@@ -24,23 +25,15 @@ pub struct MediaSnapshot {
 }
 
 impl MediaSnapshot {
-    pub fn to_activity(&self, allow_browsers: bool) -> Option<UserActivity> {
+    pub fn to_activity(&self) -> Option<UserActivity> {
         if !self.is_playing {
             return None;
         }
-        if !allow_browsers && is_browser_source(&self.source_id) {
-            return None;
-        }
+        let player = supported_music_player(&self.source_id, &self.player_name)?;
         let title = self.title.trim();
-        let player = prettify_player_name(&self.player_name);
-        if title.is_empty() && player.is_empty() {
+        if title.is_empty() {
             return None;
         }
-        let name = if player.is_empty() {
-            "Music".to_string()
-        } else {
-            player
-        };
         let (started_at, ends_at) = if self.started_at > 0 && self.ends_at > self.started_at {
             (self.started_at, self.ends_at)
         } else {
@@ -48,123 +41,45 @@ impl MediaSnapshot {
         };
         Some(UserActivity {
             r#type: ActivityType::ActivityListening as i32,
-            name,
+            name: player.to_string(),
             details: title.to_string(),
             state: self.artist.trim().to_string(),
             started_at,
             ends_at,
             large_text: self.album.trim().to_string(),
-            app_id: format!("media:{}", self.source_id.to_lowercase()),
+            app_id: format!("media:{}", player.to_ascii_lowercase().replace(' ', "")),
             icon: Vec::new(),
         })
     }
 }
 
-/// Returns `true` when the media source belongs to a web browser (skipped by default).
-pub fn is_browser_source(source_id: &str) -> bool {
-    let lower = source_id.to_lowercase();
-    const BROWSERS: &[&str] = &[
-        "chrome",
-        "chromium",
-        "msedge",
-        "edge",
-        "firefox",
-        "brave",
-        "opera",
-        "vivaldi",
-        "arc.exe",
-        "zen",
-        "librewolf",
-        "waterfox",
-        "floorp",
-        "safari",
-        "plasma-browser-integration",
-        "org.mozilla.firefox",
-        "google.chrome",
-        "microsoft.microsoftedge",
-    ];
-    BROWSERS.iter().any(|b| lower.contains(b))
-}
-
-/// Normalize OS player identifiers (Windows AUMIDs / exe names / MPRIS bus names) into clean display names.
-pub fn prettify_player_name(raw: &str) -> String {
-    let lower = raw.trim().to_lowercase();
-    if lower.is_empty() {
-        return String::new();
-    }
-    const KNOWN: &[(&str, &str)] = &[
-        ("spotify", "Spotify"),
-        ("applemusic", "Apple Music"),
-        ("apple music", "Apple Music"),
-        ("itunes", "Apple Music"),
-        ("tidal", "TIDAL"),
-        ("qobuz", "Qobuz"),
-        ("deezer", "Deezer"),
-        ("amazonmusic", "Amazon Music"),
-        ("youtube-music", "YouTube Music"),
-        ("youtubemusic", "YouTube Music"),
-        ("ytmdesktop", "YouTube Music"),
-        ("pear-desktop", "YouTube Music"),
-        ("foobar2000", "foobar2000"),
-        ("musicbee", "MusicBee"),
-        ("aimp", "AIMP"),
-        ("winamp", "Winamp"),
-        ("vlc", "VLC"),
-        ("mpv", "mpv"),
-        ("rhythmbox", "Rhythmbox"),
-        ("elisa", "Elisa"),
-        ("amberol", "Amberol"),
-        ("lollypop", "Lollypop"),
-        ("strawberry", "Strawberry"),
-        ("clementine", "Clementine"),
-        ("audacious", "Audacious"),
-        ("cmus", "cmus"),
-        ("mpd", "MPD"),
-        ("feishin", "Feishin"),
-        ("plexamp", "Plexamp"),
-        ("roon", "Roon"),
-        ("firefox", "Firefox"),
-        ("msedge", "Microsoft Edge"),
-        ("chrome", "Chrome"),
-        ("chromium", "Chromium"),
-        ("brave", "Brave"),
-        ("vivaldi", "Vivaldi"),
-        ("opera", "Opera"),
-        ("zen", "Zen"),
-    ];
-    for (needle, label) in KNOWN {
-        if lower.contains(needle) {
-            return (*label).to_string();
+/// Strict allowlist for music presence: returns `"Spotify"` or `"Apple Music"` when
+/// `source_id` (Windows AUMID / exe / MPRIS bus suffix) or `player_name` (MPRIS Identity)
+/// belongs to Spotify or Apple Music, and `None` for every other app (browsers, video players, etc.).
+pub fn supported_music_player(source_id: &str, player_name: &str) -> Option<&'static str> {
+    for raw in [source_id, player_name] {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        if lower.contains("spotify") || lower == "ncspot" {
+            return Some("Spotify");
+        }
+        if lower.contains("applemusic")
+            || lower.contains("apple music")
+            || lower.contains("appleinc.applemusic")
+            || lower.contains("itunes")
+            || lower == "cider"
+            || lower.contains(".cider")
+        {
+            return Some("Apple Music");
         }
     }
-    // Strip path / `.exe` / UWP package suffix (`Vendor.AppName_hash!App`).
-    let stripped = raw
-        .trim()
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(raw)
-        .split('!')
-        .next()
-        .unwrap_or(raw)
-        .split('_')
-        .next()
-        .unwrap_or(raw);
-    let stripped = stripped
-        .strip_suffix(".exe")
-        .or_else(|| stripped.strip_suffix(".EXE"))
-        .unwrap_or(stripped)
-        .rsplit('.')
-        .next()
-        .unwrap_or(stripped);
-    let mut chars = stripped.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_lowercase() => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
-        _ => stripped.to_string(),
-    }
+    None
 }
 
 /// Spawn the platform media watcher task, sending debounced `Option<MediaSnapshot>` updates to `tx`.
-/// Drops cleanly when the returned `JoinHandle` is aborted or `stop_rx` closes.
+/// Drops cleanly when the returned `JoinHandle` is aborted.
 pub fn spawn_media_watcher(
     tx: tokio::sync::mpsc::UnboundedSender<Option<MediaSnapshot>>,
 ) -> tokio::task::JoinHandle<()> {
@@ -188,42 +103,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn filters_browsers_by_default_and_allows_when_opted_in() {
-        let chrome = MediaSnapshot {
-            source_id: "chrome.exe".into(),
-            player_name: "chrome.exe".into(),
-            title: "Lo-Fi Beats".into(),
-            artist: "ChilledCow".into(),
+    fn allows_only_spotify_and_apple_music() {
+        assert_eq!(
+            supported_music_player("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify", ""),
+            Some("Spotify")
+        );
+        assert_eq!(supported_music_player("Spotify.exe", ""), Some("Spotify"));
+        assert_eq!(
+            supported_music_player("org.mpris.MediaPlayer2.spotify", "Spotify"),
+            Some("Spotify")
+        );
+        assert_eq!(
+            supported_music_player("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App", ""),
+            Some("Apple Music")
+        );
+        assert_eq!(supported_music_player("iTunes.exe", ""), Some("Apple Music"));
+        assert_eq!(supported_music_player("cider", "Cider"), Some("Apple Music"));
+
+        // Browsers (including opaque Windows AUMID hashes like Firefox's) and other players are ignored.
+        assert_eq!(supported_music_player("308046B0AF4A39CB", "308046B0AF4A39CB"), None);
+        assert_eq!(supported_music_player("chrome.exe", "Chrome"), None);
+        assert_eq!(supported_music_player("msedge.exe", "Microsoft Edge"), None);
+        assert_eq!(supported_music_player("firefox.exe", "Firefox"), None);
+        assert_eq!(supported_music_player("vlc.exe", "VLC"), None);
+    }
+
+    #[test]
+    fn snapshot_converts_spotify_and_rejects_browsers_and_paused() {
+        let firefox_youtube = MediaSnapshot {
+            source_id: "308046B0AF4A39CB".into(),
+            player_name: "308046B0AF4A39CB".into(),
+            title: "IT'S HERE! | A Speedrunner's...".into(),
+            artist: "BlueSR".into(),
             album: String::new(),
             is_playing: true,
             started_at: 1000,
             ends_at: 1200,
         };
-        assert!(chrome.to_activity(false).is_none());
-        let act = chrome.to_activity(true).expect("allowed with toggle");
-        assert_eq!(act.name, "Chrome");
-        assert_eq!(act.details, "Lo-Fi Beats");
-        assert_eq!(act.state, "ChilledCow");
-        assert_eq!(act.r#type, ActivityType::ActivityListening as i32);
-    }
+        assert!(firefox_youtube.to_activity().is_none());
 
-    #[test]
-    fn prettifies_aumid_and_mpris_names_and_ignores_paused() {
-        assert_eq!(prettify_player_name("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"), "Spotify");
-        assert_eq!(prettify_player_name("org.mpris.MediaPlayer2.spotify"), "Spotify");
-        assert_eq!(prettify_player_name("AppleInc.AppleMusicWin_nzyj5cx40ttqa!App"), "Apple Music");
-        assert_eq!(prettify_player_name("vlc.exe"), "VLC");
-
-        let paused = MediaSnapshot {
-            source_id: "Spotify.exe".into(),
-            player_name: "Spotify.exe".into(),
+        let spotify = MediaSnapshot {
+            source_id: "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into(),
+            player_name: "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into(),
             title: "Time".into(),
             artist: "Pink Floyd".into(),
             album: "The Dark Side of the Moon".into(),
-            is_playing: false,
+            is_playing: true,
             started_at: 1000,
             ends_at: 1413,
         };
-        assert!(paused.to_activity(false).is_none());
+        let act = spotify.to_activity().expect("Spotify allowed");
+        assert_eq!(act.name, "Spotify");
+        assert_eq!(act.details, "Time");
+        assert_eq!(act.state, "Pink Floyd");
+        assert_eq!(act.r#type, ActivityType::ActivityListening as i32);
+
+        let mut paused = spotify;
+        paused.is_playing = false;
+        assert!(paused.to_activity().is_none());
     }
 }

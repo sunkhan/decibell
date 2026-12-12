@@ -61,6 +61,10 @@ enum class Action {
     DeleteOthersMessage,
     ManageOverwrites,   // MANAGE_ROLES in the channel
     ViewOverwrites,     // MANAGE_ROLES or MANAGE_CHANNELS in the channel
+    // Threads & Forums (resolved against parent channel).
+    CreatePublicThread,
+    SendMessageInThread,
+    ManageThreads,
 };
 
 // Users by uid (docs/superpowers/specs/2026-10-15-uid-identity-design.md).
@@ -248,6 +252,12 @@ public:
                 if ((p & perms::kManageRoles) || (p & perms::kManageChannels)) return ok();
                 return deny("You don't have permission to view this channel's permissions.");
             }
+            case Action::CreatePublicThread:
+                return channel(ctx, perms::kCreatePublicThreads, "You don't have permission to create threads or forum posts here.");
+            case Action::SendMessageInThread:
+                return channel(ctx, perms::kSendMessagesInThreads, "You don't have permission to send messages in threads here.");
+            case Action::ManageThreads:
+                return channel(ctx, perms::kManageThreads, "You don't have permission to manage threads here.");
         }
         return deny("Not allowed.");
     }

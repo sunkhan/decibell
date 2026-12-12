@@ -83,6 +83,12 @@ fn payload(id: i64) -> ChannelMessagePayload {
         decrypt_error: String::new(),
         encrypted_attachments: vec![],
         suppress_embeds: false,
+        thread_id: String::new(),
+        thread_name: String::new(),
+        thread_message_count: 0,
+        thread_archived: false,
+        thread_last_activity_at: 0,
+        thread_locked: false,
     }
 }
 

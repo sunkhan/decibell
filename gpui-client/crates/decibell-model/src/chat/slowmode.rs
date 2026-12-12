@@ -147,6 +147,10 @@ mod tests {
             permissions_synced: false,
             category_sync: false,
             topic: "".into(),
+            forum_tags: vec![],
+            default_auto_archive_minutes: 0,
+            default_forum_sort: 0,
+            require_forum_tag: false,
         }
     }
 

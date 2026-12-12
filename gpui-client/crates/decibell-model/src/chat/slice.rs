@@ -881,6 +881,33 @@ impl MessageSlice {
         Some(row)
     }
 
+    /// Update or clear the inline child thread summary on `parent_message_id`.
+    pub fn apply_thread_summary(
+        &mut self,
+        parent_message_id: i64,
+        summary: Option<Arc<crate::chat::message::ThreadSummary>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if parent_message_id <= 0 {
+            return false;
+        }
+        self.update_held(|held| {
+            for m in held.iter_mut().filter(|m| m.id == parent_message_id) {
+                *m = Arc::new(m.with_thread(summary.clone()));
+            }
+        });
+        let Some(i) = self.rows.iter().position(|m| m.id == parent_message_id) else {
+            return false;
+        };
+        if self.rows[i].thread == summary {
+            return false;
+        }
+        let row = Arc::new(self.rows[i].with_thread(summary));
+        self.replace_row(i, row);
+        cx.notify();
+        true
+    }
+
     /// Withdraw an optimistic send by its nonce (refused, abandoned, never confirmed).
     /// Returns the bubble, so its text can go back in the message box.
     pub fn remove_by_nonce(&mut self, nonce: &str, cx: &mut Context<Self>) -> Option<Row> {

@@ -727,10 +727,10 @@ async fn check_toast_place(cx: TestCx) -> Result<()> {
     cx.update(|_, cx| actions::dm::open_dm(2, "bob".into(), cx))?;
     wait_for(&cx, Duration::from_secs(5), "DM view", |cx| nav(cx).0 == ActiveView::Dm).await?;
     draw_pending(&cx)?;
-    let (dm_id_on, dm_card_on, dm_on) = assert_toast_placed(&cx, "DM (rail on)", "toast-area-column", 48.).await?;
+    let (dm_id_on, dm_card_on, dm_on) = assert_toast_placed(&cx, "DM (rail on)", "toast-area-column", 0.).await?;
 
     assert_follows_column(&cx, "DM, friends rail hidden with a toast up", dm_id_on, (dm_card_on, dm_on), toggle_rail)?;
-    let (dm_id_off, dm_card_off, dm_off) = assert_toast_placed(&cx, "DM (rail off)", "toast-area-column", 48.).await?;
+    let (dm_id_off, dm_card_off, dm_off) = assert_toast_placed(&cx, "DM (rail off)", "toast-area-column", 0.).await?;
     ensure!(dm_off.center().x > dm_on.center().x, "hiding the DM friends rail did not widen the DM column");
 
     assert_follows_column(&cx, "DM, friends rail shown with a toast up", dm_id_off, (dm_card_off, dm_off), toggle_rail)?;

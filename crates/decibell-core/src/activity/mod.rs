@@ -55,7 +55,6 @@ pub struct ActivityConfig {
     pub media_enabled: bool,
     pub ipc_enabled: bool,
     pub discord_ipc_compat: bool,
-    pub media_allow_browsers: bool,
     pub registered_games: Vec<RegisteredGame>,
 }
 
@@ -67,7 +66,6 @@ impl Default for ActivityConfig {
             media_enabled: true,
             ipc_enabled: true,
             discord_ipc_compat: false,
-            media_allow_browsers: false,
             registered_games: Vec::new(),
         }
     }
@@ -81,7 +79,6 @@ impl ActivityConfig {
             media_enabled: s.activity_media_enabled,
             ipc_enabled: s.activity_ipc_enabled,
             discord_ipc_compat: s.activity_discord_ipc_compat,
-            media_allow_browsers: s.activity_media_allow_browsers,
             registered_games: s.registered_games.clone(),
         }
     }
@@ -130,7 +127,7 @@ impl ActivityArbiter {
         }
         if cfg.media_enabled {
             if let Some(snap) = &self.media {
-                if let Some(act) = snap.to_activity(cfg.media_allow_browsers) {
+                if let Some(act) = snap.to_activity() {
                     push_unique(act);
                 }
             }
@@ -553,6 +550,7 @@ mod tests {
                 exe_key: self_key.clone(),
                 display_name: "Self Test Game".into(),
                 hidden: false,
+                icon: String::new(),
             }],
             ..Default::default()
         });

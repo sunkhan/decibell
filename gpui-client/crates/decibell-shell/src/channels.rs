@@ -7,8 +7,9 @@
 //! someone not shown, a roster delta that changes no permission or nickname shown here: none
 //! re-render it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::Duration;
 
 use decibell_common::{
     ActivityBadge, BoundsCell, PopupSide, UserAvatar, Watch, display_name, open_profile_beside_panel, open_user_menu,
@@ -29,8 +30,8 @@ use decibell_ui::{
     MenuItem, ScrollArea, ScrollHandle, title_tooltip,
 };
 use gpui::{
-    AnyElement, App, ClickEvent, Context, DragMoveEvent, Entity, Hsla, IntoElement, MouseButton, MouseDownEvent, Pixels,
-    Point, Render, SharedString, Subscription, Window, div, point, prelude::*, px,
+    Animation, AnimationExt as _, AnyElement, App, ClickEvent, Context, DragMoveEvent, Entity, Hsla, IntoElement,
+    MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString, Subscription, Window, div, point, prelude::*, px,
 };
 
 use crate::ink::Ink;
@@ -89,7 +90,7 @@ struct Shown {
 
 pub struct ChannelSidebar {
     model: Model,
-    nav: (ActiveView, Option<ServerId>, Option<ChannelId>),
+    nav: (ActiveView, Option<ServerId>, Option<ChannelId>, Option<ChannelId>),
     collapsed: HashSet<ChannelId>,
     server_menu: bool,
     context_menu: Option<(Point<Pixels>, ChannelMenuTarget)>,
@@ -99,6 +100,11 @@ pub struct ChannelSidebar {
     people: HashSet<Uid>,
     /// Whose speaking ring this sidebar draws: the connected channel's participants.
     speakers: HashSet<Uid>,
+    /// Last community whose voice rosters were seeded (switching servers seeds without animating).
+    voice_roster_server: Option<ServerId>,
+    /// Present `(channel, uid)` -> join animation generation (`0` = already present on server load).
+    voice_members: HashMap<(ChannelId, Uid), u64>,
+    join_seq: u64,
     scroll: ScrollHandle,
     header_bounds: BoundsCell,
     sidebar_bounds: BoundsCell,
@@ -122,7 +128,7 @@ impl ChannelSidebar {
         let mut watch = Watch::new();
         watch
             .store_if(&model.nav, cx, |this, nav, _| {
-                let next = (nav.active_view, nav.active_server, nav.active_channel.clone());
+                let next = (nav.active_view, nav.active_server, nav.active_channel.clone(), nav.active_thread.clone());
                 std::mem::replace(&mut this.nav, next.clone()) != next
             })
             .store(&model.communities, cx)
@@ -142,7 +148,7 @@ impl ChannelSidebar {
             .event(&voice.speaking, cx, |this, e: &SpeakingChanged| this.speakers.contains(&e.uid))
             .people(cx, |this, uid| this.people.contains(&uid));
         let nav = model.nav.read(cx);
-        let nav = (nav.active_view, nav.active_server, nav.active_channel.clone());
+        let nav = (nav.active_view, nav.active_server, nav.active_channel.clone(), nav.active_thread.clone());
         let width = model.layout.read(cx).prefs().sidebar_width as f32;
         let reorder = channel_reorder(cx);
         let mut subscriptions = Vec::new();
@@ -168,6 +174,9 @@ impl ChannelSidebar {
             shown: Shown::default(),
             people: HashSet::new(),
             speakers: HashSet::new(),
+            voice_roster_server: None,
+            voice_members: HashMap::new(),
+            join_seq: 0,
             scroll: ScrollHandle::new(),
             header_bounds: BoundsCell::new(),
             sidebar_bounds: BoundsCell::new(),
@@ -204,6 +213,7 @@ impl ChannelSidebar {
         self.community = community.map(|c| {
             let subscriptions = vec![
                 cx.observe(&c.channels, |_, _, cx| cx.notify()),
+                cx.observe(&c.threads, |_, _, cx| cx.notify()),
                 // The owner and the roles decide who can be moved: the shown state follows.
                 cx.observe(&c.meta, |this, _, cx| {
                     this.shown = this.compute_shown(cx);
@@ -297,12 +307,12 @@ fn channel_row(id: impl Into<gpui::ElementId>, scale: f32, t: &Ink) -> gpui::Sta
 
 /// The `.channel-icon` slot: a square of 1.45 em of the row's text size, the `#` set at that
 /// size (weight 500, line-height 1), the speaker at 0.82 em of it.
-fn channel_icon(text_size: f32, color: Hsla, voice: bool) -> AnyElement {
+fn channel_icon(text_size: f32, color: Hsla, kind: ChannelKind) -> AnyElement {
     let slot = (text_size * 1.45).round();
-    let inner = if voice {
-        Icon::new(IconName::SettingsSpeaker).size(px(slot * 0.82)).color(color).into_any_element()
-    } else {
-        Label::new("#").font(FontRole::Channel).size(slot).line_height(slot).weight(500.).color(color).into_any_element()
+    let inner = match kind {
+        ChannelKind::Voice => Icon::new(IconName::SettingsSpeaker).size(px(slot * 0.82)).color(color).into_any_element(),
+        ChannelKind::Forum => Icon::new(IconName::ChatForum).size(px(slot * 0.84)).color(color).into_any_element(),
+        _ => Label::new("#").font(FontRole::Channel).size(slot).line_height(slot).weight(500.).color(color).into_any_element(),
     };
     div().flex().flex_none().size(px(slot)).items_center().justify_center().child(inner).into_any_element()
 }
@@ -381,7 +391,7 @@ fn participant_badges(
             )
         })
         .when_some(activity, |this, act| {
-            this.child(ActivityBadge::new(("voice-act", uid as u64), act).size(15.).glyph_size(13.))
+            this.child(ActivityBadge::new(("voice-act", uid as u64), act).show_app_icon().size(20.).glyph_size(16.))
         })
 }
 
@@ -464,7 +474,7 @@ impl Render for ChannelSidebar {
             let p = cx.theme().palette;
             (p.font_weight_emphasis, p.tracking_title, p.tracking_section)
         };
-        let (view, server, active_channel) = self.nav.clone();
+        let (view, server, active_channel, active_thread) = self.nav.clone();
         let community = server.and_then(|id| model.community(id, cx));
         self.follow(community.as_ref(), cx);
         let me = model.auth.read(cx).uid;
@@ -538,6 +548,15 @@ impl Render for ChannelSidebar {
 
         let mut people = HashSet::new();
         let mut speakers = HashSet::new();
+        if self.voice_roster_server != server {
+            self.voice_members.clear();
+            self.voice_roster_server = None;
+        }
+        let animate_joins = self.voice_roster_server == server && server.is_some();
+        let prev_voice_members = std::mem::take(&mut self.voice_members);
+        let mut next_voice_members: HashMap<(ChannelId, Uid), u64> = HashMap::new();
+        let mut join_seq = self.join_seq;
+        let reduce_motion = cx.reduce_motion();
         let mut rows: Vec<AnyElement> = Vec::new();
 
         let mut voice_row = |c: &Channel, rows: &mut Vec<AnyElement>| {
@@ -607,7 +626,7 @@ impl Render for ChannelSidebar {
                     }
                 })
                 .on_drop::<MemberDrag>(member_drop(server, drop_target.clone()))
-                .child(channel_icon(text_channel, icon, true))
+                .child(channel_icon(text_channel, icon, ChannelKind::Voice))
                 .child(
                     div().min_w_0().text_color(fg).child(
                         Label::new(c.name.clone()).font(FontRole::Channel).size(text_channel).weight(weight).truncate(),
@@ -740,7 +759,7 @@ impl Render for ChannelSidebar {
                                 let primary = t.color_text_primary;
                                 this.group_hover(group.clone(), move |s| s.text_color(primary))
                             })
-                            .child(Label::new(name).font(FontRole::Channel).size(text_member).truncate()),
+                            .child(Label::new(name).font(FontRole::Channel).size(text_member + 1.).truncate()),
                     )
                     .child(participant_badges(
                         uid,
@@ -750,7 +769,46 @@ impl Render for ChannelSidebar {
                         decibell_common::activity_of(uid, cx),
                         &t,
                     ));
-                items.push(row.into_any_element());
+                let key = (c.id.clone(), uid);
+                let anim_seq = if let Some(&existing) = prev_voice_members.get(&key) {
+                    existing
+                } else if animate_joins {
+                    join_seq += 1;
+                    join_seq
+                } else {
+                    0
+                };
+                next_voice_members.insert(key, anim_seq);
+                let item: AnyElement = if anim_seq > 0 && !reduce_motion {
+                    const JOIN_EASE: decibell_ui::motion::CubicBezier =
+                        decibell_ui::motion::CubicBezier::new(0.16, 1.0, 0.3, 1.0);
+                    let accent = t.color_accent;
+                    let radius = t.radius_sm;
+                    div()
+                        .relative()
+                        .child(row)
+                        .with_animation(
+                            ("voice-member-join", anim_seq),
+                            Animation::new(Duration::from_millis(300)).with_easing(JOIN_EASE.easing()),
+                            move |el, progress| {
+                                let inv = 1. - progress;
+                                let el = el
+                                    .opacity(progress)
+                                    .left(px(-10. * inv))
+                                    .rounded(radius)
+                                    .bg(accent.opacity(0.18 * inv * inv));
+                                if progress < 0.99 {
+                                    el.overflow_hidden().max_h(px(34. * progress))
+                                } else {
+                                    el
+                                }
+                            },
+                        )
+                        .into_any_element()
+                } else {
+                    row.into_any_element()
+                };
+                items.push(item);
             }
             // The member list is part of the channel's drop zone (`memberDropHandlers` on the row
             // and its list together).
@@ -775,7 +833,12 @@ impl Render for ChannelSidebar {
         let text_row = |c: &Channel, rows: &mut Vec<AnyElement>| {
             let cx = cxr;
             let Some(server) = server else { return };
-            let active = active_channel.as_deref() == Some(&*c.id) && view == ActiveView::Server;
+            // A text channel is highlighted as active when selected and NOT viewing a child thread;
+            // a forum channel stays highlighted even when viewing one of its posts in split view.
+            let viewing_child_thread = c.kind == ChannelKind::Text
+                && active_channel.as_deref() == Some(&*c.id)
+                && active_thread.is_some();
+            let active = active_channel.as_deref() == Some(&*c.id) && view == ActiveView::Server && !viewing_child_thread;
             let group: SharedString = format!("text-row-{}", c.id).into();
             let id = c.id.clone();
             let manageable = row_manageable(c);
@@ -805,7 +868,7 @@ impl Render for ChannelSidebar {
                         }
                         let nav = Model::global(cx).nav.clone();
                         nav.update(cx, |nav, cx| {
-                            if nav.active_channel.as_ref() != Some(&id) {
+                            if nav.active_channel.as_ref() != Some(&id) || nav.active_thread.is_some() {
                                 nav.set_active_channel(Some(id.clone()), cx);
                             }
                             nav.set_active_view(ActiveView::Server, cx);
@@ -821,7 +884,7 @@ impl Render for ChannelSidebar {
                         }
                     }
                 }))
-                .child(channel_icon(text_channel, if active { t.color_accent_bright } else { t.color_text_muted }, false))
+                .child(channel_icon(text_channel, if active { t.color_accent_bright } else { t.color_text_muted }, c.kind))
                 .child(
                     div()
                         .min_w_0()
@@ -849,6 +912,95 @@ impl Render for ChannelSidebar {
                 })
                 .when(manageable, |this| this.child(settings_gear(&group, id.clone(), &t)));
             rows.push(row.into_any_element());
+
+            // Nested threads under Text channels: joined active threads persist; an unjoined
+            // thread being viewed appears ephemerally while open and vanishes once closed.
+            if c.kind == ChannelKind::Text {
+                if let Some(comm) = &community {
+                    let threads = comm.threads.read(cx);
+                    let list = threads.sidebar_threads(&c.id, active_thread.as_deref());
+                    if !list.is_empty() {
+                        let parent_id = c.id.clone();
+                        let mut thread_els: Vec<AnyElement> = Vec::with_capacity(list.len());
+                        for th in list {
+                            let tid = th.id.clone();
+                            let th_active = active_thread.as_deref() == Some(&*tid) && view == ActiveView::Server;
+                            let th_joined = th.joined;
+                            let th_locked = th.locked;
+                            let th_name = th.name.clone();
+                            let pid = parent_id.clone();
+                            let tid_click = tid.clone();
+                            let t_row = div()
+                                .id(gpui::ElementId::Name(format!("sidebar-thread-{tid}").into()))
+                                .relative()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .rounded(t.radius_sm)
+                                .px_2()
+                                .py(px(5. * scale))
+                                .cursor_pointer()
+                                .map(|this| {
+                                    if th_active {
+                                        this.bg(t.color_surface_active)
+                                            .child(div().absolute().left_0().top(px(3.)).bottom(px(3.)).w(px(2.)).rounded(px(1.)).bg(t.color_accent))
+                                    } else {
+                                        this.hover(|s| s.bg(t.color_surface_hover))
+                                    }
+                                })
+                                .on_click(move |_: &ClickEvent, _, cx| {
+                                    actions::threads::open_thread(server, pid.clone(), tid_click.clone(), cx);
+                                })
+                                .child(
+                                    Icon::new(IconName::ChatThread)
+                                        .size(px(13.))
+                                        .color(if th_active { t.color_accent_bright } else { t.color_text_muted }),
+                                )
+                                .child(
+                                    div().min_w_0().flex_1().child(
+                                        Label::new(th_name)
+                                            .font(FontRole::Channel)
+                                            .size((text_channel - 1.).max(11.5))
+                                            .weight(if th_active { 600. } else { 400. })
+                                            .color(if th_active {
+                                                t.color_text_bright
+                                            } else if th_joined {
+                                                t.color_text_secondary
+                                            } else {
+                                                t.color_text_muted
+                                            })
+                                            .truncate(),
+                                    ),
+                                )
+                                .when(!th_joined, |this| {
+                                    this.child(
+                                        Label::new("Viewing")
+                                            .size(9.5)
+                                            .weight(500.)
+                                            .color(t.color_text_muted),
+                                    )
+                                })
+                                .when(th_locked, |this| {
+                                    this.child(Icon::new(IconName::ChatLock).size(px(10.)).color(t.color_text_muted))
+                                });
+                            thread_els.push(t_row.into_any_element());
+                        }
+                        rows.push(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .ml(px(17.))
+                                .pl_2()
+                                .py_0p5()
+                                .border_l_1()
+                                .border_color(t.color_border_divider)
+                                .children(thread_els)
+                                .into_any_element(),
+                        );
+                    }
+                }
+            }
         };
 
         // Flat Discord-style grouping: a channel belongs to the nearest category above it.
@@ -961,7 +1113,7 @@ impl Render for ChannelSidebar {
                             .into_any_element(),
                     );
                 }
-                ChannelKind::Voice | ChannelKind::Text | ChannelKind::Unknown => {
+                ChannelKind::Voice | ChannelKind::Text | ChannelKind::Forum | ChannelKind::Unknown => {
                     if category.as_ref().is_some_and(|(_, collapsed)| *collapsed) {
                         continue;
                     }
@@ -979,6 +1131,11 @@ impl Render for ChannelSidebar {
         }
         self.people = people;
         self.speakers = speakers;
+        self.voice_members = next_voice_members;
+        self.join_seq = join_seq;
+        if !channels.is_empty() {
+            self.voice_roster_server = server;
+        }
         let shown = self.compute_shown(cx);
         if shown != self.shown {
             self.shown = shown;

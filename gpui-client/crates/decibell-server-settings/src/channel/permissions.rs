@@ -63,7 +63,7 @@ fn split_target(key: &str) -> (&str, &str) {
 /// whatever they're set to.
 pub fn groups_for(kind: ChannelKind) -> &'static [PermissionGroup] {
     match kind {
-        ChannelKind::Text => &[PermissionGroup::General, PermissionGroup::Text],
+        ChannelKind::Text | ChannelKind::Forum => &[PermissionGroup::General, PermissionGroup::Text],
         ChannelKind::Voice => &[PermissionGroup::General, PermissionGroup::Voice],
         _ => &[PermissionGroup::General, PermissionGroup::Text, PermissionGroup::Voice],
     }

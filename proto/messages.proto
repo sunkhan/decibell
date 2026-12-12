@@ -325,6 +325,26 @@ message Packet {
     MEMBERSHIP_REMOVED   = 179;   // central→every session of the account (a device's own clean-up: its other sessions)
     // Activity presence (Playing {game}, Listening to {track}, Rich Presence IPC): session-only.
     SET_ACTIVITY_REQ     = 180;   // client→central
+    // Threads (inside text channels) and Forum channels.
+    THREAD_CREATE_REQ     = 181;  // client→community
+    THREAD_CREATE_RES     = 182;  // community→requester
+    THREAD_CREATED        = 183;  // community→parent channel viewers
+    THREAD_LIST_REQ       = 184;  // client→community
+    THREAD_LIST_RES       = 185;  // community→requester
+    THREAD_UPDATE_REQ     = 186;  // client→community
+    THREAD_UPDATE_RES     = 187;  // community→requester
+    THREAD_UPDATED        = 188;  // community→parent channel viewers
+    THREAD_DELETE_REQ     = 189;  // client→community
+    THREAD_DELETE_RES     = 190;  // community→requester
+    THREAD_DELETED        = 191;  // community→parent channel viewers
+    THREAD_JOIN_REQ       = 192;  // client→community
+    THREAD_LEAVE_REQ      = 193;  // client→community
+    THREAD_MEMBERS_REQ    = 194;  // client→community
+    THREAD_MEMBERS_RES    = 195;  // community→requester
+    THREAD_MEMBER_UPDATED = 196;  // community→parent channel viewers
+    FORUM_TAG_UPSERT_REQ  = 197;  // client→community (MANAGE_CHANNELS)
+    FORUM_TAG_DELETE_REQ  = 198;  // client→community (MANAGE_CHANNELS)
+    FORUM_TAGS_UPDATED    = 199;  // community→channel viewers
   }
 
   Type type = 1;
@@ -548,6 +568,25 @@ message Packet {
     PasswordChangeResponse   password_change_res    = 180;
     MembershipRemoved        membership_removed     = 181;
     SetActivityRequest       set_activity_req       = 182;
+    ThreadCreateRequest      thread_create_req      = 183;
+    ThreadCreateResponse     thread_create_res      = 184;
+    ThreadCreated            thread_created         = 185;
+    ThreadListRequest        thread_list_req        = 186;
+    ThreadListResponse       thread_list_res        = 187;
+    ThreadUpdateRequest      thread_update_req      = 188;
+    ThreadUpdateResponse     thread_update_res      = 189;
+    ThreadUpdated            thread_updated         = 190;
+    ThreadDeleteRequest      thread_delete_req      = 191;
+    ThreadDeleteResponse     thread_delete_res      = 192;
+    ThreadDeleted            thread_deleted         = 193;
+    ThreadMembershipRequest  thread_join_req        = 194;
+    ThreadMembershipRequest  thread_leave_req       = 195;
+    ThreadMembersRequest     thread_members_req     = 196;
+    ThreadMembersResponse    thread_members_res     = 197;
+    ThreadMemberUpdated      thread_member_updated  = 198;
+    ForumTagUpsertRequest    forum_tag_upsert_req   = 199;
+    ForumTagDeleteRequest    forum_tag_delete_req   = 200;
+    ForumTagsUpdated         forum_tags_updated     = 201;
   }
 }
 
@@ -1007,7 +1046,7 @@ message ChannelInfo {
   // nearest CATEGORY row above it in position order; channels before
   // the first category are uncategorized. Categories can't nest, carry
   // no messages, and ignore the retention/bitrate fields.
-  enum Type { TEXT = 0; VOICE = 1; CATEGORY = 2; }
+  enum Type { TEXT = 0; VOICE = 1; CATEGORY = 2; FORUM = 3; }
   Type type = 3;
   // Opus bitrate (kbps) for voice channels. 0 / unset means "use client default".
   int32 voice_bitrate_kbps = 4;
@@ -1044,9 +1083,17 @@ message ChannelInfo {
   // CATEGORY rows: whether channels can follow this category's
   // overwrites. Off (the default) = the category only groups channels.
   bool category_sync = 14;
-  // Text channels: what the channel is for, shown next to its name in the
-  // header. Plain text, ≤ 1024 bytes, "" = none. MANAGE_CHANNELS edits it.
+  // Text / Forum channels: what the channel is for (or Forum guidelines), shown
+  // next to its name in the header. Plain text, ≤ 1024 bytes, "" = none.
   string topic = 15;
+  // Forum channels: custom tags members can apply to posts (ordered by position).
+  repeated ForumTag forum_tags = 16;
+  // Text / Forum channels: default inactivity auto-archive duration in minutes (0 = 1440 / 24h).
+  int32 default_auto_archive_minutes = 17;
+  // Forum channels: default post sort order (0 = recent activity, 1 = creation date).
+  int32 default_forum_sort = 18;
+  // Forum channels: require at least one tag when creating a post.
+  bool require_forum_tag = 19;
 }
 
 message CommunityAuthRequest {
@@ -1092,6 +1139,9 @@ message CommunityAuthResponse {
   // but sent to everyone so the state is consistent.
   bool public_listing = 11;
   int64 owner_uid = 12;   // users by uid (2026-10-15)
+  // Active (non-archived) threads in visible channels that the user is joined to
+  // (plus active text-channel threads), so the channel sidebar populates immediately.
+  repeated ThreadInfo threads = 13;
 }
 
 message ChannelMessage {
@@ -1143,6 +1193,13 @@ message ChannelMessage {
   int64 reply_to_sender_uid = 17;
   string sealed_sender = 18;
   string reply_to_sealed_sender = 19;
+  // Inline child thread summary when a thread was started from this message.
+  string thread_id = 20;
+  string thread_name = 21;
+  int32 thread_message_count = 22;
+  int64 thread_last_activity_at = 23;
+  bool thread_archived = 24;
+  bool thread_locked = 25;
 }
 
 message Attachment {
@@ -1398,9 +1455,15 @@ message ChannelUpdateRequest {
   // Was the encryption on/off switch. Encryption is chosen at creation
   // (ChannelCreateRequest.encrypted) and can't change.
   reserved 9;
-  // Text channels: the topic (clamped to 1024 bytes, "" clears it).
+  // Text / Forum channels: the topic or forum guidelines (clamped to 1024 bytes, "" clears it).
   // Absent = leave unchanged.
   optional string topic = 10;
+  // Text / Forum channels: default auto-archive minutes (60 / 1440 / 4320 / 10080). Absent = unchanged.
+  optional int32 default_auto_archive_minutes = 11;
+  // Forum channels: default sort (0 = recent activity, 1 = newest). Absent = unchanged.
+  optional int32 default_forum_sort = 12;
+  // Forum channels: require at least one tag per post. Absent = unchanged.
+  optional bool require_forum_tag = 13;
 }
 
 message ChannelUpdateResponse {
@@ -1940,6 +2003,10 @@ enum Permission {
   PERM_CHANGE_NICKNAME  = 4194304;  // 1<<22 — set own nickname
   PERM_EMBED_LINKS      = 8388608;  // 1<<23 — link previews on own messages
   PERM_SPEAK            = 16777216; // 1<<24 — voice audio is relayed
+  // --- threads & forums ---
+  PERM_CREATE_PUBLIC_THREADS    = 33554432;  // 1<<25 — start threads in text channels / create forum posts
+  PERM_SEND_MESSAGES_IN_THREADS = 67108864;  // 1<<26 — reply in existing unlocked threads & forum posts
+  PERM_MANAGE_THREADS           = 134217728; // 1<<27 — archive, lock, rename, pin, tag, delete any thread
 }
 
 message RoleInfo {
@@ -2977,4 +3044,179 @@ message EncryptedAttachmentMeta {
 message EncryptedMessageBody {
   string text = 1;
   repeated EncryptedAttachmentMeta attachments = 2;
+}
+
+// --- Threads & Forum Channels ---
+
+message ForumTag {
+  int64 id = 1;
+  string name = 2;       // ≤ 32 bytes
+  uint32 color = 3;      // 0xRRGGBB; 0 = default accent
+  string emoji = 4;      // optional short emoji/shortcode
+  bool moderated = 5;    // true = only MANAGE_THREADS holders may apply this tag
+  int32 position = 6;
+}
+
+message ThreadInfo {
+  string id = 1;
+  string parent_channel_id = 2;
+  // Non-zero when started from a specific message in a text channel.
+  int64 parent_message_id = 3;
+  string name = 4;
+  int64 creator_uid = 5;
+  string creator_name = 6;
+  int64 created_at = 7;
+  bool archived = 8;
+  int64 archived_at = 9;
+  bool locked = 10;
+  bool pinned = 11;
+  int32 auto_archive_minutes = 12;
+  int32 message_count = 13;
+  int64 last_message_id = 14;
+  int64 last_activity_at = 15;
+  int32 member_count = 16;
+  // Whether the recipient is currently joined/subscribed to this thread.
+  bool joined = 17;
+  repeated int64 tag_ids = 18;
+  // Forum post preview metadata (derived from the starter message).
+  int64 starter_message_id = 19;
+  string starter_preview = 20;
+  int32 starter_attachment_count = 21;
+  Attachment starter_thumbnail = 22;
+  // Parent channel's encryption flag (threads in E2EE text channels inherit its epoch key).
+  bool encrypted = 23;
+  // Starter message preview for text-channel threads created from a message.
+  string parent_message_sender = 24;
+  string parent_message_preview = 25;
+}
+
+message ThreadCreateRequest {
+  string parent_channel_id = 1;
+  // Optional: message id in a text channel to attach the thread to (0 for standalone or forum post).
+  int64 parent_message_id = 2;
+  string name = 3;
+  // Initial message body (required for forum posts; optional for text-channel threads).
+  string content = 4;
+  repeated int64 attachment_ids = 5;
+  repeated int64 tag_ids = 6;
+  // Optional auto-archive override in minutes (0 = parent channel default).
+  int32 auto_archive_minutes = 7;
+  // Encrypted parent channel: sealed initial message body.
+  bytes envelope = 8;
+  string nonce = 9;
+}
+
+message ThreadCreateResponse {
+  bool success = 1;
+  string message = 2;
+  ThreadInfo thread = 3;
+}
+
+message ThreadCreated {
+  ThreadInfo thread = 1;
+}
+
+message ThreadListRequest {
+  string parent_channel_id = 1;
+  // false = active (non-archived) threads/posts; true = archived.
+  bool archived = 2;
+  // Optional pagination cursor (0 = from top).
+  int64 before_timestamp = 3;
+  int32 limit = 4;
+  // Optional sort override for forums: 0 = recent activity, 1 = creation date.
+  int32 sort = 5;
+  // Optional tag filter (empty = all).
+  repeated int64 tag_ids = 6;
+  // Optional substring search on title / starter preview.
+  string query = 7;
+}
+
+message ThreadListResponse {
+  bool success = 1;
+  string message = 2;
+  string parent_channel_id = 3;
+  bool archived = 4;
+  repeated ThreadInfo threads = 5;
+  bool has_more = 6;
+}
+
+message ThreadUpdateRequest {
+  string thread_id = 1;
+  optional string name = 2;
+  optional bool archived = 3;
+  optional bool locked = 4;
+  optional bool pinned = 5;
+  optional int32 auto_archive_minutes = 6;
+  // Set true to replace the thread's tags with `tag_ids`.
+  bool replace_tags = 7;
+  repeated int64 tag_ids = 8;
+}
+
+message ThreadUpdateResponse {
+  bool success = 1;
+  string message = 2;
+  ThreadInfo thread = 3;
+}
+
+message ThreadUpdated {
+  ThreadInfo thread = 1;
+}
+
+message ThreadDeleteRequest {
+  string thread_id = 1;
+}
+
+message ThreadDeleteResponse {
+  bool success = 1;
+  string message = 2;
+  string thread_id = 3;
+}
+
+message ThreadDeleted {
+  string thread_id = 1;
+  string parent_channel_id = 2;
+  int64 parent_message_id = 3;
+}
+
+message ThreadMembershipRequest {
+  string thread_id = 1;
+}
+
+message ThreadMembersRequest {
+  string thread_id = 1;
+}
+
+message ThreadMembersResponse {
+  bool success = 1;
+  string message = 2;
+  string thread_id = 3;
+  repeated int64 member_uids = 4;
+}
+
+message ThreadMemberUpdated {
+  string thread_id = 1;
+  string parent_channel_id = 2;
+  int64 uid = 3;
+  bool joined = 4;
+  int32 member_count = 5;
+}
+
+message ForumTagUpsertRequest {
+  string channel_id = 1;
+  // 0 = create new tag; >0 = update existing tag.
+  int64 id = 2;
+  string name = 3;
+  uint32 color = 4;
+  string emoji = 5;
+  bool moderated = 6;
+}
+
+message ForumTagDeleteRequest {
+  string channel_id = 1;
+  int64 tag_id = 2;
+}
+
+message ForumTagsUpdated {
+  string channel_id = 1;
+  repeated ForumTag tags = 2;
 }

@@ -62,6 +62,7 @@ impl RowPos {
 pub enum RowAction {
     Copy,
     Reply,
+    Thread,
     Edit,
     Delete,
 }
@@ -94,6 +95,8 @@ pub enum Target {
     CodeBody(u32),
     /// A media placeholder.
     Media,
+    /// Inline child thread preview card beneath a starter message.
+    ThreadCard,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -150,6 +153,8 @@ pub struct RowSpec<'a> {
     pub slot_heights: [Option<f32>; 3],
     /// Draw the row as a notice card (no avatar, header, actions or slots).
     pub notice: Option<RowNotice>,
+    /// Whether the local user may start a public thread from this message.
+    pub can_create_thread: bool,
 }
 
 /// A fenced code block's box (CodeBlock.tsx).
@@ -217,6 +222,15 @@ enum Body {
     Card { card: [f32; 4], layout: Rc<Layout> },
 }
 
+struct ThreadCardLayout {
+    /// `[x, y, w, h]` relative to `bubble_y`.
+    bounds: [f32; 4],
+    name: Rc<Layout>,
+    meta: Rc<Layout>,
+    archived: bool,
+    locked: bool,
+}
+
 /// See the module doc.
 pub struct RowLayout {
     pub height: f32,
@@ -247,6 +261,8 @@ pub struct RowLayout {
     /// Slot tops (attachments, inflight, embeds) from the bubble's top, and their heights.
     slots: [(f32, f32); 3],
     media: Vec<MediaBox>,
+    thread_card: Option<ThreadCardLayout>,
+    can_thread: bool,
     sender: Uid,
     /// The list draws this row's bubble itself for now (the last row's `fadeUp` entrance, with
     /// an opacity the rows' own paint can't apply): [`Self::paint`] draws only the day divider.
@@ -256,6 +272,14 @@ pub struct RowLayout {
 const SLOT_ATTACHMENTS: usize = 0;
 const SLOT_INFLIGHT: usize = 1;
 const SLOT_EMBEDS: usize = 2;
+
+fn reply_count_label(count: i32) -> String {
+    match count {
+        0 => "No replies".to_string(),
+        1 => "1 reply".to_string(),
+        n => format!("{n} replies"),
+    }
+}
 
 fn darker(color: Hsla) -> Hsla {
     // `color-mix(in srgb, av-N 72%, #000)`.
@@ -324,7 +348,7 @@ pub struct ActionBar {
     /// Row-local x coordinate of the 1 px vertical hairline before Delete, when safe actions and
     /// Delete are both present.
     pub divider_x: Option<f32>,
-    buttons: [Option<(RowAction, [f32; 4])>; 4],
+    buttons: [Option<(RowAction, [f32; 4])>; 5],
     len: usize,
 }
 
@@ -569,6 +593,36 @@ impl RowLayout {
             cy += height;
         }
 
+        let thread_card = if !spec.editing {
+            message.thread.as_ref().map(|ts| {
+                const CARD_MT: f32 = 6.;
+                const CARD_H: f32 = 34.;
+                const PAD_L: f32 = 32.; // 10 px pad + 14 px icon + 8 px gap
+                const PAD_R: f32 = 24.; // chevron + pad
+                cy += CARD_MT;
+                let card_w = content_width.clamp(160., 380.);
+                let meta_str = if ts.archived {
+                    format!("{} · Archived", reply_count_label(ts.message_count))
+                } else {
+                    reply_count_label(ts.message_count)
+                };
+                let meta = label(&meta_str, &style.time, Wrapping::TRUNCATE, (card_w * 0.45).max(50.));
+                let name_max = (card_w - PAD_L - PAD_R - meta.width() - 12.).max(60.);
+                let name = label(&ts.name, &style.reply_name, Wrapping::TRUNCATE, name_max);
+                let bounds = [content_x, flex_top + cy, card_w, CARD_H];
+                cy += CARD_H;
+                ThreadCardLayout {
+                    bounds,
+                    name,
+                    meta,
+                    archived: ts.archived,
+                    locked: ts.locked,
+                }
+            })
+        } else {
+            None
+        };
+
         let height = if grouped {
             let gutter = time.as_ref().map_or(0., |time| time.height());
             GROUPED_PAD_Y + cy.max(gutter) + GROUPED_PAD_Y
@@ -603,6 +657,8 @@ impl RowLayout {
             maths,
             slots,
             media,
+            thread_card,
+            can_thread: spec.can_create_thread,
             sender: message.sender_uid,
             overlaid: std::cell::Cell::new(false),
         }
@@ -647,6 +703,8 @@ impl RowLayout {
             maths: Vec::new(),
             slots: [(0., 0.); 3],
             media: Vec::new(),
+            thread_card: None,
+            can_thread: false,
             sender: message.sender_uid,
             overlaid: std::cell::Cell::new(false),
         }
@@ -801,7 +859,7 @@ impl RowLayout {
         if matches!(self.body, Body::Editor { .. } | Body::Card { .. }) {
             return None;
         }
-        let mut safe = [None; 3];
+        let mut safe = [None; 4];
         let mut safe_len = 0usize;
         if self.can_copy() {
             safe[safe_len] = Some(RowAction::Copy);
@@ -809,6 +867,10 @@ impl RowLayout {
         }
         if self.facts.can_reply {
             safe[safe_len] = Some(RowAction::Reply);
+            safe_len += 1;
+        }
+        if self.can_thread && self.message.thread.is_none() && self.message.is_stored() {
+            safe[safe_len] = Some(RowAction::Thread);
             safe_len += 1;
         }
         if self.facts.can_edit {
@@ -829,7 +891,7 @@ impl RowLayout {
         let bar_y = (self.bubble_y - ACTION_OVERHANG).max(min_top);
         let btn_y = bar_y + ACTION_BAR_PAD;
 
-        let mut buttons = [None; 4];
+        let mut buttons = [None; 5];
         let mut len = 0usize;
         let mut x = bar_x + ACTION_BAR_PAD;
         for (i, action) in safe[..safe_len].iter().flatten().enumerate() {
@@ -948,6 +1010,12 @@ impl RowLayout {
                     _ => RowPos::START,
                 };
                 return RowHit { target: Target::Time, pos };
+            }
+        }
+        if let Some(card) = &self.thread_card {
+            let [cx, cy, cw, ch] = card.bounds;
+            if inside([cx, self.bubble_y + cy, cw, ch]) {
+                return RowHit { target: Target::ThreadCard, pos: RowPos::END };
             }
         }
         for boxed in &self.media {
@@ -1703,6 +1771,59 @@ impl RowLayout {
             }
         }
 
+        // Inline child thread preview card beneath a starter message.
+        if let Some(card) = &self.thread_card {
+            let [rx, ry, rw, rh] = card.bounds;
+            let bounds = Bounds::new(at(rx, self.bubble_y + ry), size(snap(rw), snap(rh)));
+            let over = paint.target == Target::ThreadCard;
+            let bg = if over { style.surface_hover } else { style.bg_light };
+            let border = if over { style.accent.opacity(0.45) } else { style.border_divider };
+            window.paint_quad(quad(
+                bounds,
+                Corners::all(style.radius_md),
+                faded(bg),
+                Edges::all(px(1.)),
+                faded(border),
+                BorderStyle::default(),
+            ));
+            let glyph_y = bounds.origin.y + snap((rh - 14.) / 2.);
+            let glyph = Bounds::new(point(bounds.origin.x + px(10.), glyph_y), size(px(14.), px(14.)));
+            let icon_color = if card.archived { style.text_muted } else { style.accent_bright };
+            icon(
+                if card.locked { IconName::ChatLock } else { IconName::ChatThread },
+                glyph,
+                faded(icon_color),
+                window,
+                cx,
+            );
+            let name_y = bounds.origin.y + snap((rh - card.name.height()) / 2.);
+            card.name.paint(
+                point(bounds.origin.x + px(30.), name_y),
+                &PaintOptions {
+                    color: Some(faded(if over { style.text_bright } else { style.text_primary })),
+                    ..PaintOptions::default()
+                },
+                window,
+                cx,
+            );
+            let meta_x = bounds.origin.x + px(30.) + px(card.name.width()) + px(8.);
+            let meta_y = bounds.origin.y + snap((rh - card.meta.height()) / 2.);
+            card.meta.paint(
+                point(meta_x, meta_y),
+                &PaintOptions {
+                    color: Some(faded(style.text_muted)),
+                    ..PaintOptions::default()
+                },
+                window,
+                cx,
+            );
+            let chev = Bounds::new(
+                point(bounds.origin.x + snap(rw) - px(20.), bounds.origin.y + snap((rh - 12.) / 2.)),
+                size(px(12.), px(12.)),
+            );
+            icon(IconName::ChevronRight, chev, faded(if over { style.text_bright } else { style.text_muted }), window, cx);
+        }
+
         // Hover actions are painted in the list's top-most pass (`MessageList::paint_hover_actions`)
         // so the overhanging floating dock always renders above neighbouring rows and media slots.
     }
@@ -1788,6 +1909,7 @@ impl RowLayout {
                 RowAction::Copy if paint.message_copied => (IconName::ChatCopied, style.success),
                 RowAction::Copy => (IconName::ChatCopy, if over { style.text_bright } else { style.text_secondary }),
                 RowAction::Reply => (IconName::ChatReply, if over { style.text_bright } else { style.text_secondary }),
+                RowAction::Thread => (IconName::ChatThread, if over { style.accent_bright } else { style.text_secondary }),
                 RowAction::Edit => (IconName::ChatEdit, if over { style.text_bright } else { style.text_secondary }),
                 RowAction::Delete => (
                     IconName::ChatTrash,

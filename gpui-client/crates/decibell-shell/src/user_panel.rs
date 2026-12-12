@@ -742,9 +742,9 @@ impl Render for UserPanel {
                 .items_center()
                 .gap_1()
                 .min_w_0()
-                .when(streaming, |row| row.child(StreamingBadge::new("user-panel-live").size(12.)))
+                .when(streaming, |row| row.child(StreamingBadge::new("user-panel-live").size(14.)))
                 .when_some((!streaming).then_some(activity).flatten(), |row, act| {
-                    row.child(ActivityBadge::new("user-panel-act", act).size(13.).glyph_size(11.))
+                    row.child(ActivityBadge::new("user-panel-act", act).size(16.).glyph_size(14.))
                 })
                 .child(
                     div().min_w_0().child(
@@ -757,12 +757,12 @@ impl Render for UserPanel {
                 .into_any_element(),
             (None, true, _) => StreamingLine::new()
                 .size(cx.theme().scaled.text_micro)
-                .icon_size(12.)
+                .icon_size(14.)
                 .into_any_element(),
             (None, false, Some(activity)) => ActivityLine::new(activity)
                 .size(cx.theme().scaled.text_micro)
                 .color(t.color_text_muted)
-                .icon_size(11.)
+                .icon_size(14.)
                 .into_any_element(),
             (None, false, None) => Label::new(SharedString::new_static(status.label()))
                 .font(FontRole::Meta)

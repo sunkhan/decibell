@@ -203,7 +203,7 @@ impl ServerBar {
 /// `data:image/<type>;base64,<bytes>` → an image GPUI decodes when drawn, through the bound every
 /// picture from the network passes (`network_picture::image`: a header over the caps is refused
 /// before GPUI decodes anything; audit 2, B-16).
-fn decode_data_url(url: &str) -> Option<Arc<Image>> {
+pub fn decode_data_url(url: &str) -> Option<Arc<Image>> {
     let rest = url.strip_prefix("data:")?;
     let (meta, payload) = rest.split_once(',')?;
     let mime = meta.strip_suffix(";base64")?;

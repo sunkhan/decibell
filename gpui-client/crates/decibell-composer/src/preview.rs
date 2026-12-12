@@ -72,6 +72,7 @@ impl PreviewCache {
             decrypt_error: None,
             suppress_embeds: false,
             preview: false,
+            thread: None,
         });
         // A grouped row: no header, no avatar; only the body (and its code / math blocks).
         let facts = RowFacts { grouped: true, ..RowFacts::default() };
@@ -93,6 +94,7 @@ impl PreviewCache {
             time_format: TimeFormat::Auto,
             space: SlotSpace { width, view_width: 0., view_height: 0., scale: style.scale },
             slot_heights: [None, None, None],
+            can_create_thread: false,
             notice: None,
         };
         let engine = Engine::global(cx);

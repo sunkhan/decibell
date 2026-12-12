@@ -78,8 +78,29 @@ pub fn directory(model: &Model, event: &CoreEvent, cx: &mut App) {
         E::StreamPresenceUpdated(p) => {
             community(model, p.streams.iter().map(|s| (s.owner_uid, s.owner_username.as_str())), cx)
         }
-        E::CommunityAuthResponded(p) => community(model, [(p.owner_uid, p.owner_username.as_str())], cx),
+        E::CommunityAuthResponded(p) => community(
+            model,
+            [(p.owner_uid, p.owner_username.as_str())]
+                .into_iter()
+                .chain(p.threads.iter().map(|t| (t.creator_uid, t.creator_name.as_str()))),
+            cx,
+        ),
         E::ServerMetaUpdated(p) => community(model, [(p.owner_uid, p.owner_username.as_str())], cx),
+        E::ThreadCreated(p) => community(model, [(p.thread.creator_uid, p.thread.creator_name.as_str())], cx),
+        E::ThreadUpdated(p) => community(model, [(p.thread.creator_uid, p.thread.creator_name.as_str())], cx),
+        E::ThreadListReceived(p) => {
+            community(model, p.threads.iter().map(|t| (t.creator_uid, t.creator_name.as_str())), cx)
+        }
+        E::ThreadCreateResponded(p) => {
+            if let Some(t) = &p.thread {
+                community(model, [(t.creator_uid, t.creator_name.as_str())], cx);
+            }
+        }
+        E::ThreadUpdateResponded(p) => {
+            if let Some(t) = &p.thread {
+                community(model, [(t.creator_uid, t.creator_name.as_str())], cx);
+            }
+        }
 
         // ── Events that name nobody the directory should learn ──
         // (No wildcard: a new event must be placed here or above.)
@@ -158,6 +179,11 @@ pub fn directory(model: &Model, event: &CoreEvent, cx: &mut App) {
         | E::ServerPictureChanged(_)
         | E::CallConnected(_)
         | E::CallFailed(_)
-        | E::CallDropped(_) => {}
+        | E::CallDropped(_)
+        | E::ThreadDeleteResponded(_)
+        | E::ThreadDeleted(_)
+        | E::ThreadMembersReceived(_)
+        | E::ThreadMemberUpdated(_)
+        | E::ForumTagsUpdated(_) => {}
     }
 }

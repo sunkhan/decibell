@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use decibell_common::{display_name, person_name_color, user_name, want_member};
-use decibell_model::chat::{Changes, MessageSlice, RowKey, ScrollPosition};
+use decibell_model::chat::{Changes, MessageSlice, RowKey, RowOp, ScrollPosition};
 use decibell_model::live::presence::avatars::AvatarsChanged;
 use decibell_model::stores::settings::TimeFormat;
 use decibell_model::stores::users::NamesChanged;
@@ -27,7 +27,7 @@ use decibell_ui::{ActiveTheme as _, ContextMenu, DismissEvent, FontRole, Icon, I
 use gpui::{
     AnyTooltip, AnyView, App, Bounds, ClickEvent, ClipboardItem, ContentMask, Context, DispatchPhase, Entity, EventEmitter, FocusHandle, Hitbox, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, ScrollDelta, ScrollEvent,
-    SharedString, Subscription, Task, Window, canvas, div, point, prelude::*, px,
+    SharedString, Subscription, Task, Window, canvas, div, fill, point, prelude::*, px, size,
 };
 
 use super::core::{ListCore, NEAR_PX, OVERDRAW_PX, Placement, RETAIN_PX, Side};
@@ -61,6 +61,19 @@ const MAX_APPEAR_SLIDE_PX: f32 = 76.;
 /// Minimum local rise for a new row (used when the channel isn't overflowing yet, so older rows
 /// stay anchored at the top while the new row still rises gently into place).
 const MIN_APPEAR_LIFT_PX: f32 = 14.;
+/// Message-delete animation: the deleted bubble dissolves gently to the left with a soft crimson
+/// highlight while neighbouring rows glide smoothly to close the vertical gap.
+const DELETE_DURATION: Duration = Duration::from_millis(260);
+const DELETE_EASE: motion::CubicBezier = motion::CubicBezier::new(0.22, 1.0, 0.36, 1.0);
+/// Fraction of `DELETE_DURATION` over which the deleted ghost fades out.
+const DELETE_FADE_FRAC: f32 = 0.62;
+/// Brief delay before the vertical gap starts collapsing so neighbouring rows never collide with
+/// the dissolving ghost.
+const DELETE_COLLAPSE_DELAY: f32 = 0.14;
+/// Horizontal drift (px) of the dissolving ghost bubble.
+const DELETE_SLIDE_X_PX: f32 = -14.;
+/// Cap the per-delete neighbouring shift so huge deleted code/media rows don't fly across the screen.
+const MAX_DELETE_SHIFT_PX: f32 = 180.;
 /// The pill's entrance (`animate-[fadeUp_0.18s_ease_both]`).
 const PILL_LIFT_PX: f32 = 6.;
 const PILL_IN: Transition = Transition::new(180, motion::EASE);
@@ -76,6 +89,36 @@ struct Appearing {
     /// Extra local upward lift (px) on top of the feed glide (non-zero when the feed shifted by
     /// less than `MIN_APPEAR_LIFT_PX`, e.g. in a short non-overflowing channel).
     extra_lift: f32,
+}
+
+/// One visible row that was just deleted: keeps its cached layout as a dissolving ghost while
+/// neighbouring rows glide smoothly to close its gap.
+struct Deleting {
+    layout: Rc<RowLayout>,
+    /// Screen-relative Y inside `bounds` right before deletion.
+    screen_y: f32,
+    width: f32,
+    /// First surviving row below the deleted row (`None` if the bottom-most row was deleted).
+    split_below_key: Option<RowKey>,
+    /// Layout `top` fallback if `split_below_key` itself is deleted while animating.
+    split_top: f64,
+    /// Initial vertical offset (px) for surviving rows above vs below the deleted row.
+    delta_above: f32,
+    delta_below: f32,
+    start: Instant,
+    /// Per-frame cached values updated in `prepare_delete` so `row_origin` does zero work in paint.
+    resolved_split: usize,
+    cur_above: f32,
+    cur_below: f32,
+    ghost_opacity: f32,
+    fade_t: f32,
+}
+
+struct PreDeleteRow {
+    key: RowKey,
+    nonce: Option<SharedString>,
+    layout: Rc<RowLayout>,
+    screen_y: f32,
 }
 
 /// A hover action's or code button's `title=` tooltip: pending (its delay running) or shown.
@@ -115,6 +158,8 @@ struct MessageMenu {
     id: i64,
     content: Option<SharedString>,
     can_reply: bool,
+    can_thread: bool,
+    thread_id: Option<decibell_model::ChannelId>,
     can_edit: bool,
     can_delete: bool,
 }
@@ -129,8 +174,10 @@ fn title_of(target: Target, message: &decibell_model::chat::Message, time_format
     Some(match target {
         Target::Action(RowAction::Copy) => SharedString::new_static("Copy message"),
         Target::Action(RowAction::Reply) => SharedString::new_static("Reply"),
+        Target::Action(RowAction::Thread) => SharedString::new_static("Create Thread"),
         Target::Action(RowAction::Edit) => SharedString::new_static("Edit message"),
         Target::Action(RowAction::Delete) => SharedString::new_static("Delete message (Shift+click to skip confirmation)"),
+        Target::ThreadCard => SharedString::new_static("Open thread"),
         Target::CodeCopy(_) => SharedString::new_static("Copy code"),
         Target::ReplyLine => SharedString::new_static("Jump to message"),
         Target::Time => decibell_model::regional::Regional::get().full_date_time(message.timestamp?, time_format).into(),
@@ -143,6 +190,10 @@ fn title_of(target: Target, message: &decibell_model::chat::Message, time_format
 pub enum ListEvent {
     /// The reply arrow on a message: the composer's reply target.
     Reply(i64),
+    /// Start a new public thread from this message.
+    CreateThread(i64),
+    /// Open an existing child thread from its inline preview card.
+    OpenThread(decibell_model::ChannelId),
     /// The trash on a message (`skip_confirm`: Shift was held).
     Delete { id: i64, skip_confirm: bool },
     /// A link was clicked (not an invite: those open the join confirmation themselves), as
@@ -245,6 +296,8 @@ pub struct MessageList {
     tip_suppressed: Option<(RowKey, Target)>,
     /// Rows currently fading/rising in at the tail of the list.
     appearing: Vec<Appearing>,
+    /// Rows that were just deleted and are dissolving while neighbouring rows close their gap.
+    deleting: Vec<Deleting>,
     /// Whole-feed upward glide when new rows arrive while pinned at the bottom: `(start, from_px)`.
     feed_slide: Option<(Instant, f32)>,
     /// Smoothly scrolling to the absolute bottom (re-aimed if newly measured rows shift `max`).
@@ -429,6 +482,7 @@ impl MessageList {
             message_menu: None,
             tip_suppressed: None,
             appearing: Vec::new(),
+            deleting: Vec::new(),
             feed_slide: None,
             auto_scroll_bottom: false,
             pending_jump: None,
@@ -733,6 +787,7 @@ impl MessageList {
             space,
             slot_heights: [slot_height(&attachments, cx), slot_height(&inflight, cx), slot_height(&embeds, cx)],
             notice: if editing { None } else { self.source.notice(&message, cx) },
+            can_create_thread: self.source.can_create_thread(cx),
         };
         let view = cx.weak_entity();
         let ready = move || -> Box<dyn FnOnce(&mut App)> {
@@ -871,6 +926,7 @@ impl MessageList {
         if stamp != self.style_stamp {
             self.style_stamp = stamp;
             self.style = Some(ChatStyle::new(scale, cx));
+            self.deleting.clear();
             self.invalidate_where(|_| true);
         }
         self.bounds = bounds;
@@ -883,6 +939,37 @@ impl MessageList {
             (key, top - scroll)
         });
         let prev_feed_slide = self.feed_slide_offset(now);
+        let prev_jump_slide = self.jump_slide_offset(now);
+
+        // Snapshot visible rows ONLY on the frame a delete splice arrives (zero allocations on
+        // normal frames) so we can dissolve the deleted bubble and smoothly collapse its gap.
+        let pre_delete: Vec<PreDeleteRow> = if prev_placement_hold && !cx.reduce_motion() && self.drawn.last > self.drawn.first {
+            let has_delete = matches!(
+                self.slice.read(cx).changes_since(self.core.seen),
+                Changes::Ops(ops) if ops.iter().any(|op| matches!(op, RowOp::Splice { removed, inserted: 0, .. } if *removed > 0))
+            );
+            if has_delete {
+                let prev_scroll = self.core.scroller.position(now);
+                let prev_base_slide = prev_jump_slide + prev_feed_slide;
+                (self.drawn.first..self.drawn.last.min(self.core.len()))
+                    .filter_map(|i| {
+                        let entry = &self.core.entries[i];
+                        let layout = entry.layout.clone()?;
+                        let screen_y = (self.core.top(i) - prev_scroll) as f32 + prev_base_slide + self.delete_offset_for_index_at(i, now);
+                        Some(PreDeleteRow {
+                            key: entry.key.clone(),
+                            nonce: entry.message.nonce.clone(),
+                            layout,
+                            screen_y,
+                        })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
 
         let changed = self.sync(now, cx);
         let pinned = !self.windowed(cx);
@@ -894,6 +981,7 @@ impl MessageList {
         let width = (full - if overflowing { BAR } else { 0. } - self.pad_right).max(1.);
         if width != self.width {
             self.width = width;
+            self.deleting.clear();
             self.invalidate_where(|_| true);
         }
         self.core.set_viewport(height, pinned, now);
@@ -908,8 +996,68 @@ impl MessageList {
         if self.core.content_height() > height + 0.5 && !overflowing && self.width == (full - self.pad_right).max(1.) {
             // Measuring made it overflow: the rows get the narrower width in this same frame.
             self.width = (full - BAR - self.pad_right).max(1.);
+            self.deleting.clear();
             self.invalidate_where(|_| true);
             self.measure_visible(now, cx);
+        }
+
+        // Visible rows removed by a delete splice: keep each removed row as a dissolving ghost and
+        // smoothly glide neighbouring rows from their exact previous pixel to close the gap.
+        if changed && !pre_delete.is_empty() && matches!(self.placement, Placement::Hold) && !cx.reduce_motion() {
+            let new_scroll = self.core.scroller.position(now);
+            let cur_base_slide = self.jump_slide_offset(now) + self.feed_slide_offset(now);
+            for (k, row) in pre_delete.iter().enumerate() {
+                let still_present = self.core.index_of(&row.key).is_some()
+                    || row
+                        .nonce
+                        .as_ref()
+                        .is_some_and(|n| self.core.entries.iter().any(|e| e.message.nonce.as_ref() == Some(n)));
+                if still_present {
+                    continue;
+                }
+                let above = pre_delete[..k]
+                    .iter()
+                    .rev()
+                    .find_map(|r| self.core.index_of(&r.key).map(|idx| (idx, r.screen_y)));
+                let below = pre_delete[k + 1..]
+                    .iter()
+                    .find_map(|r| self.core.index_of(&r.key).map(|idx| (idx, r.key.clone(), r.screen_y)));
+                let delta_above = match above {
+                    Some((idx, old_y)) => {
+                        let cur_y = (self.core.top(idx) - new_scroll) as f32 + cur_base_slide + self.delete_offset_for_index_at(idx, now);
+                        let delta = (old_y - cur_y).clamp(-MAX_DELETE_SHIFT_PX, MAX_DELETE_SHIFT_PX);
+                        if delta.abs() > 0.5 { delta } else { 0. }
+                    }
+                    None => 0.,
+                };
+                let delta_below = match &below {
+                    Some((idx, _, old_y)) => {
+                        let cur_y = (self.core.top(*idx) - new_scroll) as f32 + cur_base_slide + self.delete_offset_for_index_at(*idx, now);
+                        let delta = (old_y - cur_y).clamp(-MAX_DELETE_SHIFT_PX, MAX_DELETE_SHIFT_PX);
+                        if delta.abs() > 0.5 { delta } else { 0. }
+                    }
+                    None => 0.,
+                };
+                let (split_below_key, split_top, resolved_split) = match below {
+                    Some((idx, key, _)) => (Some(key), self.core.top(idx), idx),
+                    None => (None, f64::INFINITY, self.core.len()),
+                };
+                self.deleting.push(Deleting {
+                    layout: row.layout.clone(),
+                    screen_y: row.screen_y,
+                    width: self.width,
+                    split_below_key,
+                    split_top,
+                    delta_above,
+                    delta_below,
+                    start: now,
+                    resolved_split,
+                    cur_above: delta_above,
+                    cur_below: delta_below,
+                    ghost_opacity: 1.,
+                    fade_t: 0.,
+                });
+            }
         }
 
         // New rows appended at the tail while pinned at the bottom: glide the feed smoothly upward
@@ -966,6 +1114,7 @@ impl MessageList {
         }
 
         self.prepare_appear(now, window);
+        let (delete_min_shift, delete_max_shift) = self.prepare_delete(now, window);
 
         let edges = self.core.edges(now);
         let position = self.core.scroller.position(now);
@@ -1001,8 +1150,8 @@ impl MessageList {
             None => 0.,
         };
         let slide = jump_slide + feed_slide;
-        let visible_top = snapped - slide.max(0.) as f64;
-        let visible_bottom = snapped + height - slide.min(0.) as f64;
+        let visible_top = snapped - (slide + delete_max_shift).max(0.) as f64;
+        let visible_bottom = snapped + height - (slide + delete_min_shift).min(0.) as f64;
         let range = self.core.rows_between(visible_top, visible_bottom);
         let moved = range.start != self.drawn.first || range.end != self.drawn.last || changed;
         self.drawn = Drawn { position: snapped, first: range.start, last: range.end, slide, exact: position };
@@ -1015,6 +1164,7 @@ impl MessageList {
             || self.slide.is_some()
             || self.feed_slide.is_some()
             || !self.appearing.is_empty()
+            || !self.deleting.is_empty()
             || self.drag == Drag::Select && self.autoscrolling()
         {
             window.request_animation_frame();
@@ -1707,6 +1857,12 @@ impl MessageList {
         self.tip = Some(Tip { row, target, label, at: None, view: None, _show: Some(show) });
     }
 
+    fn jump_slide_offset(&self, now: Instant) -> f32 {
+        let Some((start, from)) = self.slide else { return 0. };
+        let t = now.saturating_duration_since(start).as_secs_f32() / SLIDE.as_secs_f32();
+        if t >= 1. { 0. } else { from * (1. - ease_out(t)) }
+    }
+
     fn feed_slide_offset(&self, now: Instant) -> f32 {
         let Some((start, from)) = self.feed_slide else { return 0. };
         let t = now.saturating_duration_since(start).as_secs_f32() / APPEAR_DURATION.as_secs_f32();
@@ -1715,6 +1871,7 @@ impl MessageList {
 
     fn clear_appear(&mut self) {
         self.feed_slide = None;
+        self.deleting.clear();
         for a in std::mem::take(&mut self.appearing) {
             if let Some(index) = self.resolve_appearing_index(&a)
                 && let Some(layout) = self.core.entries[index].layout.as_ref()
@@ -1722,6 +1879,143 @@ impl MessageList {
                 layout.overlaid.set(false);
             }
         }
+    }
+
+    /// Vertical collapse offset (px) for row `index` at `now` (used while building new delete
+    /// snapshots before `prepare_delete` caches this frame's values).
+    fn delete_offset_for_index_at(&self, index: usize, now: Instant) -> f32 {
+        if self.deleting.is_empty() {
+            return 0.;
+        }
+        let mut sum = 0.;
+        for d in &self.deleting {
+            let t = now.saturating_duration_since(d.start).as_secs_f32() / DELETE_DURATION.as_secs_f32();
+            if t >= 1. {
+                continue;
+            }
+            let collapse_t = ((t - DELETE_COLLAPSE_DELAY) / (1. - DELETE_COLLAPSE_DELAY)).clamp(0., 1.);
+            let remaining = 1. - DELETE_EASE.y(collapse_t as f64) as f32;
+            let split = self.resolve_delete_split(d);
+            sum += if index < split { d.delta_above * remaining } else { d.delta_below * remaining };
+        }
+        sum
+    }
+
+    fn resolve_delete_split(&self, d: &Deleting) -> usize {
+        if let Some(key) = &d.split_below_key
+            && let Some(idx) = self.core.index_of(key)
+        {
+            return idx;
+        }
+        if !d.split_top.is_finite() {
+            return self.core.len();
+        }
+        self.core.rows_between(d.split_top, d.split_top + 1.).start.min(self.core.len())
+    }
+
+    /// Fast per-row vertical collapse offset (px) using values cached by [`Self::prepare_delete`].
+    pub(super) fn row_delete_offset(&self, index: usize) -> f32 {
+        if self.deleting.is_empty() {
+            return 0.;
+        }
+        let mut sum = 0.;
+        for d in &self.deleting {
+            sum += if index < d.resolved_split { d.cur_above } else { d.cur_below };
+        }
+        sum
+    }
+
+    /// Prunes expired delete animations and caches this frame's collapse offsets & ghost opacities.
+    /// Returns `(min_shift, max_shift)` so the visible row range covers rows gliding into view.
+    fn prepare_delete(&mut self, now: Instant, window: &mut Window) -> (f32, f32) {
+        if self.deleting.is_empty() {
+            return (0., 0.);
+        }
+        let mut kept = Vec::with_capacity(self.deleting.len());
+        let (mut min_shift, mut max_shift) = (0f32, 0f32);
+        for mut d in std::mem::take(&mut self.deleting) {
+            let t = now.saturating_duration_since(d.start).as_secs_f32() / DELETE_DURATION.as_secs_f32();
+            if t >= 1. {
+                continue;
+            }
+            let collapse_t = ((t - DELETE_COLLAPSE_DELAY) / (1. - DELETE_COLLAPSE_DELAY)).clamp(0., 1.);
+            let remaining = 1. - DELETE_EASE.y(collapse_t as f64) as f32;
+            let fade_t = (t / DELETE_FADE_FRAC).min(1.);
+            let fade_eased = DELETE_EASE.y(fade_t as f64) as f32;
+            d.resolved_split = self.resolve_delete_split(&d);
+            d.cur_above = d.delta_above * remaining;
+            d.cur_below = d.delta_below * remaining;
+            d.fade_t = fade_eased;
+            d.ghost_opacity = (1. - fade_eased).clamp(0., 1.);
+            min_shift += d.cur_above.min(d.cur_below).min(0.);
+            max_shift += d.cur_above.max(d.cur_below).max(0.);
+            kept.push(d);
+        }
+        self.deleting = kept;
+        if !self.deleting.is_empty() {
+            window.request_animation_frame();
+        }
+        (min_shift, max_shift)
+    }
+
+    /// Active deleting ghost overlays that still have visible opacity: `(index, opacity)`.
+    pub(super) fn deleting_ghosts(&self) -> Vec<(usize, f32)> {
+        if self.deleting.is_empty() {
+            return Vec::new();
+        }
+        self.deleting
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| (d.ghost_opacity > 0.005).then_some((i, d.ghost_opacity)))
+            .collect()
+    }
+
+    /// Paints one dissolving deleted row's bubble inside its opacity wrapper (clipped to viewport).
+    pub(super) fn paint_deleting_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(style) = self.style.clone() else { return };
+        let Some(d) = self.deleting.get(index) else { return };
+        let layout = d.layout.clone();
+        let fade = d.fade_t;
+        let width = d.width;
+        let screen_y = d.screen_y;
+        let origin = point(
+            self.bounds.left() + px(DELETE_SLIDE_X_PX * fade),
+            self.bounds.top() + px(screen_y - 3. * fade),
+        );
+        let avatars = cx.try_global::<decibell_model::Model>().map(|model| model.live.presence.avatars.clone());
+        let image_cache = avatars.as_ref().map(|_| decibell_common::shared_image_cache(cx));
+        let load_avatar = |uid: Uid, window: &mut Window, cx: &mut Context<Self>| {
+            let (Some(avatars), Some(image_cache)) = (&avatars, &image_cache) else { return None };
+            avatars
+                .read(cx)
+                .image(uid)
+                .cloned()
+                .and_then(|image| image_cache.update(cx, |cache, cx| cache.load_image(&image, window, cx)).and_then(Result::ok))
+        };
+        let avatar = if !layout.grouped { load_avatar(layout.sender(), window, cx) } else { None };
+        let reply_avatar = layout.reply_author().and_then(|(uid, ..)| load_avatar(uid, window, cx));
+        let paint = crate::row::RowPaint {
+            avatar: avatar.as_ref(),
+            reply_avatar: reply_avatar.as_ref(),
+            slots_filled: true,
+            ..crate::row::RowPaint::default()
+        };
+        let bubble_y = layout.bubble_top();
+        let bubble_h = (layout.height - bubble_y).max(0.);
+        let wash_alpha = (1. - fade).max(0.);
+        window.with_content_mask(Some(ContentMask { bounds: self.bounds }), |window| {
+            // Subtle crimson wash + 2 px accent rail on the dissolving message bubble.
+            if bubble_h > 0. {
+                let bubble_box = Bounds::new(point(origin.x, origin.y + px(bubble_y)), size(px(width), px(bubble_h)));
+                window.paint_quad(fill(bubble_box, style.error.opacity(0.14 * wash_alpha)));
+                let rail = Bounds::new(
+                    point(origin.x, origin.y + px(bubble_y + 4.)),
+                    size(px(2.), px((bubble_h - 8.).max(0.))),
+                );
+                window.paint_quad(fill(rail, style.error.opacity(0.75 * wash_alpha)));
+            }
+            layout.paint_bubble(origin, width, &paint, &style, window, cx);
+        });
     }
 
     fn resolve_appearing_index(&self, a: &Appearing) -> Option<usize> {
@@ -2016,6 +2310,12 @@ impl MessageList {
                 }
             }
             Target::Action(RowAction::Reply) => cx.emit(ListEvent::Reply(message.id)),
+            Target::Action(RowAction::Thread) => cx.emit(ListEvent::CreateThread(message.id)),
+            Target::ThreadCard => {
+                if let Some(ts) = &message.thread {
+                    cx.emit(ListEvent::OpenThread(ts.id.clone()));
+                }
+            }
             Target::Action(RowAction::Edit) => self.start_edit(message.id, cx),
             Target::Action(RowAction::Delete) => cx.emit(ListEvent::Delete { id: message.id, skip_confirm: event.modifiers.shift }),
             Target::CodeCopy(span) => {
@@ -2175,9 +2475,11 @@ impl MessageList {
         }
         let content = layout.can_copy().then(|| entry.message.content.clone());
         let can_reply = entry.facts.can_reply;
+        let thread_id = entry.message.thread.as_ref().map(|t| t.id.clone());
+        let can_thread = self.source.can_create_thread(cx) && thread_id.is_none() && entry.message.is_stored();
         let can_edit = entry.facts.can_edit;
         let can_delete = self.can_delete(index, cx);
-        if content.is_none() && !can_reply && !can_edit && !can_delete {
+        if content.is_none() && !can_reply && !can_thread && thread_id.is_none() && !can_edit && !can_delete {
             return;
         }
         self.emoji_popover = None;
@@ -2187,6 +2489,8 @@ impl MessageList {
             id: entry.message.id,
             content,
             can_reply,
+            can_thread,
+            thread_id,
             can_edit,
             can_delete,
         });
@@ -2574,6 +2878,22 @@ impl Render for MessageList {
                 menu = menu.entry(MenuItem::new("Reply").icon(IconName::ChatReply).on_click(cx.listener(
                     move |_, _: &ClickEvent, _, cx| {
                         cx.emit(ListEvent::Reply(id));
+                    },
+                )));
+                has_safe = true;
+            }
+            if let Some(tid) = open.thread_id.clone() {
+                menu = menu.entry(MenuItem::new("Open Thread").icon(IconName::ChatThread).on_click(cx.listener(
+                    move |_, _: &ClickEvent, _, cx| {
+                        cx.emit(ListEvent::OpenThread(tid.clone()));
+                    },
+                )));
+                has_safe = true;
+            } else if open.can_thread {
+                let id = open.id;
+                menu = menu.entry(MenuItem::new("Create Thread").icon(IconName::ChatThread).on_click(cx.listener(
+                    move |_, _: &ClickEvent, _, cx| {
+                        cx.emit(ListEvent::CreateThread(id));
                     },
                 )));
                 has_safe = true;

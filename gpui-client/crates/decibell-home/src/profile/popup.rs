@@ -12,28 +12,29 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use decibell_common::{
-    ActivityCard, StatusMessageText, UserAvatar, Watch, activities_of, dot_presence, now_unix_secs, presence_of,
-    status_message_of, want_member,
+    ActivityCard, BoundsCell, StatusMessageText, UserAvatar, Watch, activities_of, dot_presence, now_unix_secs,
+    open_user_menu, presence_of, status_message_of, want_member,
 };
+use decibell_model::live::friends::{FriendAction, FriendStatus};
 use decibell_model::live::presence::ActivitiesChanged;
 use decibell_model::live::voice::codecs::can_watch;
 use decibell_model::live::voice::streams::StreamsChanged;
 use decibell_model::stores::navigation::ActiveView;
 use decibell_model::stores::overlays::{PopupSide, UserPopup};
 use decibell_model::{Model, ServerId, Uid, actions};
-use decibell_text::input::{InputEvent, InputState};
-use decibell_ui::{ActiveTheme as _, FontRole, Label, StatusDot, title_tooltip};
+use decibell_text::input::{InputEvent, InputState, TextInput};
+use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, StatusDot, TextField, title_tooltip};
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, AppContext as _, ClickEvent, Context, Entity, FocusHandle,
-    ImageSource, IntoElement, KeyDownEvent, MouseDownEvent, ObjectFit, Render, SharedString, Subscription, Task,
-    Window, div, img, point, prelude::*, px,
+    Focusable as _, ImageSource, IntoElement, KeyDownEvent, MouseDownEvent, ObjectFit, Render, SharedString,
+    Subscription, Task, Window, div, img, linear_color_stop, linear_gradient, point, prelude::*, px,
 };
 
 use super::role_chips;
 use crate::place::Clamped;
-use crate::ui::{BoxLook, caps_label, input_box, person_gradient, status_pill};
+use crate::ui::person_gradient;
 
-pub const POPUP_WIDTH: f32 = 300.;
+pub const POPUP_WIDTH: f32 = 320.;
 /// The streamer refreshes its poster every 15 s (`THUMBNAIL_INTERVAL_MS`): polling faster only
 /// downloads the same picture again.
 const THUMBNAIL_INTERVAL: Duration = Duration::from_secs(15);
@@ -56,6 +57,8 @@ pub struct ProfilePopup {
     /// row follow, as `useUserName` does).
     placeholder_name: SharedString,
     focus: FocusHandle,
+    /// Anchor bounds of the header "More" button so the user menu opens neatly beneath it.
+    more_bounds: BoundsCell,
     /// The open person's community entities (roster, roles), re-subscribed per opening.
     community: Vec<Subscription>,
     _watch: Watch,
@@ -69,6 +72,7 @@ impl ProfilePopup {
         let mut watch = Watch::new();
         watch
             .people(cx, |this: &ProfilePopup, uid| this.open.as_ref().is_some_and(|o| o.uid == uid))
+            .store_if(&model.live.friends, cx, |this: &mut ProfilePopup, _, _| this.open.is_some())
             .event(&model.live.voice.streams, cx, |this: &mut ProfilePopup, _: &StreamsChanged| this.open.is_some())
             .store_if(&model.live.voice.codecs, cx, |this: &mut ProfilePopup, _, _| this.open.is_some());
         let subscriptions = vec![
@@ -81,7 +85,7 @@ impl ProfilePopup {
             cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Submit => this.send(cx),
                 InputEvent::Escape => this.close(window, cx),
-                InputEvent::Focus | InputEvent::Blur => cx.notify(),
+                InputEvent::Change | InputEvent::Focus | InputEvent::Blur => cx.notify(),
                 _ => {}
             }),
             // A stream starting or stopping while open: the poster follows.
@@ -115,6 +119,7 @@ impl ProfilePopup {
             polled: None,
             placeholder_name: SharedString::default(),
             focus: cx.focus_handle(),
+            more_bounds: BoundsCell::default(),
             community: Vec::new(),
             _watch: watch,
             _subscriptions: subscriptions,
@@ -375,93 +380,191 @@ impl ProfilePopup {
             Ok(()) => "Watch stream".into(),
             Err(reason) => reason.clone(),
         };
+        let spec: Option<SharedString> = (location.info.height > 0 && location.info.fps > 0)
+            .then(|| SharedString::from(format!("{}p · {} fps", location.info.height, location.info.fps)));
+        let watchers = location.info.watcher_count;
         let gradient = person_gradient(uid, name, cx);
         let t = cx.theme();
-        let (divider, secondary, accent_bright, radius_sm) =
-            (t.color_border_divider, t.color_text_secondary, t.color_accent_bright, t.radius_sm);
+        let (divider, live, accent, accent_bright, on_accent, radius_sm, radius_md, radius_lg) = (
+            t.color_border_divider,
+            t.color_live,
+            t.color_accent,
+            t.color_accent_bright,
+            t.color_on_accent,
+            t.radius_sm,
+            t.radius_md,
+            t.radius_lg,
+        );
         let (server, channel) = (location.server, location.channel.clone());
         crate::hooks::record("profile-popup-stream", || vec![format!("#{channel_name}"), title.to_string()]);
+        let bottom_scrim = linear_gradient(
+            180.,
+            linear_color_stop(gpui::black().opacity(0.0), 0.),
+            linear_color_stop(gpui::black().opacity(0.82), 1.),
+        );
         Some(
             div()
-                .child(div().mx_4().my_3().h(px(1.)).bg(divider))
+                .id("popup-stream")
+                .group("popup-stream")
+                .relative()
+                .children(decibell_shell::probes::probe("popup-stream"))
+                .w_full()
+                // `aspect-video` on the 288 px inner column.
+                .h(px((POPUP_WIDTH - 32.) * 9. / 16.))
+                .overflow_hidden()
+                .rounded(radius_lg)
+                .border_1()
+                .border_color(divider)
+                .tooltip(title_tooltip(title))
+                .when(!can, |this| this.opacity(0.5).cursor_not_allowed())
+                .when(can, |this| {
+                    this.cursor_pointer().on_click(move |_: &ClickEvent, _, cx| {
+                        ProfilePopup::join_and_watch(uid, server, channel.clone(), cx)
+                    })
+                })
+                .child({
+                    let placeholder = div().absolute().inset_0().bg(gradient);
+                    if self.thumbnail.is_none() && !cx.reduce_motion() {
+                        placeholder
+                            .with_animation(
+                                ("popup-stream-pulse", self.opened),
+                                Animation::new(Duration::from_secs(2)).repeat(),
+                                |el, t| {
+                                    let e = decibell_ui::motion::CubicBezier::new(0.4, 0., 0.6, 1.)
+                                        .y(f64::from(if t < 0.5 { t * 2. } else { 2. - t * 2. })) as f32;
+                                    el.opacity(1. - 0.5 * e)
+                                },
+                            )
+                            .into_any_element()
+                    } else {
+                        placeholder.into_any_element()
+                    }
+                })
+                .children({
+                    let image_cache = self.thumbnail.as_ref().map(|_| decibell_common::shared_image_cache(cx));
+                    self.thumbnail.clone().zip(image_cache).map(|(image, cache)| {
+                        img(ImageSource::Image(image))
+                            .image_cache(&cache)
+                            .absolute()
+                            .inset_0()
+                            .size_full()
+                            .object_fit(ObjectFit::Cover)
+                    })
+                })
+                // Top overlay pills: LIVE + #channel on the left, resolution/fps on the right.
                 .child(
                     div()
-                        .mx_4()
-                        .mb_3()
+                        .absolute()
+                        .top_2p5()
+                        .left_2p5()
+                        .right_2p5()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
                         .child(
                             div()
-                                .mb_2()
+                                .min_w_0()
                                 .flex()
-                                .child(Label::new("Live in\u{a0}").size(11.).weight(500.).color(secondary))
-                                .child(Label::new(SharedString::from(format!("#{channel_name}"))).size(11.).weight(500.).color(accent_bright)),
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .rounded(radius_sm)
+                                        .bg(live)
+                                        .px_1p5()
+                                        .py(px(2.))
+                                        .child(Label::new("LIVE").size(10.).weight(700.).tracking(0.06).color(gpui::white())),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .rounded(radius_sm)
+                                        .border_1()
+                                        .border_color(gpui::white().opacity(0.10))
+                                        .bg(gpui::black().opacity(0.72))
+                                        .px_2()
+                                        .py(px(2.))
+                                        .child(
+                                            Label::new(SharedString::from(format!("#{channel_name}")))
+                                                .size(11.)
+                                                .weight(500.)
+                                                .color(gpui::white())
+                                                .truncate(),
+                                        ),
+                                ),
                         )
+                        .when_some(spec, |this, spec| {
+                            this.child(
+                                div()
+                                    .flex_none()
+                                    .rounded(radius_sm)
+                                    .bg(gpui::black().opacity(0.72))
+                                    .px_1p5()
+                                    .py(px(2.))
+                                    .child(Label::new(spec).font(FontRole::Mono).size(10.).color(gpui::white().opacity(0.9))),
+                            )
+                        }),
+                )
+                // Bottom metadata strip over a soft dark scrim.
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .h(px(40.))
+                        .px_2p5()
+                        .pb_2()
+                        .flex()
+                        .items_end()
+                        .justify_between()
+                        .bg(bottom_scrim)
                         .child(
                             div()
-                                .id("popup-stream")
-                                .group("popup-stream")
-                                .relative()
-                                .children(decibell_shell::probes::probe("popup-stream"))
-                                .w_full()
-                                // `aspect-video` on the 268 px column.
-                                .h(px((POPUP_WIDTH - 32.) * 9. / 16.))
-                                .overflow_hidden()
-                                .rounded(radius_sm)
-                                .tooltip(title_tooltip(title))
-                                .when(!can, |this| this.opacity(0.5).cursor_not_allowed())
-                                .when(can, |this| {
-                                    this.cursor_pointer().on_click(move |_: &ClickEvent, _, cx| {
-                                        ProfilePopup::join_and_watch(uid, server, channel.clone(), cx)
-                                    })
-                                })
-                                // `animate-pulse` under the poster: only while there is none (the
-                                // renderer's pulses beneath a loaded one too, unseen).
-                                .child({
-                                    let placeholder = div().absolute().inset_0().bg(gradient);
-                                    if self.thumbnail.is_none() && !cx.reduce_motion() {
-                                        placeholder
-                                            .with_animation(
-                                                ("popup-stream-pulse", self.opened),
-                                                Animation::new(Duration::from_secs(2)).repeat(),
-                                                |el, t| {
-                                                    // opacity 1 → 0.5 → 1, cubic-bezier(0.4, 0, 0.6, 1).
-                                                    let e = decibell_ui::motion::CubicBezier::new(0.4, 0., 0.6, 1.).y(f64::from(if t < 0.5 { t * 2. } else { 2. - t * 2. })) as f32;
-                                                    el.opacity(1. - 0.5 * e)
-                                                },
-                                            )
-                                            .into_any_element()
-                                    } else {
-                                        placeholder.into_any_element()
-                                    }
-                                })
-                                // The renderer's `CodecBadge` sits right of a zero-size box at the
-                                // preview's top-left and is clipped away: it never shows (mirrored).
-                                .children({
-                                    let image_cache = self.thumbnail.as_ref().map(|_| decibell_common::shared_image_cache(cx));
-                                    self.thumbnail.clone().zip(image_cache).map(|(image, cache)| {
-                                        img(ImageSource::Image(image))
-                                            .image_cache(&cache)
-                                            .absolute()
-                                            .inset_0()
-                                            .size_full()
-                                            .object_fit(ObjectFit::Cover)
-                                    })
-                                })
-                                .when(can, |this| {
-                                    // Over video: literal colours in every theme (the CodecBadge / scrim rule).
-                                    this.child(
-                                        div()
-                                            .absolute()
-                                            .inset_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .invisible()
-                                            .group_hover("popup-stream", |s| s.visible().bg(gpui::black().opacity(0.4)))
-                                            .child(Label::new("WATCH STREAM").size(12.).weight(600.).color(gpui::white())),
-                                    )
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .when(watchers > 0, |this| {
+                                    this.child(Icon::new(IconName::ActivityStreaming).size(px(13.)).color(accent_bright))
+                                        .child(
+                                            Label::new(SharedString::from(format!("{watchers} watching")))
+                                                .size(11.)
+                                                .weight(500.)
+                                                .color(accent_bright),
+                                        )
                                 }),
-                        ),
+                        )
+                        .when(can, |this| {
+                            this.child(Label::new("Click to watch").size(11.).weight(500.).color(gpui::white().opacity(0.85)))
+                        }),
                 )
+                // Hover CTA button.
+                .when(can, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .invisible()
+                            .group_hover("popup-stream", |s| s.visible().bg(gpui::black().opacity(0.50)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .rounded(radius_md)
+                                    .bg(accent)
+                                    .px_3()
+                                    .py_1p5()
+                                    .child(Icon::new(IconName::ContentPlay).size(px(12.)).color(on_accent))
+                                    .child(Label::new("Watch Stream").size(12.).weight(600.).color(on_accent)),
+                            ),
+                    )
+                })
                 .into_any_element(),
         )
     }
@@ -484,56 +587,290 @@ impl Render for ProfilePopup {
         let model = Model::global(cx).clone();
         let uid = open.uid;
         let own = model.auth.read(cx).uid;
+        let is_own = uid == own;
         let (member, roles) = match open.server.and_then(|s| model.community(s, cx)) {
             Some(c) => (c.roster.read(cx).member(uid).cloned(), c.roles.read(cx).list().to_vec()),
             None => (None, Vec::new()),
         };
+        let friend_status = (!is_own && uid > 0)
+            .then(|| model.live.friends.read(cx).get(uid).map(|f| f.status))
+            .flatten();
         let name = popup_name(&open, cx);
         let nickname = member.as_ref().map(|m| m.nickname.clone()).filter(|n| !n.is_empty());
+        let display_name = nickname.clone().unwrap_or_else(|| name.clone());
+        let joined_label = member
+            .as_ref()
+            .filter(|m| m.joined_at > 0)
+            .map(|m| SharedString::from(format!("Joined {}", crate::fmt::short_date(m.joined_at))));
         let presence = presence_of(uid, member.as_ref().is_some_and(|m| m.is_online), cx);
         let message = status_message_of(uid, cx);
         let activities = activities_of(uid, cx);
-        let activity_section = (!activities.is_empty()).then(|| {
-            let divider = cx.theme().color_border_divider;
-            let now = now_unix_secs();
-            div()
-                .child(div().mx_4().my_3().h(px(1.)).bg(divider))
-                .child(
-                    div()
-                        .mx_4()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .children(activities.into_iter().map(|act| ActivityCard::new(act, now))),
-                )
-        });
         let stream = self.stream_section(uid, &name, cx);
-        let quick_dm = (uid > 0 && uid != own).then(|| {
-            let mut look = BoxLook::new(cx.theme().color_bg_mid, cx);
-            look.py = 9.;
-            look.size = 12.;
-            look.font = FontRole::Sans;
-            div().relative().children(decibell_shell::probes::probe("popup-dm")).child(input_box(("popup-dm", self.opened), &self.input, look, window, cx))
-        });
-        let gradient = person_gradient(uid, &name, cx);
-        let pill = status_pill(presence, FontRole::Sans, cx);
+        let is_live = stream.is_some();
+
         crate::hooks::record("profile-popup-roles", || {
             let held = member.as_ref().map_or(Vec::new(), |m| m.role_ids.to_vec());
-            let mut labels: Vec<String> = held.iter().filter_map(|id| roles.iter().find(|r| r.id == *id).map(|r| r.name.to_string())).collect();
+            let mut labels: Vec<String> = held
+                .iter()
+                .filter_map(|id| roles.iter().find(|r| r.id == *id).map(|r| r.name.to_string()))
+                .collect();
             if member.as_ref().is_some_and(|m| m.is_owner) {
                 labels.insert(0, "Owner".into());
             }
             labels
         });
-        let chips = open.server.map(|_| role_chips(&roles, member.as_ref().map_or(&[][..], |m| &m.role_ids[..]), member.as_ref().is_some_and(|m| m.is_owner), cx));
-        let roles_label = caps_label("Roles", 11., cx);
-        let t = cx.theme();
-        let (bg_light, border, primary, muted, divider, secondary) =
-            (t.color_bg_light, t.color_border, t.color_text_primary, t.color_text_muted, t.color_border_divider, t.color_text_secondary);
-        let avatar_radius = t.avatar_radius(px(64.));
-        let shadow = t.shadow_modal.clone();
+        let chips = open.server.map(|_| {
+            role_chips(
+                &roles,
+                member.as_ref().map_or(&[][..], |m| &m.role_ids[..]),
+                member.as_ref().is_some_and(|m| m.is_owner),
+                cx,
+            )
+        });
+
+        let gradient = person_gradient(uid, &name, cx);
         let server = open.server;
         let sending = self.sending;
+        let has_draft = !self.input.read(cx).value().trim().is_empty();
+        let input_focus = self.input.read(cx).focus_handle(cx);
+        let input_focused = input_focus.is_focused(window);
+        let input_style = TextField::input_style(FontRole::Sans, 12., 1.25, cx);
+
+        let t = cx.theme();
+        let (
+            bg_dark,
+            bg_light,
+            bg_lighter,
+            bg_input,
+            border,
+            divider,
+            primary,
+            bright,
+            secondary,
+            muted,
+            faint,
+            accent,
+            accent_bright,
+            accent_soft,
+            on_accent,
+            success,
+            live_color,
+            surface_hover,
+            radius_sm,
+            radius_md,
+            radius_lg,
+            radius_xl,
+        ) = (
+            t.color_bg_dark,
+            t.color_bg_light,
+            t.color_bg_lighter,
+            t.color_bg_input,
+            t.color_border,
+            t.color_border_divider,
+            t.color_text_primary,
+            t.color_text_bright,
+            t.color_text_secondary,
+            t.color_text_muted,
+            t.color_text_faint,
+            t.color_accent,
+            t.color_accent_bright,
+            t.color_accent_soft,
+            t.color_on_accent,
+            t.color_success,
+            t.color_live,
+            t.color_surface_hover,
+            t.radius_sm,
+            t.radius_md,
+            t.radius_lg,
+            t.radius_xl,
+        );
+        let avatar_radius = t.avatar_radius(px(68.));
+        let shadow = t.shadow_modal.clone();
+        let shadow_ring = t.shadow_ring.clone();
+
+        // Compact header action button helper (28×28 ghost/surface icon button).
+        let icon_action = |id: &'static str, icon: IconName, tip: &'static str, icon_color: gpui::Hsla| {
+            div()
+                .id(id)
+                .flex()
+                .flex_none()
+                .size_7()
+                .items_center()
+                .justify_center()
+                .rounded(radius_md)
+                .border_1()
+                .border_color(border)
+                .bg(bg_lighter)
+                .text_color(icon_color)
+                .cursor_pointer()
+                .tooltip(title_tooltip(tip))
+                .hover(move |s| s.bg(surface_hover).border_color(accent.opacity(0.40)).text_color(bright))
+                .child(Icon::new(icon).size(px(14.)))
+        };
+
+        let header_actions: AnyElement = if is_own {
+            div()
+                .id("popup-own-profile")
+                .flex()
+                .flex_none()
+                .h_7()
+                .items_center()
+                .gap_1p5()
+                .rounded(radius_md)
+                .border_1()
+                .border_color(border)
+                .bg(bg_lighter)
+                .px_2p5()
+                .text_color(secondary)
+                .cursor_pointer()
+                .tooltip(title_tooltip("View full profile"))
+                .hover(move |s| s.bg(surface_hover).border_color(accent.opacity(0.40)).text_color(bright))
+                .on_click(move |_: &ClickEvent, _, cx| {
+                    let overlays = Model::global(cx).overlays.clone();
+                    overlays.update(cx, |o, cx| o.open_user_profile(uid, server, cx));
+                })
+                .child(Icon::new(IconName::SettingsUser).size(px(13.)))
+                .child(Label::new("Profile").size(12.).weight(500.))
+                .into_any_element()
+        } else if uid > 0 {
+            let friend_btn: Option<AnyElement> = match friend_status {
+                Some(FriendStatus::Online | FriendStatus::Offline) => Some(
+                    icon_action("popup-action-friend", IconName::SettingsUserCheck, "Friends", success)
+                        .on_click(move |_: &ClickEvent, _, cx| {
+                            let overlays = Model::global(cx).overlays.clone();
+                            overlays.update(cx, |o, cx| o.open_user_profile(uid, server, cx));
+                        })
+                        .into_any_element(),
+                ),
+                Some(FriendStatus::PendingIncoming) => {
+                    let target_name = name.clone();
+                    Some(
+                        icon_action("popup-action-friend", IconName::SettingsUserCheck, "Accept friend request", accent_bright)
+                            .on_click(move |_: &ClickEvent, _, cx| {
+                                actions::friends::act(FriendAction::Accept, uid, target_name.clone(), cx);
+                            })
+                            .into_any_element(),
+                    )
+                }
+                Some(FriendStatus::PendingOutgoing) => Some(
+                    div()
+                        .id("popup-action-friend")
+                        .flex()
+                        .flex_none()
+                        .size_7()
+                        .items_center()
+                        .justify_center()
+                        .rounded(radius_md)
+                        .border_1()
+                        .border_color(divider)
+                        .bg(bg_lighter)
+                        .text_color(muted)
+                        .opacity(0.65)
+                        .tooltip(title_tooltip("Friend request sent"))
+                        .child(Icon::new(IconName::SettingsUserPlus).size(px(14.)))
+                        .into_any_element(),
+                ),
+                Some(FriendStatus::Blocked) => None,
+                None => {
+                    let target_name = name.clone();
+                    Some(
+                        icon_action("popup-action-friend", IconName::SettingsUserPlus, "Add friend", secondary)
+                            .on_click(move |_: &ClickEvent, _, cx| {
+                                actions::friends::act(FriendAction::Add, uid, target_name.clone(), cx);
+                            })
+                            .into_any_element(),
+                    )
+                }
+            };
+            let more_bounds = self.more_bounds.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    icon_action("popup-action-profile", IconName::SettingsUser, "View full profile", secondary).on_click(
+                        move |_: &ClickEvent, _, cx| {
+                            let overlays = Model::global(cx).overlays.clone();
+                            overlays.update(cx, |o, cx| o.open_user_profile(uid, server, cx));
+                        },
+                    ),
+                )
+                .children(friend_btn)
+                .child(
+                    icon_action("popup-action-more", IconName::HomeFriendMore, "More actions", secondary)
+                        .relative()
+                        .child(more_bounds.probe())
+                        .on_click(move |_: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            let r = more_bounds.get();
+                            let at = point((r.right() - px(220.)).max(px(8.)), r.bottom() + px(6.));
+                            let overlays = Model::global(cx).overlays.clone();
+                            overlays.update(cx, |o, cx| o.close_profile_popup(cx));
+                            open_user_menu(uid, at, server, cx);
+                        }),
+                )
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        let now = now_unix_secs();
+        let has_body_content = stream.is_some() || !activities.is_empty() || chips.is_some();
+
+        let quick_dm_footer = (uid > 0 && !is_own).then(|| {
+            let input_border = if input_focused { accent } else { border };
+            let send_bg = if has_draft { Some(accent) } else { None };
+            let send_fg = if has_draft { on_accent } else { faint };
+            div()
+                .flex_none()
+                .px_3p5()
+                .py_3()
+                .bg(bg_dark)
+                .border_t_1()
+                .border_color(divider)
+                .when(sending, |this| this.opacity(0.5))
+                .child(
+                    div()
+                        .id(("popup-dm", self.opened))
+                        .track_focus(&input_focus)
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .w_full()
+                        .min_w_0()
+                        .rounded(radius_lg)
+                        .border_1()
+                        .border_color(input_border)
+                        .bg(bg_input)
+                        .pl_3()
+                        .pr_1p5()
+                        .py_1()
+                        .cursor_text()
+                        .when(input_focused, |this| this.shadow(shadow_ring.clone()))
+                        .children(decibell_shell::probes::probe("popup-dm"))
+                        .child(div().flex_1().min_w_0().py_1().child(TextInput::new(&self.input, input_style)))
+                        .child(
+                            div()
+                                .id("popup-dm-send")
+                                .flex_none()
+                                .flex()
+                                .size_7()
+                                .items_center()
+                                .justify_center()
+                                .rounded(radius_md)
+                                .when_some(send_bg, |this, bg| this.bg(bg))
+                                .text_color(send_fg)
+                                .when(has_draft && !sending, |this| {
+                                    this.cursor_pointer()
+                                        .tooltip(title_tooltip("Send message (Enter)"))
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.send(cx)))
+                                })
+                                .child(Icon::new(IconName::HomeSend).size(px(14.))),
+                        ),
+                )
+        });
+
         let card = div()
             .id(("profile-popup", self.opened))
             .occlude()
@@ -545,86 +882,220 @@ impl Render for ProfilePopup {
             }))
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .relative()
+            .flex()
+            .flex_col()
             .w(px(POPUP_WIDTH))
             .max_h(window.viewport_size().height - px(32.))
             .overflow_hidden()
-            .rounded(t.radius_lg)
+            .rounded(radius_xl)
             .border_1()
             .border_color(border)
             .bg(bg_light)
             .shadow(shadow)
-            .child(div().h(px(60.)).bg(gradient))
-            .child(
-                div().relative().h_7().mx_4().child(
-                    // The avatar is the door to the full profile; the 4 px ring cuts into the banner.
-                    div()
-                        .id("popup-avatar")
-                        .group("popup-avatar")
-                        .children(decibell_shell::probes::probe("popup-avatar"))
-                        .absolute()
-                        .top(px(-36.))
-                        .left_0()
-                        .p_1()
-                        .rounded(avatar_radius + px(4.))
-                        .bg(bg_light)
-                        .cursor_pointer()
-                        .tooltip(title_tooltip("View full profile"))
-                        .on_click(move |_: &ClickEvent, _, cx| {
-                            let overlays = Model::global(cx).overlays.clone();
-                            overlays.update(cx, |o, cx| o.open_user_profile(uid, server, cx));
-                        })
-                        .child(
-                            div()
-                                .relative()
-                                .size(px(64.))
-                                .child(UserAvatar::new(uid, name.clone(), 64.))
-                                .child(
-                                    // `bg-black/55` scrim with white type: the renderer's literals.
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .flex()
-                                        .flex_col()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(avatar_radius)
-                                        .bg(gpui::black().opacity(0.55))
-                                        .invisible()
-                                        .group_hover("popup-avatar", |s| s.visible())
-                                        .child(Label::new("VIEW").size(9.).line_height(11.).weight(600.).tracking(0.06).color(gpui::white()))
-                                        .child(Label::new("PROFILE").size(9.).line_height(11.).weight(600.).tracking(0.06).color(gpui::white())),
-                                )
-                                .child(div().absolute().bottom(px(-1.)).right(px(-1.)).child(StatusDot::new(dot_presence(presence), bg_light).size(16.).ring_width(3.))),
-                        ),
-                ),
-            )
+            // Clean banner (ready for future custom user banners, no bottom fade wash).
             .child(
                 div()
-                    .px_4()
-                    .pb_1()
-                    .pt_3()
-                    .child(Label::new(nickname.clone().unwrap_or_else(|| name.clone())).font(FontRole::Display).size(16.).weight(600.).color(primary))
-                    .when(nickname.as_ref().is_some_and(|n| *n != name), |this| this.child(Label::new(name.clone()).size(12.).color(muted)))
-                    .child(div().mt_1p5().flex().child(pill))
-                    .when_some(message, |this, message| {
-                        this.child(div().mt_2().child(StatusMessageText::new(message).font(FontRole::Sans).size(13.).line_height(13. * 1.375).color(secondary).emoji_size(16.).wrap()))
+                    .relative()
+                    .flex_none()
+                    .h(px(76.))
+                    .bg(gradient)
+                    .when(is_live, |this| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .top_2p5()
+                                .right_3()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .rounded(radius_sm)
+                                .bg(live_color)
+                                .px_2()
+                                .py(px(2.))
+                                .child(div().size_1p5().rounded_full().bg(gpui::white()))
+                                .child(Label::new("LIVE").size(10.).weight(700.).tracking(0.06).color(gpui::white())),
+                        )
                     }),
             )
-            .children(stream)
-            .children(activity_section)
-            .when_some(chips, |this, chips| {
-                this.child(div().mx_4().my_3().h(px(1.)).bg(divider)).child(
+            // Overlapping avatar + quick action strip.
+            .child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .px_4()
+                    .mt(px(-36.))
+                    .flex()
+                    .items_end()
+                    .justify_between()
+                    .child(
+                        div()
+                            .id("popup-avatar")
+                            .group("popup-avatar")
+                            .children(decibell_shell::probes::probe("popup-avatar"))
+                            .p_1()
+                            .rounded(avatar_radius + px(4.))
+                            .bg(bg_light)
+                            .cursor_pointer()
+                            .tooltip(title_tooltip("View full profile"))
+                            .on_click(move |_: &ClickEvent, _, cx| {
+                                let overlays = Model::global(cx).overlays.clone();
+                                overlays.update(cx, |o, cx| o.open_user_profile(uid, server, cx));
+                            })
+                            .child(
+                                div()
+                                    .relative()
+                                    .size(px(68.))
+                                    .child(UserAvatar::new(uid, name.clone(), 68.))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(avatar_radius)
+                                            .bg(gpui::black().opacity(0.60))
+                                            .invisible()
+                                            .group_hover("popup-avatar", |s| s.visible())
+                                            .child(Label::new("VIEW").size(9.).line_height(11.).weight(600.).tracking(0.06).color(gpui::white()))
+                                            .child(Label::new("PROFILE").size(9.).line_height(11.).weight(600.).tracking(0.06).color(gpui::white())),
+                                    )
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .bottom(px(-2.))
+                                            .right(px(-2.))
+                                            .child(StatusDot::new(dot_presence(presence), bg_light).size(17.).ring_width(3.)),
+                                    ),
+                            ),
+                    )
+                    .child(div().pb_1().child(header_actions)),
+            )
+            // Identity block: display name, compact @handle + joined meta line (status dot on avatar suffices), custom status chip.
+            .child(
+                div()
+                    .flex_none()
+                    .px_4()
+                    .pt_2p5()
+                    .pb_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        Label::new(display_name)
+                                            .font(FontRole::Display)
+                                            .size(17.)
+                                            .weight(600.)
+                                            .color(bright)
+                                            .truncate(),
+                                    )
+                                    .when(is_own, |this| {
+                                        this.child(
+                                            div()
+                                                .flex_none()
+                                                .rounded(radius_sm)
+                                                .bg(accent_soft)
+                                                .px_1p5()
+                                                .py(px(1.))
+                                                .child(Label::new("You").size(10.).weight(600.).color(accent_bright)),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        Label::new(SharedString::from(format!("@{name}")))
+                                            .font(FontRole::Mono)
+                                            .size(11.5)
+                                            .color(secondary),
+                                    )
+                                    .when_some(joined_label, |this, joined| {
+                                        this.child(Label::new("·").size(11.5).color(faint))
+                                            .child(Label::new(joined).size(11.5).color(muted))
+                                    }),
+                            ),
+                    )
+                    .when_some(message, |this, message| {
+                        this.child(
+                            div()
+                                .rounded(radius_md)
+                                .border_1()
+                                .border_color(divider)
+                                .bg(bg_lighter)
+                                .px_2p5()
+                                .py_2()
+                                .child(
+                                    StatusMessageText::new(message)
+                                        .font(FontRole::Sans)
+                                        .size(12.5)
+                                        .line_height(12.5 * 1.38)
+                                        .color(primary)
+                                        .emoji_size(16.)
+                                        .wrap(),
+                                ),
+                        )
+                    }),
+            )
+            // Scrollable middle stack: stream preview, activity cards, and tinted role chips.
+            .when(has_body_content, |this| {
+                this.child(
                     div()
+                        .id("popup-body")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
                         .px_4()
-                        .when(uid == own || uid < 0, |this| this.pb_4())
-                        .child(div().mb_2().child(roles_label))
-                        .child(chips),
+                        .pb_4()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .children(stream)
+                        .when(!activities.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .children(activities.into_iter().map(|act| ActivityCard::new(act, now))),
+                            )
+                        })
+                        .when_some(chips, |this, chips| {
+                            this.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        Label::new("ROLES")
+                                            .font(FontRole::Section)
+                                            .size(10.)
+                                            .weight(600.)
+                                            .tracking(0.08)
+                                            .color(muted),
+                                    )
+                                    .child(chips),
+                            )
+                        }),
                 )
             })
-            .when_some(quick_dm, |this, field| {
-                this.child(div().mx_4().my_3().h(px(1.)).bg(divider))
-                    .child(div().px_4().pb_4().when(sending, |this| this.opacity(0.5)).child(field))
-            });
+            // Docked quick-DM footer.
+            .children(quick_dm_footer);
         let slide_x = match open.side {
             PopupSide::Right => -12.,
             PopupSide::Left => 12.,

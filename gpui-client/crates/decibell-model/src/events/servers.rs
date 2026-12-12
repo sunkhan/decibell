@@ -5,22 +5,26 @@
 //! (`todo::m2`), and `voice_force_notify` to voice (`todo::m3`).
 
 use decibell_core::events::{
-    BanListReceivedPayload, ConnectFailedPayload, ChannelActionRespondedPayload, ChannelListUpdatedPayload,
-    ChannelOverwritesReceivedPayload, ChannelUpdatedPayload, CommunityAuthRespondedPayload, ConnectionEventPayload,
-    InviteCreateRespondedPayload, InviteListReceivedPayload, InviteRevokeRespondedPayload, MemberListReceivedPayload,
-    MemberRemovePayload, MemberUpsertPayload, MembershipRemovedPayload, MembershipRevokedPayload, MembershipsReceivedPayload,
-    ModActionRespondedPayload, RoleActionRespondedPayload, RoleListReceivedPayload, ServerInfo,
-    ServerListReceivedPayload, ServerMetaUpdatedPayload, ServerPictureChangedPayload, ServerPictureReceivedPayload,
-    ServerPictureUpdateRespondedPayload,
+    BanListReceivedPayload, ChannelActionRespondedPayload, ChannelListUpdatedPayload,
+    ChannelOverwritesReceivedPayload, ChannelUpdatedPayload, CommunityAuthRespondedPayload, ConnectFailedPayload,
+    ConnectionEventPayload, ForumTagsUpdatedPayload, InviteCreateRespondedPayload, InviteListReceivedPayload,
+    InviteRevokeRespondedPayload, MemberListReceivedPayload, MemberRemovePayload, MemberUpsertPayload,
+    MembershipRemovedPayload, MembershipRevokedPayload, MembershipsReceivedPayload, ModActionRespondedPayload,
+    RoleActionRespondedPayload, RoleListReceivedPayload, ServerInfo, ServerListReceivedPayload,
+    ServerMetaUpdatedPayload, ServerPictureChangedPayload, ServerPictureReceivedPayload,
+    ServerPictureUpdateRespondedPayload, ThreadCreateRespondedPayload, ThreadCreatedPayload,
+    ThreadDeleteRespondedPayload, ThreadDeletedPayload, ThreadListReceivedPayload, ThreadMemberUpdatedPayload,
+    ThreadMembersReceivedPayload, ThreadUpdateRespondedPayload, ThreadUpdatedPayload,
 };
 use gpui::{App, SharedString};
+use std::sync::Arc;
 
 use super::todo;
 use crate::Model;
 use crate::actions;
 use crate::ids::ServerId;
 use crate::stores::community::{
-    Ban, Channel, ChannelKind, Community, Invite, Member, MemberPage, Overwrite, Role, RosterCounts,
+    Ban, Channel, ChannelKind, Community, ForumTag, Invite, Member, MemberPage, Overwrite, Role, RosterCounts, Thread,
 };
 use crate::stores::navigation::ActiveView;
 use crate::stores::connections::ConnectTrouble;
@@ -208,6 +212,8 @@ pub fn community_auth_responded(model: &Model, p: &CommunityAuthRespondedPayload
             .flatten()
     };
     community.channels.update(cx, |c, cx| c.set_all(channels, cx));
+    let initial_threads: Vec<Thread> = p.threads.iter().map(Thread::from).collect();
+    community.threads.update(cx, |t, cx| t.set_initial(initial_threads, cx));
     crate::stores::overlays::channel_list_replaced(model, server, cx);
     community.meta.update(cx, |m, cx| {
         m.set_identity(&p.server_name, &p.server_description, p.owner_uid, p.public_listing, cx);
@@ -386,7 +392,7 @@ pub fn channel_action_responded(model: &Model, p: &ChannelActionRespondedPayload
     // in the sidebar entry).
     if p.action == "create"
         && let Some(channel) = &p.channel
-        && channel.r#type == "text"
+        && (channel.r#type == "text" || channel.r#type == "forum")
         && model.nav.read(cx).active_server == Some(ServerId::from_wire(&p.server_id))
     {
         let id = channel.id.clone().into();
@@ -584,4 +590,168 @@ pub fn server_picture_received(model: &Model, p: ServerPictureReceivedPayload, c
     model
         .servers
         .update(cx, |s, cx| s.set_picture_data(ServerId::from_central(p.server_id), &p.version, p.data.into(), cx));
+}
+
+// ── Threads & Forums ────────────────────────────────────────────────────────
+
+fn sync_parent_message_thread(model: &Model, server: ServerId, thread: &Thread, cx: &mut App) {
+    if thread.parent_message_id <= 0 {
+        return;
+    }
+    if let Some(slice) = model.chat.channels.read(cx).get(server, &thread.parent_channel_id).cloned() {
+        let summary = Arc::new(thread.summary());
+        slice.update(cx, |s, cx| {
+            s.apply_thread_summary(thread.parent_message_id, Some(summary), cx);
+        });
+    }
+}
+
+pub fn thread_create_responded(model: &Model, p: &ThreadCreateRespondedPayload, cx: &mut App) {
+    let server = ServerId::from_wire(&p.server_id);
+    if !p.success {
+        model.toasts.update(cx, |t, cx| {
+            t.error(or_fallback(&p.message, "Couldn't create thread"), None, cx)
+        });
+        return;
+    }
+    if let Some(th) = p.thread.as_ref() {
+        let thread = Thread::from(th);
+        let comm = community(model, server, cx);
+        comm.threads.update(cx, |t, cx| t.upsert(thread.clone(), false, cx));
+        sync_parent_message_thread(model, server, &thread, cx);
+        // Auto-open the thread/post the user just created if they are still on its parent channel.
+        let on_parent = {
+            let nav = model.nav.read(cx);
+            nav.active_server == Some(server) && nav.active_channel.as_ref() == Some(&thread.parent_channel_id)
+        };
+        if on_parent {
+            actions::threads::open_thread(server, thread.parent_channel_id, thread.id, cx);
+        }
+    }
+}
+
+pub fn thread_created(model: &Model, p: &ThreadCreatedPayload, cx: &mut App) {
+    let server = ServerId::from_wire(&p.server_id);
+    let own_uid = model.auth.read(cx).uid;
+    let mut thread = Thread::from(&p.thread);
+    if own_uid > 0 && thread.creator_uid == own_uid {
+        thread.joined = true;
+    }
+    let comm = community(model, server, cx);
+    comm.threads.update(cx, |t, cx| t.upsert(thread.clone(), true, cx));
+    sync_parent_message_thread(model, server, &thread, cx);
+}
+
+pub fn thread_list_received(model: &Model, p: &ThreadListReceivedPayload, cx: &mut App) {
+    if !p.success {
+        return;
+    }
+    let server = ServerId::from_wire(&p.server_id);
+    let list: Vec<Thread> = p.threads.iter().map(Thread::from).collect();
+    let comm = community(model, server, cx);
+    comm.threads.update(cx, |t, cx| {
+        t.merge_list(&p.parent_channel_id, p.archived, list, false, cx);
+    });
+}
+
+pub fn thread_update_responded(model: &Model, p: &ThreadUpdateRespondedPayload, cx: &mut App) {
+    let server = ServerId::from_wire(&p.server_id);
+    if !p.success {
+        model.toasts.update(cx, |t, cx| {
+            t.error(or_fallback(&p.message, "Couldn't update thread"), None, cx)
+        });
+        return;
+    }
+    if let Some(th) = p.thread.as_ref() {
+        let thread = Thread::from(th);
+        let comm = community(model, server, cx);
+        comm.threads.update(cx, |t, cx| t.upsert(thread.clone(), false, cx));
+        sync_parent_message_thread(model, server, &thread, cx);
+        // Auto-open the thread/post the user just created if they are still on its parent channel.
+        let on_parent = {
+            let nav = model.nav.read(cx);
+            nav.active_server == Some(server) && nav.active_channel.as_ref() == Some(&thread.parent_channel_id)
+        };
+        if on_parent {
+            actions::threads::open_thread(server, thread.parent_channel_id, thread.id, cx);
+        }
+    }
+}
+
+pub fn thread_updated(model: &Model, p: &ThreadUpdatedPayload, cx: &mut App) {
+    let server = ServerId::from_wire(&p.server_id);
+    let thread = Thread::from(&p.thread);
+    let comm = community(model, server, cx);
+    comm.threads.update(cx, |t, cx| t.upsert(thread.clone(), true, cx));
+    sync_parent_message_thread(model, server, &thread, cx);
+}
+
+pub fn thread_delete_responded(model: &Model, p: &ThreadDeleteRespondedPayload, cx: &mut App) {
+    if !p.success {
+        model.toasts.update(cx, |t, cx| {
+            t.error(or_fallback(&p.message, "Couldn't delete thread"), None, cx)
+        });
+    }
+}
+
+pub fn thread_deleted(model: &Model, p: &ThreadDeletedPayload, cx: &mut App) {
+    let server = ServerId::from_wire(&p.server_id);
+    let comm = community(model, server, cx);
+    comm.threads.update(cx, |t, cx| {
+        t.remove(&p.thread_id, cx);
+    });
+    if p.parent_message_id > 0 {
+        if let Some(slice) = model.chat.channels.read(cx).get(server, &p.parent_channel_id).cloned() {
+            slice.update(cx, |s, cx| {
+                s.apply_thread_summary(p.parent_message_id, None, cx);
+            });
+        }
+    }
+    let close = {
+        let nav = model.nav.read(cx);
+        nav.active_server == Some(server) && nav.active_thread.as_deref() == Some(p.thread_id.as_str())
+    };
+    if close {
+        model.nav.update(cx, |nav, cx| nav.close_thread(cx));
+    }
+    model.chat.channels.update(cx, |c, cx| c.purge(server, &p.thread_id.clone().into(), cx));
+}
+
+pub fn thread_members_received(model: &Model, p: &ThreadMembersReceivedPayload, cx: &mut App) {
+    if !p.success {
+        return;
+    }
+    let server = ServerId::from_wire(&p.server_id);
+    let comm = community(model, server, cx);
+    comm.threads.update(cx, |t, cx| {
+        t.set_members(p.thread_id.clone().into(), p.member_uids.clone(), cx);
+    });
+    // Ensure member info is loaded into the roster for any uids not yet paged in.
+    if !p.member_uids.is_empty() {
+        comm.roster.update(cx, |r, cx| {
+            for &uid in &p.member_uids {
+                r.want(uid, cx);
+            }
+        });
+    }
+}
+
+pub fn thread_member_updated(model: &Model, p: &ThreadMemberUpdatedPayload, cx: &mut App) {
+    let server = ServerId::from_wire(&p.server_id);
+    let own_uid = model.auth.read(cx).uid;
+    let is_self = own_uid > 0 && p.uid == own_uid;
+    let comm = community(model, server, cx);
+    comm.threads.update(cx, |t, cx| {
+        t.note_member_updated(&p.thread_id, p.uid, is_self, p.joined, p.member_count, cx);
+    });
+    if p.joined && p.uid > 0 {
+        comm.roster.update(cx, |r, cx| r.want(p.uid, cx));
+    }
+}
+
+pub fn forum_tags_updated(model: &Model, p: &ForumTagsUpdatedPayload, cx: &mut App) {
+    let server = ServerId::from_wire(&p.server_id);
+    let tags: Vec<ForumTag> = p.tags.iter().map(ForumTag::from).collect();
+    let comm = community(model, server, cx);
+    comm.channels.update(cx, |c, cx| c.set_forum_tags(&p.channel_id, tags, cx));
 }

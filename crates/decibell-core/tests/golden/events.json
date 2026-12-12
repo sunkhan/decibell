@@ -1555,5 +1555,250 @@
       "callId": "c-9",
       "reason": "timeout"
     }
+  },
+  {
+    "name": "thread_created",
+    "payload": {
+      "serverId": "7",
+      "thread": {
+        "archived": false,
+        "archivedAt": 0,
+        "autoArchiveMinutes": 1440,
+        "createdAt": 1764000200,
+        "creatorName": "alice",
+        "creatorUid": 1001,
+        "encrypted": false,
+        "id": "t-1",
+        "joined": true,
+        "lastActivityAt": 1764000500,
+        "lastMessageId": 9007199254740995,
+        "locked": false,
+        "memberCount": 2,
+        "messageCount": 3,
+        "name": "Crash on startup",
+        "parentChannelId": "12",
+        "parentMessageId": 9007199254740993,
+        "parentMessagePreview": "Anyone else seeing this?",
+        "parentMessageSender": "alice",
+        "pinned": false,
+        "starterAttachmentCount": 0,
+        "starterMessageId": 9007199254740994,
+        "starterPreview": "Steps to reproduce",
+        "starterThumbnail": null,
+        "tagIds": [
+          1
+        ]
+      }
+    }
+  },
+  {
+    "name": "thread_create_responded",
+    "payload": {
+      "message": "",
+      "serverId": "7",
+      "success": true,
+      "thread": {
+        "archived": false,
+        "archivedAt": 0,
+        "autoArchiveMinutes": 1440,
+        "createdAt": 1764000200,
+        "creatorName": "alice",
+        "creatorUid": 1001,
+        "encrypted": false,
+        "id": "t-1",
+        "joined": true,
+        "lastActivityAt": 1764000500,
+        "lastMessageId": 9007199254740995,
+        "locked": false,
+        "memberCount": 2,
+        "messageCount": 3,
+        "name": "Crash on startup",
+        "parentChannelId": "12",
+        "parentMessageId": 9007199254740993,
+        "parentMessagePreview": "Anyone else seeing this?",
+        "parentMessageSender": "alice",
+        "pinned": false,
+        "starterAttachmentCount": 0,
+        "starterMessageId": 9007199254740994,
+        "starterPreview": "Steps to reproduce",
+        "starterThumbnail": null,
+        "tagIds": [
+          1
+        ]
+      }
+    }
+  },
+  {
+    "name": "thread_list_received",
+    "payload": {
+      "archived": false,
+      "hasMore": false,
+      "message": "",
+      "parentChannelId": "12",
+      "serverId": "7",
+      "success": true,
+      "threads": [
+        {
+          "archived": false,
+          "archivedAt": 0,
+          "autoArchiveMinutes": 1440,
+          "createdAt": 1764000200,
+          "creatorName": "alice",
+          "creatorUid": 1001,
+          "encrypted": false,
+          "id": "t-1",
+          "joined": true,
+          "lastActivityAt": 1764000500,
+          "lastMessageId": 9007199254740995,
+          "locked": false,
+          "memberCount": 2,
+          "messageCount": 3,
+          "name": "Crash on startup",
+          "parentChannelId": "12",
+          "parentMessageId": 9007199254740993,
+          "parentMessagePreview": "Anyone else seeing this?",
+          "parentMessageSender": "alice",
+          "pinned": false,
+          "starterAttachmentCount": 0,
+          "starterMessageId": 9007199254740994,
+          "starterPreview": "Steps to reproduce",
+          "starterThumbnail": null,
+          "tagIds": [
+            1
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "thread_updated",
+    "payload": {
+      "serverId": "7",
+      "thread": {
+        "archived": false,
+        "archivedAt": 0,
+        "autoArchiveMinutes": 1440,
+        "createdAt": 1764000200,
+        "creatorName": "alice",
+        "creatorUid": 1001,
+        "encrypted": false,
+        "id": "t-1",
+        "joined": true,
+        "lastActivityAt": 1764000500,
+        "lastMessageId": 9007199254740995,
+        "locked": false,
+        "memberCount": 2,
+        "messageCount": 3,
+        "name": "Crash on startup",
+        "parentChannelId": "12",
+        "parentMessageId": 9007199254740993,
+        "parentMessagePreview": "Anyone else seeing this?",
+        "parentMessageSender": "alice",
+        "pinned": false,
+        "starterAttachmentCount": 0,
+        "starterMessageId": 9007199254740994,
+        "starterPreview": "Steps to reproduce",
+        "starterThumbnail": null,
+        "tagIds": [
+          1
+        ]
+      }
+    }
+  },
+  {
+    "name": "thread_update_responded",
+    "payload": {
+      "message": "",
+      "serverId": "7",
+      "success": true,
+      "thread": {
+        "archived": false,
+        "archivedAt": 0,
+        "autoArchiveMinutes": 1440,
+        "createdAt": 1764000200,
+        "creatorName": "alice",
+        "creatorUid": 1001,
+        "encrypted": false,
+        "id": "t-1",
+        "joined": true,
+        "lastActivityAt": 1764000500,
+        "lastMessageId": 9007199254740995,
+        "locked": false,
+        "memberCount": 2,
+        "messageCount": 3,
+        "name": "Crash on startup",
+        "parentChannelId": "12",
+        "parentMessageId": 9007199254740993,
+        "parentMessagePreview": "Anyone else seeing this?",
+        "parentMessageSender": "alice",
+        "pinned": false,
+        "starterAttachmentCount": 0,
+        "starterMessageId": 9007199254740994,
+        "starterPreview": "Steps to reproduce",
+        "starterThumbnail": null,
+        "tagIds": [
+          1
+        ]
+      }
+    }
+  },
+  {
+    "name": "thread_deleted",
+    "payload": {
+      "parentChannelId": "12",
+      "parentMessageId": 9007199254740993,
+      "serverId": "7",
+      "threadId": "t-1"
+    }
+  },
+  {
+    "name": "thread_delete_responded",
+    "payload": {
+      "message": "",
+      "serverId": "7",
+      "success": true,
+      "threadId": "t-1"
+    }
+  },
+  {
+    "name": "thread_members_received",
+    "payload": {
+      "memberUids": [
+        1001,
+        1002
+      ],
+      "message": "",
+      "serverId": "7",
+      "success": true,
+      "threadId": "t-1"
+    }
+  },
+  {
+    "name": "thread_member_updated",
+    "payload": {
+      "joined": true,
+      "memberCount": 2,
+      "parentChannelId": "12",
+      "serverId": "7",
+      "threadId": "t-1",
+      "uid": 1002
+    }
+  },
+  {
+    "name": "forum_tags_updated",
+    "payload": {
+      "channelId": "14",
+      "serverId": "7",
+      "tags": [
+        {
+          "color": 15680580,
+          "emoji": "",
+          "id": 1,
+          "moderated": false,
+          "name": "Bug",
+          "position": 0
+        }
+      ]
+    }
   }
 ]

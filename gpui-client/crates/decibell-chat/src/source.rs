@@ -2,6 +2,8 @@
 //! model plus a few capabilities. A server text channel and a DM conversation differ only here.
 
 use decibell_model::chat::{Message, MessageSlice};
+use decibell_model::stores::community::ChannelKind;
+use decibell_model::stores::permissions::perm;
 use decibell_model::{ChannelId, Model, ServerId, actions};
 use gpui::{App, Entity, Task};
 
@@ -23,6 +25,14 @@ pub trait ListSource: 'static {
     fn slice(&self, cx: &mut App) -> Entity<MessageSlice>;
     /// The community, for nicknames and the roster; `None` in a DM.
     fn server(&self) -> Option<ServerId>;
+    /// The channel (or thread) id; `None` in a DM.
+    fn channel(&self) -> Option<&ChannelId> {
+        None
+    }
+    /// Whether the local user may start a public thread from a message in this list.
+    fn can_create_thread(&self, _cx: &App) -> bool {
+        false
+    }
     /// The list neared its top / its bottom while windowed. `Some(false)` from the task: the
     /// request got no answer (look at the edges again later).
     fn load_older(&self, cx: &mut App) -> Option<Task<Option<bool>>>;
@@ -56,13 +66,36 @@ impl ListSource for ChannelSource {
         let own = model.auth.read(cx).uid;
         let encrypted = model
             .community(self.server, cx)
-            .and_then(|community| community.channels.read(cx).get(&self.channel).map(|channel| channel.encrypted))
+            .and_then(|community| {
+                let channels = community.channels.read(cx);
+                if let Some(ch) = channels.get(&self.channel) {
+                    return Some(ch.encrypted);
+                }
+                let parent = community.threads.read(cx).parent_channel_of(&self.channel).cloned()?;
+                channels.get(&parent).map(|ch| ch.encrypted)
+            })
             .unwrap_or(false);
         model.chat.channels.update(cx, |cache, cx| cache.ensure(self.server, &self.channel, own, encrypted, cx))
     }
 
     fn server(&self) -> Option<ServerId> {
         Some(self.server)
+    }
+
+    fn channel(&self) -> Option<&ChannelId> {
+        Some(&self.channel)
+    }
+
+    fn can_create_thread(&self, cx: &App) -> bool {
+        let model = Model::global(cx);
+        let Some(community) = model.community(self.server, cx) else { return false };
+        // Threads can only be started on top-level Text channels (not inside an existing thread).
+        let is_text = community
+            .channels
+            .read(cx)
+            .get(&self.channel)
+            .is_some_and(|ch| ch.kind == ChannelKind::Text);
+        is_text && model.channel_permission(self.server, &self.channel, perm::CREATE_PUBLIC_THREADS, cx)
     }
 
     fn load_older(&self, cx: &mut App) -> Option<Task<Option<bool>>> {

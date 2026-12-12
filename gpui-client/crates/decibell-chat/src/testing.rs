@@ -25,5 +25,6 @@ pub fn message(id: i64, sender_uid: i64, content: &str, timestamp: i64) -> Arc<M
         decrypt_error: None,
         suppress_embeds: false,
         preview: false,
+        thread: None,
     })
 }

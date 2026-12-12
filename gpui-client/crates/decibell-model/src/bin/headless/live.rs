@@ -460,6 +460,9 @@ pub async fn run(step: &LiveStep, model: &Model, timeout: Duration, cx: &mut Asy
                 voice_bitrate_kbps: Some(*kbps),
                 slowmode_seconds: None,
                 topic: None,
+                default_auto_archive_minutes: None,
+                default_forum_sort: None,
+                require_forum_tag: None,
             })
             .await
             .map_err(|e| format!("channel-bitrate: {e}"))?;

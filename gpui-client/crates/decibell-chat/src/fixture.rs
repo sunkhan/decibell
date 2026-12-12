@@ -282,6 +282,12 @@ fn payload(id: i64, sender: (&str, i64), channel: &str, content: &str, timestamp
         decrypt_error: String::new(),
         encrypted_attachments: Vec::new(),
         suppress_embeds: false,
+        thread_id: String::new(),
+        thread_name: String::new(),
+        thread_message_count: 0,
+        thread_archived: false,
+        thread_last_activity_at: 0,
+        thread_locked: false,
     }
 }
 
@@ -497,6 +503,12 @@ impl FixtureSource {
             decrypt_error: String::new(),
             encrypted_attachments: Vec::new(),
             suppress_embeds: false,
+            thread_id: String::new(),
+            thread_name: String::new(),
+            thread_message_count: 0,
+            thread_archived: false,
+            thread_last_activity_at: 0,
+            thread_locked: false,
         });
         let model = Model::global(cx).clone();
         decibell_model::events::route(&model, event, cx);

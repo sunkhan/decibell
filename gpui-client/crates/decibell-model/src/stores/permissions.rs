@@ -38,6 +38,10 @@ pub mod perm {
     pub const CHANGE_NICKNAME: u64 = 4194304;
     pub const EMBED_LINKS: u64 = 8388608;
     pub const SPEAK: u64 = 16777216;
+    // threads & forums
+    pub const CREATE_PUBLIC_THREADS: u64 = 33554432;
+    pub const SEND_MESSAGES_IN_THREADS: u64 = 67108864;
+    pub const MANAGE_THREADS: u64 = 134217728;
 
     /// "Every permission": what owners and ADMINISTRATOR holders resolve to. The
     /// renderer's `Number.MAX_SAFE_INTEGER` (all 53 bits a JS number keeps exact).
@@ -83,7 +87,7 @@ const fn editable(bit: u64, label: &'static str, description: &'static str, grou
 
 /// The permission bits surfaced in role editors and the per-channel overwrite editor, in
 /// display order (grouped). Every bit here is enforced server-side.
-pub const EDITABLE_PERMISSIONS: [EditablePermission; 24] = {
+pub const EDITABLE_PERMISSIONS: [EditablePermission; 27] = {
     use PermissionGroup::*;
     [
         editable(perm::ADMINISTRATOR, "Administrator", "Grants every permission. Hierarchy still applies.", General),
@@ -104,6 +108,9 @@ pub const EDITABLE_PERMISSIONS: [EditablePermission; 24] = {
         editable(perm::ATTACH_FILES, "Attach Files", "Upload files and images with messages.", Text),
         editable(perm::EMBED_LINKS, "Embed Links", "Links and GIFs in their messages show previews.", Text),
         editable(perm::MANAGE_MESSAGES, "Manage Messages", "Delete other members' messages and ignore slowmode.", Text),
+        editable(perm::CREATE_PUBLIC_THREADS, "Create Threads & Posts", "Start threads in text channels and create posts in forum channels.", Text),
+        editable(perm::SEND_MESSAGES_IN_THREADS, "Send Messages in Threads", "Reply in active threads and forum posts.", Text),
+        editable(perm::MANAGE_THREADS, "Manage Threads", "Rename, archive, lock, pin, delete, and apply moderated tags to any thread.", Text),
         editable(perm::CONNECT_VOICE, "Connect", "Join voice channels.", Voice),
         editable(perm::SPEAK, "Speak", "Talk in voice channels. Without it, others don't hear them.", Voice),
         editable(perm::STREAM, "Stream", "Share the screen in voice channels.", Voice),
@@ -120,6 +127,9 @@ pub const CHANNEL_OVERWRITE_BITS: u64 = perm::VIEW_CHANNEL
     | perm::SEND_MESSAGES
     | perm::ATTACH_FILES
     | perm::EMBED_LINKS
+    | perm::CREATE_PUBLIC_THREADS
+    | perm::SEND_MESSAGES_IN_THREADS
+    | perm::MANAGE_THREADS
     | perm::CONNECT_VOICE
     | perm::SPEAK
     | perm::STREAM
@@ -532,7 +542,7 @@ mod tests {
                 value.parse::<u64>().ok().map(|v| (name, v))
             })
             .collect();
-        assert_eq!(consts.len(), 24, "the model's bits: {consts:?}");
+        assert_eq!(consts.len(), 27, "the model's bits: {consts:?}");
         for (name, value) in &consts {
             let wire = Permission::from_str_name(&format!("PERM_{name}")).unwrap_or_else(|| panic!("perm::{name} has no PERM_{name} on the wire"));
             assert_eq!(wire as i32 as u64, *value, "perm::{name} = {value}, the wire's PERM_{name} = {}", wire as i32);
@@ -556,8 +566,8 @@ mod tests {
             labels,
             [
                 "View Channel", "Manage Roles", "Manage Channels", "Read Message History", "Send Messages",
-                "Attach Files", "Embed Links", "Manage Messages", "Connect", "Speak", "Stream", "Mute Members",
-                "Deafen Members", "Move Members"
+                "Attach Files", "Embed Links", "Manage Messages", "Create Threads & Posts", "Send Messages in Threads",
+                "Manage Threads", "Connect", "Speak", "Stream", "Mute Members", "Deafen Members", "Move Members"
             ]
         );
         // Every editable bit is distinct.

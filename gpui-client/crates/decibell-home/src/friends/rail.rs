@@ -221,7 +221,7 @@ impl FriendsRail {
                     .min_w_0()
                     .text_color(secondary)
                     .group_hover(group, move |s| s.text_color(primary))
-                    .child(Label::new(name).font(FontRole::Channel).size(14.).line_height(18.).truncate())
+                    .child(Label::new(name).font(FontRole::Channel).size(15.5).line_height(20.).truncate())
                     .children(match (message, streaming, activity) {
                         (Some(message), streaming, activity) => Some(
                             div()
@@ -230,16 +230,16 @@ impl FriendsRail {
                                 .gap_1()
                                 .min_w_0()
                                 .when(streaming, |row| {
-                                    row.child(StreamingBadge::new(("rail-live", uid as u64)).size(12.))
+                                    row.child(StreamingBadge::new(("rail-live", uid as u64)).size(14.))
                                 })
                                 .when_some((!streaming).then_some(activity).flatten(), |row, act| {
-                                    row.child(ActivityBadge::new(("rail-act", uid as u64), act).size(13.).glyph_size(11.))
+                                    row.child(ActivityBadge::new(("rail-act", uid as u64), act).size(16.).glyph_size(14.))
                                 })
                                 .child(
                                     div().min_w_0().child(
                                         StatusMessageText::new(message)
                                             .size(micro)
-                                            .line_height(14.)
+                                            .line_height(15.)
                                             .color(muted)
                                             .emoji_size(13.),
                                     ),
@@ -247,10 +247,10 @@ impl FriendsRail {
                                 .into_any_element(),
                         ),
                         (None, true, _) => Some(
-                            StreamingLine::new().size(micro).line_height(14.).icon_size(12.).into_any_element(),
+                            StreamingLine::new().size(micro).line_height(15.).icon_size(14.).into_any_element(),
                         ),
                         (None, false, Some(activity)) => Some(
-                            ActivityLine::new(activity).size(micro).line_height(14.).color(muted).icon_size(11.).into_any_element(),
+                            ActivityLine::new(activity).size(micro).line_height(15.).color(muted).icon_size(14.).into_any_element(),
                         ),
                         (None, false, None) => None,
                     }),

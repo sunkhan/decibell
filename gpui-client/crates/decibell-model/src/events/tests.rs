@@ -49,6 +49,10 @@ fn channel(id: &str, kind: &str, my_permissions: u64) -> ChannelInfoPayload {
         permissions_synced: false,
         category_sync: false,
         topic: String::new(),
+        forum_tags: vec![],
+        default_auto_archive_minutes: 0,
+        default_forum_sort: 0,
+        require_forum_tag: false,
     }
 }
 
@@ -82,6 +86,7 @@ fn auth_ok(server_id: &str, requested: &str, name: &str, owner_uid: i64, channel
         max_attachment_bytes: 1 << 30,
         public_listing: true,
         rejoin: false,
+        threads: vec![],
     })
 }
 
@@ -103,6 +108,7 @@ fn auth_refused(server_id: &str, message: &str) -> CoreEvent {
         max_attachment_bytes: 0,
         public_listing: false,
         rejoin: false,
+        threads: vec![],
     })
 }
 
@@ -1030,7 +1036,11 @@ fn every_event_name_is_routed(_cx: &mut TestAppContext) {
     // `membership_removed` (owner, 2026-12-05, a19: central push for an ended membership),
     // `voice_engine_state` (review of a6, F1: whose reports `voice_user_studio_mode` are),
     // and `local_activity_changed` (optimistic local update from the activity supervisor).
-    assert_eq!(CoreEvent::NAMES.len(), 94);
+    // 104: +10 Threads & Forums events (`thread_created`, `thread_create_responded`,
+    // `thread_list_received`, `thread_updated`, `thread_update_responded`, `thread_deleted`,
+    // `thread_delete_responded`, `thread_members_received`, `thread_member_updated`,
+    // `forum_tags_updated`).
+    assert_eq!(CoreEvent::NAMES.len(), 104);
 }
 
 #[gpui::test]

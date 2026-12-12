@@ -30,7 +30,6 @@ struct Shown {
     media_enabled: bool,
     ipc_enabled: bool,
     discord_ipc_compat: bool,
-    media_allow_browsers: bool,
     registered_games: Vec<RegisteredGame>,
 }
 
@@ -41,7 +40,6 @@ fn shown(s: &decibell_core::config::AppSettings) -> Shown {
         media_enabled: s.activity_media_enabled,
         ipc_enabled: s.activity_ipc_enabled,
         discord_ipc_compat: s.activity_discord_ipc_compat,
-        media_allow_browsers: s.activity_media_allow_browsers,
         registered_games: s.registered_games.clone(),
     }
 }
@@ -156,6 +154,7 @@ impl ActivityTab {
                     exe_key: app.exe_key,
                     display_name: app.display_name,
                     hidden: false,
+                    icon: if app.already_detected { "game" } else { "app" }.to_string(),
                 });
             }
         });
@@ -213,6 +212,32 @@ fn remove_game(exe_key: String, cx: &mut App) {
     });
 }
 
+fn set_game_icon(exe_key: String, icon: &'static str, cx: &mut App) {
+    change(cx, move |v| {
+        if let Some(g) = v.registered_games.iter_mut().find(|g| g.exe_key == exe_key) {
+            g.icon = icon.to_string();
+        }
+    });
+}
+
+const ICON_CHOICES: &[(&str, &str, IconName)] = &[
+    ("game", "Game", IconName::SettingsGamepad),
+    ("app", "Application", IconName::ActivityApp),
+    ("code", "Code / IDE", IconName::ActivityCode),
+    ("creative", "Creative", IconName::ActivityCreative),
+    ("music", "Audio / Music", IconName::SettingsMusic),
+];
+
+fn normalize_icon_choice(icon: &str) -> &'static str {
+    match icon.trim().to_ascii_lowercase().as_str() {
+        "app" => "app",
+        "code" => "code",
+        "creative" => "creative",
+        "music" => "music",
+        _ => "game",
+    }
+}
+
 impl Render for ActivityTab {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let s = self.shown.clone();
@@ -220,7 +245,7 @@ impl Render for ActivityTab {
         let invisible = own.status == OwnStatus::Invisible;
         let own_activities = own.activities.clone();
         let theme = cx.theme();
-        let (primary, secondary, muted, divider, bg_dark, radius_md, radius_sm, accent, hover_bg, err) = (
+        let (primary, secondary, muted, divider, bg_dark, radius_md, radius_sm, accent, accent_soft, hover_bg, err) = (
             theme.color_text_primary,
             theme.color_text_secondary,
             theme.color_text_muted,
@@ -229,6 +254,7 @@ impl Render for ActivityTab {
             theme.radius_md,
             theme.radius_sm,
             theme.color_accent,
+            theme.color_accent_soft,
             theme.color_surface_hover,
             theme.color_error,
         );
@@ -403,7 +429,39 @@ impl Render for ActivityTab {
                 let exe_for_edit = exe_key.clone();
                 let name_for_edit = display_name.clone();
                 let exe_for_hide = exe_key.clone();
-                let exe_for_del = exe_key;
+                let exe_for_del = exe_key.clone();
+                let active_icon = normalize_icon_choice(&g.icon);
+
+                let icon_picker = div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_0p5()
+                    .rounded(radius_sm)
+                    .border_1()
+                    .border_color(divider)
+                    .p_0p5()
+                    .children(ICON_CHOICES.iter().enumerate().map(|(cidx, &(key, label, icon_name))| {
+                        let selected = active_icon == key;
+                        let exe_for_icon = exe_key.clone();
+                        div()
+                            .id(("activity-icon-choice", (idx << 4) | cidx))
+                            .flex()
+                            .size_7()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .when(selected, |d| d.bg(accent_soft))
+                            .when(!selected, |d| d.hover(move |st| st.bg(hover_bg)))
+                            .tooltip(title_tooltip(format!("Icon: {label}")))
+                            .on_click(move |_: &ClickEvent, _, cx| set_game_icon(exe_for_icon.clone(), key, cx))
+                            .child(
+                                Icon::new(icon_name)
+                                    .size(px(16.))
+                                    .color(if selected { accent } else { muted }),
+                            )
+                    }));
 
                 div()
                     .id(("activity-game-row", idx))
@@ -417,6 +475,7 @@ impl Render for ActivityTab {
                     .px_3p5()
                     .py_2p5()
                     .child(name_el)
+                    .when(!is_editing, |this| this.child(icon_picker))
                     .when(!is_editing, |this| {
                         this.child(
                             div()
@@ -475,7 +534,7 @@ impl Render for ActivityTab {
             .mt_2()
             .flex()
             .flex_col()
-            .child(section_label("Registered Games", true, cx))
+            .child(section_label("Registered Games & Apps", true, cx))
             .child(
                 card(cx)
                     .px_4()
@@ -488,10 +547,10 @@ impl Render for ActivityTab {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .child(Label::new("Add or customize games").size(14.).weight(500.).color(primary))
+                            .child(Label::new("Add or customize games & apps").size(14.).weight(500.).color(primary))
                             .child(
                                 Label::new(
-                                    "Steam games and popular launchers are detected automatically. Add custom apps, rename titles, or hide games you don't want shown.",
+                                    "Steam games and popular launchers are detected automatically. Add custom apps, pick their icon, rename titles, or hide entries you don't want shown.",
                                 )
                                 .size(12.)
                                 .line_height(12. * 1.55)
@@ -536,24 +595,11 @@ impl Render for ActivityTab {
                         ToggleRow::new(
                             "activity-media",
                             "Share currently playing music",
-                            "Shows \"Listening to\" with track title, artist, and progress from Spotify, Apple Music, VLC, and other native media players.",
+                            "Shows \"Listening to\" with track title, artist, and progress from Spotify and Apple Music.",
                             s.media_enabled,
                         )
                         .on_toggle(move |_, _, cx| change(cx, |v| v.activity_media_enabled = !s.media_enabled)),
                     )
-                    .when(s.media_enabled, |this| {
-                        this.child(
-                            ToggleRow::new(
-                                "activity-media-browsers",
-                                "Include web browsers as media sources",
-                                "Allow browser tabs (Chrome, Firefox, Edge, etc.) to appear as \"Listening to\" activity.",
-                                s.media_allow_browsers,
-                            )
-                            .on_toggle(move |_, _, cx| {
-                                change(cx, |v| v.activity_media_allow_browsers = !s.media_allow_browsers)
-                            }),
-                        )
-                    })
                     .child(
                         ToggleRow::new(
                             "activity-ipc",

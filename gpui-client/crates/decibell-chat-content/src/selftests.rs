@@ -1278,6 +1278,12 @@ fn inject_with(channel: &ChannelId, id: i64, content: &str, suppress_embeds: boo
         decrypt_error: String::new(),
         encrypted_attachments: Vec::new(),
         suppress_embeds,
+        thread_id: String::new(),
+        thread_name: String::new(),
+        thread_message_count: 0,
+        thread_archived: false,
+        thread_last_activity_at: 0,
+        thread_locked: false,
     });
     decibell_model::events::route(&model(cx), event, cx);
 }

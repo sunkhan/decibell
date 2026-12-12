@@ -75,8 +75,8 @@ pub fn drop_point(channels: &[Channel], dragged: &str, hovered: Option<(&str, bo
                     .unwrap_or(Before::End);
             }
         }
-        // Text above voice within every group: other spots get no line.
-        Some(kind @ (ChannelKind::Text | ChannelKind::Voice)) => {
+        // Text & forum above voice within every group: other spots get no line.
+        Some(kind @ (ChannelKind::Text | ChannelKind::Forum | ChannelKind::Voice)) => {
             let rest: Vec<&Channel> = channels.iter().filter(|c| &*c.id != dragged).collect();
             let i = match &before {
                 Before::End => rest.len(),
@@ -84,10 +84,10 @@ pub fn drop_point(channels: &[Channel], dragged: &str, hovered: Option<(&str, bo
             };
             let group_start = rest[..i].iter().rposition(|c| c.kind == ChannelKind::Category).map_or(0, |j| j + 1);
             let group_end = rest[i..].iter().position(|c| c.kind == ChannelKind::Category).map_or(rest.len(), |j| i + j);
-            let valid = if kind == ChannelKind::Text {
+            let valid = if kind != ChannelKind::Voice {
                 !rest[group_start..i].iter().any(|c| c.kind == ChannelKind::Voice)
             } else {
-                !rest[i..group_end].iter().any(|c| c.kind == ChannelKind::Text)
+                !rest[i..group_end].iter().any(|c| matches!(c.kind, ChannelKind::Text | ChannelKind::Forum))
             };
             if !valid {
                 return None;
@@ -540,6 +540,8 @@ fn ghost(press: &Press, pointer: Point<Pixels>, origin: Point<Pixels>, cx: &App)
             let slot = (text * 1.45).round();
             let icon: AnyElement = if kind == ChannelKind::Voice {
                 Icon::new(IconName::SettingsSpeaker).size(px(slot * 0.82)).color(t.color_text_muted).into_any_element()
+            } else if kind == ChannelKind::Forum {
+                Icon::new(IconName::ChatForum).size(px(slot * 0.82)).color(t.color_text_muted).into_any_element()
             } else {
                 Label::new("#").font(FontRole::Channel).size(slot).line_height(slot).weight(500.).color(t.color_text_muted).into_any_element()
             };
@@ -761,6 +763,10 @@ mod tests {
             permissions_synced: false,
             category_sync: sync,
             topic: SharedString::default(),
+            forum_tags: vec![],
+            default_auto_archive_minutes: 0,
+            default_forum_sort: 0,
+            require_forum_tag: false,
         }
     }
 

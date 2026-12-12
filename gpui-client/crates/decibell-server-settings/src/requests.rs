@@ -44,6 +44,9 @@ pub enum Request {
         voice_bitrate_kbps: Option<i32>,
         slowmode_seconds: Option<i32>,
         topic: Option<String>,
+        default_auto_archive_minutes: Option<i32>,
+        default_forum_sort: Option<i32>,
+        require_forum_tag: Option<bool>,
     },
     ListOverwrites { server: ServerId, channel: ChannelId },
     SetOverwrite { server: ServerId, channel: ChannelId, target_type: &'static str, target_id: String, target_uid: i64, allow: u64, deny: u64 },
@@ -254,7 +257,17 @@ fn real(request: Request, cx: &mut App, done: impl FnOnce(Sent, &mut App) + 'sta
             ch::rename_channel(ch::RenameChannelArgs { server_id: server.wire(), channel_id: channel.to_string(), name }),
             done,
         ),
-        Request::UpdateChannel { server, channel, retention, voice_bitrate_kbps, slowmode_seconds, topic } => call(
+        Request::UpdateChannel {
+            server,
+            channel,
+            retention,
+            voice_bitrate_kbps,
+            slowmode_seconds,
+            topic,
+            default_auto_archive_minutes,
+            default_forum_sort,
+            require_forum_tag,
+        } => call(
             cx,
             ch::update_channel_retention(ch::UpdateChannelRetentionArgs {
                 server_id: server.wire(),
@@ -267,6 +280,9 @@ fn real(request: Request, cx: &mut App, done: impl FnOnce(Sent, &mut App) + 'sta
                 voice_bitrate_kbps,
                 slowmode_seconds,
                 topic,
+                default_auto_archive_minutes,
+                default_forum_sort,
+                require_forum_tag,
             }),
             done,
         ),

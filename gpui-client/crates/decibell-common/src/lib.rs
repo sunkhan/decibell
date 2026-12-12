@@ -18,8 +18,8 @@ pub use decibell_model::stores::overlays::PopupSide;
 pub use open::{BoundsCell, open_profile_at, open_profile_beside, open_profile_beside_panel, open_user_menu};
 pub use person::{
     ActivityBadge, ActivityCard, ActivityLine, AvatarDot, NicknameWatch, StatusMessageText, StreamingBadge,
-    StreamingLine, UNKNOWN_USER, UserAvatar, activities_of, activity_icon, activity_of, display_name, dot_presence,
-    format_activity_duration, highest_role_color, is_streaming, member_role_color, now_unix_secs, person_name_color,
-    presence_of, role_color, status_line, status_message_of, user_name, want_member,
+    StreamingLine, UNKNOWN_USER, UserAvatar, activities_of, activity_glyph, activity_icon, activity_of, display_name,
+    dot_presence, format_activity_duration, highest_role_color, is_streaming, member_role_color, now_unix_secs,
+    person_name_color, presence_of, role_color, status_line, status_message_of, user_name, want_member,
 };
 pub use watch::Watch;

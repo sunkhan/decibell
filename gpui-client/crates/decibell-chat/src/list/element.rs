@@ -199,20 +199,21 @@ impl MessageList {
     /// Screen origin of row `index` for this frame: whole device pixels.
     fn row_origin(&self, index: usize, bounds: Bounds<Pixels>, scale: f32) -> gpui::Point<Pixels> {
         let device = (self.core.top(index) * scale as f64).round() - (self.drawn.position * scale as f64).round();
-        point(bounds.left(), bounds.top() + px(device as f32 / scale + self.drawn.slide))
+        point(bounds.left(), bounds.top() + px(device as f32 / scale + self.drawn.slide + self.row_delete_offset(index)))
     }
 
-    /// Opacity-wrapped overlays for newly-appended rows currently playing their entrance (empty
-    /// outside the brief appear window: zero elements built on normal frames).
+    /// Opacity-wrapped overlays for newly-appended rows playing their entrance and just-deleted
+    /// rows dissolving out (empty outside brief animation windows: zero elements on normal frames).
     fn fade_elements(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut gpui::Context<Self>) -> Vec<AnyElement> {
         let now = cx.background_executor().now();
         let active = self.appearing_rows(now);
-        if active.is_empty() {
+        let deleting = self.deleting_ghosts();
+        if active.is_empty() && deleting.is_empty() {
             return Vec::new();
         }
         let view = cx.entity();
         let space = size(AvailableSpace::Definite(bounds.size.width), AvailableSpace::Definite(bounds.size.height));
-        let mut elements = Vec::with_capacity(active.len());
+        let mut elements = Vec::with_capacity(active.len() + deleting.len());
         for (index, opacity, extra_lift) in active {
             if index < self.drawn.first || index >= self.drawn.last {
                 continue;
@@ -222,6 +223,16 @@ impl MessageList {
                 .size_full()
                 .opacity(opacity)
                 .child(canvas(|_, _, _| {}, move |_, _, window, cx| view.update(cx, |list, cx| list.paint_appearing_row(index, extra_lift, window, cx))).size_full())
+                .into_any_element();
+            element.prepaint_as_root(bounds.origin, space, window, cx);
+            elements.push(element);
+        }
+        for (index, opacity) in deleting {
+            let view = view.clone();
+            let mut element = div()
+                .size_full()
+                .opacity(opacity)
+                .child(canvas(|_, _, _| {}, move |_, _, window, cx| view.update(cx, |list, cx| list.paint_deleting_row(index, window, cx))).size_full())
                 .into_any_element();
             element.prepaint_as_root(bounds.origin, space, window, cx);
             elements.push(element);
@@ -343,7 +354,7 @@ impl MessageList {
                     window.set_cursor_style(CursorStyle::IBeam, hitbox)
                 }
             }
-            Some((_, Target::Link(_) | Target::Emoji(_) | Target::Sender | Target::ReplyLine | Target::ReplyName | Target::Action(_) | Target::CodeCopy(_) | Target::CodeToggle(_) | Target::Media)) => {
+            Some((_, Target::Link(_) | Target::Emoji(_) | Target::Sender | Target::ReplyLine | Target::ReplyName | Target::Action(_) | Target::CodeCopy(_) | Target::CodeToggle(_) | Target::Media | Target::ThreadCard)) => {
                 window.set_cursor_style(CursorStyle::PointingHand, hitbox)
             }
             _ => {}

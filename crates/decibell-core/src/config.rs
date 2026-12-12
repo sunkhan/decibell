@@ -238,7 +238,7 @@ pub struct AppSettings {
     /// Auto-detect running games ("Playing {game}"). Default on.
     #[serde(default = "default_true")]
     pub activity_games_enabled: bool,
-    /// Share currently playing music/media ("Listening to {track}"). Default on.
+    /// Share currently playing music from Spotify or Apple Music ("Listening to ..."). Default on.
     #[serde(default = "default_true")]
     pub activity_media_enabled: bool,
     /// Listen for local Rich Presence IPC apps (Decibell native IPC). Default on.
@@ -247,24 +247,25 @@ pub struct AppSettings {
     /// Also bind a Discord-compatible local IPC endpoint (`discord-ipc-0..9`). Default off.
     #[serde(default)]
     pub activity_discord_ipc_compat: bool,
-    /// Include web browsers as media sources for "Listening to". Default off.
-    #[serde(default)]
-    pub activity_media_allow_browsers: bool,
     /// User-added, renamed, or hidden games keyed by normalized executable name.
     #[serde(default)]
     pub registered_games: Vec<RegisteredGame>,
 }
 
-/// One user-configured game override in Settings → Activity.
+/// One user-configured game or app override in Settings → Activity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisteredGame {
     /// Normalized lowercase executable filename without `.exe` (e.g. `"eldenring"`).
     pub exe_key: String,
-    /// Display title shown in "Playing {display_name}".
+    /// Display title shown in activity status.
     pub display_name: String,
     /// When true, suppresses automatic detection for this executable.
     #[serde(default)]
     pub hidden: bool,
+    /// Chosen category glyph for list rows: `""`/`"game"` (gamepad), `"app"` (desktop window),
+    /// `"code"` (terminal/IDE), `"creative"` (palette), or `"music"` (musical note).
+    #[serde(default)]
+    pub icon: String,
 }
 
 /// One persisted keybind. `action` stays a string so a config written by
@@ -1087,21 +1088,19 @@ mod tests {
         assert!(defaults.activity_media_enabled);
         assert!(defaults.activity_ipc_enabled);
         assert!(!defaults.activity_discord_ipc_compat);
-        assert!(!defaults.activity_media_allow_browsers);
         assert!(defaults.registered_games.is_empty());
 
         let mut custom = defaults.clone();
         custom.activity_discord_ipc_compat = true;
-        custom.activity_media_allow_browsers = true;
         custom.registered_games.push(RegisteredGame {
             exe_key: "eldenring".into(),
             display_name: "Elden Ring".into(),
             hidden: false,
+            icon: "game".into(),
         });
         let json = serde_json::to_string(&custom).unwrap();
         let parsed: AppSettings = serde_json::from_str(&json).unwrap();
         assert!(parsed.activity_discord_ipc_compat);
-        assert!(parsed.activity_media_allow_browsers);
         assert_eq!(parsed.registered_games.len(), 1);
         assert_eq!(parsed.registered_games[0].exe_key, "eldenring");
         assert!(!parsed.registered_games[0].hidden);

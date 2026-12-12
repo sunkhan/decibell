@@ -46,18 +46,28 @@ fn slice_channel(slice: &Entity<MessageSlice>, cx: &App) -> ChannelId {
 }
 
 /// `channelIsEncrypted`: the one lookup every send / edit / upload site uses.
+/// Threads inside an E2EE text channel inherit their parent channel's encryption flag.
 pub(crate) fn channel_encrypted(model: &Model, server: ServerId, channel: &str, cx: &App) -> bool {
-    model
-        .community(server, cx)
-        .and_then(|c| c.channels.read(cx).get(channel).map(|ch| ch.encrypted))
-        .unwrap_or(false)
+    let Some(c) = model.community(server, cx) else { return false };
+    let channels = c.channels.read(cx);
+    if let Some(ch) = channels.get(channel) {
+        return ch.encrypted;
+    }
+    let parent = c.threads.read(cx).parent_channel_of(channel).cloned();
+    parent.and_then(|pid| channels.get(&pid).map(|ch| ch.encrypted)).unwrap_or(false)
 }
 
 /// The slowmode interval that applies to us in a channel (0 = none or bypassed).
+/// Threads inherit their parent channel's slowmode.
 pub(crate) fn slowmode_interval(model: &Model, server: ServerId, channel: &str, cx: &App) -> u32 {
     let Some(community) = model.community(server, cx) else { return 0 };
     let channels = community.channels.read(cx);
-    interval_for(channels.get(channel), model.is_owner(server, cx))
+    if let Some(ch) = channels.get(channel) {
+        return interval_for(Some(ch), model.is_owner(server, cx));
+    }
+    let parent = community.threads.read(cx).parent_channel_of(channel).cloned();
+    let ch = parent.as_deref().and_then(|pid| channels.get(pid));
+    interval_for(ch, model.is_owner(server, cx))
 }
 
 fn register_keys(model: &Model, server: ServerId, metas: &[decibell_core::events::EncryptedAttachmentMetaPayload], cx: &App) {

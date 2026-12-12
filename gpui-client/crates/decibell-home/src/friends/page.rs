@@ -432,14 +432,14 @@ fn friend_row(friend: &Friend, cx: &mut App) -> AnyElement {
             .items_center()
             .gap_1()
             .min_w_0()
-            .when(streaming, |row| row.child(StreamingBadge::new(("friend-live", uid as u64)).size(12.)))
+            .when(streaming, |row| row.child(StreamingBadge::new(("friend-live", uid as u64)).size(14.)))
             .when_some((!streaming).then_some(activity).flatten(), |row, act| {
-                row.child(ActivityBadge::new(("friend-act", uid as u64), act).size(13.).glyph_size(11.))
+                row.child(ActivityBadge::new(("friend-act", uid as u64), act).size(16.).glyph_size(14.))
             })
             .child(div().min_w_0().child(StatusMessageText::new(message).size(text_micro).color(muted).emoji_size(13.)))
             .into_any_element(),
-        (None, true, _) => StreamingLine::new().size(text_micro).icon_size(12.).into_any_element(),
-        (None, false, Some(activity)) => ActivityLine::new(activity).size(text_micro).color(muted).icon_size(11.).into_any_element(),
+        (None, true, _) => StreamingLine::new().size(text_micro).icon_size(14.).into_any_element(),
+        (None, false, Some(activity)) => ActivityLine::new(activity).size(text_micro).color(muted).icon_size(14.).into_any_element(),
         (None, false, None) => Label::new(if accepted { presence.label() } else { status_label(status) })
             .font(FontRole::Meta)
             .size(text_micro)
@@ -484,7 +484,7 @@ fn friend_row(friend: &Friend, cx: &mut App) -> AnyElement {
                 .flex_col()
                 .flex_1()
                 .min_w_0()
-                .child(Label::new(name).font(FontRole::Channel).size(text_body).weight(500.).color(primary).truncate())
+                .child(Label::new(name).font(FontRole::Channel).size(text_body + 1.5).weight(400.).color(primary).truncate())
                 .child(subline),
         )
         .child(

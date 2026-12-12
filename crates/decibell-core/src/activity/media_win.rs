@@ -16,11 +16,11 @@ use windows::Media::Control::{
     CurrentSessionChangedEventArgs, GlobalSystemMediaTransportControlsSession,
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus, MediaPropertiesChangedEventArgs,
-    PlaybackInfoChangedEventArgs, TimelinePropertiesChangedEventArgs,
+    PlaybackInfoChangedEventArgs, SessionsChangedEventArgs, TimelinePropertiesChangedEventArgs,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
-use super::media::MediaSnapshot;
+use super::media::{supported_music_player, MediaSnapshot};
 use super::now_unix_secs;
 
 enum Signal {
@@ -122,16 +122,26 @@ fn run_smtc_thread(
             Ok(())
         }))
         .ok();
+    let tx_sess = sig_tx.clone();
+    let sess_token = manager
+        .SessionsChanged(&TypedEventHandler::<
+            GlobalSystemMediaTransportControlsSessionManager,
+            SessionsChangedEventArgs,
+        >::new(move |_, _| {
+            let _ = tx_sess.send(Signal::SessionChanged);
+            Ok(())
+        }))
+        .ok();
 
-    let mut bound: Option<BoundSession> = None;
-    rebind_session(&manager, &sig_tx, &mut bound);
+    let mut bound: Vec<BoundSession> = Vec::new();
+    rebind_sessions(&manager, &sig_tx, &mut bound);
     let _ = raw_tx.send(read_current_snapshot(&manager));
 
     while let Ok(sig) = sig_rx.recv() {
         match sig {
             Signal::Stop => break,
             Signal::SessionChanged => {
-                rebind_session(&manager, &sig_tx, &mut bound);
+                rebind_sessions(&manager, &sig_tx, &mut bound);
                 if raw_tx.send(read_current_snapshot(&manager)).is_err() {
                     break;
                 }
@@ -147,6 +157,9 @@ fn run_smtc_thread(
     drop(bound);
     if let Some(tok) = cur_token {
         let _ = manager.RemoveCurrentSessionChanged(tok);
+    }
+    if let Some(tok) = sess_token {
+        let _ = manager.RemoveSessionsChanged(tok);
     }
 }
 
@@ -171,77 +184,89 @@ impl Drop for BoundSession {
     }
 }
 
-fn rebind_session(
+fn rebind_sessions(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
     sig_tx: &std_mpsc::Sender<Signal>,
-    bound: &mut Option<BoundSession>,
+    bound: &mut Vec<BoundSession>,
 ) {
-    *bound = None;
-    let Ok(session) = manager.GetCurrentSession() else {
+    bound.clear();
+    let Ok(sessions) = manager.GetSessions() else {
         return;
     };
-    let tx1 = sig_tx.clone();
-    let playback_tok = session
-        .PlaybackInfoChanged(&TypedEventHandler::<
-            GlobalSystemMediaTransportControlsSession,
-            PlaybackInfoChangedEventArgs,
-        >::new(move |_, _| {
-            let _ = tx1.send(Signal::Refresh);
-            Ok(())
-        }))
-        .ok();
-    let tx2 = sig_tx.clone();
-    let media_tok = session
-        .MediaPropertiesChanged(&TypedEventHandler::<
-            GlobalSystemMediaTransportControlsSession,
-            MediaPropertiesChangedEventArgs,
-        >::new(move |_, _| {
-            let _ = tx2.send(Signal::Refresh);
-            Ok(())
-        }))
-        .ok();
-    let tx3 = sig_tx.clone();
-    let timeline_tok = session
-        .TimelinePropertiesChanged(&TypedEventHandler::<
-            GlobalSystemMediaTransportControlsSession,
-            TimelinePropertiesChangedEventArgs,
-        >::new(move |_, _| {
-            let _ = tx3.send(Signal::Refresh);
-            Ok(())
-        }))
-        .ok();
-    *bound = Some(BoundSession {
-        session,
-        playback_tok,
-        media_tok,
-        timeline_tok,
-    });
+    let count = sessions.Size().unwrap_or(0);
+    for idx in 0..count {
+        let Ok(session) = sessions.GetAt(idx) else {
+            continue;
+        };
+        let source_id = session
+            .SourceAppUserModelId()
+            .map(|h| h.to_string_lossy())
+            .unwrap_or_default();
+        if supported_music_player(&source_id, "").is_none() {
+            continue;
+        }
+        let tx1 = sig_tx.clone();
+        let playback_tok = session
+            .PlaybackInfoChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSession,
+                PlaybackInfoChangedEventArgs,
+            >::new(move |_, _| {
+                let _ = tx1.send(Signal::Refresh);
+                Ok(())
+            }))
+            .ok();
+        let tx2 = sig_tx.clone();
+        let media_tok = session
+            .MediaPropertiesChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSession,
+                MediaPropertiesChangedEventArgs,
+            >::new(move |_, _| {
+                let _ = tx2.send(Signal::Refresh);
+                Ok(())
+            }))
+            .ok();
+        let tx3 = sig_tx.clone();
+        let timeline_tok = session
+            .TimelinePropertiesChanged(&TypedEventHandler::<
+                GlobalSystemMediaTransportControlsSession,
+                TimelinePropertiesChangedEventArgs,
+            >::new(move |_, _| {
+                let _ = tx3.send(Signal::Refresh);
+                Ok(())
+            }))
+            .ok();
+        bound.push(BoundSession {
+            session,
+            playback_tok,
+            media_tok,
+            timeline_tok,
+        });
+    }
 }
 
-fn read_current_snapshot(
-    manager: &GlobalSystemMediaTransportControlsSessionManager,
+fn read_session_snapshot(
+    session: &GlobalSystemMediaTransportControlsSession,
 ) -> Option<MediaSnapshot> {
-    let session = manager.GetCurrentSession().ok()?;
-    let playback = session.GetPlaybackInfo().ok()?;
-    let status = playback.PlaybackStatus().ok()?;
-    let is_playing = status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
-    if !is_playing {
-        return None;
-    }
-
     let source_id = session
         .SourceAppUserModelId()
         .map(|h| h.to_string_lossy())
         .unwrap_or_default();
+    let player_name = supported_music_player(&source_id, "")?;
+    let playback = session.GetPlaybackInfo().ok()?;
+    let status = playback.PlaybackStatus().ok()?;
+    if status != GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing {
+        return None;
+    }
+
     let props = session.TryGetMediaPropertiesAsync().ok()?.get().ok()?;
     let title = props.Title().map(|h| h.to_string_lossy()).unwrap_or_default();
     let artist = props.Artist().map(|h| h.to_string_lossy()).unwrap_or_default();
     let album = props.AlbumTitle().map(|h| h.to_string_lossy()).unwrap_or_default();
 
-    let (started_at, ends_at) = read_timeline(&session).unwrap_or((0, 0));
+    let (started_at, ends_at) = read_timeline(session).unwrap_or((0, 0));
 
     Some(MediaSnapshot {
-        player_name: source_id.clone(),
+        player_name: player_name.to_string(),
         source_id,
         title,
         artist,
@@ -250,6 +275,28 @@ fn read_current_snapshot(
         started_at,
         ends_at,
     })
+}
+
+fn read_current_snapshot(
+    manager: &GlobalSystemMediaTransportControlsSessionManager,
+) -> Option<MediaSnapshot> {
+    // Prefer the system's current session when it is Spotify or Apple Music, otherwise scan all
+    // active SMTC sessions so a browser tab never shadows a playing music app.
+    if let Ok(cur) = manager.GetCurrentSession() {
+        if let Some(snap) = read_session_snapshot(&cur) {
+            return Some(snap);
+        }
+    }
+    let sessions = manager.GetSessions().ok()?;
+    let count = sessions.Size().unwrap_or(0);
+    for idx in 0..count {
+        if let Ok(session) = sessions.GetAt(idx) {
+            if let Some(snap) = read_session_snapshot(&session) {
+                return Some(snap);
+            }
+        }
+    }
+    None
 }
 
 fn read_timeline(session: &GlobalSystemMediaTransportControlsSession) -> Option<(i64, i64)> {

@@ -138,7 +138,8 @@ bool channel_ids_within_limits(const chatproj::Packet& packet) {
             const FieldDescriptor* f = d->field(i);
             if (f->type() == FieldDescriptor::TYPE_STRING) {
                 const auto& n = f->name();   // std::string or string_view, by protobuf version
-                if (n != "channel_id" && n != "category_id" && n != "channel_ids") continue;
+                if (n != "channel_id" && n != "category_id" && n != "channel_ids" &&
+                    n != "thread_id" && n != "parent_channel_id") continue;
                 if (f->is_repeated()) {
                     for (int k = 0; k < r->FieldSize(m, f); ++k) {
                         if (r->GetRepeatedStringReference(m, f, k, &scratch).size() > chatproj::kMaxChannelIdBytes) return false;
@@ -210,17 +211,48 @@ void fill_role_info(chatproj::RoleInfo* info, const chatproj::DbRole& r) {
     info->set_manage_each_other(r.manage_each_other);
 }
 
-/// DbChannel.type → wire enum (0 text, 1 voice, 2 category).
+/// DbChannel.type → wire enum (0 text, 1 voice, 2 category, 3 forum).
 chatproj::ChannelInfo::Type channel_type_to_proto(int32_t type) {
     switch (type) {
         case 1: return chatproj::ChannelInfo::VOICE;
         case 2: return chatproj::ChannelInfo::CATEGORY;
+        case 3: return chatproj::ChannelInfo::FORUM;
         default: return chatproj::ChannelInfo::TEXT;
     }
 }
 
+void fill_forum_tag(chatproj::ForumTag* out, const chatproj::DbForumTag& t) {
+    out->set_id(t.id);
+    out->set_name(t.name);
+    out->set_color(t.color);
+    out->set_emoji(t.emoji);
+    out->set_moderated(t.moderated);
+    out->set_position(t.position);
+}
+
+void fill_attachment_proto(chatproj::Attachment* proto_a, const chatproj::DbAttachment& a) {
+    proto_a->set_id(a.id);
+    proto_a->set_message_id(a.message_id);
+    proto_a->set_kind(static_cast<chatproj::Attachment::Kind>(a.kind));
+    proto_a->set_filename(a.filename);
+    proto_a->set_mime(a.mime);
+    proto_a->set_size_bytes(a.size_bytes);
+    proto_a->set_url("/attachments/" + std::to_string(a.id));
+    proto_a->set_position(a.position);
+    proto_a->set_created_at(a.created_at);
+    proto_a->set_purged_at(a.purged_at);
+    proto_a->set_width(static_cast<uint32_t>(a.width));
+    proto_a->set_height(static_cast<uint32_t>(a.height));
+    proto_a->set_thumbnail_size_bytes(static_cast<uint32_t>(a.thumbnail_size_bytes));
+    proto_a->set_thumbnail_sizes_mask(static_cast<uint32_t>(a.thumbnail_sizes_mask));
+    proto_a->set_duration_ms(static_cast<uint32_t>(a.duration_ms));
+    proto_a->set_placeholder(a.placeholder);
+    proto_a->set_encrypted(a.encrypted);
+}
+
 /// Copies a DbChannel into a ChannelInfo.
-void fill_channel_info(chatproj::ChannelInfo* info, const chatproj::DbChannel& ch) {
+void fill_channel_info(chatproj::ChannelInfo* info, const chatproj::DbChannel& ch,
+                       chatproj::CommunityDb* db = nullptr) {
     info->set_id(ch.id);
     info->set_name(ch.name);
     info->set_type(channel_type_to_proto(ch.type));
@@ -235,6 +267,51 @@ void fill_channel_info(chatproj::ChannelInfo* info, const chatproj::DbChannel& c
     info->set_permissions_synced(ch.type != 2 && ch.perm_synced);
     info->set_category_sync(ch.type == 2 && ch.category_sync);
     info->set_topic(ch.topic);
+    info->set_default_auto_archive_minutes(ch.default_auto_archive_minutes);
+    info->set_default_forum_sort(ch.default_forum_sort);
+    info->set_require_forum_tag(ch.require_forum_tag);
+    if (ch.type == 3 && db) {
+        for (const auto& tag : db->list_forum_tags(ch.id)) {
+            fill_forum_tag(info->add_forum_tags(), tag);
+        }
+    }
+}
+
+void fill_thread_info(chatproj::ThreadInfo* out, const chatproj::DbThread& th,
+                      chatproj::CommunityDb* db, bool joined) {
+    out->set_id(th.id);
+    out->set_parent_channel_id(th.parent_channel_id);
+    out->set_parent_message_id(th.parent_message_id);
+    out->set_name(th.name);
+    out->set_creator_uid(th.creator_uid);
+    out->set_creator_name(th.creator_name);
+    out->set_created_at(th.created_at);
+    out->set_archived(th.archived);
+    out->set_archived_at(th.archived_at);
+    out->set_locked(th.locked);
+    out->set_pinned(th.pinned);
+    out->set_auto_archive_minutes(th.auto_archive_minutes);
+    out->set_starter_message_id(th.starter_message_id);
+    out->set_message_count(th.message_count);
+    out->set_last_message_id(th.last_message_id);
+    out->set_last_activity_at(th.last_activity_at);
+    out->set_member_count(th.member_count);
+    for (int64_t tid : th.tag_ids) out->add_tag_ids(tid);
+    out->set_starter_preview(chatproj::utf8_prefix(th.starter_preview, 240));
+    out->set_starter_attachment_count(th.starter_attachment_count);
+    if (th.starter_thumbnail_attachment_id && db) {
+        if (auto att = db->get_attachment(*th.starter_thumbnail_attachment_id)) {
+            fill_attachment_proto(out->mutable_starter_thumbnail(), *att);
+        }
+    }
+    out->set_joined(joined);
+    out->set_parent_message_sender(th.parent_message_sender);
+    out->set_parent_message_preview(chatproj::utf8_prefix(th.parent_message_preview, 240));
+    if (db) {
+        if (auto pch = db->get_channel(th.parent_channel_id)) {
+            out->set_encrypted(pch->encrypted);
+        }
+    }
 }
 
 /// Copies a stored message and its attachments into a ChannelMessage —
@@ -272,26 +349,17 @@ void fill_channel_message(chatproj::ChannelMessage* cm, const chatproj::DbMessag
     }
     for (int32_t k : m.reply_to_attachment_kinds)
         cm->add_reply_to_attachment_kinds(k);
+    if (!m.thread_id.empty()) {
+        cm->set_thread_id(m.thread_id);
+        cm->set_thread_name(m.thread_name);
+        cm->set_thread_message_count(m.thread_message_count);
+        cm->set_thread_last_activity_at(m.thread_last_activity_at);
+        cm->set_thread_archived(m.thread_archived);
+        cm->set_thread_locked(m.thread_locked);
+    }
     if (!atts) return;
     for (const auto* a : *atts) {
-        auto* proto_a = cm->add_attachments();
-        proto_a->set_id(a->id);
-        proto_a->set_message_id(a->message_id);
-        proto_a->set_kind(static_cast<chatproj::Attachment::Kind>(a->kind));
-        proto_a->set_filename(a->filename);
-        proto_a->set_mime(a->mime);
-        proto_a->set_size_bytes(a->size_bytes);
-        proto_a->set_url("/attachments/" + std::to_string(a->id));
-        proto_a->set_position(a->position);
-        proto_a->set_created_at(a->created_at);
-        proto_a->set_purged_at(a->purged_at);
-        proto_a->set_width(static_cast<uint32_t>(a->width));
-        proto_a->set_height(static_cast<uint32_t>(a->height));
-        proto_a->set_thumbnail_size_bytes(static_cast<uint32_t>(a->thumbnail_size_bytes));
-        proto_a->set_thumbnail_sizes_mask(static_cast<uint32_t>(a->thumbnail_sizes_mask));
-        proto_a->set_duration_ms(static_cast<uint32_t>(a->duration_ms));
-        proto_a->set_placeholder(a->placeholder);
-        proto_a->set_encrypted(a->encrypted);
+        fill_attachment_proto(cm->add_attachments(), *a);
     }
 }
 
@@ -300,13 +368,14 @@ void fill_channel_message(chatproj::ChannelMessage* cm, const chatproj::DbMessag
 /// channel), each stamped with the recipient's
 /// resolved permissions. Channel lists are per recipient since
 /// permissions v2 — see the spec.
-chatproj::Packet build_channel_list_packet(const chatproj::Authorizer& authz, int64_t uid) {
+chatproj::Packet build_channel_list_packet(const chatproj::Authorizer& authz, int64_t uid,
+                                           chatproj::CommunityDb* db = nullptr) {
     chatproj::Packet p;
     p.set_type(chatproj::Packet::CHANNEL_LIST_UPDATE);
     auto* update = p.mutable_channel_list_update();
     for (const auto& ch : authz.visible_channels(uid)) {
         auto* info = update->add_channels();
-        fill_channel_info(info, ch);
+        fill_channel_info(info, ch, db);
         info->set_my_permissions(authz.channel_permissions(uid, ch.id));
     }
     return p;
@@ -2206,19 +2275,46 @@ private:
             msg->set_sender(username_); // Enforce identity
             msg->set_sender_uid(uid_);
 
-            // The channel must exist and not be a category header.
-            // Otherwise any member can persist rows under arbitrary (or
-            // message-less) channel ids that no retention sweep, wipe,
-            // or history fetch would ever visit.
+            // The target must be an existing text/voice channel (not category/forum)
+            // OR an existing thread (which inherits its parent channel's permissions,
+            // slowmode, and encryption).
+            std::optional<chatproj::DbThread> target_thread;
+            std::string perm_channel_id;
+            int32_t slowmode_seconds = 0;
+            bool channel_encrypted = false;
             {
+                auto* db = manager_.db();
                 std::optional<chatproj::DbChannel> ch;
-                if (auto* db = manager_.db()) ch = db->get_channel(msg->channel_id());
-                if (!ch || ch->type == 2) {
-                    std::cout << "[Community] Refused CHANNEL_MSG from " << username_
-                              << " to unknown/category channel '"
-                              << msg->channel_id() << "'\n";
-                    reject_channel_msg(*msg, "That channel doesn't exist.");
-                    return;
+                if (db) ch = db->get_channel(msg->channel_id());
+                if (ch) {
+                    if (ch->type == 2) {
+                        reject_channel_msg(*msg, "That channel doesn't exist.");
+                        return;
+                    }
+                    if (ch->type == 3) {
+                        reject_channel_msg(*msg, "Create a post to start a conversation in a forum channel.");
+                        return;
+                    }
+                    perm_channel_id = ch->id;
+                    slowmode_seconds = ch->slowmode_seconds;
+                    channel_encrypted = ch->encrypted;
+                } else {
+                    if (db) target_thread = db->get_thread(msg->channel_id());
+                    if (!target_thread) {
+                        std::cout << "[Community] Refused CHANNEL_MSG from " << username_
+                                  << " to unknown/category channel '"
+                                  << msg->channel_id() << "'\n";
+                        reject_channel_msg(*msg, "That channel doesn't exist.");
+                        return;
+                    }
+                    auto parent_ch = db->get_channel(target_thread->parent_channel_id);
+                    if (!parent_ch) {
+                        reject_channel_msg(*msg, "That channel doesn't exist.");
+                        return;
+                    }
+                    perm_channel_id = parent_ch->id;
+                    slowmode_seconds = parent_ch->slowmode_seconds;
+                    channel_encrypted = parent_ch->encrypted;
                 }
             }
             // The nonce only matches the echo to the sender's optimistic
@@ -2243,11 +2339,15 @@ private:
             // persist (below), so an oversized / empty / unsaved message
             // never consumes it (M3).
             bool record_slowmode = false;
-            // Permissions v2: SEND_MESSAGES (and ATTACH_FILES when the
-            // message carries attachments) resolved for this channel.
+            // Permissions v2: SEND_MESSAGES / SEND_MESSAGES_IN_THREADS (and
+            // ATTACH_FILES when the message carries attachments) resolved for
+            // the channel (or thread's parent channel).
             {
-                const chatproj::AuthCtx ctx{uid_, msg->channel_id(), 0};
-                auto a = manager_.authz().check(chatproj::Action::SendMessage, ctx);
+                const chatproj::AuthCtx ctx{uid_, perm_channel_id, 0};
+                const auto send_action = target_thread
+                    ? chatproj::Action::SendMessageInThread
+                    : chatproj::Action::SendMessage;
+                auto a = manager_.authz().check(send_action, ctx);
                 if (a && msg->attachments_size() > 0) {
                     a = manager_.authz().check(chatproj::Action::AttachFiles, ctx);
                 }
@@ -2255,16 +2355,19 @@ private:
                     reject_channel_msg(*msg, a.reason);
                     return;
                 }
+                if (target_thread && target_thread->locked &&
+                    !manager_.authz().check(chatproj::Action::ManageThreads, ctx)) {
+                    reject_channel_msg(*msg, "This thread is locked.");
+                    return;
+                }
                 // Slowmode: one message per `slowmode_seconds` per channel
                 // unless the sender may MANAGE_MESSAGES there. Keyed per user
                 // in the manager (not per session) so a second connection or
                 // a reconnect can't reset it.
-                std::optional<chatproj::DbChannel> sm;
-                if (auto* db = manager_.db()) sm = db->get_channel(msg->channel_id());
-                if (sm && sm->slowmode_seconds > 0 &&
-                    !(manager_.authz().channel_permissions(uid_, msg->channel_id()) & chatproj::perms::kManageMessages)) {
+                if (slowmode_seconds > 0 &&
+                    !(manager_.authz().channel_permissions(uid_, perm_channel_id) & chatproj::perms::kManageMessages)) {
                     const int64_t wait = manager_.slowmode_remaining(
-                        uid_, msg->channel_id(), sm->slowmode_seconds);
+                        uid_, perm_channel_id, slowmode_seconds);
                     if (wait > 0) {
                         reject_channel_msg(*msg, "Slowmode is on — wait " + std::to_string(wait) + "s.", wait);
                         return;
@@ -2287,19 +2390,15 @@ private:
                 return;
             }
             // Encrypted channels (spec 2026-09-04): the wire format follows
-            // the channel flag both ways, so a member can neither leak
-            // plaintext into an encrypted channel nor hide ciphertext in a
-            // searchable one. Attachments are refused in encrypted channels
-            // until they are encrypted too.
+            // the channel flag both ways (threads inherit their parent's flag
+            // and epoch keys), so a member can neither leak plaintext into an
+            // encrypted channel nor hide ciphertext in a searchable one.
             {
-                std::optional<chatproj::DbChannel> ech;
-                if (auto* db = manager_.db()) ech = db->get_channel(msg->channel_id());
-                const bool encrypted = ech && ech->encrypted;
-                if (encrypted && msg->envelope().empty()) {
+                if (channel_encrypted && msg->envelope().empty()) {
                     reject_channel_msg(*msg, "This channel is end-to-end encrypted — update Decibell to post here.");
                     return;
                 }
-                if (!encrypted && !msg->envelope().empty()) {
+                if (!channel_encrypted && !msg->envelope().empty()) {
                     reject_channel_msg(*msg, "This channel isn't encrypted.");
                     return;
                 }
@@ -2325,7 +2424,7 @@ private:
             // client, so the server marks the message instead of stripping
             // anything. Server-set; whatever the client sent is ignored.
             msg->set_suppress_embeds(
-                !(manager_.authz().channel_permissions(uid_, msg->channel_id()) & chatproj::perms::kEmbedLinks));
+                !(manager_.authz().channel_permissions(uid_, perm_channel_id) & chatproj::perms::kEmbedLinks));
             int64_t new_id = 0;
             if (auto* db = manager_.db()) {
                 new_id = db->insert_message(
@@ -2371,7 +2470,7 @@ private:
                 }
             }
             // Message accepted — now stamp the slowmode window (M3).
-            if (record_slowmode) manager_.slowmode_record(uid_, msg->channel_id());
+            if (record_slowmode) manager_.slowmode_record(uid_, perm_channel_id);
             manager_.remember_nonce(new_id, uid_, msg->nonce());
 
             // Bind any pre-uploaded attachments the client referenced. Only
@@ -2387,8 +2486,6 @@ private:
                 // Encrypted channel → only ciphertext uploads bind; plaintext
                 // channel → only plain ones. Anything else is dropped like
                 // any other ineligible upload.
-                bool channel_encrypted = false;
-                if (auto ech = db->get_channel(msg->channel_id())) channel_encrypted = ech->encrypted;
                 auto bound_ids = db->bind_attachments(
                     requested, new_id, msg->channel_id(), uid_, channel_encrypted);
 
@@ -2399,26 +2496,7 @@ private:
                 if (!bound_ids.empty()) {
                     auto rows = db->fetch_attachments_for_messages({ new_id });
                     for (const auto& row : rows) {
-                        auto* pa = msg->add_attachments();
-                        pa->set_id(row.id);
-                        pa->set_message_id(row.message_id);
-                        pa->set_kind(static_cast<chatproj::Attachment::Kind>(row.kind));
-                        pa->set_filename(row.filename);
-                        pa->set_mime(row.mime);
-                        pa->set_size_bytes(row.size_bytes);
-                        pa->set_url("/attachments/" + std::to_string(row.id));
-                        pa->set_position(row.position);
-                        pa->set_created_at(row.created_at);
-                        pa->set_purged_at(row.purged_at);
-                        pa->set_width(static_cast<uint32_t>(row.width));
-                        pa->set_height(static_cast<uint32_t>(row.height));
-                        pa->set_thumbnail_size_bytes(
-                            static_cast<uint32_t>(row.thumbnail_size_bytes));
-                        pa->set_thumbnail_sizes_mask(
-                            static_cast<uint32_t>(row.thumbnail_sizes_mask));
-                        pa->set_duration_ms(static_cast<uint32_t>(row.duration_ms));
-                        pa->set_placeholder(row.placeholder);
-                        pa->set_encrypted(row.encrypted);
+                        fill_attachment_proto(msg->add_attachments(), row);
                     }
                 }
             } else {
@@ -2427,7 +2505,31 @@ private:
                 msg->clear_attachments();
             }
 
-            manager_.broadcast_to_channel(routed, msg->channel_id());
+            manager_.broadcast_to_channel(routed, perm_channel_id);
+            // Update thread metadata & auto-join sender if posting into a thread.
+            if (target_thread) {
+                if (auto* db = manager_.db()) {
+                    bool joined_now = false;
+                    if (auto updated = db->note_thread_message(
+                            target_thread->id, new_id, now_ts, uid_, &joined_now)) {
+                        chatproj::Packet tu;
+                        tu.set_type(chatproj::Packet::THREAD_UPDATED);
+                        fill_thread_info(tu.mutable_thread_updated()->mutable_thread(), *updated, db, false);
+                        manager_.broadcast_to_channel(tu, perm_channel_id);
+                        if (joined_now) {
+                            chatproj::Packet tm;
+                            tm.set_type(chatproj::Packet::THREAD_MEMBER_UPDATED);
+                            auto* u = tm.mutable_thread_member_updated();
+                            u->set_thread_id(updated->id);
+                            u->set_parent_channel_id(perm_channel_id);
+                            u->set_uid(uid_);
+                            u->set_joined(true);
+                            u->set_member_count(updated->member_count);
+                            manager_.broadcast_to_channel(tm, perm_channel_id);
+                        }
+                    }
+                }
+            }
             std::cout << "[#" << msg->channel_id() << "] " << username_
                       << ": " << msg->content()
                       << (msg->attachments_size() > 0
@@ -2445,9 +2547,19 @@ private:
             res->set_channel_id(req.channel_id());
             res->set_before_id(req.before_id());
             if (!db) { send_packet(p); return; }
+            // Resolve thread → parent channel for READ_HISTORY check.
+            std::string hist_perm_channel = req.channel_id();
+            if (!db->get_channel(hist_perm_channel)) {
+                if (auto th = db->get_thread(hist_perm_channel)) {
+                    hist_perm_channel = th->parent_channel_id;
+                } else {
+                    send_packet(p);
+                    return;
+                }
+            }
             // Permissions v2: no READ_HISTORY (or no VIEW) → empty page.
             if (!manager_.authz().check(chatproj::Action::ReadHistory,
-                                        {uid_, req.channel_id(), 0})) {
+                                        {uid_, hist_perm_channel, 0})) {
                 send_packet(p);
                 return;
             }
@@ -2590,8 +2702,7 @@ private:
             if (ok && req.has_slowmode_seconds()) {
                 db->set_channel_slowmode(req.channel_id(), req.slowmode_seconds());
             }
-            // Topic (text channels): one line of plain text. Control
-            // characters go (clamp_utf8), surrounding blanks too.
+            // Topic (text / forum channels): one line of plain text / guidelines.
             bool topic_changed = false;
             if (ok && req.has_topic()) {
                 std::string topic = chatproj::clamp_utf8(req.topic(), 1024);
@@ -2600,9 +2711,16 @@ private:
                             ? std::string()
                             : topic.substr(first, topic.find_last_not_of(' ') - first + 1);
                 auto before = db->get_channel(req.channel_id());
-                if (before && before->type == 0 && before->topic != topic) {
+                if (before && (before->type == 0 || before->type == 3) && before->topic != topic) {
                     topic_changed = db->set_channel_topic(req.channel_id(), topic);
                 }
+            }
+            if (ok && (req.has_default_auto_archive_minutes() || req.has_default_forum_sort() || req.has_require_forum_tag())) {
+                db->set_channel_thread_settings(
+                    req.channel_id(),
+                    req.has_default_auto_archive_minutes() ? std::optional<int32_t>(req.default_auto_archive_minutes()) : std::nullopt,
+                    req.has_default_forum_sort() ? std::optional<int32_t>(req.default_forum_sort()) : std::nullopt,
+                    req.has_require_forum_tag() ? std::optional<bool>(req.require_forum_tag()) : std::nullopt);
             }
             // (Encryption isn't here: it's chosen at creation and fixed.)
             if (ok) {
@@ -2611,7 +2729,7 @@ private:
                                   ? std::string("topic")
                                   : req.has_slowmode_seconds()
                                         ? "slowmode " + std::to_string(req.slowmode_seconds()) + "s"
-                                        : "retention/bitrate");
+                                        : "retention/settings");
             }
             res->set_success(ok);
             res->set_message(ok ? "Channel updated." : "Channel not found.");
@@ -2622,7 +2740,7 @@ private:
                 return;
             }
             if (auto ch = db->get_channel(req.channel_id())) {
-                fill_channel_info(res->mutable_channel(), *ch);
+                fill_channel_info(res->mutable_channel(), *ch, db);
             }
             // Fan out to everyone who can see the channel so they get the new
             // retention settings immediately (rendered in the channel
@@ -2735,11 +2853,18 @@ private:
                 return;
             }
 
+            std::string del_perm_channel = req.channel_id();
+            std::optional<chatproj::DbThread> del_thread;
+            if (!db->get_channel(del_perm_channel)) {
+                del_thread = db->get_thread(del_perm_channel);
+                if (del_thread) del_perm_channel = del_thread->parent_channel_id;
+            }
+
             // Own message by account (uid), so a rename doesn't lose it.
             const bool own = sender->uid == uid_;
             if (!own) {
                 if (auto a = manager_.authz().check(chatproj::Action::DeleteOthersMessage,
-                                                    {uid_, req.channel_id(), 0}); !a) {
+                                                    {uid_, del_perm_channel, 0}); !a) {
                     res->set_success(false);
                     res->set_message(a.reason);
                     send_packet(rsp);
@@ -2777,7 +2902,7 @@ private:
                 std::filesystem::remove(path + ".thumb-1280px.jpg", ec);
             }
 
-            // Broadcast deletion to every authenticated session.
+            // Broadcast deletion to every authenticated session viewing the channel.
             chatproj::Packet bcast;
             bcast.set_type(chatproj::Packet::CHANNEL_MESSAGE_DELETED);
             auto* bw = bcast.mutable_channel_message_deleted();
@@ -2786,7 +2911,17 @@ private:
             bw->set_deleted_at(static_cast<int64_t>(std::time(nullptr)));
             bw->set_deleted_by(username_);
             bw->set_deleted_by_uid(uid_);
-            manager_.broadcast_to_channel(bcast, req.channel_id());
+            manager_.broadcast_to_channel(bcast, del_perm_channel);
+
+            if (del_thread) {
+                db->recompute_thread_stats(del_thread->id);
+                if (auto fresh = db->get_thread(del_thread->id)) {
+                    chatproj::Packet tu;
+                    tu.set_type(chatproj::Packet::THREAD_UPDATED);
+                    fill_thread_info(tu.mutable_thread_updated()->mutable_thread(), *fresh, db, false);
+                    manager_.broadcast_to_channel(tu, del_perm_channel);
+                }
+            }
 
             std::cout << "[Community] message " << req.message_id()
                       << " in #" << req.channel_id()
@@ -2823,14 +2958,30 @@ private:
             if (content.empty() && envelope.empty()) { fail("Message can't be empty."); return; }
             if (content.size() > 64 * 1024 || envelope.size() > 64 * 1024 + 64) { fail("Message too long."); return; }
 
+            // Resolve thread vs top-level channel.
+            std::string edit_perm_channel = req.channel_id();
+            std::optional<chatproj::DbThread> edit_thread;
+            auto ech = db->get_channel(req.channel_id());
+            if (!ech) {
+                edit_thread = db->get_thread(req.channel_id());
+                if (!edit_thread) { fail("Channel not found."); return; }
+                edit_perm_channel = edit_thread->parent_channel_id;
+                ech = db->get_channel(edit_perm_channel);
+            }
+            const auto edit_action = edit_thread
+                ? chatproj::Action::SendMessageInThread
+                : chatproj::Action::SendMessage;
             // Must be able to send here (permission + not timed out).
-            if (auto a = manager_.authz().check(chatproj::Action::SendMessage,
-                                                {uid_, req.channel_id(), 0}); !a) {
+            if (auto a = manager_.authz().check(edit_action,
+                                                {uid_, edit_perm_channel, 0}); !a) {
                 fail(a.reason); return;
+            }
+            if (edit_thread && edit_thread->locked &&
+                !manager_.authz().check(chatproj::Action::ManageThreads, {uid_, edit_perm_channel, 0})) {
+                fail("This thread is locked."); return;
             }
             // Wire format follows the channel flag, as for CHANNEL_MSG.
             {
-                auto ech = db->get_channel(req.channel_id());
                 const bool encrypted = ech && ech->encrypted;
                 if (encrypted && envelope.empty()) { fail("This channel is end-to-end encrypted."); return; }
                 if (!encrypted && !envelope.empty()) { fail("This channel isn't encrypted."); return; }
@@ -2861,7 +3012,7 @@ private:
             const int64_t edited_at = static_cast<int64_t>(std::time(nullptr));
             // EMBED_LINKS is re-evaluated at edit time (v3).
             const bool suppress_embeds =
-                !(manager_.authz().channel_permissions(uid_, req.channel_id()) & chatproj::perms::kEmbedLinks);
+                !(manager_.authz().channel_permissions(uid_, edit_perm_channel) & chatproj::perms::kEmbedLinks);
             // Ownership is enforced inside edit_message (same account).
             if (!db->edit_message(req.channel_id(), req.message_id(), uid_, content, edited_at,
                                   envelope, suppress_embeds)) {
@@ -2884,7 +3035,16 @@ private:
             ed->set_editor_uid(uid_);
             ed->set_suppress_embeds(suppress_embeds);
             if (!envelope.empty()) ed->set_envelope(envelope);
-            manager_.broadcast_to_channel(bcast, req.channel_id());
+            manager_.broadcast_to_channel(bcast, edit_perm_channel);
+
+            if (edit_thread && req.message_id() == edit_thread->starter_message_id) {
+                if (auto fresh = db->get_thread(edit_thread->id)) {
+                    chatproj::Packet tu;
+                    tu.set_type(chatproj::Packet::THREAD_UPDATED);
+                    fill_thread_info(tu.mutable_thread_updated()->mutable_thread(), *fresh, db, false);
+                    manager_.broadcast_to_channel(tu, edit_perm_channel);
+                }
+            }
 
             std::cout << "[Community] message " << req.message_id()
                       << " in #" << req.channel_id() << " edited by " << username_ << "\n";
@@ -3604,6 +3764,7 @@ private:
             int32_t type = 0;
             if (req.type() == chatproj::ChannelInfo::VOICE) type = 1;
             else if (req.type() == chatproj::ChannelInfo::CATEGORY) type = 2;
+            else if (req.type() == chatproj::ChannelInfo::FORUM) type = 3;
             // 320 kbps keeps a 20 ms Opus frame (~800 B) well under the
             // 1200-byte UDP payload cap; the client clamps to the same
             // value and its slider stops at 256. Was 512 (above Opus's
@@ -3626,7 +3787,7 @@ private:
                                               type == 2 ? "" : req.category_id(), encrypted);
             if (!created) { fail("Failed to create channel."); return; }
             res->set_success(true);
-            fill_channel_info(res->mutable_channel(), *created);
+            fill_channel_info(res->mutable_channel(), *created, db);
             send_packet(p);
             std::cout << "[Community] Channel #" << created->id
                       << " created by " << username_ << "\n";
@@ -3662,7 +3823,7 @@ private:
             }
             res->set_success(true);
             if (auto ch = db->get_channel(req.channel_id())) {
-                fill_channel_info(res->mutable_channel(), *ch);
+                fill_channel_info(res->mutable_channel(), *ch, db);
             }
             send_packet(p);
             db->add_audit(uid_, username_, "channel_rename", 0, name, req.channel_id(), "");
@@ -3900,7 +4061,7 @@ private:
             }
             if (auto fresh = db->get_channel(row.channel_id)) ch = fresh;
             res->set_success(true);
-            fill_channel_info(res->mutable_channel(), *ch);
+            fill_channel_info(res->mutable_channel(), *ch, db);
             res->mutable_channel()->set_my_permissions(
                 manager_.authz().channel_permissions(uid_, row.channel_id));
             send_packet(p);
@@ -3970,7 +4131,7 @@ private:
                 res->set_success(true);
             }
             if (auto fresh = db->get_channel(channel_id)) ch = fresh;
-            fill_channel_info(res->mutable_channel(), *ch);
+            fill_channel_info(res->mutable_channel(), *ch, db);
             res->mutable_channel()->set_my_permissions(
                 manager_.authz().channel_permissions(uid_, channel_id));
             send_packet(p);
@@ -4009,7 +4170,7 @@ private:
             if (!db->set_category_sync(ch->id, req.enabled())) { fail("Failed to update the category."); return; }
             if (auto fresh = db->get_channel(ch->id)) ch = fresh;
             res->set_success(true);
-            fill_channel_info(res->mutable_channel(), *ch);
+            fill_channel_info(res->mutable_channel(), *ch, db);
             res->mutable_channel()->set_my_permissions(manager_.authz().channel_permissions(uid_, ch->id));
             send_packet(p);
             db->add_audit(uid_, username_, "category_sync", 0, ch->name, ch->id, req.enabled() ? "on" : "off");
@@ -4297,6 +4458,434 @@ private:
             std::cout << "[Community] " << username_ << " set min-free headroom to "
                       << applied << " bytes\n";
         }
+
+        // --- THREADS & FORUMS ---
+
+        else if (packet.type() == chatproj::Packet::THREAD_CREATE_REQ) {
+            auto* db = manager_.db();
+            const auto& req = packet.thread_create_req();
+            chatproj::Packet p;
+            p.set_type(chatproj::Packet::THREAD_CREATE_RES);
+            auto* res = p.mutable_thread_create_res();
+            auto fail = [&](const std::string& msg) {
+                res->set_success(false);
+                res->set_message(msg);
+                send_packet(p);
+            };
+            if (!db) { fail("Server misconfigured."); return; }
+            auto parent_ch = db->get_channel(req.parent_channel_id());
+            if (!parent_ch || (parent_ch->type != 0 && parent_ch->type != 3)) {
+                fail("Threads can only be created in text or forum channels.");
+                return;
+            }
+            if (auto a = manager_.authz().check(chatproj::Action::CreatePublicThread,
+                                                {uid_, parent_ch->id, 0}); !a) {
+                fail(a.reason);
+                return;
+            }
+            std::string name = chatproj::clamp_utf8(req.name(), 100);
+            {
+                const auto first = name.find_first_not_of(' ');
+                name = first == std::string::npos
+                    ? std::string()
+                    : name.substr(first, name.find_last_not_of(' ') - first + 1);
+            }
+            if (name.empty()) { fail("Thread name can't be empty."); return; }
+
+            const bool is_forum = (parent_ch->type == 3);
+            int64_t parent_msg_id = 0;
+            if (!is_forum && req.parent_message_id() > 0) {
+                auto msg_preview = db->get_message_preview(parent_ch->id, req.parent_message_id());
+                if (!msg_preview) { fail("Parent message not found."); return; }
+                if (db->get_thread_by_parent_message(req.parent_message_id())) {
+                    fail("That message already has a thread.");
+                    return;
+                }
+                parent_msg_id = req.parent_message_id();
+            }
+
+            // Validate forum tags if forum channel.
+            std::vector<int64_t> valid_tags;
+            if (is_forum) {
+                auto forum_tags = db->list_forum_tags(parent_ch->id);
+                std::unordered_map<int64_t, chatproj::DbForumTag> by_id;
+                for (const auto& ft : forum_tags) by_id.emplace(ft.id, ft);
+                const bool can_manage = static_cast<bool>(
+                    manager_.authz().check(chatproj::Action::ManageThreads, {uid_, parent_ch->id, 0}));
+                std::unordered_set<int64_t> seen;
+                for (int64_t tid : req.tag_ids()) {
+                    if (!seen.insert(tid).second) continue;
+                    auto it = by_id.find(tid);
+                    if (it == by_id.end()) continue;
+                    if (it->second.moderated && !can_manage) {
+                        fail("Only moderators can apply the '" + it->second.name + "' tag.");
+                        return;
+                    }
+                    valid_tags.push_back(tid);
+                    if (valid_tags.size() >= 5) break;
+                }
+                if (parent_ch->require_forum_tag && valid_tags.empty()) {
+                    fail("Please select at least one tag for your post.");
+                    return;
+                }
+            }
+
+            const bool has_initial_msg =
+                !req.content().empty() || !req.envelope().empty() || req.attachment_ids_size() > 0;
+            if (is_forum && !has_initial_msg) {
+                fail("A forum post must include a message or attachment.");
+                return;
+            }
+            if (has_initial_msg) {
+                constexpr size_t MAX_CHANNEL_MSG_BYTES = 64 * 1024;
+                if (req.content().size() > MAX_CHANNEL_MSG_BYTES ||
+                    req.envelope().size() > MAX_CHANNEL_MSG_BYTES + 64) {
+                    fail("Message too long.");
+                    return;
+                }
+                if (req.attachment_ids_size() > 10) {
+                    fail("Too many attachments on one message.");
+                    return;
+                }
+                if (req.attachment_ids_size() > 0) {
+                    if (auto a = manager_.authz().check(chatproj::Action::AttachFiles,
+                                                        {uid_, parent_ch->id, 0}); !a) {
+                        fail(a.reason);
+                        return;
+                    }
+                }
+                if (parent_ch->encrypted && req.envelope().empty()) {
+                    fail("This channel is end-to-end encrypted — update Decibell to post here.");
+                    return;
+                }
+                if (!parent_ch->encrypted && !req.envelope().empty()) {
+                    fail("This channel isn't encrypted.");
+                    return;
+                }
+            }
+
+            const int32_t auto_archive = req.auto_archive_minutes() > 0
+                ? req.auto_archive_minutes()
+                : (parent_ch->default_auto_archive_minutes > 0 ? parent_ch->default_auto_archive_minutes : 1440);
+            const int64_t now_ts = static_cast<int64_t>(std::time(nullptr));
+
+            auto created = db->create_thread(
+                parent_ch->id, parent_msg_id, name, uid_, auto_archive, valid_tags, now_ts);
+            if (!created) { fail("Failed to create thread."); return; }
+
+            if (has_initial_msg) {
+                const bool suppress_embeds =
+                    !(manager_.authz().channel_permissions(uid_, parent_ch->id) & chatproj::perms::kEmbedLinks);
+                const int64_t starter_id = db->insert_message(
+                    created->id, uid_, username_, req.content(), now_ts, 0,
+                    req.envelope(), suppress_embeds);
+                if (starter_id > 0) {
+                    if (req.attachment_ids_size() > 0) {
+                        std::vector<int64_t> att_ids;
+                        att_ids.reserve(req.attachment_ids_size());
+                        for (int64_t aid : req.attachment_ids()) {
+                            if (aid > 0) att_ids.push_back(aid);
+                        }
+                        // Pre-creation forum post attachments were uploaded against parent_ch->id.
+                        db->bind_attachments(att_ids, starter_id, parent_ch->id, uid_, parent_ch->encrypted);
+                    }
+                    db->set_thread_starter_message(created->id, starter_id);
+                    if (auto fresh = db->get_thread(created->id)) created = fresh;
+                }
+            }
+
+            res->set_success(true);
+            fill_thread_info(res->mutable_thread(), *created, db, true);
+            send_packet(p);
+
+            chatproj::Packet bcast;
+            bcast.set_type(chatproj::Packet::THREAD_CREATED);
+            fill_thread_info(bcast.mutable_thread_created()->mutable_thread(), *created, db, false);
+            manager_.broadcast_to_channel(bcast, parent_ch->id);
+
+            db->add_audit(uid_, username_, "thread_create", 0, created->name, parent_ch->id, created->id);
+            std::cout << "[Community] Thread " << created->id << " ('" << created->name
+                      << "') created in #" << parent_ch->id << " by " << username_ << "\n";
+        }
+
+        else if (packet.type() == chatproj::Packet::THREAD_LIST_REQ) {
+            auto* db = manager_.db();
+            const auto& req = packet.thread_list_req();
+            chatproj::Packet p;
+            p.set_type(chatproj::Packet::THREAD_LIST_RES);
+            auto* res = p.mutable_thread_list_res();
+            res->set_parent_channel_id(req.parent_channel_id());
+            res->set_archived(req.archived());
+            if (!db) { res->set_success(false); res->set_message("Server misconfigured."); send_packet(p); return; }
+            if (auto a = manager_.authz().check(chatproj::Action::ViewChannel,
+                                                {uid_, req.parent_channel_id(), 0}); !a) {
+                res->set_success(false);
+                res->set_message(a.reason);
+                send_packet(p);
+                return;
+            }
+            std::vector<int64_t> filter_tags(req.tag_ids().begin(), req.tag_ids().end());
+            bool has_more = false;
+            auto rows = db->list_threads(
+                req.parent_channel_id(), req.archived(), req.before_timestamp(),
+                req.limit(), req.sort(), filter_tags, req.query(), &has_more);
+            const auto joined_ids = db->joined_thread_ids(uid_);
+            res->set_success(true);
+            res->set_has_more(has_more);
+            for (const auto& th : rows) {
+                fill_thread_info(res->add_threads(), th, db, joined_ids.count(th.id) > 0);
+            }
+            send_packet(p);
+        }
+
+        else if (packet.type() == chatproj::Packet::THREAD_UPDATE_REQ) {
+            auto* db = manager_.db();
+            const auto& req = packet.thread_update_req();
+            chatproj::Packet p;
+            p.set_type(chatproj::Packet::THREAD_UPDATE_RES);
+            auto* res = p.mutable_thread_update_res();
+            auto fail = [&](const std::string& msg) {
+                res->set_success(false);
+                res->set_message(msg);
+                send_packet(p);
+            };
+            if (!db) { fail("Server misconfigured."); return; }
+            auto th = db->get_thread(req.thread_id());
+            if (!th) { fail("Thread not found."); return; }
+            if (!manager_.authz().check(chatproj::Action::ViewChannel, {uid_, th->parent_channel_id, 0})) {
+                fail("Thread not found.");
+                return;
+            }
+            const bool can_manage = static_cast<bool>(
+                manager_.authz().check(chatproj::Action::ManageThreads, {uid_, th->parent_channel_id, 0}));
+            const bool is_creator = (th->creator_uid == uid_);
+
+            if ((req.has_locked() || req.has_pinned()) && !can_manage) {
+                fail("You need Manage Threads permission to lock or pin threads.");
+                return;
+            }
+            if (!can_manage && !(is_creator && !th->locked)) {
+                fail("You don't have permission to edit this thread.");
+                return;
+            }
+
+            std::optional<std::string> new_name;
+            if (req.has_name()) {
+                std::string n = chatproj::clamp_utf8(req.name(), 100);
+                const auto first = n.find_first_not_of(' ');
+                n = first == std::string::npos
+                    ? std::string()
+                    : n.substr(first, n.find_last_not_of(' ') - first + 1);
+                if (n.empty()) { fail("Thread name can't be empty."); return; }
+                new_name = std::move(n);
+            }
+
+            std::vector<int64_t> valid_tags;
+            if (req.replace_tags()) {
+                auto parent_ch = db->get_channel(th->parent_channel_id);
+                if (parent_ch && parent_ch->type == 3) {
+                    auto forum_tags = db->list_forum_tags(parent_ch->id);
+                    std::unordered_map<int64_t, chatproj::DbForumTag> by_id;
+                    for (const auto& ft : forum_tags) by_id.emplace(ft.id, ft);
+                    std::unordered_set<int64_t> seen;
+                    for (int64_t tid : req.tag_ids()) {
+                        if (!seen.insert(tid).second) continue;
+                        auto it = by_id.find(tid);
+                        if (it == by_id.end()) continue;
+                        if (it->second.moderated && !can_manage) {
+                            fail("Only moderators can apply the '" + it->second.name + "' tag.");
+                            return;
+                        }
+                        valid_tags.push_back(tid);
+                        if (valid_tags.size() >= 5) break;
+                    }
+                    if (parent_ch->require_forum_tag && valid_tags.empty()) {
+                        fail("At least one tag is required in this forum.");
+                        return;
+                    }
+                }
+            }
+
+            const int64_t now_ts = static_cast<int64_t>(std::time(nullptr));
+            auto updated = db->update_thread(
+                th->id,
+                new_name,
+                req.has_archived() ? std::optional<bool>(req.archived()) : std::nullopt,
+                req.has_locked() ? std::optional<bool>(req.locked()) : std::nullopt,
+                req.has_pinned() ? std::optional<bool>(req.pinned()) : std::nullopt,
+                req.has_auto_archive_minutes() ? std::optional<int32_t>(req.auto_archive_minutes()) : std::nullopt,
+                req.replace_tags(),
+                valid_tags,
+                now_ts);
+            if (!updated) { fail("Failed to update thread."); return; }
+
+            const bool joined = db->is_thread_member(updated->id, uid_);
+            res->set_success(true);
+            fill_thread_info(res->mutable_thread(), *updated, db, joined);
+            send_packet(p);
+
+            chatproj::Packet bcast;
+            bcast.set_type(chatproj::Packet::THREAD_UPDATED);
+            fill_thread_info(bcast.mutable_thread_updated()->mutable_thread(), *updated, db, false);
+            manager_.broadcast_to_channel(bcast, updated->parent_channel_id);
+
+            db->add_audit(uid_, username_, "thread_update", 0, updated->name, updated->parent_channel_id, updated->id);
+        }
+
+        else if (packet.type() == chatproj::Packet::THREAD_DELETE_REQ) {
+            auto* db = manager_.db();
+            const auto& req = packet.thread_delete_req();
+            chatproj::Packet p;
+            p.set_type(chatproj::Packet::THREAD_DELETE_RES);
+            auto* res = p.mutable_thread_delete_res();
+            res->set_thread_id(req.thread_id());
+            auto fail = [&](const std::string& msg) {
+                res->set_success(false);
+                res->set_message(msg);
+                send_packet(p);
+            };
+            if (!db) { fail("Server misconfigured."); return; }
+            auto th = db->get_thread(req.thread_id());
+            if (!th) { fail("Thread not found."); return; }
+            const bool can_manage = static_cast<bool>(
+                manager_.authz().check(chatproj::Action::ManageThreads, {uid_, th->parent_channel_id, 0}));
+            const bool is_creator = (th->creator_uid == uid_);
+            if (!can_manage && !(is_creator && !th->locked)) {
+                fail("You don't have permission to delete this thread.");
+                return;
+            }
+            auto del = db->delete_thread(th->id);
+            if (!del) { fail("Failed to delete thread."); return; }
+
+            for (const auto& path : del->unlink_paths) {
+                std::error_code ec;
+                std::filesystem::remove(path, ec);
+                std::filesystem::remove(path + ".partial", ec);
+                std::filesystem::remove(path + ".thumb.jpg", ec);
+                std::filesystem::remove(path + ".thumb-320px.jpg", ec);
+                std::filesystem::remove(path + ".thumb-640px.jpg", ec);
+                std::filesystem::remove(path + ".thumb-1280px.jpg", ec);
+            }
+
+            res->set_success(true);
+            send_packet(p);
+
+            chatproj::Packet bcast;
+            bcast.set_type(chatproj::Packet::THREAD_DELETED);
+            auto* td = bcast.mutable_thread_deleted();
+            td->set_thread_id(th->id);
+            td->set_parent_channel_id(del->parent_channel_id);
+            td->set_parent_message_id(del->parent_message_id);
+            manager_.broadcast_to_channel(bcast, del->parent_channel_id);
+
+            db->add_audit(uid_, username_, "thread_delete", 0, th->name, del->parent_channel_id, th->id);
+            std::cout << "[Community] Thread " << th->id << " deleted by " << username_ << "\n";
+        }
+
+        else if (packet.type() == chatproj::Packet::THREAD_JOIN_REQ) {
+            auto* db = manager_.db();
+            if (!db) return;
+            const auto& req = packet.thread_join_req();
+            auto th = db->get_thread(req.thread_id());
+            if (!th) return;
+            if (!manager_.authz().check(chatproj::Action::ViewChannel, {uid_, th->parent_channel_id, 0})) return;
+            const int64_t now_ts = static_cast<int64_t>(std::time(nullptr));
+            auto [changed, count] = db->join_thread(th->id, uid_, now_ts);
+            chatproj::Packet bcast;
+            bcast.set_type(chatproj::Packet::THREAD_MEMBER_UPDATED);
+            auto* u = bcast.mutable_thread_member_updated();
+            u->set_thread_id(th->id);
+            u->set_parent_channel_id(th->parent_channel_id);
+            u->set_uid(uid_);
+            u->set_joined(true);
+            u->set_member_count(count);
+            if (changed) manager_.broadcast_to_channel(bcast, th->parent_channel_id);
+            else send_packet(bcast);
+        }
+
+        else if (packet.type() == chatproj::Packet::THREAD_LEAVE_REQ) {
+            auto* db = manager_.db();
+            if (!db) return;
+            const auto& req = packet.thread_leave_req();
+            auto th = db->get_thread(req.thread_id());
+            if (!th) return;
+            if (!manager_.authz().check(chatproj::Action::ViewChannel, {uid_, th->parent_channel_id, 0})) return;
+            auto [changed, count] = db->leave_thread(th->id, uid_);
+            chatproj::Packet bcast;
+            bcast.set_type(chatproj::Packet::THREAD_MEMBER_UPDATED);
+            auto* u = bcast.mutable_thread_member_updated();
+            u->set_thread_id(th->id);
+            u->set_parent_channel_id(th->parent_channel_id);
+            u->set_uid(uid_);
+            u->set_joined(false);
+            u->set_member_count(count);
+            if (changed) manager_.broadcast_to_channel(bcast, th->parent_channel_id);
+            else send_packet(bcast);
+        }
+
+        else if (packet.type() == chatproj::Packet::THREAD_MEMBERS_REQ) {
+            auto* db = manager_.db();
+            const auto& req = packet.thread_members_req();
+            chatproj::Packet p;
+            p.set_type(chatproj::Packet::THREAD_MEMBERS_RES);
+            auto* res = p.mutable_thread_members_res();
+            res->set_thread_id(req.thread_id());
+            if (!db) { res->set_success(false); res->set_message("Server misconfigured."); send_packet(p); return; }
+            auto th = db->get_thread(req.thread_id());
+            if (!th || !manager_.authz().check(chatproj::Action::ViewChannel, {uid_, th->parent_channel_id, 0})) {
+                res->set_success(false);
+                res->set_message("Thread not found.");
+                send_packet(p);
+                return;
+            }
+            res->set_success(true);
+            for (int64_t muid : db->list_thread_members(th->id)) {
+                res->add_member_uids(muid);
+            }
+            send_packet(p);
+        }
+
+        else if (packet.type() == chatproj::Packet::FORUM_TAG_UPSERT_REQ) {
+            auto* db = manager_.db();
+            if (!db) return;
+            const auto& req = packet.forum_tag_upsert_req();
+            auto ch = db->get_channel(req.channel_id());
+            if (!ch || ch->type != 3) return;
+            if (!manager_.authz().check(chatproj::Action::ManageChannel, {uid_, ch->id, 0})) return;
+            auto tag = db->upsert_forum_tag(
+                ch->id, req.id(), req.name(), req.color(), req.emoji(), req.moderated());
+            if (!tag) return;
+            chatproj::Packet bcast;
+            bcast.set_type(chatproj::Packet::FORUM_TAGS_UPDATED);
+            auto* upd = bcast.mutable_forum_tags_updated();
+            upd->set_channel_id(ch->id);
+            for (const auto& t : db->list_forum_tags(ch->id)) {
+                fill_forum_tag(upd->add_tags(), t);
+            }
+            manager_.broadcast_to_channel(bcast, ch->id);
+            manager_.broadcast_channels();
+            db->add_audit(uid_, username_, "forum_tag_upsert", 0, tag->name, ch->id, "");
+        }
+
+        else if (packet.type() == chatproj::Packet::FORUM_TAG_DELETE_REQ) {
+            auto* db = manager_.db();
+            if (!db) return;
+            const auto& req = packet.forum_tag_delete_req();
+            auto ch = db->get_channel(req.channel_id());
+            if (!ch || ch->type != 3) return;
+            if (!manager_.authz().check(chatproj::Action::ManageChannel, {uid_, ch->id, 0})) return;
+            if (!db->delete_forum_tag(ch->id, req.tag_id())) return;
+            chatproj::Packet bcast;
+            bcast.set_type(chatproj::Packet::FORUM_TAGS_UPDATED);
+            auto* upd = bcast.mutable_forum_tags_updated();
+            upd->set_channel_id(ch->id);
+            for (const auto& t : db->list_forum_tags(ch->id)) {
+                fill_forum_tag(upd->add_tags(), t);
+            }
+            manager_.broadcast_to_channel(bcast, ch->id);
+            manager_.broadcast_channels();
+            db->add_audit(uid_, username_, "forum_tag_delete", 0, std::to_string(req.tag_id()), ch->id, "");
+        }
     }
 
     // Helper used by moderation paths to send a short response (KICK/BAN/LEAVE
@@ -4483,20 +5072,38 @@ private:
             return;
         }
 
-        // Scope: text channels the requester can read (VIEW + READ_HISTORY).
-        // Words can't match an encrypted channel's sealed text — those are
-        // reported, not searched (owner decision: filters only).
+        // Scope: text & forum channels (plus their threads) the requester can
+        // read (VIEW + READ_HISTORY). Words can't match an encrypted channel's
+        // sealed text — those are reported, not searched.
         constexpr uint64_t kRead = chatproj::perms::kViewChannel | chatproj::perms::kReadHistory;
         std::unordered_set<std::string> wanted(req.channel_ids().begin(), req.channel_ids().end());
+        std::vector<std::string> readable_parents;
         for (const auto& ch : db->list_channels()) {
-            if (ch.type != 0) continue;
+            if (ch.type != 0 && ch.type != 3) continue;
             if (!wanted.empty() && !wanted.count(ch.id)) continue;
             if ((manager_.authz().channel_permissions(uid_, ch.id) & kRead) != kRead) continue;
             if ((!spec.match.empty() || !spec.contains.empty()) && ch.encrypted) {
                 reply.text_skipped.push_back(ch.id);
                 continue;
             }
-            spec.channels.push_back(ch.id);
+            if (ch.type == 0) spec.channels.push_back(ch.id);
+            readable_parents.push_back(ch.id);
+        }
+        // Include active threads belonging to those readable channels (and any
+        // thread explicitly named in wanted).
+        if (!readable_parents.empty()) {
+            for (const auto& th : db->list_active_threads_for_channels(readable_parents)) {
+                spec.channels.push_back(th.id);
+            }
+        }
+        for (const auto& wid : wanted) {
+            if (auto th = db->get_thread(wid)) {
+                if ((manager_.authz().channel_permissions(uid_, th->parent_channel_id) & kRead) == kRead) {
+                    auto pch = db->get_channel(th->parent_channel_id);
+                    if ((!spec.match.empty() || !spec.contains.empty()) && pch && pch->encrypted) continue;
+                    spec.channels.push_back(th->id);
+                }
+            }
         }
 
         // Senders by account: every name they posted under.
@@ -4571,7 +5178,11 @@ private:
         for (const auto& m : msgs) {
             auto it = readable.find(m.channel_id);
             if (it == readable.end()) {
-                const bool ok = (manager_.authz().channel_permissions(uid_, m.channel_id) & kRead) == kRead;
+                std::string perm_ch = m.channel_id;
+                if (!db->get_channel(perm_ch)) {
+                    if (auto th = db->get_thread(perm_ch)) perm_ch = th->parent_channel_id;
+                }
+                const bool ok = (manager_.authz().channel_permissions(uid_, perm_ch) & kRead) == kRead;
                 it = readable.emplace(m.channel_id, ok).first;
             }
             if (!it->second) continue;
@@ -4671,6 +5282,8 @@ private:
             case T::STOP_WATCHING_REQ:
             case T::STREAM_CODEC_CHANGED_NOTIFY:
             case T::PRESENCE_VISIBILITY:
+            case T::THREAD_JOIN_REQ:
+            case T::THREAD_LEAVE_REQ:
                 return &presence_bucket_;
             case T::MLS_GROUP_INFO_REQ:
             case T::MLS_GROUP_CREATE_REQ:
@@ -4690,6 +5303,8 @@ private:
             case T::ROLE_LIST_REQ:
             case T::INVITE_LIST_REQ:
             case T::FETCH_STREAM_THUMBNAIL_REQ:
+            case T::THREAD_LIST_REQ:
+            case T::THREAD_MEMBERS_REQ:
                 return &query_bucket_;
             case T::CHANNEL_UPDATE_REQ:
             case T::CHANNEL_WIPE_REQ:
@@ -4718,6 +5333,11 @@ private:
             case T::TRANSFER_OWNERSHIP_REQ:
             case T::STORAGE_INFO_REQ:
             case T::STORAGE_CONFIG_SET_REQ:
+            case T::THREAD_CREATE_REQ:
+            case T::THREAD_UPDATE_REQ:
+            case T::THREAD_DELETE_REQ:
+            case T::FORUM_TAG_UPSERT_REQ:
+            case T::FORUM_TAG_DELETE_REQ:
                 return &admin_bucket_;
             default:
                 *rule = RateRule::Free;
@@ -4864,10 +5484,26 @@ private:
             if (db) {
                 // Per-recipient: only channels this user can VIEW, each
                 // with their resolved permissions.
+                std::unordered_set<std::string> visible_ids;
+                std::vector<std::string> visible_text_ids;
                 for (const auto& ch : manager_.authz().visible_channels(uid_)) {
                     auto* info = res->add_channels();
-                    fill_channel_info(info, ch);
+                    fill_channel_info(info, ch, db);
                     info->set_my_permissions(manager_.authz().channel_permissions(uid_, ch.id));
+                    visible_ids.insert(ch.id);
+                    if (ch.type == 0) visible_text_ids.push_back(ch.id);
+                }
+                // Include active joined threads + active text-channel threads in visible channels.
+                const auto joined_ids = db->joined_thread_ids(uid_);
+                std::unordered_set<std::string> emitted_threads;
+                for (const auto& th : db->list_active_joined_threads(uid_)) {
+                    if (!visible_ids.count(th.parent_channel_id)) continue;
+                    if (!emitted_threads.insert(th.id).second) continue;
+                    fill_thread_info(res->add_threads(), th, db, true);
+                }
+                for (const auto& th : db->list_active_threads_for_channels(visible_text_ids)) {
+                    if (!emitted_threads.insert(th.id).second) continue;
+                    fill_thread_info(res->add_threads(), th, db, joined_ids.count(th.id) > 0);
                 }
                 res->set_server_name(db->server_name());
                 res->set_server_description(db->server_description());
@@ -5861,7 +6497,7 @@ void SessionManager::broadcast_channels() {
     for (const auto& [session, uid] : targets) {
         auto it = by_user.find(uid);
         if (it == by_user.end()) {
-            it = by_user.emplace(uid, frame_packet(build_channel_list_packet(*authz_, uid))).first;
+            it = by_user.emplace(uid, frame_packet(build_channel_list_packet(*authz_, uid, db_))).first;
         }
         session->deliver(it->second);
         // A channel that just became visible has had no presence sent to
@@ -5878,7 +6514,7 @@ void SessionManager::send_channels_to_user(int64_t uid) {
     if (!db_ || !authz_) return;
     auto sessions = find_sessions_by_uid(uid);
     if (sessions.empty()) return;
-    auto framed = frame_packet(build_channel_list_packet(*authz_, uid));
+    auto framed = frame_packet(build_channel_list_packet(*authz_, uid, db_));
     for (const auto& s : sessions) {
         s->deliver(framed);
         send_initial_voice_presences(s);   // see broadcast_channels
@@ -6292,6 +6928,21 @@ void SessionManager::run_retention_sweep() {
         std::filesystem::remove(path + ".thumb-320px.jpg", ec);
         std::filesystem::remove(path + ".thumb-640px.jpg", ec);
         std::filesystem::remove(path + ".thumb-1280px.jpg", ec);
+    }
+
+    // Auto-archive inactive threads whose auto_archive_minutes elapsed.
+    {
+        auto archived_threads = db_->sweep_inactive_threads(now);
+        for (const auto& th : archived_threads) {
+            chatproj::Packet p;
+            p.set_type(chatproj::Packet::THREAD_UPDATED);
+            fill_thread_info(p.mutable_thread_updated()->mutable_thread(), th, db_, false);
+            broadcast_to_channel(p, th.parent_channel_id);
+        }
+        if (!archived_threads.empty()) {
+            std::cout << "[Community] Auto-archived " << archived_threads.size()
+                      << " inactive thread(s)\n";
+        }
     }
 
     if (sweeps.empty()) return;

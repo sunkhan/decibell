@@ -122,8 +122,15 @@ impl ComposerTarget for ChannelTarget {
         model(cx)?.chat.channels.read(cx).get(self.server, &self.channel).cloned()
     }
 
-    fn placeholder(&self, gate: &Gate, _: &App) -> SharedString {
-        format!("Message #{}", gate.name).into()
+    fn placeholder(&self, gate: &Gate, cx: &App) -> SharedString {
+        let is_thread = model(cx)
+            .and_then(|m| m.community(self.server, cx))
+            .is_some_and(|c| c.threads.read(cx).get(&self.channel).is_some());
+        if is_thread {
+            format!("Message {}", gate.name).into()
+        } else {
+            format!("Message #{}", gate.name).into()
+        }
     }
 
     fn gate(&self, cx: &App) -> Gate {
@@ -133,12 +140,35 @@ impl ComposerTarget for ChannelTarget {
         let me = model.auth.read(cx).uid;
         let timed_out_until = community.as_ref().and_then(|c| c.roster.read(cx).member(me).map(|m| m.timed_out_until)).unwrap_or(0);
         let is_owner = model.is_owner(self.server, cx);
+        if let Some(ch) = channel {
+            return Gate {
+                name: ch.name.clone(),
+                can_send: model.channel_permission(self.server, &self.channel, perm::SEND_MESSAGES, cx),
+                timed_out_until,
+                can_attach: model.channel_permission(self.server, &self.channel, perm::ATTACH_FILES, cx),
+                slowmode: decibell_model::chat::slowmode::interval_for(Some(&ch), is_owner),
+            };
+        }
+        // Thread target: permissions, slowmode, and lock state come from the thread & its parent channel.
+        if let Some(thread) = community.as_ref().and_then(|c| c.threads.read(cx).get(&self.channel).cloned()) {
+            let parent_id = &thread.parent_channel_id;
+            let parent_ch = community.as_ref().and_then(|c| c.channels.read(cx).get(parent_id).cloned());
+            let can_manage = model.channel_permission(self.server, parent_id, perm::MANAGE_THREADS, cx);
+            let unlocked = !thread.locked || can_manage;
+            return Gate {
+                name: thread.name.clone(),
+                can_send: unlocked && model.channel_permission(self.server, parent_id, perm::SEND_MESSAGES_IN_THREADS, cx),
+                timed_out_until,
+                can_attach: unlocked && model.channel_permission(self.server, parent_id, perm::ATTACH_FILES, cx),
+                slowmode: decibell_model::chat::slowmode::interval_for(parent_ch.as_ref(), is_owner),
+            };
+        }
         Gate {
-            name: channel.as_ref().map_or_else(|| self.channel.clone(), |c| c.name.clone()),
+            name: self.channel.clone(),
             can_send: model.channel_permission(self.server, &self.channel, perm::SEND_MESSAGES, cx),
             timed_out_until,
             can_attach: model.channel_permission(self.server, &self.channel, perm::ATTACH_FILES, cx),
-            slowmode: decibell_model::chat::slowmode::interval_for(channel.as_ref(), is_owner),
+            slowmode: 0,
         }
     }
 
@@ -173,6 +203,7 @@ impl ComposerTarget for ChannelTarget {
             // Permissions, the name, slowmode: channel edits. The timeout: the roster (every
             // delta notifies it; `refresh_gate` compares before drawing). Ownership: the meta.
             subscriptions.push(cx.observe(&community.channels, |this, _, cx| this.refresh_gate(cx)));
+            subscriptions.push(cx.observe(&community.threads, |this, _, cx| this.refresh_gate(cx)));
             subscriptions.push(cx.observe(&community.roster, |this, _, cx| this.refresh_gate(cx)));
             subscriptions.push(cx.observe(&community.meta, |this, _, cx| this.refresh_gate(cx)));
         }

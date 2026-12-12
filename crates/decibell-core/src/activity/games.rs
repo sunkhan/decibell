@@ -264,11 +264,12 @@ pub fn match_process(
         }
         let name = reg.display_name.trim();
         if !name.is_empty() {
+            let base_id = format!("custom:{}", p.exe_key);
             return Some(DetectedGame {
                 exe_key: p.exe_key.clone(),
                 exe_path: p.exe_path.clone(),
                 name: name.to_string(),
-                app_id: format!("custom:{}", p.exe_key),
+                app_id: encode_icon_tag(&base_id, &reg.icon),
                 steam_app_id,
             });
         }
@@ -297,6 +298,22 @@ pub fn match_process(
     }
 
     None
+}
+
+/// Append a compact `|icon=<kind>` tag to `base_id` (capped at 64 chars to fit Central's `app_id` limit)
+/// when the user picked a non-default glyph for a registered app.
+pub fn encode_icon_tag(base_id: &str, icon: &str) -> String {
+    let tag = match icon.trim().to_ascii_lowercase().as_str() {
+        "app" => "app",
+        "code" => "code",
+        "creative" => "creative",
+        "music" => "music",
+        _ => return base_id.chars().take(64).collect(),
+    };
+    let suffix = format!("|icon={tag}");
+    let max_base = 64usize.saturating_sub(suffix.len());
+    let truncated: String = base_id.chars().take(max_base).collect();
+    format!("{truncated}{suffix}")
 }
 
 /// Pick the best detected game across all running processes (user-registered > Steam > DB).
@@ -423,20 +440,23 @@ mod tests {
         let hit = match_process(&p, &[], &steam).expect("detected from DB");
         assert_eq!(hit.name, "ELDEN RING");
 
-        // Renamed via RegisteredGame.
+        // Renamed via RegisteredGame with a custom software icon.
         let renamed = vec![RegisteredGame {
             exe_key: "eldenring".into(),
             display_name: "Shadow of the Erdtree".into(),
             hidden: false,
+            icon: "code".into(),
         }];
         let hit = match_process(&p, &renamed, &steam).expect("detected with custom name");
         assert_eq!(hit.name, "Shadow of the Erdtree");
+        assert_eq!(hit.app_id, "custom:eldenring|icon=code");
 
         // Hidden via RegisteredGame suppresses detection completely.
         let hidden = vec![RegisteredGame {
             exe_key: "eldenring".into(),
             display_name: "ELDEN RING".into(),
             hidden: true,
+            icon: String::new(),
         }];
         assert!(match_process(&p, &hidden, &steam).is_none());
     }

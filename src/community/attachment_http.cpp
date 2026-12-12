@@ -463,16 +463,36 @@ private:
         if (!init_rate_limiter().allow(std::to_string(uid_))) { send_error(429, "Too Many Requests"); return; }
         // Category headers carry no messages — nothing can bind an
         // attachment uploaded against one, so refuse at init.
+        // Targets may be a Text/Voice/Forum channel OR an existing Thread.
         auto target_channel = db_.get_channel(channel_id);
-        if (!target_channel || target_channel->type == 2) {
-            send_error(404, "Not Found"); return;
-        }
-        // Permissions v2: uploading is "sending a message with a file".
-        if (authz_) {
-            const chatproj::AuthCtx ctx{uid_, channel_id, 0};
-            if (!authz_->check(chatproj::Action::SendMessage, ctx) ||
-                !authz_->check(chatproj::Action::AttachFiles, ctx)) {
-                send_error(403, "Forbidden"); return;
+        if (target_channel) {
+            if (target_channel->type == 2) {
+                send_error(404, "Not Found"); return;
+            }
+            if (authz_) {
+                const chatproj::AuthCtx ctx{uid_, channel_id, 0};
+                const auto send_action = (target_channel->type == 3)
+                    ? chatproj::Action::CreatePublicThread
+                    : chatproj::Action::SendMessage;
+                if (!authz_->check(send_action, ctx) ||
+                    !authz_->check(chatproj::Action::AttachFiles, ctx)) {
+                    send_error(403, "Forbidden"); return;
+                }
+            }
+        } else {
+            auto target_thread = db_.get_thread(channel_id);
+            if (!target_thread) {
+                send_error(404, "Not Found"); return;
+            }
+            if (authz_) {
+                const chatproj::AuthCtx ctx{uid_, target_thread->parent_channel_id, 0};
+                if (!authz_->check(chatproj::Action::SendMessageInThread, ctx) ||
+                    !authz_->check(chatproj::Action::AttachFiles, ctx)) {
+                    send_error(403, "Forbidden"); return;
+                }
+                if (target_thread->locked && !authz_->check(chatproj::Action::ManageThreads, ctx)) {
+                    send_error(403, "Forbidden"); return;
+                }
             }
         }
 
@@ -698,9 +718,16 @@ private:
         }
         // X4: a ready file in an overwrite-hidden channel must not be probed
         // for existence/size via HEAD either — mirror GET's VIEW_CHANNEL gate.
-        if (att->upload_status == "ready" && authz_ && !att->channel_id.empty() &&
-            !authz_->check(chatproj::Action::ViewChannel, {uid_, att->channel_id, 0})) {
-            send_error(403, "Forbidden"); return;
+        if (att->upload_status == "ready" && authz_ && !att->channel_id.empty()) {
+            std::string perm_channel = att->channel_id;
+            if (!db_.get_channel(perm_channel)) {
+                if (auto th = db_.get_thread(perm_channel)) {
+                    perm_channel = th->parent_channel_id;
+                }
+            }
+            if (!authz_->check(chatproj::Action::ViewChannel, {uid_, perm_channel, 0})) {
+                send_error(403, "Forbidden"); return;
+            }
         }
         int64_t offset = 0;
         if (att->upload_status == "uploading") {
@@ -771,9 +798,16 @@ private:
         if (!db_.is_member(uid_))          { send_error(403, "Forbidden"); return; }
         // Permissions v2: a private channel's files are private too.
         // Legacy rows (channel_id '') fall back to the membership check.
-        if (authz_ && !att->channel_id.empty() &&
-            !authz_->check(chatproj::Action::ViewChannel, {uid_, att->channel_id, 0})) {
-            send_error(403, "Forbidden"); return;
+        if (authz_ && !att->channel_id.empty()) {
+            std::string perm_channel = att->channel_id;
+            if (!db_.get_channel(perm_channel)) {
+                if (auto th = db_.get_thread(perm_channel)) {
+                    perm_channel = th->parent_channel_id;
+                }
+            }
+            if (!authz_->check(chatproj::Action::ViewChannel, {uid_, perm_channel, 0})) {
+                send_error(403, "Forbidden"); return;
+            }
         }
 
         // ?variant=thumb[&size=N] diverts to a JPEG thumbnail file.

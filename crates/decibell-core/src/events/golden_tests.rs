@@ -56,6 +56,10 @@ fn channel_info(id: &str, kind: &str) -> ChannelInfoPayload {
         permissions_synced: false,
         category_sync: true,
         topic: "Say hi".into(),
+        forum_tags: vec![],
+        default_auto_archive_minutes: 0,
+        default_forum_sort: 0,
+        require_forum_tag: false,
     }
 }
 
@@ -117,6 +121,12 @@ fn channel_message(id: i64) -> ChannelMessagePayload {
         decrypt_error: "".into(),
         encrypted_attachments: vec![encrypted_attachment()],
         suppress_embeds: true,
+        thread_id: String::new(),
+        thread_name: String::new(),
+        thread_message_count: 0,
+        thread_archived: false,
+        thread_last_activity_at: 0,
+        thread_locked: false,
     }
 }
 
@@ -260,6 +270,7 @@ fn emit_samples() {
         max_attachment_bytes: 5_368_709_120,
         public_listing: true,
         rejoin: false,
+        threads: vec![],
     });
     emit_message_received(MessageReceivedPayload {
         context: "12".into(),
@@ -283,6 +294,12 @@ fn emit_samples() {
         decrypt_error: "locked".into(),
         encrypted_attachments: vec![],
         suppress_embeds: false,
+        thread_id: String::new(),
+        thread_name: String::new(),
+        thread_message_count: 0,
+        thread_archived: false,
+        thread_last_activity_at: 0,
+        thread_locked: false,
     });
     emit_channel_history_received(ChannelHistoryReceivedPayload {
         server_id: "7".into(),
@@ -820,6 +837,96 @@ fn emit_samples() {
         detail: "punch timed out".into(),
     });
     emit_call_dropped(CallDroppedPayload { call_id: "c-9".into(), reason: "timeout".into() });
+    let sample_tag = ForumTagPayload {
+        id: 1,
+        name: "Bug".into(),
+        color: 0xEF4444,
+        emoji: "".into(),
+        moderated: false,
+        position: 0,
+    };
+    let sample_thread = ThreadInfoPayload {
+        id: "t-1".into(),
+        parent_channel_id: "12".into(),
+        parent_message_id: BIG_ID,
+        name: "Crash on startup".into(),
+        creator_uid: 1001,
+        creator_name: "alice".into(),
+        created_at: 1_764_000_200,
+        archived: false,
+        archived_at: 0,
+        locked: false,
+        pinned: false,
+        auto_archive_minutes: 1440,
+        message_count: 3,
+        member_count: 2,
+        last_message_id: BIG_ID + 2,
+        last_activity_at: 1_764_000_500,
+        tag_ids: vec![1],
+        joined: true,
+        starter_message_id: BIG_ID + 1,
+        starter_preview: "Steps to reproduce".into(),
+        starter_attachment_count: 0,
+        starter_thumbnail: None,
+        parent_message_preview: "Anyone else seeing this?".into(),
+        parent_message_sender: "alice".into(),
+        encrypted: false,
+    };
+    emit_thread_created(ThreadCreatedPayload { server_id: "7".into(), thread: sample_thread.clone() });
+    emit_thread_create_responded(ThreadCreateRespondedPayload {
+        server_id: "7".into(),
+        success: true,
+        message: "".into(),
+        thread: Some(sample_thread.clone()),
+    });
+    emit_thread_list_received(ThreadListReceivedPayload {
+        server_id: "7".into(),
+        parent_channel_id: "12".into(),
+        archived: false,
+        success: true,
+        message: "".into(),
+        threads: vec![sample_thread.clone()],
+        has_more: false,
+    });
+    emit_thread_updated(ThreadUpdatedPayload { server_id: "7".into(), thread: sample_thread.clone() });
+    emit_thread_update_responded(ThreadUpdateRespondedPayload {
+        server_id: "7".into(),
+        success: true,
+        message: "".into(),
+        thread: Some(sample_thread),
+    });
+    emit_thread_deleted(ThreadDeletedPayload {
+        server_id: "7".into(),
+        thread_id: "t-1".into(),
+        parent_channel_id: "12".into(),
+        parent_message_id: BIG_ID,
+    });
+    emit_thread_delete_responded(ThreadDeleteRespondedPayload {
+        server_id: "7".into(),
+        success: true,
+        message: "".into(),
+        thread_id: "t-1".into(),
+    });
+    emit_thread_members_received(ThreadMembersReceivedPayload {
+        server_id: "7".into(),
+        thread_id: "t-1".into(),
+        success: true,
+        message: "".into(),
+        member_uids: vec![1001, 1002],
+    });
+    emit_thread_member_updated(ThreadMemberUpdatedPayload {
+        server_id: "7".into(),
+        thread_id: "t-1".into(),
+        parent_channel_id: "12".into(),
+        uid: 1002,
+        joined: true,
+        member_count: 2,
+    });
+    emit_forum_tags_updated(ForumTagsUpdatedPayload {
+        server_id: "7".into(),
+        channel_id: "14".into(),
+        tags: vec![sample_tag],
+    });
 }
 
 /// What this thread emitted, as the `{name, payload}` envelopes the napi sink
@@ -928,6 +1035,17 @@ const NOT_LISTENED: &[&str] = &[
     "membership_removed",
     // Native client only: optimistic local update from the activity detector.
     "local_activity_changed",
+    // Native client only: Threads and Forum Channels.
+    "thread_created",
+    "thread_create_responded",
+    "thread_list_received",
+    "thread_updated",
+    "thread_update_responded",
+    "thread_deleted",
+    "thread_delete_responded",
+    "thread_members_received",
+    "thread_member_updated",
+    "forum_tags_updated",
 ];
 
 /// The renderer's listeners (the committed list) against the core's event

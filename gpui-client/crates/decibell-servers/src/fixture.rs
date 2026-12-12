@@ -273,6 +273,10 @@ fn channel(id: &str, name: &str, kind: &str, perms: u64, encrypted: bool, sync: 
         permissions_synced: false,
         category_sync: sync,
         topic: String::new(),
+        forum_tags: vec![],
+        default_auto_archive_minutes: 0,
+        default_forum_sort: 0,
+        require_forum_tag: false,
     }
 }
 

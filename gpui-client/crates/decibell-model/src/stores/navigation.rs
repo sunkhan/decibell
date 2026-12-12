@@ -21,6 +21,11 @@ pub struct Navigation {
     pub active_view: ActiveView,
     pub active_server: Option<ServerId>,
     pub active_channel: Option<ChannelId>,
+    /// Active thread or forum post inside `active_channel`.
+    /// For text channels, this takes over the main chat canvas (with `#parent > thread` breadcrumb)
+    /// and switches the right sidebar to thread members; for forum channels, it opens the right-hand
+    /// post pane in split view.
+    pub active_thread: Option<ChannelId>,
     /// Settings → the open tab (`uiStore.settingsTab`).
     pub settings_tab: SharedString,
 }
@@ -31,6 +36,7 @@ impl Default for Navigation {
             active_view: ActiveView::Home,
             active_server: None,
             active_channel: None,
+            active_thread: None,
             settings_tab: SharedString::new_static("account"),
         }
     }
@@ -56,6 +62,7 @@ impl Navigation {
     pub fn set_active_server(&mut self, server: Option<ServerId>, cx: &mut Context<Self>) {
         if self.active_server != server {
             self.active_server = server;
+            self.active_thread = None;
             cx.notify();
         }
     }
@@ -70,8 +77,40 @@ impl Navigation {
                 channel: channel.clone(),
             });
         }
-        if self.active_channel != channel {
+        if self.active_channel != channel || self.active_thread.is_some() {
             self.active_channel = channel;
+            self.active_thread = None;
+            cx.notify();
+        }
+    }
+
+    /// Open a thread (or forum post) inside `parent_channel`.
+    pub fn open_thread(&mut self, parent_channel: ChannelId, thread_id: ChannelId, cx: &mut Context<Self>) {
+        if let Some(server) = self.active_server {
+            cx.emit(NavEvent::ChannelActivated {
+                server,
+                channel: thread_id.clone(),
+            });
+        }
+        let changed = self.active_channel.as_ref() != Some(&parent_channel)
+            || self.active_thread.as_ref() != Some(&thread_id);
+        self.active_channel = Some(parent_channel);
+        self.active_thread = Some(thread_id);
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// Close the currently open thread / forum post, returning to its parent channel
+    /// (preserving the parent text channel's saved scroll position).
+    pub fn close_thread(&mut self, cx: &mut Context<Self>) {
+        if self.active_thread.take().is_some() {
+            if let (Some(server), Some(channel)) = (self.active_server, &self.active_channel) {
+                cx.emit(NavEvent::ChannelActivated {
+                    server,
+                    channel: channel.clone(),
+                });
+            }
             cx.notify();
         }
     }
@@ -87,5 +126,12 @@ impl Navigation {
     /// The channel on screen, when the server view shows one.
     pub fn active_channel_key(&self) -> Option<(ServerId, &ChannelId)> {
         Some((self.active_server?, self.active_channel.as_ref()?))
+    }
+
+    /// The active message stream on screen (the open thread if any, else the active channel).
+    pub fn active_stream_key(&self) -> Option<(ServerId, &ChannelId)> {
+        let server = self.active_server?;
+        let target = self.active_thread.as_ref().or(self.active_channel.as_ref())?;
+        Some((server, target))
     }
 }

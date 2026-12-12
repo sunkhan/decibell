@@ -453,7 +453,7 @@ impl ProfileModal {
                             .border_1()
                             .border_color(accent.opacity(0.25))
                             .bg(accent_soft)
-                            .child(Icon::new(IconName::ActivityStreaming).size(px(19.)).color(accent_bright)),
+                            .child(Icon::new(IconName::ActivityStreaming).size(px(22.)).color(accent_bright)),
                     )
                     .child(
                         div()

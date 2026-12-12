@@ -65,8 +65,50 @@ struct DbChannel {
     // CATEGORY rows: channels may follow this category's overwrites.
     // Off (default) = the category only groups channels.
     bool category_sync = false;
-    // Text channels: what the channel is for ("" = none).
+    // Text / Forum channels: what the channel is for / forum guidelines ("" = none).
     std::string topic;
+    // Text / Forum channels: default auto-archive duration in minutes (default 1440 = 24h).
+    int32_t default_auto_archive_minutes = 1440;
+    // Forum channels: default sort (0 = recent activity, 1 = creation date).
+    int32_t default_forum_sort = 0;
+    // Forum channels: require at least one tag per post.
+    bool require_forum_tag = false;
+};
+
+struct DbForumTag {
+    int64_t id = 0;
+    std::string channel_id;
+    std::string name;
+    uint32_t color = 0;
+    std::string emoji;
+    bool moderated = false;
+    int32_t position = 0;
+};
+
+struct DbThread {
+    std::string id;
+    std::string parent_channel_id;
+    int64_t parent_message_id = 0;
+    std::string name;
+    int64_t creator_uid = 0;
+    std::string creator_name;
+    int64_t created_at = 0;
+    bool archived = false;
+    int64_t archived_at = 0;
+    bool locked = false;
+    bool pinned = false;
+    int32_t auto_archive_minutes = 1440;
+    int64_t starter_message_id = 0;
+    int32_t message_count = 0;
+    int64_t last_message_id = 0;
+    int64_t last_activity_at = 0;
+    int32_t member_count = 0;
+    std::vector<int64_t> tag_ids;
+    std::string starter_preview;
+    int32_t starter_attachment_count = 0;
+    std::optional<int64_t> starter_thumbnail_attachment_id;
+    std::string parent_message_sender;
+    std::string parent_message_preview;
 };
 
 struct DbMessage {
@@ -94,6 +136,13 @@ struct DbMessage {
     std::string reply_to_envelope;
     // Sender lacked EMBED_LINKS when sending / last editing.
     bool suppress_embeds = false;
+    // Child thread summary when a thread was started from this message.
+    std::string thread_id;
+    std::string thread_name;
+    int32_t thread_message_count = 0;
+    int64_t thread_last_activity_at = 0;
+    bool thread_archived = false;
+    bool thread_locked = false;
 };
 
 // One escrowed epoch key blob (opaque to the server).
@@ -244,8 +293,12 @@ constexpr uint64_t kMoveMembers     = 1ull << 20;   // move + disconnect
 constexpr uint64_t kCreateInvite    = 1ull << 21;
 constexpr uint64_t kChangeNickname  = 1ull << 22;
 constexpr uint64_t kEmbedLinks      = 1ull << 23;
-constexpr uint64_t kSpeak           = 1ull << 24;
-constexpr uint64_t kAll             = ~0ull;
+constexpr uint64_t kSpeak                 = 1ull << 24;
+// threads & forums
+constexpr uint64_t kCreatePublicThreads   = 1ull << 25;
+constexpr uint64_t kSendMessagesInThreads = 1ull << 26;
+constexpr uint64_t kManageThreads         = 1ull << 27;
+constexpr uint64_t kAll                   = ~0ull;
 // Every currently-defined permission bit. Role create/update mask
 // client-supplied bitfields with this so undefined bits never reach the
 // DB — a new bit becomes storable exactly when a server build that
@@ -259,15 +312,17 @@ constexpr uint64_t kKnownMask =
     kViewChannel | kReadHistory | kAttachFiles |
     kViewAuditLog | kModerateMembers |
     kMuteMembers | kDeafenMembers | kMoveMembers |
-    kCreateInvite | kChangeNickname | kEmbedLinks | kSpeak;
+    kCreateInvite | kChangeNickname | kEmbedLinks | kSpeak |
+    kCreatePublicThreads | kSendMessagesInThreads | kManageThreads;
 // What the seeded `everyone` role starts with: every "ordinary member"
 // bit on, so a fresh server behaves like one without permissions until
-// an operator tightens something. Migrations v6 / v11 OR the bits that
+// an operator tightens something. Migrations v6 / v11 / v18 OR the bits that
 // arrived later into an existing `everyone` once.
 constexpr uint64_t kV2Bits = kViewChannel | kReadHistory | kAttachFiles;
 constexpr uint64_t kV3Bits = kCreateInvite | kChangeNickname | kEmbedLinks | kSpeak;
+constexpr uint64_t kThreadBits = kCreatePublicThreads | kSendMessagesInThreads;
 constexpr uint64_t kDefaultEveryone =
-    kSendMessages | kConnectVoice | kStream | kV2Bits | kV3Bits;
+    kSendMessages | kConnectVoice | kStream | kV2Bits | kV3Bits | kThreadBits;
 } // namespace perms
 
 // Bounds a user-supplied display string (role/channel name, nickname) to
@@ -330,9 +385,13 @@ inline std::string safe_mime(const std::string& mime) {
 }
 
 // Byte caps shared by the wire handlers and the DB layer.
-constexpr size_t kMaxRoleNameBytes    = 64;
-constexpr size_t kMaxChannelNameBytes = 64;
-constexpr size_t kMaxNicknameBytes    = 32;
+constexpr size_t kMaxRoleNameBytes       = 64;
+constexpr size_t kMaxChannelNameBytes    = 64;
+constexpr size_t kMaxThreadNameBytes     = 100;
+constexpr size_t kMaxForumTagNameBytes   = 32;
+constexpr size_t kMaxForumTagsPerChannel = 20;
+constexpr size_t kMaxTagsPerThread       = 5;
+constexpr size_t kMaxNicknameBytes       = 32;
 // Kick / ban / timeout reasons (review A1: a ban reason was stored and
 // re-sent to every ban viewer unbounded).
 constexpr size_t kMaxReasonBytes      = 512;
@@ -741,6 +800,80 @@ public:
     bool set_channel_voice_bitrate(const std::string& channel_id, int32_t kbps);
     // Fetch a single channel with retention populated. nullopt if unknown.
     std::optional<DbChannel> get_channel(const std::string& channel_id) const;
+    // Forum / Thread channel defaults (auto_archive_minutes, forum_sort, require_forum_tag).
+    bool set_channel_thread_settings(const std::string& channel_id,
+                                     std::optional<int32_t> default_auto_archive_minutes,
+                                     std::optional<int32_t> default_forum_sort,
+                                     std::optional<bool> require_forum_tag);
+
+    // --- forum tags ---
+    std::vector<DbForumTag> list_forum_tags(const std::string& channel_id) const;
+    std::optional<DbForumTag> upsert_forum_tag(const std::string& channel_id,
+                                               int64_t tag_id,
+                                               const std::string& name,
+                                               uint32_t color,
+                                               const std::string& emoji,
+                                               bool moderated);
+    bool delete_forum_tag(const std::string& channel_id, int64_t tag_id);
+
+    // --- threads ---
+    std::optional<DbThread> get_thread(const std::string& thread_id) const;
+    std::optional<DbThread> get_thread_by_parent_message(int64_t parent_message_id) const;
+    // Creates a thread (or forum post) and automatically joins creator_uid.
+    std::optional<DbThread> create_thread(const std::string& parent_channel_id,
+                                          int64_t parent_message_id,
+                                          const std::string& name,
+                                          int64_t creator_uid,
+                                          int32_t auto_archive_minutes,
+                                          const std::vector<int64_t>& tag_ids,
+                                          int64_t now_ts);
+    // Records the starter message id (for forum posts) and bumps counters.
+    bool set_thread_starter_message(const std::string& thread_id, int64_t message_id);
+    // Updates message_count, last_message_id, last_activity_at, and auto-unarchives if unlocked.
+    // Returns updated thread (and whether it was auto-unarchived).
+    std::optional<DbThread> note_thread_message(const std::string& thread_id,
+                                                int64_t message_id,
+                                                int64_t timestamp,
+                                                int64_t sender_uid,
+                                                bool* out_joined_now = nullptr);
+    void recompute_thread_stats(const std::string& thread_id);
+    // Lists threads for a parent channel (active or archived), sorted & filtered.
+    std::vector<DbThread> list_threads(const std::string& parent_channel_id,
+                                       bool archived,
+                                       int64_t before_timestamp,
+                                       int32_t limit,
+                                       int32_t sort,
+                                       const std::vector<int64_t>& filter_tag_ids,
+                                       const std::string& query,
+                                       bool* has_more = nullptr) const;
+    // Active threads the user is joined to across all visible channels (pushed on connect).
+    std::vector<DbThread> list_active_joined_threads(int64_t uid) const;
+    // Active (non-archived) text-channel threads across the server (for sidebar/counts).
+    std::vector<DbThread> list_active_threads_for_channels(const std::vector<std::string>& channel_ids) const;
+    std::optional<DbThread> update_thread(const std::string& thread_id,
+                                          std::optional<std::string> name,
+                                          std::optional<bool> archived,
+                                          std::optional<bool> locked,
+                                          std::optional<bool> pinned,
+                                          std::optional<int32_t> auto_archive_minutes,
+                                          bool replace_tags,
+                                          const std::vector<int64_t>& tag_ids,
+                                          int64_t now_ts);
+    // Deletes a thread, its messages, attachments (returning unlink paths), members, and tags.
+    struct DeleteThreadResult {
+        std::string parent_channel_id;
+        int64_t parent_message_id = 0;
+        std::vector<std::string> unlink_paths;
+    };
+    std::optional<DeleteThreadResult> delete_thread(const std::string& thread_id);
+    // Thread membership (subscriptions). Returns (changed, new_member_count).
+    std::pair<bool, int32_t> join_thread(const std::string& thread_id, int64_t uid, int64_t now_ts);
+    std::pair<bool, int32_t> leave_thread(const std::string& thread_id, int64_t uid);
+    bool is_thread_member(const std::string& thread_id, int64_t uid) const;
+    std::vector<int64_t> list_thread_members(const std::string& thread_id) const;
+    std::unordered_set<std::string> joined_thread_ids(int64_t uid) const;
+    // Archives inactive threads whose auto_archive_minutes elapsed. Returns newly archived threads.
+    std::vector<DbThread> sweep_inactive_threads(int64_t now_ts);
 
     // --- messages ---
     // Insert a new message, return its autoincrement id (0 on failure).
@@ -1057,6 +1190,7 @@ private:
     void migrate_to_v15_uid_keys_();
     void migrate_to_v16_name_iat_();
     void migrate_to_v17_key_checks_();
+    void migrate_to_v18_threads_forums_();
     // Next free placeholder (negative) uid; mutex held.
     int64_t next_placeholder_unlocked_();
     // Creates messages_fts + its triggers and backfills it (once).

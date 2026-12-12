@@ -53,6 +53,8 @@ impl FixturePane {
             }
             ListEvent::OpenLink(url) => log::info!("[chat fixture] open {url}"),
             ListEvent::OpenMedia(id) => log::info!("[chat fixture] open the media of {id}"),
+            ListEvent::CreateThread(id) => log::info!("[chat fixture] create thread on {id}"),
+            ListEvent::OpenThread(id) => log::info!("[chat fixture] open thread {id}"),
             ListEvent::AtBottom(_) => {}
         });
         (list, subscription)
