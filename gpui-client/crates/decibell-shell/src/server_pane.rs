@@ -15,7 +15,8 @@ use decibell_model::{ChannelId, Model, ServerId};
 use decibell_text::input::{InputEvent, InputState};
 use decibell_ui::motion::{self, CubicBezier, Transition};
 use decibell_ui::{
-    ActiveTheme as _, DismissEvent, FontRole, Icon, IconName, Label, Popover, TextField, title_tooltip,
+    ActiveTheme as _, ConfirmModal, ConfirmTone, DismissEvent, FontRole, Icon, IconName, Label, Popover, TextField,
+    title_tooltip,
 };
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, ClickEvent, Context, Entity, IntoElement, Render, SharedString,
@@ -74,6 +75,7 @@ pub struct ServerPane {
     new_thread_name: Option<(Entity<InputState>, Subscription)>,
     focus_new_thread: bool,
     threads_btn_bounds: BoundsCell,
+    confirm_delete_thread: Option<(ServerId, ChannelId, SharedString)>,
     _watch: Watch,
 }
 
@@ -117,6 +119,7 @@ impl ServerPane {
             new_thread_name: None,
             focus_new_thread: false,
             threads_btn_bounds: BoundsCell::new(),
+            confirm_delete_thread: None,
             _watch: watch,
         }
     }
@@ -484,6 +487,32 @@ impl Render for ServerPane {
                                         .color(if is_locked { theme.color_warning } else { theme.color_text_muted }),
                                 ),
                         )
+                    })
+                    // Delete thread (MANAGE_THREADS or creator while unlocked)
+                    .when(can_archive, |this| {
+                        let tid_del = tid.clone();
+                        let th_name_del = th.name.clone();
+                        let err_bg = theme.color_error.opacity(0.14);
+                        let err_fg = theme.color_error;
+                        this.child(
+                            div()
+                                .id("thread-header-delete")
+                                .flex_none()
+                                .mr_1()
+                                .flex()
+                                .size_8()
+                                .items_center()
+                                .justify_center()
+                                .rounded(theme.radius_sm)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(err_bg))
+                                .tooltip(title_tooltip("Delete thread"))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.confirm_delete_thread = Some((server, tid_del.clone(), th_name_del.clone()));
+                                    cx.notify();
+                                }))
+                                .child(Icon::new(IconName::ChatTrash).size(px(16.)).color(err_fg.opacity(0.82))),
+                        )
                     });
             } else {
                 // Standard Text or Forum channel header
@@ -649,6 +678,7 @@ impl Render for ServerPane {
                     })
                     .unwrap_or_default();
                 let can_create = model.channel_permission(server, &ch_id, perm::CREATE_PUBLIC_THREADS, cx);
+                let can_manage_ch = model.channel_permission(server, &ch_id, perm::MANAGE_THREADS, cx);
                 let b = self.threads_btn_bounds.get();
                 let anchor = if b.size.width > px(0.) {
                     point((b.right() - px(340.)).max(px(12.)), b.bottom() + px(6.))
@@ -696,6 +726,11 @@ impl Render for ServerPane {
                     for th in list {
                         let tid = th.id.clone();
                         let pid = ch_id.clone();
+                        let can_del = can_manage_ch || (me > 0 && th.creator_uid == me && !th.locked);
+                        let tid_del = tid.clone();
+                        let name_del = th.name.clone();
+                        let err_bg = theme.color_error.opacity(0.14);
+                        let err_fg = theme.color_error;
                         let meta: SharedString = format!(
                             "{} {} · {} {}",
                             th.message_count,
@@ -759,6 +794,28 @@ impl Render for ServerPane {
                                             .px_2()
                                             .py_0p5()
                                             .child(Label::new("Joined").size(10.5).weight(600.).color(theme.color_accent_bright)),
+                                    )
+                                })
+                                .when(can_del, |s| {
+                                    s.child(
+                                        div()
+                                            .id(SharedString::from(format!("popover-thread-del-{tid_del}")))
+                                            .flex_none()
+                                            .flex()
+                                            .size_6()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(theme.radius_sm)
+                                            .cursor_pointer()
+                                            .hover(move |h| h.bg(err_bg))
+                                            .tooltip(title_tooltip("Delete thread"))
+                                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                                cx.stop_propagation();
+                                                this.threads_popover_open = false;
+                                                this.confirm_delete_thread = Some((server, tid_del.clone(), name_del.clone()));
+                                                cx.notify();
+                                            }))
+                                            .child(Icon::new(IconName::ChatTrash).size(px(13.)).color(err_fg.opacity(0.8))),
                                     )
                                 }),
                         );
@@ -852,6 +909,27 @@ impl Render for ServerPane {
             None
         };
 
+        let delete_thread_modal = {
+            let pending = self.confirm_delete_thread.clone();
+            let title: SharedString = pending
+                .as_ref()
+                .map(|(_, _, n)| format!("Delete thread \"{n}\"?").into())
+                .unwrap_or_else(|| "Delete thread?".into());
+            ConfirmModal::new("delete-thread-header", pending.is_some(), title, "Delete")
+                .message("All messages and attachments in this thread will be permanently deleted. This cannot be undone.")
+                .tone(ConfirmTone::Danger)
+                .on_confirm(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    if let Some((srv, tid, _)) = this.confirm_delete_thread.take() {
+                        threads::delete_thread(srv, tid, cx);
+                    }
+                    cx.notify();
+                }))
+                .on_cancel(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.confirm_delete_thread = None;
+                    cx.notify();
+                }))
+        };
+
         div()
             .flex()
             .flex_col()
@@ -877,6 +955,7 @@ impl Render for ServerPane {
                     .children(right),
             )
             .children(threads_popover)
+            .child(delete_thread_modal)
     }
 }
 

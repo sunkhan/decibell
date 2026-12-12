@@ -2,8 +2,6 @@
 //! model plus a few capabilities. A server text channel and a DM conversation differ only here.
 
 use decibell_model::chat::{Message, MessageSlice};
-use decibell_model::stores::community::ChannelKind;
-use decibell_model::stores::permissions::perm;
 use decibell_model::{ChannelId, Model, ServerId, actions};
 use gpui::{App, Entity, Task};
 
@@ -28,10 +26,6 @@ pub trait ListSource: 'static {
     /// The channel (or thread) id; `None` in a DM.
     fn channel(&self) -> Option<&ChannelId> {
         None
-    }
-    /// Whether the local user may start a public thread from a message in this list.
-    fn can_create_thread(&self, _cx: &App) -> bool {
-        false
     }
     /// The list neared its top / its bottom while windowed. `Some(false)` from the task: the
     /// request got no answer (look at the edges again later).
@@ -84,18 +78,6 @@ impl ListSource for ChannelSource {
 
     fn channel(&self) -> Option<&ChannelId> {
         Some(&self.channel)
-    }
-
-    fn can_create_thread(&self, cx: &App) -> bool {
-        let model = Model::global(cx);
-        let Some(community) = model.community(self.server, cx) else { return false };
-        // Threads can only be started on top-level Text channels (not inside an existing thread).
-        let is_text = community
-            .channels
-            .read(cx)
-            .get(&self.channel)
-            .is_some_and(|ch| ch.kind == ChannelKind::Text);
-        is_text && model.channel_permission(self.server, &self.channel, perm::CREATE_PUBLIC_THREADS, cx)
     }
 
     fn load_older(&self, cx: &mut App) -> Option<Task<Option<bool>>> {

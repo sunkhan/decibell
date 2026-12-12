@@ -388,6 +388,7 @@ impl MessageList {
                 };
                 let avatar = if !layout.grouped { load_avatar(layout.sender(), window, cx) } else { None };
                 let reply_avatar = layout.reply_author().and_then(|(uid, ..)| load_avatar(uid, window, cx));
+                let thread_avatar = layout.thread_preview_author().and_then(|(uid, ..)| load_avatar(uid, window, cx));
                 let paint = RowPaint {
                     hovered: hover.is_some(),
                     target: hover.map_or(Target::None, |(_, target)| target),
@@ -400,6 +401,7 @@ impl MessageList {
                     code_scroll: &code_scroll[..scrolled],
                     avatar: avatar.as_ref(),
                     reply_avatar: reply_avatar.as_ref(),
+                    thread_avatar: thread_avatar.as_ref(),
                     slots_filled,
                 };
                 layout.paint(origin, width, &paint, &style, window, cx);

@@ -33,7 +33,7 @@ use gpui::{
 use super::core::{ListCore, NEAR_PX, OVERDRAW_PX, Placement, RETAIN_PX, Side};
 use super::element::ListElement;
 use crate::media::{SlotSpace, slot_epoch, slots};
-use crate::row::{ReplySpec, RowAction, RowLayout, RowPos, RowSpec, Target};
+use crate::row::{ReplySpec, RowAction, RowLayout, RowPos, RowSpec, Target, ThreadPreviewSpec};
 use crate::source::{Jump, ListSource};
 use crate::style::{BAR, ChatStyle};
 
@@ -49,9 +49,9 @@ const COPIED: Duration = Duration::from_millis(1500);
 const SLICE_BUDGET: Duration = Duration::from_micros(1500);
 /// `historyRequests.RETRY_DELAY_MS`.
 const RETRY_DELAY: Duration = Duration::from_secs(1);
-/// How long the pointer rests on a button before its `title` shows (GPUI's own tooltip delay,
+/// How long the pointer rests on a button before its `title` shows (matches GPUI's snappy
 /// `DEFAULT_TOOLTIP_SHOW_DELAY`, which `title_tooltip` elsewhere in the app uses).
-const TOOLTIP_DELAY: Duration = Duration::from_millis(500);
+const TOOLTIP_DELAY: Duration = Duration::from_millis(25);
 /// New-message appear animation: the feed glides smoothly upward to make room while the
 /// incoming row rises from the bottom edge and fades in.
 const APPEAR_DURATION: Duration = Duration::from_millis(220);
@@ -126,8 +126,9 @@ struct Tip {
     row: RowKey,
     target: Target,
     label: SharedString,
-    /// Where the pointer was when it showed (GPUI draws tooltips at the pointer).
+    /// Where the pointer was when it showed, plus optional anchor bounds of the hovered control.
     at: Option<Point<Pixels>>,
+    anchor: Option<Bounds<Pixels>>,
     view: Option<AnyView>,
     _show: Option<Task<()>>,
 }
@@ -158,7 +159,6 @@ struct MessageMenu {
     id: i64,
     content: Option<SharedString>,
     can_reply: bool,
-    can_thread: bool,
     thread_id: Option<decibell_model::ChannelId>,
     can_edit: bool,
     can_delete: bool,
@@ -174,7 +174,6 @@ fn title_of(target: Target, message: &decibell_model::chat::Message, time_format
     Some(match target {
         Target::Action(RowAction::Copy) => SharedString::new_static("Copy message"),
         Target::Action(RowAction::Reply) => SharedString::new_static("Reply"),
-        Target::Action(RowAction::Thread) => SharedString::new_static("Create Thread"),
         Target::Action(RowAction::Edit) => SharedString::new_static("Edit message"),
         Target::Action(RowAction::Delete) => SharedString::new_static("Delete message (Shift+click to skip confirmation)"),
         Target::ThreadCard => SharedString::new_static("Open thread"),
@@ -190,8 +189,6 @@ fn title_of(target: Target, message: &decibell_model::chat::Message, time_format
 pub enum ListEvent {
     /// The reply arrow on a message: the composer's reply target.
     Reply(i64),
-    /// Start a new public thread from this message.
-    CreateThread(i64),
     /// Open an existing child thread from its inline preview card.
     OpenThread(decibell_model::ChannelId),
     /// The trash on a message (`skip_confirm`: Shift was held).
@@ -420,6 +417,10 @@ impl MessageList {
                                 display_name(Some(server), uid, account, cx) != *shown
                                     || layout.reply_name_color().is_some_and(|c| c != person_name_color(Some(server), uid, cx))
                             })
+                            || layout.thread_preview_author().is_some_and(|(uid, shown, account, color)| {
+                                display_name(Some(server), uid, account, cx) != *shown
+                                    || color != person_name_color(Some(server), uid, cx)
+                            })
                     });
                     if stale {
                         entry.invalidate();
@@ -433,6 +434,19 @@ impl MessageList {
             };
             subscriptions.push(cx.observe(&community.roster, move |this, _, cx| refresh_members(this, cx)));
             subscriptions.push(cx.observe(&community.roles, move |this, _, cx| refresh_members(this, cx)));
+            subscriptions.push(cx.observe(&community.threads, |this, _, cx| {
+                let mut any = false;
+                for entry in &mut this.core.entries {
+                    if entry.message.thread.is_some() {
+                        entry.invalidate();
+                        any = true;
+                    }
+                }
+                if any {
+                    this.core.inexact = this.core.entries.iter().filter(|entry| !entry.exact).count();
+                    cx.notify();
+                }
+            }));
         }
         let epoch = slot_epoch(cx);
         subscriptions.push(cx.observe(&epoch, |this, _, cx| {
@@ -752,6 +766,83 @@ impl MessageList {
             Some((uid, _, account)) => colors(*uid, account, cx),
             None => (name_color, av_color),
         };
+        let thread_preview = message.thread.as_ref().map(|ts| {
+            let model = cx.try_global::<Model>().cloned();
+            let thread_info = server
+                .and_then(|s| model.as_ref().and_then(|m| m.community(s, cx)))
+                .and_then(|comm| comm.threads.read(cx).get(&ts.id).cloned());
+            let live_last = server
+                .and_then(|s| model.as_ref().and_then(|m| m.chat.channels.read(cx).get(s, &ts.id).cloned()))
+                .and_then(|slice| slice.read(cx).rows().iter().rev().find(|r| !r.is_thread_announcement()).cloned());
+            let base_count = thread_info.as_ref().map(|t| t.message_count).unwrap_or(ts.message_count);
+            let live_count = if live_last.is_some() { base_count.max(1) } else { base_count };
+            let fallback_time = thread_info
+                .as_ref()
+                .map(|t| t.last_activity_at.max(t.created_at))
+                .unwrap_or(ts.last_activity_at)
+                .max(message.timestamp.unwrap_or(0));
+
+            let (author_uid, raw_sender, snippet, has_message, activity_at) = if let Some(last) = live_last {
+                let text = if last.decrypt_error.is_some() {
+                    "[Encrypted message]".to_string()
+                } else if !last.content.trim().is_empty() {
+                    let doc = decibell_richtext::plain::preview(&last.content);
+                    decibell_richtext::plain::as_displayed(&doc, &last.content).replace('\n', " ")
+                } else if !last.attachments.is_empty() {
+                    "[Attachment]".to_string()
+                } else {
+                    String::new()
+                };
+                (
+                    last.sender_uid,
+                    last.sender.clone(),
+                    SharedString::from(text),
+                    true,
+                    last.timestamp.unwrap_or(fallback_time),
+                )
+            } else if let Some(th) = thread_info.as_ref().filter(|t| !t.starter_preview.trim().is_empty()) {
+                let doc = decibell_richtext::plain::preview(&th.starter_preview);
+                let text = decibell_richtext::plain::as_displayed(&doc, &th.starter_preview).replace('\n', " ");
+                (
+                    if th.creator_uid > 0 { th.creator_uid } else { message.sender_uid },
+                    if !th.creator_name.is_empty() { th.creator_name.clone() } else { message.sender.clone() },
+                    SharedString::from(text),
+                    true,
+                    fallback_time,
+                )
+            } else if live_count > 0 {
+                let (uid, raw) = match thread_info.as_ref() {
+                    Some(th) if th.creator_uid > 0 => (th.creator_uid, th.creator_name.clone()),
+                    _ => (message.sender_uid, message.sender.clone()),
+                };
+                (uid, raw, SharedString::new_static("Click to view messages"), false, fallback_time)
+            } else {
+                (message.sender_uid, message.sender.clone(), SharedString::new_static("No messages yet"), false, fallback_time)
+            };
+
+            if let Some(s) = server
+                && author_uid > 0
+            {
+                want_member(s, author_uid, cx);
+            }
+            let p_shown = display_name(server, author_uid, &raw_sender, cx);
+            let p_account = user_name(author_uid, &raw_sender, cx);
+            let (p_name_color, p_avatar_color) = colors(author_uid, &p_account, cx);
+            ThreadPreviewSpec {
+                name: thread_info.as_ref().map(|t| t.name.clone()),
+                message_count: Some(live_count),
+                archived: thread_info.as_ref().map(|t| t.archived),
+                locked: thread_info.as_ref().map(|t| t.locked),
+                author_uid,
+                author_name: p_shown,
+                author_account: p_account,
+                author_color: p_name_color,
+                avatar_color: p_avatar_color,
+                snippet,
+                has_message,
+                activity_at,
+            }
+        });
         let editing = self.editing == Some(message.id) && message.id > 0;
         let space = self.slot_space();
         let registry = slots(cx);
@@ -778,6 +869,7 @@ impl MessageList {
             avatar_color: av_color,
             reply,
             reply_colors,
+            thread_preview,
             expanded,
             text_hidden: !editing && text_hidden.is_some_and(|hidden| hidden(&message, server, cx)),
             editing,
@@ -787,7 +879,6 @@ impl MessageList {
             space,
             slot_heights: [slot_height(&attachments, cx), slot_height(&inflight, cx), slot_height(&embeds, cx)],
             notice: if editing { None } else { self.source.notice(&message, cx) },
-            can_create_thread: self.source.can_create_thread(cx),
         };
         let view = cx.weak_entity();
         let ready = move || -> Box<dyn FnOnce(&mut App)> {
@@ -1265,6 +1356,14 @@ impl MessageList {
                 .unwrap_or(0);
             if reply_uid > 0 && !entry.facts.grouped && !now.contains(&reply_uid) {
                 now.push(reply_uid);
+            }
+            let thread_uid = entry
+                .layout
+                .as_ref()
+                .and_then(|layout| layout.thread_preview_author().map(|(uid, ..)| uid))
+                .unwrap_or(0);
+            if thread_uid > 0 && !now.contains(&thread_uid) {
+                now.push(thread_uid);
             }
         }
         if now.iter().all(|uid| self.retained.contains(uid)) && now.len() == self.retained.len() {
@@ -1821,22 +1920,43 @@ impl MessageList {
         true
     }
 
+    fn tip_anchor(&self, index: usize, target: Target, cx: &App) -> Option<Bounds<Pixels>> {
+        let entry = self.core.entries.get(index)?;
+        let layout = entry.layout.as_ref()?;
+        let scale = self.style.as_ref()?.scale as f64;
+        let row_y = (((self.core.top(index) * scale).round() - (self.drawn.position * scale).round()) / scale) as f32 + self.drawn.slide;
+        let box_in_row = match target {
+            Target::Action(action) => {
+                let min_top = 4. - row_y;
+                let bar = layout.action_bar(self.width, self.can_delete(index, cx), min_top)?;
+                bar.buttons().find(|(a, _)| *a == action).map(|(_, b)| b)?
+            }
+            Target::Time => layout.time_bounds()?,
+            _ => return None,
+        };
+        Some(Bounds::new(
+            point(self.bounds.left() + px(box_in_row[0]), self.bounds.top() + px(row_y + box_in_row[1])),
+            size(px(box_in_row[2]), px(box_in_row[3])),
+        ))
+    }
+
     /// The hover moved to another button (or off one): the pending or shown tooltip goes, and a
     /// new one waits its delay.
     fn retarget_tip(&mut self, cx: &mut Context<Self>) {
         let want = self.hover.and_then(|(index, target)| {
             let entry = self.core.entries.get(index)?;
             let label = title_of(target, &entry.message, self.time_format)?;
-            Some((entry.key.clone(), target, label))
+            let anchor = self.tip_anchor(index, target, cx);
+            Some((entry.key.clone(), target, label, anchor))
         });
-        let same = |tip: &Tip| want.as_ref().is_some_and(|(row, target, _)| &tip.row == row && tip.target == *target);
+        let same = |tip: &Tip| want.as_ref().is_some_and(|(row, target, ..)| &tip.row == row && tip.target == *target);
         if self.tip.as_ref().is_some_and(same) {
             return;
         }
         if self.tip.take().is_some_and(|tip| tip.at.is_some()) {
             cx.notify();
         }
-        let Some((row, target, label)) = want else {
+        let Some((row, target, label, anchor)) = want else {
             self.tip_suppressed = None;
             return;
         };
@@ -1854,7 +1974,7 @@ impl MessageList {
                 }
             });
         });
-        self.tip = Some(Tip { row, target, label, at: None, view: None, _show: Some(show) });
+        self.tip = Some(Tip { row, target, label, at: None, anchor, view: None, _show: Some(show) });
     }
 
     fn jump_slide_offset(&self, now: Instant) -> f32 {
@@ -1994,9 +2114,11 @@ impl MessageList {
         };
         let avatar = if !layout.grouped { load_avatar(layout.sender(), window, cx) } else { None };
         let reply_avatar = layout.reply_author().and_then(|(uid, ..)| load_avatar(uid, window, cx));
+        let thread_avatar = layout.thread_preview_author().and_then(|(uid, ..)| load_avatar(uid, window, cx));
         let paint = crate::row::RowPaint {
             avatar: avatar.as_ref(),
             reply_avatar: reply_avatar.as_ref(),
+            thread_avatar: thread_avatar.as_ref(),
             slots_filled: true,
             ..crate::row::RowPaint::default()
         };
@@ -2109,6 +2231,7 @@ impl MessageList {
         };
         let avatar = if !layout.grouped { load_avatar(layout.sender(), window, cx) } else { None };
         let reply_avatar = layout.reply_author().and_then(|(uid, ..)| load_avatar(uid, window, cx));
+        let thread_avatar = layout.thread_preview_author().and_then(|(uid, ..)| load_avatar(uid, window, cx));
         let paint = crate::row::RowPaint {
             hovered: hover.is_some(),
             target: hover.map_or(Target::None, |(_, target)| target),
@@ -2121,6 +2244,7 @@ impl MessageList {
             code_scroll: &[],
             avatar: avatar.as_ref(),
             reply_avatar: reply_avatar.as_ref(),
+            thread_avatar: thread_avatar.as_ref(),
             slots_filled,
         };
         let width = self.width;
@@ -2310,7 +2434,6 @@ impl MessageList {
                 }
             }
             Target::Action(RowAction::Reply) => cx.emit(ListEvent::Reply(message.id)),
-            Target::Action(RowAction::Thread) => cx.emit(ListEvent::CreateThread(message.id)),
             Target::ThreadCard => {
                 if let Some(ts) = &message.thread {
                     cx.emit(ListEvent::OpenThread(ts.id.clone()));
@@ -2476,10 +2599,9 @@ impl MessageList {
         let content = layout.can_copy().then(|| entry.message.content.clone());
         let can_reply = entry.facts.can_reply;
         let thread_id = entry.message.thread.as_ref().map(|t| t.id.clone());
-        let can_thread = self.source.can_create_thread(cx) && thread_id.is_none() && entry.message.is_stored();
         let can_edit = entry.facts.can_edit;
         let can_delete = self.can_delete(index, cx);
-        if content.is_none() && !can_reply && !can_thread && thread_id.is_none() && !can_edit && !can_delete {
+        if content.is_none() && !can_reply && thread_id.is_none() && !can_edit && !can_delete {
             return;
         }
         self.emoji_popover = None;
@@ -2489,7 +2611,6 @@ impl MessageList {
             id: entry.message.id,
             content,
             can_reply,
-            can_thread,
             thread_id,
             can_edit,
             can_delete,
@@ -2783,10 +2904,16 @@ impl Render for MessageList {
         // pointer, over everything), as `.tooltip(title_tooltip(…))` shows it on an element.
         let tip = self.tip.as_mut().and_then(|tip| {
             let at = tip.at?;
+            let anchor = tip.anchor;
             let view = tip.view.get_or_insert_with(|| title_tooltip(tip.label.clone())(window, cx)).clone();
             Some(canvas(
                 move |_, window, _| {
-                    window.set_tooltip(AnyTooltip { view, mouse_position: at, check_visible_and_update: std::rc::Rc::new(|_, _, _| true) });
+                    window.set_tooltip(AnyTooltip {
+                        view,
+                        mouse_position: at,
+                        anchor_bounds: anchor,
+                        check_visible_and_update: std::rc::Rc::new(|_, _, _| true),
+                    });
                 },
                 |_, _, _, _| {},
             ))
@@ -2886,14 +3013,6 @@ impl Render for MessageList {
                 menu = menu.entry(MenuItem::new("Open Thread").icon(IconName::ChatThread).on_click(cx.listener(
                     move |_, _: &ClickEvent, _, cx| {
                         cx.emit(ListEvent::OpenThread(tid.clone()));
-                    },
-                )));
-                has_safe = true;
-            } else if open.can_thread {
-                let id = open.id;
-                menu = menu.entry(MenuItem::new("Create Thread").icon(IconName::ChatThread).on_click(cx.listener(
-                    move |_, _: &ClickEvent, _, cx| {
-                        cx.emit(ListEvent::CreateThread(id));
                     },
                 )));
                 has_safe = true;

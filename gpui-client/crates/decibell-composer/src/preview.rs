@@ -86,6 +86,7 @@ impl PreviewCache {
             avatar_color: style.text_primary,
             reply: None,
             reply_colors: (style.text_primary, style.text_primary),
+            thread_preview: None,
             expanded: 0,
             text_hidden: false,
             editing: false,
@@ -94,7 +95,6 @@ impl PreviewCache {
             time_format: TimeFormat::Auto,
             space: SlotSpace { width, view_width: 0., view_height: 0., scale: style.scale },
             slot_heights: [None, None, None],
-            can_create_thread: false,
             notice: None,
         };
         let engine = Engine::global(cx);

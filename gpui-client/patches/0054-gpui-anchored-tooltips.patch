@@ -1,0 +1,301 @@
+diff --git a/crates/gpui/src/app.rs b/crates/gpui/src/app.rs
+index 722f9a5..b14c435 100644
+--- a/crates/gpui/src/app.rs
++++ b/crates/gpui/src/app.rs
+@@ -3733,6 +3733,30 @@ pub struct AnyDrag {
+ pub type ExternalDragPayloadSource =
+     Box<dyn FnOnce(&mut Window, &mut App) -> Option<ExternalDragPayload> + 'static>;
+ 
++/// Which side of an anchor element a tooltip was placed on (so a tooltip view can draw a
++/// directional beak/pointer facing the anchor).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum TooltipSide {
++    /// Tooltip sits above the anchor; beak points downward from its bottom edge.
++    Top,
++    /// Tooltip sits below the anchor; beak points upward from its top edge.
++    Bottom,
++    /// Tooltip sits to the right of the anchor; beak points leftward from its left edge.
++    Right,
++    /// Tooltip sits to the left of the anchor; beak points rightward from its right edge.
++    Left,
++}
++
++/// Resolved placement of the currently painted tooltip relative to its anchor element.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct TooltipPlacement {
++    /// Side of the anchor on which the tooltip sits.
++    pub side: TooltipSide,
++    /// Distance in pixels from the tooltip's leading edge (left for `Top`/`Bottom`, top for
++    /// `Left`/`Right`) to the centre of the beak pointing at the anchor.
++    pub beak_offset: Pixels,
++}
++
+ /// Contains state associated with a tooltip. You'll only need this struct if you're implementing
+ /// tooltip behavior on a custom element. Otherwise, use [Div::tooltip](crate::Interactivity::tooltip).
+ #[derive(Clone)]
+@@ -3743,6 +3767,11 @@ pub struct AnyTooltip {
+     /// The absolute position of the mouse when the tooltip was deployed.
+     pub mouse_position: Point<Pixels>,
+ 
++    /// Optional screen bounds of the hovered anchor element. When set, the tooltip is anchored
++    /// cleanly outside the element (above by default, flipping below near the top edge, or to the
++    /// right for narrow left-rail icons) rather than dangling off the cursor tip.
++    pub anchor_bounds: Option<Bounds<Pixels>>,
++
+     /// Given the bounds of the tooltip, checks whether the tooltip should still be visible and
+     /// updates its state accordingly. This is needed atop the hovered element's mouse move handler
+     /// to handle the case where the element is not painted (e.g. via use of `visible_on_hover`).
+diff --git a/crates/gpui/src/elements/div.rs b/crates/gpui/src/elements/div.rs
+index 3bc5110..e0f8440 100644
+--- a/crates/gpui/src/elements/div.rs
++++ b/crates/gpui/src/elements/div.rs
+@@ -50,7 +50,7 @@ type StackSafe<T> = stacksafe::StackSafe<T>;
+ type StackSafe<T> = T;
+ 
+ const DRAG_THRESHOLD: f64 = 2.;
+-const DEFAULT_TOOLTIP_SHOW_DELAY: Duration = Duration::from_millis(500);
++const DEFAULT_TOOLTIP_SHOW_DELAY: Duration = Duration::from_millis(25);
+ const HOVERABLE_TOOLTIP_HIDE_DELAY: Duration = Duration::from_millis(500);
+ 
+ /// The styling information for a given group.
+@@ -3335,6 +3335,7 @@ impl Interactivity {
+                     check_is_hovered_during_prepaint,
+                     long_press_tooltip_active,
+                     self.tooltip_show_delay,
++                    Some(hitbox.bounds),
+                     window,
+                 );
+             }
+@@ -3826,6 +3827,7 @@ pub(crate) fn register_tooltip_mouse_handlers(
+     check_is_hovered_during_prepaint: Rc<dyn Fn(&Window) -> bool>,
+     long_press_tooltip_active: Rc<Cell<bool>>,
+     show_delay: Option<Duration>,
++    anchor_bounds: Option<Bounds<Pixels>>,
+     window: &mut Window,
+ ) {
+     let current_view = window.current_view();
+@@ -3846,6 +3848,7 @@ pub(crate) fn register_tooltip_mouse_handlers(
+                 current_view,
+                 phase,
+                 show_delay,
++                anchor_bounds,
+                 window,
+                 cx,
+             )
+@@ -3877,6 +3880,7 @@ pub(crate) fn register_tooltip_mouse_handlers(
+                         &build_tooltip,
+                         &check_is_hovered_during_prepaint,
+                         Some(long_press_tooltip_active.clone()),
++                        anchor_bounds,
+                         window,
+                         cx,
+                     ) {
+@@ -3929,6 +3933,7 @@ fn handle_tooltip_mouse_move(
+     current_view: EntityId,
+     phase: DispatchPhase,
+     show_delay: Duration,
++    anchor_bounds: Option<Bounds<Pixels>>,
+     window: &mut Window,
+     cx: &mut App,
+ ) {
+@@ -4003,6 +4008,7 @@ fn handle_tooltip_mouse_move(
+                             &build_tooltip,
+                             &check_is_hovered_during_prepaint,
+                             None,
++                            anchor_bounds,
+                             window,
+                             cx,
+                         );
+@@ -4025,6 +4031,7 @@ fn show_tooltip(
+     build_tooltip: &Rc<dyn Fn(&mut Window, &mut App) -> Option<(AnyView, bool)>>,
+     check_is_hovered_during_prepaint: &Rc<dyn Fn(&Window) -> bool>,
+     long_press_tooltip_active: Option<Rc<Cell<bool>>>,
++    anchor_bounds: Option<Bounds<Pixels>>,
+     window: &mut Window,
+     cx: &mut App,
+ ) -> bool {
+@@ -4035,6 +4042,7 @@ fn show_tooltip(
+             tooltip: AnyTooltip {
+                 view,
+                 mouse_position: window.mouse_position(),
++                anchor_bounds,
+                 check_visible_and_update: Rc::new(move |tooltip_bounds, window, cx| {
+                     if long_press_tooltip_active
+                         .as_ref()
+diff --git a/crates/gpui/src/elements/text.rs b/crates/gpui/src/elements/text.rs
+index 096e304..009af4e 100644
+--- a/crates/gpui/src/elements/text.rs
++++ b/crates/gpui/src/elements/text.rs
+@@ -1360,6 +1360,7 @@ impl Element for InteractiveText {
+                         check_is_hovered_during_prepaint,
+                         interactive_state.long_press_tooltip_active.clone(),
+                         None,
++                        None,
+                         window,
+                     );
+                 }
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index 1c33025..0ea90ac 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -9,6 +9,7 @@ use crate::taffy::TaffyLayoutEngine;
+ use crate::{
+     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
+     AsyncWindowContext, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow,
++    TooltipPlacement, TooltipSide,
+     Capslock, Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
+     DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
+     EntityId, EventEmitter, FileDropEvent, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
+@@ -52,7 +53,6 @@ use std::{
+     any::{Any, TypeId},
+     borrow::Cow,
+     cell::{Cell, RefCell},
+-    cmp,
+     fmt::{Debug, Display},
+     hash::{Hash, Hasher},
+     marker::PhantomData,
+@@ -1340,6 +1340,7 @@ pub struct Window {
+     next_native_view_id: u64,
+     pub(crate) next_tooltip_id: TooltipId,
+     pub(crate) tooltip_bounds: Option<TooltipBounds>,
++    pub(crate) tooltip_placement: Option<TooltipPlacement>,
+     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+     pub(crate) dirty_views: FxHashSet<EntityId>,
+     focus_listeners: SingleSubscriberSet<AnyWindowFocusListener>,
+@@ -2572,6 +2573,7 @@ impl Window {
+             next_native_view_id: 0,
+             next_tooltip_id: TooltipId::default(),
+             tooltip_bounds: None,
++            tooltip_placement: None,
+             dirty_views: FxHashSet::default(),
+             focus_listeners: SingleSubscriberSet::new(),
+             focus_lost_listeners: SingleSubscriberSet::new(),
+@@ -4344,6 +4346,11 @@ impl Window {
+     }
+ 
+     fn prepaint_tooltip(&mut self, cx: &mut App) -> Option<AnyElement> {
++        const WINDOW_MARGIN: Pixels = px(8.);
++        const ANCHOR_GAP: Pixels = px(9.);
++        const WIDE_ANCHOR: Pixels = px(220.);
++
++        self.tooltip_placement = None;
+         // Use indexing instead of iteration to avoid borrowing self for the duration of the loop.
+         for tooltip_request_index in (0..self.next_frame.tooltip_requests.len()).rev() {
+             let Some(Some(tooltip_request)) = self
+@@ -4359,36 +4366,74 @@ impl Window {
+             let mouse_position = tooltip_request.tooltip.mouse_position;
+             let tooltip_size = element.layout_as_root(AvailableSpace::min_size(), self, cx);
+ 
+-            let mut tooltip_bounds =
+-                Bounds::new(mouse_position + point(px(1.), px(1.)), tooltip_size);
+             let window_bounds = Bounds {
+                 origin: Point::default(),
+                 size: self.viewport_size(),
+             };
++            let max_x = (window_bounds.right() - WINDOW_MARGIN - tooltip_size.width)
++                .max(WINDOW_MARGIN);
++            let max_y = (window_bounds.bottom() - WINDOW_MARGIN - tooltip_size.height)
++                .max(WINDOW_MARGIN);
+ 
+-            if tooltip_bounds.right() > window_bounds.right() {
+-                let new_x = mouse_position.x - tooltip_bounds.size.width - px(1.);
+-                if new_x >= Pixels::ZERO {
+-                    tooltip_bounds.origin.x = new_x;
++            let (tooltip_bounds, placement) = if let Some(anchor) =
++                tooltip_request.tooltip.anchor_bounds
++            {
++                let is_left_rail = anchor.left() <= px(20.)
++                    && anchor.size.width <= px(56.)
++                    && anchor.size.height >= px(28.);
++
++                if is_left_rail && anchor.right() + ANCHOR_GAP + tooltip_size.width + WINDOW_MARGIN <= window_bounds.right() {
++                    let x = anchor.right() + ANCHOR_GAP;
++                    let target_y = anchor.center().y;
++                    let y = (target_y - tooltip_size.height / 2.).clamp(WINDOW_MARGIN, max_y);
++                    (
++                        Bounds::new(point(x.round(), y.round()), tooltip_size),
++                        Some(TooltipPlacement {
++                            side: TooltipSide::Right,
++                            beak_offset: target_y - y.round(),
++                        }),
++                    )
+                 } else {
+-                    tooltip_bounds.origin.x = cmp::max(
+-                        Pixels::ZERO,
+-                        tooltip_bounds.origin.x - tooltip_bounds.right() - window_bounds.right(),
+-                    );
++                    let target_x = if anchor.size.width > WIDE_ANCHOR {
++                        let lo = (anchor.left() + px(12.)).min(anchor.center().x);
++                        let hi = (anchor.right() - px(12.)).max(anchor.center().x);
++                        mouse_position.x.clamp(lo, hi)
++                    } else {
++                        anchor.center().x
++                    };
++                    let x = (target_x - tooltip_size.width / 2.)
++                        .clamp(WINDOW_MARGIN, max_x)
++                        .round();
++
++                    let top_y = anchor.top() - ANCHOR_GAP - tooltip_size.height;
++                    let bottom_y = anchor.bottom() + ANCHOR_GAP;
++                    let (y, side) = if top_y >= WINDOW_MARGIN {
++                        (top_y.round(), TooltipSide::Top)
++                    } else if bottom_y + tooltip_size.height <= window_bounds.bottom() - WINDOW_MARGIN {
++                        (bottom_y.round(), TooltipSide::Bottom)
++                    } else {
++                        (top_y.clamp(WINDOW_MARGIN, max_y).round(), TooltipSide::Top)
++                    };
++                    (
++                        Bounds::new(point(x, y), tooltip_size),
++                        Some(TooltipPlacement {
++                            side,
++                            beak_offset: target_x - x,
++                        }),
++                    )
+                 }
+-            }
+-
+-            if tooltip_bounds.bottom() > window_bounds.bottom() {
+-                let new_y = mouse_position.y - tooltip_bounds.size.height - px(1.);
+-                if new_y >= Pixels::ZERO {
+-                    tooltip_bounds.origin.y = new_y;
++            } else {
++                let x = (mouse_position.x - tooltip_size.width / 2.)
++                    .clamp(WINDOW_MARGIN, max_x)
++                    .round();
++                let top_y = mouse_position.y - tooltip_size.height - px(12.);
++                let y = if top_y >= WINDOW_MARGIN {
++                    top_y.round()
+                 } else {
+-                    tooltip_bounds.origin.y = cmp::max(
+-                        Pixels::ZERO,
+-                        tooltip_bounds.origin.y - tooltip_bounds.bottom() - window_bounds.bottom(),
+-                    );
+-                }
+-            }
++                    (mouse_position.y + px(16.)).clamp(WINDOW_MARGIN, max_y).round()
++                };
++                (Bounds::new(point(x, y), tooltip_size), None)
++            };
+ 
+             // It's possible for an element to have an active tooltip while not being painted (e.g.
+             // via the `visible_on_hover` method). Since mouse listeners are not active in this
+@@ -4399,6 +4444,7 @@ impl Window {
+                 continue;
+             }
+ 
++            self.tooltip_placement = placement;
+             self.with_absolute_element_offset(tooltip_bounds.origin, |window| {
+                 element.prepaint(window, cx)
+             });
+@@ -4412,6 +4458,11 @@ impl Window {
+         None
+     }
+ 
++    /// Returns the resolved side and beak offset for the tooltip currently being painted.
++    pub fn tooltip_placement(&self) -> Option<TooltipPlacement> {
++        self.tooltip_placement
++    }
++
+     fn prepaint_deferred_draws(&mut self, cx: &mut App) {
+         assert_eq!(self.element_id_stack.len(), 0);
+ 

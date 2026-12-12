@@ -308,7 +308,7 @@ impl Conversation {
                 self.list_bottom = *at;
                 self.update_reading(cx);
             }
-            ListEvent::OpenMedia(_) | ListEvent::CreateThread(_) | ListEvent::OpenThread(_) => {}
+            ListEvent::OpenMedia(_) | ListEvent::OpenThread(_) => {}
         }
     }
 

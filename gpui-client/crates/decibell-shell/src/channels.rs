@@ -94,7 +94,9 @@ pub struct ChannelSidebar {
     collapsed: HashSet<ChannelId>,
     server_menu: bool,
     context_menu: Option<(Point<Pixels>, ChannelMenuTarget)>,
+    thread_menu: Option<(Point<Pixels>, ServerId, ChannelId)>,
     delete: Option<(ChannelId, SharedString, bool)>,
+    delete_thread: Option<(ServerId, ChannelId, SharedString)>,
     shown: Shown,
     /// People drawn in the voice lists (keyed events filter on them).
     people: HashSet<Uid>,
@@ -170,7 +172,9 @@ impl ChannelSidebar {
             collapsed: HashSet::new(),
             server_menu: false,
             context_menu: None,
+            thread_menu: None,
             delete: None,
+            delete_thread: None,
             shown: Shown::default(),
             people: HashSet::new(),
             speakers: HashSet::new(),
@@ -278,12 +282,20 @@ impl ChannelSidebar {
 
     fn open_context_menu(&mut self, at: Point<Pixels>, target: ChannelMenuTarget, cx: &mut Context<Self>) {
         self.context_menu = Some((at, target));
+        self.thread_menu = None;
+        self.server_menu = false;
+        cx.notify();
+    }
+
+    fn open_thread_menu(&mut self, at: Point<Pixels>, server: ServerId, thread_id: ChannelId, cx: &mut Context<Self>) {
+        self.thread_menu = Some((at, server, thread_id));
+        self.context_menu = None;
         self.server_menu = false;
         cx.notify();
     }
 
     fn close_menus(&mut self, cx: &mut Context<Self>) {
-        if self.context_menu.take().is_some() | std::mem::take(&mut self.server_menu) {
+        if self.context_menu.take().is_some() | self.thread_menu.take().is_some() | std::mem::take(&mut self.server_menu) {
             cx.notify();
         }
     }
@@ -930,6 +942,7 @@ impl Render for ChannelSidebar {
                             let th_name = th.name.clone();
                             let pid = parent_id.clone();
                             let tid_click = tid.clone();
+                            let tid_rclick = tid.clone();
                             let t_row = div()
                                 .id(gpui::ElementId::Name(format!("sidebar-thread-{tid}").into()))
                                 .relative()
@@ -951,6 +964,10 @@ impl Render for ChannelSidebar {
                                 .on_click(move |_: &ClickEvent, _, cx| {
                                     actions::threads::open_thread(server, pid.clone(), tid_click.clone(), cx);
                                 })
+                                .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_thread_menu(e.position, server, tid_rclick.clone(), cx);
+                                }))
                                 .child(
                                     Icon::new(IconName::ChatThread)
                                         .size(px(13.))
@@ -1288,6 +1305,98 @@ impl Render for ChannelSidebar {
                 }))
         });
 
+        let thread_context_menu = self.thread_menu.clone().and_then(|(at, srv, tid)| {
+            let th = self
+                .model
+                .community(srv, cx)
+                .and_then(|c| c.threads.read(cx).get(&tid).cloned())?;
+            let me = self.model.auth.read(cx).uid;
+            let can_manage = self.model.channel_permission(srv, &th.parent_channel_id, perm::MANAGE_THREADS, cx);
+            let is_creator = me > 0 && th.creator_uid == me;
+            let can_archive_or_del = can_manage || (is_creator && !th.locked);
+            let mut menu = ContextMenu::new("thread-context-menu", at)
+                .width(px(190.))
+                .sidebar()
+                .on_dismiss(cx.listener(|this, _: &DismissEvent, _, cx| this.close_menus(cx)));
+            let is_joined = th.joined;
+            let tid_j = tid.clone();
+            menu = menu.entry(MenuItem::new(if is_joined { "Leave Thread" } else { "Join Thread" }).on_click(move |_, _, cx| {
+                if is_joined {
+                    actions::threads::leave_thread(srv, tid_j.clone(), cx);
+                } else {
+                    actions::threads::join_thread(srv, tid_j.clone(), cx);
+                }
+            }));
+            if can_archive_or_del {
+                let is_archived = th.archived;
+                let tid_a = tid.clone();
+                menu = menu.entry(MenuItem::new(if is_archived { "Unarchive Thread" } else { "Archive Thread" }).on_click(move |_, _, cx| {
+                    actions::threads::update_thread(
+                        actions::threads::EditThreadRequest {
+                            server: srv,
+                            thread_id: tid_a.clone(),
+                            name: None,
+                            archived: Some(!is_archived),
+                            locked: None,
+                            pinned: None,
+                            auto_archive_minutes: None,
+                            replace_tags: false,
+                            tag_ids: Vec::new(),
+                        },
+                        cx,
+                    );
+                }));
+            }
+            if can_manage {
+                let is_locked = th.locked;
+                let tid_l = tid.clone();
+                menu = menu.entry(MenuItem::new(if is_locked { "Unlock Thread" } else { "Lock Thread" }).on_click(move |_, _, cx| {
+                    actions::threads::update_thread(
+                        actions::threads::EditThreadRequest {
+                            server: srv,
+                            thread_id: tid_l.clone(),
+                            name: None,
+                            archived: None,
+                            locked: Some(!is_locked),
+                            pinned: None,
+                            auto_archive_minutes: None,
+                            replace_tags: false,
+                            tag_ids: Vec::new(),
+                        },
+                        cx,
+                    );
+                }));
+            }
+            if can_archive_or_del {
+                let tid_d = tid.clone();
+                let name_d = th.name.clone();
+                menu = menu
+                    .entry(MenuEntry::Separator)
+                    .entry(MenuItem::new("Delete Thread").danger().on_click(cx.listener(
+                        move |this, _: &ClickEvent, _, cx| {
+                            this.delete_thread = Some((srv, tid_d.clone(), name_d.clone()));
+                            cx.notify();
+                        },
+                    )));
+            }
+            Some(menu)
+        });
+
+        let delete_thread = self.delete_thread.clone().map(|(srv, tid, name)| {
+            ConfirmModal::new("delete-thread-sidebar", true, format!("Delete thread \"{name}\"?"), "Delete")
+                .message("All messages and attachments in this thread will be permanently deleted. Cannot be undone.")
+                .tone(ConfirmTone::Danger)
+                .on_confirm(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    actions::threads::delete_thread(srv, tid.clone(), cx);
+                    this.delete_thread = None;
+                    cx.notify();
+                }))
+                .on_cancel(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.delete_thread = None;
+                    cx.notify();
+                }))
+        });
+
         sidebar_frame("server-sidebar", self.resize.width(), self.panel.read(cx).list_padding(), &t)
             .on_drag_move(cx.listener(|this, e: &DragMoveEvent<crate::sidebar::SidebarResize>, window, cx| {
                 this.resize.drag_to(e, window, cx);
@@ -1297,7 +1406,9 @@ impl Render for ChannelSidebar {
             .child(list)
             .child(resize_handle("server-sidebar-resize", &t))
             .children(context_menu)
+            .children(thread_context_menu)
             .children(delete)
+            .children(delete_thread)
             .children(reorder.and_then(|r| r.overlay(window, cx)))
     }
 }

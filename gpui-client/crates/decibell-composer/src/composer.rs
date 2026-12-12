@@ -31,7 +31,7 @@ use gpui::{
 };
 
 use crate::chrome;
-use crate::panel::{SnippetKind, SnippetPanel};
+use crate::panel::{SnippetKind, SnippetPanel, ThreadPanel};
 use crate::picker::Picker;
 use crate::preview::{DraftBody, PreviewCache};
 use crate::target::{ComposerTarget, Gate, Variant, reply_parent};
@@ -56,6 +56,7 @@ enum Snippet {
     Closed,
     Menu,
     Panel,
+    ThreadPanel,
 }
 
 pub struct Composer {
@@ -88,6 +89,7 @@ pub struct Composer {
     picker: Option<Entity<Picker>>,
     snippet: Snippet,
     panel: Option<Entity<SnippetPanel>>,
+    thread_panel: Option<Entity<ThreadPanel>>,
     /// Last frame's boxes: the emoji button's wrapper (the picker opens above it, right edges
     /// aligned), the snippet trigger (its menu), the card (the panel spans it).
     emoji_anchor: Rc<Cell<Bounds<Pixels>>>,
@@ -205,6 +207,7 @@ impl Composer {
             picker: None,
             snippet: Snippet::Closed,
             panel: None,
+            thread_panel: None,
             emoji_anchor: Rc::default(),
             snippet_anchor: Rc::default(),
             card_bounds: Rc::default(),
@@ -594,7 +597,7 @@ impl Composer {
 
     fn toggle_snippet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.snippet {
-            Snippet::Panel => self.close_snippet(window, cx),
+            Snippet::Panel | Snippet::ThreadPanel => self.close_snippet(window, cx),
             Snippet::Menu => {
                 self.snippet = Snippet::Closed;
                 cx.notify();
@@ -608,17 +611,57 @@ impl Composer {
 
     pub fn open_snippet(&mut self, kind: SnippetKind, window: &mut Window, cx: &mut Context<Self>) {
         let weak = cx.weak_entity();
+        self.thread_panel = None;
         self.panel = Some(cx.new(|cx| SnippetPanel::new(kind, weak, window, cx)));
         self.snippet = Snippet::Panel;
         cx.notify();
     }
 
+    pub fn open_thread_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.gate.can_create_thread {
+            self.snippet = Snippet::Closed;
+            cx.notify();
+            return;
+        }
+        let weak = cx.weak_entity();
+        self.panel = None;
+        self.thread_panel = Some(cx.new(|cx| ThreadPanel::new(weak, window, cx)));
+        self.snippet = Snippet::ThreadPanel;
+        cx.notify();
+    }
+
+    pub fn create_thread_from_panel(
+        &mut self,
+        name: String,
+        content: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((server, parent_channel)) = self.target.thread_channel() {
+            decibell_model::actions::threads::create_thread(
+                decibell_model::actions::threads::NewThreadRequest {
+                    server,
+                    parent_channel,
+                    parent_message_id: None,
+                    name,
+                    content,
+                    attachment_ids: Vec::new(),
+                    tag_ids: Vec::new(),
+                    auto_archive_minutes: None,
+                },
+                cx,
+            );
+        }
+        self.close_snippet(window, cx);
+    }
+
     pub fn close_snippet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.snippet == Snippet::Panel {
+        if matches!(self.snippet, Snippet::Panel | Snippet::ThreadPanel) {
             self.input.update(cx, |input, cx| input.focus(window, cx));
         }
         self.snippet = Snippet::Closed;
         self.panel = None;
+        self.thread_panel = None;
         cx.notify();
     }
 
@@ -962,14 +1005,19 @@ impl Render for Composer {
         let snippet_open = self.snippet != Snippet::Closed;
         let menu = if self.snippet == Snippet::Menu {
             let weak = cx.weak_entity();
-            Some(crate::panel::snippet_menu(self.snippet_anchor.get(), weak, cx))
+            Some(crate::panel::snippet_menu(self.snippet_anchor.get(), weak, self.gate.can_create_thread, cx))
         } else {
             None
+        };
+        let snippet_tip = if self.gate.can_create_thread {
+            "Insert code, math, or thread"
+        } else {
+            "Insert code or math"
         };
         let snippet_button = div()
             .relative()
             .child(
-                chrome::square_button("snippet", decibell_ui::IconName::ComposerCode, 17., snippet_open, false, Some("Insert code or math"), cx)
+                chrome::square_button("snippet", decibell_ui::IconName::ComposerCode, 17., snippet_open, false, Some(snippet_tip), cx)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_snippet(window, cx))),
             )
             .child(track_bounds(self.snippet_anchor.clone()))
@@ -1067,7 +1115,8 @@ impl Render for Composer {
             .when(dragging && !over_card, |card| card.child(chrome::drop_pulse(cx)))
             .when(over_card, |card| card.child(chrome::drop_overlay(&self.gate.name, cx)))
             .child(track_bounds(self.card_bounds.clone()))
-            .when_some(self.panel.clone().filter(|_| self.snippet == Snippet::Panel), |card, panel| card.child(crate::panel::panel_layer(panel)));
+            .when_some(self.panel.clone().filter(|_| self.snippet == Snippet::Panel), |card, panel| card.child(crate::panel::panel_layer(panel)))
+            .when_some(self.thread_panel.clone().filter(|_| self.snippet == Snippet::ThreadPanel), |card, panel| card.child(crate::panel::thread_panel_layer(panel)));
 
         let send_error = self.send_error.clone().filter(|_| dm);
         if dm {

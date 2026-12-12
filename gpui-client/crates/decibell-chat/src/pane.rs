@@ -8,14 +8,12 @@
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use decibell_model::actions::threads::NewThreadRequest;
 use decibell_model::chat::{CacheEvent, MessageSlice};
 use decibell_model::stores::community::ChannelKind;
 use decibell_model::stores::navigation::NavEvent;
 use decibell_model::{ChannelId, Model, ServerId, actions};
-use decibell_text::input::{InputEvent, InputState};
 use decibell_ui::motion::{self, Transition};
-use decibell_ui::{ActiveTheme as _, Button, CloseRequest, ConfirmModal, ConfirmTone, FontRole, Icon, IconName, Label, Modal, TextField};
+use decibell_ui::{ActiveTheme as _, Button, ConfirmModal, ConfirmTone, FontRole, Icon, IconName, Label};
 use gpui::{
     App, AppContext as _, ClickEvent, Context, Entity, IntoElement, Render, SharedString, StyleRefinement, Subscription, Task, Window, canvas, div,
     prelude::*, px,
@@ -74,9 +72,6 @@ pub struct ChatPane {
     shown: Option<Shown>,
     /// The message whose deletion waits for a confirmation.
     confirm_delete: Option<i64>,
-    /// Inline "Create Thread" modal opened from a message's hover dock or context menu.
-    create_thread: Option<(i64, Entity<InputState>, Subscription)>,
-    focus_thread_name: bool,
     /// While the loading state lasts: its 300 ms delay, then whether the text shows.
     loading_timer: Option<Task<()>>,
     loading_shown: bool,
@@ -89,8 +84,6 @@ impl ChatPane {
         let mut pane = Self {
             shown: None,
             confirm_delete: None,
-            create_thread: None,
-            focus_thread_name: false,
             loading_timer: None,
             loading_shown: false,
             _subscriptions: Vec::new(),
@@ -107,8 +100,6 @@ impl ChatPane {
         let mut pane = Self {
             shown: None,
             confirm_delete: None,
-            create_thread: None,
-            focus_thread_name: false,
             loading_timer: None,
             loading_shown: false,
             _subscriptions: Vec::new(),
@@ -192,7 +183,6 @@ impl ChatPane {
             return;
         }
         self.confirm_delete = None;
-        self.create_thread = None;
         self.loading_timer = None;
         self.loading_shown = false;
         // Dropping the old list saves its position in its slice.
@@ -214,9 +204,7 @@ impl ChatPane {
                 this.follow_loading(cx);
                 cx.notify();
             }),
-            cx.subscribe_in(&list, window, |this, list, event: &ListEvent, window, cx| {
-                this.list_event(list, event, window, cx)
-            }),
+            cx.subscribe(&list, |this, list, event: &ListEvent, cx| this.list_event(&list, event, cx)),
         ];
         if let Some(comm) = model.community(server, cx) {
             subscriptions.push(cx.observe(&comm.threads, |_, _, cx| cx.notify()));
@@ -258,28 +246,9 @@ impl ChatPane {
         }
     }
 
-    fn list_event(&mut self, list: &Entity<MessageList>, event: &ListEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn list_event(&mut self, list: &Entity<MessageList>, event: &ListEvent, cx: &mut Context<Self>) {
         match event {
             ListEvent::Reply(id) => list.update(cx, |list, cx| list.set_reply_target(Some(*id), cx)),
-            ListEvent::CreateThread(msg_id) => {
-                let input = cx.new(|cx| {
-                    InputState::single_line(window, cx)
-                        .max_length(100)
-                        .placeholder("Thread name")
-                });
-                let sub = cx.subscribe(&input, |this, _, e: &InputEvent, cx| match e {
-                    InputEvent::Change => cx.notify(),
-                    InputEvent::Submit => this.submit_create_thread(cx),
-                    InputEvent::Escape => {
-                        this.create_thread = None;
-                        cx.notify();
-                    }
-                    _ => {}
-                });
-                self.create_thread = Some((*msg_id, input, sub));
-                self.focus_thread_name = true;
-                cx.notify();
-            }
             ListEvent::OpenThread(thread_id) => {
                 if let Some(shown) = &self.shown {
                     actions::threads::open_thread(shown.server, shown.channel.clone(), thread_id.clone(), cx);
@@ -294,33 +263,6 @@ impl ChatPane {
             // The image viewer is the attachments crate's.
             ListEvent::OpenMedia(_) | ListEvent::AtBottom(_) => {}
         }
-    }
-
-    fn submit_create_thread(&mut self, cx: &mut Context<Self>) {
-        let Some(shown) = &self.shown else { return };
-        let Some((msg_id, input, _)) = &self.create_thread else { return };
-        let name = input.read(cx).value().trim().to_string();
-        if name.is_empty() {
-            return;
-        }
-        let server = shown.server;
-        let parent_channel = shown.channel.clone();
-        let parent_message_id = (*msg_id > 0).then_some(*msg_id);
-        self.create_thread = None;
-        actions::threads::create_thread(
-            NewThreadRequest {
-                server,
-                parent_channel,
-                parent_message_id,
-                name,
-                content: None,
-                attachment_ids: Vec::new(),
-                tag_ids: Vec::new(),
-                auto_archive_minutes: None,
-            },
-            cx,
-        );
-        cx.notify();
     }
 
     fn delete(&mut self, id: i64, cx: &mut Context<Self>) {
@@ -496,12 +438,6 @@ impl Render for ChatPane {
             let theme = cx.theme();
             (theme.color_bg_mid, theme.color_text_muted)
         };
-        if std::mem::take(&mut self.focus_thread_name)
-            && let Some((_, input, _)) = &self.create_thread
-        {
-            let input = input.clone();
-            window.defer(cx, move |window, cx| input.update(cx, |s, cx| s.focus(window, cx)));
-        }
         // A registered welcome banner, built the first time this channel shows empty.
         if let Some(shown) = self.shown.as_mut()
             && shown.welcome.is_none()
@@ -668,105 +604,11 @@ impl Render for ChatPane {
                 stack
             })
         };
-        let create_thread_modal = {
-            let open = self.create_thread.is_some();
-            let card = self.create_thread.as_ref().map(|(msg_id, input, _)| {
-                let theme = cx.theme();
-                let can_submit = !input.read(cx).value().trim().is_empty();
-                let starter_preview = (*msg_id > 0).then(|| {
-                    shown.slice.read(cx).rows().iter().find(|m| m.id == *msg_id).map(|m| {
-                        let text = if m.content.is_empty() && !m.attachments.is_empty() {
-                            SharedString::new_static("[Attachment]")
-                        } else {
-                            m.content.clone()
-                        };
-                        (m.sender.clone(), text)
-                    })
-                }).flatten();
-                div()
-                    .id("create-thread-card")
-                    .occlude()
-                    .w(px(400.))
-                    .rounded(theme.radius_xl)
-                    .border_1()
-                    .border_color(theme.color_border)
-                    .bg(theme.color_bg_dark)
-                    .p_5()
-                    .shadow(theme.shadow_float.clone())
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(Icon::new(IconName::ChatThread).size(px(18.)).color(theme.color_accent_bright))
-                            .child(Label::new("Create Thread").font(FontRole::Display).size(16.).weight(600.).color(theme.color_text_bright)),
-                    )
-                    .when_some(starter_preview, |this, (sender, text)| {
-                        this.child(
-                            div()
-                                .rounded(theme.radius_md)
-                                .border_1()
-                                .border_color(theme.color_border_divider)
-                                .bg(theme.color_bg_light.opacity(0.6))
-                                .px_3()
-                                .py_2()
-                                .flex()
-                                .flex_col()
-                                .gap_0p5()
-                                .child(Label::new(sender).size(11.5).weight(600.).color(theme.color_text_secondary))
-                                .child(Label::new(text).size(12.5).color(theme.color_text_muted).truncate()),
-                        )
-                    })
-                    .child(
-                        Label::new("Give this thread a name. Everyone with access to this channel can see and join it.")
-                            .size(12.5)
-                            .line_height(18.)
-                            .color(theme.color_text_muted),
-                    )
-                    .child(TextField::new("create-thread-name").editor(input))
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                Button::new("cancel-create-thread", "Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.create_thread = None;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("confirm-create-thread")
-                                    .rounded(theme.radius_md)
-                                    .bg(if can_submit { theme.color_accent } else { theme.color_surface_hover })
-                                    .px_4()
-                                    .py_1p5()
-                                    .when(can_submit, |this| this.cursor_pointer().hover(|s| s.bg(theme.color_accent_hover)))
-                                    .child(
-                                        Label::new("Create Thread")
-                                            .size(13.)
-                                            .weight(600.)
-                                            .color(if can_submit { theme.color_on_accent } else { theme.color_text_muted }),
-                                    )
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.submit_create_thread(cx))),
-                            ),
-                    )
-            });
-            Modal::new("create-thread-modal", open)
-                .on_close(cx.listener(|this, _: &CloseRequest, _, cx| {
-                    this.create_thread = None;
-                    cx.notify();
-                }))
-                .children(card)
-        };
         // "Type anywhere to compose": a key that reaches the pane (with no text field or popup
         // taking it) goes to the composer (`useTypeToFocusComposer`).
-        let type_to_focus = (self.create_thread.is_none() && self.confirm_delete.is_none())
+        let type_to_focus = self
+            .confirm_delete
+            .is_none()
             .then(|| shown.composer.as_ref().map(|composer| composer.type_to_focus.clone()))
             .flatten();
         root.relative()
@@ -781,7 +623,6 @@ impl Render for ChatPane {
             .children(thread_banners)
             .child(div().flex_1().min_h_0().flex().flex_col().overflow_hidden().child(body))
             .children(shown.composer.as_ref().map(|composer| composer.view.clone()))
-            .child(create_thread_modal)
             .child(
                 ConfirmModal::new("delete-message", confirm.is_some(), "Delete message", "Delete")
                     .message("Delete this message? This cannot be undone.")

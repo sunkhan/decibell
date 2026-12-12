@@ -310,7 +310,7 @@ pub fn screens() -> Vec<Screen> {
             name: "composer-timed-out",
             about: "Timed out for two hours: the notice with the time left",
             build: |window, cx| {
-                let gate = Gate { name: "general".into(), can_send: true, timed_out_until: now_secs() + 7_000, can_attach: true, slowmode: 0 };
+                let gate = Gate { name: "general".into(), can_send: true, timed_out_until: now_secs() + 7_000, can_attach: true, can_create_thread: false, slowmode: 0 };
                 build(window, cx, Some(Rc::new(FixedGate { gate })), |_, _, _| {})
             },
         },

@@ -19,6 +19,7 @@ use decibell_attachments::upload::UploadSource;
 use decibell_model::actions::chat::SendOutcome;
 use decibell_model::chat::{DraftKey, Message, MessageSlice, SliceKey};
 use decibell_model::live::calls::CallStatus;
+use decibell_model::stores::community::ChannelKind;
 use decibell_model::stores::permissions::perm;
 use decibell_model::{ChannelId, Model, ServerId, Uid, actions};
 use gpui::{App, Context, Entity, SharedString, Subscription};
@@ -44,6 +45,8 @@ pub struct Gate {
     /// Unix seconds the member's timeout ends (0: none).
     pub timed_out_until: i64,
     pub can_attach: bool,
+    /// Whether the user can start a new public thread in this channel (Text channels only, not threads/DMs).
+    pub can_create_thread: bool,
     /// The slowmode interval that applies to us (0: none or bypassed).
     pub slowmode: u32,
 }
@@ -54,6 +57,10 @@ pub trait ComposerTarget: 'static {
     fn draft_key(&self) -> DraftKey;
     /// The community (nicknames in the reply bar); `None` in a DM.
     fn server(&self) -> Option<ServerId>;
+    /// The server & channel id when creating a new thread from this composer; `None` in a DM or inside an existing thread.
+    fn thread_channel(&self) -> Option<(ServerId, ChannelId)> {
+        None
+    }
     /// The conversation's rows: the reply target's parent as it is now, the last own message.
     fn slice(&self, cx: &App) -> Option<Entity<MessageSlice>>;
     fn placeholder(&self, gate: &Gate, cx: &App) -> SharedString;
@@ -118,6 +125,10 @@ impl ComposerTarget for ChannelTarget {
         Some(self.server)
     }
 
+    fn thread_channel(&self) -> Option<(ServerId, ChannelId)> {
+        Some((self.server, self.channel.clone()))
+    }
+
     fn slice(&self, cx: &App) -> Option<Entity<MessageSlice>> {
         model(cx)?.chat.channels.read(cx).get(self.server, &self.channel).cloned()
     }
@@ -146,6 +157,8 @@ impl ComposerTarget for ChannelTarget {
                 can_send: model.channel_permission(self.server, &self.channel, perm::SEND_MESSAGES, cx),
                 timed_out_until,
                 can_attach: model.channel_permission(self.server, &self.channel, perm::ATTACH_FILES, cx),
+                can_create_thread: ch.kind == ChannelKind::Text
+                    && model.channel_permission(self.server, &self.channel, perm::CREATE_PUBLIC_THREADS, cx),
                 slowmode: decibell_model::chat::slowmode::interval_for(Some(&ch), is_owner),
             };
         }
@@ -160,6 +173,7 @@ impl ComposerTarget for ChannelTarget {
                 can_send: unlocked && model.channel_permission(self.server, parent_id, perm::SEND_MESSAGES_IN_THREADS, cx),
                 timed_out_until,
                 can_attach: unlocked && model.channel_permission(self.server, parent_id, perm::ATTACH_FILES, cx),
+                can_create_thread: false,
                 slowmode: decibell_model::chat::slowmode::interval_for(parent_ch.as_ref(), is_owner),
             };
         }
@@ -168,6 +182,7 @@ impl ComposerTarget for ChannelTarget {
             can_send: model.channel_permission(self.server, &self.channel, perm::SEND_MESSAGES, cx),
             timed_out_until,
             can_attach: model.channel_permission(self.server, &self.channel, perm::ATTACH_FILES, cx),
+            can_create_thread: false,
             slowmode: 0,
         }
     }
@@ -242,7 +257,14 @@ impl ComposerTarget for DmTarget {
     }
 
     fn gate(&self, _: &App) -> Gate {
-        Gate { name: SharedString::default(), can_send: true, timed_out_until: 0, can_attach: false, slowmode: 0 }
+        Gate {
+            name: SharedString::default(),
+            can_send: true,
+            timed_out_until: 0,
+            can_attach: false,
+            can_create_thread: false,
+            slowmode: 0,
+        }
     }
 
     fn send(&self, text: &str, reply_to: i64, cx: &mut App) -> SendOutcome {

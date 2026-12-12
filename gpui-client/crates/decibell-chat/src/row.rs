@@ -62,7 +62,6 @@ impl RowPos {
 pub enum RowAction {
     Copy,
     Reply,
-    Thread,
     Edit,
     Delete,
 }
@@ -126,6 +125,22 @@ pub struct RowNotice {
     pub text: SharedString,
 }
 
+/// Preview data for a thread card (live metadata + Row 2 author/snippet/activity).
+pub struct ThreadPreviewSpec {
+    pub name: Option<SharedString>,
+    pub message_count: Option<i32>,
+    pub archived: Option<bool>,
+    pub locked: Option<bool>,
+    pub author_uid: Uid,
+    pub author_name: SharedString,
+    pub author_account: SharedString,
+    pub author_color: Hsla,
+    pub avatar_color: Hsla,
+    pub snippet: SharedString,
+    pub has_message: bool,
+    pub activity_at: i64,
+}
+
 /// What a row is built from, beyond the message: everything the list resolved from the model.
 pub struct RowSpec<'a> {
     pub message: &'a Arc<Message>,
@@ -139,6 +154,8 @@ pub struct RowSpec<'a> {
     pub reply: Option<ReplySpec>,
     /// (name colour, avatar colour) of the parent's author.
     pub reply_colors: (Hsla, Hsla),
+    /// Live preview for a row that carries a thread card / announcement.
+    pub thread_preview: Option<ThreadPreviewSpec>,
     /// Bit `n`: the row's `n`-th code block is expanded.
     pub expanded: u64,
     /// A message that is only a media link whose preview resolved to an image hides its text.
@@ -153,8 +170,6 @@ pub struct RowSpec<'a> {
     pub slot_heights: [Option<f32>; 3],
     /// Draw the row as a notice card (no avatar, header, actions or slots).
     pub notice: Option<RowNotice>,
-    /// Whether the local user may start a public thread from this message.
-    pub can_create_thread: bool,
 }
 
 /// A fenced code block's box (CodeBlock.tsx).
@@ -225,12 +240,40 @@ enum Body {
 struct ThreadCardLayout {
     /// `[x, y, w, h]` relative to `bubble_y`.
     bounds: [f32; 4],
-    name: Rc<Layout>,
-    meta: Rc<Layout>,
     archived: bool,
     locked: bool,
-    /// True when rendered as a standalone "started a thread" message box (taller two-line card).
+    /// True when rendered as a standalone "started a thread" announcement row with gutter icon + spine.
     announcement: bool,
+    /// Header sentence parts for announcement rows (`" started a thread: "`, thread name, `"."`).
+    header_verb: Option<Rc<Layout>>,
+    header_title: Option<Rc<Layout>>,
+    header_dot: Option<Rc<Layout>>,
+    header_verb_x: f32,
+    header_title_x: f32,
+    header_dot_x: f32,
+    /// Width inserted between the sender name and timestamp on the header line.
+    header_extra_w: f32,
+    /// Row 1 inside the preview box: bold thread title + accent message count.
+    name: Rc<Layout>,
+    count: Rc<Layout>,
+    count_x: f32,
+    row1_h: f32,
+    /// Row 2 inside the preview box: mini avatar + author + snippet + relative time.
+    preview_uid: Uid,
+    preview_shown: SharedString,
+    preview_account: SharedString,
+    preview_name_color: Hsla,
+    preview_avatar_color: Hsla,
+    preview_avatar_letter: Option<Rc<Layout>>,
+    preview_name: Option<Rc<Layout>>,
+    preview_snippet: Option<Rc<Layout>>,
+    preview_has_msg: bool,
+    preview_time: Option<Rc<Layout>>,
+    preview_name_x: f32,
+    preview_snippet_x: f32,
+    preview_time_x: f32,
+    row2_y: f32,
+    row2_h: f32,
 }
 
 /// See the module doc.
@@ -264,7 +307,6 @@ pub struct RowLayout {
     slots: [(f32, f32); 3],
     media: Vec<MediaBox>,
     thread_card: Option<ThreadCardLayout>,
-    can_thread: bool,
     sender: Uid,
     /// The list draws this row's bubble itself for now (the last row's `fadeUp` entrance, with
     /// an opacity the rows' own paint can't apply): [`Self::paint`] draws only the day divider.
@@ -275,12 +317,33 @@ const SLOT_ATTACHMENTS: usize = 0;
 const SLOT_INFLIGHT: usize = 1;
 const SLOT_EMBEDS: usize = 2;
 
-fn reply_count_label(count: i32) -> String {
-    match count {
-        0 => "No replies".to_string(),
-        1 => "1 reply".to_string(),
-        n => format!("{n} replies"),
+fn thread_message_count_label(count: i32, archived: bool) -> String {
+    let base = match count {
+        0 => "No Messages".to_string(),
+        1 => "1 Message".to_string(),
+        n => format!("{n} Messages"),
+    };
+    if archived { format!("{base} · Archived") } else { base }
+}
+
+fn format_relative_time(ts: i64) -> Option<String> {
+    if ts <= 0 {
+        return None;
     }
+    let secs = if ts > 1_000_000_000_000 { ts / 1000 } else { ts };
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
+    let delta = (now - secs).max(0);
+    Some(if delta < 60 {
+        "just now".to_string()
+    } else if delta < 3600 {
+        format!("{}m ago", delta / 60)
+    } else if delta < 86_400 {
+        format!("{}h ago", delta / 3600)
+    } else if delta < 86_400 * 30 {
+        format!("{}d ago", delta / 86_400)
+    } else {
+        format!("{}mo ago", (delta / (86_400 * 30)).max(1))
+    })
 }
 
 fn darker(color: Hsla) -> Hsla {
@@ -350,7 +413,7 @@ pub struct ActionBar {
     /// Row-local x coordinate of the 1 px vertical hairline before Delete, when safe actions and
     /// Delete are both present.
     pub divider_x: Option<f32>,
-    buttons: [Option<(RowAction, [f32; 4])>; 5],
+    buttons: [Option<(RowAction, [f32; 4])>; 4],
     len: usize,
 }
 
@@ -478,16 +541,7 @@ impl RowLayout {
         } else {
             let name_layout = label(&spec.display_name, &style.name, Wrapping::NOWRAP, f32::INFINITY);
             // `formatTimestamp`: the time today, "Yesterday, at …", else the short date and the time.
-            let raw_stamp = message.timestamp.map(|secs| Regional::get().message_stamp(secs, spec.today, spec.time_format)).unwrap_or_default();
-            let stamp = if message.is_thread_announcement() {
-                if raw_stamp.is_empty() {
-                    "started a thread".to_string()
-                } else {
-                    format!("started a thread · {raw_stamp}")
-                }
-            } else {
-                raw_stamp
-            };
+            let stamp = message.timestamp.map(|secs| Regional::get().message_stamp(secs, spec.today, spec.time_format)).unwrap_or_default();
             let time_layout = label(&stamp, &style.time, Wrapping::NOWRAP, f32::INFINITY);
             header_baseline = name_layout.first_baseline().max(time_layout.first_baseline());
             let below = (name_layout.height() - name_layout.first_baseline()).max(time_layout.height() - time_layout.first_baseline());
@@ -605,69 +659,174 @@ impl RowLayout {
         }
 
         let thread_card = if !spec.editing {
-            let announcement = message.is_thread_announcement();
+            let announcement = message.is_thread_announcement() && !grouped;
             message.thread.as_ref().map(|ts| {
-                if announcement {
-                    const CARD_MT: f32 = 6.;
-                    const CARD_H: f32 = 54.;
-                    const PAD_L: f32 = 52.; // left rail + icon badge + gap
-                    const PAD_R: f32 = 28.; // chevron + pad
-                    cy += CARD_MT;
-                    let card_w = content_width.clamp(220., 440.);
-                    let text_max = (card_w - PAD_L - PAD_R).max(80.);
-                    let name = label(&ts.name, &style.name, Wrapping::TRUNCATE, text_max);
-                    let meta_str = if ts.archived {
-                        format!("{} · Archived", reply_count_label(ts.message_count))
-                    } else if ts.locked {
-                        format!("{} · Locked", reply_count_label(ts.message_count))
+                const CARD_MT: f32 = 6.;
+                const PAD_X: f32 = 12.;
+                const PAD_Y: f32 = 9.;
+                const ROW_GAP: f32 = 5.;
+                const ROW1_GAP: f32 = 8.;
+                const CHEV_GAP: f32 = 2.;
+                const CHEV_SIZE: f32 = 12.;
+                const LOCK_GAP: f32 = 4.;
+                const LOCK_SIZE: f32 = 11.;
+                const ITEM_GAP: f32 = 6.;
+
+                let preview = spec.thread_preview.as_ref();
+                let title_text: &str = preview.and_then(|p| p.name.as_deref()).filter(|s| !s.is_empty()).unwrap_or(&ts.name);
+                let msg_count = preview.and_then(|p| p.message_count).unwrap_or(ts.message_count);
+                let archived = preview.and_then(|p| p.archived).unwrap_or(ts.archived);
+                let locked = preview.and_then(|p| p.locked).unwrap_or(ts.locked);
+
+                // Header sentence for standalone announcement rows:
+                // `<Author> started a thread: <Thread Name>.  <Timestamp>`
+                let (header_verb, header_title, header_dot, header_verb_x, header_title_x, header_dot_x, header_extra_w) =
+                    if announcement {
+                        const WORD_GAP: f32 = 5.;
+                        let name_w = name.as_ref().map_or(0., |n| n.width());
+                        let time_w = time.as_ref().map_or(0., |t| t.width());
+                        let verb = label("started a thread:", &style.thread_verb, Wrapping::NOWRAP, f32::INFINITY);
+                        let dot = label(".", &style.thread_verb, Wrapping::NOWRAP, f32::INFINITY);
+                        let title_room = (content_width - name_w - 2. * WORD_GAP - verb.width() - dot.width() - HEADER_GAP - time_w).max(60.);
+                        let htitle = label(title_text, &style.name, Wrapping::TRUNCATE, title_room);
+                        let vx = content_x + name_w + WORD_GAP;
+                        let tx = vx + verb.width() + WORD_GAP;
+                        let dx = tx + htitle.width();
+                        let extra = WORD_GAP + verb.width() + WORD_GAP + htitle.width() + dot.width();
+                        (Some(verb), Some(htitle), Some(dot), vx, tx, dx, extra)
                     } else {
-                        format!("{} · Click to view thread", reply_count_label(ts.message_count))
+                        (None, None, None, 0., 0., 0., 0.)
                     };
-                    let meta = label(&meta_str, &style.time, Wrapping::TRUNCATE, text_max);
-                    let bounds = [content_x, flex_top + cy, card_w, CARD_H];
-                    cy += CARD_H;
-                    ThreadCardLayout {
-                        bounds,
-                        name,
-                        meta,
-                        archived: ts.archived,
-                        locked: ts.locked,
-                        announcement: true,
-                    }
+
+                cy += CARD_MT;
+                let max_card_w = content_width.min(460.).max(120.);
+                let max_inner = (max_card_w - 2. * PAD_X).max(80.);
+
+                // Row 1: bold thread title + accent blue message count + chevron (+ optional lock).
+                let count_str = thread_message_count_label(msg_count, archived);
+                let count = label(&count_str, &style.thread_count, Wrapping::NOWRAP, f32::INFINITY);
+                let count_trailing = CHEV_GAP + CHEV_SIZE + if locked { LOCK_GAP + LOCK_SIZE } else { 0. };
+                let title_max = (max_inner - ROW1_GAP - count.width() - count_trailing).max(48.);
+                let card_name = label(title_text, &style.thread_title, Wrapping::TRUNCATE, title_max);
+                let count_x = PAD_X + card_name.width() + ROW1_GAP;
+                let row1_w = card_name.width() + ROW1_GAP + count.width() + count_trailing;
+                let row1_h = card_name.height().max(count.height()).max(CHEV_SIZE);
+
+                // Row 2: 16x16 mini avatar + role-colored author name + snippet + relative time.
+                let row2_y = PAD_Y + row1_h + ROW_GAP;
+                let row2_h = style.reply_line.max(REPLY_AVATAR);
+
+                let (
+                    preview_uid,
+                    preview_shown,
+                    preview_account,
+                    preview_name_color,
+                    preview_avatar_color,
+                    preview_snippet_text,
+                    preview_has_msg,
+                    activity_at,
+                ) = match preview {
+                    Some(p) => (
+                        p.author_uid,
+                        p.author_name.clone(),
+                        p.author_account.clone(),
+                        p.author_color,
+                        p.avatar_color,
+                        p.snippet.clone(),
+                        p.has_message,
+                        p.activity_at,
+                    ),
+                    None => (
+                        message.sender_uid,
+                        spec.display_name.clone(),
+                        spec.user_name.clone(),
+                        spec.name_color,
+                        spec.avatar_color,
+                        SharedString::new_static("No messages yet"),
+                        false,
+                        ts.last_activity_at.max(message.timestamp.unwrap_or(0)),
+                    ),
+                };
+
+                let preview_time = format_relative_time(activity_at)
+                    .map(|rel| label(&rel, &style.time, Wrapping::NOWRAP, f32::INFINITY));
+                let time_reserve = preview_time.as_ref().map_or(0., |t| ITEM_GAP + t.width());
+
+                let preview_avatar_letter = (!preview_account.is_empty())
+                    .then(|| label(&first_letter(&preview_account), &style.reply_avatar_letter, Wrapping::NOWRAP, f32::INFINITY));
+
+                let mut rx = PAD_X + REPLY_AVATAR + ITEM_GAP;
+                let preview_name_x = rx;
+                let preview_name = if !preview_shown.is_empty() {
+                    let name_cap = 150.0_f32.min((max_inner - REPLY_AVATAR - ITEM_GAP - time_reserve).max(40.));
+                    let n = label(&preview_shown, &style.reply_name, Wrapping::TRUNCATE, name_cap);
+                    rx += n.width() + ITEM_GAP;
+                    Some(n)
                 } else {
-                    const CARD_MT: f32 = 6.;
-                    const CARD_H: f32 = 38.;
-                    const PAD_L: f32 = 36.; // rail + pad + icon + gap
-                    const PAD_R: f32 = 24.; // chevron + pad
-                    cy += CARD_MT;
-                    let card_w = content_width.clamp(180., 400.);
-                    let meta_str = if ts.archived {
-                        format!("{} · Archived", reply_count_label(ts.message_count))
-                    } else {
-                        reply_count_label(ts.message_count)
-                    };
-                    let meta = label(&meta_str, &style.time, Wrapping::TRUNCATE, (card_w * 0.45).max(50.));
-                    let name_max = (card_w - PAD_L - PAD_R - meta.width() - 12.).max(60.);
-                    let name = label(&ts.name, &style.reply_name, Wrapping::TRUNCATE, name_max);
-                    let bounds = [content_x, flex_top + cy, card_w, CARD_H];
-                    cy += CARD_H;
-                    ThreadCardLayout {
-                        bounds,
-                        name,
-                        meta,
-                        archived: ts.archived,
-                        locked: ts.locked,
-                        announcement: false,
-                    }
+                    None
+                };
+
+                let preview_snippet_x = rx;
+                let snippet_room = (PAD_X + max_inner - rx - time_reserve).max(36.);
+                let preview_snippet = if !preview_snippet_text.is_empty() {
+                    let s = label(&preview_snippet_text, &style.reply, Wrapping::TRUNCATE, snippet_room);
+                    rx += s.width();
+                    Some(s)
+                } else {
+                    None
+                };
+                let preview_time_x = rx + if preview_snippet.is_some() || preview_name.is_some() { ITEM_GAP } else { 0. };
+                let row2_w = (preview_time_x - PAD_X) + preview_time.as_ref().map_or(0., |t| t.width());
+
+                let min_card_w = 210.0_f32.min(max_card_w);
+                let card_w = (row1_w.max(row2_w) + 2. * PAD_X).clamp(min_card_w, max_card_w);
+                let card_h = layout_unit(row2_y + row2_h + PAD_Y);
+                let bounds = [content_x, flex_top + cy, card_w, card_h];
+                cy += card_h;
+
+                ThreadCardLayout {
+                    bounds,
+                    archived,
+                    locked,
+                    announcement,
+                    header_verb,
+                    header_title,
+                    header_dot,
+                    header_verb_x,
+                    header_title_x,
+                    header_dot_x,
+                    header_extra_w,
+                    name: card_name,
+                    count,
+                    count_x,
+                    row1_h,
+                    preview_uid,
+                    preview_shown,
+                    preview_account,
+                    preview_name_color,
+                    preview_avatar_color,
+                    preview_avatar_letter,
+                    preview_name,
+                    preview_snippet,
+                    preview_has_msg,
+                    preview_time,
+                    preview_name_x,
+                    preview_snippet_x,
+                    preview_time_x,
+                    row2_y,
+                    row2_h,
                 }
             })
         } else {
             None
         };
 
+        let is_announcement = thread_card.as_ref().is_some_and(|card| card.announcement);
         let height = if grouped {
             let gutter = time.as_ref().map_or(0., |time| time.height());
             GROUPED_PAD_Y + cy.max(gutter) + GROUPED_PAD_Y
+        } else if is_announcement {
+            flex_top + cy + ROW_PAD_BOTTOM
         } else {
             flex_top + cy.max(AVATAR) + ROW_PAD_BOTTOM
         };
@@ -700,7 +859,6 @@ impl RowLayout {
             slots,
             media,
             thread_card,
-            can_thread: spec.can_create_thread,
             sender: message.sender_uid,
             overlaid: std::cell::Cell::new(false),
         }
@@ -746,7 +904,6 @@ impl RowLayout {
             slots: [(0., 0.); 3],
             media: Vec::new(),
             thread_card: None,
-            can_thread: false,
             sender: message.sender_uid,
             overlaid: std::cell::Cell::new(false),
         }
@@ -880,7 +1037,8 @@ impl RowLayout {
             (ROW_PAD_LEFT + AVATAR - time.width(), self.bubble_y + (bubble_h - time.height()) / 2.)
         } else {
             let name_width = self.name.as_ref().map_or(0., |name| name.width());
-            (self.content_x + name_width + HEADER_GAP, self.bubble_y + self.header_y + self.header_baseline - time.first_baseline())
+            let extra = self.thread_card.as_ref().map_or(0., |card| card.header_extra_w);
+            (self.content_x + name_width + extra + HEADER_GAP, self.bubble_y + self.header_y + self.header_baseline - time.first_baseline())
         }
     }
 
@@ -901,7 +1059,7 @@ impl RowLayout {
         if matches!(self.body, Body::Editor { .. } | Body::Card { .. }) {
             return None;
         }
-        let mut safe = [None; 4];
+        let mut safe = [None; 3];
         let mut safe_len = 0usize;
         if self.can_copy() {
             safe[safe_len] = Some(RowAction::Copy);
@@ -909,10 +1067,6 @@ impl RowLayout {
         }
         if self.facts.can_reply {
             safe[safe_len] = Some(RowAction::Reply);
-            safe_len += 1;
-        }
-        if self.can_thread && self.message.thread.is_none() && self.message.is_stored() {
-            safe[safe_len] = Some(RowAction::Thread);
             safe_len += 1;
         }
         if self.facts.can_edit {
@@ -933,7 +1087,7 @@ impl RowLayout {
         let bar_y = (self.bubble_y - ACTION_OVERHANG).max(min_top);
         let btn_y = bar_y + ACTION_BAR_PAD;
 
-        let mut buttons = [None; 5];
+        let mut buttons = [None; 4];
         let mut len = 0usize;
         let mut x = bar_x + ACTION_BAR_PAD;
         for (i, action) in safe[..safe_len].iter().flatten().enumerate() {
@@ -966,9 +1120,11 @@ impl RowLayout {
     pub fn target_box(&self, target: Target, x: f32, y: f32) -> Option<[f32; 4]> {
         match target {
             Target::Sender => {
-                let avatar = [ROW_PAD_LEFT, self.bubble_y + self.header_y, AVATAR, AVATAR];
-                if x >= avatar[0] && x < avatar[0] + avatar[2] && y >= avatar[1] && y < avatar[1] + avatar[3] {
-                    return Some(avatar);
+                if !self.thread_card.as_ref().is_some_and(|card| card.announcement) {
+                    let avatar = [ROW_PAD_LEFT, self.bubble_y + self.header_y, AVATAR, AVATAR];
+                    if x >= avatar[0] && x < avatar[0] + avatar[2] && y >= avatar[1] && y < avatar[1] + avatar[3] {
+                        return Some(avatar);
+                    }
                 }
                 let name = self.name.as_ref()?;
                 let (name_x, name_y) = self.name_origin();
@@ -1018,15 +1174,40 @@ impl RowLayout {
             }
         }
         if !self.grouped && self.name.is_some() {
-            let avatar = [ROW_PAD_LEFT, self.bubble_y + self.header_y, AVATAR, AVATAR];
-            if inside(avatar) {
-                return RowHit { target: Target::Sender, pos: RowPos::START };
+            let announcement_card = self.thread_card.as_ref().filter(|card| card.announcement);
+            if announcement_card.is_none() {
+                let avatar = [ROW_PAD_LEFT, self.bubble_y + self.header_y, AVATAR, AVATAR];
+                if inside(avatar) {
+                    return RowHit { target: Target::Sender, pos: RowPos::START };
+                }
+            } else {
+                let icon_box = [ROW_PAD_LEFT, self.bubble_y + self.header_y, AVATAR, 22.];
+                if inside(icon_box) {
+                    return RowHit { target: Target::ThreadCard, pos: RowPos::START };
+                }
             }
             if let (Some(name), Some(time)) = (&self.name, &self.time) {
                 let (name_x, name_y) = self.name_origin();
                 let (time_x, time_y) = self.time_origin();
                 let header_bottom = self.bubble_y + self.header_y + name.height().max(time.height());
-                if y < header_bottom || matches!(self.body, Body::None | Body::Editor { .. }) && y < header_bottom {
+                if y < header_bottom {
+                    if let Some(card) = announcement_card {
+                        if x >= name_x && x < name_x + name.width() {
+                            let hit = name.hit(x - name_x, y - name_y);
+                            return RowHit { target: Target::Sender, pos: RowPos::at(Part::Name, hit.pos.offset) };
+                        }
+                        if let Some(htitle) = &card.header_title
+                            && x >= card.header_title_x
+                            && x < card.header_title_x + htitle.width()
+                        {
+                            return RowHit { target: Target::ThreadCard, pos: RowPos::END };
+                        }
+                        if x >= time_x && x < time_x + time.width() {
+                            let hit = time.hit(x - time_x, y - time_y);
+                            return RowHit { target: Target::Time, pos: RowPos::at(Part::Time, hit.pos.offset) };
+                        }
+                        return RowHit { target: Target::None, pos: RowPos::START };
+                    }
                     // Left of the time's start belongs to the name, the rest to the time.
                     return if x < name_x + name.width() + HEADER_GAP / 2. {
                         let hit = name.hit(x - name_x, y - name_y);
@@ -1504,6 +1685,7 @@ pub struct RowPaint<'a> {
     pub code_scroll: &'a [(u32, f32, f32)],
     pub avatar: Option<&'a Arc<RenderImage>>,
     pub reply_avatar: Option<&'a Arc<RenderImage>>,
+    pub thread_avatar: Option<&'a Arc<RenderImage>>,
     /// Slots drawn by another crate: skip the placeholders.
     pub slots_filled: bool,
 }
@@ -1574,6 +1756,14 @@ impl RowLayout {
     /// The quoted reply author's name colour baked into this row.
     pub fn reply_name_color(&self) -> Option<Hsla> {
         self.reply.as_ref().map(|line| line.name_color)
+    }
+
+    /// The thread card preview author (uid, shown name, account name, name color), if any.
+    pub fn thread_preview_author(&self) -> Option<(Uid, &SharedString, &SharedString, Hsla)> {
+        self.thread_card
+            .as_ref()
+            .filter(|card| card.preview_uid != 0)
+            .map(|card| (card.preview_uid, &card.preview_shown, &card.preview_account, card.preview_name_color))
     }
 
     /// Paints the row with its top-left corner at `origin` (a whole device pixel), `width` wide.
@@ -1678,15 +1868,69 @@ impl RowLayout {
             }
             Some((if from.part == part { from.pos.offset } else { 0 }, if to.part == part { to.pos.offset } else { u32::MAX }))
         };
+        let announcement_card = self.thread_card.as_ref().filter(|card| card.announcement);
         if let Some(name) = &self.name {
-            let bounds = Bounds::new(at(ROW_PAD_LEFT, self.bubble_y + self.header_y), size(px(AVATAR), px(AVATAR)));
-            avatar(bounds, style.avatar_radius, self.avatar_color, self.avatar_letter.as_ref(), paint.avatar, style, window, cx);
+            if let Some(card) = announcement_card {
+                // Discord-style thread icon in the left gutter aligned with the header line,
+                // connected to the preview card below via a curved L-shaped spine.
+                let icon_size = 18.;
+                let header_h = name.height().max(icon_size);
+                let icon_x = ROW_PAD_LEFT + (AVATAR - icon_size) / 2.;
+                let icon_y = self.bubble_y + self.header_y + (header_h - icon_size) / 2.;
+                let glyph = Bounds::new(at(icon_x, icon_y), size(px(icon_size), px(icon_size)));
+                icon(IconName::ChatThread, glyph, faded(style.text_muted), window, cx);
+
+                let [_, ry, _, rh] = card.bounds;
+                let spine_x = ROW_PAD_LEFT + AVATAR / 2. - 1.;
+                let spine_top = icon_y + icon_size + 3.;
+                let card_mid_y = self.bubble_y + ry + rh / 2.;
+                let spine_h = (card_mid_y - spine_top).max(6.);
+                let spine_w = (self.content_x - 4. - spine_x).max(8.);
+                window.paint_quad(quad(
+                    Bounds::new(at(spine_x, spine_top), size(snap(spine_w), snap(spine_h))),
+                    Corners { bottom_left: px(6.), ..Corners::default() },
+                    transparent_black(),
+                    Edges { left: px(2.), bottom: px(2.), ..Edges::default() },
+                    faded(style.spine),
+                    BorderStyle::default(),
+                ));
+            } else {
+                let bounds = Bounds::new(at(ROW_PAD_LEFT, self.bubble_y + self.header_y), size(px(AVATAR), px(AVATAR)));
+                avatar(bounds, style.avatar_radius, self.avatar_color, self.avatar_letter.as_ref(), paint.avatar, style, window, cx);
+            }
             let (x, y) = self.name_origin();
             let mut options = label_options(faded(self.name_color), selection_in(Part::Name), style);
             if paint.target == Target::Sender {
                 options.underline_tag = Some(0);
             }
             name.paint(at(x, y), &options, window, cx);
+
+            if let Some(card) = announcement_card {
+                let base_y = self.bubble_y + self.header_y + self.header_baseline;
+                if let Some(verb) = &card.header_verb {
+                    verb.paint(
+                        at(card.header_verb_x, base_y - verb.first_baseline()),
+                        &label_options(faded(style.text_muted), None, style),
+                        window,
+                        cx,
+                    );
+                }
+                if let Some(htitle) = &card.header_title {
+                    let mut opts = label_options(faded(style.text_bright), None, style);
+                    if paint.target == Target::ThreadCard {
+                        opts.underline_tag = Some(0);
+                    }
+                    htitle.paint(at(card.header_title_x, base_y - htitle.first_baseline()), &opts, window, cx);
+                }
+                if let Some(dot) = &card.header_dot {
+                    dot.paint(
+                        at(card.header_dot_x, base_y - dot.first_baseline()),
+                        &label_options(faded(style.text_muted), None, style),
+                        window,
+                        cx,
+                    );
+                }
+            }
         }
         if let Some(time) = &self.time
             && (!self.grouped || paint.hovered)
@@ -1813,125 +2057,115 @@ impl RowLayout {
             }
         }
 
-        // Inline child thread card or standalone "started a thread" message box.
+        // Discord-style thread preview box (both standalone announcements and inline child threads).
         if let Some(card) = &self.thread_card {
+            const PAD_X: f32 = 12.;
+            const PAD_Y: f32 = 9.;
+            const CHEV_GAP: f32 = 2.;
+            const CHEV_SIZE: f32 = 12.;
+            const LOCK_GAP: f32 = 4.;
+            const LOCK_SIZE: f32 = 11.;
+
             let [rx, ry, rw, rh] = card.bounds;
             let bounds = Bounds::new(at(rx, self.bubble_y + ry), size(snap(rw), snap(rh)));
             let over = paint.target == Target::ThreadCard;
-            let bg = if over { style.surface_hover } else { style.bg_light };
-            let border = if over { style.accent.opacity(0.55) } else { style.border_divider };
-            let accent_bar = if card.archived { style.text_muted.opacity(0.45) } else { style.accent };
+            let bg = if over { style.bg_light } else { style.bg_secondary };
+            let border = if over { style.accent.opacity(0.55) } else { style.border };
             window.paint_quad(quad(
                 bounds,
-                Corners::all(style.radius_md),
+                Corners::all(style.radius_lg),
                 faded(bg),
                 Edges::all(px(1.)),
                 faded(border),
                 BorderStyle::default(),
             ));
-            // Left accent rail inside the thread box.
-            let rail = Bounds::new(
-                point(bounds.origin.x + px(1.), bounds.origin.y + px(4.)),
-                size(px(3.), snap(rh - 8.)),
+
+            // Row 1: bold white thread name + accent-blue message count + chevron (+ optional lock).
+            let row1_top = bounds.origin.y + px(PAD_Y);
+            let name_y = row1_top + snap((card.row1_h - card.name.height()) / 2.);
+            card.name.paint(
+                point(bounds.origin.x + px(PAD_X), name_y),
+                &PaintOptions {
+                    color: Some(faded(style.text_bright)),
+                    ..PaintOptions::default()
+                },
+                window,
+                cx,
             );
-            window.paint_quad(quad(
-                rail,
-                Corners::all(px(1.5)),
-                faded(accent_bar),
-                Edges::default(),
-                transparent_black(),
-                BorderStyle::default(),
-            ));
-            let icon_color = if card.archived { style.text_muted } else { style.accent_bright };
-            if card.announcement {
-                // Rounded icon badge + two-line title & meta layout.
-                let badge = Bounds::new(
-                    point(bounds.origin.x + px(12.), bounds.origin.y + snap((rh - 30.) / 2.)),
-                    size(px(30.), px(30.)),
-                );
-                let badge_bg = if card.archived {
-                    style.surface_active
-                } else {
-                    style.accent.opacity(0.16)
-                };
-                window.paint_quad(quad(
-                    badge,
-                    Corners::all(style.radius_md),
-                    faded(badge_bg),
-                    Edges::default(),
-                    transparent_black(),
-                    BorderStyle::default(),
-                ));
-                let glyph = Bounds::new(
-                    point(badge.origin.x + px(7.5), badge.origin.y + px(7.5)),
-                    size(px(15.), px(15.)),
-                );
+            let count_color = if card.archived { style.text_muted } else { style.accent_bright };
+            let count_y = row1_top + snap((card.row1_h - card.count.height()) / 2.);
+            let count_x = bounds.origin.x + snap(card.count_x);
+            card.count.paint(
+                point(count_x, count_y),
+                &PaintOptions {
+                    color: Some(faded(count_color)),
+                    ..PaintOptions::default()
+                },
+                window,
+                cx,
+            );
+            let chev_x = count_x + px(card.count.width() + CHEV_GAP);
+            let chev_y = row1_top + snap((card.row1_h - CHEV_SIZE) / 2.);
+            icon(
+                IconName::ChevronRight,
+                Bounds::new(point(chev_x, chev_y), size(px(CHEV_SIZE), px(CHEV_SIZE))),
+                faded(count_color),
+                window,
+                cx,
+            );
+            if card.locked {
+                let lock_x = chev_x + px(CHEV_SIZE + LOCK_GAP);
+                let lock_y = row1_top + snap((card.row1_h - LOCK_SIZE) / 2.);
                 icon(
-                    if card.locked { IconName::ChatLock } else { IconName::ChatThread },
-                    glyph,
-                    faded(icon_color),
-                    window,
-                    cx,
-                );
-                let text_x = bounds.origin.x + px(50.);
-                let stack_h = card.name.height() + 2. + card.meta.height();
-                let name_y = bounds.origin.y + snap((rh - stack_h) / 2.);
-                card.name.paint(
-                    point(text_x, name_y),
-                    &PaintOptions {
-                        color: Some(faded(if over { style.text_bright } else { style.text_primary })),
-                        ..PaintOptions::default()
-                    },
-                    window,
-                    cx,
-                );
-                let meta_y = name_y + px(card.name.height() + 2.);
-                card.meta.paint(
-                    point(text_x, meta_y),
-                    &PaintOptions {
-                        color: Some(faded(style.text_muted)),
-                        ..PaintOptions::default()
-                    },
-                    window,
-                    cx,
-                );
-            } else {
-                let glyph_y = bounds.origin.y + snap((rh - 14.) / 2.);
-                let glyph = Bounds::new(point(bounds.origin.x + px(12.), glyph_y), size(px(14.), px(14.)));
-                icon(
-                    if card.locked { IconName::ChatLock } else { IconName::ChatThread },
-                    glyph,
-                    faded(icon_color),
-                    window,
-                    cx,
-                );
-                let name_y = bounds.origin.y + snap((rh - card.name.height()) / 2.);
-                card.name.paint(
-                    point(bounds.origin.x + px(32.), name_y),
-                    &PaintOptions {
-                        color: Some(faded(if over { style.text_bright } else { style.text_primary })),
-                        ..PaintOptions::default()
-                    },
-                    window,
-                    cx,
-                );
-                let meta_x = bounds.origin.x + px(32.) + px(card.name.width()) + px(8.);
-                let meta_y = bounds.origin.y + snap((rh - card.meta.height()) / 2.);
-                card.meta.paint(
-                    point(meta_x, meta_y),
-                    &PaintOptions {
-                        color: Some(faded(style.text_muted)),
-                        ..PaintOptions::default()
-                    },
+                    IconName::ChatLock,
+                    Bounds::new(point(lock_x, lock_y), size(px(LOCK_SIZE), px(LOCK_SIZE))),
+                    faded(style.text_muted),
                     window,
                     cx,
                 );
             }
-            let chev = Bounds::new(
-                point(bounds.origin.x + snap(rw) - px(22.), bounds.origin.y + snap((rh - 13.) / 2.)),
-                size(px(13.), px(13.)),
+
+            // Row 2: 16x16 mini avatar + role-colored author name + snippet + relative timestamp.
+            let row2_top = bounds.origin.y + snap(card.row2_y);
+            let mini = Bounds::new(
+                point(bounds.origin.x + px(PAD_X), row2_top + snap((card.row2_h - REPLY_AVATAR) / 2.)),
+                size(px(REPLY_AVATAR), px(REPLY_AVATAR)),
             );
-            icon(IconName::ChevronRight, chev, faded(if over { style.text_bright } else { style.text_muted }), window, cx);
+            avatar(
+                mini,
+                style.reply_avatar_radius,
+                card.preview_avatar_color,
+                card.preview_avatar_letter.as_ref(),
+                paint.thread_avatar,
+                style,
+                window,
+                cx,
+            );
+            if let Some(pname) = &card.preview_name {
+                pname.paint(
+                    point(bounds.origin.x + snap(card.preview_name_x), row2_top + snap((card.row2_h - pname.height()) / 2.)),
+                    &label_options(faded(card.preview_name_color), None, style),
+                    window,
+                    cx,
+                );
+            }
+            if let Some(snippet) = &card.preview_snippet {
+                let snippet_color = if card.preview_has_msg { style.text_primary } else { style.text_muted };
+                snippet.paint(
+                    point(bounds.origin.x + snap(card.preview_snippet_x), row2_top + snap((card.row2_h - snippet.height()) / 2.)),
+                    &label_options(faded(snippet_color), None, style),
+                    window,
+                    cx,
+                );
+            }
+            if let Some(ptime) = &card.preview_time {
+                ptime.paint(
+                    point(bounds.origin.x + snap(card.preview_time_x), row2_top + snap((card.row2_h - ptime.height()) / 2.)),
+                    &label_options(faded(style.text_muted), None, style),
+                    window,
+                    cx,
+                );
+            }
         }
 
         // Hover actions are painted in the list's top-most pass (`MessageList::paint_hover_actions`)
@@ -2019,7 +2253,6 @@ impl RowLayout {
                 RowAction::Copy if paint.message_copied => (IconName::ChatCopied, style.success),
                 RowAction::Copy => (IconName::ChatCopy, if over { style.text_bright } else { style.text_secondary }),
                 RowAction::Reply => (IconName::ChatReply, if over { style.text_bright } else { style.text_secondary }),
-                RowAction::Thread => (IconName::ChatThread, if over { style.accent_bright } else { style.text_secondary }),
                 RowAction::Edit => (IconName::ChatEdit, if over { style.text_bright } else { style.text_secondary }),
                 RowAction::Delete => (
                     IconName::ChatTrash,

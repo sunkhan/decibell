@@ -545,8 +545,14 @@ impl Element for Above {
 }
 
 /// The trigger's little menu (`absolute bottom-full right-0 mb-2 w-40 rounded-md border bg-bg-light
-/// p-1 shadow-float`): Code, Math. Closed by a press outside the trigger cluster.
-pub fn snippet_menu(anchor: Bounds<Pixels>, composer: WeakEntity<Composer>, cx: &mut Context<Composer>) -> impl IntoElement + use<> {
+/// p-1 shadow-float`): Code, Math, and (in text channels with CREATE_PUBLIC_THREADS) Thread.
+/// Closed by a press outside the trigger cluster.
+pub fn snippet_menu(
+    anchor: Bounds<Pixels>,
+    composer: WeakEntity<Composer>,
+    can_create_thread: bool,
+    cx: &mut Context<Composer>,
+) -> impl IntoElement + use<> {
     let ink = Ink::of(cx);
     let shadow = cx.theme().shadow_float.clone();
     let item = |id: &'static str, kind: SnippetKind, label: &'static str, cx: &mut Context<Composer>| {
@@ -577,6 +583,29 @@ pub fn snippet_menu(anchor: Bounds<Pixels>, composer: WeakEntity<Composer>, cx: 
                     .relative(),
             )
     };
+    let thread_item = can_create_thread.then(|| {
+        let group = SharedString::new_static("snippet-thread");
+        div()
+            .id("snippet-thread")
+            .group(group.clone())
+            .flex()
+            .w_full()
+            .items_center()
+            .gap(px(10.))
+            .rounded(ink.radius_sm)
+            .px(px(10.))
+            .py_1p5()
+            .cursor_pointer()
+            .hover(|s| s.bg(ink.color_surface_hover))
+            .on_click(cx.listener(|this, _, window, cx| this.open_thread_panel(window, cx)))
+            .child(Icon::new(IconName::ChatThread).size(px(14.)).color(ink.color_accent))
+            .child(
+                div()
+                    .child(div().group_hover(group.clone(), |s| s.opacity(0.)).child(Label::new("Thread").size(13.).color(ink.color_text_secondary).nowrap()))
+                    .child(div().absolute().top_0().opacity(0.).group_hover(group, |s| s.opacity(1.)).child(Label::new("Thread").size(13.).color(ink.color_text_primary).nowrap()))
+                    .relative(),
+            )
+    });
     let trigger = anchor;
     let menu = div()
         .id("snippet-menu")
@@ -594,12 +623,171 @@ pub fn snippet_menu(anchor: Bounds<Pixels>, composer: WeakEntity<Composer>, cx: 
             }
         })
         .child(item("snippet-code", SnippetKind::Code, "Code", cx))
-        .child(item("snippet-math", SnippetKind::Math, "Math", cx));
+        .child(item("snippet-math", SnippetKind::Math, "Math", cx))
+        .when_some(thread_item, |this, row| {
+            this.child(div().my_1().h(px(1.)).bg(ink.color_border_divider)).child(row)
+        });
     decibell_ui::layer(2, Above::new(px(8.), true, menu))
+}
+
+/// Floating panel above the composer for creating a new public thread in the active text channel.
+pub struct ThreadPanel {
+    composer: WeakEntity<Composer>,
+    name: Entity<InputState>,
+    body: Entity<InputState>,
+    _subs: [Subscription; 2],
+}
+
+impl ThreadPanel {
+    pub fn new(composer: WeakEntity<Composer>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let name = cx.new(|cx| {
+            InputState::single_line(window, cx)
+                .max_length(100)
+                .placeholder("Thread name…")
+        });
+        let body = cx.new(|cx| {
+            InputState::multi_line(window, cx)
+                .max_length(4000)
+                .placeholder("Optional first message…")
+        });
+        name.update(cx, |s, cx| s.focus(window, cx));
+        let sub_name = cx.subscribe_in(&name, window, |this, _, event: &InputEvent, window, cx| match event {
+            InputEvent::Change => cx.notify(),
+            InputEvent::Submit => this.submit(window, cx),
+            InputEvent::Escape => this.close(window, cx),
+            _ => {}
+        });
+        let sub_body = cx.subscribe_in(&body, window, |this, _, event: &InputEvent, window, cx| match event {
+            InputEvent::Change => cx.notify(),
+            InputEvent::Escape => this.close(window, cx),
+            _ => {}
+        });
+        Self { composer, name, body, _subs: [sub_name, sub_body] }
+    }
+
+    fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.composer.update(cx, |c, cx| c.close_snippet(window, cx));
+    }
+
+    fn submit(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.name.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            return;
+        }
+        let body = self.body.read(cx).value().trim().to_string();
+        let content = (!body.is_empty()).then_some(body);
+        let _ = self.composer.update(cx, |c, cx| c.create_thread_from_panel(name, content, window, cx));
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &event.keystroke;
+        if ks.key == "escape" && !ks.modifiers.modified() {
+            cx.stop_propagation();
+            self.close(window, cx);
+        } else if ks.key == "enter" && (ks.modifiers.control || ks.modifiers.platform) {
+            cx.stop_propagation();
+            self.submit(window, cx);
+        }
+    }
+}
+
+impl Render for ThreadPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let ink = Ink::of(cx);
+        let shadow = cx.theme().shadow_float.clone();
+        let can_create = !self.name.read(cx).value().trim().is_empty();
+        let close = div()
+            .id("thread-panel-close")
+            .flex()
+            .size_6()
+            .items_center()
+            .justify_center()
+            .rounded(ink.radius_sm)
+            .cursor_pointer()
+            .hover(|s| s.bg(ink.color_surface_hover))
+            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
+            .child(Icon::new(IconName::ComposerX).size(px(14.)).color(ink.color_text_muted));
+        let cancel = div()
+            .id("thread-panel-cancel")
+            .rounded(ink.radius_sm)
+            .px_2p5()
+            .py_1()
+            .cursor_pointer()
+            .hover(|s| s.bg(ink.color_surface_hover))
+            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
+            .child(Label::new("Cancel").size(12.).color(ink.color_text_secondary).nowrap());
+        let create = div()
+            .id("thread-panel-create")
+            .rounded(ink.radius_sm)
+            .bg(if can_create { ink.color_accent } else { ink.color_surface_hover })
+            .px_3()
+            .py_1()
+            .when(can_create, |s| s.cursor_pointer().hover(|h| h.bg(ink.color_accent_hover)))
+            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)))
+            .child(
+                Label::new("Create Thread")
+                    .size(12.)
+                    .weight(600.)
+                    .color(if can_create { ink.color_on_accent } else { ink.color_text_muted })
+                    .nowrap(),
+            );
+
+        div()
+            .id("thread-panel")
+            .occlude()
+            .w_full()
+            .rounded(ink.radius_lg)
+            .border_1()
+            .border_color(ink.color_border)
+            .bg(ink.color_bg_light)
+            .p_3()
+            .shadow(shadow)
+            .on_key_down(cx.listener(Self::key_down))
+            .child(
+                div()
+                    .mb_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(Icon::new(IconName::ChatThread).size(px(13.)).color(ink.color_accent))
+                            .child(Label::new("NEW THREAD").size(11.).weight(600.).tracking(0.07).color(ink.color_text_muted).nowrap()),
+                    )
+                    .child(close),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(TextField::new("composer-thread-name").editor(&self.name))
+                    .child(TextField::new("composer-thread-body").editor(&self.body)),
+            )
+            .child(
+                div()
+                    .mt_2()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(Label::new("Enter to create · Esc to cancel").size(10.5).color(ink.color_text_muted).nowrap())
+                    .child(div().flex().items_center().gap_1p5().child(cancel).child(create)),
+            )
+    }
 }
 
 /// The panel over the card (put in the card): as wide as the card, its bottom 8 px above it.
 pub fn panel_layer(panel: Entity<SnippetPanel>) -> impl IntoElement + use<> {
+    decibell_ui::layer(1, Above::new(px(8.), false, div().w_full().child(panel)))
+}
+
+/// Floating thread creation panel over the composer card.
+pub fn thread_panel_layer(panel: Entity<ThreadPanel>) -> impl IntoElement + use<> {
     decibell_ui::layer(1, Above::new(px(8.), false, div().w_full().child(panel)))
 }
 

@@ -116,6 +116,12 @@ pub struct ChatStyle {
     pub math: MathColors,
     /// `font-channel text-sender font-emphasis` (coloured per sender at paint).
     pub name: TextStyle,
+    /// Regular-weight header text beside the sender name (e.g. "started a thread: ").
+    pub thread_verb: TextStyle,
+    /// Semibold thread title inside a thread preview box.
+    pub thread_title: TextStyle,
+    /// Medium message count label beside the thread title ("1 Message").
+    pub thread_count: TextStyle,
     /// `font-meta text-meta font-normal` (the header time, the day label at weight 500).
     pub time: TextStyle,
     /// The grouped row's hover time: the same with `leading-none`.
@@ -246,6 +252,12 @@ impl ChatStyle {
         };
         let mut name = text(FontRole::Channel, sender_size, 500.);
         name.line_height = LineHeight::Factor(1.0);
+        let mut thread_verb = text(FontRole::Sans, sender_size, 400.);
+        thread_verb.line_height = LineHeight::Factor(1.0);
+        let mut thread_title = text(FontRole::Channel, sender_size.min(14.5), 600.);
+        thread_title.line_height = LineHeight::Factor(1.15);
+        let mut thread_count = text(FontRole::Sans, reply_size, 500.);
+        thread_count.line_height = LineHeight::Factor(1.15);
         let mut time = text(FontRole::Meta, meta_size, 400.);
         time.line_height = LineHeight::Factor(1.0);
         let mut hover_time = time;
@@ -288,6 +300,9 @@ impl ChatStyle {
             code,
             math: MathColors { text: theme.color_text_primary, error: theme.color_error },
             name,
+            thread_verb,
+            thread_title,
+            thread_count,
             time,
             hover_time,
             day: text(FontRole::Meta, scaled.text_meta, 500.),
