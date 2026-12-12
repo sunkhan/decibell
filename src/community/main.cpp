@@ -4603,6 +4603,31 @@ private:
             fill_thread_info(bcast.mutable_thread_created()->mutable_thread(), *created, db, false);
             manager_.broadcast_to_channel(bcast, parent_ch->id);
 
+            // Post a visible thread-announcement message in the parent text channel so
+            // everyone sees the newly created thread in the message area.
+            if (!is_forum) {
+                const int64_t announce_id = db->insert_message(
+                    parent_ch->id, uid_, username_, "", now_ts, 0, "", false);
+                if (announce_id > 0) {
+                    db->set_thread_announce_message(created->id, announce_id);
+                    chatproj::Packet ann;
+                    ann.set_type(chatproj::Packet::CHANNEL_MSG);
+                    auto* cm = ann.mutable_channel_msg();
+                    cm->set_id(announce_id);
+                    cm->set_channel_id(parent_ch->id);
+                    cm->set_sender(username_);
+                    cm->set_sender_uid(uid_);
+                    cm->set_timestamp(now_ts);
+                    cm->set_thread_id(created->id);
+                    cm->set_thread_name(created->name);
+                    cm->set_thread_message_count(created->message_count);
+                    cm->set_thread_last_activity_at(created->last_activity_at);
+                    cm->set_thread_archived(created->archived);
+                    cm->set_thread_locked(created->locked);
+                    manager_.broadcast_to_channel(ann, parent_ch->id);
+                }
+            }
+
             db->add_audit(uid_, username_, "thread_create", 0, created->name, parent_ch->id, created->id);
             std::cout << "[Community] Thread " << created->id << " ('" << created->name
                       << "') created in #" << parent_ch->id << " by " << username_ << "\n";
@@ -4777,6 +4802,18 @@ private:
             td->set_parent_channel_id(del->parent_channel_id);
             td->set_parent_message_id(del->parent_message_id);
             manager_.broadcast_to_channel(bcast, del->parent_channel_id);
+
+            if (del->announce_message_id > 0) {
+                chatproj::Packet del_msg;
+                del_msg.set_type(chatproj::Packet::CHANNEL_MESSAGE_DELETED);
+                auto* dm = del_msg.mutable_channel_message_deleted();
+                dm->set_channel_id(del->parent_channel_id);
+                dm->set_message_id(del->announce_message_id);
+                dm->set_deleted_at(static_cast<int64_t>(std::time(nullptr)));
+                dm->set_deleted_by(username_);
+                dm->set_deleted_by_uid(uid_);
+                manager_.broadcast_to_channel(del_msg, del->parent_channel_id);
+            }
 
             db->add_audit(uid_, username_, "thread_delete", 0, th->name, del->parent_channel_id, th->id);
             std::cout << "[Community] Thread " << th->id << " deleted by " << username_ << "\n";

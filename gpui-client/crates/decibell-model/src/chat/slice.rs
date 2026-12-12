@@ -124,6 +124,8 @@ fn neighbour_facts(prev: Option<&Message>, row: &Message) -> (bool, bool) {
     let grouped = prev.sender_uid == row.sender_uid
         // No account on either side (system rows, deleted senders): the names decide.
         && !(row.sender_uid == 0 && prev.sender != row.sender)
+        && !prev.is_thread_announcement()
+        && !row.is_thread_announcement()
         && match (prev.timestamp, row.timestamp) {
             (Some(a), Some(b)) => !new_day && (b - a).abs() < GROUP_WINDOW_SECS,
             _ => false,
@@ -343,6 +345,7 @@ impl MessageSlice {
         let (grouped, new_day) = neighbour_facts(prev, row);
         let own = self.own_uid != 0 && row.sender_uid == self.own_uid;
         let stored = row.id > 0;
+        let thread_announcement = row.is_thread_announcement();
         match self.kind {
             SliceKind::Channel { .. } => RowFacts {
                 grouped,
@@ -351,8 +354,8 @@ impl MessageSlice {
                 edited: row.edited_at > 0,
                 // A sealed message in a channel whose encryption was switched off (before it
                 // became fixed at creation): the server refuses to turn it into plaintext.
-                can_edit: stored && own && (self.channel_encrypted || !row.encrypted),
-                can_reply: stored,
+                can_edit: stored && own && !thread_announcement && (self.channel_encrypted || !row.encrypted),
+                can_reply: stored && !thread_announcement,
                 can_delete_own: stored && own,
                 others_may_delete: stored,
                 replies_to_me: row.reply.as_ref().is_some_and(|r| r.sender_uid != 0 && r.sender_uid == self.own_uid)
@@ -881,31 +884,40 @@ impl MessageSlice {
         Some(row)
     }
 
-    /// Update or clear the inline child thread summary on `parent_message_id`.
+    /// Update or clear the inline child thread summary on `parent_message_id` and any
+    /// thread-announcement rows in this slice referencing `thread_id`.
     pub fn apply_thread_summary(
         &mut self,
         parent_message_id: i64,
+        thread_id: &str,
         summary: Option<Arc<crate::chat::message::ThreadSummary>>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if parent_message_id <= 0 {
+        if parent_message_id <= 0 && thread_id.is_empty() {
             return false;
         }
+        let matches_row = |m: &Message| -> bool {
+            (parent_message_id > 0 && m.id == parent_message_id)
+                || (!thread_id.is_empty() && m.thread.as_ref().is_some_and(|t| t.id.as_ref() == thread_id))
+        };
         self.update_held(|held| {
-            for m in held.iter_mut().filter(|m| m.id == parent_message_id) {
+            for m in held.iter_mut().filter(|m| matches_row(m)) {
                 *m = Arc::new(m.with_thread(summary.clone()));
             }
         });
-        let Some(i) = self.rows.iter().position(|m| m.id == parent_message_id) else {
-            return false;
-        };
-        if self.rows[i].thread == summary {
-            return false;
+        let mut changed = false;
+        let len = self.rows.len();
+        for i in 0..len {
+            if matches_row(&self.rows[i]) && self.rows[i].thread != summary {
+                let row = Arc::new(self.rows[i].with_thread(summary.clone()));
+                self.replace_row(i, row);
+                changed = true;
+            }
         }
-        let row = Arc::new(self.rows[i].with_thread(summary));
-        self.replace_row(i, row);
-        cx.notify();
-        true
+        if changed {
+            cx.notify();
+        }
+        changed
     }
 
     /// Withdraw an optimistic send by its nonce (refused, abandoned, never confirmed).

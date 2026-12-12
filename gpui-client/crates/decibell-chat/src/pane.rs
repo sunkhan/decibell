@@ -670,10 +670,22 @@ impl Render for ChatPane {
         };
         let create_thread_modal = {
             let open = self.create_thread.is_some();
-            let card = self.create_thread.as_ref().map(|(_, input, _)| {
+            let card = self.create_thread.as_ref().map(|(msg_id, input, _)| {
                 let theme = cx.theme();
                 let can_submit = !input.read(cx).value().trim().is_empty();
+                let starter_preview = (*msg_id > 0).then(|| {
+                    shown.slice.read(cx).rows().iter().find(|m| m.id == *msg_id).map(|m| {
+                        let text = if m.content.is_empty() && !m.attachments.is_empty() {
+                            SharedString::new_static("[Attachment]")
+                        } else {
+                            m.content.clone()
+                        };
+                        (m.sender.clone(), text)
+                    })
+                }).flatten();
                 div()
+                    .id("create-thread-card")
+                    .occlude()
                     .w(px(400.))
                     .rounded(theme.radius_xl)
                     .border_1()
@@ -692,6 +704,22 @@ impl Render for ChatPane {
                             .child(Icon::new(IconName::ChatThread).size(px(18.)).color(theme.color_accent_bright))
                             .child(Label::new("Create Thread").font(FontRole::Display).size(16.).weight(600.).color(theme.color_text_bright)),
                     )
+                    .when_some(starter_preview, |this, (sender, text)| {
+                        this.child(
+                            div()
+                                .rounded(theme.radius_md)
+                                .border_1()
+                                .border_color(theme.color_border_divider)
+                                .bg(theme.color_bg_light.opacity(0.6))
+                                .px_3()
+                                .py_2()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(Label::new(sender).size(11.5).weight(600.).color(theme.color_text_secondary))
+                                .child(Label::new(text).size(12.5).color(theme.color_text_muted).truncate()),
+                        )
+                    })
                     .child(
                         Label::new("Give this thread a name. Everyone with access to this channel can see and join it.")
                             .size(12.5)
@@ -738,7 +766,9 @@ impl Render for ChatPane {
         };
         // "Type anywhere to compose": a key that reaches the pane (with no text field or popup
         // taking it) goes to the composer (`useTypeToFocusComposer`).
-        let type_to_focus = shown.composer.as_ref().map(|composer| composer.type_to_focus.clone());
+        let type_to_focus = (self.create_thread.is_none() && self.confirm_delete.is_none())
+            .then(|| shown.composer.as_ref().map(|composer| composer.type_to_focus.clone()))
+            .flatten();
         root.relative()
             .when_some(type_to_focus, |root, hook| {
                 root.on_key_down(move |event, window, cx| {

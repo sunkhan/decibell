@@ -229,6 +229,8 @@ struct ThreadCardLayout {
     meta: Rc<Layout>,
     archived: bool,
     locked: bool,
+    /// True when rendered as a standalone "started a thread" message box (taller two-line card).
+    announcement: bool,
 }
 
 /// See the module doc.
@@ -476,7 +478,16 @@ impl RowLayout {
         } else {
             let name_layout = label(&spec.display_name, &style.name, Wrapping::NOWRAP, f32::INFINITY);
             // `formatTimestamp`: the time today, "Yesterday, at …", else the short date and the time.
-            let stamp = message.timestamp.map(|secs| Regional::get().message_stamp(secs, spec.today, spec.time_format)).unwrap_or_default();
+            let raw_stamp = message.timestamp.map(|secs| Regional::get().message_stamp(secs, spec.today, spec.time_format)).unwrap_or_default();
+            let stamp = if message.is_thread_announcement() {
+                if raw_stamp.is_empty() {
+                    "started a thread".to_string()
+                } else {
+                    format!("started a thread · {raw_stamp}")
+                }
+            } else {
+                raw_stamp
+            };
             let time_layout = label(&stamp, &style.time, Wrapping::NOWRAP, f32::INFINITY);
             header_baseline = name_layout.first_baseline().max(time_layout.first_baseline());
             let below = (name_layout.height() - name_layout.first_baseline()).max(time_layout.height() - time_layout.first_baseline());
@@ -594,29 +605,60 @@ impl RowLayout {
         }
 
         let thread_card = if !spec.editing {
+            let announcement = message.is_thread_announcement();
             message.thread.as_ref().map(|ts| {
-                const CARD_MT: f32 = 6.;
-                const CARD_H: f32 = 34.;
-                const PAD_L: f32 = 32.; // 10 px pad + 14 px icon + 8 px gap
-                const PAD_R: f32 = 24.; // chevron + pad
-                cy += CARD_MT;
-                let card_w = content_width.clamp(160., 380.);
-                let meta_str = if ts.archived {
-                    format!("{} · Archived", reply_count_label(ts.message_count))
+                if announcement {
+                    const CARD_MT: f32 = 6.;
+                    const CARD_H: f32 = 54.;
+                    const PAD_L: f32 = 52.; // left rail + icon badge + gap
+                    const PAD_R: f32 = 28.; // chevron + pad
+                    cy += CARD_MT;
+                    let card_w = content_width.clamp(220., 440.);
+                    let text_max = (card_w - PAD_L - PAD_R).max(80.);
+                    let name = label(&ts.name, &style.name, Wrapping::TRUNCATE, text_max);
+                    let meta_str = if ts.archived {
+                        format!("{} · Archived", reply_count_label(ts.message_count))
+                    } else if ts.locked {
+                        format!("{} · Locked", reply_count_label(ts.message_count))
+                    } else {
+                        format!("{} · Click to view thread", reply_count_label(ts.message_count))
+                    };
+                    let meta = label(&meta_str, &style.time, Wrapping::TRUNCATE, text_max);
+                    let bounds = [content_x, flex_top + cy, card_w, CARD_H];
+                    cy += CARD_H;
+                    ThreadCardLayout {
+                        bounds,
+                        name,
+                        meta,
+                        archived: ts.archived,
+                        locked: ts.locked,
+                        announcement: true,
+                    }
                 } else {
-                    reply_count_label(ts.message_count)
-                };
-                let meta = label(&meta_str, &style.time, Wrapping::TRUNCATE, (card_w * 0.45).max(50.));
-                let name_max = (card_w - PAD_L - PAD_R - meta.width() - 12.).max(60.);
-                let name = label(&ts.name, &style.reply_name, Wrapping::TRUNCATE, name_max);
-                let bounds = [content_x, flex_top + cy, card_w, CARD_H];
-                cy += CARD_H;
-                ThreadCardLayout {
-                    bounds,
-                    name,
-                    meta,
-                    archived: ts.archived,
-                    locked: ts.locked,
+                    const CARD_MT: f32 = 6.;
+                    const CARD_H: f32 = 38.;
+                    const PAD_L: f32 = 36.; // rail + pad + icon + gap
+                    const PAD_R: f32 = 24.; // chevron + pad
+                    cy += CARD_MT;
+                    let card_w = content_width.clamp(180., 400.);
+                    let meta_str = if ts.archived {
+                        format!("{} · Archived", reply_count_label(ts.message_count))
+                    } else {
+                        reply_count_label(ts.message_count)
+                    };
+                    let meta = label(&meta_str, &style.time, Wrapping::TRUNCATE, (card_w * 0.45).max(50.));
+                    let name_max = (card_w - PAD_L - PAD_R - meta.width() - 12.).max(60.);
+                    let name = label(&ts.name, &style.reply_name, Wrapping::TRUNCATE, name_max);
+                    let bounds = [content_x, flex_top + cy, card_w, CARD_H];
+                    cy += CARD_H;
+                    ThreadCardLayout {
+                        bounds,
+                        name,
+                        meta,
+                        archived: ts.archived,
+                        locked: ts.locked,
+                        announcement: false,
+                    }
                 }
             })
         } else {
@@ -1771,13 +1813,14 @@ impl RowLayout {
             }
         }
 
-        // Inline child thread preview card beneath a starter message.
+        // Inline child thread card or standalone "started a thread" message box.
         if let Some(card) = &self.thread_card {
             let [rx, ry, rw, rh] = card.bounds;
             let bounds = Bounds::new(at(rx, self.bubble_y + ry), size(snap(rw), snap(rh)));
             let over = paint.target == Target::ThreadCard;
             let bg = if over { style.surface_hover } else { style.bg_light };
-            let border = if over { style.accent.opacity(0.45) } else { style.border_divider };
+            let border = if over { style.accent.opacity(0.55) } else { style.border_divider };
+            let accent_bar = if card.archived { style.text_muted.opacity(0.45) } else { style.accent };
             window.paint_quad(quad(
                 bounds,
                 Corners::all(style.radius_md),
@@ -1786,40 +1829,107 @@ impl RowLayout {
                 faded(border),
                 BorderStyle::default(),
             ));
-            let glyph_y = bounds.origin.y + snap((rh - 14.) / 2.);
-            let glyph = Bounds::new(point(bounds.origin.x + px(10.), glyph_y), size(px(14.), px(14.)));
+            // Left accent rail inside the thread box.
+            let rail = Bounds::new(
+                point(bounds.origin.x + px(1.), bounds.origin.y + px(4.)),
+                size(px(3.), snap(rh - 8.)),
+            );
+            window.paint_quad(quad(
+                rail,
+                Corners::all(px(1.5)),
+                faded(accent_bar),
+                Edges::default(),
+                transparent_black(),
+                BorderStyle::default(),
+            ));
             let icon_color = if card.archived { style.text_muted } else { style.accent_bright };
-            icon(
-                if card.locked { IconName::ChatLock } else { IconName::ChatThread },
-                glyph,
-                faded(icon_color),
-                window,
-                cx,
-            );
-            let name_y = bounds.origin.y + snap((rh - card.name.height()) / 2.);
-            card.name.paint(
-                point(bounds.origin.x + px(30.), name_y),
-                &PaintOptions {
-                    color: Some(faded(if over { style.text_bright } else { style.text_primary })),
-                    ..PaintOptions::default()
-                },
-                window,
-                cx,
-            );
-            let meta_x = bounds.origin.x + px(30.) + px(card.name.width()) + px(8.);
-            let meta_y = bounds.origin.y + snap((rh - card.meta.height()) / 2.);
-            card.meta.paint(
-                point(meta_x, meta_y),
-                &PaintOptions {
-                    color: Some(faded(style.text_muted)),
-                    ..PaintOptions::default()
-                },
-                window,
-                cx,
-            );
+            if card.announcement {
+                // Rounded icon badge + two-line title & meta layout.
+                let badge = Bounds::new(
+                    point(bounds.origin.x + px(12.), bounds.origin.y + snap((rh - 30.) / 2.)),
+                    size(px(30.), px(30.)),
+                );
+                let badge_bg = if card.archived {
+                    style.surface_active
+                } else {
+                    style.accent.opacity(0.16)
+                };
+                window.paint_quad(quad(
+                    badge,
+                    Corners::all(style.radius_md),
+                    faded(badge_bg),
+                    Edges::default(),
+                    transparent_black(),
+                    BorderStyle::default(),
+                ));
+                let glyph = Bounds::new(
+                    point(badge.origin.x + px(7.5), badge.origin.y + px(7.5)),
+                    size(px(15.), px(15.)),
+                );
+                icon(
+                    if card.locked { IconName::ChatLock } else { IconName::ChatThread },
+                    glyph,
+                    faded(icon_color),
+                    window,
+                    cx,
+                );
+                let text_x = bounds.origin.x + px(50.);
+                let stack_h = card.name.height() + 2. + card.meta.height();
+                let name_y = bounds.origin.y + snap((rh - stack_h) / 2.);
+                card.name.paint(
+                    point(text_x, name_y),
+                    &PaintOptions {
+                        color: Some(faded(if over { style.text_bright } else { style.text_primary })),
+                        ..PaintOptions::default()
+                    },
+                    window,
+                    cx,
+                );
+                let meta_y = name_y + px(card.name.height() + 2.);
+                card.meta.paint(
+                    point(text_x, meta_y),
+                    &PaintOptions {
+                        color: Some(faded(style.text_muted)),
+                        ..PaintOptions::default()
+                    },
+                    window,
+                    cx,
+                );
+            } else {
+                let glyph_y = bounds.origin.y + snap((rh - 14.) / 2.);
+                let glyph = Bounds::new(point(bounds.origin.x + px(12.), glyph_y), size(px(14.), px(14.)));
+                icon(
+                    if card.locked { IconName::ChatLock } else { IconName::ChatThread },
+                    glyph,
+                    faded(icon_color),
+                    window,
+                    cx,
+                );
+                let name_y = bounds.origin.y + snap((rh - card.name.height()) / 2.);
+                card.name.paint(
+                    point(bounds.origin.x + px(32.), name_y),
+                    &PaintOptions {
+                        color: Some(faded(if over { style.text_bright } else { style.text_primary })),
+                        ..PaintOptions::default()
+                    },
+                    window,
+                    cx,
+                );
+                let meta_x = bounds.origin.x + px(32.) + px(card.name.width()) + px(8.);
+                let meta_y = bounds.origin.y + snap((rh - card.meta.height()) / 2.);
+                card.meta.paint(
+                    point(meta_x, meta_y),
+                    &PaintOptions {
+                        color: Some(faded(style.text_muted)),
+                        ..PaintOptions::default()
+                    },
+                    window,
+                    cx,
+                );
+            }
             let chev = Bounds::new(
-                point(bounds.origin.x + snap(rw) - px(20.), bounds.origin.y + snap((rh - 12.) / 2.)),
-                size(px(12.), px(12.)),
+                point(bounds.origin.x + snap(rw) - px(22.), bounds.origin.y + snap((rh - 13.) / 2.)),
+                size(px(13.), px(13.)),
             );
             icon(IconName::ChevronRight, chev, faded(if over { style.text_bright } else { style.text_muted }), window, cx);
         }

@@ -595,13 +595,10 @@ pub fn server_picture_received(model: &Model, p: ServerPictureReceivedPayload, c
 // ── Threads & Forums ────────────────────────────────────────────────────────
 
 fn sync_parent_message_thread(model: &Model, server: ServerId, thread: &Thread, cx: &mut App) {
-    if thread.parent_message_id <= 0 {
-        return;
-    }
     if let Some(slice) = model.chat.channels.read(cx).get(server, &thread.parent_channel_id).cloned() {
         let summary = Arc::new(thread.summary());
         slice.update(cx, |s, cx| {
-            s.apply_thread_summary(thread.parent_message_id, Some(summary), cx);
+            s.apply_thread_summary(thread.parent_message_id, &thread.id, Some(summary), cx);
         });
     }
 }
@@ -667,14 +664,6 @@ pub fn thread_update_responded(model: &Model, p: &ThreadUpdateRespondedPayload, 
         let comm = community(model, server, cx);
         comm.threads.update(cx, |t, cx| t.upsert(thread.clone(), false, cx));
         sync_parent_message_thread(model, server, &thread, cx);
-        // Auto-open the thread/post the user just created if they are still on its parent channel.
-        let on_parent = {
-            let nav = model.nav.read(cx);
-            nav.active_server == Some(server) && nav.active_channel.as_ref() == Some(&thread.parent_channel_id)
-        };
-        if on_parent {
-            actions::threads::open_thread(server, thread.parent_channel_id, thread.id, cx);
-        }
     }
 }
 
@@ -700,12 +689,10 @@ pub fn thread_deleted(model: &Model, p: &ThreadDeletedPayload, cx: &mut App) {
     comm.threads.update(cx, |t, cx| {
         t.remove(&p.thread_id, cx);
     });
-    if p.parent_message_id > 0 {
-        if let Some(slice) = model.chat.channels.read(cx).get(server, &p.parent_channel_id).cloned() {
-            slice.update(cx, |s, cx| {
-                s.apply_thread_summary(p.parent_message_id, None, cx);
-            });
-        }
+    if let Some(slice) = model.chat.channels.read(cx).get(server, &p.parent_channel_id).cloned() {
+        slice.update(cx, |s, cx| {
+            s.apply_thread_summary(p.parent_message_id, &p.thread_id, None, cx);
+        });
     }
     let close = {
         let nav = model.nav.read(cx);

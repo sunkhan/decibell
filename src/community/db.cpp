@@ -3347,7 +3347,9 @@ constexpr const char* kMessageSelect =
     "ON p.id = m.reply_to AND p.channel_id = m.channel_id "
     "LEFT JOIN members sm ON sm.uid = m.sender_uid "
     "LEFT JOIN members pm ON pm.uid = p.sender_uid "
-    "LEFT JOIN threads th ON th.parent_message_id = m.id AND th.parent_channel_id = m.channel_id ";
+    "LEFT JOIN threads th "
+    "ON (th.parent_message_id = m.id OR th.announce_message_id = m.id) "
+    "AND th.parent_channel_id = m.channel_id ";
 
 // "0,1,3" → {0,1,3}; "" → {}. Digits only, so a malformed token is skipped.
 std::vector<int32_t> parse_kind_list(const std::string& s) {
@@ -4875,10 +4877,14 @@ void CommunityDb::migrate_to_v18_threads_forums_() {
         "  pinned INTEGER NOT NULL DEFAULT 0,"
         "  auto_archive_minutes INTEGER NOT NULL DEFAULT 1440,"
         "  starter_message_id INTEGER NOT NULL DEFAULT 0,"
+        "  announce_message_id INTEGER NOT NULL DEFAULT 0,"
         "  message_count INTEGER NOT NULL DEFAULT 0,"
         "  last_message_id INTEGER NOT NULL DEFAULT 0,"
         "  last_activity_at INTEGER NOT NULL DEFAULT 0"
         ");");
+    if (!column_exists(db_, "threads", "announce_message_id")) {
+        exec_sql(db_, "ALTER TABLE threads ADD COLUMN announce_message_id INTEGER NOT NULL DEFAULT 0;");
+    }
     exec_sql(db_,
         "CREATE INDEX IF NOT EXISTS idx_threads_parent_activity "
         "ON threads(parent_channel_id, archived, pinned DESC, last_activity_at DESC);");
@@ -5207,6 +5213,15 @@ bool CommunityDb::set_thread_starter_message(const std::string& thread_id, int64
     return q.step() == SQLITE_DONE;
 }
 
+bool CommunityDb::set_thread_announce_message(const std::string& thread_id, int64_t message_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Stmt q(db_, "UPDATE threads SET announce_message_id=? WHERE id=?;");
+    if (!q.s) return false;
+    q.bind_int64(1, message_id);
+    q.bind_text(2, thread_id);
+    return q.step() == SQLITE_DONE;
+}
+
 std::optional<DbThread> CommunityDb::note_thread_message(const std::string& thread_id,
                                                          int64_t message_id,
                                                          int64_t timestamp,
@@ -5440,12 +5455,13 @@ std::optional<CommunityDb::DeleteThreadResult> CommunityDb::delete_thread(const 
     std::lock_guard<std::mutex> lock(mutex_);
     DeleteThreadResult out;
     {
-        Stmt q(db_, "SELECT parent_channel_id, parent_message_id FROM threads WHERE id=?;");
+        Stmt q(db_, "SELECT parent_channel_id, parent_message_id, announce_message_id FROM threads WHERE id=?;");
         if (!q.s) return std::nullopt;
         q.bind_text(1, thread_id);
         if (q.step() != SQLITE_ROW) return std::nullopt;
         out.parent_channel_id = q.col_text(0);
         out.parent_message_id = q.col_int64(1);
+        out.announce_message_id = q.col_int64(2);
     }
     {
         Stmt q(db_,
@@ -5483,6 +5499,14 @@ std::optional<CommunityDb::DeleteThreadResult> CommunityDb::delete_thread(const 
             if (!del.s) { ok = false; break; }
             del.bind_text(1, thread_id);
             if (del.step() != SQLITE_DONE) { ok = false; break; }
+        }
+    }
+    if (ok && out.announce_message_id > 0) {
+        Stmt del(db_, "DELETE FROM messages WHERE id=? AND channel_id=?;");
+        if (del.s) {
+            del.bind_int64(1, out.announce_message_id);
+            del.bind_text(2, out.parent_channel_id);
+            if (del.step() != SQLITE_DONE) ok = false;
         }
     }
     exec_sql(db_, ok ? "COMMIT;" : "ROLLBACK;");

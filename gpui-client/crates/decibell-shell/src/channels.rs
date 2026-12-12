@@ -1427,6 +1427,7 @@ fn channel_context_menu(
             let server = *server;
             for (label, kind) in [
                 ("Create Text Channel", ChannelKind::Text),
+                ("Create Forum Channel", ChannelKind::Forum),
                 ("Create Voice Channel", ChannelKind::Voice),
                 ("Create Category", ChannelKind::Category),
             ] {

@@ -829,6 +829,8 @@ public:
                                           int64_t now_ts);
     // Records the starter message id (for forum posts) and bumps counters.
     bool set_thread_starter_message(const std::string& thread_id, int64_t message_id);
+    // Records the thread-created announcement message id posted in the parent text channel.
+    bool set_thread_announce_message(const std::string& thread_id, int64_t message_id);
     // Updates message_count, last_message_id, last_activity_at, and auto-unarchives if unlocked.
     // Returns updated thread (and whether it was auto-unarchived).
     std::optional<DbThread> note_thread_message(const std::string& thread_id,
@@ -863,6 +865,7 @@ public:
     struct DeleteThreadResult {
         std::string parent_channel_id;
         int64_t parent_message_id = 0;
+        int64_t announce_message_id = 0;
         std::vector<std::string> unlink_paths;
     };
     std::optional<DeleteThreadResult> delete_thread(const std::string& thread_id);

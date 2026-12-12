@@ -1411,8 +1411,8 @@ async fn check_create_delete(cx: TestCx) -> Result<()> {
     // (menu row from the top, kind, name, encrypted)
     let plan = [
         (0, ChannelKind::Text, format!("{tag}-text"), false),
-        (1, ChannelKind::Voice, format!("{tag}-voice"), false),
-        (2, ChannelKind::Category, format!("{tag}-category"), false),
+        (2, ChannelKind::Voice, format!("{tag}-voice"), false),
+        (3, ChannelKind::Category, format!("{tag}-category"), false),
         (0, ChannelKind::Text, format!("{tag}-sealed"), true),
     ];
     for (row, kind, name, encrypted) in plan.iter().cloned() {

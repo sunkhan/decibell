@@ -462,6 +462,17 @@ impl Message {
         m
     }
 
+    /// True when this row is a channel thread-created announcement entry (no message text or
+    /// attachments of its own; carries a clickable thread card).
+    pub fn is_thread_announcement(&self) -> bool {
+        self.thread.is_some()
+            && self.content.is_empty()
+            && self.attachments.is_empty()
+            && self.pending_attachments.is_empty()
+            && !self.encrypted
+            && self.decrypt_error.is_none()
+    }
+
     /// Update or clear the inline child thread summary on this message.
     pub fn with_thread(&self, thread: Option<Arc<ThreadSummary>>) -> Message {
         let mut m = self.clone();
