@@ -251,7 +251,7 @@ fn open_remote_desktop_session(conn: &Connection) -> Result<OwnedObjectPath, Str
 
     let session_str: String = create_res
         .get("session_handle")
-        .and_then(|v| v.downcast_ref::<str>().ok().map(str::to_string))
+        .and_then(|v| v.downcast_ref::<&str>().ok().map(str::to_string))
         .ok_or_else(|| "RemoteDesktop.CreateSession returned no session_handle".to_string())?;
     let session_path = OwnedObjectPath::try_from(session_str)
         .map_err(|e| format!("Invalid RemoteDesktop session path: {e}"))?;

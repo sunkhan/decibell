@@ -308,8 +308,19 @@ impl UinputSlot {
             push(EV_ABS, ABS_RY, invert(frame.ry));
         }
 
+        drop(push);
+
         if count > 0 {
-            push(EV_SYN, SYN_REPORT, 0);
+            if count < events.len() {
+                events[count] = InputEvent {
+                    tv_sec: 0,
+                    tv_usec: 0,
+                    r#type: EV_SYN,
+                    code: SYN_REPORT,
+                    value: 0,
+                };
+                count += 1;
+            }
             let bytes = unsafe {
                 std::slice::from_raw_parts(
                     events.as_ptr() as *const u8,
