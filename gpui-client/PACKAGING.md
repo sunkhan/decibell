@@ -318,6 +318,18 @@ Activity Presence, redesigned profile popups / DM sidebar, and Deep Ink anchored
 the Linux packages (`check-ship.sh`, `--version`) and Windows installer (install, `--version`,
 uninstall).
 
+**`native-0.9.4-rc10`** (2026-12-13): from run 49109416544 on `fa69dc64`; fixes the stuck *"Reconnecting…"*
+spinner over smooth streams (clears `StreamStates.stalled` on `StreamEvent::Picture`, calls
+`StreamStates::forget` on stream end, emits `Resumed` on viewer reset, and gates stream overlays on live
+`viewer.stream().is_stalled()`), fixes Windows `host_mouse_yield` false-positive 500 ms pointer freezes
+(25 ms async `SendInput` settle guard, 24 px drift check against both pre-inject and target cursor, disabled
+in 3D relative mode, throttled UIPI `SendInput == 0` warning), auto-focuses the stream surface on KB+Mouse
+grant, forwards `ModifiersChangedEvent` (`Shift`/`Ctrl`/`Alt`/`Meta`) and X1/X2 mouse buttons, auto-pauses
+engagement on window blur, and eliminates stuck LMB releases via a capture-phase window `MouseUpEvent`
+guard, `MouseMoveEvent::pressed_button` reconciliation, redundant absolute-move suppression, and per-key
+tap tracking. CI checked the Linux packages (`check-ship.sh`, `--version`) and Windows installer (install,
+`--version`, uninstall).
+
 ## 6. Updates
 
 `decibell-release` (`update.rs`, `feed.rs`, `apply.rs`, `http.rs`) + `decibell-app/src/updater.rs`:
