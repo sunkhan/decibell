@@ -360,6 +360,7 @@ pub struct KbMouseTracker {
     held: [u16; MAX_HELD_KEYS],
     held_len: usize,
     buttons: u8,
+    last_abs_pos: Option<(i16, i16)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -462,8 +463,21 @@ impl KbMouseTracker {
                 }
             }
             self.buttons = m.buttons & 0x1f;
-            if !m.relative || m.x != 0 || m.y != 0 {
-                diff.mouse_move = Some((m.relative, m.x, m.y));
+            if m.relative {
+                self.last_abs_pos = None;
+                if m.x != 0 || m.y != 0 {
+                    diff.mouse_move = Some((true, m.x, m.y));
+                }
+            } else {
+                let pos = (m.x, m.y);
+                let any_button_down = diff
+                    .mouse_buttons
+                    .iter()
+                    .any(|b| matches!(b, MouseButtonTransition::Down(_)));
+                if self.last_abs_pos != Some(pos) || any_button_down {
+                    diff.mouse_move = Some((false, m.x, m.y));
+                    self.last_abs_pos = Some(pos);
+                }
             }
             if m.wheel_x != 0 || m.wheel_y != 0 {
                 diff.wheel = Some((m.wheel_x, m.wheel_y));
@@ -488,6 +502,7 @@ impl KbMouseTracker {
             }
         }
         self.buttons = 0;
+        self.last_abs_pos = None;
         diff
     }
 }
@@ -595,5 +610,59 @@ mod tests {
         // Normal gaming combos stay allowed.
         assert!(!is_blocked_shortcut(17, &[SHIFT_LEFT], false)); // Shift+W
         assert!(!is_blocked_shortcut(57, &[CTRL_LEFT], false)); // Ctrl+Space
+    }
+
+    #[test]
+    fn simultaneous_key_and_lmb_release_clears_both_without_spurious_move() {
+        let mut tr = KbMouseTracker::new();
+
+        // Hold D + LMB at (10000, 10000).
+        let mut kb1 = KeyboardFrame::default();
+        kb1.held_len = 1;
+        kb1.held[0] = 32; // KeyD
+        let f1 = InputFrame {
+            session_id: 1,
+            kb: Some(kb1),
+            mouse: Some(MouseFrame {
+                relative: false,
+                buttons: MOUSE_BTN_LEFT,
+                x: 10000,
+                y: 10000,
+                wheel_x: 0,
+                wheel_y: 0,
+            }),
+            ..Default::default()
+        };
+        let d1 = tr.apply(1, &f1, false).unwrap();
+        assert_eq!(d1.keys, vec![KeyTransition::Down(32)]);
+        assert_eq!(d1.mouse_buttons, vec![MouseButtonTransition::Down(MOUSE_BTN_LEFT)]);
+        assert_eq!(d1.mouse_move, Some((false, 10000, 10000)));
+
+        // Heartbeat with identical state emits NO move and NO transitions.
+        let d2 = tr.apply(2, &f1, false).unwrap();
+        assert!(d2.keys.is_empty());
+        assert!(d2.mouse_buttons.is_empty());
+        assert_eq!(d2.mouse_move, None);
+
+        // Release both D and LMB at same position.
+        let f3 = InputFrame {
+            session_id: 1,
+            kb: Some(KeyboardFrame::default()),
+            mouse: Some(MouseFrame {
+                relative: false,
+                buttons: 0,
+                x: 10000,
+                y: 10000,
+                wheel_x: 0,
+                wheel_y: 0,
+            }),
+            ..Default::default()
+        };
+        let d3 = tr.apply(3, &f3, false).unwrap();
+        assert_eq!(d3.keys, vec![KeyTransition::Up(32)]);
+        assert_eq!(d3.mouse_buttons, vec![MouseButtonTransition::Up(MOUSE_BTN_LEFT)]);
+        assert_eq!(d3.mouse_move, None);
+        assert_eq!(tr.held_buttons(), 0);
+        assert!(tr.held_keys().is_empty());
     }
 }

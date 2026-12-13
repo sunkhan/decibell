@@ -36,26 +36,37 @@ use crate::media::source_id::{wide_name_eq, CaptureTarget};
 /// How long remote mouse movement yields after the host moves their physical mouse.
 const HOST_MOUSE_YIELD: Duration = Duration::from_millis(500);
 /// Cursor drift threshold (pixels) indicating the host physically moved the mouse.
-const HOST_MOUSE_DRIFT_PX: i32 = 8;
+const HOST_MOUSE_DRIFT_PX: i32 = 24;
+/// Minimum settle time after an async `SendInput` before checking `GetCursorPos()`
+/// for host mouse movement (avoids false triggers on jitter bursts or fast sweeps).
+const SEND_INPUT_SETTLE: Duration = Duration::from_millis(25);
 
 pub struct PlatformInjector {
     target: Option<CaptureTarget>,
+    prev_cursor_before_inject: Option<(i32, i32)>,
     last_injected_cursor: Option<(i32, i32)>,
+    last_inject_at: Option<Instant>,
     host_mouse_yield_until: Option<Instant>,
+    last_uipi_warn: Option<Instant>,
 }
 
 impl PlatformInjector {
     pub fn new(target: Option<CaptureTarget>) -> Result<Self, String> {
         Ok(Self {
             target,
+            prev_cursor_before_inject: None,
             last_injected_cursor: None,
+            last_inject_at: None,
             host_mouse_yield_until: None,
+            last_uipi_warn: None,
         })
     }
 
     pub fn set_target(&mut self, target: Option<CaptureTarget>) {
         self.target = target;
+        self.prev_cursor_before_inject = None;
         self.last_injected_cursor = None;
+        self.last_inject_at = None;
     }
 
     /// Returns `true` when KB+mouse injection is allowed by the window-focus guard.
@@ -117,17 +128,19 @@ impl PlatformInjector {
 
         if let Some((relative, x, y)) = diff.mouse_move {
             let now = Instant::now();
-            if self.check_host_mouse_yield(now) {
-                if relative {
-                    if x != 0 || y != 0 {
-                        inputs.push(mouse_input(MOUSEEVENTF_MOVE, x as i32, y as i32, 0));
-                        // Track expected cursor position after relative move.
-                        if let Some((cx, cy)) = current_cursor_pos() {
-                            self.last_injected_cursor = Some((cx + x as i32, cy + y as i32));
-                        }
-                    }
-                } else if let Some((px, py)) = self.map_normalized_to_screen(x, y) {
+            if relative {
+                // Never run position-drift yield in 3D relative mode: games
+                // constantly re-center the cursor while pointer-locked.
+                self.prev_cursor_before_inject = None;
+                self.last_injected_cursor = None;
+                self.last_inject_at = None;
+                if x != 0 || y != 0 {
+                    inputs.push(mouse_input(MOUSEEVENTF_MOVE, x as i32, y as i32, 0));
+                }
+            } else if self.check_host_mouse_yield(now) {
+                if let Some((px, py)) = self.map_normalized_to_screen(x, y) {
                     let (vx, vy) = screen_to_virtual_desktop(px, py);
+                    self.prev_cursor_before_inject = current_cursor_pos();
                     inputs.push(mouse_input(
                         MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                         vx,
@@ -135,6 +148,7 @@ impl PlatformInjector {
                         0,
                     ));
                     self.last_injected_cursor = Some((px, py));
+                    self.last_inject_at = Some(now);
                 }
             }
         }
@@ -170,8 +184,20 @@ impl PlatformInjector {
         }
 
         if !inputs.is_empty() {
-            unsafe {
-                SendInput(&inputs, core::mem::size_of::<INPUT>() as i32);
+            let sent = unsafe {
+                SendInput(&inputs, core::mem::size_of::<INPUT>() as i32)
+            };
+            if sent == 0 {
+                let now = Instant::now();
+                let should_log = self
+                    .last_uipi_warn
+                    .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(5));
+                if should_log {
+                    self.last_uipi_warn = Some(now);
+                    log::warn!(
+                        "[remote-input] SendInput returned 0 (blocked by UIPI / elevated target window?)"
+                    );
+                }
             }
         }
     }
@@ -181,16 +207,34 @@ impl PlatformInjector {
     fn check_host_mouse_yield(&mut self, now: Instant) -> bool {
         if let Some(until) = self.host_mouse_yield_until {
             if now < until {
-                self.last_injected_cursor = current_cursor_pos();
+                self.prev_cursor_before_inject = current_cursor_pos();
+                self.last_injected_cursor = self.prev_cursor_before_inject;
+                self.last_inject_at = None;
                 return false;
             }
             self.host_mouse_yield_until = None;
         }
-        if let (Some((lx, ly)), Some((cx, cy))) = (self.last_injected_cursor, current_cursor_pos()) {
-            if (cx - lx).abs() > HOST_MOUSE_DRIFT_PX || (cy - ly).abs() > HOST_MOUSE_DRIFT_PX {
-                self.host_mouse_yield_until = Some(now + HOST_MOUSE_YIELD);
-                self.last_injected_cursor = Some((cx, cy));
-                return false;
+        // Only check cursor drift after the previous asynchronous `SendInput`
+        // has had time to settle, and ignore positions still near the pre-inject
+        // cursor so back-to-back jitter bursts never false-trigger a 500 ms freeze.
+        if let (Some(last_at), Some((lx, ly)), Some((cx, cy))) = (
+            self.last_inject_at,
+            self.last_injected_cursor,
+            current_cursor_pos(),
+        ) {
+            if now.duration_since(last_at) >= SEND_INPUT_SETTLE {
+                let far_from_target =
+                    (cx - lx).abs() > HOST_MOUSE_DRIFT_PX || (cy - ly).abs() > HOST_MOUSE_DRIFT_PX;
+                let far_from_prev = self.prev_cursor_before_inject.is_none_or(|(px, py)| {
+                    (cx - px).abs() > HOST_MOUSE_DRIFT_PX || (cy - py).abs() > HOST_MOUSE_DRIFT_PX
+                });
+                if far_from_target && far_from_prev {
+                    self.host_mouse_yield_until = Some(now + HOST_MOUSE_YIELD);
+                    self.prev_cursor_before_inject = Some((cx, cy));
+                    self.last_injected_cursor = Some((cx, cy));
+                    self.last_inject_at = None;
+                    return false;
+                }
             }
         }
         true

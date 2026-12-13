@@ -196,6 +196,10 @@ pub fn viewer_push_mouse_button(button_mask: u8, pressed: bool) {
     remote_input::viewer_push_mouse_button(button_mask, pressed);
 }
 
+pub fn viewer_clear_mouse_buttons() {
+    remote_input::viewer_clear_mouse_buttons();
+}
+
 pub fn viewer_push_wheel(dx: i16, dy: i16) {
     remote_input::viewer_push_wheel(dx, dy);
 }

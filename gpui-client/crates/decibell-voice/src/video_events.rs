@@ -80,7 +80,10 @@ impl StreamStates {
         let state = self.by_uid.entry(uid).or_default();
         let before = *state;
         match event {
-            StreamEvent::Picture { width, height } => state.picture = Some((*width, *height)),
+            StreamEvent::Picture { width, height } => {
+                state.picture = Some((*width, *height));
+                state.stalled = false;
+            }
             StreamEvent::DecoderOpened { path, .. } => state.path = Some(*path),
             StreamEvent::FellBackToSoftware { .. } => state.path = Some(DecodePath::Software),
             StreamEvent::Stalled => state.stalled = true,

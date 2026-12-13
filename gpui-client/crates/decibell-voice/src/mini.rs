@@ -328,7 +328,7 @@ impl Render for MiniPlayer {
         );
         decibell_shell::probes::text("mini-name", &name);
         let state = crate::video_events::StreamStates::global(cx).read(cx).get(uid);
-        let (has_picture, stalled) = (state.picture.is_some(), state.stalled);
+        let (has_picture, stalled) = (state.picture.is_some(), state.stalled && viewer.stream().is_stalled());
         let theme = cx.theme();
         // The grip sits on the corner facing the screen interior (opposite the dock).
         let (grip_icon, grip_right, grip_bottom) = match corner {

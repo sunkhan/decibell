@@ -310,6 +310,7 @@ struct ViewerInputState {
     engaged: bool,
     relative_mouse: bool,
     held_keys: Vec<u16>,
+    pressed_since_flush: Vec<u16>,
     pending_taps: Vec<u16>,
     mouse_buttons: u8,
     mouse_x: i16,
@@ -961,6 +962,7 @@ pub fn viewer_set_engaged(engaged: bool) -> TakeoverSnapshot {
                 st.engaged = engaged;
                 if !engaged {
                     st.held_keys.clear();
+                    st.pressed_since_flush.clear();
                     st.pending_taps.clear();
                     st.mouse_buttons = 0;
                     st.rel_dx = 0;
@@ -1025,14 +1027,20 @@ pub fn viewer_push_key(dom_code: &str, pressed: bool) {
     if pressed {
         if !st.held_keys.contains(&evdev) && st.held_keys.len() < MAX_HELD_KEYS {
             st.held_keys.push(evdev);
+            if !st.pressed_since_flush.contains(&evdev) {
+                st.pressed_since_flush.push(evdev);
+            }
             st.dirty = true;
             st.flush_now = true;
         }
     } else if let Some(pos) = st.held_keys.iter().position(|&k| k == evdev) {
         st.held_keys.remove(pos);
-        // If pressed and released before the previous dirty flush, also record as a tap.
-        if st.flush_now && st.pending_taps.len() < MAX_TAP_KEYS && !st.pending_taps.contains(&evdev) {
-            st.pending_taps.push(evdev);
+        // Only record as a tap if this specific key was pressed since the last flush.
+        if let Some(p) = st.pressed_since_flush.iter().position(|&k| k == evdev) {
+            st.pressed_since_flush.remove(p);
+            if st.pending_taps.len() < MAX_TAP_KEYS && !st.pending_taps.contains(&evdev) {
+                st.pending_taps.push(evdev);
+            }
         }
         st.dirty = true;
         st.flush_now = true;
@@ -1067,6 +1075,19 @@ pub fn viewer_push_mouse_button(button_mask: u8, pressed: bool) {
         st.mouse_buttons &= !button_mask;
     }
     if st.mouse_buttons != prev {
+        st.dirty = true;
+        st.flush_now = true;
+    }
+}
+
+/// Reconcile viewer mouse buttons to zero when the OS reports no buttons held
+/// (heals any missed MouseUp if capture was interrupted).
+pub fn viewer_clear_mouse_buttons() {
+    let m = manager().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(w) = &m.viewer_sender else { return };
+    let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
+    if st.mouse_buttons != 0 {
+        st.mouse_buttons = 0;
         st.dirty = true;
         st.flush_now = true;
     }
@@ -1529,6 +1550,7 @@ fn run_viewer_sender_thread(
                 kb.tap_len = (i + 1) as u8;
             }
             st.pending_taps.clear();
+            st.pressed_since_flush.clear();
 
             let mouse = if (st.caps & CAP_KB_MOUSE) != 0 {
                 let (x, y) = if st.relative_mouse {

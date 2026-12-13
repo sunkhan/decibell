@@ -112,8 +112,10 @@ impl Players {
         let ended: Vec<Uid> = self.live.difference(&all).copied().collect();
         if !ended.is_empty() {
             let hub = VideoHub::global(cx);
+            let states = crate::video_events::StreamStates::global(cx);
             for uid in ended {
                 hub.remove(&uid.to_string());
+                states.update(cx, |s, cx| s.forget(uid, cx));
             }
         }
         self.live = all;

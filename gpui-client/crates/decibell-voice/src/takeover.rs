@@ -6,13 +6,13 @@ use decibell_model::actions::takeover::{
     self, CAP_GAMEPAD, CAP_KB_MOUSE, MOUSE_BTN_LEFT, MOUSE_BTN_MIDDLE, MOUSE_BTN_RIGHT,
     MOUSE_BTN_X1, MOUSE_BTN_X2,
 };
-use decibell_model::live::hotkeys::event_code;
+use decibell_model::live::hotkeys::{code_of, event_code};
 use decibell_model::{Model, Uid};
 use decibell_ui::{ActiveTheme as _, Label, title_tooltip};
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent,
-    SharedString, Window, div, prelude::*,
+    AnyElement, App, Bounds, ClickEvent, DispatchPhase, IntoElement, KeyDownEvent, KeyUpEvent,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, ScrollDelta, ScrollEvent, SharedString, Window, canvas, div, prelude::*,
 };
 
 use crate::scrim::{black, white};
@@ -142,6 +142,52 @@ pub fn handle_viewer_key_down(
     true
 }
 
+/// Invisible 0x0 element mounted while KB+Mouse takeover is engaged so any
+/// mouse button release anywhere in (or captured by) the window always clears
+/// that button on the remote host, even if the cursor crossed an overlay or
+/// left the video bounds while dragging.
+pub fn window_mouse_up_guard(host_uid: Uid, active: bool) -> Option<AnyElement> {
+    active.then(|| {
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture {
+                        handle_viewer_mouse_up(host_uid, e, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
+        .into_any_element()
+    })
+}
+
+/// Route focused viewer modifier key transitions (`Shift`, `Ctrl`, `Alt`, `Meta`)
+/// into the core takeover engine. GPUI dispatches modifier keys via
+/// `ModifiersChangedEvent` rather than `KeyDownEvent` / `KeyUpEvent`.
+pub fn handle_viewer_modifiers_changed(
+    host_uid: Uid,
+    e: &ModifiersChangedEvent,
+    cx: &App,
+) -> bool {
+    let Some(model) = cx.try_global::<Model>() else {
+        return false;
+    };
+    let t = model.live.voice.takeover.read(cx);
+    if !t.is_engaged(host_uid) || !t.has_kb_mouse(host_uid) {
+        return false;
+    }
+    if let Some(key) = e.key
+        && let Some(code) = code_of(key.code)
+    {
+        takeover::viewer_push_key(code, key.pressed);
+        return true;
+    }
+    false
+}
+
 /// Route a focused viewer keyboard release into the core takeover engine.
 pub fn handle_viewer_key_up(host_uid: Uid, e: &KeyUpEvent, cx: &mut App) -> bool {
     let Some(model) = cx.try_global::<Model>().cloned() else {
@@ -173,6 +219,9 @@ pub fn handle_viewer_mouse_move(
     let t = model.live.voice.takeover.read(cx);
     if !t.is_engaged(host_uid) || !t.has_kb_mouse(host_uid) || t.is_relative_mouse(host_uid) {
         return;
+    }
+    if e.pressed_button.is_none() {
+        takeover::viewer_clear_mouse_buttons();
     }
     if let Some((nx, ny)) = fit_contain_norm(bounds, stream_w, stream_h, e.position) {
         takeover::viewer_push_mouse_abs(nx, ny);

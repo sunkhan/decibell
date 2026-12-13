@@ -1340,7 +1340,9 @@ impl Stream {
         if first && !self.shared.removed.load(RELAXED) {
             // A stream that comes back on screen waits for its own first picture.
             self.shared.has_picture.store(false, RELAXED);
-            self.shared.stalled.store(false, RELAXED);
+            if self.shared.stalled.swap(false, Ordering::AcqRel) {
+                self.hub.event(&self.shared, StreamEvent::Resumed);
+            }
             self.shared.queue.start();
             if !self.shared.is_timed() {
                 let callbacks = self.hub.callbacks.read().clone();

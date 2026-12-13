@@ -429,7 +429,10 @@ impl Render for StreamTile {
         let poster_shown = self.viewer.is_none() && thumbnail.is_some();
         let image_cache = poster_shown.then(|| decibell_common::shared_image_cache(cx));
         let state = StreamStates::global(cx).read(cx).get(owner);
-        let (has_picture, stalled) = (state.picture.is_some(), state.stalled);
+        let (has_picture, stalled) = (
+            state.picture.is_some(),
+            state.stalled && self.viewer.as_ref().is_some_and(|v| v.stream().is_stalled()),
+        );
         let theme = cx.theme();
         let height = crate::layout::tile_height(d.width);
         let radius = theme.radius_lg;

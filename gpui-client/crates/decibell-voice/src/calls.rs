@@ -319,6 +319,7 @@ pub struct CallStage {
     /// middle.
     video_bounds: decibell_common::BoundsCell,
     pointer_lock_active: bool,
+    takeover_was_engaged: bool,
     _subs: Vec<Subscription>,
     _watch: Watch,
 }
@@ -378,6 +379,7 @@ impl CallStage {
             video_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             video_bounds: decibell_common::BoundsCell::new(),
             pointer_lock_active: false,
+            takeover_was_engaged: false,
             _subs: subs,
             _watch: watch,
         };
@@ -608,6 +610,7 @@ impl Render for CallStage {
         let model = Model::global(cx).clone();
         let Some((peer, status)) = Self::call(cx) else {
             crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, false, window);
+            self.takeover_was_engaged = false;
             return div().into_any_element();
         };
         let me = model.auth.read(cx).uid;
@@ -778,7 +781,7 @@ impl Render for CallStage {
             let docked = dock(true, volume, cx);
             let stalled = {
                 let state = crate::video_events::StreamStates::global(cx).read(cx).get(uid);
-                state.picture.is_some() && state.stalled
+                state.picture.is_some() && state.stalled && viewer.stream().is_stalled()
             };
             let chips = (stage_w >= CHIPS_MIN_W).then(|| {
                 div()
@@ -817,6 +820,13 @@ impl Render for CallStage {
                 let t = model.live.voice.takeover.read(cx);
                 (t.has_kb_mouse(uid), t.is_engaged(uid), t.is_relative_mouse(uid))
             };
+            let kbm_engaged_now = takeover_kbm && takeover_engaged;
+            if kbm_engaged_now && !window.is_window_active() {
+                window.defer(cx, |_, cx| decibell_model::actions::takeover::viewer_set_engaged(false, cx));
+            } else if kbm_engaged_now && !self.takeover_was_engaged {
+                window.focus(&self.video_focus, cx);
+            }
+            self.takeover_was_engaged = kbm_engaged_now && window.is_window_active();
             let want_pointer_lock =
                 takeover_kbm && takeover_engaged && takeover_relative && window.is_window_active();
             crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, want_pointer_lock, window);
@@ -827,6 +837,8 @@ impl Render for CallStage {
             let bounds_for_rdown = self.video_bounds.clone();
             let bounds_for_rdown_fs = self.video_bounds.clone();
             let bounds_for_mdown = self.video_bounds.clone();
+            let bounds_for_x1 = self.video_bounds.clone();
+            let bounds_for_x2 = self.video_bounds.clone();
             let video_focus = self.video_focus.clone();
 
             div()
@@ -892,6 +904,11 @@ impl Render for CallStage {
                         cx.stop_propagation();
                     }
                 })
+                .on_modifiers_changed(move |e: &gpui::ModifiersChangedEvent, _, cx| {
+                    if crate::takeover::handle_viewer_modifiers_changed(uid, e, cx) {
+                        cx.stop_propagation();
+                    }
+                })
                 .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, window, cx| {
                     if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_down.get(), stream_w, stream_h, e, cx) {
                         window.focus(&video_focus, cx);
@@ -900,6 +917,16 @@ impl Render for CallStage {
                 })
                 .on_mouse_down(MouseButton::Middle, move |e: &MouseDownEvent, _, cx| {
                     if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_mdown.get(), stream_w, stream_h, e, cx) {
+                        cx.stop_propagation();
+                    }
+                })
+                .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Back), move |e: &MouseDownEvent, _, cx| {
+                    if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_x1.get(), stream_w, stream_h, e, cx) {
+                        cx.stop_propagation();
+                    }
+                })
+                .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Forward), move |e: &MouseDownEvent, _, cx| {
+                    if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_x2.get(), stream_w, stream_h, e, cx) {
                         cx.stop_propagation();
                     }
                 })
@@ -933,6 +960,7 @@ impl Render for CallStage {
                     }
                 }))
                 .children(decibell_shell::probes::probe("call-video"))
+                .children(crate::takeover::window_mouse_up_guard(uid, kbm_engaged_now))
                 .child(div().size_full().child(VideoView::new(&viewer).fit(Fit::Contain)))
                 .when(stalled, |this| this.child(scrim::reconnecting(cx)))
                 .children(takeover_chip)
@@ -1011,6 +1039,7 @@ impl Render for CallStage {
                 .into_any_element()
         } else {
             crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, false, window);
+            self.takeover_was_engaged = false;
             let tiles_cell = self.tiles_size.clone();
             let this = cx.entity().downgrade();
             let tiles_measure = canvas(

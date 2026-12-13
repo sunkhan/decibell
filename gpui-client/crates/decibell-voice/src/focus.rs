@@ -64,6 +64,7 @@ pub struct FocusView {
     /// Where the video was laid out: a stream menu opened from the keyboard sits at its middle.
     bounds: decibell_common::BoundsCell,
     pointer_lock_active: bool,
+    takeover_was_engaged: bool,
     _subs: Vec<Subscription>,
     _watch: Watch,
 }
@@ -123,6 +124,7 @@ impl FocusView {
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
             bounds: decibell_common::BoundsCell::new(),
             pointer_lock_active: false,
+            takeover_was_engaged: false,
             _subs: subs,
             _watch: watch,
         };
@@ -520,11 +522,13 @@ impl Render for FocusView {
         let speak_blocked = decibell_shell::speak_blocked(&model, cx);
         let Some((uid, viewer)) = self.shown.clone() else {
             crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, false, window);
+            self.takeover_was_engaged = false;
             return div().size_full().into_any_element();
         };
         let Some(info) = model.live.voice.streams.read(cx).session(connected.as_ref(), in_call).into_iter().find(|s| s.owner_uid == uid)
         else {
             crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, false, window);
+            self.takeover_was_engaged = false;
             return div().size_full().into_any_element();
         };
         let own = uid == me;
@@ -535,7 +539,7 @@ impl Render for FocusView {
         let label: SharedString = if own { "Your screen".into() } else { format!("{shown_name}'s screen").into() };
         decibell_shell::probes::text("focus-label", &label);
         let state = StreamStates::global(cx).read(cx).get(uid);
-        let (has_picture, stalled) = (state.picture.is_some(), state.stalled);
+        let (has_picture, stalled) = (state.picture.is_some(), state.stalled && viewer.stream().is_stalled());
         let stats = viewer.stream().stats();
         let picture_size = stream_dimensions(state.picture, (stats.width, stats.height), &info);
         let fitted = (!fullscreen).then(|| fit_card(self.stage_size, picture_size, 1.)).flatten();
@@ -548,8 +552,7 @@ impl Render for FocusView {
         decibell_shell::probes::flag("focus-overlay", self.overlay);
         let show_muted_bubble = fullscreen && decibell_shell::shows_muted_bubble(muted_speaking, speak_blocked) && t > 0.;
         decibell_shell::probes::flag("fs-muted-speaking-shown", show_muted_bubble);
-        let theme = cx.theme();
-        let radius = theme.radius_lg;
+        let radius = cx.theme().radius_lg;
         // Where the video sits, for the mini-player's shrink (and the grow out of it).
         let ui = VoiceUi::try_global(cx);
         let grow_to = self.grow.as_ref().map(|g| g.to.clone());
@@ -620,9 +623,17 @@ impl Render for FocusView {
             let t = model.live.voice.takeover.read(cx);
             (t.has_kb_mouse(uid), t.is_engaged(uid), t.is_relative_mouse(uid))
         };
+        let kbm_engaged_now = takeover_kbm && takeover_engaged;
+        if kbm_engaged_now && !window.is_window_active() {
+            window.defer(cx, |_, cx| decibell_model::actions::takeover::viewer_set_engaged(false, cx));
+        } else if kbm_engaged_now && !self.takeover_was_engaged {
+            window.focus(&self.focus, cx);
+        }
+        self.takeover_was_engaged = kbm_engaged_now && window.is_window_active();
         let want_pointer_lock =
             takeover_kbm && takeover_engaged && takeover_relative && window.is_window_active();
         crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, want_pointer_lock, window);
+        let theme = cx.theme();
         let stream_w = info.width;
         let stream_h = info.height;
         let bounds_for_move = self.bounds.clone();
@@ -630,6 +641,8 @@ impl Render for FocusView {
         let bounds_for_rdown = self.bounds.clone();
         let bounds_for_rdown_fs = self.bounds.clone();
         let bounds_for_mdown = self.bounds.clone();
+        let bounds_for_x1 = self.bounds.clone();
+        let bounds_for_x2 = self.bounds.clone();
         let focus_handle = self.focus.clone();
         let takeover_btn = crate::takeover::viewer_action_button(uid, info.takeover_enabled, is_own_stream, cx);
         let takeover_chip = crate::takeover::viewer_status_chip(uid, &label, cx);
@@ -702,6 +715,11 @@ impl Render for FocusView {
                     cx.stop_propagation();
                 }
             })
+            .on_modifiers_changed(move |e: &gpui::ModifiersChangedEvent, _, cx| {
+                if crate::takeover::handle_viewer_modifiers_changed(uid, e, cx) {
+                    cx.stop_propagation();
+                }
+            })
             .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, window, cx| {
                 if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_down.get(), stream_w, stream_h, e, cx) {
                     window.focus(&focus_handle, cx);
@@ -710,6 +728,16 @@ impl Render for FocusView {
             })
             .on_mouse_down(MouseButton::Middle, move |e: &MouseDownEvent, _, cx| {
                 if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_mdown.get(), stream_w, stream_h, e, cx) {
+                    cx.stop_propagation();
+                }
+            })
+            .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Back), move |e: &MouseDownEvent, _, cx| {
+                if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_x1.get(), stream_w, stream_h, e, cx) {
+                    cx.stop_propagation();
+                }
+            })
+            .on_mouse_down(MouseButton::Navigate(gpui::NavigationDirection::Forward), move |e: &MouseDownEvent, _, cx| {
+                if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_x2.get(), stream_w, stream_h, e, cx) {
                     cx.stop_propagation();
                 }
             })
@@ -743,6 +771,7 @@ impl Render for FocusView {
                 }
             }))
             .children(decibell_shell::probes::probe("focus-video"))
+            .children(crate::takeover::window_mouse_up_guard(uid, kbm_engaged_now))
             .child(record)
             .child(div().size_full().when(!growing, |this| {
                 this.child(VideoView::new(&viewer).fit(video_fit).when(!fullscreen, |v| v.rounded(radius - px(1.))))
