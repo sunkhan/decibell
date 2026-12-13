@@ -230,6 +230,13 @@ impl Render for ServerPane {
             .as_ref()
             .and_then(|(_, id)| community.as_ref().and_then(|c| c.channels.read(cx).get(id).cloned()));
         let is_forum = channel.as_ref().is_some_and(|c| c.kind == ChannelKind::Forum);
+        let forum_thread_open = is_forum
+            && self.active_thread.as_ref().is_some_and(|tid| {
+                community
+                    .as_ref()
+                    .and_then(|c| c.threads.read(cx).get(tid))
+                    .is_some_and(|t| Some(&t.parent_channel_id) == self.channel.as_ref().map(|(_, cid)| cid))
+            });
         let active_text_thread: Option<Thread> = if !is_forum {
             self.active_thread
                 .as_ref()
@@ -247,24 +254,26 @@ impl Render for ServerPane {
             self.chat.view(Slot::Chat, window, cx, None)
         };
 
-        // Right panel: hidden on Forum channels (Forums use their own full-width board + split view).
-        let right: Option<gpui::AnyElement> = if is_forum {
-            None
-        } else if crate::slots::pane_builder(cx, Slot::RightPanel).is_some() {
-            Some(self.right.view(Slot::RightPanel, window, cx, None).into_any_element())
-        } else {
-            let t = motion::transition_flag(window, cx, "members-panel-slide", self.members_panel, RIGHT_PANEL_SLIDE);
-            if self.members_panel || t > 0. {
-                let members = self
-                    .members(cx)
-                    .cached(StyleRefinement::default().w(px(crate::members::MEMBERS_WIDTH)).h_full())
-                    .into_any_element();
-                Some(slide_right_panel(crate::members::MEMBERS_WIDTH, t, members))
+        // Right panel: visible on text channels, text threads, and Forum channels while no forum
+        // post is open (opening a forum post slides the members list out so the split post reader
+        // gets the right side).
+        let show_members = self.members_panel && !forum_thread_open;
+        let right: Option<gpui::AnyElement> =
+            if !forum_thread_open && crate::slots::pane_builder(cx, Slot::RightPanel).is_some() {
+                Some(self.right.view(Slot::RightPanel, window, cx, None).into_any_element())
             } else {
-                self.members = None;
-                None
-            }
-        };
+                let t = motion::transition_flag(window, cx, "members-panel-slide", show_members, RIGHT_PANEL_SLIDE);
+                if show_members || t > 0. {
+                    let members = self
+                        .members(cx)
+                        .cached(StyleRefinement::default().w(px(crate::members::MEMBERS_WIDTH)).h_full())
+                        .into_any_element();
+                    Some(slide_right_panel(crate::members::MEMBERS_WIDTH, t, members))
+                } else {
+                    self.members = None;
+                    None
+                }
+            };
 
         let theme = cx.theme();
         let me = model.auth.read(cx).uid;
@@ -614,12 +623,12 @@ impl Render for ServerPane {
                     });
             }
 
-            if !is_forum {
+            if !forum_thread_open {
                 bar = bar.child(
                     div()
                         .id("members-toggle")
                         .group("members-toggle")
-                        .when(active_text_thread.is_some(), |s| s)
+                        .when(is_forum, |s| s.ml_auto())
                         .flex()
                         .flex_none()
                         .size_8()
@@ -642,8 +651,8 @@ impl Render for ServerPane {
                         .child(
                             Icon::new(IconName::ShellPanel)
                                 .size(px(18.))
-                                .color(theme.color_text_muted)
-                                .group_hover("members-toggle", theme.color_text_secondary),
+                                .color(if visible { theme.color_text_bright } else { theme.color_text_muted })
+                                .group_hover("members-toggle", theme.color_text_bright),
                         ),
                 );
             } else {

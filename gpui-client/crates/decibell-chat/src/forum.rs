@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 
-use decibell_common::{Watch, display_name};
+use decibell_common::{Watch, display_name, person_name_color};
 use decibell_model::actions::threads::{self, EditThreadRequest, NewThreadRequest};
 use decibell_model::regional::Regional;
 use decibell_model::stores::community::{Channel, ChannelKind, ForumTag, Thread};
@@ -49,7 +49,7 @@ pub struct ForumPane {
     /// Delete post confirmation.
     confirm_delete: Option<ChannelId>,
     scroll: ScrollHandle,
-    community: Option<(ServerId, [Subscription; 2])>,
+    community: Option<(ServerId, [Subscription; 4])>,
     _subs: Vec<Subscription>,
     _watch: Watch,
 }
@@ -57,7 +57,7 @@ pub struct ForumPane {
 impl ForumPane {
     pub fn for_active_channel(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = Model::global(cx).clone();
-        let search_input = cx.new(|cx| InputState::single_line(window, cx).max_length(128).placeholder("Search posts…"));
+        let search_input = cx.new(|cx| InputState::single_line(window, cx).max_length(128).placeholder("Search or create a post…"));
         let post_title = cx.new(|cx| InputState::single_line(window, cx).max_length(100).placeholder("Post title…"));
         let post_body = cx.new(|cx| InputState::multi_line(window, cx).max_length(4000).placeholder("Write your post…"));
 
@@ -263,6 +263,8 @@ impl Render for ForumPane {
                     [
                         cx.observe(&c.channels, |_, _, cx| cx.notify()),
                         cx.observe(&c.threads, |_, _, cx| cx.notify()),
+                        cx.observe(&c.roster, |_, _, cx| cx.notify()),
+                        cx.observe(&c.roles, |_, _, cx| cx.notify()),
                     ],
                 )
             });
@@ -385,73 +387,18 @@ impl Render for ForumPane {
             theme.radius_lg,
         );
 
-        // ── Top Toolbar (Search, Sort, Active/Archived, New Post) ──
-        let toolbar = div()
+        // ── Top Search + New Post Row (Discord-style full-width bar) ──
+        let search_row = div()
             .flex()
-            .flex_wrap()
             .items_center()
-            .gap_2()
-            .child(div().flex_1().min_w(px(180.)).child(TextField::new("forum-search").editor(&self.search_input)))
+            .gap_2p5()
+            .w_full()
             .child(
-                div()
-                    .id("forum-sort-toggle")
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1p5()
-                    .rounded(radius_md)
-                    .border_1()
-                    .border_color(border_divider)
-                    .bg(bg_light)
-                    .px_2p5()
-                    .py_1p5()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(surface_hover))
-                    .tooltip(title_tooltip("Switch sort order"))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.sort = if this.sort == 0 { 1 } else { 0 };
-                        this.reload_list(cx);
-                        cx.notify();
-                    }))
-                    .child(
-                        Label::new(if self.sort == 0 { "Recent" } else { "Newest" })
-                            .size(12.)
-                            .weight(500.)
-                            .color(text_secondary),
-                    ),
-            )
-            .child(
-                div()
-                    .id("forum-archived-toggle")
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap_1()
-                    .rounded(radius_md)
-                    .border_1()
-                    .border_color(if self.show_archived { accent } else { border_divider })
-                    .bg(if self.show_archived { accent_soft } else { bg_light })
-                    .px_2p5()
-                    .py_1p5()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(surface_hover))
-                    .tooltip(title_tooltip(if self.show_archived { "Showing archived posts" } else { "Show archived posts" }))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.show_archived = !this.show_archived;
-                        this.reload_list(cx);
-                        cx.notify();
-                    }))
-                    .child(
-                        Icon::new(IconName::ChatArchive)
-                            .size(px(13.))
-                            .color(if self.show_archived { accent_bright } else { text_muted }),
-                    )
-                    .child(
-                        Label::new(if self.show_archived { "Archived" } else { "Active" })
-                            .size(12.)
-                            .weight(500.)
-                            .color(if self.show_archived { accent_bright } else { text_secondary }),
-                    ),
+                div().flex_1().min_w(px(160.)).child(
+                    TextField::new("forum-search")
+                        .leading_icon(IconName::SettingsSearch)
+                        .editor(&self.search_input),
+                ),
             )
             .when(can_create, |this| {
                 let open = self.composing;
@@ -460,12 +407,12 @@ impl Render for ForumPane {
                         .id("forum-new-post-btn")
                         .flex()
                         .flex_none()
+                        .h_10()
                         .items_center()
                         .gap_1p5()
                         .rounded(radius_md)
                         .bg(if open { surface_active } else { accent })
-                        .px_3()
-                        .py_1p5()
+                        .px_3p5()
                         .cursor_pointer()
                         .hover(move |s| s.bg(if open { surface_hover } else { accent_hover }))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -476,10 +423,16 @@ impl Render for ForumPane {
                             cx.notify();
                         }))
                         .child(
-                            Label::new(if open { "Close" } else { "+ New Post" })
-                                .size(12.5)
-                                .weight(600.)
+                            Icon::new(if open { IconName::Close } else { IconName::ChatForum })
+                                .size(px(14.))
                                 .color(if open { text_primary } else { on_accent }),
+                        )
+                        .child(
+                            Label::new(if open { "Close" } else { "New Post" })
+                                .size(13.)
+                                .weight(600.)
+                                .color(if open { text_primary } else { on_accent })
+                                .nowrap(),
                         ),
                 )
             });
@@ -505,65 +458,134 @@ impl Render for ForumPane {
                 )
         });
 
-        // ── Custom Tag Filter Bar ──
-        let tag_bar = (!channel.forum_tags.is_empty()).then(|| {
+        // ── Filter & Sort Pill Bar (Sort, Active/Archived, Tag Pills) ──
+        let filter_bar = {
             let has_filter = !self.selected_tags.is_empty();
-            let mut bar = div().flex().flex_wrap().items_center().gap_1p5();
-            bar = bar.child(
-                div()
-                    .id("forum-filter-all")
-                    .rounded_full()
-                    .border_1()
-                    .border_color(if !has_filter { accent } else { border_divider })
-                    .bg(if !has_filter { accent_soft } else { bg_light })
-                    .px_2p5()
-                    .py_0p5()
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(surface_hover))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        if !this.selected_tags.is_empty() {
-                            this.selected_tags.clear();
-                            this.reload_list(cx);
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        Label::new("All")
-                            .size(11.5)
-                            .weight(600.)
-                            .color(if !has_filter { accent_bright } else { text_muted }),
-                    ),
-            );
-            for tag in &channel.forum_tags {
-                let tid = tag.id;
-                let selected = self.selected_tags.contains(&tid);
-                let col = tag_color(tag, accent);
-                bar = bar.child(
+            let mut bar = div().flex().flex_wrap().items_center().gap_1p5().w_full();
+            bar = bar
+                .child(
                     div()
-                        .id(SharedString::from(format!("forum-filter-tag-{tid}")))
+                        .id("forum-sort-toggle")
                         .flex()
+                        .flex_none()
                         .items_center()
                         .gap_1p5()
                         .rounded_full()
                         .border_1()
-                        .border_color(if selected { col } else { border_divider })
-                        .bg(if selected { col.opacity(0.18) } else { bg_light })
-                        .px_2p5()
-                        .py_0p5()
+                        .border_color(border_divider)
+                        .bg(bg_dark)
+                        .px_3()
+                        .py_1()
                         .cursor_pointer()
-                        .hover(move |s| s.bg(col.opacity(0.14)))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_filter_tag(tid, cx)))
-                        .child(div().size(px(7.)).rounded_full().bg(col))
+                        .hover(move |s| s.bg(surface_hover).border_color(border))
+                        .tooltip(title_tooltip("Switch sort order"))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.sort = if this.sort == 0 { 1 } else { 0 };
+                            this.reload_list(cx);
+                            cx.notify();
+                        }))
                         .child(
-                            Label::new(tag.name.clone())
-                                .size(11.5)
-                                .weight(if selected { 600. } else { 500. })
-                                .color(if selected { text_bright } else { text_secondary }),
+                            Label::new(if self.sort == 0 { "Sort: Recent" } else { "Sort: Newest" })
+                                .size(12.)
+                                .weight(500.)
+                                .color(text_secondary)
+                                .nowrap(),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("forum-archived-toggle")
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap_1()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(if self.show_archived { accent } else { border_divider })
+                        .bg(if self.show_archived { accent_soft } else { bg_dark })
+                        .px_3()
+                        .py_1()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(surface_hover).border_color(border))
+                        .tooltip(title_tooltip(if self.show_archived { "Showing archived posts" } else { "Show archived posts" }))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.show_archived = !this.show_archived;
+                            this.reload_list(cx);
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(IconName::ChatArchive)
+                                .size(px(12.5))
+                                .color(if self.show_archived { accent_bright } else { text_muted }),
+                        )
+                        .child(
+                            Label::new(if self.show_archived { "Archived" } else { "Active" })
+                                .size(12.)
+                                .weight(500.)
+                                .color(if self.show_archived { accent_bright } else { text_secondary })
+                                .nowrap(),
+                        ),
+                );
+            if !channel.forum_tags.is_empty() {
+                bar = bar.child(div().mx_1().flex_none().h_4().w(px(1.)).bg(border_divider));
+                for tag in &channel.forum_tags {
+                    let tid = tag.id;
+                    let selected = self.selected_tags.contains(&tid);
+                    let col = tag_color(tag, accent);
+                    bar = bar.child(
+                        div()
+                            .id(SharedString::from(format!("forum-filter-tag-{tid}")))
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(if selected { col } else { border_divider })
+                            .bg(if selected { col.opacity(0.18) } else { bg_dark })
+                            .px_2p5()
+                            .py_1()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(col.opacity(0.14)).border_color(col.opacity(0.5)))
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_filter_tag(tid, cx)))
+                            .child(div().size(px(7.)).rounded_full().bg(col))
+                            .child(
+                                Label::new(tag.name.clone())
+                                    .size(12.)
+                                    .weight(if selected { 600. } else { 500. })
+                                    .color(if selected { text_bright } else { text_secondary })
+                                    .nowrap(),
+                            ),
+                    );
+                }
+                bar = bar.child(
+                    div()
+                        .id("forum-filter-all")
+                        .rounded_full()
+                        .border_1()
+                        .border_color(if !has_filter { accent } else { border_divider })
+                        .bg(if !has_filter { accent_soft } else { bg_dark })
+                        .px_2p5()
+                        .py_1()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(surface_hover))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            if !this.selected_tags.is_empty() {
+                                this.selected_tags.clear();
+                                this.reload_list(cx);
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            Label::new("All")
+                                .size(12.)
+                                .weight(if !has_filter { 600. } else { 500. })
+                                .color(if !has_filter { accent_bright } else { text_muted })
+                                .nowrap(),
                         ),
                 );
             }
             bar
-        });
+        };
 
         // ── Inline New Post Composer ──
         let composer_card = (self.composing && can_create).then(|| {
@@ -670,8 +692,8 @@ impl Render for ForumPane {
                 )
         });
 
-        // ── Post Cards Feed ──
-        let mut cards: Vec<AnyElement> = Vec::with_capacity(all_posts.len());
+        // ── Full-Width Discord-Style Post Cards Feed ──
+        let mut cards: Vec<AnyElement> = Vec::with_capacity(all_posts.len() + 1);
         if all_posts.is_empty() {
             cards.push(
                 div()
@@ -695,32 +717,89 @@ impl Render for ForumPane {
                     .into_any_element(),
             );
         } else {
+            let has_pinned = all_posts.iter().any(|p| p.pinned);
+            let mut emitted_regular_header = false;
             for post in &all_posts {
+                if has_pinned && !post.pinned && !emitted_regular_header {
+                    emitted_regular_header = true;
+                    cards.push(
+                        div()
+                            .pt_2()
+                            .pb_0p5()
+                            .child(
+                                Label::new("Older Posts")
+                                    .font(FontRole::Channel)
+                                    .size(12.)
+                                    .weight(500.)
+                                    .color(text_muted),
+                            )
+                            .into_any_element(),
+                    );
+                }
                 let pid = post.id.clone();
                 let ch_open = channel_id.clone();
                 let selected = open_post.as_ref().is_some_and(|p| p.id == post.id);
                 let author = display_name(Some(server), post.creator_uid, &post.creator_name, cx);
+                let author_color = person_name_color(Some(server), post.creator_uid, cx);
                 let time_label = format_post_time(post.last_activity_at.max(post.created_at));
-                let mut post_tag_chips = div().flex().flex_wrap().items_center().gap_1();
+                let preview_line = post.starter_preview.replace('\n', " ");
+                let preview_trimmed = preview_line.trim();
+                let has_top_badges = post.pinned || post.locked || !post.tag_ids.is_empty();
+
+                let mut top_badges = div().flex().flex_wrap().items_center().gap_1p5();
+                if post.pinned {
+                    top_badges = top_badges.child(
+                        div()
+                            .id(SharedString::from(format!("forum-pin-{pid}")))
+                            .flex()
+                            .size_5()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(accent.opacity(0.22))
+                            .tooltip(title_tooltip("Pinned post"))
+                            .child(Icon::new(IconName::ChatPin).size(px(11.)).color(accent_bright)),
+                    );
+                }
+                if post.locked {
+                    top_badges = top_badges.child(
+                        div()
+                            .id(SharedString::from(format!("forum-lock-{pid}")))
+                            .flex()
+                            .size_5()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(warning.opacity(0.18))
+                            .tooltip(title_tooltip("Locked post"))
+                            .child(Icon::new(IconName::ChatLock).size(px(11.)).color(warning)),
+                    );
+                }
                 for tid in &post.tag_ids {
                     if let Some(ft) = channel.forum_tags.iter().find(|t| t.id == *tid) {
                         let col = tag_color(ft, accent);
-                        post_tag_chips = post_tag_chips.child(
+                        top_badges = top_badges.child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_1()
                                 .rounded_full()
-                                .bg(col.opacity(0.16))
+                                .border_1()
+                                .border_color(col.opacity(0.28))
+                                .bg(col.opacity(0.14))
                                 .px_2()
                                 .py(px(1.5))
                                 .child(div().size(px(6.)).rounded_full().bg(col))
-                                .child(Label::new(ft.name.clone()).size(11.).weight(500.).color(text_primary)),
+                                .child(Label::new(ft.name.clone()).size(11.5).weight(500.).color(text_primary).nowrap()),
                         );
                     }
                 }
+
                 let card = div()
                     .id(SharedString::from(format!("forum-post-card-{pid}")))
+                    .w_full()
                     .flex()
                     .flex_col()
                     .gap_1p5()
@@ -728,102 +807,101 @@ impl Render for ForumPane {
                     .border_1()
                     .border_color(if selected { accent } else { border_divider })
                     .bg(if selected { surface_active } else { bg_dark })
-                    .px_3p5()
+                    .px_4()
                     .py_3()
                     .cursor_pointer()
                     .when(!selected, |s| s.hover(move |h| h.bg(bg_light).border_color(border)))
                     .on_click(move |_: &ClickEvent, _, cx| {
                         threads::open_thread(server, ch_open.clone(), pid.clone(), cx);
                     })
-                    // Title + status badges
+                    // Top badges row (Pinned circle / Locked / Tag pills)
+                    .when(has_top_badges, |s| s.child(top_badges))
+                    // Bold post title
+                    .child(
+                        Label::new(post.name.clone())
+                            .font(FontRole::Display)
+                            .size(15.)
+                            .weight(600.)
+                            .color(text_bright)
+                            .truncate(),
+                    )
+                    // Author: preview snippet (single-line, role-colored author like Discord)
                     .child(
                         div()
                             .flex()
-                            .items_center()
+                            .items_baseline()
                             .gap_1p5()
-                            .when(post.pinned, |s| {
-                                s.child(Icon::new(IconName::ChatPin).size(px(13.)).color(accent_bright))
-                            })
-                            .when(post.locked, |s| {
-                                s.child(Icon::new(IconName::ChatLock).size(px(13.)).color(warning))
-                            })
+                            .min_w_0()
+                            .w_full()
                             .child(
-                                div().min_w_0().flex_1().child(
-                                    Label::new(post.name.clone())
-                                        .font(FontRole::Display)
-                                        .size(14.5)
-                                        .weight(600.)
-                                        .color(text_bright)
-                                        .truncate(),
-                                ),
-                            ),
+                                Label::new(if preview_trimmed.is_empty() {
+                                    author.clone()
+                                } else {
+                                    SharedString::from(format!("{author}:"))
+                                })
+                                .font(FontRole::Channel)
+                                .size(13.)
+                                .weight(500.)
+                                .color(author_color)
+                                .nowrap(),
+                            )
+                            .when(!preview_trimmed.is_empty(), |s| {
+                                s.child(
+                                    div().min_w_0().flex_1().child(
+                                        Label::new(SharedString::from(preview_trimmed.to_string()))
+                                            .size(13.)
+                                            .color(text_secondary)
+                                            .truncate(),
+                                    ),
+                                )
+                            }),
                     )
-                    // Preview snippet
-                    .when(!post.starter_preview.is_empty(), |s| {
-                        s.child(
-                            Label::new(post.starter_preview.clone())
-                                .size(12.5)
-                                .line_height(18.)
-                                .color(text_secondary)
-                                .truncate(),
-                        )
-                    })
-                    // Tag chips
-                    .when(!post.tag_ids.is_empty(), |s| s.child(post_tag_chips))
-                    // Footer meta
+                    // Compact left-aligned footer meta (messages, attachments, relative time)
                     .child(
                         div()
                             .mt_0p5()
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .gap_2()
+                            .gap_2p5()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
-                                    .min_w_0()
-                                    .child(Label::new(author).size(11.5).weight(500.).color(text_muted).truncate())
-                                    .when(!time_label.is_empty(), |s| {
-                                        s.child(Label::new(format!("· {time_label}")).size(11.5).color(text_muted))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_none()
-                                    .items_center()
-                                    .gap_2p5()
-                                    .when(post.starter_attachment_count > 0, |s| {
-                                        s.child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .child(Icon::new(IconName::ComposerAttach).size(px(11.5)).color(text_muted))
-                                                .child(
-                                                    Label::new(post.starter_attachment_count.to_string())
-                                                        .font(FontRole::Meta)
-                                                        .size(11.5)
-                                                        .color(text_muted),
-                                                ),
-                                        )
-                                    })
+                                    .gap_1()
+                                    .child(Icon::new(IconName::ChatThread).size(px(12.5)).color(text_muted))
                                     .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(Icon::new(IconName::ChatThread).size(px(12.)).color(text_muted))
-                                            .child(
-                                                Label::new(post.message_count.to_string())
-                                                    .font(FontRole::Meta)
-                                                    .size(11.5)
-                                                    .color(text_muted),
-                                            ),
+                                        Label::new(post.message_count.to_string())
+                                            .font(FontRole::Meta)
+                                            .size(12.)
+                                            .color(text_muted)
+                                            .nowrap(),
                                     ),
-                            ),
+                            )
+                            .when(post.starter_attachment_count > 0, |s| {
+                                s.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(Icon::new(IconName::ComposerAttach).size(px(12.)).color(text_muted))
+                                        .child(
+                                            Label::new(post.starter_attachment_count.to_string())
+                                                .font(FontRole::Meta)
+                                                .size(12.)
+                                                .color(text_muted)
+                                                .nowrap(),
+                                        ),
+                                )
+                            })
+                            .when(!time_label.is_empty(), |s| {
+                                s.child(
+                                    Label::new(format!("·  {time_label}"))
+                                        .font(FontRole::Meta)
+                                        .size(12.)
+                                        .color(text_muted)
+                                        .nowrap(),
+                                )
+                            }),
                     );
                 cards.push(card.into_any_element());
             }
@@ -846,13 +924,12 @@ impl Render for ForumPane {
                     .flex_none()
                     .flex_col()
                     .gap_2p5()
-                    .border_b_1()
-                    .border_color(border_divider)
                     .px_4()
-                    .py_3()
-                    .child(toolbar)
+                    .pt_3p5()
+                    .pb_2p5()
+                    .child(search_row)
+                    .child(filter_bar)
                     .children(guidelines)
-                    .children(tag_bar)
                     .children(composer_card),
             )
             .child(
@@ -864,8 +941,10 @@ impl Render for ForumPane {
                             .flex()
                             .flex_col()
                             .gap_2()
-                            .p_4()
-                            .when(!split, |s| s.max_w(px(860.)).w_full().mx_auto())
+                            .w_full()
+                            .px_4()
+                            .pt_1()
+                            .pb_4()
                             .children(cards),
                     ),
             );
