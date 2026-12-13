@@ -660,6 +660,7 @@ impl CommunityClient {
                 resolution_height,
                 chosen_codec,
                 enforced_codec,
+                takeover_enabled: false,
             }),
             None,
         );
@@ -1726,6 +1727,7 @@ impl CommunityClient {
                             current_codec: s.current_codec,
                             enforced_codec: s.enforced_codec,
                             watcher_count: s.watcher_count,
+                            takeover_enabled: s.takeover_enabled,
                         })
                         .collect();
                     events::emit_stream_presence_updated(
@@ -1762,6 +1764,11 @@ impl CommunityClient {
                         new_fps: notify.new_fps,
                         reason: notify.reason,
                     });
+                }
+                Some(packet::Payload::TakeoverSignal(sig)) => {
+                    if let Some(inbound) = crate::api::takeover::from_proto(&sig) {
+                        crate::remote_input::on_inbound_signal(inbound);
+                    }
                 }
                 Some(packet::Payload::StreamWatcherNotify(notify)) => {
                     let evt = crate::state::WatcherEvent {

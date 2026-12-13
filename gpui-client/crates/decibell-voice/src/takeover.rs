@@ -1,0 +1,831 @@
+//! Shared UI helpers and input-routing math for remote game takeover
+//! (`FocusView`, `CallStage`, `VoicePane`, `GoLiveDialog`).
+
+use decibell_common::user_name;
+use decibell_model::actions::takeover::{
+    self, CAP_GAMEPAD, CAP_KB_MOUSE, MOUSE_BTN_LEFT, MOUSE_BTN_MIDDLE, MOUSE_BTN_RIGHT,
+    MOUSE_BTN_X1, MOUSE_BTN_X2,
+};
+use decibell_model::live::hotkeys::event_code;
+use decibell_model::{Model, Uid};
+use decibell_ui::{ActiveTheme as _, Label, title_tooltip};
+use gpui::{
+    AnyElement, App, Bounds, ClickEvent, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent,
+    SharedString, Window, div, prelude::*,
+};
+
+use crate::scrim::{black, white};
+
+/// Shown under the "Allow remote control requests" setting when running under X11 on Linux.
+pub const X11_HOST_NOTICE: &str =
+    "Hosting remote control on Linux requires a Wayland session. You can still request control of someone else's stream.";
+
+/// Synchronize GPUI window pointer lock with viewer 3D-mouse engagement.
+pub fn sync_pointer_lock(lock_active: &mut bool, want_lock: bool, window: &Window) {
+    if want_lock && !*lock_active {
+        *lock_active = true;
+        window.set_pointer_lock(Some(Box::new(|dx, dy| {
+            let ix = dx.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            let iy = dy.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+            if ix != 0 || iy != 0 {
+                takeover::viewer_push_mouse_rel(ix, iy);
+            }
+        })));
+    } else if !want_lock && *lock_active {
+        *lock_active = false;
+        window.set_pointer_lock(None);
+    }
+}
+
+/// Map a GPUI mouse button to our wire bitmask.
+pub fn mouse_button_mask(btn: MouseButton) -> Option<u8> {
+    match btn {
+        MouseButton::Left => Some(MOUSE_BTN_LEFT),
+        MouseButton::Right => Some(MOUSE_BTN_RIGHT),
+        MouseButton::Middle => Some(MOUSE_BTN_MIDDLE),
+        MouseButton::Navigate(gpui::NavigationDirection::Back) => Some(MOUSE_BTN_X1),
+        MouseButton::Navigate(gpui::NavigationDirection::Forward) => Some(MOUSE_BTN_X2),
+    }
+}
+
+/// Map a point inside `bounds` (the `VideoView` box rendered with `Fit::Contain`)
+/// to normalized `(0.0..=1.0, 0.0..=1.0)` coordinates inside the stream picture.
+/// Returns `None` when the pointer is over a letterbox bar or bounds are empty.
+pub fn fit_contain_norm(
+    bounds: Bounds<Pixels>,
+    stream_w: u32,
+    stream_h: u32,
+    pos: Point<Pixels>,
+) -> Option<(f32, f32)> {
+    let bw = f32::from(bounds.size.width);
+    let bh = f32::from(bounds.size.height);
+    if bw <= 1.0 || bh <= 1.0 {
+        return None;
+    }
+    let (cw, ch) = if stream_w > 0 && stream_h > 0 {
+        let aspect = (stream_w as f32) / (stream_h as f32);
+        let box_aspect = bw / bh;
+        if box_aspect > aspect {
+            (bh * aspect, bh)
+        } else {
+            (bw, bw / aspect)
+        }
+    } else {
+        (bw, bh)
+    };
+    let ox = f32::from(bounds.origin.x) + (bw - cw) * 0.5;
+    let oy = f32::from(bounds.origin.y) + (bh - ch) * 0.5;
+    let rx = (f32::from(pos.x) - ox) / cw;
+    let ry = (f32::from(pos.y) - oy) / ch;
+    if (0.0..=1.0).contains(&rx) && (0.0..=1.0).contains(&ry) {
+        Some((rx, ry))
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if the viewer pressed the local capture-release chord
+/// (`Shift+Escape` or `Ctrl+Alt+Escape`), pausing remote input without dropping the grant.
+pub fn is_release_chord(e: &KeyDownEvent) -> bool {
+    let m = &e.keystroke.modifiers;
+    let is_esc = e.keystroke.key == "escape"
+        || event_code(e.code, &e.keystroke).as_deref() == Some("Escape");
+    is_esc && (m.shift || (m.control && m.alt))
+}
+
+/// Returns `true` if the viewer pressed `Ctrl+Alt+L` to toggle 3D pointer-lock mouse mode.
+pub fn is_toggle_relative_chord(e: &KeyDownEvent) -> bool {
+    let m = &e.keystroke.modifiers;
+    let is_l = e.keystroke.key.eq_ignore_ascii_case("l")
+        || event_code(e.code, &e.keystroke).as_deref() == Some("KeyL");
+    is_l && m.control && m.alt && !m.shift && !m.platform
+}
+
+/// Route a focused viewer keyboard press into the core takeover engine.
+/// Returns `true` when consumed by takeover.
+pub fn handle_viewer_key_down(
+    host_uid: Uid,
+    e: &KeyDownEvent,
+    window: &Window,
+    cx: &mut App,
+) -> bool {
+    let Some(model) = cx.try_global::<Model>().cloned() else {
+        return false;
+    };
+    let (engaged, has_kbm, relative) = {
+        let t = model.live.voice.takeover.read(cx);
+        (
+            t.is_engaged(host_uid),
+            t.has_kb_mouse(host_uid),
+            t.is_relative_mouse(host_uid),
+        )
+    };
+    if !engaged || !has_kbm {
+        return false;
+    }
+    if is_release_chord(e) {
+        window.set_pointer_lock(None);
+        takeover::viewer_set_engaged(false, cx);
+        return true;
+    }
+    if is_toggle_relative_chord(e) {
+        if relative {
+            window.set_pointer_lock(None);
+        }
+        takeover::viewer_set_relative_mouse(!relative, cx);
+        return true;
+    }
+    if let Some(code) = event_code(e.code, &e.keystroke) {
+        takeover::viewer_push_key(&code, true);
+    }
+    true
+}
+
+/// Route a focused viewer keyboard release into the core takeover engine.
+pub fn handle_viewer_key_up(host_uid: Uid, e: &KeyUpEvent, cx: &mut App) -> bool {
+    let Some(model) = cx.try_global::<Model>().cloned() else {
+        return false;
+    };
+    let t = model.live.voice.takeover.read(cx);
+    if !t.is_engaged(host_uid) || !t.has_kb_mouse(host_uid) {
+        return false;
+    }
+    if let Some(code) = event_code(e.code, &e.keystroke) {
+        takeover::viewer_push_key(&code, false);
+    }
+    true
+}
+
+/// Route viewer absolute mouse movement when engaged (zero UI notifications).
+/// In 3D relative mode, motion deltas come straight from `Window::set_pointer_lock`.
+pub fn handle_viewer_mouse_move(
+    host_uid: Uid,
+    bounds: Bounds<Pixels>,
+    stream_w: u32,
+    stream_h: u32,
+    e: &MouseMoveEvent,
+    cx: &App,
+) {
+    let Some(model) = cx.try_global::<Model>() else {
+        return;
+    };
+    let t = model.live.voice.takeover.read(cx);
+    if !t.is_engaged(host_uid) || !t.has_kb_mouse(host_uid) || t.is_relative_mouse(host_uid) {
+        return;
+    }
+    if let Some((nx, ny)) = fit_contain_norm(bounds, stream_w, stream_h, e.position) {
+        takeover::viewer_push_mouse_abs(nx, ny);
+    }
+}
+
+/// Route viewer mouse button down when engaged. Returns `true` when consumed.
+pub fn handle_viewer_mouse_down(
+    host_uid: Uid,
+    bounds: Bounds<Pixels>,
+    stream_w: u32,
+    stream_h: u32,
+    e: &MouseDownEvent,
+    cx: &mut App,
+) -> bool {
+    let Some(model) = cx.try_global::<Model>().cloned() else {
+        return false;
+    };
+    let (has_kbm, engaged, relative) = {
+        let t = model.live.voice.takeover.read(cx);
+        (
+            t.has_kb_mouse(host_uid),
+            t.is_engaged(host_uid),
+            t.is_relative_mouse(host_uid),
+        )
+    };
+    if !has_kbm {
+        return false;
+    }
+    if !engaged {
+        if e.button == MouseButton::Left {
+            takeover::viewer_set_engaged(true, cx);
+            return true;
+        }
+        return false;
+    }
+    if !relative
+        && let Some((nx, ny)) = fit_contain_norm(bounds, stream_w, stream_h, e.position)
+    {
+        takeover::viewer_push_mouse_abs(nx, ny);
+    }
+    if let Some(mask) = mouse_button_mask(e.button) {
+        takeover::viewer_push_mouse_button(mask, true);
+    }
+    true
+}
+
+/// Route viewer mouse button release when engaged.
+pub fn handle_viewer_mouse_up(host_uid: Uid, e: &MouseUpEvent, cx: &App) -> bool {
+    let Some(model) = cx.try_global::<Model>() else {
+        return false;
+    };
+    let t = model.live.voice.takeover.read(cx);
+    if !t.is_engaged(host_uid) || !t.has_kb_mouse(host_uid) {
+        return false;
+    }
+    if let Some(mask) = mouse_button_mask(e.button) {
+        takeover::viewer_push_mouse_button(mask, false);
+    }
+    true
+}
+
+/// Route viewer scroll wheel when engaged.
+pub fn handle_viewer_wheel(host_uid: Uid, e: &ScrollEvent, cx: &App) -> bool {
+    let Some(model) = cx.try_global::<Model>() else {
+        return false;
+    };
+    let t = model.live.voice.takeover.read(cx);
+    if !t.is_engaged(host_uid) || !t.has_kb_mouse(host_uid) {
+        return false;
+    }
+    let (dx, dy) = match e.delta {
+        ScrollDelta::Lines(p) => ((p.x * 120.0).round() as i16, (p.y * 120.0).round() as i16),
+        ScrollDelta::Pixels(p) => (
+            (f32::from(p.x) * 3.0).round() as i16,
+            (f32::from(p.y) * 3.0).round() as i16,
+        ),
+    };
+    takeover::viewer_push_wheel(dx, dy);
+    true
+}
+
+fn describe_requested_caps(name: &str, caps: u32) -> String {
+    let wants_kbm = (caps & CAP_KB_MOUSE) != 0;
+    let wants_pad = (caps & CAP_GAMEPAD) != 0;
+    match (wants_kbm, wants_pad) {
+        (true, true) => format!("{name} wants keyboard, mouse & controller access"),
+        (false, true) => format!("{name} wants to play with a virtual controller"),
+        _ => format!("{name} wants keyboard & mouse control of your stream"),
+    }
+}
+
+fn format_controller_badge(name: &str, caps: u32, gamepad_slot: u8, paused: bool) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if (caps & CAP_KB_MOUSE) != 0 {
+        parts.push("KB+M".to_string());
+    }
+    if (caps & CAP_GAMEPAD) != 0 {
+        if gamepad_slot > 0 {
+            parts.push(format!("P{gamepad_slot}"));
+        } else {
+            parts.push("Gamepad".to_string());
+        }
+    }
+    let caps_tag = if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", parts.join(" + "))
+    };
+    if paused {
+        format!("{name}{caps_tag} (paused)")
+    } else {
+        format!("{name}{caps_tag}")
+    }
+}
+
+/// Host overlay bar rendered at the top of the voice/call stage whenever there
+/// are pending takeover requests or active controllers on our stream.
+pub fn host_banner(cx: &App) -> Option<AnyElement> {
+    let model = cx.try_global::<Model>()?;
+    let snap = model.live.voice.takeover.read(cx).state.clone();
+    if snap.pending_requests.is_empty() && snap.active_controllers.is_empty() {
+        return None;
+    }
+    let theme = cx.theme();
+    let gamepad_ok = snap.gamepad_backend_available;
+    let gamepad_missing_tip = snap.gamepad_backend_detail.clone().unwrap_or_else(|| {
+        "Virtual controller driver unavailable — install ViGEmBus (Windows) or enable /dev/uinput (Linux)."
+            .to_string()
+    });
+    let mut rows = div()
+        .flex()
+        .flex_col()
+        .gap_1p5()
+        .px_4()
+        .py_2()
+        .bg(theme.color_bg_dark)
+        .border_b_1()
+        .border_color(theme.color_border_divider);
+
+    let empty_name = SharedString::default();
+    for req in snap.pending_requests {
+        let uid = req.uid;
+        let name = user_name(uid, &empty_name, cx);
+        let title = describe_requested_caps(&name, req.requested_caps);
+        let warn = snap.host_fullscreen_capture;
+        let tip = gamepad_missing_tip.clone();
+        let gamepad_btn = if gamepad_ok {
+            pill_button(
+                ("takeover-allow-pad", uid as u64),
+                "Allow Gamepad",
+                theme.color_accent,
+                theme.color_on_accent,
+                cx,
+                move |_, _, cx| takeover::host_grant(uid, CAP_GAMEPAD, cx),
+            )
+            .into_any_element()
+        } else {
+            div()
+                .id(("takeover-allow-pad-disabled", uid as u64))
+                .px_2p5()
+                .py_1()
+                .rounded(theme.radius_sm)
+                .bg(theme.color_surface_hover)
+                .opacity(0.5)
+                .tooltip(title_tooltip(tip))
+                .child(
+                    Label::new("Gamepad unavailable")
+                        .size(12.)
+                        .weight(600.)
+                        .color(theme.color_text_muted)
+                        .nowrap(),
+                )
+                .into_any_element()
+        };
+
+        rows = rows.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap_3()
+                .rounded(theme.radius_md)
+                .border_1()
+                .border_color(theme.color_accent.opacity(0.4))
+                .bg(theme.color_accent.opacity(0.1))
+                .px_3()
+                .py_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            Label::new(title)
+                                .size(13.)
+                                .weight(600.)
+                                .color(theme.color_text_bright),
+                        )
+                        .when(warn, |this| {
+                            this.child(
+                                Label::new(
+                                    "Full screen shared — KB + Mouse lets them interact with any visible window.",
+                                )
+                                .size(11.)
+                                .color(theme.color_warning),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1p5()
+                        .child(gamepad_btn)
+                        .child(pill_button(
+                            ("takeover-allow-kbm", uid as u64),
+                            "Allow KB + Mouse",
+                            theme.color_accent,
+                            theme.color_on_accent,
+                            cx,
+                            move |_, _, cx| takeover::host_grant(uid, CAP_KB_MOUSE, cx),
+                        ))
+                        .when(gamepad_ok, |this| {
+                            this.child(pill_button(
+                                ("takeover-allow-both", uid as u64),
+                                "Allow Both",
+                                theme.color_bg_tertiary,
+                                theme.color_text_bright,
+                                cx,
+                                move |_, _, cx| {
+                                    takeover::host_grant(uid, CAP_KB_MOUSE | CAP_GAMEPAD, cx)
+                                },
+                            ))
+                        })
+                        .child(pill_button(
+                            ("takeover-deny", uid as u64),
+                            "Decline",
+                            theme.color_surface_hover,
+                            theme.color_text_secondary,
+                            cx,
+                            move |_, _, cx| takeover::host_deny(uid, cx),
+                        )),
+                ),
+        );
+    }
+
+    if !snap.active_controllers.is_empty() {
+        let count = snap.active_controllers.len();
+        let mut names = div().flex().items_center().flex_wrap().gap_1p5();
+        for ctrl in snap.active_controllers {
+            let uid = ctrl.uid;
+            let name = user_name(uid, &empty_name, cx);
+            let tag = format_controller_badge(&name, ctrl.caps, ctrl.gamepad_slot, ctrl.paused);
+            names = names.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .rounded(theme.radius_sm)
+                    .bg(theme.color_bg_tertiary)
+                    .px_2()
+                    .py_0p5()
+                    .child(
+                        Label::new(tag)
+                            .size(12.)
+                            .weight(500.)
+                            .color(theme.color_text_bright),
+                    )
+                    .child(
+                        div()
+                            .id(("takeover-revoke-one", uid as u64))
+                            .cursor_pointer()
+                            .px_1()
+                            .rounded(theme.radius_sm)
+                            .hover(|st| st.bg(theme.color_error.opacity(0.2)))
+                            .on_click(move |_: &ClickEvent, _, cx| takeover::host_revoke(uid, cx))
+                            .child(Label::new("×").size(12.).weight(600.).color(theme.color_error)),
+                    ),
+            );
+        }
+        rows = rows.child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .rounded(theme.radius_md)
+                .border_1()
+                .border_color(theme.color_error.opacity(0.35))
+                .bg(theme.color_error.opacity(0.1))
+                .px_3()
+                .py_1p5()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            Label::new(if count == 1 {
+                                "Remote control active:"
+                            } else {
+                                "Remote controllers active:"
+                            })
+                            .size(12.)
+                            .weight(600.)
+                            .color(theme.color_text_bright),
+                        )
+                        .child(names),
+                )
+                .child(pill_button(
+                    "takeover-revoke-all",
+                    "Stop all",
+                    theme.color_error,
+                    theme.color_on_accent,
+                    cx,
+                    |_, _, cx| takeover::host_revoke_all(cx),
+                )),
+        );
+    }
+
+    Some(rows.into_any_element())
+}
+
+/// Viewer overlay control buttons (placed in `FocusView` / `CallStage` top-right controls).
+pub fn viewer_action_button(
+    host_uid: Uid,
+    takeover_enabled: bool,
+    is_own_stream: bool,
+    cx: &App,
+) -> Option<AnyElement> {
+    if is_own_stream {
+        return None;
+    }
+    let model = cx.try_global::<Model>()?;
+    let t = model.live.voice.takeover.read(cx);
+    let theme = cx.theme();
+
+    if let Some(grant) = t.viewer_grant().filter(|g| g.host_uid == host_uid) {
+        let has_kbm = (grant.caps & CAP_KB_MOUSE) != 0;
+        let relative = grant.relative_mouse;
+        return Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .when(has_kbm, |this| {
+                    this.child(
+                        div()
+                            .id("takeover-viewer-mouse-mode")
+                            .h_8()
+                            .px_2p5()
+                            .flex()
+                            .items_center()
+                            .rounded(theme.radius_md)
+                            .bg(if relative { theme.color_accent } else { black(0.65) })
+                            .border_1()
+                            .border_color(if relative {
+                                theme.color_accent
+                            } else {
+                                white(0.2)
+                            })
+                            .hover(|st| st.opacity(0.9))
+                            .cursor_pointer()
+                            .tooltip(title_tooltip(if relative {
+                                "Switch back to normal cursor mode (Ctrl+Alt+L)"
+                            } else {
+                                "Lock pointer for 3D / first-person games (Ctrl+Alt+L)"
+                            }))
+                            .on_click(move |_: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                if relative {
+                                    window.set_pointer_lock(None);
+                                    takeover::viewer_set_relative_mouse(false, cx);
+                                } else {
+                                    takeover::viewer_set_relative_mouse(true, cx);
+                                    takeover::viewer_set_engaged(true, cx);
+                                }
+                            })
+                            .child(
+                                Label::new(if relative { "3D Locked" } else { "3D Mouse" })
+                                    .size(12.)
+                                    .weight(600.)
+                                    .color(if relative {
+                                        theme.color_on_accent
+                                    } else {
+                                        white(0.95)
+                                    })
+                                    .nowrap(),
+                            ),
+                    )
+                })
+                .child(
+                    div()
+                        .id("takeover-viewer-release")
+                        .h_8()
+                        .px_2p5()
+                        .flex()
+                        .items_center()
+                        .rounded(theme.radius_md)
+                        .bg(theme.color_error)
+                        .hover(|st| st.opacity(0.9))
+                        .cursor_pointer()
+                        .tooltip(title_tooltip("Release remote control"))
+                        .on_click(|_: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            window.set_pointer_lock(None);
+                            takeover::viewer_release(cx);
+                        })
+                        .child(
+                            Label::new("Release control")
+                                .size(12.)
+                                .weight(600.)
+                                .color(white(1.))
+                                .nowrap(),
+                        ),
+                )
+                .into_any_element(),
+        );
+    }
+
+    if t.viewer_pending_host_uid() == Some(host_uid) {
+        return Some(
+            div()
+                .id("takeover-viewer-cancel")
+                .h_8()
+                .px_2p5()
+                .flex()
+                .items_center()
+                .rounded(theme.radius_md)
+                .bg(black(0.65))
+                .border_1()
+                .border_color(white(0.2))
+                .hover(|st| st.bg(black(0.85)))
+                .cursor_pointer()
+                .tooltip(title_tooltip("Cancel control request"))
+                .on_click(|_: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    takeover::viewer_release(cx);
+                })
+                .child(
+                    Label::new("Requesting… (Cancel)")
+                        .size(12.)
+                        .weight(500.)
+                        .color(white(0.9))
+                        .nowrap(),
+                )
+                .into_any_element(),
+        );
+    }
+
+    if !takeover_enabled {
+        return None;
+    }
+
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap_1p5()
+            .child(
+                div()
+                    .id("takeover-viewer-request-pad")
+                    .h_8()
+                    .px_2p5()
+                    .flex()
+                    .items_center()
+                    .rounded(theme.radius_md)
+                    .bg(black(0.65))
+                    .border_1()
+                    .border_color(white(0.2))
+                    .hover(|st| st.bg(black(0.85)))
+                    .cursor_pointer()
+                    .tooltip(title_tooltip("Request virtual controller access (co-op)"))
+                    .on_click(move |_: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        takeover::viewer_request(host_uid, CAP_GAMEPAD, cx);
+                    })
+                    .child(
+                        Label::new("Gamepad")
+                            .size(12.)
+                            .weight(600.)
+                            .color(white(0.95))
+                            .nowrap(),
+                    ),
+            )
+            .child(
+                div()
+                    .id("takeover-viewer-request")
+                    .h_8()
+                    .px_2p5()
+                    .flex()
+                    .items_center()
+                    .rounded(theme.radius_md)
+                    .bg(theme.color_accent)
+                    .hover(|st| st.bg(theme.color_accent_hover))
+                    .cursor_pointer()
+                    .tooltip(title_tooltip(
+                        "Request keyboard, mouse & controller access (host chooses what to allow)",
+                    ))
+                    .on_click(move |_: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        takeover::viewer_request(host_uid, CAP_KB_MOUSE | CAP_GAMEPAD, cx);
+                    })
+                    .child(
+                        Label::new("Take over")
+                            .size(12.)
+                            .weight(600.)
+                            .color(theme.color_on_accent)
+                            .nowrap(),
+                    ),
+            )
+            .into_any_element(),
+    )
+}
+
+/// Slim top-center status chip shown over the video while controlling a stream.
+pub fn viewer_status_chip(host_uid: Uid, host_label: &str, cx: &App) -> Option<AnyElement> {
+    let model = cx.try_global::<Model>()?;
+    let grant = model.live.voice.takeover.read(cx).viewer_grant()?.clone();
+    if grant.host_uid != host_uid {
+        return None;
+    }
+    let theme = cx.theme();
+    let has_kbm = (grant.caps & CAP_KB_MOUSE) != 0;
+    let has_pad = (grant.caps & CAP_GAMEPAD) != 0;
+    let pad_tag = if has_pad {
+        if grant.gamepad_slot > 0 {
+            format!("P{} Gamepad", grant.gamepad_slot)
+        } else {
+            "Gamepad".to_string()
+        }
+    } else {
+        String::new()
+    };
+
+    let (text, border_color) = if grant.paused {
+        (
+            "Paused — waiting for host's game window".to_string(),
+            theme.color_warning.opacity(0.6),
+        )
+    } else if !has_kbm && has_pad {
+        (
+            format!("{pad_tag} active on {host_label}"),
+            theme.color_accent.opacity(0.7),
+        )
+    } else if grant.engaged {
+        if grant.relative_mouse {
+            let prefix = if has_pad {
+                format!("{pad_tag} + 3D Mouse Locked on {host_label}")
+            } else {
+                format!("3D Mouse Locked on {host_label}")
+            };
+            (
+                format!("{prefix} — Shift+Esc to unlock · Ctrl+Alt+L for cursor"),
+                theme.color_accent.opacity(0.85),
+            )
+        } else {
+            let prefix = if has_pad {
+                format!("Controlling {host_label} ({pad_tag} + KB/Mouse)")
+            } else {
+                format!("Controlling {host_label}")
+            };
+            (
+                format!("{prefix} — Shift+Esc to pause · Ctrl+Alt+L for 3D mouse"),
+                theme.color_accent.opacity(0.7),
+            )
+        }
+    } else if has_pad {
+        (
+            format!("{pad_tag} active — click video to resume KB/Mouse"),
+            white(0.3),
+        )
+    } else {
+        (
+            "Control paused — click video to resume".to_string(),
+            white(0.25),
+        )
+    };
+    Some(
+        div()
+            .absolute()
+            .top_3()
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .rounded(theme.radius_md)
+                    .bg(black(0.75))
+                    .border_1()
+                    .border_color(border_color)
+                    .child(Label::new(text).size(12.).weight(500.).color(white(0.95)).nowrap()),
+            )
+            .into_any_element(),
+    )
+}
+
+fn pill_button(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    bg: gpui::Hsla,
+    fg: gpui::Hsla,
+    cx: &App,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let radius = cx.theme().radius_sm;
+    div()
+        .id(id)
+        .px_2p5()
+        .py_1()
+        .rounded(radius)
+        .bg(bg)
+        .hover(|st| st.opacity(0.88))
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(Label::new(label).size(12.).weight(600.).color(fg).nowrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{point, px, size};
+
+    #[test]
+    fn fit_contain_norm_maps_letterboxed_video() {
+        // 16:9 stream inside a wider 2000x1000 container → pillarboxed
+        // content width = 1000 * 16/9 = 1777.78, ox = (2000 - 1777.78)/2 = 111.11
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(2000.), px(1000.)));
+        assert_eq!(fit_contain_norm(bounds, 1920, 1080, point(px(50.), px(500.))), None);
+        let (nx, ny) = fit_contain_norm(bounds, 1920, 1080, point(px(1000.), px(500.))).unwrap();
+        assert!((nx - 0.5).abs() < 1e-4);
+        assert!((ny - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn controller_badge_formats_slots_and_kbm() {
+        assert_eq!(
+            format_controller_badge("Alice", CAP_GAMEPAD, 2, false),
+            "Alice · P2"
+        );
+        assert_eq!(
+            format_controller_badge("Bob", CAP_KB_MOUSE | CAP_GAMEPAD, 1, true),
+            "Bob · KB+M + P1 (paused)"
+        );
+        assert_eq!(
+            format_controller_badge("Cara", CAP_KB_MOUSE, 0, false),
+            "Cara · KB+M"
+        );
+    }
+}

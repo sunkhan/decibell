@@ -247,6 +247,10 @@ pub struct AppSettings {
     /// Also bind a Discord-compatible local IPC endpoint (`discord-ipc-0..9`). Default off.
     #[serde(default)]
     pub activity_discord_ipc_compat: bool,
+    /// Allow viewers to request remote game takeover when starting a stream.
+    /// Default off; ignored on Linux X11 sessions (hosting requires Wayland).
+    #[serde(default)]
+    pub allow_remote_control: bool,
     /// User-added, renamed, or hidden games keyed by normalized executable name.
     #[serde(default)]
     pub registered_games: Vec<RegisteredGame>,

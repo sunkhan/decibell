@@ -1818,7 +1818,36 @@ fn option_rows(
         None,
         cx,
     );
-    vec![sound.into_any_element(), cursor.into_any_element()]
+    let model = Model::global(cx);
+    let host_supported = model.live.voice.takeover.read(cx).host_supported();
+    let x11_unsupported = model.live.voice.takeover.read(cx).is_x11_host_unsupported();
+    let allow_rc = model.settings.read(cx).get().allow_remote_control && host_supported;
+    let x11_notice = x11_unsupported.then(|| {
+        div()
+            .pt_1()
+            .child(
+                Label::new(crate::takeover::X11_HOST_NOTICE)
+                    .size(11.)
+                    .color(cx.theme().color_text_muted),
+            )
+            .into_any_element()
+    });
+    let remote_control = compact_option_row(
+        IconName::SettingsPointer,
+        if allow_rc { cx.theme().color_accent } else { cx.theme().color_text_muted },
+        "Allow remote control requests",
+        Switch::new("go-live-remote-control", allow_rc)
+            .disabled(!host_supported || starting)
+            .on_toggle(|on, _, cx| {
+                let on = *on;
+                let settings = Model::global(cx).settings.clone();
+                settings.update(cx, |st, cx| st.change(|v| v.allow_remote_control = on, cx));
+            })
+            .into_any_element(),
+        x11_notice,
+        cx,
+    );
+    vec![sound.into_any_element(), cursor.into_any_element(), remote_control.into_any_element()]
 }
 
 fn codec_label(c: VideoCodec) -> &'static str {

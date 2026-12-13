@@ -184,6 +184,7 @@ pub fn directory(model: &Model, event: &CoreEvent, cx: &mut App) {
         | E::ThreadDeleted(_)
         | E::ThreadMembersReceived(_)
         | E::ThreadMemberUpdated(_)
-        | E::ForumTagsUpdated(_) => {}
+        | E::ForumTagsUpdated(_)
+        | E::TakeoverStateChanged(_) => {}
     }
 }

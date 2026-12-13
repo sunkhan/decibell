@@ -36,6 +36,7 @@ folder applied in lexical order. Pin: `a3ce8d5e88e35697b2ba1cf9cb3c6816089b8281`
 | `0051-wgpu-headless-shared-context.patch` | The headless renderer (GPUI's `test-support` only) publishes its device as `shared_context()` when no window's live context is. | A picture made for a `WgpuSurface` (a `decibell_video::Still`) is on `shared_context()`'s device; in a capture there was none, so a playing video card could not be captured. |
 | `0052-gpui-frame-pacer-timer.patch` | When `FramePacer` defers a throttled frame (`scene_animation_interval`, `thermal_frame_interval`, …), `on_request_frame` schedules one timer for the remaining deadline instead of immediately re-arming `schedule_frame` + `wake_platform`. | Re-arming `schedule_frame` on a deferred frame kept Wayland, X11 (`0004`) and Windows (`0021`) waking the UI thread on every vertical blank (e.g. 280 Hz for a 30 fps animation or throttled window) until the deadline arrived. |
 | `0053-gpui-memory-and-image-cache.patch` | `ImageCache` gains `load_image` (and `ImageCacheItem::from_image`) so `ImageSource::Image(Arc<Image>)` routes through `.image_cache(...)` instead of leaking in `App::loading_assets`; `LinuxDispatcher` caps background workers to 4; `LinuxCommon` sets the deferred system-font fallback to bundled `"Decibell Inter"`. | `ImageSource::Image` ignored `.image_cache(...)`, retaining every avatar, server banner, and stream poster in CPU + `WgpuAtlas` forever; 20 worker threads on high-core Linux machines multiplied allocator arenas; `"IBM Plex Sans"` was renamed to `"Decibell Plex"`, leaving `.SystemUIFont` able to trigger a 1,095-font system scan. |
+| `0055-gpui-pointer-lock.patch` | `Window::set_pointer_lock(Option<Box<dyn FnMut(f32, f32)>>)` (`PlatformWindow::set_pointer_lock`): confines and hides the cursor and delivers raw relative mouse deltas `(dx, dy)` directly to the callback on Windows (center 1×1 `ClipCursor` + foreground-only `WM_INPUT`, never `RIDEV_INPUTSINK`), Wayland (`zwp_pointer_constraints_v1` + `zwp_relative_pointer_v1`), and X11 (`grab_pointer` + warp-to-center). Auto-unlocks on focus loss or window close. | Remote game takeover 3D / first-person mouse look (Phase 2). Zero overhead when unlocked; direct callback bypasses GPUI hit-testing/layout/repaints per raw mouse delta. |
 
 ## How the patches are applied
 
@@ -920,3 +921,17 @@ decibell-app -e features -i gpui_wgpu` with `ship`, `dev-local` or the default f
 In a test-support process that also opens windows, a window's live context keeps its place.
 
 Upstream: plausible, as a test-support convenience.
+
+## 0055: window pointer lock for relative mouse capture
+
+`crates/gpui/src/{platform.rs,window.rs}`, `crates/gpui_windows/{Cargo.toml,src/{window.rs,events.rs}}`,
+`crates/gpui_linux/src/linux/{wayland,x11}/{client.rs,window.rs}` (+385).
+
+**What.** Adds `PlatformWindow::set_pointer_lock(Option<Box<dyn FnMut(f32, f32)>>)` and `Window::set_pointer_lock(...)`:
+- **Windows (`gpui_windows`)**: pins the cursor to a 1×1 rect at the window client center via `SetCursorPos` + `ClipCursor`, hides it, and registers foreground-only raw mouse input (`dwFlags = 0`, never `RIDEV_INPUTSINK`). `WM_INPUT` reads `RIM_TYPEMOUSE` relative `(lLastX, lLastY)` and invokes `on_delta` directly without GPUI layout or repaint. Passing `None`, losing activation (`WM_ACTIVATE` `!activated`), or destroying the window removes the raw-input registration, releases `ClipCursor`, and restores the cursor.
+- **Wayland (`gpui_linux`)**: binds optional `zwp_pointer_constraints_v1` and `zwp_relative_pointer_manager_v1` globals; `set_pointer_lock(Some(..))` locks the pointer on the window's `wl_surface`, hides the cursor, and forwards `zwp_relative_pointer_v1::Event::RelativeMotion { dx_unaccel, dy_unaccel }` to `on_delta`. Releases on `None`, `Unlocked`, pointer leave, or window close.
+- **X11 (`gpui_linux`)**: grabs and confines the pointer with an invisible cursor and warps back to window center after each non-zero `XinputMotion` delta; releases on `None`, `FocusOut`, or window close.
+
+**Why.** Remote game takeover Phase 2 needs unbounded relative mouse motion for 3D / first-person games without waking or repainting GPUI on every 1000 Hz mouse tick, and without using global hooks or `RIDEV_INPUTSINK`.
+
+**Cost.** Zero when pointer lock is not active (no raw-input registration, no compositor lock object, no per-frame work). Upstream: yes.

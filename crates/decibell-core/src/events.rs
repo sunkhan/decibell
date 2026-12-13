@@ -323,6 +323,7 @@ pub const NATIVE_STREAM_FAILED: &str = "native_stream_failed";
 // stream_frame removed — encoded frames ride the sink's binary
 // channel now (see EventSink::stream_frame / send_stream_frame).
 pub const CAPS_REFRESHED: &str = "caps_refreshed";
+pub const TAKEOVER_STATE_CHANGED: &str = "takeover_state_changed";
 pub const DM_CONVERSATIONS_RECEIVED: &str = "dm_conversations_received";
 pub const DM_HISTORY_RECEIVED: &str = "dm_history_received";
 /// Another device of ours read a DM conversation (DM_READ_SYNC).
@@ -1867,6 +1868,8 @@ pub struct StreamInfoPayload {
     pub enforced_codec: i32,
     /// Number of watchers currently subscribed to this stream (server-derived).
     pub watcher_count: u32,
+    /// True when the streamer accepts remote game takeover requests.
+    pub takeover_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1933,6 +1936,10 @@ pub fn emit_stream_thumbnail_updated(owner_username: String, owner_uid: i64, thu
 
 pub fn emit_stream_codec_changed(payload: StreamCodecChangedPayload) {
     emit(CoreEvent::StreamCodecChanged(payload));
+}
+
+pub fn emit_takeover_state(snapshot: crate::remote_input::TakeoverSnapshot) {
+    emit(CoreEvent::TakeoverStateChanged(snapshot));
 }
 
 pub fn emit_stream_gpu_fallback(error: String) {
@@ -2318,6 +2325,8 @@ pub struct CallStreamMetaPayload {
     pub height: u32,
     pub fps: u32,
     pub has_audio: bool,
+    #[serde(default)]
+    pub takeover_enabled: bool,
 }
 
 /// Mirror of proto `CallSignal` as the renderer sees it. `kind` is the

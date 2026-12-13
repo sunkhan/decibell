@@ -37,6 +37,7 @@ pub mod spatial;
 mod screens;
 mod selftests;
 pub mod state;
+pub mod takeover;
 pub mod tiles;
 pub mod video_events;
 pub mod volume;

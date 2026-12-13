@@ -39,6 +39,7 @@ pub struct StreamInfo {
     /// Unknown = not enforced.
     pub enforced_codec: VideoCodec,
     pub watcher_count: u32,
+    pub takeover_enabled: bool,
 }
 
 impl From<&StreamInfoPayload> for StreamInfo {
@@ -54,6 +55,7 @@ impl From<&StreamInfoPayload> for StreamInfo {
             current_codec: VideoCodec::from_wire(s.current_codec),
             enforced_codec: VideoCodec::from_wire(s.enforced_codec),
             watcher_count: s.watcher_count,
+            takeover_enabled: s.takeover_enabled,
         }
     }
 }
@@ -670,6 +672,7 @@ mod tests {
             current_codec: VideoCodec::H264Hw,
             enforced_codec: VideoCodec::Unknown,
             watcher_count: 0,
+            takeover_enabled: false,
         }
     }
 

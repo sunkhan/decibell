@@ -48,7 +48,12 @@ enum UdpPacketType : uint8_t {
     // BIND_CHALLENGE sent there instead; only a BIND_ECHO from that same
     // address carrying the cookie binds it (QUIC's PATH_CHALLENGE idea).
     BIND_CHALLENGE = 10,
-    BIND_ECHO = 11
+    BIND_ECHO = 11,
+    // Remote game takeover input (docs/superpowers/specs/2026-12-13-remote-game-takeover-design.md).
+    // REMOTE_INPUT rides inside P2P DM MediaSocket::Sealed; REMOTE_INPUT_SEALED
+    // carries an MLS-sealed payload over the community media UDP relay.
+    REMOTE_INPUT = 12,
+    REMOTE_INPUT_SEALED = 13
 };
 
 // Random cookie: 8 bytes, as QUIC's PATH_CHALLENGE. An off-path guesser
@@ -67,6 +72,23 @@ constexpr uint16_t NACK_MAX_ENTRIES = 64;
 //   2 = CODEC_H264_SW (x264)
 //   3 = CODEC_H265
 //   4 = CODEC_AV1
+
+// Max payload per remote game takeover input datagram (compact state snapshot
+// + 28-byte MLS envelope stays well under this cap).
+constexpr uint16_t REMOTE_INPUT_MAX_PAYLOAD = 256;
+
+// Viewer → streamer remote game takeover input datagram on the media UDP socket.
+// Upstream sender_id carries the requester's UDP key; the community relay
+// authenticates it, verifies same voice channel, and overwrites sender_id with
+// the sender's decimal uid before forwarding to target_id.
+struct UdpRemoteInputPacket {
+    uint8_t  packet_type;                         // REMOTE_INPUT (12) or REMOTE_INPUT_SEALED (13)
+    char     sender_id[SENDER_ID_SIZE];           // UDP key upstream; sender decimal uid downstream
+    char     target_id[SENDER_ID_SIZE];           // Streamer's uid, decimal, NUL-padded
+    uint16_t sequence;                            // Wrapping sequence number
+    uint16_t payload_size;                        // <= REMOTE_INPUT_MAX_PAYLOAD
+    uint8_t  payload[REMOTE_INPUT_MAX_PAYLOAD];
+};
 
 // Sent by a viewer to request the streamer to emit a keyframe immediately (PLI)
 struct UdpKeyframeRequest {

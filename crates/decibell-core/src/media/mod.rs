@@ -354,6 +354,7 @@ pub struct VoiceEngine {
     voice_socket: Arc<MediaSocket>,
     media_socket: Arc<MediaSocket>,
     sender_id: String,
+    ring: Option<frame_crypto::SharedKeyRing>,
     /// What the pipeline was last handed (`set_mic`); the record itself is
     /// the core state's (`AppState::voice_mic`).
     mic: mic_state::MicState,
@@ -458,7 +459,7 @@ impl VoiceEngine {
         let (control_tx, control_rx) = mpsc::channel();
         let (event_tx, event_rx) = mpsc::channel();
         let ring_audio = ring.clone();
-        let ring_video = ring;
+        let ring_video = ring.clone();
 
         // Clone before move so the video recv thread can push into the
         // same event channel as the audio pipeline.
@@ -542,6 +543,7 @@ impl VoiceEngine {
             voice_socket,
             media_socket,
             sender_id,
+            ring,
             mic: mic_state::MicState::default(),
         })
     }
@@ -719,6 +721,14 @@ impl VoiceEngine {
 
     pub fn sender_id(&self) -> &str {
         &self.sender_id
+    }
+
+    pub fn remote_input_transport(&self) -> crate::remote_input::UdpInputTransport {
+        crate::remote_input::UdpInputTransport {
+            socket: self.media_socket.clone(),
+            sender_id: self.sender_id.clone(),
+            ring: self.ring.clone(),
+        }
     }
 }
 
@@ -919,6 +929,18 @@ fn run_video_recv_thread(
                             media_ping_answered = true;
                             bound.send_replace(true);
                         }
+                    }
+                    video_recv::Control::RemoteInput {
+                        sender_uid,
+                        sequence,
+                        len,
+                        payload,
+                    } => {
+                        crate::remote_input::on_udp_input(
+                            sender_uid,
+                            sequence,
+                            &payload[..len as usize],
+                        );
                     }
                     video_recv::Control::None => {}
                 };

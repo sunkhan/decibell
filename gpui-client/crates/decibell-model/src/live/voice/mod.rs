@@ -31,6 +31,7 @@ pub mod session;
 pub mod speaking;
 pub mod stats;
 pub mod streams;
+pub mod takeover;
 
 use std::rc::Rc;
 
@@ -43,6 +44,7 @@ pub use session::{Participants, VoiceSession};
 pub use speaking::{InputLevel, Speaking};
 pub use stats::VoiceStats;
 pub use streams::{OwnStream, StreamPresence, StreamViews, Thumbnails, Watching};
+pub use takeover::Takeover;
 
 /// The voice entities (handles; cheap to clone).
 #[derive(Clone)]
@@ -61,6 +63,7 @@ pub struct Voice {
     pub devices: Entity<AudioDevices>,
     pub stream_audio_apps: Entity<StreamAudioApps>,
     pub codecs: Entity<CodecCaps>,
+    pub takeover: Entity<Takeover>,
 }
 
 impl Voice {
@@ -83,6 +86,7 @@ impl Voice {
             }),
             stream_audio_apps: cx.new(|_| StreamAudioApps::new(Rc::new(crate::actions::voice::list_stream_audio_apps))),
             codecs: cx.new(|_| CodecCaps::default()),
+            takeover: cx.new(|_| Takeover::default()),
         }
     }
 }

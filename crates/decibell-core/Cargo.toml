@@ -162,6 +162,11 @@ windows = { version = "0.61", features = [
     # Global hotkeys (hotkeys/windows.rs): GetAsyncKeyState on the bound
     # keys only, MapVirtualKey for layout-dependent ones.
     "Win32_UI_Input_KeyboardAndMouse",
+    # Remote game takeover (Phase 2): viewer XInput polling + optional ViGEmBus
+    # virtual Xbox 360 device discovery / IOCTL.
+    "Win32_UI_Input_XboxController",
+    "Win32_Storage_FileSystem",
+    "Win32_Devices_DeviceAndDriverInstallation",
     # Windows Graphics Capture + D3D11 surfaces for the native HW
     # encoder pipeline (see docs/superpowers/specs/2026-05-12-windows-
     # native-ffmpeg-encoder-design.md §5-§6).

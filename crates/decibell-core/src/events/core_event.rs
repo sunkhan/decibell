@@ -248,6 +248,8 @@ core_events! {
     NativeStreamFailed(NativeStreamFailedPayload) => NATIVE_STREAM_FAILED;
     /// The local codec capabilities were re-probed (no emitter today).
     CapsRefreshed => CAPS_REFRESHED;
+    /// Remote game takeover host/viewer state snapshot changed.
+    TakeoverStateChanged(crate::remote_input::TakeoverSnapshot) => TAKEOVER_STATE_CHANGED;
 
     // ── DMs ──
     /// The DM conversation list with last-message previews (decrypted).

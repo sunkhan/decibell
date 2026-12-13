@@ -63,6 +63,7 @@ pub struct FocusView {
     focus: gpui::FocusHandle,
     /// Where the video was laid out: a stream menu opened from the keyboard sits at its middle.
     bounds: decibell_common::BoundsCell,
+    pointer_lock_active: bool,
     _subs: Vec<Subscription>,
     _watch: Watch,
 }
@@ -93,6 +94,7 @@ impl FocusView {
             cx.observe(&voice.watching, |this, _, cx| this.follow(cx)),
             cx.observe(&voice.streams, |this, _, cx| this.follow(cx)),
             cx.observe(&voice.session, |_, _, cx| cx.notify()),
+            cx.observe(&voice.takeover, |_, _, cx| cx.notify()),
             cx.observe(&ui, move |_, ui, cx| {
                 let vol = ui.read(cx).stream_gain.volume;
                 if vol != last_vol {
@@ -120,6 +122,7 @@ impl FocusView {
             grow: None,
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
             bounds: decibell_common::BoundsCell::new(),
+            pointer_lock_active: false,
             _subs: subs,
             _watch: watch,
         };
@@ -515,9 +518,13 @@ impl Render for FocusView {
             (s.connected(), s.call_peer.is_some(), s.muted, s.deafened, s.muted_speaking)
         };
         let speak_blocked = decibell_shell::speak_blocked(&model, cx);
-        let Some((uid, viewer)) = self.shown.clone() else { return div().size_full().into_any_element() };
+        let Some((uid, viewer)) = self.shown.clone() else {
+            crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, false, window);
+            return div().size_full().into_any_element();
+        };
         let Some(info) = model.live.voice.streams.read(cx).session(connected.as_ref(), in_call).into_iter().find(|s| s.owner_uid == uid)
         else {
+            crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, false, window);
             return div().size_full().into_any_element();
         };
         let own = uid == me;
@@ -607,6 +614,26 @@ impl Render for FocusView {
             window.request_animation_frame();
         }
 
+        let own_uid = model.auth.read(cx).uid;
+        let is_own_stream = uid == own_uid;
+        let (takeover_kbm, takeover_engaged, takeover_relative) = {
+            let t = model.live.voice.takeover.read(cx);
+            (t.has_kb_mouse(uid), t.is_engaged(uid), t.is_relative_mouse(uid))
+        };
+        let want_pointer_lock =
+            takeover_kbm && takeover_engaged && takeover_relative && window.is_window_active();
+        crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, want_pointer_lock, window);
+        let stream_w = info.width;
+        let stream_h = info.height;
+        let bounds_for_move = self.bounds.clone();
+        let bounds_for_down = self.bounds.clone();
+        let bounds_for_rdown = self.bounds.clone();
+        let bounds_for_rdown_fs = self.bounds.clone();
+        let bounds_for_mdown = self.bounds.clone();
+        let focus_handle = self.focus.clone();
+        let takeover_btn = crate::takeover::viewer_action_button(uid, info.takeover_enabled, is_own_stream, cx);
+        let takeover_chip = crate::takeover::viewer_status_chip(uid, &label, cx);
+
         let video_box = div()
             .id("focus-video")
             .relative()
@@ -620,40 +647,96 @@ impl Render for FocusView {
             .justify_center()
             .overflow_hidden()
             .bg(black(1.))
+            .child(self.bounds.probe())
             .when(!fullscreen, |this| {
                 let bounds = self.bounds.clone();
                 crate::tiles::tab_stop(this.track_focus(&self.focus), &[], cx)
                     .cursor_pointer()
                     .rounded(radius)
                     .border_1()
-                    .border_color(theme.color_border)
+                    .border_color(if takeover_engaged { theme.color_accent } else { theme.color_border })
                     .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        crate::state::open_stream_menu(uid, e.position, cx);
+                        if !crate::takeover::handle_viewer_mouse_down(uid, bounds_for_rdown.get(), stream_w, stream_h, e, cx) {
+                            crate::state::open_stream_menu(uid, e.position, cx);
+                        }
                     })
                     // The keyboard's way to the same menu (audit 2, D-7).
-                    .on_key_down(move |e: &gpui::KeyDownEvent, _, cx| {
+                    .on_key_down(move |e: &gpui::KeyDownEvent, window, cx| {
+                        if crate::takeover::handle_viewer_key_down(uid, e, window, cx) {
+                            cx.stop_propagation();
+                            return;
+                        }
                         if decibell_ui::opens_context_menu(&e.keystroke) {
                             cx.stop_propagation();
                             crate::state::open_stream_menu(uid, bounds.get().center(), cx);
                         }
                     })
-                    .on_click(|e: &ClickEvent, _, cx| {
-                        if e.click_count() == 1 {
+                    .on_click(move |e: &ClickEvent, _, cx| {
+                        if !takeover_kbm && e.click_count() == 1 {
                             back_to_grid(cx)
                         }
                     })
-                    .child(self.bounds.probe())
             })
             .when(fullscreen, |this| {
                 // `cursor-none` while the overlays are hidden: `rest_cursor`, from the hide timer.
-                this.on_click(|e: &ClickEvent, _, cx| {
-                    if e.click_count() == 2 {
-                        set_fullscreen(false, cx)
-                    }
-                })
+                this.track_focus(&self.focus)
+                    .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
+                        if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_rdown_fs.get(), stream_w, stream_h, e, cx) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .on_key_down(move |e: &gpui::KeyDownEvent, window, cx| {
+                        if crate::takeover::handle_viewer_key_down(uid, e, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    })
+                    .on_click(move |e: &ClickEvent, _, cx| {
+                        if !takeover_kbm && e.click_count() == 2 {
+                            set_fullscreen(false, cx)
+                        }
+                    })
             })
-            .on_mouse_move(cx.listener(|this, _, _, cx| this.poke(cx)))
+            .on_key_up(move |e: &gpui::KeyUpEvent, _, cx| {
+                if crate::takeover::handle_viewer_key_up(uid, e, cx) {
+                    cx.stop_propagation();
+                }
+            })
+            .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, window, cx| {
+                if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_down.get(), stream_w, stream_h, e, cx) {
+                    window.focus(&focus_handle, cx);
+                    cx.stop_propagation();
+                }
+            })
+            .on_mouse_down(MouseButton::Middle, move |e: &MouseDownEvent, _, cx| {
+                if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_mdown.get(), stream_w, stream_h, e, cx) {
+                    cx.stop_propagation();
+                }
+            })
+            .on_mouse_up(MouseButton::Left, move |e: &gpui::MouseUpEvent, _, cx| {
+                if crate::takeover::handle_viewer_mouse_up(uid, e, cx) {
+                    cx.stop_propagation();
+                }
+            })
+            .on_mouse_up(MouseButton::Right, move |e: &gpui::MouseUpEvent, _, cx| {
+                if crate::takeover::handle_viewer_mouse_up(uid, e, cx) {
+                    cx.stop_propagation();
+                }
+            })
+            .on_mouse_up(MouseButton::Middle, move |e: &gpui::MouseUpEvent, _, cx| {
+                if crate::takeover::handle_viewer_mouse_up(uid, e, cx) {
+                    cx.stop_propagation();
+                }
+            })
+            .on_scroll(move |e: &gpui::ScrollEvent, _, cx| {
+                if crate::takeover::handle_viewer_wheel(uid, e, cx) {
+                    cx.stop_propagation();
+                }
+            })
+            .on_mouse_move(cx.listener(move |this, e: &gpui::MouseMoveEvent, _, cx| {
+                crate::takeover::handle_viewer_mouse_move(uid, bounds_for_move.get(), stream_w, stream_h, e, cx);
+                this.poke(cx)
+            }))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if !*hovered {
                     this.hide(cx)
@@ -677,6 +760,7 @@ impl Render for FocusView {
                 )
             })
             .when(has_picture && stalled, |this| this.child(scrim::reconnecting(cx)))
+            .children(takeover_chip)
             .when(self.stats, |this| {
                 this.child(div().absolute().left_3().top(px(56.)).child(stats_overlay(&info, &viewer, self.rates, encoder.clone(), cx)))
             })
@@ -712,6 +796,7 @@ impl Render for FocusView {
                     .when(fullscreen, |this| {
                         this.child(div().mr_1p5().child(Label::new("Esc to exit").size(11.).color(white(0.5)).nowrap()))
                     })
+                    .children(takeover_btn)
                     .child(overlay_button("focus-stats", "Stream stats", IconName::StageStats, self.stats, cx, {
                         let this = cx.entity().downgrade();
                         move |_, cx| {

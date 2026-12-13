@@ -24,6 +24,7 @@ pub mod hotkeys;
 pub mod media;
 pub mod net;
 pub mod presence;
+pub mod remote_input;
 pub mod rt;
 pub mod state;
 pub mod system_idle;

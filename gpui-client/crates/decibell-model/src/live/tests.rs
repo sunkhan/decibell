@@ -161,6 +161,7 @@ fn stream(owner: Uid) -> StreamInfoPayload {
         current_codec: 1,
         enforced_codec: 0,
         watcher_count: 0,
+        takeover_enabled: false,
     }
 }
 

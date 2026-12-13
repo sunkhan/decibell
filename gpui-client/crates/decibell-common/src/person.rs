@@ -1042,6 +1042,7 @@ mod tests {
             current_codec: VideoCodec::H264Hw,
             enforced_codec: VideoCodec::Unknown,
             watcher_count: 0,
+            takeover_enabled: false,
         };
 
         cx.update(|cx| {

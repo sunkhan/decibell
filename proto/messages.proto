@@ -345,6 +345,10 @@ message Packet {
     FORUM_TAG_UPSERT_REQ  = 197;  // client→community (MANAGE_CHANNELS)
     FORUM_TAG_DELETE_REQ  = 198;  // client→community (MANAGE_CHANNELS)
     FORUM_TAGS_UPDATED    = 199;  // community→channel viewers
+    // Remote game takeover (docs/superpowers/specs/2026-12-13-remote-game-takeover-design.md):
+    // ephemeral consent / grant / revoke / state sync between a streamer and
+    // viewers in the same voice channel. Server stamps from_uid and never persists.
+    TAKEOVER_SIGNAL       = 200;  // client→community→target client in same voice channel
   }
 
   Type type = 1;
@@ -587,6 +591,7 @@ message Packet {
     ForumTagUpsertRequest    forum_tag_upsert_req   = 199;
     ForumTagDeleteRequest    forum_tag_delete_req   = 200;
     ForumTagsUpdated         forum_tags_updated     = 201;
+    TakeoverSignal           takeover_signal        = 202;
   }
 }
 
@@ -1571,6 +1576,9 @@ message VideoStreamInfo {
   // old clients/servers.
   uint32 watcher_count = 9;
   int64 owner_uid = 10;
+  // True when the streamer accepts remote game takeover requests. Defaults to
+  // false on older servers/clients.
+  bool takeover_enabled = 11;
 }
 
 message StreamPresenceUpdate {
@@ -1592,6 +1600,8 @@ message StartStreamRequest {
   // Anything else = streamer locks the stream to this codec; viewers
   // without it see a grayed-out watch button (computed locally).
   VideoCodec enforced_codec = 8;
+  // True when the streamer allows viewers to request remote game takeover.
+  bool takeover_enabled = 9;
 }
 
 message StopStreamRequest {
@@ -2767,6 +2777,37 @@ message CallStreamMeta {
   uint32 height = 3;
   uint32 fps = 4;
   bool has_audio = 5;
+  bool takeover_enabled = 6;
+}
+
+// Remote game takeover (docs/superpowers/specs/2026-12-13-remote-game-takeover-design.md).
+enum TakeoverCaps {
+  TAKEOVER_CAP_NONE          = 0;
+  TAKEOVER_CAP_GAMEPAD       = 1;  // virtual controller (sandboxed to games)
+  TAKEOVER_CAP_KB_MOUSE      = 2;  // keyboard + mouse
+  TAKEOVER_CAP_SYS_SHORTCUTS = 4;  // allow OS shortcuts (requires KB_MOUSE)
+}
+
+message TakeoverSignal {
+  enum Kind {
+    REQUEST         = 0;  // viewer→host: asks for caps
+    CANCEL_REQUEST  = 1;  // viewer→host: withdraws pending request
+    GRANT           = 2;  // host→viewer: grants caps + session_id + gamepad_slot
+    DENY            = 3;  // host→viewer: declines request
+    REVOKE          = 4;  // host→viewer: ends grant immediately
+    RELEASE         = 5;  // viewer→host: voluntarily yields control
+    STATE_SYNC      = 6;  // host→viewer: focus pause/resume, caps or slot change
+    ENABLED_CHANGED = 7;  // host→channel/peer: toggled takeover_enabled mid-stream
+  }
+  Kind kind = 1;
+  int64 from_uid = 2;       // server-stamped; client value ignored
+  int64 target_uid = 3;     // routing target in community voice; 0 on ENABLED_CHANGED / DM
+  uint32 session_id = 4;    // host-minted random non-zero ID per grant
+  uint32 caps = 5;          // bitmask of TakeoverCaps
+  uint32 gamepad_slot = 6;  // 0 = none, 1..4 = assigned virtual controller slot
+  bool paused = 7;          // STATE_SYNC: true while host window focus guard is paused
+  string reason = 8;        // optional machine tag ("stream_ended", "x11", "driver_missing", ...)
+  bool enabled = 9;         // ENABLED_CHANGED: new takeover_enabled flag
 }
 
 message CallSignal {
@@ -2787,6 +2828,7 @@ message CallSignal {
     // one declined. `from` is the caller, as in the INVITE.
     ANSWERED_ELSEWHERE = 11;
     DECLINED_ELSEWHERE = 12;
+    TAKEOVER = 13;     // either side in an answered call: remote game takeover control
   }
   Kind kind = 1;
   string call_id = 2;                     // caller-minted UUID
@@ -2808,6 +2850,7 @@ message CallSignal {
   uint32 key_id = 10;
   int64 from_uid = 11;                    // central-stamped, like `from`
   int64 to_uid = 12;                      // routes the signal; `to` is read only on an INVITE to a typed name
+  TakeoverSignal takeover = 13;           // TAKEOVER only
 }
 
 // --- End-to-end encrypted DMs ---

@@ -30,7 +30,9 @@ pub struct CodecsTab {
     /// A fixture's encoder backends (screens have no probe); the model's win.
     labels: HashMap<VideoCodec, SharedString>,
     take_stream: bool,
+    allow_remote_control: bool,
     _refresh: Subscription,
+    _takeover: Subscription,
     _watch: Watch,
 }
 
@@ -39,10 +41,14 @@ impl CodecsTab {
         let model = Model::global(cx).clone();
         let mut watch = Watch::new();
         watch.store_if(&model.settings, cx, |this: &mut CodecsTab, s, _| {
-            let on = s.get().take_stream_on_channel_switch;
-            std::mem::replace(&mut this.take_stream, on) != on
+            let take = s.get().take_stream_on_channel_switch;
+            let rc = s.get().allow_remote_control;
+            let a = std::mem::replace(&mut this.take_stream, take) != take;
+            let b = std::mem::replace(&mut this.allow_remote_control, rc) != rc;
+            a || b
         });
         let refresh = cx.observe(&model.live.voice.codecs, |_, _, cx| cx.notify());
+        let takeover = cx.observe(&model.live.voice.takeover, |_, _, cx| cx.notify());
         let (loaded, refreshing) = {
             let codecs = model.live.voice.codecs.read(cx);
             (codecs.loaded, codecs.refreshing)
@@ -56,7 +62,9 @@ impl CodecsTab {
             close,
             labels: staged.unwrap_or_default(),
             take_stream: model.settings.read(cx).get().take_stream_on_channel_switch,
+            allow_remote_control: model.settings.read(cx).get().allow_remote_control,
             _refresh: refresh,
+            _takeover: takeover,
             _watch: watch,
         }
     }
@@ -181,6 +189,16 @@ impl Render for CodecsTab {
                 .into_any_element()
         });
         let theme = cx.theme();
+        let (x11_unsupported, host_supported, gamepad_ok, gamepad_detail) = {
+            let t = Model::global(cx).live.voice.takeover.read(cx);
+            (
+                t.is_x11_host_unsupported(),
+                t.host_supported(),
+                t.gamepad_backend_available(),
+                t.gamepad_backend_detail().map(str::to_string),
+            )
+        };
+        let allow_rc = self.allow_remote_control && host_supported;
 
         let body = div()
             .flex()
@@ -228,6 +246,89 @@ impl Render for CodecsTab {
                     let settings = Model::global(cx).settings.clone();
                     settings.update(cx, |s, cx| s.change(|v| v.take_stream_on_channel_switch = !take, cx));
                 }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        ToggleRow::new(
+                            "codecs-remote-control",
+                            "Allow remote control requests",
+                            "Let viewers request keyboard, mouse, or virtual controller access while you share your screen. Every request still needs your approval.",
+                            allow_rc,
+                        )
+                        .disabled(!host_supported)
+                        .probe("codecs-remote-control")
+                        .on_toggle(move |_, _, cx| {
+                            let next = !allow_rc;
+                            let settings = Model::global(cx).settings.clone();
+                            settings.update(cx, |s, cx| s.change(|v| v.allow_remote_control = next, cx));
+                            actions::takeover::set_host_enabled(next, cx);
+                        }),
+                    )
+                    .when(x11_unsupported, |this| {
+                        this.child(
+                            div().px_1().child(
+                                Label::new(
+                                    "Hosting remote control on Linux requires a Wayland session. You can still request control of someone else's stream.",
+                                )
+                                .size(12.)
+                                .color(theme.color_text_muted),
+                            ),
+                        )
+                    })
+                    .when(host_supported, |this| {
+                        let status_text = if gamepad_ok {
+                            if cfg!(target_os = "windows") {
+                                "Virtual controllers ready (ViGEmBus driver detected).".to_string()
+                            } else {
+                                "Virtual controllers ready (/dev/uinput accessible).".to_string()
+                            }
+                        } else {
+                            gamepad_detail.clone().unwrap_or_else(|| {
+                                "Virtual controller driver unavailable (keyboard & mouse still works)."
+                                    .to_string()
+                            })
+                        };
+                        let status_color = if gamepad_ok {
+                            theme.color_text_muted
+                        } else {
+                            theme.color_warning
+                        };
+                        this.child(
+                            div()
+                                .px_1()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(Label::new(status_text).size(12.).color(status_color))
+                                .when(!gamepad_ok, |row| {
+                                    row.child(
+                                        Btn::new(
+                                            "recheck-gamepad-backend",
+                                            "Re-check",
+                                            Look {
+                                                bg: theme.color_bg_light,
+                                                bg_hover: theme.color_bg_lighter,
+                                                text: theme.color_text_primary,
+                                                text_hover: theme.color_text_primary,
+                                                border: Some((
+                                                    theme.color_border_divider,
+                                                    theme.color_border_divider,
+                                                )),
+                                            },
+                                            theme.radius_md,
+                                        )
+                                        .on_click(|_, _, cx| {
+                                            actions::takeover::reprobe_gamepad_backend(cx);
+                                        }),
+                                    )
+                                }),
+                        )
+                    }),
             )
             .child(
                 div()

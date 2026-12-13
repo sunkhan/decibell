@@ -47,7 +47,8 @@ pub fn voice_presence_updated(model: &Model, p: &VoicePresenceUpdatedPayload, cx
         for _ in shown.roster.iter().filter(|u| !prev.contains(u) && **u != me) {
             play(model, Sound::UserJoin, cx);
         }
-        for _ in prev.iter().filter(|u| !current.contains(u) && **u != me) {
+        for uid in prev.iter().filter(|u| !current.contains(u) && **u != me) {
+            decibell_core::remote_input::on_peer_left(*uid);
             play(model, Sound::UserLeave, cx);
         }
     }

@@ -188,6 +188,7 @@ pub fn route(model: &Model, event: CoreEvent, cx: &mut App) {
         }
         E::NativeStreamFailed(p) => todo::m3::native_stream_failed(model, &p, cx),
         E::CapsRefreshed => todo::m3::caps_refreshed(model, cx),
+        E::TakeoverStateChanged(p) => model.live.voice.takeover.update(cx, |t, cx| t.set(p, cx)),
 
         // ── DMs ──
         E::DmConversationsReceived(p) => todo::m2::dm_conversations_received(model, p, cx),

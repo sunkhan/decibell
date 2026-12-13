@@ -1060,12 +1060,25 @@ impl CentralClient {
                     } else {
                         Some(base64::engine::general_purpose::STANDARD.encode(&sig.pub_key_sig))
                     };
+                    if sig.kind == call_signal::Kind::Takeover as i32 {
+                        if let Some(t) = sig.takeover.as_ref() {
+                            if let Some(mut inbound) = crate::api::takeover::from_proto(t) {
+                                // Central stamps sig.from_uid; enforce it on the inner takeover signal too.
+                                if sig.from_uid > 0 {
+                                    inbound.from_uid = sig.from_uid;
+                                }
+                                crate::remote_input::on_inbound_signal(inbound);
+                            }
+                        }
+                        continue;
+                    }
                     let stream = sig.stream.as_ref().map(|m| events::CallStreamMetaPayload {
                         codec: m.codec,
                         width: m.width,
                         height: m.height,
                         fps: m.fps,
                         has_audio: m.has_audio,
+                        takeover_enabled: m.takeover_enabled,
                     });
                     events::emit_call_signal(events::CallSignalPayload {
                         kind,

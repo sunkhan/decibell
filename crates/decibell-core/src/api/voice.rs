@@ -266,6 +266,7 @@ pub async fn join_voice_channel(args: JoinVoiceChannelArgs) -> Result<(), CoreEr
 
         // The user's mute and deafen carry across voice sessions.
         engine.set_mic(s.voice_mic);
+        crate::remote_input::set_udp_transport(Some(engine.remote_input_transport()));
 
         s.voice_engine = Some(engine);
         s.connected_voice_server = Some(server_id);
@@ -306,6 +307,7 @@ pub async fn leave_voice_channel() -> Result<(), CoreError> {
             let is_deafened = s.voice_mic.deafened();
 
             crate::media::watched_streams_clear();
+            crate::remote_input::set_udp_transport(None);
             let old_voice = s.voice_engine.take();
             s.connected_voice_server = None;
             s.connected_voice_channel = None;

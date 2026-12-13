@@ -318,6 +318,7 @@ pub struct CallStage {
     /// Where the focused video was laid out: a stream menu opened from the keyboard sits at its
     /// middle.
     video_bounds: decibell_common::BoundsCell,
+    pointer_lock_active: bool,
     _subs: Vec<Subscription>,
     _watch: Watch,
 }
@@ -333,6 +334,7 @@ impl CallStage {
             cx.observe(&voice.watching, |this, _, cx| this.sync(cx)),
             cx.observe(&voice.session, |this, _, cx| this.sync(cx)),
             cx.observe(&voice.own_stream, |this, _, cx| this.sync(cx)),
+            cx.observe(&voice.takeover, |_, _, cx| cx.notify()),
             cx.observe(&model.dm.list, |this, _, cx| this.sync(cx)),
         ];
         if let Some(ui) = VoiceUi::try_global(cx) {
@@ -375,6 +377,7 @@ impl CallStage {
             resizing: None,
             video_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             video_bounds: decibell_common::BoundsCell::new(),
+            pointer_lock_active: false,
             _subs: subs,
             _watch: watch,
         };
@@ -603,7 +606,10 @@ impl Render for CallStage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::trace("CallStage");
         let model = Model::global(cx).clone();
-        let Some((peer, status)) = Self::call(cx) else { return div().into_any_element() };
+        let Some((peer, status)) = Self::call(cx) else {
+            crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, false, window);
+            return div().into_any_element();
+        };
         let me = model.auth.read(cx).uid;
         let live = status == CallStatus::Active;
         let (theater, ringing_acked, started_at, path, verified) = {
@@ -804,6 +810,25 @@ impl Render for CallStage {
                         )
                     })
             });
+            let takeover_enabled = info.as_ref().is_some_and(|i| i.takeover_enabled);
+            let stream_w = info.as_ref().map_or(0, |i| i.width);
+            let stream_h = info.as_ref().map_or(0, |i| i.height);
+            let (takeover_kbm, takeover_engaged, takeover_relative) = {
+                let t = model.live.voice.takeover.read(cx);
+                (t.has_kb_mouse(uid), t.is_engaged(uid), t.is_relative_mouse(uid))
+            };
+            let want_pointer_lock =
+                takeover_kbm && takeover_engaged && takeover_relative && window.is_window_active();
+            crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, want_pointer_lock, window);
+            let takeover_btn = crate::takeover::viewer_action_button(uid, takeover_enabled, own, cx);
+            let takeover_chip = crate::takeover::viewer_status_chip(uid, &label, cx);
+            let bounds_for_move = self.video_bounds.clone();
+            let bounds_for_down = self.video_bounds.clone();
+            let bounds_for_rdown = self.video_bounds.clone();
+            let bounds_for_rdown_fs = self.video_bounds.clone();
+            let bounds_for_mdown = self.video_bounds.clone();
+            let video_focus = self.video_focus.clone();
+
             div()
                 .id("call-video")
                 .relative()
@@ -815,35 +840,93 @@ impl Render for CallStage {
                 .justify_center()
                 .overflow_hidden()
                 .bg(black(1.))
+                .child(self.video_bounds.probe())
                 .when(!fullscreen, |this| {
                     let bounds = self.video_bounds.clone();
                     crate::tiles::tab_stop(this.track_focus(&self.video_focus), &[], cx)
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
-                            crate::state::open_stream_menu(uid, e.position, cx);
+                            if !crate::takeover::handle_viewer_mouse_down(uid, bounds_for_rdown.get(), stream_w, stream_h, e, cx) {
+                                crate::state::open_stream_menu(uid, e.position, cx);
+                            }
                         })
                         // The keyboard's way to the same menu (audit 2, D-7).
-                        .on_key_down(move |e: &gpui::KeyDownEvent, _, cx| {
+                        .on_key_down(move |e: &gpui::KeyDownEvent, window, cx| {
+                            if crate::takeover::handle_viewer_key_down(uid, e, window, cx) {
+                                cx.stop_propagation();
+                                return;
+                            }
                             if decibell_ui::opens_context_menu(&e.keystroke) {
                                 cx.stop_propagation();
                                 crate::state::open_stream_menu(uid, bounds.get().center(), cx);
                             }
                         })
-                        .on_click(|e: &ClickEvent, _, cx| {
-                            if e.click_count() == 1 {
+                        .on_click(move |e: &ClickEvent, _, cx| {
+                            if !takeover_kbm && e.click_count() == 1 {
                                 back_to_tiles(cx)
                             }
                         })
-                        .child(self.video_bounds.probe())
                 })
-                .when(fullscreen, |this| this.on_click(|e: &ClickEvent, _, cx| {
-                    if e.click_count() == 2 {
-                        let model = Model::global(cx).clone();
-                        model.live.voice.watching.update(cx, |w, cx| w.set_fullscreen(false, cx));
+                .when(fullscreen, |this| {
+                    this.track_focus(&self.video_focus)
+                        .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
+                            if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_rdown_fs.get(), stream_w, stream_h, e, cx) {
+                                cx.stop_propagation();
+                            }
+                        })
+                        .on_key_down(move |e: &gpui::KeyDownEvent, window, cx| {
+                            if crate::takeover::handle_viewer_key_down(uid, e, window, cx) {
+                                cx.stop_propagation();
+                            }
+                        })
+                        .on_click(move |e: &ClickEvent, _, cx| {
+                            if !takeover_kbm && e.click_count() == 2 {
+                                let model = Model::global(cx).clone();
+                                model.live.voice.watching.update(cx, |w, cx| w.set_fullscreen(false, cx));
+                            }
+                        })
+                })
+                .on_key_up(move |e: &gpui::KeyUpEvent, _, cx| {
+                    if crate::takeover::handle_viewer_key_up(uid, e, cx) {
+                        cx.stop_propagation();
                     }
+                })
+                .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, window, cx| {
+                    if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_down.get(), stream_w, stream_h, e, cx) {
+                        window.focus(&video_focus, cx);
+                        cx.stop_propagation();
+                    }
+                })
+                .on_mouse_down(MouseButton::Middle, move |e: &MouseDownEvent, _, cx| {
+                    if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_mdown.get(), stream_w, stream_h, e, cx) {
+                        cx.stop_propagation();
+                    }
+                })
+                .on_mouse_up(MouseButton::Left, move |e: &gpui::MouseUpEvent, _, cx| {
+                    if crate::takeover::handle_viewer_mouse_up(uid, e, cx) {
+                        cx.stop_propagation();
+                    }
+                })
+                .on_mouse_up(MouseButton::Right, move |e: &gpui::MouseUpEvent, _, cx| {
+                    if crate::takeover::handle_viewer_mouse_up(uid, e, cx) {
+                        cx.stop_propagation();
+                    }
+                })
+                .on_mouse_up(MouseButton::Middle, move |e: &gpui::MouseUpEvent, _, cx| {
+                    if crate::takeover::handle_viewer_mouse_up(uid, e, cx) {
+                        cx.stop_propagation();
+                    }
+                })
+                .on_scroll(move |e: &gpui::ScrollEvent, _, cx| {
+                    if crate::takeover::handle_viewer_wheel(uid, e, cx) {
+                        cx.stop_propagation();
+                    }
+                })
+                .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                    crate::takeover::handle_viewer_mouse_move(uid, bounds_for_move.get(), stream_w, stream_h, e, cx);
+                    this.poke(cx)
                 }))
-                .on_mouse_move(cx.listener(|this, _, _, cx| this.poke(cx)))
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                     if !*hovered {
                         this.hide(cx)
@@ -852,6 +935,7 @@ impl Render for CallStage {
                 .children(decibell_shell::probes::probe("call-video"))
                 .child(div().size_full().child(VideoView::new(&viewer).fit(Fit::Contain)))
                 .when(stalled, |this| this.child(scrim::reconnecting(cx)))
+                .children(takeover_chip)
                 .children(stats)
                 .child(
                     div()
@@ -878,6 +962,7 @@ impl Render for CallStage {
                         .opacity(t)
                         .when(t == 0., |this| this.invisible())
                         .when(fullscreen, |this| this.child(div().mr_1p5().child(Label::new("Esc to exit").size(11.).color(white(0.5)))))
+                        .children(takeover_btn)
                         .children(status_on_video)
                         .child(overlay_button("call-stats", "Stream stats", IconName::StageStats, self.stats, cx, {
                             let me = me_entity.clone();
@@ -925,6 +1010,7 @@ impl Render for CallStage {
                 .children(chips)
                 .into_any_element()
         } else {
+            crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, false, window);
             let tiles_cell = self.tiles_size.clone();
             let this = cx.entity().downgrade();
             let tiles_measure = canvas(
@@ -1079,6 +1165,7 @@ impl Render for CallStage {
             .size_0()
         });
 
+        let takeover_banner = (!fullscreen).then(|| crate::takeover::host_banner(cx)).flatten();
         let root = div()
             .relative()
             .flex()
@@ -1088,6 +1175,7 @@ impl Render for CallStage {
             .when(!fullscreen, |this| this.border_b_1().border_color(c_border))
             .map(|this| if compact { this.flex_shrink(1.).h(px(height)).min_h(px(CALL_STAGE_MIN as f32)) } else { this.flex_1().min_h_0() })
             .child(measure)
+            .children(takeover_banner)
             .child(body)
             .children(handle)
             .children(track);

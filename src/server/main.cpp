@@ -936,6 +936,21 @@ private:
                 stream->set_height(req.stream().height());
                 stream->set_fps(req.stream().fps());
                 stream->set_has_audio(req.stream().has_audio());
+                stream->set_takeover_enabled(req.stream().takeover_enabled());
+            }
+            if (req.has_takeover()) {
+                auto* t = sig->mutable_takeover();
+                t->set_kind(req.takeover().kind());
+                t->set_from_uid(uid_);
+                t->set_target_uid(peer.uid);
+                t->set_session_id(req.takeover().session_id());
+                t->set_caps(req.takeover().caps());
+                t->set_gamepad_slot(req.takeover().gamepad_slot());
+                t->set_paused(req.takeover().paused());
+                if (req.takeover().reason().size() <= 64) {
+                    t->set_reason(req.takeover().reason());
+                }
+                t->set_enabled(req.takeover().enabled());
             }
             sig->set_to(peer.username);
             sig->set_to_uid(peer.uid);
@@ -3379,6 +3394,7 @@ SessionManager::CallRoute SessionManager::route_call(const std::shared_ptr<Sessi
                         break;
                     case K::STREAM_START:
                     case K::STREAM_STOP:
+                    case K::TAKEOVER:
                         if (!c.answered) return CallRoute::dropped;
                         out.add(target(c.callee, c.callee_uid, c.callee_device), frame);
                         break;
@@ -3447,6 +3463,7 @@ SessionManager::CallRoute SessionManager::route_call(const std::shared_ptr<Sessi
                         break;
                     case K::STREAM_START:
                     case K::STREAM_STOP:
+                    case K::TAKEOVER:
                         out.add(target(c.caller, c.caller_uid, c.caller_device), frame);
                         break;
                     default:

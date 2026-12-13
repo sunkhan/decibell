@@ -70,7 +70,7 @@ pub fn is_valid_deep_link(url: &str) -> bool {
 }
 
 /// The actions a `--hotkey` may name (`hotkeys.ts`' `ACTIONS`).
-const ACTIONS: [&str; 7] = [
+const ACTIONS: [&str; 8] = [
     "toggle_mute",
     "toggle_deafen",
     "push_to_talk",
@@ -78,6 +78,7 @@ const ACTIONS: [&str; 7] = [
     "leave_voice",
     "answer_call",
     "decline_call",
+    "revoke_remote_control",
 ];
 const HOLD_ACTIONS: [&str; 2] = ["push_to_talk", "push_to_mute"];
 

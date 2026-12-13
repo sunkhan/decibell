@@ -38,6 +38,7 @@ pub mod servers;
 pub mod settings;
 pub mod stream_audio;
 pub mod streaming;
+pub mod takeover;
 pub mod voice;
 
 pub use error::{CoreError, ErrorKind};

@@ -305,6 +305,7 @@ pub fn events() -> Vec<CoreEvent> {
             current_codec: 1,
             enforced_codec: 0,
             watcher_count: 2,
+            takeover_enabled: false,
         }],
     }));
 

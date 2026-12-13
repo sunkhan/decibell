@@ -224,7 +224,7 @@ fn call_signal(full: bool) -> CallSignalPayload {
         } else {
             vec![]
         },
-        stream: full.then_some(CallStreamMetaPayload { codec: 3, width: 1920, height: 1080, fps: 60, has_audio: true }),
+        stream: full.then_some(CallStreamMetaPayload { codec: 3, width: 1920, height: 1080, fps: 60, has_audio: true, takeover_enabled: false }),
         timestamp: 1_764_000_456,
         pub_key_sig: full.then(|| "c2ln".to_string()),
         key_id: if full { 7 } else { 0 },
@@ -671,6 +671,7 @@ fn emit_samples() {
             current_codec: 3,
             enforced_codec: 0,
             watcher_count: 2,
+            takeover_enabled: false,
         }],
     );
     emit_stream_codec_changed(StreamCodecChangedPayload {

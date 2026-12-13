@@ -18,7 +18,10 @@ use std::time::Instant;
 
 use super::frame_crypto::{self, SharedKeyRing};
 use super::frame_pool::FramePool;
-use super::packet::PACKET_TYPE_PING;
+use super::packet::{
+    PACKET_TYPE_PING, PACKET_TYPE_REMOTE_INPUT, PACKET_TYPE_REMOTE_INPUT_SEALED,
+    REMOTE_INPUT_MAX_PAYLOAD, RemoteInputPacketView,
+};
 use super::video_packet::{
     FecFragment, NackFragment, UdpKeyframeRequest, VideoFragment, NACK_MAX_ENTRIES,
     PACKET_TYPE_FEC, PACKET_TYPE_KEYFRAME_REQUEST, PACKET_TYPE_NACK, PACKET_TYPE_VIDEO,
@@ -41,6 +44,13 @@ pub(crate) enum Control {
     },
     /// Our media PING came back: the relay has bound this endpoint.
     PingEcho,
+    /// Authenticated remote game takeover input datagram for us (the host).
+    RemoteInput {
+        sender_uid: i64,
+        sequence: u16,
+        len: u16,
+        payload: [u8; REMOTE_INPUT_MAX_PAYLOAD],
+    },
 }
 
 pub(crate) struct VideoRecvPath {
@@ -128,6 +138,38 @@ impl VideoRecvPath {
             }
         } else if packet_type == PACKET_TYPE_PING {
             return Control::PingEcho;
+        } else if (self.ring.is_some() && packet_type == PACKET_TYPE_REMOTE_INPUT_SEALED)
+            || (self.ring.is_none() && packet_type == PACKET_TYPE_REMOTE_INPUT)
+        {
+            if let Some(view) = RemoteInputPacketView::parse(dgram) {
+                if let Ok(sender_uid) = view.sender_id.parse::<i64>() {
+                    if sender_uid > 0 {
+                        let mut payload = [0u8; REMOTE_INPUT_MAX_PAYLOAD];
+                        let len = if let Some(r) = &self.ring {
+                            frame_crypto::open_remote_input_into(
+                                &r.load(),
+                                view.sender_id,
+                                view.target_id,
+                                view.sequence,
+                                view.payload,
+                                &mut payload,
+                            )
+                        } else {
+                            let n = view.payload.len();
+                            payload[..n].copy_from_slice(view.payload);
+                            Some(n)
+                        };
+                        if let Some(n) = len {
+                            return Control::RemoteInput {
+                                sender_uid,
+                                sequence: view.sequence,
+                                len: n as u16,
+                                payload,
+                            };
+                        }
+                    }
+                }
+            }
         }
         Control::None
     }

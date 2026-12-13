@@ -1,0 +1,639 @@
+diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
+index 616dfda..3108d9e 100644
+--- a/crates/gpui/src/platform.rs
++++ b/crates/gpui/src/platform.rs
+@@ -1351,6 +1351,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+     }
+     /// Requests that the operating system draw attention to this window.
+     fn request_attention(&self) {}
++    /// Confines and hides the pointer for this window, delivering raw relative
++    /// motion `(dx, dy)` directly to `on_delta`. Pass `None` to release the
++    /// lock. Platforms also release the lock automatically when the window
++    /// loses focus or closes.
++    fn set_pointer_lock(&self, _on_delta: Option<Box<dyn FnMut(f32, f32)>>) {}
+     fn is_active(&self) -> bool;
+     /// The current [`WindowVisibility`]. Read once when the window is created;
+     /// afterwards changes arrive through [`Self::on_visibility_change`].
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index 0ea90ac..a19ed9b 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -7551,6 +7551,13 @@ impl Window {
+         self.platform_window.request_attention();
+     }
+ 
++    /// Confines and hides the pointer for this window and delivers raw relative
++    /// motion `(dx, dy)` directly to `on_delta`, or releases pointer lock when
++    /// passed `None`.
++    pub fn set_pointer_lock(&self, on_delta: Option<Box<dyn FnMut(f32, f32)>>) {
++        self.platform_window.set_pointer_lock(on_delta);
++    }
++
+     /// Minimize the current window at the platform level.
+     pub fn minimize_window(&self) {
+         self.platform_window.minimize();
+diff --git a/crates/gpui_linux/src/linux/wayland/client.rs b/crates/gpui_linux/src/linux/wayland/client.rs
+index b5b64b0..bb96abf 100644
+--- a/crates/gpui_linux/src/linux/wayland/client.rs
++++ b/crates/gpui_linux/src/linux/wayland/client.rs
+@@ -44,9 +44,15 @@ use wayland_client::{
+ use wayland_protocols::ext::background_effect::v1::client::{
+     ext_background_effect_manager_v1, ext_background_effect_surface_v1,
+ };
++use wayland_protocols::wp::pointer_constraints::zv1::client::{
++    zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
++};
+ use wayland_protocols::wp::pointer_gestures::zv1::client::{
+     zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
+ };
++use wayland_protocols::wp::relative_pointer::zv1::client::{
++    zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1,
++};
+ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{
+     self, ZwpPrimarySelectionOfferV1,
+ };
+@@ -261,6 +267,9 @@ pub struct Globals {
+         Option<ext_background_effect_manager_v1::ExtBackgroundEffectManagerV1>,
+     pub text_input_manager: Option<zwp_text_input_manager_v3::ZwpTextInputManagerV3>,
+     pub gesture_manager: Option<zwp_pointer_gestures_v1::ZwpPointerGesturesV1>,
++    pub pointer_constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
++    pub relative_pointer_manager:
++        Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
+     pub dialog: Option<xdg_wm_dialog_v1::XdgWmDialogV1>,
+     pub system_bell: Option<xdg_system_bell_v1::XdgSystemBellV1>,
+     pub executor: ForegroundExecutor,
+@@ -312,6 +321,8 @@ impl Globals {
+             background_effects_manager: globals.bind(&qh, 1..=1, ()).ok(),
+             text_input_manager: globals.bind(&qh, 1..=1, ()).ok(),
+             gesture_manager: globals.bind(&qh, 1..=3, ()).ok(),
++            pointer_constraints: globals.bind(&qh, 1..=1, ()).ok(),
++            relative_pointer_manager: globals.bind(&qh, 1..=1, ()).ok(),
+             dialog: globals.bind(&qh, dialog_v..=dialog_v, ()).ok(),
+             system_bell: globals.bind(&qh, 1..=1, ()).ok(),
+             executor,
+@@ -357,6 +368,20 @@ pub struct Output {
+     pub refresh_interval: Option<Duration>,
+ }
+ 
++struct WaylandPointerLock {
++    surface_id: ObjectId,
++    locked_pointer: zwp_locked_pointer_v1::ZwpLockedPointerV1,
++    relative_pointer: zwp_relative_pointer_v1::ZwpRelativePointerV1,
++    on_delta: Box<dyn FnMut(f32, f32)>,
++}
++
++impl Drop for WaylandPointerLock {
++    fn drop(&mut self) {
++        self.relative_pointer.destroy();
++        self.locked_pointer.destroy();
++    }
++}
++
+ pub(crate) struct WaylandClientState {
+     serial_tracker: SerialTracker,
+     globals: Globals,
+@@ -408,6 +433,7 @@ pub(crate) struct WaylandClientState {
+     loop_handle: LoopHandle<'static, ()>,
+     cursor_style: Option<CursorStyle>,
+     cursor_hidden_window: Option<WaylandWindowStatePtr>,
++    pointer_lock: Option<WaylandPointerLock>,
+     clipboard: Clipboard,
+     data_offers: Vec<DataOffer<WlDataOffer>>,
+     primary_data_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>,
+@@ -821,6 +847,61 @@ impl WaylandClientStatePtr {
+         {
+             state.cursor_hidden_window = Some(window);
+         }
++        if state
++            .pointer_lock
++            .as_ref()
++            .is_some_and(|lock| lock.surface_id == *surface_id)
++        {
++            state.pointer_lock = None;
++        }
++    }
++
++    pub fn set_pointer_lock(
++        &self,
++        surface: &wl_surface::WlSurface,
++        on_delta: Option<Box<dyn FnMut(f32, f32)>>,
++    ) {
++        let client = self.get_client();
++        let mut state = client.borrow_mut();
++        let surface_id = surface.id();
++        if let Some(on_delta) = on_delta {
++            state.pointer_lock = None;
++            let (Some(constraints), Some(rel_mgr), Some(wl_pointer)) = (
++                state.globals.pointer_constraints.clone(),
++                state.globals.relative_pointer_manager.clone(),
++                state.wl_pointer.clone(),
++            ) else {
++                return;
++            };
++            let locked_pointer = constraints.lock_pointer(
++                surface,
++                &wl_pointer,
++                None,
++                zwp_pointer_constraints_v1::Lifetime::Persistent,
++                &state.globals.qh,
++                (),
++            );
++            let relative_pointer =
++                rel_mgr.get_relative_pointer(&wl_pointer, &state.globals.qh, ());
++            let serial = state.serial_tracker.get(SerialKind::MouseEnter);
++            wl_pointer.set_cursor(serial.as_raw(), None, 0, 0);
++            if state.cursor_hidden_window.is_none() {
++                state.cursor_hidden_window = state.mouse_focused_window.clone();
++            }
++            state.pointer_lock = Some(WaylandPointerLock {
++                surface_id,
++                locked_pointer,
++                relative_pointer,
++                on_delta,
++            });
++        } else if state
++            .pointer_lock
++            .as_ref()
++            .is_some_and(|lock| lock.surface_id == surface_id)
++        {
++            state.pointer_lock = None;
++            state.restore_cursor_after_hide();
++        }
+     }
+ }
+ 
+@@ -843,6 +924,9 @@ impl WaylandClientState {
+     }
+ 
+     fn restore_cursor_after_hide(&mut self) {
++        if self.pointer_lock.is_some() {
++            return;
++        }
+         if self.cursor_hidden_window.take().is_none() {
+             return;
+         }
+@@ -1130,6 +1214,7 @@ impl WaylandConnection {
+             enter_token: None,
+             cursor_style: None,
+             cursor_hidden_window: None,
++            pointer_lock: None,
+             clipboard: Clipboard::new(conn.clone(), handle.clone()),
+             data_offers: Vec::new(),
+             primary_data_offer: None,
+@@ -1708,6 +1793,51 @@ delegate_noop!(WaylandClientStatePtr: ignore zwp_text_input_manager_v3::ZwpTextI
+ delegate_noop!(WaylandClientStatePtr: ignore org_kde_kwin_blur::OrgKdeKwinBlur);
+ delegate_noop!(WaylandClientStatePtr: ignore wp_viewporter::WpViewporter);
+ delegate_noop!(WaylandClientStatePtr: ignore wp_viewport::WpViewport);
++delegate_noop!(WaylandClientStatePtr: ignore zwp_pointer_constraints_v1::ZwpPointerConstraintsV1);
++delegate_noop!(WaylandClientStatePtr: ignore zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1);
++
++impl Dispatch<zwp_locked_pointer_v1::ZwpLockedPointerV1, ()> for WaylandClientStatePtr {
++    fn event(
++        state: &mut Self,
++        _proxy: &zwp_locked_pointer_v1::ZwpLockedPointerV1,
++        event: <zwp_locked_pointer_v1::ZwpLockedPointerV1 as Proxy>::Event,
++        _data: &(),
++        _conn: &Connection,
++        _qhandle: &QueueHandle<Self>,
++    ) {
++        if let zwp_locked_pointer_v1::Event::Unlocked = event {
++            let client = state.get_client();
++            let mut state = client.borrow_mut();
++            if state.pointer_lock.take().is_some() {
++                state.restore_cursor_after_hide();
++            }
++        }
++    }
++}
++
++impl Dispatch<zwp_relative_pointer_v1::ZwpRelativePointerV1, ()> for WaylandClientStatePtr {
++    fn event(
++        state: &mut Self,
++        _proxy: &zwp_relative_pointer_v1::ZwpRelativePointerV1,
++        event: <zwp_relative_pointer_v1::ZwpRelativePointerV1 as Proxy>::Event,
++        _data: &(),
++        _conn: &Connection,
++        _qhandle: &QueueHandle<Self>,
++    ) {
++        if let zwp_relative_pointer_v1::Event::RelativeMotion {
++            dx_unaccel,
++            dy_unaccel,
++            ..
++        } = event
++        {
++            let client = state.get_client();
++            let mut state = client.borrow_mut();
++            if let Some(lock) = state.pointer_lock.as_mut() {
++                (lock.on_delta)(dx_unaccel as f32, dy_unaccel as f32);
++            }
++        }
++    }
++}
+ 
+ impl Dispatch<WlCallback, ObjectId> for WaylandClientStatePtr {
+     fn event(
+@@ -2478,6 +2608,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+                     state.mouse_location = None;
+                     state.button_pressed = None;
+                     state.cursor_hidden_window = None;
++                    state.pointer_lock = None;
+ 
+                     drop(state);
+                     focused_window.handle_input(input);
+diff --git a/crates/gpui_linux/src/linux/wayland/window.rs b/crates/gpui_linux/src/linux/wayland/window.rs
+index 7884509..637afd3 100644
+--- a/crates/gpui_linux/src/linux/wayland/window.rs
++++ b/crates/gpui_linux/src/linux/wayland/window.rs
+@@ -2295,6 +2295,14 @@ impl PlatformWindow for WaylandWindow {
+         self.borrow().renderer.as_ref()?.gpu_specs()
+     }
+ 
++    fn set_pointer_lock(&self, on_delta: Option<Box<dyn FnMut(f32, f32)>>) {
++        let state = self.borrow();
++        let surface = state.surface.clone();
++        let client = state.client.clone();
++        drop(state);
++        client.set_pointer_lock(&surface, on_delta);
++    }
++
+     fn play_system_bell(&self) {
+         let state = self.borrow();
+         let surface = if state.surface_state.toplevel().is_some() {
+diff --git a/crates/gpui_linux/src/linux/x11/client.rs b/crates/gpui_linux/src/linux/x11/client.rs
+index b323f4c..786891b 100644
+--- a/crates/gpui_linux/src/linux/x11/client.rs
++++ b/crates/gpui_linux/src/linux/x11/client.rs
+@@ -184,6 +184,13 @@ struct ScrollAxisState {
+     scroll_value: Option<f32>,
+ }
+ 
++struct X11PointerLock {
++    window: xproto::Window,
++    center_x: i16,
++    center_y: i16,
++    on_delta: Box<dyn FnMut(f32, f32)>,
++}
++
+ pub struct X11ClientState {
+     /// A weak pointer to this state, for event-loop callbacks registered by its methods.
+     this: X11ClientStatePtr,
+@@ -235,6 +242,7 @@ pub struct X11ClientState {
+     pub(crate) cursor_cache: HashMap<CursorStyle, Option<xproto::Cursor>>,
+     pub(crate) invisible_cursor_cache: Option<xproto::Cursor>,
+     pub(crate) cursor_hidden_window: Option<xproto::Window>,
++    pointer_lock: Option<X11PointerLock>,
+ 
+     pointer_device_states: BTreeMap<xinput::DeviceId, PointerDeviceState>,
+ 
+@@ -297,9 +305,76 @@ impl X11ClientStatePtr {
+         if state.cursor_hidden_window == Some(x_window) {
+             state.cursor_hidden_window = None;
+         }
++        if state
++            .pointer_lock
++            .as_ref()
++            .is_some_and(|lock| lock.window == x_window)
++        {
++            state.release_pointer_lock();
++        }
+         state.cursor_styles.remove(&x_window);
+     }
+ 
++    pub fn set_pointer_lock(
++        &self,
++        x_window: xproto::Window,
++        on_delta: Option<Box<dyn FnMut(f32, f32)>>,
++    ) {
++        let Some(client) = self.get_client() else {
++            return;
++        };
++        let mut state = client.0.borrow_mut();
++        if let Some(on_delta) = on_delta {
++            state.release_pointer_lock();
++            let Ok(cookie) = state.xcb_connection.get_geometry(x_window) else {
++                return;
++            };
++            let Ok(geom) = cookie.reply() else {
++                return;
++            };
++            let center_x = (geom.width / 2) as i16;
++            let center_y = (geom.height / 2) as i16;
++            let invisible = state
++                .get_or_create_invisible_cursor()
++                .unwrap_or(x11rb::NONE);
++            let _ = state.xcb_connection.grab_pointer(
++                false,
++                x_window,
++                xproto::EventMask::BUTTON_PRESS
++                    | xproto::EventMask::BUTTON_RELEASE
++                    | xproto::EventMask::POINTER_MOTION,
++                xproto::GrabMode::ASYNC,
++                xproto::GrabMode::ASYNC,
++                x_window,
++                invisible,
++                x11rb::CURRENT_TIME,
++            );
++            let _ = state.xcb_connection.warp_pointer(
++                x11rb::NONE,
++                x_window,
++                0,
++                0,
++                0,
++                0,
++                center_x,
++                center_y,
++            );
++            let _ = state.xcb_connection.flush();
++            state.pointer_lock = Some(X11PointerLock {
++                window: x_window,
++                center_x,
++                center_y,
++                on_delta,
++            });
++        } else if state
++            .pointer_lock
++            .as_ref()
++            .is_some_and(|lock| lock.window == x_window)
++        {
++            state.release_pointer_lock();
++        }
++    }
++
+     pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+         let Some(client) = self.get_client() else {
+             return;
+@@ -572,6 +647,7 @@ impl X11Connection {
+                 cursor_cache: HashMap::default(),
+                 cursor_hidden_window: None,
+                 invisible_cursor_cache: None,
++                pointer_lock: None,
+ 
+                 pointer_device_states,
+ 
+@@ -1109,6 +1185,7 @@ impl X11Client {
+                     compose_state.reset();
+                 }
+                 state.pre_edit_text.take();
++                state.release_pointer_lock();
+                 state.restore_cursor_after_hide();
+                 drop(state);
+                 self.reset_ime();
+@@ -1376,6 +1453,38 @@ impl X11Client {
+             Event::XinputMotion(event) => {
+                 let window = self.get_window(event.event)?;
+                 let mut state = self.0.borrow_mut();
++                let pointer_lock_warp = if let Some(lock) = state.pointer_lock.as_mut()
++                    && lock.window == event.event
++                {
++                    let px_x = (event.event_x >> 16) as i16;
++                    let px_y = (event.event_y >> 16) as i16;
++                    let dx = (px_x - lock.center_x) as f32;
++                    let dy = (px_y - lock.center_y) as f32;
++                    if dx != 0.0 || dy != 0.0 {
++                        (lock.on_delta)(dx, dy);
++                        Some(Some((lock.center_x, lock.center_y)))
++                    } else {
++                        Some(None)
++                    }
++                } else {
++                    None
++                };
++                if let Some(warp) = pointer_lock_warp {
++                    if let Some((center_x, center_y)) = warp {
++                        let _ = state.xcb_connection.warp_pointer(
++                            x11rb::NONE,
++                            event.event,
++                            0,
++                            0,
++                            0,
++                            0,
++                            center_x,
++                            center_y,
++                        );
++                        let _ = state.xcb_connection.flush();
++                    }
++                    return Some(());
++                }
+                 state.restore_cursor_after_hide();
+                 if window.is_blocked() {
+                     // We want to set the cursor to the default arrow
+@@ -2256,6 +2365,14 @@ impl X11ClientState {
+         self.cursor_hidden_window = Some(focused_window);
+     }
+ 
++    fn release_pointer_lock(&mut self) {
++        if self.pointer_lock.take().is_some() {
++            let _ = self.xcb_connection.ungrab_pointer(x11rb::CURRENT_TIME);
++            let _ = self.xcb_connection.flush();
++            self.restore_cursor_after_hide();
++        }
++    }
++
+     fn restore_cursor_after_hide(&mut self) {
+         let Some(hidden_window) = self.cursor_hidden_window.take() else {
+             return;
+diff --git a/crates/gpui_linux/src/linux/x11/window.rs b/crates/gpui_linux/src/linux/x11/window.rs
+index 76dd625..5d2346f 100644
+--- a/crates/gpui_linux/src/linux/x11/window.rs
++++ b/crates/gpui_linux/src/linux/x11/window.rs
+@@ -2036,6 +2036,11 @@ impl PlatformWindow for X11Window {
+         self.0.state.borrow().renderer.as_ref()?.gpu_specs()
+     }
+ 
++    fn set_pointer_lock(&self, on_delta: Option<Box<dyn FnMut(f32, f32)>>) {
++        let client = self.0.state.borrow().client.clone();
++        client.set_pointer_lock(self.0.x_window, on_delta);
++    }
++
+     fn play_system_bell(&self) {
+         // Volume 0% means don't increase or decrease from system volume
+         let _ = self.0.xcb.bell(0);
+diff --git a/crates/gpui_windows/Cargo.toml b/crates/gpui_windows/Cargo.toml
+index 83e2d2d..b2a2d11 100644
+--- a/crates/gpui_windows/Cargo.toml
++++ b/crates/gpui_windows/Cargo.toml
+@@ -62,6 +62,7 @@ windows = { workspace = true, features = [
+     "Win32_System_SystemServices",
+     "Win32_UI_Controls",
+     "Win32_UI_HiDpi",
++    "Win32_UI_Input",
+     "Win32_UI_Input_Ime",
+     "Win32_UI_Input_Pointer",
+ ] }
+diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
+index d0727ed..c719399 100644
+--- a/crates/gpui_windows/src/events.rs
++++ b/crates/gpui_windows/src/events.rs
+@@ -147,6 +147,7 @@ impl WindowsWindowInner {
+             }
+             WM_MOUSEWHEEL => self.handle_mouse_wheel_msg(handle, wparam, lparam),
+             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
++            WM_INPUT => self.handle_raw_input_msg(lparam),
+             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
+             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
+             WM_CHAR => self.handle_char_msg(wparam),
+@@ -327,6 +328,7 @@ impl WindowsWindowInner {
+     }
+ 
+     fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
++        self.set_pointer_lock(None);
+         let callback = { self.state.callbacks.close.take() };
+         // Re-enable parent window if this was a modal dialog
+         if let Some(parent_hwnd) = self.parent_hwnd {
+@@ -822,6 +824,7 @@ impl WindowsWindowInner {
+         let this = self.clone();
+ 
+         if !activated {
++            self.set_pointer_lock(None);
+             this.state.cursor_visible.store(true, Ordering::Relaxed);
+         }
+ 
+@@ -1477,8 +1480,44 @@ impl WindowsWindowInner {
+         }
+     }
+ 
++    fn handle_raw_input_msg(&self, lparam: LPARAM) -> Option<isize> {
++        if self.state.pointer_lock.borrow().is_none() {
++            return None;
++        }
++        let mut raw = windows::Win32::UI::Input::RAWINPUT::default();
++        let mut size = std::mem::size_of::<windows::Win32::UI::Input::RAWINPUT>() as u32;
++        let read = unsafe {
++            windows::Win32::UI::Input::GetRawInputData(
++                windows::Win32::UI::Input::HRAWINPUT(lparam.0 as *mut std::ffi::c_void),
++                windows::Win32::UI::Input::RID_INPUT,
++                Some(&mut raw as *mut _ as *mut std::ffi::c_void),
++                &mut size,
++                std::mem::size_of::<windows::Win32::UI::Input::RAWINPUTHEADER>() as u32,
++            )
++        };
++        if read == u32::MAX || raw.header.dwType != windows::Win32::UI::Input::RIM_TYPEMOUSE.0 {
++            return None;
++        }
++        let mouse = unsafe { raw.data.mouse };
++        if (mouse.usFlags.0 & windows::Win32::UI::Input::MOUSE_MOVE_ABSOLUTE.0) != 0 {
++            return None;
++        }
++        let dx = mouse.lLastX as f32;
++        let dy = mouse.lLastY as f32;
++        if (dx != 0.0 || dy != 0.0)
++            && let Ok(mut guard) = self.state.pointer_lock.try_borrow_mut()
++            && let Some(cb) = guard.as_mut()
++        {
++            cb(dx, dy);
++        }
++        Some(0)
++    }
++
+     /// Clear the hidden flag and restore the cursor immediately
+     fn restore_cursor_after_hide(&self) {
++        if self.state.pointer_lock.borrow().is_some() {
++            return;
++        }
+         if !self.state.cursor_visible.swap(true, Ordering::Relaxed) {
+             unsafe {
+                 SetCursor(self.state.current_cursor.get());
+diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
+index 0660d5f..cfeb19e 100644
+--- a/crates/gpui_windows/src/window.rs
++++ b/crates/gpui_windows/src/window.rs
+@@ -91,6 +91,7 @@ pub struct WindowsWindowState {
+     hwnd: HWND,
+     pub(crate) a11y: RefCell<Option<A11yState>>,
+     pub mouse_position: Cell<Point<Pixels>>,
++    pub pointer_lock: RefCell<Option<Box<dyn FnMut(f32, f32)>>>,
+ }
+ 
+ pub(crate) struct WindowsWindowInner {
+@@ -193,6 +194,7 @@ impl WindowsWindowState {
+             direct_manipulation,
+             a11y: RefCell::new(None),
+             mouse_position: Cell::new(Point::default()),
++            pointer_lock: RefCell::new(None),
+         })
+     }
+ 
+@@ -301,6 +303,72 @@ impl WindowsWindowInner {
+         }))
+     }
+ 
++    /// Confine and hide the cursor and register foreground-only raw mouse
++    /// input (`dwFlags = 0`, never `RIDEV_INPUTSINK`) while pointer lock is
++    /// active, or restore everything when `on_delta` is `None`.
++    pub(crate) fn set_pointer_lock(&self, on_delta: Option<Box<dyn FnMut(f32, f32)>>) {
++        let enabling = on_delta.is_some();
++        let was_enabled = self.state.pointer_lock.borrow().is_some();
++        *self.state.pointer_lock.borrow_mut() = on_delta;
++        if enabling {
++            unsafe {
++                let mut rect = RECT::default();
++                if GetClientRect(self.hwnd, &mut rect).is_ok() {
++                    let mut center = POINT {
++                        x: (rect.left + rect.right) / 2,
++                        y: (rect.top + rect.bottom) / 2,
++                    };
++                    if ClientToScreen(self.hwnd, &mut center).as_bool() {
++                        let _ = SetCursorPos(center.x, center.y);
++                        let clip = RECT {
++                            left: center.x,
++                            top: center.y,
++                            right: center.x + 1,
++                            bottom: center.y + 1,
++                        };
++                        let _ = ClipCursor(Some(&clip));
++                    }
++                }
++            }
++            self.state
++                .cursor_visible
++                .store(false, std::sync::atomic::Ordering::Relaxed);
++            unsafe { SetCursor(None) };
++            if !was_enabled {
++                let rid = windows::Win32::UI::Input::RAWINPUTDEVICE {
++                    usUsagePage: 0x01,
++                    usUsage: 0x02,
++                    dwFlags: windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS(0),
++                    hwndTarget: self.hwnd,
++                };
++                unsafe {
++                    let _ = windows::Win32::UI::Input::RegisterRawInputDevices(
++                        &[rid],
++                        std::mem::size_of::<windows::Win32::UI::Input::RAWINPUTDEVICE>() as u32,
++                    );
++                }
++            }
++        } else if was_enabled {
++            let rid = windows::Win32::UI::Input::RAWINPUTDEVICE {
++                usUsagePage: 0x01,
++                usUsage: 0x02,
++                dwFlags: windows::Win32::UI::Input::RIDEV_REMOVE,
++                hwndTarget: HWND::default(),
++            };
++            unsafe {
++                let _ = windows::Win32::UI::Input::RegisterRawInputDevices(
++                    &[rid],
++                    std::mem::size_of::<windows::Win32::UI::Input::RAWINPUTDEVICE>() as u32,
++                );
++                let _ = ClipCursor(None);
++            }
++            self.state
++                .cursor_visible
++                .store(true, std::sync::atomic::Ordering::Relaxed);
++            unsafe { SetCursor(self.state.current_cursor.get()) };
++        }
++    }
++
+     fn toggle_fullscreen(self: &Rc<Self>) {
+         let this = self.clone();
+         self.executor
+@@ -1098,6 +1166,10 @@ impl PlatformWindow for WindowsWindow {
+         let _ = unsafe { MessageBeep(MB_OK) };
+     }
+ 
++    fn set_pointer_lock(&self, on_delta: Option<Box<dyn FnMut(f32, f32)>>) {
++        self.0.set_pointer_lock(on_delta);
++    }
++
+     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
+         let action_handler = A11yActionHandler(callbacks.action);
+         let is_focused = unsafe { GetForegroundWindow() } == self.0.hwnd;

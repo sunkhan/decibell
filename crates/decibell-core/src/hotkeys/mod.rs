@@ -43,6 +43,7 @@ pub enum Action {
     LeaveVoice,
     AnswerCall,
     DeclineCall,
+    RevokeRemoteControl,
 }
 
 impl Action {
@@ -65,6 +66,7 @@ impl Action {
             Action::LeaveVoice => "Leave voice / hang up",
             Action::AnswerCall => "Answer call",
             Action::DeclineCall => "Decline call",
+            Action::RevokeRemoteControl => "Stop remote control",
         }
     }
 }
@@ -194,6 +196,9 @@ pub fn dispatch(source: &str, action: Action, pressed: bool) {
             }
             (action, after)
         } else if pressed {
+            if action == Action::RevokeRemoteControl {
+                crate::remote_input::host_revoke_all("hotkey_revoked");
+            }
             (action, true)
         } else {
             return;
@@ -504,6 +509,7 @@ mod tests {
             Action::LeaveVoice,
             Action::AnswerCall,
             Action::DeclineCall,
+            Action::RevokeRemoteControl,
         ] {
             let name = serde_json::to_value(a).unwrap();
             assert_eq!(Action::parse(name.as_str().unwrap()), Some(a));

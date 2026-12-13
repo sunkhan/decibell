@@ -64,7 +64,7 @@ pub fn ptt_release_delay_ms(s: &AppSettings) -> u32 {
 }
 
 /// The actions, in the Keybinds tab's order, with their labels and whether they are held.
-pub const HOTKEY_ACTIONS: [(Action, &str, bool); 7] = [
+pub const HOTKEY_ACTIONS: [(Action, &str, bool); 8] = [
     (Action::PushToTalk, "Push to talk", true),
     (Action::ToggleMute, "Toggle mute", false),
     (Action::ToggleDeafen, "Toggle deafen", false),
@@ -72,6 +72,7 @@ pub const HOTKEY_ACTIONS: [(Action, &str, bool); 7] = [
     (Action::LeaveVoice, "Leave voice / hang up", false),
     (Action::AnswerCall, "Answer call", false),
     (Action::DeclineCall, "Decline call", false),
+    (Action::RevokeRemoteControl, "Stop remote control", false),
 ];
 
 /// The saved bindings this build understands: an unknown action or an empty combo is

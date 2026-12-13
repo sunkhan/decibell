@@ -54,6 +54,7 @@ use super::packet::SENDER_ID_SIZE;
 pub const PACKET_TYPE_AUDIO_SEALED: u8 = 7;
 pub const PACKET_TYPE_STREAM_AUDIO_SEALED: u8 = 8;
 pub const PACKET_TYPE_VIDEO_SEALED: u8 = 9;
+pub const PACKET_TYPE_REMOTE_INPUT_SEALED: u8 = 13;
 
 pub const AUDIO_SEAL_OVERHEAD: usize = 4 + 8 + 16;
 pub const VIDEO_SEAL_OVERHEAD: usize = 4 + 4 + 16;
@@ -83,6 +84,7 @@ pub enum Kind {
     Voice,
     StreamAudio,
     Video,
+    RemoteInput,
 }
 
 impl Kind {
@@ -91,6 +93,7 @@ impl Kind {
             Kind::Voice => b"voice",
             Kind::StreamAudio => b"stream-audio",
             Kind::Video => b"video",
+            Kind::RemoteInput => b"remote-input",
         }
     }
     pub fn packet_type(self) -> u8 {
@@ -98,6 +101,7 @@ impl Kind {
             Kind::Voice => PACKET_TYPE_AUDIO_SEALED,
             Kind::StreamAudio => PACKET_TYPE_STREAM_AUDIO_SEALED,
             Kind::Video => PACKET_TYPE_VIDEO_SEALED,
+            Kind::RemoteInput => PACKET_TYPE_REMOTE_INPUT_SEALED,
         }
     }
     fn index(self) -> usize {
@@ -105,6 +109,7 @@ impl Kind {
             Kind::Voice => 0,
             Kind::StreamAudio => 1,
             Kind::Video => 2,
+            Kind::RemoteInput => 3,
         }
     }
 }
@@ -235,7 +240,8 @@ pub struct MemberKeys {
     voice: [u8; 32],
     stream_audio: [u8; 32],
     video: [u8; 32],
-    replays: Arc<[Mutex<ReplayWindow>; 3]>,
+    remote_input: [u8; 32],
+    replays: Arc<[Mutex<ReplayWindow>; 4]>,
 }
 
 impl MemberKeys {
@@ -258,7 +264,9 @@ impl MemberKeys {
             voice: one(Kind::Voice),
             stream_audio: one(Kind::StreamAudio),
             video: one(Kind::Video),
+            remote_input: one(Kind::RemoteInput),
             replays: Arc::new([
+                Mutex::new(ReplayWindow::new()),
                 Mutex::new(ReplayWindow::new()),
                 Mutex::new(ReplayWindow::new()),
                 Mutex::new(ReplayWindow::new()),
@@ -270,6 +278,7 @@ impl MemberKeys {
             Kind::Voice => &self.voice,
             Kind::StreamAudio => &self.stream_audio,
             Kind::Video => &self.video,
+            Kind::RemoteInput => &self.remote_input,
         }
     }
     #[inline]
@@ -465,6 +474,90 @@ fn video_aad(username: &str, frame_id: u32, is_keyframe: bool, codec: u8) -> [u8
     aad[1 + SENDER_ID_SIZE + 4] = is_keyframe as u8;
     aad[1 + SENDER_ID_SIZE + 5] = codec;
     aad
+}
+
+fn remote_input_aad(sender: &str, target: &str, sequence: u16) -> [u8; 1 + SENDER_ID_SIZE * 2 + 2] {
+    let mut aad = [0u8; 1 + SENDER_ID_SIZE * 2 + 2];
+    aad[0] = PACKET_TYPE_REMOTE_INPUT_SEALED;
+    aad[1..1 + SENDER_ID_SIZE].copy_from_slice(&name_bytes(sender));
+    aad[1 + SENDER_ID_SIZE..1 + SENDER_ID_SIZE * 2].copy_from_slice(&name_bytes(target));
+    aad[1 + SENDER_ID_SIZE * 2..].copy_from_slice(&sequence.to_le_bytes());
+    aad
+}
+
+fn next_remote_input_counter() -> u64 {
+    static NEXT: OnceLock<AtomicU64> = OnceLock::new();
+    NEXT.get_or_init(|| AtomicU64::new(random_u64())).fetch_add(1, Ordering::Relaxed)
+}
+
+/// Seal a remote-input payload into `out` without heap allocation.
+/// Output format: `[epoch u32 LE][counter u64 LE][ciphertext][16 B GCM tag]`.
+pub fn seal_remote_input_into(
+    ring: &KeyRing,
+    target: &str,
+    sequence: u16,
+    plain: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    let total = AUDIO_SEAL_OVERHEAD + plain.len();
+    if out.len() < total {
+        return None;
+    }
+    let (epoch, key) = ring.own_key_at(Kind::RemoteInput, Instant::now)?;
+    let counter = next_remote_input_counter();
+    let mut nonce = [0u8; 12];
+    nonce[4..].copy_from_slice(&counter.to_le_bytes());
+    let cipher = Aes256Gcm::new_from_slice(key).ok()?;
+    let aad = remote_input_aad(&ring.username, target, sequence);
+
+    out[0..4].copy_from_slice(&epoch.to_le_bytes());
+    out[4..12].copy_from_slice(&counter.to_le_bytes());
+    out[12..12 + plain.len()].copy_from_slice(plain);
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut out[12..12 + plain.len()])
+        .ok()?;
+    out[12 + plain.len()..total].copy_from_slice(tag.as_slice());
+    Some(total)
+}
+
+/// Open a sealed remote-input payload from `sender` into `out` without heap
+/// allocation. Rejects unknown epochs/members, tampered AAD/tag, and replays.
+pub fn open_remote_input_into(
+    ring: &KeyRing,
+    sender: &str,
+    target: &str,
+    sequence: u16,
+    sealed: &[u8],
+    out: &mut [u8],
+) -> Option<usize> {
+    if sealed.len() < AUDIO_SEAL_OVERHEAD {
+        return None;
+    }
+    let plain_len = sealed.len() - AUDIO_SEAL_OVERHEAD;
+    if out.len() < plain_len {
+        return None;
+    }
+    let epoch = u32::from_le_bytes(sealed[0..4].try_into().ok()?);
+    let counter = u64::from_le_bytes(sealed[4..12].try_into().ok()?);
+    let member = ring.peer_member(sender, epoch)?;
+    let replay = member.replay(Kind::RemoteInput);
+    if !replay.lock().unwrap_or_else(|e| e.into_inner()).would_accept(counter) {
+        return None;
+    }
+    let mut nonce = [0u8; 12];
+    nonce[4..].copy_from_slice(&counter.to_le_bytes());
+    let cipher = Aes256Gcm::new_from_slice(member.key(Kind::RemoteInput)).ok()?;
+    let aad = remote_input_aad(sender, target, sequence);
+
+    out[..plain_len].copy_from_slice(&sealed[12..12 + plain_len]);
+    let tag = Tag::from_slice(&sealed[12 + plain_len..]);
+    cipher
+        .decrypt_in_place_detached(Nonce::from_slice(&nonce), &aad, &mut out[..plain_len], tag)
+        .ok()?;
+    if !replay.lock().unwrap_or_else(|e| e.into_inner()).accept(counter) {
+        return None;
+    }
+    Some(plain_len)
 }
 
 /// The next audio nonce counter: one sequence for every `AudioSealer` in the

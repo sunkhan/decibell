@@ -99,6 +99,7 @@ pub fn run_action(action: Action, pressed: bool, cx: &mut App) {
         Action::LeaveVoice => super::voice::leave_voice_or_call(cx),
         Action::AnswerCall if incoming => super::calls::accept_call(cx),
         Action::DeclineCall if incoming => super::calls::decline_call(cx),
+        Action::RevokeRemoteControl => super::takeover::host_revoke_all(cx),
         _ => {}
     }
 }

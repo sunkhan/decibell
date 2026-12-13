@@ -91,6 +91,7 @@ pub struct CallStreamMetaArg {
     pub height: u32,
     pub fps: u32,
     pub has_audio: bool,
+    pub takeover_enabled: Option<bool>,
 }
 
 #[cfg_attr(feature = "napi", napi_derive::napi(object))]
@@ -138,6 +139,7 @@ pub async fn send_call_signal(args: SendCallSignalArgs) -> Result<(), CoreError>
             height: m.height,
             fps: m.fps,
             has_audio: m.has_audio,
+            takeover_enabled: m.takeover_enabled.unwrap_or(false),
         });
 
         let state_arc = state::shared();
@@ -181,6 +183,7 @@ pub async fn send_call_signal(args: SendCallSignalArgs) -> Result<(), CoreError>
                     key_id,
                     from_uid: 0, // central stamps it
                     to_uid: args.to_uid,
+                    takeover: None,
                 }),
                 token.as_deref(),
             );
@@ -610,6 +613,7 @@ pub async fn call_connect(args: CallConnectArgs) -> Result<(), CoreError> {
                 }
                 // The user's mute and deafen, as join_voice_channel hands them.
                 engine.set_mic(s.voice_mic);
+                crate::remote_input::set_udp_transport(Some(engine.remote_input_transport()));
                 let is_muted = s.voice_mic.muted();
                 let is_deafened = s.voice_mic.deafened();
                 s.voice_engine = Some(engine);
@@ -673,6 +677,7 @@ pub async fn call_end() -> Result<(), CoreError> {
                 // Synchronously — a watch registered for the NEXT call must not
                 // be wiped by this engine's deferred stop.
                 crate::media::watched_streams_clear();
+                crate::remote_input::set_udp_transport(None);
                 (
                     s.voice_engine.take(),
                     s.video_engine.take(),

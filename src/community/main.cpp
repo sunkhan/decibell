@@ -632,6 +632,9 @@ public:
     // so a rename never touches it.
     void relay_keyframe_request(int64_t target_uid, boost::asio::ip::udp::socket& udp_socket);
     void relay_nack(const char* data, size_t length, int64_t target_uid, boost::asio::ip::udp::socket& udp_socket);
+    void relay_remote_input(const char* data, size_t length, std::shared_ptr<Session> sender,
+                            int64_t target_uid, boost::asio::ip::udp::socket& udp_socket);
+    void relay_takeover_signal(std::shared_ptr<Session> sender, const chatproj::TakeoverSignal& sig);
     void broadcast_voice_presence(const std::string& channel_id);
     void send_initial_voice_presences(std::shared_ptr<Session> session);
     std::shared_ptr<Session> find_session_by_token(const std::string& token, const std::string& jwt_secret);
@@ -639,7 +642,10 @@ public:
     // Screen Sharing
     void start_stream(std::shared_ptr<Session> session, const std::string& channel_id,
                       bool has_audio, uint32_t fps, uint32_t width, uint32_t height,
-                      chatproj::VideoCodec chosen_codec, chatproj::VideoCodec enforced_codec);
+                      chatproj::VideoCodec chosen_codec, chatproj::VideoCodec enforced_codec,
+                      bool takeover_enabled = false);
+    void set_stream_takeover_enabled(std::shared_ptr<Session> session, const std::string& channel_id,
+                                     bool enabled);
     void stop_stream(std::shared_ptr<Session> session, const std::string& channel_id);
     void broadcast_stream_presence(const std::string& channel_id);
     // True when `uid` has a registered live stream in `channel_id`.
@@ -833,6 +839,7 @@ private:
         uint32_t height = 0;
         chatproj::VideoCodec current_codec = chatproj::CODEC_H264_HW;
         chatproj::VideoCodec enforced_codec = chatproj::CODEC_UNKNOWN;
+        bool takeover_enabled = false;
         // Session that started this stream. On a reconnect the same user
         // re-registers a stream under a new session; the stale session's
         // leave() must not tear the live one down (I1) — user-keyed state is
@@ -1202,6 +1209,7 @@ public:
     boost::asio::ip::udp::endpoint get_udp_media_endpoint() const { return media_path_.bound(); }
     std::string get_current_voice_channel() const { return current_voice_channel_; }
     void set_current_voice_channel(const std::string& ch) { current_voice_channel_ = ch; }
+    bool take_remote_input_token() { return remote_input_bucket_.try_take(); }
     // Moderator-applied voice flags (VOICE_MOD_REQ), loaded from the
     // member row at auth and updated live. The relay drops a server-muted
     // user's audio and skips a server-deafened user as a target.
@@ -2103,7 +2111,7 @@ private:
                 shared_from_this(), req.channel_id(), req.has_audio(),
                 static_cast<uint32_t>(req.target_fps()),
                 req.resolution_width(), req.resolution_height(),
-                chosen, req.enforced_codec());
+                chosen, req.enforced_codec(), req.takeover_enabled());
             std::cout << "[Community] " << username_ << " started screen share in " << req.channel_id() << "\n";
         }
 
@@ -2189,6 +2197,13 @@ private:
         // --- STREAM CODEC CHANGED (Plan C) ---
         else if (packet.type() == chatproj::Packet::STREAM_CODEC_CHANGED_NOTIFY) {
             manager_.handle_stream_codec_changed(packet, shared_from_this());
+        }
+
+        // --- REMOTE GAME TAKEOVER SIGNAL ---
+        else if (packet.type() == chatproj::Packet::TAKEOVER_SIGNAL) {
+            if (packet.has_takeover_signal()) {
+                manager_.relay_takeover_signal(shared_from_this(), packet.takeover_signal());
+            }
         }
 
         // --- STREAM THUMBNAIL UPDATE ---
@@ -5318,6 +5333,7 @@ private:
             case T::WATCH_STREAM_REQ:
             case T::STOP_WATCHING_REQ:
             case T::STREAM_CODEC_CHANGED_NOTIFY:
+            case T::TAKEOVER_SIGNAL:
             case T::PRESENCE_VISIBILITY:
             case T::THREAD_JOIN_REQ:
             case T::THREAD_LEAVE_REQ:
@@ -5606,6 +5622,7 @@ private:
     // 128 KB per second before the 2026-10-04 cap raise).
     chatproj::TokenBucket thumb_bucket_{3, 0.2};
     chatproj::TokenBucket presence_bucket_{10, 2.0};  // voice/stream signalling
+    chatproj::TokenBucket remote_input_bucket_{500.0, 300.0}; // UDP remote game takeover input
     chatproj::TokenBucket query_bucket_{20, 4.0};     // history / list fetches
     // Message search: each one is real work on the search worker. 6 burst /
     // 1 per s covers a search plus quick scrolling through result pages.
@@ -5847,7 +5864,8 @@ void SessionManager::leave(std::shared_ptr<Session> session) {
 
 void SessionManager::start_stream(std::shared_ptr<Session> session, const std::string& channel_id,
                                   bool has_audio, uint32_t fps, uint32_t width, uint32_t height,
-                                  chatproj::VideoCodec chosen_codec, chatproj::VideoCodec enforced_codec) {
+                                  chatproj::VideoCodec chosen_codec, chatproj::VideoCodec enforced_codec,
+                                  bool takeover_enabled) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         // Enforce stream limit (0 = unlimited)
@@ -5862,11 +5880,36 @@ void SessionManager::start_stream(std::shared_ptr<Session> session, const std::s
         info.height = height;
         info.current_codec = chosen_codec;
         info.enforced_codec = enforced_codec;
+        info.takeover_enabled = takeover_enabled;
         info.owner = session;
         info.owner_name = session->get_username();
         active_streams_[channel_id][session->get_uid()] = info;
     }
     broadcast_stream_presence(channel_id);
+}
+
+void SessionManager::set_stream_takeover_enabled(std::shared_ptr<Session> session, const std::string& channel_id,
+                                                 bool enabled) {
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto ch = active_streams_.find(channel_id);
+        if (ch != active_streams_.end()) {
+            auto st = ch->second.find(session->get_uid());
+            if (st != ch->second.end()) {
+                auto owner = st->second.owner.lock();
+                if (!owner || owner == session) {
+                    if (st->second.takeover_enabled != enabled) {
+                        st->second.takeover_enabled = enabled;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    if (changed) {
+        broadcast_stream_presence(channel_id);
+    }
 }
 
 void SessionManager::stop_stream(std::shared_ptr<Session> session, const std::string& channel_id) {
@@ -5949,6 +5992,7 @@ void SessionManager::broadcast_stream_presence(const std::string& channel_id) {
                         watchers = static_cast<uint32_t>(sit->second.size());
                 }
                 info->set_watcher_count(watchers);
+                info->set_takeover_enabled(pair.second.takeover_enabled);
             }
         }
         packet.SerializeToString(&serialized);
@@ -7245,6 +7289,79 @@ void SessionManager::relay_nack(const char* data, size_t length, int64_t target,
     }
 }
 
+void SessionManager::relay_remote_input(const char* data, size_t length, std::shared_ptr<Session> sender,
+                                        int64_t target, boost::asio::ip::udp::socket& udp_socket) {
+    if (!sender || target <= 0) return;
+    const std::string ch = sender->get_current_voice_channel();
+    if (ch.empty()) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = sessions_by_user_.find(target);
+    if (it == sessions_by_user_.end()) return;
+    for (auto& session : it->second) {
+        if (session->get_current_voice_channel() == ch &&
+            session->get_udp_media_endpoint().port() != 0) {
+            boost::system::error_code ec;
+            udp_socket.send_to(boost::asio::buffer(data, length),
+                               session->get_udp_media_endpoint(), 0, ec);
+            return;
+        }
+    }
+}
+
+void SessionManager::relay_takeover_signal(std::shared_ptr<Session> sender,
+                                           const chatproj::TakeoverSignal& sig) {
+    if (!sender) return;
+    const std::string ch = sender->get_current_voice_channel();
+    if (ch.empty()) return;
+
+    if (sig.kind() == chatproj::TakeoverSignal::ENABLED_CHANGED) {
+        set_stream_takeover_enabled(sender, ch, sig.enabled());
+        return;
+    }
+
+    const int64_t target = sig.target_uid();
+    if (target <= 0 || target == sender->get_uid()) return;
+
+    // Rebuild from known fields so client auth_token or unknown fields never leak.
+    chatproj::Packet out;
+    out.set_type(chatproj::Packet::TAKEOVER_SIGNAL);
+    auto* fwd = out.mutable_takeover_signal();
+    fwd->set_kind(sig.kind());
+    fwd->set_from_uid(sender->get_uid());
+    fwd->set_target_uid(target);
+    fwd->set_session_id(sig.session_id());
+    fwd->set_caps(sig.caps());
+    fwd->set_gamepad_slot(sig.gamepad_slot());
+    fwd->set_paused(sig.paused());
+    if (sig.reason().size() <= 64) {
+        fwd->set_reason(sig.reason());
+    }
+    fwd->set_enabled(sig.enabled());
+
+    std::string serialized;
+    out.SerializeToString(&serialized);
+    uint32_t len = htonl(static_cast<uint32_t>(serialized.size()));
+    auto framed = std::make_shared<std::vector<uint8_t>>(4 + serialized.size());
+    std::memcpy(framed->data(), &len, 4);
+    std::memcpy(framed->data() + 4, serialized.data(), serialized.size());
+
+    std::vector<std::shared_ptr<Session>> recipients;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto it = sessions_by_user_.find(target);
+        if (it != sessions_by_user_.end()) {
+            for (auto& s : it->second) {
+                if (s->get_current_voice_channel() == ch) {
+                    recipients.push_back(s);
+                }
+            }
+        }
+    }
+    for (auto& s : recipients) {
+        s->deliver(framed);
+    }
+}
+
 bool SessionManager::add_watcher(std::shared_ptr<Session> watcher, const std::string& channel_id, int64_t streamer_uid) {
     std::lock_guard<std::mutex> lock(mutex_);
     return stream_watchers_[channel_id][streamer_uid].insert(watcher).second;
@@ -7531,6 +7648,7 @@ void SessionManager::send_initial_voice_presences(std::shared_ptr<Session> sessi
             info->set_fps(stream.second.fps);
             info->set_current_codec(stream.second.current_codec);
             info->set_enforced_codec(stream.second.enforced_codec);
+            info->set_takeover_enabled(stream.second.takeover_enabled);
         }
 
         std::string serialized;
@@ -8339,6 +8457,42 @@ private:
                             // session secret): never hand it to the streamer.
                             std::memset(packet->sender_id, 0, SID);
                             manager_.relay_nack(media_udp_buffer_, bytes_recvd, target, media_udp_socket_);
+                        }
+                        return;
+                    }
+
+                    // REMOTE_INPUT_SEALED: authenticate sender, verify same voice
+                    // channel, overwrite sender_id with sender's decimal uid, and
+                    // relay to target streamer. Plain REMOTE_INPUT is refused on
+                    // community voice channels (strict MLS policy).
+                    constexpr size_t kRemoteInputHdr =
+                        sizeof(chatproj::UdpRemoteInputPacket) - chatproj::REMOTE_INPUT_MAX_PAYLOAD;
+                    if (packet_type == chatproj::UdpPacketType::REMOTE_INPUT_SEALED &&
+                        bytes_recvd >= kRemoteInputHdr &&
+                        bytes_recvd <= sizeof(chatproj::UdpRemoteInputPacket)) {
+                        chatproj::UdpRemoteInputPacket* packet =
+                            reinterpret_cast<chatproj::UdpRemoteInputPacket*>(media_udp_buffer_);
+                        if (packet->payload_size <= chatproj::REMOTE_INPUT_MAX_PAYLOAD &&
+                            bytes_recvd == kRemoteInputHdr + packet->payload_size) {
+                            std::string requester_token;
+                            for (int i = 0; i < SID; ++i) {
+                                if (packet->sender_id[i] == '\0') break;
+                                requester_token.push_back(packet->sender_id[i]);
+                            }
+                            auto sender = requester_token.empty()
+                                ? nullptr
+                                : manager_.find_session_by_token(requester_token, jwt_secret_);
+                            if (sender && sender->take_remote_input_token()) {
+                                const int64_t target = parse_media_uid(packet->target_id);
+                                if (target > 0) {
+                                    const std::string uid_str = std::to_string(sender->get_uid());
+                                    std::memset(packet->sender_id, 0, SID);
+                                    std::memcpy(packet->sender_id, uid_str.data(),
+                                                std::min<size_t>(uid_str.size(), SID));
+                                    manager_.relay_remote_input(media_udp_buffer_, bytes_recvd,
+                                                                sender, target, media_udp_socket_);
+                                }
+                            }
                         }
                         return;
                     }

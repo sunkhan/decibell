@@ -56,6 +56,7 @@ pub fn init(opts: InitOptions, sink: Arc<dyn EventSink>, runtime: tokio::runtime
     crate::rt::init(runtime);
     state::init();
     events::install_sink(sink);
+    crate::api::takeover::install_signal_outbox();
     let e2ee_local_key = opts.e2ee_local_key.as_deref().and_then(|b64| {
         use base64::Engine as _;
         let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
@@ -185,6 +186,7 @@ pub async fn shutdown() -> Result<(), CoreError> {
                         key_id: 0,
                         from_uid: 0,
                         to_uid: ac.peer_uid,
+                        takeover: None,
                     }),
                     s.token.as_deref(),
                 );

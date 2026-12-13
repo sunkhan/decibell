@@ -225,6 +225,16 @@ impl Modifier {
     }
 }
 
+/// Windows set-1 scancode (`0xe0xx` = extended) for an evdev keycode.
+pub fn evdev_to_win_scancode(evdev: u16) -> Option<u16> {
+    if evdev == 0 {
+        return None;
+    }
+    KEYS.iter()
+        .find(|&&(_, e, _)| e == evdev)
+        .and_then(|&(_, _, w)| (w != 0).then_some(w))
+}
+
 /// Generic modifier names a binding may use (either side matches).
 pub fn generic_modifier(key: &str) -> Option<Modifier> {
     match key {

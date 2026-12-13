@@ -66,6 +66,9 @@ pub struct StartScreenShareArgs {
     /// this pair replaces it. Unknown mode → `all`.
     pub audio_mode: Option<String>,
     pub audio_apps: Option<Vec<String>>,
+    /// Allow viewers to request remote game takeover during this stream.
+    /// Absent = false; ignored on platforms that cannot host (e.g. Linux X11).
+    pub takeover_enabled: Option<bool>,
 }
 
 /// What `start_screen_share` encodes at: the requested size, or for
@@ -106,6 +109,8 @@ fn start_stream_packet(
             resolution_height: height,
             chosen_codec: chosen_codec as i32,
             enforced_codec: args.enforced_codec as i32,
+            takeover_enabled: args.takeover_enabled.unwrap_or(false)
+                && matches!(crate::remote_input::host_support(), crate::remote_input::HostSupport::Supported),
         }),
         None,
     )
@@ -432,6 +437,15 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
             if let Some(a) = audio_engine {
                 s.audio_stream_engine = Some(a);
             }
+            let target = args
+                .source_id
+                .as_deref()
+                .and_then(|id| crate::media::source_id::parse(id).ok());
+            crate::remote_input::set_host_streaming(
+                true,
+                target,
+                args.takeover_enabled.unwrap_or(false),
+            );
             return Ok(StartScreenShareResult {
                 width,
                 height,
@@ -454,6 +468,15 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
             encoder: started_encoder,
         };
         let Some((write_tx, channel_id)) = announce else {
+            let target = args
+                .source_id
+                .as_deref()
+                .and_then(|id| crate::media::source_id::parse(id).ok());
+            crate::remote_input::set_host_streaming(
+                true,
+                target,
+                args.takeover_enabled.unwrap_or(false),
+            );
             return Ok(result);
         };
         // Announced as requested ("auto" stays 0, as before), unless the
@@ -461,7 +484,18 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
         let announced_codec = if args.initial_codec == 0 { 0 } else { started_codec };
         let data = start_stream_packet(&args, channel_id, width, height, announced_codec);
         let announce_err = match tokio::time::timeout(std::time::Duration::from_secs(5), write_tx.send(data)).await {
-            Ok(Ok(())) => return Ok(result),
+            Ok(Ok(())) => {
+                let target = args
+                    .source_id
+                    .as_deref()
+                    .and_then(|id| crate::media::source_id::parse(id).ok());
+                crate::remote_input::set_host_streaming(
+                    true,
+                    target,
+                    args.takeover_enabled.unwrap_or(false),
+                );
+                return Ok(result);
+            }
             Ok(Err(_)) => "Connection closed",
             Err(_) => "Send timed out",
         };
@@ -587,6 +621,9 @@ pub async fn stop_screen_share(args: StopScreenShareArgs) -> Result<(), CoreErro
         let (video, audio, send) = {
             let mut s = state_arc.lock().await;
             let was_streaming = s.video_engine.is_some();
+            if was_streaming {
+                crate::remote_input::set_host_streaming(false, None, false);
+            }
             let video = s.video_engine.take();
             let audio = s.audio_stream_engine.take();
             // The channel the stream is announced in wins: it follows the
@@ -735,6 +772,7 @@ pub async fn move_stream_to_channel(args: MoveStreamToChannelArgs) -> Result<(),
                             resolution_height: args.height,
                             chosen_codec: args.initial_codec as i32,
                             enforced_codec: args.enforced_codec as i32,
+                            takeover_enabled: crate::remote_input::snapshot().host_enabled,
                         }),
                         None,
                     );

@@ -10,7 +10,7 @@ usage: decibell [options]
   --hotkey=<action>     run a keybind action in the running Decibell and exit (for desktops
                         without a shortcut service: bind this command in the window manager):
                         toggle_mute, toggle_deafen, leave_voice, answer_call, decline_call,
-                        push_to_talk[:down|:up], push_to_mute[:down|:up]
+                        revoke_remote_control, push_to_talk[:down|:up], push_to_mute[:down|:up]
   decibell://invite/<code>
                         open the invite (in the running Decibell, if there is one)
   --version             print the version and exit

@@ -1417,6 +1417,7 @@ fn launch_screen_share(
         detail: Some(st.detail()),
         audio_mode: Some(st.audio_mode.as_setting().to_string()),
         audio_apps: Some(audio_apps),
+        takeover_enabled: Some(model.settings.read(cx).get().allow_remote_control),
     };
     let fps = st.fps;
     let unnamed = st.start_codec();

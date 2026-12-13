@@ -1,0 +1,99 @@
+//! Remote game takeover state (`TakeoverSnapshot` mirrored from `decibell-core`).
+
+use decibell_core::remote_input::{
+    self, ActiveControllerView, PendingRequestView, TakeoverSnapshot, ViewerGrantView,
+};
+use gpui::Context;
+
+use crate::ids::Uid;
+
+pub struct Takeover {
+    pub state: TakeoverSnapshot,
+}
+
+impl Default for Takeover {
+    fn default() -> Self {
+        Self {
+            state: remote_input::snapshot(),
+        }
+    }
+}
+
+impl Takeover {
+    pub fn set(&mut self, next: TakeoverSnapshot, cx: &mut Context<Self>) {
+        self.state = next;
+        cx.notify();
+    }
+
+    pub fn host_supported(&self) -> bool {
+        self.state.host_supported
+    }
+
+    pub fn is_x11_host_unsupported(&self) -> bool {
+        !self.state.host_supported
+            && self.state.host_unsupported_reason.as_deref() == Some("x11")
+    }
+
+    pub fn host_enabled(&self) -> bool {
+        self.state.host_enabled
+    }
+
+    pub fn gamepad_backend_available(&self) -> bool {
+        self.state.gamepad_backend_available
+    }
+
+    pub fn gamepad_backend_detail(&self) -> Option<&str> {
+        self.state.gamepad_backend_detail.as_deref()
+    }
+
+    pub fn pending_requests(&self) -> &[PendingRequestView] {
+        &self.state.pending_requests
+    }
+
+    pub fn active_controllers(&self) -> &[ActiveControllerView] {
+        &self.state.active_controllers
+    }
+
+    pub fn viewer_grant(&self) -> Option<&ViewerGrantView> {
+        self.state.viewer_grant.as_ref()
+    }
+
+    pub fn viewer_pending_host_uid(&self) -> Option<Uid> {
+        self.state.viewer_pending_host_uid
+    }
+
+    pub fn is_controlling(&self, host_uid: Uid) -> bool {
+        self.state
+            .viewer_grant
+            .as_ref()
+            .is_some_and(|g| g.host_uid == host_uid)
+    }
+
+    pub fn is_engaged(&self, host_uid: Uid) -> bool {
+        self.state
+            .viewer_grant
+            .as_ref()
+            .is_some_and(|g| g.host_uid == host_uid && g.engaged)
+    }
+
+    pub fn has_kb_mouse(&self, host_uid: Uid) -> bool {
+        self.state
+            .viewer_grant
+            .as_ref()
+            .is_some_and(|g| g.host_uid == host_uid && (g.caps & remote_input::CAP_KB_MOUSE) != 0)
+    }
+
+    pub fn has_gamepad(&self, host_uid: Uid) -> bool {
+        self.state
+            .viewer_grant
+            .as_ref()
+            .is_some_and(|g| g.host_uid == host_uid && (g.caps & remote_input::CAP_GAMEPAD) != 0)
+    }
+
+    pub fn is_relative_mouse(&self, host_uid: Uid) -> bool {
+        self.state
+            .viewer_grant
+            .as_ref()
+            .is_some_and(|g| g.host_uid == host_uid && g.relative_mouse)
+    }
+}

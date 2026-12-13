@@ -28,7 +28,17 @@ pub const AUDIO_HEADER_SIZE: usize = 1 + SENDER_ID_SIZE + 2 + 2;
 /// answers on the Plain (relay) path; sealed P2P sockets never see one.
 pub const PACKET_TYPE_BIND_CHALLENGE: u8 = 10;
 pub const PACKET_TYPE_BIND_ECHO: u8 = 11;
+/// Remote game takeover input (P2P DM call inside `MediaSocket::Sealed`).
+pub const PACKET_TYPE_REMOTE_INPUT: u8 = 12;
+/// Remote game takeover input (MLS-sealed over the community media relay).
+pub const PACKET_TYPE_REMOTE_INPUT_SEALED: u8 = 13;
 pub const BIND_COOKIE_SIZE: usize = 8;
+/// Header size of `UdpRemoteInputPacket`:
+/// 1 (type) + 32 (sender_id) + 32 (target_id) + 2 (sequence) + 2 (payload_size) = 69.
+pub const REMOTE_INPUT_HEADER_SIZE: usize = 1 + SENDER_ID_SIZE + SENDER_ID_SIZE + 2 + 2;
+/// Max payload inside a remote input datagram (mirrors `REMOTE_INPUT_MAX_PAYLOAD` in C++).
+pub const REMOTE_INPUT_MAX_PAYLOAD: usize = 256;
+pub const REMOTE_INPUT_MAX_PACKET: usize = REMOTE_INPUT_HEADER_SIZE + REMOTE_INPUT_MAX_PAYLOAD;
 /// type + 32-byte id field + cookie, challenge and echo alike (41 bytes):
 /// the echo is never bigger than the challenge that asked for it.
 pub const BIND_PACKET_SIZE: usize = 1 + SENDER_ID_SIZE + BIND_COOKIE_SIZE;
@@ -173,6 +183,78 @@ impl UdpAudioPacket {
     pub fn payload_data(&self) -> &[u8] {
         &self.payload[..self.payload_size as usize]
     }
+}
+
+/// Zero-copy view of a parsed `UdpRemoteInputPacket` datagram.
+pub struct RemoteInputPacketView<'a> {
+    pub packet_type: u8,
+    pub sender_id: &'a str,
+    pub target_id: &'a str,
+    pub sequence: u16,
+    pub payload: &'a [u8],
+}
+
+impl<'a> RemoteInputPacketView<'a> {
+    pub fn parse(buf: &'a [u8]) -> Option<Self> {
+        if buf.len() < REMOTE_INPUT_HEADER_SIZE || buf.len() > REMOTE_INPUT_MAX_PACKET {
+            return None;
+        }
+        let packet_type = buf[0];
+        if packet_type != PACKET_TYPE_REMOTE_INPUT && packet_type != PACKET_TYPE_REMOTE_INPUT_SEALED {
+            return None;
+        }
+        let seq_off = 1 + SENDER_ID_SIZE + SENDER_ID_SIZE;
+        let sequence = u16::from_le_bytes([buf[seq_off], buf[seq_off + 1]]);
+        let payload_size = u16::from_le_bytes([buf[seq_off + 2], buf[seq_off + 3]]) as usize;
+        if payload_size > REMOTE_INPUT_MAX_PAYLOAD
+            || buf.len() != REMOTE_INPUT_HEADER_SIZE + payload_size
+        {
+            return None;
+        }
+        let s_raw = &buf[1..1 + SENDER_ID_SIZE];
+        let s_end = s_raw.iter().position(|&b| b == 0).unwrap_or(SENDER_ID_SIZE);
+        let sender_id = std::str::from_utf8(&s_raw[..s_end]).ok()?;
+
+        let t_raw = &buf[1 + SENDER_ID_SIZE..1 + SENDER_ID_SIZE * 2];
+        let t_end = t_raw.iter().position(|&b| b == 0).unwrap_or(SENDER_ID_SIZE);
+        let target_id = std::str::from_utf8(&t_raw[..t_end]).ok()?;
+
+        Some(Self {
+            packet_type,
+            sender_id,
+            target_id,
+            sequence,
+            payload: &buf[REMOTE_INPUT_HEADER_SIZE..REMOTE_INPUT_HEADER_SIZE + payload_size],
+        })
+    }
+}
+
+/// Write a `UdpRemoteInputPacket` into a caller-supplied stack buffer (zero allocation).
+pub fn encode_remote_input_packet(
+    packet_type: u8,
+    sender_id: &str,
+    target_id: &str,
+    sequence: u16,
+    payload: &[u8],
+    out: &mut [u8; REMOTE_INPUT_MAX_PACKET],
+) -> Option<usize> {
+    if payload.len() > REMOTE_INPUT_MAX_PAYLOAD {
+        return None;
+    }
+    let total = REMOTE_INPUT_HEADER_SIZE + payload.len();
+    out[..REMOTE_INPUT_HEADER_SIZE].fill(0);
+    out[0] = packet_type;
+    let sb = sender_id.as_bytes();
+    let sl = sb.len().min(SENDER_ID_SIZE);
+    out[1..1 + sl].copy_from_slice(&sb[..sl]);
+    let tb = target_id.as_bytes();
+    let tl = tb.len().min(SENDER_ID_SIZE);
+    out[1 + SENDER_ID_SIZE..1 + SENDER_ID_SIZE + tl].copy_from_slice(&tb[..tl]);
+    let seq_off = 1 + SENDER_ID_SIZE * 2;
+    out[seq_off..seq_off + 2].copy_from_slice(&sequence.to_le_bytes());
+    out[seq_off + 2..seq_off + 4].copy_from_slice(&(payload.len() as u16).to_le_bytes());
+    out[REMOTE_INPUT_HEADER_SIZE..total].copy_from_slice(payload);
+    Some(total)
 }
 
 #[cfg(test)]

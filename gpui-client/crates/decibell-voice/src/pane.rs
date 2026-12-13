@@ -103,6 +103,7 @@ impl VoicePane {
             cx.observe(&voice.streams, |this, _, cx| this.relayout(cx)),
             cx.observe(&voice.watching, |this, _, cx| this.relayout(cx)),
             cx.observe(&voice.codecs, |this, _, cx| this.relayout(cx)),
+            cx.observe(&voice.takeover, |_, _, cx| cx.notify()),
             cx.observe(&model.settings, |this, _, cx| this.relayout(cx)),
             cx.observe(&model.nav, |this, _, cx| this.relayout(cx)),
             cx.subscribe(&voice.speaking, |this, _, e: &SpeakingChanged, cx| this.people.speaking(e.uid, e.speaking, cx)),
@@ -434,7 +435,8 @@ impl Render for VoicePane {
                 .justify_center()
                 .child(self.dock.clone().cached(StyleRefinement::default().w(dock_size.width).h(dock_size.height)))
         });
-        div().relative().size_full().flex().flex_col().bg(bg).children(header).child(body).children(dock)
+        let takeover_banner = (!s.fullscreen).then(|| crate::takeover::host_banner(cx)).flatten();
+        div().relative().size_full().flex().flex_col().bg(bg).children(header).children(takeover_banner).child(body).children(dock)
     }
 }
 

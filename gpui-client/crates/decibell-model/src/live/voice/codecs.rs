@@ -398,6 +398,7 @@ mod tests {
             current_codec: current,
             enforced_codec: enforced,
             watcher_count: 0,
+            takeover_enabled: false,
         }
     }
 
