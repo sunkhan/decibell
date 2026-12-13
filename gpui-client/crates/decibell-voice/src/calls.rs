@@ -987,6 +987,7 @@ impl Render for CallStage {
                         .flex()
                         .items_center()
                         .gap_1p5()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .opacity(t)
                         .when(t == 0., |this| this.invisible())
                         .when(fullscreen, |this| this.child(div().mr_1p5().child(Label::new("Esc to exit").size(11.).color(white(0.5)))))

@@ -539,6 +539,7 @@ pub fn watch_call_stream(owner: Uid, cx: &mut App) {
 /// Leave `owner`'s stream (full view + mini player).
 pub fn unwatch_call_stream(owner: Uid, cx: &mut App) {
     let Some(model) = model(cx) else { return };
+    super::takeover::viewer_release_if_host(owner, cx);
     if owner != model.auth.read(cx).uid {
         let watch = model.live.calls.read(cx).transport().watch_stream(false);
         cx.spawn(async move |_| {

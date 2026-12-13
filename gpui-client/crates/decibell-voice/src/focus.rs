@@ -820,6 +820,7 @@ impl Render for FocusView {
                     .flex()
                     .items_center()
                     .gap_1p5()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .opacity(t)
                     .when(t == 0., |this| this.invisible())
                     .when(fullscreen, |this| {

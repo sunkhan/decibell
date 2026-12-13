@@ -1147,6 +1147,7 @@ pub fn switch_to_stream(uid: Uid, cx: &mut App) {
 
 pub fn stop_watching_stream(uid: Uid, cx: &mut App) {
     let Some(model) = model(cx) else { return };
+    super::takeover::viewer_release_if_host(uid, cx);
     if uid != model.auth.read(cx).uid
         && let Some(key) = model.live.voice.session.read(cx).connected()
     {

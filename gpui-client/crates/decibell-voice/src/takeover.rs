@@ -593,6 +593,7 @@ pub fn viewer_action_button(
                             } else {
                                 "Lock pointer for 3D / first-person games (Ctrl+Alt+L)"
                             }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(move |_: &ClickEvent, window, cx| {
                                 cx.stop_propagation();
                                 if relative {
@@ -628,6 +629,7 @@ pub fn viewer_action_button(
                         .hover(|st| st.opacity(0.9))
                         .cursor_pointer()
                         .tooltip(title_tooltip("Release remote control"))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(|_: &ClickEvent, window, cx| {
                             cx.stop_propagation();
                             window.set_pointer_lock(None);
@@ -660,6 +662,7 @@ pub fn viewer_action_button(
                 .hover(|st| st.bg(black(0.85)))
                 .cursor_pointer()
                 .tooltip(title_tooltip("Cancel control request"))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(|_: &ClickEvent, _, cx| {
                     cx.stop_propagation();
                     takeover::viewer_release(cx);
@@ -698,6 +701,7 @@ pub fn viewer_action_button(
                     .hover(|st| st.bg(black(0.85)))
                     .cursor_pointer()
                     .tooltip(title_tooltip("Request virtual controller access (co-op)"))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         takeover::viewer_request(host_uid, CAP_GAMEPAD, cx);
@@ -724,6 +728,7 @@ pub fn viewer_action_button(
                     .tooltip(title_tooltip(
                         "Request keyboard, mouse & controller access (host chooses what to allow)",
                     ))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         takeover::viewer_request(host_uid, CAP_KB_MOUSE | CAP_GAMEPAD, cx);

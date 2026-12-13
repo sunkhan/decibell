@@ -67,6 +67,18 @@ pub fn viewer_release(cx: &mut App) {
     apply_snapshot(core_takeover::viewer_release(), cx);
 }
 
+/// Release an active takeover grant or cancel a pending request if it belongs to `host_uid`.
+pub fn viewer_release_if_host(host_uid: Uid, cx: &mut App) {
+    let Some(m) = model(cx) else { return };
+    let matches = {
+        let t = m.live.voice.takeover.read(cx);
+        t.is_controlling(host_uid) || t.viewer_pending_host_uid() == Some(host_uid)
+    };
+    if matches {
+        viewer_release(cx);
+    }
+}
+
 pub fn viewer_set_engaged(engaged: bool, cx: &mut App) {
     apply_snapshot(core_takeover::viewer_set_engaged(engaged), cx);
 }
