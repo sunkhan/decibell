@@ -308,6 +308,16 @@ with the sender's per-NACK resend cap (`16`) without burning retries on unreques
 resend bucket burst at `250 ms`. CI checked the Linux packages (`check-ship.sh`, `--version`) and Windows
 installer (install, `--version`, uninstall).
 
+**`native-0.9.4-rc9`** (2026-12-13): from run 49047915652 on `bcb851d6`; adds Remote Game Takeover
+(Phase 1 & 2: E2EE UDP `REMOTE_INPUT_SEALED` in community voice channels and `MediaSocket::Sealed` in DM
+calls, host consent banner, "Stop remote control" global panic hotkey, Windows `SendInput` + WGC window
+focus guard + ViGEmBus multi-slot virtual Xbox 360 gamepads `P1`–`P4`, Linux Wayland-only
+`org.freedesktop.portal.RemoteDesktop` + `/dev/uinput` hosting with X11 viewer support and inline notice,
+and `0055-gpui-pointer-lock.patch` for `Ctrl+Alt+L` 3D relative mouse lock), plus Threads & Forums,
+Activity Presence, redesigned profile popups / DM sidebar, and Deep Ink anchored tooltips. CI checked
+the Linux packages (`check-ship.sh`, `--version`) and Windows installer (install, `--version`,
+uninstall).
+
 ## 6. Updates
 
 `decibell-release` (`update.rs`, `feed.rs`, `apply.rs`, `http.rs`) + `decibell-app/src/updater.rs`:
