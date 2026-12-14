@@ -70,20 +70,23 @@ pub struct FocusView {
     _watch: Watch,
 }
 
-/// The renderer's mount effect: the video slot starts where the mini-player was and springs to its
-/// place (`translate + scale`, 340 ms `cubic-bezier(0.34, 1.32, 0.64, 1)`); the overlays and the
-/// filmstrip stay put. GPUI has no transforms: the video is drawn in a layer at the interpolated
-/// rect meanwhile, its place in the panel waiting empty. Frames only while it moves.
+/// Animates the video card smoothly from an origin rect (`from`: either the mini-player or a
+/// clicked grid stream tile) to its focused stage rect (`to`) in a layer. Frames only while moving.
 struct Grow {
     from: gpui::Bounds<gpui::Pixels>,
     /// The video box's own rect, once laid out (the animation starts the frame after).
     to: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     started: Option<std::time::Instant>,
+    /// True when zooming out of a grid tile (smooth deceleration); false for mini-player spring.
+    from_tile: bool,
 }
 
 /// `transform 340ms cubic-bezier(0.34, 1.32, 0.64, 1)` (the mini-player's own entrance curve).
 const GROW: Duration = Duration::from_millis(340);
 const GROW_EASE: motion::CubicBezier = motion::CubicBezier::new(0.34, 1.32, 0.64, 1.);
+/// Smooth zoom-expand when clicking a stream tile in the voice grid.
+const TILE_FOCUS: Duration = Duration::from_millis(260);
+const TILE_FOCUS_EASE: motion::CubicBezier = motion::CubicBezier::new(0.22, 1.0, 0.36, 1.0);
 
 impl FocusView {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -140,12 +143,12 @@ impl FocusView {
         })
         .detach();
         this.follow(cx);
-        // Mount only (switching streams here doesn't grow): out of the mini-player's last spot.
-        if this.shown.is_some() && !cx.reduce_motion() {
+        // Mount check for mini-player grow (tile-focus grow is armed inside `follow`).
+        if this.grow.is_none() && this.shown.is_some() && !cx.reduce_motion() {
             let from = crate::state::VoiceUi::try_global(cx).and_then(|ui| ui.update(cx, |u, _| u.take_grow_from()));
             this.grow = from
                 .filter(|r| r.size.width >= px(1.))
-                .map(|from| Grow { from, to: Rc::default(), started: None });
+                .map(|from| Grow { from, to: Rc::default(), started: None, from_tile: false });
         }
         this
     }
@@ -177,6 +180,17 @@ impl FocusView {
             self.shown = focused.map(|uid| (uid, crate::players::viewer(uid, cx)));
             self.sampler = StatsSampler::new();
             self.rates = None;
+            if let Some(uid) = focused {
+                if !cx.reduce_motion() {
+                    let from_tile = crate::state::VoiceUi::try_global(cx)
+                        .and_then(|ui| ui.update(cx, |u, _| u.take_tile_focus_rect(uid)));
+                    if let Some(from) = from_tile.filter(|r| r.size.width >= px(1.)) {
+                        self.grow = Some(Grow { from, to: Rc::default(), started: None, from_tile: true });
+                    }
+                }
+            } else {
+                self.grow = None;
+            }
             if self.shown.is_none() {
                 self.stats_timer = None;
                 self.hide_timer = None;
@@ -588,18 +602,24 @@ impl Render for FocusView {
             match grow.to.get() {
                 None => {} // laid out this frame: the video waits, the next frame starts
                 Some(to) => {
+                    let from_tile = grow.from_tile;
                     let started = *grow.started.get_or_insert_with(|| {
-                        GROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if !from_tile {
+                            GROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         std::time::Instant::now()
                     });
-                    let t = (started.elapsed().as_secs_f32() / GROW.as_secs_f32()).min(1.);
+                    let dur = if from_tile { TILE_FOCUS } else { GROW };
+                    let ease = if from_tile { TILE_FOCUS_EASE } else { GROW_EASE };
+                    let t = (started.elapsed().as_secs_f32() / dur.as_secs_f32()).min(1.);
                     if t >= 1. {
                         growing = false;
                     } else {
-                        let e = GROW_EASE.y(t as f64) as f32;
+                        let e = ease.y(t as f64) as f32;
                         let lerp = |a: gpui::Pixels, b: gpui::Pixels| a + (b - a) * e;
                         let (from, at) = (grow.from, gpui::point(lerp(grow.from.left(), to.left()), lerp(grow.from.top(), to.top())));
                         let size = gpui::size(lerp(from.size.width, to.size.width), lerp(from.size.height, to.size.height));
+                        let fit = if from_tile && has_picture { Fit::Cover } else { Fit::Contain };
                         grow_layer = Some(decibell_ui::layer(
                             5,
                             gpui::anchored().position(at).child(
@@ -608,8 +628,11 @@ impl Render for FocusView {
                                     .h(size.height)
                                     .overflow_hidden()
                                     .rounded(radius)
+                                    .border_1()
+                                    .border_color(cx.theme().color_border)
                                     .bg(black(1.))
-                                    .child(VideoView::new(&viewer).fit(Fit::Contain).rounded(radius - px(1.))),
+                                    .shadow(cx.theme().shadow_float.clone())
+                                    .child(VideoView::new(&viewer).fit(fit).rounded(radius - px(1.))),
                             ),
                         ));
                         window.request_animation_frame();
@@ -664,6 +687,17 @@ impl Render for FocusView {
         let takeover_btn = crate::takeover::viewer_action_button(uid, info.takeover_enabled, is_own_stream, cx);
         let takeover_chip = crate::takeover::viewer_status_chip(uid, &label, cx);
 
+        let overlay_t = if growing { 0. } else { t };
+        // Keep top pills clear of the voice view's floating top header when the focused video
+        // reaches near the top edge (not applicable in fullscreen where that header is hidden).
+        let top_inset = if fullscreen {
+            12.
+        } else {
+            let card_h = fitted.map(|(_, h)| h).unwrap_or(self.stage_size.1);
+            let video_top = 16. + ((self.stage_size.1 - card_h) / 2.).max(0.);
+            (54. - video_top).max(12.)
+        };
+
         let video_box = div()
             .id("focus-video")
             .relative()
@@ -676,15 +710,17 @@ impl Render for FocusView {
             .items_center()
             .justify_center()
             .overflow_hidden()
-            .bg(black(1.))
+            .when(!growing, |this| this.bg(black(1.)))
             .child(self.bounds.probe())
             .when(!fullscreen, |this| {
                 let bounds = self.bounds.clone();
                 crate::tiles::tab_stop(this.track_focus(&self.focus), &[], cx)
                     .cursor_pointer()
                     .rounded(radius)
-                    .border_1()
-                    .border_color(if takeover_engaged { theme.color_accent } else { theme.color_border })
+                    .when(!growing, |this| {
+                        this.border_1()
+                            .border_color(if takeover_engaged { theme.color_accent } else { theme.color_border })
+                    })
                     .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
                         if !crate::takeover::handle_viewer_mouse_down(uid, bounds_for_rdown.get(), stream_w, stream_h, e, cx) {
@@ -813,18 +849,25 @@ impl Render for FocusView {
             })
             .when(has_picture && stalled, |this| this.child(scrim::reconnecting(cx)))
             .children(takeover_chip)
-            .when(self.stats, |this| {
-                this.child(div().absolute().left_3().top(px(56.)).child(stats_overlay(&info, &viewer, self.rates, encoder.clone(), cx)))
+            .when(self.stats && !growing, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left_3()
+                        .top(px(top_inset + 44.))
+                        .child(stats_overlay(&info, &viewer, self.rates, encoder.clone(), cx)),
+                )
             })
             // Top left: what this is.
             .child(
                 div()
                     .absolute()
                     .left_3()
-                    .top_3()
+                    .top(px(top_inset))
                     .flex()
                     .gap_1p5()
-                    .opacity(t)
+                    .opacity(overlay_t)
+                    .when(overlay_t == 0., |this| this.invisible())
                     .child(scrim::live_pill(LiveSize::Lg, cx))
                     .child(
                         scrim::scrim_lg(cx)
@@ -839,13 +882,13 @@ impl Render for FocusView {
                     .id("focus-controls")
                     .absolute()
                     .right_3()
-                    .top_3()
+                    .top(px(top_inset))
                     .flex()
                     .items_center()
                     .gap_1p5()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .opacity(t)
-                    .when(t == 0., |this| this.invisible())
+                    .opacity(overlay_t)
+                    .when(overlay_t == 0., |this| this.invisible())
                     .when(fullscreen, |this| {
                         this.child(div().mr_1p5().child(Label::new("Esc to exit").size(11.).color(white(0.5)).nowrap()))
                     })
@@ -873,7 +916,7 @@ impl Render for FocusView {
                 let me2 = me.clone();
                 let volume = VoiceUi::try_global(cx).map_or(100, |ui| ui.read(cx).stream_gain.volume);
                 this.child(
-                    div().absolute().right_3().bottom_3().opacity(t).when(t == 0., |this| this.invisible()).child(
+                    div().absolute().right_3().bottom_3().opacity(overlay_t).when(overlay_t == 0., |this| this.invisible()).child(
                         VolumeControl::new("focus-volume", volume)
                             .probe("focus-volume")
                             .on_change(move |v, _, cx| {
@@ -992,9 +1035,8 @@ impl Render for FocusView {
         .size_full();
         div()
             .size_full()
-            .px_3()
-            .pt_3()
-            .pb(px(82.))
+            .px_4()
+            .py_4()
             .child(
                 div()
                     .relative()

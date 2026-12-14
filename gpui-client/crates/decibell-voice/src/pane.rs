@@ -16,6 +16,7 @@
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::cell::Cell;
+use std::time::{Duration, Instant};
 
 use decibell_common::{NicknameWatch, Watch};
 use decibell_model::live::voice::codecs::can_watch;
@@ -25,22 +26,41 @@ use decibell_model::live::voice::streams::StreamInfo;
 use decibell_model::stores::overlays::modal;
 use decibell_model::stores::permissions::perm;
 use decibell_model::{Model, ServerId, Uid};
+use decibell_ui::motion::{self, CubicBezier, Transition};
 use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, ScrollArea, ScrollHandle, title_tooltip};
+use decibell_video::{Fit, VideoView, Viewer};
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, IntoElement, Render,
-    SharedString, StyleRefinement, Subscription, Window, anchored, canvas, div, prelude::*, px,
+    AnyElement, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Entity, IntoElement, Pixels, Render,
+    SharedString, StyleRefinement, Subscription, Window, anchored, canvas, div, linear_color_stop, linear_gradient,
+    point, prelude::*, px, size, transparent_black,
 };
 
 use crate::dock::{Dock, HeaderStats};
 use crate::focus::FocusView;
 use crate::layout::{self, Mode, Stage, TILE_GAP};
 use crate::people::{People, PeopleHost, TileContext};
+use crate::scrim::black;
+use crate::state::{PanelPopover, VoiceUi};
 use crate::tiles::{HiddenStreamData, StreamData, StreamOverflowData, StreamOverflowTile, StreamTile};
 
-/// Padding of the stage's scroll box (`px-6 pb-24 pt-6`): the measured content box is inside it.
+/// Padding of the stage's scroll box (`p-6`): the measured content box is inside it.
 const PAD_X: f32 = 24.;
 const PAD_TOP: f32 = 24.;
-const PAD_BOTTOM: f32 = 96.;
+const PAD_BOTTOM: f32 = 24.;
+
+/// Slide + fade curve for the floating top header and bottom control dock on hover.
+const CHROME_TRANSITION: Transition = Transition::new(220, CubicBezier::new(0.16, 1.0, 0.3, 1.0));
+/// Smooth shrink animation when unfocusing a stream back into the grid.
+const UNFOCUS_DURATION: Duration = Duration::from_millis(260);
+const UNFOCUS_EASE: CubicBezier = CubicBezier::new(0.22, 1.0, 0.36, 1.0);
+
+/// Animates an unfocused stream smoothly from its focused stage bounds back into its grid tile.
+struct UnfocusAnim {
+    uid: Uid,
+    viewer: Viewer,
+    from: Bounds<Pixels>,
+    started: Option<Instant>,
+}
 
 /// What the pane draws, computed by [`VoicePane::relayout`].
 #[derive(Clone, PartialEq)]
@@ -78,6 +98,11 @@ pub struct VoicePane {
     nickname: NicknameWatch,
     /// The header's MLS badge: a tab stop while it copies the privacy code (audit 2, C-41).
     e2ee_focus: gpui::FocusHandle,
+    /// Pointer hover state over the voice view and its occluded dock (drives auto-hiding chrome).
+    pane_hovered: bool,
+    dock_hovered: bool,
+    /// Active shrink animation when returning from a focused stream back to the grid.
+    unfocus: Option<UnfocusAnim>,
     _subs: Vec<Subscription>,
     _watch: Watch,
 }
@@ -96,6 +121,7 @@ impl VoicePane {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let model = Model::global(cx).clone();
         let voice = model.live.voice.clone();
+        let voice_ui = VoiceUi::global(cx);
         // Every one of these changes the layout: recompute (which notifies when it moved).
         let subs = vec![
             cx.observe(&voice.session, |this, _, cx| this.relayout(cx)),
@@ -104,6 +130,7 @@ impl VoicePane {
             cx.observe(&voice.watching, |this, _, cx| this.relayout(cx)),
             cx.observe(&voice.codecs, |this, _, cx| this.relayout(cx)),
             cx.observe(&voice.takeover, |_, _, cx| cx.notify()),
+            cx.observe(&voice_ui, |_, _, cx| cx.notify()),
             cx.observe(&model.settings, |this, _, cx| this.relayout(cx)),
             cx.observe(&model.nav, |this, _, cx| this.relayout(cx)),
             cx.subscribe(&voice.speaking, |this, _, e: &SpeakingChanged, cx| this.people.speaking(e.uid, e.speaking, cx)),
@@ -112,7 +139,12 @@ impl VoicePane {
         let mut watch = Watch::new();
         watch.people(cx, |this: &VoicePane, uid| this.shown.focused == Some(uid));
         let stats = cx.new(HeaderStats::new);
-        let dock = cx.new(|cx| Dock::new(false, cx));
+        let pane_weak = cx.weak_entity();
+        let dock = cx.new(|cx| {
+            Dock::new(false, cx).with_on_hover(move |hovered, cx| {
+                let _ = pane_weak.update(cx, |this, cx| this.set_dock_hovered(hovered, cx));
+            })
+        });
         // Posters are kept while the voice view shows.
         cx.defer(decibell_model::actions::voice::retain_thumbnails);
         cx.on_release(|_, cx| decibell_model::actions::voice::release_thumbnails(cx)).detach();
@@ -152,6 +184,9 @@ impl VoicePane {
                 }
                 focus
             },
+            pane_hovered: false,
+            dock_hovered: false,
+            unfocus: None,
             _watch: watch,
         };
         pane.relayout(cx);
@@ -328,6 +363,23 @@ impl VoicePane {
             e2ee,
             connected: connected.is_some(),
         };
+        let prev_focused = self.shown.focused;
+        if shown.focused.is_some() {
+            self.unfocus = None;
+        } else if let Some(prev_uid) = prev_focused
+            && !cx.reduce_motion()
+            && let Some(from) = VoiceUi::try_global(cx)
+                .and_then(|ui| ui.read(cx).full_rect)
+                .filter(|r| r.size.width >= px(1.) && r.size.height >= px(1.))
+        {
+            self.unfocus = Some(UnfocusAnim {
+                uid: prev_uid,
+                viewer: crate::players::viewer(prev_uid, cx),
+                from,
+                started: None,
+            });
+        }
+
         let server = Model::global(cx).live.voice.session.read(cx).server;
         self.nickname.follow(server, shown.focused.unwrap_or(0), cx);
         if shown != self.shown {
@@ -335,6 +387,29 @@ impl VoicePane {
             crate::trace("VoicePane::relayout notify");
             cx.notify();
         }
+    }
+
+    fn set_pane_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if self.pane_hovered != hovered {
+            self.pane_hovered = hovered;
+            cx.notify();
+        }
+    }
+
+    fn set_dock_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if self.dock_hovered != hovered {
+            self.dock_hovered = hovered;
+            cx.notify();
+        }
+    }
+
+    fn chrome_popover_open(&self, cx: &App) -> bool {
+        VoiceUi::try_global(cx).is_some_and(|ui| {
+            matches!(
+                ui.read(cx).popover,
+                Some(PanelPopover::StreamAudio(_) | PanelPopover::SpatialAudio(_) | PanelPopover::Stats(_))
+            )
+        })
     }
 
     /// Keep a subscription to the connected community's channels (the header's name, STREAM).
@@ -361,8 +436,10 @@ impl Render for VoicePane {
         crate::trace("VoicePane");
         let s = self.shown.clone();
         decibell_shell::probes::flag("voice-pane", true);
-        let theme = cx.theme();
-        let bg = theme.color_bg_mid;
+        let (bg, radius, border_color, shadow_float) = {
+            let theme = cx.theme();
+            (theme.color_bg_mid, theme.radius_lg, theme.color_border, theme.shadow_float.clone())
+        };
 
         // The stage's content box, measured as laid out; a change recomputes the layout (one
         // more frame, only when the size moved).
@@ -390,7 +467,107 @@ impl Render for VoicePane {
         .absolute()
         .size_full();
 
-        let header = (!s.fullscreen).then(|| self.header(&s, cx));
+        let chrome_visible = !s.fullscreen && (self.pane_hovered || self.dock_hovered || self.chrome_popover_open(cx));
+        let chrome_t = motion::transition_flag(window, cx, "voice-chrome-hover", chrome_visible, CHROME_TRANSITION);
+
+        // Smooth shrink animation when unfocusing a stream back to the grid.
+        let mut unfocus_layer = None;
+        let mut unfocus_hide_tile: Option<Uid> = None;
+        let mut grid_opacity = 1.0f32;
+        if s.focused.is_none() && self.unfocus.is_some() {
+            let mut finished = false;
+            if let Some(anim) = &mut self.unfocus {
+                let target_bounds = self
+                    .stream_tiles
+                    .get(&anim.uid)
+                    .map(|t| t.read(cx).last_bounds())
+                    .filter(|b| b.size.width >= px(1.) && b.size.height >= px(1.));
+                if anim.started.is_none() && target_bounds.is_none() && self.stream_tiles.contains_key(&anim.uid) {
+                    // Wait one frame for the newly mounted grid tile to record its screen bounds.
+                    unfocus_hide_tile = Some(anim.uid);
+                    grid_opacity = 0.15;
+                    unfocus_layer = Some(decibell_ui::layer(
+                        5,
+                        anchored().position(anim.from.origin).child(
+                            div()
+                                .w(anim.from.size.width)
+                                .h(anim.from.size.height)
+                                .overflow_hidden()
+                                .rounded(radius)
+                                .border_1()
+                                .border_color(border_color)
+                                .bg(black(1.))
+                                .shadow(shadow_float.clone())
+                                .child(VideoView::new(&anim.viewer).fit(Fit::Cover).rounded(radius - px(1.))),
+                        ),
+                    ));
+                    window.request_animation_frame();
+                } else {
+                    let started = *anim.started.get_or_insert_with(Instant::now);
+                    let raw = (started.elapsed().as_secs_f32() / UNFOCUS_DURATION.as_secs_f32()).min(1.);
+                    if raw >= 1. {
+                        finished = true;
+                    } else {
+                        let e = UNFOCUS_EASE.y(raw as f64) as f32;
+                        grid_opacity = 0.15 + 0.85 * e;
+                        let (at, sz, layer_opacity) = match target_bounds {
+                            Some(to) => {
+                                unfocus_hide_tile = Some(anim.uid);
+                                let lerp = |a: Pixels, b: Pixels| a + (b - a) * e;
+                                (
+                                    point(lerp(anim.from.left(), to.left()), lerp(anim.from.top(), to.top())),
+                                    size(lerp(anim.from.size.width, to.size.width), lerp(anim.from.size.height, to.size.height)),
+                                    1.0f32,
+                                )
+                            }
+                            None => {
+                                let scale = 1. - 0.14 * e;
+                                let w = anim.from.size.width * scale;
+                                let h = anim.from.size.height * scale;
+                                let at = point(
+                                    anim.from.left() + (anim.from.size.width - w) / 2.,
+                                    anim.from.top() + (anim.from.size.height - h) / 2.,
+                                );
+                                (at, size(w, h), 1. - e)
+                            }
+                        };
+                        unfocus_layer = Some(decibell_ui::layer(
+                            5,
+                            anchored().position(at).child(
+                                div()
+                                    .w(sz.width)
+                                    .h(sz.height)
+                                    .overflow_hidden()
+                                    .rounded(radius)
+                                    .border_1()
+                                    .border_color(border_color)
+                                    .bg(black(1.))
+                                    .shadow(shadow_float.clone())
+                                    .opacity(layer_opacity)
+                                    .child(VideoView::new(&anim.viewer).fit(Fit::Cover).rounded(radius - px(1.))),
+                            ),
+                        ));
+                        window.request_animation_frame();
+                    }
+                }
+            }
+            if finished {
+                self.unfocus = None;
+                window.request_animation_frame();
+            }
+        }
+
+        // Floating top header overlay: slides smoothly up and fades away when pointer leaves.
+        let header = (!s.fullscreen && chrome_t > 0.).then(|| {
+            let offset_y = -22. * (1. - chrome_t);
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .top(px(offset_y))
+                .opacity(chrome_t)
+                .child(self.header(&s, cx))
+        });
         let body: AnyElement = match (s.focused, &self.focus) {
             (Some(_), Some(focus)) if !s.fullscreen => {
                 div().flex().flex_1().min_h_0().child(focus.clone().cached(StyleRefinement::default().size_full())).into_any_element()
@@ -411,32 +588,45 @@ impl Render for VoicePane {
                 .relative()
                 .flex_1()
                 .min_h_0()
+                .opacity(grid_opacity)
                 .child(probe)
                 .child(
                     ScrollArea::new("voice-stage")
                         .track_scroll(&self.scroll)
                         .size_full()
-                        .child(div().pt(px(PAD_TOP)).pb(px(PAD_BOTTOM)).px(px(PAD_X)).child(self.stage(&s, cx))),
+                        .child(div().pt(px(PAD_TOP)).pb(px(PAD_BOTTOM)).px(px(PAD_X)).child(self.stage(&s, unfocus_hide_tile, cx))),
                 )
                 .into_any_element(),
         };
-        // Cached at the size it lays itself out at: a latency or speaking change renders this
-        // pane (an ancestor of what changed) without rendering the dock again. A change of the
-        // dock's own (a button coming or going) renders this pane too (GPUI renders a notifying
-        // view's ancestors), so the size follows.
+        // Floating bottom control dock: slides smoothly downward and fades away when pointer leaves.
         let dock_size = self.dock.read(cx).size(cx);
-        let dock = (!s.fullscreen).then(|| {
+        let dock = (!s.fullscreen && chrome_t > 0.).then(|| {
+            let bottom_y = 16. - 28. * (1. - chrome_t);
             div()
                 .absolute()
                 .left_0()
                 .right_0()
-                .bottom_4()
+                .bottom(px(bottom_y))
                 .flex()
                 .justify_center()
+                .opacity(chrome_t)
                 .child(self.dock.clone().cached(StyleRefinement::default().w(dock_size.width).h(dock_size.height)))
         });
         let takeover_banner = (!s.fullscreen).then(|| crate::takeover::host_banner(cx)).flatten();
-        div().relative().size_full().flex().flex_col().bg(bg).children(header).children(takeover_banner).child(body).children(dock)
+        div()
+            .id("voice-pane")
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .bg(bg)
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.set_pane_hovered(*hovered, cx)))
+            .children(takeover_banner)
+            .child(body)
+            .children(header)
+            .children(dock)
+            .children(unfocus_layer)
     }
 }
 
@@ -502,16 +692,20 @@ impl VoicePane {
                 .into_any_element(),
             None => div().min_w_0().child(title(s.channel_name.clone())).into_any_element(),
         };
+        let top_scrim = linear_gradient(
+            180.,
+            linear_color_stop(theme.color_bg_dark.opacity(0.9), 0.),
+            linear_color_stop(transparent_black(), 1.),
+        );
         div()
             .flex()
             .flex_none()
-            .h(px(decibell_shell::HEADER_HEIGHT))
+            .h(px(56.))
             .items_center()
             .gap_2p5()
-            .bg(theme.color_bg_dark)
-            .border_b_1()
-            .border_color(theme.color_border_divider)
+            .bg(top_scrim)
             .px_4()
+            .pb_1()
             .relative()
             .children(decibell_shell::probes::probe("voice-header"))
             .child(Icon::new(IconName::StageSpeaker).size(px(18.)).color(theme.color_text_muted))
@@ -521,7 +715,7 @@ impl VoicePane {
     }
 
     /// The stage body for the current mode.
-    fn stage(&self, s: &Shown, cx: &mut Context<Self>) -> AnyElement {
+    fn stage(&self, s: &Shown, hide_stream: Option<Uid>, cx: &mut Context<Self>) -> AnyElement {
         let (_, h) = self.size;
         match s.stage.mode {
             Mode::Unmeasured => div().into_any_element(),
@@ -531,21 +725,28 @@ impl VoicePane {
                 .min_h(px(h))
                 .items_center()
                 .justify_center()
-                .child(self.grid_rows(s, cx))
+                .child(self.grid_rows(s, hide_stream, cx))
                 .into_any_element(),
         }
     }
 
     /// Streams first (and "+N streams"), then participants (and "+N more"), all equal-sized in rows
     /// of the layout's column count, each row centred (`gap-3` both ways).
-    fn grid_rows(&self, s: &Shown, _cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn grid_rows(&self, s: &Shown, hide_stream: Option<Uid>, _cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let w = s.stage.tile_w;
         let height = layout::tile_height(w);
         let mut tiles: Vec<AnyElement> = s
             .streams
             .iter()
-            .filter_map(|uid| self.stream_tiles.get(uid))
-            .map(|t| t.clone().cached(StyleRefinement::default().w(px(w)).h(px(height))).into_any_element())
+            .filter_map(|uid| {
+                let tile = self.stream_tiles.get(uid)?;
+                let el = tile.clone().cached(StyleRefinement::default().w(px(w)).h(px(height)));
+                Some(if hide_stream == Some(*uid) {
+                    div().w(px(w)).h(px(height)).opacity(0.).child(el).into_any_element()
+                } else {
+                    el.into_any_element()
+                })
+            })
             .collect();
         if !s.hidden_streams.is_empty()
             && let Some(overflow) = &self.stream_overflow

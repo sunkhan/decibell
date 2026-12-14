@@ -369,6 +369,11 @@ impl StreamTile {
             cx.notify();
         }
     }
+
+    /// Last measured screen bounds of this stream tile (used by focus/unfocus zoom animations).
+    pub fn last_bounds(&self) -> gpui::Bounds<gpui::Pixels> {
+        self.bounds.get()
+    }
 }
 
 /// `ACTION_PRIMARY`: solid white over video. `ACTION_SECONDARY`: outlined white.
@@ -501,6 +506,7 @@ impl Render for StreamTile {
             // directly focuses the stream.
             None
         } else {
+            let record_bounds = self.bounds.clone();
             let buttons: Vec<AnyElement> = if d.call {
                 vec![
                     action_button(
@@ -516,13 +522,16 @@ impl Render for StreamTile {
                     .into_any_element(),
                 ]
             } else if d.own {
+                let bounds_preview = record_bounds.clone();
                 vec![
                     action_button(owner, "preview", true, Some((IconName::StagePlay, 12., false)), "Preview", None, cx, move |cx| {
+                        crate::state::VoiceUi::global(cx).update(cx, |u, _| u.record_tile_focus_rect(owner, bounds_preview.get()));
                         actions::voice::focus_stream(owner, cx)
                     })
                     .into_any_element(),
                 ]
             } else if d.watching_others {
+                let bounds_switch = record_bounds.clone();
                 vec![
                     action_button(
                         owner,
@@ -532,7 +541,10 @@ impl Render for StreamTile {
                         "Switch",
                         Some("Stop the streams you're watching and watch this one"),
                         cx,
-                        move |cx| actions::voice::switch_to_stream(owner, cx),
+                        move |cx| {
+                            crate::state::VoiceUi::global(cx).update(cx, |u, _| u.record_tile_focus_rect(owner, bounds_switch.get()));
+                            actions::voice::switch_to_stream(owner, cx)
+                        },
                     )
                     .into_any_element(),
                     action_button(
@@ -548,8 +560,10 @@ impl Render for StreamTile {
                     .into_any_element(),
                 ]
             } else {
+                let bounds_watch = record_bounds.clone();
                 vec![
                     action_button(owner, "watch", true, Some((IconName::StagePlay, 12., false)), "Watch stream", None, cx, move |cx| {
+                        crate::state::VoiceUi::global(cx).update(cx, |u, _| u.record_tile_focus_rect(owner, bounds_watch.get()));
                         actions::voice::focus_stream(owner, cx)
                     })
                     .into_any_element(),
@@ -646,6 +660,7 @@ impl Render for StreamTile {
 
         let call = d.call;
         let (watching, own, watching_others) = (d.watching, d.own, d.watching_others);
+        let click_bounds = self.bounds.clone();
         div()
             .id(("stream-tile", owner as u64))
             .group("stream-tile")
@@ -658,6 +673,7 @@ impl Render for StreamTile {
             .border_color(theme.color_border)
             .bg(black(1.))
             .shadow(theme.shadow_raised.clone())
+            .child(self.bounds.probe())
             // `tabIndex={canWatch ? 0 : -1}`: Enter / Space run the click's action.
             .when(can_watch, |this| tab_stop(this.track_focus(&self.focus), &theme.shadow_raised, cx))
             .when(can_watch, |this| this.cursor_pointer())
@@ -676,7 +692,6 @@ impl Render for StreamTile {
                         crate::state::open_stream_menu(owner, bounds.get().center(), cx);
                     }
                 })
-                .child(self.bounds.probe())
             })
             .on_click(move |_: &ClickEvent, _, cx| {
                 if !can_watch {
@@ -686,8 +701,10 @@ impl Render for StreamTile {
                 if call {
                     if watching { focus_call_stream(owner, cx) } else { actions::calls::watch_call_stream(owner, cx) }
                 } else if watching || own || !watching_others {
+                    crate::state::VoiceUi::global(cx).update(cx, |u, _| u.record_tile_focus_rect(owner, click_bounds.get()));
                     actions::voice::focus_stream(owner, cx)
                 } else {
+                    crate::state::VoiceUi::global(cx).update(cx, |u, _| u.record_tile_focus_rect(owner, click_bounds.get()));
                     actions::voice::switch_to_stream(owner, cx)
                 }
             })

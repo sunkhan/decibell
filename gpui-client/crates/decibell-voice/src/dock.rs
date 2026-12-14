@@ -104,6 +104,7 @@ pub struct Dock {
     spatial_audio: bool,
     audio_bounds: BoundsCell,
     spatial_bounds: BoundsCell,
+    on_hover_cb: Option<std::rc::Rc<dyn Fn(bool, &mut App)>>,
     _watch: Watch,
 }
 
@@ -136,8 +137,16 @@ impl Dock {
             spatial_audio,
             audio_bounds: BoundsCell::new(),
             spatial_bounds: BoundsCell::new(),
+            on_hover_cb: None,
             _watch: watch,
         }
+    }
+
+    /// Observe pointer hover over the dock (needed because `#voice-dock` occludes mouse events
+    /// from reaching its parent `VoicePane`).
+    pub fn with_on_hover(mut self, f: impl Fn(bool, &mut App) + 'static) -> Self {
+        self.on_hover_cb = Some(std::rc::Rc::new(f));
+        self
     }
 
     pub fn set_can_stream(&mut self, can: bool, cx: &mut Context<Self>) {
@@ -208,11 +217,15 @@ impl Render for Dock {
         let focused = self.focused;
         let audio = stream_audio_button("dock-stream-audio", false, &self.audio_bounds, cx);
         let theme = cx.theme();
+        let on_hover_cb = self.on_hover_cb.clone();
         div()
             .id("voice-dock")
             .relative()
             .children(decibell_shell::probes::probe("voice-dock"))
             .occlude()
+            .when_some(on_hover_cb, |this, cb| {
+                this.on_hover(move |hovered: &bool, _, cx| cb(*hovered, cx))
+            })
             .flex()
             .items_center()
             .gap_1p5()

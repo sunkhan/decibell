@@ -43,6 +43,9 @@ pub struct VoiceUi {
     /// When the mini-player last stopped showing (the voice view opened over it): a focused view
     /// made right after grows out of [`Self::mini_rect`].
     pub mini_left: Option<std::time::Instant>,
+    /// Screen rect of the stream tile just clicked in the voice grid so `FocusView` can zoom
+    /// smoothly out of it into the focused stage.
+    tile_focus_rect: Option<(Uid, Bounds<Pixels>, std::time::Instant)>,
     /// Open Advanced with the dialog regardless of the preset (screens and self-tests).
     pub advanced_on_open: Option<bool>,
 }
@@ -58,6 +61,7 @@ impl Default for VoiceUi {
             full_rect: None,
             mini_rect: None,
             mini_left: None,
+            tile_focus_rect: None,
             advanced_on_open: None,
         }
     }
@@ -194,6 +198,24 @@ impl VoiceUi {
     pub fn take_grow_from(&mut self) -> Option<Bounds<Pixels>> {
         let left = self.mini_left.take()?;
         (left.elapsed() < std::time::Duration::from_millis(500)).then_some(self.mini_rect).flatten()
+    }
+
+    /// Record the grid tile's screen bounds right before focusing `uid`'s stream.
+    pub fn record_tile_focus_rect(&mut self, uid: Uid, rect: Bounds<Pixels>) {
+        if rect.size.width >= gpui::px(1.) && rect.size.height >= gpui::px(1.) {
+            self.tile_focus_rect = Some((uid, rect, std::time::Instant::now()));
+        }
+    }
+
+    /// Consume the grid tile rect for `uid` when `FocusView` begins focusing it (once, within 500 ms).
+    pub fn take_tile_focus_rect(&mut self, uid: Uid) -> Option<Bounds<Pixels>> {
+        let (owner, rect, at) = self.tile_focus_rect?;
+        if owner == uid && at.elapsed() < std::time::Duration::from_millis(500) {
+            self.tile_focus_rect = None;
+            Some(rect)
+        } else {
+            None
+        }
     }
 }
 
