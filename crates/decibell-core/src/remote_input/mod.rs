@@ -17,7 +17,7 @@ pub mod inject_linux;
 pub mod inject_win;
 pub mod protocol;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -156,6 +156,7 @@ pub struct OutboundSignal {
     pub paused: bool,
     pub reason: String,
     pub enabled: bool,
+    pub friends_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -168,6 +169,7 @@ pub struct InboundSignal {
     pub paused: bool,
     pub reason: String,
     pub enabled: bool,
+    pub friends_only: bool,
 }
 
 /// UI-facing snapshot of all remote takeover state (pushed via `EventSink`).
@@ -182,6 +184,9 @@ pub struct TakeoverSnapshot {
     pub gamepad_backend_detail: Option<String>,
     /// True when the local user is streaming and allowing takeover requests.
     pub host_enabled: bool,
+    /// True when the local host only accepts takeover requests from accepted friends.
+    #[serde(default)]
+    pub host_friends_only: bool,
     /// True when the local host is sharing a full monitor (used for KB+Mouse warning).
     pub host_fullscreen_capture: bool,
     pub pending_requests: Vec<PendingRequestView>,
@@ -333,6 +338,9 @@ struct ManagerInner {
     /// True while the local user has an active outgoing screen share.
     streaming: bool,
     host_enabled: bool,
+    host_friends_only: bool,
+    /// Accepted friend UIDs synced from central's `FriendListRes`.
+    accepted_friends: HashSet<i64>,
     capture_target: Option<CaptureTarget>,
     pending_requests: HashMap<i64, u32>,
     grants: HashMap<i64, HostGrant>,
@@ -352,6 +360,8 @@ impl Default for ManagerInner {
             gamepad_backend: None,
             streaming: false,
             host_enabled: false,
+            host_friends_only: false,
+            accepted_friends: HashSet::new(),
             capture_target: None,
             pending_requests: HashMap::new(),
             grants: HashMap::new(),
@@ -401,6 +411,7 @@ impl ManagerInner {
             gamepad_backend_available,
             gamepad_backend_detail,
             host_enabled: self.host_enabled && host_supported,
+            host_friends_only: self.host_friends_only,
             host_fullscreen_capture: !matches!(self.capture_target, Some(CaptureTarget::Window(_))),
             pending_requests,
             active_controllers,
@@ -553,8 +564,19 @@ pub fn set_udp_transport(transport: Option<UdpInputTransport>) {
     emit_snapshot(snap);
 }
 
+/// Update the local user's accepted friend UIDs (called on central `FriendListRes`).
+pub fn set_accepted_friends(uids: HashSet<i64>) {
+    let mut m = manager().lock().unwrap_or_else(|e| e.into_inner());
+    m.accepted_friends = uids;
+}
+
 /// Update local stream lifecycle and capture target (called by stream start/stop).
-pub fn set_host_streaming(streaming: bool, target: Option<CaptureTarget>, enable_takeover: bool) {
+pub fn set_host_streaming(
+    streaming: bool,
+    target: Option<CaptureTarget>,
+    enable_takeover: bool,
+    friends_only: bool,
+) {
     let snap = {
         let mut m = manager().lock().unwrap_or_else(|e| e.into_inner());
         m.streaming = streaming;
@@ -564,8 +586,10 @@ pub fn set_host_streaming(streaming: bool, target: Option<CaptureTarget>, enable
         }
         if streaming {
             m.host_enabled = enable_takeover && matches!(host_support(), HostSupport::Supported);
+            m.host_friends_only = friends_only;
         } else {
             m.host_enabled = false;
+            m.host_friends_only = false;
             m.pending_requests.clear();
             let active: Vec<(i64, u32)> =
                 m.grants.iter().map(|(&u, g)| (u, g.session_id)).collect();
@@ -581,6 +605,7 @@ pub fn set_host_streaming(streaming: bool, target: Option<CaptureTarget>, enable
                     paused: false,
                     reason: "stream_ended".to_string(),
                     enabled: false,
+                    friends_only: false,
                 });
             }
         }
@@ -615,10 +640,12 @@ pub fn set_host_enabled(enabled: bool) -> Result<TakeoverSnapshot, String> {
                     paused: false,
                     reason: "host_disabled".to_string(),
                     enabled: false,
+                    friends_only: false,
                 });
             }
         }
         if m.streaming {
+            let friends_only = m.host_friends_only;
             m.send_sig(OutboundSignal {
                 kind: SignalKind::EnabledChanged,
                 target_uid: 0,
@@ -628,12 +655,60 @@ pub fn set_host_enabled(enabled: bool) -> Result<TakeoverSnapshot, String> {
                 paused: false,
                 reason: String::new(),
                 enabled,
+                friends_only,
             });
         }
         m.snapshot()
     };
     emit_snapshot(snap.clone());
     Ok(snap)
+}
+
+/// Toggle whether the currently active stream only accepts takeover requests from friends.
+pub fn set_host_friends_only(friends_only: bool) -> TakeoverSnapshot {
+    let snap = {
+        let mut m = manager().lock().unwrap_or_else(|e| e.into_inner());
+        m.host_friends_only = friends_only;
+        if friends_only {
+            let non_friends: Vec<i64> = m
+                .pending_requests
+                .keys()
+                .copied()
+                .filter(|uid| !m.accepted_friends.contains(uid))
+                .collect();
+            for uid in non_friends {
+                m.pending_requests.remove(&uid);
+                m.send_sig(OutboundSignal {
+                    kind: SignalKind::Deny,
+                    target_uid: uid,
+                    session_id: 0,
+                    caps: CAP_NONE,
+                    gamepad_slot: 0,
+                    paused: false,
+                    reason: "friends_only".to_string(),
+                    enabled: false,
+                    friends_only: true,
+                });
+            }
+        }
+        if m.streaming {
+            let enabled = m.host_enabled;
+            m.send_sig(OutboundSignal {
+                kind: SignalKind::EnabledChanged,
+                target_uid: 0,
+                session_id: 0,
+                caps: CAP_NONE,
+                gamepad_slot: 0,
+                paused: false,
+                reason: String::new(),
+                enabled,
+                friends_only,
+            });
+        }
+        m.snapshot()
+    };
+    emit_snapshot(snap.clone());
+    snap
 }
 
 pub fn snapshot() -> TakeoverSnapshot {
@@ -735,6 +810,7 @@ pub fn host_grant(viewer_uid: i64, caps: u32) -> Result<TakeoverSnapshot, String
                             paused: false,
                             reason: "kb_mouse_reassigned".to_string(),
                             enabled: false,
+                            friends_only: false,
                         });
                     } else {
                         m.send_sig(OutboundSignal {
@@ -746,6 +822,7 @@ pub fn host_grant(viewer_uid: i64, caps: u32) -> Result<TakeoverSnapshot, String
                             paused: false,
                             reason: "kb_mouse_reassigned".to_string(),
                             enabled: false,
+                            friends_only: false,
                         });
                     }
                 }
@@ -777,6 +854,7 @@ pub fn host_grant(viewer_uid: i64, caps: u32) -> Result<TakeoverSnapshot, String
             paused: false,
             reason: String::new(),
             enabled: false,
+            friends_only: false,
         });
         m.snapshot()
     };
@@ -799,6 +877,7 @@ pub fn host_deny(viewer_uid: i64) -> TakeoverSnapshot {
             paused: false,
             reason: "declined".to_string(),
             enabled: false,
+            friends_only: false,
         });
         m.snapshot()
     };
@@ -828,6 +907,7 @@ pub fn host_revoke(viewer_uid: i64) -> TakeoverSnapshot {
                 paused: false,
                 reason: "user_revoked".to_string(),
                 enabled: false,
+                friends_only: false,
             });
         }
         m.stop_injector_if_empty();
@@ -857,6 +937,7 @@ pub fn host_revoke_all(reason: &str) -> TakeoverSnapshot {
                 paused: false,
                 reason: reason.to_string(),
                 enabled: false,
+                friends_only: false,
             });
         }
         m.snapshot()
@@ -911,6 +992,7 @@ pub fn viewer_request(host_uid: i64, caps: u32) -> TakeoverSnapshot {
             paused: false,
             reason: String::new(),
             enabled: false,
+            friends_only: false,
         });
         m.snapshot()
     };
@@ -932,6 +1014,7 @@ pub fn viewer_release() -> TakeoverSnapshot {
                 paused: false,
                 reason: String::new(),
                 enabled: false,
+                friends_only: false,
             });
         }
         if let Some(g) = m.viewer_grant.take() {
@@ -945,6 +1028,7 @@ pub fn viewer_release() -> TakeoverSnapshot {
                 paused: false,
                 reason: "viewer_released".to_string(),
                 enabled: false,
+                friends_only: false,
             });
         }
         m.snapshot()
@@ -1145,6 +1229,21 @@ pub fn on_inbound_signal(sig: InboundSignal) {
                         paused: false,
                         reason,
                         enabled: false,
+                        friends_only: m.host_friends_only,
+                    });
+                    return;
+                }
+                if m.host_friends_only && !m.accepted_friends.contains(&sig.from_uid) {
+                    m.send_sig(OutboundSignal {
+                        kind: SignalKind::Deny,
+                        target_uid: sig.from_uid,
+                        session_id: 0,
+                        caps: CAP_NONE,
+                        gamepad_slot: 0,
+                        paused: false,
+                        reason: "friends_only".to_string(),
+                        enabled: false,
+                        friends_only: true,
                     });
                     return;
                 }
@@ -1238,8 +1337,11 @@ pub fn on_inbound_signal(sig: InboundSignal) {
                 }
             }
             SignalKind::EnabledChanged => {
-                // Handled at stream-presence level; if host disabled takeover, clear any pending request.
-                if !sig.enabled && m.viewer_pending.is_some_and(|(u, _)| u == sig.from_uid) {
+                // Handled at stream-presence level; if host disabled takeover or restricted to friends
+                // and we aren't a friend, clear any pending request.
+                let blocked = !sig.enabled
+                    || (sig.friends_only && !m.accepted_friends.contains(&sig.from_uid));
+                if blocked && m.viewer_pending.is_some_and(|(u, _)| u == sig.from_uid) {
                     m.viewer_pending = None;
                 }
             }
@@ -1303,6 +1405,7 @@ fn update_host_focus_paused(uid: i64, paused: bool) {
             paused,
             reason: if paused { "focus_paused" } else { "focus_resumed" }.to_string(),
             enabled: false,
+            friends_only: false,
         });
         m.snapshot()
     };
@@ -1724,5 +1827,57 @@ mod tests {
         assert!(frame_crypto::open_remote_input_into(&bob, "10", "21", 7, &sealed[..slen], &mut opened).is_none());
         // Wrong sender_uid must be rejected.
         assert!(frame_crypto::open_remote_input_into(&bob, "20", "20", 7, &sealed[..slen], &mut opened).is_none());
+    }
+
+    #[test]
+    fn friends_only_denies_non_friends_and_allows_accepted_friends() {
+        let sent = Arc::new(Mutex::new(Vec::<OutboundSignal>::new()));
+        let sent_cb = sent.clone();
+        install_outbox(Arc::new(move |sig| {
+            sent_cb.lock().unwrap().push(sig);
+        }));
+        set_accepted_friends(HashSet::from([42i64]));
+        set_host_streaming(true, None, true, true);
+
+        // Non-friend (99) is auto-denied with reason "friends_only" and never queued.
+        on_inbound_signal(InboundSignal {
+            kind: SignalKind::Request,
+            from_uid: 99,
+            session_id: 0,
+            caps: CAP_KB_MOUSE,
+            gamepad_slot: 0,
+            paused: false,
+            reason: String::new(),
+            enabled: false,
+            friends_only: false,
+        });
+        assert!(snapshot().pending_requests.is_empty());
+        {
+            let out = sent.lock().unwrap();
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].kind, SignalKind::Deny);
+            assert_eq!(out[0].target_uid, 99);
+            assert_eq!(out[0].reason, "friends_only");
+        }
+
+        // Accepted friend (42) is queued normally.
+        on_inbound_signal(InboundSignal {
+            kind: SignalKind::Request,
+            from_uid: 42,
+            session_id: 0,
+            caps: CAP_GAMEPAD,
+            gamepad_slot: 0,
+            paused: false,
+            reason: String::new(),
+            enabled: false,
+            friends_only: false,
+        });
+        let snap = snapshot();
+        assert_eq!(snap.pending_requests.len(), 1);
+        assert_eq!(snap.pending_requests[0].uid, 42);
+
+        // Clean up global singleton state for sibling tests.
+        set_host_streaming(false, None, false, false);
+        set_accepted_friends(HashSet::new());
     }
 }

@@ -1579,6 +1579,9 @@ message VideoStreamInfo {
   // True when the streamer accepts remote game takeover requests. Defaults to
   // false on older servers/clients.
   bool takeover_enabled = 11;
+  // True when the streamer only accepts takeover requests from accepted friends.
+  // Defaults to false on older servers/clients.
+  bool takeover_friends_only = 12;
 }
 
 message StreamPresenceUpdate {
@@ -1602,6 +1605,8 @@ message StartStreamRequest {
   VideoCodec enforced_codec = 8;
   // True when the streamer allows viewers to request remote game takeover.
   bool takeover_enabled = 9;
+  // True when the streamer only allows takeover requests from accepted friends.
+  bool takeover_friends_only = 10;
 }
 
 message StopStreamRequest {
@@ -2778,6 +2783,7 @@ message CallStreamMeta {
   uint32 fps = 4;
   bool has_audio = 5;
   bool takeover_enabled = 6;
+  bool takeover_friends_only = 7;
 }
 
 // Remote game takeover (docs/superpowers/specs/2026-12-13-remote-game-takeover-design.md).
@@ -2808,6 +2814,7 @@ message TakeoverSignal {
   bool paused = 7;          // STATE_SYNC: true while host window focus guard is paused
   string reason = 8;        // optional machine tag ("stream_ended", "x11", "driver_missing", ...)
   bool enabled = 9;         // ENABLED_CHANGED: new takeover_enabled flag
+  bool friends_only = 10;   // ENABLED_CHANGED: new takeover_friends_only flag
 }
 
 message CallSignal {

@@ -643,9 +643,9 @@ public:
     void start_stream(std::shared_ptr<Session> session, const std::string& channel_id,
                       bool has_audio, uint32_t fps, uint32_t width, uint32_t height,
                       chatproj::VideoCodec chosen_codec, chatproj::VideoCodec enforced_codec,
-                      bool takeover_enabled = false);
+                      bool takeover_enabled = false, bool takeover_friends_only = false);
     void set_stream_takeover_enabled(std::shared_ptr<Session> session, const std::string& channel_id,
-                                     bool enabled);
+                                     bool enabled, bool friends_only);
     void stop_stream(std::shared_ptr<Session> session, const std::string& channel_id);
     void broadcast_stream_presence(const std::string& channel_id);
     // True when `uid` has a registered live stream in `channel_id`.
@@ -840,6 +840,7 @@ private:
         chatproj::VideoCodec current_codec = chatproj::CODEC_H264_HW;
         chatproj::VideoCodec enforced_codec = chatproj::CODEC_UNKNOWN;
         bool takeover_enabled = false;
+        bool takeover_friends_only = false;
         // Session that started this stream. On a reconnect the same user
         // re-registers a stream under a new session; the stale session's
         // leave() must not tear the live one down (I1) — user-keyed state is
@@ -2111,7 +2112,7 @@ private:
                 shared_from_this(), req.channel_id(), req.has_audio(),
                 static_cast<uint32_t>(req.target_fps()),
                 req.resolution_width(), req.resolution_height(),
-                chosen, req.enforced_codec(), req.takeover_enabled());
+                chosen, req.enforced_codec(), req.takeover_enabled(), req.takeover_friends_only());
             std::cout << "[Community] " << username_ << " started screen share in " << req.channel_id() << "\n";
         }
 
@@ -5865,7 +5866,7 @@ void SessionManager::leave(std::shared_ptr<Session> session) {
 void SessionManager::start_stream(std::shared_ptr<Session> session, const std::string& channel_id,
                                   bool has_audio, uint32_t fps, uint32_t width, uint32_t height,
                                   chatproj::VideoCodec chosen_codec, chatproj::VideoCodec enforced_codec,
-                                  bool takeover_enabled) {
+                                  bool takeover_enabled, bool takeover_friends_only) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         // Enforce stream limit (0 = unlimited)
@@ -5881,6 +5882,7 @@ void SessionManager::start_stream(std::shared_ptr<Session> session, const std::s
         info.current_codec = chosen_codec;
         info.enforced_codec = enforced_codec;
         info.takeover_enabled = takeover_enabled;
+        info.takeover_friends_only = takeover_friends_only;
         info.owner = session;
         info.owner_name = session->get_username();
         active_streams_[channel_id][session->get_uid()] = info;
@@ -5889,7 +5891,7 @@ void SessionManager::start_stream(std::shared_ptr<Session> session, const std::s
 }
 
 void SessionManager::set_stream_takeover_enabled(std::shared_ptr<Session> session, const std::string& channel_id,
-                                                 bool enabled) {
+                                                 bool enabled, bool friends_only) {
     bool changed = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -5899,8 +5901,10 @@ void SessionManager::set_stream_takeover_enabled(std::shared_ptr<Session> sessio
             if (st != ch->second.end()) {
                 auto owner = st->second.owner.lock();
                 if (!owner || owner == session) {
-                    if (st->second.takeover_enabled != enabled) {
+                    if (st->second.takeover_enabled != enabled ||
+                        st->second.takeover_friends_only != friends_only) {
                         st->second.takeover_enabled = enabled;
+                        st->second.takeover_friends_only = friends_only;
                         changed = true;
                     }
                 }
@@ -5993,6 +5997,7 @@ void SessionManager::broadcast_stream_presence(const std::string& channel_id) {
                 }
                 info->set_watcher_count(watchers);
                 info->set_takeover_enabled(pair.second.takeover_enabled);
+                info->set_takeover_friends_only(pair.second.takeover_friends_only);
             }
         }
         packet.SerializeToString(&serialized);
@@ -7315,7 +7320,7 @@ void SessionManager::relay_takeover_signal(std::shared_ptr<Session> sender,
     if (ch.empty()) return;
 
     if (sig.kind() == chatproj::TakeoverSignal::ENABLED_CHANGED) {
-        set_stream_takeover_enabled(sender, ch, sig.enabled());
+        set_stream_takeover_enabled(sender, ch, sig.enabled(), sig.friends_only());
         return;
     }
 
@@ -7337,6 +7342,7 @@ void SessionManager::relay_takeover_signal(std::shared_ptr<Session> sender,
         fwd->set_reason(sig.reason());
     }
     fwd->set_enabled(sig.enabled());
+    fwd->set_friends_only(sig.friends_only());
 
     std::string serialized;
     out.SerializeToString(&serialized);
@@ -7649,6 +7655,7 @@ void SessionManager::send_initial_voice_presences(std::shared_ptr<Session> sessi
             info->set_current_codec(stream.second.current_codec);
             info->set_enforced_codec(stream.second.enforced_codec);
             info->set_takeover_enabled(stream.second.takeover_enabled);
+            info->set_takeover_friends_only(stream.second.takeover_friends_only);
         }
 
         std::string serialized;

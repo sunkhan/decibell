@@ -113,6 +113,7 @@ fn stream(owner: (&str, i64), w: u32, h: u32, fps: u32, codec: u8, audio: bool, 
         enforced_codec: 0,
         watcher_count: watchers,
         takeover_enabled: false,
+        takeover_friends_only: false,
     }
 }
 

@@ -1055,6 +1055,80 @@ pub(crate) mod before_history {
     }
 }
 
+/// Perceptual sweet-spot total stream bitrate ceiling (kbps, including FEC)
+/// for Auto bitrate mode.
+///
+/// Sized for crisp screen sharing without wasting uplink bandwidth just
+/// because spare capacity exists: accounts for pixel count, frame rate,
+/// codec compression efficiency (HEVC −25 %, AV1 −35 % vs H.264), and Data
+/// saver mode (−35 %). `0×0` ("Source" before capture reports its size) is
+/// estimated as 1440p; native starts refine it once capture dimensions are
+/// known. AIMD congestion control operates underneath this ceiling and never
+/// probes above it.
+pub fn optimal_stream_bitrate_kbps(
+    width: u32,
+    height: u32,
+    fps: u32,
+    codec_wire: u8,
+    saver: bool,
+) -> u32 {
+    let (w, h) = if width == 0 || height == 0 {
+        (2560u64, 1440u64)
+    } else {
+        (width as u64, height as u64)
+    };
+    let pixels = w.saturating_mul(h);
+
+    // Base H.264 sweet-spot total bitrate (kbps) by pixel tier and frame rate.
+    let base_h264: u64 = if pixels <= 1280 * 720 {
+        match fps {
+            0..=5 => 1_500,
+            6..=15 => 2_200,
+            16..=30 => 3_000,
+            31..=60 => 4_500,
+            _ => 6_500,
+        }
+    } else if pixels <= 1920 * 1080 {
+        match fps {
+            0..=5 => 2_500,
+            6..=15 => 3_500,
+            16..=30 => 5_000,
+            31..=60 => 8_000,
+            _ => 11_000,
+        }
+    } else if pixels <= 2560 * 1440 {
+        match fps {
+            0..=5 => 3_500,
+            6..=15 => 5_500,
+            16..=30 => 8_000,
+            31..=60 => 12_000,
+            _ => 16_000,
+        }
+    } else {
+        match fps {
+            0..=5 => 4_500,
+            6..=15 => 8_000,
+            16..=30 => 12_000,
+            31..=60 => 16_000,
+            _ => 20_000,
+        }
+    };
+
+    // Codec efficiency factor (wire bytes: 3 = H.265/HEVC, 4 = AV1, others = H.264).
+    let codec_num: u64 = match codec_wire {
+        4 => 65,
+        3 => 75,
+        _ => 100,
+    };
+    let mut kbps = (base_h264 * codec_num + 50) / 100;
+    if saver {
+        kbps = (kbps * 65 + 50) / 100;
+    }
+    // Round to nearest 100 kbps and enforce a sensible floor.
+    let rounded = ((kbps + 50) / 100) * 100;
+    (rounded as u32).max(800)
+}
+
 /// What the encoder gets of a stream's chosen bitrate: the total less the share one parity
 /// datagram per FEC_GROUP_SIZE takes (5/6). Headers stay outside, as before (a11, D-14).
 pub fn picture_bitrate_kbps(total_kbps: u32) -> u32 {
@@ -1820,5 +1894,28 @@ mod tests {
         // Congested mode halves the resend budget rate.
         assert_eq!(resend_budget_bytes_per_sec(10_000, false), 125_000);
         assert_eq!(resend_budget_bytes_per_sec(10_000, true), 62_500);
+    }
+
+    #[test]
+    fn optimal_stream_bitrate_scales_with_resolution_fps_codec_and_saver() {
+        // 1080p60: H.264 = 8.0 Mbps, H.265 = 6.0 Mbps, AV1 = 5.2 Mbps.
+        assert_eq!(optimal_stream_bitrate_kbps(1920, 1080, 60, 1, false), 8_000);
+        assert_eq!(optimal_stream_bitrate_kbps(1920, 1080, 60, 3, false), 6_000);
+        assert_eq!(optimal_stream_bitrate_kbps(1920, 1080, 60, 4, false), 5_200);
+
+        // Source (0x0) estimates at 1440p: 30 fps H.264 = 8.0 Mbps, 5 fps Slides = 3.5 Mbps.
+        assert_eq!(optimal_stream_bitrate_kbps(0, 0, 30, 1, false), 8_000);
+        assert_eq!(optimal_stream_bitrate_kbps(0, 0, 5, 1, false), 3_500);
+
+        // 4K 60 fps caps at a clean ceiling (16 Mbps H.264, 10.4 Mbps AV1).
+        assert_eq!(optimal_stream_bitrate_kbps(3840, 2160, 60, 1, false), 16_000);
+        assert_eq!(optimal_stream_bitrate_kbps(3840, 2160, 60, 4, false), 10_400);
+
+        // Data saver trims 720p30 down to 2.0 Mbps (H.264) / 1.3 Mbps (AV1).
+        assert_eq!(optimal_stream_bitrate_kbps(1280, 720, 30, 1, true), 2_000);
+        assert_eq!(optimal_stream_bitrate_kbps(1280, 720, 30, 4, true), 1_300);
+
+        // Floor prevents degenerate tiny targets (e.g. 720p5 AV1 saver).
+        assert_eq!(optimal_stream_bitrate_kbps(1280, 720, 5, 4, true), 800);
     }
 }

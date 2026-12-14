@@ -102,6 +102,7 @@ impl CallTransport for CoreCalls {
                     fps: m.fps,
                     has_audio: m.has_audio,
                     takeover_enabled: Some(m.takeover_enabled),
+                    takeover_friends_only: Some(m.takeover_friends_only),
                 }),
             }))
             .await
@@ -473,7 +474,10 @@ pub fn announce_stream_start(model: &Model, live: &LiveStream, cx: &mut App) {
         let (Some(id), Some(peer)) = (c.call_id.clone(), c.peer) else { return };
         (id, peer)
     };
-    let takeover_enabled = model.live.voice.takeover.read(cx).host_enabled();
+    let (takeover_enabled, takeover_friends_only) = {
+        let t = model.live.voice.takeover.read(cx);
+        (t.host_enabled(), t.host_friends_only())
+    };
     let meta = CallStreamMetaPayload {
         codec: live.codec.wire() as i32,
         width: live.width,
@@ -481,6 +485,7 @@ pub fn announce_stream_start(model: &Model, live: &LiveStream, cx: &mut App) {
         fps: live.fps,
         has_audio: live.has_audio,
         takeover_enabled,
+        takeover_friends_only,
     };
     send_with(model, call_id, peer, "STREAM_START", None, None, Some(meta), cx);
     let me = model.auth.read(cx).uid;
@@ -497,6 +502,7 @@ pub fn announce_stream_start(model: &Model, live: &LiveStream, cx: &mut App) {
         enforced_codec: VideoCodec::Unknown,
         watcher_count: 0,
         takeover_enabled,
+        takeover_friends_only,
     };
     model.live.voice.streams.update(cx, |s, cx| s.call_started(info, cx));
 }

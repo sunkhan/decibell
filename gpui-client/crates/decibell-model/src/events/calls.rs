@@ -162,6 +162,7 @@ pub fn call_signal(model: &Model, sig: &CallSignalPayload, cx: &mut App) {
                 enforced_codec: VideoCodec::Unknown,
                 watcher_count: 0,
                 takeover_enabled: meta.takeover_enabled,
+                takeover_friends_only: meta.takeover_friends_only,
             };
             model.live.voice.streams.update(cx, |s, cx| s.call_started(info, cx));
             play(model, Sound::StreamStart, cx);

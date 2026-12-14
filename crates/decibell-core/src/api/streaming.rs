@@ -69,6 +69,14 @@ pub struct StartScreenShareArgs {
     /// Allow viewers to request remote game takeover during this stream.
     /// Absent = false; ignored on platforms that cannot host (e.g. Linux X11).
     pub takeover_enabled: Option<bool>,
+    /// When true (and `takeover_enabled` is true), only accepted friends can
+    /// send remote control requests. Absent = false.
+    pub takeover_friends_only: Option<bool>,
+    /// Auto bitrate mode: when true (default when absent), uses the perceptual
+    /// sweet-spot ceiling for `(resolution, fps, codec)` and enables AIMD
+    /// adaptive congestion control underneath it. When false (Manual mode),
+    /// locks the encoder to `video_bitrate_kbps` with AIMD disabled.
+    pub auto_bitrate: Option<bool>,
 }
 
 /// What `start_screen_share` encodes at: the requested size, or for
@@ -97,13 +105,14 @@ fn start_stream_packet(
     width: u32,
     height: u32,
     chosen_codec: u8,
+    target_bitrate_kbps: u32,
 ) -> Vec<u8> {
     build_packet(
         packet::Type::StartStreamReq,
         packet::Payload::StartStreamReq(StartStreamRequest {
             channel_id,
             target_fps: args.fps as i32,
-            target_bitrate_kbps: args.video_bitrate_kbps as i32,
+            target_bitrate_kbps: target_bitrate_kbps as i32,
             has_audio: args.share_audio,
             resolution_width: width,
             resolution_height: height,
@@ -111,6 +120,7 @@ fn start_stream_packet(
             enforced_codec: args.enforced_codec as i32,
             takeover_enabled: args.takeover_enabled.unwrap_or(false)
                 && matches!(crate::remote_input::host_support(), crate::remote_input::HostSupport::Supported),
+            takeover_friends_only: args.takeover_friends_only.unwrap_or(false),
         }),
         None,
     )
@@ -145,6 +155,10 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
         let mut started_codec = args.initial_codec;
         #[allow(unused_mut)]
         let mut started_encoder = String::new();
+        #[allow(unused_mut)]
+        let mut announced_bitrate_kbps = args.video_bitrate_kbps;
+        #[allow(unused_variables)]
+        let auto_bitrate = args.auto_bitrate.unwrap_or(true);
         let (announce, deferred_engine, session_id, size) = {
             let mut s = state_arc.lock().await;
             if s.video_engine.is_some() {
@@ -269,7 +283,7 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
                         },
                     })
                     .collect();
-                let (w, h, started) = engine
+                let (w, h, started, eff_total_kbps) = engine
                     .start_windows(
                         source_id,
                         &choices,
@@ -277,6 +291,7 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
                         args.height,
                         args.fps,
                         args.video_bitrate_kbps,
+                        auto_bitrate,
                         detail,
                         args.include_cursor.unwrap_or(true),
                     )
@@ -284,6 +299,7 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
                 size = (w, h);
                 started_codec = started.codec as u8;
                 started_encoder = started.label;
+                announced_bitrate_kbps = eff_total_kbps;
 
                 // Stream audio: the process-loopback mixer captures whatever the
                 // user's app filter allows (AppState::stream_audio_filter — set
@@ -358,7 +374,7 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
                     label: c.label.clone(),
                 })
                 .collect();
-            let (width, height, started) = engine
+            let (width, height, started, eff_total_kbps) = engine
                 .start_linux(
                     args.source_id.as_deref().unwrap_or(""),
                     choices,
@@ -367,6 +383,7 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
                     ceiling,
                     args.fps,
                     args.video_bitrate_kbps,
+                    auto_bitrate,
                     args.detail.unwrap_or(false),
                     args.include_cursor.unwrap_or(true),
                 )
@@ -425,7 +442,7 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
             // the start fell through to another codec (software AV1).
             let announced_codec = if args.initial_codec == 0 { 0 } else { started.codec as u8 };
             if let Some((write_tx, channel_id)) = announce {
-                let data = start_stream_packet(&args, channel_id, width, height, announced_codec);
+                let data = start_stream_packet(&args, channel_id, width, height, announced_codec, eff_total_kbps);
                 match tokio::time::timeout(std::time::Duration::from_secs(5), write_tx.send(data)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(_)) => return Err(CoreError::other("Connection closed")),
@@ -445,6 +462,7 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
                 true,
                 target,
                 args.takeover_enabled.unwrap_or(false),
+                args.takeover_friends_only.unwrap_or(false),
             );
             return Ok(StartScreenShareResult {
                 width,
@@ -476,13 +494,14 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
                 true,
                 target,
                 args.takeover_enabled.unwrap_or(false),
+                args.takeover_friends_only.unwrap_or(false),
             );
             return Ok(result);
         };
         // Announced as requested ("auto" stays 0, as before), unless the
         // start fell through to another codec.
         let announced_codec = if args.initial_codec == 0 { 0 } else { started_codec };
-        let data = start_stream_packet(&args, channel_id, width, height, announced_codec);
+        let data = start_stream_packet(&args, channel_id, width, height, announced_codec, announced_bitrate_kbps);
         let announce_err = match tokio::time::timeout(std::time::Duration::from_secs(5), write_tx.send(data)).await {
             Ok(Ok(())) => {
                 let target = args
@@ -493,6 +512,7 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
                     true,
                     target,
                     args.takeover_enabled.unwrap_or(false),
+                    args.takeover_friends_only.unwrap_or(false),
                 );
                 return Ok(result);
             }
@@ -622,7 +642,7 @@ pub async fn stop_screen_share(args: StopScreenShareArgs) -> Result<(), CoreErro
             let mut s = state_arc.lock().await;
             let was_streaming = s.video_engine.is_some();
             if was_streaming {
-                crate::remote_input::set_host_streaming(false, None, false);
+                crate::remote_input::set_host_streaming(false, None, false, false);
             }
             let video = s.video_engine.take();
             let audio = s.audio_stream_engine.take();
@@ -773,6 +793,7 @@ pub async fn move_stream_to_channel(args: MoveStreamToChannelArgs) -> Result<(),
                             chosen_codec: args.initial_codec as i32,
                             enforced_codec: args.enforced_codec as i32,
                             takeover_enabled: crate::remote_input::snapshot().host_enabled,
+                            takeover_friends_only: crate::remote_input::snapshot().host_friends_only,
                         }),
                         None,
                     );

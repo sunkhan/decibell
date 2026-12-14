@@ -31,6 +31,7 @@ pub struct CodecsTab {
     labels: HashMap<VideoCodec, SharedString>,
     take_stream: bool,
     allow_remote_control: bool,
+    remote_control_friends_only: bool,
     _refresh: Subscription,
     _takeover: Subscription,
     _watch: Watch,
@@ -43,9 +44,11 @@ impl CodecsTab {
         watch.store_if(&model.settings, cx, |this: &mut CodecsTab, s, _| {
             let take = s.get().take_stream_on_channel_switch;
             let rc = s.get().allow_remote_control;
+            let rc_friends = s.get().remote_control_friends_only;
             let a = std::mem::replace(&mut this.take_stream, take) != take;
             let b = std::mem::replace(&mut this.allow_remote_control, rc) != rc;
-            a || b
+            let c = std::mem::replace(&mut this.remote_control_friends_only, rc_friends) != rc_friends;
+            a || b || c
         });
         let refresh = cx.observe(&model.live.voice.codecs, |_, _, cx| cx.notify());
         let takeover = cx.observe(&model.live.voice.takeover, |_, _, cx| cx.notify());
@@ -63,6 +66,7 @@ impl CodecsTab {
             labels: staged.unwrap_or_default(),
             take_stream: model.settings.read(cx).get().take_stream_on_channel_switch,
             allow_remote_control: model.settings.read(cx).get().allow_remote_control,
+            remote_control_friends_only: model.settings.read(cx).get().remote_control_friends_only,
             _refresh: refresh,
             _takeover: takeover,
             _watch: watch,
@@ -199,6 +203,7 @@ impl Render for CodecsTab {
             )
         };
         let allow_rc = self.allow_remote_control && host_supported;
+        let rc_friends_only = self.remote_control_friends_only;
 
         let body = div()
             .flex()
@@ -266,6 +271,22 @@ impl Render for CodecsTab {
                             let settings = Model::global(cx).settings.clone();
                             settings.update(cx, |s, cx| s.change(|v| v.allow_remote_control = next, cx));
                             actions::takeover::set_host_enabled(next, cx);
+                        }),
+                    )
+                    .child(
+                        ToggleRow::new(
+                            "codecs-remote-control-friends-only",
+                            "Only allow remote control requests from friends",
+                            "Only viewers on your friends list can send remote control requests while you stream.",
+                            rc_friends_only,
+                        )
+                        .disabled(!allow_rc)
+                        .probe("codecs-remote-control-friends-only")
+                        .on_toggle(move |_, _, cx| {
+                            let next = !rc_friends_only;
+                            let settings = Model::global(cx).settings.clone();
+                            settings.update(cx, |s, cx| s.change(|v| v.remote_control_friends_only = next, cx));
+                            actions::takeover::set_host_friends_only(next, cx);
                         }),
                     )
                     .when(x11_unsupported, |this| {

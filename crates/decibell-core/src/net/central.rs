@@ -744,24 +744,34 @@ impl CentralClient {
                     });
                 }
                 Some(packet::Payload::FriendListRes(resp)) => {
+                    let mut accepted_uids = std::collections::HashSet::new();
                     let friends: Vec<events::FriendInfoPayload> = resp
                         .friends
                         .into_iter()
-                        .map(|f| events::FriendInfoPayload {
-                            username: f.username,
-                            uid: f.uid,
-                            status: match friend_info::Status::try_from(f.status) {
-                                Ok(friend_info::Status::Online) => "online",
-                                Ok(friend_info::Status::Offline) => "offline",
+                        .map(|f| {
+                            let status = match friend_info::Status::try_from(f.status) {
+                                Ok(friend_info::Status::Online) => {
+                                    accepted_uids.insert(f.uid);
+                                    "online"
+                                }
+                                Ok(friend_info::Status::Offline) => {
+                                    accepted_uids.insert(f.uid);
+                                    "offline"
+                                }
                                 Ok(friend_info::Status::PendingIncoming) => "pending_incoming",
                                 Ok(friend_info::Status::PendingOutgoing) => "pending_outgoing",
                                 Ok(friend_info::Status::Blocked) => "blocked",
                                 Err(_) => "unknown",
+                            };
+                            events::FriendInfoPayload {
+                                username: f.username,
+                                uid: f.uid,
+                                status: status.to_string(),
+                                avatar_version: f.avatar_version,
                             }
-                            .to_string(),
-                            avatar_version: f.avatar_version,
                         })
                         .collect();
+                    crate::remote_input::set_accepted_friends(accepted_uids);
                     events::emit_friend_list_received(friends);
                 }
                 Some(packet::Payload::FriendActionRes(resp)) => {
@@ -1079,6 +1089,7 @@ impl CentralClient {
                         fps: m.fps,
                         has_audio: m.has_audio,
                         takeover_enabled: m.takeover_enabled,
+                        takeover_friends_only: m.takeover_friends_only,
                     });
                     events::emit_call_signal(events::CallSignalPayload {
                         kind,

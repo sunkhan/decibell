@@ -652,7 +652,9 @@ pub fn host_banner(cx: &App) -> Option<AnyElement> {
 /// Viewer overlay control buttons (placed in `FocusView` / `CallStage` top-right controls).
 pub fn viewer_action_button(
     host_uid: Uid,
+    host_label: &str,
     takeover_enabled: bool,
+    takeover_friends_only: bool,
     is_own_stream: bool,
     cx: &App,
 ) -> Option<AnyElement> {
@@ -831,6 +833,62 @@ pub fn viewer_action_button(
 
     if !takeover_enabled {
         return None;
+    }
+
+    let friends_blocked = takeover_friends_only && !model.live.friends.read(cx).is_friend(host_uid);
+    if friends_blocked {
+        let tip = format!("{host_label} only accepts takeover requests from friends.");
+        return Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    div()
+                        .id("takeover-viewer-request-pad-disabled")
+                        .h_8()
+                        .px_2p5()
+                        .flex()
+                        .items_center()
+                        .rounded(theme.radius_md)
+                        .bg(black(0.45))
+                        .border_1()
+                        .border_color(white(0.12))
+                        .opacity(0.6)
+                        .tooltip(title_tooltip(tip.clone()))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            Label::new("Gamepad")
+                                .size(12.)
+                                .weight(600.)
+                                .color(white(0.5))
+                                .nowrap(),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("takeover-viewer-request-disabled")
+                        .h_8()
+                        .px_2p5()
+                        .flex()
+                        .items_center()
+                        .rounded(theme.radius_md)
+                        .bg(black(0.45))
+                        .border_1()
+                        .border_color(white(0.12))
+                        .opacity(0.6)
+                        .tooltip(title_tooltip(tip))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            Label::new("Take over")
+                                .size(12.)
+                                .weight(600.)
+                                .color(white(0.5))
+                                .nowrap(),
+                        ),
+                )
+                .into_any_element(),
+        );
     }
 
     Some(

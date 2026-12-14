@@ -131,6 +131,10 @@ impl Friends {
         self.list.iter().find(|f| f.uid == uid)
     }
 
+    pub fn is_friend(&self, uid: Uid) -> bool {
+        self.get(uid).is_some_and(|f| f.status.is_accepted())
+    }
+
     pub fn accepted_count(&self) -> usize {
         self.list.iter().filter(|f| f.status.is_accepted()).count()
     }

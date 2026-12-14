@@ -1870,6 +1870,9 @@ pub struct StreamInfoPayload {
     pub watcher_count: u32,
     /// True when the streamer accepts remote game takeover requests.
     pub takeover_enabled: bool,
+    /// True when the streamer only accepts takeover requests from accepted friends.
+    #[serde(default)]
+    pub takeover_friends_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2327,6 +2330,8 @@ pub struct CallStreamMetaPayload {
     pub has_audio: bool,
     #[serde(default)]
     pub takeover_enabled: bool,
+    #[serde(default)]
+    pub takeover_friends_only: bool,
 }
 
 /// Mirror of proto `CallSignal` as the renderer sees it. `kind` is the

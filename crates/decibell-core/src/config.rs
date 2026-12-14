@@ -154,6 +154,7 @@ pub struct AppSettings {
     pub stream_resolution: Option<String>,
     pub stream_fps: Option<u32>,
     pub stream_quality: Option<String>,
+    pub stream_auto_bitrate: Option<bool>,
     pub stream_video_bitrate_kbps: Option<u32>,
     pub stream_share_audio: Option<bool>,
     pub stream_include_cursor: Option<bool>,
@@ -251,6 +252,10 @@ pub struct AppSettings {
     /// Default off; ignored on Linux X11 sessions (hosting requires Wayland).
     #[serde(default)]
     pub allow_remote_control: bool,
+    /// When true (and `allow_remote_control` is on), only accepted friends can
+    /// send remote control requests.
+    #[serde(default)]
+    pub remote_control_friends_only: bool,
     /// User-added, renamed, or hidden games keyed by normalized executable name.
     #[serde(default)]
     pub registered_games: Vec<RegisteredGame>,

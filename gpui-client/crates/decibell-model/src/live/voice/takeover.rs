@@ -38,6 +38,10 @@ impl Takeover {
         self.state.host_enabled
     }
 
+    pub fn host_friends_only(&self) -> bool {
+        self.state.host_friends_only
+    }
+
     pub fn gamepad_backend_available(&self) -> bool {
         self.state.gamepad_backend_available
     }

@@ -361,7 +361,7 @@ pub(crate) async fn carry_stream(model: &Model, server: ServerId, channel: Chann
         fps: live.fps,
         width: live.width,
         height: live.height,
-        video_bitrate_kbps: settings.video_bitrate_kbps,
+        video_bitrate_kbps: settings.effective_bitrate_kbps_for_size((live.width, live.height), live.fps, live.codec),
         share_audio: live.has_audio,
         initial_codec: live.codec.wire(),
         // The enforcement it was announced with at the start (Auto: none), not the codec
@@ -1407,7 +1407,7 @@ fn launch_screen_share(
         fps: st.fps,
         width,
         height,
-        video_bitrate_kbps: st.video_bitrate_kbps,
+        video_bitrate_kbps: st.effective_bitrate_kbps(initial),
         share_audio,
         audio_bitrate_kbps: st.audio_bitrate_kbps,
         initial_codec: initial.wire(),
@@ -1419,6 +1419,8 @@ fn launch_screen_share(
         audio_mode: Some(st.audio_mode.as_setting().to_string()),
         audio_apps: Some(audio_apps),
         takeover_enabled: Some(model.settings.read(cx).get().allow_remote_control),
+        takeover_friends_only: Some(model.settings.read(cx).get().remote_control_friends_only),
+        auto_bitrate: Some(st.auto_bitrate),
     };
     let fps = st.fps;
     let unnamed = st.start_codec();

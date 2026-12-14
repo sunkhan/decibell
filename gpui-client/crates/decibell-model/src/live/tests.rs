@@ -162,6 +162,7 @@ fn stream(owner: Uid) -> StreamInfoPayload {
         enforced_codec: 0,
         watcher_count: 0,
         takeover_enabled: false,
+        takeover_friends_only: false,
     }
 }
 

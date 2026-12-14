@@ -661,6 +661,7 @@ impl CommunityClient {
                 chosen_codec,
                 enforced_codec,
                 takeover_enabled: false,
+                takeover_friends_only: false,
             }),
             None,
         );
@@ -1728,6 +1729,7 @@ impl CommunityClient {
                             enforced_codec: s.enforced_codec,
                             watcher_count: s.watcher_count,
                             takeover_enabled: s.takeover_enabled,
+                            takeover_friends_only: s.takeover_friends_only,
                         })
                         .collect();
                     events::emit_stream_presence_updated(

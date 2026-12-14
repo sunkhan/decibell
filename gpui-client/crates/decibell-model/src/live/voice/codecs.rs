@@ -399,6 +399,7 @@ mod tests {
             enforced_codec: enforced,
             watcher_count: 0,
             takeover_enabled: false,
+            takeover_friends_only: false,
         }
     }
 

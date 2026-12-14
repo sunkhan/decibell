@@ -1737,7 +1737,7 @@ fn field(label: &'static str, aside: Option<AnyElement>, hint: Option<AnyElement
             div()
                 .mb_2()
                 .flex()
-                .h_3()
+                .min_h_3()
                 .items_center()
                 .justify_between()
                 .gap_3()
@@ -1994,6 +1994,7 @@ fn option_rows(
     let host_supported = model.live.voice.takeover.read(cx).host_supported();
     let x11_unsupported = model.live.voice.takeover.read(cx).is_x11_host_unsupported();
     let allow_rc = model.settings.read(cx).get().allow_remote_control && host_supported;
+    let rc_friends_only = model.settings.read(cx).get().remote_control_friends_only;
     let x11_notice = x11_unsupported.then(|| {
         div()
             .pt_1()
@@ -2005,7 +2006,7 @@ fn option_rows(
             .into_any_element()
     });
     let remote_control = compact_option_row(
-        IconName::SettingsPointer,
+        IconName::SettingsRemoteControl,
         if allow_rc { cx.theme().color_accent } else { cx.theme().color_text_muted },
         "Allow remote control requests",
         Switch::new("go-live-remote-control", allow_rc)
@@ -2019,7 +2020,33 @@ fn option_rows(
         x11_notice,
         cx,
     );
-    vec![sound.into_any_element(), cursor.into_any_element(), remote_control.into_any_element()]
+    let remote_control_friends = div()
+        .when(!allow_rc, |this| this.opacity(0.55))
+        .child(compact_option_row(
+            IconName::SettingsUserCheck,
+            if allow_rc && rc_friends_only {
+                cx.theme().color_accent
+            } else {
+                cx.theme().color_text_muted
+            },
+            "Only allow remote control requests from friends",
+            Switch::new("go-live-remote-control-friends-only", rc_friends_only)
+                .disabled(!allow_rc || starting)
+                .on_toggle(|on, _, cx| {
+                    let on = *on;
+                    let settings = Model::global(cx).settings.clone();
+                    settings.update(cx, |st, cx| st.change(|v| v.remote_control_friends_only = on, cx));
+                })
+                .into_any_element(),
+            None,
+            cx,
+        ));
+    vec![
+        sound.into_any_element(),
+        cursor.into_any_element(),
+        remote_control.into_any_element(),
+        remote_control_friends.into_any_element(),
+    ]
 }
 
 fn codec_label(c: VideoCodec) -> &'static str {
@@ -2043,13 +2070,19 @@ fn advanced_toggle(
     let theme = cx.theme();
     let style = theme.style;
     let forced = s.enforced_codec != VideoCodec::Unknown;
-    let summary = [
-        s.resolution.label().to_string(),
-        format!("{} fps", s.fps),
-        format_bitrate(s.video_bitrate_kbps),
-        if forced { codec_label(s.enforced_codec).to_string() } else { "Auto".into() },
-    ]
-    .join(" · ");
+    let first_probed = Model::global(cx).live.voice.codecs.read(cx).encoders.first().map(|e| e.codec);
+    let eff_kbps = s.effective_bitrate_kbps(s.start_codecs(first_probed).0);
+    let mut parts = vec![s.resolution.label().to_string(), format!("{} fps", s.fps)];
+    if s.auto_bitrate {
+        parts.push(format!("Auto ({})", format_bitrate(eff_kbps)));
+        if forced {
+            parts.push(codec_label(s.enforced_codec).to_string());
+        }
+    } else {
+        parts.push(format_bitrate(s.video_bitrate_kbps));
+        parts.push(if forced { codec_label(s.enforced_codec).to_string() } else { "Auto".into() });
+    }
+    let summary = parts.join(" · ");
 
     let active_bg = hsla(style.server_tile_active_bg);
     let active_border = hsla(style.server_tile_active_border);
@@ -2147,6 +2180,9 @@ fn advanced_panel(
     let model = Model::global(cx).clone();
     let codecs = model.live.voice.codecs.read(cx);
     let encode_caps = codecs.encode.clone();
+    let first_probed = codecs.encoders.first().map(|e| e.codec);
+    let preview_codec = s.start_codecs(first_probed).0;
+    let eff_kbps = s.effective_bitrate_kbps(preview_codec);
     let encoders = Encoders::global(cx);
     let planned = encoders.read(cx).planned(s).map(|e| e.label.clone());
     let may_not_keep_up = probe_active && encoders.read(cx).may_not_keep_up(s);
@@ -2203,7 +2239,12 @@ fn advanced_panel(
 
     let fps_note = may_not_keep_up.then(|| hint_text(FPS_NOTE, cx));
 
-    let bitrate = Slider::new("go-live-bitrate", s.video_bitrate_kbps as f32, BITRATE_MIN, BITRATE_MAX)
+    let slider_val = if s.auto_bitrate {
+        (eff_kbps as f32).clamp(BITRATE_MIN, BITRATE_MAX)
+    } else {
+        (s.video_bitrate_kbps as f32).clamp(BITRATE_MIN, BITRATE_MAX)
+    };
+    let bitrate = Slider::new("go-live-bitrate", slider_val, BITRATE_MIN, BITRATE_MAX)
         .step(500.)
         .fill()
         .disabled(disabled)
@@ -2211,12 +2252,25 @@ fn advanced_panel(
             let v = *v as u32;
             actions::voice::update_stream_settings(
                 |st| {
+                    st.auto_bitrate = false;
                     st.quality = StreamQuality::Custom;
                     st.video_bitrate_kbps = v;
                 },
                 cx,
             )
         });
+    let bitrate_hint = hint_text(
+        if s.auto_bitrate {
+            if s.resolution == StreamResolution::Source {
+                "Picks the optimal cap for your source and codec, adapting down on congestion."
+            } else {
+                "Caps at the optimal bitrate for your settings and adapts down on congestion."
+            }
+        } else {
+            "Fixed bitrate — automatic congestion adjustment is off."
+        },
+        cx,
+    );
 
     let codec = SegmentedControl::new("go-live-codec", codec_segments, s.enforced_codec)
         .disabled(disabled)
@@ -2266,11 +2320,65 @@ fn advanced_panel(
     });
 
     let theme = cx.theme();
-    let aside = Label::new(SharedString::from(format_bitrate(s.video_bitrate_kbps)))
-        .font(FontRole::Meta)
-        .size(12.)
-        .weight(600.)
-        .color(theme.color_text_secondary)
+    let auto_on = s.auto_bitrate;
+    let seed_manual = ((eff_kbps + 250) / 500 * 500).clamp(BITRATE_MIN as u32, BITRATE_MAX as u32);
+    let hover_bg = if auto_on { theme.color_accent_hover } else { theme.color_surface_hover };
+    let auto_pill = div()
+        .id("go-live-auto-bitrate")
+        .flex()
+        .flex_none()
+        .items_center()
+        .rounded_full()
+        .border_1()
+        .px_2()
+        .py(px(1.5))
+        .map(|this| {
+            if auto_on {
+                this.border_color(theme.color_accent).bg(theme.color_accent)
+            } else {
+                this.border_color(theme.color_border).bg(theme.color_bg_lighter)
+            }
+        })
+        .when(!disabled, |this| {
+            this.cursor_pointer()
+                .hover(move |st| st.bg(hover_bg))
+                .on_click(move |_: &ClickEvent, _, cx| {
+                    actions::voice::update_stream_settings(
+                        move |st| {
+                            if auto_on {
+                                st.auto_bitrate = false;
+                                st.video_bitrate_kbps = seed_manual;
+                            } else {
+                                st.auto_bitrate = true;
+                            }
+                        },
+                        cx,
+                    )
+                })
+        })
+        .child(
+            Label::new("Auto")
+                .size(11.)
+                .weight(600.)
+                .color(if auto_on { theme.color_on_accent } else { theme.color_text_muted }),
+        );
+    let readout = if auto_on {
+        format!("up to {}", format_bitrate(eff_kbps))
+    } else {
+        format_bitrate(s.video_bitrate_kbps)
+    };
+    let aside = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            Label::new(SharedString::from(readout))
+                .font(FontRole::Meta)
+                .size(12.)
+                .weight(600.)
+                .color(theme.color_text_secondary),
+        )
+        .child(auto_pill)
         .into_any_element();
     let border = theme.color_border_divider;
 
@@ -2290,7 +2398,18 @@ fn advanced_panel(
         .when(disabled, |this| this.opacity(0.6))
         .child(reveal(0.06, 0.72, field("Resolution", None, None, resolution, cx).into_any_element()))
         .child(reveal(0.12, 0.78, field("Frame rate (fps)", None, fps_note, fps, cx).into_any_element()))
-        .child(reveal(0.18, 0.84, field("Video bitrate", Some(aside), None, div().my_1().child(bitrate), cx).into_any_element()))
+        .child(reveal(
+            0.18,
+            0.84,
+            field(
+                "Video bitrate",
+                Some(aside),
+                Some(bitrate_hint),
+                div().my_1().when(auto_on, |this| this.opacity(0.6)).child(bitrate),
+                cx,
+            )
+            .into_any_element(),
+        ))
         .child(reveal(
             0.24,
             0.90,

@@ -52,6 +52,7 @@ pub(crate) fn from_proto(sig: &TakeoverSignal) -> Option<InboundSignal> {
         paused: sig.paused,
         reason: sig.reason.clone(),
         enabled: sig.enabled,
+        friends_only: sig.friends_only,
     })
 }
 
@@ -75,6 +76,7 @@ async fn send_signal_async(sig: OutboundSignal) {
         paused: sig.paused,
         reason: sig.reason,
         enabled: sig.enabled,
+        friends_only: sig.friends_only,
     };
 
     let state_arc = state::shared();
@@ -146,6 +148,10 @@ pub fn reprobe_gamepad_backend() -> TakeoverSnapshot {
 
 pub fn set_host_enabled(enabled: bool) -> Result<TakeoverSnapshot, CoreError> {
     remote_input::set_host_enabled(enabled).map_err(CoreError::other)
+}
+
+pub fn set_host_friends_only(friends_only: bool) -> TakeoverSnapshot {
+    remote_input::set_host_friends_only(friends_only)
 }
 
 pub fn host_grant(viewer_uid: i64, caps: u32) -> Result<TakeoverSnapshot, CoreError> {

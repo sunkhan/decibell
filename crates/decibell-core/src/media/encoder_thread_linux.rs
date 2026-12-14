@@ -153,6 +153,11 @@ pub struct LinuxEncoderThreadConfig {
     /// type has one constructor outside tests (`PictureKbps::of_total`), so
     /// a start can't hand the encoder the chosen total itself.
     pub bitrate_kbps: PictureKbps,
+    /// When true (Auto bitrate mode), AIMD congestion control backs off on
+    /// sustained loss/PLIs and probes back up to `bitrate_kbps` (never above).
+    /// When false (Manual bitrate mode), AIMD is disabled and the encoder
+    /// stays locked to `bitrate_kbps`.
+    pub adaptive_bitrate: bool,
     /// A 5 fps stream: tune the encoder for detail (see bitrate_preset).
     pub detail: bool,
     /// Our media key: the self-preview's `StreamFrame::key`, shared by
@@ -643,54 +648,56 @@ fn run_encode_loop<E: FrameEncoder>(
 
         if last_telemetry.elapsed() >= Duration::from_secs(1) {
             let loss = cfg.video_sender.take_loss_window();
-            if let Some(new_kbps) = bitrate_ctrl.on_window(loss) {
-                cfg.video_sender
-                    .set_effective_picture_bitrate(new_kbps, bitrate_ctrl.is_congested());
-                if encoder.set_bitrate_kbps(new_kbps) {
-                    encoder_open_kbps = new_kbps;
-                    log::info!(
-                        "[encoder-linux/{}] adaptive bitrate -> {} kbps (configured={} sent={} nacks={} plis={})",
-                        current.label,
-                        new_kbps,
-                        bitrate_ctrl.configured_kbps(),
-                        loss.sent_packets,
-                        loss.nack_packets,
-                        loss.plis,
-                    );
-                } else {
-                    let diverged = new_kbps.abs_diff(encoder_open_kbps) * 4 >= encoder_open_kbps.max(1);
-                    let cooled = last_bitrate_reopen.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
-                    if diverged && cooled {
-                        match encoder.reopen_at_bitrate(current, new_kbps) {
-                            Ok(()) => {
-                                encoder_open_kbps = new_kbps;
-                                last_bitrate_reopen = Some(Instant::now());
-                                log::info!(
-                                    "[encoder-linux/{}] reopened at adaptive bitrate {} kbps (configured={} sent={} nacks={} plis={})",
-                                    current.label,
-                                    new_kbps,
-                                    bitrate_ctrl.configured_kbps(),
-                                    loss.sent_packets,
-                                    loss.nack_packets,
-                                    loss.plis,
-                                );
-                            }
-                            Err(e) => {
-                                log::warn!(
-                                    "[encoder-linux/{}] adaptive reopen at {} kbps failed: {e}",
-                                    current.label,
-                                    new_kbps,
-                                );
+            if cfg.adaptive_bitrate {
+                if let Some(new_kbps) = bitrate_ctrl.on_window(loss) {
+                    cfg.video_sender
+                        .set_effective_picture_bitrate(new_kbps, bitrate_ctrl.is_congested());
+                    if encoder.set_bitrate_kbps(new_kbps) {
+                        encoder_open_kbps = new_kbps;
+                        log::info!(
+                            "[encoder-linux/{}] adaptive bitrate -> {} kbps (configured={} sent={} nacks={} plis={})",
+                            current.label,
+                            new_kbps,
+                            bitrate_ctrl.configured_kbps(),
+                            loss.sent_packets,
+                            loss.nack_packets,
+                            loss.plis,
+                        );
+                    } else {
+                        let diverged = new_kbps.abs_diff(encoder_open_kbps) * 4 >= encoder_open_kbps.max(1);
+                        let cooled = last_bitrate_reopen.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+                        if diverged && cooled {
+                            match encoder.reopen_at_bitrate(current, new_kbps) {
+                                Ok(()) => {
+                                    encoder_open_kbps = new_kbps;
+                                    last_bitrate_reopen = Some(Instant::now());
+                                    log::info!(
+                                        "[encoder-linux/{}] reopened at adaptive bitrate {} kbps (configured={} sent={} nacks={} plis={})",
+                                        current.label,
+                                        new_kbps,
+                                        bitrate_ctrl.configured_kbps(),
+                                        loss.sent_packets,
+                                        loss.nack_packets,
+                                        loss.plis,
+                                    );
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "[encoder-linux/{}] adaptive reopen at {} kbps failed: {e}",
+                                        current.label,
+                                        new_kbps,
+                                    );
+                                }
                             }
                         }
                     }
+                } else {
+                    cfg.video_sender
+                        .set_effective_picture_bitrate(bitrate_ctrl.current_kbps(), bitrate_ctrl.is_congested());
                 }
-            } else {
-                cfg.video_sender
-                    .set_effective_picture_bitrate(bitrate_ctrl.current_kbps(), bitrate_ctrl.is_congested());
             }
             log::debug!(
-                "[encoder-linux] {} codec_byte={} {}x{}@{} picture {} kbps (configured {}) frames_sent={} thumbs_sent={}",
+                "[encoder-linux] {} codec_byte={} {}x{}@{} picture {} kbps (configured {}, mode={}) frames_sent={} thumbs_sent={}",
                 current.label,
                 current.codec as u8,
                 cfg.width,
@@ -698,6 +705,7 @@ fn run_encode_loop<E: FrameEncoder>(
                 cfg.fps,
                 encoder_open_kbps,
                 cfg.bitrate_kbps.get(),
+                if cfg.adaptive_bitrate { "auto" } else { "manual" },
                 frames_sent,
                 thumbnails_sent,
             );
@@ -877,6 +885,7 @@ mod tests {
             height: 64,
             fps: 30,
             bitrate_kbps: PictureKbps::exactly(500),
+            adaptive_bitrate: true,
             detail: false,
             local_username: Arc::from("7"),
             video_sender: sender,
@@ -1004,6 +1013,7 @@ mod tests {
             height: 64,
             fps: 30,
             bitrate_kbps: PictureKbps::exactly(500),
+            adaptive_bitrate: true,
             detail: false,
             local_username: Arc::from("7"),
             video_sender: Arc::new(VideoSender::new(
@@ -1072,6 +1082,7 @@ mod tests {
             height: H,
             fps: 30,
             bitrate_kbps: PictureKbps::exactly(1500),
+            adaptive_bitrate: true,
             detail: false,
             local_username: Arc::from("7"),
             video_sender: sender,

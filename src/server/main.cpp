@@ -937,6 +937,7 @@ private:
                 stream->set_fps(req.stream().fps());
                 stream->set_has_audio(req.stream().has_audio());
                 stream->set_takeover_enabled(req.stream().takeover_enabled());
+                stream->set_takeover_friends_only(req.stream().takeover_friends_only());
             }
             if (req.has_takeover()) {
                 auto* t = sig->mutable_takeover();
@@ -951,6 +952,7 @@ private:
                     t->set_reason(req.takeover().reason());
                 }
                 t->set_enabled(req.takeover().enabled());
+                t->set_friends_only(req.takeover().friends_only());
             }
             sig->set_to(peer.username);
             sig->set_to_uid(peer.uid);

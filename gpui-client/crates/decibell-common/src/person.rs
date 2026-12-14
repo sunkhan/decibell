@@ -1043,6 +1043,7 @@ mod tests {
             enforced_codec: VideoCodec::Unknown,
             watcher_count: 0,
             takeover_enabled: false,
+            takeover_friends_only: false,
         };
 
         cx.update(|cx| {

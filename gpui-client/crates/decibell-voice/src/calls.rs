@@ -337,6 +337,7 @@ impl CallStage {
             cx.observe(&voice.session, |this, _, cx| this.sync(cx)),
             cx.observe(&voice.own_stream, |this, _, cx| this.sync(cx)),
             cx.observe(&voice.takeover, |_, _, cx| cx.notify()),
+            cx.observe(&model.live.friends, |_, _, cx| cx.notify()),
             cx.observe(&model.dm.list, |this, _, cx| this.sync(cx)),
         ];
         if let Some(ui) = VoiceUi::try_global(cx) {
@@ -817,6 +818,7 @@ impl Render for CallStage {
                     })
             });
             let takeover_enabled = info.as_ref().is_some_and(|i| i.takeover_enabled);
+            let takeover_friends_only = info.as_ref().is_some_and(|i| i.takeover_friends_only);
             let stream_stats = viewer.stream().stats();
             let (stream_w, stream_h) = picture
                 .filter(|&(w, h)| w > 0 && h > 0)
@@ -850,7 +852,14 @@ impl Render for CallStage {
                 crate::takeover::sync_cursor_clip(&self.cursor_clip_active, None, window);
             }
             crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, want_pointer_lock, window);
-            let takeover_btn = crate::takeover::viewer_action_button(uid, takeover_enabled, own, cx);
+            let takeover_btn = crate::takeover::viewer_action_button(
+                uid,
+                &label,
+                takeover_enabled,
+                takeover_friends_only,
+                own,
+                cx,
+            );
             let takeover_chip = crate::takeover::viewer_status_chip(uid, &label, cx);
             let bounds_for_move = self.video_bounds.clone();
             let bounds_for_down = self.video_bounds.clone();

@@ -135,6 +135,11 @@ pub struct StreamSettings {
     pub resolution: StreamResolution,
     pub fps: u32,
     pub quality: StreamQuality,
+    /// When true (default), computes the perceptual sweet-spot ceiling for
+    /// `(resolution, fps, codec, saver)` and enables AIMD congestion control
+    /// underneath it. When false (Manual), locks to `video_bitrate_kbps` with
+    /// AIMD disabled.
+    pub auto_bitrate: bool,
     pub video_bitrate_kbps: u32,
     pub share_audio: bool,
     pub include_cursor: bool,
@@ -152,6 +157,7 @@ impl Default for StreamSettings {
             resolution: StreamResolution::P1080,
             fps: 60,
             quality: StreamQuality::High,
+            auto_bitrate: true,
             video_bitrate_kbps: 10_000,
             share_audio: false,
             include_cursor: true,
@@ -180,6 +186,7 @@ impl StreamSettings {
             resolution: s.stream_resolution.as_deref().and_then(StreamResolution::parse).unwrap_or(d.resolution),
             fps: s.stream_fps.filter(|f| VALID_FPS.contains(f)).unwrap_or(d.fps),
             quality: s.stream_quality.as_deref().and_then(StreamQuality::parse).unwrap_or(d.quality),
+            auto_bitrate: s.stream_auto_bitrate.unwrap_or(d.auto_bitrate),
             video_bitrate_kbps: s
                 .stream_video_bitrate_kbps
                 .filter(|b| *b > 0 && *b < 200_000)
@@ -206,6 +213,7 @@ impl StreamSettings {
         s.stream_resolution = Some(self.resolution.as_setting().to_string());
         s.stream_fps = Some(self.fps);
         s.stream_quality = Some(self.quality.as_setting().to_string());
+        s.stream_auto_bitrate = Some(self.auto_bitrate);
         s.stream_video_bitrate_kbps = Some(self.video_bitrate_kbps);
         s.stream_share_audio = Some(self.share_audio);
         s.stream_include_cursor = Some(self.include_cursor);
@@ -239,6 +247,25 @@ impl StreamSettings {
             }
             pinned => (pinned, pinned),
         }
+    }
+
+    /// Effective total stream bitrate (kbps) for `codec`: in Auto mode, the
+    /// perceptual sweet-spot ceiling for `(resolution, fps, codec, saver)`
+    /// (AIMD adapts underneath it, never above); in Manual mode, the exact
+    /// `video_bitrate_kbps` chosen on the slider (with AIMD disabled).
+    pub fn effective_bitrate_kbps(&self, codec: VideoCodec) -> u32 {
+        self.effective_bitrate_kbps_for_size(self.resolution.request_size(), self.fps, codec)
+    }
+
+    /// Same as [`Self::effective_bitrate_kbps`], using an explicit resolved
+    /// `(width, height)` and `fps` (e.g. carrying a live "Source" stream to
+    /// another channel after capture already reported its real dimensions).
+    pub fn effective_bitrate_kbps_for_size(&self, (width, height): (u32, u32), fps: u32, codec: VideoCodec) -> u32 {
+        if !self.auto_bitrate {
+            return self.video_bitrate_kbps;
+        }
+        let saver = self.quality == StreamQuality::Low;
+        decibell_core::media::video_pipeline::optimal_stream_bitrate_kbps(width, height, fps, codec.wire(), saver)
     }
 
     /// Every 5 fps stream (Slides, or 5 fps under Advanced) is encoded for detail.
@@ -383,6 +410,7 @@ mod tests {
         assert_eq!(st.resolution, StreamResolution::P1080, "unknown → default");
         assert_eq!(st.fps, 5);
         assert_eq!(st.quality, StreamQuality::Medium);
+        assert!(st.auto_bitrate, "missing stream_auto_bitrate defaults to true");
         assert_eq!(st.video_bitrate_kbps, 10_000);
         assert_eq!(st.audio_bitrate_kbps, 128);
         assert_eq!(st.audio_mode, StreamAudioMode::All, "removed all_except falls back to All");
@@ -399,15 +427,28 @@ mod tests {
         // Round trip.
         let mut back = StreamSettings::default();
         back.apply_preset(&STREAM_PRESETS[1]);
+        back.auto_bitrate = false;
         back.include_cursor = false;
         back.audio_mode = StreamAudioMode::Selected;
         back.store(&mut s);
         let again = StreamSettings::of(&s);
         assert_eq!(again.preset().map(|p| p.id), Some("sharp"));
+        assert!(!again.auto_bitrate);
         assert_eq!(again.video_bitrate_kbps, 12_000);
+        assert_eq!(again.effective_bitrate_kbps(VideoCodec::Av1), 12_000, "manual mode ignores codec scaling");
         assert!(!again.include_cursor);
         assert_eq!(again.audio_mode, StreamAudioMode::Selected);
         assert_eq!(again.summary(true), "Sharp · Full res · 30 fps · with sound");
+
+        // Auto mode scales ceiling by codec and saver preset.
+        let mut auto = StreamSettings::of(&AppSettings::default());
+        assert!(auto.auto_bitrate, "fresh install / default config uses Auto bitrate");
+        assert_eq!(auto.effective_bitrate_kbps(VideoCodec::H264Hw), 8_000);
+        assert_eq!(auto.effective_bitrate_kbps(VideoCodec::H265), 6_000);
+        assert_eq!(auto.effective_bitrate_kbps(VideoCodec::Av1), 5_200);
+        auto.apply_preset(&STREAM_PRESETS[3]); // Data saver (720p30 Low)
+        assert_eq!(auto.effective_bitrate_kbps(VideoCodec::H264Hw), 2_000);
+        assert_eq!(auto.effective_bitrate_kbps(VideoCodec::Av1), 1_300);
     }
 
     #[test]

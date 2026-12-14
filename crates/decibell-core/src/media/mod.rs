@@ -1194,9 +1194,14 @@ impl VideoEngine {
     /// stream; a capture that cannot start ends the attempt (it is not the
     /// encoder's fault). `width`×`height` 0×0 means "Source": the captured
     /// source's own size, kept within the choice's ceiling. `detail` tunes
-    /// the encoder for a 5 fps stream. Returns the encoded (width, height)
-    /// and the encoder the stream started on, which is what gets announced.
+    /// the encoder for a 5 fps stream. When `auto_bitrate` is true, "Source"
+    /// streams and codec fallbacks refine the total bitrate to the perceptual
+    /// sweet-spot ceiling for the resolved `(width, height, codec)` and enable
+    /// AIMD congestion control underneath that ceiling; when false, `total_kbps`
+    /// is used verbatim with AIMD disabled. Returns the encoded `(width, height)`,
+    /// started encoder, and effective total bitrate (kbps) to announce.
     #[cfg(target_os = "windows")]
+    #[allow(clippy::too_many_arguments)]
     pub fn start_windows(
         &mut self,
         source_id: &str,
@@ -1205,12 +1210,12 @@ impl VideoEngine {
         height: u32,
         fps: u32,
         total_kbps: u32,
+        auto_bitrate: bool,
         detail: bool,
         include_cursor: bool,
-    ) -> Result<(u32, u32, encoder_backend::StartedEncoder), String> {
+    ) -> Result<(u32, u32, encoder_backend::StartedEncoder, u32), String> {
         self.sender.set_frame_rate(fps);
-        let picture_kbps = video_pipeline::PictureKbps::of_total(total_kbps);
-        log::info!("[stream] {total_kbps} kbps chosen: the picture gets {}", picture_kbps.get());
+        let initial_codec = choices.first().map_or(1u8, |c| c.codec as u8);
         let target = source_id::parse(source_id)
             .map_err(|e| format!("source id '{}': {:?}", source_id, e))?;
         let mut errors: Vec<String> = Vec::new();
@@ -1228,18 +1233,20 @@ impl VideoEngine {
                 width,
                 height,
                 fps,
-                picture_kbps,
+                total_kbps,
+                initial_codec,
+                auto_bitrate,
                 detail,
                 include_cursor,
             ) {
-                Ok((w, h)) => {
+                Ok((w, h, eff_total_kbps)) => {
                     log::info!("[stream] encoding {:?} with {}", choice.codec, choice.label);
                     let started = encoder_backend::StartedEncoder {
                         codec: choice.codec,
                         backend: choice.candidate.backend,
                         label: choice.label.clone(),
                     };
-                    return Ok((w, h, started));
+                    return Ok((w, h, started, eff_total_kbps));
                 }
                 Err(WinStartError::Capture(e)) => return Err(e),
                 Err(WinStartError::Skipped(why)) => {
@@ -1264,13 +1271,15 @@ impl VideoEngine {
         target: &source_id::CaptureTarget,
         choice: &encoder_thread::EncoderChoice,
         software_later: bool,
-        width: u32,
-        height: u32,
+        orig_width: u32,
+        orig_height: u32,
         fps: u32,
-        picture_kbps: video_pipeline::PictureKbps,
+        requested_total_kbps: u32,
+        initial_codec: u8,
+        auto_bitrate: bool,
         detail: bool,
         include_cursor: bool,
-    ) -> Result<(u32, u32), WinStartError> {
+    ) -> Result<(u32, u32, u32), WinStartError> {
         let encoder_name = choice.encoder_name.as_str();
         // Open the device on the encoder vendor's GPU: on hybrid systems
         // the default adapter is often the other vendor's, and NVENC/AMF
@@ -1319,13 +1328,13 @@ impl VideoEngine {
                     .map_err(WinStartError::Capture)?,
             ),
         };
-        let (width, height) = if width == 0 || height == 0 {
+        let (width, height) = if orig_width == 0 || orig_height == 0 {
             let (src_w, src_h) = capture.size();
             let size = encode_util::source_encode_size(src_w, src_h, choice.ceiling.0, choice.ceiling.1);
             log::info!("[stream] source {src_w}x{src_h} encodes at {}x{}", size.0, size.1);
             size
         } else {
-            (width, height)
+            (orig_width, orig_height)
         };
         // Software above what the CPU is allowed: not opened, and not a
         // failure of the encoder.
@@ -1340,6 +1349,25 @@ impl VideoEngine {
         let software_fallback = !software
             && software_later
             && encoder_backend::software_refusal(width, height, fps, cpus).is_none();
+
+        let eff_total_kbps = resolve_stream_bitrate_kbps(
+            auto_bitrate,
+            orig_width,
+            orig_height,
+            width,
+            height,
+            fps,
+            initial_codec,
+            choice.codec as u8,
+            requested_total_kbps,
+        );
+        self.sender.set_total_bitrate(eff_total_kbps);
+        let picture_kbps = video_pipeline::PictureKbps::of_total(eff_total_kbps);
+        log::info!(
+            "[stream] {eff_total_kbps} kbps ({}) chosen: the picture gets {}",
+            if auto_bitrate { "auto" } else { "manual" },
+            picture_kbps.get()
+        );
 
         // Thumbnail channel: the encoder thread try_sends JPEGs on its
         // schedule; the task posts them to the channel the stream is
@@ -1358,6 +1386,7 @@ impl VideoEngine {
                 height,
                 fps,
                 bitrate_kbps: picture_kbps,
+                adaptive_bitrate: auto_bitrate,
                 detail,
                 local_username: Arc::from(self.self_username.as_str()),
                 video_sender: self.sender.clone(),
@@ -1382,7 +1411,7 @@ impl VideoEngine {
         self.win_capture = Some(capture);
         self.win_encoder_thread = Some(encoder_thread);
         self.win_thumbnail_task = Some(thumb_task);
-        Ok((width, height))
+        Ok((width, height, eff_total_kbps))
     }
 
     /// Windows-only: stop the native pipeline. Joins both threads (the
@@ -1434,23 +1463,26 @@ impl VideoEngine {
     /// encoder for a 5 fps stream. Returns the encoded (width, height) and
     /// the encoder the stream started on, which is what gets announced.
     #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
     pub async fn start_linux(
         &mut self,
         source_id: &str,
         choices: Vec<encoder_thread_linux::EncoderChoice>,
-        width: u32,
-        height: u32,
+        orig_width: u32,
+        orig_height: u32,
         ceiling: (u32, u32),
         fps: u32,
         total_kbps: u32,
+        auto_bitrate: bool,
         detail: bool,
         include_cursor: bool,
-    ) -> Result<(u32, u32, encoder_backend::StartedEncoder), String> {
+    ) -> Result<(u32, u32, encoder_backend::StartedEncoder, u32), String> {
         self.sender.set_frame_rate(fps);
+        let initial_codec = choices.first().map_or(1u8, |c| c.codec as u8);
         let config = capture::CaptureConfig {
             target_fps: fps,
-            target_width: width,
-            target_height: height,
+            target_width: orig_width,
+            target_height: orig_height,
             include_cursor,
         };
 
@@ -1466,7 +1498,7 @@ impl VideoEngine {
             log::info!("[video-linux] capture via xdg-desktop-portal");
             capture_pipewire::start_capture(source_id, &config).await?
         };
-        let (width, height) = if width == 0 || height == 0 {
+        let (width, height) = if orig_width == 0 || orig_height == 0 {
             let size = encode_util::source_encode_size(capture.width, capture.height, ceiling.0, ceiling.1);
             log::info!(
                 "[video-linux] source {}x{} encodes at {}x{}",
@@ -1474,15 +1506,31 @@ impl VideoEngine {
             );
             size
         } else {
-            (width, height)
+            (orig_width, orig_height)
         };
 
         // Thumbnail drain task, as on Windows: posts to the channel the
         // stream is announced in at the time.
         let (thumb_tx, thumb_task) = spawn_thumbnail_sender(self.announce_target.clone());
 
-        let picture_kbps = video_pipeline::PictureKbps::of_total(total_kbps);
-        log::info!("[video-linux] {total_kbps} kbps chosen: the picture gets {}", picture_kbps.get());
+        let eff_total_kbps = resolve_stream_bitrate_kbps(
+            auto_bitrate,
+            orig_width,
+            orig_height,
+            width,
+            height,
+            fps,
+            initial_codec,
+            initial_codec,
+            total_kbps,
+        );
+        self.sender.set_total_bitrate(eff_total_kbps);
+        let picture_kbps = video_pipeline::PictureKbps::of_total(eff_total_kbps);
+        log::info!(
+            "[video-linux] {eff_total_kbps} kbps ({}) chosen: the picture gets {}",
+            if auto_bitrate { "auto" } else { "manual" },
+            picture_kbps.get()
+        );
 
         let thread = encoder_thread_linux::LinuxEncoderThread::start(
             encoder_thread_linux::LinuxEncoderThreadConfig {
@@ -1491,6 +1539,7 @@ impl VideoEngine {
                 height,
                 fps,
                 bitrate_kbps: picture_kbps,
+                adaptive_bitrate: auto_bitrate,
                 detail,
                 local_username: Arc::from(self.self_username.as_str()),
                 video_sender: self.sender.clone(),
@@ -1505,7 +1554,7 @@ impl VideoEngine {
         self.lin_force_keyframe = Some(kf_flag);
         self.lin_encoder_thread = Some(thread);
         self.lin_thumbnail_task = Some(thumb_task);
-        Ok((width, height, started))
+        Ok((width, height, started, eff_total_kbps))
     }
 
     /// Linux-only: tear down the native pipeline. The encode thread's
@@ -1581,6 +1630,39 @@ impl Drop for VideoEngine {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Refine the total stream bitrate for native starts once the capture's real
+/// dimensions and chosen codec are known.
+///
+/// In Manual mode (`auto_bitrate == false`), `requested_total_kbps` is kept
+/// verbatim. In Auto mode, "Source" (`0×0`) streams and codec fallbacks (e.g.
+/// falling through from H.264 to software AV1) recompute the perceptual
+/// sweet-spot cap for the actual `(enc_w, enc_h, codec_wire)` while preserving
+/// Data saver mode if the caller requested a saver-scaled bitrate.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
+fn resolve_stream_bitrate_kbps(
+    auto_bitrate: bool,
+    orig_w: u32,
+    orig_h: u32,
+    enc_w: u32,
+    enc_h: u32,
+    fps: u32,
+    initial_codec: u8,
+    actual_codec: u8,
+    requested_total_kbps: u32,
+) -> u32 {
+    if !auto_bitrate {
+        return requested_total_kbps;
+    }
+    if orig_w != 0 && orig_h != 0 && actual_codec == initial_codec {
+        return requested_total_kbps;
+    }
+    let non_saver_initial =
+        video_pipeline::optimal_stream_bitrate_kbps(orig_w, orig_h, fps, initial_codec, false);
+    let saver = requested_total_kbps < (non_saver_initial * 85) / 100;
+    video_pipeline::optimal_stream_bitrate_kbps(enc_w, enc_h, fps, actual_codec, saver)
 }
 
 /// AudioStreamEngine — owns the share-audio capture + encode + send

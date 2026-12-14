@@ -34,6 +34,10 @@ pub fn set_host_enabled(enabled: bool, cx: &mut App) {
     }
 }
 
+pub fn set_host_friends_only(friends_only: bool, cx: &mut App) {
+    apply_snapshot(core_takeover::set_host_friends_only(friends_only), cx);
+}
+
 pub fn host_grant(viewer_uid: Uid, caps: u32, cx: &mut App) {
     match core_takeover::host_grant(viewer_uid, caps) {
         Ok(snap) => apply_snapshot(snap, cx),

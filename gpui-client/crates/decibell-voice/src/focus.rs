@@ -100,6 +100,7 @@ impl FocusView {
             cx.observe(&voice.streams, |this, _, cx| this.follow(cx)),
             cx.observe(&voice.session, |_, _, cx| cx.notify()),
             cx.observe(&voice.takeover, |_, _, cx| cx.notify()),
+            cx.observe(&model.live.friends, |_, _, cx| cx.notify()),
             cx.observe(&ui, move |_, ui, cx| {
                 let vol = ui.read(cx).stream_gain.volume;
                 if vol != last_vol {
@@ -684,7 +685,14 @@ impl Render for FocusView {
         let bounds_for_x1 = self.bounds.clone();
         let bounds_for_x2 = self.bounds.clone();
         let focus_handle = self.focus.clone();
-        let takeover_btn = crate::takeover::viewer_action_button(uid, info.takeover_enabled, is_own_stream, cx);
+        let takeover_btn = crate::takeover::viewer_action_button(
+            uid,
+            &label,
+            info.takeover_enabled,
+            info.takeover_friends_only,
+            is_own_stream,
+            cx,
+        );
         let takeover_chip = crate::takeover::viewer_status_chip(uid, &label, cx);
 
         let overlay_t = if growing { 0. } else { t };
