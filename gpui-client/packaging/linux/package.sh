@@ -11,7 +11,7 @@
 #       [--kinds tarball,appimage,deb]
 #
 # From gpui-client/. The binary is checked first (packaging/check-ship.sh); the version is
-# electron-client/package.json's. Each package carries resources/install.json with its kind (the
+# gpui-client/VERSION's. Each package carries resources/install.json with its kind (the
 # updater's mode comes from it), the desktop entry, the hicolor icons and
 # THIRD_PARTY_LICENSES.md. Nothing here registers anything on the build machine.
 set -euo pipefail
@@ -33,7 +33,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$binary" ] && [ -n "$out" ] || { echo "usage: package.sh --binary <decibell> --out <dir> [...]" >&2; exit 2; }
-version="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$repo/electron-client/package.json")"
+version="$(tr -d '[:space:]' < "$client/VERSION")"
 mkdir -p "$out"
 out="$(cd "$out" && pwd)"
 work="$(mktemp -d)"

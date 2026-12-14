@@ -204,6 +204,43 @@ impl Schedule {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Channel {
+    #[default]
+    Stable,
+    Beta,
+}
+
+impl Channel {
+    /// Prerelease builds (`-rc.*`, `-beta.*`) default to the Beta channel;
+    /// stable builds default to Stable.
+    pub fn default_for_version(v: &Version) -> Self {
+        if v.is_prerelease() { Self::Beta } else { Self::Stable }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "stable" => Some(Self::Stable),
+            "beta" => Some(Self::Beta),
+            _ => None,
+        }
+    }
+
+    pub fn as_setting(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta",
+        }
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::Stable => env!("DECIBELL_UPDATE_CHANNEL"),
+            Self::Beta => env!("DECIBELL_UPDATE_BETA_CHANNEL"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     SelfUpdate,
@@ -263,6 +300,7 @@ pub struct Settings {
     pub feed: Url,
     pub signature: Url,
     pub repo: String,
+    pub channel: Channel,
     pub key: Option<[u8; 32]>,
     pub rule: Rule,
     pub hosts: Vec<String>,
@@ -272,25 +310,41 @@ pub struct Settings {
     pub mode: Mode,
 }
 
+fn feed_urls(repo: &str, channel: Channel) -> (Url, Url, Rule) {
+    #[allow(unused_mut)]
+    let mut origin = "https://github.com".to_string();
+    #[allow(unused_mut)]
+    let mut rule = Rule::hosts(&HOSTS);
+    #[cfg(feature = "test-hooks")]
+    if let Ok(test_origin) = std::env::var("DECIBELL_TEST_UPDATE_ORIGIN") {
+        origin = test_origin.trim_end_matches('/').to_string();
+        rule.loopback_http = true;
+    }
+    let tag = channel.tag();
+    let base = format!("{origin}/{repo}/releases/download/{tag}/{}", feed::FEED_FILE);
+    (
+        Url::parse(&base).expect("a URL from constants"),
+        Url::parse(&format!("{base}.sig")).expect("a URL from constants"),
+        rule,
+    )
+}
+
 impl Settings {
-    /// The release build's: GitHub, the baked repository, channel and key.
+    /// The release build's: GitHub, the baked repository, default channel for this build, and key.
     pub fn for_profile(profile: &Path) -> Settings {
+        let current = Version::parse(crate::VERSION).expect("build.rs checked the version");
+        Self::for_profile_channel(profile, Channel::default_for_version(&current))
+    }
+
+    /// Same as [`Self::for_profile`], selecting an explicit [`Channel`] (Stable or Beta).
+    pub fn for_profile_channel(profile: &Path, channel: Channel) -> Settings {
         let repo = env!("DECIBELL_UPDATE_REPO").to_string();
-        let channel = env!("DECIBELL_UPDATE_CHANNEL");
-        #[allow(unused_mut)]
-        let mut origin = "https://github.com".to_string();
-        #[allow(unused_mut)]
-        let mut rule = Rule::hosts(&HOSTS);
-        #[cfg(feature = "test-hooks")]
-        if let Ok(test_origin) = std::env::var("DECIBELL_TEST_UPDATE_ORIGIN") {
-            origin = test_origin.trim_end_matches('/').to_string();
-            rule.loopback_http = true;
-        }
-        let base = format!("{origin}/{repo}/releases/download/{channel}/{}", feed::FEED_FILE);
+        let (feed, signature, rule) = feed_urls(&repo, channel);
         Settings {
-            feed: Url::parse(&base).expect("a URL from constants"),
-            signature: Url::parse(&format!("{base}.sig")).expect("a URL from constants"),
+            feed,
+            signature,
             repo,
+            channel,
             key: feed::baked_key(),
             hosts: HOSTS.iter().map(|h| h.to_string()).collect(),
             rule,
@@ -306,28 +360,62 @@ type Report = Box<dyn Fn(Status) + Send + Sync>;
 /// One updater per process.
 #[derive(Clone)]
 pub struct Updater {
-    settings: Arc<Settings>,
+    settings: Arc<Mutex<Settings>>,
     busy: Arc<AtomicBool>,
     release_page: Arc<Mutex<String>>,
+    notes: Arc<Mutex<Option<String>>>,
 }
 
 impl Updater {
     pub fn new(settings: Settings) -> Updater {
         let page = format!("https://github.com/{}/releases", settings.repo);
-        Updater { settings: Arc::new(settings), busy: Arc::new(AtomicBool::new(false)), release_page: Arc::new(Mutex::new(page)) }
+        Updater {
+            settings: Arc::new(Mutex::new(settings)),
+            busy: Arc::new(AtomicBool::new(false)),
+            release_page: Arc::new(Mutex::new(page)),
+            notes: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub fn mode(&self) -> Mode {
-        self.settings.mode
+        self.settings.lock().unwrap_or_else(|e| e.into_inner()).mode
     }
 
-    pub fn settings(&self) -> &Settings {
-        &self.settings
+    pub fn channel(&self) -> Channel {
+        self.settings.lock().unwrap_or_else(|e| e.into_inner()).channel
+    }
+
+    /// Switch between Stable and Beta channels at runtime. Updates the feed URLs
+    /// for subsequent checks and clears any staged download from the previous channel.
+    pub fn set_channel(&self, channel: Channel) -> bool {
+        let mut s = self.settings.lock().unwrap_or_else(|e| e.into_inner());
+        if s.channel == channel {
+            return false;
+        }
+        let (feed, signature, rule) = feed_urls(&s.repo, channel);
+        s.channel = channel;
+        s.feed = feed;
+        s.signature = signature;
+        s.rule = rule;
+        Staged::clear(&s.dir);
+        if let Ok(mut n) = self.notes.lock() {
+            *n = None;
+        }
+        true
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.settings.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// The page "Open release page" opens: the last feed's release, else the release list.
     pub fn release_page(&self) -> String {
         self.release_page.lock().map(|p| p.clone()).unwrap_or_default()
+    }
+
+    /// Optional release notes from the last parsed feed.
+    pub fn notes(&self) -> Option<String> {
+        self.notes.lock().ok().and_then(|n| n.clone())
     }
 
     /// Whether a check is running.
@@ -338,13 +426,14 @@ impl Updater {
     /// Starts a check on its own thread unless one runs or updates are disabled (`false`). Every
     /// state reached goes to `report`, from that thread; the thread ends with the check.
     pub fn check(&self, report: Report) -> bool {
-        if self.settings.mode == Mode::Disabled || self.busy.swap(true, Ordering::AcqRel) {
+        let settings = self.settings();
+        if settings.mode == Mode::Disabled || self.busy.swap(true, Ordering::AcqRel) {
             return false;
         }
-        let (settings, busy, page) = (self.settings.clone(), self.busy.clone(), self.release_page.clone());
+        let (busy, page, notes) = (self.busy.clone(), self.release_page.clone(), self.notes.clone());
         let spawned = std::thread::Builder::new().name("decibell-update".into()).spawn(move || {
             report(Status::Checking);
-            let last = match run(&settings, &page, &report) {
+            let last = match run(&settings, &page, &notes, &report) {
                 Ok(status) => status,
                 Err(message) => Status::Error { message },
             };
@@ -360,8 +449,9 @@ impl Updater {
 
     /// The check, on the caller's thread (tests).
     pub fn check_blocking(&self, report: &dyn Fn(Status)) -> Status {
+        let settings = self.settings();
         report(Status::Checking);
-        match run(&self.settings, &self.release_page, report) {
+        match run(&settings, &self.release_page, &self.notes, report) {
             Ok(status) => status,
             Err(message) => Status::Error { message },
         }
@@ -372,26 +462,122 @@ fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
-/// Returns the last state (reported by the caller); intermediate ones go to `report`.
-fn run(settings: &Settings, page: &Mutex<String>, report: &dyn Fn(Status)) -> Result<Status, String> {
-    let client = Client::new(settings.rule.clone(), format!("Decibell/{} ({})", crate::VERSION, install::platform()));
-    // The channel's feed is written only by native releases; until the first one there is none,
-    // which is "no update", whatever else the repository has released (Electron's `ev*` tags).
-    let feed_bytes = match fetch(&client, &settings.feed, feed::FEED_CAP) {
-        Err(e) if e == NOT_FOUND => {
-            log::info!("[update] no native release has been published yet ({})", settings.feed);
-            return Ok(Status::NotAvailable { checked_at: now_ms() });
-        }
+#[derive(Serialize, Deserialize)]
+struct FeedOverride {
+    feed_url: String,
+}
+
+fn override_path(settings: &Settings) -> PathBuf {
+    settings.dir.join(format!("feed-override-{}.json", settings.channel.as_setting()))
+}
+
+fn read_feed_override(settings: &Settings) -> Option<Url> {
+    if settings.key.is_none() {
+        return None;
+    }
+    let bytes = std::fs::read(override_path(settings)).ok()?;
+    let rec: FeedOverride = serde_json::from_slice(&bytes).ok()?;
+    let parsed = Url::parse(rec.feed_url.trim()).ok()?;
+    let rule = settings.rule.any_https();
+    rule.allows(&parsed).then_some(parsed)
+}
+
+fn write_feed_override(settings: &Settings, url: &Url) {
+    let _ = std::fs::create_dir_all(&settings.dir);
+    let rec = FeedOverride { feed_url: url.to_string() };
+    let _ = crate::apply::write_atomic(&override_path(settings), &serde_json::to_vec(&rec).unwrap_or_default());
+}
+
+fn sig_url_for(feed_url: &Url) -> Option<Url> {
+    Url::parse(&format!("{feed_url}.sig")).ok()
+}
+
+fn fetch_and_verify_feed(
+    client: &Client,
+    feed_url: &Url,
+    sig_url: &Url,
+    key: Option<&[u8; 32]>,
+) -> Result<Option<Vec<u8>>, String> {
+    let feed_bytes = match fetch(client, feed_url, feed::FEED_CAP) {
+        Err(e) if e == NOT_FOUND => return Ok(None),
         other => other?,
     };
-    let signature = match settings.key {
-        Some(_) => Some(fetch(&client, &settings.signature, 1024).map_err(|e| format!("the update feed's signature: {e}"))?),
+    let signature = match key {
+        Some(_) => Some(fetch(client, sig_url, 1024).map_err(|e| format!("the update feed's signature: {e}"))?),
         None => None,
     };
-    feed::verify(&feed_bytes, signature.as_deref(), settings.key.as_ref())?;
-    let (feed, version, artifact) = feed::parse(&feed_bytes, &settings.repo, &settings.hosts)?;
+    feed::verify(&feed_bytes, signature.as_deref(), key)?;
+    Ok(Some(feed_bytes))
+}
+
+/// Returns the last state (reported by the caller); intermediate ones go to `report`.
+fn run(
+    settings: &Settings,
+    page: &Mutex<String>,
+    notes_slot: &Mutex<Option<String>>,
+    report: &dyn Fn(Status),
+) -> Result<Status, String> {
+    let ua = format!("Decibell/{} ({})", crate::VERSION, install::platform());
+    let baked_client = Client::new(settings.rule.clone(), ua.clone());
+    let verified = settings.key.is_some();
+
+    // If a previous Ed25519-verified feed migrated this channel to a new origin,
+    // check it first and gracefully fall back to the baked URL if unreachable.
+    let (mut active_feed_url, mut feed_bytes) = if let Some(override_url) = read_feed_override(settings) {
+        let migrated_client = Client::new(settings.rule.any_https(), ua.clone());
+        let override_sig = sig_url_for(&override_url).ok_or("the migrated feed URL is malformed")?;
+        match fetch_and_verify_feed(&migrated_client, &override_url, &override_sig, settings.key.as_ref()) {
+            Ok(Some(bytes)) => (override_url, bytes),
+            Ok(None) | Err(_) => {
+                log::warn!("[update] migrated feed {override_url} unavailable; falling back to baked channel");
+                match fetch_and_verify_feed(&baked_client, &settings.feed, &settings.signature, settings.key.as_ref())? {
+                    Some(bytes) => (settings.feed.clone(), bytes),
+                    None => {
+                        log::info!("[update] no native release has been published yet ({})", settings.feed);
+                        return Ok(Status::NotAvailable { checked_at: now_ms() });
+                    }
+                }
+            }
+        }
+    } else {
+        match fetch_and_verify_feed(&baked_client, &settings.feed, &settings.signature, settings.key.as_ref())? {
+            Some(bytes) => (settings.feed.clone(), bytes),
+            None => {
+                log::info!("[update] no native release has been published yet ({})", settings.feed);
+                return Ok(Status::NotAvailable { checked_at: now_ms() });
+            }
+        }
+    };
+
+    let (mut feed, mut version, mut artifact) = feed::parse(&feed_bytes, &settings.repo, &settings.hosts, verified)?;
+
+    // Signed server-migration handoff: if an Ed25519-verified feed advertises a new
+    // `feed_url`, persist it for future checks and follow it once immediately if it differs.
+    if verified
+        && let Some(next_url) = feed::verified_feed_url(&feed)
+        && next_url != active_feed_url
+    {
+        write_feed_override(settings, &next_url);
+        if let Some(next_sig) = sig_url_for(&next_url) {
+            let migrated_client = Client::new(settings.rule.any_https(), ua.clone());
+            if let Ok(Some(next_bytes)) = fetch_and_verify_feed(&migrated_client, &next_url, &next_sig, settings.key.as_ref())
+                && let Ok(parsed) = feed::parse(&next_bytes, &settings.repo, &settings.hosts, true)
+            {
+                active_feed_url = next_url;
+                feed_bytes = next_bytes;
+                let _ = (&active_feed_url, &feed_bytes);
+                feed = parsed.0;
+                version = parsed.1;
+                artifact = parsed.2;
+            }
+        }
+    }
+
     if let Ok(mut p) = page.lock() {
-        *p = feed::release_page(&feed, &settings.repo);
+        *p = feed::release_page(&feed, &settings.repo, verified);
+    }
+    if let Ok(mut n) = notes_slot.lock() {
+        *n = feed.notes.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     }
     let text = version.to_string();
     if version <= settings.current || Failed::is(&settings.dir, &text) {
@@ -402,7 +588,12 @@ fn run(settings: &Settings, page: &Mutex<String>, report: &dyn Fn(Status)) -> Re
         return Ok(Status::Available { version: text });
     }
     let artifact = artifact.ok_or("this update has no package for this system")?;
-    download(&client, settings, &text, &artifact, report)?;
+    let download_client = if verified {
+        Client::new(settings.rule.any_https(), ua)
+    } else {
+        baked_client
+    };
+    download(&download_client, settings, &text, &artifact, report)?;
     Ok(Status::Downloaded { version: text })
 }
 
@@ -679,6 +870,7 @@ mod tests {
             feed: Url::parse(&base).unwrap(),
             signature: Url::parse(&format!("{base}.sig")).unwrap(),
             repo: REPO.into(),
+            channel: Channel::Stable,
             key: key_baked.then(|| key().verifying_key().to_bytes()),
             rule: loopback(),
             hosts: vec!["github.com".into()],
@@ -1119,5 +1311,82 @@ mod tests {
         let s = schedule();
         assert_eq!(s.check_refused(true), None);
         assert_eq!(s.check_refused(false), Some(6 * HOUR));
+    }
+
+    #[test]
+    fn channel_defaults_follow_prerelease_status() {
+        assert_eq!(Channel::default_for_version(&Version::parse("0.9.0").unwrap()), Channel::Stable);
+        assert_eq!(Channel::default_for_version(&Version::parse("0.9.0-rc.1").unwrap()), Channel::Beta);
+        assert_eq!(Channel::parse("beta"), Some(Channel::Beta));
+        assert_eq!(Channel::parse("stable"), Some(Channel::Stable));
+        assert_eq!(Channel::parse("nightly"), None);
+    }
+
+    #[test]
+    fn signed_feed_migrates_to_new_server_and_persists_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload = b"new-server-binary-bytes".to_vec();
+        let sha = base64::engine::general_purpose::STANDARD.encode(sha2::Sha512::digest(&payload));
+
+        // New self-hosted update server (completely different path, no GitHub layout).
+        let new_server = serve({
+            let payload = payload.clone();
+            let sha = sha.clone();
+            move |head, _| {
+                let path = head.split_whitespace().nth(1).unwrap_or("");
+                let ok = |body: &[u8]| [format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes(), body.to_vec()].concat();
+                if path == "/files/decibell-9.9.9.exe" {
+                    return ok(&payload);
+                }
+                let origin = head.lines().find_map(|l| l.strip_prefix("Host: ")).unwrap_or("127.0.0.1").trim();
+                let feed = format!(
+                    r#"{{"schema":1,"version":"9.9.9","notes":"Self-hosted migration works!","files":{{"{}":{{"url":"http://{origin}/files/decibell-9.9.9.exe","size":{},"sha512":"{sha}"}}}}}}"#,
+                    feed::artifact_key(),
+                    payload.len()
+                )
+                .into_bytes();
+                let sig = sign(&key(), &feed);
+                if path == "/channel/decibell-native.json" {
+                    return ok(&feed);
+                }
+                if path == "/channel/decibell-native.json.sig" {
+                    return ok(&sig);
+                }
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec()
+            }
+        });
+        let migrated_feed_url = format!("{}/channel/decibell-native.json", new_server.base);
+
+        // Old GitHub pointer feed carrying signed `feed_url`.
+        let pointer_feed = format!(
+            r#"{{"schema":1,"version":"0.0.1","feed_url":"{migrated_feed_url}","files":{{}}}}"#
+        )
+        .into_bytes();
+        let pointer_sig = sign(&key(), &pointer_feed);
+        let old_hits = Arc::new(AtomicUsize::new(0));
+        let old_hits_cb = old_hits.clone();
+        let old_github = serve(move |head, _| {
+            let path = head.split_whitespace().nth(1).unwrap_or("");
+            let ok = |body: &[u8]| [format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes(), body.to_vec()].concat();
+            if path.ends_with("/native-latest/decibell-native.json") {
+                old_hits_cb.fetch_add(1, Ordering::SeqCst);
+                return ok(&pointer_feed);
+            }
+            if path.ends_with("/native-latest/decibell-native.json.sig") {
+                return ok(&pointer_sig);
+            }
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec()
+        });
+
+        let updater = Updater::new(settings(&old_github.base, dir.path(), Mode::SelfUpdate, true));
+        let (_, last) = statuses(&updater);
+        assert_eq!(last, Status::Downloaded { version: "9.9.9".into() });
+        assert_eq!(updater.notes().as_deref(), Some("Self-hosted migration works!"));
+        assert_eq!(old_hits.load(Ordering::SeqCst), 1);
+
+        // Next check goes directly to the migrated server without hitting old GitHub again.
+        let (_, second) = statuses(&updater);
+        assert_eq!(second, Status::Downloaded { version: "9.9.9".into() });
+        assert_eq!(old_hits.load(Ordering::SeqCst), 1, "persisted override bypassed old GitHub");
     }
 }

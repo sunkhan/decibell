@@ -23,6 +23,8 @@ pub trait UpdateHooks: 'static {
     fn check(&self, cx: &mut App);
     fn quit_and_install(&self, cx: &mut App);
     fn open_release_page(&self, cx: &mut App);
+    /// Switch between Stable and Beta update channels.
+    fn set_channel(&self, _channel: decibell_model::stores::update::UpdateChannel, _cx: &mut App) {}
     /// About showed the notice that a downloaded version didn't start (`UpdateStore::failed_notice`).
     fn failed_notice_seen(&self, _cx: &mut App) {}
 }

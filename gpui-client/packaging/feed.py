@@ -28,6 +28,8 @@ def main() -> int:
     parser.add_argument("--tag", required=True)
     parser.add_argument("--dir", type=pathlib.Path, required=True)
     parser.add_argument("--out", type=pathlib.Path, required=True)
+    parser.add_argument("--notes", default="")
+    parser.add_argument("--feed-url", default="")
     args = parser.parse_args()
     base = f"https://github.com/{args.repo}/releases/download/{args.tag}"
     files = {}
@@ -48,6 +50,10 @@ def main() -> int:
         "release_page": f"https://github.com/{args.repo}/releases/tag/{args.tag}",
         "files": files,
     }
+    if args.notes.strip():
+        feed["notes"] = args.notes.strip()
+    if args.feed_url.strip():
+        feed["feed_url"] = args.feed_url.strip()
     args.out.write_bytes(json.dumps(feed, separators=(",", ":"), sort_keys=True).encode())
     return 0
 

@@ -43,8 +43,11 @@ impl std::error::Error for Error {}
 /// Who may be contacted.
 #[derive(Clone, Debug)]
 pub struct Rule {
-    /// HTTPS hosts (exact, lower-case).
+    /// HTTPS hosts (exact, lower-case). Ignored when `any_https` is true.
     pub hosts: Vec<String>,
+    /// Allow any HTTPS host (used only after an Ed25519-signed feed verifies
+    /// with the baked public key, so signed updates can migrate off GitHub).
+    pub any_https: bool,
     /// Plain HTTP to 127.0.0.0/8 too: the self-tests' fixture servers. Never in a shipped build.
     #[cfg(any(test, feature = "test-hooks"))]
     pub loopback_http: bool,
@@ -54,8 +57,19 @@ impl Rule {
     pub fn hosts(hosts: &[&str]) -> Rule {
         Rule {
             hosts: hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
+            any_https: false,
             #[cfg(any(test, feature = "test-hooks"))]
             loopback_http: false,
+        }
+    }
+
+    /// Any valid HTTPS host (never plain HTTP except loopback in test builds).
+    pub fn any_https(&self) -> Rule {
+        Rule {
+            hosts: self.hosts.clone(),
+            any_https: true,
+            #[cfg(any(test, feature = "test-hooks"))]
+            loopback_http: self.loopback_http,
         }
     }
 
@@ -66,7 +80,10 @@ impl Rule {
         if self.loopback_http && url.scheme() == "http" {
             return host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback());
         }
-        url.scheme() == "https" && self.hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
+        if url.scheme() != "https" {
+            return false;
+        }
+        self.any_https || self.hosts.iter().any(|h| h.eq_ignore_ascii_case(host))
     }
 }
 
@@ -440,7 +457,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn loopback() -> Rule {
-        Rule { hosts: Vec::new(), loopback_http: true }
+        Rule { hosts: Vec::new(), any_https: false, loopback_http: true }
     }
 
     #[test]

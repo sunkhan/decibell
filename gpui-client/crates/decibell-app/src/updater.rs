@@ -36,12 +36,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use decibell_model::Model;
-use decibell_model::stores::update::{UpdateMode, UpdateStatus, UpdateStore};
+use decibell_model::stores::update::{UpdateChannel, UpdateMode, UpdateStatus, UpdateStore};
 use decibell_release::apply::{Failed, Staged};
-use decibell_release::update::{self, Mode, Schedule, Settings, Status, TimerFired, Updater};
+use decibell_release::update::{self, Channel, Mode, Schedule, Settings, Status, TimerFired, Updater};
 use decibell_settings::{SettingsHooks, UpdateHooks};
+use decibell_ui::{ActiveTheme as _, Icon, IconName, Label, Placed, Placement, title_tooltip};
 use futures::StreamExt as _;
-use gpui::{AnyWindowHandle, App, Entity, Global, SharedString, Subscription, Task, Window};
+use gpui::{
+    AnyElement, AnyView, AnyWindowHandle, App, ClickEvent, Context, Entity, Global, IntoElement, MouseButton, Render,
+    SharedString, Subscription, Task, Window, div, prelude::*, px,
+};
 
 /// Restart was asked for: after the event loop, start again to apply.
 static RESTART: AtomicBool = AtomicBool::new(false);
@@ -63,6 +67,20 @@ struct Installed {
 }
 
 impl Global for Installed {}
+
+fn model_channel(channel: Channel) -> UpdateChannel {
+    match channel {
+        Channel::Stable => UpdateChannel::Stable,
+        Channel::Beta => UpdateChannel::Beta,
+    }
+}
+
+fn release_channel(channel: UpdateChannel) -> Channel {
+    match channel {
+        UpdateChannel::Stable => Channel::Stable,
+        UpdateChannel::Beta => Channel::Beta,
+    }
+}
 
 fn model_mode(mode: Mode) -> UpdateMode {
     match mode {
@@ -88,9 +106,20 @@ fn model_status(status: Status) -> UpdateStatus {
 /// first frame. `trial`: this start supervises nothing but was started on trial by the previous
 /// version, which waits for the first frame to be on screen.
 pub fn install(model: &Model, profile: &Path, trial: Option<String>, window: AnyWindowHandle, cx: &mut App) {
-    let updater = Updater::new(Settings::for_profile(profile));
+    let default_channel = decibell_release::version::Version::parse(crate::VERSION)
+        .map(|v| Channel::default_for_version(&v))
+        .unwrap_or(Channel::Stable);
+    let channel = model
+        .settings
+        .read(cx)
+        .get()
+        .update_channel
+        .as_deref()
+        .and_then(Channel::parse)
+        .unwrap_or(default_channel);
+    let updater = Updater::new(Settings::for_profile_channel(profile, channel));
     let mode = updater.mode();
-    log::info!("[update] mode={mode:?}, version={}", crate::VERSION);
+    log::info!("[update] mode={mode:?}, channel={channel:?}, version={}", crate::VERSION);
     let dir = update_dir(profile);
     // A version that didn't start: said in About beside the status (which the first check goes on
     // to fill) until About has shown it once.
@@ -104,6 +133,7 @@ pub fn install(model: &Model, profile: &Path, trial: Option<String>, window: Any
     }
     store.update(cx, |u, cx| {
         u.set(UpdateStatus::Idle, model_mode(mode), crate::VERSION.into(), cx);
+        u.set_channel(model_channel(channel), cx);
         u.set_failed_notice(notice, cx);
     });
     let wake = cx.on_system_wake(on_wake);
@@ -308,6 +338,7 @@ fn check_from(origin: Origin, cx: &mut App) {
     }
     log::info!("[update] checking ({})", if origin == Origin::Timer { "automatic" } else { "asked" });
     let store = installed.store.clone();
+    let updater = installed.updater.clone();
     let installed = cx.global_mut::<Installed>();
     installed.timer = None;
     installed.schedule.check_started(SystemTime::now());
@@ -317,10 +348,12 @@ fn check_from(origin: Origin, cx: &mut App) {
             failed = matches!(status, Status::Error { .. });
             let Some(status) = shown(origin, &previous, model_status(status)) else { continue };
             marker(&status);
+            let notes = updater.notes().map(SharedString::from);
             cx.update(|cx| {
                 store.update(cx, |u, cx| {
                     let (mode, version) = (u.mode, u.current_version.clone());
                     u.set(status, mode, version, cx);
+                    u.set_notes(notes, cx);
                 })
             });
         }
@@ -358,6 +391,29 @@ fn quit_and_install(cx: &mut App) {
     }
 }
 
+pub(crate) fn open_release_page(cx: &mut App) {
+    if let Some(installed) = cx.try_global::<Installed>() {
+        let page: SharedString = installed.updater.release_page().into();
+        decibell_ui::open_external(&page, cx);
+    }
+}
+
+fn set_channel(channel: UpdateChannel, cx: &mut App) {
+    if let Some(model) = cx.try_global::<Model>().cloned() {
+        model.settings.update(cx, |s, cx| {
+            s.change(|v| v.update_channel = Some(channel.as_setting().to_string()), cx);
+        });
+        model.update.update(cx, |u, cx| u.set_channel(channel, cx));
+    }
+    let changed = cx
+        .try_global::<Installed>()
+        .is_some_and(|i| i.updater.set_channel(release_channel(channel)));
+    if changed {
+        log::info!("[update] switched channel to {:?}; checking", channel);
+        check(cx);
+    }
+}
+
 struct Hooks;
 
 impl UpdateHooks for Hooks {
@@ -370,10 +426,11 @@ impl UpdateHooks for Hooks {
     }
 
     fn open_release_page(&self, cx: &mut App) {
-        if let Some(installed) = cx.try_global::<Installed>() {
-            let page: SharedString = installed.updater.release_page().into();
-            decibell_ui::open_external(&page, cx);
-        }
+        open_release_page(cx);
+    }
+
+    fn set_channel(&self, channel: UpdateChannel, cx: &mut App) {
+        set_channel(channel, cx);
     }
 
     /// About showed the failed-start notice: it was read, so the next start won't show it again
@@ -387,6 +444,188 @@ impl UpdateHooks for Hooks {
                 println!("decibell: update notice seen");
             }
         }
+    }
+}
+
+/// Cached title-bar update button view (lives alongside Transfers in `Root`).
+#[derive(Default)]
+struct TitleButtonSlot {
+    view: Option<Entity<UpdateTitleButton>>,
+}
+
+impl Global for TitleButtonSlot {}
+
+/// Top-bar update icon button next to the Downloads button.
+///
+/// Hidden while idle/up to date. When an auto-downloaded update is ready, displays an accented
+/// restart-to-update icon button plus a dismissible tooltip-like callout anchored below it.
+pub fn title_bar_button(cx: &mut App) -> Option<AnyView> {
+    if !cx.has_global::<Model>() {
+        return None;
+    }
+    if let Some(view) = cx.try_global::<TitleButtonSlot>().and_then(|s| s.view.clone()) {
+        return Some(view.into());
+    }
+    let view = cx.new(UpdateTitleButton::new);
+    cx.default_global::<TitleButtonSlot>().view = Some(view.clone());
+    Some(view.into())
+}
+
+struct UpdateTitleButton {
+    _sub: Subscription,
+}
+
+impl UpdateTitleButton {
+    fn new(cx: &mut Context<Self>) -> Self {
+        let update = Model::global(cx).update.clone();
+        let sub = cx.observe(&update, |_, _, cx| cx.notify());
+        Self { _sub: sub }
+    }
+}
+
+impl Render for UpdateTitleButton {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(model) = cx.try_global::<Model>().cloned() else {
+            return div().into_any_element();
+        };
+        let (status, mode, dismissed) = {
+            let u = model.update.read(cx);
+            (u.status.clone(), u.mode, u.callout_dismissed_version.clone())
+        };
+        let (version, self_update) = match (status, mode) {
+            (UpdateStatus::Downloaded { version }, UpdateMode::SelfUpdate) => (version, true),
+            (UpdateStatus::Available { version }, UpdateMode::NotifyOnly) => (version, false),
+            _ => return div().into_any_element(),
+        };
+
+        let theme = cx.theme();
+        let accent_fg = if self_update { theme.color_success } else { theme.color_accent_bright };
+        let idle_bg = if self_update {
+            theme.color_success.opacity(0.14)
+        } else {
+            theme.color_accent_soft
+        };
+        let hover_bg = if self_update {
+            theme.color_success.opacity(0.24)
+        } else {
+            theme.color_accent_mid
+        };
+        let tip = if self_update {
+            format!("Update ready (v{version}) — click to restart and update")
+        } else {
+            format!("Decibell v{version} is available — click to open release page")
+        };
+        let icon = if self_update {
+            IconName::SettingsRefresh
+        } else {
+            IconName::ContentTransfersArrow
+        };
+
+        let show_callout = self_update && dismissed.as_ref() != Some(&version);
+        let callout: Option<AnyElement> = show_callout.then(|| {
+            let dismiss_version = version.clone();
+            let dismiss_model = model.clone();
+            let card = div()
+                .id("update-titlebar-callout")
+                .occlude()
+                .flex()
+                .items_center()
+                .gap_2p5()
+                .rounded(theme.radius_md)
+                .border_1()
+                .border_color(theme.color_success.opacity(0.55))
+                .bg(theme.color_bg_secondary)
+                .shadow(theme.shadow_modal.clone())
+                .px_3()
+                .py_2()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.color_bg_light))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    window.dispatch_action(Box::new(decibell_shell::RestartToUpdate), cx);
+                })
+                .child(div().size_2().flex_none().rounded_full().bg(theme.color_success))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            Label::new("Update ready")
+                                .size(12.)
+                                .weight(600.)
+                                .color(theme.color_text_bright)
+                                .nowrap(),
+                        )
+                        .child(
+                            Label::new(SharedString::from(format!("v{version} · Click to restart")))
+                                .size(11.5)
+                                .color(theme.color_text_secondary)
+                                .nowrap(),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("update-callout-dismiss")
+                        .flex()
+                        .flex_none()
+                        .size_5()
+                        .items_center()
+                        .justify_center()
+                        .rounded(theme.radius_sm)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.color_surface_hover))
+                        .tooltip(title_tooltip("Dismiss"))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            dismiss_model
+                                .update
+                                .update(cx, |u, cx| u.dismiss_callout(dismiss_version.clone(), cx));
+                        })
+                        .child(Icon::new(IconName::SettingsX).size(px(12.)).color(theme.color_text_muted)),
+                );
+            decibell_ui::layer(2, Placed::new(Placement::Attached { above: false, gap: px(6.) }).child(card))
+                .into_any_element()
+        });
+
+        div()
+            .id("update-titlebar-button")
+            .relative()
+            .h_full()
+            .w_11()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(idle_bg)
+            .hover(move |s| s.bg(hover_bg))
+            .cursor_pointer()
+            .tooltip(title_tooltip(tip))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                // Prevent the title bar drag handler from grabbing presses on this button.
+                cx.stop_propagation();
+            })
+            .on_click(move |_: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                if self_update {
+                    window.dispatch_action(Box::new(decibell_shell::RestartToUpdate), cx);
+                } else {
+                    open_release_page(cx);
+                }
+            })
+            .child(Icon::new(icon).size(px(14.)).color(accent_fg))
+            .child(
+                div()
+                    .absolute()
+                    .right(px(10.))
+                    .top(px(6.))
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(accent_fg),
+            )
+            .children(callout)
+            .into_any_element()
     }
 }
 

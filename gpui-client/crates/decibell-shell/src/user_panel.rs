@@ -19,7 +19,6 @@ use decibell_model::live::calls::CallStatus;
 use decibell_model::live::presence::{DisplayStatus, OwnStatus};
 use decibell_model::stores::overlays::modal;
 use decibell_model::stores::permissions::perm;
-use decibell_model::stores::update::{UpdateMode, UpdateStatus};
 use decibell_model::{Model, actions};
 use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, Placed, Placement, Side, StatusDot, motion, title_tooltip};
 use gpui::{
@@ -31,7 +30,7 @@ use std::time::Duration;
 gpui::actions!(
     decibell_shell,
     [
-        /// The user panel's update chip: restart to apply the downloaded update (`quitAndInstall`).
+        /// Restart to apply a downloaded update (`quitAndInstall`).
         RestartToUpdate
     ]
 );
@@ -85,7 +84,6 @@ impl UserPanel {
             .store(&voice.own_stream, cx)
             .store(&voice.streams, cx)
             .store(&model.live.calls, cx)
-            .store(&model.update, cx)
             .store_if(&model.settings, cx, |this, s, _| {
                 let cfg = s.get();
                 let sp = std::mem::replace(&mut this.spatial_audio, cfg.spatial_audio_enabled) != cfg.spatial_audio_enabled;
@@ -341,11 +339,6 @@ impl Render for UserPanel {
         if let Some(name) = &channel_name {
             crate::probes::text("user-panel-session", name);
         }
-        let update = model.update.read(cx);
-        let chip = match (&update.status, update.mode) {
-            (UpdateStatus::Downloaded { version }, UpdateMode::SelfUpdate) => Some(version.clone()),
-            _ => None,
-        };
         let own = model.live.presence.own.read(cx);
         let supported = own.supported;
         let status = own.display();
@@ -353,38 +346,6 @@ impl Render for UserPanel {
         let message = own.message.clone();
         let activity = (own_status != OwnStatus::Invisible).then(|| own.activity.clone()).flatten();
         let speaking = voice.speaking.read(cx).is_speaking(me);
-
-        // The update chip ("Update ready — <version>  RESTART"): restarting is the updater's
-        // (`RestartToUpdate`, answered by the app). No pulse on its dot: a glow that animates for
-        // days would draw frames at rest.
-        let chip = chip.map(|version| {
-            div()
-                .id("update-chip")
-                .cursor_pointer()
-                .hover(|s| s.bg(t.color_accent_mid))
-                .tooltip(title_tooltip(format!("Restart to update to {version}")))
-                .on_click(|_, window, cx| window.dispatch_action(Box::new(RestartToUpdate), cx))
-                .mb_2()
-                .flex()
-                .w_full()
-                .items_center()
-                .gap_2()
-                .rounded(t.radius_sm)
-                .bg(t.color_accent_soft)
-                .px_2()
-                .py_1p5()
-                .child(div().size_1p5().rounded_full().bg(t.color_accent_bright))
-                .child(
-                    div().flex_1().min_w_0().child(
-                        Label::new(SharedString::from(format!("Update ready — {version}")))
-                            .size(12.)
-                            .weight(500.)
-                            .color(t.color_accent_bright)
-                            .truncate(),
-                    ),
-                )
-                .child(Label::new("RESTART").font(FontRole::Meta).size(cx.theme().scaled.text_micro).weight(600.).tracking(0.1).color(t.color_accent_bright))
-        });
 
         let voice_block = channel_name.map(|name| {
             use decibell_model::live::voice::stats::{LatencyLevel, latency_level};
@@ -903,7 +864,6 @@ impl Render for UserPanel {
                 .absolute()
                 .size_full(),
             )
-            .children(chip)
             .children(voice_block)
             .child(div().flex().items_center().gap_1p5().child(identity).child(controls))
             .children(menu)

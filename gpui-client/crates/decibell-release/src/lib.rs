@@ -1,6 +1,6 @@
 //! What a released build of the Decibell client does on its own, apart from the UI:
 //!
-//! - [`VERSION`]: the one version (`electron-client/package.json`, read at build time).
+//! - [`VERSION`]: the native client's version (`gpui-client/VERSION`, read at build time).
 //! - [`install`]: the install's directory, its `resources/`, the package kind stamped into it,
 //!   and whether this is a packaged build (Electron's `app.isPackaged`).
 //! - [`update`] / [`feed`] / [`apply`]: the updater (`electron/main/update.ts`).
@@ -22,7 +22,7 @@ pub mod win;
 #[cfg(all(feature = "ship", feature = "test-hooks"))]
 compile_error!("decibell-release: `ship` and `test-hooks` exclude each other (a shipped build has no test hooks)");
 
-/// The client's version: `electron-client/package.json`'s, the repository's one version site.
+/// The native client's version (`gpui-client/VERSION`).
 pub const VERSION: &str = env!("DECIBELL_VERSION");
 
 /// The Windows AppUserModelID: the process sets it at start and the installer's Start menu

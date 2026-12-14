@@ -3,11 +3,11 @@ name: Native Client Release
 # The GPUI (native) client's packages: gpui-client/PACKAGING.md.
 #
 # Triggers:
-# - a tag `native-v<VER>` (VER = electron-client/package.json's version at that commit, the one
-#   version site): builds, packages, and publishes a GitHub release `native-v<VER>` that is NEVER
-#   the repository's "latest" (Electron's updater reads `releases/latest`; see "Releases while both
-#   clients ship" in PACKAGING.md), then updates the native updater's channel (the fixed release
-#   `native-latest`, a pre-release, holding `decibell-native.json` + `.sig`);
+# - a tag `native-v<VER>` (VER = gpui-client/VERSION at that commit, e.g. `0.9.0` for stable or
+#   `0.9.0-rc.1` for beta/RC): builds, packages, and publishes a GitHub release `native-v<VER>`
+#   that is NEVER the repository's "latest" (Electron's updater reads `releases/latest`; see
+#   "Releases while both clients ship" in PACKAGING.md), then updates the native updater channels
+#   (`native-beta` for every release/RC, and `native-latest` for stable releases);
 # - a push to `gpui-client` touching the packaging (the paths below), or a manual run: the same
 #   build and packaging as a DRY RUN. It publishes nothing: no release, no tag, no channel update,
 #   no baked secrets; the packages are this run's artifacts only.
@@ -22,6 +22,7 @@ on:
       - gpui-client
     paths:
       - ".github/workflows/gpui-release.yml"
+      - "gpui-client/VERSION"
       - "gpui-client/packaging/**"
       - "gpui-client/crates/decibell-release/**"
       - "gpui-client/crates/decibell-app/Cargo.toml"
@@ -57,17 +58,20 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
-      - name: The one version, and the tag's
+      - name: Native version, channel, and tag check
         id: v
         shell: bash
         run: |
-          version="$(python3 -I -c 'import json; print(json.load(open("electron-client/package.json"))["version"])')"
+          version="$(tr -d '[:space:]' < gpui-client/VERSION)"
+          if [[ "$version" == *-* ]]; then prerelease=true; else prerelease=false; fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "version $version (publish: $PUBLISH)"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+          echo "version $version (prerelease: $prerelease, publish: $PUBLISH)"
           if [ "$PUBLISH" = true ] && [ "${GITHUB_REF_NAME}" != "native-v$version" ]; then
-            echo "::error::tag ${GITHUB_REF_NAME} but electron-client/package.json says $version: tag native-v$version"
+            echo "::error::tag ${GITHUB_REF_NAME} but gpui-client/VERSION says $version: tag native-v$version"
             exit 1
           fi
 
@@ -390,6 +394,7 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       VERSION: ${{ needs.version.outputs.version }}
+      PRERELEASE: ${{ needs.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@v4
 
@@ -418,26 +423,39 @@ jobs:
           cat out/decibell-native.json
 
       # Never the repository's latest release while the Electron client ships (its updater reads
-      # releases/latest); not a pre-release either (it is a real release of this client).
+      # releases/latest). Prerelease versions (`-rc.*`, `-beta.*`) are flagged --prerelease.
       - name: Create the release
         run: |
           set -euo pipefail
           cd out
-          gh release create "native-v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false \
+          pre_flag=()
+          if [ "$PRERELEASE" = "true" ]; then pre_flag=(--prerelease); fi
+          gh release create "native-v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --latest=false "${pre_flag[@]}" \
             --title "Decibell native $VERSION" \
             --notes "The native (GPUI) client, version $VERSION. Linux: AppImage (updates itself), .deb, tarball (AUR: decibell-native-bin). Windows: installer. The FFmpeg / dav1d / SVT-AV1 sources it links are attached (LGPL)." \
             ./*
 
-      # The channel the native updater reads: a fixed pre-release, never latest.
-      - name: Update the channel
+      # Update the native updater channels (fixed pre-releases, never latest):
+      # - native-beta: updated on EVERY release (RCs + stables) so beta users also graduate to stable.
+      # - native-latest: updated ONLY on stable releases (no `-pre` suffix).
+      - name: Update the channels
         run: |
           set -euo pipefail
-          if ! gh release view native-latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create native-latest --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
-              --title "Native client update channel" \
-              --notes "Holds the native client's update feed (decibell-native.json). Not a release: the releases are the native-v* tags."
+          update_channel() {
+            local tag="$1" title="$2" notes="$3"
+            if ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false \
+                --title "$title" --notes "$notes"
+            fi
+            gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber \
+              out/decibell-native.json $( [ -f out/decibell-native.json.sig ] && echo out/decibell-native.json.sig )
+          }
+          update_channel "native-beta" "Native client beta update channel" \
+            "Holds the native client's beta/RC update feed (decibell-native.json). Not a release: the releases are the native-v* tags."
+          if [ "$PRERELEASE" != "true" ]; then
+            update_channel "native-latest" "Native client update channel" \
+              "Holds the native client's stable update feed (decibell-native.json). Not a release: the releases are the native-v* tags."
           fi
-          gh release upload native-latest --repo "$GITHUB_REPOSITORY" --clobber out/decibell-native.json $( [ -f out/decibell-native.json.sig ] && echo out/decibell-native.json.sig )
 
       # It passes only on an answer: a failed read (retried) fails the run, so an unchecked release
       # never looks checked.

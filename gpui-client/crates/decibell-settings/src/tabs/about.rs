@@ -7,8 +7,10 @@
 
 use decibell_common::Watch;
 use decibell_model::Model;
-use decibell_model::stores::update::{UpdateMode, UpdateStatus};
-use decibell_ui::{ActiveTheme as _, Button, ButtonSize, FontRole, Icon, IconName, Label, ScrollHandle};
+use decibell_model::stores::update::{UpdateChannel, UpdateMode, UpdateStatus};
+use decibell_ui::{
+    ActiveTheme as _, Button, ButtonSize, FontRole, Icon, IconName, Label, ScrollHandle, Segment, SegmentedControl,
+};
 use gpui::{
     AnyElement, App, Context, IntoElement, Render, SharedString, Window, div, linear_color_stop, linear_gradient,
     prelude::*, px,
@@ -58,7 +60,13 @@ impl Render for AboutTab {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = Model::global(cx).clone();
         let update = model.update.read(cx);
-        let (status, mode, notice) = (update.status.clone(), update.mode, update.failed_notice.clone());
+        let (status, mode, channel, notes, notice) = (
+            update.status.clone(),
+            update.mode,
+            update.channel,
+            update.notes.clone(),
+            update.failed_notice.clone(),
+        );
         let version = if update.current_version.is_empty() {
             SettingsHooks::get(cx).app_version.clone()
         } else {
@@ -113,11 +121,68 @@ impl Render for AboutTab {
 
         let row = status_row(&status, mode, cx);
         let theme = cx.theme();
+        let show_notes = matches!(status, UpdateStatus::Available { .. } | UpdateStatus::Downloading { .. } | UpdateStatus::Downloaded { .. })
+            .then_some(notes)
+            .flatten();
+        let channel_row = (mode != UpdateMode::Disabled).then(|| {
+            let control = SegmentedControl::new(
+                "update-channel",
+                vec![Segment::new(UpdateChannel::Stable, "Stable"), Segment::new(UpdateChannel::Beta, "Beta")],
+                channel,
+            )
+            .on_change(|next, _, cx| {
+                let next = *next;
+                hook(cx, |h, cx| h.set_channel(next, cx));
+            });
+            div()
+                .mt_4()
+                .pt_3p5()
+                .border_t_1()
+                .border_color(theme.color_border_divider)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(Label::new("Release channel").size(12.5).weight(500.).color(theme.color_text_primary))
+                                .child(
+                                    Label::new(match channel {
+                                        UpdateChannel::Stable => "Recommended releases tested for everyday use.",
+                                        UpdateChannel::Beta => "Includes early release candidates and test builds.",
+                                    })
+                                    .size(11.5)
+                                    .color(theme.color_text_muted),
+                                ),
+                        )
+                        .child(div().w(px(140.)).flex_none().child(control)),
+                )
+        });
         let updates_card = card(cx)
             .px_5()
             .py_5()
             .child(div().mb_3().child(Label::new("Updates").size(13.).weight(600.).color(theme.color_text_primary)))
             .child(row)
+            .children(show_notes.map(|text| {
+                div()
+                    .mt_3()
+                    .rounded(theme.radius_sm)
+                    .bg(theme.color_bg_dark)
+                    .border_1()
+                    .border_color(theme.color_border_divider)
+                    .px_3()
+                    .py_2()
+                    .child(Label::new(text).size(12.).line_height(18.).color(theme.color_text_secondary))
+            }))
+            .children(channel_row)
             .children(notice.map(|notice| {
                 div()
                     .id("update-failed-notice")

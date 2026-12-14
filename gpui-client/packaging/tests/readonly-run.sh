@@ -8,7 +8,7 @@
 set -euo pipefail
 bin="$(realpath "$1")"
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
-version="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$repo/electron-client/package.json")"
+version="$(tr -d '[:space:]' < "$repo/gpui-client/VERSION")"
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/decibell-ro-XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 pkg="$tmp/decibell-$version-linux-x86_64"

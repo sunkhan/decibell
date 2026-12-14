@@ -259,6 +259,10 @@ pub struct AppSettings {
     /// User-added, renamed, or hidden games keyed by normalized executable name.
     #[serde(default)]
     pub registered_games: Vec<RegisteredGame>,
+    /// Native client update channel: `"stable"` or `"beta"`. `None` defaults to
+    /// `"beta"` on prerelease builds and `"stable"` on release builds.
+    #[serde(default)]
+    pub update_channel: Option<String>,
 }
 
 /// One user-configured game or app override in Settings → Activity.

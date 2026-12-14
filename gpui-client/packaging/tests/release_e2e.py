@@ -29,7 +29,7 @@ import threading
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
-VERSION = json.loads((ROOT / "electron-client/package.json").read_text())["version"]
+VERSION = (ROOT / "gpui-client/VERSION").read_text().strip()
 REPO = "sunkhan/decibell"
 RESULTS = []
 

@@ -42,6 +42,14 @@ pub struct Feed {
     pub version: String,
     #[serde(default)]
     pub release_page: Option<String>,
+    /// Optional concise release notes displayed in Settings → About.
+    #[serde(default)]
+    pub notes: Option<String>,
+    /// Optional HTTPS feed URL to migrate future checks to (e.g. when moving
+    /// from GitHub Releases to Decibell's own servers). Honored ONLY when the
+    /// feed's Ed25519 signature verified against the baked public key.
+    #[serde(default)]
+    pub feed_url: Option<String>,
     pub files: BTreeMap<String, Artifact>,
 }
 
@@ -83,9 +91,14 @@ pub fn verify(feed: &[u8], signature: Option<&[u8]>, key: Option<&[u8; 32]>) -> 
         .map_err(|_| "the update feed's signature doesn't match".to_string())
 }
 
-/// A feed's version and this machine's artifact, checked: schema 1, a version, an HTTPS URL on one
-/// of `hosts` under `/<repo>/releases/download/`, a size within the cap, a 64-byte SHA-512.
-pub fn parse(bytes: &[u8], repo: &str, hosts: &[String]) -> Result<(Feed, Version, Option<Artifact>), String> {
+/// A feed's version and this machine's artifact, checked: schema 1, a version, a valid artifact
+/// URL, a size within the cap, and a 64-byte SHA-512.
+///
+/// When `verified` is true (the feed's bytes passed Ed25519 verification against the baked
+/// public key), any `https://` artifact URL is accepted so future releases can migrate to
+/// Decibell's own servers without reinstalling existing clients. When `verified` is false
+/// (no baked key), artifact URLs remain restricted to `hosts` under `/<repo>/releases/download/`.
+pub fn parse(bytes: &[u8], repo: &str, hosts: &[String], verified: bool) -> Result<(Feed, Version, Option<Artifact>), String> {
     let feed: Feed =
         serde_json::from_slice(crate::install::strip_bom(bytes)).map_err(|e| format!("the update feed is malformed ({e})"))?;
     if feed.schema != 1 {
@@ -95,7 +108,7 @@ pub fn parse(bytes: &[u8], repo: &str, hosts: &[String]) -> Result<(Feed, Versio
     let artifact = match feed.files.get(artifact_key()) {
         None => None,
         Some(artifact) => {
-            check_url(&artifact.url, repo, hosts)?;
+            check_url(&artifact.url, repo, hosts, verified)?;
             if artifact.size == 0 || artifact.size > ARTIFACT_CAP {
                 return Err("the update's size is out of range".into());
             }
@@ -115,8 +128,31 @@ pub fn sha512(artifact: &Artifact) -> Result<[u8; 64], String> {
         .ok_or_else(|| "the update's SHA-512 is malformed".to_string())
 }
 
-fn check_url(url: &str, repo: &str, hosts: &[String]) -> Result<Url, String> {
+fn is_allowed_https_or_test_loopback(parsed: &Url) -> bool {
+    if parsed.scheme() == "https" && parsed.host_str().is_some_and(|h| !h.is_empty()) {
+        return true;
+    }
+    #[cfg(any(test, feature = "test-hooks"))]
+    if parsed.scheme() == "http" && parsed.host_str() == Some("127.0.0.1") {
+        return true;
+    }
+    false
+}
+
+/// Validated migration handoff URL from an Ed25519-verified feed.
+pub fn verified_feed_url(feed: &Feed) -> Option<Url> {
+    let parsed = Url::parse(feed.feed_url.as_deref()?.trim()).ok()?;
+    is_allowed_https_or_test_loopback(&parsed).then_some(parsed)
+}
+
+fn check_url(url: &str, repo: &str, hosts: &[String], verified: bool) -> Result<Url, String> {
     let parsed = Url::parse(url).map_err(|_| "the update's URL is malformed")?;
+    if verified {
+        if !is_allowed_https_or_test_loopback(&parsed) {
+            return Err("the update URL must use HTTPS".into());
+        }
+        return Ok(parsed);
+    }
     let allowed = hosts.iter().any(|h| Some(h.as_str()) == parsed.host_str());
     let allowed = allowed && parsed.scheme() == "https";
     // The self-tests' fixture server.
@@ -128,11 +164,14 @@ fn check_url(url: &str, repo: &str, hosts: &[String]) -> Result<Url, String> {
     Ok(parsed)
 }
 
-/// The release page the notify-only mode opens: the feed's, if it is on the repository's releases,
-/// else the repository's release list.
-pub fn release_page(feed: &Feed, repo: &str) -> String {
+/// The release page the notify-only mode opens: the feed's, if it is on the repository's releases
+/// (or any HTTPS page when the feed was Ed25519-verified), else the repository's release list.
+pub fn release_page(feed: &Feed, repo: &str, verified: bool) -> String {
     let fallback = format!("https://github.com/{repo}/releases");
     match feed.release_page.as_deref().and_then(|p| Url::parse(p).ok()) {
+        Some(page) if verified && page.scheme() == "https" && page.host_str().is_some_and(|h| !h.is_empty()) => {
+            page.to_string()
+        }
         Some(page)
             if page.scheme() == "https"
                 && page.host_str() == Some("github.com")
@@ -189,7 +228,7 @@ pub(crate) mod tests {
     #[test]
     fn parses_and_checks_the_artifact() {
         let ok = feed("https://github.com/o/r/releases/download/native-v9.9.9/x");
-        let (_, version, artifact) = parse(ok.as_bytes(), "o/r", &hosts()).unwrap();
+        let (_, version, artifact) = parse(ok.as_bytes(), "o/r", &hosts(), false).unwrap();
         assert_eq!(version.to_string(), "9.9.9");
         assert_eq!(artifact.unwrap().size, 10);
         for bad in [
@@ -198,21 +237,29 @@ pub(crate) mod tests {
             "http://github.com/o/r/releases/download/t/x",
             "https://github.com/o/r/archive/x",
         ] {
-            assert!(parse(feed(bad).as_bytes(), "o/r", &hosts()).is_err(), "{bad}");
+            assert!(parse(feed(bad).as_bytes(), "o/r", &hosts(), false).is_err(), "{bad}");
         }
-        assert!(parse(br#"{"schema":2,"version":"1.0.0","files":{}}"#, "o/r", &hosts()).is_err());
-        assert!(parse(br#"{"schema":1,"version":"x","files":{}}"#, "o/r", &hosts()).is_err());
-        let (_, _, none) = parse(br#"{"schema":1,"version":"1.0.0","files":{}}"#, "o/r", &hosts()).unwrap();
+        // Signed/verified feeds allow migrating artifacts to any HTTPS server (still rejecting HTTP).
+        let custom = feed("https://updates.decibell.example/releases/Decibell-9.9.9.exe");
+        assert!(parse(custom.as_bytes(), "o/r", &hosts(), false).is_err(), "unsigned rejects custom host");
+        assert!(parse(custom.as_bytes(), "o/r", &hosts(), true).is_ok(), "verified accepts HTTPS custom host");
+        let custom_http = feed("http://updates.decibell.example/releases/Decibell-9.9.9.exe");
+        assert!(parse(custom_http.as_bytes(), "o/r", &hosts(), true).is_err(), "verified still rejects plain HTTP");
+
+        assert!(parse(br#"{"schema":2,"version":"1.0.0","files":{}}"#, "o/r", &hosts(), false).is_err());
+        assert!(parse(br#"{"schema":1,"version":"x","files":{}}"#, "o/r", &hosts(), false).is_err());
+        let (_, _, none) = parse(br#"{"schema":1,"version":"1.0.0","files":{}}"#, "o/r", &hosts(), false).unwrap();
         assert!(none.is_none(), "no artifact for this machine: notify only");
     }
 
     #[test]
     fn release_pages_stay_on_the_repository() {
         let mut f: Feed = serde_json::from_str(r#"{"schema":1,"version":"1.0.0","files":{}}"#).unwrap();
-        assert_eq!(release_page(&f, "o/r"), "https://github.com/o/r/releases");
+        assert_eq!(release_page(&f, "o/r", false), "https://github.com/o/r/releases");
         f.release_page = Some("https://github.com/o/r/releases/tag/native-v1.0.0".into());
-        assert_eq!(release_page(&f, "o/r"), "https://github.com/o/r/releases/tag/native-v1.0.0");
+        assert_eq!(release_page(&f, "o/r", false), "https://github.com/o/r/releases/tag/native-v1.0.0");
         f.release_page = Some("https://evil.example/o/r/releases".into());
-        assert_eq!(release_page(&f, "o/r"), "https://github.com/o/r/releases");
+        assert_eq!(release_page(&f, "o/r", false), "https://github.com/o/r/releases");
+        assert_eq!(release_page(&f, "o/r", true), "https://evil.example/o/r/releases");
     }
 }

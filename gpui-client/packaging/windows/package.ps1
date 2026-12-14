@@ -18,7 +18,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $client = (Resolve-Path "$PSScriptRoot\..\..").Path
 $repo = (Resolve-Path "$client\..").Path
-$version = (Get-Content "$repo\electron-client\package.json" -Raw | ConvertFrom-Json).version
+$version = (Get-Content "$client\VERSION" -Raw).Trim()
 $version4 = (($version -split '[-+]')[0]) + ".0"
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $Out = (Resolve-Path $Out).Path

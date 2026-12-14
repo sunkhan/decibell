@@ -121,8 +121,18 @@ impl Render for Root {
             self.os_title = os_title;
         }
         let title = decibell_shell::titlebar_title(cx);
-        // The title bar's actions: the Transfers button, in the app (and the transfers screens).
-        let actions = decibell_chat_content::transfers::title_bar_button(cx);
+        // The title bar's actions: the Update button (when an update is ready/available)
+        // immediately beside the Transfers (Downloads) button.
+        let update_btn = crate::updater::title_bar_button(cx);
+        let transfers_btn = decibell_chat_content::transfers::title_bar_button(cx);
+        let actions = (update_btn.is_some() || transfers_btn.is_some()).then(|| {
+            div()
+                .h_full()
+                .flex()
+                .items_center()
+                .children(update_btn)
+                .children(transfers_btn)
+        });
         let theme = cx.theme();
         let content = crate::hotkeys::focused_fallback(focus_navigation(div()))
             // "Type anywhere to compose", in the bubble phase: after every element on the focused
