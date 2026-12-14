@@ -1,0 +1,467 @@
+diff --git a/crates/gpui/src/path_winding.rs b/crates/gpui/src/path_winding.rs
+index 5fe10dc..ae3ea7e 100644
+--- a/crates/gpui/src/path_winding.rs
++++ b/crates/gpui/src/path_winding.rs
+@@ -72,6 +72,52 @@ impl PathTiles {
+         self.bounds
+     }
+ 
++    pub(crate) fn scaled_around(&self, center: Point<ScaledPixels>, scale: f32) -> Self {
++        let cx = center.x.0;
++        let cy = center.y.0;
++        let sp = |p: Point<f32>| point(cx + (p.x - cx) * scale, cy + (p.y - cy) * scale);
++        let sv = |p: Point<f32>| point(p.x * scale, p.y * scale);
++        let bounds = Bounds::new(
++            point(
++                ScaledPixels(cx + (self.bounds.origin.x.0 - cx) * scale),
++                ScaledPixels(cy + (self.bounds.origin.y.0 - cy) * scale),
++            ),
++            crate::Size::new(
++                ScaledPixels(self.bounds.size.width.0 * scale),
++                ScaledPixels(self.bounds.size.height.0 * scale),
++            ),
++        );
++        let tiles = self
++            .tiles
++            .iter()
++            .map(|t| PathTile {
++                top_left: sp(t.top_left),
++                bottom_right: sp(t.bottom_right),
++                reference: sp(t.reference),
++                curves_top_left: sp(t.curves_top_left),
++                curves_bottom_right: sp(t.curves_bottom_right),
++                ..*t
++            })
++            .collect();
++        let curves = self
++            .curves
++            .iter()
++            .map(|c| PathCurve {
++                p0: sp(c.p0),
++                p1: sp(c.p1),
++                a: sv(c.a),
++                b: sv(c.b),
++                sign: c.sign,
++                pad: 0,
++            })
++            .collect();
++        Self {
++            bounds,
++            tiles,
++            curves,
++        }
++    }
++
+     pub(crate) fn painted_bounds(&self) -> Bounds<ScaledPixels> {
+         if self.tiles.is_empty() {
+             return self.bounds;
+diff --git a/crates/gpui/src/scene.rs b/crates/gpui/src/scene.rs
+index f8cce7e..36e150c 100644
+--- a/crates/gpui/src/scene.rs
++++ b/crates/gpui/src/scene.rs
+@@ -39,7 +39,7 @@ impl PaddedBool32 {
+ }
+ 
+ struct Layer {
+-    primitives: SmallVec<[Range<usize>; 1]>,
++    primitives: SmallVec<[(Range<usize>, Option<SceneScale>); 1]>,
+     bounds: Bounds<ScaledPixels>,
+     max_kind: PrimitiveKind,
+     max_shared_kind: PrimitiveKind,
+@@ -48,6 +48,15 @@ struct Layer {
+     has_native_view: bool,
+ }
+ 
++/// Uniform GPU-level scale applied to primitives inserted into a [`Scene`] during a
++/// [`crate::Window::with_scene_scale`] block (used for smooth centered pop-in/out animations
++/// without triggering layout reflow).
++#[derive(Copy, Clone, Debug, PartialEq)]
++pub(crate) struct SceneScale {
++    pub(crate) center: Point<ScaledPixels>,
++    pub(crate) scale: f32,
++}
++
+ #[derive(Default)]
+ #[expect(missing_docs)]
+ pub struct Scene {
+@@ -65,6 +74,7 @@ pub struct Scene {
+     pub surfaces: Vec<PaintSurface>,
+     pub native_views: Vec<PaintNativeView>,
+     animations: Vec<SpriteAnimation>,
++    pub(crate) scale: Option<SceneScale>,
+     /// See [`Scene::version`].
+     version: u64,
+ }
+@@ -104,6 +114,7 @@ impl Scene {
+         self.surfaces.clear();
+         self.native_views.clear();
+         self.animations.clear();
++        self.scale = None;
+     }
+ 
+     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
+@@ -115,6 +126,7 @@ impl Scene {
+     ) {
+         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
+         animation.base_color = sprite.color;
++        animation.scene_scale = self.scale;
+         if self.try_insert_primitive(sprite.into()) {
+             self.animations.push(animation);
+         }
+@@ -146,7 +158,19 @@ impl Scene {
+                 continue;
+             };
+             let pose = animation.transformation.at(elapsed);
+-            sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
++            let center = if let Some(s) = animation.scene_scale
++                && animation.scale_factor > 0.
++            {
++                let cx = s.center.x.0 / animation.scale_factor;
++                let cy = s.center.y.0 / animation.scale_factor;
++                Point::new(
++                    Pixels(cx + (animation.center.x.0 - cx) * s.scale),
++                    Pixels(cy + (animation.center.y.0 - cy) * s.scale),
++                )
++            } else {
++                animation.center
++            };
++            sprite.transformation = pose.into_matrix(center, animation.scale_factor);
+             sprite.color = animation.base_color.opacity(pose.alpha_factor());
+         }
+     }
+@@ -188,10 +212,15 @@ impl Scene {
+         let order =
+             self.primitive_bounds
+                 .insert(layer.bounds, layer.max_kind, layer.max_shared_kind);
+-        for index in layer.primitives.into_iter().flatten() {
+-            if let PaintOperation::Primitive(primitive) = &self.paint_operations[index] {
+-                let primitive = primitive.clone();
+-                self.push_primitive(primitive, order);
++        for (range, scale) in layer.primitives {
++            for index in range {
++                if let PaintOperation::Primitive(primitive) = &self.paint_operations[index] {
++                    let mut primitive = primitive.clone();
++                    if let Some(s) = scale {
++                        primitive.scale_around(s.center, s.scale);
++                    }
++                    self.push_primitive(primitive, order);
++                }
+             }
+         }
+     }
+@@ -204,16 +233,21 @@ impl Scene {
+     /// what was painted before each view, the view, and what was painted after.
+     fn insert_layer_around_native_views(&mut self, layer: Layer) {
+         let mut part = Vec::new();
+-        for index in layer.primitives.into_iter().flatten() {
+-            let PaintOperation::Primitive(primitive) = &self.paint_operations[index] else {
+-                continue;
+-            };
+-            let primitive = primitive.clone();
+-            if primitive.kind() == PrimitiveKind::NativeView {
+-                self.insert_layer_part(std::mem::take(&mut part));
+-                self.insert_layer_part(vec![primitive]);
+-            } else {
+-                part.push(primitive);
++        for (range, scale) in layer.primitives {
++            for index in range {
++                let PaintOperation::Primitive(primitive) = &self.paint_operations[index] else {
++                    continue;
++                };
++                let mut primitive = primitive.clone();
++                if let Some(s) = scale {
++                    primitive.scale_around(s.center, s.scale);
++                }
++                if primitive.kind() == PrimitiveKind::NativeView {
++                    self.insert_layer_part(std::mem::take(&mut part));
++                    self.insert_layer_part(vec![primitive]);
++                } else {
++                    part.push(primitive);
++                }
+             }
+         }
+         self.insert_layer_part(part);
+@@ -246,7 +280,18 @@ impl Scene {
+ 
+     /// Returns whether the primitive was kept, rather than clipped away.
+     fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
+-        let clipped_bounds = primitive.clipped_bounds();
++        let scale = self.scale;
++        let scaled_primitive = if let Some(s) = scale {
++            let mut scaled = primitive.clone();
++            scaled.scale_around(s.center, s.scale);
++            Some(scaled)
++        } else {
++            None
++        };
++        let clipped_bounds = scaled_primitive
++            .as_ref()
++            .unwrap_or(&primitive)
++            .clipped_bounds();
+         if clipped_bounds.is_empty() {
+             return false;
+         }
+@@ -261,15 +306,22 @@ impl Scene {
+             layer.has_native_view |= kind == PrimitiveKind::NativeView;
+             let index = self.paint_operations.len();
+             match layer.primitives.last_mut() {
+-                Some(range) if range.end == index => range.end += 1,
+-                _ => layer.primitives.push(index..index + 1),
++                Some((range, prev_scale)) if range.end == index && *prev_scale == scale => {
++                    range.end += 1;
++                }
++                _ => layer.primitives.push((index..index + 1, scale)),
+             }
+         } else {
+             let order = self
+                 .primitive_bounds
+                 .insert(clipped_bounds, kind, kind.max_shared_kind());
+-            self.push_primitive(primitive.clone(), order);
++            self.push_primitive(
++                scaled_primitive.unwrap_or_else(|| primitive.clone()),
++                order,
++            );
+         }
++        // Keep the canonical unscaled primitive in `paint_operations` so cached views
++        // replayed on subsequent frames never compound-scale across animation frames.
+         self.paint_operations
+             .push(PaintOperation::Primitive(primitive));
+         true
+@@ -583,6 +635,103 @@ impl Primitive {
+             Primitive::NativeView(native_view) => &native_view.content_mask,
+         }
+     }
++
++    pub(crate) fn scale_around(&mut self, center: Point<ScaledPixels>, scale: f32) {
++        let scale_bounds = |b: Bounds<ScaledPixels>| {
++            Bounds::new(
++                Point::new(
++                    ScaledPixels(center.x.0 + (b.origin.x.0 - center.x.0) * scale),
++                    ScaledPixels(center.y.0 + (b.origin.y.0 - center.y.0) * scale),
++                ),
++                Size::new(
++                    ScaledPixels(b.size.width.0 * scale),
++                    ScaledPixels(b.size.height.0 * scale),
++                ),
++            )
++        };
++        let scale_mask = |m: ContentMask<ScaledPixels>| ContentMask {
++            bounds: scale_bounds(m.bounds),
++        };
++        let scale_corners = |c: Corners<ScaledPixels>| Corners {
++            top_left: ScaledPixels(c.top_left.0 * scale),
++            top_right: ScaledPixels(c.top_right.0 * scale),
++            bottom_right: ScaledPixels(c.bottom_right.0 * scale),
++            bottom_left: ScaledPixels(c.bottom_left.0 * scale),
++        };
++        let scale_edges = |e: Edges<ScaledPixels>| Edges {
++            top: ScaledPixels(e.top.0 * scale),
++            right: ScaledPixels(e.right.0 * scale),
++            bottom: ScaledPixels(e.bottom.0 * scale),
++            left: ScaledPixels(e.left.0 * scale),
++        };
++        let scale_matrix = || {
++            TransformationMatrix::unit()
++                .translate(center)
++                .scale(Size::new(scale, scale))
++                .translate(Point::new(ScaledPixels(-center.x.0), ScaledPixels(-center.y.0)))
++        };
++
++        match self {
++            Primitive::Shadow(shadow) => {
++                shadow.bounds = scale_bounds(shadow.bounds);
++                shadow.shape_bounds = scale_bounds(shadow.shape_bounds);
++                shadow.content_mask = scale_mask(shadow.content_mask);
++                shadow.corner_radii = scale_corners(shadow.corner_radii);
++                shadow.shape_corner_radii = scale_corners(shadow.shape_corner_radii);
++                shadow.blur_radius = ScaledPixels(shadow.blur_radius.0 * scale);
++            }
++            Primitive::Quad(quad) => {
++                quad.bounds = scale_bounds(quad.bounds);
++                quad.content_mask = scale_mask(quad.content_mask);
++                quad.corner_radii = scale_corners(quad.corner_radii);
++                quad.border_widths = scale_edges(quad.border_widths);
++            }
++            Primitive::Path(path) => {
++                path.bounds = scale_bounds(path.bounds);
++                path.paint.bounds = scale_bounds(path.paint.bounds);
++                path.paint.content_mask = scale_mask(path.paint.content_mask);
++                path.tiles = Rc::new(path.tiles.scaled_around(center, scale));
++            }
++            Primitive::Underline(underline) => {
++                underline.bounds = scale_bounds(underline.bounds);
++                underline.content_mask = scale_mask(underline.content_mask);
++                underline.thickness = ScaledPixels(underline.thickness.0 * scale);
++            }
++            Primitive::MonochromeSprite(sprite) => {
++                if sprite.transformation == TransformationMatrix::unit() {
++                    sprite.bounds = scale_bounds(sprite.bounds);
++                } else {
++                    sprite.transformation = scale_matrix().compose(sprite.transformation);
++                }
++                sprite.content_mask = scale_mask(sprite.content_mask);
++            }
++            Primitive::SubpixelSprite(sprite) => {
++                if sprite.transformation == TransformationMatrix::unit() {
++                    sprite.bounds = scale_bounds(sprite.bounds);
++                } else {
++                    sprite.transformation = scale_matrix().compose(sprite.transformation);
++                }
++                sprite.content_mask = scale_mask(sprite.content_mask);
++            }
++            Primitive::PolychromeSprite(sprite) => {
++                sprite.bounds = scale_bounds(sprite.bounds);
++                sprite.content_mask = scale_mask(sprite.content_mask);
++                sprite.corner_radii = scale_corners(sprite.corner_radii);
++            }
++            Primitive::Surface(surface) => {
++                surface.bounds = scale_bounds(surface.bounds);
++                surface.content_mask = scale_mask(surface.content_mask);
++                #[cfg(not(any(target_os = "macos", target_os = "ios")))]
++                {
++                    surface.corner_radii = scale_corners(surface.corner_radii);
++                }
++            }
++            Primitive::NativeView(native_view) => {
++                native_view.bounds = scale_bounds(native_view.bounds);
++                native_view.content_mask = scale_mask(native_view.content_mask);
++            }
++        }
++    }
+ }
+ 
+ #[cfg_attr(
+@@ -1125,6 +1274,7 @@ pub(crate) struct SpriteAnimation {
+     scale_factor: f32,
+     base_color: Hsla,
+     sprite_index: usize,
++    scene_scale: Option<SceneScale>,
+ }
+ 
+ impl SpriteAnimation {
+@@ -1139,6 +1289,7 @@ impl SpriteAnimation {
+             scale_factor,
+             base_color: Hsla::default(),
+             sprite_index: usize::MAX,
++            scene_scale: None,
+         }
+     }
+ }
+@@ -1525,4 +1676,48 @@ mod tests {
+         scene.pop_layer();
+         assert_eq!(batch_labels(&mut scene), ["underlines (1)", "quads (1)"]);
+     }
++
++    #[test]
++    fn scene_scale_replay_does_not_compound() {
++        let center = Point::new(ScaledPixels(100.), ScaledPixels(100.));
++        let original = quad(10.);
++
++        // Frame 1: painted inside a deferred layer at scale 0.80 (scale popped before pop_layer).
++        let mut frame1 = Scene::default();
++        frame1.push_layer();
++        frame1.scale = Some(SceneScale {
++            center,
++            scale: 0.80,
++        });
++        let start = frame1.len();
++        frame1.insert_primitive(original.clone());
++        let end = frame1.len();
++        frame1.scale = None;
++        frame1.pop_layer();
++        frame1.finish();
++        assert_eq!(frame1.quads[0].bounds.size.width.0, 8.0);
++
++        // Frame 2: cached view replayed at scale 0.90 — must be 0.90 * original, NOT 0.80 * 0.90.
++        let mut frame2 = Scene::default();
++        frame2.push_layer();
++        frame2.scale = Some(SceneScale {
++            center,
++            scale: 0.90,
++        });
++        let start2 = frame2.len();
++        frame2.replay(start..end, &frame1);
++        let end2 = frame2.len();
++        frame2.scale = None;
++        frame2.pop_layer();
++        frame2.finish();
++        assert!((frame2.quads[0].bounds.size.width.0 - 9.0).abs() < 1e-4);
++
++        // Frame 3: animation settled (scale = None) — must match original 1:1 exactly.
++        let mut frame3 = Scene::default();
++        frame3.push_layer();
++        frame3.replay(start2..end2, &frame2);
++        frame3.pop_layer();
++        frame3.finish();
++        assert_eq!(frame3.quads[0].bounds, original.bounds);
++    }
+ }
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index f884bed..c78e50f 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -19,7 +19,8 @@ use crate::{
+     PathHash, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
+     PlatformWindow, Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Render,
+     RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge,
+-    SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow,
++    SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene,
++    SceneScale, Shadow,
+     SharedString, Size, SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style,
+     SubpixelSprite, Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, Task,
+     TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
+@@ -4463,6 +4464,54 @@ impl Window {
+         self.tooltip_placement
+     }
+ 
++    /// Paints `f` with every scene primitive uniformly scaled by `scale` around `center`
++    /// (in logical window pixels). When `scale` is approximately `1.0`, `f` runs unchanged.
++    pub fn with_scene_scale<R>(
++        &mut self,
++        center: Point<Pixels>,
++        scale: f32,
++        f: impl FnOnce(&mut Self) -> R,
++    ) -> R {
++        if (scale - 1.0).abs() < 1e-4 {
++            return f(self);
++        }
++        let sf = self.scale_factor();
++        let prev = self.next_frame.scene.scale;
++        let new_center = point(center.x.scale(sf), center.y.scale(sf));
++        self.next_frame.scene.scale = match prev {
++            Some(outer) => {
++                let combined_scale = outer.scale * scale;
++                let denom = 1.0 - combined_scale;
++                if denom.abs() < 1e-4 {
++                    None
++                } else {
++                    Some(SceneScale {
++                        center: point(
++                            ScaledPixels(
++                                (outer.center.x.0 * (1.0 - outer.scale)
++                                    + outer.scale * new_center.x.0 * (1.0 - scale))
++                                    / denom,
++                            ),
++                            ScaledPixels(
++                                (outer.center.y.0 * (1.0 - outer.scale)
++                                    + outer.scale * new_center.y.0 * (1.0 - scale))
++                                    / denom,
++                            ),
++                        ),
++                        scale: combined_scale,
++                    })
++                }
++            }
++            None => Some(SceneScale {
++                center: new_center,
++                scale,
++            }),
++        };
++        let result = f(self);
++        self.next_frame.scene.scale = prev;
++        result
++    }
++
+     fn prepaint_deferred_draws(&mut self, cx: &mut App) {
+         assert_eq!(self.element_id_stack.len(), 0);
+ 

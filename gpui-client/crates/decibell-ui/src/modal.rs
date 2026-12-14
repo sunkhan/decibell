@@ -4,11 +4,12 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, ElementId, FocusHandle, Hsla, IntoElement, MouseButton, ParentElement,
-    Pixels, RenderOnce, SharedString, Window, div, prelude::*, px,
+    AnyElement, App, Bounds, ClickEvent, Element, ElementId, FocusHandle, GlobalElementId, Hsla,
+    InspectorElementId, IntoElement, LayoutId, MouseButton, ParentElement, Pixels, RenderOnce,
+    SharedString, Window, div, prelude::*, px,
 };
 
-use crate::motion::{self, Transition};
+use crate::motion::{self, CubicBezier, Transition};
 use crate::popover::{Placed, Placement, visible_window_bounds};
 use crate::{ActiveTheme as _, Button, ButtonVariant, Label};
 
@@ -23,8 +24,80 @@ pub enum CloseRequest {
 type CloseHandler = Rc<dyn Fn(CloseRequest, &mut Window, &mut App) + 'static>;
 type KeyHandler = Rc<dyn Fn(&mut Window, &mut App) + 'static>;
 
+/// Backdrop fade timings for modal open & close.
+const BACKDROP_OPEN: Transition = Transition::new(180, CubicBezier::new(0.16, 1.0, 0.3, 1.0));
+const BACKDROP_CLOSE: Transition = Transition::new(150, CubicBezier::new(0.4, 0.0, 1.0, 1.0));
+/// Crisp spring-deceleration pop-in from thin air (`scale 0.80 → 1.0` with a tiny ~1.015 settle)
+/// and matching fast shrink-out (`1.0 → 0.84`) on close.
+const POP_OPEN: Transition = Transition::new(190, CubicBezier::new(0.2, 1.14, 0.32, 1.0));
+const POP_CLOSE: Transition = Transition::new(145, CubicBezier::new(0.4, 0.0, 0.85, 0.35));
+
+/// Slightly slower, more composed timings for large near-full-window surfaces (Settings windows)
+/// whose edges travel further across the screen.
+const LARGE_BACKDROP_OPEN: Transition = Transition::new(220, CubicBezier::new(0.16, 1.0, 0.3, 1.0));
+const LARGE_BACKDROP_CLOSE: Transition = Transition::new(190, CubicBezier::new(0.4, 0.0, 1.0, 1.0));
+const LARGE_POP_OPEN: Transition = Transition::new(240, CubicBezier::new(0.2, 1.10, 0.32, 1.0));
+const LARGE_POP_CLOSE: Transition = Transition::new(185, CubicBezier::new(0.4, 0.0, 0.85, 0.35));
+
+/// Wraps a single child element and paints its entire scene subtree uniformly scaled around its
+/// geometric center without changing layout or triggering text reflow.
+struct Scaled {
+    scale: f32,
+    child: AnyElement,
+}
+
+impl Element for Scaled {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_scene_scale(bounds.center(), self.scale, |window| {
+            self.child.paint(window, cx);
+        });
+    }
+}
+
 /// The renderer's dialog backdrop: `rgba(0,0,0,0.65)` (inline in ConfirmModal / SettingsModal,
-/// not a theme token), faded over `duration-300`.
+/// not a theme token).
 const BACKDROP: Hsla = Hsla {
     h: 0.,
     s: 0.,
@@ -76,6 +149,7 @@ pub fn topmost_modal(cx: &mut App) -> Option<FocusHandle> {
 pub struct Modal {
     id: ElementId,
     open: bool,
+    large: bool,
     on_close: Option<CloseHandler>,
     on_enter: Option<KeyHandler>,
     within: Option<(Bounds<Pixels>, Pixels)>,
@@ -88,12 +162,20 @@ impl Modal {
         Self {
             id: id.into(),
             open,
+            large: false,
             on_close: None,
             on_enter: None,
             within: None,
             padding: None,
             children: Vec::new(),
         }
+    }
+
+    /// Uses the slightly slower, more composed open/close curve suited to large near-full-window
+    /// frames such as Settings windows.
+    pub fn large(mut self) -> Self {
+        self.large = true;
+        self
     }
 
     /// Enter (unmodified) anywhere in the modal while it is open, before the focused control
@@ -137,13 +219,27 @@ impl ParentElement for Modal {
 impl RenderOnce for Modal {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let id = self.id;
-        let t = motion::transition_from(
+        let (backdrop_open, backdrop_close, pop_open, pop_close) = if self.large {
+            (LARGE_BACKDROP_OPEN, LARGE_BACKDROP_CLOSE, LARGE_POP_OPEN, LARGE_POP_CLOSE)
+        } else {
+            (BACKDROP_OPEN, BACKDROP_CLOSE, POP_OPEN, POP_CLOSE)
+        };
+        let backdrop_t = motion::transition_from(
             window,
             cx,
             (id.clone(), "shown"),
             0.,
             if self.open { 1. } else { 0. },
-            Transition::MODAL,
+            if self.open { backdrop_open } else { backdrop_close },
+        )
+        .clamp(0., 1.);
+        let pop_t = motion::transition_from(
+            window,
+            cx,
+            (id.clone(), "pop"),
+            0.,
+            if self.open { 1. } else { 0. },
+            if self.open { pop_open } else { pop_close },
         );
         let focus = crate::interaction::focus_handle(window, cx, (id.clone(), "focus"), false);
         let state = window.use_keyed_state((id.clone(), "modal"), cx, |_, _| ModalState {
@@ -176,7 +272,7 @@ impl RenderOnce for Modal {
                 window.defer(cx, move |window, cx| restore.focus(window, cx));
             }
         }
-        if !self.open && t <= 0. {
+        if !self.open && backdrop_t <= 0. && pop_t <= 0. {
             return div().into_any_element();
         }
 
@@ -184,14 +280,31 @@ impl RenderOnce for Modal {
         let on_close = self.on_close;
         let open = self.open;
         let (pad_x, pad_y) = self.padding.unwrap_or((16., 16.));
-        let content = div()
-            .id((id.clone(), "content"))
-            .flex()
-            .justify_center()
-            .size_full()
-            .items_center()
-            .opacity(t)
-            .children(self.children);
+        // Pop out of thin air from 0.80 → 1.0 (with tiny overshoot) on open; shrink smoothly to
+        // 0.84 on close. Under reduce_motion both `pop_t` and `backdrop_t` snap immediately to 0/1.
+        let (open_from, close_to) = if self.large { (0.84, 0.88) } else { (0.80, 0.84) };
+        let card_scale = if self.open {
+            open_from + (1. - open_from) * pop_t
+        } else {
+            close_to + (1. - close_to) * pop_t.clamp(0., 1.)
+        };
+        let card_opacity = if self.open {
+            (pop_t / 0.72).clamp(0., 1.)
+        } else {
+            pop_t.clamp(0., 1.)
+        };
+        let content = Scaled {
+            scale: card_scale,
+            child: div()
+                .id((id.clone(), "content"))
+                .flex()
+                .justify_center()
+                .size_full()
+                .items_center()
+                .opacity(card_opacity)
+                .children(self.children)
+                .into_any_element(),
+        };
         let content = match self.within {
             None => content.into_any_element(),
             Some((region, radius)) => div()
@@ -202,7 +315,7 @@ impl RenderOnce for Modal {
                 .h(region.size.height)
                 .overflow_hidden()
                 .rounded(radius)
-                .bg(BACKDROP.opacity(t))
+                .bg(BACKDROP.opacity(backdrop_t))
                 .child(content)
                 .into_any_element(),
         };
@@ -218,7 +331,7 @@ impl RenderOnce for Modal {
                     .justify_center()
                     .px(px(pad_x))
                     .py(px(pad_y))
-                    .bg(BACKDROP.opacity(t))
+                    .bg(BACKDROP.opacity(backdrop_t))
             })
             .when_some(self.on_enter, |this, handler| {
                 this.capture_key_down(move |event, window, cx| {

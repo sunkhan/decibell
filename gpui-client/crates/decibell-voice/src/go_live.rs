@@ -52,6 +52,8 @@ pub const SOURCES_POLL: Duration = Duration::from_millis(5000);
 const SHEET_EASE: motion::CubicBezier = motion::CubicBezier::new(0.22, 1.0, 0.36, 1.0);
 const VIEW_ENTER: motion::Transition = motion::Transition::new(220, SHEET_EASE);
 const CARD_WIDTH: motion::Transition = motion::Transition::new(240, SHEET_EASE);
+const GRID_HEIGHT: motion::Transition = motion::Transition::new(240, SHEET_EASE);
+const TAB_ENTER: motion::Transition = motion::Transition::new(190, SHEET_EASE);
 const ADV_DRAWER: motion::Transition = motion::Transition::new(260, SHEET_EASE);
 const SOUND_REVEAL: motion::Transition = motion::Transition::new(240, SHEET_EASE);
 const APPS_REVEAL: motion::Transition = motion::Transition::new(220, SHEET_EASE);
@@ -69,6 +71,26 @@ fn record_height(slot: Rc<Cell<f32>>) -> impl IntoElement {
     canvas(
         move |bounds, _, _| {
             slot.set(f32::from(bounds.size.height));
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// Non-interactive observer that records the natural height of the source grid content tagged with
+/// its `(count, loaded, is_error)` signature so tab resizes know exact pixel targets.
+fn record_source_grid_height(
+    slot: Rc<Cell<(usize, bool, bool, f32)>>,
+    count: usize,
+    loaded: bool,
+    is_error: bool,
+) -> impl IntoElement {
+    canvas(
+        move |bounds, _, _| {
+            slot.set((count, loaded, is_error, f32::from(bounds.size.height)));
         },
         |_, _, _, _| {},
     )
@@ -113,6 +135,9 @@ fn render_image(bitmap: sources::Bitmap) -> Option<Arc<RenderImage>> {
 pub struct GoLiveDialog {
     ui: Entity<VoiceUi>,
     open: bool,
+    /// Keeps the card mounted briefly while `Modal` plays its close/shrink animation.
+    closing: bool,
+    close_timer: Option<Task<()>>,
     view: GoLiveView,
     advanced: bool,
     /// The attempt this dialog started (closes when it goes live).
@@ -140,6 +165,13 @@ pub struct GoLiveDialog {
     /// The source grid (Windows): which tab shows, what was listed last, and the task that
     /// lists while the dialog is open.
     source_tab: SourceKind,
+    /// Bumped on each Screens ↔ Windows switch for a directional grid settle.
+    tab_gen: u64,
+    /// `+1.0` Screens → Windows, `-1.0` Windows → Screens, `0.0` initial/settled.
+    tab_dir: f32,
+    /// Last painted natural height of the source grid per tab (`[Screen, Window]`),
+    /// tagged with `(count, loaded, is_error, height)`.
+    sources_content_h: [Rc<Cell<(usize, bool, bool, f32)>>; 2],
     sources: Vec<GridSource>,
     sources_loaded: bool,
     sources_error: Option<SharedString>,
@@ -170,6 +202,8 @@ impl GoLiveDialog {
         Self {
             ui,
             open: false,
+            closing: false,
+            close_timer: None,
             view: GoLiveView::Launch,
             advanced: false,
             started: false,
@@ -186,6 +220,12 @@ impl GoLiveDialog {
             settings_adv_h: Rc::new(Cell::new(0.)),
             apps_timer: None,
             source_tab: SourceKind::Screen,
+            tab_gen: 0,
+            tab_dir: 0.,
+            sources_content_h: [
+                Rc::new(Cell::new((0, false, false, 0.))),
+                Rc::new(Cell::new((0, false, false, 0.))),
+            ],
             sources: Vec::new(),
             sources_loaded: false,
             sources_error: None,
@@ -195,22 +235,25 @@ impl GoLiveDialog {
         }
     }
 
-    /// Lists the sources now and every [`SOURCES_POLL`] while `on` (the dialog is on its Launch
-    /// view on a platform with the grid). Off: the task is dropped and the stills are released.
-    fn keep_sources_fresh(&mut self, on: bool, cx: &mut Context<Self>) {
+    /// Lists the sources now and every [`SOURCES_POLL`] while `on` (the dialog is open on a
+    /// platform with the grid). While `keep_stills` is true (closing animation), polling stops
+    /// immediately while existing thumbnails remain visible until the close finishes.
+    fn keep_sources_fresh(&mut self, on: bool, keep_stills: bool, cx: &mut Context<Self>) {
         let on = on && sources::supported();
-        if on == self.sources_task.is_some() {
-            return;
-        }
         if !on {
             self.sources_task = None;
-            for source in std::mem::take(&mut self.sources) {
-                for image in [source.still, source.icon].into_iter().flatten() {
-                    cx.drop_image(image, None);
+            if !keep_stills {
+                for source in std::mem::take(&mut self.sources) {
+                    for image in [source.still, source.icon].into_iter().flatten() {
+                        cx.drop_image(image, None);
+                    }
                 }
+                self.sources_loaded = false;
+                self.sources_error = None;
             }
-            self.sources_loaded = false;
-            self.sources_error = None;
+            return;
+        }
+        if self.sources_task.is_some() {
             return;
         }
         self.sources_task = Some(cx.spawn(async |this, cx| {
@@ -303,9 +346,11 @@ impl GoLiveDialog {
 
     fn show_source_tab(&mut self, tab: SourceKind, cx: &mut Context<Self>) {
         if self.source_tab != tab {
+            self.tab_dir = if tab == SourceKind::Window { 1. } else { -1. };
+            self.tab_gen = self.tab_gen.wrapping_add(1);
             self.source_tab = tab;
             self.sources_task = None;
-            self.keep_sources_fresh(true, cx);
+            self.keep_sources_fresh(true, false, cx);
             cx.notify();
         }
     }
@@ -322,6 +367,7 @@ impl GoLiveDialog {
         self.view = GoLiveView::Launch;
         self.view_gen = self.view_gen.wrapping_add(1);
         self.view_dir = -1.;
+        self.tab_dir = 0.;
         self.morph_from_h = 0.;
         cx.notify();
     }
@@ -436,6 +482,8 @@ impl Render for GoLiveDialog {
         crate::trace("GoLiveDialog");
         let open = self.ui.read(cx).go_live;
         if open && !self.open {
+            self.closing = false;
+            self.close_timer = None;
             let forced = self.ui.read(cx).advanced_on_open;
             self.view = if forced == Some(true) { GoLiveView::Settings } else { GoLiveView::Launch };
             self.advanced = forced.unwrap_or_else(|| settings(cx).advanced_open);
@@ -443,8 +491,28 @@ impl Render for GoLiveDialog {
             self.open_gen = self.open_gen.wrapping_add(1);
             self.view_gen = 0;
             self.view_dir = 0.;
+            self.tab_gen = 0;
+            self.tab_dir = 0.;
             self.morph_from_h = 0.;
             cx.defer(fit_to_encoders);
+        } else if !open && self.open {
+            if cx.reduce_motion() {
+                self.closing = false;
+                self.close_timer = None;
+            } else {
+                self.closing = true;
+                self.close_timer = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(Duration::from_millis(180)).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.close_timer = None;
+                        if !this.open {
+                            this.closing = false;
+                            this.keep_sources_fresh(false, false, cx);
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
         }
         self.open = open;
         decibell_shell::probes::flag("go-live-open", open);
@@ -461,7 +529,7 @@ impl Render for GoLiveDialog {
         let split = sources::supported();
         let starting = phase == OwnStreamPhase::Starting;
         self.keep_apps_fresh(open && sound_available, cx);
-        self.keep_sources_fresh(open, cx);
+        self.keep_sources_fresh(open, self.closing, cx);
 
         let mut modal = Modal::new("go-live", open)
             .padding(24., 24.)
@@ -478,7 +546,7 @@ impl Render for GoLiveDialog {
                 entity.update(cx, |this, cx| this.start_stream(cx));
             });
         }
-        if !open {
+        if !open && !self.closing {
             return modal.into_any_element();
         }
 
@@ -525,9 +593,19 @@ impl Render for GoLiveDialog {
         };
 
         let card = match self.view {
-            GoLiveView::Launch if split => {
-                self.render_windows_launch(&s, sound_available, share_audio, starting, error, card_w, max_h, view_t, cx)
-            }
+            GoLiveView::Launch if split => self.render_windows_launch(
+                &s,
+                sound_available,
+                share_audio,
+                starting,
+                error,
+                card_w,
+                target_base_w,
+                max_h,
+                view_t,
+                window,
+                cx,
+            ),
             GoLiveView::Launch => {
                 self.render_portal_launch(&s, sound_available, share_audio, starting, error, card_w, max_h, view_t, cx)
             }
@@ -565,8 +643,10 @@ impl GoLiveDialog {
         starting: bool,
         error: Option<SharedString>,
         card_w: f32,
+        target_launch_w: f32,
         max_h: gpui::Pixels,
         view_t: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let close_click = cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx));
@@ -658,7 +738,48 @@ impl GoLiveDialog {
                     .child(close_button(close_click, cx)),
             );
 
-        let body = self.source_grid(starting, cx);
+        let launch_max_h = f32::from(max_h.min(px(620.)));
+        let footer_h = {
+            let h = self.settings_footer_h.get();
+            if h > 1. { h } else { 52. }
+        };
+        let max_body_h = (launch_max_h - 52. - footer_h - 2.).max(120.);
+        let width_settled = (card_w - target_launch_w).abs() < 1.;
+        let shown_count = count(tab);
+        let is_error = self.sources_error.is_some();
+        let cached = self.sources_content_h[tab as usize].get();
+        let natural_body_h = if cached.0 == shown_count
+            && cached.1 == self.sources_loaded
+            && cached.2 == is_error
+            && cached.3 > 1.
+        {
+            cached.3
+        } else {
+            self.estimate_source_grid_h(target_launch_w, shown_count)
+        };
+        let target_body_h = natural_body_h.min(max_body_h);
+        let grid_h = motion::transition(
+            window,
+            cx,
+            SharedString::from(format!("go-live-grid-h-{}", self.open_gen)),
+            target_body_h,
+            GRID_HEIGHT,
+        );
+        let animating_grid_h = width_settled && (grid_h - target_body_h).abs() >= 0.5;
+        let tab_t = if self.tab_dir == 0. {
+            1.
+        } else {
+            motion::transition_from(
+                window,
+                cx,
+                SharedString::from(format!("go-live-tab-{}-{}", self.open_gen, self.tab_gen)),
+                0.,
+                1.,
+                TAB_ENTER,
+            )
+        };
+
+        let body = self.source_grid(starting, width_settled, tab_t, cx);
         let summary_text = format!(
             "{} · {}",
             quality_summary(s),
@@ -738,9 +859,10 @@ impl GoLiveDialog {
                     .left(px(slide_x))
                     .opacity(view_t)
                     .flex()
-                    .flex_1()
                     .min_h_0()
                     .flex_col()
+                    .when(animating_grid_h, |this| this.flex_none().h(px(grid_h)).overflow_hidden())
+                    .when(!animating_grid_h, |this| this.flex_1())
                     .child(body),
             )
             .child(footer)
@@ -1165,13 +1287,47 @@ impl GoLiveDialog {
             .into_any_element()
     }
 
+    /// Estimates the natural unclipped height of the padded source grid for the active tab before
+    /// its first paint, so the card starts resizing immediately on tab switch without a 1-frame snap.
+    fn estimate_source_grid_h(&self, card_w: f32, shown_count: usize) -> f32 {
+        let tab = self.source_tab;
+        let columns: usize = if tab == SourceKind::Window { 3 } else { 2 };
+        let gap = 10.;
+        let pad = 32.;
+        let inner_w = (card_w - 2. - pad).max(120.);
+        let tile_w = (inner_w - gap * (columns as f32 - 1.)) / columns as f32;
+        let frame_h = (tile_w - 2.).max(16.) * 9. / 16. + 1.;
+        if !self.sources_loaded {
+            let tiles: usize = if tab == SourceKind::Screen { 2 } else { 6 };
+            let rows = tiles.div_ceil(columns);
+            let tile_h = frame_h + 30.;
+            return pad + rows as f32 * tile_h + (rows.saturating_sub(1) as f32) * gap;
+        }
+        if self.sources_error.is_some() {
+            return 114.;
+        }
+        if shown_count == 0 {
+            return 158.;
+        }
+        let rows = shown_count.div_ceil(columns);
+        let tile_h = frame_h + 36.;
+        pad + rows as f32 * tile_h + (rows.saturating_sub(1) as f32) * gap
+    }
+
     /// Windows source grid: clicking any tile immediately starts streaming that source.
-    fn source_grid(&self, starting: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn source_grid(
+        &self,
+        starting: bool,
+        record_natural_h: bool,
+        tab_t: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let style = theme.style;
         let tab = self.source_tab;
         let picked = Model::global(cx).live.voice.own_stream.read(cx).source_id.clone();
         let shown: Vec<&GridSource> = self.sources.iter().filter(|s| s.kind == tab).collect();
+        let shown_count = shown.len();
         let columns = if tab == SourceKind::Window { 3 } else { 2 };
 
         let content: AnyElement = if !self.sources_loaded {
@@ -1351,14 +1507,30 @@ impl GoLiveDialog {
                 .into_any_element()
         };
 
+        let tab_slide_x = 10. * self.tab_dir * (1. - tab_t);
+        let tab_opacity = 0.25 + 0.75 * tab_t;
+        let inner = div()
+            .flex_none()
+            .relative()
+            .w_full()
+            .p_4()
+            .when(record_natural_h, |this| {
+                this.child(record_source_grid_height(
+                    self.sources_content_h[tab as usize].clone(),
+                    shown_count,
+                    self.sources_loaded,
+                    self.sources_error.is_some(),
+                ))
+            })
+            .child(div().relative().left(px(tab_slide_x)).opacity(tab_opacity).child(content));
+
         div()
             .id("go-live-sources")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .bg(theme.color_bg_primary)
-            .p_4()
-            .child(content)
+            .child(inner)
             .into_any_element()
     }
 }

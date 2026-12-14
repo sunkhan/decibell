@@ -311,6 +311,7 @@ impl RenderOnce for SettingsWindow {
             .child(pane);
 
         Modal::new(id, self.open)
+            .large()
             .padding(pad_x, pad_y)
             .on_close(move |request, window, cx| {
                 if let Some(handler) = &on_close {
