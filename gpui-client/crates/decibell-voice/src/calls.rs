@@ -319,6 +319,7 @@ pub struct CallStage {
     /// middle.
     video_bounds: decibell_common::BoundsCell,
     pointer_lock_active: bool,
+    cursor_clip_active: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     takeover_was_engaged: bool,
     _subs: Vec<Subscription>,
     _watch: Watch,
@@ -379,6 +380,7 @@ impl CallStage {
             video_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             video_bounds: decibell_common::BoundsCell::new(),
             pointer_lock_active: false,
+            cursor_clip_active: Rc::new(Cell::new(None)),
             takeover_was_engaged: false,
             _subs: subs,
             _watch: watch,
@@ -609,6 +611,7 @@ impl Render for CallStage {
         crate::trace("CallStage");
         let model = Model::global(cx).clone();
         let Some((peer, status)) = Self::call(cx) else {
+            crate::takeover::sync_cursor_clip(&self.cursor_clip_active, None, window);
             crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, false, window);
             self.takeover_was_engaged = false;
             return div().into_any_element();
@@ -779,9 +782,9 @@ impl Render for CallStage {
                     .into_any_element()
             });
             let docked = dock(true, volume, cx);
-            let stalled = {
+            let (picture, stalled) = {
                 let state = crate::video_events::StreamStates::global(cx).read(cx).get(uid);
-                state.picture.is_some() && state.stalled && viewer.stream().is_stalled()
+                (state.picture, state.picture.is_some() && state.stalled && viewer.stream().is_stalled())
             };
             let chips = (stage_w >= CHIPS_MIN_W).then(|| {
                 div()
@@ -814,11 +817,20 @@ impl Render for CallStage {
                     })
             });
             let takeover_enabled = info.as_ref().is_some_and(|i| i.takeover_enabled);
-            let stream_w = info.as_ref().map_or(0, |i| i.width);
-            let stream_h = info.as_ref().map_or(0, |i| i.height);
-            let (takeover_kbm, takeover_engaged, takeover_relative) = {
+            let stream_stats = viewer.stream().stats();
+            let (stream_w, stream_h) = picture
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .or_else(|| (stream_stats.width > 0 && stream_stats.height > 0).then_some((stream_stats.width, stream_stats.height)))
+                .or_else(|| info.as_ref().filter(|i| i.width > 0 && i.height > 0).map(|i| (i.width, i.height)))
+                .unwrap_or((0, 0));
+            let (takeover_kbm, takeover_engaged, takeover_relative, takeover_confine) = {
                 let t = model.live.voice.takeover.read(cx);
-                (t.has_kb_mouse(uid), t.is_engaged(uid), t.is_relative_mouse(uid))
+                (
+                    t.has_kb_mouse(uid),
+                    t.is_engaged(uid),
+                    t.is_relative_mouse(uid),
+                    t.is_confine_cursor(uid),
+                )
             };
             let kbm_engaged_now = takeover_kbm && takeover_engaged;
             if kbm_engaged_now && !window.is_window_active() {
@@ -829,6 +841,14 @@ impl Render for CallStage {
             self.takeover_was_engaged = kbm_engaged_now && window.is_window_active();
             let want_pointer_lock =
                 takeover_kbm && takeover_engaged && takeover_relative && window.is_window_active();
+            let want_cursor_clip = takeover_kbm
+                && takeover_engaged
+                && !takeover_relative
+                && takeover_confine
+                && window.is_window_active();
+            if !want_cursor_clip {
+                crate::takeover::sync_cursor_clip(&self.cursor_clip_active, None, window);
+            }
             crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, want_pointer_lock, window);
             let takeover_btn = crate::takeover::viewer_action_button(uid, takeover_enabled, own, cx);
             let takeover_chip = crate::takeover::viewer_status_chip(uid, &label, cx);
@@ -961,6 +981,12 @@ impl Render for CallStage {
                 }))
                 .children(decibell_shell::probes::probe("call-video"))
                 .children(crate::takeover::window_mouse_up_guard(uid, kbm_engaged_now))
+                .child(crate::takeover::cursor_clip_guard(
+                    self.cursor_clip_active.clone(),
+                    want_cursor_clip,
+                    stream_w,
+                    stream_h,
+                ))
                 .child(div().size_full().child(VideoView::new(&viewer).fit(Fit::Contain)))
                 .when(stalled, |this| this.child(scrim::reconnecting(cx)))
                 .children(takeover_chip)
@@ -1039,6 +1065,7 @@ impl Render for CallStage {
                 .children(chips)
                 .into_any_element()
         } else {
+            crate::takeover::sync_cursor_clip(&self.cursor_clip_active, None, window);
             crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, false, window);
             self.takeover_was_engaged = false;
             let tiles_cell = self.tiles_size.clone();

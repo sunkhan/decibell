@@ -298,13 +298,14 @@ fn a_120_fps_stream_is_paced_inside_its_frame_budget_on_a_real_socket() {
         }
     }
 
-    // Deltas: 25 chunks + 5 parity = 30 datagrams, over one burst: paced too, in two
-    // bursts half the budget apart, well inside the interval.
+    // Deltas: 25 chunks + 5 parity = 30 datagrams, over one burst: paced too, in
+    // 4 bursts of 8 across the budget, well inside the interval.
     assert_eq!(sizes[1].1, 30);
     let delta = pace_plan(30, 8_333).expect("a 30-datagram delta at 120 fps is paced");
-    assert_eq!((delta.burst, delta.gap), (PACE_BURST, Duration::from_micros(3_333 / 2)));
+    let delta_groups = 30usize.div_ceil(delta.burst) as u32;
+    assert_eq!((delta.burst, delta.gap), (PACE_BURST, Duration::from_micros(3_333 / delta_groups as u64)));
     for (i, d) in spent.iter().enumerate().filter(|(i, _)| i % 60 != 0) {
-        assert_eq!(*d, delta.gap, "delta {i}'s one pause");
+        assert_eq!(*d, delta.gap * (delta_groups - 1), "delta {i}'s pauses");
         assert!(*d < interval);
     }
     let total: Duration = spent.iter().sum();

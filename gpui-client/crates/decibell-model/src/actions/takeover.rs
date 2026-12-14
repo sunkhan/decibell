@@ -87,6 +87,10 @@ pub fn viewer_set_relative_mouse(relative: bool, cx: &mut App) {
     apply_snapshot(core_takeover::viewer_set_relative_mouse(relative), cx);
 }
 
+pub fn viewer_set_confine_cursor(confine: bool, cx: &mut App) {
+    apply_snapshot(core_takeover::viewer_set_confine_cursor(confine), cx);
+}
+
 pub fn reprobe_gamepad_backend(cx: &mut App) {
     apply_snapshot(core_takeover::reprobe_gamepad_backend(), cx);
 }

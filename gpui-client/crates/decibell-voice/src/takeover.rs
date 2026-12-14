@@ -1,6 +1,9 @@
 //! Shared UI helpers and input-routing math for remote game takeover
 //! (`FocusView`, `CallStage`, `VoicePane`, `GoLiveDialog`).
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use decibell_common::user_name;
 use decibell_model::actions::takeover::{
     self, CAP_GAMEPAD, CAP_KB_MOUSE, MOUSE_BTN_LEFT, MOUSE_BTN_MIDDLE, MOUSE_BTN_RIGHT,
@@ -49,15 +52,49 @@ pub fn mouse_button_mask(btn: MouseButton) -> Option<u8> {
     }
 }
 
-/// Map a point inside `bounds` (the `VideoView` box rendered with `Fit::Contain`)
-/// to normalized `(0.0..=1.0, 0.0..=1.0)` coordinates inside the stream picture.
-/// Returns `None` when the pointer is over a letterbox bar or bounds are empty.
-pub fn fit_contain_norm(
+/// Synchronize GPUI window cursor confinement with viewer stream-area lock.
+pub fn sync_cursor_clip(
+    active: &Cell<Option<Bounds<Pixels>>>,
+    target: Option<Bounds<Pixels>>,
+    window: &Window,
+) {
+    if active.get() == target {
+        return;
+    }
+    active.set(target);
+    window.set_cursor_clip(target);
+}
+
+/// Overlay 100%-size transparent canvas mounted inside the video box so cursor
+/// confinement tracks the exact current-frame fitted stream rect (including on
+/// window resize and fullscreen transitions, with zero 1-frame lag).
+pub fn cursor_clip_guard(
+    active: Rc<Cell<Option<Bounds<Pixels>>>>,
+    want_clip: bool,
+    stream_w: u32,
+    stream_h: u32,
+) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let target = want_clip
+                .then(|| fit_contain_rect(bounds, stream_w, stream_h))
+                .flatten();
+            sync_cursor_clip(&active, target, window);
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
+/// Compute the exact fitted picture rectangle (`Fit::Contain`) inside `bounds`.
+/// Returns `None` when `bounds` is empty.
+pub fn fit_contain_rect(
     bounds: Bounds<Pixels>,
     stream_w: u32,
     stream_h: u32,
-    pos: Point<Pixels>,
-) -> Option<(f32, f32)> {
+) -> Option<Bounds<Pixels>> {
     let bw = f32::from(bounds.size.width);
     let bh = f32::from(bounds.size.height);
     if bw <= 1.0 || bh <= 1.0 {
@@ -76,13 +113,56 @@ pub fn fit_contain_norm(
     };
     let ox = f32::from(bounds.origin.x) + (bw - cw) * 0.5;
     let oy = f32::from(bounds.origin.y) + (bh - ch) * 0.5;
-    let rx = (f32::from(pos.x) - ox) / cw;
-    let ry = (f32::from(pos.y) - oy) / ch;
-    if (0.0..=1.0).contains(&rx) && (0.0..=1.0).contains(&ry) {
-        Some((rx, ry))
-    } else {
-        None
+    Some(Bounds::new(
+        gpui::point(gpui::px(ox), gpui::px(oy)),
+        gpui::size(gpui::px(cw), gpui::px(ch)),
+    ))
+}
+
+/// Map a point inside `bounds` (the `VideoView` box rendered with `Fit::Contain`)
+/// to normalized `(0.0..=1.0, 0.0..=1.0)` coordinates inside the stream picture.
+///
+/// Snaps the outermost 1-logical-pixel border to exact `0.0` / `1.0` so OS
+/// half-open cursor clipping (`right - 1` / `bottom - 1`) still hits the exact
+/// remote screen edge for edge-panning games (e.g. Dota 2).
+///
+/// When `clamp_edges` is `true` (cursor confined to stream area), coordinates
+/// slightly outside the rect from subpixel rounding are clamped to `0.0..=1.0`
+/// instead of being dropped.
+pub fn fit_contain_norm(
+    bounds: Bounds<Pixels>,
+    stream_w: u32,
+    stream_h: u32,
+    pos: Point<Pixels>,
+    clamp_edges: bool,
+) -> Option<(f32, f32)> {
+    let rect = fit_contain_rect(bounds, stream_w, stream_h)?;
+    let ox = f32::from(rect.origin.x);
+    let oy = f32::from(rect.origin.y);
+    let cw = f32::from(rect.size.width);
+    let ch = f32::from(rect.size.height);
+    let px = f32::from(pos.x);
+    let py = f32::from(pos.y);
+    let raw_rx = (px - ox) / cw;
+    let raw_ry = (py - oy) / ch;
+    if !clamp_edges && (!(0.0..=1.0).contains(&raw_rx) || !(0.0..=1.0).contains(&raw_ry)) {
+        return None;
     }
+    let rx = if px <= ox + 0.5 {
+        0.0
+    } else if px >= ox + cw - 1.0 {
+        1.0
+    } else {
+        raw_rx.clamp(0.0, 1.0)
+    };
+    let ry = if py <= oy + 0.5 {
+        0.0
+    } else if py >= oy + ch - 1.0 {
+        1.0
+    } else {
+        raw_ry.clamp(0.0, 1.0)
+    };
+    Some((rx, ry))
 }
 
 /// Returns `true` if the viewer pressed the local capture-release chord
@@ -102,6 +182,14 @@ pub fn is_toggle_relative_chord(e: &KeyDownEvent) -> bool {
     is_l && m.control && m.alt && !m.shift && !m.platform
 }
 
+/// Returns `true` if the viewer pressed `Ctrl+Alt+C` to toggle cursor confinement to the stream area.
+pub fn is_toggle_confine_chord(e: &KeyDownEvent) -> bool {
+    let m = &e.keystroke.modifiers;
+    let is_c = e.keystroke.key.eq_ignore_ascii_case("c")
+        || event_code(e.code, &e.keystroke).as_deref() == Some("KeyC");
+    is_c && m.control && m.alt && !m.shift && !m.platform
+}
+
 /// Route a focused viewer keyboard press into the core takeover engine.
 /// Returns `true` when consumed by takeover.
 pub fn handle_viewer_key_down(
@@ -113,18 +201,20 @@ pub fn handle_viewer_key_down(
     let Some(model) = cx.try_global::<Model>().cloned() else {
         return false;
     };
-    let (engaged, has_kbm, relative) = {
+    let (engaged, has_kbm, relative, confine) = {
         let t = model.live.voice.takeover.read(cx);
         (
             t.is_engaged(host_uid),
             t.has_kb_mouse(host_uid),
             t.is_relative_mouse(host_uid),
+            t.is_confine_cursor(host_uid),
         )
     };
     if !engaged || !has_kbm {
         return false;
     }
     if is_release_chord(e) {
+        window.set_cursor_clip(None);
         window.set_pointer_lock(None);
         takeover::viewer_set_engaged(false, cx);
         return true;
@@ -132,8 +222,17 @@ pub fn handle_viewer_key_down(
     if is_toggle_relative_chord(e) {
         if relative {
             window.set_pointer_lock(None);
+        } else {
+            window.set_cursor_clip(None);
         }
         takeover::viewer_set_relative_mouse(!relative, cx);
+        return true;
+    }
+    if is_toggle_confine_chord(e) && !relative {
+        if confine {
+            window.set_cursor_clip(None);
+        }
+        takeover::viewer_set_confine_cursor(!confine, cx);
         return true;
     }
     if let Some(code) = event_code(e.code, &e.keystroke) {
@@ -223,7 +322,8 @@ pub fn handle_viewer_mouse_move(
     if e.pressed_button.is_none() {
         takeover::viewer_clear_mouse_buttons();
     }
-    if let Some((nx, ny)) = fit_contain_norm(bounds, stream_w, stream_h, e.position) {
+    let clamp_edges = t.is_confine_cursor(host_uid);
+    if let Some((nx, ny)) = fit_contain_norm(bounds, stream_w, stream_h, e.position, clamp_edges) {
         takeover::viewer_push_mouse_abs(nx, ny);
     }
 }
@@ -240,12 +340,13 @@ pub fn handle_viewer_mouse_down(
     let Some(model) = cx.try_global::<Model>().cloned() else {
         return false;
     };
-    let (has_kbm, engaged, relative) = {
+    let (has_kbm, engaged, relative, confine) = {
         let t = model.live.voice.takeover.read(cx);
         (
             t.has_kb_mouse(host_uid),
             t.is_engaged(host_uid),
             t.is_relative_mouse(host_uid),
+            t.is_confine_cursor(host_uid),
         )
     };
     if !has_kbm {
@@ -259,7 +360,7 @@ pub fn handle_viewer_mouse_down(
         return false;
     }
     if !relative
-        && let Some((nx, ny)) = fit_contain_norm(bounds, stream_w, stream_h, e.position)
+        && let Some((nx, ny)) = fit_contain_norm(bounds, stream_w, stream_h, e.position, confine)
     {
         takeover::viewer_push_mouse_abs(nx, ny);
     }
@@ -565,11 +666,59 @@ pub fn viewer_action_button(
     if let Some(grant) = t.viewer_grant().filter(|g| g.host_uid == host_uid) {
         let has_kbm = (grant.caps & CAP_KB_MOUSE) != 0;
         let relative = grant.relative_mouse;
+        let confine = grant.confine_cursor;
         return Some(
             div()
                 .flex()
                 .items_center()
                 .gap_1p5()
+                .when(has_kbm && !relative, |this| {
+                    this.child(
+                        div()
+                            .id("takeover-viewer-cursor-confine")
+                            .h_8()
+                            .px_2p5()
+                            .flex()
+                            .items_center()
+                            .rounded(theme.radius_md)
+                            .bg(if confine { theme.color_accent } else { black(0.65) })
+                            .border_1()
+                            .border_color(if confine {
+                                theme.color_accent
+                            } else {
+                                white(0.2)
+                            })
+                            .hover(|st| st.opacity(0.9))
+                            .cursor_pointer()
+                            .tooltip(title_tooltip(if confine {
+                                "Allow cursor to leave stream area (Ctrl+Alt+C)"
+                            } else {
+                                "Keep cursor inside stream area for edge-panning games (Ctrl+Alt+C)"
+                            }))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                if confine {
+                                    window.set_cursor_clip(None);
+                                    takeover::viewer_set_confine_cursor(false, cx);
+                                } else {
+                                    takeover::viewer_set_confine_cursor(true, cx);
+                                    takeover::viewer_set_engaged(true, cx);
+                                }
+                            })
+                            .child(
+                                Label::new(if confine { "Cursor Locked" } else { "Lock Cursor" })
+                                    .size(12.)
+                                    .weight(600.)
+                                    .color(if confine {
+                                        theme.color_on_accent
+                                    } else {
+                                        white(0.95)
+                                    })
+                                    .nowrap(),
+                            ),
+                    )
+                })
                 .when(has_kbm, |this| {
                     this.child(
                         div()
@@ -600,6 +749,7 @@ pub fn viewer_action_button(
                                     window.set_pointer_lock(None);
                                     takeover::viewer_set_relative_mouse(false, cx);
                                 } else {
+                                    window.set_cursor_clip(None);
                                     takeover::viewer_set_relative_mouse(true, cx);
                                     takeover::viewer_set_engaged(true, cx);
                                 }
@@ -632,6 +782,7 @@ pub fn viewer_action_button(
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(|_: &ClickEvent, window, cx| {
                             cx.stop_propagation();
+                            window.set_cursor_clip(None);
                             window.set_pointer_lock(None);
                             takeover::viewer_release(cx);
                         })
@@ -792,10 +943,12 @@ pub fn viewer_status_chip(host_uid: Uid, host_label: &str, cx: &App) -> Option<A
             } else {
                 format!("Controlling {host_label}")
             };
-            (
-                format!("{prefix} — Shift+Esc to pause · Ctrl+Alt+L for 3D mouse"),
-                theme.color_accent.opacity(0.7),
-            )
+            let hint = if grant.confine_cursor {
+                "Shift+Esc to free cursor · Ctrl+Alt+L for 3D mouse"
+            } else {
+                "Shift+Esc to pause · Ctrl+Alt+L for 3D mouse"
+            };
+            (format!("{prefix} — {hint}"), theme.color_accent.opacity(0.7))
         }
     } else if has_pad {
         (
@@ -861,10 +1014,27 @@ mod tests {
         // 16:9 stream inside a wider 2000x1000 container → pillarboxed
         // content width = 1000 * 16/9 = 1777.78, ox = (2000 - 1777.78)/2 = 111.11
         let bounds = Bounds::new(point(px(0.), px(0.)), size(px(2000.), px(1000.)));
-        assert_eq!(fit_contain_norm(bounds, 1920, 1080, point(px(50.), px(500.))), None);
-        let (nx, ny) = fit_contain_norm(bounds, 1920, 1080, point(px(1000.), px(500.))).unwrap();
+        assert_eq!(fit_contain_norm(bounds, 1920, 1080, point(px(50.), px(500.)), false), None);
+        let (nx, ny) = fit_contain_norm(bounds, 1920, 1080, point(px(1000.), px(500.)), false).unwrap();
         assert!((nx - 0.5).abs() < 1e-4);
         assert!((ny - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn fit_contain_norm_snaps_and_clamps_edges_for_edge_panning() {
+        let bounds = Bounds::new(point(px(100.), px(50.)), size(px(960.), px(540.)));
+        // Half-open right/bottom pixel (origin + size - 1px) snaps to exact 1.0
+        let (nx, ny) = fit_contain_norm(bounds, 1920, 1080, point(px(1059.), px(589.)), true).unwrap();
+        assert_eq!(nx, 1.0);
+        assert_eq!(ny, 1.0);
+        // Top-left edge snaps to exact 0.0
+        let (nx, ny) = fit_contain_norm(bounds, 1920, 1080, point(px(100.), px(50.)), true).unwrap();
+        assert_eq!(nx, 0.0);
+        assert_eq!(ny, 0.0);
+        // Subpixel overshoot while confined clamps cleanly instead of returning None
+        let (nx, ny) = fit_contain_norm(bounds, 1920, 1080, point(px(99.5), px(590.5)), true).unwrap();
+        assert_eq!(nx, 0.0);
+        assert_eq!(ny, 1.0);
     }
 
     #[test]

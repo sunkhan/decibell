@@ -396,7 +396,7 @@ impl VoiceEngine {
             .map_err(|e| format!("Media UDP connect failed: {}", e))?;
 
         configure_udp_socket(&voice_socket);
-        configure_udp_socket(&media_socket);
+        configure_media_udp_socket(&media_socket);
         // Community relay: transparent (Plain) transport — bytes on the wire
         // are exactly what they were before MediaSocket existed.
         let voice_socket = Arc::new(MediaSocket::plain(voice_socket, &sender_id));
@@ -908,6 +908,7 @@ fn run_video_recv_thread(
                 recv_errors.ok();
                 let mut on_control = |control| match control {
                     video_recv::Control::KeyframeRequested => {
+                        video_pipeline::note_pli_received();
                         let direct = trigger_active_keyframe();
                         log::debug!(
                             "[video-recv] Keyframe request received, signaling encoder (direct={})",
@@ -1689,12 +1690,27 @@ impl Drop for AudioStreamEngine {
 /// setsockopt on Unix, WSAIoctl + setsockopt on Windows.
 /// SIO_UDP_CONNRESET is also disabled on Windows so a bogus ICMP
 /// unreachable from one peer doesn't tear down the entire socket.
+/// Configure a voice UDP socket with 4 MB buffers, DSCP EF (`0xB8`, voice
+/// priority / WMM `AC_VO`), and Windows `SIO_UDP_CONNRESET` disabled.
 pub fn configure_udp_socket(socket: &UdpSocket) {
+    configure_udp_socket_with_tos(socket, 0xB8);
+}
+
+/// Configure a video/media UDP socket with 4 MB buffers, DSCP AF41 (`0x88`,
+/// RFC 8837 interactive video / WMM `AC_VI` — prioritized over best-effort
+/// without contending with voice `AC_VO` or tripping EF policing), and Windows
+/// `SIO_UDP_CONNRESET` disabled.
+pub fn configure_media_udp_socket(socket: &UdpSocket) {
+    configure_udp_socket_with_tos(socket, 0x88);
+}
+
+fn configure_udp_socket_with_tos(socket: &UdpSocket, dscp_tos: i32) {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
         let fd = socket.as_raw_fd();
         let buf_size: libc::c_int = 4 * 1024 * 1024;
+        let tos: libc::c_int = dscp_tos;
         unsafe {
             libc::setsockopt(
                 fd,
@@ -1710,12 +1726,11 @@ pub fn configure_udp_socket(socket: &UdpSocket) {
                 &buf_size as *const _ as *const libc::c_void,
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             );
-            let dscp_ef: libc::c_int = 0xB8;
             libc::setsockopt(
                 fd,
                 libc::IPPROTO_IP,
                 libc::IP_TOS,
-                &dscp_ef as *const _ as *const libc::c_void,
+                &tos as *const _ as *const libc::c_void,
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             );
         }
@@ -1744,13 +1759,12 @@ pub fn configure_udp_socket(socket: &UdpSocket) {
                     std::mem::size_of::<i32>(),
                 )),
             );
-            let dscp_ef: i32 = 0xB8;
             let _ = windows::Win32::Networking::WinSock::setsockopt(
                 windows::Win32::Networking::WinSock::SOCKET(sock as usize),
                 windows::Win32::Networking::WinSock::IPPROTO_IP.0 as i32,
                 windows::Win32::Networking::WinSock::IP_TOS as i32,
                 Some(std::slice::from_raw_parts(
-                    &dscp_ef as *const i32 as *const u8,
+                    &dscp_tos as *const i32 as *const u8,
                     std::mem::size_of::<i32>(),
                 )),
             );

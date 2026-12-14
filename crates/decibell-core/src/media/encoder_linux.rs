@@ -519,6 +519,7 @@ pub struct H264Encoder {
     /// The backend it runs on, and FFmpeg's name for it.
     pub backend: Backend,
     encoder_name: &'static str,
+    config: EncoderConfig,
     /// H.264 only: the last SPS+PPS seen on a keyframe (Annex B), spliced
     /// into keyframes that arrive without them (see with_h264_parameter_sets).
     h264_param_sets: Option<Vec<u8>>,
@@ -889,6 +890,7 @@ impl H264Encoder {
             codec: target_codec,
             backend,
             encoder_name: codec_name,
+            config: config.clone(),
             encoder,
             frame_count: 0,
             keyframe_interval: gop as u64,
@@ -911,6 +913,33 @@ impl H264Encoder {
     /// FFmpeg's name of the open encoder ("h264_nvenc", "libsvtav1", …).
     pub fn encoder_name(&self) -> &'static str {
         self.encoder_name
+    }
+
+    /// Snapshot of the configuration this encoder was opened with.
+    pub fn config(&self) -> &EncoderConfig {
+        &self.config
+    }
+
+    /// Apply an adaptive picture bitrate target live on NVENC (zero dropped
+    /// frames via `nvEncReconfigureEncoder`); returns `false` on VAAPI and
+    /// software SVT-AV1 so the encoder thread can reopen cleanly on large cuts.
+    pub fn set_bitrate_kbps(&mut self, kbps: u32) -> bool {
+        if self.backend != Backend::Nvenc {
+            return false;
+        }
+        let kbps = kbps.max(1);
+        if self.config.bitrate_kbps == kbps {
+            return true;
+        }
+        self.config.bitrate_kbps = kbps;
+        let vbv = super::bitrate_preset::rate_buffer_bits(self.encoder_name, kbps, self.config.fps.max(1));
+        unsafe {
+            let ptr = self.encoder.as_mut_ptr();
+            (*ptr).bit_rate = (kbps as i64) * 1000;
+            (*ptr).rc_max_rate = (kbps as i64) * 1000;
+            (*ptr).rc_buffer_size = vbv;
+        }
+        true
     }
 
     /// Receive one encoded packet and produce a codec-appropriate EncodedFrame.

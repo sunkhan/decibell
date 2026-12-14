@@ -66,12 +66,23 @@ const MAX_FRAME_AGE: Duration = Duration::from_secs(2);
 ///   was lost whole (nothing to NACK), a delta lost too many fragments to
 ///   repair cleanly, or its NACK retries ran out (covers slight UDP
 ///   reordering and in-group XOR parity).
-/// - `NACK_HOLD` (100 ms) while every frame between the delivery cursor and
-///   the held frame is in reassembly with a live NACK.
+/// - `NACK_HOLD` (100 ms floor, scaled up to `NACK_HOLD_MAX` = 360 ms from
+///   measured per-sender NACK RTT) while every frame between the delivery cursor
+///   and the held frame is in reassembly with a live NACK.
 const DELIVERY_HOLD: Duration = Duration::from_millis(25);
 const NACK_HOLD: Duration = Duration::from_millis(100);
-/// Spacing between NACK retries for the same missing fragment.
+const NACK_HOLD_MAX: Duration = Duration::from_millis(360);
+/// Base spacing between NACK retries for the same missing fragment (scaled up
+/// to `nack_rtt + NACK_RETRY_MARGIN` for high-RTT streamers so retry #2 never
+/// fires before retry #1 has crossed the network).
 const NACK_RETRY: Duration = Duration::from_millis(50);
+const NACK_RETRY_MARGIN: Duration = Duration::from_millis(25);
+const NACK_HOLD_MARGIN: Duration = Duration::from_millis(40);
+/// Valid bounds for a single NACK-to-resend RTT sample (below 10 ms is likely
+/// an in-flight reordered original; above 500 ms exceeds sender `HISTORY_WINDOW`).
+const MIN_RTT_SAMPLE: Duration = Duration::from_millis(10);
+const MAX_RTT_SAMPLE: Duration = Duration::from_millis(500);
+const MAX_NACK_PROBES: usize = 64;
 /// Short reorder grace before NACKing a hole behind `highest_index` or a
 /// later frame: keeps 1–5 ms UDP packet/FEC reordering from firing spurious
 /// NACKs on clean or FEC-repaired links.
@@ -97,7 +108,7 @@ const _: () = assert!(TAIL_QUIET.as_millis() >= super::video_pipeline::MAX_PACE_
 /// sent in full (`SenderState::later_frame_seen`): about half a second at
 /// 120 fps, far below a restarted stream's distance from its old ids.
 const LATER_FRAME_SPAN: u32 = 64;
-const MAX_PENDING_DELIVERY: usize = 32;
+const MAX_PENDING_DELIVERY: usize = 64;
 
 /// A keyframe behind the delivery cursor by less than this is a late
 /// retransmit (drop); by this much or more it's a stream restart with
@@ -557,10 +568,20 @@ struct SenderState {
     /// lost); deltas are undecodable in that state and are dropped.
     next_delivery: Option<u32>,
     nack_tracking: HashMap<(u32, u16), (Instant, u32)>, // (frame_id, pkt_idx) -> (last_nack_time, retry_count)
+    /// First-NACK send timestamps kept briefly (up to `MAX_RTT_SAMPLE`, even if
+    /// the frame expires before a cold-start high-RTT resend returns) so the
+    /// receiver learns each streamer's actual viewer↔streamer RTT.
+    nack_probes: HashMap<(u32, u16), Instant>,
+    /// Smoothed NACK-to-resend RTT observed for this streamer.
+    nack_rtt: Option<Duration>,
     /// True once any keyframe has been delivered — drives the PLI
     /// cadence (aggressive until first picture, relaxed after).
     has_keyframe: bool,
     last_pli: Option<Instant>,
+    /// Number of consecutive PLIs emitted without a complete keyframe restoring
+    /// the chain; backs off warm PLI cadence (1x -> 2x -> 4x) under sustained
+    /// congestion so giant IDRs don't amplify an uplink overload.
+    consecutive_plis: u32,
     last_activity: Instant,
     /// Sticky PLI request raised by delivery-order give-ups; consumed
     /// by check_missing.
@@ -583,13 +604,88 @@ impl SenderState {
             pending_delivery: BTreeMap::new(),
             next_delivery: None,
             nack_tracking: HashMap::new(),
+            nack_probes: HashMap::new(),
+            nack_rtt: None,
             has_keyframe: false,
             last_pli: None,
+            consecutive_plis: 0,
             last_activity: now,
             want_pli: false,
             lost_since_delivery: false,
             last_keyframe: None,
             early_fec: Vec::new(),
+        }
+    }
+
+    fn record_nack_probe(
+        nack_probes: &mut HashMap<(u32, u16), Instant>,
+        frame_id: u32,
+        idx: u16,
+        now: Instant,
+    ) {
+        if nack_probes.len() >= MAX_NACK_PROBES {
+            nack_probes
+                .retain(|_, sent_at| now.saturating_duration_since(*sent_at) <= MAX_RTT_SAMPLE);
+            if nack_probes.len() >= MAX_NACK_PROBES {
+                if let Some(&oldest) = nack_probes
+                    .iter()
+                    .min_by_key(|(_, &t)| t)
+                    .map(|(k, _)| k)
+                {
+                    nack_probes.remove(&oldest);
+                }
+            }
+        }
+        nack_probes.entry((frame_id, idx)).or_insert(now);
+    }
+
+    fn record_nack_probe_arrival(&mut self, frame_id: u32, idx: u16, now: Instant) {
+        if self.nack_probes.is_empty() {
+            return;
+        }
+        let Some(sent_at) = self.nack_probes.remove(&(frame_id, idx)) else {
+            return;
+        };
+        let sample = now.saturating_duration_since(sent_at);
+        if sample < MIN_RTT_SAMPLE || sample > MAX_RTT_SAMPLE {
+            return;
+        }
+        self.nack_rtt = Some(match self.nack_rtt {
+            None => sample,
+            Some(prev) => {
+                // Fast-rise (1/2) on higher RTT so high-ping streamers adapt
+                // immediately; gentler decay (1/4) so occasional reordered
+                // packets don't pull the hold below real RTT.
+                let prev_us = prev.as_micros() as u64;
+                let s_us = sample.as_micros() as u64;
+                let next_us = if s_us >= prev_us {
+                    (prev_us + s_us) / 2
+                } else {
+                    (prev_us * 3 + s_us) / 4
+                };
+                Duration::from_micros(next_us)
+            }
+        });
+    }
+
+    /// Effective per-streamer NACK retry spacing: `base` (50 ms) for low-ping
+    /// streamers, scaled up to `nack_rtt + 25 ms` (capped at `NACK_HOLD_MAX / 2`)
+    /// so retry #2 waits for retry #1's round trip on high-RTT links.
+    fn effective_nack_retry(&self, base: Duration) -> Duration {
+        match self.nack_rtt {
+            Some(rtt) => base.max(rtt + NACK_RETRY_MARGIN).min(NACK_HOLD_MAX / 2),
+            None => base,
+        }
+    }
+
+    /// Effective per-streamer NACK hold: `NACK_HOLD` (100 ms) for low-ping
+    /// streamers, scaled up to `2 * nack_rtt + 40 ms` (clamped to `360 ms`,
+    /// comfortably within `VideoSender`'s 500 ms history window) so high-RTT
+    /// streamers complete NACK repair instead of breaking the chain for a PLI.
+    fn effective_nack_hold(&self) -> Duration {
+        match self.nack_rtt {
+            Some(rtt) => (rtt * 2 + NACK_HOLD_MARGIN).clamp(NACK_HOLD, NACK_HOLD_MAX),
+            None => NACK_HOLD,
         }
     }
 
@@ -713,6 +809,7 @@ impl SenderState {
             self.next_delivery = Some(fid.wrapping_add(1));
             self.has_keyframe = true;
             self.want_pli = false;
+            self.consecutive_plis = 0;
             self.last_keyframe = Some((fid, now));
             let mut frame = frame;
             frame.discontinuity = std::mem::take(&mut self.lost_since_delivery);
@@ -887,6 +984,7 @@ impl SenderState {
         now: Instant,
         nack_timeout: Duration,
         nack_retry: Duration,
+        nack_hold: Duration,
         max_nack_retries: u32,
         spare: &mut Vec<AssemblyScratch>,
     ) {
@@ -896,7 +994,7 @@ impl SenderState {
             .next()
             .and_then(|(&fid, (held_at, _))| {
                 let held_for = now.saturating_duration_since(*held_at);
-                let hold = if held_for <= NACK_HOLD
+                let hold = if held_for <= nack_hold
                     && self.predecessor_has_live_nack(
                         fid,
                         now,
@@ -904,7 +1002,7 @@ impl SenderState {
                         nack_retry,
                         max_nack_retries,
                     ) {
-                    NACK_HOLD
+                    nack_hold
                 } else {
                     DELIVERY_HOLD
                 };
@@ -1062,6 +1160,9 @@ impl VideoReceiver {
         let sender = Self::sender_entry(&mut self.senders, frag.sender_id, now);
         let after_silence = now.duration_since(sender.last_activity) >= RESTART_SILENCE;
         sender.last_activity = now;
+        // Measure NACK-to-resend RTT before discarding late/obsolete fragments so
+        // a cold-start high-RTT streamer still teaches its RTT on the first drop.
+        sender.record_nack_probe_arrival(frame_id, packet_index, now);
 
         // Skip fragments for frames the delivery cursor has already
         // passed — late NACK retransmits for delivered frames would
@@ -1226,10 +1327,13 @@ impl VideoReceiver {
         let spare = &mut self.spare;
 
         for sender in self.senders.values_mut() {
+            let sender_nack_retry = sender.effective_nack_retry(self.nack_retry);
+            let sender_nack_hold = sender.effective_nack_hold();
             sender.expire_pending(
                 now,
                 self.nack_timeout,
-                self.nack_retry,
+                sender_nack_retry,
+                sender_nack_hold,
                 self.max_nack_retries,
                 spare,
             );
@@ -1313,11 +1417,11 @@ impl VideoReceiver {
                         let key = (frame_id, i);
                         if let Some(entry) = sender.nack_tracking.get_mut(&key) {
                             if entry.1 >= self.max_nack_retries {
-                                if now.saturating_duration_since(entry.0) >= self.nack_retry {
+                                if now.saturating_duration_since(entry.0) >= sender_nack_retry {
                                     sender.want_pli = true;
                                 }
                             } else if missing.len() < MAX_NACK_PER_PASS
-                                && now.saturating_duration_since(entry.0) >= self.nack_retry
+                                && now.saturating_duration_since(entry.0) >= sender_nack_retry
                             {
                                 missing.push(i);
                                 entry.0 = now;
@@ -1330,6 +1434,15 @@ impl VideoReceiver {
                     }
                 }
                 if !missing.is_empty() {
+                    for &idx in &missing {
+                        if sender
+                            .nack_tracking
+                            .get(&(frame_id, idx))
+                            .is_some_and(|&(_, count)| count == 1)
+                        {
+                            SenderState::record_nack_probe(&mut sender.nack_probes, frame_id, idx, now);
+                        }
+                    }
                     nacks.push(NackRequest {
                         target: sender.id.to_string(),
                         frame_id,
@@ -1342,17 +1455,27 @@ impl VideoReceiver {
                 if sender.next_delivery.is_none()
                     && sender.has_active_recovery_keyframe(
                         now,
-                        self.nack_retry,
+                        sender_nack_retry,
                         self.max_nack_retries,
                     )
                 {
                     sender.want_pli = false;
                 } else {
-                    let interval = if sender.has_keyframe {
+                    let base = if sender.has_keyframe {
                         self.pli_interval_warm
                     } else {
                         self.pli_interval_cold
                     };
+                    let mult = if sender.has_keyframe {
+                        match sender.consecutive_plis {
+                            0..=2 => 1,
+                            3 => 2,
+                            _ => 4,
+                        }
+                    } else {
+                        1
+                    };
+                    let interval = base.saturating_mul(mult);
                     let due = sender
                         .last_pli
                         .map(|t| now.duration_since(t) >= interval)
@@ -1360,6 +1483,7 @@ impl VideoReceiver {
                     if due {
                         sender.last_pli = Some(now);
                         sender.want_pli = false;
+                        sender.consecutive_plis = sender.consecutive_plis.saturating_add(1);
                         plis.push(sender.id.to_string());
                     }
                 }
@@ -1446,6 +1570,9 @@ impl VideoReceiver {
                 sender.want_pli = true;
             }
             sender.early_fec.retain(|e| now.saturating_duration_since(e.at) < stale_timeout);
+            sender
+                .nack_probes
+                .retain(|_, sent_at| now.saturating_duration_since(*sent_at) <= MAX_RTT_SAMPLE);
             let frames = &sender.frames_in_progress;
             sender
                 .nack_tracking
@@ -2182,6 +2309,126 @@ mod tests {
         let (_nacks, plis_after) = receiver.check_missing();
         assert!(plis_after.is_empty(), "healthy recovered chain emits no further PLI");
         assert!(!receiver.has_pending());
+    }
+
+    #[test]
+    fn repeated_unanswered_plis_back_off_and_reset_on_keyframe() {
+        let mut receiver = VideoReceiver::new();
+        receiver.pli_interval_warm = Duration::from_millis(20);
+        let t0 = Instant::now();
+        clock::set(Some(t0));
+        seed_keyframe(&mut receiver, "streamer1");
+
+        // Break the chain (frame 1 lost, frame 2 held past DELIVERY_HOLD).
+        assert!(receiver.process_packet(&make_packet(2, 0, 1, false, b"f2")).is_empty());
+        let mut t = t0 + DELIVERY_HOLD + Duration::from_millis(1);
+        clock::set(Some(t));
+        assert_eq!(receiver.check_missing().1.len(), 1, "PLI #1 fires immediately");
+
+        // PLI #2 and #3 still fire at 1x (20 ms) for fast transient recovery.
+        for n in 2..=3 {
+            assert!(receiver.process_packet(&make_packet(n + 1, 0, 1, false, b"d")).is_empty());
+            t += Duration::from_millis(20);
+            clock::set(Some(t));
+            assert_eq!(receiver.check_missing().1.len(), 1, "PLI #{n} at 1x");
+        }
+
+        // PLI #4 backs off to 2x (40 ms): suppressed at +20 ms, fires at +40 ms.
+        assert!(receiver.process_packet(&make_packet(5, 0, 1, false, b"d")).is_empty());
+        clock::set(Some(t + Duration::from_millis(20)));
+        assert!(receiver.check_missing().1.is_empty(), "PLI #4 throttled at 1x");
+        t += Duration::from_millis(40);
+        clock::set(Some(t));
+        assert_eq!(receiver.check_missing().1.len(), 1, "PLI #4 fires at 2x");
+
+        // PLI #5 backs off to 4x (80 ms): suppressed at +40 ms, fires at +80 ms.
+        assert!(receiver.process_packet(&make_packet(6, 0, 1, false, b"d")).is_empty());
+        clock::set(Some(t + Duration::from_millis(40)));
+        assert!(receiver.check_missing().1.is_empty(), "PLI #5 throttled at 2x");
+        t += Duration::from_millis(80);
+        clock::set(Some(t));
+        assert_eq!(receiver.check_missing().1.len(), 1, "PLI #5 fires at 4x");
+
+        // Complete keyframe resets backoff back to 1x immediately.
+        assert_eq!(receiver.process_packet(&make_packet(7, 0, 1, true, b"idr")).len(), 1);
+        assert!(receiver.process_packet(&make_packet(9, 0, 1, false, b"d")).is_empty());
+        t += DELIVERY_HOLD + Duration::from_millis(1);
+        clock::set(Some(t));
+        assert_eq!(receiver.check_missing().1.len(), 1, "post-recovery PLI fires immediately at 1x");
+
+        clock::set(None);
+    }
+
+    #[test]
+    fn high_rtt_streamer_learns_rtt_and_repairs_via_nack_without_pli() {
+        let mut receiver = VideoReceiver::new();
+        let t0 = Instant::now();
+        clock::set(Some(t0));
+        seed_keyframe(&mut receiver, "toronto");
+
+        // Drop #1 (cold start, 140 ms transatlantic RTT): frame 1 misses packets 7..9,
+        // frame 2 completes at +16 ms and is held.
+        for i in 0..7 {
+            assert!(receiver.process_packet(&make_packet_from("toronto", 1, i, 9, false, b"d")).is_empty());
+        }
+        clock::set(Some(t0 + Duration::from_millis(16)));
+        assert!(receiver.process_packet(&make_packet_from("toronto", 2, 0, 1, false, b"d2")).is_empty());
+        // Pass at +23 ms emits NACK #1 for (1, [7, 8]).
+        let nack1_at = t0 + Duration::from_millis(23);
+        clock::set(Some(nack1_at));
+        let (nacks, plis) = receiver.check_missing();
+        assert_eq!(nacks.len(), 1);
+        assert!(plis.is_empty());
+
+        // Cold-start 100 ms hold expires at +125 ms before Toronto's 140 ms resend returns.
+        clock::set(Some(t0 + Duration::from_millis(125)));
+        let (_, plis_cold) = receiver.check_missing();
+        assert_eq!(plis_cold.len(), 1, "cold start expires at 100 ms hold");
+
+        // Resend arrives 140 ms after NACK #1 (obsolete frame, yet probe teaches RTT = 140 ms!).
+        clock::set(Some(nack1_at + Duration::from_millis(140)));
+        assert!(receiver.process_packet(&make_packet_from("toronto", 1, 7, 9, false, b"r7")).is_empty());
+        let toronto = receiver.senders.values().next().unwrap();
+        assert_eq!(toronto.nack_rtt, Some(Duration::from_millis(140)));
+        assert_eq!(toronto.effective_nack_retry(NACK_RETRY), Duration::from_millis(165));
+        assert_eq!(toronto.effective_nack_hold(), Duration::from_millis(320));
+
+        // Recovery keyframe 10 restores the chain.
+        let t_rec = nack1_at + Duration::from_millis(200);
+        clock::set(Some(t_rec));
+        assert_eq!(
+            receiver.process_packet(&make_packet_from("toronto", 10, 0, 1, true, b"idr10")).len(),
+            1
+        );
+
+        // Drop #2 (warm RTT = 140 ms): frame 11 misses [7, 8], frame 12 arrives at +16 ms.
+        for i in 0..7 {
+            assert!(receiver.process_packet(&make_packet_from("toronto", 11, i, 9, false, b"d")).is_empty());
+        }
+        clock::set(Some(t_rec + Duration::from_millis(16)));
+        assert!(receiver.process_packet(&make_packet_from("toronto", 12, 0, 1, false, b"d12")).is_empty());
+        let nack2_at = t_rec + Duration::from_millis(23);
+        clock::set(Some(nack2_at));
+        let (nacks2, plis2) = receiver.check_missing();
+        assert_eq!(nacks2.len(), 1);
+        assert!(plis2.is_empty());
+
+        // At +73 ms (50 ms after NACK) and +133 ms (110 ms after NACK): NO premature retry and NO PLI!
+        for dt_ms in [50u64, 110] {
+            clock::set(Some(nack2_at + Duration::from_millis(dt_ms)));
+            let (n, p) = receiver.check_missing();
+            assert!(n.is_empty(), "no premature retry at +{dt_ms} ms");
+            assert!(p.is_empty(), "no premature PLI at +{dt_ms} ms");
+        }
+
+        // At +140 ms after NACK: Toronto's resends arrive and deliver BOTH frame 11 and frame 12 cleanly!
+        clock::set(Some(nack2_at + Duration::from_millis(140)));
+        assert!(receiver.process_packet(&make_packet_from("toronto", 11, 7, 9, false, b"r7")).is_empty());
+        let delivered = receiver.process_packet(&make_packet_from("toronto", 11, 8, 9, false, b"r8"));
+        let ids: Vec<(u32, bool)> = delivered.iter().map(|f| (f.frame_id, f.discontinuity)).collect();
+        assert_eq!(ids, vec![(11, false), (12, false)]);
+
+        clock::set(None);
     }
 
     #[test]

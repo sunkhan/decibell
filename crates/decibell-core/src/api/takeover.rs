@@ -180,6 +180,10 @@ pub fn viewer_set_relative_mouse(relative: bool) -> TakeoverSnapshot {
     remote_input::viewer_set_relative_mouse(relative)
 }
 
+pub fn viewer_set_confine_cursor(confine: bool) -> TakeoverSnapshot {
+    remote_input::viewer_set_confine_cursor(confine)
+}
+
 pub fn viewer_push_mouse_rel(dx: i16, dy: i16) {
     remote_input::viewer_push_mouse_rel(dx, dy);
 }

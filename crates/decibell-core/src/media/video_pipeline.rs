@@ -7,7 +7,7 @@
 //! 60/120 fps keyframes and high-bitrate frames do not overflow router
 //! uplink queues or the community relay's socket receive buffer.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -51,6 +51,19 @@ pub struct VideoSender {
     /// Chosen total bitrate (kbps; 0 = unset). Sizes `history` (500 ms,
     /// clamped to 256..=2048 slots) and caps resends at 10 % (a11).
     total_kbps: AtomicU32,
+    /// Current effective total bitrate (kbps; 0 = use `total_kbps`) after
+    /// adaptive congestion control. Scales the resend token bucket down
+    /// proportionally so NACK resends never exceed the reduced stream rate.
+    effective_total_kbps: AtomicU32,
+    /// True while the congestion controller is actively backing off; halves
+    /// the NACK resend budget (5 % instead of 10 %) to avoid re-inflating
+    /// an already-full uplink queue.
+    congested: AtomicBool,
+    /// Per-window telemetry atomically drained every 1 s by the encoder
+    /// thread's congestion controller (`take_loss_window`).
+    window_sent_packets: AtomicU64,
+    window_nack_packets: AtomicU64,
+    window_plis: AtomicU32,
     /// What each frame is sealed into in an encrypted channel, kept from one
     /// frame to the next (it grows to the stream's largest frame, a
     /// keyframe): sealing allocates nothing in a steady stream (D-9).
@@ -105,13 +118,14 @@ fn history_capacity(total_kbps: u32) -> usize {
         .clamp(HISTORY_MIN_SLOTS, HISTORY_MAX_SLOTS)
 }
 
-fn resend_budget_bytes_per_sec(total_kbps: u32) -> u64 {
+fn resend_budget_bytes_per_sec(total_kbps: u32, congested: bool) -> u64 {
     let kbps = if total_kbps == 0 {
         DEFAULT_TOTAL_KBPS
     } else {
         total_kbps
     } as u64;
-    kbps * 1000 / 8 / 10
+    let divisor = if congested { 20 } else { 10 };
+    (kbps * 1000 / 8 / divisor).max(1)
 }
 
 #[derive(Clone, Copy)]
@@ -286,9 +300,9 @@ impl SendHistory {
 }
 
 /// Wire datagrams (video + FEC) `send_frame_paced` emits per burst before
-/// pausing (~29 KB at 1200 B payload — comfortably inside residential router
-/// queues and <14% of an untuned 212 KB Linux SO_RCVBUF).
-const PACE_BURST: usize = 24;
+/// pausing (~9.6 KB at 1200 B payload — smooth enough for constrained
+/// 4–8 Mbps residential uplinks while still sending small P-frames in one go).
+const PACE_BURST: usize = 8;
 /// Threshold between slow streams (≤20 fps, which can spread a huge frame
 /// across 50% of the interval) and high-rate streams (30/60/120 fps, which
 /// cap pacing to 40% of the interval so the encoder thread always keeps
@@ -528,6 +542,11 @@ impl VideoSender {
             stream_salt: super::frame_crypto::next_stream_salt(),
             frame_interval_us: AtomicU32::new(0),
             total_kbps: AtomicU32::new(0),
+            effective_total_kbps: AtomicU32::new(0),
+            congested: AtomicBool::new(false),
+            window_sent_packets: AtomicU64::new(0),
+            window_nack_packets: AtomicU64::new(0),
+            window_plis: AtomicU32::new(0),
             seal_buf: Mutex::new(Vec::new()),
             history: Mutex::new(SendHistory::new()),
         }
@@ -543,6 +562,32 @@ impl VideoSender {
     /// 10 % of the total (a11).
     pub fn set_total_bitrate(&self, kbps: u32) {
         self.total_kbps.store(kbps, Ordering::Relaxed);
+        self.effective_total_kbps.store(kbps, Ordering::Relaxed);
+    }
+
+    /// Update the effective picture bitrate and congestion state chosen by
+    /// `BitrateController` so NACK resends scale down proportionally when the
+    /// stream backs off on a constrained uplink.
+    pub fn set_effective_picture_bitrate(&self, picture_kbps: u32, congested: bool) {
+        let g = FEC_GROUP_SIZE as u64;
+        let total = ((picture_kbps as u64 * (g + 1) + g - 1) / g).min(u32::MAX as u64) as u32;
+        self.effective_total_kbps.store(total.max(1), Ordering::Relaxed);
+        self.congested.store(congested, Ordering::Relaxed);
+    }
+
+    /// Record an incoming viewer PLI (keyframe request) for congestion control.
+    pub fn note_pli(&self) {
+        self.window_plis.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Atomically drain the loss/PLI counters accumulated since the last
+    /// 1-second congestion-control tick.
+    pub fn take_loss_window(&self) -> LossWindow {
+        LossWindow {
+            sent_packets: self.window_sent_packets.swap(0, Ordering::Relaxed),
+            nack_packets: self.window_nack_packets.swap(0, Ordering::Relaxed),
+            plis: self.window_plis.swap(0, Ordering::Relaxed),
+        }
     }
 
     /// Re-point the sender at a new media socket and key ring in one swap,
@@ -565,10 +610,15 @@ impl VideoSender {
         frame_id: u32,
         indices: impl Iterator<Item = u16>,
     ) -> (u32, u32) {
-        let rate_bps = resend_budget_bytes_per_sec(self.total_kbps.load(Ordering::Relaxed));
+        let eff_kbps = {
+            let e = self.effective_total_kbps.load(Ordering::Relaxed);
+            if e > 0 { e } else { self.total_kbps.load(Ordering::Relaxed) }
+        };
+        let rate_bps = resend_budget_bytes_per_sec(eff_kbps, self.congested.load(Ordering::Relaxed));
         let mut buf = [0u8; VIDEO_DATAGRAM_MAX];
         let mut resent = 0u32;
         let mut refused = 0u32;
+        let mut unique_nacks = 0u64;
         let mut now = pace_clock::now();
 
         for idx in indices {
@@ -590,8 +640,13 @@ impl VideoSender {
                     refused += 1;
                     continue;
                 }
+                // Count unique (non-deduped) lost packets before the resend
+                // token bucket so congestion control still sees true loss even
+                // when the resend cap throttles retransmissions.
+                unique_nacks += 1;
                 let len = meta.len as usize;
                 if !h.bucket.take(len, rate_bps, now) {
+                    h.meta[slot_idx].last_resend = Some(now);
                     refused += 1;
                     continue;
                 }
@@ -610,6 +665,10 @@ impl VideoSender {
             }
         }
 
+        if unique_nacks > 0 {
+            self.window_nack_packets
+                .fetch_add(unique_nacks, Ordering::Relaxed);
+        }
         super::stream_counters::nack_served(resent as u64, refused as u64);
         (resent, refused)
     }
@@ -838,6 +897,8 @@ impl VideoSender {
                 group_count = 0;
             }
         }
+        self.window_sent_packets
+            .fetch_add(total_chunks as u64, Ordering::Relaxed);
         super::stream_counters::sent(
             pace_clock::now().saturating_duration_since(started),
             plan.map(|_| slept.get()),
@@ -845,6 +906,130 @@ impl VideoSender {
             parity_bytes,
         );
         (ok, err)
+    }
+}
+
+/// Loss telemetry drained once per second from `VideoSender`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LossWindow {
+    /// Video data datagrams sent during the window (excluding FEC).
+    pub sent_packets: u64,
+    /// Unique (non-deduped) lost packet indices requested by viewers.
+    pub nack_packets: u64,
+    /// Viewer keyframe requests (PLIs) received during the window.
+    pub plis: u32,
+}
+
+/// AIMD congestion controller for outgoing screen-share picture bitrate.
+///
+/// Reacts quickly to sustained NACK loss or repeated PLI keyframe storms
+/// (multiplicative decrease) so a constrained uplink drains its router queue
+/// instead of suffering permanent bufferbloat, and probes back toward the
+/// user's configured bitrate slowly once the link stays clean.
+#[derive(Debug, Clone)]
+pub struct BitrateController {
+    configured_kbps: u32,
+    min_kbps: u32,
+    current_kbps: u32,
+    clean_ticks: u32,
+    prev_plis: u32,
+    backoff_hold: u32,
+}
+
+impl BitrateController {
+    /// Floor picture bitrate (kbps) when backing off under severe congestion.
+    const FLOOR_KBPS: u32 = 400;
+    /// Minimum packets in a 1 s window before adjusting on NACK ratio alone
+    /// (prevents idle/static screens from falsely changing bitrate).
+    const MIN_SENT_PACKETS: u64 = 10;
+    /// Clean 1 s windows required before probing upward.
+    const PROBE_DELAY_TICKS: u32 = 3;
+
+    pub fn new(configured_picture_kbps: u32) -> Self {
+        let configured_kbps = configured_picture_kbps.max(1);
+        let min_kbps = configured_kbps.min(Self::FLOOR_KBPS).max(200).min(configured_kbps);
+        Self {
+            configured_kbps,
+            min_kbps,
+            current_kbps: configured_kbps,
+            clean_ticks: 0,
+            prev_plis: 0,
+            backoff_hold: 0,
+        }
+    }
+
+    pub fn current_kbps(&self) -> u32 {
+        self.current_kbps
+    }
+
+    pub fn configured_kbps(&self) -> u32 {
+        self.configured_kbps
+    }
+
+    /// True while backed off and not yet stably clean (used to tighten the
+    /// sender's NACK resend budget from 10 % to 5 %).
+    pub fn is_congested(&self) -> bool {
+        self.current_kbps < self.configured_kbps && self.clean_ticks < 2
+    }
+
+    /// Feed one 1-second `LossWindow`. Returns `Some(new_picture_kbps)` when
+    /// the target bitrate changed.
+    pub fn on_window(&mut self, w: LossWindow) -> Option<u32> {
+        let pli_2s = self.prev_plis.saturating_add(w.plis);
+        self.prev_plis = w.plis;
+
+        if w.sent_packets < Self::MIN_SENT_PACKETS && pli_2s < 2 {
+            return None;
+        }
+
+        let loss_ratio = if w.sent_packets > 0 {
+            (w.nack_packets as f32) / (w.sent_packets as f32)
+        } else {
+            0.0
+        };
+
+        let next = if loss_ratio >= 0.10 || pli_2s >= 3 {
+            // Severe congestion / keyframe storm: cut 30% immediately every tick,
+            // consuming the PLI burst so a clean follow-up tick isn't double-penalized.
+            self.clean_ticks = 0;
+            self.backoff_hold = 0;
+            self.prev_plis = 0;
+            ((self.current_kbps as f32) * 0.70).round() as u32
+        } else if loss_ratio >= 0.03 || pli_2s >= 2 {
+            // Moderate congestion: cut 18%, then allow 1 tick for in-flight
+            // packets from the old bitrate to clear before cutting again.
+            self.clean_ticks = 0;
+            self.prev_plis = 0;
+            if self.backoff_hold > 0 {
+                self.backoff_hold -= 1;
+                return None;
+            }
+            self.backoff_hold = 1;
+            ((self.current_kbps as f32) * 0.82).round() as u32
+        } else if loss_ratio < 0.01 && w.plis == 0 {
+            self.backoff_hold = 0;
+            self.clean_ticks = self.clean_ticks.saturating_add(1);
+            if self.current_kbps >= self.configured_kbps
+                || self.clean_ticks < Self::PROBE_DELAY_TICKS
+                || (self.clean_ticks - Self::PROBE_DELAY_TICKS) % 2 != 0
+            {
+                return None;
+            }
+            let grown = ((self.current_kbps as f32) * 1.08).round() as u32;
+            grown.max(self.current_kbps.saturating_add(150))
+        } else {
+            // Hold zone (1–3 % loss or a single join-PLI): hold steady.
+            self.clean_ticks = 0;
+            self.backoff_hold = 0;
+            return None;
+        };
+
+        let clamped = next.clamp(self.min_kbps, self.configured_kbps);
+        if clamped == self.current_kbps {
+            return None;
+        }
+        self.current_kbps = clamped;
+        Some(clamped)
     }
 }
 
@@ -925,7 +1110,25 @@ struct FrameSink {
     /// Renderer-send queue and shed bookkeeping. Only `submit_renderer_frame`
     /// (one producer, the main thread) touches it, so the lock is uncontended.
     state: Mutex<SinkState>,
+    /// Lazily-spawned non-blocking NACK resend worker (`decibell-video-nack`).
+    /// Keeps `serve_nack`'s mini-burst sleeps off `decibell-video-recv` so
+    /// incoming `REMOTE_INPUT`, PLI, and PING datagrams are never delayed.
+    nack_queue: Mutex<NackQueue>,
 }
+
+enum NackQueue {
+    Unstarted,
+    Running(SyncSender<NackJob>),
+    InlineFallback,
+}
+
+struct NackJob {
+    frame_id: u32,
+    count: u16,
+    indices: [u16; MAX_RESENDS_PER_NACK],
+}
+
+const NACK_QUEUE_DEPTH: usize = 32;
 
 enum SendQueue {
     /// Not started yet; native streams never call `submit_renderer_frame`.
@@ -992,6 +1195,25 @@ fn spawn_send_thread(sender: Arc<VideoSender>) -> Option<SyncSender<QueuedFrame>
     }
 }
 
+fn spawn_nack_thread(sender: Arc<VideoSender>) -> Option<SyncSender<NackJob>> {
+    let (tx, rx) = sync_channel::<NackJob>(NACK_QUEUE_DEPTH);
+    let spawned = std::thread::Builder::new()
+        .name("decibell-video-nack".to_string())
+        .spawn(move || {
+            while let Ok(job) = rx.recv() {
+                let count = (job.count as usize).min(MAX_RESENDS_PER_NACK);
+                sender.resend(job.frame_id, job.indices[..count].iter().copied());
+            }
+        });
+    match spawned {
+        Ok(_) => Some(tx),
+        Err(e) => {
+            log::warn!("[video-nack] worker spawn failed ({e}); serving NACKs inline");
+            None
+        }
+    }
+}
+
 /// Install the active sender into the slot. Called from
 /// `start_screen_share` after constructing the engine. The
 /// `decibell-video-send` thread is spawned lazily on the first
@@ -1003,6 +1225,7 @@ pub fn set_frame_sink(sender: Arc<VideoSender>) {
             queue: SendQueue::Unstarted,
             shed: ShedState::default(),
         }),
+        nack_queue: Mutex::new(NackQueue::Unstarted),
     });
     *frame_sink_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some(sink);
 }
@@ -1035,10 +1258,55 @@ pub(crate) fn active_sender() -> Option<Arc<VideoSender>> {
         .map(|s| s.sender.clone())
 }
 
-/// Serve a viewer's NACK from the active outgoing stream, if any.
+/// Serve a viewer's NACK from the active outgoing stream without blocking
+/// `decibell-video-recv` (offloads `VideoSender::resend`'s mini-burst sleeps
+/// to a lazily-spawned bounded worker so incoming `REMOTE_INPUT` / PLI / PING
+/// datagrams are never delayed).
 pub(crate) fn serve_nack(frame_id: u32, indices: &[u16]) {
+    let Some(sink) = frame_sink_slot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    else {
+        return;
+    };
+    let count = indices.len().min(MAX_RESENDS_PER_NACK);
+    if count == 0 {
+        return;
+    }
+    let mut job_indices = [0u16; MAX_RESENDS_PER_NACK];
+    job_indices[..count].copy_from_slice(&indices[..count]);
+    let job = NackJob {
+        frame_id,
+        count: count as u16,
+        indices: job_indices,
+    };
+    let mut guard = sink.nack_queue.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(*guard, NackQueue::Unstarted) {
+        *guard = match spawn_nack_thread(sink.sender.clone()) {
+            Some(tx) => NackQueue::Running(tx),
+            None => NackQueue::InlineFallback,
+        };
+    }
+    match &*guard {
+        NackQueue::Running(tx) => {
+            // Drop excess NACKs when the bounded queue is full rather than
+            // stalling the media receive loop.
+            let _ = tx.try_send(job);
+        }
+        NackQueue::InlineFallback | NackQueue::Unstarted => {
+            drop(guard);
+            sink.sender
+                .resend(frame_id, job.indices[..count].iter().copied());
+        }
+    }
+}
+
+/// Record a received viewer PLI on the active outgoing stream (if any) so the
+/// congestion controller can detect repeated keyframe storms.
+pub(crate) fn note_pli_received() {
     if let Some(sender) = active_sender() {
-        sender.resend(frame_id, indices.iter().copied());
+        sender.note_pli();
     }
 }
 
@@ -1164,12 +1432,19 @@ mod tests {
         assert_eq!(pace_plan(PACE_BURST, 16_666), None);
         assert_eq!(pace_plan(PACE_BURST, 200_000), None);
 
-        // 60 fps (16_666 us) 180-datagram keyframe (~220 KB): 8 bursts of 24
+        // 60 fps (16_666 us) 60-datagram frame (~72 KB): 8 bursts of 8
         // spread across 40% of the frame interval (6_666 us).
+        let p60_med = pace_plan(60, 16_666).expect("60 fps medium frame is paced");
+        assert_eq!(p60_med.burst, PACE_BURST);
+        assert_eq!(p60_med.budget, Duration::from_micros(6_666));
+        assert_eq!(p60_med.gap, Duration::from_micros(6_666 / 8));
+
+        // 60 fps (16_666 us) 180-datagram keyframe (~220 KB): widens burst
+        // slightly so inter-burst sleep stays >= PACE_MIN_GAP_US (450 us).
         let p60 = pace_plan(180, 16_666).expect("60 fps keyframe is paced");
-        assert_eq!(p60.burst, PACE_BURST);
+        assert!(p60.burst > PACE_BURST && p60.burst < 24);
+        assert!(p60.gap >= Duration::from_micros(PACE_MIN_GAP_US));
         assert_eq!(p60.budget, Duration::from_micros(6_666));
-        assert_eq!(p60.gap, Duration::from_micros(6_666 / 8));
 
         // 120 fps (8_333 us) 350-datagram giant keyframe: widens burst size so
         // inter-burst sleep never drops below PACE_MIN_GAP_US (450 us).
@@ -1178,10 +1453,10 @@ mod tests {
         assert!(p120.gap >= Duration::from_micros(PACE_MIN_GAP_US));
         assert_eq!(p120.budget, Duration::from_micros(3_333));
 
-        // 5 fps (200_000 us), 240 datagrams: 10 bursts of 24 over 100 ms.
+        // 5 fps (200_000 us), 240 datagrams: 30 bursts of 8 over 100 ms.
         let p5 = pace_plan(240, 200_000).expect("5 fps large frame is paced");
         assert_eq!(p5.burst, PACE_BURST);
-        assert_eq!(p5.gap, Duration::from_micros(10_000));
+        assert_eq!(p5.gap, Duration::from_micros(100_000 / 30));
     }
 
     /// On the pacing's virtual clock (the 120 fps test's reason: a busy machine's oversleeps
@@ -1196,7 +1471,9 @@ mod tests {
         let t0 = clock.now();
         let (ok, err) = s.send_frame_paced(4, true, &frame);
         let took = clock.now() - t0;
-        assert_eq!(took, pace_plan(180, 16_666).unwrap().gap * 7, "8 bursts, 7 pauses");
+        let plan = pace_plan(180, 16_666).unwrap();
+        let groups = 180usize.div_ceil(plan.burst) as u32;
+        assert_eq!(took, plan.gap * (groups - 1), "groups-1 pauses");
         assert_eq!((ok, err), (180, 0));
         assert!(took >= Duration::from_millis(4), "expected sub-frame pacing, took {took:?}");
         assert!(took < Duration::from_millis(16), "must stay inside 60 fps frame interval, took {took:?}");
@@ -1475,5 +1752,73 @@ mod tests {
                 "total={total} gave picture={picture}"
             );
         }
+    }
+
+    #[test]
+    fn bitrate_controller_backs_off_on_loss_and_recovers_cleanly() {
+        let mut ctrl = BitrateController::new(8_333);
+        assert_eq!(ctrl.current_kbps(), 8_333);
+        assert!(!ctrl.is_congested());
+
+        // Single join-PLI with 0 loss must NOT cut bitrate.
+        assert_eq!(ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 1 }), None);
+        assert_eq!(ctrl.current_kbps(), 8_333);
+
+        // Idle screen (too few packets) must NOT cut bitrate on a lone NACK.
+        assert_eq!(ctrl.on_window(LossWindow { sent_packets: 4, nack_packets: 1, plis: 0 }), None);
+
+        // Moderate loss (5%) cuts 18% immediately, then holds 1 tick to let in-flight clear.
+        let cut1 = ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 10, plis: 0 }).unwrap();
+        assert_eq!(cut1, 6_833);
+        assert!(ctrl.is_congested());
+        assert_eq!(ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 10, plis: 0 }), None);
+        let cut2 = ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 10, plis: 0 }).unwrap();
+        assert!(cut2 < cut1);
+
+        // Severe loss (15%) or PLI storm (>=3 in 2s) cuts 30% every tick without hold.
+        let cut3 = ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 30, plis: 0 }).unwrap();
+        assert!(cut3 < cut2);
+        let cut4 = ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 3 }).unwrap();
+        assert!(cut4 < cut3);
+
+        // Clean ticks: waits 3 clean seconds before probing back up, then probes every 2 s.
+        assert_eq!(ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 0 }), None);
+        assert_eq!(ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 0 }), None);
+        let probe1 = ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 0 }).unwrap();
+        assert!(probe1 > cut4 && probe1 <= 8_333);
+        assert!(!ctrl.is_congested());
+        assert_eq!(ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 0 }), None);
+        let probe2 = ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 0, plis: 0 }).unwrap();
+        assert!(probe2 > probe1);
+
+        // Repeated severe loss clamps at the floor (400 kbps), never zero.
+        for _ in 0..20 {
+            ctrl.on_window(LossWindow { sent_packets: 200, nack_packets: 50, plis: 0 });
+        }
+        assert_eq!(ctrl.current_kbps(), 400);
+    }
+
+    #[test]
+    fn sender_loss_window_tracks_packets_unique_nacks_and_plis() {
+        let s = sender();
+        s.set_total_bitrate(10_000);
+        let clock = pace_clock::Virtual::start();
+        let t0 = clock.start_instant();
+        // Send a 5-chunk frame.
+        s.send_frame(4, true, &vec![0x33u8; UDP_MAX_PAYLOAD * 5]);
+        // First viewer NACKs [1, 2]; second viewer NACKs [1, 2] within RESEND_DEDUPE (deduped).
+        assert_eq!(s.resend(0, [1u16, 2].into_iter()), (2, 0));
+        clock.set(t0 + Duration::from_millis(10));
+        assert_eq!(s.resend(0, [1u16, 2].into_iter()), (0, 2));
+        s.note_pli();
+
+        let w = s.take_loss_window();
+        assert_eq!(w, LossWindow { sent_packets: 5, nack_packets: 2, plis: 1 });
+        // Draining resets counters to zero.
+        assert_eq!(s.take_loss_window(), LossWindow::default());
+
+        // Congested mode halves the resend budget rate.
+        assert_eq!(resend_budget_bytes_per_sec(10_000, false), 125_000);
+        assert_eq!(resend_budget_bytes_per_sec(10_000, true), 62_500);
     }
 }

@@ -37,6 +37,7 @@ folder applied in lexical order. Pin: `a3ce8d5e88e35697b2ba1cf9cb3c6816089b8281`
 | `0052-gpui-frame-pacer-timer.patch` | When `FramePacer` defers a throttled frame (`scene_animation_interval`, `thermal_frame_interval`, …), `on_request_frame` schedules one timer for the remaining deadline instead of immediately re-arming `schedule_frame` + `wake_platform`. | Re-arming `schedule_frame` on a deferred frame kept Wayland, X11 (`0004`) and Windows (`0021`) waking the UI thread on every vertical blank (e.g. 280 Hz for a 30 fps animation or throttled window) until the deadline arrived. |
 | `0053-gpui-memory-and-image-cache.patch` | `ImageCache` gains `load_image` (and `ImageCacheItem::from_image`) so `ImageSource::Image(Arc<Image>)` routes through `.image_cache(...)` instead of leaking in `App::loading_assets`; `LinuxDispatcher` caps background workers to 4; `LinuxCommon` sets the deferred system-font fallback to bundled `"Decibell Inter"`. | `ImageSource::Image` ignored `.image_cache(...)`, retaining every avatar, server banner, and stream poster in CPU + `WgpuAtlas` forever; 20 worker threads on high-core Linux machines multiplied allocator arenas; `"IBM Plex Sans"` was renamed to `"Decibell Plex"`, leaving `.SystemUIFont` able to trigger a 1,095-font system scan. |
 | `0055-gpui-pointer-lock.patch` | `Window::set_pointer_lock(Option<Box<dyn FnMut(f32, f32)>>)` (`PlatformWindow::set_pointer_lock`): confines and hides the cursor and delivers raw relative mouse deltas `(dx, dy)` directly to the callback on Windows (center 1×1 `ClipCursor` + foreground-only `WM_INPUT`, never `RIDEV_INPUTSINK`), Wayland (`zwp_pointer_constraints_v1` + `zwp_relative_pointer_v1`), and X11 (`grab_pointer` + warp-to-center). Auto-unlocks on focus loss or window close. | Remote game takeover 3D / first-person mouse look (Phase 2). Zero overhead when unlocked; direct callback bypasses GPUI hit-testing/layout/repaints per raw mouse delta. |
+| `0056-gpui-cursor-clip.patch` | `Window::set_cursor_clip(Option<Bounds<Pixels>>)` (`PlatformWindow::set_cursor_clip`): confines the visible cursor to a sub-rectangle of the window (Windows `ClipCursor` re-applied on `WM_MOVE`/`WM_SIZE`, Wayland `zwp_pointer_constraints_v1::confine_pointer` with a `wl_region`, X11 `grab_pointer` + motion clamp). Auto-releases on focus loss, minimize, or window close; yields to `set_pointer_lock`. | Remote game takeover edge-panning in RTS/MOBA games (Dota 2, LoL, etc.) in both windowed and fullscreen modes without the cursor escaping onto adjacent UI or another monitor. |
 
 ## How the patches are applied
 
@@ -935,3 +936,17 @@ Upstream: plausible, as a test-support convenience.
 **Why.** Remote game takeover Phase 2 needs unbounded relative mouse motion for 3D / first-person games without waking or repainting GPUI on every 1000 Hz mouse tick, and without using global hooks or `RIDEV_INPUTSINK`.
 
 **Cost.** Zero when pointer lock is not active (no raw-input registration, no compositor lock object, no per-frame work). Upstream: yes.
+
+## 0056: window cursor confinement to a sub-rectangle
+
+`crates/gpui/src/{platform.rs,window.rs}`, `crates/gpui_windows/src/{window.rs,events.rs}`,
+`crates/gpui_linux/src/linux/{wayland,x11}/{client.rs,window.rs}` (+328).
+
+**What.** Adds `PlatformWindow::set_cursor_clip(Option<Bounds<Pixels>>)` and `Window::set_cursor_clip(...)`:
+- **Windows (`gpui_windows`)**: converts the window-local logical `Bounds<Pixels>` using `scale_factor`, clamps to `GetClientRect`, maps via `ClientToScreen`, and calls `ClipCursor`. Re-applies on `WM_MOVE`/`WM_SIZE` and releases on `None`, `WM_ACTIVATE` `!activated`, `SIZE_MINIMIZED`, or `WM_DESTROY`. Defers to `set_pointer_lock` when active and restores confinement when pointer lock ends if still set.
+- **Wayland (`gpui_linux`)**: creates a surface-local `wl_region` and calls `zwp_pointer_constraints_v1::confine_pointer` (updating in place via `set_region` + `surface.commit` on rect changes). Mutually exclusive with `pointer_lock` to avoid `already_constrained` protocol errors; releases on `None`, pointer leave, or window close.
+- **X11 (`gpui_linux`)**: grabs the pointer to the window with a visible cursor (`NONE`) and clamps out-of-rect `XinputMotion` events back onto the clip boundary via `warp_pointer`; releases on `None`, `FocusOut`, or window close.
+
+**Why.** Remote game takeover in RTS/MOBA games (such as Dota 2) relies on pushing the visible cursor to the edges of the stream picture for camera edge-panning without escaping into surrounding app chrome, letterbox bars, or a second monitor.
+
+**Cost.** Zero when confinement is `None`. Upstream: yes.

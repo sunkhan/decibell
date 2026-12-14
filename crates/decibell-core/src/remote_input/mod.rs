@@ -219,6 +219,7 @@ pub struct ViewerGrantView {
     pub paused: bool,
     pub engaged: bool,
     pub relative_mouse: bool,
+    pub confine_cursor: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -238,6 +239,7 @@ struct ViewerGrant {
     paused: bool,
     engaged: bool,
     relative_mouse: bool,
+    confine_cursor: bool,
 }
 
 enum InjectCmd {
@@ -412,6 +414,7 @@ impl ManagerInner {
                 paused: g.paused,
                 engaged: g.engaged,
                 relative_mouse: g.relative_mouse,
+                confine_cursor: g.confine_cursor,
             }),
         }
     }
@@ -997,6 +1000,19 @@ pub fn viewer_set_relative_mouse(relative: bool) -> TakeoverSnapshot {
     snap
 }
 
+/// Viewer toggles cursor confinement to the stream area (for edge-panning games).
+pub fn viewer_set_confine_cursor(confine: bool) -> TakeoverSnapshot {
+    let snap = {
+        let mut m = manager().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(g) = &mut m.viewer_grant {
+            g.confine_cursor = confine;
+        }
+        m.snapshot()
+    };
+    emit_snapshot(snap.clone());
+    snap
+}
+
 /// Viewer pushes a raw relative mouse delta (used while pointer lock is active).
 pub fn viewer_push_mouse_rel(dx: i16, dy: i16) {
     if dx == 0 && dy == 0 {
@@ -1173,6 +1189,11 @@ pub fn on_inbound_signal(sig: InboundSignal) {
                     return;
                 }
                 m.viewer_pending = None;
+                let prev_confine = m
+                    .viewer_grant
+                    .as_ref()
+                    .filter(|g| g.host_uid == sig.from_uid)
+                    .map_or(true, |g| g.confine_cursor);
                 let grant = ViewerGrant {
                     host_uid: sig.from_uid,
                     session_id: sig.session_id,
@@ -1181,6 +1202,7 @@ pub fn on_inbound_signal(sig: InboundSignal) {
                     paused: sig.paused,
                     engaged: true,
                     relative_mouse: false,
+                    confine_cursor: prev_confine,
                 };
                 m.start_viewer_sender(&grant);
                 m.viewer_grant = Some(grant);

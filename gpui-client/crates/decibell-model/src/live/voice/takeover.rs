@@ -96,4 +96,11 @@ impl Takeover {
             .as_ref()
             .is_some_and(|g| g.host_uid == host_uid && g.relative_mouse)
     }
+
+    pub fn is_confine_cursor(&self, host_uid: Uid) -> bool {
+        self.state
+            .viewer_grant
+            .as_ref()
+            .is_some_and(|g| g.host_uid == host_uid && g.confine_cursor)
+    }
 }

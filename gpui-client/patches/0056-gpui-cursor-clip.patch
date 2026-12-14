@@ -1,0 +1,590 @@
+diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
+index 3108d9e..546628e 100644
+--- a/crates/gpui/src/platform.rs
++++ b/crates/gpui/src/platform.rs
+@@ -1356,6 +1356,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+     /// lock. Platforms also release the lock automatically when the window
+     /// loses focus or closes.
+     fn set_pointer_lock(&self, _on_delta: Option<Box<dyn FnMut(f32, f32)>>) {}
++    /// Confines the visible cursor to `bounds` (window-local logical pixels),
++    /// or releases confinement when passed `None`. Ignored while pointer lock
++    /// is active. Platforms also release confinement automatically when the
++    /// window loses focus or closes.
++    fn set_cursor_clip(&self, _bounds: Option<Bounds<Pixels>>) {}
+     fn is_active(&self) -> bool;
+     /// The current [`WindowVisibility`]. Read once when the window is created;
+     /// afterwards changes arrive through [`Self::on_visibility_change`].
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index a19ed9b..f884bed 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -7558,6 +7558,12 @@ impl Window {
+         self.platform_window.set_pointer_lock(on_delta);
+     }
+ 
++    /// Confines the visible cursor to `bounds` (window-local logical pixels),
++    /// or releases confinement when passed `None`.
++    pub fn set_cursor_clip(&self, bounds: Option<Bounds<Pixels>>) {
++        self.platform_window.set_cursor_clip(bounds);
++    }
++
+     /// Minimize the current window at the platform level.
+     pub fn minimize_window(&self) {
+         self.platform_window.minimize();
+diff --git a/crates/gpui_linux/src/linux/wayland/client.rs b/crates/gpui_linux/src/linux/wayland/client.rs
+index bb96abf..2afbf28 100644
+--- a/crates/gpui_linux/src/linux/wayland/client.rs
++++ b/crates/gpui_linux/src/linux/wayland/client.rs
+@@ -45,7 +45,7 @@ use wayland_protocols::ext::background_effect::v1::client::{
+     ext_background_effect_manager_v1, ext_background_effect_surface_v1,
+ };
+ use wayland_protocols::wp::pointer_constraints::zv1::client::{
+-    zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
++    zwp_confined_pointer_v1, zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
+ };
+ use wayland_protocols::wp::pointer_gestures::zv1::client::{
+     zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
+@@ -382,6 +382,17 @@ impl Drop for WaylandPointerLock {
+     }
+ }
+ 
++struct WaylandPointerConfinement {
++    surface_id: ObjectId,
++    confined_pointer: zwp_confined_pointer_v1::ZwpConfinedPointerV1,
++}
++
++impl Drop for WaylandPointerConfinement {
++    fn drop(&mut self) {
++        self.confined_pointer.destroy();
++    }
++}
++
+ pub(crate) struct WaylandClientState {
+     serial_tracker: SerialTracker,
+     globals: Globals,
+@@ -434,6 +445,7 @@ pub(crate) struct WaylandClientState {
+     cursor_style: Option<CursorStyle>,
+     cursor_hidden_window: Option<WaylandWindowStatePtr>,
+     pointer_lock: Option<WaylandPointerLock>,
++    pointer_confinement: Option<WaylandPointerConfinement>,
+     clipboard: Clipboard,
+     data_offers: Vec<DataOffer<WlDataOffer>>,
+     primary_data_offer: Option<DataOffer<ZwpPrimarySelectionOfferV1>>,
+@@ -854,6 +866,13 @@ impl WaylandClientStatePtr {
+         {
+             state.pointer_lock = None;
+         }
++        if state
++            .pointer_confinement
++            .as_ref()
++            .is_some_and(|conf| conf.surface_id == *surface_id)
++        {
++            state.pointer_confinement = None;
++        }
+     }
+ 
+     pub fn set_pointer_lock(
+@@ -865,6 +884,7 @@ impl WaylandClientStatePtr {
+         let mut state = client.borrow_mut();
+         let surface_id = surface.id();
+         if let Some(on_delta) = on_delta {
++            state.pointer_confinement = None;
+             state.pointer_lock = None;
+             let (Some(constraints), Some(rel_mgr), Some(wl_pointer)) = (
+                 state.globals.pointer_constraints.clone(),
+@@ -903,6 +923,68 @@ impl WaylandClientStatePtr {
+             state.restore_cursor_after_hide();
+         }
+     }
++
++    pub fn set_cursor_clip(
++        &self,
++        surface: &wl_surface::WlSurface,
++        bounds: Option<Bounds<Pixels>>,
++    ) {
++        let client = self.get_client();
++        let mut state = client.borrow_mut();
++        let surface_id = surface.id();
++        if state.pointer_lock.is_some() {
++            return;
++        }
++        if let Some(bounds) = bounds {
++            let x = f32::from(bounds.origin.x).round() as i32;
++            let y = f32::from(bounds.origin.y).round() as i32;
++            let w = (f32::from(bounds.size.width).round() as i32).max(1);
++            let h = (f32::from(bounds.size.height).round() as i32).max(1);
++            let region = state
++                .globals
++                .compositor
++                .create_region(&state.globals.qh, ());
++            region.add(x, y, w, h);
++            if let Some(conf) = state
++                .pointer_confinement
++                .as_ref()
++                .filter(|c| c.surface_id == surface_id)
++            {
++                conf.confined_pointer.set_region(Some(&region));
++                region.destroy();
++                surface.commit();
++                return;
++            }
++            state.pointer_confinement = None;
++            let (Some(constraints), Some(wl_pointer)) = (
++                state.globals.pointer_constraints.clone(),
++                state.wl_pointer.clone(),
++            ) else {
++                region.destroy();
++                return;
++            };
++            let confined_pointer = constraints.confine_pointer(
++                surface,
++                &wl_pointer,
++                Some(&region),
++                zwp_pointer_constraints_v1::Lifetime::Persistent,
++                &state.globals.qh,
++                (),
++            );
++            region.destroy();
++            surface.commit();
++            state.pointer_confinement = Some(WaylandPointerConfinement {
++                surface_id,
++                confined_pointer,
++            });
++        } else if state
++            .pointer_confinement
++            .as_ref()
++            .is_some_and(|conf| conf.surface_id == surface_id)
++        {
++            state.pointer_confinement = None;
++        }
++    }
+ }
+ 
+ impl WaylandClientState {
+@@ -1215,6 +1297,7 @@ impl WaylandConnection {
+             cursor_style: None,
+             cursor_hidden_window: None,
+             pointer_lock: None,
++            pointer_confinement: None,
+             clipboard: Clipboard::new(conn.clone(), handle.clone()),
+             data_offers: Vec::new(),
+             primary_data_offer: None,
+@@ -1815,6 +1898,18 @@ impl Dispatch<zwp_locked_pointer_v1::ZwpLockedPointerV1, ()> for WaylandClientSt
+     }
+ }
+ 
++impl Dispatch<zwp_confined_pointer_v1::ZwpConfinedPointerV1, ()> for WaylandClientStatePtr {
++    fn event(
++        _state: &mut Self,
++        _proxy: &zwp_confined_pointer_v1::ZwpConfinedPointerV1,
++        _event: <zwp_confined_pointer_v1::ZwpConfinedPointerV1 as Proxy>::Event,
++        _data: &(),
++        _conn: &Connection,
++        _qhandle: &QueueHandle<Self>,
++    ) {
++    }
++}
++
+ impl Dispatch<zwp_relative_pointer_v1::ZwpRelativePointerV1, ()> for WaylandClientStatePtr {
+     fn event(
+         state: &mut Self,
+@@ -2609,6 +2704,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
+                     state.button_pressed = None;
+                     state.cursor_hidden_window = None;
+                     state.pointer_lock = None;
++                    state.pointer_confinement = None;
+ 
+                     drop(state);
+                     focused_window.handle_input(input);
+diff --git a/crates/gpui_linux/src/linux/wayland/window.rs b/crates/gpui_linux/src/linux/wayland/window.rs
+index 637afd3..509560d 100644
+--- a/crates/gpui_linux/src/linux/wayland/window.rs
++++ b/crates/gpui_linux/src/linux/wayland/window.rs
+@@ -2303,6 +2303,14 @@ impl PlatformWindow for WaylandWindow {
+         client.set_pointer_lock(&surface, on_delta);
+     }
+ 
++    fn set_cursor_clip(&self, bounds: Option<Bounds<Pixels>>) {
++        let state = self.borrow();
++        let surface = state.surface.clone();
++        let client = state.client.clone();
++        drop(state);
++        client.set_cursor_clip(&surface, bounds);
++    }
++
+     fn play_system_bell(&self) {
+         let state = self.borrow();
+         let surface = if state.surface_state.toplevel().is_some() {
+diff --git a/crates/gpui_linux/src/linux/x11/client.rs b/crates/gpui_linux/src/linux/x11/client.rs
+index 786891b..0429ff1 100644
+--- a/crates/gpui_linux/src/linux/x11/client.rs
++++ b/crates/gpui_linux/src/linux/x11/client.rs
+@@ -191,6 +191,14 @@ struct X11PointerLock {
+     on_delta: Box<dyn FnMut(f32, f32)>,
+ }
+ 
++struct X11CursorClip {
++    window: xproto::Window,
++    min_x: i16,
++    min_y: i16,
++    max_x: i16,
++    max_y: i16,
++}
++
+ pub struct X11ClientState {
+     /// A weak pointer to this state, for event-loop callbacks registered by its methods.
+     this: X11ClientStatePtr,
+@@ -243,6 +251,7 @@ pub struct X11ClientState {
+     pub(crate) invisible_cursor_cache: Option<xproto::Cursor>,
+     pub(crate) cursor_hidden_window: Option<xproto::Window>,
+     pointer_lock: Option<X11PointerLock>,
++    cursor_clip: Option<X11CursorClip>,
+ 
+     pointer_device_states: BTreeMap<xinput::DeviceId, PointerDeviceState>,
+ 
+@@ -312,6 +321,13 @@ impl X11ClientStatePtr {
+         {
+             state.release_pointer_lock();
+         }
++        if state
++            .cursor_clip
++            .as_ref()
++            .is_some_and(|clip| clip.window == x_window)
++        {
++            state.release_cursor_clip();
++        }
+         state.cursor_styles.remove(&x_window);
+     }
+ 
+@@ -325,6 +341,7 @@ impl X11ClientStatePtr {
+         };
+         let mut state = client.0.borrow_mut();
+         if let Some(on_delta) = on_delta {
++            state.release_cursor_clip();
+             state.release_pointer_lock();
+             let Ok(cookie) = state.xcb_connection.get_geometry(x_window) else {
+                 return;
+@@ -375,6 +392,69 @@ impl X11ClientStatePtr {
+         }
+     }
+ 
++    pub fn set_cursor_clip(&self, x_window: xproto::Window, bounds: Option<Bounds<Pixels>>) {
++        let Some(client) = self.get_client() else {
++            return;
++        };
++        let mut state = client.0.borrow_mut();
++        if state.pointer_lock.is_some() {
++            return;
++        }
++        if let Some(bounds) = bounds {
++            let Ok(cookie) = state.xcb_connection.get_geometry(x_window) else {
++                return;
++            };
++            let Ok(geom) = cookie.reply() else {
++                return;
++            };
++            let scale = state.scale_factor;
++            let w_max = (geom.width as i32 - 1).max(0) as f32;
++            let h_max = (geom.height as i32 - 1).max(0) as f32;
++            let min_x = (f32::from(bounds.origin.x) * scale).round().clamp(0.0, w_max) as i16;
++            let min_y = (f32::from(bounds.origin.y) * scale).round().clamp(0.0, h_max) as i16;
++            let max_x = ((f32::from(bounds.origin.x + bounds.size.width) * scale).round() - 1.0)
++                .clamp(0.0, w_max) as i16;
++            let max_y = ((f32::from(bounds.origin.y + bounds.size.height) * scale).round() - 1.0)
++                .clamp(0.0, h_max) as i16;
++            if max_x < min_x || max_y < min_y {
++                return;
++            }
++            if !state
++                .cursor_clip
++                .as_ref()
++                .is_some_and(|clip| clip.window == x_window)
++            {
++                state.release_cursor_clip();
++                let _ = state.xcb_connection.grab_pointer(
++                    false,
++                    x_window,
++                    xproto::EventMask::BUTTON_PRESS
++                        | xproto::EventMask::BUTTON_RELEASE
++                        | xproto::EventMask::POINTER_MOTION,
++                    xproto::GrabMode::ASYNC,
++                    xproto::GrabMode::ASYNC,
++                    x_window,
++                    x11rb::NONE,
++                    x11rb::CURRENT_TIME,
++                );
++                let _ = state.xcb_connection.flush();
++            }
++            state.cursor_clip = Some(X11CursorClip {
++                window: x_window,
++                min_x,
++                min_y,
++                max_x,
++                max_y,
++            });
++        } else if state
++            .cursor_clip
++            .as_ref()
++            .is_some_and(|clip| clip.window == x_window)
++        {
++            state.release_cursor_clip();
++        }
++    }
++
+     pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+         let Some(client) = self.get_client() else {
+             return;
+@@ -648,6 +728,7 @@ impl X11Connection {
+                 cursor_hidden_window: None,
+                 invisible_cursor_cache: None,
+                 pointer_lock: None,
++                cursor_clip: None,
+ 
+                 pointer_device_states,
+ 
+@@ -1185,6 +1266,7 @@ impl X11Client {
+                     compose_state.reset();
+                 }
+                 state.pre_edit_text.take();
++                state.release_cursor_clip();
+                 state.release_pointer_lock();
+                 state.restore_cursor_after_hide();
+                 drop(state);
+@@ -1514,10 +1596,41 @@ impl X11Client {
+                     };
+                 }
+                 let pressed_button = pressed_button_from_mask(event.button_mask[0]);
+-                let position = point(
+-                    px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
+-                    px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
+-                );
++                let position = if let Some(clip) = state.cursor_clip.as_ref()
++                    && clip.window == event.event
++                {
++                    let px_x = (event.event_x >> 16) as i16;
++                    let px_y = (event.event_y >> 16) as i16;
++                    let clamped_x = px_x.clamp(clip.min_x, clip.max_x);
++                    let clamped_y = px_y.clamp(clip.min_y, clip.max_y);
++                    if clamped_x != px_x || clamped_y != px_y {
++                        let _ = state.xcb_connection.warp_pointer(
++                            x11rb::NONE,
++                            event.event,
++                            0,
++                            0,
++                            0,
++                            0,
++                            clamped_x,
++                            clamped_y,
++                        );
++                        let _ = state.xcb_connection.flush();
++                        point(
++                            px(clamped_x as f32 / state.scale_factor),
++                            px(clamped_y as f32 / state.scale_factor),
++                        )
++                    } else {
++                        point(
++                            px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
++                            px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
++                        )
++                    }
++                } else {
++                    point(
++                        px(event.event_x as f32 / u16::MAX as f32 / state.scale_factor),
++                        px(event.event_y as f32 / u16::MAX as f32 / state.scale_factor),
++                    )
++                };
+                 let modifiers = modifiers_from_xinput_info(event.mods);
+                 state.modifiers = modifiers;
+                 drop(state);
+@@ -2373,6 +2486,13 @@ impl X11ClientState {
+         }
+     }
+ 
++    fn release_cursor_clip(&mut self) {
++        if self.cursor_clip.take().is_some() && self.pointer_lock.is_none() {
++            let _ = self.xcb_connection.ungrab_pointer(x11rb::CURRENT_TIME);
++            let _ = self.xcb_connection.flush();
++        }
++    }
++
+     fn restore_cursor_after_hide(&mut self) {
+         let Some(hidden_window) = self.cursor_hidden_window.take() else {
+             return;
+diff --git a/crates/gpui_linux/src/linux/x11/window.rs b/crates/gpui_linux/src/linux/x11/window.rs
+index 5d2346f..0332d08 100644
+--- a/crates/gpui_linux/src/linux/x11/window.rs
++++ b/crates/gpui_linux/src/linux/x11/window.rs
+@@ -2041,6 +2041,11 @@ impl PlatformWindow for X11Window {
+         client.set_pointer_lock(self.0.x_window, on_delta);
+     }
+ 
++    fn set_cursor_clip(&self, bounds: Option<Bounds<Pixels>>) {
++        let client = self.0.state.borrow().client.clone();
++        client.set_cursor_clip(self.0.x_window, bounds);
++    }
++
+     fn play_system_bell(&self) {
+         // Volume 0% means don't increase or decrease from system volume
+         let _ = self.0.xcb.bell(0);
+diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
+index c719399..d717350 100644
+--- a/crates/gpui_windows/src/events.rs
++++ b/crates/gpui_windows/src/events.rs
+@@ -203,6 +203,7 @@ impl WindowsWindowInner {
+             callback();
+             self.state.callbacks.moved.set(Some(callback));
+         }
++        self.apply_cursor_clip();
+         Some(0)
+     }
+ 
+@@ -229,6 +230,7 @@ impl WindowsWindowInner {
+         // Don't resize the renderer when the window is minimized, but record that it was minimized so
+         // that on restore the swap chain can be recreated via `update_drawable_size_even_if_unchanged`.
+         if wparam.0 == SIZE_MINIMIZED as usize {
++            self.set_cursor_clip(None);
+             self.state
+                 .restore_from_minimized
+                 .set(self.state.callbacks.request_frame.take());
+@@ -251,6 +253,7 @@ impl WindowsWindowInner {
+         }
+ 
+         self.handle_size_change(new_size, scale_factor, should_resize_renderer);
++        self.apply_cursor_clip();
+         Some(0)
+     }
+ 
+@@ -328,6 +331,7 @@ impl WindowsWindowInner {
+     }
+ 
+     fn handle_destroy_msg(&self, handle: HWND) -> Option<isize> {
++        self.set_cursor_clip(None);
+         self.set_pointer_lock(None);
+         let callback = { self.state.callbacks.close.take() };
+         // Re-enable parent window if this was a modal dialog
+@@ -824,6 +828,7 @@ impl WindowsWindowInner {
+         let this = self.clone();
+ 
+         if !activated {
++            self.set_cursor_clip(None);
+             self.set_pointer_lock(None);
+             this.state.cursor_visible.store(true, Ordering::Relaxed);
+         }
+diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
+index cfeb19e..a467598 100644
+--- a/crates/gpui_windows/src/window.rs
++++ b/crates/gpui_windows/src/window.rs
+@@ -92,6 +92,7 @@ pub struct WindowsWindowState {
+     pub(crate) a11y: RefCell<Option<A11yState>>,
+     pub mouse_position: Cell<Point<Pixels>>,
+     pub pointer_lock: RefCell<Option<Box<dyn FnMut(f32, f32)>>>,
++    pub cursor_clip: Cell<Option<Bounds<Pixels>>>,
+ }
+ 
+ pub(crate) struct WindowsWindowInner {
+@@ -195,6 +196,7 @@ impl WindowsWindowState {
+             a11y: RefCell::new(None),
+             mouse_position: Cell::new(Point::default()),
+             pointer_lock: RefCell::new(None),
++            cursor_clip: Cell::new(None),
+         })
+     }
+ 
+@@ -360,7 +362,12 @@ impl WindowsWindowInner {
+                     &[rid],
+                     std::mem::size_of::<windows::Win32::UI::Input::RAWINPUTDEVICE>() as u32,
+                 );
+-                let _ = ClipCursor(None);
++                if self.state.cursor_clip.get().is_none() {
++                    let _ = ClipCursor(None);
++                }
++            }
++            if self.state.cursor_clip.get().is_some() {
++                self.apply_cursor_clip();
+             }
+             self.state
+                 .cursor_visible
+@@ -369,6 +376,72 @@ impl WindowsWindowInner {
+         }
+     }
+ 
++    /// Re-apply the stored `cursor_clip` rect to `ClipCursor` (e.g. after window
++    /// move/resize or pointer-lock release). No-op when pointer lock is active
++    /// or no clip rect is set.
++    pub(crate) fn apply_cursor_clip(&self) {
++        if self.state.pointer_lock.borrow().is_some() {
++            return;
++        }
++        let Some(bounds) = self.state.cursor_clip.get() else {
++            return;
++        };
++        let scale = self.state.scale_factor.get();
++        unsafe {
++            let mut client = RECT::default();
++            if GetClientRect(self.hwnd, &mut client).is_err() {
++                return;
++            }
++            let left = (f32::from(bounds.origin.x) * scale)
++                .round()
++                .clamp(client.left as f32, client.right as f32) as i32;
++            let top = (f32::from(bounds.origin.y) * scale)
++                .round()
++                .clamp(client.top as f32, client.bottom as f32) as i32;
++            let right = (f32::from(bounds.origin.x + bounds.size.width) * scale)
++                .round()
++                .clamp(client.left as f32, client.right as f32) as i32;
++            let bottom = (f32::from(bounds.origin.y + bounds.size.height) * scale)
++                .round()
++                .clamp(client.top as f32, client.bottom as f32) as i32;
++            if right <= left || bottom <= top {
++                return;
++            }
++            let mut tl = POINT { x: left, y: top };
++            let mut br = POINT {
++                x: right,
++                y: bottom,
++            };
++            if ClientToScreen(self.hwnd, &mut tl).as_bool()
++                && ClientToScreen(self.hwnd, &mut br).as_bool()
++            {
++                let clip = RECT {
++                    left: tl.x,
++                    top: tl.y,
++                    right: br.x,
++                    bottom: br.y,
++                };
++                let _ = ClipCursor(Some(&clip));
++            }
++        }
++    }
++
++    /// Confine the visible cursor to `bounds` (window-local logical pixels) via
++    /// `ClipCursor`, or release confinement when `None`.
++    pub(crate) fn set_cursor_clip(&self, bounds: Option<Bounds<Pixels>>) {
++        let prev = self.state.cursor_clip.replace(bounds);
++        if self.state.pointer_lock.borrow().is_some() {
++            return;
++        }
++        if bounds.is_some() {
++            self.apply_cursor_clip();
++        } else if prev.is_some() {
++            unsafe {
++                let _ = ClipCursor(None);
++            }
++        }
++    }
++
+     fn toggle_fullscreen(self: &Rc<Self>) {
+         let this = self.clone();
+         self.executor
+@@ -1170,6 +1243,10 @@ impl PlatformWindow for WindowsWindow {
+         self.0.set_pointer_lock(on_delta);
+     }
+ 
++    fn set_cursor_clip(&self, bounds: Option<Bounds<Pixels>>) {
++        self.0.set_cursor_clip(bounds);
++    }
++
+     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
+         let action_handler = A11yActionHandler(callbacks.action);
+         let is_focused = unsafe { GetForegroundWindow() } == self.0.hwnd;

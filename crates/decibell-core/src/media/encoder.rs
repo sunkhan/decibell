@@ -83,6 +83,7 @@ pub enum FrameOutcome {
 
 pub struct Encoder {
     encoder_name: String,
+    fps: u32,
     bitrate_kbps: AtomicU32,
     configured_bitrate_kbps: u32,
     min_bitrate_kbps: u32,
@@ -426,6 +427,7 @@ impl Encoder {
 
         Ok(Self {
             encoder_name: encoder_name.to_string(),
+            fps,
             bitrate_kbps: AtomicU32::new(bitrate_kbps),
             configured_bitrate_kbps: bitrate_kbps,
             min_bitrate_kbps: 300,
@@ -626,43 +628,33 @@ impl Encoder {
         self.for_each_packet(cb)
     }
 
-    /// Adjust target bitrate based on NACK ratio. Called once per second
-    /// from the encoder thread.
+    /// Apply an adaptive picture bitrate target (kbps).
     ///
-    /// Inert today: the caller has no NACK readback and passes 0.0, which
-    /// asks for +10% — clamped to the configured rate it already runs at,
-    /// so nothing changes. If it is ever wired up, note the encoders
-    /// differ: NVENC picks up a changed AVCodecContext.bit_rate on the
-    /// next frame (nvenc.c reconfig_encoder → nvEncReconfigureEncoder),
-    /// while amfenc reads bit_rate only at init — on AMF this mutation
-    /// does nothing.
-    pub fn maybe_adjust_bitrate(&mut self, nack_ratio: f32) {
-        let current = self.bitrate_kbps.load(Ordering::Relaxed);
-        let new_rate = if nack_ratio > 0.05 {
-            ((current as f32) * 0.75) as u32
-        } else if nack_ratio < 0.01 {
-            ((current as f32) * 1.10) as u32
-        } else {
-            return;
-        };
-        let clamped = new_rate
+    /// NVENC picks up changed `AVCodecContext.{bit_rate, rc_max_rate, rc_buffer_size}`
+    /// on the next frame via `nvEncReconfigureEncoder` with zero dropped frames
+    /// and returns `true`. AMF and QSV only read `bit_rate` at `avcodec_open2`,
+    /// so they return `false` to let the encoder thread reopen cleanly when the
+    /// target diverges significantly.
+    pub fn set_bitrate_kbps(&mut self, kbps: u32) -> bool {
+        let clamped = kbps
             .max(self.min_bitrate_kbps)
             .min(self.configured_bitrate_kbps);
+        if !self.encoder_name.contains("nvenc") {
+            return false;
+        }
+        let current = self.bitrate_kbps.load(Ordering::Relaxed);
         if clamped == current {
-            return;
+            return true;
         }
         self.bitrate_kbps.store(clamped, Ordering::Relaxed);
+        let vbv = super::bitrate_preset::rate_buffer_bits(&self.encoder_name, clamped, self.fps);
         unsafe {
             let ptr = self.context.as_mut_ptr();
             (*ptr).bit_rate = (clamped as i64) * 1000;
-            (*ptr).rc_max_rate = (clamped as i64) * 1500;
+            (*ptr).rc_max_rate = (clamped as i64) * 1000;
+            (*ptr).rc_buffer_size = vbv;
         }
-        log::info!(
-            "[encoder/{}] bitrate adjusted to {} kbps (ratio={:.3})",
-            self.encoder_name,
-            clamped,
-            nack_ratio
-        );
+        true
     }
 }
 
@@ -845,11 +837,13 @@ impl StreamEncoder {
         }
     }
 
-    /// See `Encoder::maybe_adjust_bitrate` (inert today; software has no
-    /// live bitrate change through libsvtav1).
-    pub fn maybe_adjust_bitrate(&mut self, nack_ratio: f32) {
-        if let StreamEncoder::Hardware(e) = self {
-            e.maybe_adjust_bitrate(nack_ratio);
+    /// Apply an adaptive picture bitrate target live if the active backend
+    /// supports in-place reconfiguration (`true`), or return `false` if the
+    /// encoder thread should reopen on a significant change.
+    pub fn set_bitrate_kbps(&mut self, kbps: u32) -> bool {
+        match self {
+            StreamEncoder::Hardware(e) => e.set_bitrate_kbps(kbps),
+            StreamEncoder::Software(_) => false,
         }
     }
 }

@@ -39,7 +39,7 @@ use crate::media::call_crypto;
 use crate::media::media_socket::MediaSocket;
 use crate::media::punch::{self, CandidateKind, RemoteCandidate};
 use crate::media::stun;
-use crate::media::{configure_udp_socket, watch_stream_add, watch_stream_remove, VoiceEngine};
+use crate::media::{configure_media_udp_socket, configure_udp_socket, watch_stream_add, watch_stream_remove, VoiceEngine};
 use crate::net::connection::build_packet;
 use crate::net::proto::{
     call_candidate, call_signal, packet, CallCandidate, CallSignal, CallStreamMeta,
@@ -327,7 +327,7 @@ pub async fn call_prepare(args: CallPrepareArgs) -> Result<CallPrepareResult, Co
                 let voice = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("voice bind: {e}"))?;
                 let media = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("media bind: {e}"))?;
                 configure_udp_socket(&voice);
-                configure_udp_socket(&media);
+                configure_media_udp_socket(&media);
                 let vport = voice.local_addr().map_err(|e| e.to_string())?.port();
                 let mport = media.local_addr().map_err(|e| e.to_string())?.port();
 

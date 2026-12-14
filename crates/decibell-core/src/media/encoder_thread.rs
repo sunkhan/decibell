@@ -45,7 +45,7 @@ use super::encoder_backend::{Backend, Candidate, SOFTWARE_ENCODER};
 use super::gpu_pipeline::GpuDevice;
 use super::thumb_encode::{ThumbnailSchedule, ThumbnailWorker};
 use super::thumbnail::ThumbnailGenerator;
-use super::video_pipeline::{PictureKbps, VideoSender};
+use super::video_pipeline::{BitrateController, PictureKbps, VideoSender};
 use crate::events;
 
 /// Consecutive frames that may fail (dropped by the encoder, failed blit,
@@ -268,6 +268,9 @@ fn run_encode_loop(
     let proven = Cell::new(false);
     let mut told_working = false;
     let mut last_telemetry = Instant::now();
+    let mut bitrate_ctrl = BitrateController::new(cfg.bitrate_kbps.get());
+    let mut encoder_open_kbps = cfg.bitrate_kbps.get();
+    let mut last_bitrate_reopen: Option<Instant> = None;
     // Thumbnail on the first frame, a follow-up 2 s later, then every 15 s.
     // The downscale + JPEG encode run on the worker, not this thread.
     let mut thumb_schedule = ThumbnailSchedule::new();
@@ -459,12 +462,65 @@ fn run_encode_loop(
         }
 
         if last_telemetry.elapsed() >= Duration::from_secs(1) {
+            let loss = cfg.video_sender.take_loss_window();
+            if let Some(new_kbps) = bitrate_ctrl.on_window(loss) {
+                cfg.video_sender
+                    .set_effective_picture_bitrate(new_kbps, bitrate_ctrl.is_congested());
+                if encoder.set_bitrate_kbps(new_kbps) {
+                    encoder_open_kbps = new_kbps;
+                    log::info!(
+                        "[encoder/{}] adaptive bitrate -> {} kbps (configured={} sent={} nacks={} plis={})",
+                        encoder_name,
+                        new_kbps,
+                        bitrate_ctrl.configured_kbps(),
+                        loss.sent_packets,
+                        loss.nack_packets,
+                        loss.plis,
+                    );
+                } else {
+                    // AMF, Quick Sync, and SVT-AV1 read bit_rate only at open:
+                    // reopen cleanly when target diverges by >=25% (5 s cooldown).
+                    let diverged = new_kbps.abs_diff(encoder_open_kbps) * 4 >= encoder_open_kbps.max(1);
+                    let cooled = last_bitrate_reopen.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+                    if diverged && cooled {
+                        match StreamEncoder::open(gpu, &encoder_name, cfg.width, cfg.height, cfg.fps, new_kbps, cfg.detail) {
+                            Ok(reopened) => {
+                                *encoder = reopened;
+                                encoder_keyframe = encoder.force_keyframe_handle();
+                                encoder_keyframe.store(true, Ordering::Relaxed);
+                                encoder_open_kbps = new_kbps;
+                                last_bitrate_reopen = Some(Instant::now());
+                                log::info!(
+                                    "[encoder/{}] reopened at adaptive bitrate {} kbps (configured={} sent={} nacks={} plis={})",
+                                    encoder_name,
+                                    new_kbps,
+                                    bitrate_ctrl.configured_kbps(),
+                                    loss.sent_packets,
+                                    loss.nack_packets,
+                                    loss.plis,
+                                );
+                            }
+                            Err(e) => {
+                                log::warn!(
+                                    "[encoder/{}] adaptive reopen at {} kbps failed: {e}",
+                                    encoder_name,
+                                    new_kbps,
+                                );
+                            }
+                        }
+                    }
+                }
+            } else {
+                cfg.video_sender
+                    .set_effective_picture_bitrate(bitrate_ctrl.current_kbps(), bitrate_ctrl.is_congested());
+            }
             log::info!(
-                "[encoder] codec={} {}x{}@{} picture {} kbps frames_sent={} dropped={} thumbs_sent={}",
+                "[encoder] codec={} {}x{}@{} picture {} kbps (configured {}) frames_sent={} dropped={} thumbs_sent={}",
                 encoder_name,
                 cfg.width,
                 cfg.height,
                 cfg.fps,
+                encoder_open_kbps,
                 cfg.bitrate_kbps.get(),
                 frames_sent.replace(0),
                 frames_dropped,
@@ -473,9 +529,6 @@ fn run_encode_loop(
             frames_dropped = 0;
             thumbnails_sent = 0;
             last_telemetry = Instant::now();
-            // TODO(follow-up): plumb VideoSender NACK ratio readback so
-            // we can pass the real value here. 0.0 = no adjustment.
-            encoder.maybe_adjust_bitrate(0.0);
         }
     }
 }
