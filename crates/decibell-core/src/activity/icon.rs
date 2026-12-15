@@ -57,11 +57,14 @@ pub fn extract_game_icon(
     #[cfg(target_os = "linux")]
     {
         if let Some(app_id) = steam_app_id {
+            if let Some(bytes) = extract_linux_steam_xdg_icon(app_id) {
+                return Some(bytes);
+            }
             if let Some(bytes) = extract_steam_cached_icon(steam_roots, app_id) {
                 return Some(bytes);
             }
         }
-        if let Some(bytes) = extract_linux_desktop_icon(exe_path, exe_key) {
+        if let Some(bytes) = extract_linux_desktop_icon(exe_path, exe_key, steam_app_id) {
             return Some(bytes);
         }
         None
@@ -79,33 +82,146 @@ fn extract_steam_cached_icon(steam_roots: &[PathBuf], app_id: u32) -> Option<Vec
     for root in steam_roots {
         let cache = root.join("appcache").join("librarycache");
         // Legacy flat layout: `<appid>_icon.jpg` / `<appid>_icon.png`
-        for ext in ["jpg", "png"] {
+        for ext in ["png", "jpg"] {
             let candidate = cache.join(format!("{app_id}_icon.{ext}"));
             if let Some(bytes) = read_valid_icon_file(&candidate) {
                 return Some(bytes);
             }
         }
-        // Modern per-app subdirectory layout: `<appid>/*_icon.jpg` or small square `.jpg`/`.png`
+        // Modern per-app subdirectory layout (`<appid>/`): Steam stores the square icon either as
+        // `*_icon.{jpg,png}` or as `<40-char-sha1-hash>.jpg` (with no `"icon"` in the filename)
+        // alongside non-square artwork (`header.jpg`, `library_600x900.jpg`, `library_hero.jpg`,
+        // `logo.png`). Inspect image headers to pick the best square icon and skip banners/posters.
         let app_dir = cache.join(app_id.to_string());
         if let Ok(entries) = std::fs::read_dir(&app_dir) {
-            let mut candidates: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    let name = p
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or_default()
-                        .to_ascii_lowercase();
-                    name.contains("icon") && (name.ends_with(".jpg") || name.ends_with(".png"))
-                })
-                .collect();
-            candidates.sort();
-            for candidate in candidates {
-                if let Some(bytes) = read_valid_icon_file(&candidate) {
-                    return Some(bytes);
+            let mut best: Option<((u8, u32, usize), Vec<u8>)> = None;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let stem = if let Some(s) = name.strip_suffix(".png") {
+                    s
+                } else if let Some(s) = name.strip_suffix(".jpg") {
+                    s
+                } else if let Some(s) = name.strip_suffix(".jpeg") {
+                    s
+                } else {
+                    continue;
+                };
+                if is_non_icon_steam_asset(stem) {
+                    continue;
+                }
+                let Some(bytes) = read_valid_icon_file(&path) else {
+                    continue;
+                };
+                let Some((w, h)) = image_dimensions(&bytes) else {
+                    continue;
+                };
+                if w == 0 || h == 0 {
+                    continue;
+                }
+                let is_square = w == h;
+                let near_square = w.max(h) * 4 <= w.min(h) * 5;
+                if !near_square {
+                    continue;
+                }
+                let is_hex_hash =
+                    stem.len() >= 32 && stem.len() <= 64 && stem.bytes().all(|b| b.is_ascii_hexdigit());
+                let tier: u8 = if stem.contains("icon") && is_square {
+                    4
+                } else if is_hex_hash && is_square && w <= 256 {
+                    3
+                } else if is_square && w <= 256 {
+                    2
+                } else if stem.contains("icon") {
+                    1
+                } else {
+                    0
+                };
+                if tier == 0 {
+                    continue;
+                }
+                let score = (tier, w.min(256), bytes.len());
+                if best.as_ref().is_none_or(|(prev, _)| score > *prev) {
+                    best = Some((score, bytes));
                 }
             }
+            if let Some((_, bytes)) = best {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
+fn is_non_icon_steam_asset(stem: &str) -> bool {
+    stem.contains("header")
+        || stem.contains("hero")
+        || stem.contains("capsule")
+        || stem.contains("library_")
+        || stem.contains("logo")
+        || stem.contains("background")
+        || stem.contains("blur")
+}
+
+/// Extract `(width, height)` from a PNG or JPEG byte slice without external crates.
+fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // PNG: 8-byte signature + 4-byte length + "IHDR" + 4-byte BE width + 4-byte BE height.
+    if bytes.len() >= 24
+        && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+        && &bytes[12..16] == b"IHDR"
+    {
+        let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+        let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+        return Some((w, h));
+    }
+    // JPEG: SOI (FF D8), then walk markers until a SOF frame header (C0..C3, C5..C7, C9..CB, CD..CF).
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut i = 2usize;
+        while i + 1 < bytes.len() {
+            if bytes[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            while i < bytes.len() && bytes[i] == 0xFF {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let marker = bytes[i];
+            i += 1;
+            // Standalone markers with no payload length.
+            if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+                continue;
+            }
+            // EOI or SOS (image scan data follows).
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if i + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+            if seg_len < 2 || i + seg_len > bytes.len() {
+                break;
+            }
+            let is_sof = matches!(
+                marker,
+                0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+            );
+            if is_sof && seg_len >= 7 {
+                let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+                let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+                return Some((w, h));
+            }
+            i += seg_len;
         }
     }
     None
@@ -311,15 +427,89 @@ fn extract_windows_exe_icon(exe_path: &str) -> Option<Vec<u8>> {
     Some(encode_rgba_png(out_w, out_h, &out_rgba))
 }
 
-// ── Linux `.desktop` icon lookup ──────────────────────────────────────────
+// ── Linux XDG & `.desktop` icon lookup ────────────────────────────────────
 
 #[cfg(target_os = "linux")]
-fn extract_linux_desktop_icon(exe_path: &str, exe_key: &str) -> Option<Vec<u8>> {
-    if exe_key.is_empty() {
+fn linux_hicolor_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(xdg_home) = std::env::var("XDG_DATA_HOME") {
+        if !xdg_home.trim().is_empty() {
+            roots.push(PathBuf::from(xdg_home).join("icons/hicolor"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let h = PathBuf::from(home);
+        roots.push(h.join(".local/share/icons/hicolor"));
+        roots.push(h.join(".var/app/com.valvesoftware.Steam/.local/share/icons/hicolor"));
+        roots.push(h.join("snap/steam/common/.local/share/icons/hicolor"));
+    }
+    if let Ok(xdg_dirs) = std::env::var("XDG_DATA_DIRS") {
+        for dir in xdg_dirs.split(':').filter(|d| !d.trim().is_empty()) {
+            roots.push(PathBuf::from(dir).join("icons/hicolor"));
+        }
+    }
+    roots.push(PathBuf::from("/usr/share/icons/hicolor"));
+    roots.push(PathBuf::from("/usr/local/share/icons/hicolor"));
+    roots
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_linux_named_icon(icon_name: &str) -> Option<Vec<u8>> {
+    let icon_path = Path::new(icon_name);
+    if icon_path.is_absolute() {
+        return read_valid_icon_file(icon_path);
+    }
+
+    for root in linux_hicolor_roots() {
+        for size in ["64x64", "96x96", "48x48", "128x128", "32x32", "256x256", "16x16"] {
+            for ext in ["png", "jpg"] {
+                let candidate = root.join(size).join("apps").join(format!("{icon_name}.{ext}"));
+                if let Some(bytes) = read_valid_icon_file(&candidate) {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let local_pix = PathBuf::from(home).join(".local/share/pixmaps");
+        for ext in ["png", "jpg"] {
+            let pix = local_pix.join(format!("{icon_name}.{ext}"));
+            if let Some(bytes) = read_valid_icon_file(&pix) {
+                return Some(bytes);
+            }
+        }
+    }
+    for ext in ["png", "jpg"] {
+        let pix = PathBuf::from("/usr/share/pixmaps").join(format!("{icon_name}.{ext}"));
+        if let Some(bytes) = read_valid_icon_file(&pix) {
+            return Some(bytes);
+        }
+    }
+    None
+}
+
+/// Steam on Linux installs per-game icons into XDG hicolor themes as `steam_icon_<appid>.png`.
+#[cfg(target_os = "linux")]
+fn extract_linux_steam_xdg_icon(app_id: u32) -> Option<Vec<u8>> {
+    lookup_linux_named_icon(&format!("steam_icon_{app_id}"))
+}
+
+#[cfg(target_os = "linux")]
+fn extract_linux_desktop_icon(
+    exe_path: &str,
+    exe_key: &str,
+    steam_app_id: Option<u32>,
+) -> Option<Vec<u8>> {
+    if exe_key.is_empty() && steam_app_id.is_none() {
         return None;
     }
     let home = std::env::var("HOME").ok().map(PathBuf::from);
     let mut desktop_dirs = Vec::new();
+    if let Ok(xdg_home) = std::env::var("XDG_DATA_HOME") {
+        if !xdg_home.trim().is_empty() {
+            desktop_dirs.push(PathBuf::from(xdg_home).join("applications"));
+        }
+    }
     if let Some(h) = &home {
         desktop_dirs.push(h.join(".local/share/applications"));
     }
@@ -339,7 +529,7 @@ fn extract_linux_desktop_icon(exe_path: &str, exe_key: &str) -> Option<Vec<u8>> 
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
-            if let Some(icon) = match_desktop_entry(&text, exe_path, exe_key) {
+            if let Some(icon) = match_desktop_entry(&text, exe_path, exe_key, steam_app_id) {
                 icon_name = Some(icon);
                 break;
             }
@@ -350,39 +540,20 @@ fn extract_linux_desktop_icon(exe_path: &str, exe_key: &str) -> Option<Vec<u8>> 
     }
 
     let icon_name = icon_name?;
-    let icon_path = Path::new(&icon_name);
-    if icon_path.is_absolute() {
-        return read_valid_icon_file(icon_path);
-    }
-
-    let mut icon_roots = Vec::new();
-    if let Some(h) = &home {
-        icon_roots.push(h.join(".local/share/icons/hicolor"));
-    }
-    icon_roots.push(PathBuf::from("/usr/share/icons/hicolor"));
-
-    for root in &icon_roots {
-        for size in ["64x64", "128x128", "48x48", "32x32"] {
-            let candidate = root.join(size).join("apps").join(format!("{icon_name}.png"));
-            if let Some(bytes) = read_valid_icon_file(&candidate) {
-                return Some(bytes);
-            }
-        }
-    }
-    for ext in ["png", "jpg"] {
-        let pix = PathBuf::from("/usr/share/pixmaps").join(format!("{icon_name}.{ext}"));
-        if let Some(bytes) = read_valid_icon_file(&pix) {
-            return Some(bytes);
-        }
-    }
-    None
+    lookup_linux_named_icon(&icon_name)
 }
 
 #[cfg(target_os = "linux")]
-fn match_desktop_entry(text: &str, exe_path: &str, exe_key: &str) -> Option<String> {
+fn match_desktop_entry(
+    text: &str,
+    exe_path: &str,
+    exe_key: &str,
+    steam_app_id: Option<u32>,
+) -> Option<String> {
     let mut in_entry = false;
     let mut exec_val: Option<&str> = None;
     let mut icon_val: Option<&str> = None;
+    let mut wm_class: Option<&str> = None;
     for raw in text.lines() {
         let line = raw.trim();
         if line.starts_with('[') && line.ends_with(']') {
@@ -396,16 +567,27 @@ fn match_desktop_entry(text: &str, exe_path: &str, exe_key: &str) -> Option<Stri
             exec_val = Some(v.trim());
         } else if let Some(v) = line.strip_prefix("Icon=") {
             icon_val = Some(v.trim());
+        } else if let Some(v) = line.strip_prefix("StartupWMClass=") {
+            wm_class = Some(v.trim());
         }
     }
-    let exec = exec_val?;
     let icon = icon_val?;
     if icon.is_empty() {
         return None;
     }
+    if let Some(app_id) = steam_app_id {
+        let rungame = format!("steam://rungameid/{app_id}");
+        let steam_wm = format!("steam_app_{app_id}");
+        if exec_val.is_some_and(|e| e.contains(&rungame))
+            || wm_class.is_some_and(|w| w.eq_ignore_ascii_case(&steam_wm))
+        {
+            return Some(icon.to_string());
+        }
+    }
+    let exec = exec_val?;
     let first_token = exec.split_whitespace().next()?.trim_matches('"');
     let first_key = super::games_db::normalize_exe_key(first_token);
-    if first_key == exe_key || (!exe_path.is_empty() && first_token == exe_path) {
+    if !exe_key.is_empty() && (first_key == exe_key || (!exe_path.is_empty() && first_token == exe_path)) {
         Some(icon.to_string())
     } else {
         None
@@ -558,5 +740,49 @@ mod tests {
         assert!(!is_valid_icon_bytes(b"not an image"));
         assert!(!is_valid_icon_bytes(&vec![0xFF; MAX_ACTIVITY_ICON_BYTES + 1]));
         assert!(is_valid_icon_bytes(&[0xFF, 0xD8, 0xFF, 0xE0]));
+    }
+
+    fn minimal_jpeg(width: u16, height: u16) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00];
+        // SOF0 marker: FF C0, length 11, precision 8, height BE, width BE, 1 component
+        out.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x0B, 0x08]);
+        out.extend_from_slice(&height.to_be_bytes());
+        out.extend_from_slice(&width.to_be_bytes());
+        out.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9]);
+        out
+    }
+
+    #[test]
+    fn parses_png_and_jpeg_dimensions() {
+        let png = encode_rgba_png(32, 48, &vec![0u8; 32 * 48 * 4]);
+        assert_eq!(image_dimensions(&png), Some((32, 48)));
+        let jpg = minimal_jpeg(64, 64);
+        assert_eq!(image_dimensions(&jpg), Some((64, 64)));
+    }
+
+    #[test]
+    fn picks_modern_sha1_square_steam_icon_over_banners() {
+        let tmp = std::env::temp_dir().join(format!(
+            "decibell-steam-icon-test-{}",
+            std::process::id()
+        ));
+        let app_dir = tmp.join("appcache").join("librarycache").join("570");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&app_dir).unwrap();
+
+        let header = minimal_jpeg(460, 215);
+        let poster = minimal_jpeg(600, 900);
+        let square_icon = minimal_jpeg(32, 32);
+        std::fs::write(app_dir.join("header.jpg"), &header).unwrap();
+        std::fs::write(app_dir.join("library_600x900.jpg"), &poster).unwrap();
+        std::fs::write(
+            app_dir.join("0bbb630d63262dd66d2fdd0f7d37e8661a410075.jpg"),
+            &square_icon,
+        )
+        .unwrap();
+
+        let picked = extract_steam_cached_icon(&[tmp.clone()], 570);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(picked.as_deref(), Some(square_icon.as_slice()));
     }
 }

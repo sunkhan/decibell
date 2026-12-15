@@ -170,11 +170,17 @@ fn discover_steam_roots() -> Vec<PathBuf> {
     }
     #[cfg(target_os = "linux")]
     {
+        if let Ok(xdg_home) = std::env::var("XDG_DATA_HOME") {
+            if !xdg_home.trim().is_empty() {
+                roots.push(PathBuf::from(xdg_home).join("Steam"));
+            }
+        }
         if let Ok(home) = std::env::var("HOME") {
             let home = PathBuf::from(home);
             roots.push(home.join(".local/share/Steam"));
             roots.push(home.join(".steam/steam"));
             roots.push(home.join(".steam/root"));
+            roots.push(home.join(".steam/debian-installation"));
             // Flatpak Steam
             roots.push(home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"));
             // Snap Steam

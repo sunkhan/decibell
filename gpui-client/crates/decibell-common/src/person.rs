@@ -651,8 +651,14 @@ impl RenderOnce for ActivityBadge {
         } else {
             Icon::new(glyph).size(px(self.glyph_size)).color(color).into_any_element()
         };
+        let slot = if self.show_app_icon {
+            self.size.max(self.glyph_size)
+        } else {
+            self.glyph_size
+        };
         div()
             .id(self.id)
+            .size(px(slot))
             .flex_none()
             .flex()
             .items_center()
