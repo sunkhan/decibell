@@ -18,7 +18,7 @@ pub mod inject_win;
 pub mod protocol;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -270,7 +270,22 @@ enum InjectCmd {
 
 /// Fast-path atomic flag so `video_recv` avoids locking when no takeover host grant exists.
 static HOST_HAS_GRANTS: AtomicBool = AtomicBool::new(false);
+/// Lock-free accumulators for 3D pointer-lock relative mouse deltas so high-polling-rate
+/// mice (1–8 kHz on Windows `WM_INPUT` / Wayland relative pointer) never lock a mutex
+/// on the UI thread.
+static VIEWER_REL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static VIEWER_REL_DX: AtomicI32 = AtomicI32::new(0);
+static VIEWER_REL_DY: AtomicI32 = AtomicI32::new(0);
 static NEXT_SESSION_ID: AtomicU32 = AtomicU32::new(1);
+
+#[inline]
+fn set_viewer_rel_active(active: bool, reset_deltas: bool) {
+    VIEWER_REL_ACTIVE.store(active, Ordering::Release);
+    if reset_deltas || !active {
+        VIEWER_REL_DX.store(0, Ordering::Release);
+        VIEWER_REL_DY.store(0, Ordering::Release);
+    }
+}
 
 fn mint_session_id() -> u32 {
     let n = NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed);
@@ -342,6 +357,10 @@ struct ManagerInner {
     /// Accepted friend UIDs synced from central's `FriendListRes`.
     accepted_friends: HashSet<i64>,
     capture_target: Option<CaptureTarget>,
+    #[cfg(target_os = "linux")]
+    wayland_portal: Option<inject_linux::WaylandPortalSession>,
+    #[cfg(target_os = "linux")]
+    wayland_fallback_size: Option<(u32, u32)>,
     pending_requests: HashMap<i64, u32>,
     grants: HashMap<i64, HostGrant>,
     denied_until: HashMap<i64, Instant>,
@@ -363,6 +382,10 @@ impl Default for ManagerInner {
             host_friends_only: false,
             accepted_friends: HashSet::new(),
             capture_target: None,
+            #[cfg(target_os = "linux")]
+            wayland_portal: None,
+            #[cfg(target_os = "linux")]
+            wayland_fallback_size: None,
             pending_requests: HashMap::new(),
             grants: HashMap::new(),
             denied_until: HashMap::new(),
@@ -454,11 +477,31 @@ impl ManagerInner {
             return Ok(());
         }
         let target = self.capture_target;
+        #[cfg(target_os = "linux")]
+        let wayland_portal = self.wayland_portal.clone();
+        #[cfg(target_os = "linux")]
+        let wayland_fallback_size = self.wayland_fallback_size;
         let (tx, rx) = mpsc::sync_channel::<InjectCmd>(32);
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
         let handle = std::thread::Builder::new()
             .name("decibell-remote-inject".to_string())
-            .spawn(move || run_injector_thread(target, need_kb_mouse, rx, ready_tx))
+            .spawn(move || {
+                #[cfg(target_os = "linux")]
+                {
+                    run_injector_thread(
+                        target,
+                        wayland_portal,
+                        wayland_fallback_size,
+                        need_kb_mouse,
+                        rx,
+                        ready_tx,
+                    );
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    run_injector_thread(target, need_kb_mouse, rx, ready_tx);
+                }
+            })
             .map_err(|e| format!("Failed to spawn remote input injector thread: {e}"))?;
 
         match ready_rx.recv_timeout(Duration::from_secs(30)) {
@@ -495,6 +538,8 @@ impl ManagerInner {
         let Some(transport) = self.transport.clone() else {
             return;
         };
+        let rel_active = grant.engaged && grant.relative_mouse && (grant.caps & CAP_KB_MOUSE) != 0;
+        set_viewer_rel_active(rel_active, true);
         let state = Arc::new(Mutex::new(ViewerInputState {
             host_uid: grant.host_uid,
             session_id: grant.session_id,
@@ -520,6 +565,7 @@ impl ManagerInner {
     }
 
     fn stop_viewer_sender(&mut self) {
+        set_viewer_rel_active(false, true);
         if let Some(mut w) = self.viewer_sender.take() {
             w.shutdown();
         }
@@ -550,6 +596,11 @@ pub fn set_udp_transport(transport: Option<UdpInputTransport>) {
             // Voice/call session ended — tear down all host and viewer takeover state.
             m.streaming = false;
             m.host_enabled = false;
+            #[cfg(target_os = "linux")]
+            {
+                m.wayland_portal = None;
+                m.wayland_fallback_size = None;
+            }
             m.pending_requests.clear();
             m.grants.clear();
             m.stop_injector_if_empty();
@@ -568,6 +619,37 @@ pub fn set_udp_transport(transport: Option<UdpInputTransport>) {
 pub fn set_accepted_friends(uids: HashSet<i64>) {
     let mut m = manager().lock().unwrap_or_else(|e| e.into_inner());
     m.accepted_friends = uids;
+}
+
+/// Register the active coupled Wayland `RemoteDesktop` + `ScreenCast` portal
+/// session opened by `capture_pipewire` so `PlatformInjector` can call
+/// `NotifyPointerMotionAbsolute` with exact stream-space coordinates.
+#[cfg(target_os = "linux")]
+pub fn set_wayland_portal_session(session: Option<inject_linux::WaylandPortalSession>) {
+    let mut m = manager().lock().unwrap_or_else(|e| e.into_inner());
+    m.wayland_portal = session;
+}
+
+/// Clear the stored coupled Wayland portal session if its path matches `session_path`
+/// (called when the capture's portal watch exits so stale sessions are never reused).
+#[cfg(target_os = "linux")]
+pub fn clear_wayland_portal_session(session_path: &zbus::zvariant::OwnedObjectPath) {
+    let mut m = manager().lock().unwrap_or_else(|e| e.into_inner());
+    if m.wayland_portal
+        .as_ref()
+        .is_some_and(|s| &s.session_path == session_path)
+    {
+        m.wayland_portal = None;
+    }
+}
+
+/// Register the active stream's logical/captured dimensions for the Wayland
+/// standalone-session fallback (used only when no coupled portal session exists,
+/// e.g. `wlr-screencopy` or remote control toggled on mid-stream).
+#[cfg(target_os = "linux")]
+pub fn set_wayland_fallback_size(size: Option<(u32, u32)>) {
+    let mut m = manager().lock().unwrap_or_else(|e| e.into_inner());
+    m.wayland_fallback_size = size.filter(|&(w, h)| w > 0 && h > 0);
 }
 
 /// Update local stream lifecycle and capture target (called by stream start/stop).
@@ -590,6 +672,11 @@ pub fn set_host_streaming(
         } else {
             m.host_enabled = false;
             m.host_friends_only = false;
+            #[cfg(target_os = "linux")]
+            {
+                m.wayland_portal = None;
+                m.wayland_fallback_size = None;
+            }
             m.pending_requests.clear();
             let active: Vec<(i64, u32)> =
                 m.grants.iter().map(|(&u, g)| (u, g.session_id)).collect();
@@ -1044,6 +1131,8 @@ pub fn viewer_set_engaged(engaged: bool) -> TakeoverSnapshot {
         let mut m = manager().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(g) = &mut m.viewer_grant {
             g.engaged = engaged;
+            let rel_active = engaged && g.relative_mouse && (g.caps & CAP_KB_MOUSE) != 0;
+            set_viewer_rel_active(rel_active, !engaged);
             if let Some(w) = &m.viewer_sender {
                 let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.engaged = engaged;
@@ -1071,6 +1160,8 @@ pub fn viewer_set_relative_mouse(relative: bool) -> TakeoverSnapshot {
         let mut m = manager().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(g) = &mut m.viewer_grant {
             g.relative_mouse = relative;
+            let rel_active = g.engaged && relative && (g.caps & CAP_KB_MOUSE) != 0;
+            set_viewer_rel_active(rel_active, true);
             if let Some(w) = &m.viewer_sender {
                 let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
                 st.relative_mouse = relative;
@@ -1098,19 +1189,19 @@ pub fn viewer_set_confine_cursor(confine: bool) -> TakeoverSnapshot {
 }
 
 /// Viewer pushes a raw relative mouse delta (used while pointer lock is active).
+///
+/// Completely lock-free (`AtomicI32`) so high-polling-rate mice (1–8 kHz) never
+/// block or contend on a mutex on the UI thread.
 pub fn viewer_push_mouse_rel(dx: i16, dy: i16) {
-    if dx == 0 && dy == 0 {
+    if (dx == 0 && dy == 0) || !VIEWER_REL_ACTIVE.load(Ordering::Acquire) {
         return;
     }
-    let m = manager().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(w) = &m.viewer_sender else { return };
-    let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
-    if !st.engaged || !st.relative_mouse || (st.caps & CAP_KB_MOUSE) == 0 {
-        return;
+    if dx != 0 {
+        VIEWER_REL_DX.fetch_add(dx as i32, Ordering::Relaxed);
     }
-    st.rel_dx = st.rel_dx.saturating_add(dx as i32);
-    st.rel_dy = st.rel_dy.saturating_add(dy as i32);
-    st.dirty = true;
+    if dy != 0 {
+        VIEWER_REL_DY.fetch_add(dy as i32, Ordering::Relaxed);
+    }
 }
 
 /// Viewer pushes a keyboard transition (DOM `KeyboardEvent.code` -> evdev).
@@ -1329,6 +1420,8 @@ pub fn on_inbound_signal(sig: InboundSignal) {
                         g.caps = sig.caps;
                         g.gamepad_slot = sig.gamepad_slot;
                         g.paused = sig.paused;
+                        let rel_active = g.engaged && g.relative_mouse && (g.caps & CAP_KB_MOUSE) != 0;
+                        set_viewer_rel_active(rel_active, false);
                         if let Some(w) = &m.viewer_sender {
                             let mut st = w.state.lock().unwrap_or_else(|e| e.into_inner());
                             st.caps = sig.caps;
@@ -1414,6 +1507,8 @@ fn update_host_focus_paused(uid: i64, paused: bool) {
 
 fn run_injector_thread(
     target: Option<CaptureTarget>,
+    #[cfg(target_os = "linux")] wayland_portal: Option<inject_linux::WaylandPortalSession>,
+    #[cfg(target_os = "linux")] wayland_fallback_size: Option<(u32, u32)>,
     need_kb_mouse: bool,
     rx: mpsc::Receiver<InjectCmd>,
     ready_tx: mpsc::SyncSender<Result<(), String>>,
@@ -1437,7 +1532,8 @@ fn run_injector_thread(
     let mut backend = {
         let _ = target;
         if need_kb_mouse {
-            match inject_linux::PlatformInjector::new(None) {
+            match inject_linux::PlatformInjector::new(wayland_portal.clone(), wayland_fallback_size)
+            {
                 Ok(b) => {
                     let _ = ready_tx.send(Ok(()));
                     Some(b)
@@ -1535,7 +1631,11 @@ fn run_injector_thread(
                     if has_kb_mouse {
                         #[cfg(target_os = "linux")]
                         if backend.is_none() {
-                            backend = inject_linux::PlatformInjector::new(None).ok();
+                            backend = inject_linux::PlatformInjector::new(
+                                wayland_portal.clone(),
+                                wayland_fallback_size,
+                            )
+                            .ok();
                         }
                         if let Some(b) = &mut backend {
                             let entry = trackers
@@ -1643,7 +1743,16 @@ fn run_viewer_sender_thread(
         }
         let now = Instant::now();
         let snapshot = {
+            let atomic_dx = VIEWER_REL_DX.swap(0, Ordering::AcqRel);
+            let atomic_dy = VIEWER_REL_DY.swap(0, Ordering::AcqRel);
             let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.engaged && st.relative_mouse && (st.caps & CAP_KB_MOUSE) != 0
+                && (atomic_dx != 0 || atomic_dy != 0)
+            {
+                st.rel_dx = st.rel_dx.saturating_add(atomic_dx);
+                st.rel_dy = st.rel_dy.saturating_add(atomic_dy);
+                st.dirty = true;
+            }
             let has_gamepad = (st.caps & CAP_GAMEPAD) != 0;
             let polled_pad: Option<GamepadFrame> = if has_gamepad {
                 #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -1879,5 +1988,21 @@ mod tests {
         // Clean up global singleton state for sibling tests.
         set_host_streaming(false, None, false, false);
         set_accepted_friends(HashSet::new());
+    }
+
+    #[test]
+    fn lock_free_relative_mouse_accumulates_and_resets_when_inactive() {
+        set_viewer_rel_active(false, true);
+        viewer_push_mouse_rel(10, -5);
+        assert_eq!(VIEWER_REL_DX.swap(0, Ordering::AcqRel), 0);
+        assert_eq!(VIEWER_REL_DY.swap(0, Ordering::AcqRel), 0);
+
+        set_viewer_rel_active(true, true);
+        viewer_push_mouse_rel(7, -3);
+        viewer_push_mouse_rel(-2, 8);
+        assert_eq!(VIEWER_REL_DX.swap(0, Ordering::AcqRel), 5);
+        assert_eq!(VIEWER_REL_DY.swap(0, Ordering::AcqRel), 5);
+
+        set_viewer_rel_active(false, true);
     }
 }

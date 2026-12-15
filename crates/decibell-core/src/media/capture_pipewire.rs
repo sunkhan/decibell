@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::os::fd::OwnedFd;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::time::Instant;
@@ -15,6 +16,16 @@ use super::capture::{
     CaptureConfig, CaptureEnd, CaptureEndSlot, CaptureOutput, CaptureSource, CaptureSourceType,
     CaptureStopper, DmaBufFrame, RawFrame, RawFramePool,
 };
+use crate::remote_input::inject_linux::{
+    is_wayland_session, WaylandPortalContext, WaylandPortalSession,
+};
+
+static PORTAL_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_portal_token(suffix: &str) -> String {
+    let n = PORTAL_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("u{}_{}_{}", std::process::id(), n, suffix)
+}
 
 /// Pooled CPU capture buffers per PipeWire session: 1 held in the encoder's
 /// `last_frame` and 1 reusable buffer cycling through `sync_channel(1)` so
@@ -60,8 +71,31 @@ pub async fn start_capture(
     // Run portal dialog + PipeWire setup on a blocking thread
     // (portal dialog blocks until user picks a source)
     let (output, watch) = crate::rt::spawn_blocking(move || -> Result<_, String> {
-        // Step 1: Portal D-Bus interaction (shows picker dialog)
-        let (pw_fd, node_id, dbus_conn, session) = portal_screencast_session(config.include_cursor)?;
+        // Step 1: Portal D-Bus interaction (shows picker dialog).
+        // When remote control is allowed on Wayland, open a combined
+        // RemoteDesktop + ScreenCast session so NotifyPointerMotionAbsolute
+        // maps 1:1 onto the captured stream's logical coordinates.
+        let (pw_fd, node_id, logical_size, rd_granted, dbus_conn, session) =
+            if config.couple_remote_desktop && is_wayland_session() {
+                match portal_coupled_screencast_session(config.include_cursor) {
+                    Ok(res) => res,
+                    Err(CoupledPortalError::Cancelled(msg)) => return Err(msg),
+                    Err(CoupledPortalError::Unsupported(reason)) => {
+                        log::warn!(
+                            "[capture] coupled RemoteDesktop+ScreenCast portal unavailable ({reason}); falling back to ScreenCast"
+                        );
+                        let (fd, nid, sz, conn, sess) =
+                            portal_screencast_session(config.include_cursor)?;
+                        (fd, nid, sz, false, conn, sess)
+                    }
+                }
+            } else {
+                let (fd, nid, sz, conn, sess) = portal_screencast_session(config.include_cursor)?;
+                (fd, nid, sz, false, conn, sess)
+            };
+
+        let rd_conn_clone = rd_granted.then(|| dbus_conn.clone());
+        let rd_session_clone = rd_granted.then(|| session.clone());
 
         // Step 2: Start PipeWire capture on a dedicated thread
         // The D-Bus connection is moved into the thread to keep the portal
@@ -122,6 +156,28 @@ pub async fn start_capture(
             known_dims
         };
 
+        // Hand the coupled RemoteDesktop+ScreenCast session to the remote-input
+        // engine so absolute cursor motion targets `node_id` in exact compositor
+        // logical coordinates (avoiding relative fallback drift/offsets).
+        let effective_logical = logical_size.unwrap_or((width, height));
+        crate::remote_input::set_wayland_fallback_size(Some(effective_logical));
+        let coupled_session = match (rd_conn_clone, rd_session_clone) {
+            (Some(conn), Some(session_path)) => {
+                let (stream_width, stream_height) = effective_logical;
+                Some(WaylandPortalSession {
+                    conn,
+                    session_path,
+                    stream_ctx: WaylandPortalContext {
+                        stream_node_id: node_id,
+                        stream_width,
+                        stream_height,
+                    },
+                })
+            }
+            _ => None,
+        };
+        crate::remote_input::set_wayland_portal_session(coupled_session);
+
         let output = CaptureOutput {
             receiver: rx,
             width,
@@ -180,6 +236,7 @@ fn watch_portal_session(
             },
             _ = done => {}
         }
+        crate::remote_input::clear_wayland_portal_session(&session);
     });
 }
 
@@ -201,15 +258,218 @@ fn value_to_object_path(val: &zbus::zvariant::OwnedValue) -> Result<zbus::zvaria
     extract(<&Value>::from(val))
 }
 
+enum CoupledPortalError {
+    /// User cancelled or rejected the portal picker dialog — do not re-prompt.
+    Cancelled(String),
+    /// Compositor/portal does not support coupled RemoteDesktop+ScreenCast.
+    Unsupported(String),
+}
+
+fn build_blocking_portal_proxy<'a>(
+    conn: &zbus::blocking::Connection,
+    path: &'a str,
+    interface: &'a str,
+) -> Result<zbus::blocking::Proxy<'a>, String> {
+    zbus::blocking::proxy::Builder::<zbus::blocking::Proxy<'a>>::new(conn)
+        .destination(PORTAL_BUS)
+        .map_err(|e| format!("{interface} destination: {e}"))?
+        .path(path)
+        .map_err(|e| format!("{interface} path: {e}"))?
+        .interface(interface)
+        .map_err(|e| format!("{interface} interface: {e}"))?
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .build()
+        .map_err(|e| format!("{interface} proxy: {e}"))
+}
+
+/// Open a combined `RemoteDesktop` + `ScreenCast` XDG portal session so remote
+/// game takeover can inject exact absolute coordinates (`NotifyPointerMotionAbsolute`)
+/// onto the shared PipeWire stream node in one portal consent dialog.
+fn portal_coupled_screencast_session(
+    include_cursor: bool,
+) -> Result<
+    (
+        OwnedFd,
+        u32,
+        Option<(u32, u32)>,
+        bool,
+        zbus::blocking::Connection,
+        zbus::zvariant::OwnedObjectPath,
+    ),
+    CoupledPortalError,
+> {
+    use zbus::blocking::Connection;
+    use zbus::zvariant::{OwnedObjectPath, Value};
+
+    const DEVICE_KEYBOARD: u32 = 1;
+    const DEVICE_POINTER: u32 = 2;
+
+    let conn = Connection::session()
+        .map_err(|e| CoupledPortalError::Unsupported(format!("D-Bus session: {e}")))?;
+    let sender = conn
+        .unique_name()
+        .ok_or_else(|| CoupledPortalError::Unsupported("No D-Bus unique name".into()))?
+        .as_str()
+        .trim_start_matches(':')
+        .replace('.', "_");
+
+    let rd = build_blocking_portal_proxy(
+        &conn,
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.RemoteDesktop",
+    )
+    .map_err(CoupledPortalError::Unsupported)?;
+    let sc = build_blocking_portal_proxy(
+        &conn,
+        "/org/freedesktop/portal/desktop",
+        "org.freedesktop.portal.ScreenCast",
+    )
+    .map_err(CoupledPortalError::Unsupported)?;
+
+    // ── RemoteDesktop.CreateSession ──
+    let create_token = next_portal_token("rdc");
+    let session_token = next_portal_token("rds");
+    let (code, results) = portal_request(
+        &conn,
+        &rd,
+        &sender,
+        &create_token,
+        "CreateSession",
+        &(HashMap::from([
+            ("handle_token", Value::from(create_token.as_str())),
+            ("session_handle_token", Value::from(session_token.as_str())),
+        ]),),
+    )
+    .map_err(CoupledPortalError::Unsupported)?;
+    if code != 0 {
+        return Err(CoupledPortalError::Unsupported(format!(
+            "RemoteDesktop.CreateSession returned code {code}"
+        )));
+    }
+
+    let session_val = results
+        .get("session_handle")
+        .ok_or_else(|| CoupledPortalError::Unsupported("No session_handle in response".into()))?;
+    let session: OwnedObjectPath = value_to_object_path(session_val)
+        .map_err(|e| CoupledPortalError::Unsupported(format!("Parse session_handle: {e}")))?;
+
+    // ── RemoteDesktop.SelectDevices ──
+    let dev_token = next_portal_token("rdd");
+    let (code, _) = portal_request(
+        &conn,
+        &rd,
+        &sender,
+        &dev_token,
+        "SelectDevices",
+        &(
+            &session,
+            HashMap::from([
+                ("handle_token", Value::from(dev_token.as_str())),
+                ("types", Value::from(DEVICE_KEYBOARD | DEVICE_POINTER)),
+            ]),
+        ),
+    )
+    .map_err(CoupledPortalError::Unsupported)?;
+    if code != 0 {
+        return Err(CoupledPortalError::Unsupported(format!(
+            "RemoteDesktop.SelectDevices returned code {code}"
+        )));
+    }
+
+    // ── ScreenCast.SelectSources on the SAME session ──
+    let select_token = next_portal_token("rdsc");
+    let (code, _) = portal_request(
+        &conn,
+        &sc,
+        &sender,
+        &select_token,
+        "SelectSources",
+        &(
+            &session,
+            HashMap::from([
+                ("handle_token", Value::from(select_token.as_str())),
+                ("types", Value::from(3u32)), // MONITOR | WINDOW
+                ("multiple", Value::from(false)),
+                (
+                    "cursor_mode",
+                    Value::from(if include_cursor { 2u32 } else { 1u32 }),
+                ),
+            ]),
+        ),
+    )
+    .map_err(CoupledPortalError::Unsupported)?;
+    if code != 0 {
+        return Err(CoupledPortalError::Cancelled(
+            "Screen selection was cancelled".into(),
+        ));
+    }
+
+    // ── RemoteDesktop.Start (shows unified screen + input consent dialog) ──
+    let start_token = next_portal_token("rdst");
+    let (code, results) = portal_request(
+        &conn,
+        &rd,
+        &sender,
+        &start_token,
+        "Start",
+        &(
+            &session,
+            "",
+            HashMap::from([("handle_token", Value::from(start_token.as_str()))]),
+        ),
+    )
+    .map_err(CoupledPortalError::Unsupported)?;
+    if code != 0 {
+        return Err(CoupledPortalError::Cancelled(
+            "Stream start was rejected".into(),
+        ));
+    }
+
+    let (node_id, logical_size) =
+        extract_stream_info(&results).map_err(CoupledPortalError::Unsupported)?;
+    let granted_devices: u32 = results
+        .get("devices")
+        .and_then(|v| match <&Value>::from(v) {
+            Value::U32(n) => Some(*n),
+            Value::Value(inner) => match inner.as_ref() {
+                Value::U32(n) => Some(*n),
+                _ => None,
+            },
+            _ => None,
+        })
+        .unwrap_or(0);
+    let rd_granted = (granted_devices & DEVICE_POINTER) != 0;
+
+    // ── ScreenCast.OpenPipeWireRemote on the SAME session ──
+    let reply = sc
+        .call_method("OpenPipeWireRemote", &(&session, HashMap::<&str, Value>::new()))
+        .map_err(|e| CoupledPortalError::Unsupported(format!("OpenPipeWireRemote: {e}")))?;
+    let fd: zbus::zvariant::OwnedFd = reply
+        .body()
+        .deserialize()
+        .map_err(|e| CoupledPortalError::Unsupported(format!("Parse PipeWire fd: {e}")))?;
+
+    Ok((fd.into(), node_id, logical_size, rd_granted, conn, session))
+}
+
 /// Run the full portal screencast session (blocking).
-/// Returns (PipeWire fd, node_id, D-Bus connection, session handle) on success.
+/// Returns (PipeWire fd, node_id, optional logical size, D-Bus connection, session handle) on success.
 /// IMPORTANT: The D-Bus connection must be kept alive for the duration of
 /// the capture — the portal cleans up the screencast session when the
 /// requesting client disconnects from D-Bus.
 fn portal_screencast_session(
     include_cursor: bool,
-) -> Result<(OwnedFd, u32, zbus::blocking::Connection, zbus::zvariant::OwnedObjectPath), String> {
-    use zbus::blocking::{Connection, Proxy};
+) -> Result<
+    (
+        OwnedFd,
+        u32,
+        Option<(u32, u32)>,
+        zbus::blocking::Connection,
+        zbus::zvariant::OwnedObjectPath,
+    ),
+    String,
+> {
+    use zbus::blocking::Connection;
     use zbus::zvariant::{OwnedObjectPath, Value};
 
     let conn = Connection::session().map_err(|e| format!("D-Bus session: {}", e))?;
@@ -220,19 +480,16 @@ fn portal_screencast_session(
         .as_str()
         .trim_start_matches(':')
         .replace('.', "_");
-    let pid = std::process::id();
 
-    let sc = Proxy::new(
+    let sc = build_blocking_portal_proxy(
         &conn,
-        "org.freedesktop.portal.Desktop",
         "/org/freedesktop/portal/desktop",
         "org.freedesktop.portal.ScreenCast",
-    )
-    .map_err(|e| format!("ScreenCast proxy: {}", e))?;
+    )?;
 
     // ── CreateSession ──
-    let create_token = format!("u{}_c", pid);
-    let session_token = format!("u{}_s", pid);
+    let create_token = next_portal_token("c");
+    let session_token = next_portal_token("s");
 
     let (code, results) = portal_request(
         &conn,
@@ -259,7 +516,7 @@ fn portal_screencast_session(
         .map_err(|e| format!("Parse session_handle: {}", e))?;
 
     // ── SelectSources (shows portal picker dialog) ──
-    let select_token = format!("u{}_sel", pid);
+    let select_token = next_portal_token("sel");
 
     let (code, _) = portal_request(
         &conn,
@@ -289,7 +546,7 @@ fn portal_screencast_session(
     }
 
     // ── Start ──
-    let start_token = format!("u{}_st", pid);
+    let start_token = next_portal_token("st");
 
     let (code, results) = portal_request(
         &conn,
@@ -307,8 +564,8 @@ fn portal_screencast_session(
         return Err("Stream start was rejected".into());
     }
 
-    // Extract PipeWire node_id from streams: a(ua{sv})
-    let node_id = extract_node_id(&results)?;
+    // Extract PipeWire node_id and logical size from streams: a(ua{sv})
+    let (node_id, logical_size) = extract_stream_info(&results)?;
 
     // ── OpenPipeWireRemote ──
     let reply = sc
@@ -320,7 +577,7 @@ fn portal_screencast_session(
         .deserialize()
         .map_err(|e| format!("Parse PipeWire fd: {}", e))?;
 
-    Ok((fd.into(), node_id, conn, session))
+    Ok((fd.into(), node_id, logical_size, conn, session))
 }
 
 /// Make a portal method call and wait for the Response signal.
@@ -340,9 +597,8 @@ fn portal_request(
     );
 
     // Subscribe to Response signal BEFORE making the call (avoid race)
-    let req_proxy = zbus::blocking::Proxy::new(
+    let req_proxy = build_blocking_portal_proxy(
         conn,
-        "org.freedesktop.portal.Desktop",
         request_path.as_str(),
         "org.freedesktop.portal.Request",
     )
@@ -367,11 +623,11 @@ fn portal_request(
     Ok((code, results))
 }
 
-/// Extract the PipeWire node_id from the Start response's "streams" field.
-/// streams is D-Bus type a(ua{sv}) — array of (node_id, properties).
-fn extract_node_id(
+/// Extract `(node_id, optional logical (width, height))` from the Start
+/// response's `streams` field (`a(ua{sv})`).
+fn extract_stream_info(
     results: &HashMap<String, zbus::zvariant::OwnedValue>,
-) -> Result<u32, String> {
+) -> Result<(u32, Option<(u32, u32)>), String> {
     use zbus::zvariant::Value;
 
     let streams_val = results.get("streams").ok_or("No 'streams' in response")?;
@@ -381,6 +637,14 @@ fn extract_node_id(
         match v {
             Value::Value(inner) => unwrap_value(inner),
             other => other,
+        }
+    }
+
+    fn as_dim(v: &Value<'_>) -> Option<u32> {
+        match unwrap_value(v) {
+            Value::I32(n) if *n > 0 => Some(*n as u32),
+            Value::U32(n) if *n > 0 => Some(*n),
+            _ => None,
         }
     }
 
@@ -395,11 +659,29 @@ fn extract_node_id(
                     let fields = s.fields();
                     let first_field = fields.first().ok_or("Empty struct")?;
                     let first_field = unwrap_value(first_field);
-                    if let Value::U32(node_id) = first_field {
-                        Ok(*node_id)
-                    } else {
-                        Err(format!("Expected u32 node_id, got: {:?}", first_field))
+                    let Value::U32(node_id) = first_field else {
+                        return Err(format!("Expected u32 node_id, got: {:?}", first_field));
+                    };
+                    let mut logical_size = None;
+                    if let Some(props_val) = fields.get(1) {
+                        if let Value::Dict(dict) = unwrap_value(props_val) {
+                            for (k, v) in dict.iter() {
+                                if let Value::Str(key) = unwrap_value(k) {
+                                    if key.as_str() == "size" {
+                                        if let Value::Structure(sz) = unwrap_value(v) {
+                                            let sf = sz.fields();
+                                            if let (Some(w), Some(h)) =
+                                                (sf.first().and_then(as_dim), sf.get(1).and_then(as_dim))
+                                            {
+                                                logical_size = Some((w, h));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
+                    Ok((*node_id, logical_size))
                 }
                 _ => Err(format!("Unexpected stream element type: {:?}", first)),
             }

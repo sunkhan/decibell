@@ -335,6 +335,10 @@ pub struct CaptureConfig {
     /// portal's EMBEDDED vs HIDDEN cursor_mode (and wlr-screencopy's
     /// overlay_cursor flag).
     pub include_cursor: bool,
+    /// When true on Wayland, open a combined `RemoteDesktop` + `ScreenCast`
+    /// XDG portal session so remote game takeover can call
+    /// `NotifyPointerMotionAbsolute` with exact stream-space coordinates.
+    pub couple_remote_desktop: bool,
 }
 
 /// Result of starting a capture — the CPU frame receiver plus the actual

@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use zbus::blocking::{Connection, Proxy};
+use zbus::proxy::CacheProperties;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
 use super::protocol::{
@@ -59,25 +60,90 @@ pub struct WaylandPortalContext {
     pub stream_height: u32,
 }
 
+/// Live coupled `RemoteDesktop` + `ScreenCast` portal session created by
+/// `capture_pipewire` when streaming with remote control enabled on Wayland.
+///
+/// Reusing the same D-Bus `Connection` (identical unique bus name) and
+/// `session_path` is required by the XDG Desktop Portal spec for
+/// `NotifyPointerMotionAbsolute(session, options, stream_node_id, x, y)`.
+#[derive(Clone)]
+pub struct WaylandPortalSession {
+    pub conn: Connection,
+    pub session_path: OwnedObjectPath,
+    pub stream_ctx: WaylandPortalContext,
+}
+
+fn build_portal_proxy<'a>(
+    conn: &Connection,
+    path: &'a str,
+    interface: &'a str,
+) -> Result<Proxy<'a>, String> {
+    zbus::blocking::proxy::Builder::<Proxy<'a>>::new(conn)
+        .destination(PORTAL_BUS)
+        .map_err(|e| format!("{interface} destination failed: {e}"))?
+        .path(path)
+        .map_err(|e| format!("{interface} path failed: {e}"))?
+        .interface(interface)
+        .map_err(|e| format!("{interface} interface failed: {e}"))?
+        .cache_properties(CacheProperties::No)
+        .build()
+        .map_err(|e| format!("{interface} proxy build failed: {e}"))
+}
+
 pub struct PlatformInjector {
     conn: Connection,
+    proxy: Proxy<'static>,
     session_path: OwnedObjectPath,
+    /// True when this injector opened its own standalone `RemoteDesktop` session
+    /// (and therefore must close it on drop). False when borrowing a coupled
+    /// `RemoteDesktop` + `ScreenCast` session owned by the active screen capture.
+    owns_session: bool,
     stream_ctx: Option<WaylandPortalContext>,
+    fallback_size: (f64, f64),
     last_abs: Option<(f64, f64)>,
 }
 
 impl PlatformInjector {
-    pub fn new(stream_ctx: Option<WaylandPortalContext>) -> Result<Self, String> {
+    pub fn new(
+        coupled: Option<WaylandPortalSession>,
+        fallback_size: Option<(u32, u32)>,
+    ) -> Result<Self, String> {
         if !is_wayland_session() {
             return Err("Hosting remote control on Linux requires a Wayland session".into());
         }
+        let fallback = fallback_size
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .map(|(w, h)| (w as f64, h as f64))
+            .unwrap_or((1920.0, 1080.0));
+        if let Some(session) = coupled {
+            let proxy = build_portal_proxy(&session.conn, PORTAL_PATH, REMOTE_DESKTOP_IFACE)?;
+            log::info!(
+                "[remote-input] reusing coupled Wayland RemoteDesktop+ScreenCast portal session (node={}, logical={}x{})",
+                session.stream_ctx.stream_node_id,
+                session.stream_ctx.stream_width,
+                session.stream_ctx.stream_height,
+            );
+            return Ok(Self {
+                conn: session.conn,
+                proxy,
+                session_path: session.session_path,
+                owns_session: false,
+                stream_ctx: Some(session.stream_ctx),
+                fallback_size: fallback,
+                last_abs: None,
+            });
+        }
         let conn = Connection::session()
             .map_err(|e| format!("Failed to connect to session D-Bus: {e}"))?;
-        let session_path = open_remote_desktop_session(&conn)?;
+        let proxy = build_portal_proxy(&conn, PORTAL_PATH, REMOTE_DESKTOP_IFACE)?;
+        let session_path = open_remote_desktop_session(&conn, &proxy)?;
         Ok(Self {
             conn,
+            proxy,
             session_path,
-            stream_ctx,
+            owns_session: true,
+            stream_ctx: None,
+            fallback_size: fallback,
             last_abs: None,
         })
     }
@@ -93,9 +159,6 @@ impl PlatformInjector {
     }
 
     pub fn apply_diff(&mut self, diff: &StateDiff) {
-        let Ok(proxy) = Proxy::new(&self.conn, PORTAL_BUS, PORTAL_PATH, REMOTE_DESKTOP_IFACE) else {
-            return;
-        };
         let empty: HashMap<&str, Value<'_>> = HashMap::new();
 
         for &tr in &diff.keys {
@@ -103,7 +166,7 @@ impl PlatformInjector {
                 KeyTransition::Down(k) => (k as i32, 1u32),
                 KeyTransition::Up(k) => (k as i32, 0u32),
             };
-            let _ = proxy.call_noreply(
+            let _ = self.proxy.call_noreply(
                 "NotifyKeyboardKeycode",
                 &(&self.session_path, &empty, evdev, state),
             );
@@ -111,31 +174,36 @@ impl PlatformInjector {
 
         if let Some((relative, x, y)) = diff.mouse_move {
             if relative {
+                self.last_abs = None;
                 if x != 0 || y != 0 {
-                    let _ = proxy.call_noreply(
+                    let _ = self.proxy.call_noreply(
                         "NotifyPointerMotion",
                         &(&self.session_path, &empty, x as f64, y as f64),
                     );
                 }
             } else if let Some(ctx) = &self.stream_ctx {
                 if ctx.stream_node_id != 0 && ctx.stream_width > 0 && ctx.stream_height > 0 {
-                    let fx = (x.clamp(0, 32767) as f64 / 32767.0) * (ctx.stream_width as f64);
-                    let fy = (y.clamp(0, 32767) as f64 / 32767.0) * (ctx.stream_height as f64);
-                    let _ = proxy.call_noreply(
+                    let max_x = ctx.stream_width.saturating_sub(1) as f64;
+                    let max_y = ctx.stream_height.saturating_sub(1) as f64;
+                    let fx = (x.clamp(0, 32767) as f64 / 32767.0) * max_x;
+                    let fy = (y.clamp(0, 32767) as f64 / 32767.0) * max_y;
+                    let _ = self.proxy.call_noreply(
                         "NotifyPointerMotionAbsolute",
                         &(&self.session_path, &empty, ctx.stream_node_id, fx, fy),
                     );
                 }
             } else {
                 // Standalone RemoteDesktop session without coupled stream node:
-                // convert normalized position deltas into relative pointer motion.
+                // convert normalized position deltas into relative pointer motion
+                // scaled to the active stream's logical/captured dimensions.
                 let fx = x.clamp(0, 32767) as f64;
                 let fy = y.clamp(0, 32767) as f64;
                 if let Some((lx, ly)) = self.last_abs {
-                    let dx = (fx - lx) * (1920.0 / 32767.0);
-                    let dy = (fy - ly) * (1080.0 / 32767.0);
+                    let (fw, fh) = self.fallback_size;
+                    let dx = (fx - lx) * (fw / 32767.0);
+                    let dy = (fy - ly) * (fh / 32767.0);
                     if dx.abs() > 0.01 || dy.abs() > 0.01 {
-                        let _ = proxy.call_noreply(
+                        let _ = self.proxy.call_noreply(
                             "NotifyPointerMotion",
                             &(&self.session_path, &empty, dx, dy),
                         );
@@ -158,7 +226,7 @@ impl PlatformInjector {
                 MOUSE_BTN_X2 => BTN_EXTRA,
                 _ => continue,
             };
-            let _ = proxy.call_noreply(
+            let _ = self.proxy.call_noreply(
                 "NotifyPointerButton",
                 &(&self.session_path, &empty, btn, state),
             );
@@ -169,7 +237,7 @@ impl PlatformInjector {
                 // Portal discrete vertical axis: positive = scroll down, opposite of Win32 WHEEL_DELTA.
                 let steps = -(wy as i32) / 120;
                 if steps != 0 {
-                    let _ = proxy.call_noreply(
+                    let _ = self.proxy.call_noreply(
                         "NotifyPointerAxisDiscrete",
                         &(&self.session_path, &empty, 0u32, steps),
                     );
@@ -178,7 +246,7 @@ impl PlatformInjector {
             if wx != 0 {
                 let steps = (wx as i32) / 120;
                 if steps != 0 {
-                    let _ = proxy.call_noreply(
+                    let _ = self.proxy.call_noreply(
                         "NotifyPointerAxisDiscrete",
                         &(&self.session_path, &empty, 1u32, steps),
                     );
@@ -190,9 +258,11 @@ impl PlatformInjector {
 
 impl Drop for PlatformInjector {
     fn drop(&mut self) {
-        if let Ok(proxy) = Proxy::new(
+        if !self.owns_session {
+            return;
+        }
+        if let Ok(proxy) = build_portal_proxy(
             &self.conn,
-            PORTAL_BUS,
             self.session_path.as_str(),
             "org.freedesktop.portal.Session",
         ) {
@@ -203,7 +273,6 @@ impl Drop for PlatformInjector {
 
 fn portal_request(
     conn: &Connection,
-    proxy: &Proxy<'_>,
     method: &str,
     build_call: impl FnOnce(&str) -> zbus::Result<OwnedObjectPath>,
 ) -> Result<HashMap<String, OwnedValue>, String> {
@@ -214,13 +283,12 @@ fn portal_request(
     let sender = unique.as_str().trim_start_matches(':').replace('.', "_");
     let expected_path = format!("/org/freedesktop/portal/desktop/request/{sender}/{token}");
 
-    let req_proxy = Proxy::new(conn, PORTAL_BUS, expected_path.as_str(), REQUEST_IFACE)
+    let req_proxy = build_portal_proxy(conn, expected_path.as_str(), REQUEST_IFACE)
         .map_err(|e| format!("RemoteDesktop request proxy failed: {e}"))?;
     let mut responses = req_proxy
         .receive_signal("Response")
         .map_err(|e| format!("RemoteDesktop Response signal subscribe failed: {e}"))?;
 
-    let _ = proxy;
     let _actual_path = build_call(&token)
         .map_err(|e| format!("RemoteDesktop.{method} call failed: {e}"))?;
 
@@ -237,12 +305,12 @@ fn portal_request(
     Ok(results)
 }
 
-fn open_remote_desktop_session(conn: &Connection) -> Result<OwnedObjectPath, String> {
-    let proxy = Proxy::new(conn, PORTAL_BUS, PORTAL_PATH, REMOTE_DESKTOP_IFACE)
-        .map_err(|e| format!("RemoteDesktop portal unavailable: {e}"))?;
-
+fn open_remote_desktop_session(
+    conn: &Connection,
+    proxy: &Proxy<'_>,
+) -> Result<OwnedObjectPath, String> {
     let session_token = next_token("rd_session");
-    let create_res = portal_request(conn, &proxy, "CreateSession", |handle_token| {
+    let create_res = portal_request(conn, "CreateSession", |handle_token| {
         let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
         opts.insert("handle_token", Value::from(handle_token));
         opts.insert("session_handle_token", Value::from(session_token.as_str()));
@@ -256,14 +324,14 @@ fn open_remote_desktop_session(conn: &Connection) -> Result<OwnedObjectPath, Str
     let session_path = OwnedObjectPath::try_from(session_str)
         .map_err(|e| format!("Invalid RemoteDesktop session path: {e}"))?;
 
-    portal_request(conn, &proxy, "SelectDevices", |handle_token| {
+    portal_request(conn, "SelectDevices", |handle_token| {
         let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
         opts.insert("handle_token", Value::from(handle_token));
         opts.insert("types", Value::from(DEVICE_KEYBOARD | DEVICE_POINTER));
         proxy.call("SelectDevices", &(&session_path, opts))
     })?;
 
-    portal_request(conn, &proxy, "Start", |handle_token| {
+    portal_request(conn, "Start", |handle_token| {
         let mut opts: HashMap<&str, Value<'_>> = HashMap::new();
         opts.insert("handle_token", Value::from(handle_token));
         proxy.call("Start", &(&session_path, "", opts))

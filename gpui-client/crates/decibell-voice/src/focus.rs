@@ -56,6 +56,9 @@ pub struct FocusView {
     /// The available non-fullscreen stage area (inside padding), as last laid out.
     stage_size: (f32, f32),
     measured: Rc<Cell<(f32, f32)>>,
+    /// Window-space origin of the inner non-fullscreen stage box, so tile-focus grow renders
+    /// in-tree beneath `VoicePane`'s floating header and bottom control dock.
+    stage_origin: Rc<Cell<Option<gpui::Point<gpui::Pixels>>>>,
     /// Growing the video back out of the mini-player (returning to the voice view out of it).
     grow: Option<Grow>,
     /// The video's tab stop outside fullscreen (Enter / Space: back to the grid, as its click; the
@@ -125,6 +128,7 @@ impl FocusView {
             nickname: NicknameWatch::default(),
             stage_size: (0., 0.),
             measured: Rc::new(Cell::new((0., 0.))),
+            stage_origin: Rc::new(Cell::new(None)),
             grow: None,
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
             bounds: decibell_common::BoundsCell::new(),
@@ -152,6 +156,19 @@ impl FocusView {
                 .map(|from| Grow { from, to: Rc::default(), started: None, from_tile: false });
         }
         this
+    }
+
+    /// Pre-seeds the inner stage origin & size from `VoicePane`'s body bounds so tile-focus
+    /// animations can start on frame 0 with no 1-frame flash before the first layout pass.
+    pub fn seed_stage_bounds(&mut self, body_bounds: gpui::Bounds<gpui::Pixels>) {
+        const PAD: f32 = 16.;
+        let w = (f32::from(body_bounds.size.width) - 2. * PAD).floor().max(0.);
+        let h = (f32::from(body_bounds.size.height) - 2. * PAD).floor().max(0.);
+        if w > 0. && h > 0. {
+            self.stage_origin.set(Some(body_bounds.origin + gpui::point(px(PAD), px(PAD))));
+            self.measured.set((w, h));
+            self.stage_size = (w, h);
+        }
     }
 
     fn focused(&self) -> Option<Uid> {
@@ -595,15 +612,45 @@ impl Render for FocusView {
         )
         .absolute()
         .size_full();
-        // The grow out of the mini-player: where the video is this frame (None: in its place).
+        // The grow out of the mini-player or a grid stream tile: where the video is this frame
+        // (None: in its place). Tile-focus renders in-tree (`grow_inline`) so `VoicePane`'s
+        // floating header and bottom control dock remain painted in front throughout the zoom;
+        // mini-player grow uses a deferred layer so it can travel across pane boundaries.
         let mut grow_layer = None;
+        let mut grow_inline = None;
         let mut growing = false;
         if let Some(grow) = &mut self.grow {
             growing = true;
+            let from_tile = grow.from_tile;
+            let inline_origin = (from_tile && !fullscreen).then(|| self.stage_origin.get()).flatten();
+            let build_card = |size: gpui::Size<gpui::Pixels>, fit: Fit, cx: &App| {
+                div()
+                    .w(size.width)
+                    .h(size.height)
+                    .overflow_hidden()
+                    .rounded(radius)
+                    .border_1()
+                    .border_color(cx.theme().color_border)
+                    .bg(black(1.))
+                    .shadow(cx.theme().shadow_float.clone())
+                    .child(VideoView::new(&viewer).fit(fit).rounded(radius - px(1.)))
+            };
             match grow.to.get() {
-                None => {} // laid out this frame: the video waits, the next frame starts
+                None => {
+                    // Waiting one frame for `record` to capture the target rect: hold the card at
+                    // `from` in-tree so there's no blank flash before the zoom begins.
+                    if let Some(origin) = inline_origin {
+                        let fit = if has_picture { Fit::Cover } else { Fit::Contain };
+                        grow_inline = Some(
+                            div()
+                                .absolute()
+                                .left(grow.from.left() - origin.x)
+                                .top(grow.from.top() - origin.y)
+                                .child(build_card(grow.from.size, fit, cx)),
+                        );
+                    }
+                }
                 Some(to) => {
-                    let from_tile = grow.from_tile;
                     let started = *grow.started.get_or_insert_with(|| {
                         if !from_tile {
                             GROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -621,21 +668,18 @@ impl Render for FocusView {
                         let (from, at) = (grow.from, gpui::point(lerp(grow.from.left(), to.left()), lerp(grow.from.top(), to.top())));
                         let size = gpui::size(lerp(from.size.width, to.size.width), lerp(from.size.height, to.size.height));
                         let fit = if from_tile && has_picture { Fit::Cover } else { Fit::Contain };
-                        grow_layer = Some(decibell_ui::layer(
-                            5,
-                            gpui::anchored().position(at).child(
+                        let card = build_card(size, fit, cx);
+                        if let Some(origin) = inline_origin {
+                            grow_inline = Some(
                                 div()
-                                    .w(size.width)
-                                    .h(size.height)
-                                    .overflow_hidden()
-                                    .rounded(radius)
-                                    .border_1()
-                                    .border_color(cx.theme().color_border)
-                                    .bg(black(1.))
-                                    .shadow(cx.theme().shadow_float.clone())
-                                    .child(VideoView::new(&viewer).fit(fit).rounded(radius - px(1.))),
-                            ),
-                        ));
+                                    .absolute()
+                                    .left(at.x - origin.x)
+                                    .top(at.y - origin.y)
+                                    .child(card),
+                            );
+                        } else {
+                            grow_layer = Some(decibell_ui::layer(5, gpui::anchored().position(at).child(card)));
+                        }
                         window.request_animation_frame();
                     }
                 }
@@ -1024,9 +1068,11 @@ impl Render for FocusView {
             return div().size_full().flex().flex_col().bg(black(1.)).child(video_box).into_any_element();
         }
         let measured = self.measured.clone();
+        let stage_origin = self.stage_origin.clone();
         let this = cx.entity().downgrade();
         let stage_probe = canvas(
             move |bounds, window, cx| {
+                stage_origin.set(Some(bounds.origin));
                 let w = f32::from(bounds.size.width).floor().max(0.);
                 let h = f32::from(bounds.size.height).floor().max(0.);
                 if measured.get() != (w, h) {
@@ -1053,7 +1099,8 @@ impl Render for FocusView {
                     .items_center()
                     .justify_center()
                     .child(stage_probe)
-                    .child(video_box),
+                    .child(video_box)
+                    .children(grow_inline),
             )
             .into_any_element()
     }

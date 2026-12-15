@@ -9,12 +9,15 @@ use crate::ids::Uid;
 
 pub struct Takeover {
     pub state: TakeoverSnapshot,
+    /// Local viewer 3D (relative) mouse sensitivity multiplier (`0.2..=3.0`, default `1.0`).
+    pub relative_sensitivity: f32,
 }
 
 impl Default for Takeover {
     fn default() -> Self {
         Self {
             state: remote_input::snapshot(),
+            relative_sensitivity: 1.0,
         }
     }
 }
@@ -23,6 +26,14 @@ impl Takeover {
     pub fn set(&mut self, next: TakeoverSnapshot, cx: &mut Context<Self>) {
         self.state = next;
         cx.notify();
+    }
+
+    pub fn set_relative_sensitivity(&mut self, value: f32, cx: &mut Context<Self>) {
+        let clamped = value.clamp(0.2, 3.0);
+        if (self.relative_sensitivity - clamped).abs() > f32::EPSILON {
+            self.relative_sensitivity = clamped;
+            cx.notify();
+        }
     }
 
     pub fn host_supported(&self) -> bool {

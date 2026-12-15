@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use decibell_common::user_name;
 use decibell_model::actions::takeover::{
@@ -24,13 +25,73 @@ use crate::scrim::{black, white};
 pub const X11_HOST_NOTICE: &str =
     "Hosting remote control on Linux requires a Wayland session. You can still request control of someone else's stream.";
 
+/// Discrete 3D mouse sensitivity presets (covers 0.2×..=3.0× for mismatched viewer/host DPI).
+const SENS_STEPS: &[f32] = &[0.2, 0.3, 0.4, 0.5, 0.6, 0.75, 0.85, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0];
+
+/// Lock-free mirror of `Takeover::relative_sensitivity` (`f32::to_bits`) so the
+/// raw pointer-lock callback scales deltas without borrowing `App` or locking.
+static RELATIVE_SENSITIVITY_BITS: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+
+fn relative_mouse_sensitivity() -> f32 {
+    f32::from_bits(RELATIVE_SENSITIVITY_BITS.load(Ordering::Relaxed))
+}
+
+fn set_relative_mouse_sensitivity(value: f32, cx: &mut App) {
+    let clamped = value.clamp(0.2, 3.0);
+    RELATIVE_SENSITIVITY_BITS.store(clamped.to_bits(), Ordering::Relaxed);
+    if let Some(model) = cx.try_global::<Model>().cloned() {
+        model
+            .live
+            .voice
+            .takeover
+            .update(cx, |t, cx| t.set_relative_sensitivity(clamped, cx));
+    }
+}
+
+fn step_sensitivity(current: f32, delta_step: isize) -> f32 {
+    let idx = SENS_STEPS
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a - current).abs().total_cmp(&(*b - current).abs()))
+        .map(|(i, _)| i)
+        .unwrap_or(7);
+    let next = (idx as isize + delta_step).clamp(0, (SENS_STEPS.len() - 1) as isize) as usize;
+    SENS_STEPS[next]
+}
+
+/// Apply sensitivity multiplier to a raw delta `(dx, dy)` while carrying sub-pixel
+/// fractional remainders `(rem_x, rem_y)` across events so slow Wayland/scaled
+/// motion never drops sub-unit movement.
+fn scale_relative_delta(
+    dx: f32,
+    dy: f32,
+    sensitivity: f32,
+    rem_x: &mut f32,
+    rem_y: &mut f32,
+) -> (i16, i16) {
+    let sx = dx * sensitivity + *rem_x;
+    let sy = dy * sensitivity + *rem_y;
+    let ix = sx.trunc().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+    let iy = sy.trunc().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+    *rem_x = (sx - ix as f32).clamp(-1.0, 1.0);
+    *rem_y = (sy - iy as f32).clamp(-1.0, 1.0);
+    (ix, iy)
+}
+
 /// Synchronize GPUI window pointer lock with viewer 3D-mouse engagement.
 pub fn sync_pointer_lock(lock_active: &mut bool, want_lock: bool, window: &Window) {
     if want_lock && !*lock_active {
         *lock_active = true;
-        window.set_pointer_lock(Some(Box::new(|dx, dy| {
-            let ix = dx.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-            let iy = dy.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        let mut rem_x = 0.0f32;
+        let mut rem_y = 0.0f32;
+        window.set_pointer_lock(Some(Box::new(move |dx, dy| {
+            let (ix, iy) = scale_relative_delta(
+                dx,
+                dy,
+                relative_mouse_sensitivity(),
+                &mut rem_x,
+                &mut rem_y,
+            );
             if ix != 0 || iy != 0 {
                 takeover::viewer_push_mouse_rel(ix, iy);
             }
@@ -669,11 +730,77 @@ pub fn viewer_action_button(
         let has_kbm = (grant.caps & CAP_KB_MOUSE) != 0;
         let relative = grant.relative_mouse;
         let confine = grant.confine_cursor;
+        let sens = t.relative_sensitivity;
         return Some(
             div()
                 .flex()
                 .items_center()
                 .gap_1p5()
+                .when(has_kbm && relative, |this| {
+                    let label = SharedString::from(format!("{sens:.2}×"));
+                    this.child(
+                        div()
+                            .id("takeover-viewer-3d-sens")
+                            .h_8()
+                            .flex()
+                            .items_center()
+                            .rounded(theme.radius_md)
+                            .bg(black(0.65))
+                            .border_1()
+                            .border_color(white(0.2))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .id("takeover-viewer-3d-sens-down")
+                                    .h_full()
+                                    .px_2()
+                                    .flex()
+                                    .items_center()
+                                    .rounded_l(theme.radius_md)
+                                    .hover(|st| st.bg(white(0.12)))
+                                    .cursor_pointer()
+                                    .tooltip(title_tooltip("Decrease 3D mouse sensitivity"))
+                                    .on_click(move |_: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        set_relative_mouse_sensitivity(step_sensitivity(sens, -1), cx);
+                                    })
+                                    .child(Label::new("−").size(13.).weight(600.).color(white(0.9)).nowrap()),
+                            )
+                            .child(
+                                div()
+                                    .id("takeover-viewer-3d-sens-reset")
+                                    .h_full()
+                                    .px_1p5()
+                                    .flex()
+                                    .items_center()
+                                    .hover(|st| st.bg(white(0.12)))
+                                    .cursor_pointer()
+                                    .tooltip(title_tooltip("3D mouse sensitivity (click to reset to 1.00×)"))
+                                    .on_click(|_: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        set_relative_mouse_sensitivity(1.0, cx);
+                                    })
+                                    .child(Label::new(label).size(12.).weight(600.).color(white(0.95)).nowrap()),
+                            )
+                            .child(
+                                div()
+                                    .id("takeover-viewer-3d-sens-up")
+                                    .h_full()
+                                    .px_2()
+                                    .flex()
+                                    .items_center()
+                                    .rounded_r(theme.radius_md)
+                                    .hover(|st| st.bg(white(0.12)))
+                                    .cursor_pointer()
+                                    .tooltip(title_tooltip("Increase 3D mouse sensitivity"))
+                                    .on_click(move |_: &ClickEvent, _, cx| {
+                                        cx.stop_propagation();
+                                        set_relative_mouse_sensitivity(step_sensitivity(sens, 1), cx);
+                                    })
+                                    .child(Label::new("+").size(13.).weight(600.).color(white(0.9)).nowrap()),
+                            ),
+                    )
+                })
                 .when(has_kbm && !relative, |this| {
                     this.child(
                         div()
@@ -1109,5 +1236,34 @@ mod tests {
             format_controller_badge("Cara", CAP_KB_MOUSE, 0, false),
             "Cara · KB+M"
         );
+    }
+
+    #[test]
+    fn scale_relative_delta_carries_fractional_remainders_without_drift() {
+        let (mut rx, mut ry) = (0.0f32, 0.0f32);
+        // Sub-pixel Wayland deltas (0.35 each) accumulate into exact integer ticks.
+        let mut total_x = 0i32;
+        for _ in 0..10 {
+            let (ix, iy) = scale_relative_delta(0.35, -0.35, 1.0, &mut rx, &mut ry);
+            total_x += ix as i32;
+            assert_eq!(iy, -ix);
+        }
+        assert_eq!(total_x, 3); // 10 * 0.35 = 3.5 -> 3 emitted, 0.5 remaining
+
+        // 0.5× sensitivity over 4 raw +1 counts emits exact +2.
+        let (mut rx2, mut ry2) = (0.0f32, 0.0f32);
+        let mut sum = 0i32;
+        for _ in 0..4 {
+            let (ix, _) = scale_relative_delta(1.0, 0.0, 0.5, &mut rx2, &mut ry2);
+            sum += ix as i32;
+        }
+        assert_eq!(sum, 2);
+        assert!(rx2.abs() < 1e-6);
+
+        // Step sensitivity clamps cleanly at both ends.
+        assert_eq!(step_sensitivity(1.0, -1), 0.85);
+        assert_eq!(step_sensitivity(1.0, 1), 1.25);
+        assert_eq!(step_sensitivity(0.2, -5), 0.2);
+        assert_eq!(step_sensitivity(3.0, 5), 3.0);
     }
 }

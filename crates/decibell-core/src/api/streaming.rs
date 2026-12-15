@@ -386,6 +386,7 @@ pub async fn start_screen_share(args: StartScreenShareArgs) -> Result<StartScree
                     auto_bitrate,
                     args.detail.unwrap_or(false),
                     args.include_cursor.unwrap_or(true),
+                    args.takeover_enabled.unwrap_or(false),
                 )
                 .await
                 .map_err(CoreError::other)?;

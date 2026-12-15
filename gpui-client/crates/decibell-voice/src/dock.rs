@@ -5,10 +5,18 @@
 use decibell_common::{BoundsCell, Watch};
 use decibell_model::live::voice::go_live::StreamSettings;
 use decibell_model::{Model, Uid, actions};
+use decibell_ui::motion::{self, CubicBezier, Transition};
 use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, title_tooltip};
 use gpui::{App, ClickEvent, Context, Hsla, IntoElement, MouseButton, Render, SharedString, Window, div, prelude::*, px};
 
 use crate::state::{PanelPopover, VoiceUi};
+
+const BUTTON: f32 = 40.;
+const GAP: f32 = 6.;
+const DIVIDER: f32 = 1. + 2. * 2.;
+const LEAVE: f32 = 56.;
+/// Smooth extend/retract curve for dynamic dock controls (matches Go Live's `SHEET_EASE`).
+const SLOT_TRANSITION: Transition = Transition::new(240, CubicBezier::new(0.22, 1.0, 0.36, 1.0));
 
 /// `DOCK_TONES`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -164,15 +172,58 @@ impl Dock {
     }
 }
 
+/// Non-interactive visual twin of [`dock_button`] drawn while a slot retracts to 0 px so
+/// departing controls fade and close smoothly without staying clickable or probed.
+fn departing_dock_button(icon: IconName, tone: Tone, cx: &App) -> impl IntoElement + use<> {
+    let (bg, _, fg, _) = tone_colors(tone, false, cx);
+    div()
+        .flex()
+        .flex_none()
+        .size_10()
+        .items_center()
+        .justify_center()
+        .rounded(cx.theme().radius_md)
+        .bg(bg)
+        .child(Icon::new(icon).size(px(18.)).color(fg))
+}
+
+/// Smoothly extends or retracts a dock control slot (including its leading [`GAP`]).
+///
+/// Unmounted (0 px) when `t <= 0.001`; unclipped at rest (`t >= 0.999`) so focus rings never clip.
+fn animated_slot(t: f32, item_w: f32, child: impl IntoElement) -> Option<impl IntoElement> {
+    if t <= 0.001 {
+        return None;
+    }
+    let total_w = GAP + item_w;
+    let settled = t >= 0.999;
+    let width = if settled { total_w } else { total_w * t };
+    // Delay fade slightly until the slot opens enough to avoid a thin clipped sliver at t ≈ 0.
+    let opacity = if settled { 1. } else { ((t - 0.14) / 0.86).clamp(0., 1.) };
+    Some(
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .h(px(BUTTON))
+            .w(px(width))
+            .when(!settled, |this| this.overflow_hidden())
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .pl(px(GAP))
+                    .when(!settled, |this| this.opacity(opacity))
+                    .child(child),
+            ),
+    )
+}
+
 impl Dock {
-    /// The dock's size as its render lays it out (the pane draws it cached at this size: a cached
-    /// view can't size itself): `p-1.5` and a 1 px border around 40 px buttons, `gap-1.5`, dividers
-    /// of 1 px with `mx-0.5`, the 56 px Leave.
+    /// The dock's settled size at rest: `p-1.5` and a 1 px border around 40 px buttons, `gap-1.5`,
+    /// dividers of 1 px with `mx-0.5`, the 56 px Leave.
     pub fn size(&self, cx: &App) -> gpui::Size<gpui::Pixels> {
-        const BUTTON: f32 = 40.;
-        const GAP: f32 = 6.;
-        const DIVIDER: f32 = 1. + 2. * 2.;
-        const LEAVE: f32 = 56.;
         let model = Model::global(cx);
         let streaming = model.live.voice.own_stream.read(cx).is_live();
         let show_share = self.can_stream || streaming;
@@ -205,7 +256,7 @@ fn streaming_audio_button_shown(cx: &App) -> bool {
 }
 
 impl Render for Dock {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::trace("Dock");
         let model = Model::global(cx).clone();
         let (muted, deafened) = {
@@ -214,8 +265,68 @@ impl Render for Dock {
         };
         let streaming = model.live.voice.own_stream.read(cx).is_live();
         let show_share = self.can_stream || streaming;
+        let show_audio = show_share && streaming_audio_button_shown(cx);
         let focused = self.focused;
-        let audio = stream_audio_button("dock-stream-audio", false, &self.audio_bounds, cx);
+        let show_stop = focused.is_some();
+        let show_mid_divider = show_share || show_stop;
+
+        let mid_divider_t = motion::transition_flag(window, cx, "voice-dock-mid-divider", show_mid_divider, SLOT_TRANSITION);
+        let share_t = motion::transition_flag(window, cx, "voice-dock-share-slot", show_share, SLOT_TRANSITION);
+        let audio_t = motion::transition_flag(window, cx, "voice-dock-audio-slot", show_audio, SLOT_TRANSITION);
+        let stop_t = motion::transition_flag(window, cx, "voice-dock-stop-slot", show_stop, SLOT_TRANSITION);
+
+        let mid_divider_slot = animated_slot(mid_divider_t, DIVIDER, dock_divider(false, cx));
+        let share_slot = (share_t > 0.001).then(|| {
+            let btn = if show_share {
+                dock_button(
+                    "dock-share",
+                    if streaming { "Stop sharing" } else { "Share your screen" },
+                    if streaming { IconName::StageStopShare } else { IconName::StageScreen },
+                    if streaming { Tone::On } else { Tone::Soft },
+                    false,
+                    cx,
+                    move |_, _, cx| {
+                        if streaming {
+                            actions::voice::stop_stream(cx);
+                        } else {
+                            crate::state::open_go_live(cx);
+                        }
+                    },
+                )
+                .into_any_element()
+            } else {
+                departing_dock_button(IconName::StageScreen, Tone::Soft, cx).into_any_element()
+            };
+            animated_slot(share_t, BUTTON, btn)
+        }).flatten();
+        let audio_slot = (audio_t > 0.001).then(|| {
+            let btn = if show_audio {
+                stream_audio_button("dock-stream-audio", false, &self.audio_bounds, cx)
+                    .map(|el| el.into_any_element())
+                    .unwrap_or_else(|| departing_dock_button(IconName::StageSpeaker, Tone::Soft, cx).into_any_element())
+            } else {
+                departing_dock_button(IconName::StageSpeaker, Tone::Soft, cx).into_any_element()
+            };
+            animated_slot(audio_t, BUTTON, btn)
+        }).flatten();
+        let stop_slot = (stop_t > 0.001).then(|| {
+            let btn = if let Some(uid) = focused {
+                dock_button(
+                    "dock-stop-watching",
+                    "Stop watching",
+                    IconName::StageEyeOff,
+                    Tone::Danger,
+                    false,
+                    cx,
+                    move |_, _, cx| crate::focus::stop_watching(uid, cx),
+                )
+                .into_any_element()
+            } else {
+                departing_dock_button(IconName::StageEyeOff, Tone::Danger, cx).into_any_element()
+            };
+            animated_slot(stop_t, BUTTON, btn)
+        }).flatten();
+
         let theme = cx.theme();
         let on_hover_cb = self.on_hover_cb.clone();
         div()
@@ -228,98 +339,84 @@ impl Render for Dock {
             })
             .flex()
             .items_center()
-            .gap_1p5()
             .rounded(theme.radius_lg)
             .border_1()
             .border_color(theme.color_border)
             .bg(theme.color_bg_light)
             .p_1p5()
             .shadow(theme.shadow_float.clone())
-            .child(dock_button(
-                "dock-mute",
-                if muted { "Unmute" } else { "Mute" },
-                if muted { IconName::StageMicOff } else { IconName::StageMic },
-                if muted { Tone::Danger } else { Tone::Soft },
-                false,
-                cx,
-                |_, _, cx| actions::voice::toggle_mute(cx),
-            ))
-            .child(dock_button(
-                "dock-deafen",
-                if deafened { "Undeafen" } else { "Deafen" },
-                if deafened { IconName::StageHeadphonesOff } else { IconName::StageHeadphones },
-                if deafened { Tone::Danger } else { Tone::Soft },
-                false,
-                cx,
-                |_, _, cx| actions::voice::toggle_deafen(cx),
-            ))
-            .child({
-                let spatial_bounds = self.spatial_bounds.clone();
-                dock_button(
-                    "dock-spatial",
-                    "Spatial Audio",
-                    IconName::StageSpatial,
-                    if self.spatial_audio { Tone::On } else { Tone::Soft },
-                    false,
-                    cx,
-                    move |_, _, cx| {
-                        let ui = VoiceUi::global(cx);
-                        ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::SpatialAudio(spatial_bounds.get()), cx));
-                    },
-                )
-                .child(self.spatial_bounds.probe())
-            })
-            .when(show_share || focused.is_some(), |this| {
-                this.child(dock_divider(false, cx))
-                    .when(show_share, |this| {
-                        this.child(dock_button(
-                            "dock-share",
-                            if streaming { "Stop sharing" } else { "Share your screen" },
-                            if streaming { IconName::StageStopShare } else { IconName::StageScreen },
-                            if streaming { Tone::On } else { Tone::Soft },
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(GAP))
+                    .child(dock_button(
+                        "dock-mute",
+                        if muted { "Unmute" } else { "Mute" },
+                        if muted { IconName::StageMicOff } else { IconName::StageMic },
+                        if muted { Tone::Danger } else { Tone::Soft },
+                        false,
+                        cx,
+                        |_, _, cx| actions::voice::toggle_mute(cx),
+                    ))
+                    .child(dock_button(
+                        "dock-deafen",
+                        if deafened { "Undeafen" } else { "Deafen" },
+                        if deafened { IconName::StageHeadphonesOff } else { IconName::StageHeadphones },
+                        if deafened { Tone::Danger } else { Tone::Soft },
+                        false,
+                        cx,
+                        |_, _, cx| actions::voice::toggle_deafen(cx),
+                    ))
+                    .child({
+                        let spatial_bounds = self.spatial_bounds.clone();
+                        dock_button(
+                            "dock-spatial",
+                            "Spatial Audio",
+                            IconName::StageSpatial,
+                            if self.spatial_audio { Tone::On } else { Tone::Soft },
                             false,
                             cx,
                             move |_, _, cx| {
-                                if streaming {
-                                    actions::voice::stop_stream(cx);
-                                } else {
-                                    crate::state::open_go_live(cx);
-                                }
+                                let ui = VoiceUi::global(cx);
+                                ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::SpatialAudio(spatial_bounds.get()), cx));
                             },
-                        ))
-                        .children(audio)
-                    })
-                    .when_some(focused, |this, uid| {
-                        this.child(dock_button(
-                            "dock-stop-watching",
-                            "Stop watching",
-                            IconName::StageEyeOff,
-                            Tone::Danger,
-                            false,
-                            cx,
-                            move |_, _, cx| crate::focus::stop_watching(uid, cx),
-                        ))
-                    })
-            })
-            .child(dock_divider(false, cx))
+                        )
+                        .child(self.spatial_bounds.probe())
+                    }),
+            )
+            .children(mid_divider_slot)
+            .children(share_slot)
+            .children(audio_slot)
+            .children(stop_slot)
             .child(
                 div()
-                    .id("dock-leave")
                     .flex()
                     .flex_none()
-                    .h_10()
-                    .w(px(56.))
                     .items_center()
-                    .justify_center()
-                    .rounded(theme.radius_md)
-                    .bg(theme.color_error)
-                    .hover(|s| s.bg(theme.color_error.opacity(0.85)))
-                    .cursor_pointer()
-                    .tooltip(title_tooltip("Disconnect"))
-                    .on_click(|_: &ClickEvent, _, cx| actions::voice::leave_voice_channel(cx))
-                    .relative()
-                    .children(decibell_shell::probes::probe("dock-leave"))
-                    .child(Icon::new(IconName::StageLeave).size(px(18.)).color(theme.color_on_error)),
+                    .pl(px(GAP))
+                    .gap(px(GAP))
+                    .child(dock_divider(false, cx))
+                    .child(
+                        div()
+                            .id("dock-leave")
+                            .flex()
+                            .flex_none()
+                            .h_10()
+                            .w(px(LEAVE))
+                            .items_center()
+                            .justify_center()
+                            .rounded(theme.radius_md)
+                            .bg(theme.color_error)
+                            .hover(|s| s.bg(theme.color_error.opacity(0.85)))
+                            .cursor_pointer()
+                            .tooltip(title_tooltip("Disconnect"))
+                            .on_click(|_: &ClickEvent, _, cx| actions::voice::leave_voice_channel(cx))
+                            .relative()
+                            .children(decibell_shell::probes::probe("dock-leave"))
+                            .child(Icon::new(IconName::StageLeave).size(px(18.)).color(theme.color_on_error)),
+                    ),
             )
     }
 }

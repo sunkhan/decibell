@@ -1,0 +1,97 @@
+diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
+index d717350..64164c4 100644
+--- a/crates/gpui_windows/src/events.rs
++++ b/crates/gpui_windows/src/events.rs
+@@ -147,7 +147,7 @@ impl WindowsWindowInner {
+             }
+             WM_MOUSEWHEEL => self.handle_mouse_wheel_msg(handle, wparam, lparam),
+             WM_MOUSEHWHEEL => self.handle_mouse_horizontal_wheel_msg(handle, wparam, lparam),
+-            WM_INPUT => self.handle_raw_input_msg(lparam),
++            WM_INPUT => self.handle_raw_input_msg(handle, wparam, lparam),
+             WM_SYSKEYUP => self.handle_syskeyup_msg(wparam, lparam),
+             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
+             WM_CHAR => self.handle_char_msg(wparam),
+@@ -358,6 +358,9 @@ impl WindowsWindowInner {
+     }
+ 
+     fn handle_mouse_move_msg(&self, handle: HWND, lparam: LPARAM, wparam: WPARAM) -> Option<isize> {
++        if self.state.pointer_lock.borrow().is_some() {
++            return Some(0);
++        }
+         self.start_tracking_mouse(handle, TME_LEAVE);
+         self.restore_cursor_after_hide();
+ 
+@@ -1485,10 +1488,7 @@ impl WindowsWindowInner {
+         }
+     }
+ 
+-    fn handle_raw_input_msg(&self, lparam: LPARAM) -> Option<isize> {
+-        if self.state.pointer_lock.borrow().is_none() {
+-            return None;
+-        }
++    fn read_raw_mouse_delta(lparam: LPARAM) -> Option<(f32, f32)> {
+         let mut raw = windows::Win32::UI::Input::RAWINPUT::default();
+         let mut size = std::mem::size_of::<windows::Win32::UI::Input::RAWINPUT>() as u32;
+         let read = unsafe {
+@@ -1507,15 +1507,56 @@ impl WindowsWindowInner {
+         if (mouse.usFlags.0 & windows::Win32::UI::Input::MOUSE_MOVE_ABSOLUTE.0) != 0 {
+             return None;
+         }
+-        let dx = mouse.lLastX as f32;
+-        let dy = mouse.lLastY as f32;
+-        if (dx != 0.0 || dy != 0.0)
++        Some((mouse.lLastX as f32, mouse.lLastY as f32))
++    }
++
++    fn handle_raw_input_msg(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
++        if self.state.pointer_lock.borrow().is_none() {
++            return None;
++        }
++        let mut total_dx = 0.0f32;
++        let mut total_dy = 0.0f32;
++        if let Some((dx, dy)) = Self::read_raw_mouse_delta(lparam) {
++            total_dx += dx;
++            total_dy += dy;
++        }
++        // Win32 requires calling DefWindowProc on WM_INPUT so the system can
++        // perform internal raw input cleanup.
++        let result = unsafe { DefWindowProcW(handle, WM_INPUT, wparam, lparam) };
++
++        // Batch-drain additional queued WM_INPUT messages so high-polling-rate
++        // mice (1–8 kHz) never starve lower-priority WM_PAINT (video frames).
++        let mut next = MSG::default();
++        let mut drained = 0usize;
++        while drained < 64
++            && unsafe {
++                PeekMessageW(
++                    &mut next,
++                    Some(handle),
++                    WM_INPUT,
++                    WM_INPUT,
++                    PM_REMOVE | PM_NOYIELD,
++                )
++                .as_bool()
++            }
++        {
++            drained += 1;
++            if let Some((dx, dy)) = Self::read_raw_mouse_delta(next.lParam) {
++                total_dx += dx;
++                total_dy += dy;
++            }
++            unsafe {
++                DefWindowProcW(next.hwnd, next.message, next.wParam, next.lParam);
++            }
++        }
++
++        if (total_dx != 0.0 || total_dy != 0.0)
+             && let Ok(mut guard) = self.state.pointer_lock.try_borrow_mut()
+             && let Some(cb) = guard.as_mut()
+         {
+-            cb(dx, dy);
++            cb(total_dx, total_dy);
+         }
+-        Some(0)
++        Some(result.0)
+     }
+ 
+     /// Clear the hidden flag and restore the cursor immediately

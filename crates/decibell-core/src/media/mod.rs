@@ -1476,6 +1476,7 @@ impl VideoEngine {
         auto_bitrate: bool,
         detail: bool,
         include_cursor: bool,
+        couple_remote_desktop: bool,
     ) -> Result<(u32, u32, encoder_backend::StartedEncoder, u32), String> {
         self.sender.set_frame_rate(fps);
         let initial_codec = choices.first().map_or(1u8, |c| c.codec as u8);
@@ -1484,6 +1485,7 @@ impl VideoEngine {
             target_width: orig_width,
             target_height: orig_height,
             include_cursor,
+            couple_remote_desktop,
         };
 
         // wlr-screencopy is the fast path on wlroots compositors
@@ -1493,7 +1495,10 @@ impl VideoEngine {
             && capture_wlr_screencopy::owns_source(source_id)
         {
             log::info!("[video-linux] capture via wlr-screencopy");
-            capture_wlr_screencopy::start_capture(source_id, &config).await?
+            let cap = capture_wlr_screencopy::start_capture(source_id, &config).await?;
+            crate::remote_input::set_wayland_portal_session(None);
+            crate::remote_input::set_wayland_fallback_size(Some((cap.width, cap.height)));
+            cap
         } else {
             log::info!("[video-linux] capture via xdg-desktop-portal");
             capture_pipewire::start_capture(source_id, &config).await?

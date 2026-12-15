@@ -84,6 +84,12 @@ pub struct VoicePane {
     /// The stage's content box as last laid out (width, height); shared with the canvas that
     /// measures it.
     measured: Rc<Cell<(f32, f32)>>,
+    /// Window-space origin of `#voice-pane`, so in-tree unfocus animations align pixel-exact
+    /// beneath the floating header and bottom control dock.
+    pane_origin: Rc<Cell<Option<gpui::Point<Pixels>>>>,
+    /// Last laid-out window bounds of the stage `body` area (seeded into newly mounted `FocusView`
+    /// instances so tile-focus zoom starts immediately with zero flash).
+    body_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     size: (f32, f32),
     shown: Shown,
     people: People,
@@ -152,6 +158,8 @@ impl VoicePane {
         let mut pane = Self {
             _subs: subs,
             measured: Rc::new(Cell::new((0., 0.))),
+            pane_origin: Rc::new(Cell::new(None)),
+            body_bounds: Rc::new(Cell::new(None)),
             size: (0., 0.),
             shown: Shown {
                 stage: layout::stage(0, 0, 0., 0.),
@@ -341,7 +349,20 @@ impl VoicePane {
         if watching.list().is_empty() {
             self.focus = None;
         } else if self.focus.is_none() {
-            self.focus = Some(cx.new(FocusView::new));
+            let body_bounds = self.body_bounds.get();
+            self.focus = Some(cx.new(|cx| {
+                let mut view = FocusView::new(cx);
+                if let Some(bounds) = body_bounds {
+                    view.seed_stage_bounds(bounds);
+                }
+                view
+            }));
+        } else if focused.is_some()
+            && self.shown.focused.is_none()
+            && let Some(bounds) = self.body_bounds.get()
+            && let Some(focus) = &self.focus
+        {
+            focus.update(cx, |view, _| view.seed_stage_bounds(bounds));
         }
         self.dock.update(cx, |d, cx| {
             d.set_can_stream(can_stream, cx);
@@ -444,9 +465,11 @@ impl Render for VoicePane {
         // The stage's content box, measured as laid out; a change recomputes the layout (one
         // more frame, only when the size moved).
         let measured = self.measured.clone();
+        let body_bounds_cell = self.body_bounds.clone();
         let this = cx.entity().downgrade();
         let probe = canvas(
             move |bounds, window, cx| {
+                body_bounds_cell.set(Some(bounds));
                 let w = (f32::from(bounds.size.width) - 2. * PAD_X).floor().max(0.);
                 let h = (f32::from(bounds.size.height) - PAD_TOP - PAD_BOTTOM).floor().max(0.);
                 // The content box the grid is fitted to, for the self-tests (`voice-grid`).
@@ -467,11 +490,23 @@ impl Render for VoicePane {
         .absolute()
         .size_full();
 
+        let pane_origin_cell = self.pane_origin.clone();
+        let pane_origin_probe = canvas(
+            move |bounds, _, _| {
+                pane_origin_cell.set(Some(bounds.origin));
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+
         let chrome_visible = !s.fullscreen && (self.pane_hovered || self.dock_hovered || self.chrome_popover_open(cx));
         let chrome_t = motion::transition_flag(window, cx, "voice-chrome-hover", chrome_visible, CHROME_TRANSITION);
 
-        // Smooth shrink animation when unfocusing a stream back to the grid.
-        let mut unfocus_layer = None;
+        // Smooth shrink animation when unfocusing a stream back to the grid. Rendered in-tree
+        // beneath `header` and `dock` so the floating controls stay cleanly in front throughout.
+        let pane_origin = self.pane_origin.get();
+        let mut unfocus_el = None;
         let mut unfocus_hide_tile: Option<Uid> = None;
         let mut grid_opacity = 1.0f32;
         if s.focused.is_none() && self.unfocus.is_some() {
@@ -486,10 +521,12 @@ impl Render for VoicePane {
                     // Wait one frame for the newly mounted grid tile to record its screen bounds.
                     unfocus_hide_tile = Some(anim.uid);
                     grid_opacity = 0.15;
-                    unfocus_layer = Some(decibell_ui::layer(
-                        5,
-                        anchored().position(anim.from.origin).child(
+                    if let Some(origin) = pane_origin {
+                        unfocus_el = Some(
                             div()
+                                .absolute()
+                                .left(anim.from.left() - origin.x)
+                                .top(anim.from.top() - origin.y)
                                 .w(anim.from.size.width)
                                 .h(anim.from.size.height)
                                 .overflow_hidden()
@@ -499,8 +536,8 @@ impl Render for VoicePane {
                                 .bg(black(1.))
                                 .shadow(shadow_float.clone())
                                 .child(VideoView::new(&anim.viewer).fit(Fit::Cover).rounded(radius - px(1.))),
-                        ),
-                    ));
+                        );
+                    }
                     window.request_animation_frame();
                 } else {
                     let started = *anim.started.get_or_insert_with(Instant::now);
@@ -531,10 +568,12 @@ impl Render for VoicePane {
                                 (at, size(w, h), 1. - e)
                             }
                         };
-                        unfocus_layer = Some(decibell_ui::layer(
-                            5,
-                            anchored().position(at).child(
+                        if let Some(origin) = pane_origin {
+                            unfocus_el = Some(
                                 div()
+                                    .absolute()
+                                    .left(at.x - origin.x)
+                                    .top(at.y - origin.y)
                                     .w(sz.width)
                                     .h(sz.height)
                                     .overflow_hidden()
@@ -545,8 +584,8 @@ impl Render for VoicePane {
                                     .shadow(shadow_float.clone())
                                     .opacity(layer_opacity)
                                     .child(VideoView::new(&anim.viewer).fit(Fit::Cover).rounded(radius - px(1.))),
-                            ),
-                        ));
+                            );
+                        }
                         window.request_animation_frame();
                     }
                 }
@@ -599,7 +638,8 @@ impl Render for VoicePane {
                 .into_any_element(),
         };
         // Floating bottom control dock: slides smoothly downward and fades away when pointer leaves.
-        let dock_size = self.dock.read(cx).size(cx);
+        // Rendered uncached so dynamic control slots (e.g. "Stop watching", "Stream sound") can
+        // smoothly animate the dock's width without clipping or snapping.
         let dock = (!s.fullscreen && chrome_t > 0.).then(|| {
             let bottom_y = 16. - 28. * (1. - chrome_t);
             div()
@@ -610,7 +650,7 @@ impl Render for VoicePane {
                 .flex()
                 .justify_center()
                 .opacity(chrome_t)
-                .child(self.dock.clone().cached(StyleRefinement::default().w(dock_size.width).h(dock_size.height)))
+                .child(self.dock.clone())
         });
         let takeover_banner = (!s.fullscreen).then(|| crate::takeover::host_banner(cx)).flatten();
         div()
@@ -622,11 +662,12 @@ impl Render for VoicePane {
             .flex_col()
             .bg(bg)
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.set_pane_hovered(*hovered, cx)))
+            .child(pane_origin_probe)
             .children(takeover_banner)
             .child(body)
+            .children(unfocus_el)
             .children(header)
             .children(dock)
-            .children(unfocus_layer)
     }
 }
 
