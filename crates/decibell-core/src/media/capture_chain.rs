@@ -318,23 +318,36 @@ impl NsKind {
     }
 }
 
+/// Number of 10 ms subframes of algorithmic delay in DeepFilterNet3 (30 ms = 1,440 samples).
+/// Used to delay `lsnr_to_vad_prob` so `VoiceAgc` and `TxGate` see the speech probability
+/// aligned with the audio actually exiting the denoiser rather than 30 ms ahead of it.
+const DFN3_DELAY_SUBFRAMES: usize = dfn3_rs::ALGORITHM_DELAY / AEC_FRAME_SIZE;
+const _: () = assert!(DFN3_DELAY_SUBFRAMES * AEC_FRAME_SIZE == dfn3_rs::ALGORITHM_DELAY);
+
 enum NoiseSuppressor {
     Rnnoise(Box<nnnoiseless::DenoiseState<'static>>),
-    DeepFilter(Box<dfn3_rs::Denoiser>),
+    DeepFilter {
+        denoiser: Box<dfn3_rs::Denoiser>,
+        /// FIFO of per-10ms `lsnr_to_vad_prob` values delayed by `DFN3_DELAY_SUBFRAMES` (30 ms).
+        vad_delay: [f32; DFN3_DELAY_SUBFRAMES],
+    },
 }
 
 impl NoiseSuppressor {
     fn kind(&self) -> NsKind {
         match self {
             Self::Rnnoise(_) => NsKind::Rnnoise,
-            Self::DeepFilter(_) => NsKind::DeepFilter,
+            Self::DeepFilter { .. } => NsKind::DeepFilter,
         }
     }
 
     fn reset(&mut self) {
         match self {
             Self::Rnnoise(rnn) => *rnn = nnnoiseless::DenoiseState::new(),
-            Self::DeepFilter(df) => df.reset(),
+            Self::DeepFilter { denoiser, vad_delay } => {
+                denoiser.reset();
+                vad_delay.fill(0.0);
+            }
         }
     }
 }
@@ -348,7 +361,18 @@ fn build_ns(kind: NsKind) -> Option<NoiseSuppressor> {
         }
         NsKind::DeepFilter => {
             log::info!("[pipeline] Enhanced noise suppression enabled (DeepFilterNet3)");
-            Some(NoiseSuppressor::DeepFilter(Box::new(dfn3_rs::Denoiser::new())))
+            let mut denoiser = Box::new(dfn3_rs::Denoiser::new());
+            // Disable stage-skipping thresholds (`dfn3_rs` defaults to `[-10, 30, 20]` dB).
+            // With `max_df = 20` < `max_erb = 30`, any clean/moderate-SNR speech frame in
+            // (20, 30] dB runs `erb_decode` while skipping `df_decode`, applying untrained
+            // ~-10 to -12 dB low-frequency ERB gains across 0–4.8 kHz. Skipping `df_decode`
+            // also freezes `df_convp`'s 5-frame FIR buffer and `min = -10` hard-zeroes
+            // quiet syllables in loud noise.
+            denoiser.set_thresholds(-100.0, 100.0, 100.0);
+            Some(NoiseSuppressor::DeepFilter {
+                denoiser,
+                vad_delay: [0.0; DFN3_DELAY_SUBFRAMES],
+            })
         }
     }
 }
@@ -967,7 +991,7 @@ fn run_ns(ns: Option<&mut NoiseSuppressor>, f32_frame: &mut [f32]) -> Option<f32
             }
             Some(max_vad)
         }
-        NoiseSuppressor::DeepFilter(df) => {
+        NoiseSuppressor::DeepFilter { denoiser, vad_delay } => {
             let mut max_vad = 0.0f32;
             for chunk_idx in 0..2 {
                 let start = chunk_idx * AEC_FRAME_SIZE;
@@ -979,8 +1003,12 @@ fn run_ns(ns: Option<&mut NoiseSuppressor>, f32_frame: &mut [f32]) -> Option<f32
                         *s = 0.0;
                     }
                 }
-                let lsnr = df.process_frame(chunk);
-                max_vad = max_vad.max(lsnr_to_vad_prob(lsnr));
+                let lsnr = denoiser.process_frame(chunk);
+                let vad_now = lsnr_to_vad_prob(lsnr);
+                let vad_aligned = vad_delay[0];
+                vad_delay.copy_within(1.., 0);
+                vad_delay[DFN3_DELAY_SUBFRAMES - 1] = vad_now;
+                max_vad = max_vad.max(vad_aligned);
             }
             Some(max_vad)
         }
@@ -1789,6 +1817,140 @@ mod tests {
         assert!(rtf < 0.5, "DeepFilterNet3 must run well faster than real time, got RTF={rtf:.3}");
         assert_eq!(lsnr_to_vad_prob(-15.0), 0.0);
         assert_eq!(lsnr_to_vad_prob(15.0), 1.0);
+    }
+
+    /// Regression test for DeepFilterNet3 voice-quality degradation under default
+    /// `dfn3_rs` stage-skip thresholds (`[-10, 30, 20]` dB). When `lsnr` lands in
+    /// `(20, 30]` dB, the default config runs `erb_decode` while skipping `df_decode`,
+    /// crushing 0–4.8 kHz speech by ~10–12 dB; below `-10` dB it hard-zeroes frames.
+    /// Verifies `CaptureChain` runs DeepFilterNet3 with stage-skipping disabled
+    /// (`(-100, 100, 100)`) and measurably avoids the stock default divergence.
+    #[test]
+    fn deepfilternet3_disables_stage_skipping_thresholds() {
+        let len = 3 * SAMPLE_RATE as usize;
+        let talk = super::super::voice_test_support::speech(len, 11, -20.0, &|t| (t % 1.0) > 0.7);
+        let input = super::super::voice_test_support::to_i16(&talk);
+
+        let mut chain = CaptureChain::new(SAMPLE_RATE);
+        chain.set_ns_level(2);
+        // Clear the one-frame toggle crossfade so both paths start from identical
+        // clean state (also verifies `reset_processor` retains the configured thresholds).
+        chain.reset_processor();
+
+        let mut hpf_fixed = HighPass80::new();
+        let mut ref_fixed = dfn3_rs::Denoiser::new();
+        ref_fixed.set_thresholds(-100.0, 100.0, 100.0);
+
+        let mut hpf_stock = HighPass80::new();
+        let mut ref_stock = dfn3_rs::Denoiser::new();
+
+        let mut max_diff_fixed = 0i32;
+        let mut max_diff_stock = 0i32;
+        let mut saw_danger_lsnr = 0usize;
+
+        for chunk in input.chunks_exact(FRAME_SIZE) {
+            let mut chain_frame = [0i16; FRAME_SIZE];
+            chain_frame.copy_from_slice(chunk);
+            chain.process(&mut chain_frame);
+
+            let mut fixed_f32 = [0.0f32; FRAME_SIZE];
+            let mut stock_f32 = [0.0f32; FRAME_SIZE];
+            for i in 0..FRAME_SIZE {
+                let s = chunk[i] as f32 / 32768.0;
+                fixed_f32[i] = s;
+                stock_f32[i] = s;
+            }
+            hpf_fixed.process(&mut fixed_f32);
+            hpf_stock.process(&mut stock_f32);
+
+            for sub in 0..2 {
+                let start = sub * AEC_FRAME_SIZE;
+                let fixed_sub: &mut [f32; AEC_FRAME_SIZE] = (&mut fixed_f32[start..start + AEC_FRAME_SIZE]).try_into().unwrap();
+                let stock_sub: &mut [f32; AEC_FRAME_SIZE] = (&mut stock_f32[start..start + AEC_FRAME_SIZE]).try_into().unwrap();
+                let _ = ref_fixed.process_frame(fixed_sub);
+                let lsnr = ref_stock.process_frame(stock_sub);
+                if (lsnr > 20.0 && lsnr <= 30.0) || lsnr < -10.0 {
+                    saw_danger_lsnr += 1;
+                }
+            }
+
+            for i in 0..FRAME_SIZE {
+                let fixed_i16 = (soft_input_limit(fixed_f32[i]) * 32768.0).clamp(-32768.0, 32767.0) as i16;
+                let stock_i16 = (soft_input_limit(stock_f32[i]) * 32768.0).clamp(-32768.0, 32767.0) as i16;
+                max_diff_fixed = max_diff_fixed.max((chain_frame[i] as i32 - fixed_i16 as i32).abs());
+                max_diff_stock = max_diff_stock.max((chain_frame[i] as i32 - stock_i16 as i32).abs());
+            }
+        }
+
+        assert!(saw_danger_lsnr >= 20, "test signal must trigger stock skip thresholds, got {saw_danger_lsnr}");
+        assert_eq!(
+            max_diff_fixed, 0,
+            "CaptureChain Enhanced must match no-skip DeepFilterNet3 (-100, 100, 100) sample-for-sample"
+        );
+        assert!(
+            max_diff_stock > 200,
+            "test signal must distinguish no-skip config from stock [-10, 30, 20] defaults (max_diff_stock={max_diff_stock})"
+        );
+    }
+
+    /// DeepFilterNet3 delays audio by 30 ms (`ALGORITHM_DELAY` = 3 subframes).
+    /// `last_vad_prob` must be delayed by the same 3 subframes so `VoiceAgc` and
+    /// `TxGate` do not react to speech 30 ms before it exits, and `reset_processor`
+    /// must clear the delay line.
+    #[test]
+    fn deepfilternet3_vad_aligns_with_30ms_output_delay_and_resets() {
+        let mut chain = CaptureChain::new(SAMPLE_RATE);
+        chain.set_ns_level(2);
+
+        // Settle in digital silence.
+        for _ in 0..20 {
+            let mut silent = [0i16; FRAME_SIZE];
+            chain.process(&mut silent);
+        }
+        assert_eq!(chain.last_vad_prob(), Some(0.0));
+
+        // Feed a speech onset immediately after silence.
+        let talk = super::super::voice_test_support::speech(SAMPLE_RATE as usize, 7, -18.0, &|_| false);
+        let pcm = super::super::voice_test_support::to_i16(&talk);
+
+        // Frame 0 (0..20 ms) is strictly earlier than the 30 ms (1,440-sample) delay:
+        // output audio is still silent, so aligned VAD must still be 0.0.
+        let mut frame0 = [0i16; FRAME_SIZE];
+        frame0.copy_from_slice(&pcm[..FRAME_SIZE]);
+        chain.process(&mut frame0);
+        assert!(
+            rms_db(&frame0) < -80.0,
+            "frame 0 should still be delayed silence, got {:.1} dBFS",
+            rms_db(&frame0)
+        );
+        assert_eq!(
+            chain.last_vad_prob(),
+            Some(0.0),
+            "aligned VAD must not fire on frame 0 while audio is still delayed silence"
+        );
+
+        // After the 30 ms delay passes, both output audio and aligned VAD must rise.
+        let mut max_vad = 0.0f32;
+        let mut max_rms = -96.0f32;
+        for f in 1..20 {
+            let mut frame = [0i16; FRAME_SIZE];
+            frame.copy_from_slice(&pcm[f * FRAME_SIZE..(f + 1) * FRAME_SIZE]);
+            chain.process(&mut frame);
+            max_rms = max_rms.max(rms_db(&frame));
+            max_vad = max_vad.max(chain.last_vad_prob().unwrap_or(0.0));
+        }
+        assert!(max_rms > -35.0, "expected active delayed speech output, got {max_rms:.1} dBFS");
+        assert!(max_vad >= 0.7, "expected high aligned VAD during speech, got {max_vad:.2}");
+
+        // Resetting must flush the 30 ms VAD delay FIFO so stale speech VAD does not leak out.
+        chain.reset_processor();
+        let mut silent = [0i16; FRAME_SIZE];
+        chain.process(&mut silent);
+        assert_eq!(
+            chain.last_vad_prob(),
+            Some(0.0),
+            "reset_processor must flush DeepFilterNet3's delayed VAD buffer"
+        );
     }
 
     #[test]
