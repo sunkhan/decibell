@@ -1122,7 +1122,10 @@ async fn check_progress(cx: TestCx) -> Result<()> {
         total_bytes: 100,
         transferred_bytes: 10,
     };
-    cx.update(|_, cx| model(cx).live.transfers.update(cx, |t, cx| t.sync_uploads(std::slice::from_ref(&upload), |_, _| ("Daily Gaming".into(), "general".into()), cx)))?;
+    cx.update(|_, cx| {
+        model(cx).settings.update(cx, |s, cx| s.change(|v| v.minimize_to_tray = false, cx));
+        model(cx).live.transfers.update(cx, |t, cx| t.sync_uploads(std::slice::from_ref(&upload), |_, _| ("Daily Gaming".into(), "general".into()), cx));
+    })?;
     let guard = cx.update(|_, cx| crate::quit_guard(cx))?.context("no quit guard")?;
     cx.update(decibell_ui::request_window_close)?;
     cx.sleep(Duration::from_millis(100)).await;

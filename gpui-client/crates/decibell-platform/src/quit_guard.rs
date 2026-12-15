@@ -42,6 +42,12 @@ impl QuitGuard {
         if !self.open {
             self.open = true;
             crate::marker(format_args!("quit-guard asks ({uploads} uploading)"));
+            // If the window was hidden in the system tray (e.g. "Quit Decibell" from the tray
+            // menu), bring it back so the user can see and answer the confirmation dialog.
+            match crate::tray(cx) {
+                Some(t) if t.is_hidden() => t.restore(None, cx),
+                _ => {}
+            }
             cx.notify();
         }
         false
@@ -91,7 +97,7 @@ fn uploads_in_flight(cx: &App) -> usize {
 }
 
 /// Installs the guard on the main window; draw the returned view over the window's content.
-pub fn install(window: AnyWindowHandle, cx: &mut App) -> Entity<QuitGuard> {
+pub fn install(window: AnyWindowHandle, tray: Option<crate::tray::Tray>, cx: &mut App) -> Entity<QuitGuard> {
     let guard = cx.new(|cx: &mut Context<QuitGuard>| {
         let mut subscriptions = Vec::new();
         if let Some(model) = cx.try_global::<Model>().cloned() {
@@ -113,6 +119,11 @@ pub fn install(window: AnyWindowHandle, cx: &mut App) -> Entity<QuitGuard> {
     });
     let for_button = guard.clone();
     cx.set_global(CloseHandler(std::rc::Rc::new(move |window, cx| {
+        if let Some(tray) = &tray
+            && tray.minimize_on_close(window, cx)
+        {
+            return;
+        }
         if for_button.update(cx, |g, cx| g.allow_close(cx)) {
             window.remove_window();
         }

@@ -299,8 +299,20 @@ fn start(
             // frame; a version started on trial says it started.
             crate::updater::install(&model, &app.profile, args.update_trial.clone(), window.into(), cx);
             // The desktop around it: the first start's links, later starts' requests, attention,
-            // taskbar progress, the quit guard, the window's state, sleep / lock.
-            let overlay = decibell_platform::install(window.into(), app.launch, app.instance, Some(app.profile), cx);
+            // taskbar progress, system tray, login autostart, the quit guard, the window's state,
+            // sleep / lock.
+            let manage_autostart = args.check.is_none()
+                && args.update_trial.is_none()
+                && (cfg!(feature = "ship")
+                    || std::env::var("DECIBELL_DEV_AUTOSTART").as_deref() == Ok("real"));
+            let overlay = decibell_platform::install(
+                window.into(),
+                app.launch,
+                app.instance,
+                Some(app.profile),
+                manage_autostart,
+                cx,
+            );
             window.update(cx, |root, _, cx| root.set_overlay(overlay, cx))?;
             #[cfg(feature = "dev-local")]
             crate::dev::serve_control(window.into(), cx);

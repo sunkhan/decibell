@@ -35,6 +35,8 @@ zbus = { version = "5", default-features = false, features = ["async-io"] }
 # QueryInfo as the fallback, on a connection of its own. The version GPUI's X11 platform uses (Cargo.lock:
 # x11rb 0.13.2, which GPUI already builds with `sync`); `screensaver` adds one extension module to it.
 x11rb = { version = "0.13.1", features = ["sync", "screensaver"] }
+# Decodes the bundled PNG for StatusNotifierItem's IconPixmap fallback (AppImage / tarball installs).
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 # The version GPUI's Windows platform uses (Cargo.lock: windows 0.62.2), so every call here is
 # checked against the same bindings as GPUI's own.
@@ -48,6 +50,7 @@ windows = { version = "0.62", features = [
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
     "Win32_UI_Input_KeyboardAndMouse",

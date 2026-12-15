@@ -17,6 +17,7 @@
 //! the rest are subscriptions to the model and the window.
 
 pub mod attention;
+pub mod autostart;
 pub mod idle;
 pub mod instance;
 pub mod launch;
@@ -24,6 +25,7 @@ pub mod progress;
 pub mod quit_guard;
 pub mod selftests;
 pub mod session;
+pub mod tray;
 pub mod window_state;
 #[cfg(windows)]
 mod win32;
@@ -37,6 +39,7 @@ use gpui::{AnyView, AnyWindowHandle, App, Entity, Global, Subscription};
 pub use instance::{Instance, Start};
 pub use launch::Launch;
 pub use quit_guard::QuitGuard;
+pub use tray::Tray;
 
 /// Second starts handed to this instance so far (the self-tests' seam).
 pub static FORWARDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -46,20 +49,31 @@ struct Installed {
     _subscriptions: Vec<Subscription>,
     _window_state: Option<Entity<window_state::Tracker>>,
     quit_guard: Entity<QuitGuard>,
+    tray: Tray,
 }
 
 impl Global for Installed {}
 
 /// Every service on the main window: the first start's own `launch`, the listener for later ones
-/// (`instance`, when this process holds the profile's lock), attention, progress, the quit guard,
-/// the window state (with a `profile`) and sleep / lock. Returns the view to draw over the
-/// window's content (the quit guard's question).
-pub fn install(window: AnyWindowHandle, launch: Launch, instance: Option<Instance>, profile: Option<PathBuf>, cx: &mut App) -> AnyView {
+/// (`instance`, when this process holds the profile's lock), attention, progress, system tray,
+/// login autostart, the quit guard, the window state (with a `profile`) and sleep / lock. Returns
+/// the view to draw over the window's content (the quit guard's question).
+pub fn install(
+    window: AnyWindowHandle,
+    launch: Launch,
+    instance: Option<Instance>,
+    profile: Option<PathBuf>,
+    manage_autostart: bool,
+    cx: &mut App,
+) -> AnyView {
     let mut subscriptions = Vec::new();
     subscriptions.extend(attention::install(window, cx));
     subscriptions.extend(progress::install(window, cx));
     subscriptions.extend(session::install(cx));
-    let quit_guard = quit_guard::install(window, cx);
+    subscriptions.extend(autostart::install(manage_autostart, cx));
+    let (tray, tray_subs) = tray::install(window, cx);
+    subscriptions.extend(tray_subs);
+    let quit_guard = quit_guard::install(window, Some(tray.clone()), cx);
     let window_state = profile.and_then(|profile| {
         window
             .update(cx, |_, window, cx| window_state::track(window, profile, cx))
@@ -70,13 +84,18 @@ pub fn install(window: AnyWindowHandle, launch: Launch, instance: Option<Instanc
     }
     apply(launch, window, false, cx);
     let view: AnyView = quit_guard.clone().into();
-    cx.set_global(Installed { _subscriptions: subscriptions, _window_state: window_state, quit_guard });
+    cx.set_global(Installed { _subscriptions: subscriptions, _window_state: window_state, quit_guard, tray });
     view
 }
 
 /// The quit guard, once [`install`] ran.
 pub fn quit_guard(cx: &App) -> Option<Entity<QuitGuard>> {
     cx.try_global::<Installed>().map(|i| i.quit_guard.clone())
+}
+
+/// The system tray handle, once [`install`] ran.
+pub fn tray(cx: &App) -> Option<Tray> {
+    cx.try_global::<Installed>().map(|i| i.tray.clone())
 }
 
 /// Second starts' requests, on the UI thread, one wake each.
@@ -122,11 +141,11 @@ pub fn apply(launch: Launch, window: AnyWindowHandle, forwarded: bool, cx: &mut 
         return;
     }
     if forwarded {
-        let token = launch.activation_token.clone();
-        let _ = window.update(cx, |_, window, _| match &token {
-            Some(token) => window.activate_window_with_token(token),
-            None => window.activate_window(),
-        });
+        let token = launch.activation_token.as_deref();
+        match tray(cx) {
+            Some(t) => t.restore(token, cx),
+            None => tray::restore_window(window, token, cx),
+        }
     }
     for link in &launch.links {
         // Before the sign-in it waits in the servers store as the pending invite; the join

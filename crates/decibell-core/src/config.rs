@@ -263,6 +263,13 @@ pub struct AppSettings {
     /// `"beta"` on prerelease builds and `"stable"` on release builds.
     #[serde(default)]
     pub update_channel: Option<String>,
+    /// Minimize to system tray instead of exiting when clicking the window close button.
+    /// Alt+F4 and task manager termination still quit cleanly. Default on.
+    #[serde(default = "default_true")]
+    pub minimize_to_tray: bool,
+    /// Launch Decibell automatically when the user logs in to their computer. Default on.
+    #[serde(default = "default_true")]
+    pub start_on_boot: bool,
 }
 
 /// One user-configured game or app override in Settings → Activity.
@@ -1117,5 +1124,20 @@ mod tests {
         assert_eq!(parsed.registered_games.len(), 1);
         assert_eq!(parsed.registered_games[0].exe_key, "eldenring");
         assert!(!parsed.registered_games[0].hidden);
+    }
+
+    #[test]
+    fn system_settings_default_on_and_round_trip() {
+        let defaults: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(defaults.minimize_to_tray);
+        assert!(defaults.start_on_boot);
+
+        let mut custom = defaults.clone();
+        custom.minimize_to_tray = false;
+        custom.start_on_boot = false;
+        let json = serde_json::to_string(&custom).unwrap();
+        let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+        assert!(!parsed.minimize_to_tray);
+        assert!(!parsed.start_on_boot);
     }
 }

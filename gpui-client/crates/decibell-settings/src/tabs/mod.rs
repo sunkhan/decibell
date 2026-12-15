@@ -13,6 +13,7 @@ pub mod devices;
 pub mod keybinds;
 pub mod network;
 pub mod privacy;
+pub mod system;
 
 use decibell_ui::{IconName, ScrollHandle, SettingsPane};
 use gpui::{AnyView, App, AppContext as _, Entity, Window};
@@ -40,11 +41,12 @@ pub enum TabId {
     Keybinds,
     Network,
     Codecs,
+    System,
     About,
 }
 
 impl TabId {
-    pub const ALL: [TabId; 10] = [
+    pub const ALL: [TabId; 11] = [
         TabId::Account,
         TabId::Devices,
         TabId::Appearance,
@@ -54,6 +56,7 @@ impl TabId {
         TabId::Keybinds,
         TabId::Network,
         TabId::Codecs,
+        TabId::System,
         TabId::About,
     ];
 
@@ -68,6 +71,7 @@ impl TabId {
             TabId::Keybinds => "keybinds",
             TabId::Network => "network",
             TabId::Codecs => "codecs",
+            TabId::System => "system",
             TabId::About => "about",
         }
     }
@@ -87,6 +91,7 @@ impl TabId {
             TabId::Keybinds => "Keybinds",
             TabId::Network => "Network",
             TabId::Codecs => "Codecs",
+            TabId::System => "System",
             TabId::About => "About",
         }
     }
@@ -102,6 +107,7 @@ impl TabId {
             TabId::Keybinds => IconName::SettingsTabKeybinds,
             TabId::Network => IconName::SettingsTabNetwork,
             TabId::Codecs => IconName::SettingsTabCodecs,
+            TabId::System => IconName::SettingsGear,
             TabId::About => IconName::SettingsTabAbout,
         }
     }
@@ -118,6 +124,7 @@ pub enum TabView {
     Keybinds(Entity<keybinds::KeybindsTab>),
     Network(Entity<network::NetworkTab>),
     Codecs(Entity<codecs::CodecsTab>),
+    System(Entity<system::SystemTab>),
     About(Entity<about::AboutTab>),
 }
 
@@ -133,6 +140,7 @@ impl TabView {
             TabId::Keybinds => TabView::Keybinds(cx.new(|cx| keybinds::KeybindsTab::new(close, window, cx))),
             TabId::Network => TabView::Network(cx.new(|cx| network::NetworkTab::new(close, window, cx))),
             TabId::Codecs => TabView::Codecs(cx.new(|cx| codecs::CodecsTab::new(close, window, cx))),
+            TabId::System => TabView::System(cx.new(|cx| system::SystemTab::new(close, window, cx))),
             TabId::About => TabView::About(cx.new(|cx| about::AboutTab::new(close, window, cx))),
         }
     }
@@ -148,6 +156,7 @@ impl TabView {
             TabView::Keybinds(_) => TabId::Keybinds,
             TabView::Network(_) => TabId::Network,
             TabView::Codecs(_) => TabId::Codecs,
+            TabView::System(_) => TabId::System,
             TabView::About(_) => TabId::About,
         }
     }
@@ -163,6 +172,7 @@ impl TabView {
             TabView::Keybinds(v) => v.clone().into(),
             TabView::Network(v) => v.clone().into(),
             TabView::Codecs(v) => v.clone().into(),
+            TabView::System(v) => v.clone().into(),
             TabView::About(v) => v.clone().into(),
         }
     }

@@ -48,6 +48,7 @@ pub fn screens() -> Vec<Screen> {
         screen!("settings-keybinds-recording", "Settings → Keybinds with the first row recording", Stage::KeybindsRecording),
         screen!("settings-network", "Settings → Network: downloads folder, 5 MB/s up, a custom 7.5 MB/s down", Stage::Tab(TabId::Network)),
         screen!("settings-codecs", "Settings → Codecs: the switches and the detected encoders / decoders", Stage::Tab(TabId::Codecs)),
+        screen!("settings-system", "Settings → System: minimize to system tray and launch at startup", Stage::Tab(TabId::System)),
         screen!("settings-about", "Settings → About: version and the updater's status", Stage::Tab(TabId::About)),
         screen!("settings-narrow", "Settings → Privacy below 1024 px: the icon rail (capture at 900 wide)", Stage::Tab(TabId::Privacy)),
         screen!("passphrase-setup", "The passphrase dialog setting encryption up, over Settings → Privacy", Stage::PassphraseSetup),

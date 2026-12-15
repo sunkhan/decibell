@@ -26,10 +26,16 @@ pub(crate) async fn boot(model: &Model, core_running: bool, cx: &mut AsyncApp) {
                 saved_username = config["saved_username"].as_str().map(|s| s.to_string().into());
                 match serde_json::from_value::<AppSettings>(config["settings"].take()) {
                     Ok(settings) => model.settings.update(cx, |s, cx| s.apply_loaded(settings, cx)),
-                    Err(e) => log::warn!("[loadSettings] config doesn't parse; using defaults: {e}"),
+                    Err(e) => {
+                        log::warn!("[loadSettings] config doesn't parse; using defaults: {e}");
+                        model.settings.update(cx, |s, cx| s.apply_loaded(AppSettings::default(), cx));
+                    }
                 }
             }
-            Err(e) => log::warn!("[loadSettings] load_config failed; using defaults: {e}"),
+            Err(e) => {
+                log::warn!("[loadSettings] load_config failed; using defaults: {e}");
+                model.settings.update(cx, |s, cx| s.apply_loaded(AppSettings::default(), cx));
+            }
         }
     }
     if let Some(name) = saved_username {

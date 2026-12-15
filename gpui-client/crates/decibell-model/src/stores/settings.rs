@@ -83,6 +83,8 @@ impl EventEmitter<SettingsEvent> for Settings {}
 
 pub struct Settings {
     values: AppSettings,
+    /// True once `apply_loaded` has run (config.json read at boot).
+    loaded: bool,
     /// The debounce timer of a pending save.
     save: Option<Task<()>>,
     /// How saves leave: the core call in the app, a recorder in tests.
@@ -93,6 +95,7 @@ impl Settings {
     pub fn new(saver: impl Fn(serde_json::Value) + 'static) -> Settings {
         Settings {
             values: AppSettings::default(),
+            loaded: false,
             save: None,
             saver: Box::new(saver),
         }
@@ -102,9 +105,15 @@ impl Settings {
         &self.values
     }
 
+    /// True once the core's saved config has been loaded via [`Self::apply_loaded`].
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
     /// The config as loaded from disk. Not a change: nothing is saved.
     pub fn apply_loaded(&mut self, values: AppSettings, cx: &mut Context<Self>) {
         self.values = values;
+        self.loaded = true;
         cx.emit(SettingsEvent::Appearance);
         cx.notify();
     }
@@ -249,9 +258,11 @@ mod tests {
         });
 
         // Loading applies the appearance and saves nothing.
+        assert!(!settings.read_with(cx, |s, _| s.is_loaded()));
         let loaded = AppSettings { theme: "pure-black-oled".into(), text_size_px: 0.0, ..AppSettings::default() };
         settings.update(cx, |s, cx| s.apply_loaded(loaded, cx));
         cx.run_until_parked();
+        assert!(settings.read_with(cx, |s, _| s.is_loaded()));
         assert_eq!(*appearance.borrow(), 1);
         settings.read_with(cx, |s, _| {
             assert_eq!(s.theme(), ThemeId::PureBlackOled);

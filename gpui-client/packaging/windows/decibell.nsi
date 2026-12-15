@@ -162,6 +162,11 @@ Section "Uninstall"
   FileClose $0
 
   Delete "$SMPROGRAMS\${SHORTCUT}.lnk"
+  ; Remove autostart entry only if it points to this installation.
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Decibell"
+  ${If} $0 == '"$INSTDIR\decibell.exe"'
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Decibell"
+  ${EndIf}
   ; decibell:// only if it is still ours (Electron's client may have taken it since).
   ReadRegStr $0 HKCU "${PROTOCOL_KEY}\shell\open\command" ""
   ${If} $0 == '"$INSTDIR\decibell.exe" "%1"'

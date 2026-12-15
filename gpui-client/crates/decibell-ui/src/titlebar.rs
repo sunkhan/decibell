@@ -164,6 +164,11 @@ fn title_button(
     cx: &App,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    // On Windows, minimize and maximize stay native (`HTMINBUTTON` / `HTMAXBUTTON`, keeping
+    // Windows 11 snap layouts over maximize), while Close is handled as a client button so it
+    // routes through `CloseHandler` (minimize-to-tray) without intercepting `WM_CLOSE` (Alt+F4,
+    // taskbar Close, or Task Manager end-task).
+    let win_native = cfg!(target_os = "windows") && area != WindowControlArea::Close;
     div()
         .id(id)
         .group(id)
@@ -173,20 +178,25 @@ fn title_button(
         .items_center()
         .justify_center()
         .hover(|style| style.bg(hover_bg))
-        .window_control_area(area)
+        .when(!cfg!(target_os = "windows") || win_native, |button| {
+            button.window_control_area(area)
+        })
         .map(|button| {
-            if cfg!(target_os = "windows") {
+            if win_native {
                 // Windows asks the window what is under the pointer (`WM_NCHITTEST`) and GPUI
                 // answers with the topmost control area: the button has to hide the bar's
-                // drag area beneath it to be the minimise / maximise / close button (which is
-                // also what makes Windows 11 show its snap layouts over the maximise button).
-                // The press is then the system's: GPUI's Windows backend minimises, closes,
-                // and maximises *or restores* on the button's mouse-up unless the app handled
+                // drag area beneath it to be the minimise / maximise button (which is also
+                // what makes Windows 11 show its snap layouts over the maximise button).
+                // The press is then the system's: GPUI's Windows backend minimises and
+                // maximises *or restores* on the button's mouse-up unless the app handled
                 // the event, so nothing is handled here (a handler here would act a second time:
                 // `Window::zoom_window` toggles, GPUI patch `0022`).
                 button.occlude()
             } else {
                 button
+                    // On Windows, occlude the bar's `HTCAPTION` drag area underneath Close so
+                    // clicks stay normal client clicks instead of starting a window drag.
+                    .when(cfg!(target_os = "windows"), |button| button.occlude())
                     // The bar under the button starts a window move on mouse-down.
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(on_click)

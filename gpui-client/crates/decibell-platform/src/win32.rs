@@ -4,12 +4,15 @@
 
 use std::cell::RefCell;
 use std::io::{Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use futures::channel::mpsc::UnboundedSender;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
-    HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_CLASS_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_NO_DATA, ERROR_PIPE_BUSY,
+    ERROR_PIPE_CONNECTED, ERROR_SUCCESS, GENERIC_READ, GENERIC_WRITE, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
+    WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, FlushFileBuffers,
@@ -21,14 +24,26 @@ use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
 };
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
 use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification};
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
-use windows::Win32::UI::Shell::{ITaskbarList3, TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TaskbarList};
+use windows::Win32::UI::Shell::{
+    ITaskbarList3, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    TBPF_NOPROGRESS, TBPF_NORMAL, TBPF_PAUSED, TaskbarList,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DispatchMessageW, FLASHW_TIMERNOFG, FLASHW_TRAY,
-    FLASHWINFO, FlashWindowEx, GetMessageW, HWND_MESSAGE, MSG, RegisterClassW, TranslateMessage, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_WTSSESSION_CHANGE, WNDCLASSW, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    AllowSetForegroundWindow, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, DispatchMessageW, FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, GetCursorPos,
+    GetMessageW, GetSystemMetrics, HICON, HWND_MESSAGE, IDI_APPLICATION, IMAGE_ICON, IsIconic, IsWindowVisible,
+    LR_DEFAULTCOLOR, LR_SHARED, LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW,
+    SetForegroundWindow, SetMenuDefaultItem, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
+    WM_RBUTTONUP, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -362,4 +377,427 @@ fn run_session_window() -> windows::core::Result<()> {
         }
     }
     Ok(())
+}
+
+// ── Window visibility (minimize to / restore from tray) ────────────────────────────────────────
+
+/// Hides the window from the screen, taskbar and Alt-Tab without destroying it.
+pub fn hide_window(window: &gpui::Window) -> bool {
+    let Some(hwnd) = hwnd(window) else { return false };
+    // SAFETY: `hwnd` is this process's live top-level window on the UI thread.
+    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+    true
+}
+
+/// Shows the window if hidden and un-minimises it if iconic, preserving maximised state.
+pub fn show_window(window: &gpui::Window) {
+    let Some(hwnd) = hwnd(window) else { return };
+    // SAFETY: `hwnd` is this process's live top-level window on the UI thread.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+    }
+}
+
+// ── System tray ────────────────────────────────────────────────────────────────────────────────
+
+/// Events emitted by the Windows notification-area icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayEvent {
+    Open,
+    Quit,
+}
+
+const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
+const WM_TRAY_SYNC: u32 = WM_APP + 2;
+const WM_TRAY_SHUTDOWN: u32 = WM_APP + 3;
+
+const TRAY_ICON_ID: u32 = 1;
+const MENU_CMD_OPEN: usize = 1;
+const MENU_CMD_QUIT: usize = 2;
+
+struct TrayThreadState {
+    tx: UnboundedSender<TrayEvent>,
+    wanted_visible: Arc<AtomicBool>,
+    added: bool,
+    icon: HICON,
+    taskbar_created_msg: u32,
+}
+
+thread_local! {
+    static TRAY_STATE: RefCell<Option<TrayThreadState>> = const { RefCell::new(None) };
+}
+
+fn tray_notify_data(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+        uCallbackMessage: WM_TRAY_CALLBACK,
+        hIcon: icon,
+        ..Default::default()
+    };
+    let tip: Vec<u16> = "Decibell".encode_utf16().collect();
+    let len = tip.len().min(nid.szTip.len() - 1);
+    nid.szTip[..len].copy_from_slice(&tip[..len]);
+    nid.szTip[len] = 0;
+    nid
+}
+
+fn load_tray_icon(instance: HINSTANCE) -> HICON {
+    // Resource ID 1 is the app icon embedded by `decibell-app/build/winres.rs`.
+    // `LR_SHARED` returns a shared system-managed handle (must not be passed to DestroyIcon).
+    // SAFETY: integer resource id 1, valid module instance, standard system icon dimensions.
+    let cx = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    let cy = unsafe { GetSystemMetrics(SM_CYSMICON) };
+    if let Ok(handle) = unsafe {
+        LoadImageW(Some(instance), PCWSTR(1 as *const u16), IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR | LR_SHARED)
+    } {
+        return HICON(handle.0);
+    }
+    // SAFETY: standard fallback icon when running in a test binary without embedded resources.
+    unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default()
+}
+
+fn sync_tray_icon(hwnd: HWND, state: &mut TrayThreadState) {
+    let want = state.wanted_visible.load(Ordering::Acquire);
+    if want && !state.added {
+        let nid = tray_notify_data(hwnd, state.icon);
+        // SAFETY: `nid` is fully initialised with `cbSize` set and `hwnd` is alive on this thread.
+        if unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool() {
+            state.added = true;
+        }
+    } else if !want && state.added {
+        let nid = tray_notify_data(hwnd, state.icon);
+        // SAFETY: as above.
+        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
+        state.added = false;
+    }
+}
+
+fn show_tray_context_menu(hwnd: HWND, tx: &UnboundedSender<TrayEvent>) {
+    // SAFETY: Win32 popup menu lifecycle on the tray window's owning thread.
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(menu, MF_STRING, MENU_CMD_OPEN, w!("Open Decibell"));
+        let _ = SetMenuDefaultItem(menu, MENU_CMD_OPEN as u32, 0);
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, MENU_CMD_QUIT, w!("Quit Decibell"));
+
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            // KB135788: foreground the owner window before TrackPopupMenu and post WM_NULL after
+            // so clicking anywhere outside the menu dismisses it immediately.
+            let _ = SetForegroundWindow(hwnd);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+                pt.x,
+                pt.y,
+                Some(0),
+                hwnd,
+                None,
+            );
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            match cmd.0 as usize {
+                MENU_CMD_OPEN => {
+                    tx.unbounded_send(TrayEvent::Open).ok();
+                }
+                MENU_CMD_QUIT => {
+                    tx.unbounded_send(TrayEvent::Quit).ok();
+                }
+                _ => {}
+            }
+        }
+        let _ = DestroyMenu(menu);
+    }
+}
+
+unsafe extern "system" fn tray_window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_TRAY_CALLBACK => {
+            let event = (lparam.0 & 0xFFFF) as u32;
+            match event {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                    TRAY_STATE.with(|slot| {
+                        if let Some(state) = slot.borrow().as_ref() {
+                            state.tx.unbounded_send(TrayEvent::Open).ok();
+                        }
+                    });
+                }
+                WM_RBUTTONUP | WM_CONTEXTMENU => {
+                    let tx = TRAY_STATE.with(|slot| slot.borrow().as_ref().map(|s| s.tx.clone()));
+                    if let Some(tx) = tx {
+                        show_tray_context_menu(hwnd, &tx);
+                    }
+                }
+                _ => {}
+            }
+            return LRESULT(0);
+        }
+        WM_TRAY_SYNC => {
+            TRAY_STATE.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    sync_tray_icon(hwnd, state);
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_TRAY_SHUTDOWN => {
+            TRAY_STATE.with(|slot| {
+                if let Some(mut state) = slot.borrow_mut().take()
+                    && state.added
+                {
+                    let nid = tray_notify_data(hwnd, state.icon);
+                    // SAFETY: `hwnd` is still valid before DestroyWindow below.
+                    let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
+                    state.added = false;
+                }
+            });
+            // SAFETY: destroys this thread's own hidden tray window and exits its message loop.
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+                PostQuitMessage(0);
+            }
+            return LRESULT(0);
+        }
+        _ => {
+            let recreated = TRAY_STATE.with(|slot| {
+                let mut borrow = slot.borrow_mut();
+                if let Some(state) = borrow.as_mut()
+                    && state.taskbar_created_msg != 0
+                    && msg == state.taskbar_created_msg
+                {
+                    // Explorer restarted: mark as not added and re-register if wanted.
+                    state.added = false;
+                    sync_tray_icon(hwnd, state);
+                    return true;
+                }
+                false
+            });
+            if recreated {
+                return LRESULT(0);
+            }
+        }
+    }
+    // SAFETY: arguments are those Windows passed to this window procedure.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+/// Handle to the background tray thread's hidden window.
+#[derive(Clone)]
+pub struct WinTray {
+    hwnd: Arc<AtomicIsize>,
+    wanted_visible: Arc<AtomicBool>,
+}
+
+impl WinTray {
+    /// Starts the background tray message loop (hidden until [`Self::set_visible(true)`]).
+    pub fn start(tx: UnboundedSender<TrayEvent>) -> Self {
+        let hwnd = Arc::new(AtomicIsize::new(0));
+        let wanted_visible = Arc::new(AtomicBool::new(false));
+        let hwnd_slot = hwnd.clone();
+        let wanted_slot = wanted_visible.clone();
+        let spawned = std::thread::Builder::new().name("decibell-tray".into()).spawn(move || {
+            if let Err(e) = run_tray_window(tx, hwnd_slot, wanted_slot) {
+                log::warn!("[tray] Windows tray icon unavailable: {e}");
+            }
+        });
+        if let Err(e) = spawned {
+            log::warn!("[tray] couldn't start the tray thread: {e}");
+        }
+        Self { hwnd, wanted_visible }
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        self.wanted_visible.store(visible, Ordering::Release);
+        let raw = self.hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            // SAFETY: `raw` is the live tray window handle; PostMessageW is thread-safe.
+            let _ = unsafe { PostMessageW(Some(HWND(raw as *mut core::ffi::c_void)), WM_TRAY_SYNC, WPARAM(0), LPARAM(0)) };
+        }
+    }
+
+    /// Synchronously deletes the tray icon and terminates the tray thread (prevents ghost icons).
+    pub fn shutdown(&self) {
+        self.wanted_visible.store(false, Ordering::Release);
+        let raw = self.hwnd.swap(0, Ordering::AcqRel);
+        if raw != 0 {
+            // SAFETY: `SendMessageW` runs `NIM_DELETE` on the tray thread before returning.
+            let _ = unsafe {
+                SendMessageW(
+                    HWND(raw as *mut core::ffi::c_void),
+                    WM_TRAY_SHUTDOWN,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(0)),
+                )
+            };
+        }
+    }
+}
+
+fn run_tray_window(
+    tx: UnboundedSender<TrayEvent>,
+    hwnd_slot: Arc<AtomicIsize>,
+    wanted_visible: Arc<AtomicBool>,
+) -> windows::core::Result<()> {
+    // SAFETY: `None` asks for this executable's module; not freed by us.
+    let module = unsafe { GetModuleHandleW(None)? };
+    let instance: HINSTANCE = module.into();
+    let class: PCWSTR = w!("DecibellTrayWindow");
+    let class_info = WNDCLASSW {
+        lpfnWndProc: Some(tray_window_proc),
+        hInstance: instance,
+        lpszClassName: class,
+        ..Default::default()
+    };
+    // SAFETY: `class_info` is fully initialised; tolerate already-registered class.
+    if unsafe { RegisterClassW(&class_info) } == 0 {
+        let err = windows::core::Error::from_thread();
+        if err.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
+            return Err(err);
+        }
+    }
+    // Hidden top-level window (NOT HWND_MESSAGE) so we receive `TaskbarCreated` broadcasts if
+    // explorer.exe restarts. Never shown via ShowWindow, so it has no taskbar button.
+    // SAFETY: valid class registered above on this thread.
+    let window = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            w!("DecibellTray"),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance),
+            None,
+        )?
+    };
+    // SAFETY: static wide string.
+    let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    let icon = load_tray_icon(instance);
+    TRAY_STATE.with(|slot| {
+        let mut state = TrayThreadState {
+            tx,
+            wanted_visible,
+            added: false,
+            icon,
+            taskbar_created_msg,
+        };
+        sync_tray_icon(window, &mut state);
+        *slot.borrow_mut() = Some(state);
+    });
+    hwnd_slot.store(window.0 as isize, Ordering::Release);
+
+    let mut message = MSG::default();
+    // SAFETY: standard Win32 message loop until PostQuitMessage(0).
+    while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
+        unsafe {
+            let _ = TranslateMessage(&message);
+            let _ = DispatchMessageW(&message);
+        }
+    }
+    hwnd_slot.store(0, Ordering::Release);
+    Ok(())
+}
+
+// ── Autostart registry (HKCU\...\Run) ──────────────────────────────────────────────────────────
+
+/// Reads a `REG_SZ` string value under `HKCU\<subkey>\<name>`. Returns `Ok(None)` if missing.
+pub fn get_hkcu_string(subkey: &str, name: &str) -> windows::core::Result<Option<String>> {
+    let mut hkey = HKEY::default();
+    // SAFETY: `subkey` is a valid HSTRING; `hkey` receives the opened handle.
+    let open = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(subkey), None, KEY_QUERY_VALUE, &mut hkey) };
+    if open == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    open.ok()?;
+    let result = query_reg_sz(hkey, name);
+    // SAFETY: closes the handle opened above.
+    let _ = unsafe { RegCloseKey(hkey) };
+    result
+}
+
+fn query_reg_sz(hkey: HKEY, name: &str) -> windows::core::Result<Option<String>> {
+    let name_h = HSTRING::from(name);
+    let mut kind = REG_VALUE_TYPE::default();
+    let mut size = 0u32;
+    // SAFETY: first call queries the required byte length.
+    let first = unsafe { RegQueryValueExW(hkey, &name_h, None, Some(&mut kind), None, Some(&mut size)) };
+    if first == ERROR_FILE_NOT_FOUND {
+        return Ok(None);
+    }
+    first.ok()?;
+    if kind != REG_SZ || size == 0 {
+        return Ok(None);
+    }
+    let mut buf = vec![0u8; size as usize];
+    // SAFETY: `buf` is sized to `size` bytes.
+    unsafe { RegQueryValueExW(hkey, &name_h, None, Some(&mut kind), Some(buf.as_mut_ptr()), Some(&mut size)) }.ok()?;
+    let units: Vec<u16> = buf[..size as usize]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    Ok(Some(String::from_utf16_lossy(&units)))
+}
+
+/// Sets (`Some(value)`) or deletes (`None`) a `REG_SZ` value under `HKCU\<subkey>\<name>`.
+pub fn set_hkcu_string(subkey: &str, name: &str, value: Option<&str>) -> windows::core::Result<()> {
+    match value {
+        Some(val) => {
+            if get_hkcu_string(subkey, name)?.as_deref() == Some(val) {
+                return Ok(());
+            }
+            let mut hkey = HKEY::default();
+            // SAFETY: creates or opens the subkey with write permission.
+            unsafe {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    &HSTRING::from(subkey),
+                    None,
+                    None,
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_SET_VALUE,
+                    None,
+                    &mut hkey,
+                    None,
+                )
+            }
+            .ok()?;
+            let wide: Vec<u16> = val.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes: Vec<u8> = wide.into_iter().flat_map(u16::to_le_bytes).collect();
+            // SAFETY: `bytes` is a NUL-terminated UTF-16LE buffer matching `REG_SZ`.
+            let write = unsafe { RegSetValueExW(hkey, &HSTRING::from(name), None, REG_SZ, Some(&bytes)) };
+            // SAFETY: closes the handle opened above.
+            let _ = unsafe { RegCloseKey(hkey) };
+            write.ok()
+        }
+        None => {
+            let mut hkey = HKEY::default();
+            // SAFETY: opens the subkey for value deletion; missing key is already disabled.
+            let open = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(subkey), None, KEY_SET_VALUE, &mut hkey) };
+            if open == ERROR_FILE_NOT_FOUND {
+                return Ok(());
+            }
+            open.ok()?;
+            // SAFETY: deletes the value if present.
+            let del = unsafe { RegDeleteValueW(hkey, &HSTRING::from(name)) };
+            let _ = unsafe { RegCloseKey(hkey) };
+            if del == ERROR_SUCCESS || del == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                del.ok()
+            }
+        }
+    }
 }
