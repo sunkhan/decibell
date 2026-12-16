@@ -295,16 +295,25 @@ fn start(
                 // Watched streams stop decoding while the window isn't shown.
                 crate::video::follow_window_visibility(window, cx);
             })?;
-            // The updater: Settings → About's state and buttons, the first check after the first
-            // frame; a version started on trial says it started.
-            crate::updater::install(&model, &app.profile, args.update_trial.clone(), window.into(), cx);
             // The desktop around it: the first start's links, later starts' requests, attention,
             // taskbar progress, system tray, login autostart, the quit guard, the window's state,
-            // sleep / lock.
-            let manage_autostart = args.check.is_none()
-                && args.update_trial.is_none()
+            // sleep / lock. On an `--update-trial` launch, defer OS autostart sync until the first
+            // frame succeeds and the supervising previous version accepts the update (otherwise the
+            // entire post-update session would never register or update OS autostart).
+            let autostart_allowed = args.check.is_none()
                 && (cfg!(feature = "ship")
                     || std::env::var("DECIBELL_DEV_AUTOSTART").as_deref() == Ok("real"));
+            let manage_autostart = autostart_allowed && args.update_trial.is_none();
+            // The updater: Settings → About's state and buttons, the first check after the first
+            // frame; a version started on trial says it started and activates OS autostart sync.
+            crate::updater::install(
+                &model,
+                &app.profile,
+                args.update_trial.clone(),
+                autostart_allowed,
+                window.into(),
+                cx,
+            );
             let overlay = decibell_platform::install(
                 window.into(),
                 app.launch,

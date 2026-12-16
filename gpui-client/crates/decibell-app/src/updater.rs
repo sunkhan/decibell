@@ -104,8 +104,16 @@ fn model_status(status: Status) -> UpdateStatus {
 
 /// Wires the updater to the model and Settings, and schedules the first check after `window`'s
 /// first frame. `trial`: this start supervises nothing but was started on trial by the previous
-/// version, which waits for the first frame to be on screen.
-pub fn install(model: &Model, profile: &Path, trial: Option<String>, window: AnyWindowHandle, cx: &mut App) {
+/// version, which waits for the first frame to be on screen; once accepted, OS autostart sync is
+/// enabled if `enable_autostart_on_trial` is true.
+pub fn install(
+    model: &Model,
+    profile: &Path,
+    trial: Option<String>,
+    enable_autostart_on_trial: bool,
+    window: AnyWindowHandle,
+    cx: &mut App,
+) {
     let default_channel = decibell_release::version::Version::parse(crate::VERSION)
         .map(|v| Channel::default_for_version(&v))
         .unwrap_or(Channel::Stable);
@@ -146,6 +154,9 @@ pub fn install(model: &Model, profile: &Path, trial: Option<String>, window: Any
         after_first_frame(window, 0, move |cx| {
             if let Some(pipe) = &trial {
                 decibell_release::apply::report_started(pipe);
+                if enable_autostart_on_trial {
+                    decibell_platform::enable_autostart(cx);
+                }
             }
             if mode != Mode::Disabled {
                 let should_arm = cx.try_global::<Installed>().is_some_and(|i| {

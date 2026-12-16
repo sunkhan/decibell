@@ -10,7 +10,9 @@
 //! development runs unless opted in via `DECIBELL_DEV_AUTOSTART=real`) and only after
 //! `Settings::is_loaded()` so a saved `false` is never briefly overridden by the default `true`.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use decibell_model::Model;
 use gpui::{App, Subscription};
@@ -18,38 +20,86 @@ use gpui::{App, Subscription};
 /// Windows Run key and value name.
 #[cfg(windows)]
 pub const WINDOWS_RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+/// Windows Task Manager / Settings → Startup approval overrides for `HKCU\...\Run`.
+#[cfg(windows)]
+pub const WINDOWS_STARTUP_APPROVED_SUBKEY: &str =
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 #[cfg(windows)]
 pub const WINDOWS_RUN_VALUE: &str = "Decibell";
 
 /// Linux XDG autostart file name.
 pub const DESKTOP_FILE_NAME: &str = "decibell.desktop";
 
+#[derive(Default)]
+struct State {
+    manage_os: bool,
+    last_applied: Option<bool>,
+}
+
+/// Handle to the installed autostart watcher so a trial-started update can activate OS
+/// registration once its first frame has been accepted by the supervising previous version.
+#[derive(Clone)]
+pub(crate) struct Controller {
+    state: Rc<RefCell<State>>,
+}
+
+impl Controller {
+    /// Activates OS autostart registration and immediately syncs the currently loaded setting.
+    pub(crate) fn enable_os(&self, cx: &App) {
+        let mut st = self.state.borrow_mut();
+        if st.manage_os {
+            return;
+        }
+        st.manage_os = true;
+        let Some(model) = cx.try_global::<Model>() else {
+            return;
+        };
+        let s = model.settings.read(cx);
+        if !s.is_loaded() {
+            return;
+        }
+        let enabled = s.get().start_on_boot;
+        st.last_applied = Some(enabled);
+        drop(st);
+        apply_setting(true, enabled, false);
+    }
+}
+
 /// Watches `model.settings` and keeps the OS login-autostart entry in sync with `start_on_boot`.
-pub(crate) fn install(manage_os: bool, cx: &mut App) -> Option<Subscription> {
-    let model = cx.try_global::<Model>()?.clone();
-    let mut last_applied: Option<bool> = None;
+pub(crate) fn install(manage_os: bool, cx: &mut App) -> (Controller, Option<Subscription>) {
+    let state = Rc::new(RefCell::new(State { manage_os, last_applied: None }));
+    let controller = Controller { state: state.clone() };
+    let Some(model) = cx.try_global::<Model>().cloned() else {
+        return (controller, None);
+    };
 
     if model.settings.read(cx).is_loaded() {
         let enabled = model.settings.read(cx).get().start_on_boot;
-        apply_setting(manage_os, enabled);
-        last_applied = Some(enabled);
+        state.borrow_mut().last_applied = Some(enabled);
+        apply_setting(manage_os, enabled, false);
     }
 
-    Some(cx.observe(&model.settings, move |settings, cx| {
+    let sub = cx.observe(&model.settings, move |settings, cx| {
         let s = settings.read(cx);
         if !s.is_loaded() {
             return;
         }
         let enabled = s.get().start_on_boot;
-        if last_applied == Some(enabled) {
-            return;
-        }
-        last_applied = Some(enabled);
-        apply_setting(manage_os, enabled);
-    }))
+        let (manage_os, explicit_enable) = {
+            let mut st = state.borrow_mut();
+            if st.last_applied == Some(enabled) {
+                return;
+            }
+            let explicit_enable = st.last_applied == Some(false) && enabled;
+            st.last_applied = Some(enabled);
+            (st.manage_os, explicit_enable)
+        };
+        apply_setting(manage_os, enabled, explicit_enable);
+    });
+    (controller, Some(sub))
 }
 
-fn apply_setting(manage_os: bool, enabled: bool) {
+fn apply_setting(manage_os: bool, enabled: bool, explicit_enable: bool) {
     crate::marker(format_args!(
         "autostart {} (os={})",
         if enabled { "on" } else { "off" },
@@ -57,11 +107,11 @@ fn apply_setting(manage_os: bool, enabled: bool) {
     ));
     if !manage_os {
         log::debug!(
-            "[autostart] development/test run: skipping OS registration (start_on_boot={enabled})"
+            "[autostart] development/test/trial run: skipping OS registration (start_on_boot={enabled})"
         );
         return;
     }
-    if let Err(e) = sync_os(enabled) {
+    if let Err(e) = sync_os(enabled, explicit_enable) {
         log::warn!("[autostart] failed to update OS autostart (enabled={enabled}): {e:#}");
     }
 }
@@ -151,7 +201,7 @@ pub fn sync_desktop_file(autostart_dir: &Path, exe: &Path, enabled: bool) -> any
 }
 
 #[cfg(windows)]
-fn sync_os(enabled: bool) -> anyhow::Result<()> {
+fn sync_os(enabled: bool, explicit_enable: bool) -> anyhow::Result<()> {
     let cmd = if enabled {
         let exe = launch_executable()?;
         Some(format_windows_run_command(&exe))
@@ -159,11 +209,17 @@ fn sync_os(enabled: bool) -> anyhow::Result<()> {
         None
     };
     crate::win32::set_hkcu_string(WINDOWS_RUN_SUBKEY, WINDOWS_RUN_VALUE, cmd.as_deref())?;
+    if explicit_enable {
+        // If the user previously disabled Decibell in Windows Task Manager / Startup Apps and
+        // now explicitly toggled autostart back ON inside Decibell, clear any stale disabled
+        // StartupApproved override so Windows actually launches it at next login.
+        let _ = crate::win32::delete_hkcu_value(WINDOWS_STARTUP_APPROVED_SUBKEY, WINDOWS_RUN_VALUE);
+    }
     Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-fn sync_os(enabled: bool) -> anyhow::Result<()> {
+fn sync_os(enabled: bool, _explicit_enable: bool) -> anyhow::Result<()> {
     let dir = linux_autostart_dir()?;
     let exe = launch_executable()?;
     sync_desktop_file(&dir, &exe, enabled)
@@ -181,7 +237,7 @@ fn linux_autostart_dir() -> anyhow::Result<PathBuf> {
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "freebsd")))]
-fn sync_os(_enabled: bool) -> anyhow::Result<()> {
+fn sync_os(_enabled: bool, _explicit_enable: bool) -> anyhow::Result<()> {
     Ok(())
 }
 

@@ -50,6 +50,7 @@ struct Installed {
     _window_state: Option<Entity<window_state::Tracker>>,
     quit_guard: Entity<QuitGuard>,
     tray: Tray,
+    autostart: autostart::Controller,
 }
 
 impl Global for Installed {}
@@ -70,7 +71,8 @@ pub fn install(
     subscriptions.extend(attention::install(window, cx));
     subscriptions.extend(progress::install(window, cx));
     subscriptions.extend(session::install(cx));
-    subscriptions.extend(autostart::install(manage_autostart, cx));
+    let (autostart, autostart_sub) = autostart::install(manage_autostart, cx);
+    subscriptions.extend(autostart_sub);
     let (tray, tray_subs) = tray::install(window, cx);
     subscriptions.extend(tray_subs);
     let quit_guard = quit_guard::install(window, Some(tray.clone()), cx);
@@ -84,7 +86,7 @@ pub fn install(
     }
     apply(launch, window, false, cx);
     let view: AnyView = quit_guard.clone().into();
-    cx.set_global(Installed { _subscriptions: subscriptions, _window_state: window_state, quit_guard, tray });
+    cx.set_global(Installed { _subscriptions: subscriptions, _window_state: window_state, quit_guard, tray, autostart });
     view
 }
 
@@ -96,6 +98,14 @@ pub fn quit_guard(cx: &App) -> Option<Entity<QuitGuard>> {
 /// The system tray handle, once [`install`] ran.
 pub fn tray(cx: &App) -> Option<Tray> {
     cx.try_global::<Installed>().map(|i| i.tray.clone())
+}
+
+/// Enables OS login-autostart management after a deferred start (such as a post-update trial that
+/// has rendered its first frame and been accepted) and immediately syncs the loaded setting.
+pub fn enable_autostart(cx: &App) {
+    if let Some(installed) = cx.try_global::<Installed>() {
+        installed.autostart.enable_os(cx);
+    }
 }
 
 /// Second starts' requests, on the UI thread, one wake each.

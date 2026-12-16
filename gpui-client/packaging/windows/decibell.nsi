@@ -166,6 +166,7 @@ Section "Uninstall"
   ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Decibell"
   ${If} $0 == '"$INSTDIR\decibell.exe"'
     DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "Decibell"
+    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "Decibell"
   ${EndIf}
   ; decibell:// only if it is still ours (Electron's client may have taken it since).
   ReadRegStr $0 HKCU "${PROTOCOL_KEY}\shell\open\command" ""

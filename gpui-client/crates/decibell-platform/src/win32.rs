@@ -751,6 +751,26 @@ fn query_reg_sz(hkey: HKEY, name: &str) -> windows::core::Result<Option<String>>
     Ok(Some(String::from_utf16_lossy(&units)))
 }
 
+/// Deletes any registry value (regardless of type) under `HKCU\<subkey>\<name>`.
+/// Succeeds as a no-op if the subkey or value does not exist.
+pub fn delete_hkcu_value(subkey: &str, name: &str) -> windows::core::Result<()> {
+    let mut hkey = HKEY::default();
+    // SAFETY: opens the subkey for value deletion; missing key is already absent.
+    let open = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(subkey), None, KEY_SET_VALUE, &mut hkey) };
+    if open == ERROR_FILE_NOT_FOUND {
+        return Ok(());
+    }
+    open.ok()?;
+    // SAFETY: deletes the value if present.
+    let del = unsafe { RegDeleteValueW(hkey, &HSTRING::from(name)) };
+    let _ = unsafe { RegCloseKey(hkey) };
+    if del == ERROR_SUCCESS || del == ERROR_FILE_NOT_FOUND {
+        Ok(())
+    } else {
+        del.ok()
+    }
+}
+
 /// Sets (`Some(value)`) or deletes (`None`) a `REG_SZ` value under `HKCU\<subkey>\<name>`.
 pub fn set_hkcu_string(subkey: &str, name: &str, value: Option<&str>) -> windows::core::Result<()> {
     match value {
@@ -782,22 +802,6 @@ pub fn set_hkcu_string(subkey: &str, name: &str, value: Option<&str>) -> windows
             let _ = unsafe { RegCloseKey(hkey) };
             write.ok()
         }
-        None => {
-            let mut hkey = HKEY::default();
-            // SAFETY: opens the subkey for value deletion; missing key is already disabled.
-            let open = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &HSTRING::from(subkey), None, KEY_SET_VALUE, &mut hkey) };
-            if open == ERROR_FILE_NOT_FOUND {
-                return Ok(());
-            }
-            open.ok()?;
-            // SAFETY: deletes the value if present.
-            let del = unsafe { RegDeleteValueW(hkey, &HSTRING::from(name)) };
-            let _ = unsafe { RegCloseKey(hkey) };
-            if del == ERROR_SUCCESS || del == ERROR_FILE_NOT_FOUND {
-                Ok(())
-            } else {
-                del.ok()
-            }
-        }
+        None => delete_hkcu_value(subkey, name),
     }
 }
