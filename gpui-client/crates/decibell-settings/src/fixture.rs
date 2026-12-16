@@ -231,7 +231,7 @@ pub fn settings(base: &AppSettings) -> AppSettings {
     s.stream_output_device = Some("alsa_output.pci-0000_01_00.1.hdmi-stereo".into());
     s.stream_stereo = true;
     s.aec_enabled = true;
-    s.noise_suppression_level = 1;
+    s.noise_suppression_level = 2;
     s.agc_enabled = true;
     s.voice_threshold_db = Some(-42.);
     s.input_mode = Some("voice_activity".into());

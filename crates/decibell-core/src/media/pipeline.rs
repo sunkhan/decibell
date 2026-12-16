@@ -1268,8 +1268,22 @@ pub fn run_audio_pipeline(
         // music, and Decibell); fall back cleanly to OutputMix's in-app tap
         // while loopback starts up, stops streaming or is unavailable, and
         // follow the OS default output (aec_reference.rs).
+        //
+        // - When capture DSP is paused (mic muted and gate closed), drain rings
+        //   without feeding AEC3 so `RenderOverrun` never wipes converged state.
+        // - When "Hear myself" (`mic_loopback`) is active, bypass primary system
+        //   loopback (which carries our own voice) and use the in-app tap instead.
         if chain.aec_enabled() && !studio_mode {
-            aec.tick(loop_start, &mut aec_cx!());
+            let testing = mic_loopback.is_some();
+            let gate_muted = muted && !testing;
+            let aec_mode = if !tx_gate.wants_processing(gate_muted) {
+                super::aec_reference::AecFeedMode::DrainOnly
+            } else if testing {
+                super::aec_reference::AecFeedMode::InAppOnly
+            } else {
+                super::aec_reference::AecFeedMode::Normal
+            };
+            aec.tick_with_mode(loop_start, aec_mode, &mut aec_cx!());
         }
 
         // 2. Capture & encode → send UDP ──────────────────────────────────────

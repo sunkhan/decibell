@@ -115,8 +115,8 @@ pub struct AppSettings {
     /// Default on; a config that already carries the field keeps whatever it says.
     #[serde(default = "default_true")]
     pub aec_enabled: bool,
-    /// Noise suppression mode: 0 = off, 1 = standard (RNNoise, default), 2+ = enhanced (DeepFilterNet3).
-    #[serde(default = "default_one_u8")]
+    /// Noise suppression mode: 0 = off, 1 = standard (RNNoise), 2+ = enhanced (DeepFilterNet3, default).
+    #[serde(default = "default_noise_suppression_level")]
     pub noise_suppression_level: u8,
     /// Automatic gain control — normalizes mic volume. Default on;
     /// a config that already carries the field keeps whatever it says.
@@ -323,8 +323,8 @@ fn default_one() -> f64 {
     1.0
 }
 
-fn default_one_u8() -> u8 {
-    1
+fn default_noise_suppression_level() -> u8 {
+    2
 }
 
 fn default_stream_ducking_amount() -> u8 {
@@ -872,7 +872,7 @@ mod tests {
         assert!(d.spatial_positions_by_uid.is_empty());
         assert!(d.spatial_ignore_studio_mode);
         assert!(d.aec_enabled);
-        assert_eq!(d.noise_suppression_level, 1);
+        assert_eq!(d.noise_suppression_level, 2);
         assert!(d.agc_enabled);
         assert!(d.use_av1 && d.use_h265);
         assert!(d.link_previews_enabled);
@@ -897,7 +897,7 @@ mod tests {
         let s: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(s.auto_sensitivity);
         assert!(s.aec_enabled);
-        assert_eq!(s.noise_suppression_level, 1);
+        assert_eq!(s.noise_suppression_level, 2);
         assert!(s.agc_enabled);
     }
 

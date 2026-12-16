@@ -262,7 +262,15 @@ fn run(device: Option<String>, processing: Processing, level: LevelSink, stop: A
     chain.set_input_gain(processing.input_gain);
     let mut aec_loopback = if !processing.studio_mode && processing.echo_cancellation {
         chain.set_aec(true);
-        AecLoopback::start(processing.output_device.as_deref())
+        // Never capture system loopback while "Hear myself" (`loopback`) plays
+        // our own processed voice to the same output device — system loopback
+        // would feed our delayed voice right back into AEC3 as "echo" and cancel
+        // it by 10–24 dB across the vocal band.
+        if loopback.is_some() {
+            None
+        } else {
+            AecLoopback::start(processing.output_device.as_deref())
+        }
     } else {
         None
     };

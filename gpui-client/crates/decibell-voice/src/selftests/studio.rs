@@ -221,7 +221,7 @@ async fn check_studio(cx: TestCx) -> Result<()> {
     // A new profile's processing (the owner's defaults): all on, Studio Mode off.
     let s = cx.update(|_, cx| model(cx).settings.read(cx).get().clone())?;
     ensure!(
-        (s.aec_enabled, s.noise_suppression_level, s.agc_enabled, s.auto_sensitivity, s.studio_mode) == (true, 1, true, true, false),
+        (s.aec_enabled, s.noise_suppression_level, s.agc_enabled, s.auto_sensitivity, s.studio_mode) == (true, 2, true, true, false),
         "a new profile's processing isn't the defaults: echo cancellation {}, noise suppression {}, gain control {}, auto sensitivity {}, Studio Mode {}",
         s.aec_enabled,
         s.noise_suppression_level,

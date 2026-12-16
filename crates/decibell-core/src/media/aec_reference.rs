@@ -84,14 +84,48 @@ pub(crate) struct AecReference<'a, L> {
     pub secondary_render_rate: &'a mut u32,
 }
 
+/// How `feed_aec_reference` / `EchoReference::tick_with_mode` should route
+/// reference audio on this tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AecFeedMode {
+    /// Normal operation: prefer system-wide speaker loopback, falling back to
+    /// `OutputMix`'s in-app tap when loopback is not ready or unavailable.
+    Normal,
+    /// Mic loopback ("Hear myself") is playing our own processed voice to the
+    /// primary output device. Drain the primary system loopback ring to keep it
+    /// fresh without feeding our own voice into AEC3, and feed the in-app
+    /// `OutputMix` tap instead (which carries peers/streams/cues without our
+    /// mic monitor).
+    InAppOnly,
+    /// Capture processing is paused (mic muted). Drain all reference rings so
+    /// no stale backlog builds up, without pushing render frames into AEC3
+    /// (preventing `RenderOverrun` from wiping AEC3's converged/transparent
+    /// state while muted).
+    DrainOnly,
+}
+
 /// Feed the echo canceller's stage(s) their reference for this tick. Called
 /// while echo cancellation is on and Studio Mode off.
+#[cfg(test)]
 pub(crate) fn feed_aec_reference<L: RenderSource>(
     chain: &mut CaptureChain,
     st: AecReference<'_, L>,
     main_pull: &OutputPullStats,
     render_ref_cons: &Mutex<HeapCons<f32>>,
     output_sample_rate: u32,
+) {
+    feed_aec_reference_with_mode(chain, st, main_pull, render_ref_cons, output_sample_rate, AecFeedMode::Normal);
+}
+
+/// Like [`feed_aec_reference`], honoring `mode` for mic loopback (`InAppOnly`)
+/// and mute-paused capture (`DrainOnly`).
+pub(crate) fn feed_aec_reference_with_mode<L: RenderSource>(
+    chain: &mut CaptureChain,
+    st: AecReference<'_, L>,
+    main_pull: &OutputPullStats,
+    render_ref_cons: &Mutex<HeapCons<f32>>,
+    output_sample_rate: u32,
+    mode: AecFeedMode,
 ) {
     let AecReference {
         loopback: aec_loopback,
@@ -101,6 +135,24 @@ pub(crate) fn feed_aec_reference<L: RenderSource>(
         secondary_active: aec_secondary_active,
         secondary_render_rate: aec_secondary_render_rate,
     } = st;
+
+    if mode == AecFeedMode::DrainOnly {
+        if let Some(lb) = aec_loopback.as_mut() {
+            let c = lb.consumer_mut();
+            while c.try_pop().is_some() {}
+        }
+        if let Some(lb2) = aec_secondary_loopback.as_mut() {
+            let c = lb2.consumer_mut();
+            while c.try_pop().is_some() {}
+        }
+        if let Ok(mut c) = render_ref_cons.lock() {
+            while c.try_pop().is_some() {}
+        }
+        chain.clear_render();
+        chain.clear_secondary_render();
+        return;
+    }
+
     let mut fed_from_system = false;
     if let Some(lb) = aec_loopback.as_mut() {
         if lb.is_failed() {
@@ -117,6 +169,11 @@ pub(crate) fn feed_aec_reference<L: RenderSource>(
                     chain.clear_render();
                 }
             }
+        } else if mode == AecFeedMode::InAppOnly {
+            // Drain system loopback while "Hear myself" is active so the ring
+            // never stalls, without feeding our own looped-back voice into AEC3.
+            let c = lb.consumer_mut();
+            while c.try_pop().is_some() {}
         } else if lb.is_ready() {
             let rate = lb.sample_rate();
             if !*aec_using_system_loopback {
@@ -139,11 +196,15 @@ pub(crate) fn feed_aec_reference<L: RenderSource>(
         }
     }
     if !fed_from_system {
-        // Present but not streaming (unlinked, PipeWire gone: audit 2, C-5):
-        // the in-app tap is back on until it streams again. It used to stay
-        // off, AEC3 fed from an empty ring.
+        // Present but not streaming (unlinked, PipeWire gone: audit 2, C-5), or
+        // bypassed for `InAppOnly` during "Hear myself": the in-app tap feeds
+        // AEC3 until system loopback resumes.
         if *aec_using_system_loopback {
-            log::info!("[pipeline] System AEC loopback not streaming — using in-app OutputMix render reference");
+            if mode == AecFeedMode::InAppOnly {
+                log::info!("[pipeline] Mic loopback active — switching AEC3 primary reference to in-app OutputMix tap");
+            } else {
+                log::info!("[pipeline] System AEC loopback not streaming — using in-app OutputMix render reference");
+            }
             *aec_using_system_loopback = false;
             main_pull.set_aec_active(true);
             if let Ok(mut c) = render_ref_cons.lock() { while c.try_pop().is_some() {} }
@@ -385,7 +446,14 @@ impl EchoReference {
     /// Once per loop: a plan that came back, a loopback that failed or
     /// reported a new default output, a retry that is due; then AEC3's
     /// render input for this tick (section 1b of the pipeline's loop).
+    #[allow(dead_code)]
     pub fn tick(&mut self, now: Instant, cx: &mut AecCx<'_>) {
+        self.tick_with_mode(now, AecFeedMode::Normal, cx);
+    }
+
+    /// Like [`Self::tick`], honoring `mode` for mic loopback (`InAppOnly`) and
+    /// mute-paused capture (`DrainOnly`).
+    pub fn tick_with_mode(&mut self, now: Instant, mode: AecFeedMode, cx: &mut AecCx<'_>) {
         let mut planned = None;
         while let Ok((generation, targets)) = self.plan_rx.try_recv() {
             if generation == self.generation && self.want.is_some() {
@@ -434,7 +502,7 @@ impl EchoReference {
             }
         }
 
-        self.feed(cx);
+        self.feed(mode, cx);
     }
 
     /// Start what the plan wants and isn't running on its device; stop what
@@ -497,11 +565,11 @@ impl EchoReference {
         }
     }
 
-    /// Section 1b for this tick ([`feed_aec_reference`]); a loopback that
-    /// starts streaming ends the retries' count.
-    fn feed(&mut self, cx: &mut AecCx<'_>) {
+    /// Section 1b for this tick ([`feed_aec_reference_with_mode`]); a loopback
+    /// that starts streaming ends the retries' count.
+    fn feed(&mut self, mode: AecFeedMode, cx: &mut AecCx<'_>) {
         let (was_system, was_secondary) = (self.using_system, self.secondary_active);
-        feed_aec_reference(
+        feed_aec_reference_with_mode(
             cx.chain,
             AecReference {
                 loopback: &mut self.primary,
@@ -514,6 +582,7 @@ impl EchoReference {
             cx.main_pull,
             cx.render_ref_cons,
             cx.output_rate,
+            mode,
         );
         if (self.using_system && !was_system) || (self.secondary_active && !was_secondary) {
             self.retries = 0;

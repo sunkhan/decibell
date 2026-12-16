@@ -146,7 +146,7 @@ async fn check(cx: TestCx) -> Result<()> {
         let (d, c) = texts();
         d.as_deref() == Some(description) && c.as_deref() == Some(caption)
     };
-    ensure!(reads(AUTO_SENSITIVITY_DESC_DEFAULT, SENSITIVITY_CAPTION_DEFAULT), "with Standard noise suppression the description and caption read {:?}", texts());
+    ensure!(reads(AUTO_SENSITIVITY_DESC_DEFAULT, SENSITIVITY_CAPTION_DEFAULT), "with Enhanced noise suppression the description and caption read {:?}", texts());
     click_probe(&cx, "audio-ns:0").await?;
     wait_for(&cx, Duration::from_secs(3), "noise suppression off", move |cx| s(cx).noise_suppression_level == 0).await?;
     draw_pending(&cx)?;

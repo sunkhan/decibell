@@ -146,6 +146,49 @@ impl VoiceAgc {
     }
 }
 
+/// Desktop VoIP tuning for WebRTC AEC3 (`aec3 = 0.1.8`).
+///
+/// The crate's default `EchoCanceller3Config` matches an older mobile
+/// speakerphone profile: legacy transparent mode (`use_hmm = false`, taking
+/// 6+ seconds of continuous playback to recognize headphones), stationarity
+/// disabled (`use_stationarity_properties = false`), 0 dB default ERL
+/// (`default_gain = 1.0`), and harsh high-frequency masking above 1 kHz
+/// (`mask_hf = 0.1 / 0.3`, which `postprocess_gains` then propagates across
+/// 2–24 kHz). On desktop headsets and speakers this muffles near-end voice by
+/// 14–38 dB whenever anything plays.
+pub(crate) fn desktop_aec_config() -> aec3::api::config::EchoCanceller3Config {
+    let mut cfg = aec3::api::config::EchoCanceller3Config::default();
+    // Modern WebRTC HMM transparent-mode classifier: activates cleanly on
+    // headphones and intermittent playback instead of waiting 6+ continuous seconds.
+    cfg.transparent_mode.enabled = true;
+    cfg.transparent_mode.use_hmm = true;
+    // Recognize stationary render (game ambience, music beds) instead of
+    // suppressing near-end voice against it.
+    cfg.echo_audibility.use_stationarity_properties = true;
+    cfg.echo_audibility.use_stationarity_properties_at_init = true;
+    // Desktop speakers/headsets have much more linear paths than phone
+    // speakerphones; the default `max_h = 1.5` (1.8 dB) forced heavy residual
+    // echo estimates at 2 kHz even after 30+ dB linear cancellation.
+    cfg.erle.max_l = 8.0;
+    cfg.erle.max_h = 4.0;
+    // Assume -6 dB default echo coupling before filter convergence instead of
+    // 0 dB (100% digital playback blasting into the mic).
+    cfg.ep_strength.default_gain = 0.5;
+    // Protect vocal clarity (2–24 kHz) during double-talk instead of crushing
+    // high frequencies 10x harder than low frequencies.
+    cfg.suppressor.nearend_tuning.mask_hf.enr_transparent = 0.6;
+    cfg.suppressor.nearend_tuning.mask_hf.enr_suppress = 0.85;
+    // Detect near-end speech faster (24 ms vs 48 ms) to preserve word onsets.
+    cfg.suppressor.dominant_nearend_detection.enr_threshold = 0.5;
+    cfg.suppressor.dominant_nearend_detection.trigger_threshold = 6;
+    // Relax upper-band (>8 kHz) anti-howling attenuation from -40 dB (0.01) to
+    // -12 dB (0.25) so bright game SFX/music doesn't slice off vocal air on
+    // headphones while still damping real acoustic feedback loops.
+    cfg.suppressor.high_bands_suppression.anti_howling_gain = 0.25;
+    aec3::api::config::EchoCanceller3Config::validate(&mut cfg);
+    cfg
+}
+
 // WebRTC HPF, NS, and AGC2 are disabled inside VoipAec3: HighPass80 already
 // runs before AEC3, RNNoise/DeepFilterNet3 handles suppression, and VoiceAgc
 // runs *after* NS so background noise isn't amplified into NS.
@@ -158,7 +201,8 @@ fn build_aec(aec: bool, delay_ms: i32, label: &str) -> Option<aec3::voip::VoipAe
         .enable_high_pass(false)
         .enable_noise_suppression(false)
         .enable_gain_controller2(false)
-        .initial_delay_ms(delay_ms);
+        .initial_delay_ms(delay_ms)
+        .with_config(desktop_aec_config());
     match builder.build() {
         Ok(processor) => {
             log::info!("[pipeline] WebRTC AEC3 ({}) enabled (buffer delay hint={}ms)", label, delay_ms);
@@ -492,6 +536,13 @@ impl CaptureChain {
     /// Drop buffered primary AEC render reference samples.
     pub fn clear_render(&mut self) {
         if let Some(ref mut stage) = self.aec {
+            stage.clear_render();
+        }
+    }
+
+    /// Drop buffered secondary AEC render reference samples.
+    pub fn clear_secondary_render(&mut self) {
+        if let Some(ref mut stage) = self.aec_secondary {
             stage.clear_render();
         }
     }

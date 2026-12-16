@@ -1,6 +1,6 @@
 //! Automatic input sensitivity and echo cancellation's reference seen working in a session (audit
 //! 2, C-12's and C-3's client halves): this app as `perf3`, alone in Lounge, a new profile's
-//! processing (echo cancellation, Standard noise suppression, gain control, automatic sensitivity:
+//! processing (echo cancellation, Enhanced noise suppression, gain control, automatic sensitivity:
 //! all on). Every sound is the test's, on null sinks the parent made.
 //!
 //! - `voice-auto-sensitivity`: our microphone is the monitor of a sink the check plays into. Typing
@@ -82,7 +82,7 @@ async fn parent_with_sinks(
 fn defaults_kept(cx: &TestCx) -> Result<()> {
     let s = cx.update(|_, cx| model(cx).settings.read(cx).get().clone())?;
     ensure!(
-        (s.aec_enabled, s.noise_suppression_level, s.agc_enabled, s.auto_sensitivity, s.studio_mode) == (true, 1, true, true, false),
+        (s.aec_enabled, s.noise_suppression_level, s.agc_enabled, s.auto_sensitivity, s.studio_mode) == (true, 2, true, true, false),
         "a new profile's processing isn't the defaults: echo cancellation {}, noise suppression {}, gain control {}, auto sensitivity {}, Studio Mode {}",
         s.aec_enabled,
         s.noise_suppression_level,
@@ -240,7 +240,7 @@ async fn check_echo(cx: TestCx) -> Result<()> {
     };
     ready(&cx).await?;
     defaults_kept(&cx)?;
-    cx.log("a new profile reads back echo cancellation on (with Standard suppression and gain control)");
+    cx.log("a new profile reads back echo cancellation on (with Enhanced suppression and gain control)");
     let monitor = format!("{sink}.monitor");
     log::warn!("selftest-mark: echo primary");
     join(&cx, LOUNGE).await?;

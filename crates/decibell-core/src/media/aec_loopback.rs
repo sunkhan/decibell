@@ -838,6 +838,80 @@ mod linux {
 
 // ── Windows: WASAPI render-endpoint loopback capture ─────────────────────────
 
+/// Wall-clock-anchored zero padder for loopback backends (WASAPI) that stop
+/// delivering packets while the output endpoint is completely idle.
+///
+/// Tracks total elapsed time from the last real audio packet so padded zeros
+/// stay strictly 1:1 with `rate` regardless of OS sleep/timer resolution (e.g.
+/// Windows' default 15.6 ms timer tick, where pushing a fixed 10 ms every
+/// >=15 ms previously ran the render clock at ~64% speed and caused continuous
+/// AEC3 `RenderUnderrun` delay resets).
+#[cfg(any(target_os = "windows", test))]
+pub(crate) struct IdleZeroPadder {
+    rate: u32,
+    anchor: std::time::Instant,
+    padded_samples: u64,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl IdleZeroPadder {
+    /// Wait this long after the last real packet before padding zeros so normal
+    /// ~10 ms WASAPI packet jitter never gets double-counted.
+    const IDLE_GRACE: std::time::Duration = std::time::Duration::from_millis(20);
+    /// Cap a single tick's burst (e.g. after thread stall or system sleep).
+    const MAX_STEP_MS: u64 = 50;
+
+    pub(crate) fn new(rate: u32, now: std::time::Instant) -> Self {
+        Self {
+            rate: rate.max(1),
+            anchor: now,
+            padded_samples: 0,
+        }
+    }
+
+    pub(crate) fn on_packet(&mut self, now: std::time::Instant) {
+        self.anchor = now;
+        self.padded_samples = 0;
+    }
+
+    /// Returns how many zero samples are due at `now` when no real packet
+    /// arrived on this wake.
+    pub(crate) fn samples_due(&mut self, now: std::time::Instant) -> usize {
+        let elapsed = now.saturating_duration_since(self.anchor);
+        if self.padded_samples == 0 && elapsed < Self::IDLE_GRACE {
+            return 0;
+        }
+        let total_due = (elapsed.as_nanos() * (self.rate as u128) / 1_000_000_000) as u64;
+        let delta = total_due.saturating_sub(self.padded_samples);
+        let max_step = (self.rate as u64 * Self::MAX_STEP_MS) / 1_000;
+        if delta > max_step {
+            // Thread paused / system slept: re-anchor instead of dumping a
+            // huge backlog of zeros into the ring.
+            self.anchor = now;
+            self.padded_samples = 0;
+            max_step as usize
+        } else {
+            self.padded_samples = total_due;
+            delta as usize
+        }
+    }
+}
+
+/// Push `count` zero samples into `prod` in fixed stack chunks to avoid
+/// per-sample atomic updates.
+#[cfg(target_os = "windows")]
+fn push_zeros(prod: &mut HeapProd<f32>, mut count: usize) {
+    const ZEROS: [f32; 256] = [0.0; 256];
+    while count > 0 {
+        let n = count.min(ZEROS.len());
+        let pushed = prod.push_slice(&ZEROS[..n]);
+        if pushed < n {
+            break;
+        }
+        count -= n;
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod windows_wasapi {
     use super::*;
@@ -998,10 +1072,10 @@ mod windows_wasapi {
                 );
 
                 // WASAPI loopback stops delivering packets when the endpoint is
-                // completely idle. Pad 10 ms of zeros whenever >15 ms elapses
-                // without a packet so AEC3's render clock stays 1:1 with capture.
-                let pad_frames = (rate as usize) / 100; // 10 ms
-                let mut last_audio = Instant::now();
+                // completely idle. Anchor zero-padding to wall-clock time so
+                // AEC3's render clock stays strictly 1:1 with capture regardless
+                // of Windows' timer tick (~15.6 ms).
+                let mut padder = IdleZeroPadder::new(rate, Instant::now());
 
                 while !stop.load(Ordering::Relaxed) {
                     let mut got_packet = false;
@@ -1023,9 +1097,7 @@ mod windows_wasapi {
                             got_packet = true;
                             let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0;
                             if is_silent || data_ptr.is_null() {
-                                for _ in 0..num_frames {
-                                    let _ = prod.try_push(0.0);
-                                }
+                                push_zeros(&mut prod, num_frames as usize);
                             } else {
                                 let bytes = (num_frames as usize) * block_align;
                                 let raw = std::slice::from_raw_parts(data_ptr, bytes);
@@ -1044,13 +1116,14 @@ mod windows_wasapi {
                             .map_err(|e| format!("ReleaseBuffer: {}", e))?;
                     }
 
+                    let now = Instant::now();
                     if got_packet {
-                        last_audio = Instant::now();
-                    } else if last_audio.elapsed() >= Duration::from_millis(15) {
-                        for _ in 0..pad_frames {
-                            let _ = prod.try_push(0.0);
+                        padder.on_packet(now);
+                    } else {
+                        let due = padder.samples_due(now);
+                        if due > 0 {
+                            push_zeros(&mut prod, due);
                         }
-                        last_audio = Instant::now();
                     }
 
                     std::thread::sleep(Duration::from_millis(5));
@@ -1273,7 +1346,40 @@ pub(crate) mod tests {
     #[test]
     fn the_default_sink_is_read_from_its_metadata_value() {
         assert_eq!(linux::default_sink_name(r#"{"name":"alsa_output.usb-HP_x.analog-stereo"}"#).as_deref(), Some("alsa_output.usb-HP_x.analog-stereo"));
-        assert_eq!(linux::default_sink_name(r#"{"name":""}"#), None);
+        assert_eq!(linux::default_sink_name(r#"{"name":""}"#).as_deref(), None);
         assert_eq!(linux::default_sink_name("not json"), None);
+    }
+
+    #[test]
+    fn idle_zero_padder_keeps_exact_sample_rate_under_windows_timer_jitter() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut padder = IdleZeroPadder::new(48_000, t0);
+
+        // Within the 20 ms grace window after a real packet, no zeros are padded
+        // so normal ~10 ms WASAPI packet jitter is never double-counted.
+        assert_eq!(padder.samples_due(t0 + Duration::from_millis(10)), 0);
+        assert_eq!(padder.samples_due(t0 + Duration::from_millis(19)), 0);
+
+        // Simulate 1 full second of idle output woken on Windows' ~15.625 ms
+        // default timer tick (previously pushed ~30,720 samples = 64% speed).
+        let mut total = 0usize;
+        let mut t = t0;
+        for _ in 0..64 {
+            t += Duration::from_micros(15_625); // 64 * 15.625 ms == 1000 ms
+            total += padder.samples_due(t);
+        }
+        assert_eq!(total, 48_000, "1 s of idle padding at 48 kHz must stay exact");
+
+        // A real packet resets the anchor and grace window cleanly.
+        padder.on_packet(t);
+        assert_eq!(padder.samples_due(t + Duration::from_millis(15)), 0);
+
+        // A long stall / system sleep (>50 ms) is capped to 50 ms (2,400 samples)
+        // and re-anchors instead of dumping a huge burst into the ring.
+        let burst = padder.samples_due(t + Duration::from_millis(500));
+        assert_eq!(burst, 2_400);
+        assert_eq!(padder.samples_due(t + Duration::from_millis(510)), 0);
     }
 }

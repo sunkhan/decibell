@@ -141,3 +141,95 @@ fn sparse_sounds_with_a_long_echo_converge_whatever_the_delay_hint_does() {
     println!("echo 150 ms, a burst every 1.5 s: ERLE per burst {:?}", per_burst.iter().map(|e| format!("{e:.0}")).collect::<Vec<_>>());
     assert!(per_burst[2..].iter().all(|e| *e >= 30.0), "AEC3 lost the echo after converging: {per_burst:.0?}");
 }
+
+/// Regression test: desktop VoIP AEC3 config must pass WebRTC validation and
+/// preserve near-end vocal clarity (2–14 kHz) on headphones (zero echo) when
+/// peer speech or loud broadband game/music audio plays, instead of creating
+/// the -14 to -38 dB high-frequency cliff seen with default mobile settings.
+#[test]
+fn aec_preserves_near_end_voice_on_headphones() {
+    let mut cfg = super::capture_chain::desktop_aec_config();
+    assert!(
+        aec3::api::config::EchoCanceller3Config::validate(&mut cfg),
+        "desktop_aec_config must already satisfy EchoCanceller3Config::validate"
+    );
+
+    const SECS: usize = 6;
+    let len = SECS * 48_000;
+    let mut near = vec![0.0f32; len];
+    for n in 0..len {
+        let t = n as f64 / 48_000.0;
+        let env = if (t % 0.45) < 0.32 { 1.0 } else { 0.05 };
+        let mut s = 0.0f64;
+        for &(freq, amp) in &[
+            (180.0, 0.08),
+            (720.0, 0.06),
+            (2400.0, 0.04),
+            (6000.0, 0.025),
+            (10000.0, 0.02),
+        ] {
+            s += amp * (2.0 * std::f64::consts::PI * freq * t).sin();
+        }
+        near[n] = (s * env) as f32;
+    }
+    let far_speech = speech(len, 42, -18.0, &|_| false);
+    let far_game: Vec<f32> = white(len, 123).into_iter().map(|v| v * 0.25).collect();
+
+    let band_db = |sig: &[i16], ref_sig: &[i16], freq: f64| -> f64 {
+        let goertzel = |x: &[i16]| -> f64 {
+            let mut re = 0.0f64;
+            let mut im = 0.0f64;
+            for (i, &v) in x.iter().enumerate() {
+                let ph = 2.0 * std::f64::consts::PI * freq * (i as f64) / 48_000.0;
+                re += (v as f64) * ph.cos();
+                im += (v as f64) * ph.sin();
+            }
+            (re * re + im * im).sqrt() / x.len() as f64
+        };
+        20.0 * (goertzel(sig).max(1e-9) / goertzel(ref_sig).max(1e-9)).log10()
+    };
+
+    let run = |render: &[f32]| -> Vec<i16> {
+        let mic = to_i16(&near);
+        let mut chain = CaptureChain::new(48_000);
+        assert!(chain.set_aec(true));
+        let (mut prod, mut cons) = HeapRb::<f32>::new(48_000).split();
+        let mut out = Vec::with_capacity(len);
+        for (k, frame) in mic.as_chunks::<FRAME_SIZE>().0.iter().enumerate() {
+            prod.push_slice(&render[k * FRAME_SIZE..(k + 1) * FRAME_SIZE]);
+            chain.feed_render(&mut cons);
+            let mut f = *frame;
+            chain.process(&mut f);
+            out.extend_from_slice(&f);
+        }
+        out
+    };
+
+    let ref_i16 = to_i16(&near);
+    let tail = 3 * 48_000..len;
+
+    // 1. Headphones + peer speech (-18 dBFS): previously -14 to -18 dB at 2.4–10 kHz.
+    let out_sp = run(&far_speech);
+    for freq in [720.0, 2400.0, 6000.0, 10000.0] {
+        let db = band_db(&out_sp[tail.clone()], &ref_i16[tail.clone()], freq);
+        assert!(
+            db > -7.0,
+            "headphones + far speech attenuated {freq} Hz too aggressively: {db:+.1} dB"
+        );
+    }
+
+    // 2. Headphones + loud broadband game/music (-14 dBFS): previously -26 to -38 dB.
+    let out_gm = run(&far_game);
+    for freq in [720.0, 2400.0, 6000.0] {
+        let db = band_db(&out_gm[tail.clone()], &ref_i16[tail.clone()], freq);
+        assert!(
+            db > -3.0,
+            "headphones + loud game attenuated {freq} Hz too aggressively: {db:+.1} dB"
+        );
+    }
+    let db_10k = band_db(&out_gm[tail.clone()], &ref_i16[tail], 10000.0);
+    assert!(
+        db_10k > -8.0,
+        "headphones + loud game attenuated 10 kHz vocal air too aggressively: {db_10k:+.1} dB"
+    );
+}

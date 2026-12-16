@@ -10,7 +10,7 @@
 //! seconds once AEC3 has converged. The bounds were set from measured values
 //! with margin (the numbers are printed and recorded in the commit).
 
-use super::aec_reference::{feed_aec_reference, AecReference, RenderSource};
+use super::aec_reference::{feed_aec_reference, feed_aec_reference_with_mode, AecFeedMode, AecReference, RenderSource};
 use super::audio_device::OutputPullStats;
 use super::capture_chain::CaptureChain;
 use super::codec::FRAME_SIZE;
@@ -433,4 +433,74 @@ fn enhanced_is_deepfilternet3_delayed_by_exactly_1440_samples() {
     );
     assert_eq!(best.0, 1_440);
     assert!(at(1_440) > at(1_439) && at(1_440) > at(1_441));
+}
+
+/// Regression tests for `AecFeedMode::InAppOnly` ("Hear myself" loopback must
+/// bypass primary system loopback and use the in-app `OutputMix` tap so AEC3
+/// doesn't cancel your own voice) and `AecFeedMode::DrainOnly` (muted mic must
+/// drain all reference rings without feeding AEC3 and causing `RenderOverrun`).
+#[test]
+fn aec_feed_modes_protect_hear_myself_and_muted_state() {
+    let mut l = Loop::new(44_100, Some(48_000));
+    let tone = |n: usize, rate: u32| ((n as f32) * 2_000.0 / rate as f32).sin() * 0.1;
+    let fill = |l: &mut Loop| {
+        let x: Vec<f32> = (0..960).map(|n| tone(n, 48_000)).collect();
+        push(&mut l.in_app_prod, &x);
+        let y: Vec<f32> = (0..882).map(|n| tone(n, 44_100)).collect();
+        if let Some(lb) = l.loopback.as_mut() {
+            push(&mut lb.prod, &y);
+        }
+        if let Some(lb) = l.secondary.as_mut() {
+            push(&mut lb.prod, &x);
+        }
+    };
+    let tick_mode = |l: &mut Loop, mode: AecFeedMode| {
+        feed_aec_reference_with_mode(
+            &mut l.chain,
+            AecReference {
+                loopback: &mut l.loopback,
+                using_system_loopback: &mut l.using_system,
+                render_rate: &mut l.render_rate,
+                secondary_loopback: &mut l.secondary,
+                secondary_active: &mut l.secondary_active,
+                secondary_render_rate: &mut l.secondary_rate,
+            },
+            &l.main_pull,
+            &l.in_app,
+            OUTPUT_RATE,
+            mode,
+        );
+    };
+
+    // Normal mode with both loopbacks ready: primary uses system loopback.
+    l.loopback.as_mut().unwrap().ready = true;
+    l.secondary.as_mut().unwrap().ready = true;
+    fill(&mut l);
+    tick_mode(&mut l, AecFeedMode::Normal);
+    assert!(l.using_system && !l.main_pull.aec_active());
+    assert!(l.secondary_active);
+
+    // "Hear myself" turns ON -> InAppOnly: primary switches to in-app tap while
+    // draining the primary system loopback ring (without dropping the loopback).
+    fill(&mut l);
+    tick_mode(&mut l, AecFeedMode::InAppOnly);
+    assert!(!l.using_system, "primary must leave system loopback during Hear myself");
+    assert!(l.main_pull.aec_active(), "in-app OutputMix tap must re-enable");
+    assert_eq!(l.loopback.as_ref().unwrap().cons.occupied_len(), 0, "system loopback drained so ring never stalls");
+    assert_eq!(l.in_app_len(), 0, "in-app tap fed to AEC3");
+    assert_eq!(l.chain.render_rates().0, OUTPUT_RATE);
+
+    // "Hear myself" turns OFF -> Normal: seamlessly resumes system loopback.
+    fill(&mut l);
+    tick_mode(&mut l, AecFeedMode::Normal);
+    assert!(l.using_system && !l.main_pull.aec_active());
+    assert_eq!(l.chain.render_rates().0, 44_100);
+
+    // Mic muted -> DrainOnly: all rings drained without feeding AEC3 or losing state.
+    fill(&mut l);
+    tick_mode(&mut l, AecFeedMode::DrainOnly);
+    assert_eq!(l.loopback.as_ref().unwrap().cons.occupied_len(), 0, "primary loopback drained while muted");
+    assert_eq!(l.secondary.as_ref().unwrap().cons.occupied_len(), 0, "secondary loopback drained while muted");
+    assert_eq!(l.in_app_len(), 0, "in-app tap drained while muted");
+    assert!(l.using_system, "DrainOnly preserves system-loopback routing state across mute");
 }
