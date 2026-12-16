@@ -21,6 +21,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Duration;
 
+use super::audio_device::PeakLimiter;
+
 #[derive(Clone, Copy, Debug)]
 pub struct MixerConfig {
     pub sample_rate: u32,
@@ -53,11 +55,13 @@ pub struct Mixer {
     sources: BTreeMap<u32, SourceRing>,
     frames_emitted: u64,
     trims: u64,
+    limiter: PeakLimiter,
 }
 
 impl Mixer {
     pub fn new(cfg: MixerConfig) -> Self {
-        Self { cfg, sources: BTreeMap::new(), frames_emitted: 0, trims: 0 }
+        let limiter = PeakLimiter::new(cfg.sample_rate);
+        Self { cfg, sources: BTreeMap::new(), frames_emitted: 0, trims: 0, limiter }
     }
 
     /// Idempotent.
@@ -114,10 +118,10 @@ impl Mixer {
         }
     }
 
-    /// Take `frames` frames from every primed source, sum them (clamped to
-    /// ±1.0) and advance the clock. `None` when no primed source had any
-    /// data — the caller sends nothing, so an idle desktop costs no
-    /// bandwidth. A primed source that is short contributes what it has plus
+    /// Take `frames` frames from every primed source, sum them through the
+    /// stereo-linked peak limiter, and advance the clock. `None` when no primed
+    /// source had any data — the caller sends nothing, so an idle desktop costs
+    /// no bandwidth. A primed source that is short contributes what it has plus
     /// zeros; one that was completely empty un-primes.
     pub fn mix(&mut self, frames: usize) -> Option<Vec<f32>> {
         self.frames_emitted += frames as u64;
@@ -144,8 +148,10 @@ impl Mixer {
         if !contributed {
             return None;
         }
-        for s in &mut out {
-            *s = s.clamp(-1.0, 1.0);
+        for pair in out.chunks_exact_mut(2) {
+            let (l, r) = self.limiter.process_stereo(pair[0], pair[1]);
+            pair[0] = l;
+            pair[1] = r;
         }
         Some(out)
     }
@@ -192,30 +198,30 @@ mod tests {
         let mut m = mixer();
         m.add_source(1);
         m.push(1, &tone(150, 0.1));
-        m.push(1, &tone(150, 0.9)); // 300 frames > 200 cap → oldest 100 dropped
+        m.push(1, &tone(150, 0.7)); // 300 frames > 200 cap → oldest 100 dropped
         assert_eq!(m.trims(), 1);
         let out = m.mix(200).unwrap();
         assert_eq!(out.len(), 400);
-        // First 50 frames left of the 0.1 tone, then 150 frames of 0.9.
+        // First 50 frames left of the 0.1 tone, then 150 frames of 0.7.
         assert!((out[0] - 0.1).abs() < 1e-6);
         assert!((out[99] - 0.1).abs() < 1e-6);
-        assert!((out[100] - 0.9).abs() < 1e-6);
-        assert!((out[399] - 0.9).abs() < 1e-6);
+        assert!((out[100] - 0.7).abs() < 1e-6);
+        assert!((out[399] - 0.7).abs() < 1e-6);
     }
 
     #[test]
-    fn sum_is_clamped() {
+    fn sum_is_peak_limited() {
         let mut m = mixer();
         m.add_source(1);
         m.add_source(2);
         m.push(1, &tone(30, 0.8));
-        m.push(2, &tone(30, -0.9).iter().map(|s| -s).collect::<Vec<_>>()); // +0.9
+        m.push(2, &tone(30, 0.9)); // sum = +1.7
         let out = m.mix(10).unwrap();
-        assert!(out.iter().all(|&s| s == 1.0));
+        assert!(out.iter().all(|&s| s > PeakLimiter::THRESHOLD && s <= PeakLimiter::CEILING));
         let mut m = mixer();
         m.add_source(1);
         m.push(1, &tone(30, -1.5));
-        assert!(m.mix(10).unwrap().iter().all(|&s| s == -1.0));
+        assert!(m.mix(10).unwrap().iter().all(|&s| s < -PeakLimiter::THRESHOLD && s >= -PeakLimiter::CEILING));
     }
 
     #[test]

@@ -309,11 +309,10 @@ fn run(gain: f32, sealed: bool) {
     // its right the tone and not the chord. (What the device got is that ring
     // plus the mono peer's, checked frame by frame in `Listener`.)
     let music = &studio_played[2 * FRAME_SIZE..12 * FRAME_SIZE];
-    let f = |s: i16| s as f32 / 32768.0;
-    let l_chord = energy_at(music.iter().map(|s| f(s.0)), 220.0);
-    let l_tone = energy_at(music.iter().map(|s| f(s.0)), 1_000.0);
-    let r_chord = energy_at(music.iter().map(|s| f(s.1)), 220.0);
-    let r_tone = energy_at(music.iter().map(|s| f(s.1)), 1_000.0);
+    let l_chord = energy_at(music.iter().map(|s| s.0), 220.0);
+    let l_tone = energy_at(music.iter().map(|s| s.0), 1_000.0);
+    let r_chord = energy_at(music.iter().map(|s| s.1), 220.0);
+    let r_tone = energy_at(music.iter().map(|s| s.1), 1_000.0);
     assert!(l_chord > 1_000.0 * l_tone && r_tone > 1_000.0 * r_chord, "{what}: L {l_chord:.3e}/{l_tone:.3e}, R {r_chord:.3e}/{r_tone:.3e}");
 }
 
@@ -346,8 +345,8 @@ fn a_held_tone_plays_as_sent() {
         "held tone produced a DTX-sized (<= 3 byte) Opus voice frame"
     );
     let want = ring_ref(&sent, false, 1.0);
-    let tone_db = |slice: &[(i16, i16)]| -> f64 {
-        let p = energy_at(slice.iter().map(|&(l, _)| l as f32 / 32768.0), 500.0).max(0.0);
+    let tone_db = |slice: &[(f32, f32)]| -> f64 {
+        let p = energy_at(slice.iter().map(|&(l, _)| l), 500.0).max(0.0);
         20.0 * (2.0 * p.sqrt() / slice.len() as f64).max(1e-12).log10()
     };
 

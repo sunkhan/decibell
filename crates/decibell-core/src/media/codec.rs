@@ -101,8 +101,10 @@ impl StereoOpusEncoder {
         encoder
             .set_bitrate(audiopus::Bitrate::BitsPerSecond(clamp_bitrate(bitrate_bps)))
             .map_err(|e| format!("Failed to set bitrate: {}", e))?;
+        let _ = encoder.set_complexity(10);
+        let _ = encoder.set_dtx(false);
         let _ = encoder.set_inband_fec(true);
-        let _ = encoder.set_packet_loss_perc(10);
+        let _ = encoder.set_packet_loss_perc(2);
         Ok(StereoOpusEncoder { encoder })
     }
 

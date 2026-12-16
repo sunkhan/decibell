@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use ringbuf::traits::{Consumer, Observer};
 
-use super::audio_device::{OutputCtl, OutputMix, OutputPullStats, PeerList};
+use super::audio_device::{OutputCtl, OutputMix, OutputPullStats, PeakLimiter, PeerList};
 use super::codec::{FRAME_SIZE, STEREO_FRAME_SAMPLES};
 use super::cue::CueBus;
 use super::frame_crypto::SharedKeyRing;
@@ -27,20 +27,6 @@ use super::pipeline::{
 };
 
 // ── References written from the descriptions ────────────────────────────────
-
-/// The output limiter as `audio_device::soft_clip`'s description has it:
-/// exactly unity up to 0.75, then a soft knee toward ±1 that is C1 at the
-/// knee: 0.75 + 0.25 · over / (over + 0.25).
-pub(crate) fn soft_clip_ref(x: f32) -> f32 {
-    const KNEE: f32 = 0.75;
-    const ROOM: f32 = 1.0 - KNEE;
-    if x.abs() <= KNEE {
-        return x;
-    }
-    let over = x.abs() - KNEE;
-    let y = KNEE + ROOM * (over / (over + ROOM));
-    if x < 0.0 { -y } else { y }
-}
 
 /// The capture safety limiter (`soft_input_limit`): unity up to 0.85, the same
 /// knee shape above.
@@ -53,13 +39,6 @@ pub(crate) fn soft_input_limit_ref(x: f32) -> f32 {
     let over = x.abs() - KNEE;
     let y = KNEE + ROOM * (over / (over + ROOM));
     if x < 0.0 { -y } else { y }
-}
-
-/// A sample of a ring as a peer frame is pushed: the per-user gain applied to
-/// the decoded i16 (scaled by 1 / 32768), the limiter, then back to i16 at
-/// 32767 (`PeerAudio::push_voice_frame` / `push_stereo_voice_frame`).
-pub(crate) fn ring_sample(x: f32) -> i16 {
-    (soft_clip_ref(x) * 32767.0) as i16
 }
 
 /// The rms level a frame is gated on (dBFS; −96 for digital silence).
@@ -184,10 +163,12 @@ pub(crate) struct Listener {
     prime: usize,
     /// Every frame the device got: (channel 0, channel 1).
     pub out: Vec<(f32, f32)>,
-    /// Per peer: what the mix took from its ring at each output frame
+    /// Reference limiter tracking `OutputMix`'s master limiter.
+    ref_mix_limiter: PeakLimiter,
+    /// Per peer: what the mix took from its f32 ring at each output frame
     /// (L, R; a mono ring gives the same sample to both), None while it gave
     /// nothing.
-    pub played: HashMap<String, Vec<Option<(i16, i16)>>>,
+    pub played: HashMap<String, Vec<Option<(f32, f32)>>>,
     /// Per peer: the spatial target each decoded frame was processed at.
     pub decoded_at: HashMap<String, Vec<[f32; 2]>>,
 }
@@ -226,6 +207,7 @@ impl Listener {
             low_water,
             prime,
             out: Vec::new(),
+            ref_mix_limiter: PeakLimiter::new(48_000),
             played: HashMap::new(),
             decoded_at: HashMap::new(),
         }
@@ -284,17 +266,19 @@ impl Listener {
     /// One device callback, and what each ring gave to it.
     fn render(&mut self) {
         let outputs: Vec<PeerOutput> = self.list.load().iter().cloned().collect();
-        let mut before: Vec<(String, bool, Vec<i16>, usize)> = Vec::new();
+        let mut before: Vec<(String, bool, Vec<f32>, usize)> = Vec::new();
+        let mut any_stereo = false;
         for p in &outputs {
             let cons = p.cons.lock().unwrap();
             let stereo = p.stereo.load(std::sync::atomic::Ordering::Acquire);
+            any_stereo |= stereo;
             let want = PULL * if stereo { 2 } else { 1 };
-            let head: Vec<i16> = cons.iter().take(want).copied().collect();
+            let head: Vec<f32> = cons.iter().take(want).copied().collect();
             before.push((p.username.clone(), stereo, head, cons.occupied_len()));
         }
         let mut buf = vec![0f32; 2 * PULL];
         self.mix.render(&mut buf);
-        let mut sums = vec![(0i32, 0i32); PULL];
+        let mut sums = vec![(0.0f32, 0.0f32); PULL];
         for (p, (name, stereo, head, occupied)) in outputs.iter().zip(before) {
             let left = p.cons.lock().unwrap().occupied_len();
             let taken = occupied - left;
@@ -305,17 +289,22 @@ impl Listener {
             for (f, sum) in sums.iter_mut().enumerate() {
                 if f < frames {
                     let (l, r) = if stereo { (head[2 * f], head[2 * f + 1]) } else { (head[f], head[f]) };
-                    sum.0 += l as i32;
-                    sum.1 += r as i32;
+                    sum.0 += l;
+                    sum.1 += r;
                     log.push(Some((l, r)));
                 } else {
                     log.push(None);
                 }
             }
         }
-        // The mix: the rings' sum through the limiter, every frame exactly.
+        // The mix: the rings' f32 sum through the master limiter, every frame exactly.
         for (f, (frame, sum)) in buf.as_chunks::<2>().0.iter().zip(&sums).enumerate() {
-            let want = (soft_clip_ref(sum.0 as f32 / 32768.0), soft_clip_ref(sum.1 as f32 / 32768.0));
+            let want = if any_stereo {
+                self.ref_mix_limiter.process_stereo(sum.0, sum.1)
+            } else {
+                let m = self.ref_mix_limiter.process_mono(sum.0);
+                (m, m)
+            };
             assert_eq!((frame[0], frame[1]), want, "output frame {} (callback frame {f})", self.out.len());
             self.out.push((frame[0], frame[1]));
         }
@@ -323,7 +312,7 @@ impl Listener {
 
     /// What the mix took from `name`'s ring, in order, checked to be one run:
     /// nothing spliced in, nothing skipped, from the first sample to the last.
-    pub fn played_run(&self, name: &str) -> (usize, Vec<(i16, i16)>) {
+    pub fn played_run(&self, name: &str) -> (usize, Vec<(f32, f32)>) {
         let log = &self.played[name];
         let start = log.iter().position(Option::is_some).expect("played something");
         let end = log.iter().rposition(Option::is_some).unwrap() + 1;
@@ -335,7 +324,7 @@ impl Listener {
 /// `want` (one entry per output frame) against what was played, sample for
 /// sample: the first difference reported with its place.
 #[track_caller]
-pub(crate) fn assert_frames_eq(what: &str, got: &[(i16, i16)], want: &[(i16, i16)]) {
+pub(crate) fn assert_frames_eq(what: &str, got: &[(f32, f32)], want: &[(f32, f32)]) {
     if let Some(i) = got.iter().zip(want).position(|(g, w)| g != w) {
         panic!(
             "{what}: frame {i} (20 ms frame {}, sample {}): played {:?}, expected {:?}",
@@ -348,17 +337,22 @@ pub(crate) fn assert_frames_eq(what: &str, got: &[(i16, i16)], want: &[(i16, i16
     assert_eq!(got.len(), want.len(), "{what}: {} frames played, {} expected", got.len(), want.len());
 }
 
-/// What a peer's ring must play without spatialization, from libopus's decode
-/// of what it sent.
-pub(crate) fn ring_ref(sent: &[Sent], stereo: bool, user_gain: f32) -> Vec<(i16, i16)> {
+/// What a peer's f32 ring must play without spatialization, from libopus's decode
+/// of what it sent through its per-peer peak limiter.
+pub(crate) fn ring_ref(sent: &[Sent], stereo: bool, user_gain: f32) -> Vec<(f32, f32)> {
     let mut dec = if stereo { LibOpus::stereo() } else { LibOpus::mono() };
+    let mut lim = PeakLimiter::new(48_000);
     let ch = if stereo { 2 } else { 1 };
     let mut out = Vec::new();
     for (j, frame) in shaped_frames(sent, &mut dec).iter().enumerate() {
         let f = gained(frame, user_gain, ch, j == 0);
         for s in f.chunks_exact(ch) {
-            let l = ring_sample(s[0]);
-            let r = if stereo { ring_sample(s[1]) } else { l };
+            let (l, r) = if stereo {
+                lim.process_stereo(s[0], s[1])
+            } else {
+                let m = lim.process_mono(s[0]);
+                (m, m)
+            };
             out.push((l, r));
         }
     }

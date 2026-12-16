@@ -471,7 +471,7 @@ pub async fn set_stream_volume(args: SetStreamVolumeArgs) -> Result<(), CoreErro
         let state_arc = state::shared();
         let s = state_arc.lock().await;
         if let Some(ref engine) = s.voice_engine {
-            engine.set_stream_volume((args.volume as f32).clamp(0.0, 1.0));
+            engine.set_stream_volume((args.volume as f32).max(0.0));
             Ok(())
         } else {
             Err(CoreError::other("Not in a voice channel"))

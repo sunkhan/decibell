@@ -39,8 +39,12 @@ const SALT: &[u8] = b"decibell-config-v1";
 pub struct AppSettings {
     #[serde(default)]
     pub friends_only_dms: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub stream_stereo: bool,
+    /// Watched stream audio loudness percent (`0..=300`, default `100` = 0 dB).
+    /// Mapped perceptually (+10 dB per doubling of loudness, matching per-user volume).
+    #[serde(default = "default_stream_volume")]
+    pub stream_volume: u16,
     /// When switching voice channels while screen-sharing, carry the stream
     /// into the new channel instead of ending it. Default false = end it.
     #[serde(default)]
@@ -322,6 +326,10 @@ fn default_one_u8() -> u8 {
 
 fn default_stream_ducking_amount() -> u8 {
     50
+}
+
+fn default_stream_volume() -> u16 {
+    100
 }
 
 fn default_away_after_minutes() -> u32 {

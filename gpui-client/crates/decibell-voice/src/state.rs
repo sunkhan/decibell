@@ -31,10 +31,10 @@ pub struct VoiceUi {
     pub popover: Option<PanelPopover>,
     /// Monotonic counter so each right-click stream menu gets fresh popover placement.
     menu_seq: u64,
-    /// Shared stream-audio gain (0–100 + own-preview mute), kept in sync across the focused view
-    /// and the stream tile right-click menu.
+    /// Shared stream-audio gain (0–300% perceptual loudness + own-preview mute), kept in sync
+    /// across the focused view, the stream tile right-click menu, and `config.json`.
     pub(crate) stream_gain: StreamGain,
-    prev_stream_volume: u8,
+    prev_stream_volume: u16,
     /// Where the focused stream's video last sat (window coordinates): the mini-player shrinks out
     /// of it (`recordFullViewRect`).
     pub full_rect: Option<Bounds<Pixels>>,
@@ -75,7 +75,15 @@ impl VoiceUi {
         if let Some(h) = cx.try_global::<Handle>() {
             return h.0.clone();
         }
-        let entity = cx.new(|_| VoiceUi::default());
+        let saved_vol = cx
+            .try_global::<Model>()
+            .map(|m| m.settings.read(cx).get().stream_volume.min(300))
+            .unwrap_or(100);
+        let entity = cx.new(|_| VoiceUi {
+            stream_gain: StreamGain::with_volume(saved_vol),
+            prev_stream_volume: if saved_vol > 0 { saved_vol } else { 100 },
+            ..VoiceUi::default()
+        });
         cx.set_global(Handle(entity.clone()));
         entity
     }
@@ -142,9 +150,10 @@ impl VoiceUi {
         cx.notify();
     }
 
-    pub fn set_stream_volume(&mut self, volume: u8, cx: &mut Context<Self>) {
-        let volume = volume.min(100);
+    pub fn set_stream_volume(&mut self, volume: u16, cx: &mut Context<Self>) {
+        let volume = volume.min(300);
         if let Some(gain) = self.stream_gain.set(volume) {
+            decibell_model::actions::voice::set_stream_volume_setting(volume, cx);
             crate::focus::set_stream_volume(gain, cx);
             cx.notify();
         }

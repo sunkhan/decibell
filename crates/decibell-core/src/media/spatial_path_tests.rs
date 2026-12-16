@@ -300,6 +300,7 @@ fn spatial_run(sealed: bool, ignore_studio: bool) {
             ring_ref(sent, true, gain)
         } else {
             let mut dec = if stereo { LibOpus::stereo() } else { LibOpus::mono() };
+            let mut lim = super::audio_device::PeakLimiter::new(48_000);
             let ch = if stereo { 2 } else { 1 };
             let mut rf = RefSpatial::new();
             let mut want = Vec::new();
@@ -312,7 +313,7 @@ fn spatial_run(sealed: bool, ignore_studio: bool) {
                     } else {
                         rf.step(s[0], s[0], targets[j])
                     };
-                    want.push((ring_sample(l), ring_sample(r)));
+                    want.push(lim.process_stereo(l, r));
                 }
             }
             want

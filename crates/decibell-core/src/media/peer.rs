@@ -13,7 +13,7 @@ use std::time::Instant;
 use ringbuf::{HeapCons, HeapProd, HeapRb, traits::{Observer, Split}};
 use rubato::{Resampler, SincFixedOut};
 
-use super::audio_device::{make_sinc_resampler, soft_clip};
+use super::audio_device::{make_sinc_resampler, PeakLimiter};
 use super::codec::{OpusDecoder, StereoOpusDecoder, FRAME_SIZE, SAMPLE_RATE, STEREO_FRAME_SAMPLES};
 use super::jitter::JitterBuffer;
 use super::spatial::PeerSpatializer;
@@ -29,7 +29,7 @@ use super::speaking::SpeakingDetector;
 pub const PEER_RING_CAP: usize = FRAME_SIZE * 48 * 2;
 
 /// Consumer handle exposed to the output callback. Shared via ArcSwap list.
-pub type PeerCons = Arc<std::sync::Mutex<HeapCons<i16>>>;
+pub type PeerCons = Arc<std::sync::Mutex<HeapCons<f32>>>;
 
 /// How long a layout change waits for what the ring holds to play out before
 /// it is made anyway (a device whose callback stopped).
@@ -121,9 +121,13 @@ pub struct PeerAudio {
     pub stream_cut: [i16; STEREO_FRAME_SAMPLES],
     pub stream_cut_held: bool,
 
-    /// Producer into this peer's voice ring. Consumed by output callback.
-    prod: HeapProd<i16>,
+    /// Producer into this peer's f32 voice ring. Consumed by output callback.
+    prod: HeapProd<f32>,
     cons: PeerCons,
+    /// Per-peer zero-latency peak limiter: keeps a boosted speaker clean and
+    /// bounded below 0 dBFS so one loud user cannot duck everyone else in the
+    /// shared output mix.
+    limiter: PeakLimiter,
     /// Shared with `PeerOutput`: true when `prod`/`cons` holds interleaved (L, R) stereo.
     voice_stereo: Arc<AtomicBool>,
     /// True when incoming wire packets from this peer are stereo Opus (Studio Mode).
@@ -162,7 +166,7 @@ pub struct PeerAudio {
 
 impl PeerAudio {
     pub fn new(name: String, output_rate: u32, now: Instant) -> Self {
-        let rb = HeapRb::<i16>::new(PEER_RING_CAP);
+        let rb = HeapRb::<f32>::new(PEER_RING_CAP);
         let (prod, cons) = rb.split();
         let cons = Arc::new(std::sync::Mutex::new(cons));
         let voice_stereo = Arc::new(AtomicBool::new(false));
@@ -202,6 +206,7 @@ impl PeerAudio {
             stream_cut_held: false,
             prod,
             cons,
+            limiter: PeakLimiter::new(SAMPLE_RATE),
             voice_stereo,
             wire_stereo: false,
             output_stereo: false,
@@ -319,6 +324,7 @@ impl PeerAudio {
         // frame: the next frame starts playback again, faded in from silence
         // (`set_output_stereo`).
         self.voice_jitter.end_concealment();
+        self.limiter.reset();
         self.talkspurt_faded = false;
         self.voice_cut_held = false;
     }
@@ -399,6 +405,7 @@ impl PeerAudio {
             use ringbuf::traits::Consumer;
             while cons.try_pop().is_some() {}
         }
+        self.limiter.reset();
         self.onset_pending = true;
     }
 
@@ -424,22 +431,19 @@ impl PeerAudio {
     }
 
     /// Push a decoded 20ms mono frame (960 f32 samples at 48kHz, per-user gain
-    /// already applied) through the resampler (if any) and into the peer's
-    /// ring buffer. The ring is i16, so the gain-boosted signal is
-    /// soft-limited here — the output mixer's limiter only sees the sum and
-    /// could never undo a hard clip that already happened at this conversion.
+    /// already applied) through the per-peer peak limiter, the resampler (if
+    /// any), and into the peer's f32 ring buffer.
     pub fn push_voice_frame(&mut self, pcm_f32: &[f32]) {
         use ringbuf::traits::Producer;
         if self.resampler.is_none() {
-            // Direct 48kHz → i16
+            // Direct 48kHz f32 → peer ring (no i16 quantization, no waveshaping)
             for &s in pcm_f32 {
-                let q = (soft_clip(s) * 32767.0) as i16;
-                let _ = self.prod.try_push(q);
+                let _ = self.prod.try_push(self.limiter.process_mono(s));
             }
             return;
         }
 
-        self.resamp_accum.extend(pcm_f32.iter().map(|&s| soft_clip(s) as f64));
+        self.resamp_accum.extend(pcm_f32.iter().map(|&s| self.limiter.process_mono(s) as f64));
         let resampler = self.resampler.as_mut().unwrap();
         let mut needed = resampler.input_frames_next();
         while self.resamp_accum.len() >= needed {
@@ -447,8 +451,8 @@ impl PeerAudio {
             self.resamp_scratch.extend(self.resamp_accum.drain(..needed));
             if let Ok((_, frames)) = resampler.process_into_buffer(&[&self.resamp_scratch], &mut self.resamp_out, None) {
                 for &s in &self.resamp_out[0][..frames] {
-                    let q = (s * 32768.0).clamp(-32768.0, 32767.0) as i16;
-                    let _ = self.prod.try_push(q);
+                    let v = if s.is_finite() { (s as f32).clamp(-1.0, 1.0) } else { 0.0 };
+                    let _ = self.prod.try_push(v);
                 }
             }
             needed = resampler.input_frames_next();
@@ -456,14 +460,13 @@ impl PeerAudio {
     }
 
     /// Push a decoded 20ms interleaved stereo frame (1920 f32 samples L,R at
-    /// 48kHz, per-user gain already applied) through the stereo resampler (if
-    /// any) and into this peer's voice ring buffer.
+    /// 48kHz, per-user gain already applied) through the stereo-linked peak
+    /// limiter, the stereo resampler (if any), and into this peer's f32 ring.
     pub fn push_stereo_voice_frame(&mut self, pcm_f32: &[f32]) {
         use ringbuf::traits::Producer;
         if self.output_rate == SAMPLE_RATE {
             for pair in pcm_f32.chunks_exact(2) {
-                let ql = (soft_clip(pair[0]) * 32767.0) as i16;
-                let qr = (soft_clip(pair[1]) * 32767.0) as i16;
+                let (ql, qr) = self.limiter.process_stereo(pair[0], pair[1]);
                 // Whole: the output callback never sees half a pair.
                 if self.prod.vacant_len() >= 2 {
                     self.prod.push_slice(&[ql, qr]);
@@ -477,8 +480,9 @@ impl PeerAudio {
             self.resampler_stereo = Some(r);
         }
         for pair in pcm_f32.chunks_exact(2) {
-            self.resamp_accum_stereo[0].push(soft_clip(pair[0]) as f64);
-            self.resamp_accum_stereo[1].push(soft_clip(pair[1]) as f64);
+            let (ql, qr) = self.limiter.process_stereo(pair[0], pair[1]);
+            self.resamp_accum_stereo[0].push(ql as f64);
+            self.resamp_accum_stereo[1].push(qr as f64);
         }
         let resampler = self.resampler_stereo.as_mut().unwrap();
         let mut needed = resampler.input_frames_next();
@@ -493,8 +497,10 @@ impl PeerAudio {
                 None,
             ) {
                 for i in 0..frames {
-                    let ql = (self.resamp_out_stereo[0][i] * 32768.0).clamp(-32768.0, 32767.0) as i16;
-                    let qr = (self.resamp_out_stereo[1][i] * 32768.0).clamp(-32768.0, 32767.0) as i16;
+                    let sl = self.resamp_out_stereo[0][i];
+                    let sr = self.resamp_out_stereo[1][i];
+                    let ql = if sl.is_finite() { (sl as f32).clamp(-1.0, 1.0) } else { 0.0 };
+                    let qr = if sr.is_finite() { (sr as f32).clamp(-1.0, 1.0) } else { 0.0 };
                     if self.prod.vacant_len() >= 2 {
                         self.prod.push_slice(&[ql, qr]);
                     }
@@ -526,8 +532,10 @@ impl PeerAudio {
                 None,
             ) {
                 for i in 0..frames {
-                    let ql = (self.resamp_out_stereo[0][i] * 32768.0).clamp(-32768.0, 32767.0) as i16;
-                    let qr = (self.resamp_out_stereo[1][i] * 32768.0).clamp(-32768.0, 32767.0) as i16;
+                    let sl = self.resamp_out_stereo[0][i];
+                    let sr = self.resamp_out_stereo[1][i];
+                    let ql = if sl.is_finite() { (sl as f32).clamp(-1.0, 1.0) } else { 0.0 };
+                    let qr = if sr.is_finite() { (sr as f32).clamp(-1.0, 1.0) } else { 0.0 };
                     if self.prod.vacant_len() >= 2 {
                         self.prod.push_slice(&[ql, qr]);
                     }
@@ -543,8 +551,8 @@ impl PeerAudio {
         self.resamp_scratch.extend(self.resamp_accum.drain(..));
         if let Ok((_, frames)) = resampler.process_into_buffer(&[&self.resamp_scratch], &mut self.resamp_out, None) {
             for &s in &self.resamp_out[0][..frames] {
-                let q = (s * 32768.0).clamp(-32768.0, 32767.0) as i16;
-                let _ = self.prod.try_push(q);
+                let v = if s.is_finite() { (s as f32).clamp(-1.0, 1.0) } else { 0.0 };
+                let _ = self.prod.try_push(v);
             }
         }
     }
@@ -575,6 +583,7 @@ impl PeerAudio {
         self.resamp_accum.clear();
         self.resamp_accum_stereo[0].clear();
         self.resamp_accum_stereo[1].clear();
+        self.limiter.reset();
         self.onset_pending = true;
     }
 }

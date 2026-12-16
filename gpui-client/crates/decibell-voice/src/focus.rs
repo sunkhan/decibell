@@ -276,7 +276,7 @@ impl FocusView {
         }
     }
 
-    fn set_volume(&mut self, volume: u8, cx: &mut Context<Self>) {
+    fn set_volume(&mut self, volume: u16, cx: &mut Context<Self>) {
         VoiceUi::global(cx).update(cx, |u, cx| u.set_stream_volume(volume, cx));
     }
 
@@ -366,19 +366,23 @@ pub fn focused_stage_stream(window: &Window) -> Option<Uid> {
     STAGE_FOCUS.with(|s| s.borrow().as_ref().filter(|(_, focus)| focus.is_focused(window)).map(|(uid, _)| *uid))
 }
 
-/// The global stream-audio gain as the focused view drives it (`StreamViewPanel.tsx`'s
-/// `streamVolume` and its own-preview effect): the slider's value, and whether the preview of our
-/// own stream holds it at 0. Each change returns the gain to hand the core when it moves.
+/// The global stream-audio gain as the focused view drives it: the linear `0%–300%`
+/// perceptual loudness slider, and whether the preview of our own stream holds it at 0.
+/// Each change returns the linear amplitude gain to hand the core when it moves.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct StreamGain {
-    /// The slider, 0–100 (a new view starts at 100, as the renderer's `useState(100)`).
-    pub volume: u8,
+    /// The slider, `0..=300` perceptual loudness percent (default `100` = 0 dB).
+    pub volume: u16,
     preview_muted: bool,
 }
 
 impl StreamGain {
     pub fn new() -> Self {
-        Self { volume: 100, preview_muted: false }
+        Self::with_volume(100)
+    }
+
+    pub fn with_volume(volume: u16) -> Self {
+        Self { volume: volume.min(300), preview_muted: false }
     }
 
     /// The focused stream changed: 0 while it is our own, the slider's value when it stops being.
@@ -391,7 +395,8 @@ impl StreamGain {
     }
 
     /// The slider moved.
-    pub fn set(&mut self, volume: u8) -> Option<f64> {
+    pub fn set(&mut self, volume: u16) -> Option<f64> {
+        let volume = volume.min(300);
         if self.volume == volume {
             return None;
         }
@@ -406,7 +411,7 @@ impl StreamGain {
     }
 
     fn level(&self) -> f64 {
-        self.volume as f64 / 100.
+        decibell_model::live::voice::gain::percent_to_gain(self.volume as f64)
     }
 }
 
@@ -1173,25 +1178,28 @@ mod tests {
 
     #[test]
     fn our_own_preview_mutes_the_stream_gain_and_releasing_the_view_restores_it_exactly() {
+        use decibell_model::live::voice::gain::percent_to_gain;
         // The slider at 60 %, then our own stream focused: 0.
         let mut gain = StreamGain::new();
-        assert_eq!(gain.set(60), Some(0.6));
+        let g60 = percent_to_gain(60.0);
+        assert_eq!(gain.set(60), Some(g60));
         assert_eq!(gain.preview(true), Some(0.0));
         assert_eq!(gain.preview(true), None, "still ours: nothing sent");
         // The view is dropped while previewing (Stop watching / Stop sharing / leaving): exactly
         // the slider's value comes back, once.
-        assert_eq!(gain.release(), Some(0.6));
+        assert_eq!(gain.release(), Some(g60));
         assert_eq!(gain.release(), None);
 
-        // Switching from our preview to someone else's stream restores it too.
-        let mut gain = StreamGain::new();
+        // Switching from our preview to someone else's stream restores it too (including >100%).
+        let mut gain = StreamGain::with_volume(200);
         assert_eq!(gain.preview(true), Some(0.0));
-        assert_eq!(gain.preview(false), Some(1.0));
+        assert_eq!(gain.preview(false), Some(percent_to_gain(200.0)));
         assert_eq!(gain.release(), None, "a view that isn't previewing leaves the gain alone");
 
         // A view that never showed our stream never touches the gain when it goes.
         let mut gain = StreamGain::new();
-        assert_eq!(gain.set(35), Some(0.35));
+        let g35 = percent_to_gain(35.0);
+        assert_eq!(gain.set(35), Some(g35));
         assert_eq!(gain.set(35), None);
         assert_eq!(gain.preview(false), None);
         assert_eq!(gain.release(), None);

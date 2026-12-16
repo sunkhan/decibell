@@ -59,9 +59,12 @@ pub fn run_audio_stream_pipeline(
     // Lazy-initialized sinc resampler (stereo, 2 channels) — created on first
     // frame when we learn the device sample rate.
     let mut resampler: Option<SincFixedOut<f64>> = None;
-    // Per-channel accumulation buffers for the sinc resampler (needs fixed chunks)
-    let mut accum_l: Vec<f64> = Vec::new();
-    let mut accum_r: Vec<f64> = Vec::new();
+    // Per-channel accumulation and reusable scratch/output buffers (zero per-frame allocs).
+    let mut accum_l: Vec<f64> = Vec::with_capacity(2048);
+    let mut accum_r: Vec<f64> = Vec::with_capacity(2048);
+    let mut scratch_l: Vec<f64> = Vec::with_capacity(1024);
+    let mut scratch_r: Vec<f64> = Vec::with_capacity(1024);
+    let mut resamp_out: Vec<Vec<f64>> = Vec::new();
     let mut passthrough = false;
 
     'pipeline: loop {
@@ -114,7 +117,10 @@ pub fn run_audio_stream_pipeline(
                     480, // output chunk size (10ms at 48kHz)
                     2,   // stereo
                 ) {
-                    Ok(r) => resampler = Some(r),
+                    Ok(r) => {
+                        resamp_out = r.output_buffer_allocate(true);
+                        resampler = Some(r);
+                    }
                     Err(e) => {
                         let msg = format!("Failed to create stereo resampler ({}Hz → {}Hz): {}", from_rate, SAMPLE_RATE, e);
                         log::info!("[stream-audio] {}", msg);
@@ -137,17 +143,18 @@ pub fn run_audio_stream_pipeline(
                 accum_r.push(chunk[1] as f64);
             }
 
-            // Process in resampler-sized chunks
+            // Process in resampler-sized chunks without per-frame heap allocations
             let mut needed = res.input_frames_next();
             while accum_l.len() >= needed && accum_r.len() >= needed {
-                let chunk_l: Vec<f64> = accum_l.drain(..needed).collect();
-                let chunk_r: Vec<f64> = accum_r.drain(..needed).collect();
-                if let Ok(out) = res.process(&[&chunk_l, &chunk_r], None) {
+                scratch_l.clear();
+                scratch_l.extend(accum_l.drain(..needed));
+                scratch_r.clear();
+                scratch_r.extend(accum_r.drain(..needed));
+                if let Ok((_, frames)) = res.process_into_buffer(&[&scratch_l, &scratch_r], &mut resamp_out, None) {
                     // Re-interleave and convert to i16
-                    let len = out[0].len().min(out[1].len());
-                    for i in 0..len {
-                        pcm_buf.push((out[0][i] * 32767.0).clamp(-32768.0, 32767.0) as i16);
-                        pcm_buf.push((out[1][i] * 32767.0).clamp(-32768.0, 32767.0) as i16);
+                    for i in 0..frames {
+                        pcm_buf.push((resamp_out[0][i] * 32767.0).clamp(-32768.0, 32767.0) as i16);
+                        pcm_buf.push((resamp_out[1][i] * 32767.0).clamp(-32768.0, 32767.0) as i16);
                     }
                 }
                 needed = res.input_frames_next();

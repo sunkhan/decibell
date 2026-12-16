@@ -280,12 +280,8 @@ fn resolve_playback_device(host: &cpal::Host, device_name: Option<&str>) -> Opti
 // converting at the callback boundary. `dasp`/CPAL's FromSample handles the
 // per-sample conversion both ways.
 
-/// Soft-knee output limiter. Exactly unity below the knee (transparent for
-/// normal speech — a single speaker is untouched) and smoothly compresses
-/// everything above it toward a ±1 ceiling, so it NEVER clips. Replaces the
-/// hard i16 clamp that produced harsh distortion once more than one person
-/// spoke at once (or a per-user volume boost pushed a single voice past full
-/// scale). C1-continuous at the knee (unity slope), so there's no audible kink.
+/// Soft-knee waveshaper used by the stream-audio mixer and mic-test loopback.
+/// Exactly unity below `0.75` and smoothly compresses above it toward ±1.
 #[inline]
 pub(crate) fn soft_clip(x: f32) -> f32 {
     const KNEE: f32 = 0.75; // ≈ -2.5 dBFS; speech peaks sit well below this
@@ -296,6 +292,93 @@ pub(crate) fn soft_clip(x: f32) -> f32 {
         let over = a - KNEE;
         let headroom = 1.0 - KNEE;
         x.signum() * (KNEE + headroom * (over / (over + headroom)))
+    }
+}
+
+/// Zero-latency stereo-linked envelope peak limiter.
+///
+/// Exactly unity (`1.0`, bit-exact passthrough) whenever signal peaks stay at
+/// or below `THRESHOLD` (`0.85` ≈ −1.4 dBFS), so normal speech is untouched.
+/// When a peak exceeds `THRESHOLD` (from a per-user volume boost or multiple
+/// speakers summing), gain drops immediately to keep the peak below `CEILING`
+/// (`0.96` ≈ −0.35 dBFS) via a C1-continuous knee curve, holds for `5 ms` so
+/// vocal pitch cycles are scaled linearly instead of waveshaped on every crest,
+/// then releases smoothly back toward `1.0` over `50 ms`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PeakLimiter {
+    gain: f32,
+    hold_samples: u32,
+    hold_remaining: u32,
+    release_coeff: f32,
+}
+
+impl PeakLimiter {
+    pub(crate) const THRESHOLD: f32 = 0.85;
+    pub(crate) const CEILING: f32 = 0.96;
+    const HOLD_SECS: f64 = 0.005;
+    const RELEASE_SECS: f64 = 0.050;
+
+    pub(crate) fn new(sample_rate: u32) -> Self {
+        let sr = (sample_rate.max(8_000)) as f64;
+        let hold_samples = (sr * Self::HOLD_SECS).round().max(1.0) as u32;
+        let release_coeff = (1.0 - (-1.0 / (sr * Self::RELEASE_SECS)).exp()) as f32;
+        Self { gain: 1.0, hold_samples, hold_remaining: 0, release_coeff }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.gain = 1.0;
+        self.hold_remaining = 0;
+    }
+
+    #[inline]
+    fn target_gain(peak: f32) -> f32 {
+        if peak <= Self::THRESHOLD {
+            1.0
+        } else {
+            let headroom = Self::CEILING - Self::THRESHOLD;
+            let over = peak - Self::THRESHOLD;
+            let out = Self::THRESHOLD + headroom * (over / (over + headroom));
+            out / peak
+        }
+    }
+
+    #[inline]
+    fn step_gain(&mut self, peak: f32) -> f32 {
+        if peak <= Self::THRESHOLD && self.gain == 1.0 {
+            return 1.0;
+        }
+        let target = Self::target_gain(peak);
+        if target < self.gain {
+            self.gain = target;
+            self.hold_remaining = self.hold_samples;
+        } else if peak * self.gain > Self::THRESHOLD {
+            // Still at peak output level: refresh peak-hold so steady vowels stay
+            // linearly scaled instead of rippling during release.
+            self.hold_remaining = self.hold_samples;
+        } else if self.hold_remaining > 0 {
+            self.hold_remaining -= 1;
+        } else {
+            self.gain += (target - self.gain) * self.release_coeff;
+            if self.gain > 0.9999 {
+                self.gain = 1.0;
+            }
+        }
+        self.gain
+    }
+
+    #[inline]
+    pub(crate) fn process_mono(&mut self, x: f32) -> f32 {
+        let x = if x.is_finite() { x } else { 0.0 };
+        let g = self.step_gain(x.abs());
+        if g == 1.0 { x } else { x * g }
+    }
+
+    #[inline]
+    pub(crate) fn process_stereo(&mut self, l: f32, r: f32) -> (f32, f32) {
+        let l = if l.is_finite() { l } else { 0.0 };
+        let r = if r.is_finite() { r } else { 0.0 };
+        let g = self.step_gain(l.abs().max(r.abs()));
+        if g == 1.0 { (l, r) } else { (l * g, r * g) }
     }
 }
 
@@ -733,26 +816,25 @@ pub fn build_input_stream_with_mode(
 /// `SmallVec<[_; 8]>`, which spilled to the heap on every callback past 8).
 pub(crate) const MIX_CHUNK: usize = 1024;
 
-/// Add one peer's next `acc.len()` frames to `acc` (an i16-scale sum per
+/// Add one peer's next `acc.len()` frames to `acc` (normalized f32 sum per
 /// channel), as the device plays them: a stereo ring's samples as (L, R)
 /// pairs, a mono ring's to both. A peer whose ring runs short adds nothing
-/// for the frames it lacks. The integer sum, as when every peer was popped
-/// frame by frame together: the mix is the same sample for sample.
+/// for the frames it lacks.
 #[inline]
-fn add_peer_voice(acc: &mut [(i32, i32)], cons: &mut HeapCons<i16>, stereo: bool) {
+fn add_peer_voice(acc: &mut [(f32, f32)], cons: &mut HeapCons<f32>, stereo: bool) {
     for a in acc.iter_mut() {
         if stereo {
             // A pair whole or nothing: half of one taken now would pair every
             // later sample with the wrong one (left and right swapped).
             if cons.occupied_len() >= 2 {
-                let l = cons.try_pop().unwrap_or(0);
-                let r = cons.try_pop().unwrap_or(0);
-                a.0 += l as i32;
-                a.1 += r as i32;
+                let l = cons.try_pop().unwrap_or(0.0);
+                let r = cons.try_pop().unwrap_or(0.0);
+                a.0 += l;
+                a.1 += r;
             }
         } else if let Some(v) = cons.try_pop() {
-            a.0 += v as i32;
-            a.1 += v as i32;
+            a.0 += v;
+            a.1 += v;
         }
     }
 }
@@ -877,44 +959,47 @@ impl Gains {
     }
 }
 
-/// `x` (an i16-scale sum) at gain `g`; exactly `x` at unity.
+/// `x` (a normalized f32 sample) at gain `g`; exact at unity.
 #[inline]
-fn scaled(x: i32, g: f32) -> i32 {
-    if g == 1.0 { x } else { (x as f32 * g) as i32 }
+fn f32_scaled(x: f32, g: f32) -> f32 {
+    if g == 1.0 { x } else { x * g }
 }
 
-/// The main output's mix, one device callback at a time: every peer's voice
+/// The main output's mix, one device callback at a time: every peer's f32 voice
 /// ring summed, plus stream audio when it plays on this device (`stream`)
-/// and the interface sounds (`cues`), soft-limited and converted to the
+/// and the interface sounds (`cues`), peak-limited and converted to the
 /// device's format. Held by the callback; `render` is the callback's whole
 /// body, so tests drive it without a device.
 pub(crate) struct OutputMix {
     n: usize,
     peers: PeerList,
-    /// Stream audio's ring and its stereo flag; None for the voice-only
+    /// Stream audio's f32 ring and its stereo flag; None for the voice-only
     /// output (stream audio on a separate device).
-    stream: Option<(Arc<std::sync::Mutex<HeapCons<i16>>>, Arc<std::sync::atomic::AtomicBool>)>,
+    stream: Option<(Arc<std::sync::Mutex<HeapCons<f32>>>, Arc<std::sync::atomic::AtomicBool>)>,
     pull_stats: Arc<OutputPullStats>,
     ctl: Arc<OutputCtl>,
     gains: Gains,
     cues: CueVoices,
-    /// The voices' sum for one pass of at most `MIX_CHUNK` frames.
-    voice_acc: Box<[(i32, i32)]>,
+    /// The voices' f32 sum for one pass of at most `MIX_CHUNK` frames.
+    voice_acc: Box<[(f32, f32)]>,
+    /// Master bus peak limiter for multi-speaker / stream / cue sums.
+    limiter: PeakLimiter,
 }
 
 impl OutputMix {
     pub(crate) fn new(
         out_ch: u16,
         peers: PeerList,
-        stream: Option<(Arc<std::sync::Mutex<HeapCons<i16>>>, Arc<std::sync::atomic::AtomicBool>)>,
+        stream: Option<(Arc<std::sync::Mutex<HeapCons<f32>>>, Arc<std::sync::atomic::AtomicBool>)>,
         pull_stats: Arc<OutputPullStats>,
         ctl: Arc<OutputCtl>,
         cues: CueVoices,
     ) -> Self {
         // `max(1)` guards against a 0-channel device reaching `chunks_exact_mut`.
         let gains = Gains::new(ctl.rate);
-        let voice_acc = vec![(0, 0); MIX_CHUNK].into_boxed_slice();
-        OutputMix { n: out_ch.max(1) as usize, peers, stream, pull_stats, ctl, gains, cues, voice_acc }
+        let limiter = PeakLimiter::new(ctl.rate);
+        let voice_acc = vec![(0.0, 0.0); MIX_CHUNK].into_boxed_slice();
+        OutputMix { n: out_ch.max(1) as usize, peers, stream, pull_stats, ctl, gains, cues, voice_acc, limiter }
     }
 
     pub(crate) fn render<T>(&mut self, data: &mut [T])
@@ -954,15 +1039,17 @@ impl OutputMix {
             None => None,
             Some((stream_cons_out, _)) => stream_cons_out.try_lock().ok(),
         };
-        let stream_stereo = n >= 2
-            && self.stream.as_ref().is_some_and(|(_, flag)| flag.load(std::sync::atomic::Ordering::Relaxed));
+        let stream_ring_stereo = self
+            .stream
+            .as_ref()
+            .is_some_and(|(_, flag)| flag.load(std::sync::atomic::Ordering::Relaxed));
 
         let mut aec_guard = pull_stats.try_lock_aec();
         let step = self.gains.step;
         for (pass, chunk) in data.chunks_mut(MIX_CHUNK * n).enumerate() {
             let pass_frames = chunk.len() / n;
             let acc = &mut self.voice_acc[..pass_frames];
-            acc.fill((0, 0));
+            acc.fill((0.0, 0.0));
             // Each peer's frames for this pass, one peer at a time under its
             // own lock (a peer whose lock the pipeline holds this instant sits
             // the pass out). Read the stereo flag under the lock, so a
@@ -979,7 +1066,7 @@ impl OutputMix {
                 any_peer_stereo |= stereo;
                 add_peer_voice(acc, &mut g, stereo);
             }
-            let render_stereo = n >= 2 && (stream_stereo || any_peer_stereo);
+            let render_stereo = n >= 2 && (stream_ring_stereo || any_peer_stereo);
 
             for (frame, &(raw_vl, raw_vr)) in chunk.chunks_exact_mut(n).zip(self.voice_acc[..pass_frames].iter()) {
                 Gains::approach(&mut self.gains.voice, target_voice, step);
@@ -987,25 +1074,24 @@ impl OutputMix {
                 Gains::approach(&mut self.gains.master, target_master, step);
                 let (gp, gm) = (self.gains.program, self.gains.master);
                 let vg = self.gains.voice * gp;
-                let vl = scaled(raw_vl, vg);
-                let vr = scaled(raw_vr, vg);
-                let c = self.cues.sample();
+                let vl = if vg == 1.0 { raw_vl } else { raw_vl * vg };
+                let vr = if vg == 1.0 { raw_vr } else { raw_vr * vg };
+                let c = self.cues.sample() as f32 / 32768.0;
                 if render_stereo {
-                    let (sl, sr) = match (&mut stream_guard, stream_stereo) {
+                    let (sl, sr) = match (&mut stream_guard, stream_ring_stereo) {
                         // A pair whole or nothing (as a peer's voice).
                         (Some(g), true) if g.occupied_len() >= 2 => (
-                            scaled(g.try_pop().unwrap_or(0) as i32, gp),
-                            scaled(g.try_pop().unwrap_or(0) as i32, gp),
+                            f32_scaled(g.try_pop().unwrap_or(0.0), gp),
+                            f32_scaled(g.try_pop().unwrap_or(0.0), gp),
                         ),
-                        (Some(_), true) => (0, 0),
+                        (Some(_), true) => (0.0, 0.0),
                         (Some(g), false) => {
-                            let s = scaled(g.try_pop().unwrap_or(0) as i32, gp);
+                            let s = f32_scaled(g.try_pop().unwrap_or(0.0), gp);
                             (s, s)
                         }
-                        (None, _) => (0, 0),
+                        (None, _) => (0.0, 0.0),
                     };
-                    let mut ml = soft_clip((vl + sl + c) as f32 / 32768.0);
-                    let mut mr = soft_clip((vr + sr + c) as f32 / 32768.0);
+                    let (mut ml, mut mr) = self.limiter.process_stereo(vl + sl + c, vr + sr + c);
                     if gm != 1.0 {
                         ml *= gm;
                         mr *= gm;
@@ -1021,12 +1107,20 @@ impl OutputMix {
                     frame[1] = right;
                     for ch in &mut frame[2..] { *ch = left; }
                 } else {
-                    let v = if any_peer_stereo { (vl + vr) / 2 } else { vl };
-                    let s = match &mut stream_guard {
-                        Some(g) => scaled(g.try_pop().unwrap_or(0) as i32, gp),
-                        None => 0,
+                    let v = if any_peer_stereo { (vl + vr) * 0.5 } else { vl };
+                    let s = match (&mut stream_guard, stream_ring_stereo) {
+                        // Mono output device reading a stereo stream ring: fold (L + R) / 2
+                        // whole pair at a time instead of dropping R.
+                        (Some(g), true) if g.occupied_len() >= 2 => {
+                            let l = g.try_pop().unwrap_or(0.0);
+                            let r = g.try_pop().unwrap_or(0.0);
+                            f32_scaled((l + r) * 0.5, gp)
+                        }
+                        (Some(_), true) => 0.0,
+                        (Some(g), false) => f32_scaled(g.try_pop().unwrap_or(0.0), gp),
+                        (None, _) => 0.0,
                     };
-                    let mut m = soft_clip((v + s + c) as f32 / 32768.0);
+                    let mut m = self.limiter.process_mono(v + s + c);
                     if gm != 1.0 {
                         m *= gm;
                     }
@@ -1055,26 +1149,29 @@ where
     move |data: &mut [T], _: &cpal::OutputCallbackInfo| mix.render(data)
 }
 
-/// Stream audio only (separate stream-output device), with stereo support.
+/// Stream audio only (separate stream-output device), with stereo support and
+/// zero-latency peak limiting.
 pub(crate) struct StreamMix {
     n: usize,
-    stream_cons_out: Arc<std::sync::Mutex<HeapCons<i16>>>,
+    stream_cons_out: Arc<std::sync::Mutex<HeapCons<f32>>>,
     pb_stereo: Arc<std::sync::atomic::AtomicBool>,
     pull_stats: Arc<OutputPullStats>,
     ctl: Arc<OutputCtl>,
     gains: Gains,
+    limiter: PeakLimiter,
 }
 
 impl StreamMix {
     pub(crate) fn new(
         out_ch: u16,
-        stream_cons_out: Arc<std::sync::Mutex<HeapCons<i16>>>,
+        stream_cons_out: Arc<std::sync::Mutex<HeapCons<f32>>>,
         pb_stereo: Arc<std::sync::atomic::AtomicBool>,
         pull_stats: Arc<OutputPullStats>,
         ctl: Arc<OutputCtl>,
     ) -> Self {
         let gains = Gains::new(ctl.rate);
-        StreamMix { n: out_ch.max(1) as usize, stream_cons_out, pb_stereo, pull_stats, ctl, gains }
+        let limiter = PeakLimiter::new(ctl.rate);
+        StreamMix { n: out_ch.max(1) as usize, stream_cons_out, pb_stereo, pull_stats, ctl, gains, limiter }
     }
 
     pub(crate) fn render<T>(&mut self, data: &mut [T])
@@ -1113,32 +1210,38 @@ impl StreamMix {
         if n == 1 {
             for sample in data.iter_mut() {
                 let g = gain(&mut self.gains);
-                let s = if !is_stereo || guard.occupied_len() >= 2 {
-                    let s = guard.try_pop().unwrap_or(0) as f32 / 32768.0;
-                    if is_stereo { let _ = guard.try_pop(); }
-                    s
+                let s = if is_stereo {
+                    if guard.occupied_len() >= 2 {
+                        let l = guard.try_pop().unwrap_or(0.0);
+                        let r = guard.try_pop().unwrap_or(0.0);
+                        (l + r) * 0.5
+                    } else {
+                        0.0
+                    }
                 } else {
-                    0.0
+                    guard.try_pop().unwrap_or(0.0)
                 };
-                *sample = T::from_sample(at(s, g));
+                *sample = T::from_sample(at(self.limiter.process_mono(s), g));
             }
         } else {
             for frame in data.chunks_exact_mut(n) {
                 let g = gain(&mut self.gains);
                 if is_stereo && n >= 2 {
                     let (l, r) = if guard.occupied_len() >= 2 {
-                        (guard.try_pop().unwrap_or(0), guard.try_pop().unwrap_or(0))
+                        (guard.try_pop().unwrap_or(0.0), guard.try_pop().unwrap_or(0.0))
                     } else {
-                        (0, 0)
+                        (0.0, 0.0)
                     };
-                    let sl = T::from_sample(at(l as f32 / 32768.0, g));
-                    let sr = T::from_sample(at(r as f32 / 32768.0, g));
+                    let (ll, lr) = self.limiter.process_stereo(l, r);
+                    let sl = T::from_sample(at(ll, g));
+                    let sr = T::from_sample(at(lr, g));
                     frame[0] = sl;
                     frame[1] = sr;
                     for ch in &mut frame[2..] { *ch = sl; }
                 } else {
-                    let s = T::from_sample(at(guard.try_pop().unwrap_or(0) as f32 / 32768.0, g));
-                    for ch in frame.iter_mut() { *ch = s; }
+                    let s = self.limiter.process_mono(guard.try_pop().unwrap_or(0.0));
+                    let out = T::from_sample(at(s, g));
+                    for ch in frame.iter_mut() { *ch = out; }
                 }
             }
         }
@@ -1256,7 +1359,7 @@ pub fn build_output_stream(
     host: &cpal::Host,
     device_name: Option<&str>,
     peers: PeerList,
-    stream: Option<(Arc<std::sync::Mutex<HeapCons<i16>>>, Arc<std::sync::atomic::AtomicBool>)>,
+    stream: Option<(Arc<std::sync::Mutex<HeapCons<f32>>>, Arc<std::sync::atomic::AtomicBool>)>,
     pull_stats: Arc<OutputPullStats>,
     event_tx: &std::sync::mpsc::Sender<VoiceEvent>,
 ) -> Option<OutputHandle> {
@@ -1284,11 +1387,11 @@ pub fn build_output_stream(
 }
 
 /// Stream audio only (with stereo support), for when it is routed to a
-/// separate device. Ring buffer carries i16 at device native rate.
+/// separate device. Ring buffer carries normalized f32 at device native rate.
 pub fn build_stream_output_stream(
     host: &cpal::Host,
     device_name: Option<&str>,
-    stream_cons: Arc<std::sync::Mutex<HeapCons<i16>>>,
+    stream_cons: Arc<std::sync::Mutex<HeapCons<f32>>>,
     stream_stereo: Arc<std::sync::atomic::AtomicBool>,
     pull_stats: Arc<OutputPullStats>,
     event_tx: &std::sync::mpsc::Sender<VoiceEvent>,
@@ -1426,9 +1529,9 @@ pub(crate) mod mix_tests {
         pub mix: OutputMix,
         pub ctl: Arc<OutputCtl>,
         pub cues: Arc<CueBus>,
-        pub voice: HeapProd<i16>,
-        pub stream: HeapProd<i16>,
-        pub stream_cons: Arc<std::sync::Mutex<HeapCons<i16>>>,
+        pub voice: HeapProd<f32>,
+        pub stream: HeapProd<f32>,
+        pub stream_cons: Arc<std::sync::Mutex<HeapCons<f32>>>,
         pub stereo: Arc<AtomicBool>,
         pub pull: Arc<OutputPullStats>,
     }
@@ -1436,8 +1539,8 @@ pub(crate) mod mix_tests {
     /// A main output at 48 kHz with one peer and (if `with_stream`) stream
     /// audio in its mix.
     pub(crate) fn rig(channels: u16, with_stream: bool) -> Rig {
-        let (voice, vcons) = HeapRb::<i16>::new(48_000 * 4).split();
-        let (stream, scons) = HeapRb::<i16>::new(48_000 * 4).split();
+        let (voice, vcons) = HeapRb::<f32>::new(48_000 * 4).split();
+        let (stream, scons) = HeapRb::<f32>::new(48_000 * 4).split();
         let peers: PeerList = Arc::new(ArcSwap::from_pointee(vec![PeerOutput {
             username: "101".into(),
             cons: Arc::new(std::sync::Mutex::new(vcons)),
@@ -1463,6 +1566,10 @@ pub(crate) mod mix_tests {
         (0..n).map(|i| ((2.0 * std::f64::consts::PI * freq * i as f64 / 48_000.0).sin() * amp) as i16).collect()
     }
 
+    pub(crate) fn tone_f32(freq: f64, amp: f64, n: usize) -> Vec<f32> {
+        tone(freq, amp, n).into_iter().map(|s| s as f32 / 32768.0).collect()
+    }
+
     /// Render `frames` frames in 10 ms callbacks; channel 0 (and 1).
     pub(crate) fn render(mix: &mut OutputMix, channels: usize, frames: usize) -> (Vec<f32>, Vec<f32>) {
         let (mut l, mut r) = (Vec::new(), Vec::new());
@@ -1485,29 +1592,33 @@ pub(crate) mod mix_tests {
         x.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max)
     }
 
-    /// With no interface sound playing and nothing fading, the mix is what
-    /// the callbacks computed before they had either: voice plus stream audio
-    /// through the limiter, bit for bit (mono, stereo with a mono and with a
-    /// stereo stream, voice only).
+    /// With no interface sound playing and nothing fading, the mix is voice
+    /// plus stream audio through the master peak limiter, bit for bit (mono,
+    /// stereo with a mono and with a stereo stream, voice only).
     #[test]
     fn the_mix_is_unchanged_at_rest() {
-        let v = tone(180.0, 9_000.0, 4_800);
-        let s = tone(410.0, 21_000.0, 9_600);
+        let v = tone_f32(180.0, 9_000.0, 4_800);
+        let s = tone_f32(410.0, 21_000.0, 9_600);
         for (channels, with_stream, stereo) in [(1, true, false), (2, true, false), (2, true, true), (2, false, false), (6, true, true)] {
             let mut rig = rig(channels, with_stream);
             rig.stereo.store(stereo, std::sync::atomic::Ordering::Relaxed);
             rig.voice.push_slice(&v);
             rig.stream.push_slice(&s);
             let (l, r) = render(&mut rig.mix, channels as usize, 4_800);
+            let mut lim = PeakLimiter::new(48_000);
+            let render_stereo = channels >= 2 && with_stream && stereo;
             for i in 0..4_800 {
-                let vi = v[i] as i32;
+                let vf = v[i];
                 let (want_l, want_r) = if !with_stream {
-                    let m = soft_clip(vi as f32 / 32768.0);
+                    let m = lim.process_mono(vf);
                     (m, m)
+                } else if render_stereo {
+                    lim.process_stereo(vf + s[2 * i], vf + s[2 * i + 1])
                 } else if stereo {
-                    (soft_clip((vi + s[2 * i] as i32) as f32 / 32768.0), soft_clip((vi + s[2 * i + 1] as i32) as f32 / 32768.0))
+                    let m = lim.process_mono(vf + (s[2 * i] + s[2 * i + 1]) * 0.5);
+                    (m, m)
                 } else {
-                    let m = soft_clip((vi + s[i] as i32) as f32 / 32768.0);
+                    let m = lim.process_mono(vf + s[i]);
                     (m, m)
                 };
                 // Past stereo, the other channels repeat the left one.
@@ -1523,19 +1634,20 @@ pub(crate) mod mix_tests {
     #[test]
     fn a_sound_is_added_to_the_voice_mix() {
         let mut rig = rig(2, true);
-        let v = tone(180.0, 4_000.0, 48_000);
+        let v = tone_f32(180.0, 4_000.0, 48_000);
         rig.voice.push_slice(&v);
         let (before, _) = render(&mut rig.mix, 2, 960);
         let sound = file("user_join");
         let pcm = sound.at_rate(48_000);
         crate::media::cue::tests::play_on(&rig.cues, &sound);
         let (during, _) = render(&mut rig.mix, 2, pcm.len() + 960);
+        let mut lim = PeakLimiter::new(48_000);
         for i in 0..960 {
-            assert_eq!(before[i], v[i] as f32 / 32768.0);
+            assert_eq!(before[i], lim.process_mono(v[i]));
         }
         for i in 0..pcm.len() + 960 {
-            let c = pcm.get(i).copied().unwrap_or(0) as i32;
-            assert_eq!(during[i], soft_clip((v[960 + i] as i32 + c) as f32 / 32768.0), "frame {i}");
+            let c = pcm.get(i).copied().unwrap_or(0) as f32 / 32768.0;
+            assert_eq!(during[i], lim.process_mono(v[960 + i] + c), "frame {i}");
         }
         assert_eq!(rig.cues.busy(), 0);
     }
@@ -1548,7 +1660,7 @@ pub(crate) mod mix_tests {
     fn closing_an_output_fades_it_out() {
         let mut rig = rig(2, true);
         let amp = 12_000.0;
-        rig.voice.push_slice(&tone(300.0, amp, 48_000));
+        rig.voice.push_slice(&tone_f32(300.0, amp, 48_000));
         let (a, _) = render(&mut rig.mix, 2, 4_800);
         rig.ctl.fade_out();
         assert!(!rig.ctl.is_faded());
@@ -1573,7 +1685,7 @@ pub(crate) mod mix_tests {
     #[test]
     fn aec_render_tap_captures_post_mixer_mono_only_when_active() {
         use ringbuf::traits::{Consumer, Observer, Producer};
-        let (voice_prod, vcons) = HeapRb::<i16>::new(4800).split();
+        let (voice_prod, vcons) = HeapRb::<f32>::new(4800).split();
         let mut voice = voice_prod;
         let (aec_prod, mut aec_cons) = HeapRb::<f32>::new(4800).split();
         let peers: PeerList = Arc::new(ArcSwap::from_pointee(vec![PeerOutput {
@@ -1590,7 +1702,7 @@ pub(crate) mod mix_tests {
         let mut mix = OutputMix::new(2, peers, None, Arc::clone(&pull), Arc::clone(&ctl), voices);
 
         for i in 0..960 {
-            let _ = voice.try_push(((i as f32 * 0.05).sin() * 12000.0) as i16);
+            let _ = voice.try_push((i as f32 * 0.05).sin() * (12000.0 / 32768.0));
         }
 
         // Inactive by default: nothing pushed to AEC ring.
@@ -1641,14 +1753,14 @@ pub(crate) mod mix_tests {
     #[test]
     fn stereo_peer_voice_preserves_lr_separation_and_mixes_with_mono_peer() {
         use ringbuf::traits::Producer;
-        let (mut st_prod, st_cons) = HeapRb::<i16>::new(4800).split();
-        let (mut mo_prod, mo_cons) = HeapRb::<i16>::new(4800).split();
-        // Stereo peer: +16000 on Left, -8000 on Right.
+        let (mut st_prod, st_cons) = HeapRb::<f32>::new(4800).split();
+        let (mut mo_prod, mo_cons) = HeapRb::<f32>::new(4800).split();
+        // Stereo peer: +16000/32768 on Left, -8000/32768 on Right.
         for _ in 0..240 {
-            let _ = st_prod.try_push(16_000);
-            let _ = st_prod.try_push(-8_000);
-            // Mono peer: +4000 on both L & R.
-            let _ = mo_prod.try_push(4_000);
+            let _ = st_prod.try_push(16_000.0 / 32768.0);
+            let _ = st_prod.try_push(-8_000.0 / 32768.0);
+            // Mono peer: +4000/32768 on both L & R.
+            let _ = mo_prod.try_push(4_000.0 / 32768.0);
         }
         let peers: PeerList = Arc::new(ArcSwap::from_pointee(vec![
             PeerOutput {
@@ -1674,6 +1786,137 @@ pub(crate) mod mix_tests {
         let r = out[201];
         assert!((l - (20_000.0 / 32768.0)).abs() < 0.01, "expected L≈0.610, got {l}");
         assert!((r - (-4_000.0 / 32768.0)).abs() < 0.01, "expected R≈-0.122, got {r}");
+    }
+
+    #[test]
+    fn peak_limiter_is_transparent_below_threshold_clean_above_and_sanitizes_nan() {
+        let mut lim = PeakLimiter::new(48_000);
+
+        // Bit-exact transparency below threshold (0.85).
+        for i in 0..960 {
+            let x = (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 48_000.0).sin() * 0.80;
+            assert_eq!(lim.process_mono(x), x, "below threshold must be bit-exact");
+        }
+
+        // Boosted 200 Hz vocal fundamental at 300% loudness (+15.85 dB ≈ 6.2× amplitude
+        // on a 0.5 peak → 3.1 peak): must stay strictly below CEILING (0.96) with far
+        // lower harmonic distortion than memoryless `soft_clip`.
+        let n = 4800; // 100 ms
+        let mut lim_out = Vec::with_capacity(n);
+        let mut sc_out = Vec::with_capacity(n);
+        for i in 0..n {
+            let x = (2.0 * std::f64::consts::PI * 200.0 * i as f64 / 48_000.0).sin() as f32 * 3.1;
+            let y = lim.process_mono(x);
+            assert!(y.abs() <= PeakLimiter::CEILING, "sample {i} exceeded ceiling: {y}");
+            lim_out.push(y);
+            sc_out.push(soft_clip(x));
+        }
+
+        // Measure THD (ratio of non-200 Hz energy to 200 Hz fundamental) over the steady
+        // second half (50..100 ms, exact integer number of 200 Hz cycles = 10 cycles).
+        let thd = |sig: &[f32]| -> f64 {
+            let m = sig.len() as f64;
+            let (mut re, mut im, mut total) = (0.0f64, 0.0f64, 0.0f64);
+            for (i, &s) in sig.iter().enumerate() {
+                let v = s as f64;
+                total += v * v;
+                let a = 2.0 * std::f64::consts::PI * 200.0 * i as f64 / 48_000.0;
+                re += v * a.cos();
+                im += v * a.sin();
+            }
+            let fund = 2.0 * (re * re + im * im) / m;
+            let noise = (total - fund).max(0.0);
+            (noise / fund.max(1e-12)).sqrt()
+        };
+        let lim_thd = thd(&lim_out[2400..]);
+        let sc_thd = thd(&sc_out[2400..]);
+        assert!(lim_thd < 0.01, "PeakLimiter steady-state THD should be <1%, got {:.2}%", lim_thd * 100.0);
+        assert!(sc_thd > 0.15, "reference soft_clip should show heavy distortion, got {:.2}%", sc_thd * 100.0);
+
+        // Stereo-linked limiting preserves exact L/R ratio.
+        lim.reset();
+        let (l, r) = lim.process_stereo(2.0, 1.0);
+        assert!((l / r - 2.0).abs() < 1e-6, "stereo link must preserve L/R ratio: l={l}, r={r}");
+        assert!(l <= PeakLimiter::CEILING);
+
+        // NaN / Inf are sanitized to 0.0 without poisoning state.
+        assert_eq!(lim.process_mono(f32::NAN), 0.0);
+        assert_eq!(lim.process_mono(f32::INFINITY), 0.0);
+        assert!(lim.process_mono(0.25).is_finite());
+
+        // Release recovers smoothly back to exact unity after silence.
+        for _ in 0..48_000 {
+            let _ = lim.process_mono(0.0);
+        }
+        assert_eq!(lim.process_mono(0.5), 0.5, "limiter must recover to exact unity");
+    }
+
+    #[test]
+    fn boosted_peer_does_not_duck_other_peers_in_shared_mix() {
+        use crate::media::peer::PeerAudio;
+        let now = std::time::Instant::now();
+        let mut loud = PeerAudio::new("loud".into(), 48_000, now);
+        let mut normal = PeerAudio::new("normal".into(), 48_000, now);
+
+        // Loud peer boosted to 300% (6.2×) shouting at peak ~3.1; normal peer talking at 0.20.
+        let mut loud_frame = [0.0f32; 960];
+        let mut normal_frame = [0.0f32; 960];
+        for i in 0..960 {
+            let t = i as f32 / 48_000.0;
+            loud_frame[i] = (2.0 * std::f32::consts::PI * 220.0 * t).sin() * 3.1;
+            normal_frame[i] = (2.0 * std::f32::consts::PI * 1000.0 * t).sin() * 0.20;
+        }
+        for _ in 0..3 {
+            loud.push_voice_frame(&loud_frame);
+            normal.push_voice_frame(&normal_frame);
+        }
+
+        // Because PeerAudio limits per-peer before the f32 ring, `loud`'s ring stays bounded
+        // below CEILING (0.96) instead of entering OutputMix at 3.1 and ducking `normal` by ~10 dB.
+        let loud_h = loud.output_handle();
+        let normal_h = normal.output_handle();
+        let peers: PeerList = Arc::new(ArcSwap::from_pointee(vec![loud_h, normal_h]));
+        let ctl = OutputCtl::new(48_000);
+        let (_cues, voices) = CueBus::new(48_000, std::thread::current(), u64::MAX);
+        let pull = Arc::new(OutputPullStats::new(None));
+        let mut mix = OutputMix::new(2, peers, None, pull, ctl, voices);
+
+        let (out, _) = render(&mut mix, 2, 2400);
+        // Check 1000 Hz (normal peer's tone) energy in the steady second half:
+        // must stay within ~2 dB of 0.20 (without per-peer limiting it would be ducked by ~10 dB).
+        let seg = &out[960..1920];
+        let (mut re, mut im) = (0.0f64, 0.0f64);
+        for (i, &s) in seg.iter().enumerate() {
+            let a = 2.0 * std::f64::consts::PI * 1000.0 * i as f64 / 48_000.0;
+            re += s as f64 * a.cos();
+            im += s as f64 * a.sin();
+        }
+        let amp_1k = 2.0 * (re * re + im * im).sqrt() / seg.len() as f64;
+        assert!(
+            amp_1k > 0.14,
+            "normal peer (0.20) must not be heavily ducked by boosted shouter, got 1kHz amp {amp_1k:.3}"
+        );
+    }
+
+    #[test]
+    fn stream_mix_folds_stereo_to_mono_on_mono_device() {
+        use ringbuf::traits::Producer;
+        let (mut prod, cons) = HeapRb::<f32>::new(64).split();
+        let cons = Arc::new(std::sync::Mutex::new(cons));
+        let stereo = Arc::new(AtomicBool::new(true));
+        let mut mix = StreamMix::new(
+            1,
+            cons,
+            stereo,
+            Arc::new(OutputPullStats::new(None)),
+            OutputCtl::new(48_000),
+        );
+        // L = 0.2, R = 0.6 → mono device must fold (L + R) * 0.5 = 0.4 (not drop R).
+        prod.push_slice(&[0.2, 0.6, -0.4, 0.2]);
+        let mut buf = [0.0f32; 2];
+        mix.render(&mut buf);
+        assert!((buf[0] - 0.4).abs() < 1e-6, "expected 0.4, got {}", buf[0]);
+        assert!((buf[1] - -0.1).abs() < 1e-6, "expected -0.1, got {}", buf[1]);
     }
 
     #[cfg(target_os = "linux")]

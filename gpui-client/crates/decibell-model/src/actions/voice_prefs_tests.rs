@@ -25,7 +25,7 @@ fn every_saved_audio_setting_reaches_a_new_engine() {
         output_volume: 0.25,
         stream_ducking_enabled: true,
         stream_ducking_amount: 70,
-        stream_stereo: true,
+        stream_stereo: false,
         spatial_ignore_studio_mode: false,
         ..Default::default()
     };
@@ -44,7 +44,7 @@ fn every_saved_audio_setting_reaches_a_new_engine() {
             EnginePref::SecondaryInputProcessing(true),
             EnginePref::OutputVolume(0.25),
             EnginePref::StreamDucking(true, 70),
-            EnginePref::StreamStereo(true),
+            EnginePref::StreamStereo(false),
             EnginePref::SpatialIgnoreStudioMode(false),
         ]
     );
@@ -70,7 +70,7 @@ fn a_new_profile_and_out_of_range_values() {
             EnginePref::SecondaryInputProcessing(false),
             EnginePref::OutputVolume(1.0),
             EnginePref::StreamDucking(false, 50),
-            EnginePref::StreamStereo(false),
+            EnginePref::StreamStereo(true),
             EnginePref::SpatialIgnoreStudioMode(true),
         ]
     );

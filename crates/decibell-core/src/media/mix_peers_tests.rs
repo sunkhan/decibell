@@ -12,26 +12,26 @@ use arc_swap::ArcSwap;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 use ringbuf::{HeapCons, HeapProd, HeapRb};
 
-use super::audio_device::{soft_clip, OutputCtl, OutputMix, OutputPullStats, PeerList, MIX_CHUNK};
+use super::audio_device::{OutputCtl, OutputMix, OutputPullStats, PeakLimiter, PeerList, MIX_CHUNK};
 use super::cue::CueBus;
 use super::peer::PeerOutput;
 use crate::test_alloc::allocations_on_this_thread;
 
 /// `n` peers with audio queued, every third one stereo (Studio Mode or
 /// spatial audio), each a different tone and level.
-fn peers(n: usize, frames: usize) -> (PeerList, Vec<HeapProd<i16>>, Vec<bool>) {
+fn peers(n: usize, frames: usize) -> (PeerList, Vec<HeapProd<f32>>, Vec<bool>) {
     let mut outputs = Vec::new();
     let mut prods = Vec::new();
     let mut stereo = Vec::new();
     for p in 0..n {
         let st = p % 3 == 2;
-        let (mut prod, cons) = HeapRb::<i16>::new(48_000 * 8).split();
+        let (mut prod, cons) = HeapRb::<f32>::new(48_000 * 8).split();
         let per = if st { 2 } else { 1 };
         for i in 0..frames * per {
             let t = (i / per) as f64 / 48_000.0;
-            let amp = 900.0 + 37.0 * p as f64;
-            let v = ((2.0 * std::f64::consts::PI * (110.0 + 23.0 * p as f64) * t).sin() * amp) as i16;
-            let _ = prod.try_push(if st && i % 2 == 1 { v / 2 } else { v });
+            let amp = (900.0 + 37.0 * p as f64) / 32768.0;
+            let v = ((2.0 * std::f64::consts::PI * (110.0 + 23.0 * p as f64) * t).sin() * amp) as f32;
+            let _ = prod.try_push(if st && i % 2 == 1 { v * 0.5 } else { v });
         }
         outputs.push(PeerOutput { username: p.to_string(), cons: Arc::new(Mutex::new(cons)), stereo: Arc::new(AtomicBool::new(st)) });
         prods.push(prod);
@@ -70,22 +70,21 @@ fn the_output_callback_allocates_nothing_with_many_peers() {
     let (list, _prods, _) = peers(9, 10);
     let snapshot = list.load();
     let before = allocations_on_this_thread();
-    let guards: smallvec::SmallVec<[(std::sync::MutexGuard<HeapCons<i16>>, bool); 8]> =
+    let guards: smallvec::SmallVec<[(std::sync::MutexGuard<HeapCons<f32>>, bool); 8]> =
         snapshot.iter().filter_map(|p| Some((p.cons.try_lock().ok()?, false))).collect();
     assert_eq!(guards.len(), 9);
     assert!(allocations_on_this_thread() > before, "a SmallVec of eight spills at nine");
 }
 
-/// The mix, sample for sample, as the callback computed it before: each
-/// frame, every peer popped once (a stereo ring as L, R), summed as integers,
-/// soft-clipped. 32 peers, a third of them stereo, periods longer than a pass,
-/// rings that run short.
+/// The mix, sample for sample, as the callback computes it: each frame,
+/// every peer popped once (a stereo ring as L, R), summed as f32, peak-limited.
+/// 32 peers, a third of them stereo, periods longer than a pass, rings that run short.
 #[test]
 fn mixing_peer_by_peer_gives_the_same_samples() {
     for (n, ring_frames) in [(3usize, 48_000usize), (32, 48_000), (32, 1500)] {
         let (list, _prods, stereo) = peers(n, ring_frames);
         // The reference reads copies of the same rings.
-        let mut copies: Vec<std::collections::VecDeque<i16>> = list
+        let mut copies: Vec<std::collections::VecDeque<f32>> = list
             .load()
             .iter()
             .map(|p| {
@@ -95,6 +94,7 @@ fn mixing_peer_by_peer_gives_the_same_samples() {
             })
             .collect();
         let mut m = mix(&list);
+        let mut lim = PeakLimiter::new(48_000);
         for frames in [480usize, 2 * MIX_CHUNK + 77, 1024] {
             let mut got = vec![0f32; 2 * frames];
             m.render(&mut got);
@@ -102,24 +102,25 @@ fn mixing_peer_by_peer_gives_the_same_samples() {
             let any_stereo = stereo.iter().any(|s| *s);
             let mut want = Vec::with_capacity(2 * frames);
             for _ in 0..frames {
-                let (mut l, mut r) = (0i32, 0i32);
+                let (mut l, mut r) = (0.0f32, 0.0f32);
                 for (copy, st) in copies.iter_mut().zip(&stereo) {
                     if *st {
                         if let Some(a) = copy.pop_front() {
                             let b = copy.pop_front().unwrap_or(a);
-                            l += a as i32;
-                            r += b as i32;
+                            l += a;
+                            r += b;
                         }
                     } else if let Some(v) = copy.pop_front() {
-                        l += v as i32;
-                        r += v as i32;
+                        l += v;
+                        r += v;
                     }
                 }
                 if any_stereo {
-                    want.push(soft_clip(l as f32 / 32768.0));
-                    want.push(soft_clip(r as f32 / 32768.0));
+                    let (ml, mr) = lim.process_stereo(l, r);
+                    want.push(ml);
+                    want.push(mr);
                 } else {
-                    let v = soft_clip(l as f32 / 32768.0);
+                    let v = lim.process_mono(l);
                     want.push(v);
                     want.push(v);
                 }

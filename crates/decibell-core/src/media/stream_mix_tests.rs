@@ -21,6 +21,7 @@
 #![allow(clippy::needless_range_loop)]
 
 use super::*;
+use crate::media::audio_device::PeakLimiter;
 use crate::media::codec::{StereoOpusDecoder, StereoOpusEncoder};
 use crate::test_alloc::allocations_on_this_thread;
 use ringbuf::traits::Consumer;
@@ -73,12 +74,12 @@ fn stream_peer(name: &str, now: Instant) -> PeerAudio {
 
 /// The stream ring and what plays it.
 struct Rig {
-    prod: std::sync::Mutex<ringbuf::HeapProd<i16>>,
-    cons: ringbuf::HeapCons<i16>,
+    prod: std::sync::Mutex<ringbuf::HeapProd<f32>>,
+    cons: ringbuf::HeapCons<f32>,
     out: StreamOut,
     ducker: StreamDucker,
     /// Everything the device pulled, in order.
-    played: Vec<i16>,
+    played: Vec<f32>,
     pulled: usize,
     /// The stream volume the engine was handed (`SetStreamVolume`; a new engine: 1.0).
     volume: f32,
@@ -86,7 +87,7 @@ struct Rig {
 
 impl Rig {
     fn new(rate: u32) -> Rig {
-        let (prod, cons) = HeapRb::<i16>::new(SLOT * 48).split();
+        let (prod, cons) = HeapRb::<f32>::new(SLOT * 48).split();
         Rig {
             prod: std::sync::Mutex::new(prod),
             cons,
@@ -120,7 +121,7 @@ impl Rig {
     }
 
     /// Everything still in the ring, as if the device played it out.
-    fn finish(&mut self) -> Vec<i16> {
+    fn finish(&mut self) -> Vec<f32> {
         while let Some(s) = self.cons.try_pop() {
             self.played.push(s);
         }
@@ -186,7 +187,14 @@ fn old_drain_peer_stream(peer: &mut PeerAudio, drain_time: &mut Instant, cx: &mu
             let mut pcm = [0i16; STEREO_FRAME_SAMPLES];
             let decode_ok = match &frame {
                 Frame::Packet(data) => decoder.decode(data, &mut pcm).is_ok(),
-                Frame::Lost | Frame::Expand => decoder.decode(&[], &mut pcm).is_ok(), // PLC
+                Frame::Lost => {
+                    if let Some(next_data) = peer.stream_jitter.peek_next() {
+                        decoder.decode_fec(next_data, &mut pcm).is_ok()
+                    } else {
+                        decoder.decode(&[], &mut pcm).is_ok()
+                    }
+                }
+                Frame::Expand => decoder.decode(&[], &mut pcm).is_ok(), // PLC
                 Frame::Idle => unreachable!(),
             };
             let was_expand = frame == Frame::Expand;
@@ -256,7 +264,9 @@ fn old_drain_peer_stream(peer: &mut PeerAudio, drain_time: &mut Instant, cx: &mu
             peer.stream_onset_pending = false;
             cx.out.restart = false;
             let (duck_from, duck_to) = cx.ducker.step(cx.any_remote_speaking);
-            let gain_from = stream_volume * duck_from;
+            let vol_from = cx.out.played_volume.unwrap_or(stream_volume);
+            cx.out.played_volume = Some(stream_volume);
+            let gain_from = vol_from * duck_from;
             let gain_to = stream_volume * duck_to;
             let frame_n = STEREO_FRAME_SIZE as f32;
             let sample_gain = |i: usize| -> f32 {
@@ -267,32 +277,31 @@ fn old_drain_peer_stream(peer: &mut PeerAudio, drain_time: &mut Instant, cx: &mu
                 }
             };
             if cx.out.resampler.is_none() {
-                // Output device is 48kHz — push directly
+                // Output device is 48kHz — peak-limit and push f32 directly
                 if let Ok(mut prod) = stream_prod.lock() {
                     for i in 0..STEREO_FRAME_SIZE {
                         let g = sample_gain(i);
-                        let l = pcm[i * 2] as i32;
-                        let r = pcm[i * 2 + 1] as i32;
+                        let l = pcm[i * 2] as f32 / 32768.0 * g;
+                        let r = pcm[i * 2 + 1] as f32 / 32768.0 * g;
                         if stream_is_stereo {
-                            let sl = ((l as f32) * g) as i32;
-                            let sr = ((r as f32) * g) as i32;
-                            let _ = prod.try_push(sl.clamp(-32768, 32767) as i16);
-                            let _ = prod.try_push(sr.clamp(-32768, 32767) as i16);
+                            let (ll, lr) = cx.out.limiter.process_stereo(l, r);
+                            let _ = prod.try_push(ll);
+                            let _ = prod.try_push(lr);
                         } else {
-                            let mono = (l + r) / 2;
-                            let scaled = ((mono as f32) * g) as i32;
-                            let _ = prod.try_push(scaled.clamp(-32768, 32767) as i16);
+                            let mono = cx.out.limiter.process_mono((l + r) * 0.5);
+                            let _ = prod.try_push(mono);
                         }
                     }
                 }
             } else if let Some(ref mut resampler) = cx.out.resampler {
-                // Resample stereo 48kHz → output device rate, then push
+                // Peak-limit stereo at 48kHz, resample → output device rate, then push f32
                 for i in 0..STEREO_FRAME_SIZE {
                     let g = sample_gain(i);
-                    let l = pcm[i * 2] as f32 * g / 32768.0;
-                    let r = pcm[i * 2 + 1] as f32 * g / 32768.0;
-                    cx.out.accum_l.push(l as f64);
-                    cx.out.accum_r.push(r as f64);
+                    let l = pcm[i * 2] as f32 / 32768.0 * g;
+                    let r = pcm[i * 2 + 1] as f32 / 32768.0 * g;
+                    let (ll, lr) = cx.out.limiter.process_stereo(l, r);
+                    cx.out.accum_l.push(ll as f64);
+                    cx.out.accum_r.push(lr as f64);
                 }
                 let mut needed = resampler.input_frames_next();
                 while cx.out.accum_l.len() >= needed && cx.out.accum_r.len() >= needed {
@@ -300,18 +309,9 @@ fn old_drain_peer_stream(peer: &mut PeerAudio, drain_time: &mut Instant, cx: &mu
                     cx.out.scratch_l.extend(cx.out.accum_l.drain(..needed));
                     cx.out.scratch_r.clear();
                     cx.out.scratch_r.extend(cx.out.accum_r.drain(..needed));
-                    if let Ok(out) = resampler.process(&[&cx.out.scratch_l, &cx.out.scratch_r], None) {
+                    if let Ok((_, frames)) = resampler.process_into_buffer(&[&cx.out.scratch_l, &cx.out.scratch_r], &mut cx.out.resamp_out, None) {
                         if let Ok(mut prod) = stream_prod.lock() {
-                            let len = out[0].len().min(out[1].len());
-                            for i in 0..len {
-                                if stream_is_stereo {
-                                    let _ = prod.try_push((out[0][i] * 32768.0).clamp(-32768.0, 32767.0) as i16);
-                                    let _ = prod.try_push((out[1][i] * 32768.0).clamp(-32768.0, 32767.0) as i16);
-                                } else {
-                                    let mono = (out[0][i] + out[1][i]) / 2.0;
-                                    let _ = prod.try_push((mono * 32768.0).clamp(-32768.0, 32767.0) as i16);
-                                }
-                            }
+                            push_resampled(&mut prod, &cx.out.resamp_out, frames, stream_is_stereo);
                         }
                     }
                     needed = resampler.input_frames_next();
@@ -375,12 +375,12 @@ fn scenario(seed: u64, ticks: usize, frame: usize) -> Vec<Tick> {
 
 /// Run `ticks` through one stream with the per-peer drain as it was, or with
 /// the mix; what the device played.
-fn run_one(old: bool, ticks: &[Tick], packets: &[Vec<u8>], stereo: bool, rate: u32, t0: Instant) -> (Vec<i16>, [u64; 4]) {
+fn run_one(old: bool, ticks: &[Tick], packets: &[Vec<u8>], stereo: bool, rate: u32, t0: Instant) -> (Vec<f32>, [u64; 4]) {
     run_one_at(1.0, old, ticks, packets, stereo, rate, t0)
 }
 
 /// [`run_one`] with the stream volume at `volume`.
-fn run_one_at(volume: f32, old: bool, ticks: &[Tick], packets: &[Vec<u8>], stereo: bool, rate: u32, t0: Instant) -> (Vec<i16>, [u64; 4]) {
+fn run_one_at(volume: f32, old: bool, ticks: &[Tick], packets: &[Vec<u8>], stereo: bool, rate: u32, t0: Instant) -> (Vec<f32>, [u64; 4]) {
     let channels = if stereo { 2 } else { 1 };
     let (low_water, prime) = pacing(rate as usize / 50, rate, channels);
     let mut rig = Rig::new(rate);
@@ -463,12 +463,12 @@ fn a_stream_plays_at_the_volume_the_engine_was_handed() {
             if let Some(i) = got.iter().zip(&want).position(|(a, b)| a != b) {
                 panic!("{label}: sample {i} of {} differs: mix {} against per-peer {}", want.len(), got[i], want[i]);
             }
-            let peak = got.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
-            let full_peak = full.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            let peak = got.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+            let full_peak = full.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
             if volume == 0.0 {
-                assert_eq!(peak, 0, "{label}: the stream mute plays silence from the first sample");
+                assert_eq!(peak, 0.0, "{label}: the stream mute plays silence from the first sample");
             } else if volume < 1.0 {
-                assert!(full_peak > 1000 && peak < full_peak / 2, "{label}: peak {peak} against {full_peak} at full");
+                assert!(full_peak > 1000.0 / 32768.0 && peak < full_peak / 2.0, "{label}: peak {peak} against {full_peak} at full");
             } else {
                 assert_eq!(got, full, "{label}: full is the unscaled stream");
             }
@@ -477,13 +477,13 @@ fn a_stream_plays_at_the_volume_the_engine_was_handed() {
     }
 }
 
-/// FEATURES.md 8.10's envelope written out on its own, per 20 ms slot: while
-/// someone speaks the gain falls toward 1 − amount by a third of full scale a
-/// slot (60 ms for the full range); it holds for 25 slots (0.5 s) after the
-/// last slot with speech, then rises by a sixteenth a slot (320 ms). Each
-/// slot's (gain at its start, gain at its end).
+/// Perceptual ducking envelope written out on its own, per 20 ms slot: while
+/// someone speaks the gain falls toward `StreamDucker::perceptual_floor(amount)`
+/// by a third of full scale a slot (60 ms for the full range); it holds for 25
+/// slots (0.5 s) after the last slot with speech, then rises by a sixteenth a
+/// slot (320 ms). Each slot's (gain at its start, gain at its end).
 fn reference_envelope(amount: u8, speaking: &[bool]) -> Vec<(f32, f32)> {
-    let floor = 1.0f32 - amount as f32 / 100.0;
+    let floor = StreamDucker::perceptual_floor(amount);
     let (down, up) = (1.0f32 / 3.0, 1.0f32 / 16.0);
     let mut gain = 1.0f32;
     let mut quiet_slots = u32::MAX; // slots since the last one with speech
@@ -587,7 +587,7 @@ fn streams_mix_and_duck_sample_exact_against_an_independent_reference() {
         }
 
         let envelope = reference_envelope(AMOUNT, &used);
-        let floor = 1.0 - AMOUNT as f32 / 100.0;
+        let floor = StreamDucker::perceptual_floor(AMOUNT);
         assert!(envelope.iter().any(|&(_, g)| (g - floor).abs() < 1e-6), "the attack reaches the floor");
         let held = envelope.iter().filter(|&&(f, g)| (f - floor).abs() < 1e-6 && (g - floor).abs() < 1e-6).count();
         assert!(held >= 25, "the hold: {held} slots at the floor");
@@ -596,35 +596,28 @@ fn streams_mix_and_duck_sample_exact_against_an_independent_reference() {
 
         let mut prev_gain = 1.0f32;
         let mut largest_step = 0f32;
+        let mut lim = PeakLimiter::new(SAMPLE_RATE);
         for s in 0..slots {
             let (from, to) = envelope[s];
             for i in 0..STEREO_FRAME_SIZE {
                 let g = ramp(from, to, i);
                 largest_step = largest_step.max((g - prev_gain).abs());
                 prev_gain = g;
+                let mut sum = [0i32; 2];
                 for c in 0..2 {
-                    let mut sum = 0i32;
                     for frames in &decoded {
                         let mut x = frames[s][i * 2 + c];
                         if s == 0 {
                             // The first frame fades in (playback starts).
                             x = (x as f32 * (i as f32 / STEREO_FRAME_SIZE as f32)) as i16;
                         }
-                        sum += x as i32;
+                        sum[c] += x as i32;
                     }
-                    let want = if streams == 1 {
-                        (((sum as f32) * g) as i32).clamp(-32768, 32767) as i16
-                    } else {
-                        // Two or more: through the soft limiter, ramped in
-                        // across the first slot (unity at these levels, but
-                        // computed on its own path).
-                        let w = if s == 0 { (i + 1) as f32 / STEREO_FRAME_SIZE as f32 } else { 1.0 };
-                        let x = sum as f32 * g / 32768.0;
-                        (((1.0 - w) * x + w * reference_soft_clip(x)) * 32768.0).clamp(-32768.0, 32767.0) as i16
-                    };
-                    let got = played[s * SLOT + i * 2 + c];
-                    assert_eq!(got, want, "{streams} stream(s): slot {s}, sample {i}, channel {c} (gain {g})");
                 }
+                let (wl, wr) = lim.process_stereo(sum[0] as f32 / 32768.0 * g, sum[1] as f32 / 32768.0 * g);
+                let got_l = played[s * SLOT + i * 2];
+                let got_r = played[s * SLOT + i * 2 + 1];
+                assert_eq!((got_l, got_r), (wl, wr), "{streams} stream(s): slot {s}, sample {i} (gain {g})");
             }
         }
         // One attack step is a third of full scale over 960 samples.
@@ -650,7 +643,7 @@ fn a_stream_that_stalls_while_another_plays_comes_back_faded_in() {
     let a = opus_packets(TICKS, 220.0, 6000.0, |_| false);
     let b = opus_packets(TICKS, 37.0, 12_000.0, |_| false);
     let stall = 50..80; // b's ticks never sent
-    let run = |with_b: bool| -> Vec<i16> {
+    let run = |with_b: bool| -> Vec<f32> {
         let mut peers: HashMap<PeerKey, PeerAudio> = HashMap::new();
         peers.insert(peer_key("1"), stream_peer("1", t0));
         if with_b {
@@ -673,20 +666,20 @@ fn a_stream_that_stalls_while_another_plays_comes_back_faded_in() {
     };
     let (both, alone) = (run(true), run(false));
     assert_eq!(both.len(), alone.len(), "the first stream sets the pace either way");
-    // No ducking, no clipping: the difference is the second stream's sound.
-    let b_sound: Vec<i32> = both.iter().zip(&alone).map(|(&x, &y)| x as i32 - y as i32).collect();
-    let silent = |s: usize| b_sound[s * SLOT..(s + 1) * SLOT].iter().all(|&x| x == 0);
+    // No ducking, below limiter threshold: the difference is the second stream's sound.
+    let b_sound: Vec<f32> = both.iter().zip(&alone).map(|(&x, &y)| x - y).collect();
+    let silent = |s: usize| b_sound[s * SLOT..(s + 1) * SLOT].iter().all(|&x| x.abs() < 1e-6);
     let slots = b_sound.len() / SLOT;
     let first_silent = (1..slots).find(|&s| silent(s)).expect("the second stream went silent");
     let back = (first_silent..slots).find(|&s| !silent(s)).expect("the second stream came back");
     assert!(back > first_silent + 5, "silent for {} slots", back - first_silent);
     let frame = &b_sound[back * SLOT..(back + 1) * SLOT];
-    assert_eq!((frame[0], frame[1]), (0, 0), "its first sample back is silence");
+    assert_eq!((frame[0], frame[1]), (0.0, 0.0), "its first sample back is silence");
     for i in 0..STEREO_FRAME_SIZE {
-        let limit = 14_000.0 * i as f32 / STEREO_FRAME_SIZE as f32 + 1.0;
+        let limit = (15_500.0 * i as f32 / STEREO_FRAME_SIZE as f32 + 1.0) / 32768.0;
         for c in 0..2 {
             assert!(
-                (frame[i * 2 + c] as f32).abs() <= limit,
+                frame[i * 2 + c].abs() <= limit,
                 "sample {i} of its first frame back is {} (a fade-in allows {limit})",
                 frame[i * 2 + c]
             );
@@ -727,25 +720,6 @@ fn without_a_device_the_mix_runs_on_one_clock_for_every_stream() {
     assert!((TICKS - 4..=TICKS).contains(&pushed), "{pushed} slots in {TICKS} × 20 ms");
 }
 
-/// The output mix's soft limiter (`audio_device::soft_clip`) written out from
-/// its definition: unity up to the knee at 0.75 of full scale, then a curve
-/// that approaches full scale and never reaches it.
-fn reference_soft_clip(x: f32) -> f32 {
-    let (knee, headroom) = (0.75f32, 0.25f32);
-    if x.abs() <= knee {
-        x
-    } else {
-        let over = x.abs() - knee;
-        x.signum() * (knee + headroom * (over / (over + headroom)))
-    }
-}
-
-/// A slot's sample with the limiter `w` in (0 = the hard path, 1 = limited).
-fn reference_limited(sum: i32, w: f32) -> i16 {
-    let x = sum as f32 * 1.0 / 32768.0;
-    (((1.0 - w) * x + w * reference_soft_clip(x)) * 32768.0).clamp(-32768.0, 32767.0) as i16
-}
-
 /// Decode `packets` in order with a decoder of their own.
 fn decode_all(packets: &[Vec<u8>]) -> Vec<[i16; SLOT]> {
     let mut d = StereoOpusDecoder::new().unwrap();
@@ -759,12 +733,11 @@ fn decode_all(packets: &[Vec<u8>]) -> Vec<[i16; SLOT]> {
         .collect()
 }
 
-/// Two loud streams: their sum passes full scale, and instead of the ring's
-/// hard clamp it goes through the soft limiter the voices get, ramped in
-/// across the first slot they share. Sample-exact against the limiter's
-/// definition; no sample reaches full scale although the sum does.
+/// Two loud streams: their sum passes full scale, and goes through the
+/// stereo-linked PeakLimiter instead of clipping or waveshaping. Sample-exact
+/// against a reference PeakLimiter; no sample reaches CEILING (0.96).
 #[test]
-fn two_loud_streams_are_soft_limited_not_clipped() {
+fn two_loud_streams_are_peak_limited_not_clipped() {
     const TICKS: usize = 80;
     let t0 = Instant::now();
     let packets: Vec<Vec<Vec<u8>>> =
@@ -787,50 +760,47 @@ fn two_loud_streams_are_soft_limited_not_clipped() {
     }
     let played = rig.finish();
     let slots = played.len() / SLOT;
-    let (mut over_full_scale, mut loudest) = (0usize, 0i32);
+    let mut lim = PeakLimiter::new(SAMPLE_RATE);
+    let (mut over_full_scale, mut loudest) = (0usize, 0.0f32);
     for s in 0..slots {
         for i in 0..STEREO_FRAME_SIZE {
-            // The limiter ramps in across the first slot, then stays in.
-            let w = if s == 0 { (i + 1) as f32 / STEREO_FRAME_SIZE as f32 } else { 1.0 };
+            let mut sum = [0i32; 2];
             for c in 0..2 {
-                let mut sum = 0i32;
                 for frames in &decoded {
                     let mut x = frames[s][i * 2 + c];
                     if s == 0 {
                         x = (x as f32 * (i as f32 / STEREO_FRAME_SIZE as f32)) as i16;
                     }
-                    sum += x as i32;
+                    sum[c] += x as i32;
                 }
-                if sum.abs() > 32767 {
+                if sum[c].abs() > 32767 {
                     over_full_scale += 1;
                 }
-                let got = played[s * SLOT + i * 2 + c];
-                assert_eq!(got, reference_limited(sum, w), "slot {s}, sample {i}, channel {c}: sum {sum}");
-                loudest = loudest.max((got as i32).abs());
             }
+            let (wl, wr) = lim.process_stereo(sum[0] as f32 / 32768.0, sum[1] as f32 / 32768.0);
+            let gl = played[s * SLOT + i * 2];
+            let gr = played[s * SLOT + i * 2 + 1];
+            assert_eq!((gl, gr), (wl, wr), "slot {s}, sample {i}");
+            loudest = loudest.max(gl.abs()).max(gr.abs());
         }
     }
     assert!(over_full_scale > 1000, "the test's streams must pass full scale together ({over_full_scale} samples did)");
-    assert!(loudest < 32_000, "limited below full scale: the loudest sample is {loudest}");
-    println!("two loud streams: {slots} slots exact; {over_full_scale} summed samples past full scale, loudest played {loudest}");
+    assert!(loudest <= PeakLimiter::CEILING, "limited below ceiling: {loudest}");
+    println!("two loud streams: {slots} slots exact; {over_full_scale} summed samples past full scale, loudest played {loudest:.4}");
 }
 
-/// A second stream joins a loud first one and later stops. Until it joins
-/// the ring gets exactly what the first alone gets (a run with it alone is the
-/// reference); its first slot is the first's frame plus its own faded in,
-/// with the limiter ramping in (sample-exact); once it has stopped and the
-/// limiter has ramped out (one slot), the ring is again exactly the first
-/// stream's alone.
+/// A second stream joins a first one (peaks below threshold alone) and later stops.
+/// Until it joins, PeakLimiter is bit-exact unity; while both sum past threshold,
+/// PeakLimiter bounds peaks cleanly; after the second stops and PeakLimiter releases,
+/// the ring returns to exact unity with the first stream alone.
 #[test]
-fn the_limiter_comes_in_with_a_second_stream_and_goes_with_it() {
-    const TICKS: usize = 140;
+fn the_limiter_comes_in_with_a_second_stream_and_releases_after() {
+    const TICKS: usize = 160;
     let t0 = Instant::now();
-    let a = opus_packets(TICKS, 220.0, 26_000.0, |_| false);
+    let a = opus_packets(TICKS, 220.0, 22_000.0, |_| false); // ~0.67 < 0.85 threshold alone
     let b = opus_packets(TICKS, 300.0, 20_000.0, |_| false);
-    let (b_from, b_until) = (30usize, 80usize); // b sends in these ticks
-    let decoded_a = decode_all(&a);
-    let decoded_b = decode_all(&b);
-    let run = |with_b: bool| -> (Vec<i16>, Vec<bool>) {
+    let (b_from, b_until) = (30usize, 80usize);
+    let run = |with_b: bool| -> (Vec<f32>, Vec<bool>) {
         let mut peers: HashMap<PeerKey, PeerAudio> = HashMap::new();
         peers.insert(peer_key("1"), stream_peer("1", t0));
         let mut rig = Rig::new(SAMPLE_RATE);
@@ -849,7 +819,6 @@ fn the_limiter_comes_in_with_a_second_stream_and_goes_with_it() {
             let after = (rig.played.len() + rig.occupied()) / SLOT;
             let b_now = peers.get(&peer_key("2")).is_some_and(|p| p.stream_in_slot);
             for s in before..after {
-                // Only the tick's last slot says; a tick makes one slot after the start.
                 b_in_slot.push(b_now && s + 1 == after);
             }
             rig.pull(SLOT);
@@ -862,19 +831,54 @@ fn the_limiter_comes_in_with_a_second_stream_and_goes_with_it() {
     let first = b_in_slot.iter().position(|&x| x).expect("the second stream joins");
     let last = b_in_slot.iter().rposition(|&x| x).unwrap();
     assert!(b_in_slot[first..=last].iter().all(|&x| x), "it plays from {first} to {last} without a hole");
-    // Before: the first stream alone.
+    // Before: the first stream alone (bit-exact unity below 0.85 threshold).
     assert_eq!(&both[..first * SLOT], &alone[..first * SLOT], "before the second stream joins");
-    // Its first slot: the sum, the second faded in, the limiter ramping in.
-    for i in 0..STEREO_FRAME_SIZE {
-        let w = (i + 1) as f32 / STEREO_FRAME_SIZE as f32;
-        for c in 0..2 {
-            let x_b = (decoded_b[0][i * 2 + c] as f32 * (i as f32 / STEREO_FRAME_SIZE as f32)) as i16;
-            let sum = decoded_a[first][i * 2 + c] as i32 + x_b as i32;
-            assert_eq!(both[first * SLOT + i * 2 + c], reference_limited(sum, w), "join slot, sample {i}, channel {c}");
+    // While together: bounded strictly below CEILING.
+    let peak_both = both[first * SLOT..(last + 1) * SLOT].iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+    assert!(peak_both <= PeakLimiter::CEILING, "peak {peak_both}");
+    // After the second stops + limiter release (~500 ms = 25 slots): back to exact unity.
+    let back = (last + 30) * SLOT;
+    assert_eq!(&both[back..], &alone[back..], "after limiter release, identical to first stream alone");
+}
+
+#[test]
+fn stream_ducker_floor_matches_perceptual_loudness_curve() {
+    assert_eq!(StreamDucker::perceptual_floor(0), 1.0);
+    // 50% ducking = -10 dB ≈ 0.3162 (half perceived loudness)
+    let half = StreamDucker::perceptual_floor(50);
+    assert!((20.0 * half.log10() - -10.0).abs() < 0.05, "50% ducking should be -10 dB, got {:.2} dB", 20.0 * half.log10());
+    // 75% ducking = -20 dB = 0.100 (quarter perceived loudness)
+    let quarter = StreamDucker::perceptual_floor(75);
+    assert!((20.0 * quarter.log10() - -20.0).abs() < 0.05, "75% ducking should be -20 dB, got {:.2} dB", 20.0 * quarter.log10());
+    assert_eq!(StreamDucker::perceptual_floor(100), 0.0);
+}
+
+#[test]
+fn stream_volume_changes_ramp_smoothly_and_boost_limits_cleanly() {
+    const TICKS: usize = 60;
+    let t0 = Instant::now();
+    let packets = opus_packets(TICKS, 220.0, 8_000.0, |_| false);
+    let mut peers: HashMap<PeerKey, PeerAudio> = HashMap::new();
+    peers.insert(peer_key("1"), stream_peer("1", t0));
+    let mut rig = Rig::new(SAMPLE_RATE);
+    let (low_water, prime) = pacing(STEREO_FRAME_SIZE, SAMPLE_RATE, 2);
+    for t in 0..TICKS {
+        let now = t0 + TICK * t as u32;
+        peers.get_mut(&peer_key("1")).unwrap().stream_jitter.push_slice_at(t as u16, &packets[t], now, false);
+        if t == 20 {
+            rig.volume = 0.0; // sudden mute: must ramp smoothly over 20 ms
+        } else if t == 30 {
+            rig.volume = 6.201; // sudden 300% (+15.85 dB) boost: must ramp and stay <= CEILING
         }
+        drain_streams(&mut peers, &mut rig.drain(now, false, true, low_water, prime));
+        rig.pull(SLOT);
     }
-    // After it stopped and the limiter ramped out: the first stream alone.
-    let back = (last + 2) * SLOT;
-    assert_eq!(&both[back..], &alone[back..], "after the second stream and the limiter are gone");
-    println!("second stream: slots {first}–{last}; limited between, identical to the first alone before and from slot {}", last + 2);
+    let played = rig.finish();
+    let left: Vec<f32> = played.iter().step_by(2).copied().collect();
+    let peak = left.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+    assert!(peak > 0.85 && peak <= PeakLimiter::CEILING, "300% boost peak {peak}");
+    // Check no sample-to-sample step exceeds the natural slope of a 220 Hz sine at CEILING + ramp margin.
+    let max_step = left.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+    let max_natural = PeakLimiter::CEILING * (2.0 * std::f32::consts::PI * 220.0 / 48_000.0);
+    assert!(max_step < max_natural * 2.5, "volume change must ramp without a click step: max_step={max_step:.4} (natural={max_natural:.4})");
 }

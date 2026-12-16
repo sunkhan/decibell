@@ -46,8 +46,8 @@ struct Rig {
     peers: HashMap<PeerKey, PeerAudio>,
     out: StreamOut,
     ducker: StreamDucker,
-    prod: Mutex<HeapProd<i16>>,
-    cons: Arc<Mutex<HeapCons<i16>>>,
+    prod: Mutex<HeapProd<f32>>,
+    cons: Arc<Mutex<HeapCons<f32>>>,
     flag: Arc<AtomicBool>,
     mix: OutputMix,
     _cues: Arc<CueBus>,
@@ -62,9 +62,9 @@ struct Rig {
 
 impl Rig {
     fn new(rate: u32) -> Rig {
-        let (prod, cons) = HeapRb::<i16>::new(FRAME_SIZE * 48).split();
+        let (prod, cons) = HeapRb::<f32>::new(FRAME_SIZE * 48).split();
         let cons = Arc::new(Mutex::new(cons));
-        let flag = Arc::new(AtomicBool::new(false));
+        let flag = Arc::new(AtomicBool::new(true));
         let list: PeerList = Arc::new(ArcSwap::from_pointee(Vec::new()));
         let ctl = OutputCtl::new(rate);
         let (cues, voices) = CueBus::new(rate, std::thread::current(), u64::MAX);
@@ -74,10 +74,13 @@ impl Rig {
         peer.stream_audio_decoder = Some(StereoOpusDecoder::new().unwrap());
         peer.stream_jitter.set_hard_excess(3);
         let peers = [(peer_key("303"), peer)].into_iter().collect();
+        let mut out = StreamOut::new(rate);
+        // Start this test in mono so it exercises mono → stereo → mono transitions.
+        out.set_stereo_wanted(false);
         Rig {
             rate,
             peers,
-            out: StreamOut::new(rate),
+            out,
             ducker: StreamDucker::new(),
             prod: Mutex::new(prod),
             cons,
@@ -235,34 +238,34 @@ fn a_device_takes_a_stereo_ring_a_pair_at_a_time() {
     };
     let v = |x: i16| x as f32 / 32768.0;
     // The stream ring on the main output.
-    let (prod, cons) = HeapRb::<i16>::new(64).split();
+    let (prod, cons) = HeapRb::<f32>::new(64).split();
     let (prod, cons) = (Mutex::new(prod), Arc::new(Mutex::new(cons)));
     let flag = Arc::new(AtomicBool::new(true));
     let list: PeerList = Arc::new(ArcSwap::from_pointee(Vec::new()));
     let (_cues, voices) = CueBus::new(48_000, std::thread::current(), u64::MAX);
     let mut mix = OutputMix::new(2, Arc::clone(&list), Some((Arc::clone(&cons), Arc::clone(&flag))), Arc::new(OutputPullStats::new(None)), OutputCtl::new(48_000), voices);
-    prod.lock().unwrap().push_slice(&[100, 200, 300]);
+    prod.lock().unwrap().push_slice(&[v(100), v(200), v(300)]);
     assert_eq!(render(&mut mix), [(v(100), v(200)), (0.0, 0.0)], "the stream ring: one pair, the half pair left");
-    prod.lock().unwrap().push_slice(&[400, 500, 600]);
+    prod.lock().unwrap().push_slice(&[v(400), v(500), v(600)]);
     assert_eq!(render(&mut mix), [(v(300), v(400)), (v(500), v(600))], "the stream ring: the half pair whole");
     // A peer's voice ring, stereo (Spatial Audio, Studio Mode).
-    let (mut vprod, vcons) = HeapRb::<i16>::new(64).split();
+    let (mut vprod, vcons) = HeapRb::<f32>::new(64).split();
     let voice = PeerOutput { username: "7".into(), cons: Arc::new(Mutex::new(vcons)), stereo: Arc::new(AtomicBool::new(true)) };
     list.store(Arc::new(vec![voice]));
     flag.store(false, std::sync::atomic::Ordering::Release);
-    vprod.push_slice(&[1000, 2000, 3000]);
+    vprod.push_slice(&[v(1000), v(2000), v(3000)]);
     assert_eq!(render(&mut mix), [(v(1000), v(2000)), (0.0, 0.0)], "a voice ring: one pair, the half pair left");
-    vprod.push_slice(&[4000]);
+    vprod.push_slice(&[v(4000)]);
     assert_eq!(render(&mut mix)[0], (v(3000), v(4000)), "a voice ring: the half pair whole");
     // The separate stream output.
-    let (prod, cons) = HeapRb::<i16>::new(64).split();
+    let (prod, cons) = HeapRb::<f32>::new(64).split();
     let (prod, cons) = (Mutex::new(prod), Arc::new(Mutex::new(cons)));
     let mut sep = StreamMix::new(2, Arc::clone(&cons), Arc::new(AtomicBool::new(true)), Arc::new(OutputPullStats::new(None)), OutputCtl::new(48_000));
-    prod.lock().unwrap().push_slice(&[7, 8, 9]);
+    prod.lock().unwrap().push_slice(&[v(7), v(8), v(9)]);
     let mut buf = [0f32; 4];
     sep.render(&mut buf);
     assert_eq!(buf, [v(7), v(8), 0.0, 0.0], "the separate stream output: one pair, the half pair left");
-    prod.lock().unwrap().push_slice(&[10]);
+    prod.lock().unwrap().push_slice(&[v(10)]);
     sep.render(&mut buf);
     assert_eq!((buf[0], buf[1]), (v(9), v(10)), "the separate stream output: the half pair whole");
 }

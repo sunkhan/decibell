@@ -1,25 +1,60 @@
-//! Per-user playback gain (`features/voice/userGain.ts`): the dB ↔ linear mapping, the
-//! "locally muted" override, and reading them from `Settings` (`user_volumes_by_uid`,
-//! `local_muted_uids`: decimal uids, the core's `config.json`). The renderer mirrors these
-//! into `voiceStore.userVolumes` / `localMutedUsers`; here `Settings` is their only home.
+//! Per-user playback gain: perceptual loudness percent (`0%–300%`) ↔ dB ↔ linear
+//! amplitude mapping, the "locally muted" override, and reading them from `Settings`
+//! (`user_volumes_by_uid`, `local_muted_uids`: decimal uids, the core's `config.json`).
+//!
+//! Perceptual loudness follows Stevens' power law / ISO "+10 dB per doubling":
+//! `db(pct) = 10 * log2(pct / 100)` and `gain(pct) = 10^(db / 20) = (pct / 100)^1.661`.
+//! Thus `50%` is `-10 dB` (half as loud), `100%` is `0 dB` (unity), `200%` is `+10 dB`
+//! (2× as loud), and `300%` is `+15.85 dB` (3× as loud).
 
 use decibell_core::config::AppSettings;
 
 use crate::ids::Uid;
 
-pub const MIN_DB: f64 = -40.0;
-pub const MAX_DB: f64 = 15.0;
+pub const MIN_PERCENT: f64 = 0.0;
+pub const DEFAULT_PERCENT: f64 = 100.0;
+pub const MAX_PERCENT: f64 = 300.0;
+
+/// Silence floor in dB (below `1%` ≈ `-66.44 dB`, so every integer percent
+/// from `1%` to `300%` maps to a distinct dB value without a dead zone).
+pub const MIN_DB: f64 = -70.0;
+/// Maximum boost in dB: `10 * log2(3)` ≈ `+15.85 dB` (`300%` = 3× perceived loudness).
+pub const MAX_DB: f64 = 15.849_625_007_211_562;
 pub const DEFAULT_DB: f64 = 0.0;
 
-/// dB → linear gain; the −40 dB floor is silence.
+/// Perceptual loudness percent (`0..=300`) → dB (`MIN_DB..=MAX_DB`).
+pub fn percent_to_db(percent: f64) -> f64 {
+    let p = percent.clamp(MIN_PERCENT, MAX_PERCENT);
+    if p <= 0.0 {
+        MIN_DB
+    } else {
+        (10.0 * (p / 100.0).log2()).clamp(MIN_DB, MAX_DB)
+    }
+}
+
+/// dB → perceptual loudness percent (`0.0..=300.0`).
+pub fn db_to_loudness_percent(db: f64) -> f64 {
+    if db <= MIN_DB {
+        0.0
+    } else {
+        (100.0 * 2.0f64.powf(db / 10.0)).clamp(MIN_PERCENT, MAX_PERCENT)
+    }
+}
+
+/// dB → linear amplitude gain; `<= MIN_DB` is exact digital silence.
 pub fn db_to_gain(db: f64) -> f64 {
     if db <= MIN_DB { 0.0 } else { 10f64.powf(db / 20.0) }
+}
+
+/// Perceptual loudness percent (`0..=300`) → linear amplitude gain (`0.0..=6.201`).
+pub fn percent_to_gain(percent: f64) -> f64 {
+    db_to_gain(percent_to_db(percent))
 }
 
 pub fn format_db(db: f64) -> String {
     if db <= MIN_DB {
         "Muted".into()
-    } else if db == 0.0 {
+    } else if db.abs() < 0.05 {
         "0 dB".into()
     } else {
         format!("{}{:.1} dB", if db > 0.0 { "+" } else { "" }, db)
@@ -27,7 +62,11 @@ pub fn format_db(db: f64) -> String {
 }
 
 pub fn db_to_percent(db: f64) -> String {
-    if db <= MIN_DB { "0%".into() } else { format!("{}%", (db_to_gain(db) * 100.0).round()) }
+    if db <= MIN_DB {
+        "0%".into()
+    } else {
+        format!("{}%", db_to_loudness_percent(db).round() as u32)
+    }
 }
 
 /// A saved key → uid: a positive decimal written canonically (no "007", no "+7").
@@ -78,13 +117,34 @@ mod tests {
 
     #[test]
     fn gains_and_their_settings() {
-        assert_eq!(db_to_gain(-40.0), 0.0);
+        assert_eq!(db_to_gain(MIN_DB), 0.0);
         assert_eq!(db_to_gain(0.0), 1.0);
-        assert!((db_to_gain(6.0) - 1.995).abs() < 0.01);
-        assert_eq!(format_db(-40.0), "Muted");
+        assert!((db_to_gain(10.0) - 3.1623).abs() < 0.001);
+        assert_eq!(format_db(MIN_DB), "Muted");
+        assert_eq!(format_db(0.0), "0 dB");
         assert_eq!(format_db(3.0), "+3.0 dB");
         assert_eq!(format_db(-6.5), "-6.5 dB");
+
+        // Perceptual loudness landmarks: 50% = -10 dB, 100% = 0 dB, 200% = +10 dB, 300% = +15.85 dB.
+        assert_eq!(percent_to_db(0.0), MIN_DB);
+        assert!((percent_to_db(50.0) - -10.0).abs() < 1e-9);
+        assert_eq!(percent_to_db(100.0), 0.0);
+        assert!((percent_to_db(200.0) - 10.0).abs() < 1e-9);
+        assert!((percent_to_db(300.0) - MAX_DB).abs() < 1e-9);
+        assert_eq!(db_to_percent(MIN_DB), "0%");
+        assert_eq!(db_to_percent(-10.0), "50%");
         assert_eq!(db_to_percent(0.0), "100%");
+        assert_eq!(db_to_percent(10.0), "200%");
+        assert_eq!(db_to_percent(MAX_DB), "300%");
+
+        // Every integer percent 0..=300 round-trips cleanly and monotonically.
+        let mut prev_db = f64::NEG_INFINITY;
+        for pct in 0..=300 {
+            let db = percent_to_db(pct as f64);
+            assert!(db > prev_db, "percent_to_db not strictly monotonic at {pct}%");
+            prev_db = db;
+            assert_eq!(db_to_percent(db), format!("{pct}%"));
+        }
 
         let mut s = AppSettings::default();
         s.user_volumes_by_uid.insert("007".into(), 5.0);

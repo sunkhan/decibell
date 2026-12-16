@@ -95,7 +95,7 @@ impl Device {
     /// pipeline would hold, and the test's end of the device.
     pub(crate) fn open(
         peers: &PeerList,
-        stream: Option<(Arc<Mutex<HeapCons<i16>>>, Arc<AtomicBool>)>,
+        stream: Option<(Arc<Mutex<HeapCons<f32>>>, Arc<AtomicBool>)>,
     ) -> (OutputHandle, Device) {
         let ctl = OutputCtl::new(48_000);
         let (cues, voices) = CueBus::new(48_000, std::thread::current(), u64::MAX);
@@ -182,15 +182,15 @@ pub(crate) struct Rx {
     /// What every device so far played, in order, with 10 ms of silence
     /// where one closed and the next opened.
     pub heard: Vec<f32>,
-    pub stream_cons: Arc<Mutex<HeapCons<i16>>>,
-    pub stream_prod: Mutex<HeapProd<i16>>,
+    pub stream_cons: Arc<Mutex<HeapCons<f32>>>,
+    pub stream_prod: Mutex<HeapProd<f32>>,
     pub stream_stereo: Arc<AtomicBool>,
 }
 
 impl Rx {
     pub(crate) fn new() -> Rx {
         let list: PeerList = Arc::new(ArcSwap::from_pointee(Vec::new()));
-        let (sp, sc) = HeapRb::<i16>::new(FRAME_SIZE * 48).split();
+        let (sp, sc) = HeapRb::<f32>::new(FRAME_SIZE * 48).split();
         let stream_cons = Arc::new(Mutex::new(sc));
         let stream_stereo = Arc::new(AtomicBool::new(false));
         let (out, device) = Device::open(&list, Some((Arc::clone(&stream_cons), Arc::clone(&stream_stereo))));

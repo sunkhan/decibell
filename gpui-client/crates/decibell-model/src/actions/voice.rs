@@ -516,11 +516,13 @@ pub fn apply_voice_prefs(model: &Model, cx: &mut App) {
             cx,
         );
     }
-    // A new engine plays streams at full volume: the stream volume and its mute, as the voice
-    // view last set them (audit 2, L-4: they were handed only to the engine running when they
-    // moved, so after a rejoin, a channel switch or a DM call a muted stream played at full).
+    // A new engine plays streams at full volume (100%): push the live session
+    // override (mute / own-preview / slider drag) if set, else the persisted
+    // `stream_volume` from config.json when non-default (audit 2, L-4).
     if let Some(gain) = model.live.voice.session.read(cx).stream_gain {
         push_stream_gain(gain, cx);
+    } else if s.stream_volume != 100 {
+        push_stream_gain(crate::live::voice::gain::percent_to_gain(s.stream_volume.min(300) as f64), cx);
     }
 }
 
@@ -534,13 +536,21 @@ pub fn stream_gain_sent() -> Option<f64> {
     (!gain.is_nan()).then_some(gain)
 }
 
+/// Persist the viewer's preferred stream loudness percent (`0..=300`) in `config.json`.
+pub fn set_stream_volume_setting(volume_percent: u16, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    let clamped = volume_percent.min(300);
+    change(&model, |s| s.stream_volume = clamped, cx);
+}
+
 /// The gain other people's stream audio plays at, from the voice view's controls (the stream
 /// volume and its mute; 0 while the focused stream is our own preview: `decibell-voice`'s
 /// `StreamGain`): to the running engine, and kept for the next ones (`apply_voice_prefs`). One
 /// level for every watched stream (the engine mixes them, then applies it).
 pub fn set_stream_gain(gain: f64, cx: &mut App) {
     let Some(model) = model(cx) else { return };
-    let gain = gain.clamp(0.0, 1.0);
+    let max_gain = crate::live::voice::gain::db_to_gain(crate::live::voice::gain::MAX_DB);
+    let gain = gain.clamp(0.0, max_gain);
     let active = model.live.voice.session.update(cx, |s, _| {
         s.stream_gain = Some(gain);
         s.media_session_active()

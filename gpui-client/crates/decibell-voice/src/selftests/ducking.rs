@@ -301,14 +301,21 @@ fn ducked(rec: &[f32], hz: f64, span: (usize, usize, f32)) -> Result<(Duck, Vec<
     Ok((duck, ratio))
 }
 
-/// The shape against the documented steps at `amount` %: the floor at 1 − amount; the drop (a
-/// third of full range per 20 ms) and the release (a sixteenth per 20 ms) as long as their steps
-/// take, within the windows' blur; the drop within 200 ms of the voice being heard (the speaking
-/// flag needs 3 × 20 ms of it); back up 0.5 to 0.8 s after it ended (5 × 20 ms for the flag to
-/// clear, then the 25 × 20 ms hold).
+/// Perceptual amplitude floor for a ducking amount in `0..=100` (matches `StreamDucker::perceptual_floor`:
+/// 50% reduces loudness by half = −10 dB ≈ 0.316×, 75% = −20 dB = 0.10×, 100% = 0.0 mute).
+fn perceptual_duck_floor(amount: u8) -> f32 {
+    let remaining = 100u8.saturating_sub(amount.min(100));
+    decibell_model::live::voice::gain::percent_to_gain(remaining as f64) as f32
+}
+
+/// The shape against the documented steps at `amount` %: the floor at the perceptual curve's
+/// remaining loudness (`perceptual_duck_floor(amount)`); the drop (a third of full range per 20 ms)
+/// and the release (a sixteenth per 20 ms) as long as their steps take, within the windows' blur;
+/// the drop within 200 ms of the voice being heard (the speaking flag needs 3 × 20 ms of it); back
+/// up 0.5 to 0.8 s after it ended (5 × 20 ms for the flag to clear, then the 25 × 20 ms hold).
 fn shape_holds(duck: &Duck, amount: u8, what: &str, ratio: &[f32]) -> Result<()> {
-    let depth = amount as f32 / 100.;
-    let want_floor = 1. - depth;
+    let want_floor = perceptual_duck_floor(amount);
+    let depth = 1. - want_floor;
     let steps = |per_step: f32| (depth / per_step - 1e-4).ceil() * 0.020;
     let (attack, release) = (steps(1. / 3.), steps(1. / 16.));
     let on = (duck.onset * RATE as f32) as usize / HOP;
@@ -654,7 +661,7 @@ mod tests {
     #[test]
     fn a_documented_duck_is_measured_as_one() {
         let amount = 80u8;
-        let floor = 1. - amount as f32 / 100.;
+        let floor = perceptual_duck_floor(amount);
         let total = RATE * 4;
         let (voice_on, voice_off) = (RATE, RATE + RATE * 6 / 5);
         // The ducker's gain per 20 ms frame: down a third per frame from 60 ms after the voice is

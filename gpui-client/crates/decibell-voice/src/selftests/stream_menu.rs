@@ -119,9 +119,13 @@ pub(super) async fn gain_reaches(cx: &TestCx, want: f64, what: &str) -> Result<(
     Ok(())
 }
 
-/// The one stream volume (0–100) every surface shows.
-fn ui_volume(cx: &mut App) -> u8 {
+/// The one stream volume (0–300%) every surface shows.
+fn ui_volume(cx: &mut App) -> u16 {
     VoiceUi::global(cx).read(cx).stream_gain.volume
+}
+
+fn expected_gain(pct: u16) -> f64 {
+    decibell_model::live::voice::gain::percent_to_gain(pct as f64)
 }
 
 fn menu_open(cx: &mut App) -> bool {
@@ -281,15 +285,16 @@ async fn stream_menu_flow(cx: &TestCx, perf4: Uid, sink: &str) -> Result<()> {
     level_ratio(cx, sink, full, 0.8..=1.25, "Unmute stream").await?;
     cx.log("Mute stream: gain 0, silent, the menu stays; Unmute stream: gain 1, the tone at full level");
 
-    // The volume slider at a quarter, then Reset.
+    // The volume slider at a quarter of its 0–300 % track (~75 %), then Reset.
     let track = wait_probe(cx, "stream-menu:volume").await?;
     draw_pending(cx)?;
     cx.click(slider_at(track, 0.25))?;
-    wait_for(cx, Duration::from_secs(3), "the slider at about 25 %", |cx| (23..=27).contains(&ui_volume(cx))).await?;
+    wait_for(cx, Duration::from_secs(3), "the slider at about 75 %", |cx| (70..=80).contains(&ui_volume(cx))).await?;
     let v = cx.update(|_, cx| ui_volume(cx))?;
-    gain_reaches(cx, v as f64 / 100., "the slider's value handed to the core").await?;
-    let ratio = level_ratio(cx, sink, full, 0.15..=0.4, "the menu's volume at a quarter").await?;
-    cx.log(format_args!("the menu's volume slider at {v} %: gain {:.2}, the tone at {ratio:.2} of full", v as f64 / 100.));
+    let want = expected_gain(v);
+    gain_reaches(cx, want, "the slider's value handed to the core").await?;
+    let ratio = level_ratio(cx, sink, full, (want as f32 * 0.65)..=(want as f32 * 1.35), "the menu's volume at a quarter of the track").await?;
+    cx.log(format_args!("the menu's volume slider at {v} %: gain {want:.2}, the tone at {ratio:.2} of full"));
     menu_click(cx, "stream-menu:volume-reset").await?;
     gain_reaches(cx, 1., "Reset to put the gain at 1").await?;
     level_ratio(cx, sink, full, 0.8..=1.25, "Reset").await?;
@@ -345,16 +350,17 @@ async fn stream_menu_flow(cx: &TestCx, perf4: Uid, sink: &str) -> Result<()> {
     // The focused view's bottom-right volume and the menu's are one gain.
     overlays_up(cx, "focus-video", "focus-overlay").await?;
     let track = wait_probe(cx, "focus-volume:track").await?;
-    cx.click(slider_at(track, 0.5))?;
-    wait_for(cx, Duration::from_secs(3), "the focused view's volume at about 50 %", |cx| (47..=53).contains(&ui_volume(cx))).await?;
+    cx.click(slider_at(track, 1. / 6.))?;
+    wait_for(cx, Duration::from_secs(3), "the focused view's volume at about 50 %", |cx| (45..=55).contains(&ui_volume(cx))).await?;
     let v = cx.update(|_, cx| ui_volume(cx))?;
-    gain_reaches(cx, v as f64 / 100., "the focused view's volume handed to the core").await?;
-    let ratio = level_ratio(cx, sink, full, 0.35..=0.65, "the focused view's volume at a half").await?;
+    let want = expected_gain(v);
+    gain_reaches(cx, want, "the focused view's volume handed to the core").await?;
+    let ratio = level_ratio(cx, sink, full, (want as f32 * 0.65)..=(want as f32 * 1.35), "the focused view's volume at 50 %").await?;
     let video = wait_probe(cx, "focus-video").await?;
     right_click_menu(cx, video.center()).await?;
     let menu_v = cx.update(|_, cx| ui_volume(cx))?;
     ensure!(menu_v == v, "the menu opened on volume {menu_v} after the focused view's {v}");
-    cx.log(format_args!("the focused view's volume at {v} %: gain {:.2}, the tone at {ratio:.2} of full; the menu opens on the same {v} %", v as f64 / 100.));
+    cx.log(format_args!("the focused view's volume at {v} %: gain {want:.2}, the tone at {ratio:.2} of full; the menu opens on the same {v} %"));
     menu_click(cx, "stream-menu:volume-reset").await?;
     gain_reaches(cx, 1., "Reset from the focused stream's menu").await?;
 
@@ -461,7 +467,7 @@ async fn keys_flow(cx: &TestCx, perf4: Uid) -> Result<()> {
     let before = cx.update(|_, cx| ui_volume(cx))?;
     key(cx, "left").await?;
     wait_for(cx, Duration::from_secs(2), "← to move the volume slider", move |cx| ui_volume(cx) == before.saturating_sub(1)).await?;
-    gain_reaches(cx, (before - 1) as f64 / 100., "the volume moved by ←").await?;
+    gain_reaches(cx, expected_gain(before - 1), "the volume moved by ←").await?;
     ensure!(menu_row(cx)? == Some("volume"), "← moved the focus off the slider");
     key_to(cx, "down", "reset").await?;
     key(cx, "enter").await?;
@@ -613,20 +619,21 @@ async fn fullscreen_flow(cx: &TestCx, perf4: Uid, sink: &str) -> Result<()> {
     wait_for(cx, Duration::from_secs(5), "the bar's undeafen", |cx| session(cx) == (true, false)).await?;
     cx.log("the bar's mute: unmuted, muted again; its deafen: deafened, undeafened (the session)");
 
-    // Its volume: a quarter plays a quarter; its mute silences; again back to the quarter.
+    // Its volume: a quarter of its 0–300 % track (~75 %); its mute silences; again back to it.
     overlays_up(cx, "focus-video", "focus-overlay").await?;
     let track = wait_probe(cx, "fs-volume:track").await?;
     cx.click(slider_at(track, 0.25))?;
-    wait_for(cx, Duration::from_secs(3), "the bar's volume at about 25 %", |cx| (23..=27).contains(&ui_volume(cx))).await?;
+    wait_for(cx, Duration::from_secs(3), "the bar's volume at about 75 %", |cx| (70..=80).contains(&ui_volume(cx))).await?;
     let v = cx.update(|_, cx| ui_volume(cx))?;
-    gain_reaches(cx, v as f64 / 100., "the bar's volume handed to the core").await?;
-    let ratio = level_ratio(cx, sink, full, 0.15..=0.4, "the bar's volume at a quarter").await?;
+    let want = expected_gain(v);
+    gain_reaches(cx, want, "the bar's volume handed to the core").await?;
+    let ratio = level_ratio(cx, sink, full, (want as f32 * 0.65)..=(want as f32 * 1.35), "the bar's volume at a quarter of the track").await?;
     bar_click(cx, "fs-volume:mute").await?;
     gain_reaches(cx, 0., "the bar's volume mute").await?;
     cx.sleep(Duration::from_millis(400)).await;
     silent(cx, sink, "the bar's volume muted").await?;
     bar_click(cx, "fs-volume:mute").await?;
-    gain_reaches(cx, v as f64 / 100., "the bar's volume unmuted").await?;
+    gain_reaches(cx, want, "the bar's volume unmuted").await?;
     ensure!(cx.update(|_, cx| watching_state(cx))? == (vec![perf4], Some(perf4), true), "the volume left fullscreen");
     cx.log(format_args!("the bar's volume at {v} %: the tone at {ratio:.2} of full; its mute silent; unmuted, back at {v} %"));
 
@@ -719,10 +726,11 @@ async fn call_menu_flow(cx: &TestCx, perf4: Uid, sink: &str) -> Result<()> {
     overlays_up(cx, "call-video", "call-overlay").await?;
     let track = wait_probe(cx, "call-volume:track").await?;
     cx.click(slider_at(track, 0.25))?;
-    wait_for(cx, Duration::from_secs(3), "the dock's volume at about 25 %", |cx| (23..=27).contains(&ui_volume(cx))).await?;
+    wait_for(cx, Duration::from_secs(3), "the dock's volume at about 75 %", |cx| (70..=80).contains(&ui_volume(cx))).await?;
     let v = cx.update(|_, cx| ui_volume(cx))?;
-    gain_reaches(cx, v as f64 / 100., "the dock's volume handed to the core").await?;
-    let ratio = level_ratio(cx, sink, full, 0.15..=0.4, "the call dock's volume at a quarter").await?;
+    let want = expected_gain(v);
+    gain_reaches(cx, want, "the dock's volume handed to the core").await?;
+    let ratio = level_ratio(cx, sink, full, (want as f32 * 0.65)..=(want as f32 * 1.35), "the call dock's volume at a quarter of the track").await?;
     let video = wait_probe(cx, "call-video").await?;
     right_click_menu(cx, video.center()).await?;
     ensure!(cx.update(|_, cx| ui_volume(cx))? == v, "the menu opened on another volume than the dock's");
@@ -731,7 +739,7 @@ async fn call_menu_flow(cx: &TestCx, perf4: Uid, sink: &str) -> Result<()> {
     draw_pending(cx)?;
     cx.keystroke("escape")?;
     wait_for(cx, Duration::from_secs(3), "Escape to close the menu", |cx| !menu_open(cx)).await?;
-    cx.log(format_args!("the call dock's volume at {v} %: gain {:.2}, the tone at {ratio:.2} of full; the menu showed it; its Reset: gain 1", v as f64 / 100.));
+    cx.log(format_args!("the call dock's volume at {v} %: gain {want:.2}, the tone at {ratio:.2} of full; the menu showed it; its Reset: gain 1"));
 
     // The keyboard: Tab to the stream's video, the context-menu key, Escape.
     cx.sleep(Duration::from_millis(300)).await;

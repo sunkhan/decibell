@@ -16,7 +16,7 @@
 use std::time::{Duration, Instant};
 
 use decibell_common::Watch;
-use decibell_model::live::voice::gain::{self, DEFAULT_DB, MAX_DB, MIN_DB};
+use decibell_model::live::voice::gain::{self, DEFAULT_DB, DEFAULT_PERCENT, MAX_PERCENT, MIN_PERCENT};
 use decibell_model::live::voice::stats::StatsSample;
 use decibell_model::stores::community::ChannelKind;
 use decibell_model::stores::permissions::{Hierarchy, has_bits, perm};
@@ -127,8 +127,8 @@ pub fn user_menu_mute(uid: Uid, own: bool, cx: &App) -> Option<AnyElement> {
     Some(div().px(px(5.)).py_1().child(row).into_any_element())
 }
 
-/// "USER VOLUME" with Reset, the slider (0–100 over MIN_DB..MAX_DB, a tick at 0 dB, within
-/// 0.8 dB of 0 snaps to it; every move applies at once) and the dB / percent readout
+/// "USER VOLUME" with Reset, a linear `0%–300%` perceptual loudness slider (tick at 100%,
+/// within 3% of 100% snaps to it; every move applies at once) and the percent / dB readout
 /// (`px-3.5 py-3`): none for ourselves.
 pub fn user_menu_volume(uid: Uid, own: bool, cx: &App) -> Option<AnyElement> {
     if own {
@@ -136,8 +136,7 @@ pub fn user_menu_volume(uid: Uid, own: bool, cx: &App) -> Option<AnyElement> {
     }
     let db = gain::user_db(Model::global(cx).settings.read(cx).get(), uid).unwrap_or(DEFAULT_DB);
     let theme = cx.theme();
-    let value = ((db - MIN_DB) / (MAX_DB - MIN_DB) * 100.) as f32;
-    let zero = ((0. - MIN_DB) / (MAX_DB - MIN_DB) * 100.) as f32;
+    let pct = gain::db_to_loudness_percent(db) as f32;
     Some(
         div()
             .px_3p5()
@@ -151,7 +150,7 @@ pub fn user_menu_volume(uid: Uid, own: bool, cx: &App) -> Option<AnyElement> {
                     .child(Label::new("USER VOLUME").size(11.).weight(600.).tracking(0.07).color(theme.color_text_muted))
                     .child(
                         // The stream menu's idiom: a tab stop that Enter / Space press (audit 2, D-20).
-                        div().id("user-menu-volume-reset-tip").tooltip(decibell_ui::title_tooltip("Reset to 0 dB")).child(
+                        div().id("user-menu-volume-reset-tip").tooltip(decibell_ui::title_tooltip("Reset to 100%")).child(
                             LinkButton::new("user-menu-volume-reset", "Reset")
                                 .size(11.)
                                 .weight(500.)
@@ -166,19 +165,27 @@ pub fn user_menu_volume(uid: Uid, own: bool, cx: &App) -> Option<AnyElement> {
                     .children(decibell_shell::probes::probe("user-menu:user-menu-volume"))
                     .mb_2()
                     .py(px(5.))
-                    .child(Slider::new("user-menu-volume", value, 0., 100.).ticks([zero]).on_change(move |v, _, cx| {
-                        let db = MIN_DB + (*v as f64 / 100.) * (MAX_DB - MIN_DB);
-                        let db = if db.abs() < 0.8 { 0. } else { (db * 10.).round() / 10. };
-                        actions::voice::set_user_volume(uid, db.clamp(MIN_DB, MAX_DB), cx);
-                    })),
+                    .child(
+                        Slider::new("user-menu-volume", pct, MIN_PERCENT as f32, MAX_PERCENT as f32)
+                            .ticks([DEFAULT_PERCENT as f32])
+                            .on_change(move |v, window, cx| {
+                                let pct = v.round() as f64;
+                                let pct = if !window.last_input_was_keyboard() && (pct - DEFAULT_PERCENT).abs() <= 3.0 {
+                                    DEFAULT_PERCENT
+                                } else {
+                                    pct
+                                };
+                                actions::voice::set_user_volume(uid, gain::percent_to_db(pct), cx);
+                            }),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(Label::new(SharedString::from(gain::format_db(db))).size(11.).weight(500.).color(theme.color_text_primary))
-                    .child(Label::new(SharedString::from(gain::db_to_percent(db))).size(11.).color(theme.color_text_muted)),
+                    .child(Label::new(SharedString::from(gain::db_to_percent(db))).size(11.).weight(500.).color(theme.color_text_primary))
+                    .child(Label::new(SharedString::from(gain::format_db(db))).size(11.).color(theme.color_text_muted)),
             )
             .into_any_element(),
     )
@@ -1336,18 +1343,30 @@ fn stream_menu(
                     .children(decibell_shell::probes::probe("stream-menu:volume"))
                     .mb_2()
                     .py(px(5.))
-                    .child(Slider::new("stream-menu-volume", volume as f32, 0., 100.).step(1.).fill().focus_handle(focus.volume.clone()).on_change(
-                        |v, _, cx| {
-                            VoiceUi::global(cx).update(cx, |u, cx| u.set_stream_volume(v.round() as u8, cx));
-                        },
-                    )),
+                    .child(
+                        Slider::new("stream-menu-volume", volume as f32, MIN_PERCENT as f32, MAX_PERCENT as f32)
+                            .step(1.)
+                            .ticks([DEFAULT_PERCENT as f32])
+                            .fill()
+                            .focus_handle(focus.volume.clone())
+                            .on_change(|v, window, cx| {
+                                let pct = v.round() as u16;
+                                let pct = if !window.last_input_was_keyboard() && pct.abs_diff(100) <= 3 { 100 } else { pct };
+                                VoiceUi::global(cx).update(cx, |u, cx| u.set_stream_volume(pct, cx));
+                            }),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_end()
-                    .child(Label::new(SharedString::from(format!("{volume}%"))).size(11.).weight(500.).color(muted_fg)),
+                    .justify_between()
+                    .child(Label::new(SharedString::from(format!("{volume}%"))).size(11.).weight(500.).color(theme.color_text_primary))
+                    .child(
+                        Label::new(SharedString::from(gain::format_db(gain::percent_to_db(volume as f64))))
+                            .size(11.)
+                            .color(muted_fg),
+                    ),
             );
 
         let (on_accent, surface_alt) = (theme.color_on_accent, theme.color_bg_lighter);

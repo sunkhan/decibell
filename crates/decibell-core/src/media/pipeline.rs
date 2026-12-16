@@ -509,7 +509,7 @@ pub fn run_audio_pipeline(
     // this atomically-swappable snapshot of current peers' consumers.
     let peers: PeerList = Arc::new(ArcSwap::from_pointee(Vec::new()));
 
-    let stream_rb = HeapRb::<i16>::new(BUF_CAP);
+    let stream_rb = HeapRb::<f32>::new(BUF_CAP);
     let (stream_prod, stream_cons) = stream_rb.split();
     let stream_prod = Arc::new(std::sync::Mutex::new(stream_prod));
     let stream_cons = Arc::new(std::sync::Mutex::new(stream_cons));
@@ -530,7 +530,7 @@ pub fn run_audio_pipeline(
     let mut output_device_name = initial_output_device.clone();
 
     // ── Build output stream first (we need its sample rate for input matching) ─
-    let stream_stereo = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stream_stereo = Arc::new(std::sync::atomic::AtomicBool::new(true));
 
     // Per-output-stream pull telemetry (see OutputPullStats). `main_pull`
     // serves the voice (or voice+stream) output and carries the post-mixer AEC
@@ -865,7 +865,7 @@ pub fn run_audio_pipeline(
                     }
                 }
                 Ok(ControlMessage::SetStreamVolume(v)) => {
-                    stream_volume = v.clamp(0.0, 1.0);
+                    stream_volume = v.max(0.0);
                 }
                 Ok(ControlMessage::SetStreamStereo(enabled)) => {
                     // The ring changes layout once what it holds has faded
@@ -2781,9 +2781,10 @@ pub(crate) struct StreamOut {
     resampler: Option<rubato::SincFixedOut<f64>>,
     accum_l: Vec<f64>,
     accum_r: Vec<f64>,
-    // Reusable resampler input chunks (see peer.rs resamp_scratch).
+    // Reusable resampler input/output buffers (zero per-frame allocations).
     scratch_l: Vec<f64>,
     scratch_r: Vec<f64>,
+    resamp_out: Vec<Vec<f64>>,
     /// The stream ring was emptied (a device switch): the next frame played
     /// starts playback again and fades in.
     restart: bool,
@@ -2791,10 +2792,13 @@ pub(crate) struct StreamOut {
     /// (no device plays stream audio): one clock for every watched stream,
     /// as there is one ring.
     drain_time: Instant,
-    /// How far the soft limiter is in (0 = off, 1 = on) at the end of the
-    /// last slot: on while two or more streams sound together, ramped in
-    /// and out across a slot (`push_stream_mix`).
-    limit: f32,
+    /// Last applied viewer stream volume (`None` before first slot): changes
+    /// ramp smoothly across each 20 ms slot so dragging the slider or muting
+    /// never clicks.
+    played_volume: Option<f32>,
+    /// Zero-latency stereo-linked peak limiter for boosted streams and 2+
+    /// watched streams summing past full scale.
+    limiter: super::audio_device::PeakLimiter,
     /// The ring's layout (interleaved L, R when true): what the mix is pushed
     /// in. The devices read it from the shared flag, which only
     /// `layout_step` changes, under the ring's consumer lock, on an empty
@@ -2815,8 +2819,8 @@ pub(crate) struct StreamOut {
 /// What the stream ring is: its producer, its consumer (the devices' end,
 /// taken to change its layout) and its layout flag.
 pub(crate) struct StreamRing<'a> {
-    pub prod: &'a std::sync::Mutex<ringbuf::HeapProd<i16>>,
-    pub cons: &'a std::sync::Mutex<ringbuf::HeapCons<i16>>,
+    pub prod: &'a std::sync::Mutex<ringbuf::HeapProd<f32>>,
+    pub cons: &'a std::sync::Mutex<ringbuf::HeapCons<f32>>,
     pub stereo: &'a AtomicBool,
 }
 
@@ -2839,11 +2843,13 @@ impl StreamOut {
             accum_r: Vec::new(),
             scratch_l: Vec::new(),
             scratch_r: Vec::new(),
+            resamp_out: Vec::new(),
             restart: false,
             drain_time: Instant::now(),
-            limit: 0.0,
-            ring_stereo: false,
-            want_stereo: false,
+            played_volume: None,
+            limiter: super::audio_device::PeakLimiter::new(SAMPLE_RATE),
+            ring_stereo: true,
+            want_stereo: true,
             layout_wait_since: None,
             fade_next: false,
             faded: false,
@@ -2858,6 +2864,8 @@ impl StreamOut {
     /// The device's rate (a new device): a fresh resampler.
     pub fn set_rate(&mut self, rate: u32) {
         self.resampler = if rate == SAMPLE_RATE { None } else { Some(make_sinc_resampler(SAMPLE_RATE, rate, 480, 2)) };
+        self.resamp_out = self.resampler.as_ref().map(|r| r.output_buffer_allocate(true)).unwrap_or_default();
+        self.limiter.reset();
     }
 
     /// The stream ring was emptied with what is buffered here: playback
@@ -2865,6 +2873,7 @@ impl StreamOut {
     pub fn clear_accum(&mut self) {
         self.accum_l.clear();
         self.accum_r.clear();
+        self.limiter.reset();
         self.restart = true;
     }
 
@@ -2907,6 +2916,7 @@ impl StreamOut {
             if let Some(r) = self.resampler.as_mut() {
                 r.reset();
             }
+            self.limiter.reset();
             // The next slot starts playback again: faded in.
             self.restart = true;
             self.layout_wait_since = None;
@@ -2924,7 +2934,7 @@ impl StreamOut {
 
     /// The faded-out slot's remainder in the resampler's accumulator, pushed
     /// through it (zero-padded), so the fade plays whole.
-    fn flush(&mut self, stereo: bool, prod: &std::sync::Mutex<ringbuf::HeapProd<i16>>) {
+    fn flush(&mut self, stereo: bool, prod: &std::sync::Mutex<ringbuf::HeapProd<f32>>) {
         let Some(resampler) = self.resampler.as_mut() else { return };
         if self.accum_l.is_empty() {
             return;
@@ -2936,9 +2946,9 @@ impl StreamOut {
         self.scratch_l.extend(self.accum_l.drain(..));
         self.scratch_r.clear();
         self.scratch_r.extend(self.accum_r.drain(..));
-        if let Ok(res) = resampler.process(&[&self.scratch_l, &self.scratch_r], None) {
+        if let Ok((_, frames)) = resampler.process_into_buffer(&[&self.scratch_l, &self.scratch_r], &mut self.resamp_out, None) {
             if let Ok(mut prod) = prod.lock() {
-                push_resampled(&mut prod, &res, stereo);
+                push_resampled(&mut prod, &self.resamp_out, frames, stereo);
             }
         }
     }
@@ -2947,20 +2957,21 @@ impl StreamOut {
 /// How long a stream layout change waits for the ring to play out.
 const STREAM_LAYOUT_WAIT_LIMIT: Duration = Duration::from_millis(150);
 
-/// One resampled chunk into the stream ring: interleaved pairs (each pushed
+/// One resampled chunk into the f32 stream ring: interleaved pairs (each pushed
 /// whole, so a device never reads half of one) or their mono mix.
-fn push_resampled(prod: &mut ringbuf::HeapProd<i16>, res: &[Vec<f64>], stereo: bool) {
-    let len = res[0].len().min(res[1].len());
+fn push_resampled(prod: &mut ringbuf::HeapProd<f32>, res: &[Vec<f64>], frames: usize, stereo: bool) {
+    let len = frames.min(res[0].len()).min(res[1].len());
     for i in 0..len {
-        let l = (res[0][i] * 32768.0).clamp(-32768.0, 32767.0) as i16;
-        let r = (res[1][i] * 32768.0).clamp(-32768.0, 32767.0) as i16;
+        let sl = res[0][i];
+        let sr = res[1][i];
+        let l = if sl.is_finite() { (sl as f32).clamp(-1.0, 1.0) } else { 0.0 };
+        let r = if sr.is_finite() { (sr as f32).clamp(-1.0, 1.0) } else { 0.0 };
         if stereo {
             if prod.vacant_len() >= 2 {
                 prod.push_slice(&[l, r]);
             }
         } else {
-            let mono = (res[0][i] + res[1][i]) / 2.0;
-            let _ = prod.try_push((mono * 32768.0).clamp(-32768.0, 32767.0) as i16);
+            let _ = prod.try_push((l + r) * 0.5);
         }
     }
 }
@@ -3040,11 +3051,24 @@ impl StreamDucker {
         }
     }
 
+    /// Perceptual loudness reduction floor for `amount` (0..=100):
+    /// 50% ducking = -10 dB (half as loud), 75% = -20 dB (1/4 as loud), 100% = mute.
+    #[inline]
+    pub(crate) fn perceptual_floor(amount: u8) -> f32 {
+        let rem = 1.0 - (amount.min(100) as f32 / 100.0);
+        if rem <= 0.0 {
+            0.0
+        } else {
+            // 10^(10 * log2(rem) / 20) = rem^(1 / (2 * log10(2)))
+            rem.powf(1.0 / (2.0 * 2.0f32.log10()))
+        }
+    }
+
     /// Advance one 20 ms stream frame. Returns `(from_gain, to_gain)` to ramp
     /// smoothly across the frame's samples.
     pub fn step(&mut self, speaking: bool) -> (f32, f32) {
         let prev = self.gain;
-        let floor = 1.0 - (self.amount as f32 / 100.0);
+        let floor = Self::perceptual_floor(self.amount);
         let target = if !self.enabled || self.amount == 0 {
             self.hold_remaining = 0;
             1.0
@@ -3075,12 +3099,12 @@ pub(crate) struct StreamDrain<'a> {
     pub low_water: usize,
     pub prime: usize,
     pub stereo: bool,
-    /// 0.0–1.0, the viewer's stream volume.
+    /// Linear viewer stream gain (`>= 0.0`; `1.0` = 0 dB, `6.201` = 300% loudness).
     pub volume: f32,
     /// Whether any audible remote peer is currently speaking (drives stream ducking).
     pub any_remote_speaking: bool,
     pub ducker: &'a mut StreamDucker,
-    pub prod: &'a std::sync::Mutex<ringbuf::HeapProd<i16>>,
+    pub prod: &'a std::sync::Mutex<ringbuf::HeapProd<f32>>,
     pub out: &'a mut StreamOut,
 }
 
@@ -3175,14 +3199,10 @@ pub(crate) fn drain_streams(peers: &mut HashMap<PeerKey, PeerAudio>, cx: &mut St
         }
         cx.out.restart = false;
         let (duck_from, duck_to) = cx.ducker.step(cx.any_remote_speaking);
-        // Two streams can sum past full scale: while they sound together
-        // the mix goes through the soft limiter the output mix gives voices
-        // (`audio_device::soft_clip`) instead of the ring's hard clamp. One
-        // stream alone never meets it: its samples are pushed as before.
-        let limit = (cx.out.limit, if contributors >= 2 { 1.0 } else { 0.0 });
-        cx.out.limit = limit.1;
+        let vol_from = cx.out.played_volume.unwrap_or(cx.volume);
+        cx.out.played_volume = Some(cx.volume);
         let fade_out = cx.out.fade_next;
-        push_stream_mix(&mix, (cx.volume * duck_from, cx.volume * duck_to), limit, fade_out, cx.stereo, cx.prod, cx.out);
+        push_stream_mix(&mix, (vol_from * duck_from, cx.volume * duck_to), fade_out, cx.stereo, cx.prod, cx.out);
         if fade_out {
             // The last slot in the old layout: it plays whole, then the
             // layout changes (`StreamOut::layout_step`).
@@ -3211,7 +3231,7 @@ struct Slot {
 fn pull_stream_frame(
     peer: &mut PeerAudio,
     slot: &mut Slot,
-    prod: &std::sync::Mutex<ringbuf::HeapProd<i16>>,
+    prod: &std::sync::Mutex<ringbuf::HeapProd<f32>>,
     pcm: &mut [i16; STEREO_FRAME_SAMPLES],
 ) -> bool {
     peer.stream_in_slot = false;
@@ -3235,7 +3255,16 @@ fn pull_stream_frame(
         *pcm = [0i16; STEREO_FRAME_SAMPLES];
         let decode_ok = match &frame {
             Frame::Packet(data) => decoder.decode(data, pcm).is_ok(),
-            Frame::Lost | Frame::Expand => decoder.decode(&[], pcm).is_ok(), // PLC
+            Frame::Lost => {
+                // Packet lost with later frames buffered — try in-band FEC from
+                // the next packet, else fall back to plain PLC.
+                if let Some(next_data) = peer.stream_jitter.peek_next() {
+                    decoder.decode_fec(next_data, pcm).is_ok()
+                } else {
+                    decoder.decode(&[], pcm).is_ok()
+                }
+            }
+            Frame::Expand => decoder.decode(&[], pcm).is_ok(), // PLC
             Frame::Idle => unreachable!(),
         };
         let was_expand = frame == Frame::Expand;
@@ -3313,18 +3342,15 @@ fn pull_stream_frame(
 }
 
 /// Push one slot of the mix (the streams' frames summed, interleaved 48 kHz
-/// stereo) into the stream ring, its gain ramped from `gain.0` to `gain.1`
-/// across the slot, resampled to the device's rate if it needs it. `limit`
-/// is how far the soft limiter is in at the slot's start and end (ramped
-/// across it); while both are 0 the samples are exactly what one stream's
-/// were before the mix.
+/// stereo) into the f32 stream ring, ramping gain from `gain.0` to `gain.1`
+/// across the slot, through `out.limiter` (zero-latency stereo-linked peak
+/// limiter), and resampled to the device's rate if needed.
 fn push_stream_mix(
     mix: &[i32; STEREO_FRAME_SAMPLES],
     gain: (f32, f32),
-    limit: (f32, f32),
     fade_out: bool,
     stereo: bool,
-    prod: &std::sync::Mutex<ringbuf::HeapProd<i16>>,
+    prod: &std::sync::Mutex<ringbuf::HeapProd<f32>>,
     out: &mut StreamOut,
 ) {
     let (gain_from, gain_to) = gain;
@@ -3339,60 +3365,33 @@ fn push_stream_mix(
         };
         if fade_out { g * (1.0 - (i + 1) as f32 / frame_n) } else { g }
     };
-    let limiting = limit.0 > 0.0 || limit.1 > 0.0;
-    // How far the limiter is in on sample `i`.
-    let limit_at = |i: usize| limit.0 + (limit.1 - limit.0) * ((i + 1) as f32 / frame_n);
-    // A sample in full-scale units (±1.0), limited by `w`: the hard path's
-    // value blended with the soft limiter's.
-    let shape = |x: f32, w: f32| (1.0 - w) * x + w * super::audio_device::soft_clip(x);
-    if out.resampler.is_none() && limiting {
-        if let Ok(mut prod) = prod.lock() {
-            for i in 0..STEREO_FRAME_SIZE {
-                let (g, w) = (sample_gain(i), limit_at(i));
-                let to_ring = |x: f32| (shape(x, w) * 32768.0).clamp(-32768.0, 32767.0) as i16;
-                let (l, r) = (mix[i * 2], mix[i * 2 + 1]);
-                if stereo {
-                    if prod.vacant_len() >= 2 {
-                        prod.push_slice(&[to_ring(l as f32 * g / 32768.0), to_ring(r as f32 * g / 32768.0)]);
-                    }
-                } else {
-                    let mono = (l + r) / 2;
-                    let _ = prod.try_push(to_ring(mono as f32 * g / 32768.0));
-                }
-            }
-        }
-    } else if out.resampler.is_none() {
-        // Output device is 48kHz — push directly
+    if out.resampler.is_none() {
+        // Output device is 48kHz — peak-limit and push f32 directly
         if let Ok(mut prod) = prod.lock() {
             for i in 0..STEREO_FRAME_SIZE {
                 let g = sample_gain(i);
-                let l = mix[i * 2];
-                let r = mix[i * 2 + 1];
+                let l = mix[i * 2] as f32 / 32768.0 * g;
+                let r = mix[i * 2 + 1] as f32 / 32768.0 * g;
                 if stereo {
-                    let sl = ((l as f32) * g) as i32;
-                    let sr = ((r as f32) * g) as i32;
+                    let (ll, lr) = out.limiter.process_stereo(l, r);
                     if prod.vacant_len() >= 2 {
-                        prod.push_slice(&[sl.clamp(-32768, 32767) as i16, sr.clamp(-32768, 32767) as i16]);
+                        prod.push_slice(&[ll, lr]);
                     }
                 } else {
-                    let mono = (l + r) / 2;
-                    let scaled = ((mono as f32) * g) as i32;
-                    let _ = prod.try_push(scaled.clamp(-32768, 32767) as i16);
+                    let mono = out.limiter.process_mono((l + r) * 0.5);
+                    let _ = prod.try_push(mono);
                 }
             }
         }
     } else if let Some(ref mut resampler) = out.resampler {
-        // Resample stereo 48kHz → output device rate, then push
+        // Peak-limit stereo at 48kHz, resample → output device rate, then push f32
         for i in 0..STEREO_FRAME_SIZE {
             let g = sample_gain(i);
-            let mut l = mix[i * 2] as f32 * g / 32768.0;
-            let mut r = mix[i * 2 + 1] as f32 * g / 32768.0;
-            if limiting {
-                let w = limit_at(i);
-                (l, r) = (shape(l, w), shape(r, w));
-            }
-            out.accum_l.push(l as f64);
-            out.accum_r.push(r as f64);
+            let l = mix[i * 2] as f32 / 32768.0 * g;
+            let r = mix[i * 2 + 1] as f32 / 32768.0 * g;
+            let (ll, lr) = out.limiter.process_stereo(l, r);
+            out.accum_l.push(ll as f64);
+            out.accum_r.push(lr as f64);
         }
         let mut needed = resampler.input_frames_next();
         while out.accum_l.len() >= needed && out.accum_r.len() >= needed {
@@ -3400,9 +3399,9 @@ fn push_stream_mix(
             out.scratch_l.extend(out.accum_l.drain(..needed));
             out.scratch_r.clear();
             out.scratch_r.extend(out.accum_r.drain(..needed));
-            if let Ok(res) = resampler.process(&[&out.scratch_l, &out.scratch_r], None) {
+            if let Ok((_, frames)) = resampler.process_into_buffer(&[&out.scratch_l, &out.scratch_r], &mut out.resamp_out, None) {
                 if let Ok(mut prod) = prod.lock() {
-                    push_resampled(&mut prod, &res, stereo);
+                    push_resampled(&mut prod, &out.resamp_out, frames, stereo);
                 }
             }
             needed = resampler.input_frames_next();
@@ -3870,7 +3869,7 @@ mod rx_tests {
 
     struct Out {
         /// Each peer's ring as the device pulled it.
-        pcm: Vec<Vec<i16>>,
+        pcm: Vec<Vec<f32>>,
         steady_allocations: u64,
     }
 
@@ -3893,8 +3892,8 @@ mod rx_tests {
         let frame_out = FRAME_SIZE * output_rate as usize / 48_000;
         let prime = low_water.div_ceil(frame_out) + 1;
         let mut handles: Vec<(PeerKey, PeerCons)> = Vec::new();
-        let mut pcm: Vec<Vec<i16>> = PEERS.iter().map(|_| Vec::with_capacity((STEPS + 20) * pull)).collect();
-        let mut pulled = [0i16; 2048];
+        let mut pcm: Vec<Vec<f32>> = PEERS.iter().map(|_| Vec::with_capacity((STEPS + 20) * pull)).collect();
+        let mut pulled = [0.0f32; 2048];
         let t0 = Instant::now();
         let mut next = 0;
         let mut warm = 0;
@@ -3961,7 +3960,7 @@ mod rx_tests {
                 let mut c = c.lock().unwrap();
                 let got = c.pop_slice(&mut pulled[..pull]);
                 pcm[i].extend_from_slice(&pulled[..got]);
-                pcm[i].extend(std::iter::repeat(0).take(pull - got));
+                pcm[i].extend(std::iter::repeat(0.0f32).take(pull - got));
             }
         }
         let steady_allocations = talking_end - warm;
@@ -3980,9 +3979,9 @@ mod rx_tests {
                 for p in &out.pcm {
                     // Played throughout: digital silence only before the
                     // first frame and after the last, a real level between.
-                    let zeros = p.iter().filter(|s| **s == 0).count();
-                    let peak = p.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
-                    assert!(zeros < p.len() / 10 && peak > 3000, "sealed={sealed} rate={rate}: {zeros} zeros, peak {peak}");
+                    let zeros = p.iter().filter(|s| **s == 0.0).count();
+                    let peak = p.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+                    assert!(zeros < p.len() / 10 && peak > 3000.0 / 32768.0, "sealed={sealed} rate={rate}: {zeros} zeros, peak {peak}");
                 }
             }
         }
@@ -4000,7 +3999,7 @@ mod rx_tests {
                 let new = run(sealed, true, rate, false);
                 assert_eq!(old.pcm.len(), new.pcm.len());
                 for (o, n) in old.pcm.iter().zip(&new.pcm) {
-                    assert!(o.iter().any(|s| s.abs() > 1000));
+                    assert!(o.iter().any(|s| s.abs() > 1000.0 / 32768.0));
                     assert!(o == n, "sealed={sealed} rate={rate}: PCM differs");
                 }
             }

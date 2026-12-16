@@ -27,7 +27,7 @@ fn epoch(n: u64) -> EpochKeys {
 }
 
 /// What the listener played (None where its ring gave nothing).
-type Played = Vec<Option<(i16, i16)>>;
+type Played = Vec<Option<(f32, f32)>>;
 
 /// The talker's packets, sealed as its ring says at each send; the listener
 /// merging `merge_after` packets after the talker's commit. What the listener
@@ -78,12 +78,13 @@ fn run(grace: bool, merge_after: usize) -> (Played, Vec<Sent>, usize) {
     (listener.played[TALKER].clone(), sent, new_epoch_packets)
 }
 
-fn reference(sent: &[Sent]) -> Vec<(i16, i16)> {
+fn reference(sent: &[Sent]) -> Vec<(f32, f32)> {
     let mut dec = LibOpus::mono();
+    let mut lim = super::audio_device::PeakLimiter::new(48_000);
     let mut out = Vec::new();
     for (j, frame) in shaped_frames(sent, &mut dec).iter().enumerate() {
         for &s in &gained(frame, 1.0, 1, j == 0) {
-            let v = ring_sample(s);
+            let v = lim.process_mono(s);
             out.push((v, v));
         }
     }
@@ -94,7 +95,7 @@ fn reference(sent: &[Sent]) -> Vec<(i16, i16)> {
 fn the_voice_is_whole_across_the_talkers_own_epoch_change() {
     for n in 0..=10 {
         let (played, sent, new_epoch) = run(true, n);
-        let played: Vec<(i16, i16)> = played.into_iter().flatten().collect();
+        let played: Vec<(f32, f32)> = played.into_iter().flatten().collect();
         assert_frames_eq(&format!("grace, listener merges {n} packets later"), &played, &reference(&sent));
         // The grace ended inside the talkspurt: the rest went out under the new epoch.
         let grace_frames = (SEALING_GRACE.as_millis() / 20) as usize;
@@ -107,7 +108,7 @@ fn the_voice_is_whole_across_the_talkers_own_epoch_change() {
 fn sealing_with_the_new_epoch_at_once_left_a_gap() {
     for n in 0..=10 {
         let (played, sent, _) = run(false, n);
-        let played: Vec<(i16, i16)> = played.into_iter().flatten().collect();
+        let played: Vec<(f32, f32)> = played.into_iter().flatten().collect();
         let same = played == reference(&sent);
         assert_eq!(same, n == 0, "listener merges {n} packets later: identical = {same}");
     }

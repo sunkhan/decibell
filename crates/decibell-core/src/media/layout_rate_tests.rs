@@ -258,13 +258,17 @@ fn a_steady_tone_is_coded_as_it_is() {
     }
 }
 
-/// Where `got` from `from` on equals `want` shifted by a lag in `-max..=max`
-/// sample for sample (both ears): the lag, or None.
+/// Where `got` from `from` on matches `want` shifted by a lag in `-max..=max`
+/// within sub-16-bit precision (`< 1e-5` ≈ −100 dBFS, both ears): the lag, or None.
 fn exact_lag(got: &[(f32, f32)], want: &[(f32, f32)], from: usize, to: usize, max: i64) -> Option<i64> {
+    const EPS: f32 = 1e-5;
     (-max..=max).find(|&d| {
         (from..to).all(|t| {
             let u = t as i64 - d;
-            u >= 0 && (u as usize) < want.len() && got[t] == want[u as usize]
+            u >= 0
+                && (u as usize) < want.len()
+                && (got[t].0 - want[u as usize].0).abs() <= EPS
+                && (got[t].1 - want[u as usize].1).abs() <= EPS
         })
     })
 }
@@ -476,13 +480,18 @@ impl Ear for Both {
     }
 }
 
+/// Silence threshold below 16-bit LSB (`1/32768 ≈ 3.05e-5`, −90 dBFS): with f32
+/// peer rings, fade tails and sinc-resampler ringing decay below −90 dBFS without
+/// truncating to exact `0.0`.
+const SILENCE_EPS: f32 = 1.0 / 32768.0;
+
 /// Where the talkspurt that starts at or after `start` begins: the first
 /// sound after at least 1 ms of silence (a listener that heard the talker
 /// before plays the old talkspurt out first).
 fn new_talkspurt(out: &[(f32, f32)], start: usize) -> Option<usize> {
     let mut zeros = 0usize;
     for (i, f) in out.iter().enumerate().skip(start) {
-        if f.0 == 0.0 && f.1 == 0.0 {
+        if f.0.abs() < SILENCE_EPS && f.1.abs() < SILENCE_EPS {
             zeros += 1;
         } else if zeros >= 48 {
             return Some(i);
@@ -541,7 +550,12 @@ fn a_studio_switch_ends_as_if_the_talker_had_started_in_studio_mode() {
             let what = format!("{rate} Hz, Studio Mode switched on again (Studio ended: {first_end:?}, mono ended: {second_end:?}, {} ms to reopen)", gap * 20);
             let (fa, fb) = (new_talkspurt(&ears.a.out, start).expect("a heard it"), new_talkspurt(&ears.b.out, start).expect("b heard it"));
             let n = 80 * per_step;
-            let differ = (0..n).filter(|&i| ears.a.out[fa + i] != ears.b.out[fb + i]).count();
+            let differ = (0..n)
+                .filter(|&i| {
+                    (ears.a.out[fa + i].0 - ears.b.out[fb + i].0).abs() > 1e-5
+                        || (ears.a.out[fa + i].1 - ears.b.out[fb + i].1).abs() > 1e-5
+                })
+                .count();
             println!(
                 "{what}: our ears from the first sample of the new talkspurt ({} ms after the switch) against a fresh listener's: {differ} of {n} frames differ",
                 (fa - start) * 1000 / rate as usize
@@ -567,8 +581,8 @@ fn the_last_frame_of_a_format_is_faded_not_concealed() {
             tx.switch_studio(&mut rx, true, 0);
             tx.run(&mut rx, 40, false);
             // The old talkspurt: from its first sound to the silence after it.
-            let first = rx.out.iter().position(|f| f.0 != 0.0).expect("heard");
-            let end = rx.out[first..].windows(48).position(|w| w.iter().all(|f| f.0 == 0.0)).expect("a gap") + first;
+            let first = rx.out.iter().position(|f| f.0.abs() >= SILENCE_EPS).expect("heard");
+            let end = rx.out[first..].windows(48).position(|w| w.iter().all(|f| f.0.abs() < SILENCE_EPS)).expect("a gap") + first;
             end - first
         };
         let (ended, switched) = (span(Closing::Arrives), span(Closing::NotSent));
@@ -652,7 +666,11 @@ fn a_device_back_after_a_switch_plays_nothing_of_the_old_layout() {
             tx.run(&mut rx, 20, true);
             println!("{what}: the device back after the switch starts with {:?}", &rx.out[back..back + 2]);
             if !studio {
-                assert_eq!(rx.out[back], (0.0, 0.0), "{what}: the device back played the old layout's samples first");
+                assert!(
+                    rx.out[back].0.abs() < SILENCE_EPS && rx.out[back].1.abs() < SILENCE_EPS,
+                    "{what}: the device back played the old layout's samples first: {:?}",
+                    rx.out[back]
+                );
             }
             let (step, at) = max_step(&rx.left()[back..]);
             assert!(step <= 1.6 * steady + 4.0 / 32768.0, "{what}: a step of {step:.4} at frame {} after the device came back (steady {steady:.4})", back + at);
