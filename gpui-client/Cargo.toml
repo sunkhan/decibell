@@ -29,6 +29,7 @@ members = [
     "crates/decibell-platform",
     "crates/decibell-media",
     "crates/decibell-release",
+    "crates/decibell-installer",
     "crates/decibell-panic",
 ]
 # Path dependencies under the workspace directory would otherwise become members: GPUI's

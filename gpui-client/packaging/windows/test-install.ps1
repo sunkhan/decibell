@@ -1,9 +1,10 @@
-<#
+﻿<#
 .SYNOPSIS
   Installs the Windows installer silently into a temporary folder, checks what it put where (files,
-  the decibell:// keys HANDOFF.md §6 lists, Apps & features, the Start menu shortcut with the
+  the decibell:// keys HANDOFF.md §6 lists, Apps & features, the Desktop shortcut with the
   AppUserModelID), runs `decibell.exe --version` from the install (every DLL it imports must load),
-  then uninstalls silently and checks that nothing is left. For CI (the dry run) and the owner.
+  verifies `/S /UPDATE` stages `previous\`, then uninstalls silently and checks that nothing is left.
+  For CI (the dry run) and the owner.
 #>
 param([Parameter(Mandatory)] [string] $Installer, [Parameter(Mandatory)] [string] $Version)
 $ErrorActionPreference = 'Stop'
@@ -35,10 +36,12 @@ foreach ($path in $want.Keys) {
 $uninstall = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\DecibellNative'
 if ($uninstall.DisplayVersion -ne $Version) { Fail "Apps & features shows $($uninstall.DisplayVersion)" }
 
-$lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Decibell Native.lnk'
-if (-not (Test-Path $lnk)) { Fail "no Start menu shortcut at $lnk" }
+$desktopLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Decibell Native.lnk'
+$startMenuLnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Decibell Native.lnk'
+if (-not (Test-Path $desktopLnk)) { Fail "no Desktop shortcut at $desktopLnk" }
+if (Test-Path $startMenuLnk) { Fail "Start Menu shortcut should not be created by default at $startMenuLnk" }
 $shell = New-Object -ComObject Shell.Application
-$item = $shell.NameSpace((Split-Path $lnk)).ParseName((Split-Path $lnk -Leaf))
+$item = $shell.NameSpace((Split-Path $desktopLnk)).ParseName((Split-Path $desktopLnk -Leaf))
 $aumid = $item.ExtendedProperty('System.AppUserModel.ID')
 Write-Host "shortcut AppUserModelID: '$aumid'"
 if ($aumid -ne 'com.decibell.native') { Fail "the shortcut's AppUserModelID is '$aumid'" }
@@ -50,13 +53,20 @@ $said = (Get-Content $out -Raw).Trim()
 if ($said -ne "decibell $Version") { Fail "--version said '$said'" }
 Write-Host "installed and ran: $said"
 
+# Verify `/S /UPDATE` stages existing files into `previous\` and replaces cleanly.
+$up = Start-Process -FilePath $Installer -ArgumentList '/S', '/UPDATE', "/D=$dir" -Wait -PassThru
+if ($up.ExitCode -ne 0) { Fail "the /UPDATE run exited $($up.ExitCode)" }
+if (-not (Test-Path "$dir\previous\decibell.exe")) { Fail "/UPDATE did not stage previous\\decibell.exe" }
+if (Test-Path $startMenuLnk) { Fail "/UPDATE created an unchecked Start Menu shortcut" }
+Write-Host "update staging verified"
+
 $u = Start-Process -FilePath "$dir\Uninstall Decibell.exe" -ArgumentList '/S' -Wait -PassThru
 if ($u.ExitCode -ne 0) { Fail "the uninstaller exited $($u.ExitCode)" }
-# NSIS's uninstaller copies itself to %TEMP% and returns at once: wait for the folder to go.
+# The uninstaller relocates itself to %TEMP% and returns at once: wait for the folder to go.
 for ($i = 0; $i -lt 60 -and (Test-Path "$dir\decibell.exe"); $i++) { Start-Sleep -Milliseconds 500 }
 Start-Sleep -Seconds 2
 if (Test-Path $dir) { Fail "left behind: $((Get-ChildItem -Recurse $dir | Select-Object -ExpandProperty FullName) -join ', ')" }
 if (Test-Path $key) { Fail "decibell:// is still registered" }
 if (Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\DecibellNative') { Fail "still in Apps & features" }
-if (Test-Path $lnk) { Fail "the shortcut is still there" }
+if (Test-Path $desktopLnk) { Fail "the Desktop shortcut is still there" }
 Write-Host "uninstalled cleanly"

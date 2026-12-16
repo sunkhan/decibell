@@ -25,6 +25,7 @@ on:
       - "gpui-client/VERSION"
       - "gpui-client/packaging/**"
       - "gpui-client/crates/decibell-release/**"
+      - "gpui-client/crates/decibell-installer/**"
       - "gpui-client/crates/decibell-app/Cargo.toml"
       - "gpui-client/crates/decibell-app/build.rs"
       - "gpui-client/crates/decibell-app/build/**"
@@ -336,10 +337,10 @@ jobs:
       - name: Fetch the assets
         run: node tools/fetch-assets.mjs
 
-      - name: Unit tests of the release crate
+      - name: Unit tests of the release and installer crates
         env:
           CMAKE_POLICY_VERSION_MINIMUM: "3.5"
-        run: cargo test --locked -p decibell-release
+        run: cargo test --locked -p decibell-release -p decibell-installer
 
       - name: Build the ship binary
         env:
@@ -359,11 +360,6 @@ jobs:
       - name: Package (installer)
         shell: pwsh
         run: |
-          if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
-            $nsis = "${env:ProgramFiles(x86)}\NSIS"
-            if (-not (Test-Path "$nsis\makensis.exe")) { choco install nsis --no-progress -y; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
-            $env:Path = "$nsis;$env:Path"
-          }
           $resources = if (Test-Path target\resources) { "target\resources" } else { "" }
           packaging\windows\package.ps1 -Binary target\release\decibell.exe -Out target\packages -Resources $resources
 
