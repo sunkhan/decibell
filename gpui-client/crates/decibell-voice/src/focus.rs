@@ -29,11 +29,9 @@ use gpui::{
     Window, canvas, div, prelude::*, px,
 };
 
-use crate::dock::{Tone, dock_button, dock_divider};
 use crate::scrim::{self, LiveSize, black, white};
 use crate::state::VoiceUi;
 use crate::video_events::{StreamStateChanged, StreamStates};
-use crate::volume::VolumeControl;
 
 /// Overlays hide after the pointer has been still this long.
 pub const OVERLAY_HIDE: Duration = Duration::from_millis(2500);
@@ -96,20 +94,15 @@ impl FocusView {
         let model = Model::global(cx).clone();
         let voice = model.live.voice.clone();
         let states = StreamStates::global(cx);
-        let ui = VoiceUi::global(cx);
-        let mut last_vol = ui.read(cx).stream_gain.volume;
         let subs = vec![
             cx.observe(&voice.watching, |this, _, cx| this.follow(cx)),
             cx.observe(&voice.streams, |this, _, cx| this.follow(cx)),
             cx.observe(&voice.session, |_, _, cx| cx.notify()),
             cx.observe(&voice.takeover, |_, _, cx| cx.notify()),
             cx.observe(&model.live.friends, |_, _, cx| cx.notify()),
-            cx.observe(&ui, move |_, ui, cx| {
-                let vol = ui.read(cx).stream_gain.volume;
-                if vol != last_vol {
-                    last_vol = vol;
-                    cx.notify();
-                }
+            cx.observe(&model.settings, |this, s, cx| {
+                let want = s.read(cx).get().show_stream_stats;
+                this.set_stats(want, cx);
             }),
         ];
         let mut watch = Watch::new();
@@ -121,7 +114,7 @@ impl FocusView {
             fullscreen: false,
             overlay: false,
             hide_timer: None,
-            stats: false,
+            stats: model.settings.read(cx).get().show_stream_stats,
             stats_timer: None,
             sampler: StatsSampler::new(),
             rates: None,
@@ -160,12 +153,12 @@ impl FocusView {
 
     /// Pre-seeds the inner stage origin & size from `VoicePane`'s body bounds so tile-focus
     /// animations can start on frame 0 with no 1-frame flash before the first layout pass.
-    pub fn seed_stage_bounds(&mut self, body_bounds: gpui::Bounds<gpui::Pixels>) {
-        const PAD: f32 = 16.;
-        let w = (f32::from(body_bounds.size.width) - 2. * PAD).floor().max(0.);
-        let h = (f32::from(body_bounds.size.height) - 2. * PAD).floor().max(0.);
+    pub fn seed_stage_bounds(&mut self, body_bounds: gpui::Bounds<gpui::Pixels>, fullscreen: bool) {
+        let pad = if fullscreen { 0. } else { 16. };
+        let w = (f32::from(body_bounds.size.width) - 2. * pad).floor().max(0.);
+        let h = (f32::from(body_bounds.size.height) - 2. * pad).floor().max(0.);
         if w > 0. && h > 0. {
-            self.stage_origin.set(Some(body_bounds.origin + gpui::point(px(PAD), px(PAD))));
+            self.stage_origin.set(Some(body_bounds.origin + gpui::point(px(pad), px(pad))));
             self.measured.set((w, h));
             self.stage_size = (w, h);
         }
@@ -259,8 +252,11 @@ impl FocusView {
         }));
     }
 
-    fn toggle_stats(&mut self, cx: &mut Context<Self>) {
-        self.stats = !self.stats;
+    fn set_stats(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.stats == enabled {
+            return;
+        }
+        self.stats = enabled;
         self.stats_timer = None;
         if self.stats && self.shown.is_some() {
             self.start_stats_timer(cx);
@@ -274,14 +270,6 @@ impl FocusView {
             self.rates = Some(self.sampler.sample(&stats));
             cx.notify();
         }
-    }
-
-    fn set_volume(&mut self, volume: u16, cx: &mut Context<Self>) {
-        VoiceUi::global(cx).update(cx, |u, cx| u.set_stream_volume(volume, cx));
-    }
-
-    fn toggle_volume_mute(&mut self, cx: &mut Context<Self>) {
-        VoiceUi::global(cx).update(cx, |u, cx| u.toggle_stream_mute(cx));
     }
 
     fn set_stage_size(&mut self, size: (f32, f32), cx: &mut Context<Self>) {
@@ -424,39 +412,37 @@ pub fn set_stream_volume(volume: f64, cx: &mut App) {
     decibell_model::actions::voice::set_stream_gain(volume, cx);
 }
 
-/// Escape while the voice view shows a focused stream steps back: fullscreen → the panel → the
-/// grid (`StreamViewPanel`'s keydown listener on `window`). The root calls it for an Escape
-/// nothing focused took (a dialog, a menu, a text field come first); true when it was used. A
-/// listener of this view's own missed the Escape in fullscreen, where the view draws in a layer.
+/// Escape while the voice view is open steps back: fullscreen → windowed, then focused → grid.
+/// The root calls it for an Escape nothing focused took (a dialog, a menu, a text field come
+/// first); true when it was used.
 pub fn escape(cx: &mut App) -> bool {
     let Some(model) = cx.try_global::<Model>().cloned() else { return false };
+    if model.nav.read(cx).active_view != decibell_model::stores::navigation::ActiveView::Voice {
+        return false;
+    }
     let (focused, fullscreen) = {
         let w = model.live.voice.watching.read(cx);
         (w.focused, w.fullscreen)
     };
-    if focused.is_none() || model.nav.read(cx).active_view != decibell_model::stores::navigation::ActiveView::Voice {
-        return false;
-    }
     if fullscreen {
         set_fullscreen(false, cx);
+        true
+    } else if focused.is_some() {
+        unfocus_to_grid(cx);
+        true
     } else {
-        back_to_grid(cx);
+        false
     }
-    true
 }
 
-fn back_to_grid(cx: &mut App) {
+/// Unfocus the active stream back to the voice grid while keeping the current fullscreen state
+/// (so clicking a stream while in fullscreen voice view returns to the fullscreen voice grid).
+fn unfocus_to_grid(cx: &mut App) {
     let model = Model::global(cx).clone();
-    let fullscreen = model.live.voice.watching.read(cx).fullscreen;
-    model.live.voice.watching.update(cx, |w, cx| {
-        if fullscreen {
-            w.set_fullscreen(false, cx);
-        }
-        w.set_focused(None, cx);
-    });
+    model.live.voice.watching.update(cx, |w, cx| w.set_focused(None, cx));
 }
 
-fn set_fullscreen(on: bool, cx: &mut App) {
+pub(crate) fn set_fullscreen(on: bool, cx: &mut App) {
     let model = Model::global(cx).clone();
     model.live.voice.watching.update(cx, |w, cx| w.set_fullscreen(on, cx));
 }
@@ -554,11 +540,10 @@ impl Render for FocusView {
         let model = Model::global(cx).clone();
         let me = model.auth.read(cx).uid;
         let fullscreen = model.live.voice.watching.read(cx).fullscreen;
-        let (connected, in_call, muted, deafened, muted_speaking) = {
+        let (connected, in_call) = {
             let s = model.live.voice.session.read(cx);
-            (s.connected(), s.call_peer.is_some(), s.muted, s.deafened, s.muted_speaking)
+            (s.connected(), s.call_peer.is_some())
         };
-        let speak_blocked = decibell_shell::speak_blocked(&model, cx);
         let Some((uid, viewer)) = self.shown.clone() else {
             crate::takeover::sync_cursor_clip(&self.cursor_clip_active, None, window);
             crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, false, window);
@@ -586,13 +571,10 @@ impl Render for FocusView {
         let fitted = (!fullscreen).then(|| fit_card(self.stage_size, picture_size, 1.)).flatten();
         let video_fit = if !fullscreen && fitted.is_some() && has_picture { Fit::Cover } else { Fit::Contain };
         let encoder = own.then(|| model.live.voice.own_stream.read(cx).live().map(|l| l.encoder.clone())).flatten();
-        let show_volume = !own && info.has_audio;
         // The overlays fade in 150 ms (`transition-opacity duration-150`): frames only while
         // they move.
         let t = motion::transition_flag(window, cx, "focus-overlay", self.overlay, Transition::new(150, motion::EASE));
         decibell_shell::probes::flag("focus-overlay", self.overlay);
-        let show_muted_bubble = fullscreen && decibell_shell::shows_muted_bubble(muted_speaking, speak_blocked) && t > 0.;
-        decibell_shell::probes::flag("fs-muted-speaking-shown", show_muted_bubble);
         let radius = cx.theme().radius_lg;
         // Where the video sits, for the mini-player's shrink (and the grow out of it).
         let ui = VoiceUi::try_global(cx);
@@ -627,18 +609,21 @@ impl Render for FocusView {
         if let Some(grow) = &mut self.grow {
             growing = true;
             let from_tile = grow.from_tile;
-            let inline_origin = (from_tile && !fullscreen).then(|| self.stage_origin.get()).flatten();
-            let build_card = |size: gpui::Size<gpui::Pixels>, fit: Fit, cx: &App| {
+            let inline_origin = from_tile.then(|| self.stage_origin.get()).flatten();
+            let build_card = |size: gpui::Size<gpui::Pixels>, fit: Fit, card_radius: gpui::Pixels, cx: &App| {
+                let inner_radius = (card_radius - px(1.)).max(px(0.));
                 div()
                     .w(size.width)
                     .h(size.height)
                     .overflow_hidden()
-                    .rounded(radius)
-                    .border_1()
-                    .border_color(cx.theme().color_border)
+                    .rounded(card_radius)
+                    .when(!fullscreen, |this| {
+                        this.border_1()
+                            .border_color(cx.theme().color_border)
+                            .shadow(cx.theme().shadow_float.clone())
+                    })
                     .bg(black(1.))
-                    .shadow(cx.theme().shadow_float.clone())
-                    .child(VideoView::new(&viewer).fit(fit).rounded(radius - px(1.)))
+                    .child(VideoView::new(&viewer).fit(fit).rounded(inner_radius))
             };
             match grow.to.get() {
                 None => {
@@ -651,7 +636,7 @@ impl Render for FocusView {
                                 .absolute()
                                 .left(grow.from.left() - origin.x)
                                 .top(grow.from.top() - origin.y)
-                                .child(build_card(grow.from.size, fit, cx)),
+                                .child(build_card(grow.from.size, fit, radius, cx)),
                         );
                     }
                 }
@@ -672,8 +657,9 @@ impl Render for FocusView {
                         let lerp = |a: gpui::Pixels, b: gpui::Pixels| a + (b - a) * e;
                         let (from, at) = (grow.from, gpui::point(lerp(grow.from.left(), to.left()), lerp(grow.from.top(), to.top())));
                         let size = gpui::size(lerp(from.size.width, to.size.width), lerp(from.size.height, to.size.height));
-                        let fit = if from_tile && has_picture { Fit::Cover } else { Fit::Contain };
-                        let card = build_card(size, fit, cx);
+                        let fit = if from_tile && !fullscreen && has_picture { Fit::Cover } else { Fit::Contain };
+                        let card_radius = if fullscreen { lerp(radius, px(0.)) } else { radius };
+                        let card = build_card(size, fit, card_radius, cx);
                         if let Some(origin) = inline_origin {
                             grow_inline = Some(
                                 div()
@@ -695,7 +681,7 @@ impl Render for FocusView {
         }
 
         let own_uid = model.auth.read(cx).uid;
-        let is_own_stream = uid == own_uid;
+        let _ = own_uid;
         let (takeover_kbm, takeover_engaged, takeover_relative, takeover_confine) = {
             let t = model.live.voice.takeover.read(cx);
             (
@@ -729,26 +715,18 @@ impl Render for FocusView {
         let bounds_for_move = self.bounds.clone();
         let bounds_for_down = self.bounds.clone();
         let bounds_for_rdown = self.bounds.clone();
-        let bounds_for_rdown_fs = self.bounds.clone();
         let bounds_for_mdown = self.bounds.clone();
         let bounds_for_x1 = self.bounds.clone();
         let bounds_for_x2 = self.bounds.clone();
+        let bounds_for_key = self.bounds.clone();
         let focus_handle = self.focus.clone();
-        let takeover_btn = crate::takeover::viewer_action_button(
-            uid,
-            &label,
-            info.takeover_enabled,
-            info.takeover_friends_only,
-            is_own_stream,
-            cx,
-        );
         let takeover_chip = crate::takeover::viewer_status_chip(uid, &label, cx);
 
         let overlay_t = if growing { 0. } else { t };
-        // Keep top pills clear of the voice view's floating top header when the focused video
-        // reaches near the top edge (not applicable in fullscreen where that header is hidden).
+        // Keep top pills clear of `VoicePane`'s floating top header (56 px tall) in both windowed
+        // and fullscreen modes.
         let top_inset = if fullscreen {
-            12.
+            60.
         } else {
             let card_h = fitted.map(|(_, h)| h).unwrap_or(self.stage_size.1);
             let video_top = 16. + ((self.stage_size.1 - card_h) / 2.).max(0.);
@@ -761,7 +739,6 @@ impl Render for FocusView {
             .flex()
             .map(|this| match fitted {
                 Some((w, h)) => this.flex_none().w(px(w)).h(px(h)),
-                None if fullscreen => this.flex_1().min_h_0().min_w_0(),
                 None => this.size_full(),
             })
             .items_center()
@@ -769,56 +746,40 @@ impl Render for FocusView {
             .overflow_hidden()
             .when(!growing, |this| this.bg(black(1.)))
             .child(self.bounds.probe())
-            .when(!fullscreen, |this| {
-                let bounds = self.bounds.clone();
-                crate::tiles::tab_stop(this.track_focus(&self.focus), &[], cx)
-                    .cursor_pointer()
-                    .rounded(radius)
-                    .when(!growing, |this| {
-                        this.border_1()
-                            .border_color(if takeover_engaged { theme.color_accent } else { theme.color_border })
-                    })
-                    .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        if !crate::takeover::handle_viewer_mouse_down(uid, bounds_for_rdown.get(), stream_w, stream_h, e, cx) {
-                            crate::state::open_stream_menu(uid, e.position, cx);
-                        }
-                    })
-                    // The keyboard's way to the same menu (audit 2, D-7).
-                    .on_key_down(move |e: &gpui::KeyDownEvent, window, cx| {
-                        if crate::takeover::handle_viewer_key_down(uid, e, window, cx) {
-                            cx.stop_propagation();
-                            return;
-                        }
-                        if decibell_ui::opens_context_menu(&e.keystroke) {
-                            cx.stop_propagation();
-                            crate::state::open_stream_menu(uid, bounds.get().center(), cx);
-                        }
-                    })
-                    .on_click(move |e: &ClickEvent, _, cx| {
-                        if !takeover_kbm && e.click_count() == 1 {
-                            back_to_grid(cx)
-                        }
-                    })
+            .map(|this| {
+                if !fullscreen {
+                    crate::tiles::tab_stop(this.track_focus(&self.focus), &[], cx)
+                        .rounded(radius)
+                        .when(!growing, |this| {
+                            this.border_1()
+                                .border_color(if takeover_engaged { theme.color_accent } else { theme.color_border })
+                        })
+                } else {
+                    this.track_focus(&self.focus)
+                }
             })
-            .when(fullscreen, |this| {
-                // `cursor-none` while the overlays are hidden: `rest_cursor`, from the hide timer.
-                this.track_focus(&self.focus)
-                    .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
-                        if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_rdown_fs.get(), stream_w, stream_h, e, cx) {
-                            cx.stop_propagation();
-                        }
-                    })
-                    .on_key_down(move |e: &gpui::KeyDownEvent, window, cx| {
-                        if crate::takeover::handle_viewer_key_down(uid, e, window, cx) {
-                            cx.stop_propagation();
-                        }
-                    })
-                    .on_click(move |e: &ClickEvent, _, cx| {
-                        if !takeover_kbm && e.click_count() == 2 {
-                            set_fullscreen(false, cx)
-                        }
-                    })
+            .when(!takeover_kbm, |this| this.cursor_pointer())
+            .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                if !crate::takeover::handle_viewer_mouse_down(uid, bounds_for_rdown.get(), stream_w, stream_h, e, cx) {
+                    crate::state::open_stream_menu(uid, e.position, cx);
+                }
+            })
+            // The keyboard's way to the same menu (audit 2, D-7).
+            .on_key_down(move |e: &gpui::KeyDownEvent, window, cx| {
+                if crate::takeover::handle_viewer_key_down(uid, e, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if decibell_ui::opens_context_menu(&e.keystroke) {
+                    cx.stop_propagation();
+                    crate::state::open_stream_menu(uid, bounds_for_key.get().center(), cx);
+                }
+            })
+            .on_click(move |e: &ClickEvent, _, cx| {
+                if !takeover_kbm && e.click_count() == 1 {
+                    unfocus_to_grid(cx)
+                }
             })
             .on_key_up(move |e: &gpui::KeyUpEvent, _, cx| {
                 if crate::takeover::handle_viewer_key_up(uid, e, cx) {
@@ -873,7 +834,9 @@ impl Render for FocusView {
             })
             .on_mouse_move(cx.listener(move |this, e: &gpui::MouseMoveEvent, _, cx| {
                 crate::takeover::handle_viewer_mouse_move(uid, bounds_for_move.get(), stream_w, stream_h, e, cx);
-                this.poke(cx)
+                if !kbm_engaged_now {
+                    this.poke(cx);
+                }
             }))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if !*hovered {
@@ -933,145 +896,26 @@ impl Render for FocusView {
                     )
                     .children(scrim::quality_pill(&info, true, cx)),
             )
-            // Top right: the view controls.
-            .child(
-                div()
-                    .id("focus-controls")
-                    .absolute()
-                    .right_3()
-                    .top(px(top_inset))
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .opacity(overlay_t)
-                    .when(overlay_t == 0., |this| this.invisible())
-                    .when(fullscreen, |this| {
-                        this.child(div().mr_1p5().child(Label::new("Esc to exit").size(11.).color(white(0.5)).nowrap()))
-                    })
-                    .children(takeover_btn)
-                    .child(overlay_button("focus-stats", "Stream stats", IconName::StageStats, self.stats, cx, {
-                        let this = cx.entity().downgrade();
-                        move |_, cx| {
-                            let _ = this.update(cx, |this, cx| this.toggle_stats(cx));
-                        }
-                    }))
-                    .child(overlay_button(
-                        "focus-fullscreen",
-                        if fullscreen { "Exit fullscreen" } else { "Fullscreen" },
-                        if fullscreen { IconName::StageCollapse } else { IconName::StageExpand },
-                        false,
-                        cx,
-                        move |_, cx| set_fullscreen(!fullscreen, cx),
-                    ))
-                    .child(overlay_button("focus-stop", "Stop watching", IconName::StageClose, false, cx, move |_, cx| {
-                        stop_watching(uid, cx)
-                    })),
-            )
-            .when(!fullscreen && show_volume, |this| {
-                let me = cx.entity().downgrade();
-                let me2 = me.clone();
-                let volume = VoiceUi::try_global(cx).map_or(100, |ui| ui.read(cx).stream_gain.volume);
-                this.child(
-                    div().absolute().right_3().bottom_3().opacity(overlay_t).when(overlay_t == 0., |this| this.invisible()).child(
-                        VolumeControl::new("focus-volume", volume)
-                            .probe("focus-volume")
-                            .on_change(move |v, _, cx| {
-                                let _ = me.update(cx, |this, cx| this.set_volume(v, cx));
-                            })
-                            .on_toggle_mute(move |_, cx| {
-                                let _ = me2.update(cx, |this, cx| this.toggle_volume_mute(cx));
-                            }),
-                    ),
-                )
-            })
+            // Top right: subtle exit hint while in fullscreen (all stream controls live in
+            // `VoicePane`'s unified floating bottom islands, and "Show stream stats" lives in the
+            // right-click context menu).
             .when(fullscreen, |this| {
-                let me = cx.entity().downgrade();
-                let me2 = me.clone();
-                let volume = VoiceUi::try_global(cx).map_or(100, |ui| ui.read(cx).stream_gain.volume);
                 this.child(
                     div()
+                        .id("focus-controls")
                         .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_6()
+                        .right_3()
+                        .top(px(top_inset))
                         .flex()
-                        .justify_center()
-                        .opacity(t)
-                        .when(t == 0., |this| this.invisible())
-                        .child(
-                            div()
-                                .id("focus-fullscreen-dock")
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .rounded(radius)
-                                .border_1()
-                                .border_color(white(0.1))
-                                .bg(black(0.7))
-                                .p_1p5()
-                                .shadow(theme.shadow_float.clone())
-                                .child(
-                                    dock_button(
-                                        "fs-mute",
-                                        if muted { "Unmute" } else { "Mute" },
-                                        if muted { IconName::StageMicOff } else { IconName::StageMic },
-                                        if muted { Tone::Danger } else { Tone::Soft },
-                                        true,
-                                        cx,
-                                        |_, _, cx| actions::voice::toggle_mute(cx),
-                                    )
-                                    .when(show_muted_bubble, |this| {
-                                        this.child(decibell_shell::muted_speech_bubble("fs-muted-speaking", cx))
-                                    }),
-                                )
-                                .child(dock_button(
-                                    "fs-deafen",
-                                    if deafened { "Undeafen" } else { "Deafen" },
-                                    if deafened { IconName::StageHeadphonesOff } else { IconName::StageHeadphones },
-                                    if deafened { Tone::Danger } else { Tone::Soft },
-                                    true,
-                                    cx,
-                                    |_, _, cx| actions::voice::toggle_deafen(cx),
-                                ))
-                                .when(show_volume, |this| {
-                                    this.child(dock_divider(true, cx)).child(
-                                        VolumeControl::new("fs-volume", volume)
-                                            .probe("fs-volume")
-                                            .on_change(move |v, _, cx| {
-                                                let _ = me.update(cx, |this, cx| this.set_volume(v, cx));
-                                            })
-                                            .on_toggle_mute(move |_, cx| {
-                                                let _ = me2.update(cx, |this, cx| this.toggle_volume_mute(cx));
-                                            }),
-                                    )
-                                })
-                                .child(dock_divider(true, cx))
-                                .child(dock_button(
-                                    "fs-stop-watching",
-                                    "Stop watching",
-                                    IconName::StageEyeOff,
-                                    Tone::Danger,
-                                    true,
-                                    cx,
-                                    move |_, _, cx| stop_watching(uid, cx),
-                                ))
-                                .child(dock_button(
-                                    "fs-exit",
-                                    "Exit fullscreen",
-                                    IconName::StageCollapse,
-                                    Tone::Soft,
-                                    true,
-                                    cx,
-                                    |_, _, cx| set_fullscreen(false, cx),
-                                )),
-                        ),
+                        .items_center()
+                        .gap_1p5()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .opacity(overlay_t)
+                        .when(overlay_t == 0., |this| this.invisible())
+                        .child(Label::new("Esc to exit").size(11.).color(white(0.5)).nowrap()),
                 )
             });
 
-        if fullscreen {
-            return div().size_full().flex().flex_col().bg(black(1.)).child(video_box).into_any_element();
-        }
         let measured = self.measured.clone();
         let stage_origin = self.stage_origin.clone();
         let this = cx.entity().downgrade();
@@ -1092,27 +936,26 @@ impl Render for FocusView {
         )
         .absolute()
         .size_full();
-        div()
+        let stage = div()
+            .relative()
             .size_full()
-            .px_4()
-            .py_4()
-            .child(
-                div()
-                    .relative()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(stage_probe)
-                    .child(video_box)
-                    .children(grow_inline),
-            )
-            .into_any_element()
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(fullscreen, |this| this.bg(black(1.)))
+            .child(stage_probe)
+            .child(video_box)
+            .children(grow_inline);
+        if fullscreen {
+            return stage.into_any_element();
+        }
+        div().size_full().px_4().py_4().child(stage).into_any_element()
     }
 }
 
-/// "Stop watching" over the focused video (`handleStopWatching`): the community watch or the
-/// call's, the watch gone, fullscreen left.
+/// "Stop watching" over the focused video (`handleStopWatching`): in a DM call leaves fullscreen
+/// too; in community voice unfocuses back to the voice grid (staying fullscreen if the voice view
+/// is fullscreen).
 pub fn stop_watching(uid: Uid, cx: &mut App) {
     let model = Model::global(cx).clone();
     let me = model.auth.read(cx).uid;
@@ -1124,11 +967,11 @@ pub fn stop_watching(uid: Uid, cx: &mut App) {
         } else {
             model.live.voice.watching.update(cx, |w, cx| w.remove(uid, cx));
         }
+        if fullscreen {
+            set_fullscreen(false, cx);
+        }
     } else {
         actions::voice::stop_watching_stream(uid, cx);
-    }
-    if fullscreen {
-        set_fullscreen(false, cx);
     }
 }
 

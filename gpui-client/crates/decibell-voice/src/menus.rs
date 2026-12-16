@@ -1160,6 +1160,7 @@ struct StreamMenuFocus {
     reset: FocusHandle,
     duck: FocusHandle,
     amount: FocusHandle,
+    stats: FocusHandle,
     stop: FocusHandle,
     focused_first: bool,
 }
@@ -1174,6 +1175,7 @@ impl StreamMenuFocus {
             reset: handle(),
             duck: handle(),
             amount: handle(),
+            stats: handle(),
             stop: handle(),
             focused_first: false,
         }
@@ -1214,13 +1216,14 @@ fn stream_menu(
     if !model.live.voice.watching.read(cx).list().contains(&owner) {
         return None;
     }
+    let is_focused = model.live.voice.watching.read(cx).focused == Some(owner);
     let info = model.live.voice.streams.read(cx).session(connected.as_ref(), in_call).into_iter().find(|s| s.owner_uid == owner)?;
     let show_audio = owner != me && info.has_audio;
     let volume = VoiceUi::global(cx).read(cx).stream_gain.volume;
     let muted = volume == 0;
-    let (ducking_enabled, ducking_amount) = {
+    let (ducking_enabled, ducking_amount, show_stream_stats) = {
         let s = model.settings.read(cx).get();
-        (s.stream_ducking_enabled, s.stream_ducking_amount.min(100))
+        (s.stream_ducking_enabled, s.stream_ducking_amount.min(100), s.show_stream_stats)
     };
     // The controls in order, for the arrow keys; the first takes focus as the menu opens (after a
     // right click too, as the kit's menus: drawn focused only while the keyboard is in use).
@@ -1233,6 +1236,9 @@ fn stream_menu(
         if ducking_enabled {
             order.push(("amount", focus.amount.clone()));
         }
+    }
+    if is_focused {
+        order.push(("stats", focus.stats.clone()));
     }
     order.push(("stop", focus.stop.clone()));
     if !focus.focused_first {
@@ -1447,6 +1453,60 @@ fn stream_menu(
             });
     }
 
+    if is_focused {
+        let (on_accent, surface_alt) = (theme.color_on_accent, theme.color_bg_lighter);
+        let stats_row = div()
+            .id("stream-menu-stats")
+            .track_focus(&focus.stats)
+            .relative()
+            .children(decibell_shell::probes::probe("stream-menu:stats"))
+            .flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .rounded(radius)
+            .px_2p5()
+            .py_2()
+            .text_color(if show_stream_stats { primary } else { secondary })
+            .hover(move |s| s.bg(hover_bg).text_color(primary))
+            .focus_visible(move |s| s.bg(hover_bg).text_color(primary))
+            .cursor_pointer()
+            .on_click(move |_: &ClickEvent, _, cx| {
+                actions::voice::set_show_stream_stats(!show_stream_stats, cx);
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Icon::new(IconName::StageStats).size(px(15.)).color(if show_stream_stats { accent } else { muted_fg }))
+                    .child(Label::new("Show stream stats").size(13.).weight(500.)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .size_4()
+                    .items_center()
+                    .justify_center()
+                    .rounded(theme.radius_sm)
+                    .border_1()
+                    .border_color(if show_stream_stats { accent } else { divider })
+                    .bg(if show_stream_stats { accent } else { surface_alt })
+                    .when(show_stream_stats, |this| {
+                        this.child(Icon::new(IconName::SettingsCheck).size(px(10.)).stroke_width(3.).color(on_accent))
+                    }),
+            );
+        content = content.child(
+            div()
+                .when(show_audio, |this| this.border_t_1().border_color(divider))
+                .px(px(5.))
+                .py_1()
+                .child(stats_row),
+        );
+    }
+
     let stop_bg = error.opacity(0.1);
     let stop_row = div()
         .id("stream-menu-stop")
@@ -1473,7 +1533,7 @@ fn stream_menu(
 
     content = content.child(
         div()
-            .when(show_audio, |this| this.border_t_1().border_color(divider))
+            .when(show_audio || is_focused, |this| this.border_t_1().border_color(divider))
             .px(px(5.))
             .py_1()
             .child(stop_row),

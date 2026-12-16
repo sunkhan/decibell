@@ -483,14 +483,25 @@ pub fn title_bar_button(cx: &mut App) -> Option<AnyView> {
 }
 
 struct UpdateTitleButton {
-    _sub: Subscription,
+    in_fullscreen: bool,
+    _subs: Vec<Subscription>,
 }
 
 impl UpdateTitleButton {
     fn new(cx: &mut Context<Self>) -> Self {
-        let update = Model::global(cx).update.clone();
-        let sub = cx.observe(&update, |_, _, cx| cx.notify());
-        Self { _sub: sub }
+        let model = Model::global(cx).clone();
+        let in_fullscreen = model.live.voice.watching.read(cx).fullscreen;
+        let subs = vec![
+            cx.observe(&model.update, |_, _, cx| cx.notify()),
+            cx.observe(&model.live.voice.watching, |this, w, cx| {
+                let fs = w.read(cx).fullscreen;
+                if this.in_fullscreen != fs {
+                    this.in_fullscreen = fs;
+                    cx.notify();
+                }
+            }),
+        ];
+        Self { in_fullscreen, _subs: subs }
     }
 }
 
@@ -532,7 +543,7 @@ impl Render for UpdateTitleButton {
             IconName::ContentTransfersArrow
         };
 
-        let show_callout = self_update && dismissed.as_ref() != Some(&version);
+        let show_callout = self_update && dismissed.as_ref() != Some(&version) && !self.in_fullscreen;
         let callout: Option<AnyElement> = show_callout.then(|| {
             let dismiss_version = version.clone();
             let dismiss_model = model.clone();

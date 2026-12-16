@@ -315,7 +315,7 @@ fn streams_in_the_connected_channel(cx: &mut TestAppContext) {
     deliver(&model, cx, [streams("lounge", &[])]);
     assert_eq!(cues.borrow().last(), Some(&Cue::Play(Sound::StreamStop)));
     model.live.voice.watching.read_with(cx, |w, _| {
-        assert!(w.list().is_empty() && w.focused.is_none() && !w.fullscreen);
+        assert!(w.list().is_empty() && w.focused.is_none() && w.fullscreen);
     });
     model.live.voice.streams.read_with(cx, |s, _| assert!(s.of_user(9).is_some(), "other channels keep theirs"));
 }

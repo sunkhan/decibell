@@ -247,8 +247,6 @@ pub fn stream_presence_updated(model: &Model, p: &StreamPresenceUpdatedPayload, 
         }
         if focused.is_some_and(|f| !owners.contains(&f)) {
             w.set_focused(None, cx);
-            // The app leaves window fullscreen when this flips.
-            w.set_fullscreen(false, cx);
         }
     });
     act::fetch_missing_thumbnails(model, cx);

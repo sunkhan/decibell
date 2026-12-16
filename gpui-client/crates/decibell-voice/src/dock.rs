@@ -10,13 +10,17 @@ use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, title_toolt
 use gpui::{App, ClickEvent, Context, Hsla, IntoElement, MouseButton, Render, SharedString, Window, div, prelude::*, px};
 
 use crate::state::{PanelPopover, VoiceUi};
+use crate::takeover::{
+    DOCK_SENS_WIDTH, ViewerTakeoverMode, dock_inert_button, dock_sensitivity_stepper,
+    viewer_dock_state,
+};
 
 const BUTTON: f32 = 40.;
 const GAP: f32 = 6.;
 const DIVIDER: f32 = 1. + 2. * 2.;
 const LEAVE: f32 = 56.;
 /// Smooth extend/retract curve for dynamic dock controls (matches Go Live's `SHEET_EASE`).
-const SLOT_TRANSITION: Transition = Transition::new(240, CubicBezier::new(0.22, 1.0, 0.36, 1.0));
+pub(crate) const SLOT_TRANSITION: Transition = Transition::new(240, CubicBezier::new(0.22, 1.0, 0.36, 1.0));
 
 /// `DOCK_TONES`.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -106,6 +110,8 @@ pub struct Dock {
     can_stream: bool,
     /// Focused stream covering the voice stage, if any (adds "Stop watching").
     focused: Option<Uid>,
+    /// Whether the voice view is currently covering the whole window (shows muted-speaking bubble).
+    fullscreen: bool,
     /// "Share sound" at the last settings change.
     share_audio: bool,
     /// Spatial audio enabled at the last settings change.
@@ -123,6 +129,11 @@ impl Dock {
         watch
             .store(&model.live.voice.session, cx)
             .store(&model.live.voice.own_stream, cx)
+            // Live takeover controls in the focused voice dock follow stream flags, grants,
+            // and friendship changes (no-op when not focusing a stream).
+            .store_if(&model.live.voice.streams, cx, |this: &mut Self, _, _| this.focused.is_some())
+            .store_if(&model.live.voice.takeover, cx, |this: &mut Self, _, _| this.focused.is_some())
+            .store_if(&model.live.friends, cx, |this: &mut Self, _, _| this.focused.is_some())
             // The stream-audio button follows "share sound" (and the dock's size with it);
             // the spatial button highlights when spatial audio is enabled.
             .store_if(&model.settings, cx, |this: &mut Self, s, _| {
@@ -141,6 +152,7 @@ impl Dock {
         Self {
             can_stream,
             focused: None,
+            fullscreen: false,
             share_audio,
             spatial_audio,
             audio_bounds: BoundsCell::new(),
@@ -167,6 +179,13 @@ impl Dock {
     pub fn set_focused(&mut self, focused: Option<Uid>, cx: &mut Context<Self>) {
         if self.focused != focused {
             self.focused = focused;
+            cx.notify();
+        }
+    }
+
+    pub fn set_fullscreen(&mut self, fullscreen: bool, cx: &mut Context<Self>) {
+        if self.fullscreen != fullscreen {
+            self.fullscreen = fullscreen;
             cx.notify();
         }
     }
@@ -259,10 +278,13 @@ impl Render for Dock {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::trace("Dock");
         let model = Model::global(cx).clone();
-        let (muted, deafened) = {
+        let (muted, deafened, muted_speaking) = {
             let s = model.live.voice.session.read(cx);
-            (s.muted, s.deafened)
+            (s.muted, s.deafened, s.muted_speaking)
         };
+        let speak_blocked = decibell_shell::speak_blocked(&model, cx);
+        let show_muted_bubble = self.fullscreen && decibell_shell::shows_muted_bubble(muted_speaking, speak_blocked);
+        decibell_shell::probes::flag("fs-muted-speaking-shown", show_muted_bubble);
         let streaming = model.live.voice.own_stream.read(cx).is_live();
         let show_share = self.can_stream || streaming;
         let show_audio = show_share && streaming_audio_button_shown(cx);
@@ -270,10 +292,42 @@ impl Render for Dock {
         let show_stop = focused.is_some();
         let show_mid_divider = show_share || show_stop;
 
+        let takeover_state = viewer_dock_state(focused, cx);
+        let takeover_mode = takeover_state
+            .as_ref()
+            .map(|s| s.mode)
+            .unwrap_or(ViewerTakeoverMode::Hidden);
+        let show_takeover_divider = takeover_mode != ViewerTakeoverMode::Hidden;
+        let show_req_kbm = matches!(
+            takeover_mode,
+            ViewerTakeoverMode::Available { .. } | ViewerTakeoverMode::Pending
+        );
+        let show_req_pad = matches!(takeover_mode, ViewerTakeoverMode::Available { .. });
+        let show_cursor_lock = matches!(
+            takeover_mode,
+            ViewerTakeoverMode::Granted { has_kbm: true, relative_mouse: false, .. }
+        );
+        let show_mouse_3d = matches!(
+            takeover_mode,
+            ViewerTakeoverMode::Granted { has_kbm: true, .. }
+        );
+        let show_sens_3d = matches!(
+            takeover_mode,
+            ViewerTakeoverMode::Granted { has_kbm: true, relative_mouse: true, .. }
+        );
+        let show_release = matches!(takeover_mode, ViewerTakeoverMode::Granted { .. });
+
         let mid_divider_t = motion::transition_flag(window, cx, "voice-dock-mid-divider", show_mid_divider, SLOT_TRANSITION);
         let share_t = motion::transition_flag(window, cx, "voice-dock-share-slot", show_share, SLOT_TRANSITION);
         let audio_t = motion::transition_flag(window, cx, "voice-dock-audio-slot", show_audio, SLOT_TRANSITION);
         let stop_t = motion::transition_flag(window, cx, "voice-dock-stop-slot", show_stop, SLOT_TRANSITION);
+        let takeover_div_t = motion::transition_flag(window, cx, "voice-dock-takeover-divider", show_takeover_divider, SLOT_TRANSITION);
+        let req_kbm_t = motion::transition_flag(window, cx, "voice-dock-takeover-req-kbm", show_req_kbm, SLOT_TRANSITION);
+        let req_pad_t = motion::transition_flag(window, cx, "voice-dock-takeover-req-pad", show_req_pad, SLOT_TRANSITION);
+        let cursor_lock_t = motion::transition_flag(window, cx, "voice-dock-takeover-confine", show_cursor_lock, SLOT_TRANSITION);
+        let mouse_3d_t = motion::transition_flag(window, cx, "voice-dock-takeover-3d", show_mouse_3d, SLOT_TRANSITION);
+        let sens_3d_t = motion::transition_flag(window, cx, "voice-dock-takeover-sens", show_sens_3d, SLOT_TRANSITION);
+        let release_t = motion::transition_flag(window, cx, "voice-dock-takeover-release", show_release, SLOT_TRANSITION);
 
         let mid_divider_slot = animated_slot(mid_divider_t, DIVIDER, dock_divider(false, cx));
         let share_slot = (share_t > 0.001).then(|| {
@@ -327,6 +381,185 @@ impl Render for Dock {
             animated_slot(stop_t, BUTTON, btn)
         }).flatten();
 
+        let takeover_div_slot = animated_slot(takeover_div_t, DIVIDER, dock_divider(false, cx));
+        let req_kbm_slot = (req_kbm_t > 0.001).then(|| {
+            let btn = match takeover_state.as_ref().map(|s| (s.host_uid, &s.host_name, s.mode)) {
+                Some((_, name, ViewerTakeoverMode::Available { friends_blocked: true })) => {
+                    dock_inert_button(
+                        "dock-takeover-request-disabled",
+                        format!("{name} only accepts takeover requests from friends.").into(),
+                        IconName::SettingsRemoteControl,
+                        false,
+                        cx,
+                    )
+                    .into_any_element()
+                }
+                Some((uid, _, ViewerTakeoverMode::Available { friends_blocked: false })) => {
+                    dock_button(
+                        "dock-takeover-request",
+                        "Request remote control (KB+M & controller)",
+                        IconName::SettingsRemoteControl,
+                        Tone::Soft,
+                        false,
+                        cx,
+                        move |_, _, cx| {
+                            actions::takeover::viewer_request(
+                                uid,
+                                actions::takeover::CAP_KB_MOUSE | actions::takeover::CAP_GAMEPAD,
+                                cx,
+                            )
+                        },
+                    )
+                    .into_any_element()
+                }
+                Some((_, _, ViewerTakeoverMode::Pending)) => dock_button(
+                    "dock-takeover-cancel",
+                    "Requesting remote control… Click to cancel",
+                    IconName::SettingsRemoteControl,
+                    Tone::On,
+                    false,
+                    cx,
+                    |_, _, cx| actions::takeover::viewer_release(cx),
+                )
+                .into_any_element(),
+                _ => departing_dock_button(IconName::SettingsRemoteControl, Tone::Soft, cx).into_any_element(),
+            };
+            animated_slot(req_kbm_t, BUTTON, btn)
+        }).flatten();
+        let req_pad_slot = (req_pad_t > 0.001).then(|| {
+            let btn = match takeover_state.as_ref().map(|s| (s.host_uid, &s.host_name, s.mode)) {
+                Some((_, name, ViewerTakeoverMode::Available { friends_blocked: true })) => {
+                    dock_inert_button(
+                        "dock-takeover-pad-disabled",
+                        format!("{name} only accepts takeover requests from friends.").into(),
+                        IconName::StageGamepad,
+                        false,
+                        cx,
+                    )
+                    .into_any_element()
+                }
+                Some((uid, _, ViewerTakeoverMode::Available { friends_blocked: false })) => {
+                    dock_button(
+                        "dock-takeover-pad",
+                        "Request controller access (co-op)",
+                        IconName::StageGamepad,
+                        Tone::Soft,
+                        false,
+                        cx,
+                        move |_, _, cx| {
+                            actions::takeover::viewer_request(uid, actions::takeover::CAP_GAMEPAD, cx)
+                        },
+                    )
+                    .into_any_element()
+                }
+                _ => departing_dock_button(IconName::StageGamepad, Tone::Soft, cx).into_any_element(),
+            };
+            animated_slot(req_pad_t, BUTTON, btn)
+        }).flatten();
+        let cursor_lock_slot = (cursor_lock_t > 0.001).then(|| {
+            let btn = match takeover_mode {
+                ViewerTakeoverMode::Granted {
+                    has_kbm: true,
+                    relative_mouse: false,
+                    confine_cursor,
+                } => dock_button(
+                    "dock-takeover-confine",
+                    if confine_cursor {
+                        "Allow cursor to leave stream area (Ctrl+Alt+C)"
+                    } else {
+                        "Lock cursor inside stream area (Ctrl+Alt+C)"
+                    },
+                    IconName::StageCursorLock,
+                    if confine_cursor { Tone::On } else { Tone::Soft },
+                    false,
+                    cx,
+                    move |_, window, cx| {
+                        if confine_cursor {
+                            window.set_cursor_clip(None);
+                            actions::takeover::viewer_set_confine_cursor(false, cx);
+                        } else {
+                            actions::takeover::viewer_set_confine_cursor(true, cx);
+                            actions::takeover::viewer_set_engaged(true, cx);
+                        }
+                    },
+                )
+                .into_any_element(),
+                _ => departing_dock_button(IconName::StageCursorLock, Tone::Soft, cx).into_any_element(),
+            };
+            animated_slot(cursor_lock_t, BUTTON, btn)
+        }).flatten();
+        let mouse_3d_slot = (mouse_3d_t > 0.001).then(|| {
+            let btn = match takeover_mode {
+                ViewerTakeoverMode::Granted {
+                    has_kbm: true,
+                    relative_mouse,
+                    ..
+                } => dock_button(
+                    "dock-takeover-3d",
+                    if relative_mouse {
+                        "Switch to normal cursor mode (Ctrl+Alt+L)"
+                    } else {
+                        "Enable 3D Mouse pointer lock (Ctrl+Alt+L)"
+                    },
+                    IconName::StageMouse3d,
+                    if relative_mouse { Tone::On } else { Tone::Soft },
+                    false,
+                    cx,
+                    move |_, window, cx| {
+                        if relative_mouse {
+                            window.set_pointer_lock(None);
+                            actions::takeover::viewer_set_relative_mouse(false, cx);
+                        } else {
+                            window.set_cursor_clip(None);
+                            actions::takeover::viewer_set_relative_mouse(true, cx);
+                            actions::takeover::viewer_set_engaged(true, cx);
+                        }
+                    },
+                )
+                .into_any_element(),
+                _ => departing_dock_button(IconName::StageMouse3d, Tone::Soft, cx).into_any_element(),
+            };
+            animated_slot(mouse_3d_t, BUTTON, btn)
+        }).flatten();
+        let sens_3d_slot = (sens_3d_t > 0.001).then(|| {
+            let sens = takeover_state
+                .as_ref()
+                .map_or(1.0, |s| s.relative_sensitivity);
+            let el = if show_sens_3d {
+                dock_sensitivity_stepper("dock-takeover", sens, false, cx).into_any_element()
+            } else {
+                div()
+                    .flex_none()
+                    .h_10()
+                    .w(px(DOCK_SENS_WIDTH))
+                    .rounded(cx.theme().radius_md)
+                    .bg(cx.theme().color_surface_hover)
+                    .into_any_element()
+            };
+            animated_slot(sens_3d_t, DOCK_SENS_WIDTH, el)
+        }).flatten();
+        let release_slot = (release_t > 0.001).then(|| {
+            let btn = if show_release {
+                dock_button(
+                    "dock-takeover-release",
+                    "Release remote control",
+                    IconName::StageRemoteOff,
+                    Tone::Danger,
+                    false,
+                    cx,
+                    |_, window, cx| {
+                        window.set_cursor_clip(None);
+                        window.set_pointer_lock(None);
+                        actions::takeover::viewer_release(cx);
+                    },
+                )
+                .into_any_element()
+            } else {
+                departing_dock_button(IconName::StageRemoteOff, Tone::Danger, cx).into_any_element()
+            };
+            animated_slot(release_t, BUTTON, btn)
+        }).flatten();
+
         let theme = cx.theme();
         let on_hover_cb = self.on_hover_cb.clone();
         div()
@@ -351,15 +584,20 @@ impl Render for Dock {
                     .flex_none()
                     .items_center()
                     .gap(px(GAP))
-                    .child(dock_button(
-                        "dock-mute",
-                        if muted { "Unmute" } else { "Mute" },
-                        if muted { IconName::StageMicOff } else { IconName::StageMic },
-                        if muted { Tone::Danger } else { Tone::Soft },
-                        false,
-                        cx,
-                        |_, _, cx| actions::voice::toggle_mute(cx),
-                    ))
+                    .child(
+                        dock_button(
+                            "dock-mute",
+                            if muted { "Unmute" } else { "Mute" },
+                            if muted { IconName::StageMicOff } else { IconName::StageMic },
+                            if muted { Tone::Danger } else { Tone::Soft },
+                            false,
+                            cx,
+                            |_, _, cx| actions::voice::toggle_mute(cx),
+                        )
+                        .when(show_muted_bubble, |this| {
+                            this.child(decibell_shell::muted_speech_bubble("fs-muted-speaking", cx))
+                        }),
+                    )
                     .child(dock_button(
                         "dock-deafen",
                         if deafened { "Undeafen" } else { "Deafen" },
@@ -390,6 +628,13 @@ impl Render for Dock {
             .children(share_slot)
             .children(audio_slot)
             .children(stop_slot)
+            .children(takeover_div_slot)
+            .children(req_kbm_slot)
+            .children(req_pad_slot)
+            .children(cursor_lock_slot)
+            .children(mouse_3d_slot)
+            .children(sens_3d_slot)
+            .children(release_slot)
             .child(
                 div()
                     .flex()

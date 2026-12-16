@@ -31,17 +31,18 @@ use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, ScrollArea,
 use decibell_video::{Fit, VideoView, Viewer};
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, ClickEvent, ClipboardItem, Context, Entity, IntoElement, Pixels, Render,
-    SharedString, StyleRefinement, Subscription, Window, anchored, canvas, div, linear_color_stop, linear_gradient,
-    point, prelude::*, px, size, transparent_black,
+    SharedString, StyleRefinement, Subscription, Task, Window, anchored, canvas, div, linear_color_stop,
+    linear_gradient, point, prelude::*, px, size, transparent_black,
 };
 
-use crate::dock::{Dock, HeaderStats};
+use crate::dock::{Dock, HeaderStats, SLOT_TRANSITION, Tone, dock_button, dock_divider};
 use crate::focus::FocusView;
 use crate::layout::{self, Mode, Stage, TILE_GAP};
 use crate::people::{People, PeopleHost, TileContext};
 use crate::scrim::black;
-use crate::state::{PanelPopover, VoiceUi};
+use crate::state::VoiceUi;
 use crate::tiles::{HiddenStreamData, StreamData, StreamOverflowData, StreamOverflowTile, StreamTile};
+use crate::volume::VolumeControl;
 
 /// Padding of the stage's scroll box (`p-6`): the measured content box is inside it.
 const PAD_X: f32 = 24.;
@@ -104,9 +105,14 @@ pub struct VoicePane {
     nickname: NicknameWatch,
     /// The header's MLS badge: a tab stop while it copies the privacy code (audit 2, C-41).
     e2ee_focus: gpui::FocusHandle,
-    /// Pointer hover state over the voice view and its occluded dock (drives auto-hiding chrome).
+    /// Pointer hover state over the voice view, header, and bottom islands (drives auto-hiding chrome).
     pane_hovered: bool,
+    header_hovered: bool,
     dock_hovered: bool,
+    utility_dock_hovered: bool,
+    /// Fullscreen auto-hide chrome visibility & 2.5 s idle timer (active only while in fullscreen).
+    fs_chrome_awake: bool,
+    fs_hide_timer: Option<Task<()>>,
     /// Active shrink animation when returning from a focused stream back to the grid.
     unfocus: Option<UnfocusAnim>,
     _subs: Vec<Subscription>,
@@ -151,9 +157,19 @@ impl VoicePane {
                 let _ = pane_weak.update(cx, |this, cx| this.set_dock_hovered(hovered, cx));
             })
         });
-        // Posters are kept while the voice view shows.
+        // Posters are kept while the voice view shows; also clear voice-view fullscreen if this
+        // pane unmounts while not in a DM call so the window can never stay stuck in fullscreen.
         cx.defer(decibell_model::actions::voice::retain_thumbnails);
-        cx.on_release(|_, cx| decibell_model::actions::voice::release_thumbnails(cx)).detach();
+        cx.on_release(|_, cx| {
+            decibell_model::actions::voice::release_thumbnails(cx);
+            if let Some(model) = cx.try_global::<Model>().cloned()
+                && model.live.voice.session.read(cx).call_peer.is_none()
+                && model.live.voice.watching.read(cx).fullscreen
+            {
+                cx.defer(move |cx| crate::focus::set_fullscreen(false, cx));
+            }
+        })
+        .detach();
         crate::codecs::ensure_caps(cx);
         let mut pane = Self {
             _subs: subs,
@@ -193,7 +209,11 @@ impl VoicePane {
                 focus
             },
             pane_hovered: false,
+            header_hovered: false,
             dock_hovered: false,
+            utility_dock_hovered: false,
+            fs_chrome_awake: false,
+            fs_hide_timer: None,
             unfocus: None,
             _watch: watch,
         };
@@ -350,10 +370,11 @@ impl VoicePane {
             self.focus = None;
         } else if self.focus.is_none() {
             let body_bounds = self.body_bounds.get();
+            let fs = watching.fullscreen;
             self.focus = Some(cx.new(|cx| {
                 let mut view = FocusView::new(cx);
                 if let Some(bounds) = body_bounds {
-                    view.seed_stage_bounds(bounds);
+                    view.seed_stage_bounds(bounds, fs);
                 }
                 view
             }));
@@ -362,11 +383,12 @@ impl VoicePane {
             && let Some(bounds) = self.body_bounds.get()
             && let Some(focus) = &self.focus
         {
-            focus.update(cx, |view, _| view.seed_stage_bounds(bounds));
+            focus.update(cx, |view, _| view.seed_stage_bounds(bounds, watching.fullscreen));
         }
         self.dock.update(cx, |d, cx| {
             d.set_can_stream(can_stream, cx);
             d.set_focused(focused, cx);
+            d.set_fullscreen(watching.fullscreen, cx);
         });
 
         let shown = Shown {
@@ -376,7 +398,7 @@ impl VoicePane {
             hidden_streams,
             channel_name,
             focused,
-            fullscreen: watching.fullscreen && focused.is_some(),
+            fullscreen: watching.fullscreen,
             can_stream,
             can_invite,
             server_name,
@@ -385,6 +407,7 @@ impl VoicePane {
             connected: connected.is_some(),
         };
         let prev_focused = self.shown.focused;
+        let prev_fullscreen = self.shown.fullscreen;
         if shown.focused.is_some() {
             self.unfocus = None;
         } else if let Some(prev_uid) = prev_focused
@@ -405,6 +428,18 @@ impl VoicePane {
         self.nickname.follow(server, shown.focused.unwrap_or(0), cx);
         if shown != self.shown {
             self.shown = shown;
+            if !prev_fullscreen && self.shown.fullscreen {
+                self.header_hovered = false;
+                self.dock_hovered = false;
+                self.utility_dock_hovered = false;
+                self.poke_fullscreen_chrome(cx);
+            } else if prev_fullscreen && !self.shown.fullscreen {
+                self.fs_hide_timer = None;
+                self.fs_chrome_awake = false;
+                self.header_hovered = false;
+                self.dock_hovered = false;
+                self.utility_dock_hovered = false;
+            }
             crate::trace("VoicePane::relayout notify");
             cx.notify();
         }
@@ -417,20 +452,68 @@ impl VoicePane {
         }
     }
 
-    fn set_dock_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
-        if self.dock_hovered != hovered {
-            self.dock_hovered = hovered;
+    fn set_header_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if self.header_hovered != hovered {
+            self.header_hovered = hovered;
+            if !hovered && self.shown.fullscreen {
+                self.poke_fullscreen_chrome(cx);
+            }
             cx.notify();
         }
     }
 
+    fn set_dock_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if self.dock_hovered != hovered {
+            self.dock_hovered = hovered;
+            if !hovered && self.shown.fullscreen {
+                self.poke_fullscreen_chrome(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn set_utility_dock_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if self.utility_dock_hovered != hovered {
+            self.utility_dock_hovered = hovered;
+            if !hovered && self.shown.fullscreen {
+                self.poke_fullscreen_chrome(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Wake the floating fullscreen chrome on pointer movement and arm the 2.5 s idle hide timer.
+    fn poke_fullscreen_chrome(&mut self, cx: &mut Context<Self>) {
+        if !self.shown.fullscreen {
+            return;
+        }
+        if !self.fs_chrome_awake {
+            self.fs_chrome_awake = true;
+            cx.notify();
+        }
+        self.fs_hide_timer = Some(cx.spawn(async |this, cx| {
+            cx.background_executor().timer(crate::focus::OVERLAY_HIDE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.fs_hide_timer = None;
+                if this.fs_chrome_awake {
+                    this.fs_chrome_awake = false;
+                    cx.notify();
+                }
+                if this.shown.fullscreen
+                    && this.shown.focused.is_some()
+                    && !this.header_hovered
+                    && !this.dock_hovered
+                    && !this.utility_dock_hovered
+                    && !this.chrome_popover_open(cx)
+                {
+                    crate::focus::rest_cursor(cx);
+                }
+            });
+        }));
+    }
+
     fn chrome_popover_open(&self, cx: &App) -> bool {
-        VoiceUi::try_global(cx).is_some_and(|ui| {
-            matches!(
-                ui.read(cx).popover,
-                Some(PanelPopover::StreamAudio(_) | PanelPopover::SpatialAudio(_) | PanelPopover::Stats(_))
-            )
-        })
+        VoiceUi::try_global(cx).is_some_and(|ui| ui.read(cx).popover.is_some())
     }
 
     /// Keep a subscription to the connected community's channels (the header's name, STREAM).
@@ -500,7 +583,12 @@ impl Render for VoicePane {
         .absolute()
         .size_full();
 
-        let chrome_visible = !s.fullscreen && (self.pane_hovered || self.dock_hovered || self.chrome_popover_open(cx));
+        let popover_open = self.chrome_popover_open(cx);
+        let chrome_visible = if s.fullscreen {
+            self.fs_chrome_awake || self.header_hovered || self.dock_hovered || self.utility_dock_hovered || popover_open
+        } else {
+            self.pane_hovered || self.header_hovered || self.dock_hovered || self.utility_dock_hovered || popover_open
+        };
         let chrome_t = motion::transition_flag(window, cx, "voice-chrome-hover", chrome_visible, CHROME_TRANSITION);
 
         // Smooth shrink animation when unfocusing a stream back to the grid. Rendered in-tree
@@ -521,6 +609,8 @@ impl Render for VoicePane {
                     // Wait one frame for the newly mounted grid tile to record its screen bounds.
                     unfocus_hide_tile = Some(anim.uid);
                     grid_opacity = 0.15;
+                    let start_radius = if s.fullscreen { px(0.) } else { radius };
+                    let inner_radius = (start_radius - px(1.)).max(px(0.));
                     if let Some(origin) = pane_origin {
                         unfocus_el = Some(
                             div()
@@ -530,12 +620,11 @@ impl Render for VoicePane {
                                 .w(anim.from.size.width)
                                 .h(anim.from.size.height)
                                 .overflow_hidden()
-                                .rounded(radius)
-                                .border_1()
-                                .border_color(border_color)
+                                .rounded(start_radius)
+                                .when(!s.fullscreen, |this| this.border_1().border_color(border_color))
                                 .bg(black(1.))
                                 .shadow(shadow_float.clone())
-                                .child(VideoView::new(&anim.viewer).fit(Fit::Cover).rounded(radius - px(1.))),
+                                .child(VideoView::new(&anim.viewer).fit(Fit::Cover).rounded(inner_radius)),
                         );
                     }
                     window.request_animation_frame();
@@ -568,6 +657,8 @@ impl Render for VoicePane {
                                 (at, size(w, h), 1. - e)
                             }
                         };
+                        let card_radius = if s.fullscreen { radius * e } else { radius };
+                        let inner_radius = (card_radius - px(1.)).max(px(0.));
                         if let Some(origin) = pane_origin {
                             unfocus_el = Some(
                                 div()
@@ -577,13 +668,13 @@ impl Render for VoicePane {
                                     .w(sz.width)
                                     .h(sz.height)
                                     .overflow_hidden()
-                                    .rounded(radius)
+                                    .rounded(card_radius)
                                     .border_1()
                                     .border_color(border_color)
                                     .bg(black(1.))
                                     .shadow(shadow_float.clone())
                                     .opacity(layer_opacity)
-                                    .child(VideoView::new(&anim.viewer).fit(Fit::Cover).rounded(radius - px(1.))),
+                                    .child(VideoView::new(&anim.viewer).fit(Fit::Cover).rounded(inner_radius)),
                             );
                         }
                         window.request_animation_frame();
@@ -596,32 +687,22 @@ impl Render for VoicePane {
             }
         }
 
-        // Floating top header overlay: slides smoothly up and fades away when pointer leaves.
-        let header = (!s.fullscreen && chrome_t > 0.).then(|| {
+        // Floating top header overlay: slides smoothly up and fades away when hidden.
+        let header = (chrome_t > 0.).then(|| {
             let offset_y = -22. * (1. - chrome_t);
             div()
+                .id("voice-header-overlay")
                 .absolute()
                 .left_0()
                 .right_0()
                 .top(px(offset_y))
                 .opacity(chrome_t)
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.set_header_hovered(*hovered, cx)))
                 .child(self.header(&s, cx))
         });
         let body: AnyElement = match (s.focused, &self.focus) {
-            (Some(_), Some(focus)) if !s.fullscreen => {
-                div().flex().flex_1().min_h_0().child(focus.clone().cached(StyleRefinement::default().size_full())).into_any_element()
-            }
             (Some(_), Some(focus)) => {
-                // Window fullscreen: the focused view over the whole window, title bar included
-                // (the renderer's `fixed inset-0 z-50`).
-                let bounds = decibell_ui::visible_window_bounds(window, cx);
-                decibell_ui::layer(
-                    8,
-                    anchored()
-                        .position(bounds.origin)
-                        .child(div().w(bounds.size.width).h(bounds.size.height).child(focus.clone())),
-                )
-                .into_any_element()
+                div().flex().flex_1().min_h_0().child(focus.clone().cached(StyleRefinement::default().size_full())).into_any_element()
             }
             _ => div()
                 .relative()
@@ -637,37 +718,156 @@ impl Render for VoicePane {
                 )
                 .into_any_element(),
         };
-        // Floating bottom control dock: slides smoothly downward and fades away when pointer leaves.
-        // Rendered uncached so dynamic control slots (e.g. "Stop watching", "Stream sound") can
-        // smoothly animate the dock's width without clipping or snapping.
-        let dock = (!s.fullscreen && chrome_t > 0.).then(|| {
+        // Floating bottom control bar: main voice dock centered, plus a matching bottom-right
+        // utility island (fullscreen toggle always visible, plus smoothly extending stream volume
+        // slider whenever a stream with audio is focused).
+        let show_volume = s.focused.is_some_and(|uid| {
+            let model = Model::global(cx);
+            let me = model.auth.read(cx).uid;
+            let (connected, in_call) = {
+                let sess = model.live.voice.session.read(cx);
+                (sess.connected(), sess.call_peer.is_some())
+            };
+            let has_audio = model
+                .live
+                .voice
+                .streams
+                .read(cx)
+                .session(connected.as_ref(), in_call)
+                .into_iter()
+                .find(|st| st.owner_uid == uid)
+                .is_some_and(|st| st.has_audio);
+            uid != me && has_audio
+        });
+        let vol_slot_t = motion::transition_flag(window, cx, "voice-utility-volume-slot", show_volume, SLOT_TRANSITION);
+        let utility_dock = {
+            // VolumeControl (40 + 10 + 84 + 10 + 36 + 6 = 186) + gap (6) + divider (5) + gap (6) = 203 px.
+            const VOL_SLOT_W: f32 = 203.;
+            let volume = VoiceUi::try_global(cx).map_or(100, |ui| ui.read(cx).stream_gain.volume);
+            let theme = cx.theme();
+            let vol_slot = (vol_slot_t > 0.001).then(|| {
+                let settled = vol_slot_t >= 0.999;
+                let width = if settled { VOL_SLOT_W } else { VOL_SLOT_W * vol_slot_t };
+                let opacity = if settled { 1. } else { ((vol_slot_t - 0.14) / 0.86).clamp(0., 1.) };
+                let mut vc = VolumeControl::new("focus-volume", volume).dock_style(true);
+                if show_volume {
+                    vc = vc
+                        .probe("focus-volume")
+                        .on_change(|v, _, cx| {
+                            VoiceUi::global(cx).update(cx, |u, cx| u.set_stream_volume(v, cx));
+                        })
+                        .on_toggle_mute(|_, cx| {
+                            VoiceUi::global(cx).update(cx, |u, cx| u.toggle_stream_mute(cx));
+                        });
+                }
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_end()
+                    .h_10()
+                    .w(px(width))
+                    .when(!settled, |this| this.overflow_hidden())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap(px(6.))
+                            .pr(px(6.))
+                            .when(!settled, |this| this.opacity(opacity))
+                            .child(vc)
+                            .child(dock_divider(false, cx)),
+                    )
+            });
+            let fs_now = s.fullscreen;
+            div()
+                .id("focus-utility-dock")
+                .occlude()
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    this.set_utility_dock_hovered(*hovered, cx)
+                }))
+                .flex()
+                .flex_none()
+                .items_center()
+                .rounded(theme.radius_lg)
+                .border_1()
+                .border_color(theme.color_border)
+                .bg(theme.color_bg_light)
+                .p_1p5()
+                .shadow(theme.shadow_float.clone())
+                .children(vol_slot)
+                .child(dock_button(
+                    "focus-fullscreen",
+                    if fs_now { "Exit fullscreen" } else { "Fullscreen" },
+                    if fs_now { IconName::StageCollapse } else { IconName::StageExpand },
+                    Tone::Soft,
+                    false,
+                    cx,
+                    move |_, _, cx| crate::focus::set_fullscreen(!fs_now, cx),
+                ))
+        };
+        let dock = (chrome_t > 0.).then(|| {
             let bottom_y = 16. - 28. * (1. - chrome_t);
             div()
                 .absolute()
-                .left_0()
-                .right_0()
+                .left_4()
+                .right_4()
                 .bottom(px(bottom_y))
                 .flex()
-                .justify_center()
+                .items_center()
+                .gap_3()
                 .opacity(chrome_t)
-                .child(self.dock.clone())
+                .child(div().flex_1().min_w_0())
+                .child(div().flex_none().child(self.dock.clone()))
+                .child(div().flex_1().min_w_0().flex().justify_end().child(utility_dock))
         });
-        let takeover_banner = (!s.fullscreen).then(|| crate::takeover::host_banner(cx)).flatten();
-        div()
+        let takeover_banner = crate::takeover::host_banner(cx);
+        let pane_bg = if s.fullscreen && s.focused.is_some() { black(1.) } else { bg };
+        let pane_root = div()
             .id("voice-pane")
             .relative()
             .size_full()
             .overflow_hidden()
             .flex()
             .flex_col()
-            .bg(bg)
+            .bg(pane_bg)
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| this.set_pane_hovered(*hovered, cx)))
+            .on_mouse_move(cx.listener(|this, _: &gpui::MouseMoveEvent, _, cx| {
+                if !this.shown.fullscreen {
+                    return;
+                }
+                let kbm_engaged = this.shown.focused.is_some_and(|uid| {
+                    let t = Model::global(cx).live.voice.takeover.read(cx);
+                    t.has_kb_mouse(uid) && t.is_engaged(uid)
+                });
+                if !kbm_engaged {
+                    this.poke_fullscreen_chrome(cx);
+                }
+            }))
             .child(pane_origin_probe)
             .children(takeover_banner)
             .child(body)
             .children(unfocus_el)
             .children(header)
-            .children(dock)
+            .children(dock);
+        if s.fullscreen {
+            // Discord-style voice fullscreen: the whole voice view (alone, grid, or focused
+            // stream, plus floating header & docks) covers the entire window above the shell
+            // chrome (layer 1), while popovers (2), context menus (4), tooltips (1+5), incoming
+            // calls (7), modals (10), and toasts (1000) still paint cleanly above it.
+            let bounds = decibell_ui::visible_window_bounds(window, cx);
+            return div()
+                .size_full()
+                .child(decibell_ui::layer(
+                    1,
+                    anchored()
+                        .position(bounds.origin)
+                        .child(div().w(bounds.size.width).h(bounds.size.height).occlude().child(pane_root)),
+                ))
+                .into_any_element();
+        }
+        pane_root.into_any_element()
     }
 }
 

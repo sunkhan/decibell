@@ -5,20 +5,21 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use decibell_common::user_name;
+use decibell_common::{display_name, user_name};
 use decibell_model::actions::takeover::{
     self, CAP_GAMEPAD, CAP_KB_MOUSE, MOUSE_BTN_LEFT, MOUSE_BTN_MIDDLE, MOUSE_BTN_RIGHT,
     MOUSE_BTN_X1, MOUSE_BTN_X2,
 };
 use decibell_model::live::hotkeys::{code_of, event_code};
 use decibell_model::{Model, Uid};
-use decibell_ui::{ActiveTheme as _, Label, title_tooltip};
+use decibell_ui::{ActiveTheme as _, Icon, IconName, Label, title_tooltip};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, DispatchPhase, IntoElement, KeyDownEvent, KeyUpEvent,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, ScrollDelta, ScrollEvent, SharedString, Window, canvas, div, prelude::*,
+    Point, ScrollDelta, ScrollEvent, SharedString, Window, canvas, div, prelude::*, px,
 };
 
+use crate::dock::{Tone, tone_colors};
 use crate::scrim::{black, white};
 
 /// Shown under the "Allow remote control requests" setting when running under X11 on Linux.
@@ -710,7 +711,198 @@ pub fn host_banner(cx: &App) -> Option<AnyElement> {
     Some(rows.into_any_element())
 }
 
-/// Viewer overlay control buttons (placed in `FocusView` / `CallStage` top-right controls).
+/// Width of the compact 3D mouse sensitivity stepper rendered inside a bottom dock island.
+pub const DOCK_SENS_WIDTH: f32 = 104.;
+
+/// Resolved viewer remote-control UI state for a focused stream.
+#[derive(Clone)]
+pub struct ViewerDockTakeover {
+    pub host_uid: Uid,
+    pub host_name: SharedString,
+    pub mode: ViewerTakeoverMode,
+    pub relative_sensitivity: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ViewerTakeoverMode {
+    Hidden,
+    Available { friends_blocked: bool },
+    Pending,
+    Granted {
+        has_kbm: bool,
+        relative_mouse: bool,
+        confine_cursor: bool,
+    },
+}
+
+/// Resolve the viewer's remote-control dock state for `host_uid`.
+pub fn viewer_dock_state(host_uid: Option<Uid>, cx: &App) -> Option<ViewerDockTakeover> {
+    let host_uid = host_uid?;
+    let model = cx.try_global::<Model>()?;
+    let me = model.auth.read(cx).uid;
+    if host_uid == me {
+        return None;
+    }
+    let (connected, in_call) = {
+        let s = model.live.voice.session.read(cx);
+        (s.connected(), s.call_peer.is_some())
+    };
+    let info = model
+        .live
+        .voice
+        .streams
+        .read(cx)
+        .session(connected.as_ref(), in_call)
+        .into_iter()
+        .find(|s| s.owner_uid == host_uid);
+    let server = connected.as_ref().map(|k| k.0);
+    let owner_name = info
+        .as_ref()
+        .map(|i| user_name(host_uid, &i.owner_name, cx))
+        .unwrap_or_else(|| user_name(host_uid, &SharedString::default(), cx));
+    let host_name = display_name(server, host_uid, &owner_name, cx);
+    let t = model.live.voice.takeover.read(cx);
+    let relative_sensitivity = t.relative_sensitivity;
+
+    let mode = if let Some(grant) = t.viewer_grant().filter(|g| g.host_uid == host_uid) {
+        ViewerTakeoverMode::Granted {
+            has_kbm: (grant.caps & CAP_KB_MOUSE) != 0,
+            relative_mouse: grant.relative_mouse,
+            confine_cursor: grant.confine_cursor,
+        }
+    } else if t.viewer_pending_host_uid() == Some(host_uid) {
+        ViewerTakeoverMode::Pending
+    } else if let Some(info) = info
+        && info.takeover_enabled
+    {
+        let friends_blocked =
+            info.takeover_friends_only && !model.live.friends.read(cx).is_friend(host_uid);
+        ViewerTakeoverMode::Available { friends_blocked }
+    } else {
+        ViewerTakeoverMode::Hidden
+    };
+
+    Some(ViewerDockTakeover {
+        host_uid,
+        host_name,
+        mode,
+        relative_sensitivity,
+    })
+}
+
+/// Inert dimmed 40×40 dock button shown when a streamer only allows takeover from friends.
+pub fn dock_inert_button(
+    id: &'static str,
+    title: SharedString,
+    icon: IconName,
+    over_video: bool,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let (bg, _, fg, _) = tone_colors(Tone::Soft, over_video, cx);
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .size_10()
+        .items_center()
+        .justify_center()
+        .rounded(cx.theme().radius_md)
+        .bg(bg)
+        .opacity(0.45)
+        .tooltip(title_tooltip(title))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(Icon::new(icon).size(px(18.)).color(fg))
+}
+
+/// Compact 3D mouse sensitivity stepper (`−  1.00×  +`) styled to sit inside a bottom dock island.
+pub fn dock_sensitivity_stepper(
+    id_prefix: &'static str,
+    sens: f32,
+    over_video: bool,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    let (bg, hover_bg, fg_muted, fg_bright) = if over_video {
+        (white(0.08), white(0.16), white(0.8), white(1.))
+    } else {
+        (
+            theme.color_surface_hover,
+            theme.color_surface_active,
+            theme.color_text_secondary,
+            theme.color_text_bright,
+        )
+    };
+    let label = SharedString::from(format!("{sens:.2}×"));
+    let prefix = gpui::ElementId::from(id_prefix);
+    div()
+        .id((prefix.clone(), "sens"))
+        .flex()
+        .flex_none()
+        .h_10()
+        .w(px(DOCK_SENS_WIDTH))
+        .items_center()
+        .justify_between()
+        .rounded(theme.radius_md)
+        .bg(bg)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .id((prefix.clone(), "sens-down"))
+                .h_full()
+                .w(px(28.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded_l(theme.radius_md)
+                .hover(move |st| st.bg(hover_bg))
+                .cursor_pointer()
+                .tooltip(title_tooltip("Decrease 3D mouse sensitivity"))
+                .on_click(move |_: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    set_relative_mouse_sensitivity(step_sensitivity(sens, -1), cx);
+                })
+                .child(Label::new("−").size(14.).weight(600.).color(fg_muted).nowrap()),
+        )
+        .child(
+            div()
+                .id((prefix.clone(), "sens-reset"))
+                .h_full()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(move |st| st.bg(hover_bg))
+                .cursor_pointer()
+                .tooltip(title_tooltip("3D mouse sensitivity (click to reset to 1.00×)"))
+                .on_click(|_: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    set_relative_mouse_sensitivity(1.0, cx);
+                })
+                .child(Label::new(label).size(12.).weight(600.).color(fg_bright).nowrap()),
+        )
+        .child(
+            div()
+                .id((prefix, "sens-up"))
+                .h_full()
+                .w(px(28.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded_r(theme.radius_md)
+                .hover(move |st| st.bg(hover_bg))
+                .cursor_pointer()
+                .tooltip(title_tooltip("Increase 3D mouse sensitivity"))
+                .on_click(move |_: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    set_relative_mouse_sensitivity(step_sensitivity(sens, 1), cx);
+                })
+                .child(Label::new("+").size(14.).weight(600.).color(fg_muted).nowrap()),
+        )
+}
+
+/// Viewer overlay control buttons (placed in `CallStage` top-right controls).
 pub fn viewer_action_button(
     host_uid: Uid,
     host_label: &str,

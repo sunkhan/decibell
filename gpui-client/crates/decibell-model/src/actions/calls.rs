@@ -522,7 +522,12 @@ pub fn announce_stream_stop(model: &Model, cx: &mut App) {
     model.live.voice.streams.update(cx, |s, cx| {
         s.call_stopped(me, cx);
     });
-    model.live.voice.watching.update(cx, |w, cx| w.remove(me, cx));
+    model.live.voice.watching.update(cx, |w, cx| {
+        if w.focused == Some(me) && w.fullscreen {
+            w.set_fullscreen(false, cx);
+        }
+        w.remove(me, cx);
+    });
 }
 
 /// Open `owner`'s stream in the DM's full view (the peer's is gated through natively).
@@ -553,5 +558,10 @@ pub fn unwatch_call_stream(owner: Uid, cx: &mut App) {
         })
         .detach();
     }
-    model.live.voice.watching.update(cx, |w, cx| w.remove(owner, cx));
+    model.live.voice.watching.update(cx, |w, cx| {
+        if w.focused == Some(owner) && w.fullscreen {
+            w.set_fullscreen(false, cx);
+        }
+        w.remove(owner, cx);
+    });
 }

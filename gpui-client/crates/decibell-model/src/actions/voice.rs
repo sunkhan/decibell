@@ -1081,6 +1081,12 @@ pub fn set_stream_ducking_amount(amount: u8, cx: &mut App) {
     );
 }
 
+/// Toggle whether the stream stats overlay is shown on focused streams (persisted in config).
+pub fn set_show_stream_stats(enabled: bool, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    change(&model, |s| s.show_stream_stats = enabled, cx);
+}
+
 /// The threshold slider (dB, −60..0, half-dB steps). The core takes −96 for the floor
 /// ("always open"). Saved through the settings debounce, so a drag is one write.
 pub fn set_voice_threshold(db: f64, cx: &mut App) {
@@ -1509,10 +1515,13 @@ pub fn end_stream_from_capture(end: StreamEnd, notify: bool, cx: &mut App) {
     }
     model.live.voice.own_stream.update(cx, |o, cx| o.set_phase(OwnStreamPhase::Idle, cx));
     let me = model.auth.read(cx).uid;
+    let in_call = model.live.voice.session.read(cx).call_peer.is_some();
     model.live.voice.watching.update(cx, |w, cx| {
-        if w.focused == Some(me) && w.fullscreen {
+        if w.focused == Some(me) {
             w.set_focused(None, cx);
-            w.set_fullscreen(false, cx);
+            if in_call && w.fullscreen {
+                w.set_fullscreen(false, cx);
+            }
         }
     });
     super::calls::announce_stream_stop(&model, cx);

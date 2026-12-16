@@ -4,12 +4,13 @@
 
 use std::rc::Rc;
 
-use decibell_ui::{ActiveTheme as _, Icon, IconName, title_tooltip};
+use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, title_tooltip};
 use gpui::{
     App, Bounds, ClickEvent, DispatchPhase, ElementId, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, RenderOnce, SharedString, Window, canvas, div, prelude::*, px,
 };
 
+use crate::dock::{Tone, tone_colors};
 use crate::scrim::{black, scrim_base, scrim_text, white};
 
 type ChangeHandler = Rc<dyn Fn(u16, &mut Window, &mut App)>;
@@ -26,13 +27,21 @@ pub struct VolumeControl {
     /// The self-tests' probes: `<key>:mute` and `<key>:track`.
     probe: Option<SharedString>,
     volume: u16,
+    /// Render integrated inside a themed bottom dock island instead of a dark video scrim.
+    dock_style: bool,
     on_change: Option<ChangeHandler>,
     on_toggle_mute: Option<ToggleHandler>,
 }
 
 impl VolumeControl {
     pub fn new(id: impl Into<ElementId>, volume: u16) -> Self {
-        Self { id: id.into(), probe: None, volume: volume.min(300), on_change: None, on_toggle_mute: None }
+        Self { id: id.into(), probe: None, volume: volume.min(300), dock_style: false, on_change: None, on_toggle_mute: None }
+    }
+
+    /// Style for a floating bottom dock island (40 px mute button + themed track, no outer scrim).
+    pub fn dock_style(mut self, enabled: bool) -> Self {
+        self.dock_style = enabled;
+        self
     }
 
     /// Where the mute toggle and the track are, for the self-tests (`decibell_harness::probes`).
@@ -69,6 +78,17 @@ impl RenderOnce for VolumeControl {
         let accent = theme.color_accent;
         let error = theme.color_error;
         let muted = volume == 0;
+        let speaker_icon = if muted {
+            IconName::StageSpeakerMuted
+        } else if volume <= 50 {
+            IconName::StageSpeakerLow
+        } else {
+            IconName::StageSpeaker
+        };
+        let dock_style = self.dock_style;
+        let rail_bg = if dock_style { theme.color_border_divider } else { white(0.22) };
+        let tick_bg = if dock_style { theme.color_text_muted.opacity(0.65) } else { white(0.45) };
+        let thumb_ring = if dock_style { theme.color_bg_light } else { black(1.) };
         let fill = (volume as f32 / MAX_VOLUME).clamp(0., 1.);
         let tick_100_x = (100. / MAX_VOLUME) * (TRACK - THUMB) + THUMB / 2. - 1.;
         let on_change = self.on_change.clone();
@@ -85,11 +105,11 @@ impl RenderOnce for VolumeControl {
                 .w(px(TRACK))
                 .h_1()
                 .rounded_full()
-                .bg(white(0.22))
+                .bg(rail_bg)
                 .cursor_pointer()
                 .children(track_probe)
                 .child(div().absolute().left_0().top_0().h_1().w(px(thumb_x + THUMB / 2.)).rounded_full().bg(accent))
-                .child(div().absolute().top(px(-2.)).left(px(tick_100_x)).w(px(2.)).h(px(8.)).rounded_full().bg(white(0.45)))
+                .child(div().absolute().top(px(-2.)).left(px(tick_100_x)).w(px(2.)).h(px(8.)).rounded_full().bg(tick_bg))
                 .child(
                     div()
                         .absolute()
@@ -98,7 +118,7 @@ impl RenderOnce for VolumeControl {
                         .size(px(THUMB))
                         .rounded_full()
                         .border_2()
-                        .border_color(black(1.))
+                        .border_color(thumb_ring)
                         .bg(accent),
                 )
                 .tooltip(title_tooltip(SharedString::from(format!("Stream volume: {volume}%"))))
@@ -150,6 +170,62 @@ impl RenderOnce for VolumeControl {
                 )
         };
         let toggle = self.on_toggle_mute.clone();
+        if dock_style {
+            let tone = if muted { Tone::Danger } else { Tone::Soft };
+            let (btn_bg, btn_hover, btn_fg, btn_fg_hover) = tone_colors(tone, false, cx);
+            let mute_group = SharedString::from(format!("{}-mute-btn", self.id));
+            return div()
+                .id(self.id.clone())
+                .flex()
+                .flex_none()
+                .h_10()
+                .items_center()
+                .gap_2p5()
+                .pr_1p5()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(|_: &ClickEvent, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .id((self.id.clone(), "mute"))
+                        .group(mute_group.clone())
+                        .relative()
+                        .children(mute_probe)
+                        .flex()
+                        .flex_none()
+                        .size_10()
+                        .items_center()
+                        .justify_center()
+                        .rounded(theme.radius_md)
+                        .bg(btn_bg)
+                        .hover(move |s| s.bg(btn_hover))
+                        .cursor_pointer()
+                        .tooltip(title_tooltip(if muted { "Unmute stream" } else { "Mute stream" }))
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            if let Some(f) = &toggle {
+                                f(window, cx);
+                            }
+                        })
+                        .child(
+                            Icon::new(speaker_icon)
+                                .size(px(18.))
+                                .color(btn_fg)
+                                .group_hover(mute_group, btn_fg_hover),
+                        ),
+                )
+                .child(track)
+                .child(
+                    div().w_9().flex().justify_end().child(
+                        Label::new(SharedString::from(format!("{volume}%")))
+                            .font(FontRole::Meta)
+                            .size(theme.scaled.text_meta)
+                            .weight(500.)
+                            .color(theme.color_text_secondary)
+                            .nowrap(),
+                    ),
+                )
+                .into_any_element();
+        }
         scrim_base(cx)
             .id(self.id.clone())
             .h_8()
@@ -171,12 +247,13 @@ impl RenderOnce for VolumeControl {
                         }
                     })
                     .child(
-                        Icon::new(if muted { IconName::StageSpeakerMuted } else { IconName::StageSpeaker })
+                        Icon::new(speaker_icon)
                             .size(px(15.))
                             .color(if muted { error } else { white(1.) }),
                     ),
             )
             .child(track)
             .child(div().w_9().child(scrim_text(format!("{volume}%"), white(0.7), cx)))
+            .into_any_element()
     }
 }

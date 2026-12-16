@@ -108,6 +108,9 @@ pub struct AppSettings {
     /// Stream audio ducking damping percentage (0..=100, default 50).
     #[serde(default = "default_stream_ducking_amount")]
     pub stream_ducking_amount: u8,
+    /// Show the stream stats overlay (codec, bitrate, fps, RTT, loss) on focused streams.
+    #[serde(default)]
+    pub show_stream_stats: bool,
     /// Echo cancellation (AEC3) — removes speaker audio bleeding into the mic.
     /// Default on; a config that already carries the field keeps whatever it says.
     #[serde(default = "default_true")]

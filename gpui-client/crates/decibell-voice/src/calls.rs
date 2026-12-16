@@ -339,6 +339,10 @@ impl CallStage {
             cx.observe(&voice.takeover, |_, _, cx| cx.notify()),
             cx.observe(&model.live.friends, |_, _, cx| cx.notify()),
             cx.observe(&model.dm.list, |this, _, cx| this.sync(cx)),
+            cx.observe(&model.settings, |this, s, cx| {
+                let want = s.read(cx).get().show_stream_stats;
+                this.set_stats(want, cx);
+            }),
         ];
         if let Some(ui) = VoiceUi::try_global(cx) {
             let mut last_vol = ui.read(cx).stream_gain.volume;
@@ -373,7 +377,7 @@ impl CallStage {
             overlay: true,
             hide_timer: None,
             duration_timer: None,
-            stats: false,
+            stats: model.settings.read(cx).get().show_stream_stats,
             stats_timer: None,
             sampler: decibell_video::StatsSampler::new(),
             rates: None,
@@ -412,7 +416,7 @@ impl CallStage {
             self.focused = None;
             self.hide_timer = None;
             self.duration_timer = None;
-            self.stats = false;
+            self.stats_timer = None;
             self.stats_timer = None;
             self.rates = None;
             cx.notify();
@@ -502,9 +506,11 @@ impl CallStage {
             if self.focused.is_some() {
                 self.overlay = true;
                 self.poke(cx);
+                if self.stats && self.stats_timer.is_none() {
+                    self.start_stats_timer(cx);
+                }
             } else {
                 self.hide_timer = None;
-                self.stats = false;
                 self.stats_timer = None;
             }
         }
@@ -555,28 +561,41 @@ impl CallStage {
         }
     }
 
-    fn toggle_stats(&mut self, cx: &mut Context<Self>) {
-        self.stats = !self.stats;
+    fn start_stats_timer(&mut self, cx: &mut Context<Self>) {
+        self.stats_timer = Some(cx.spawn(async |this, cx| {
+            loop {
+                let ok = this
+                    .update(cx, |this, cx| {
+                        if let Some((_, viewer)) = &this.focused {
+                            this.rates = Some(this.sampler.sample(&viewer.stream().stats()));
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+                cx.background_executor().timer(crate::focus::STATS_REFRESH).await;
+            }
+        }));
+    }
+
+    fn set_stats(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.stats == enabled {
+            return;
+        }
+        self.stats = enabled;
         self.stats_timer = None;
         if self.stats && self.focused.is_some() {
-            self.stats_timer = Some(cx.spawn(async |this, cx| {
-                loop {
-                    let ok = this
-                        .update(cx, |this, cx| {
-                            if let Some((_, viewer)) = &this.focused {
-                                this.rates = Some(this.sampler.sample(&viewer.stream().stats()));
-                            }
-                            cx.notify();
-                        })
-                        .is_ok();
-                    if !ok {
-                        break;
-                    }
-                    cx.background_executor().timer(crate::focus::STATS_REFRESH).await;
-                }
-            }));
+            self.start_stats_timer(cx);
         }
         cx.notify();
+    }
+
+    fn toggle_stats(&mut self, cx: &mut Context<Self>) {
+        let next = !self.stats;
+        actions::voice::set_show_stream_stats(next, cx);
+        self.set_stats(next, cx);
     }
 }
 
