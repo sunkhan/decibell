@@ -706,6 +706,28 @@ pub fn host_banner(cx: &App) -> Option<AnyElement> {
                     |_, _, cx| takeover::host_revoke_all(cx),
                 )),
         );
+        if snap.host_uipi_blocked {
+            rows = rows.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(theme.radius_md)
+                    .border_1()
+                    .border_color(theme.color_warning.opacity(0.45))
+                    .bg(theme.color_warning.opacity(0.12))
+                    .px_3()
+                    .py_1p5()
+                    .child(
+                        Label::new(
+                            "Elevated app focused — Windows blocks remote KB/Mouse input to apps running as Administrator. Run the game normally or restart Decibell as Administrator.",
+                        )
+                        .size(12.)
+                        .weight(500.)
+                        .color(theme.color_warning),
+                    ),
+            );
+        }
     }
 
     Some(rows.into_any_element())
@@ -1298,6 +1320,13 @@ pub fn viewer_status_chip(host_uid: Uid, host_label: &str, cx: &App) -> Option<A
             "Paused — waiting for host's game window".to_string(),
             theme.color_warning.opacity(0.6),
         )
+    } else if has_kbm && grant.uipi_blocked {
+        let msg = if has_pad {
+            format!("{pad_tag} active · KB/Mouse blocked by Administrator window on host")
+        } else {
+            "KB/Mouse blocked — host's focused app is running as Administrator".to_string()
+        };
+        (msg, theme.color_warning.opacity(0.75))
     } else if !has_kbm && has_pad {
         (
             format!("{pad_tag} active on {host_label}"),

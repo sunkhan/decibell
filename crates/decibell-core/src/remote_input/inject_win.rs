@@ -5,12 +5,22 @@
 
 #![cfg(target_os = "windows")]
 
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, POINT, RECT,
+};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, DISPLAY_DEVICEW,
     DISPLAY_DEVICE_ACTIVE, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+};
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
@@ -20,9 +30,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics, IsWindow,
-    GA_ROOTOWNER, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, XBUTTON1, XBUTTON2,
+    GetAncestor, GetClientRect, GetCursorPos, GetForegroundWindow, GetSystemMetrics,
+    GetWindowThreadProcessId, IsWindow, GA_ROOTOWNER, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, XBUTTON1, XBUTTON2,
 };
 use windows_core::{BOOL, PCWSTR};
 
@@ -48,6 +58,8 @@ pub struct PlatformInjector {
     last_inject_at: Option<Instant>,
     host_mouse_yield_until: Option<Instant>,
     last_uipi_warn: Option<Instant>,
+    last_uipi_hwnd: Option<isize>,
+    last_uipi_blocked: bool,
 }
 
 impl PlatformInjector {
@@ -59,6 +71,8 @@ impl PlatformInjector {
             last_inject_at: None,
             host_mouse_yield_until: None,
             last_uipi_warn: None,
+            last_uipi_hwnd: None,
+            last_uipi_blocked: false,
         })
     }
 
@@ -67,6 +81,42 @@ impl PlatformInjector {
         self.prev_cursor_before_inject = None;
         self.last_injected_cursor = None;
         self.last_inject_at = None;
+        self.last_uipi_hwnd = None;
+        self.last_uipi_blocked = false;
+    }
+
+    /// Returns `true` when the current foreground window belongs to a higher-integrity
+    /// (Administrator / elevated) process than Decibell, meaning Windows UIPI will silently
+    /// drop `SendInput` events. Cached per foreground `HWND` so steady-state checks cost a
+    /// single `GetForegroundWindow()` call.
+    pub fn is_uipi_blocked(&mut self) -> bool {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.0.is_null() {
+            self.last_uipi_hwnd = None;
+            self.last_uipi_blocked = false;
+            return false;
+        }
+        let key = fg.0 as isize;
+        if self.last_uipi_hwnd == Some(key) {
+            return self.last_uipi_blocked;
+        }
+        match probe_hwnd_uipi_blocked(fg) {
+            Some(blocked) => {
+                self.last_uipi_hwnd = Some(key);
+                self.last_uipi_blocked = blocked;
+                if blocked {
+                    log::warn!(
+                        "[remote-input] foreground window is elevated (higher integrity level than Decibell); Windows UIPI blocks SendInput"
+                    );
+                }
+                blocked
+            }
+            None => {
+                self.last_uipi_hwnd = None;
+                self.last_uipi_blocked = false;
+                false
+            }
+        }
     }
 
     /// Returns `true` when KB+mouse injection is allowed by the window-focus guard.
@@ -188,6 +238,11 @@ impl PlatformInjector {
                 SendInput(&inputs, core::mem::size_of::<INPUT>() as i32)
             };
             if sent == 0 {
+                let fg = unsafe { GetForegroundWindow() };
+                if !fg.0.is_null() {
+                    self.last_uipi_hwnd = Some(fg.0 as isize);
+                    self.last_uipi_blocked = true;
+                }
                 let now = Instant::now();
                 let should_log = self
                     .last_uipi_warn
@@ -382,5 +437,98 @@ fn monitor_rect_by_device_index(device_index: u32) -> Option<RECT> {
             windows::Win32::Foundation::LPARAM(&mut search as *mut Search as isize),
         );
         search.found
+    }
+}
+
+const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+unsafe fn token_integrity_rid(token: HANDLE) -> Option<u32> {
+    let mut needed: u32 = 0;
+    let _ = GetTokenInformation(token, TokenIntegrityLevel, None, 0, &mut needed);
+    if needed == 0 || needed > 4096 {
+        return None;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    GetTokenInformation(
+        token,
+        TokenIntegrityLevel,
+        Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+        needed,
+        &mut needed,
+    )
+    .ok()?;
+    let label = &*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL);
+    if label.Label.Sid.0.is_null() {
+        return None;
+    }
+    let count_ptr = GetSidSubAuthorityCount(label.Label.Sid);
+    if count_ptr.is_null() || *count_ptr == 0 {
+        return None;
+    }
+    let last_idx = (*count_ptr - 1) as u32;
+    let rid_ptr = GetSidSubAuthority(label.Label.Sid, last_idx);
+    if rid_ptr.is_null() {
+        return None;
+    }
+    Some(*rid_ptr)
+}
+
+fn own_integrity_rid() -> u32 {
+    static OWN_RID: OnceLock<u32> = OnceLock::new();
+    *OWN_RID.get_or_init(|| unsafe {
+        let mut raw_token = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token).is_err() {
+            return SECURITY_MANDATORY_MEDIUM_RID;
+        }
+        let token = OwnedHandle(raw_token);
+        token_integrity_rid(token.0).unwrap_or(SECURITY_MANDATORY_MEDIUM_RID)
+    })
+}
+
+fn probe_hwnd_uipi_blocked(hwnd: HWND) -> Option<bool> {
+    let mut pid: u32 = 0;
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if tid == 0 || pid == 0 {
+        return None;
+    }
+    if pid == std::process::id() {
+        return Some(false);
+    }
+    let proc_handle = match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(h) => OwnedHandle(h),
+        Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => return Some(true),
+        Err(_) => return None,
+    };
+    let mut raw_token = HANDLE::default();
+    if let Err(e) = unsafe { OpenProcessToken(proc_handle.0, TOKEN_QUERY, &mut raw_token) } {
+        if e.code() == ERROR_ACCESS_DENIED.to_hresult() {
+            return Some(true);
+        }
+        return Some(false);
+    }
+    let token = OwnedHandle(raw_token);
+    let fg_rid = unsafe { token_integrity_rid(token.0) }?;
+    Some(fg_rid > own_integrity_rid())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_integrity_level_is_at_least_medium() {
+        assert!(own_integrity_rid() >= SECURITY_MANDATORY_MEDIUM_RID);
     }
 }

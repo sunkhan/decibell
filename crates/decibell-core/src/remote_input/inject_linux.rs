@@ -158,6 +158,10 @@ impl PlatformInjector {
         true
     }
 
+    pub fn is_uipi_blocked(&mut self) -> bool {
+        false
+    }
+
     pub fn apply_diff(&mut self, diff: &StateDiff) {
         let empty: HashMap<&str, Value<'_>> = HashMap::new();
 

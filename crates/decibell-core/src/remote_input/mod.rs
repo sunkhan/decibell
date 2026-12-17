@@ -189,6 +189,10 @@ pub struct TakeoverSnapshot {
     pub host_friends_only: bool,
     /// True when the local host is sharing a full monitor (used for KB+Mouse warning).
     pub host_fullscreen_capture: bool,
+    /// True on Windows when the host's focused window is elevated (Administrator / higher
+    /// integrity level than Decibell), causing Windows UIPI to block remote KB+Mouse `SendInput`.
+    #[serde(default)]
+    pub host_uipi_blocked: bool,
     pub pending_requests: Vec<PendingRequestView>,
     pub active_controllers: Vec<ActiveControllerView>,
     /// Viewer side: host uid we currently have a pending request to, if any.
@@ -222,6 +226,10 @@ pub struct ViewerGrantView {
     pub caps: u32,
     pub gamepad_slot: u8,
     pub paused: bool,
+    /// True when the host's focused window is elevated (Administrator) and Windows UIPI is
+    /// blocking remote KB+Mouse input.
+    #[serde(default)]
+    pub uipi_blocked: bool,
     pub engaged: bool,
     pub relative_mouse: bool,
     pub confine_cursor: bool,
@@ -242,6 +250,7 @@ struct ViewerGrant {
     caps: u32,
     gamepad_slot: u8,
     paused: bool,
+    uipi_blocked: bool,
     engaged: bool,
     relative_mouse: bool,
     confine_cursor: bool,
@@ -363,6 +372,8 @@ struct ManagerInner {
     wayland_fallback_size: Option<(u32, u32)>,
     pending_requests: HashMap<i64, u32>,
     grants: HashMap<i64, HostGrant>,
+    /// True while Windows UIPI is blocking KB+Mouse injection to the host's elevated foreground window.
+    host_uipi_blocked: bool,
     denied_until: HashMap<i64, Instant>,
     injector: Option<InjectorWorker>,
 
@@ -388,6 +399,7 @@ impl Default for ManagerInner {
             wayland_fallback_size: None,
             pending_requests: HashMap::new(),
             grants: HashMap::new(),
+            host_uipi_blocked: false,
             denied_until: HashMap::new(),
             injector: None,
             viewer_pending: None,
@@ -436,6 +448,7 @@ impl ManagerInner {
             host_enabled: self.host_enabled && host_supported,
             host_friends_only: self.host_friends_only,
             host_fullscreen_capture: !matches!(self.capture_target, Some(CaptureTarget::Window(_))),
+            host_uipi_blocked: self.host_uipi_blocked,
             pending_requests,
             active_controllers,
             viewer_pending_host_uid: self.viewer_pending.map(|(u, _)| u),
@@ -446,6 +459,7 @@ impl ManagerInner {
                 caps: g.caps,
                 gamepad_slot: g.gamepad_slot,
                 paused: g.paused,
+                uipi_blocked: g.uipi_blocked,
                 engaged: g.engaged,
                 relative_mouse: g.relative_mouse,
                 confine_cursor: g.confine_cursor,
@@ -527,6 +541,7 @@ impl ManagerInner {
     fn stop_injector_if_empty(&mut self) {
         if self.grants.is_empty() {
             HOST_HAS_GRANTS.store(false, Ordering::Release);
+            self.host_uipi_blocked = false;
             if let Some(mut worker) = self.injector.take() {
                 worker.shutdown();
             }
@@ -939,7 +954,11 @@ pub fn host_grant(viewer_uid: i64, caps: u32) -> Result<TakeoverSnapshot, String
             caps,
             gamepad_slot,
             paused: false,
-            reason: String::new(),
+            reason: if m.host_uipi_blocked && (caps & CAP_KB_MOUSE) != 0 {
+                "uipi_blocked".to_string()
+            } else {
+                String::new()
+            },
             enabled: false,
             friends_only: false,
         });
@@ -1390,6 +1409,7 @@ pub fn on_inbound_signal(sig: InboundSignal) {
                     caps: sig.caps,
                     gamepad_slot: sig.gamepad_slot,
                     paused: sig.paused,
+                    uipi_blocked: sig.reason == "uipi_blocked" && (sig.caps & CAP_KB_MOUSE) != 0,
                     engaged: true,
                     relative_mouse: false,
                     confine_cursor: prev_confine,
@@ -1420,6 +1440,13 @@ pub fn on_inbound_signal(sig: InboundSignal) {
                         g.caps = sig.caps;
                         g.gamepad_slot = sig.gamepad_slot;
                         g.paused = sig.paused;
+                        if (sig.caps & CAP_KB_MOUSE) == 0 {
+                            g.uipi_blocked = false;
+                        } else if sig.reason == "uipi_blocked" {
+                            g.uipi_blocked = true;
+                        } else if sig.reason == "uipi_cleared" || sig.reason == "focus_paused" {
+                            g.uipi_blocked = false;
+                        }
                         let rel_active = g.engaged && g.relative_mouse && (g.caps & CAP_KB_MOUSE) != 0;
                         set_viewer_rel_active(rel_active, false);
                         if let Some(w) = &m.viewer_sender {
@@ -1505,6 +1532,38 @@ fn update_host_focus_paused(uid: i64, paused: bool) {
     emit_snapshot(snap);
 }
 
+fn update_host_uipi_blocked(blocked: bool) {
+    let snap = {
+        let mut m = manager().lock().unwrap_or_else(|e| e.into_inner());
+        if m.host_uipi_blocked == blocked {
+            return;
+        }
+        m.host_uipi_blocked = blocked;
+        let targets: Vec<(i64, u32, u32, u8, bool)> = m
+            .grants
+            .iter()
+            .filter(|(_, g)| (g.caps & CAP_KB_MOUSE) != 0)
+            .map(|(&uid, g)| (uid, g.session_id, g.caps, g.gamepad_slot, g.paused))
+            .collect();
+        let reason = if blocked { "uipi_blocked" } else { "uipi_cleared" };
+        for (uid, session_id, caps, gamepad_slot, paused) in targets {
+            m.send_sig(OutboundSignal {
+                kind: SignalKind::StateSync,
+                target_uid: uid,
+                session_id,
+                caps,
+                gamepad_slot,
+                paused,
+                reason: reason.to_string(),
+                enabled: false,
+                friends_only: false,
+            });
+        }
+        m.snapshot()
+    };
+    emit_snapshot(snap);
+}
+
 fn run_injector_thread(
     target: Option<CaptureTarget>,
     #[cfg(target_os = "linux")] wayland_portal: Option<inject_linux::WaylandPortalSession>,
@@ -1566,6 +1625,7 @@ fn run_injector_thread(
         let mut trackers: HashMap<i64, (KbMouseTracker, Instant, bool)> = HashMap::new();
         // per-controller gamepad tracking: (slot, last_seq, last_rx)
         let mut pad_state: HashMap<i64, (u8, Option<u16>, Instant)> = HashMap::new();
+        let mut last_uipi_blocked = false;
 
         loop {
             match rx.recv_timeout(WATCHDOG_TICK) {
@@ -1613,6 +1673,10 @@ fn run_injector_thread(
                             b.apply_diff(&rel);
                         }
                     }
+                    if trackers.is_empty() && last_uipi_blocked {
+                        last_uipi_blocked = false;
+                        update_host_uipi_blocked(false);
+                    }
                     if gamepad_slot != 0 {
                         pad_state.remove(&uid);
                         if let Some(gp) = &mut gamepads {
@@ -1650,6 +1714,10 @@ fn run_injector_thread(
                                     b.apply_diff(&rel);
                                     update_host_focus_paused(sender_uid, true);
                                 }
+                                if last_uipi_blocked {
+                                    last_uipi_blocked = false;
+                                    update_host_uipi_blocked(false);
+                                }
                             } else {
                                 if entry.2 {
                                     entry.2 = false;
@@ -1657,6 +1725,11 @@ fn run_injector_thread(
                                 }
                                 if let Some(diff) = entry.0.apply(sequence, &frame, allow_sys_shortcuts) {
                                     b.apply_diff(&diff);
+                                }
+                                let uipi_blocked = b.is_uipi_blocked();
+                                if uipi_blocked != last_uipi_blocked {
+                                    last_uipi_blocked = uipi_blocked;
+                                    update_host_uipi_blocked(uipi_blocked);
                                 }
                             }
                         }
@@ -1683,6 +1756,11 @@ fn run_injector_thread(
                     let now = Instant::now();
                     if let Some(b) = &mut backend {
                         let focus_ok = b.is_focus_allowed();
+                        let uipi_blocked = !trackers.is_empty() && focus_ok && b.is_uipi_blocked();
+                        if uipi_blocked != last_uipi_blocked {
+                            last_uipi_blocked = uipi_blocked;
+                            update_host_uipi_blocked(uipi_blocked);
+                        }
                         for (&uid, (tr, last_rx, paused)) in trackers.iter_mut() {
                             if !focus_ok && !*paused {
                                 *paused = true;
