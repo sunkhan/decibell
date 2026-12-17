@@ -26,10 +26,11 @@ use crate::tile::Tile;
 /// `h-8 w-8` and `gap-1.5`.
 const BUTTON: f32 = 32.;
 const BUTTON_GAP: f32 = 6.;
-/// `mt-1 flex flex-col gap-1` around the list; `mt-2` on a grid / video / audio card.
-const LIST_MARGIN: f32 = 4.;
-const LIST_GAP: f32 = 4.;
-const MEDIA_MARGIN: f32 = 8.;
+/// Uniform 8 px top gap below the username/body across every attachment type (single image,
+/// multi-image grid, video, audio, document, tombstone), with 6 px between stacked attachments.
+const LIST_MARGIN: f32 = 8.;
+const LIST_GAP: f32 = 6.;
+const MEDIA_MARGIN: f32 = 0.;
 /// `max-w-[400px]` of the cards.
 const CARD_MAX: f32 = 400.;
 /// How long the download button shows its tick after a click.

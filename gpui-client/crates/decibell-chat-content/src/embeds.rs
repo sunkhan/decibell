@@ -33,6 +33,8 @@ use crate::sizing::{self, MediaKind};
 use crate::style::{ContentStyle, clamp_anywhere, label, label_in};
 use crate::tile::Tile;
 
+/// Top spacing above each top-level embed card (matching attachments and inflight uploads).
+const CARD_MARGIN_TOP: f32 = 8.;
 /// Card width caps (`CARD_MAX_WIDTH_PX`): a site card, an invite card.
 const SITE_MAX: f32 = 520.;
 const INVITE_MAX: f32 = 432.;
@@ -434,7 +436,7 @@ impl RowSlot for EmbedsSlot {
             match card {
                 Card::Invite(url) => {
                     if let Some(view) = invite_view(url, message.sender_uid, &joins, cx) {
-                        h += 4. + invite_height(&view, space.width.min(INVITE_MAX), &style);
+                        h += CARD_MARGIN_TOP + invite_height(&view, space.width.min(INVITE_MAX), &style);
                     }
                 }
                 Card::Web(_, preview) => match &**preview {
@@ -442,10 +444,10 @@ impl RowSlot for EmbedsSlot {
                         let gif = image.gif || decibell_richtext::links::is_gif_url(&image.url);
                         let as_image = LinkPreviewImage { url: image.url.clone(), width: image.width, height: image.height };
                         if let Some((_, frame_h, _)) = image_frame(&as_image, gif, true, None, space, cx) {
-                            h += 4. + frame_h;
+                            h += CARD_MARGIN_TOP + frame_h;
                         }
                     }
-                    LinkPreview::Site(site) => h += 4. + site_geometry(site, space, &style, cx).height,
+                    LinkPreview::Site(site) => h += CARD_MARGIN_TOP + site_geometry(site, space, &style, cx).height,
                 },
             }
         }
@@ -590,7 +592,7 @@ impl EmbedsSlot {
         Some(
             div()
                 .id(viewer_key.clone())
-                .mt(px(if standalone { 4. } else { 8. }))
+                .mt(px(if standalone { CARD_MARGIN_TOP } else { 8. }))
                 .w(px(w))
                 .h(px(h))
                 .flex_none()
@@ -709,7 +711,7 @@ impl EmbedsSlot {
             column = column.child(embed);
         }
         let mut card = div()
-            .mt_1()
+            .mt(px(CARD_MARGIN_TOP))
             .w(px(g.width))
             .h(px(g.height))
             .flex()
@@ -854,7 +856,7 @@ impl EmbedsSlot {
         }
         Some(
             div()
-                .mt_1()
+                .mt(px(CARD_MARGIN_TOP))
                 .w(px(width))
                 .h(px(height))
                 .rounded(theme.radius_xl)

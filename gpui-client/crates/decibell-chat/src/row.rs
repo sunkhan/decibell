@@ -624,13 +624,7 @@ impl RowLayout {
                     SlotKind::Math => maths.iter_mut().filter(|math| math.span == slot.span).for_each(|math| math.y = slot.y),
                 }
             }
-            // A block first in the body: its top margin and the body's `mt-0.5` collapse (the
-            // larger one, the block's, is what separates it from the header).
-            if !grouped && layout.slots().next().is_some_and(|slot| slot.y == 0.) {
-                cy -= BODY_MARGIN_TOP;
-                body_y = cy;
-            }
-            // A block last in the body: its bottom margin collapses with the `mt-1` of what
+            // A block last in the body: its bottom margin collapses with the top margin of what
             // follows (the attachment list, the embeds).
             if layout.slots().last().is_some_and(|slot| (slot.y + slot.height - layout.height()).abs() < 0.01) {
                 trailing_margin = CODE_MARGIN_Y;

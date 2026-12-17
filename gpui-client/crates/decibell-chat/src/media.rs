@@ -170,9 +170,9 @@ const GRID_MIN_W: f32 = 320.;
 /// The download button (`h-8 w-8`), `gap-1.5` from the media.
 const DOWNLOAD: f32 = 32.;
 /// `mt-1 flex flex-col gap-1` around the list; `mt-2` on a grid / video card.
-const LIST_MARGIN: f32 = 4.;
-const LIST_GAP: f32 = 4.;
-const MEDIA_MARGIN: f32 = 8.;
+const LIST_MARGIN: f32 = 8.;
+const LIST_GAP: f32 = 6.;
+const MEDIA_MARGIN: f32 = 0.;
 
 fn max_image_width(view_width: f32, gif: bool, reserve: f32) -> f32 {
     let cap = if gif { GIF_MAX_W } else { IMAGE_MAX_W };
