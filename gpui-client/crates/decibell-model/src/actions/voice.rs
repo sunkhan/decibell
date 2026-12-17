@@ -1145,6 +1145,40 @@ pub fn focus_stream(uid: Uid, cx: &mut App) {
     }
 }
 
+/// Join `(server, channel)` if not already connected there, switch to the voice view, and watch
+/// `uid`'s stream large. Used by double-clicking a streaming participant in the channel sidebar.
+pub fn join_and_watch_stream(uid: Uid, server: ServerId, channel: ChannelId, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    model.overlays.update(cx, |o, cx| o.close_profile_popup(cx));
+    if model.nav.read(cx).active_server != Some(server) {
+        super::servers::open_server(server, cx);
+    }
+    if model.live.voice.session.read(cx).is_connected_to(server, &channel) {
+        model.nav.update(cx, |nav, cx| nav.set_active_view(ActiveView::Voice, cx));
+        focus_stream(uid, cx);
+        return;
+    }
+    let my_permissions = model.community(server, cx).and_then(|c| c.channels.read(cx).get(&channel).map(|c| c.my_permissions));
+    if my_permissions.is_some_and(|p| p != 0 && !has_bits(p, perm::CONNECT_VOICE)) {
+        model.toasts.update(cx, |t, cx| t.error("You don't have permission to join this voice channel.", None, cx));
+        return;
+    }
+    model.nav.update(cx, |nav, cx| nav.set_active_view(ActiveView::Voice, cx));
+    let target_channel = channel.clone();
+    let join = join_voice_channel(server, channel, cx);
+    cx.spawn(async move |cx| match join.await {
+        Ok(()) => {
+            cx.update(|cx| {
+                if model.live.voice.session.read(cx).is_connected_to(server, &target_channel) {
+                    focus_stream(uid, cx);
+                }
+            });
+        }
+        Err(e) => log::error!("Join + watch stream failed: {e}"),
+    })
+    .detach();
+}
+
 /// Watch alongside what already plays, staying on the grid.
 pub fn watch_stream_too(uid: Uid, cx: &mut App) {
     let Some(model) = model(cx) else { return };

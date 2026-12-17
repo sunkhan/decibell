@@ -31,7 +31,7 @@ use decibell_ui::{
 };
 use gpui::{
     Animation, AnimationExt as _, AnyElement, App, ClickEvent, Context, DragMoveEvent, Entity, Hsla, IntoElement,
-    MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString, Subscription, Window, div, point, prelude::*, px,
+    MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString, Subscription, Task, Window, div, point, prelude::*, px,
 };
 
 use crate::ink::Ink;
@@ -119,6 +119,9 @@ pub struct ChannelSidebar {
     /// A voice member is being dragged (the channels it may land on pulse): set as the drag
     /// starts, cleared when its ghost goes (a drop anywhere, or a release over nothing).
     member_drag: Option<MemberDrag>,
+    /// Short delay before opening a streaming voice member's profile popup on single-click so a
+    /// double-click isn't swallowed by the popup's backdrop and instead joins + watches the stream.
+    pending_voice_profile: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
     _watch: Watch,
 }
@@ -189,6 +192,7 @@ impl ChannelSidebar {
             community: None,
             reorder,
             member_drag: None,
+            pending_voice_profile: None,
             _subscriptions: subscriptions,
             _watch: watch,
         };
@@ -389,7 +393,7 @@ fn participant_badges(
                     .rounded(t.radius_sm)
                     .bg(t.color_live)
                     .px(px(4.5))
-                    .tooltip(title_tooltip("Streaming live"))
+                    .tooltip(title_tooltip("Streaming live — double-click to watch"))
                     .child(div().size(px(4.5)).flex_none().rounded_full().bg(gpui::white()))
                     .child(
                         Label::new("LIVE")
@@ -706,13 +710,51 @@ impl Render for ChannelSidebar {
                     .on_click({
                         let bounds = bounds.clone();
                         let sidebar_bounds = self.sidebar_bounds.clone();
-                        move |_: &ClickEvent, _, cx| {
-                            open_profile_beside_panel(uid, sidebar_bounds.get(), bounds.get(), PopupSide::Right, Some(server), cx)
+                        let sidebar = sidebar.clone();
+                        let channel_id = c.id.clone();
+                        move |event: &ClickEvent, _, cx| {
+                            if live && event.click_count() >= 2 {
+                                let _ = sidebar.update(cx, |this, _| {
+                                    this.pending_voice_profile = None;
+                                });
+                                actions::voice::join_and_watch_stream(uid, server, channel_id.clone(), cx);
+                            } else if live && event.click_count() == 1 {
+                                let bounds = bounds.clone();
+                                let sidebar_bounds = sidebar_bounds.clone();
+                                let _ = sidebar.update(cx, |this, cx| {
+                                    let task = cx.spawn(async move |this, cx| {
+                                        cx.background_executor().timer(Duration::from_millis(220)).await;
+                                        let _ = this.update(cx, |this, cx| {
+                                            this.pending_voice_profile = None;
+                                            open_profile_beside_panel(
+                                                uid,
+                                                sidebar_bounds.get(),
+                                                bounds.get(),
+                                                PopupSide::Right,
+                                                Some(server),
+                                                cx,
+                                            );
+                                        });
+                                    });
+                                    this.pending_voice_profile = Some(task);
+                                });
+                            } else {
+                                let _ = sidebar.update(cx, |this, _| {
+                                    this.pending_voice_profile = None;
+                                });
+                                open_profile_beside_panel(uid, sidebar_bounds.get(), bounds.get(), PopupSide::Right, Some(server), cx);
+                            }
                         }
                     })
-                    .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        open_user_menu(uid, e.position, Some(server), cx);
+                    .on_mouse_down(MouseButton::Right, {
+                        let sidebar = sidebar.clone();
+                        move |e: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            let _ = sidebar.update(cx, |this, _| {
+                                this.pending_voice_profile = None;
+                            });
+                            open_user_menu(uid, e.position, Some(server), cx);
+                        }
                     })
                     .when(can_move_member(me, owner, uid, movable, &hierarchy), |this| {
                         let sidebar = sidebar.clone();
@@ -720,6 +762,7 @@ impl Render for ChannelSidebar {
                             // The channels it may land on pulse until the ghost goes.
                             log::info!("[memberDrag] {} picked up in {}", drag.uid, drag.from);
                             let _ = sidebar.update(cx, |this, cx| {
+                                this.pending_voice_profile = None;
                                 this.member_drag = Some(drag.clone());
                                 cx.notify();
                             });
