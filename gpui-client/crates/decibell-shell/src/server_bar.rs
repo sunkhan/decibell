@@ -338,7 +338,6 @@ impl Render for ServerBar {
                 }
             })
             .group("server-bar-home")
-            .tooltip(title_tooltip("Home"))
             .on_click(|_: &ClickEvent, _, cx| actions::servers::go_home(cx))
             .child(
                 Icon::new(IconName::ShellHome)

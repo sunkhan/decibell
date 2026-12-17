@@ -235,7 +235,6 @@ impl Render for ParticipantTile {
             .shadow(theme.shadow_raised.clone())
             .map(|this| tab_stop(this, &theme.shadow_raised, cx))
             .cursor_pointer()
-            .tooltip(title_tooltip(shown))
             .on_click(move |_: &ClickEvent, _, cx| open_profile_beside(uid, bounds.get(), server, cx))
             .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| open_user_menu(uid, e.position, server, cx))
             .child(self.bounds.probe())
@@ -589,41 +588,15 @@ impl Render for StreamTile {
             )
         };
 
-        let micro = theme.scaled.text_micro;
-        let pills = div()
-            .absolute()
-            .left_2()
-            .top_2()
-            .flex()
-            .gap_1p5()
-            .child(scrim::live_pill(LiveSize::Md, cx))
-            .when(d.watching, |this| {
-                let compact = d.width < 280.;
-                this.child(
-                    div()
-                        .id("stream-watching-pill")
-                        .flex()
-                        .h_5()
-                        .items_center()
-                        .gap_1()
-                        .rounded(theme.radius_sm)
-                        .bg(theme.color_accent)
-                        .px_1p5()
-                        .when(compact, |this| this.tooltip(title_tooltip("Watching")))
-                        .child(Icon::new(IconName::StageEye).size(px(12.)).stroke_width(2.5).color(theme.color_on_accent))
-                        .when(!compact, |this| {
-                            this.child(
-                                Label::new("Watching")
-                                    .font(FontRole::Meta)
-                                    .size(micro)
-                                    .weight(600.)
-                                    .line_height(micro)
-                                    .color(theme.color_on_accent)
-                                    .nowrap(),
-                            )
-                        }),
-                )
-            });
+        let pills = (!d.watching).then(|| {
+            div()
+                .absolute()
+                .left_2()
+                .top_2()
+                .flex()
+                .gap_1p5()
+                .child(scrim::live_pill(LiveSize::Md, cx))
+        });
 
         let footer = div()
             .absolute()
@@ -678,7 +651,6 @@ impl Render for StreamTile {
             .when(can_watch, |this| tab_stop(this.track_focus(&self.focus), &theme.shadow_raised, cx))
             .when(can_watch, |this| this.cursor_pointer())
             .when(!can_watch, |this| this.cursor_not_allowed())
-            .tooltip(title_tooltip(d.blocked.clone().unwrap_or_else(|| label.clone())))
             .when(watching, |this| {
                 let bounds = self.bounds.clone();
                 this.on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
@@ -712,7 +684,7 @@ impl Render for StreamTile {
             .when(poster_shown, |this| this.children(decibell_shell::probes::probe(format!("stream-poster:{owner}"))))
             .child(div().absolute().inset_0().flex().items_center().justify_center().child(content))
             .children(actions)
-            .child(pills)
+            .children(pills)
             .child(footer)
     }
 }

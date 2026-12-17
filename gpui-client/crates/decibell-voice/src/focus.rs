@@ -29,7 +29,7 @@ use gpui::{
     Window, canvas, div, prelude::*, px,
 };
 
-use crate::scrim::{self, LiveSize, black, white};
+use crate::scrim::{self, black, white};
 use crate::state::VoiceUi;
 use crate::video_events::{StreamStateChanged, StreamStates};
 
@@ -888,7 +888,6 @@ impl Render for FocusView {
                     .gap_1p5()
                     .opacity(overlay_t)
                     .when(overlay_t == 0., |this| this.invisible())
-                    .child(scrim::live_pill(LiveSize::Lg, cx))
                     .child(
                         scrim::scrim_lg(cx)
                             .child(UserAvatar::new(uid, owner_name.clone(), 18.))
