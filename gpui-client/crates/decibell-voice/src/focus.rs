@@ -32,6 +32,7 @@ use gpui::{
 use crate::scrim::{self, black, white};
 use crate::state::VoiceUi;
 use crate::video_events::{StreamStateChanged, StreamStates};
+use crate::zoom::StreamZoom;
 
 /// Overlays hide after the pointer has been still this long.
 pub const OVERLAY_HIDE: Duration = Duration::from_millis(2500);
@@ -67,6 +68,7 @@ pub struct FocusView {
     pointer_lock_active: bool,
     cursor_clip_active: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     takeover_was_engaged: bool,
+    zoom: StreamZoom,
     _subs: Vec<Subscription>,
     _watch: Watch,
 }
@@ -128,6 +130,7 @@ impl FocusView {
             pointer_lock_active: false,
             cursor_clip_active: Rc::new(Cell::new(None)),
             takeover_was_engaged: false,
+            zoom: StreamZoom::new(),
             _subs: subs,
             _watch: watch,
         };
@@ -191,6 +194,7 @@ impl FocusView {
             self.shown = focused.map(|uid| (uid, crate::players::viewer(uid, cx)));
             self.sampler = StatsSampler::new();
             self.rates = None;
+            self.zoom.reset_immediate();
             if let Some(uid) = focused {
                 if !cx.reduce_motion() {
                     let from_tile = crate::state::VoiceUi::try_global(cx)
@@ -548,6 +552,7 @@ impl Render for FocusView {
             crate::takeover::sync_cursor_clip(&self.cursor_clip_active, None, window);
             crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, false, window);
             self.takeover_was_engaged = false;
+            self.zoom.reset_immediate();
             return div().size_full().into_any_element();
         };
         let Some(info) = model.live.voice.streams.read(cx).session(connected.as_ref(), in_call).into_iter().find(|s| s.owner_uid == uid)
@@ -555,6 +560,7 @@ impl Render for FocusView {
             crate::takeover::sync_cursor_clip(&self.cursor_clip_active, None, window);
             crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, false, window);
             self.takeover_was_engaged = false;
+            self.zoom.reset_immediate();
             return div().size_full().into_any_element();
         };
         let own = uid == me;
@@ -692,6 +698,10 @@ impl Render for FocusView {
             )
         };
         let kbm_engaged_now = takeover_kbm && takeover_engaged;
+        if kbm_engaged_now {
+            // Remote control uses exact unzoomed stream coordinates.
+            self.zoom.reset_immediate();
+        }
         if kbm_engaged_now && !window.is_window_active() {
             window.defer(cx, |_, cx| decibell_model::actions::takeover::viewer_set_engaged(false, cx));
         } else if kbm_engaged_now && !self.takeover_was_engaged {
@@ -710,7 +720,16 @@ impl Render for FocusView {
             crate::takeover::sync_cursor_clip(&self.cursor_clip_active, None, window);
         }
         crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, want_pointer_lock, window);
-        let theme = cx.theme();
+        let bounds_now = self.bounds.get();
+        let viewport = if let Some((w, h)) = fitted {
+            ((w - 2.).max(0.), (h - 2.).max(0.))
+        } else if f32::from(bounds_now.size.width) > 1. && f32::from(bounds_now.size.height) > 1. {
+            (f32::from(bounds_now.size.width), f32::from(bounds_now.size.height))
+        } else {
+            self.stage_size
+        };
+        let zoom_frame = self.zoom.sample(viewport, picture_size, window);
+        let zoomed = self.zoom.is_zoomed();
         let (stream_w, stream_h) = picture_size;
         let bounds_for_move = self.bounds.clone();
         let bounds_for_down = self.bounds.clone();
@@ -719,19 +738,83 @@ impl Render for FocusView {
         let bounds_for_x1 = self.bounds.clone();
         let bounds_for_x2 = self.bounds.clone();
         let bounds_for_key = self.bounds.clone();
+        let bounds_for_scroll = self.bounds.clone();
         let focus_handle = self.focus.clone();
         let takeover_chip = crate::takeover::viewer_status_chip(uid, &label, cx);
 
         let overlay_t = if growing { 0. } else { t };
-        // Keep top pills clear of `VoicePane`'s floating top header (56 px tall) in both windowed
-        // and fullscreen modes.
-        let top_inset = if fullscreen {
-            60.
+        // Keep top pills clear of `VoicePane`'s floating top header (56 px tall) and keep the
+        // bottom-right zoom minimap clear of `VoicePane`'s floating bottom utility dock (80 px).
+        let (top_inset, bottom_inset) = if fullscreen {
+            (60., 80.)
         } else {
             let card_h = fitted.map(|(_, h)| h).unwrap_or(self.stage_size.1);
-            let video_top = 16. + ((self.stage_size.1 - card_h) / 2.).max(0.);
-            (54. - video_top).max(12.)
+            let vertical_margin = 16. + ((self.stage_size.1 - card_h) / 2.).max(0.);
+            ((54. - vertical_margin).max(12.), (80. - vertical_margin).max(14.))
         };
+        let drag_entity = cx.entity().downgrade();
+        let drag_guard = self.zoom.drag_guard(
+            {
+                let entity = drag_entity.clone();
+                move |pos, _, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        if this.zoom.on_drag_move(pos) {
+                            cx.notify();
+                        }
+                    });
+                }
+            },
+            {
+                let entity = drag_entity.clone();
+                move |_, cx| {
+                    let _ = entity.update(cx, |this, cx| {
+                        if this.zoom.end_drag() {
+                            cx.notify();
+                        }
+                    });
+                }
+            },
+        );
+        let minimap = (!growing && !kbm_engaged_now)
+            .then(|| {
+                let entity_down = drag_entity.clone();
+                let entity_reset = drag_entity;
+                self.zoom.minimap(
+                    "focus-zoom",
+                    &viewer,
+                    zoom_frame,
+                    viewport,
+                    picture_size,
+                    bottom_inset,
+                    12.,
+                    window,
+                    cx,
+                    move |pos, sz, _, cx| {
+                        let _ = entity_down.update(cx, |this, cx| {
+                            if this.zoom.begin_minimap(pos, sz) {
+                                cx.notify();
+                            }
+                        });
+                    },
+                    move |_, cx| {
+                        let _ = entity_reset.update(cx, |this, cx| {
+                            if this.zoom.reset_animated(cx.reduce_motion()) {
+                                cx.notify();
+                            }
+                        });
+                    },
+                )
+            })
+            .flatten();
+        let video_content = self.zoom.video_element(
+            &viewer,
+            zoom_frame,
+            video_fit,
+            (!fullscreen).then_some(radius - px(1.)),
+            viewport,
+            picture_size,
+        );
+        let theme = cx.theme();
 
         let video_box = div()
             .id("focus-video")
@@ -758,7 +841,7 @@ impl Render for FocusView {
                     this.track_focus(&self.focus)
                 }
             })
-            .when(!takeover_kbm, |this| this.cursor_pointer())
+            .when(!takeover_kbm && zoomed, |this| this.cursor_pointer())
             .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
                 if !crate::takeover::handle_viewer_mouse_down(uid, bounds_for_rdown.get(), stream_w, stream_h, e, cx) {
@@ -776,11 +859,20 @@ impl Render for FocusView {
                     crate::state::open_stream_menu(uid, bounds_for_key.get().center(), cx);
                 }
             })
-            .on_click(move |e: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                if this.zoom.take_drag_click_suppressed() {
+                    return;
+                }
+                if this.zoom.is_zoomed() {
+                    if e.click_count() == 2 && this.zoom.reset_animated(cx.reduce_motion()) {
+                        cx.notify();
+                    }
+                    return;
+                }
                 if !takeover_kbm && e.click_count() == 1 {
                     unfocus_to_grid(cx)
                 }
-            })
+            }))
             .on_key_up(move |e: &gpui::KeyUpEvent, _, cx| {
                 if crate::takeover::handle_viewer_key_up(uid, e, cx) {
                     cx.stop_propagation();
@@ -791,12 +883,17 @@ impl Render for FocusView {
                     cx.stop_propagation();
                 }
             })
-            .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, window, cx| {
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                 if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_down.get(), stream_w, stream_h, e, cx) {
                     window.focus(&focus_handle, cx);
                     cx.stop_propagation();
+                    return;
                 }
-            })
+                if !growing && this.zoom.begin_pan(e.position) {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .on_mouse_down(MouseButton::Middle, move |e: &MouseDownEvent, _, cx| {
                 if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_mdown.get(), stream_w, stream_h, e, cx) {
                     cx.stop_propagation();
@@ -827,11 +924,25 @@ impl Render for FocusView {
                     cx.stop_propagation();
                 }
             })
-            .on_scroll(move |e: &gpui::ScrollEvent, _, cx| {
+            .on_scroll(cx.listener(move |this, e: &gpui::ScrollEvent, _, cx| {
                 if crate::takeover::handle_viewer_wheel(uid, e, cx) {
                     cx.stop_propagation();
+                    return;
                 }
-            })
+                if growing || kbm_engaged_now || !has_picture {
+                    return;
+                }
+                let mut inner = bounds_for_scroll.get();
+                if !fullscreen {
+                    inner.origin += gpui::point(px(1.), px(1.));
+                    inner.size.width = (inner.size.width - px(2.)).max(px(0.));
+                    inner.size.height = (inner.size.height - px(2.)).max(px(0.));
+                }
+                if this.zoom.on_wheel(e, inner, picture_size, cx.reduce_motion()) {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .on_mouse_move(cx.listener(move |this, e: &gpui::MouseMoveEvent, _, cx| {
                 crate::takeover::handle_viewer_mouse_move(uid, bounds_for_move.get(), stream_w, stream_h, e, cx);
                 if !kbm_engaged_now {
@@ -845,6 +956,7 @@ impl Render for FocusView {
             }))
             .children(decibell_shell::probes::probe("focus-video"))
             .children(crate::takeover::window_mouse_up_guard(uid, kbm_engaged_now))
+            .children(drag_guard)
             .child(crate::takeover::cursor_clip_guard(
                 self.cursor_clip_active.clone(),
                 want_cursor_clip,
@@ -852,9 +964,7 @@ impl Render for FocusView {
                 stream_h,
             ))
             .child(record)
-            .child(div().size_full().when(!growing, |this| {
-                this.child(VideoView::new(&viewer).fit(video_fit).when(!fullscreen, |v| v.rounded(radius - px(1.))))
-            }))
+            .child(div().size_full().when(!growing, |this| this.child(video_content)))
             .children(grow_layer)
             .when(!has_picture, |this| {
                 this.child(
@@ -869,6 +979,7 @@ impl Render for FocusView {
             })
             .when(has_picture && stalled, |this| this.child(scrim::reconnecting(cx)))
             .children(takeover_chip)
+            .children(minimap)
             .when(self.stats && !growing, |this| {
                 this.child(
                     div()

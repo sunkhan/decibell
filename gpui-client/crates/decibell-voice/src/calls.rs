@@ -26,7 +26,7 @@ use decibell_model::{Model, Uid, actions};
 use decibell_ui::identity::{avatar_color, person_slot};
 use decibell_ui::motion::mix;
 use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, title_tooltip};
-use decibell_video::{Fit, VideoView, Viewer};
+use decibell_video::{Fit, Viewer};
 use gpui::{
     AnyElement, App, AppContext as _, ClickEvent, Context, DispatchPhase, Easing, Entity, Hsla, IntoElement,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, SharedString, StyleRefinement,
@@ -40,6 +40,7 @@ use crate::scrim::{self, black, on_video_green, white};
 use crate::state::VoiceUi;
 use crate::tiles::{ParticipantTile, PersonData, StreamData, StreamTile};
 use crate::volume::VolumeControl;
+use crate::zoom::StreamZoom;
 
 /// How long the card says "Answered on another device".
 pub const ENDED_SHOWN: Duration = Duration::from_millis(3000);
@@ -321,6 +322,7 @@ pub struct CallStage {
     pointer_lock_active: bool,
     cursor_clip_active: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     takeover_was_engaged: bool,
+    zoom: StreamZoom,
     _subs: Vec<Subscription>,
     _watch: Watch,
 }
@@ -387,6 +389,7 @@ impl CallStage {
             pointer_lock_active: false,
             cursor_clip_active: Rc::new(Cell::new(None)),
             takeover_was_engaged: false,
+            zoom: StreamZoom::new(),
             _subs: subs,
             _watch: watch,
         };
@@ -414,6 +417,7 @@ impl CallStage {
             self.tiles.clear();
             self.streams.clear();
             self.focused = None;
+            self.zoom.reset_immediate();
             self.hide_timer = None;
             self.duration_timer = None;
             self.stats_timer = None;
@@ -503,6 +507,7 @@ impl CallStage {
             self.focused = focused.map(|u| (u, crate::players::viewer(u, cx)));
             self.sampler = decibell_video::StatsSampler::new();
             self.rates = None;
+            self.zoom.reset_immediate();
             if self.focused.is_some() {
                 self.overlay = true;
                 self.poke(cx);
@@ -854,6 +859,9 @@ impl Render for CallStage {
                 )
             };
             let kbm_engaged_now = takeover_kbm && takeover_engaged;
+            if kbm_engaged_now {
+                self.zoom.reset_immediate();
+            }
             if kbm_engaged_now && !window.is_window_active() {
                 window.defer(cx, |_, cx| decibell_model::actions::takeover::viewer_set_engaged(false, cx));
             } else if kbm_engaged_now && !self.takeover_was_engaged {
@@ -871,6 +879,73 @@ impl Render for CallStage {
                 crate::takeover::sync_cursor_clip(&self.cursor_clip_active, None, window);
             }
             crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, want_pointer_lock, window);
+            let bounds_now = self.video_bounds.get();
+            let viewport = (f32::from(bounds_now.size.width), f32::from(bounds_now.size.height));
+            let picture_size = if stream_w > 0 && stream_h > 0 { (stream_w, stream_h) } else { (16, 9) };
+            let has_picture = picture.is_some();
+            let zoom_frame = self.zoom.sample(viewport, picture_size, window);
+            let zoomed = self.zoom.is_zoomed();
+            let call_bottom_inset = if stage_w >= CHIPS_MIN_W {
+                70.
+            } else if fullscreen {
+                72.
+            } else {
+                14.
+            };
+            let drag_guard = self.zoom.drag_guard(
+                {
+                    let entity = me_entity.clone();
+                    move |pos, _, cx| {
+                        let _ = entity.update(cx, |this, cx| {
+                            if this.zoom.on_drag_move(pos) {
+                                cx.notify();
+                            }
+                        });
+                    }
+                },
+                {
+                    let entity = me_entity.clone();
+                    move |_, cx| {
+                        let _ = entity.update(cx, |this, cx| {
+                            if this.zoom.end_drag() {
+                                cx.notify();
+                            }
+                        });
+                    }
+                },
+            );
+            let minimap = (!kbm_engaged_now)
+                .then(|| {
+                    let entity_down = me_entity.clone();
+                    let entity_reset = me_entity.clone();
+                    self.zoom.minimap(
+                        "call-zoom",
+                        &viewer,
+                        zoom_frame,
+                        viewport,
+                        picture_size,
+                        call_bottom_inset,
+                        12.,
+                        window,
+                        cx,
+                        move |pos, sz, _, cx| {
+                            let _ = entity_down.update(cx, |this, cx| {
+                                if this.zoom.begin_minimap(pos, sz) {
+                                    cx.notify();
+                                }
+                            });
+                        },
+                        move |_, cx| {
+                            let _ = entity_reset.update(cx, |this, cx| {
+                                if this.zoom.reset_animated(cx.reduce_motion()) {
+                                    cx.notify();
+                                }
+                            });
+                        },
+                    )
+                })
+                .flatten();
+            let video_content = self.zoom.video_element(&viewer, zoom_frame, Fit::Contain, None, viewport, picture_size);
             let takeover_btn = crate::takeover::viewer_action_button(
                 uid,
                 &label,
@@ -887,6 +962,7 @@ impl Render for CallStage {
             let bounds_for_mdown = self.video_bounds.clone();
             let bounds_for_x1 = self.video_bounds.clone();
             let bounds_for_x2 = self.video_bounds.clone();
+            let bounds_for_scroll = self.video_bounds.clone();
             let video_focus = self.video_focus.clone();
 
             div()
@@ -901,10 +977,10 @@ impl Render for CallStage {
                 .overflow_hidden()
                 .bg(black(1.))
                 .child(self.video_bounds.probe())
+                .when(!takeover_kbm && zoomed, |this| this.cursor_pointer())
                 .when(!fullscreen, |this| {
                     let bounds = self.video_bounds.clone();
                     crate::tiles::tab_stop(this.track_focus(&self.video_focus), &[], cx)
-                        .cursor_pointer()
                         .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
                             if !crate::takeover::handle_viewer_mouse_down(uid, bounds_for_rdown.get(), stream_w, stream_h, e, cx) {
@@ -922,11 +998,20 @@ impl Render for CallStage {
                                 crate::state::open_stream_menu(uid, bounds.get().center(), cx);
                             }
                         })
-                        .on_click(move |e: &ClickEvent, _, cx| {
+                        .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                            if this.zoom.take_drag_click_suppressed() {
+                                return;
+                            }
+                            if this.zoom.is_zoomed() {
+                                if e.click_count() == 2 && this.zoom.reset_animated(cx.reduce_motion()) {
+                                    cx.notify();
+                                }
+                                return;
+                            }
                             if !takeover_kbm && e.click_count() == 1 {
                                 back_to_tiles(cx)
                             }
-                        })
+                        }))
                 })
                 .when(fullscreen, |this| {
                     this.track_focus(&self.video_focus)
@@ -940,12 +1025,21 @@ impl Render for CallStage {
                                 cx.stop_propagation();
                             }
                         })
-                        .on_click(move |e: &ClickEvent, _, cx| {
+                        .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                            if this.zoom.take_drag_click_suppressed() {
+                                return;
+                            }
+                            if this.zoom.is_zoomed() {
+                                if e.click_count() == 2 && this.zoom.reset_animated(cx.reduce_motion()) {
+                                    cx.notify();
+                                }
+                                return;
+                            }
                             if !takeover_kbm && e.click_count() == 2 {
                                 let model = Model::global(cx).clone();
                                 model.live.voice.watching.update(cx, |w, cx| w.set_fullscreen(false, cx));
                             }
-                        })
+                        }))
                 })
                 .on_key_up(move |e: &gpui::KeyUpEvent, _, cx| {
                     if crate::takeover::handle_viewer_key_up(uid, e, cx) {
@@ -957,12 +1051,17 @@ impl Render for CallStage {
                         cx.stop_propagation();
                     }
                 })
-                .on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, window, cx| {
+                .on_mouse_down(MouseButton::Left, cx.listener(move |this, e: &MouseDownEvent, window, cx| {
                     if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_down.get(), stream_w, stream_h, e, cx) {
                         window.focus(&video_focus, cx);
                         cx.stop_propagation();
+                        return;
                     }
-                })
+                    if this.zoom.begin_pan(e.position) {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_down(MouseButton::Middle, move |e: &MouseDownEvent, _, cx| {
                     if crate::takeover::handle_viewer_mouse_down(uid, bounds_for_mdown.get(), stream_w, stream_h, e, cx) {
                         cx.stop_propagation();
@@ -993,11 +1092,19 @@ impl Render for CallStage {
                         cx.stop_propagation();
                     }
                 })
-                .on_scroll(move |e: &gpui::ScrollEvent, _, cx| {
+                .on_scroll(cx.listener(move |this, e: &gpui::ScrollEvent, _, cx| {
                     if crate::takeover::handle_viewer_wheel(uid, e, cx) {
                         cx.stop_propagation();
+                        return;
                     }
-                })
+                    if kbm_engaged_now || !has_picture {
+                        return;
+                    }
+                    if this.zoom.on_wheel(e, bounds_for_scroll.get(), picture_size, cx.reduce_motion()) {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
                     crate::takeover::handle_viewer_mouse_move(uid, bounds_for_move.get(), stream_w, stream_h, e, cx);
                     this.poke(cx)
@@ -1009,15 +1116,17 @@ impl Render for CallStage {
                 }))
                 .children(decibell_shell::probes::probe("call-video"))
                 .children(crate::takeover::window_mouse_up_guard(uid, kbm_engaged_now))
+                .children(drag_guard)
                 .child(crate::takeover::cursor_clip_guard(
                     self.cursor_clip_active.clone(),
                     want_cursor_clip,
                     stream_w,
                     stream_h,
                 ))
-                .child(div().size_full().child(VideoView::new(&viewer).fit(Fit::Contain)))
+                .child(video_content)
                 .when(stalled, |this| this.child(scrim::reconnecting(cx)))
                 .children(takeover_chip)
+                .children(minimap)
                 .children(stats)
                 .child(
                     div()

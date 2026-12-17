@@ -41,6 +41,7 @@ pub mod takeover;
 pub mod tiles;
 pub mod video_events;
 pub mod volume;
+pub mod zoom;
 
 use gpui::{App, AppContext as _, Global};
 
