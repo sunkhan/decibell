@@ -195,12 +195,6 @@ struct FontBundle {
 impl FontBundle {
     fn new(dwrite: &IDWriteFactory) -> Result<Self> {
         let (loader, collection, sans_family, mono_family) = load_bundled_fonts(dwrite);
-        let coll_ref: Option<&IDWriteFontCollection> = collection
-            .as_ref()
-            .and_then(|c| c.cast::<IDWriteFontCollection>().ok())
-            .as_ref()
-            .map(|_| unreachable!());
-        let _ = coll_ref;
         let base_coll: Option<IDWriteFontCollection> =
             collection.as_ref().and_then(|c| c.cast().ok());
 
@@ -2057,5 +2051,32 @@ fn draw_decibell_icon(rt: &ID2D1HwndRenderTarget, x: f32, y: f32, size: f32) {
         let by = y + 84.0 * s - bh;
         let bw = (2.3 * s).max(1.2);
         fill_rounded(rt, rect(bx, by, bx + bw, by + bh), bw * 0.5, Color(rgb | alpha));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn font_bundle_loads_bundled_fonts_and_resolves_families() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+                .expect("DWriteCreateFactory");
+            let bundle = FontBundle::new(&dwrite).expect("FontBundle::new must not fail or panic");
+            if let Some(coll) = bundle._collection.as_ref() {
+                let mut idx = 0u32;
+                let mut exists = windows::core::BOOL(0);
+                coll.FindFamilyName(&HSTRING::from("Decibell Plex"), &mut idx, &mut exists)
+                    .expect("FindFamilyName(Decibell Plex)");
+                assert!(exists.as_bool(), "bundled font 'Decibell Plex' missing from collection");
+
+                let mut exists_mono = windows::core::BOOL(0);
+                coll.FindFamilyName(&HSTRING::from("Decibell Mono"), &mut idx, &mut exists_mono)
+                    .expect("FindFamilyName(Decibell Mono)");
+                assert!(exists_mono.as_bool(), "bundled font 'Decibell Mono' missing from collection");
+            }
+        }
     }
 }

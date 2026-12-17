@@ -17,29 +17,58 @@ fn main() -> ExitCode {
 
 #[cfg(windows)]
 fn main() -> ExitCode {
-    match run_windows() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("decibell-setup: {e:#}");
+    use decibell_installer::args::parse_windows_cmdline;
+    use windows::Win32::System::Environment::GetCommandLineW;
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    use windows::core::{HSTRING, w};
+
+    let cmdline = unsafe { GetCommandLineW().to_string().unwrap_or_default() };
+    let args = parse_windows_cmdline(&cmdline);
+    let interactive = !args.silent && !args.update;
+
+    let show_error = |msg: &str| {
+        eprintln!("decibell-setup: {msg}");
+        if interactive {
+            unsafe {
+                let _ = MessageBoxW(
+                    None,
+                    &HSTRING::from(msg),
+                    w!("Decibell Setup"),
+                    MB_OK | MB_ICONERROR,
+                );
+            }
+        }
+    };
+
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_windows(args))) {
+        Ok(Ok(())) => ExitCode::SUCCESS,
+        Ok(Err(e)) => {
+            show_error(&format!("{e:#}"));
+            ExitCode::FAILURE
+        }
+        Err(payload) => {
+            let panic_msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unexpected internal error");
+            show_error(&format!("Decibell Setup encountered an unexpected error:\n\n{panic_msg}"));
             ExitCode::FAILURE
         }
     }
 }
 
 #[cfg(windows)]
-fn run_windows() -> anyhow::Result<()> {
+fn run_windows(args: decibell_installer::args::SetupArgs) -> anyhow::Result<()> {
     use std::path::PathBuf;
     use std::time::Duration;
 
     use anyhow::Context as _;
-    use decibell_installer::args::{PreviewMode, parse_windows_cmdline};
+    use decibell_installer::args::PreviewMode;
     use decibell_installer::ops::{self, InstallOptions};
     use decibell_installer::payload::{self, Trailer};
     use decibell_installer::ui::{self, UiLaunchMode};
-    use windows::Win32::System::Environment::GetCommandLineW;
 
-    let cmdline = unsafe { GetCommandLineW().to_string().unwrap_or_default() };
-    let args = parse_windows_cmdline(&cmdline);
     let self_exe = std::env::current_exe().context("failed to resolve current_exe")?;
 
     // Interactive preview modes (for visual verification without touching disk/registry).
