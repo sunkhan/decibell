@@ -831,6 +831,7 @@ impl GoLiveDialog {
                             .items_center()
                             .gap_1p5()
                             .child(quick_sound_button(sound_available, share_audio, starting, cx))
+                            .child(quick_cursor_button(s.include_cursor, starting, cx))
                             .child(settings_button(true, starting, open_settings, cx)),
                     ),
             );
@@ -979,7 +980,15 @@ impl GoLiveDialog {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(quick_sound_button(sound_available, share_audio, starting, cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .gap_1p5()
+                            .child(quick_sound_button(sound_available, share_audio, starting, cx))
+                            .child(quick_cursor_button(s.include_cursor, starting, cx)),
+                    )
                     .child(
                         div()
                             .flex()
@@ -1565,22 +1574,20 @@ fn quick_sound_button(sound_available: bool, share_audio: bool, disabled: bool, 
     let off = !sound_available || disabled;
     let icon = if share_audio { IconName::StageSpeaker } else { IconName::StageSpeakerMuted };
     let icon_color = if share_audio { theme.color_accent } else { theme.color_text_muted };
-    let hover_bg = theme.color_surface_hover;
-    let hover_fg = theme.color_text_primary;
+    let hover_bg = if share_audio { theme.color_accent_mid } else { theme.color_surface_hover };
     div()
         .id("go-live-quick-sound")
         .relative()
         .children(decibell_shell::probes::probe("go-live-quick-sound"))
         .flex()
         .flex_none()
+        .size(px(30.))
         .items_center()
-        .gap_1p5()
+        .justify_center()
         .rounded(theme.radius_sm)
         .border_1()
         .border_color(theme.color_border)
-        .px_2p5()
-        .py_1p5()
-        .text_color(theme.color_text_secondary)
+        .when(share_audio, |this| this.bg(theme.color_accent_soft))
         .when(off, |this| this.opacity(0.5))
         .when(!sound_available, |this| {
             this.tooltip(title_tooltip(if cfg!(target_os = "macos") {
@@ -1591,13 +1598,50 @@ fn quick_sound_button(sound_available: bool, share_audio: bool, disabled: bool, 
         })
         .when(!off, |this| {
             this.cursor_pointer()
-                .hover(move |st| st.bg(hover_bg).text_color(hover_fg))
+                .tooltip(title_tooltip(if share_audio {
+                    "Mute stream sound"
+                } else {
+                    "Share stream sound"
+                }))
+                .hover(move |st| st.bg(hover_bg))
                 .on_click(|_: &ClickEvent, _, cx| {
                     actions::voice::update_stream_settings(|st| st.share_audio = !st.share_audio, cx)
                 })
         })
-        .child(Icon::new(icon).size(px(14.)).color(icon_color))
-        .child(Label::new(if share_audio { "Sound on" } else { "Sound off" }).size(12.).weight(500.))
+        .child(Icon::new(icon).size(px(15.)).color(icon_color))
+}
+
+fn quick_cursor_button(include_cursor: bool, disabled: bool, cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let icon_color = if include_cursor { theme.color_accent } else { theme.color_text_muted };
+    let hover_bg = if include_cursor { theme.color_accent_mid } else { theme.color_surface_hover };
+    div()
+        .id("go-live-quick-cursor")
+        .relative()
+        .children(decibell_shell::probes::probe("go-live-quick-cursor"))
+        .flex()
+        .flex_none()
+        .size(px(30.))
+        .items_center()
+        .justify_center()
+        .rounded(theme.radius_sm)
+        .border_1()
+        .border_color(theme.color_border)
+        .when(include_cursor, |this| this.bg(theme.color_accent_soft))
+        .when(disabled, |this| this.opacity(0.5))
+        .when(!disabled, |this| {
+            this.cursor_pointer()
+                .tooltip(title_tooltip(if include_cursor {
+                    "Hide cursor in stream"
+                } else {
+                    "Show cursor in stream"
+                }))
+                .hover(move |st| st.bg(hover_bg))
+                .on_click(|_: &ClickEvent, _, cx| {
+                    actions::voice::update_stream_settings(|st| st.include_cursor = !st.include_cursor, cx)
+                })
+        })
+        .child(Icon::new(IconName::SettingsPointer).size(px(15.)).color(icon_color))
 }
 
 fn settings_button(
