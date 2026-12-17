@@ -7,6 +7,7 @@
 //! someone not shown, a roster delta that changes no permission or nickname shown here: none
 //! re-render it.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::Duration;
@@ -30,8 +31,9 @@ use decibell_ui::{
     MenuItem, ScrollArea, ScrollHandle, title_tooltip,
 };
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, ClickEvent, Context, DragMoveEvent, Entity, Hsla, IntoElement,
-    MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString, Subscription, Task, Window, div, point, prelude::*, px,
+    Animation, AnimationExt as _, AnyElement, App, Bounds, ClickEvent, Context, DragMoveEvent, ElementId, Entity,
+    ExternalPaths, Hsla, IntoElement, MouseButton, MouseDownEvent, Pixels, Point, Render, SharedString, Subscription,
+    Task, Window, canvas, div, point, prelude::*, px,
 };
 
 use crate::ink::Ink;
@@ -110,6 +112,9 @@ pub struct ChannelSidebar {
     scroll: ScrollHandle,
     header_bounds: BoundsCell,
     sidebar_bounds: BoundsCell,
+    list_bounds: BoundsCell,
+    /// Window bounds of text channels eligible for file drag-and-drop (updated each render).
+    file_drop_bounds: Rc<RefCell<HashMap<ChannelId, Bounds<Pixels>>>>,
     panel: Entity<PanelHeight>,
     resize: ResizeDrag,
     /// The active community's own subscriptions (replaced when it changes).
@@ -139,6 +144,7 @@ impl ChannelSidebar {
             .store(&model.communities, cx)
             .store(&model.servers, cx)
             .store(&model.settings, cx)
+            .store(&model.chat.drag, cx)
             .store(&panel, cx)
             .store_if(&model.layout, cx, |this, layout, _| this.resize.width_changed(layout.prefs().sidebar_width as f32))
             .store(&voice.session, cx)
@@ -187,6 +193,8 @@ impl ChannelSidebar {
             scroll: ScrollHandle::new(),
             header_bounds: BoundsCell::new(),
             sidebar_bounds: BoundsCell::new(),
+            list_bounds: BoundsCell::new(),
+            file_drop_bounds: Rc::default(),
             panel,
             resize: ResizeDrag::new(width),
             community: None,
@@ -421,39 +429,46 @@ fn member_drop(server: ServerId, target: ChannelId) -> impl Fn(&MemberDrag, &mut
     }
 }
 
-/// `.drop-pulse::after`: a 1.5 px accent ring (60 %) with a soft 22 px glow (22 %), its opacity
-/// breathing 0.4 → 1 → 0.4 over 1.6 s (`@keyframes breathe`, `ease-in-out`). Drawn only while a
-/// member drag is in flight (the window redraws on every pointer move then anyway).
-fn drop_pulse(accent: Hsla, radius: Pixels) -> impl IntoElement {
-    use gpui::{Animation, AnimationExt as _};
+/// Contained breathing drop-target highlight for channel rows (both voice-member drags and file
+/// drags): a crisp 1 px border, a breathing 2 px left accent rail, a subtle left-to-right ambient
+/// sheen, and an inset-only glow so neighboring channel labels stay sharp and readable.
+fn drop_pulse(id: impl Into<ElementId>, accent: Hsla, radius: Pixels) -> impl IntoElement {
+    use gpui::{Animation, AnimationExt as _, linear_color_stop, linear_gradient};
     div()
         .absolute()
         .inset_0()
         .rounded(radius)
-        .shadow(vec![
-            gpui::BoxShadow {
-                color: accent.opacity(0.6),
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(0.),
-                spread_radius: px(1.5),
-                inset: false,
-            },
-            // CSS blur radius 22 px is GPUI's 11 (CONVENTIONS "Theme").
-            gpui::BoxShadow {
-                color: accent.opacity(0.22),
-                offset: point(px(0.), px(0.)),
-                blur_radius: px(11.),
-                spread_radius: px(4.),
-                inset: false,
-            },
-        ])
+        .border_1()
+        .border_color(accent.opacity(0.55))
+        .bg(linear_gradient(
+            90.,
+            linear_color_stop(accent.opacity(0.16), 0.),
+            linear_color_stop(accent.opacity(0.02), 1.),
+        ))
+        .shadow(vec![gpui::BoxShadow {
+            color: accent.opacity(0.22),
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(6.),
+            spread_radius: px(0.),
+            inset: true,
+        }])
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top(px(5.))
+                .bottom(px(5.))
+                .w(px(2.))
+                .rounded_full()
+                .bg(accent),
+        )
         .with_animation(
-            "drop-pulse",
-            Animation::new(std::time::Duration::from_millis(1600)).repeat(),
+            id,
+            Animation::new(std::time::Duration::from_millis(1800)).repeat(),
             |el, delta| {
-                // 0 % and 100 % at 0.4, 50 % at 1, each half eased in and out.
+                // Smooth breath 0.42 → 1.0 → 0.42 without washing out the label.
                 let half = if delta < 0.5 { delta * 2. } else { (1. - delta) * 2. };
-                el.opacity(0.4 + 0.6 * decibell_ui::motion::EASE_IN_OUT.y(half as f64) as f32)
+                el.opacity(0.42 + 0.58 * decibell_ui::motion::EASE_IN_OUT.y(half as f64) as f32)
             },
         )
 }
@@ -527,6 +542,21 @@ impl Render for ChannelSidebar {
             let reorder = reorder.clone();
             Rc::new(move |cx: &App| reorder.as_ref().is_some_and(|r| r.swallow_click(cx)))
         };
+        let (file_drag_active, file_drag_hovered) = {
+            let drag = model.chat.drag.read(cx);
+            let hovered = drag
+                .hovered
+                .as_deref()
+                .and_then(|k| k.strip_prefix("channel:"))
+                .map(|id| SharedString::from(id.to_string()));
+            (drag.active, hovered)
+        };
+        if file_drag_active && !cx.has_active_drag() {
+            let drag = model.chat.drag.clone();
+            window.defer(cx, move |_, cx| {
+                drag.update(cx, |drag, cx| drag.set_active(false, cx));
+            });
+        }
         let cxr: &Context<Self> = cx;
         let is_owner = server.is_some_and(|id| model.is_owner(id, cx));
         let manage_channels = self.shown.manage_channels;
@@ -560,6 +590,15 @@ impl Render for ChannelSidebar {
         let hierarchy = Hierarchy::new(me, owner, &roles, roster.map(|r| r.members()));
         let member_drag = self.member_drag.clone();
         crate::probes::flag("member-drag", member_drag.is_some());
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        let timed_out = roster
+            .as_ref()
+            .and_then(|r| r.member(me))
+            .is_some_and(|m| m.timed_out_until > now_secs);
+        self.file_drop_bounds.borrow_mut().clear();
+        let file_drop_bounds = self.file_drop_bounds.clone();
         let sidebar = cx.weak_entity();
 
         let mut people = HashSet::new();
@@ -591,11 +630,10 @@ impl Render for ChannelSidebar {
             let manageable = row_manageable(c);
             let group: SharedString = format!("voice-row-{}", c.id).into();
             let drop_target = c.id.clone();
-            // A member dragged from another channel could land here: the row pulses
-            // (`drop-pulse bg-accent-soft/30`), the hovered one fills with the accent.
+            // A member dragged from another channel could land here: contained pulse + crisp label.
             let drop_open = member_drag.as_ref().is_some_and(|d| d.lands_on(server, &c.id));
             let (bg, fg, icon) = if drop_open {
-                (Some(t.color_accent_soft.opacity(0.3)), t.color_text_secondary, t.color_accent)
+                (Some(t.color_accent_soft.opacity(0.14)), t.color_text_primary, t.color_accent)
             } else {
                 (bg, fg, icon)
             };
@@ -606,7 +644,9 @@ impl Render for ChannelSidebar {
                 .when(active_voice, |this| {
                     this.child(div().absolute().left_0().top(px(4.)).bottom(px(4.)).w(px(2.)).rounded(px(1.)).bg(t.color_accent))
                 })
-                .when(drop_open, |this| this.child(drop_pulse(t.color_accent, t.radius_sm)))
+                .when(drop_open, |this| {
+                    this.child(drop_pulse(ElementId::Name(format!("voice-drop-pulse-{}", c.id).into()), t.color_accent, t.radius_sm))
+                })
                 .children(crate::probes::probe(format!("voice:{}", c.id)))
                 .when_some(reorder.clone(), |this, reorder| {
                     let (id, list) = (channel_id.clone(), list_scroll.clone());
@@ -897,15 +937,72 @@ impl Render for ChannelSidebar {
             let group: SharedString = format!("text-row-{}", c.id).into();
             let id = c.id.clone();
             let manageable = row_manageable(c);
+            let can_file_drop = c.kind == ChannelKind::Text
+                && !timed_out
+                && model.channel_permission(server, &c.id, perm::SEND_MESSAGES, cx)
+                && model.channel_permission(server, &c.id, perm::ATTACH_FILES, cx);
+            let file_drop_open = file_drag_active && can_file_drop;
+            let file_drop_over = file_drop_open && file_drag_hovered.as_deref() == Some(&*c.id);
+            let drop_bounds_map = file_drop_bounds.clone();
+            let drop_bounds_id = id.clone();
             let row = channel_row(gpui::ElementId::Name(c.id.clone()), scale, &t)
                 .group(group.clone())
                 .map(|this| {
-                    if active {
+                    if file_drop_over {
+                        this.bg(t.color_accent_soft.opacity(0.48))
+                            .shadow(vec![
+                                gpui::BoxShadow {
+                                    color: t.color_accent,
+                                    offset: point(px(0.), px(0.)),
+                                    blur_radius: px(0.),
+                                    spread_radius: px(1.),
+                                    inset: true,
+                                },
+                                gpui::BoxShadow {
+                                    color: t.color_accent.opacity(0.32),
+                                    offset: point(px(0.), px(0.)),
+                                    blur_radius: px(8.),
+                                    spread_radius: px(0.),
+                                    inset: true,
+                                },
+                            ])
+                            .child(div().absolute().left_0().top(px(4.)).bottom(px(4.)).w(px(2.)).rounded_full().bg(t.color_accent))
+                    } else if file_drop_open {
+                        this.bg(t.color_accent_soft.opacity(0.14))
+                    } else if active {
                         this.bg(t.color_surface_active)
                             .child(div().absolute().left_0().top(px(4.)).bottom(px(4.)).w(px(2.)).rounded(px(1.)).bg(t.color_accent))
                     } else {
                         this.hover(|s| s.bg(t.color_surface_hover))
                     }
+                })
+                .when(file_drop_open && !file_drop_over, |this| {
+                    this.child(drop_pulse(ElementId::Name(format!("file-drop-pulse-{}", c.id).into()), t.color_accent, t.radius_sm))
+                })
+                .when(can_file_drop, |this| {
+                    let drop_id = id.clone();
+                    this.child(
+                        canvas(
+                            move |bounds, _, _| {
+                                drop_bounds_map.borrow_mut().insert(drop_bounds_id.clone(), bounds);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .can_drop(|value, _, _| value.downcast_ref::<ExternalPaths>().is_some())
+                    .on_drop::<ExternalPaths>(move |paths, _, cx| {
+                        let model = Model::global(cx).clone();
+                        model.chat.drag.update(cx, |drag, cx| drag.set_active(false, cx));
+                        actions::chat::attach_paths(server, drop_id.clone(), paths.paths(), cx);
+                        model.nav.update(cx, |nav, cx| {
+                            if nav.active_channel.as_ref() != Some(&drop_id) || nav.active_thread.is_some() {
+                                nav.set_active_channel(Some(drop_id.clone()), cx);
+                            }
+                            nav.set_active_view(ActiveView::Server, cx);
+                        });
+                    })
                 })
                 .children(crate::probes::probe(format!("channel:{}", c.id)))
                 .when_some(reorder.clone(), |this, reorder| {
@@ -939,12 +1036,30 @@ impl Render for ChannelSidebar {
                         }
                     }
                 }))
-                .child(channel_icon(text_channel, if active { t.color_accent_bright } else { t.color_text_muted }, c.kind))
+                .child(channel_icon(
+                    text_channel,
+                    if file_drop_over {
+                        t.color_accent_bright
+                    } else if file_drop_open {
+                        t.color_accent
+                    } else if active {
+                        t.color_accent_bright
+                    } else {
+                        t.color_text_muted
+                    },
+                    c.kind,
+                ))
                 .child(
                     div()
                         .min_w_0()
-                        .text_color(if active { t.color_text_bright } else { t.color_text_secondary })
-                        .when(!active, |this| {
+                        .text_color(if active || file_drop_over {
+                            t.color_text_bright
+                        } else if file_drop_open {
+                            t.color_text_primary
+                        } else {
+                            t.color_text_secondary
+                        })
+                        .when(!active && !file_drop_over && !file_drop_open, |this| {
                             let primary = t.color_text_primary;
                             this.group_hover(group.clone(), move |s| s.text_color(primary))
                         })
@@ -952,11 +1067,21 @@ impl Render for ChannelSidebar {
                             Label::new(c.name.clone())
                                 .font(FontRole::Channel)
                                 .size(text_channel)
-                                .weight(if active { 600. } else { 400. })
+                                .weight(if active || file_drop_over { 600. } else { 400. })
                                 .truncate(),
                         ),
                 )
-                .when(c.encrypted, |this| {
+                .when(file_drop_over, |this| {
+                    this.child(
+                        div()
+                            .ml_auto()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .child(Icon::new(IconName::ComposerUpload).size(px(13.)).color(t.color_accent_bright)),
+                    )
+                })
+                .when(c.encrypted && !file_drop_over, |this| {
                     this.child(
                         div()
                             .id("encrypted")
@@ -965,7 +1090,7 @@ impl Render for ChannelSidebar {
                             .child(Icon::new(IconName::ChatLock).size(px(11.)).color(t.color_text_muted)),
                     )
                 })
-                .when(manageable, |this| this.child(settings_gear(&group, id.clone(), &t)));
+                .when(manageable && !file_drop_open, |this| this.child(settings_gear(&group, id.clone(), &t)));
             rows.push(row.into_any_element());
 
             // Nested threads under Text channels: joined active threads persist; an unjoined
@@ -1287,10 +1412,12 @@ impl Render for ChannelSidebar {
 
         let list = div()
             .id("channel-list-area")
+            .relative()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
+            .child(self.list_bounds.probe())
             .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
                 if let Some(server) = server
                     && this.shown.manage_channels
@@ -1443,6 +1570,28 @@ impl Render for ChannelSidebar {
         sidebar_frame("server-sidebar", self.resize.width(), self.panel.read(cx).list_padding(), &t)
             .on_drag_move(cx.listener(|this, e: &DragMoveEvent<crate::sidebar::SidebarResize>, window, cx| {
                 this.resize.drag_to(e, window, cx);
+            }))
+            .on_drag_move(cx.listener(|this, e: &DragMoveEvent<ExternalPaths>, _, cx| {
+                let pos = e.event.position;
+                let hovered = this
+                    .list_bounds
+                    .get()
+                    .contains(&pos)
+                    .then(|| {
+                        this.file_drop_bounds
+                            .borrow()
+                            .iter()
+                            .find_map(|(id, bounds)| bounds.contains(&pos).then(|| SharedString::from(format!("channel:{id}"))))
+                    })
+                    .flatten();
+                this.model.chat.drag.update(cx, |drag, cx| {
+                    drag.set_active(true, cx);
+                    if let Some(key) = hovered {
+                        drag.set_hovered(Some(key), cx);
+                    } else {
+                        drag.clear_hovered_prefix("channel:", cx);
+                    }
+                });
             }))
             .child(self.sidebar_bounds.probe())
             .child(header)

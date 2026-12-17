@@ -6,26 +6,23 @@
 //! its boxes, absolutely positioned, so measuring and drawing can't disagree.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use decibell_attachments::AttachmentKind;
 use decibell_chat::{RowSlot, SlotSpace};
-use decibell_model::chat::{Attachment, Message};
+use decibell_model::chat::{Attachment, Message, is_spoiler_filename, strip_spoiler_prefix};
 use decibell_model::{Model, ServerId};
-use decibell_ui::{ActiveTheme as _, Icon, IconName, title_tooltip};
+use decibell_ui::{ActiveTheme as _, Icon, IconName, Label as UiLabel, title_tooltip};
 use gpui::{AnyElement, App, Bounds, Corners, EntityId, MouseButton, Pixels, SharedString, Task, Window, div, prelude::*, px};
 
 use crate::pictures::{Fit, PicKey, Pictures, Source, Spec, Want};
 use crate::sizing::{self, GRID_GAP, GRID_ROW};
-use crate::style::{ContentStyle, label};
+use crate::style::{ContentStyle, label, label_in};
 use crate::tile::Tile;
 
-/// `h-8 w-8` and `gap-1.5`.
-const BUTTON: f32 = 32.;
-const BUTTON_GAP: f32 = 6.;
 /// Uniform 8 px top gap below the username/body across every attachment type (single image,
 /// multi-image grid, video, audio, document, tombstone), with 6 px between stacked attachments.
 const LIST_MARGIN: f32 = 8.;
@@ -33,8 +30,40 @@ const LIST_GAP: f32 = 6.;
 const MEDIA_MARGIN: f32 = 0.;
 /// `max-w-[400px]` of the cards.
 const CARD_MAX: f32 = 400.;
+/// Outer radius for modern media frames and attachment cards.
+const CARD_RADIUS: f32 = 10.;
 /// How long the download button shows its tick after a click.
 const SAVED: Duration = Duration::from_millis(1600);
+
+/// Pure Black translucent overlay pill surface (native GPUI alpha, no backdrop blur needed).
+pub(crate) fn pill_bg() -> gpui::Hsla {
+    gpui::hsla(225. / 360., 0.28, 0.04, 0.84)
+}
+
+/// Crisp hairline border for translucent media pills.
+pub(crate) fn pill_border() -> gpui::Hsla {
+    gpui::white().opacity(0.13)
+}
+
+/// Extracts a short uppercase file extension (1–6 ASCII alphanumeric chars) for badges.
+pub(crate) fn file_ext(filename: &str) -> Option<String> {
+    let clean = strip_spoiler_prefix(filename);
+    let ext = clean.rsplit_once('.')?.1.trim();
+    if ext.is_empty() || ext.len() > 6 || !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some(ext.to_ascii_uppercase())
+}
+
+/// Restrained category tint for uppercase file extension badges.
+pub(crate) fn ext_color(ext: &str, theme: &decibell_ui::Theme) -> gpui::Hsla {
+    match ext {
+        "PDF" | "DOC" | "DOCX" | "PPT" | "PPTX" | "XLS" | "XLSX" => theme.color_accent,
+        "ZIP" | "TAR" | "GZ" | "7Z" | "RAR" | "BZ2" | "XZ" => theme.color_warning,
+        "RS" | "TS" | "TSX" | "JS" | "JSX" | "PY" | "GO" | "C" | "CPP" | "H" | "TOML" | "JSON" | "YAML" | "YML" | "SH" => theme.color_success,
+        _ => theme.color_text_secondary,
+    }
+}
 
 /// A grid cell: its box inside the grid's border, and which of the grid's rounded corners it
 /// touches (top-left, top-right, bottom-right, bottom-left).
@@ -59,9 +88,9 @@ pub enum Media {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Piece {
-    /// The pictures / videos of the message and the download button beside them, in a row of
-    /// `row` px at `y`.
-    Media { y: f32, row: f32, media: Media, button: (f32, f32), all: Vec<usize> },
+    /// The pictures / videos of the message in a row of `row` px at `y`.
+    /// Download actions live inside the media frame as a top-right hover pill.
+    Media { y: f32, row: f32, media: Media, all: Vec<usize> },
     Audio { y: f32, w: f32, h: f32, index: usize },
     Document { y: f32, w: f32, h: f32, index: usize },
     Tombstone { y: f32, w: f32, h: f32, index: usize },
@@ -124,13 +153,11 @@ pub fn layout_with(message: &Message, space: SlotSpace, style: &ContentStyle, fa
                 }
                 cy += GRID_ROW + GRID_GAP;
             }
-            // `flex items-center`: the grid and the button both carry `mt-2`.
-            let row = MEDIA_MARGIN + h.max(BUTTON);
+            let row = MEDIA_MARGIN + h;
             pieces.push(Piece::Media {
                 y,
                 row,
                 media: Media::Grid { y: MEDIA_MARGIN, w, h, cells },
-                button: (w + BUTTON_GAP, MEDIA_MARGIN + (h - BUTTON).max(0.) / 2.),
                 all: gridable.clone(),
             });
             y += row;
@@ -139,24 +166,22 @@ pub fn layout_with(message: &Message, space: SlotSpace, style: &ContentStyle, fa
             let a = &sorted[index];
             let (w, h) = sizing::reserve_box(a.width, a.height, &a.mime, space);
             if a.kind == AttachmentKind::Video {
-                // `mt-2`: the poster box, then the bar (`py-2`, 10.5 px text).
-                let card = 2. + h + 16. + style.line(&style.meta_105);
-                let row = MEDIA_MARGIN + card.max(BUTTON);
+                // Frameless cinema video card (Proposal A): poster fills the bordered box.
+                let poster = (h - 2.).max(1.);
+                let row = MEDIA_MARGIN + h;
                 pieces.push(Piece::Media {
                     y,
                     row,
-                    media: Media::Video { y: MEDIA_MARGIN + (card.max(BUTTON) - card) / 2., w, h: card, poster: h, index },
-                    button: (w + BUTTON_GAP, MEDIA_MARGIN + (card.max(BUTTON) - BUTTON) / 2.),
+                    media: Media::Video { y: MEDIA_MARGIN, w, h, poster, index },
                     all: vec![index],
                 });
                 y += row;
             } else {
-                let row = h.max(BUTTON);
+                let row = h;
                 pieces.push(Piece::Media {
                     y,
                     row,
-                    media: Media::Image { x: 0., y: (row - h) / 2., w, h, index },
-                    button: (w + BUTTON_GAP, (row - BUTTON) / 2.),
+                    media: Media::Image { x: 0., y: 0., w, h, index },
                     all: vec![index],
                 });
                 y += row;
@@ -168,8 +193,8 @@ pub fn layout_with(message: &Message, space: SlotSpace, style: &ContentStyle, fa
         gap(&mut y);
         let a = &sorted[index];
         if a.purged_at > 0 {
-            // `p-3 border text-[12px]`.
-            let h = 2. + 24. + style.line(&style.tombstone);
+            // Compact hairline tombstone pill: 1 px border + 7 px vertical padding.
+            let h = 2. + 14. + style.line(&style.tombstone).max(16.);
             pieces.push(Piece::Tombstone { y, w: card_w, h, index });
             y += h;
         } else if a.kind == AttachmentKind::Audio {
@@ -177,9 +202,9 @@ pub fn layout_with(message: &Message, space: SlotSpace, style: &ContentStyle, fa
             pieces.push(Piece::Audio { y: y + MEDIA_MARGIN, w: card_w, h, index });
             y += MEDIA_MARGIN + h;
         } else {
-            // `p-3`, a 40 px icon beside two lines.
-            let head = (style.line(&style.file_name) + style.line(&style.file_meta)).max(40.);
-            let h = 2. + 24. + head;
+            // Document card: 1 px border + 10 px vertical padding + 36 px badge tile (or two text lines).
+            let head = (style.line(&style.file_name) + style.line(&style.file_meta)).max(36.);
+            let h = 2. + 20. + head;
             pieces.push(Piece::Document { y, w: card_w, h, index });
             y += h;
         }
@@ -187,15 +212,16 @@ pub fn layout_with(message: &Message, space: SlotSpace, style: &ContentStyle, fa
     Layout { height: y, pieces, sorted }
 }
 
-/// The audio card's height at `w` px wide, its `mt-2` excluded (`p-3 gap-2.5`): a 40 px head (or its
-/// text, if taller), a 32 px transport row, and while `failed` names this attachment, `gap-2.5` and
-/// the `text-[11px]` "Failed to load" line wrapping in the card's content box. The search results
-/// draw the same card ([`audio_card`]).
+/// The audio card's height at `w` px wide (Proposal A single-deck layout): 1 px border + 10 px
+/// vertical padding + max(36 px circular transport button, filename row + 4 px gap + scrub row).
+/// While `failed` names this attachment, adds the divider + error line below.
 pub fn audio_card_height(a: &Attachment, w: f32, style: &ContentStyle, failed: Option<&(i64, SharedString)>) -> f32 {
-    let head = (style.line(&style.audio_name) + style.line(&style.meta_105)).max(40.);
-    let mut h = 2. + 24. + head + 10. + 32.;
+    let row1 = style.line(&style.audio_name);
+    let row2 = style.line(&style.meta_10).max(14.);
+    let main = (row1 + 4. + row2).max(36.);
+    let mut h = 2. + 20. + main;
     if let Some((_, reason)) = failed.filter(|failed| failed.0 == a.id) {
-        h += 10. + style.height(&audio_error_text(reason), &style.error, decibell_text::Wrapping::NORMAL, w - 2. - 24.);
+        h += 8. + 1. + 6. + style.height(&audio_error_text(reason), &style.error, decibell_text::Wrapping::NORMAL, (w - 2. - 24.).max(1.));
     }
     h
 }
@@ -291,6 +317,8 @@ fn keys_of(layout: &Layout, server: ServerId, space: SlotSpace, out: &mut Vec<Pi
 pub struct AttachmentSlot {
     /// The download buttons showing their tick: (first attachment id) → its timer.
     saved: Rc<RefCell<HashMap<i64, Task<()>>>>,
+    /// Spoiler image/video attachment ids the reader has clicked to reveal.
+    revealed_spoilers: Rc<RefCell<HashSet<i64>>>,
     /// The lists whose near rows hold an audio or video card (redrawn when playback or the
     /// media volume changes).
     media_lists: Rc<RefCell<std::collections::HashSet<EntityId>>>,
@@ -335,7 +363,15 @@ impl AttachmentSlot {
                 }
             }));
         }
-        AttachmentSlot { saved: Rc::default(), media_lists, later: Rc::default(), watching: RefCell::default(), this: RefCell::default(), _subscriptions: subscriptions }
+        AttachmentSlot {
+            saved: Rc::default(),
+            revealed_spoilers: Rc::default(),
+            media_lists,
+            later: Rc::default(),
+            watching: RefCell::default(),
+            this: RefCell::default(),
+            _subscriptions: subscriptions,
+        }
     }
 
     /// The slot in its `Rc` (so the endpoint watch can call back into it).
@@ -459,6 +495,66 @@ pub struct OpenRequest {
     pub cover: bool,
     /// The list the tile is in (redrawn when the viewer hides / shows the thumbnail).
     pub list: EntityId,
+    /// Spoiler attachment ids already revealed (unrevealed spoilers in the same message are skipped).
+    pub revealed_spoilers: HashSet<i64>,
+}
+
+fn is_attachment_spoiler(a: &Attachment) -> bool {
+    matches!(a.kind, AttachmentKind::Image | AttachmentKind::Video) && is_spoiler_filename(&a.filename)
+}
+
+/// Interactive cover over an unrevealed spoiler image or video tile with a centered reveal pill.
+fn spoiler_cover(
+    id: i64,
+    corners: Corners<Pixels>,
+    list: EntityId,
+    revealed: Rc<RefCell<HashSet<i64>>>,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let accent = theme.color_accent;
+    div()
+        .id(SharedString::from(format!("spoiler-reveal-{id}")))
+        .absolute()
+        .inset_0()
+        .rounded_tl(corners.top_left)
+        .rounded_tr(corners.top_right)
+        .rounded_bl(corners.bottom_left)
+        .rounded_br(corners.bottom_right)
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .tooltip(title_tooltip("Click to reveal spoiler"))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            revealed.borrow_mut().insert(id);
+            cx.notify(list);
+        })
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .rounded_full()
+                .border_1()
+                .border_color(pill_border())
+                .bg(pill_bg())
+                .px(px(13.))
+                .py(px(6.))
+                .hover(move |s| s.bg(gpui::hsla(225. / 360., 0.24, 0.11, 0.94)).border_color(accent.opacity(0.55)))
+                .child(Icon::new(IconName::StageEyeOff).size(px(13.)).color(theme.color_text_muted))
+                .child(
+                    UiLabel::new("SPOILER")
+                        .size(11.)
+                        .weight(600.)
+                        .tracking(0.06)
+                        .color(theme.color_text_primary)
+                        .nowrap(),
+                ),
+        )
+        .into_any_element()
 }
 
 impl AttachmentSlot {
@@ -475,24 +571,88 @@ impl AttachmentSlot {
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        let theme = cx.theme();
+        let (color_border, color_text_muted) = {
+            let theme = cx.theme();
+            (theme.color_border, theme.color_text_muted)
+        };
         let at = |x: f32, y: f32, w: f32, h: f32| div().absolute().left(px(x)).top(px(y)).w(px(w)).h(px(h));
         match piece {
-            Piece::Media { y, row, media, button, all } => {
+            Piece::Media { y, row, media, all } => {
                 let group: SharedString = format!("media-{}", message.id.max(0)).into();
-                let mut row_div = at(0., *y, space.width, *row).id(SharedString::from(format!("media-row-{}", message.id))).group(group.clone());
+                let mut row_div = at(0., *y, space.width, *row).id(SharedString::from(format!("media-row-{}", message.id)));
+                let items: Option<(ServerId, Vec<Attachment>)> = server.map(|s| (s, all.iter().map(|i| layout.sorted[*i].clone()).collect()));
                 match media {
                     Media::Image { x, y, w, h, index } => {
                         let a = &layout.sorted[*index];
-                        row_div = row_div.child(self.image(message, server, a, *x, *y, *w, *h, space, list, false, Corners::all(cx.theme().radius_lg - px(1.)), cx));
+                        let spoiler_hidden = is_attachment_spoiler(a) && !self.revealed_spoilers.borrow().contains(&a.id);
+                        let mut wrap = at(*x, *y, *w, *h).group(group.clone());
+                        wrap = wrap.child(self.image(message, server, a, 0., 0., *w, *h, space, list, false, Corners::all(px(CARD_RADIUS - 1.)), cx));
+                        if !spoiler_hidden {
+                            // Subtle bottom-left filename & size pill on hover.
+                            let display_name = SharedString::from(strip_spoiler_prefix(&a.filename).to_string());
+                            let meta = format_file_size(a.size_bytes);
+                            wrap = wrap.child(
+                                div()
+                                    .absolute()
+                                    .left(px(8.))
+                                    .bottom(px(8.))
+                                    .max_w(px((w - 16.).max(40.)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(pill_border())
+                                    .bg(pill_bg())
+                                    .opacity(0.)
+                                    .group_hover(group.clone(), |s| s.opacity(1.))
+                                    .child(div().min_w_0().child(label(display_name, &style.scrim, decibell_text::Wrapping::TRUNCATE)))
+                                    .child(div().flex_none().child(label_in(meta, &style.scrim_numbers, decibell_text::Wrapping::NOWRAP, color_text_muted))),
+                            );
+                        }
+                        if let Some((srv, items)) = items {
+                            wrap = wrap.child(self.hover_download_pill(srv, items, &group, list, cx));
+                        }
+                        row_div = row_div.child(wrap);
                     }
                     Media::Video { y, w, h, poster, index } => {
                         let a = &layout.sorted[*index];
-                        row_div = row_div.child(video_card(message, server, a, *y, *w, *h, *poster, space, style, window, cx));
+                        let spoiler_hidden = is_attachment_spoiler(a) && !self.revealed_spoilers.borrow().contains(&a.id);
+                        let stage_active = !spoiler_hidden && crate::playback::is_stage_active(a.id, cx);
+                        let mut wrap = at(0., *y, *w, *h).group(group.clone());
+                        wrap = wrap.child(video_card(
+                            message,
+                            server,
+                            a,
+                            0.,
+                            *w,
+                            *h,
+                            *poster,
+                            space,
+                            list,
+                            spoiler_hidden,
+                            self.revealed_spoilers.clone(),
+                            style,
+                            window,
+                            cx,
+                        ));
+                        // Active video stage draws its own fading top-right download button.
+                        if !stage_active && let Some((srv, items)) = items {
+                            wrap = wrap.child(self.hover_download_pill(srv, items, &group, list, cx));
+                        }
+                        row_div = row_div.child(wrap);
                     }
                     Media::Grid { y, w, h, cells } => {
-                        let radius = theme.radius_md - px(1.);
-                        let mut frame = at(0., *y, *w, *h).rounded(theme.radius_md).border_1().border_color(theme.color_border_divider);
+                        let radius = px(CARD_RADIUS - 1.);
+                        let mut frame = at(0., *y, *w, *h)
+                            .group(group.clone())
+                            .rounded(px(CARD_RADIUS))
+                            .border_1()
+                            .border_color(color_border)
+                            .bg(color_border)
+                            .overflow_hidden();
                         for cell in cells {
                             let a = &layout.sorted[cell.index];
                             let corners = Corners {
@@ -502,18 +662,18 @@ impl AttachmentSlot {
                                 bottom_left: if cell.corners[3] { radius } else { px(0.) },
                             };
                             let child = if a.kind == AttachmentKind::Video {
-                                grid_video(message, server, a, cell, corners, space, style, window, cx)
+                                let spoiler_hidden = is_attachment_spoiler(a) && !self.revealed_spoilers.borrow().contains(&a.id);
+                                grid_video(message, server, a, cell, corners, space, list, spoiler_hidden, self.revealed_spoilers.clone(), style, window, cx)
                             } else {
                                 self.image(message, server, a, cell.x, cell.y, cell.w, cell.h, space, list, true, corners, cx)
                             };
                             frame = frame.child(child);
                         }
+                        if let Some((srv, items)) = items {
+                            frame = frame.child(self.hover_download_pill(srv, items, &group, list, cx));
+                        }
                         row_div = row_div.child(frame);
                     }
-                }
-                if let Some(server) = server {
-                    let items: Vec<Attachment> = all.iter().map(|i| layout.sorted[*i].clone()).collect();
-                    row_div = row_div.child(self.download_button(message, server, items, *button, &group, list, cx));
                 }
                 row_div.into_any_element()
             }
@@ -530,16 +690,18 @@ impl AttachmentSlot {
                     decibell_harness::probes::text(format!("tombstone:{}", a.id), &SharedString::from(text.clone()));
                 }
                 let theme = cx.theme();
-                // `border-dashed bg-bg-secondary/50`: GPUI draws borders solid.
                 at(0., *y, *w, *h)
                     .flex()
                     .items_center()
-                    .p_3()
-                    .rounded(theme.radius_lg)
+                    .gap(px(7.))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(8.))
                     .border_1()
-                    .border_color(theme.color_border)
-                    .bg(gpui::Hsla { a: theme.color_bg_secondary.a * 0.5, ..theme.color_bg_secondary })
-                    .child(label(text, &style.tombstone, decibell_text::Wrapping::TRUNCATE))
+                    .border_color(theme.color_border_divider)
+                    .bg(theme.color_bg_dark)
+                    .child(Icon::new(IconName::SettingsClock).size(px(13.)).color(theme.color_text_muted))
+                    .child(div().min_w_0().flex_1().child(label(text, &style.tombstone, decibell_text::Wrapping::TRUNCATE)))
                     .into_any_element()
             }
         }
@@ -564,18 +726,24 @@ impl AttachmentSlot {
     ) -> AnyElement {
         let theme = cx.theme();
         let (inner_w, inner_h) = if cell { (w, h) } else { (w - 2., h - 2.) };
-        let key = server.filter(|s| endpoint_known(*s, cx)).map(|server| {
-            let fit = if cell { Fit::Cover } else { Fit::Contain };
-            PicKey::new(picture_source(server, a, inner_w, inner_h, space.scale), Spec { width: inner_w, height: inner_h, scale: space.scale, fit, upscale: true })
-        });
+        let spoiler_hidden = is_attachment_spoiler(a) && !self.revealed_spoilers.borrow().contains(&a.id);
+        let key = (!spoiler_hidden)
+            .then(|| {
+                server.filter(|s| endpoint_known(*s, cx)).map(|server| {
+                    let fit = if cell { Fit::Cover } else { Fit::Contain };
+                    PicKey::new(picture_source(server, a, inner_w, inner_h, space.scale), Spec { width: inner_w, height: inner_h, scale: space.scale, fit, upscale: true })
+                })
+            })
+            .flatten();
         let hidden = crate::viewer::hides(server, a.id, cx);
+        let display_name = SharedString::from(strip_spoiler_prefix(&a.filename).to_string());
         let tile = Tile {
             key,
             placeholder: a.placeholder.clone(),
             corners,
             background: Some(theme.color_bg_secondary),
-            alt: a.filename.clone(),
-            veil: None,
+            alt: display_name,
+            veil: spoiler_hidden.then_some(gpui::Hsla { a: 0.78, ..gpui::black() }),
         };
         let bounds: Rc<Cell<Bounds<Pixels>>> = Rc::default();
         let clip: Rc<Cell<Bounds<Pixels>>> = Rc::default();
@@ -607,7 +775,7 @@ impl AttachmentSlot {
             .h(px(h))
             .cursor_pointer();
         if !cell {
-            tile_div = tile_div.rounded(theme.radius_lg).border_1().border_color(theme.color_border);
+            tile_div = tile_div.rounded(px(CARD_RADIUS)).border_1().border_color(theme.color_border);
         }
         if hidden {
             // The viewer flies the picture out of / back into this box: the box hides meanwhile.
@@ -615,14 +783,29 @@ impl AttachmentSlot {
         }
         let attachment = a.clone();
         let (open_message, open_bounds, open_clip) = (message.clone(), bounds.clone(), clip.clone());
+        let revealed = self.revealed_spoilers.clone();
         tile_div
             .child(canvas)
+            .when(spoiler_hidden, |d| d.child(spoiler_cover(a.id, corners, list, revealed.clone(), cx)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, _, cx| {
+                if spoiler_hidden {
+                    revealed.borrow_mut().insert(attachment.id);
+                    cx.notify(list);
+                    return;
+                }
                 if let Some(server) = server {
                     crate::viewer::record_origin_clip(open_clip.get(), cx);
                     crate::viewer::open_attachment(
-                        OpenRequest { server, message: open_message.clone(), attachment_id: attachment.id, bounds: open_bounds.get(), cover: cell, list },
+                        OpenRequest {
+                            server,
+                            message: open_message.clone(),
+                            attachment_id: attachment.id,
+                            bounds: open_bounds.get(),
+                            cover: cell,
+                            list,
+                            revealed_spoilers: revealed.borrow().clone(),
+                        },
                         cx,
                     );
                 }
@@ -639,13 +822,11 @@ impl AttachmentSlot {
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn download_button(
+    /// Top-right translucent hover download pill inside an image, video, or grid frame.
+    fn hover_download_pill(
         &self,
-        message: &Arc<Message>,
         server: ServerId,
         items: Vec<Attachment>,
-        (x, y): (f32, f32),
         group: &SharedString,
         list: EntityId,
         cx: &mut App,
@@ -654,36 +835,31 @@ impl AttachmentSlot {
         let first = items.first().map_or(0, |a| a.id);
         let saved = self.saved.borrow().contains_key(&first);
         let title: SharedString = if items.len() > 1 { format!("Download all {}", items.len()).into() } else { SharedString::new_static("Download") };
-        let (color, hover_color) = if saved { (theme.color_accent, theme.color_accent) } else { (theme.color_text_muted, theme.color_text_primary) };
+        let color = if saved { theme.color_accent } else { theme.color_text_primary };
         let saved_map = self.saved.clone();
-        let _ = message;
         div()
             .id(SharedString::from(format!("download-{first}")))
             .absolute()
-            .left(px(x))
-            .top(px(y))
-            .w(px(BUTTON))
-            .h(px(BUTTON))
+            .top(px(8.))
+            .right(px(8.))
+            .w(px(30.))
+            .h(px(30.))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(theme.radius_sm)
+            .rounded(px(7.))
             .border_1()
-            .border_color(theme.color_border)
-            .bg(theme.color_bg_secondary)
+            .border_color(pill_border())
+            .bg(pill_bg())
             .cursor_pointer()
             .when(!saved, |d| d.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.)))
-            .hover(|s| s.bg(theme.color_surface_hover))
+            .hover(|s| s.bg(gpui::hsla(225. / 360., 0.24, 0.12, 0.94)))
             .tooltip(title_tooltip(title))
-            .child(
-                Icon::new(if saved { IconName::ContentCheck } else { IconName::ViewerDownload })
-                    .size(px(16.))
-                    .color(color)
-                    .group_hover(group.clone(), hover_color),
-            )
+            .child(Icon::new(if saved { IconName::ContentCheck } else { IconName::ViewerDownload }).size(px(14.)).color(color))
             .when(decibell_harness::probes::enabled(), |d| d.children(crate::player::probe(format!("download-{first}"))))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_, _, cx| {
+                cx.stop_propagation();
                 // One at a time: with "ask where to save" on, each opens its own dialog.
                 let items = items.clone();
                 let saved_map = saved_map.clone();
@@ -713,53 +889,80 @@ impl AttachmentSlot {
     }
 }
 
-/// A standalone video card at rest: the poster (the server thumbnail, else the blur) on black
-/// with the play button, the bar with the name and size (`VideoItem`). Playing is the persistent
-/// player's (another crate): a click sets `chat.video`'s active attachment.
+/// Frameless cinema standalone video card (Proposal A): poster fills the bordered box with calm
+/// translucent overlay pills for play, filename/size, and duration/resume position.
 #[allow(clippy::too_many_arguments)]
-fn video_card(message: &Arc<Message>, server: Option<ServerId>, a: &Attachment, y: f32, w: f32, h: f32, poster: f32, space: SlotSpace, style: &Rc<ContentStyle>, window: &mut Window, cx: &mut App) -> AnyElement {
-    let inner = cx.theme().radius_lg - px(1.);
-    let surface = video_surface(message, server, a, w - 2., poster, false, Corners { top_left: inner, top_right: inner, ..Corners::default() }, space, style, window, cx);
+fn video_card(
+    message: &Arc<Message>,
+    server: Option<ServerId>,
+    a: &Attachment,
+    y: f32,
+    w: f32,
+    h: f32,
+    poster: f32,
+    space: SlotSpace,
+    list: EntityId,
+    spoiler_hidden: bool,
+    revealed: Rc<RefCell<HashSet<i64>>>,
+    style: &Rc<ContentStyle>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let inner = px(CARD_RADIUS - 1.);
+    let surface = video_surface(
+        message,
+        server,
+        a,
+        w - 2.,
+        poster,
+        false,
+        Corners::all(inner),
+        space,
+        list,
+        spoiler_hidden,
+        revealed,
+        style,
+        window,
+        cx,
+    );
     let theme = cx.theme();
-    // `metaRight`: where it was left, else its size.
-    let bar_meta = crate::playback::paused_label(&message.channel, a.id, cx).unwrap_or_else(|| format_file_size(a.size_bytes));
     div()
         .absolute()
         .left(px(0.))
         .top(px(y))
         .w(px(w))
         .h(px(h))
-        .flex()
-        .flex_col()
-        .rounded(theme.radius_lg)
+        .rounded(px(CARD_RADIUS))
         .border_1()
         .border_color(theme.color_border)
-        .bg(theme.color_bg_light)
-        .shadow(theme.shadow_raised.clone())
-        .child(div().w_full().h(px(poster)).child(surface))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .px(px(11.))
-                .py_2()
-                .child(div().min_w_0().child(label(a.filename.clone(), &style.meta_105, decibell_text::Wrapping::TRUNCATE)))
-                .child(div().flex_none().child(label(bar_meta, &style.meta_105_numbers, decibell_text::Wrapping::NOWRAP))),
-        )
+        .bg(gpui::black())
+        .overflow_hidden()
+        .child(div().size_full().child(surface))
         .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
-fn grid_video(message: &Arc<Message>, server: Option<ServerId>, a: &Attachment, cell: &GridCell, corners: Corners<Pixels>, space: SlotSpace, style: &Rc<ContentStyle>, window: &mut Window, cx: &mut App) -> AnyElement {
+fn grid_video(
+    message: &Arc<Message>,
+    server: Option<ServerId>,
+    a: &Attachment,
+    cell: &GridCell,
+    corners: Corners<Pixels>,
+    space: SlotSpace,
+    list: EntityId,
+    spoiler_hidden: bool,
+    revealed: Rc<RefCell<HashSet<i64>>>,
+    style: &Rc<ContentStyle>,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
     div()
         .absolute()
         .left(px(cell.x))
         .top(px(cell.y))
         .w(px(cell.w))
         .h(px(cell.h))
-        .child(video_surface(message, server, a, cell.w, cell.h, true, corners, space, style, window, cx))
+        .child(video_surface(message, server, a, cell.w, cell.h, true, corners, space, list, spoiler_hidden, revealed, style, window, cx))
         .into_any_element()
 }
 
@@ -775,24 +978,34 @@ fn video_surface(
     cell: bool,
     corners: Corners<Pixels>,
     space: SlotSpace,
+    list: EntityId,
+    spoiler_hidden: bool,
+    revealed: Rc<RefCell<HashSet<i64>>>,
     style: &Rc<ContentStyle>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
     // Playing: the picture and its controls take the box (`PersistentVideoLayer`).
-    if let Some(stage) = crate::playback::video_stage(a.id, server.map(|server| (server, a.clone())), corners, false, style, window, cx) {
+    if !spoiler_hidden
+        && let Some(stage) = crate::playback::video_stage(a.id, server.map(|server| (server, a.clone())), corners, false, style, window, cx)
+    {
         return stage;
     }
     let theme = cx.theme();
     let black = gpui::black();
+    let display_name = SharedString::from(strip_spoiler_prefix(&a.filename).to_string());
     // After it was played: the frame it stopped on (`setVideoPoster`), kept in the slot it was
     // decoded into and drawn from there. It replaces the upload's thumbnail, which is then not
     // fetched for this box.
-    let played = crate::playback::poster(&message.channel, a.id, cx);
-    let key = server
-        .filter(|s| played.is_none() && endpoint_known(*s, cx))
-        .and_then(|server| poster_source(server, a, w, h, space.scale))
-        .map(|source| PicKey::new(source, Spec { width: w, height: h, scale: space.scale, fit: Fit::Cover, upscale: true }));
+    let played = (!spoiler_hidden).then(|| crate::playback::poster(&message.channel, a.id, cx)).flatten();
+    let key = (!spoiler_hidden)
+        .then(|| {
+            server
+                .filter(|s| played.is_none() && endpoint_known(*s, cx))
+                .and_then(|server| poster_source(server, a, w, h, space.scale))
+                .map(|source| PicKey::new(source, Spec { width: w, height: h, scale: space.scale, fit: Fit::Cover, upscale: true }))
+        })
+        .flatten();
     let has_poster = key.is_some();
     let active = cx.try_global::<Model>().is_some_and(|m| m.chat.video.read(cx).active.as_ref().is_some_and(|v| v.attachment_id == a.id));
     let tile = Tile {
@@ -801,7 +1014,11 @@ fn video_surface(
         corners,
         background: Some(black),
         alt: SharedString::default(),
-        veil: has_poster.then_some(gpui::Hsla { a: 0.3, ..black }),
+        veil: if spoiler_hidden {
+            Some(gpui::Hsla { a: 0.78, ..black })
+        } else {
+            has_poster.then_some(gpui::Hsla { a: 0.20, ..black })
+        },
     };
     let bounds: Rc<Cell<Bounds<Pixels>>> = Rc::default();
     let painted = bounds.clone();
@@ -817,7 +1034,10 @@ fn video_surface(
     .absolute()
     .size_full();
     let meta = format_file_size(a.size_bytes);
+    let paused_time = crate::playback::paused_clock(&message.channel, a.id, cx);
+    let dur_str = format_duration(a.duration_ms);
     let (attachment, message, a_id) = (a.clone(), message.clone(), a.id);
+    let accent = theme.color_accent;
     let mut out = div()
         .id(SharedString::from(format!("video-{a_id}")))
         .relative()
@@ -825,15 +1045,14 @@ fn video_surface(
         .flex()
         .items_center()
         .justify_center()
-        .when(!active, |d| d.cursor_pointer())
-        .tooltip(title_tooltip(a.filename.clone()))
+        .when(!active || spoiler_hidden, |d| d.cursor_pointer())
+        .when(!spoiler_hidden, |d| d.tooltip(title_tooltip(display_name.clone())))
         .child(surface)
         .children(played.map(|still| {
             div()
                 .absolute()
                 .inset_0()
                 .child(decibell_video::StillView::new(&still).fit(decibell_video::Fit::Cover).corner_radii(corners))
-                // `bg-black/30` over a poster, as over the thumbnail.
                 .child(
                     div()
                         .absolute()
@@ -842,46 +1061,105 @@ fn video_surface(
                         .rounded_tr(corners.top_right)
                         .rounded_bl(corners.bottom_left)
                         .rounded_br(corners.bottom_right)
-                        .bg(gpui::Hsla { a: 0.3, ..black }),
+                        .bg(gpui::Hsla { a: 0.20, ..black }),
                 )
         }));
-    if !active {
+    if spoiler_hidden {
+        out = out.child(spoiler_cover(a_id, corners, list, revealed.clone(), cx));
+    } else if !active {
+        let (btn_size, icon_size) = if cell { (38., 15.) } else { (48., 20.) };
         out = out.child(
             div()
                 .relative()
-                .size_12()
+                .w(px(btn_size))
+                .h(px(btn_size))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(theme.radius_lg)
-                .bg(theme.color_accent)
-                .hover(|s| s.bg(theme.color_accent_hover))
-                .child(Icon::new(IconName::ContentPlay).size(px(28.)).color(theme.color_on_accent)),
+                .pl(px(2.))
+                .rounded_full()
+                .border_1()
+                .border_color(gpui::white().opacity(0.18))
+                .bg(pill_bg())
+                .hover(move |s| s.bg(gpui::hsla(225. / 360., 0.24, 0.11, 0.94)).border_color(accent.opacity(0.55)))
+                .child(Icon::new(IconName::ContentPlay).size(px(icon_size)).color(theme.color_text_bright)),
         );
     }
-    if cell {
-        // Grid cells keep the scrim with the name and size, inside the cell's rounded corners
-        // (the renderer's grid clips it).
-        out = out.child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .px(px(14.))
-                .pb(px(10.))
-                .pt_10()
-                .children(crate::style::video_scrim(corners.bottom_left, corners.bottom_right))
-                .child(div().min_w_0().child(label(a.filename.clone(), &style.scrim, decibell_text::Wrapping::TRUNCATE)))
-                .child(div().flex_none().child(crate::style::label_in(meta, &style.scrim_numbers, decibell_text::Wrapping::NOWRAP, theme.color_text_muted))),
-        );
+    if !spoiler_hidden && !active {
+        if cell {
+            // Grid video cell: clean bottom-right duration/size pill instead of a heavy bottom scrim.
+            let chip_text = if !dur_str.is_empty() { dur_str } else { meta };
+            out = out.child(
+                div()
+                    .absolute()
+                    .right(px(7.))
+                    .bottom(px(7.))
+                    .px(px(7.))
+                    .py(px(2.))
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(pill_border())
+                    .bg(pill_bg())
+                    .child(label_in(chip_text, &style.scrim_numbers, decibell_text::Wrapping::NOWRAP, theme.color_text_primary)),
+            );
+        } else {
+            // Standalone frameless video: bottom-left filename + size pill, bottom-right resume/duration pill.
+            let right_pill: Option<(bool, String)> = match (paused_time, !dur_str.is_empty()) {
+                (Some(at), true) => Some((true, format!("{at} / {dur_str}"))),
+                (Some(at), false) => Some((true, format!("Paused {at}"))),
+                (None, true) => Some((false, dur_str)),
+                (None, false) => None,
+            };
+            out = out.child(
+                div()
+                    .absolute()
+                    .left(px(10.))
+                    .right(px(10.))
+                    .bottom(px(10.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(9.))
+                            .py(px(4.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(pill_border())
+                            .bg(pill_bg())
+                            .child(div().min_w_0().child(label(display_name, &style.scrim, decibell_text::Wrapping::TRUNCATE)))
+                            .child(div().flex_none().child(label_in(meta, &style.scrim_numbers, decibell_text::Wrapping::NOWRAP, theme.color_text_muted))),
+                    )
+                    .children(right_pill.map(|(paused, text)| {
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .px(px(8.))
+                            .py(px(4.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(pill_border())
+                            .bg(pill_bg())
+                            .when(paused, |d| d.child(div().size(px(6.)).rounded_full().bg(accent)))
+                            .child(label_in(text, &style.scrim_numbers, decibell_text::Wrapping::NOWRAP, theme.color_text_primary))
+                    })),
+            );
+        }
     }
     out.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, _, cx| {
+            if spoiler_hidden {
+                revealed.borrow_mut().insert(a_id);
+                cx.notify(list);
+                return;
+            }
             if let Some(server) = server {
                 crate::player::play_video(server, &message, &attachment, bounds.get(), cx);
             }
@@ -898,19 +1176,16 @@ fn video_surface(
         .into_any_element()
 }
 
-/// What the audio card's transport row holds besides the seek track and the time: the play button
-/// (`w-10`), the mute button (`h-7 w-7`), the volume track (`w-16`) and four `gap-2.5`.
-const TRANSPORT_FIXED: f32 = 40. + 28. + 64. + 4. * 10.;
-/// The narrowest seek track the volume track leaves beside it.
-const SEEK_MIN: f32 = 48.;
+/// Fixed width beside the audio seek track + time in Proposal A's single-deck row:
+/// 36 px play button + 12 px gap + 12 px gap + 8 px divider pad + 1 px divider + 26 px mute
+/// + 2 px gap + 44 px volume + 2 px gap + 26 px download + 8 px seek-to-time gap.
+const AUDIO_FIXED_WITH_VOL: f32 = 36. + 12. + 12. + 9. + 26. + 2. + 44. + 2. + 26. + 8.;
+/// The narrowest seek track the inline volume track leaves beside it.
+const SEEK_MIN: f32 = 56.;
 
-/// The audio card at rest (`AudioItem`): kind icon, name, duration · size, the download button;
-/// play, the scrub track, the time, the volume. Playback is the persistent player's: play sets
-/// `chat.audio`'s active attachment, and the card follows its mirrored state. `w` × `h` px
-/// ([`audio_card_height`]); the caller places it (the slot positions it in the row; the search
-/// results put it in a result's column). A view that draws it outside a message list redraws on
-/// `chat.audio`, the playback entity and the media volume, and tells the playback whether it draws
-/// the active attachment's card (`Playback::show_audio_in`).
+/// Compact single-deck audio player (Proposal A): calm monochrome circular transport button
+/// (accent only while playing), filename + extension chip + size, precision hairline scrub rail
+/// with tabular Sans timestamp, and right-aligned mute/volume/download controls.
 pub fn audio_card(message: &Arc<Message>, server: Option<ServerId>, a: &Attachment, w: f32, h: f32, style: &Rc<ContentStyle>, cx: &mut App) -> gpui::Stateful<gpui::Div> {
     let theme = cx.theme();
     let model = cx.try_global::<Model>().cloned();
@@ -923,31 +1198,24 @@ pub fn audio_card(message: &Arc<Message>, server: Option<ServerId>, a: &Attachme
     let shown = if duration > 0. { duration } else { seeded };
     let progress = if shown > 0. { (time / shown).clamp(0., 1.) as f32 } else { 0. };
     let fmt = |s: f64| if !s.is_finite() || s < 0. { "0:00".to_string() } else { format!("{}:{:02}", (s / 60.).floor() as u64, (s % 60.).floor() as u64) };
-    let meta = if a.duration_ms > 0 { format!("{} · {}", format_duration(a.duration_ms), format_file_size(a.size_bytes)) } else { format_file_size(a.size_bytes) };
+    let size_text = format_file_size(a.size_bytes);
+    let ext = file_ext(&a.filename);
     let (volume, muted) = model.as_ref().map_or((1., false), |m| {
         let s = m.settings.read(cx).get();
         (s.media_audio_volume.unwrap_or(1.) as f32, s.media_audio_muted)
     });
     let shown_volume = if muted { 0. } else { volume };
     let playback = crate::playback::Playback::global(cx);
-    // A player that could not open or decode the file (the renderer's `error`, which it only
-    // sets when the address cannot be built).
     let error = playback.as_ref().and_then(|playback| playback.read(cx).audio_error(a.id));
-    // `tabIndex={-1}`: the card that was pressed last has the keys.
     let focus = playback.as_ref().and_then(|playback| {
         let (handle, focused) = playback.read(cx).audio_focus();
         (focused == Some(a.id)).then(|| handle.clone())
     });
     let (seek_group, volume_group): (SharedString, SharedString) = (format!("audio-seek-{}", a.id).into(), format!("audio-volume-{}", a.id).into());
-    // A card too narrow for its transport row (the search panel floating below 1024 px) gives the
-    // volume track's room to the seek track when that one would get under `SEEK_MIN` beside it; the
-    // mute button stays. The time is measured at its widest ("3:05 / 3:05"), so the row doesn't
-    // change as it plays.
     let widest_time = format!("{} / {}", fmt(shown), fmt(shown));
     let time_w = style.engine.label_layout(&widest_time, &style.meta_10, decibell_text::Wrapping::NOWRAP, f32::INFINITY, style.scale).width();
-    let volume_track = w - 2. - 24. - (TRANSPORT_FIXED + time_w) >= SEEK_MIN;
+    let volume_track = w - 2. - 24. - (AUDIO_FIXED_WITH_VOL + time_w) >= SEEK_MIN;
     let id = a.id;
-    // `onPlay`: this attachment becomes the playing one, or the playing one toggles.
     let play: Rc<dyn Fn(&mut App)> = {
         let (attachment, message) = (a.clone(), message.clone());
         Rc::new(move |cx| {
@@ -964,22 +1232,28 @@ pub fn audio_card(message: &Arc<Message>, server: Option<ServerId>, a: &Attachme
             }
         }
     };
+    let (play_bg, play_border, play_hover, play_fg) = if error.is_some() {
+        (theme.color_error.opacity(0.16), theme.color_error.opacity(0.45), theme.color_error.opacity(0.24), theme.color_error)
+    } else if playing {
+        (theme.color_accent, theme.color_accent, theme.color_accent_hover, theme.color_on_accent)
+    } else {
+        (theme.color_bg_secondary, theme.color_border, theme.color_surface_hover, theme.color_text_bright)
+    };
+    let fill_color = if playing { theme.color_accent } else { theme.color_text_secondary };
     let mut card = div()
         .id(("audio-card", id as u64))
         .w(px(w))
         .h(px(h))
         .flex()
         .flex_col()
-        .gap(px(10.))
-        .p_3()
-        .rounded(theme.radius_lg)
+        .gap(px(8.))
+        .px(px(12.))
+        .py(px(10.))
+        .rounded(px(CARD_RADIUS))
         .border_1()
         .border_color(theme.color_border)
         .bg(theme.color_bg_light)
-        .shadow(theme.shadow_float.clone())
         .children(crate::player::probe(format!("audio-card-{id}")))
-        // `onMouseDownCapture={() => wrapperRef.current?.focus()}`: a press anywhere on the
-        // card, its buttons included.
         .capture_any_mouse_down({
             let playback = playback.clone();
             move |_, window, cx| {
@@ -989,7 +1263,6 @@ pub fn audio_card(message: &Arc<Message>, server: Option<ServerId>, a: &Attachme
             }
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        // `onWrapperKeyDown`: Space, nothing else. The focus is the card's, never a text field's.
         .on_key_down({
             let play = play.clone();
             move |event, _, cx| {
@@ -1002,145 +1275,216 @@ pub fn audio_card(message: &Arc<Message>, server: Option<ServerId>, a: &Attachme
     if let Some(focus) = &focus {
         card = card.track_focus(focus);
     }
-    card
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(
-                    div().size_10().flex_none().flex().items_center().justify_center().rounded(theme.radius_md).bg(theme.color_accent_soft).child(
-                        Icon::new(IconName::ChatAudio).size(px(18.)).color(theme.color_accent_bright),
-                    ),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(label(a.filename.clone(), &style.audio_name, decibell_text::Wrapping::TRUNCATE))
-                        .child(label(meta, &style.meta_105, decibell_text::Wrapping::NOWRAP)),
-                )
-                .child(
-                    div()
-                        .id(SharedString::from(format!("audio-download-{}", a.id)))
-                        .size_7()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(theme.radius_sm)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.color_surface_hover))
-                        .tooltip(title_tooltip("Download"))
-                        .child(Icon::new(IconName::ViewerDownload).size(px(14.)).color(theme.color_text_muted))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(download),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("audio-play-{}", a.id)))
-                        .h_8()
-                        .w_10()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(theme.radius_md)
-                        .bg(theme.color_accent)
-                        .hover(|s| s.bg(theme.color_accent_hover))
-                        .cursor_pointer()
-                        .tooltip(title_tooltip(if error.is_some() {
-                            "Try again"
-                        } else if playing {
-                            "Pause"
-                        } else {
-                            "Play"
-                        }))
-                        .child(if error.is_some() {
-                            // The renderer's 11 px cross (its button is disabled there; here a
-                            // click opens the player again).
-                            Icon::new(IconName::ContentErrorX).size(px(11.)).color(theme.color_on_accent)
-                        } else {
-                            Icon::new(if playing { IconName::ContentPause } else { IconName::ContentPlay }).size(px(14.)).color(theme.color_on_accent)
-                        })
-                        .children(crate::player::probe(format!("audio-play-{id}")))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(move |_, _, cx| play(cx)),
-                )
-                .child(
-                    div()
-                        .group(seek_group.clone())
-                        .relative()
-                        .h_3()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .child(div().absolute().left_0().right_0().h(px(4.)).rounded_full().bg(theme.color_track))
-                        .child(div().absolute().left_0().h(px(4.)).w(gpui::relative(progress)).rounded_full().bg(theme.color_accent))
-                        // `h-3 w-3 … bg-bg-light`, with the glow.
-                        .child(crate::playback::thumb(progress, 12., theme.color_bg_light, true, seek_group, cx))
-                        // `onScrubDown`: the active attachment's, once its duration is known.
-                        .children(crate::playback::audio_scrub(a.id, cx)),
-                )
-                .child(div().flex_none().child(label(format!("{} / {}", fmt(time), fmt(shown)), &style.meta_10, decibell_text::Wrapping::NOWRAP)))
-                .child(
-                    div()
-                        .id(SharedString::from(format!("audio-mute-{}", a.id)))
-                        .size_7()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(theme.radius_sm)
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.color_surface_hover))
-                        .tooltip(title_tooltip(if muted { "Unmute" } else { "Mute" }))
-                        .child(
-                            Icon::new(if muted || volume == 0. { IconName::ContentVolumeMuted } else { IconName::ContentVolume })
-                                .size(px(14.))
-                                .color(theme.color_text_muted),
-                        )
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        // `audioToggleMute`: a setting, so it works before anything plays.
-                        .on_click(|_, _, cx| {
-                            if let Some(model) = cx.try_global::<Model>().cloned() {
-                                model.settings.update(cx, |s, cx| s.change(|v| v.media_audio_muted = !v.media_audio_muted, cx));
-                            }
-                        }),
-                )
-                .when(volume_track, |row| {
-                    row.child(
+    card.child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(
+                div()
+                    .id(SharedString::from(format!("audio-play-{}", a.id)))
+                    .size(px(36.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(!playing && error.is_none(), |d| d.pl(px(2.)))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(play_border)
+                    .bg(play_bg)
+                    .hover(move |s| s.bg(play_hover))
+                    .cursor_pointer()
+                    .tooltip(title_tooltip(if error.is_some() {
+                        "Try again"
+                    } else if playing {
+                        "Pause"
+                    } else {
+                        "Play"
+                    }))
+                    .child(if error.is_some() {
+                        Icon::new(IconName::ContentErrorX).size(px(12.)).color(play_fg)
+                    } else {
+                        Icon::new(if playing { IconName::ContentPause } else { IconName::ContentPlay }).size(px(14.)).color(play_fg)
+                    })
+                    .children(crate::player::probe(format!("audio-play-{id}")))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| play(cx)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
                         div()
-                            .group(volume_group.clone())
-                            .relative()
-                            .h_3()
-                            .w_16()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(div().min_w_0().child(label(a.filename.clone(), &style.audio_name, decibell_text::Wrapping::TRUNCATE)))
+                                    .children(ext.map(|ext| {
+                                        div()
+                                            .flex_none()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(theme.color_border)
+                                            .bg(theme.color_bg_secondary)
+                                            .child(label_in(ext, &style.ext_badge, decibell_text::Wrapping::NOWRAP, theme.color_text_muted))
+                                    })),
+                            )
+                            .child(div().flex_none().child(label(size_text, &style.meta_105_numbers, decibell_text::Wrapping::NOWRAP))),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .group(seek_group.clone())
+                                    .relative()
+                                    .h(px(14.))
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .child(div().absolute().left_0().right_0().h(px(3.)).rounded_full().bg(theme.color_bg_secondary))
+                                    .child(div().absolute().left_0().h(px(3.)).w(gpui::relative(progress)).rounded_full().bg(fill_color))
+                                    .child(crate::playback::thumb(progress, 9., theme.color_text_bright, false, seek_group, cx))
+                                    .children(crate::playback::audio_scrub(a.id, cx)),
+                            )
+                            .child(
+                                div().flex_none().child(label_in(
+                                    format!("{} / {}", fmt(time), fmt(shown)),
+                                    &style.meta_10,
+                                    decibell_text::Wrapping::NOWRAP,
+                                    if playing { theme.color_text_primary } else { theme.color_text_muted },
+                                )),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .pl(px(8.))
+                    .border_l_1()
+                    .border_color(theme.color_border_divider)
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("audio-mute-{}", a.id)))
+                            .size(px(26.))
                             .flex_none()
                             .flex()
                             .items_center()
-                            .child(div().absolute().left_0().right_0().h(px(3.)).rounded_full().bg(theme.color_track))
-                            .child(div().absolute().left_0().h(px(3.)).w(gpui::relative(shown_volume)).rounded_full().bg(theme.color_accent))
-                            // `h-2.5 w-2.5 … bg-bg-light`, no glow.
-                            .child(crate::playback::thumb(shown_volume, 10., theme.color_bg_light, false, volume_group, cx))
-                            // `onVolumeMouseDown` and the wheel: a setting, so before anything plays too.
-                            .children(crate::playback::audio_volume_track(cx)),
+                            .justify_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.color_surface_hover))
+                            .tooltip(title_tooltip(if muted { "Unmute" } else { "Mute" }))
+                            .child(
+                                Icon::new(if muted || volume == 0. { IconName::ContentVolumeMuted } else { IconName::ContentVolume })
+                                    .size(px(14.))
+                                    .color(if muted || volume == 0. { theme.color_text_faint } else { theme.color_text_secondary }),
+                            )
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(|_, _, cx| {
+                                if let Some(model) = cx.try_global::<Model>().cloned() {
+                                    model.settings.update(cx, |s, cx| s.change(|v| v.media_audio_muted = !v.media_audio_muted, cx));
+                                }
+                            }),
                     )
-                }),
-        )
-        .children(error.map(|reason| label(audio_error_text(&reason), &style.error, decibell_text::Wrapping::NORMAL)))
+                    .when(volume_track, |row| {
+                        row.child(
+                            div()
+                                .group(volume_group.clone())
+                                .relative()
+                                .h(px(14.))
+                                .w(px(44.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .child(div().absolute().left_0().right_0().h(px(3.)).rounded_full().bg(theme.color_bg_secondary))
+                                .child(div().absolute().left_0().h(px(3.)).w(gpui::relative(shown_volume)).rounded_full().bg(theme.color_text_secondary))
+                                .child(crate::playback::thumb(shown_volume, 8., theme.color_text_bright, false, volume_group, cx))
+                                .children(crate::playback::audio_volume_track(cx)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("audio-download-{}", a.id)))
+                            .size(px(26.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.color_surface_hover))
+                            .tooltip(title_tooltip("Download"))
+                            .child(Icon::new(IconName::ViewerDownload).size(px(14.)).color(theme.color_text_secondary))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(download),
+                    ),
+            ),
+    )
+    .children(error.map(|reason| {
+        div()
+            .pt(px(6.))
+            .border_t_1()
+            .border_color(theme.color_border_divider)
+            .child(label(audio_error_text(&reason), &style.error, decibell_text::Wrapping::NORMAL))
+    }))
 }
 
-/// A document (`DocumentItem`): one button that downloads it through the Transfers manager.
+/// Document card (Proposal A): crisp extension badge tile matching the composer tray, clean Sans
+/// filename + tabular size, and an explicit right-aligned download button.
 fn document_card(server: Option<ServerId>, a: &Attachment, y: f32, w: f32, h: f32, style: &Rc<ContentStyle>, cx: &mut App) -> AnyElement {
     let theme = cx.theme();
     let available = server.is_some_and(|s| endpoint_known(s, cx)) && a.purged_at == 0;
     let attachment = a.clone();
+    let ext = file_ext(&a.filename);
+    let badge: AnyElement = match ext {
+        Some(ext) => {
+            let tint = ext_color(&ext, theme);
+            div()
+                .size(px(36.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(theme.color_border)
+                .bg(theme.color_bg_secondary)
+                .child(label_in(ext, &style.ext_badge, decibell_text::Wrapping::NOWRAP, tint))
+                .into_any_element()
+        }
+        None => div()
+            .size(px(36.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(theme.color_border)
+            .bg(theme.color_bg_secondary)
+            .child(Icon::new(IconName::TransfersKindDocument).size(px(18.)).color(theme.color_text_secondary))
+            .into_any_element(),
+    };
     div()
         .id(SharedString::from(format!("document-{}", a.id)))
         .absolute()
@@ -1150,32 +1494,34 @@ fn document_card(server: Option<ServerId>, a: &Attachment, y: f32, w: f32, h: f3
         .h(px(h))
         .flex()
         .items_center()
-        .gap_3()
-        .p_3()
-        .rounded(theme.radius_lg)
+        .gap(px(12.))
+        .px(px(12.))
+        .py(px(10.))
+        .rounded(px(CARD_RADIUS))
         .border_1()
         .border_color(theme.color_border)
-        .bg(theme.color_bg_secondary)
-        .when(available, |d| d.cursor_pointer().hover(|s| s.bg(theme.color_bg_light)))
+        .bg(theme.color_bg_light)
+        .when(available, |d| d.cursor_pointer().hover(|s| s.bg(theme.color_bg_secondary)))
         .when(!available, |d| d.opacity(0.5))
         .tooltip(title_tooltip(format!("Download {}", a.filename)))
-        .child(
-            div()
-                .size_10()
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(theme.radius_md)
-                .bg(theme.color_bg_light)
-                .child(Icon::new(IconName::TransfersKindDocument).size(px(22.)).color(theme.color_text_muted)),
-        )
+        .child(badge)
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .child(label(a.filename.clone(), &style.file_name, decibell_text::Wrapping::TRUNCATE))
                 .child(label(format_file_size(a.size_bytes), &style.file_meta, decibell_text::Wrapping::NOWRAP)),
+        )
+        .child(
+            div()
+                .size(px(30.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.))
+                .hover(|s| s.bg(theme.color_surface_hover))
+                .child(Icon::new(IconName::ViewerDownload).size(px(14.)).color(theme.color_text_secondary)),
         )
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, _, cx| {

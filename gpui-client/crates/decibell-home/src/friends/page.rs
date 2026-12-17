@@ -436,7 +436,15 @@ fn friend_row(friend: &Friend, cx: &mut App) -> AnyElement {
             .when_some((!streaming).then_some(activity).flatten(), |row, act| {
                 row.child(ActivityBadge::new(("friend-act", uid as u64), act).size(16.).glyph_size(14.))
             })
-            .child(div().min_w_0().child(StatusMessageText::new(message).size(text_micro).color(muted).emoji_size(13.)))
+            .child(
+                div().min_w_0().child(
+                    StatusMessageText::new(message)
+                        .size(text_micro + 1.5)
+                        .line_height(16.)
+                        .color(cx.theme().color_text_secondary)
+                        .emoji_size(14.),
+                ),
+            )
             .into_any_element(),
         (None, true, _) => StreamingLine::new().size(text_micro).icon_size(14.).into_any_element(),
         (None, false, Some(activity)) => ActivityLine::new(activity).size(text_micro).color(muted).icon_size(14.).into_any_element(),

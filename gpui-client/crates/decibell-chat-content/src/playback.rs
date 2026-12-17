@@ -29,7 +29,7 @@ use std::time::Duration;
 use decibell_attachments::Attachments;
 use decibell_attachments::media::{BlockingMediaReader, MediaReader};
 use decibell_media::{Open, Phase, Player, Status};
-use decibell_model::chat::Attachment;
+use decibell_model::chat::{Attachment, strip_spoiler_prefix};
 use decibell_model::chat::viewers::{ActiveMedia, MediaMenuKind};
 use decibell_model::{ChannelId, Model, ServerId, Uid};
 use decibell_ui::motion::{self, Transition};
@@ -852,10 +852,21 @@ pub fn poster(channel: &ChannelId, attachment: i64, cx: &App) -> Option<decibell
         .map(|entry| entry.2.clone())
 }
 
-/// "Paused at 0:06" for a video card's bar, when that attachment was left part-way.
-pub fn paused_label(channel: &ChannelId, attachment: i64, cx: &App) -> Option<String> {
+/// Whether the persistent video player currently owns this attachment's inline/fullscreen stage.
+pub fn is_stage_active(attachment: i64, cx: &App) -> bool {
+    Playback::global(cx).is_some_and(|playback| playback.read(cx).has_stage(attachment))
+}
+
+/// Formatted timestamp (`0:14`) where a video attachment was left part-way.
+pub fn paused_clock(channel: &ChannelId, attachment: i64, cx: &App) -> Option<String> {
     let at = Playback::global(cx)?.read(cx).paused_at(channel, attachment)?;
-    (at >= 1_000_000).then(|| format!("Paused at {}", clock(at)))
+    (at >= 1_000_000).then(|| clock(at))
+}
+
+/// "Paused at 0:06" for a video card's bar, when that attachment was left part-way.
+#[allow(dead_code)]
+pub fn paused_label(channel: &ChannelId, attachment: i64, cx: &App) -> Option<String> {
+    paused_clock(channel, attachment, cx).map(|at| format!("Paused at {at}"))
 }
 
 /// Where on a bar the pointer is, 0.0 to 1.0.
@@ -1004,22 +1015,30 @@ pub fn audio_volume_track(cx: &App) -> Option<AnyElement> {
     )
 }
 
-fn icon_button(id: &'static str, icon: IconName, title: &'static str, on_click: impl Fn(&mut Window, &mut App) + 'static, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    let white = gpui::white();
+fn icon_button(
+    id: &'static str,
+    icon: IconName,
+    title: &'static str,
+    color: gpui::Hsla,
+    fullscreen: bool,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+    cx: &App,
+) -> impl IntoElement {
+    let _ = cx;
+    let size = if fullscreen { 32. } else { 28. };
+    let icon_px = if fullscreen { 15. } else { 14. };
     div()
         .id(id)
-        .size_8()
+        .size(px(size))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .rounded(theme.radius_sm)
+        .rounded(px(6.))
         .cursor_pointer()
-        .hover(|style| style.bg(theme.color_surface_active))
+        .hover(|style| style.bg(gpui::white().opacity(0.11)))
         .tooltip(title_tooltip(title))
-        // `text-white/80`: the renderer's own literal on the black scrim.
-        .child(Icon::new(icon).size(px(16.)).color(gpui::Hsla { a: 0.8, ..white }))
+        .child(Icon::new(icon).size(px(icon_px)).color(color))
         .when(decibell_harness::probes::enabled(), |button| button.relative().children(crate::player::probe(id)))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(move |_, window, cx| {
@@ -1028,47 +1047,33 @@ fn icon_button(id: &'static str, icon: IconName, title: &'static str, on_click: 
         })
 }
 
-/// The dot at a bar's fill end, there while the pointer is on the bar (`group-hover:opacity-100`
-/// on `h-3 w-3 -translate-x-1/2 rounded-full border-2 border-accent`; `glow` is the scrub
-/// thumbs' `shadow-[0_0_6px_color-mix(in_srgb,var(--color-accent)_30%,transparent)]`). The bar
-/// is `.group(group)`.
-pub fn thumb(ratio: f32, size: f32, fill: gpui::Hsla, glow: bool, group: impl Into<SharedString>, cx: &App) -> gpui::Div {
-    let accent = cx.theme().color_accent;
+/// Crisp solid micro-dot thumb at a bar's fill end, revealed while the pointer hovers the bar.
+pub fn thumb(ratio: f32, size: f32, fill: gpui::Hsla, ring: bool, group: impl Into<SharedString>, _cx: &App) -> gpui::Div {
     div()
         .absolute()
         .left(gpui::relative(ratio.clamp(0., 1.)))
         .ml(px(-size / 2.))
         .size(px(size))
         .rounded_full()
-        .border_2()
-        .border_color(accent)
         .bg(fill)
-        .when(glow, |thumb| {
-            thumb.shadow(vec![gpui::BoxShadow {
-                color: gpui::Hsla { a: accent.a * 0.3, ..accent },
-                offset: gpui::point(px(0.), px(0.)),
-                blur_radius: px(6.),
-                spread_radius: px(0.),
-                inset: false,
-            }])
+        .when(ring, |thumb| {
+            thumb.border_1().border_color(gpui::hsla(225. / 360., 0.28, 0.04, 0.9))
         })
         .opacity(0.)
         .group_hover(group, |style| style.opacity(1.))
 }
 
-fn bar(ratio: f32, group: &'static str, cx: &App) -> gpui::Div {
+fn bar(ratio: f32, fill_color: gpui::Hsla, group: &'static str, cx: &App) -> gpui::Div {
     let theme = cx.theme();
-    let white = gpui::white();
     div()
         .group(group)
         .relative()
-        .h_3()
+        .h(px(14.))
         .flex()
         .items_center()
-        // `bg-white/15` on the scrim, the fill in the accent.
-        .child(div().absolute().left_0().right_0().h(px(4.)).rounded_full().bg(gpui::Hsla { a: 0.15, ..white }))
-        .child(div().absolute().left_0().h(px(4.)).w(gpui::relative(ratio.clamp(0., 1.))).rounded_full().bg(theme.color_accent))
-        .child(thumb(ratio, 12., gpui::black(), true, group, cx))
+        .child(div().absolute().left_0().right_0().h(px(3.)).rounded_full().bg(gpui::white().opacity(0.14)))
+        .child(div().absolute().left_0().h(px(3.)).w(gpui::relative(ratio.clamp(0., 1.))).rounded_full().bg(fill_color))
+        .child(thumb(ratio, 10., theme.color_text_bright, true, group, cx))
         .children(crate::player::probe(group))
 }
 
@@ -1213,44 +1218,89 @@ pub fn video_stage(
         return Some(stage.into_any_element());
     }
     let slide = px(SLIDE * (1. - shown));
-    if fullscreen {
-        // `right-4 top-4`, fullscreen only: `h-10 w-10 rounded-sm bg-black/70 text-white/85
-        // hover:bg-black/85 hover:text-white`, sliding down into place.
-        let white = gpui::white();
+    let pill_bg = crate::attachments::pill_bg();
+    let pill_border = crate::attachments::pill_border();
+    let dock_bg = gpui::hsla(225. / 360., 0.28, 0.04, 0.88);
+    let dock_border = gpui::white().opacity(0.11);
+    let inset = if fullscreen { 16. } else { 10. };
+    let display_name = SharedString::from(strip_spoiler_prefix(&filename).to_string());
+
+    // Top-left floating filename pill (fades & slides down with controls).
+    stage = stage.child(
+        div()
+            .absolute()
+            .left(px(inset))
+            .top(px(inset) - slide)
+            .max_w(gpui::relative(0.68))
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(pill_border)
+            .bg(pill_bg)
+            .opacity(shown)
+            .child(crate::style::label(display_name, &style.scrim, decibell_text::Wrapping::TRUNCATE)),
+    );
+
+    // Top-right floating download button (40x40 in fullscreen with `media-download` probe, 30x30 inline).
+    {
+        let dl_size = if fullscreen { 40. } else { 30. };
+        let dl_icon = if fullscreen { 16. } else { 14. };
+        let dl_id = if fullscreen { "media-download" } else { "media-download-inline" };
+        let dl_filename = filename.clone();
         stage = stage.child(
             div()
-                .id("media-download")
-                .group("media-download")
+                .id(dl_id)
+                .group(dl_id)
                 .absolute()
-                .right_4()
-                .top(px(16.) - slide)
-                .size_10()
+                .right(px(inset))
+                .top(px(inset) - slide)
+                .size(px(dl_size))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(theme.radius_sm)
-                .bg(gpui::Hsla { a: 0.7, ..black })
-                .hover(|style| style.bg(gpui::Hsla { a: 0.85, ..black }))
+                .rounded(px(if fullscreen { 8. } else { 7. }))
+                .border_1()
+                .border_color(pill_border)
+                .bg(pill_bg)
+                .hover(|style| style.bg(gpui::hsla(225. / 360., 0.24, 0.12, 0.94)))
                 .opacity(shown)
                 .cursor_pointer()
                 .tooltip(title_tooltip("Download"))
-                .child(Icon::new(IconName::ViewerDownload).size(px(16.)).color(gpui::Hsla { a: 0.85, ..white }).group_hover("media-download", white))
-                .children(crate::player::probe("media-download"))
+                .child(Icon::new(IconName::ViewerDownload).size(px(dl_icon)).color(theme.color_text_primary).group_hover(dl_id, theme.color_text_bright))
+                .when(fullscreen, |d| d.children(crate::player::probe("media-download")))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
-                    // `handleDownload`: the attachment as the loaded messages have it, else
-                    // by the playing one's name.
                     let target = crate::actions::Target {
                         server: Some(server),
                         attachment_id: Some(attachment),
-                        filename: filename.clone(),
+                        filename: dl_filename.clone(),
                         mime: None,
                         url: None,
                         page_url: None,
                     };
                     crate::actions::save(&target, decibell_attachments::AttachmentKind::Video, false, cx);
                 }),
+        );
+    }
+
+    // Subtle centered translucent play badge when paused (non-interactive; stage click resumes).
+    if !playing {
+        stage = stage.child(
+            div()
+                .relative()
+                .size(px(44.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .pl(px(2.))
+                .rounded_full()
+                .border_1()
+                .border_color(gpui::white().opacity(0.18))
+                .bg(pill_bg)
+                .opacity(shown)
+                .child(Icon::new(IconName::ContentPlay).size(px(18.)).color(theme.color_text_bright)),
         );
     }
 
@@ -1296,49 +1346,75 @@ pub fn video_stage(
             })
         }
     };
-    let time = format!("{} / {}", clock(position), clock(duration));
-    // The scrim takes no clicks (`pointer-events-none`): only the bars and the buttons do.
+    let elapsed = clock(position);
+    let total = format!("/ {}", clock(duration));
+    // Proposal A Floating Cinema Dock: inset dark translucent bar with 1 px hairline border.
     let controls = div()
+        .id("media-controls-dock")
         .absolute()
-        .left_0()
-        .right_0()
-        // `translate-y-2 opacity-0` ↔ `translate-y-0 opacity-100`.
-        .bottom(-slide)
+        .left(px(inset))
+        .right(px(inset))
+        .bottom(px(inset) - slide)
         .opacity(shown)
         .flex()
         .flex_col()
-        .px(px(14.))
-        .pb(px(10.))
-        .pt_10()
-        // `bg-gradient-to-t from-black/85 via-black/50 to-transparent`.
-        .children(crate::style::video_scrim(corners.bottom_left, corners.bottom_right))
-        .child(bar(progress, "media-seek-bar", cx).mb(px(10.)).child(seek))
+        .gap(px(4.))
+        .px(px(12.))
+        .pt(px(8.))
+        .pb(px(6.))
+        .rounded(px(9.))
+        .border_1()
+        .border_color(dock_border)
+        .bg(dock_bg)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(bar(progress, theme.color_accent, "media-seek-bar", cx).child(seek))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap_2()
-                .child(icon_button("media-play", if playing { IconName::ContentPause } else { IconName::ContentPlay }, if playing { "Pause" } else { "Play" }, toggle, cx))
-                .child(label_in(time, &style.scrim_numbers, decibell_text::Wrapping::NOWRAP, theme.color_text_secondary))
+                .gap(px(6.))
+                .child(icon_button(
+                    "media-play",
+                    if playing { IconName::ContentPause } else { IconName::ContentPlay },
+                    if playing { "Pause" } else { "Play" },
+                    theme.color_text_bright,
+                    fullscreen,
+                    toggle,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .pl(px(2.))
+                        .child(label_in(elapsed, &style.scrim_numbers, decibell_text::Wrapping::NOWRAP, theme.color_text_primary))
+                        .child(label_in(total, &style.scrim_numbers, decibell_text::Wrapping::NOWRAP, theme.color_text_muted)),
+                )
                 .child(
                     div()
                         .ml_auto()
                         .flex()
                         .items_center()
-                        .gap_1()
+                        .gap(px(4.))
                         .child(icon_button(
                             "media-mute",
                             if muted { IconName::ContentVolumeMuted } else { IconName::ContentVolume },
                             if muted { "Unmute" } else { "Mute" },
+                            if muted { theme.color_text_muted } else { theme.color_text_primary },
+                            fullscreen,
                             mute,
                             cx,
                         ))
-                        .child(bar(shown_volume, "media-volume-bar", cx).w_20().child(volume_track)),
+                        .child(bar(shown_volume, theme.color_text_primary, "media-volume-bar", cx).w(px(64.)).mr(px(4.)).child(volume_track)),
                 )
                 .child(icon_button(
                     "media-fullscreen",
                     IconName::StageExpand,
                     if is_fullscreen { "Exit fullscreen" } else { "Fullscreen" },
+                    theme.color_text_primary,
+                    fullscreen,
                     full,
                     cx,
                 )),

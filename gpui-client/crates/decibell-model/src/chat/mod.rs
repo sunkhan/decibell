@@ -36,7 +36,10 @@ use std::rc::Rc;
 use gpui::{App, AppContext as _, Entity};
 
 pub use cache::{CacheEvent, ChannelCache, SliceKey};
-pub use composer::{AttachmentService, ComposerAttachments, ComposerEvent, CoreAttachmentService};
+pub use composer::{
+    AttachmentService, ComposerAttachments, ComposerEvent, CoreAttachmentService, SPOILER_PREFIX, is_spoiler_filename,
+    strip_spoiler_prefix,
+};
 pub use drafts::{DraftKey, Drafts, DraftsEvent};
 pub use history::HistoryRequests;
 pub use link_previews::{LinkPreviewMemo, PreviewChanged, PreviewEntry};

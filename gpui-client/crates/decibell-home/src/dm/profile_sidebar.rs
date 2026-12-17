@@ -293,8 +293,6 @@ impl DmProfileSidebar {
             Ok(()) => "Watch stream".into(),
             Err(reason) => reason.clone(),
         };
-        let spec: Option<SharedString> = (location.info.height > 0 && location.info.fps > 0)
-            .then(|| SharedString::from(format!("{}p · {} fps", location.info.height, location.info.fps)));
         let watchers = location.info.watcher_count;
         let gradient = person_gradient(self.peer, name, cx);
         let t = cx.theme();
@@ -369,52 +367,33 @@ impl DmProfileSidebar {
                         .right_2p5()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .gap_2()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex_none()
+                                .rounded(radius_sm)
+                                .bg(live)
+                                .px_1p5()
+                                .py(px(2.))
+                                .child(Label::new("LIVE").size(10.).weight(700.).tracking(0.06).color(gpui::white())),
+                        )
                         .child(
                             div()
                                 .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
+                                .rounded(radius_sm)
+                                .border_1()
+                                .border_color(gpui::white().opacity(0.08))
+                                .bg(gpui::black().opacity(0.68))
+                                .px_2()
+                                .py(px(2.))
                                 .child(
-                                    div()
-                                        .flex_none()
-                                        .rounded(radius_sm)
-                                        .bg(live)
-                                        .px_1p5()
-                                        .py(px(2.))
-                                        .child(Label::new("LIVE").size(10.).weight(700.).tracking(0.06).color(gpui::white())),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .rounded(radius_sm)
-                                        .border_1()
-                                        .border_color(gpui::white().opacity(0.10))
-                                        .bg(gpui::black().opacity(0.72))
-                                        .px_2()
-                                        .py(px(2.))
-                                        .child(
-                                            Label::new(SharedString::from(format!("#{channel_name}")))
-                                                .size(11.)
-                                                .weight(500.)
-                                                .color(gpui::white())
-                                                .truncate(),
-                                        ),
+                                    Label::new(SharedString::from(format!("#{channel_name}")))
+                                        .size(11.)
+                                        .weight(500.)
+                                        .color(gpui::white())
+                                        .truncate(),
                                 ),
-                        )
-                        .when_some(spec, |this, spec| {
-                            this.child(
-                                div()
-                                    .flex_none()
-                                    .rounded(radius_sm)
-                                    .bg(gpui::black().opacity(0.72))
-                                    .px_1p5()
-                                    .py(px(2.))
-                                    .child(Label::new(spec).font(FontRole::Mono).size(10.).color(gpui::white().opacity(0.9))),
-                            )
-                        }),
+                        ),
                 )
                 .child(
                     div()
@@ -445,7 +424,7 @@ impl DmProfileSidebar {
                                 }),
                         )
                         .when(can, |this| {
-                            this.child(Label::new("Click to watch").size(11.).weight(500.).color(gpui::white().opacity(0.85)))
+                            this.child(Label::new("Watch stream").size(11.).weight(500.).color(gpui::white().opacity(0.80)))
                         }),
                 )
                 .when(can, |this| {
@@ -508,12 +487,6 @@ impl DmProfileSidebar {
                 .items_center()
                 .justify_between()
                 .gap_2p5()
-                .rounded(t.radius_lg)
-                .border_1()
-                .border_color(t.color_border_divider)
-                .bg(t.color_bg_light)
-                .px_3()
-                .py_2p5()
                 .child(
                     div()
                         .min_w_0()
@@ -529,7 +502,7 @@ impl DmProfileSidebar {
                                 .items_center()
                                 .justify_center()
                                 .rounded(t.radius_md)
-                                .bg(color.opacity(0.14))
+                                .bg(color.opacity(0.12))
                                 .child(if on || missing {
                                     lock_glyph(14., color).into_any_element()
                                 } else {
@@ -543,8 +516,8 @@ impl DmProfileSidebar {
                                 .flex()
                                 .flex_col()
                                 .gap(px(1.))
-                                .child(Label::new(title).size(12.).weight(600.).color(t.color_text_bright).truncate())
-                                .child(Label::new(sub).size(11.).color(t.color_text_muted).truncate()),
+                                .child(Label::new(title).size(12.5).weight(600.).color(t.color_text_bright).truncate())
+                                .child(Label::new(sub).size(11.5).color(t.color_text_muted).truncate()),
                         ),
                 )
                 .child(
@@ -552,7 +525,7 @@ impl DmProfileSidebar {
                         .id("dm-profile-verify")
                         .flex_none()
                         .cursor_pointer()
-                        .px_1()
+                        .px_1p5()
                         .py_0p5()
                         .rounded(t.radius_sm)
                         .tooltip(title_tooltip("Inspect safety number & encryption keys"))
@@ -643,32 +616,27 @@ impl DmProfileSidebar {
             }
         }
         let t = cx.theme();
-        let (bg_light, divider, secondary, muted, hover, radius_lg) = (
-            t.color_bg_light,
-            t.color_border_divider,
+        let (secondary, muted, hover, radius_md) = (
             t.color_text_secondary,
             t.color_text_muted,
             t.color_surface_hover,
-            t.radius_lg,
+            t.radius_md,
         );
         let chevron = if open { IconName::SettingsChevronDown } else { IconName::ChevronRight };
         Some(
             div()
                 .flex()
                 .flex_col()
-                .overflow_hidden()
-                .rounded(radius_lg)
-                .border_1()
-                .border_color(divider)
-                .bg(bg_light)
+                .gap_1()
                 .child(
                     div()
                         .id("dm-profile-mutual-toggle")
                         .flex()
                         .items_center()
                         .justify_between()
-                        .px_3()
-                        .py_2p5()
+                        .rounded(radius_md)
+                        .px_1()
+                        .py_1()
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -698,10 +666,6 @@ impl DmProfileSidebar {
                             .flex()
                             .flex_col()
                             .gap_0p5()
-                            .border_t_1()
-                            .border_color(divider)
-                            .px_1p5()
-                            .py_1p5()
                             .children(rows),
                     )
                 })
@@ -735,7 +699,6 @@ impl Render for DmProfileSidebar {
         let peer_info = PeerInfos::entity(cx).read(cx).get(peer, current_key(peer, cx)).cloned();
 
         let stream = self.stream_card(&name, cx);
-        let is_live = stream.is_some();
         let privacy = self.privacy_card(e2ee_status, peer_info.as_ref(), cx);
         let mutual_servers = self.mutual_servers_card(&name, cx);
 
@@ -755,51 +718,40 @@ impl Render for DmProfileSidebar {
         let t = cx.theme();
         let (
             bg_dark,
-            bg_lighter,
             border,
             divider,
             primary,
             bright,
             secondary,
-            muted,
-            accent,
             accent_bright,
             success,
-            live_color,
             surface_hover,
             radius_sm,
             radius_md,
         ) = (
             t.color_bg_dark,
-            t.color_bg_lighter,
             t.color_border,
             t.color_border_divider,
             t.color_text_primary,
             t.color_text_bright,
             t.color_text_secondary,
-            t.color_text_muted,
-            t.color_accent,
             t.color_accent_bright,
             t.color_success,
-            t.color_live,
             t.color_surface_hover,
             t.radius_sm,
             t.radius_md,
         );
-        let avatar_radius = t.avatar_radius(px(72.));
+        let avatar_radius = t.avatar_radius(px(64.));
 
-        let icon_action = |id: &'static str, icon: IconName, tip: SharedString, icon_color: gpui::Hsla, disabled: bool| {
+        let pill_icon = |id: &'static str, icon: IconName, tip: SharedString, icon_color: gpui::Hsla, disabled: bool| {
             div()
                 .id(id)
                 .flex()
                 .flex_none()
-                .size_7()
+                .size_6()
                 .items_center()
                 .justify_center()
-                .rounded(radius_md)
-                .border_1()
-                .border_color(border)
-                .bg(bg_lighter)
+                .rounded(radius_sm)
                 .text_color(icon_color)
                 .tooltip(title_tooltip(tip))
                 .map(|this| {
@@ -807,7 +759,7 @@ impl Render for DmProfileSidebar {
                         this.opacity(0.4).cursor_not_allowed()
                     } else {
                         this.cursor_pointer()
-                            .hover(move |s| s.bg(surface_hover).border_color(accent.opacity(0.40)).text_color(bright))
+                            .hover(|s| s.bg(gpui::white().opacity(0.12)).text_color(gpui::white()))
                     }
                 })
                 .child(Icon::new(icon).size(px(14.)))
@@ -815,30 +767,38 @@ impl Render for DmProfileSidebar {
 
         let friend_btn: Option<AnyElement> = match friend_status {
             Some(FriendStatus::Online | FriendStatus::Offline) => Some(
-                icon_action("dm-profile-friend", IconName::SettingsUserCheck, "Friends".into(), success, false)
+                pill_icon("dm-profile-friend", IconName::SettingsUserCheck, "Friends".into(), success, false)
                     .on_click(move |_: &ClickEvent, _, cx| open_profile(peer, None, ProfileTab::Profile, cx))
                     .into_any_element(),
             ),
             Some(FriendStatus::PendingIncoming) => {
                 let target_name = name.clone();
                 Some(
-                    icon_action(
-                        "dm-profile-friend",
-                        IconName::SettingsUserCheck,
-                        "Accept friend request".into(),
-                        accent_bright,
-                        false,
-                    )
-                    .on_click(move |_: &ClickEvent, _, cx| actions::friends::act(FriendAction::Accept, peer, target_name.clone(), cx))
-                    .into_any_element(),
+                    div()
+                        .id("dm-profile-friend")
+                        .flex()
+                        .flex_none()
+                        .h_6()
+                        .items_center()
+                        .gap_1()
+                        .rounded(radius_sm)
+                        .px_1p5()
+                        .text_color(accent_bright)
+                        .cursor_pointer()
+                        .tooltip(title_tooltip("Accept friend request"))
+                        .hover(|s| s.bg(gpui::white().opacity(0.12)))
+                        .on_click(move |_: &ClickEvent, _, cx| actions::friends::act(FriendAction::Accept, peer, target_name.clone(), cx))
+                        .child(Icon::new(IconName::SettingsUserCheck).size(px(13.)))
+                        .child(Label::new("Accept").size(11.).weight(500.))
+                        .into_any_element(),
                 )
             }
             Some(FriendStatus::PendingOutgoing) => Some(
-                icon_action(
+                pill_icon(
                     "dm-profile-friend",
                     IconName::SettingsUserPlus,
                     "Friend request sent".into(),
-                    muted,
+                    gpui::white().opacity(0.45),
                     true,
                 )
                 .into_any_element(),
@@ -847,7 +807,7 @@ impl Render for DmProfileSidebar {
             None => {
                 let target_name = name.clone();
                 Some(
-                    icon_action("dm-profile-friend", IconName::SettingsUserPlus, "Add friend".into(), secondary, false)
+                    pill_icon("dm-profile-friend", IconName::SettingsUserPlus, "Add friend".into(), gpui::white().opacity(0.85), false)
                         .on_click(move |_: &ClickEvent, _, cx| actions::friends::act(FriendAction::Add, peer, target_name.clone(), cx))
                         .into_any_element(),
                 )
@@ -856,6 +816,40 @@ impl Render for DmProfileSidebar {
 
         let more_bounds = self.more_bounds.clone();
         let now = now_unix_secs();
+        let banner_fade = linear_gradient(
+            180.,
+            linear_color_stop(bg_dark.opacity(0.0), 0.25),
+            linear_color_stop(bg_dark, 1.0),
+        );
+
+        let mut sections: Vec<AnyElement> = Vec::new();
+        if let Some(stream) = stream {
+            sections.push(stream);
+        }
+        if !activities.is_empty() {
+            sections.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .children(activities.into_iter().map(|act| ActivityCard::new(act, now).flush()))
+                    .into_any_element(),
+            );
+        }
+        if let Some(privacy) = privacy {
+            sections.push(privacy);
+        }
+        if let Some(mutual) = mutual_servers {
+            sections.push(mutual);
+        }
+        let mut separated_sections: Vec<AnyElement> = Vec::new();
+        for (idx, section) in sections.into_iter().enumerate() {
+            if idx > 0 {
+                separated_sections.push(div().h(px(1.)).bg(divider).into_any_element());
+            }
+            separated_sections.push(section);
+        }
+        let has_sections = !separated_sections.is_empty();
 
         div()
             .id(("dm-profile-sidebar", peer as u64))
@@ -874,47 +868,62 @@ impl Render for DmProfileSidebar {
                         div()
                             .flex()
                             .flex_col()
-                            // Clean rectangular 88px banner (custom-banner ready, no fade wash).
+                            // Slim 72 px banner melting smoothly into the sidebar surface + floating action pill.
                             .child(
                                 div()
                                     .relative()
                                     .flex_none()
-                                    .h(px(88.))
+                                    .h(px(72.))
                                     .bg(gradient)
-                                    .when(is_live, |this| {
-                                        this.child(
-                                            div()
-                                                .absolute()
-                                                .top_2p5()
-                                                .right_3()
-                                                .flex()
-                                                .items_center()
-                                                .gap_1p5()
-                                                .rounded(radius_sm)
-                                                .bg(live_color)
-                                                .px_2()
-                                                .py(px(2.))
-                                                .child(div().size_1p5().rounded_full().bg(gpui::white()))
-                                                .child(Label::new("LIVE").size(10.).weight(700.).tracking(0.06).color(gpui::white())),
-                                        )
-                                    }),
+                                    .child(div().absolute().inset_0().bg(banner_fade))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .top_2p5()
+                                            .right_3()
+                                            .flex()
+                                            .items_center()
+                                            .gap_0p5()
+                                            .rounded(radius_md)
+                                            .border_1()
+                                            .border_color(gpui::white().opacity(0.10))
+                                            .bg(gpui::black().opacity(0.58))
+                                            .p_0p5()
+                                            .child(
+                                                pill_icon("dm-profile-call", IconName::ShellPhone, call_tip, gpui::white().opacity(0.85), call_disabled)
+                                                    .when(!call_disabled, |this| {
+                                                        this.on_click(move |_: &ClickEvent, _, cx| actions::calls::start_call(peer, cx))
+                                                    }),
+                                            )
+                                            .children(friend_btn)
+                                            .child(
+                                                pill_icon("dm-profile-more", IconName::HomeFriendMore, "More actions".into(), gpui::white().opacity(0.85), false)
+                                                    .relative()
+                                                    .child(more_bounds.probe())
+                                                    .on_click(move |_: &ClickEvent, _, cx| {
+                                                        cx.stop_propagation();
+                                                        let r = more_bounds.get();
+                                                        let at = point((r.right() - px(220.)).max(px(8.)), r.bottom() + px(6.));
+                                                        open_user_menu(peer, at, None, cx);
+                                                    }),
+                                            ),
+                                    ),
                             )
-                            // Overlapping 72px avatar + Quick Actions row.
+                            // Clean overlapping 64 px avatar.
                             .child(
                                 div()
                                     .relative()
                                     .flex_none()
                                     .px_4()
-                                    .mt(px(-38.))
+                                    .mt(px(-34.))
                                     .flex()
                                     .items_end()
-                                    .justify_between()
                                     .child(
                                         div()
                                             .id("dm-profile-avatar")
                                             .group("dm-profile-avatar")
-                                            .p_1()
-                                            .rounded(avatar_radius + px(4.))
+                                            .p(px(3.))
+                                            .rounded(avatar_radius + px(3.))
                                             .bg(bg_dark)
                                             .cursor_pointer()
                                             .tooltip(title_tooltip("View full profile"))
@@ -922,8 +931,8 @@ impl Render for DmProfileSidebar {
                                             .child(
                                                 div()
                                                     .relative()
-                                                    .size(px(72.))
-                                                    .child(UserAvatar::new(peer, name.clone(), 72.))
+                                                    .size(px(64.))
+                                                    .child(UserAvatar::new(peer, name.clone(), 64.))
                                                     .child(
                                                         div()
                                                             .absolute()
@@ -944,117 +953,67 @@ impl Render for DmProfileSidebar {
                                                             .absolute()
                                                             .bottom(px(-2.))
                                                             .right(px(-2.))
-                                                            .child(StatusDot::new(dot_presence(presence), bg_dark).size(18.).ring_width(3.)),
+                                                            .child(StatusDot::new(dot_presence(presence), bg_dark).size(17.).ring_width(2.5)),
                                                     ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .pb_1()
-                                            .child(
-                                                icon_action("dm-profile-call", IconName::ShellPhone, call_tip, secondary, call_disabled)
-                                                    .when(!call_disabled, |this| {
-                                                        this.on_click(move |_: &ClickEvent, _, cx| actions::calls::start_call(peer, cx))
-                                                    }),
-                                            )
-                                            .children(friend_btn)
-                                            .child(
-                                                icon_action("dm-profile-more", IconName::HomeFriendMore, "More actions".into(), secondary, false)
-                                                    .relative()
-                                                    .child(more_bounds.probe())
-                                                    .on_click(move |_: &ClickEvent, _, cx| {
-                                                        cx.stop_propagation();
-                                                        let r = more_bounds.get();
-                                                        let at = point((r.right() - px(220.)).max(px(8.)), r.bottom() + px(6.));
-                                                        open_user_menu(peer, at, None, cx);
-                                                    }),
                                             ),
                                     ),
                             )
-                            // Identity block (no redundant "Online" status text).
+                            // Identity block: clean display name + borderless custom status.
                             .child(
                                 div()
                                     .flex_none()
                                     .px_4()
-                                    .pt_3()
+                                    .pt_2p5()
                                     .pb_3p5()
                                     .flex()
                                     .flex_col()
                                     .gap_2p5()
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_0p5()
+                                            .id("dm-profile-name")
+                                            .cursor_pointer()
+                                            .on_click(move |_: &ClickEvent, _, cx| open_profile(peer, None, ProfileTab::Profile, cx))
                                             .child(
                                                 Label::new(name.clone())
                                                     .font(FontRole::Display)
-                                                    .size(18.)
+                                                    .size(17.)
                                                     .weight(600.)
                                                     .color(bright)
-                                                    .truncate(),
-                                            )
-                                            .child(
-                                                Label::new(SharedString::from(format!("@{name}")))
-                                                    .font(FontRole::Mono)
-                                                    .size(12.)
-                                                    .color(secondary)
                                                     .truncate(),
                                             ),
                                     )
                                     .when_some(message, |this, message| {
                                         this.child(
-                                            div()
-                                                .rounded(radius_md)
-                                                .border_1()
-                                                .border_color(divider)
-                                                .bg(bg_lighter)
-                                                .px_2p5()
-                                                .py_2()
-                                                .child(
-                                                    StatusMessageText::new(message)
-                                                        .font(FontRole::Sans)
-                                                        .size(12.5)
-                                                        .line_height(12.5 * 1.38)
-                                                        .color(primary)
-                                                        .emoji_size(16.)
-                                                        .wrap(),
-                                                ),
+                                            StatusMessageText::new(message)
+                                                .font(FontRole::Sans)
+                                                .size(13.)
+                                                .line_height(13. * 1.4)
+                                                .color(primary)
+                                                .emoji_size(16.)
+                                                .wrap(),
                                         )
                                     }),
                             )
-                            // Cards stack: live stream (VIEW_CHANNEL-gated), activities, privacy, mutual servers.
-                            .child(
-                                div()
-                                    .px_4()
-                                    .pb_4()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_3()
-                                    .children(stream)
-                                    .when(!activities.is_empty(), |this| {
-                                        this.child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap_2()
-                                                .children(activities.into_iter().map(|act| ActivityCard::new(act, now))),
-                                        )
-                                    })
-                                    .children(privacy)
-                                    .children(mutual_servers),
-                            ),
+                            // Hairline-separated sections: stream, flush activities, privacy, mutual servers.
+                            .when(has_sections, |this| {
+                                this.child(div().flex_none().mx_4().h(px(1.)).bg(divider)).child(
+                                    div()
+                                        .px_4()
+                                        .py_3p5()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_3p5()
+                                        .children(separated_sections),
+                                )
+                            }),
                     ),
             )
-            // Pinned bottom CTA.
+            // Quiet pinned bottom CTA.
             .child(
                 div()
                     .flex_none()
-                    .px_4()
-                    .py_3()
+                    .px_3p5()
+                    .py_2p5()
                     .border_t_1()
                     .border_color(divider)
                     .bg(bg_dark)
@@ -1068,12 +1027,9 @@ impl Render for DmProfileSidebar {
                             .justify_center()
                             .gap_1p5()
                             .rounded(radius_md)
-                            .border_1()
-                            .border_color(border)
-                            .bg(bg_lighter)
-                            .text_color(primary)
+                            .text_color(secondary)
                             .cursor_pointer()
-                            .hover(move |s| s.bg(surface_hover).border_color(accent.opacity(0.40)).text_color(bright))
+                            .hover(move |s| s.bg(surface_hover).text_color(bright))
                             .on_click(move |_: &ClickEvent, _, cx| open_profile(peer, None, ProfileTab::Profile, cx))
                             .child(Icon::new(IconName::SettingsUser).size(px(13.)))
                             .child(Label::new("View Full Profile").size(12.).weight(500.)),

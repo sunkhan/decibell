@@ -25,7 +25,7 @@ use decibell_text::input::{Enter, InputEvent, InputState, InputStyle, TextArea};
 use decibell_text::{Engine, FontSpec, Layout, LineHeight, ParagraphBuilder, TextStyle, Wrapping};
 use decibell_ui::{ActiveTheme as _, FontRole, Label};
 use gpui::Focusable as _;
-use gpui::{AnyElement, App, AppContext as _, Context, Entity, IntoElement, Render, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, AppContext as _, Context, Entity, IntoElement, KeyDownEvent, Render, SharedString, Subscription, Task, Window, div, prelude::*, px};
 
 use crate::ink::Ink;
 
@@ -41,7 +41,7 @@ const HINT_GAP: f32 = 4.;
 fn body_style(engine: &Engine, cx: &App) -> TextStyle {
     let theme = cx.theme();
     let face = engine.face(&FontSpec { family: theme.font(FontRole::Sans), weight: 400, italic: false });
-    let mut style = TextStyle::new(face, theme.scaled.text_body, theme.color_text_primary);
+    let mut style = TextStyle::new(face, decibell_chat::style::chat_body_size(theme), theme.color_text_primary);
     style.line_height = LineHeight::Factor(theme.palette.t_lh_body);
     // The body's letter-spacing, px of the 16 px root size (as `Label` and the rows take it).
     style.letter_spacing = theme.palette.t_ls_body * 16.;
@@ -56,12 +56,49 @@ fn hint_height(cx: &App) -> f32 {
 /// The text's height at `width` as the field lays it out: a paragraph per hard line (an empty one
 /// as a space), wrapped `pre-wrap`; whole device pixels.
 pub fn text_height(text: &str, style: &TextStyle, width: f32, scale: f32, engine: &Engine) -> f32 {
+    text_height_styled(text, style, &[], width, scale, engine)
+}
+
+fn text_height_styled(
+    text: &str,
+    style: &TextStyle,
+    colors: &[(std::ops::Range<usize>, TextStyle)],
+    width: f32,
+    scale: f32,
+    engine: &Engine,
+) -> f32 {
     let mut height = 0.;
+    let mut start = 0usize;
     for line in text.split('\n') {
+        let end = start + line.len();
         let mut builder = ParagraphBuilder::new(engine, style, Wrapping::PRE_WRAP, scale);
-        builder.text(if line.is_empty() { " " } else { line }, style, 0);
+        if line.is_empty() {
+            builder.text(" ", style, 0);
+        } else {
+            let first = colors.partition_point(|(r, _)| r.end <= start);
+            let line_colors = &colors[first..];
+            let line_colors = &line_colors[..line_colors.partition_point(|(r, _)| r.start < end)];
+            let mut at = 0usize;
+            for (range, color) in line_colors {
+                let from = range.start.max(start) - start;
+                let to = range.end.min(end) - start;
+                let (from, to) = (from.clamp(at, line.len()), to.clamp(at, line.len()));
+                if from >= to {
+                    continue;
+                }
+                if at < from {
+                    builder.text(&line[at..from], style, 0);
+                }
+                builder.text(&line[from..to], color, 0);
+                at = to;
+            }
+            if at < line.len() {
+                builder.text(&line[at..], style, 0);
+            }
+        }
         let layout = Layout::new(Rc::new(builder.build()), width, engine);
         height += layout.height();
+        start = end + 1;
     }
     (height * scale).ceil() / scale
 }
@@ -70,8 +107,9 @@ pub fn text_height(text: &str, style: &TextStyle, width: f32, scale: f32, engine
 /// `text` at the content column's `width`.
 pub fn editor_height(text: &str, error: Option<&str>, width: f32, scale: f32, engine: &Engine, cx: &App) -> f32 {
     let style = body_style(engine, cx);
+    let colors = (crate::chrome::markdown_colorizer_with(engine, cx))(text);
     let error = error.map_or(0., |e| HINT_GAP + error_height(e, width, scale, engine, cx));
-    FIELD_CHROME + text_height(text, &style, (width - FIELD_INSET_X).max(1.), scale, engine) + HINT_GAP + hint_height(cx) + error
+    FIELD_CHROME + text_height_styled(text, &style, &colors, (width - FIELD_INSET_X).max(1.), scale, engine) + HINT_GAP + hint_height(cx) + error
 }
 
 /// The failed save's line under the hint: `text-meta`, line-height 1.5, wrapped to the column.
@@ -167,6 +205,7 @@ pub struct InlineEditor {
     error: Option<SharedString>,
     /// Whether the trimmed input is currently empty (switches the hint from "save" to "delete").
     empty: bool,
+    colorizer_stamp: (usize, u32, u32),
     _subscriptions: Vec<Subscription>,
 }
 
@@ -174,6 +213,12 @@ impl InlineEditor {
     fn new(message: &Message, current: Current, window: &mut Window, cx: &mut Context<Self>) -> Self {
         // Enter saves, Shift+Enter breaks the line (no fence rule here).
         let input = cx.new(|cx| InputState::multi_line(window, cx).with_value(&message.content).enter(Enter::Custom(|_, shift| !shift)));
+        let colorizer = crate::chrome::markdown_colorizer(cx);
+        let colorizer_stamp = {
+            let theme = cx.theme();
+            (theme.id.index(), decibell_chat::style::chat_body_size(theme).to_bits(), theme.palette.t_lh_body.to_bits())
+        };
+        input.update(cx, |state, cx| state.set_colorizer(Some(colorizer), cx));
         let focus = input.clone();
         window.defer(cx, move |window, cx| focus.update(cx, |input, cx| input.focus(window, cx)));
         let subscriptions = vec![cx.subscribe_in(&input, window, |this, input, event: &InputEvent, window, cx| match event {
@@ -194,6 +239,7 @@ impl InlineEditor {
                 }
                 this.text_changed(window, cx)
             }
+            InputEvent::Selection | InputEvent::Focus | InputEvent::Blur => cx.notify(),
             _ => {}
         })];
         Self {
@@ -207,6 +253,7 @@ impl InlineEditor {
             saving: None,
             error: None,
             empty: message.content.trim().is_empty(),
+            colorizer_stamp,
             _subscriptions: subscriptions,
         }
     }
@@ -230,6 +277,15 @@ impl InlineEditor {
         let width = self.width.get();
         if width <= 0. {
             return;
+        }
+        let stamp = {
+            let theme = cx.theme();
+            (theme.id.index(), decibell_chat::style::chat_body_size(theme).to_bits(), theme.palette.t_lh_body.to_bits())
+        };
+        if self.colorizer_stamp != stamp {
+            self.colorizer_stamp = stamp;
+            let colorizer = crate::chrome::markdown_colorizer(cx);
+            self.input.update(cx, |input, cx| input.set_colorizer(Some(colorizer), cx));
         }
         let engine = Engine::global(cx);
         let height = editor_height(self.input.read(cx).value(), self.error.as_deref(), width, window.scale_factor(), &engine, cx);
@@ -284,9 +340,21 @@ impl InlineEditor {
 
 impl Render for InlineEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let stamp = {
+            let theme = cx.theme();
+            (theme.id.index(), decibell_chat::style::chat_body_size(theme).to_bits(), theme.palette.t_lh_body.to_bits())
+        };
+        if self.colorizer_stamp != stamp {
+            self.colorizer_stamp = stamp;
+            let colorizer = crate::chrome::markdown_colorizer(cx);
+            self.input.update(cx, |input, cx| input.set_colorizer(Some(colorizer), cx));
+        }
         let engine = Engine::global(cx);
         let mut style = InputStyle::new(body_style(&engine, cx));
+        let (selection_background, selection_color) = cx.theme().selection_colors();
         style.placeholder_color = cx.theme().color_text_muted;
+        style.selection_background = selection_background;
+        style.selection_color = selection_color;
         let ink = Ink::of(cx);
         let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
         // The self-tests read why a save didn't go out (empty while nothing failed).
@@ -303,10 +371,16 @@ impl Render for InlineEditor {
             let scale = window.scale_factor();
             engine.label_layout("a b", &s, Wrapping::NOWRAP, f32::INFINITY, scale).width() - engine.label_layout("ab", &s, Wrapping::NOWRAP, f32::INFINITY, scale).width()
         };
+        let selection_format_layer = crate::chrome::selection_format_bar(&self.input, "editor-selection-format", window, cx);
         div()
             .size_full()
             .flex()
             .flex_col()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if crate::chrome::handle_format_shortcut(event, &this.input, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 div()
                     .w_full()
@@ -359,5 +433,6 @@ impl Render for InlineEditor {
                         .child(Label::new(error).size(ink.text_meta).line_height(ink.text_meta * 1.5).color(ink.color_error)),
                 )
             })
+            .children(selection_format_layer)
     }
 }

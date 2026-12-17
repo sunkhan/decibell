@@ -6,7 +6,7 @@ use crate::doc::{with_events, Block, Document, Span, SpanKind, SrcRange};
 use crate::emoji;
 use crate::js;
 use crate::links::media_label_for;
-use crate::parse::{Events, Node};
+use crate::parse::{Emph, Events, Node};
 use crate::Style;
 
 /// Streaming `.replace(/\s+/g, " ").trim()`.
@@ -41,10 +41,26 @@ impl Collapse<'_> {
     }
 }
 
-fn plain_from_events(ev: &Events, src: &str, out: &mut String) {
+fn plain_from_events(ev: &Events, src: &str, out: &mut String, mask_spoilers: bool) {
     let mut c = Collapse { out, pending: false };
+    let mut depth = 0usize;
+    let mut spoiler_depth: Option<usize> = None;
     for n in &ev.nodes {
         match *n {
+            Node::Open(kind) => {
+                depth += 1;
+                if mask_spoilers && kind == Emph::Spoiler && spoiler_depth.is_none() {
+                    spoiler_depth = Some(depth);
+                    c.push("[spoiler]");
+                }
+            }
+            Node::Close => {
+                if spoiler_depth == Some(depth) {
+                    spoiler_depth = None;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ if spoiler_depth.is_some() => {}
             Node::Text { p0, p1 } => {
                 for &(a, b) in &ev.pieces[p0 as usize..p1 as usize] {
                     c.push(&src[a as usize..b as usize]);
@@ -53,7 +69,6 @@ fn plain_from_events(ev: &Events, src: &str, out: &mut String) {
             Node::Link { s, e, .. } | Node::Code { s, e } | Node::CodeBlock { s, e, .. } | Node::Math { s, e, .. } => {
                 c.push(&src[s as usize..e as usize])
             }
-            Node::Open(_) | Node::Close => {}
         }
     }
 }
@@ -63,7 +78,7 @@ fn plain_from_events(ev: &Events, src: &str, out: &mut String) {
 /// as typed (the preview expands them afterwards).
 pub fn rich_text_to_plain(src: &str) -> String {
     let mut out = String::with_capacity(src.len());
-    with_events(src, |ev| plain_from_events(ev, src, &mut out));
+    with_events(src, |ev| plain_from_events(ev, src, &mut out, false));
     out
 }
 
@@ -111,7 +126,7 @@ pub fn preview(src: &str) -> Document {
         let lone = lone_link_range(ev, src);
         let label = lone.and_then(|(a, b)| media_label_for(&src[a as usize..b as usize]));
         if label.is_none() {
-            plain_from_events(ev, src, &mut text);
+            plain_from_events(ev, src, &mut text, true);
         }
         label
     });

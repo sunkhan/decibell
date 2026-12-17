@@ -20,6 +20,8 @@ impl Style {
     pub const STRIKE: Style = Style(8);
     /// Inline `<code>` (also a code block or math past the per-message budget).
     pub const CODE: Style = Style(16);
+    /// Inline spoiler (`||...||`): concealed until clicked.
+    pub const SPOILER: Style = Style(32);
 
     pub fn contains(self, other: Style) -> bool {
         self.0 & other.0 == other.0
@@ -38,6 +40,9 @@ impl Style {
     }
     pub fn is_code(self) -> bool {
         self.contains(Style::CODE)
+    }
+    pub fn is_spoiler(self) -> bool {
+        self.contains(Style::SPOILER)
     }
 }
 
@@ -119,6 +124,9 @@ pub struct Document {
     /// Text that is not a source slice: `:shortcode:` expansions, emoji spanning an escape, and
     /// the whole text of a detached document (previews).
     buf: Box<str>,
+    /// 1-based spoiler group id per span (0 = not a spoiler). Empty when the document has no
+    /// spoilers (zero allocation for the common case).
+    spoiler_groups: Box<[u16]>,
     pub(crate) jumbo: Option<u8>,
     pub(crate) lone_link_span: Option<u32>,
     flags: u8,
@@ -247,8 +255,18 @@ impl Document {
         }
     }
 
+    /// 1-based spoiler group id of `span` index, or `None` if it is not inside a spoiler.
+    pub fn spoiler_group(&self, index: usize) -> Option<u16> {
+        self.spoiler_groups.get(index).copied().filter(|&id| id != 0)
+    }
+
+    /// Whether the document contains any inline spoiler spans.
+    pub fn has_spoilers(&self) -> bool {
+        !self.spoiler_groups.is_empty()
+    }
+
     pub(crate) fn detached(text: String, spans: Vec<Span>) -> Document {
-        Document { spans: spans.into(), buf: text.into(), jumbo: None, lone_link_span: None, flags: DETACHED }
+        Document { spans: spans.into(), buf: text.into(), spoiler_groups: Box::default(), jumbo: None, lone_link_span: None, flags: DETACHED }
     }
 }
 
@@ -258,6 +276,7 @@ impl Document {
 struct Scratch {
     ev: Events,
     spans: Vec<Span>,
+    spoiler_groups: Vec<u16>,
     buf: String,
     merged: String,
     logical: String,
@@ -313,11 +332,13 @@ pub(crate) fn jumbo_size_for(count: usize) -> u8 {
 struct B<'a> {
     src: &'a str,
     sc: &'a mut Scratch,
+    spoiler_id: u16,
 }
 
 impl B<'_> {
     fn push_src(&mut self, start: u32, end: u32, style: Style, kind: SpanKind) {
         self.sc.spans.push(Span { src: SrcRange { start, end }, style, kind, buf: (0, 0) });
+        self.sc.spoiler_groups.push(self.spoiler_id);
     }
 
     fn push_buf(&mut self, text: &str, src: (u32, u32), style: Style, kind: SpanKind) {
@@ -325,6 +346,7 @@ impl B<'_> {
         self.sc.buf.push_str(text);
         let b = self.sc.buf.len() as u32;
         self.sc.spans.push(Span { src: SrcRange { start: src.0, end: src.1 }, style, kind, buf: (a, b) });
+        self.sc.spoiler_groups.push(self.spoiler_id);
     }
 
     /// MessageText `emojiTokens` over one text node (its pieces): shortcode expansion, then
@@ -454,6 +476,7 @@ fn emph_style(e: Emph) -> Style {
         Emph::Italic => Style::ITALIC,
         Emph::Underline => Style::UNDERLINE,
         Emph::Strike => Style::STRIKE,
+        Emph::Spoiler => Style::SPOILER,
     }
 }
 
@@ -478,6 +501,7 @@ pub fn parse(src: &str, opts: &ParseOptions) -> Document {
         let sc: &mut Scratch = &mut guard;
         parse_events(src, &mut sc.ev);
         sc.spans.clear();
+        sc.spoiler_groups.clear();
         sc.buf.clear();
         let ev = std::mem::take(&mut sc.ev);
         let plain = ev.is_plain();
@@ -487,8 +511,9 @@ pub fn parse(src: &str, opts: &ParseOptions) -> Document {
         }
         let mut jumbo = None;
         let mut lone: Option<u32> = None;
+        let mut has_spoilers = false;
         {
-            let mut b = B { src, sc: &mut *sc };
+            let mut b = B { src, sc: &mut *sc, spoiler_id: 0 };
             if plain {
                 flags |= PLAIN;
                 if !src.is_empty() {
@@ -500,8 +525,9 @@ pub fn parse(src: &str, opts: &ParseOptions) -> Document {
             } else {
                 let mut style = Style::NONE;
                 // Emphasis nests at most 8 parse levels, two Opens each (`***`): 16 deep.
-                let mut stack = [Style::NONE; 16];
+                let mut stack = [(Style::NONE, 0u16); 16];
                 let mut depth = 0usize;
+                let mut next_spoiler: u16 = 0;
                 let mut budget: i64 = opts.expensive_budget as i64;
                 // loneLink: one embeddable link at the top level, whitespace-only text beside it.
                 let mut lone_ok = true;
@@ -553,13 +579,20 @@ pub fn parse(src: &str, opts: &ParseOptions) -> Document {
                         }
                         Node::Open(k) => {
                             lone_ok &= !top;
-                            stack[depth] = style;
+                            stack[depth] = (style, b.spoiler_id);
                             depth += 1;
+                            if k == Emph::Spoiler && b.spoiler_id == 0 {
+                                next_spoiler = next_spoiler.saturating_add(1);
+                                b.spoiler_id = next_spoiler;
+                                has_spoilers = true;
+                            }
                             style = style | emph_style(k);
                         }
                         Node::Close => {
                             depth -= 1;
-                            style = stack[depth];
+                            let (prev_style, prev_spoiler) = stack[depth];
+                            style = prev_style;
+                            b.spoiler_id = prev_spoiler;
                         }
                     }
                 }
@@ -569,7 +602,8 @@ pub fn parse(src: &str, opts: &ParseOptions) -> Document {
             }
         }
         sc.ev = ev;
-        let doc = Document { spans: sc.spans.as_slice().into(), buf: sc.buf.as_str().into(), jumbo, lone_link_span: lone, flags };
+        let spoiler_groups = if has_spoilers { sc.spoiler_groups.as_slice().into() } else { Box::default() };
+        let doc = Document { spans: sc.spans.as_slice().into(), buf: sc.buf.as_str().into(), spoiler_groups, jumbo, lone_link_span: lone, flags };
         sc.trim();
         doc
     })
@@ -581,6 +615,9 @@ impl Scratch {
         const KEEP: usize = 1024;
         if self.spans.capacity() > KEEP {
             self.spans = Vec::new();
+        }
+        if self.spoiler_groups.capacity() > KEEP {
+            self.spoiler_groups = Vec::new();
         }
         if self.ev.nodes.capacity() > KEEP || self.ev.pieces.capacity() > KEEP {
             self.ev = Events::default();

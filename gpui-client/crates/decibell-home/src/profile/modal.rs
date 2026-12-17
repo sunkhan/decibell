@@ -484,9 +484,15 @@ impl ProfileModal {
             cards.push(ActivityCard::new(act, now).into_any_element());
         }
         cards.push(card("About".into(), None, false, None, vec![about], cx));
-        if s.server.is_some() {
+        if s.server.is_some()
+            && let Some(chips) = role_chips(
+                &s.roles,
+                s.member.as_ref().map_or(&[][..], |m| &m.role_ids[..]),
+                s.member.as_ref().is_some_and(|m| m.is_owner),
+                cx,
+            )
+        {
             let title: SharedString = s.server_name.as_ref().map_or_else(|| "Roles".into(), |n| format!("Roles in {n}").into());
-            let chips = role_chips(&s.roles, s.member.as_ref().map_or(&[][..], |m| &m.role_ids[..]), s.member.as_ref().is_some_and(|m| m.is_owner), cx);
             cards.push(card(title, None, false, None, vec![chips.into_any_element()], cx));
         }
         div().flex().flex_col().gap_3().children(cards).into_any_element()

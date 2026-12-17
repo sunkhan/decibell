@@ -247,4 +247,20 @@ impl DragState {
             cx.notify();
         }
     }
+
+    /// Clears `hovered` only if it currently equals `key`, leaving another target's claim intact.
+    pub fn clear_hovered(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.hovered.as_deref() == Some(key) {
+            self.hovered = None;
+            cx.notify();
+        }
+    }
+
+    /// Clears `hovered` only if it currently starts with `prefix`.
+    pub fn clear_hovered_prefix(&mut self, prefix: &str, cx: &mut Context<Self>) {
+        if self.hovered.as_deref().is_some_and(|h| h.starts_with(prefix)) {
+            self.hovered = None;
+            cx.notify();
+        }
+    }
 }

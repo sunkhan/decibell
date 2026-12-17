@@ -179,8 +179,18 @@ fn att_url(server: ServerId, id: i64, thumb: u32) -> SharedString {
 /// A click on an attachment's picture: the message's pictures (`galleryFor`), from its box.
 pub fn open_attachment(req: OpenRequest, cx: &mut App) {
     let Some(model) = cx.try_global::<Model>().cloned() else { return };
-    let mut images: Vec<&decibell_model::chat::Attachment> =
-        req.message.attachments.iter().filter(|a| a.kind == decibell_attachments::AttachmentKind::Image && a.purged_at == 0).collect();
+    let mut images: Vec<&decibell_model::chat::Attachment> = req
+        .message
+        .attachments
+        .iter()
+        .filter(|a| {
+            a.kind == decibell_attachments::AttachmentKind::Image
+                && a.purged_at == 0
+                && (!decibell_model::chat::is_spoiler_filename(&a.filename)
+                    || a.id == req.attachment_id
+                    || req.revealed_spoilers.contains(&a.id))
+        })
+        .collect();
     images.sort_by_key(|a| a.position);
     let scale = cx.try_global::<Shared>().map_or(1., |_| 1.);
     let _ = scale;
@@ -202,7 +212,7 @@ pub fn open_attachment(req: OpenRequest, cx: &mut App) {
             preview_url: Some(att_url(req.server, a.id, preview)),
             thumb_url: Some(att_url(req.server, a.id, small)),
             placeholder: (!a.placeholder.is_empty()).then(|| a.placeholder.clone()),
-            filename: a.filename.clone(),
+            filename: decibell_model::chat::strip_spoiler_prefix(&a.filename).to_string().into(),
             width: a.width,
             height: a.height,
             size_bytes: Some(a.size_bytes),
@@ -2159,7 +2169,10 @@ fn fixture_viewer_with(zoomed: bool, declared: Option<(u32, u32)>, thumbnails: b
             None => message,
         };
         let list = pane.read(cx).list.entity_id();
-        open_attachment(OpenRequest { server, message, attachment_id, bounds: Bounds::default(), cover: true, list }, cx);
+        open_attachment(
+            OpenRequest { server, message, attachment_id, bounds: Bounds::default(), cover: true, list, revealed_spoilers: Default::default() },
+            cx,
+        );
         if zoomed {
             shared(cx).initial_scale = Some(1.);
         }

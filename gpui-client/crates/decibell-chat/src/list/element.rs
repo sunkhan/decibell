@@ -354,7 +354,7 @@ impl MessageList {
                     window.set_cursor_style(CursorStyle::IBeam, hitbox)
                 }
             }
-            Some((_, Target::Link(_) | Target::Emoji(_) | Target::Sender | Target::ReplyLine | Target::ReplyName | Target::Action(_) | Target::CodeCopy(_) | Target::CodeToggle(_) | Target::Media | Target::ThreadCard)) => {
+            Some((_, Target::Link(_) | Target::Spoiler(_) | Target::Emoji(_) | Target::Sender | Target::ReplyLine | Target::ReplyName | Target::Action(_) | Target::CodeCopy(_) | Target::CodeToggle(_) | Target::Media | Target::ThreadCard)) => {
                 window.set_cursor_style(CursorStyle::PointingHand, hitbox)
             }
             _ => {}
@@ -399,6 +399,7 @@ impl MessageList {
                     copied: self.copied.as_ref().filter(|(key, _)| key == &entry.key).map(|(_, span)| *span),
                     message_copied: false,
                     code_scroll: &code_scroll[..scrolled],
+                    revealed_spoilers: self.revealed_spoilers_for(&entry.key),
                     avatar: avatar.as_ref(),
                     reply_avatar: reply_avatar.as_ref(),
                     thread_avatar: thread_avatar.as_ref(),

@@ -105,6 +105,7 @@ fn rich_style(cx: &App) -> RichStyle {
         error: theme.color_error,
         code_background: theme.color_bg_darkest,
         code_radius: theme.radius_sm.into(),
+        spoiler: Default::default(),
     }
 }
 

@@ -161,14 +161,12 @@ const FALLBACK_W: f32 = 260.;
 const FALLBACK_H: f32 = 180.;
 const H_RESERVE: f32 = 80.;
 const V_RESERVE: f32 = 60.;
-/// `MEDIA_ACTION_RESERVE_PX`: the download button beside a media box.
-const ACTION_RESERVE: f32 = 38.;
-const GRID_GAP: f32 = 4.;
+/// External gutter beside media is 0: download actions live inside the media frame.
+const ACTION_RESERVE: f32 = 0.;
+const GRID_GAP: f32 = 2.;
 const GRID_ROW: f32 = 180.;
 const GRID_MAX_W: f32 = 540.;
 const GRID_MIN_W: f32 = 320.;
-/// The download button (`h-8 w-8`), `gap-1.5` from the media.
-const DOWNLOAD: f32 = 32.;
 /// `mt-1 flex flex-col gap-1` around the list; `mt-2` on a grid / video card.
 const LIST_MARGIN: f32 = 8.;
 const LIST_GAP: f32 = 6.;
@@ -291,25 +289,20 @@ pub fn attachment_boxes(message: &Message, space: SlotSpace, out: &mut Vec<Media
             }
             row_y += GRID_ROW + GRID_GAP;
         }
-        out.push(MediaBox { x: width + 6., y: top + (height - DOWNLOAD) / 2., width: DOWNLOAD, height: DOWNLOAD, kind: MediaBoxKind::Download });
-        y = top + height.max(DOWNLOAD);
+        y = top + height;
     } else {
         for attachment in &grid {
             gap(&mut y, &mut first);
             let gif = attachment.mime.as_ref() == "image/gif";
             let (width, height) = reserve_box(attachment.width, attachment.height, gif, space);
             if attachment.kind == AttachmentKind::Video {
-                // The video card: `mt-2`, the poster box, a caption bar (`py-2`, 10.5 px text).
+                // Frameless cinema video card (Proposal A): poster fills the full card height.
                 let top = y + MEDIA_MARGIN;
-                let card = height + 2. + 16. + 15.75;
-                out.push(MediaBox { x: 0., y: top, width, height: card, kind: MediaBoxKind::Card });
-                y = top + card.max(DOWNLOAD);
+                out.push(MediaBox { x: 0., y: top, width, height, kind: MediaBoxKind::Card });
+                y = top + height;
             } else {
-                // `flex items-center` with the 32 px download button: the taller one sets the row.
-                let row = height.max(DOWNLOAD);
-                out.push(MediaBox { x: 0., y: y + (row - height) / 2., width, height, kind: MediaBoxKind::Image });
-                out.push(MediaBox { x: width + 6., y: y + (row - DOWNLOAD) / 2., width: DOWNLOAD, height: DOWNLOAD, kind: MediaBoxKind::Download });
-                y += row;
+                out.push(MediaBox { x: 0., y, width, height, kind: MediaBoxKind::Image });
+                y += height;
             }
         }
     }
@@ -317,12 +310,12 @@ pub fn attachment_boxes(message: &Message, space: SlotSpace, out: &mut Vec<Media
         gap(&mut y, &mut first);
         let width = space.width.min(400.);
         let height = match (attachment.purged_at > 0, attachment.kind) {
-            // PurgedTombstone: `p-3 border text-[12px]`.
-            (true, _) => 12. * 2. + 2. + 18.,
-            // The audio card: `mt-2 p-3 gap-2.5`, a 40 px head and a 32 px transport row.
-            (false, AttachmentKind::Audio) => MEDIA_MARGIN + 12. * 2. + 2. + 40. + 10. + 32.,
-            // The document card: `p-3`, a 40 px icon.
-            (false, _) => 12. * 2. + 2. + 40.,
+            // Compact hairline tombstone pill.
+            (true, _) => 2. + 12. + 18.,
+            // Compact single-deck audio card.
+            (false, AttachmentKind::Audio) => MEDIA_MARGIN + 2. + 20. + 42.,
+            // Document card: `py-2.5` + 36 px badge tile.
+            (false, _) => 2. + 20. + 36.,
         };
         out.push(MediaBox { x: 0., y, width, height, kind: MediaBoxKind::Card });
         y += height;

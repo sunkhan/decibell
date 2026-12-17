@@ -795,16 +795,25 @@ fn activity_icon_element(
     Icon::new(fallback).size(px(glyph_size)).color(glyph_color).into_any_element()
 }
 
-/// Rich activity card for profile popups, full profile modals, and the Settings → Activity live preview.
+/// Rich activity card for profile popups, DM profile sidebars, full profile modals, and the
+/// Settings → Activity live preview. Call [`ActivityCard::flush`] when rendering directly inside
+/// a hairline-separated container (profile popup / sidebar) without an outer card box.
 #[derive(IntoElement)]
 pub struct ActivityCard {
     activity: UserActivity,
     now_unix: i64,
+    flush: bool,
 }
 
 impl ActivityCard {
     pub fn new(activity: UserActivity, now_unix: i64) -> Self {
-        Self { activity, now_unix }
+        Self { activity, now_unix, flush: false }
+    }
+
+    /// Render without an outer bordered card container (for hairline-separated popups and sidebars).
+    pub fn flush(mut self) -> Self {
+        self.flush = true;
+        self
     }
 }
 
@@ -819,25 +828,25 @@ impl RenderOnce for ActivityCard {
         let t = cx.theme();
         let is_listening = a.activity_type == ActivityType::Listening;
 
-        let header: SharedString = if is_listening {
-            format!("LISTENING TO {}", a.name.to_uppercase()).into()
-        } else if a.activity_type == ActivityType::Playing {
-            SharedString::new_static("ACTIVE")
-        } else {
-            SharedString::new_static(a.activity_type.header())
-        };
         let title: SharedString = if is_listening && !a.details.is_empty() {
             a.details.clone()
         } else {
             a.name.clone()
         };
         let line2: Option<SharedString> = if is_listening && !a.details.is_empty() {
-            (!a.state.is_empty()).then(|| SharedString::from(format!("by {}", a.state)))
+            match (a.state.is_empty(), a.large_text.is_empty()) {
+                (false, false) => Some(SharedString::from(format!("{} · {}", a.state, a.large_text))),
+                (false, true) => Some(a.state.clone()),
+                (true, false) => Some(a.large_text.clone()),
+                (true, true) => Some(SharedString::from(format!("Listening to {}", a.name))),
+            }
+        } else if !a.details.is_empty() {
+            Some(a.details.clone())
         } else {
-            (!a.details.is_empty()).then(|| a.details.clone())
+            Some(SharedString::new_static(a.activity_type.verb()))
         };
         let line3: Option<SharedString> = if is_listening {
-            (!a.large_text.is_empty()).then(|| SharedString::from(format!("on {}", a.large_text)))
+            None
         } else {
             (!a.state.is_empty()).then(|| a.state.clone())
         };
@@ -861,11 +870,11 @@ impl RenderOnce for ActivityCard {
                     .gap_1()
                     .child(
                         div()
-                            .h(px(3.5))
+                            .h(px(2.5))
                             .w_full()
                             .overflow_hidden()
                             .rounded_full()
-                            .bg(t.color_border_divider)
+                            .bg(t.color_bg_lighter)
                             .child(div().h_full().w(gpui::relative(ratio)).rounded_full().bg(t.color_accent)),
                     )
                     .child(
@@ -873,8 +882,20 @@ impl RenderOnce for ActivityCard {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(Label::new(format_activity_duration(clamped)).font(FontRole::Mono).size(10.).color(t.color_text_muted))
-                            .child(Label::new(format_activity_duration(total)).font(FontRole::Mono).size(10.).color(t.color_text_muted)),
+                            .child(
+                                Label::new(format_activity_duration(clamped))
+                                    .font(FontRole::Mono)
+                                    .tabular()
+                                    .size(10.5)
+                                    .color(t.color_text_muted),
+                            )
+                            .child(
+                                Label::new(format_activity_duration(total))
+                                    .font(FontRole::Mono)
+                                    .tabular()
+                                    .size(10.5)
+                                    .color(t.color_text_muted),
+                            ),
                     ),
             )
         } else {
@@ -884,15 +905,17 @@ impl RenderOnce for ActivityCard {
         let elapsed_badge = (!has_progress && a.started_at > 0).then(|| {
             Label::new(format_activity_duration(elapsed_secs))
                 .font(FontRole::Mono)
-                .size(10.5)
-                .color(t.color_accent)
+                .tabular()
+                .size(11.)
+                .color(t.color_text_muted)
+                .nowrap()
         });
 
         let badge = if let Some((image, cache)) = cached_icon {
             div()
                 .flex_none()
                 .flex()
-                .size(px(42.))
+                .size(px(40.))
                 .items_center()
                 .justify_center()
                 .overflow_hidden()
@@ -900,7 +923,7 @@ impl RenderOnce for ActivityCard {
                 .child(
                     img(ImageSource::Image(image))
                         .image_cache(&cache)
-                        .size(px(42.))
+                        .size(px(40.))
                         .object_fit(ObjectFit::Contain)
                         .rounded(t.radius_lg),
                 )
@@ -908,43 +931,26 @@ impl RenderOnce for ActivityCard {
             div()
                 .flex_none()
                 .flex()
-                .size(px(42.))
+                .size(px(40.))
                 .items_center()
                 .justify_center()
                 .rounded(t.radius_lg)
-                .border_1()
-                .border_color(t.color_accent.opacity(0.24))
                 .bg(t.color_accent_soft)
-                .child(Icon::new(activity_glyph(a)).size(px(22.)).color(t.color_accent_bright))
+                .child(Icon::new(activity_glyph(a)).size(px(19.)).color(t.color_accent_bright))
         };
 
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .rounded(t.radius_lg)
-            .border_1()
-            .border_color(t.color_border_divider)
-            .bg(t.color_bg_dark)
-            .px_3()
-            .py_2p5()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        Label::new(header)
-                            .font(FontRole::Section)
-                            .size(10.)
-                            .weight(600.)
-                            .tracking(0.07)
-                            .color(t.color_text_muted)
-                            .truncate(),
-                    )
-                    .children(elapsed_badge),
-            )
+            .when(!self.flush, |this| {
+                this.rounded(t.radius_lg)
+                    .border_1()
+                    .border_color(t.color_border_divider)
+                    .bg(t.color_bg_dark)
+                    .px_3()
+                    .py_2p5()
+            })
             .child(
                 div()
                     .flex()
@@ -958,12 +964,30 @@ impl RenderOnce for ActivityCard {
                             .flex()
                             .flex_col()
                             .gap(px(1.))
-                            .child(Label::new(title).font(FontRole::Sans).size(13.).weight(600.).color(t.color_text_bright).truncate())
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Label::new(title)
+                                                .font(FontRole::Sans)
+                                                .size(13.5)
+                                                .weight(600.)
+                                                .color(t.color_text_bright)
+                                                .truncate(),
+                                        ),
+                                    )
+                                    .when_some(elapsed_badge, |row, elapsed| row.child(div().flex_none().child(elapsed))),
+                            )
                             .when_some(line2, |this, s| {
-                                this.child(Label::new(s).font(FontRole::Sans).size(11.5).color(t.color_text_secondary).truncate())
+                                this.child(Label::new(s).font(FontRole::Sans).size(12.).color(t.color_text_secondary).truncate())
                             })
                             .when_some(line3, |this, s| {
-                                this.child(Label::new(s).font(FontRole::Sans).size(11.).color(t.color_text_muted).truncate())
+                                this.child(Label::new(s).font(FontRole::Sans).size(11.5).color(t.color_text_muted).truncate())
                             }),
                     ),
             )

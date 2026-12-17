@@ -14,30 +14,31 @@ use std::sync::Arc;
 use decibell_attachments::AttachmentKind;
 use decibell_chat::{RowSlot, SlotSpace};
 use decibell_model::chat::Message;
-use decibell_model::chat::composer::{ComposerEvent, PendingAttachment, PendingStatus};
+use decibell_model::chat::composer::{ComposerEvent, PendingAttachment, PendingStatus, strip_spoiler_prefix};
 use decibell_model::{Model, ServerId};
 use decibell_ui::{ActiveTheme as _, Icon, IconName};
 use gpui::{AnyElement, App, Corners, EntityId, SharedString, Subscription, Window, div, prelude::*, px};
 
+use crate::attachments::{ext_color, file_ext, format_file_size};
 use crate::pictures::{Fit, PicKey, Pictures, Source, Spec};
-use crate::style::{ContentStyle, label};
+use crate::style::{ContentStyle, label, label_in};
 use crate::tile::Tile;
 
-/// `mt-2 flex flex-col gap-2` around the strips.
+/// `mt-2 flex flex-col gap-1.5` around the strips.
 const MARGIN: f32 = 8.;
-const GAP: f32 = 8.;
-/// `max-w-[420px]`.
-const MAX_W: f32 = 420.;
+const GAP: f32 = 6.;
+/// Matches chat document/audio cards (`max-w-[400px]`).
+const MAX_W: f32 = 400.;
 
 /// The strips a message shows now: its pendings still in the composer's store.
 fn visible<'a>(message: &Message, pendings: &'a decibell_model::chat::composer::ComposerAttachments) -> Vec<&'a PendingAttachment> {
     message.pending_attachments.iter().filter_map(|id| pendings.get(id)).collect()
 }
 
-fn item_height(p: &PendingAttachment, style: &ContentStyle) -> f32 {
-    let preview: f32 = if p.kind == AttachmentKind::Image && p.preview.is_some() { 48. } else { 40. };
-    let text = style.line(&style.file_name) + 4. + 4. + 4. + style.line(&style.upload_status);
-    2. + 24. + preview.max(text)
+fn item_height(_p: &PendingAttachment, style: &ContentStyle) -> f32 {
+    let text = style.line(&style.file_name) + style.line(&style.upload_status);
+    // 2 px border + 20 px vertical padding + max(36 px tile, 2 lines) + 2 px flush bottom progress rail.
+    2. + 20. + text.max(36.) + 2.
 }
 
 /// The slot. See the module doc.
@@ -119,16 +120,43 @@ pub fn preview_key(image: &Arc<gpui::Image>, size: f32, scale: f32, cx: &mut App
 }
 
 fn strip(p: &PendingAttachment, space: SlotSpace, style: &Rc<ContentStyle>, cx: &mut App) -> AnyElement {
-    let theme = cx.theme();
-    let (bg, border, light, accent, error, muted) =
-        (theme.color_bg_secondary, theme.color_border, theme.color_bg_light, theme.color_accent, theme.color_error, theme.color_text_muted);
-    let (radius_lg, radius_md) = (theme.radius_lg, theme.radius_md);
+    let (bg, border, secondary, accent, error, muted, text_secondary) = {
+        let theme = cx.theme();
+        (
+            theme.color_bg_light,
+            theme.color_border,
+            theme.color_bg_secondary,
+            theme.color_accent,
+            theme.color_error,
+            theme.color_text_muted,
+            theme.color_text_secondary,
+        )
+    };
     let pct = if p.total_bytes > 0 { ((p.transferred_bytes as f64 / p.total_bytes as f64) * 100.).round().min(100.) as u32 } else { 0 };
-    let status: SharedString = match p.status {
-        PendingStatus::Failed => p.error.clone().unwrap_or_else(|| SharedString::new_static("Upload failed")),
-        PendingStatus::Ready => SharedString::new_static("Ready"),
-        _ if p.paused => format!("Paused · {pct}%").into(),
-        _ => format!("{pct}%").into(),
+    let size_text = if p.total_bytes > 0 { Some(format_file_size(p.total_bytes as i64)) } else { None };
+    let (status, status_color): (SharedString, gpui::Hsla) = match p.status {
+        PendingStatus::Failed => (p.error.clone().unwrap_or_else(|| SharedString::new_static("Upload failed")), error),
+        PendingStatus::Ready => (
+            match &size_text {
+                Some(sz) => format!("Ready · {sz}").into(),
+                None => SharedString::new_static("Ready"),
+            },
+            muted,
+        ),
+        _ if p.paused => (
+            match &size_text {
+                Some(sz) => format!("Paused · {sz}").into(),
+                None => SharedString::new_static("Paused"),
+            },
+            muted,
+        ),
+        _ => (
+            match &size_text {
+                Some(sz) => format!("Uploading · {sz}").into(),
+                None => SharedString::new_static("Uploading"),
+            },
+            muted,
+        ),
     };
     let fill = if p.status == PendingStatus::Failed {
         error
@@ -137,51 +165,107 @@ fn strip(p: &PendingAttachment, space: SlotSpace, style: &Rc<ContentStyle>, cx: 
     } else {
         accent
     };
-    let picture = (p.kind == AttachmentKind::Image).then(|| p.preview.clone()).flatten();
-    let preview: AnyElement = match picture.and_then(|image| preview_key(&image, 48., space.scale, cx)) {
-        Some(key) => {
-            let tile = Tile { key: Some(key), placeholder: SharedString::default(), corners: Corners::all(radius_md), background: None, alt: SharedString::default(), veil: None };
-            div().size_12().flex_none().opacity(0.7).child(tile.element()).into_any_element()
-        }
-        None => div()
-            .size_10()
+    let display_name = SharedString::from(strip_spoiler_prefix(&p.filename).to_string());
+    let has_media_preview = !p.spoiler && matches!(p.kind, AttachmentKind::Image | AttachmentKind::Video);
+    let picture = has_media_preview.then(|| p.preview.clone()).flatten();
+    let preview: AnyElement = if p.spoiler {
+        div()
+            .size(px(36.))
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .rounded(radius_md)
-            .bg(light)
-            .child(Icon::new(IconName::TransfersKindDocument).size(px(20.)).color(muted))
-            .into_any_element(),
+            .rounded(px(8.))
+            .border_1()
+            .border_color(border)
+            .bg(secondary)
+            .child(Icon::new(IconName::StageEyeOff).size(px(16.)).color(muted))
+            .into_any_element()
+    } else if let Some(key) = picture.and_then(|image| preview_key(&image, 36., space.scale, cx)) {
+        let tile = Tile { key: Some(key), placeholder: SharedString::default(), corners: Corners::all(px(7.)), background: None, alt: SharedString::default(), veil: None };
+        div()
+            .size(px(36.))
+            .flex_none()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(border)
+            .overflow_hidden()
+            .child(tile.element())
+            .into_any_element()
+    } else if let Some(ext) = file_ext(&p.filename) {
+        let tint = ext_color(&ext, cx.theme());
+        div()
+            .size(px(36.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(border)
+            .bg(secondary)
+            .child(label_in(ext, &style.ext_badge, decibell_text::Wrapping::NOWRAP, tint))
+            .into_any_element()
+    } else {
+        let icon = match p.kind {
+            AttachmentKind::Audio => IconName::TransfersKindAudio,
+            AttachmentKind::Video => IconName::TransfersKindVideo,
+            AttachmentKind::Image => IconName::TransfersKindImage,
+            AttachmentKind::Document => IconName::TransfersKindDocument,
+        };
+        div()
+            .size(px(36.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(border)
+            .bg(secondary)
+            .child(Icon::new(icon).size(px(17.)).color(text_secondary))
+            .into_any_element()
+    };
+    let right_indicator: AnyElement = match p.status {
+        PendingStatus::Failed => Icon::new(IconName::ContentErrorX).size(px(13.)).color(error).into_any_element(),
+        PendingStatus::Ready => Icon::new(IconName::ContentCheck).size(px(14.)).color(accent).into_any_element(),
+        _ => label_in(format!("{pct}%"), &style.upload_status, decibell_text::Wrapping::NOWRAP, if p.paused { muted } else { accent }).into_any_element(),
     };
     let width = space.width.min(MAX_W);
     div()
         .w(px(width))
         .h(px(item_height(p, style)))
         .flex()
-        .items_center()
-        .gap_3()
-        .p_3()
-        .rounded(radius_lg)
+        .flex_col()
+        .rounded(px(10.))
         .border_1()
         .border_color(border)
         .bg(bg)
-        .child(preview)
+        .overflow_hidden()
         .child(
             div()
                 .flex_1()
-                .min_w_0()
-                .child(label(p.filename.clone(), &style.file_name, decibell_text::Wrapping::TRUNCATE))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .px(px(12.))
+                .py(px(10.))
+                .child(preview)
                 .child(
                     div()
-                        .mt_1()
-                        .h_1()
-                        .w_full()
-                        .rounded_full()
-                        .bg(light)
-                        .child(div().h_full().w(gpui::relative(pct as f32 / 100.)).rounded_full().bg(fill)),
+                        .flex_1()
+                        .min_w_0()
+                        .child(label(display_name, &style.file_name, decibell_text::Wrapping::TRUNCATE))
+                        .child(label_in(status, &style.upload_status, decibell_text::Wrapping::TRUNCATE, status_color)),
                 )
-                .child(div().mt_1().child(label(status, &style.upload_status, decibell_text::Wrapping::TRUNCATE))),
+                .child(div().flex_none().child(right_indicator)),
+        )
+        .child(
+            div()
+                .h(px(2.))
+                .w_full()
+                .bg(secondary)
+                .child(div().h_full().w(gpui::relative(pct as f32 / 100.)).bg(fill)),
         )
         .into_any_element()
 }

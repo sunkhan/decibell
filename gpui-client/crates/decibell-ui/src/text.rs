@@ -28,6 +28,8 @@ pub struct Label {
     size: Option<f32>,
     weight: f32,
     italic: bool,
+    underline: bool,
+    strikethrough: bool,
     color: Option<Hsla>,
     line_height: Option<f32>,
     tracking: Option<f32>,
@@ -45,6 +47,8 @@ impl Label {
             size: None,
             weight: 400.,
             italic: false,
+            underline: false,
+            strikethrough: false,
             color: None,
             line_height: None,
             tracking: None,
@@ -92,6 +96,16 @@ impl Label {
     /// Chromium does for the renderer.
     pub fn italic(mut self) -> Self {
         self.italic = true;
+        self
+    }
+
+    pub fn underline(mut self) -> Self {
+        self.underline = true;
+        self
+    }
+
+    pub fn strikethrough(mut self) -> Self {
+        self.strikethrough = true;
         self
     }
 
@@ -163,6 +177,8 @@ impl Label {
             Some(em) => em * size,
             None => theme.palette.t_ls_body * BODY_FONT_SIZE,
         };
+        style.underline = self.underline;
+        style.strikethrough = self.strikethrough;
         style
     }
 

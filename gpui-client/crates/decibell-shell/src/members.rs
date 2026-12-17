@@ -484,10 +484,10 @@ fn member_row(model: &Model, server: Option<ServerId>, member: &Member, online: 
                                     .child(
                                         div().min_w_0().child(
                                             StatusMessageText::new(message)
-                                                .size(theme.scaled.text_micro)
+                                                .size(theme.scaled.text_micro + 1.5)
                                                 .line_height(16.)
-                                                .emoji_size(13.)
-                                                .color(theme.color_text_muted),
+                                                .emoji_size(14.)
+                                                .color(theme.color_text_secondary),
                                         ),
                                     )
                                     .into_any_element(),

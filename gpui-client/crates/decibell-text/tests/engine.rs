@@ -44,6 +44,7 @@ fn rich_style() -> RichStyle {
         error: grey(0.6),
         code_background: grey(0.1),
         code_radius: 6.,
+        spoiler: Default::default(),
     }
 }
 

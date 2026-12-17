@@ -9,6 +9,7 @@
 //! shaping, no allocation of ours (the design is in `gpui-client/CONVENTIONS.md`, "Chat").
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -286,6 +287,8 @@ pub struct MessageList {
     copied_message_task: Option<Task<()>>,
     /// Scroll offsets of code blocks that were scrolled: (row, span, x, y).
     pub(super) code_scroll: Vec<(RowKey, u32, f32, f32)>,
+    /// 1-based inline spoiler group ids revealed per message row.
+    pub(super) revealed_spoilers: HashMap<RowKey, Vec<u16>>,
     tip: Option<Tip>,
     pub(super) emoji_popover: Option<EmojiPopover>,
     /// Popovers opened so far (the self-tests: one that opened and closed at once).
@@ -492,6 +495,7 @@ impl MessageList {
             copied_message: None,
             copied_message_task: None,
             code_scroll: Vec::new(),
+            revealed_spoilers: HashMap::new(),
             tip: None,
             emoji_popover: None,
             emoji_popover_opens: 0,
@@ -1876,14 +1880,23 @@ impl MessageList {
         Some((index, hit.map_or(Target::None, Target::Action)))
     }
 
+    pub(super) fn revealed_spoilers_for(&self, key: &RowKey) -> &[u16] {
+        if self.revealed_spoilers.is_empty() {
+            return &[];
+        }
+        self.revealed_spoilers.get(key).map_or(&[], Vec::as_slice)
+    }
+
     fn hit(&self, position: Point<Pixels>, cx: &App) -> Option<(usize, crate::row::RowHit)> {
         if let Some((index, target)) = self.hit_hovered_action_bar(position, cx) {
             return Some((index, crate::row::RowHit { target, pos: RowPos { part: crate::row::Part::Body, pos: decibell_text::RichPos::default() } }));
         }
         let (index, x, y) = self.locate(position)?;
-        let layout = self.core.entries[index].layout.as_ref()?;
+        let entry = &self.core.entries[index];
+        let layout = entry.layout.as_ref()?;
         let hovered = self.hover.is_some_and(|(row, _)| row == index);
-        Some((index, layout.hit(x, y, self.width, hovered, self.can_delete(index, cx))))
+        let revealed = self.revealed_spoilers_for(&entry.key);
+        Some((index, layout.hit(x, y, self.width, hovered, self.can_delete(index, cx), revealed)))
     }
 
     fn caret(&self, position: Point<Pixels>, cx: &App) -> Option<Caret> {
@@ -1902,8 +1915,10 @@ impl MessageList {
             self.hit_hovered_action_bar(position, cx).or_else(|| {
                 // First which row (the actions exist only on the hovered one), then what in it.
                 self.locate(position).and_then(|(index, x, y)| {
-                    let layout = self.core.entries[index].layout.as_ref()?;
-                    (y >= layout.bubble_top()).then(|| (index, layout.hit(x, y, self.width, true, self.can_delete(index, cx)).target))
+                    let entry = &self.core.entries[index];
+                    let layout = entry.layout.as_ref()?;
+                    let revealed = self.revealed_spoilers_for(&entry.key);
+                    (y >= layout.bubble_top()).then(|| (index, layout.hit(x, y, self.width, true, self.can_delete(index, cx), revealed).target))
                 })
             })
         } else {
@@ -2244,6 +2259,7 @@ impl MessageList {
             copied: self.copied.as_ref().filter(|(key, _)| key == &entry.key).map(|(_, span)| *span),
             message_copied: false,
             code_scroll: &[],
+            revealed_spoilers: self.revealed_spoilers_for(&entry.key),
             avatar: avatar.as_ref(),
             reply_avatar: reply_avatar.as_ref(),
             thread_avatar: thread_avatar.as_ref(),
@@ -2372,6 +2388,12 @@ impl MessageList {
         // A press on a button (a hover action, a code block's copy or expand bar) is a click, Shift
         // held or not: Shift+click on the trash deletes without asking even with a caret left in
         // the list, where it would otherwise extend the selection and never click.
+        if matches!(hit.target, Target::Spoiler(_)) {
+            self.selection = None;
+            self.drag = Drag::None;
+            cx.notify();
+            return;
+        }
         let button = matches!(hit.target, Target::Action(_) | Target::CodeCopy(_) | Target::CodeToggle(_) | Target::ThreadCard);
         self.selection = match event.click_count {
             2 => unit(self, 2),
@@ -2436,6 +2458,14 @@ impl MessageList {
         let Some(layout) = entry.layout.clone() else { return };
         let server = self.source.server();
         match target {
+            Target::Spoiler(group) => {
+                let revealed = self.revealed_spoilers.entry(key).or_default();
+                if !revealed.contains(&group) {
+                    revealed.push(group);
+                }
+                self.update_hover(event.position, true, cx);
+                cx.notify();
+            }
             Target::Link(span) => {
                 let Some(document) = layout.document() else { return };
                 let Some(span) = document.spans().get(span as usize) else { return };

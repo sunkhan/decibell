@@ -13,7 +13,7 @@ use decibell_model::stores::community::Role;
 use decibell_ui::{ActiveTheme as _, Label};
 use gpui::{App, Hsla, IntoElement, SharedString, div, prelude::*, px};
 
-/// One chip: softly tinted translucent pill derived from the role's colour, with a crisp 7 px dot.
+/// One chip: quiet flat pill on `bg_lighter` with a crisp 6 px role colour dot (no harsh border).
 fn chip(color: Hsla, label: SharedString, cx: &App) -> impl IntoElement + use<> {
     let t = cx.theme();
     div()
@@ -21,21 +21,19 @@ fn chip(color: Hsla, label: SharedString, cx: &App) -> impl IntoElement + use<> 
         .flex_none()
         .items_center()
         .gap_1p5()
-        .rounded(px(5.))
-        .border_1()
-        .border_color(color.opacity(0.26))
-        .bg(color.opacity(0.11))
+        .rounded(t.radius_md)
+        .bg(t.color_bg_lighter)
         .px_2()
         .py(px(3.))
-        .child(div().size(px(7.)).rounded_full().bg(color))
-        .child(Label::new(label).size(11.).weight(500.).color(t.color_text_primary))
+        .child(div().size(px(6.)).rounded_full().bg(color))
+        .child(Label::new(label).size(11.5).weight(500.).color(t.color_text_primary))
 }
 
-/// `RoleChips`: Owner first, then the member's roles in the order they hold them, or "Member"
-/// when they hold none (or the server predates roles).
-pub fn role_chips(roles: &[Role], role_ids: &[i64], is_owner: bool, cx: &App) -> impl IntoElement + use<> {
+/// `RoleChips`: Owner first, then the member's assigned roles in order. Returns `None` when the
+/// member holds no roles (no generic "Member" fallback chip).
+pub fn role_chips(roles: &[Role], role_ids: &[i64], is_owner: bool, cx: &App) -> Option<impl IntoElement + use<>> {
     let t = cx.theme();
-    let (warning, muted, accent_bright) = (t.color_warning, t.color_text_muted, t.color_accent_bright);
+    let (warning, muted) = (t.color_warning, t.color_text_muted);
     let held: Vec<&Role> = role_ids.iter().filter_map(|id| roles.iter().find(|r| r.id == *id)).collect();
     let mut chips = Vec::new();
     if is_owner {
@@ -44,8 +42,8 @@ pub fn role_chips(roles: &[Role], role_ids: &[i64], is_owner: bool, cx: &App) ->
     for role in &held {
         chips.push(chip(role_color(role.color).unwrap_or(muted), role.name.clone(), cx).into_any_element());
     }
-    if !is_owner && held.is_empty() {
-        chips.push(chip(accent_bright, "Member".into(), cx).into_any_element());
+    if chips.is_empty() {
+        return None;
     }
-    div().flex().flex_wrap().gap_1p5().children(chips)
+    Some(div().flex().flex_wrap().gap_1p5().children(chips))
 }

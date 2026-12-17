@@ -19,23 +19,25 @@ pub struct ContentStyle {
     pub scale: f32,
     /// `font-channel text-sm font-medium` (a document's or an upload's name): 14 px / 20 px.
     pub file_name: TextStyle,
-    /// `text-[11px]` (a document's size).
+    /// Clean Sans tabular size/subtitle line for documents.
     pub file_meta: TextStyle,
+    /// Uppercase file-type badge (`PDF`, `ZIP`, `FLAC`) in crisp Sans.
+    pub ext_badge: TextStyle,
     /// `text-sender font-medium` (an audio file's name).
     pub audio_name: TextStyle,
-    /// `font-meta text-[10.5px]` (audio meta, the video card's bar).
+    /// Clean Sans 11 px metadata (audio/video secondary text).
     pub meta_105: TextStyle,
-    /// The same with `tabular-nums` (a video card's size or "Paused at" time).
+    /// The same with `tabular-nums` (file size, paused time).
     pub meta_105_numbers: TextStyle,
-    /// `font-meta text-[10px] tabular-nums` (the audio transport time).
+    /// Clean Sans 11 px `tabular-nums` (audio transport time).
     pub meta_10: TextStyle,
-    /// `text-[10px]` (an upload's status line).
+    /// Clean Sans 11 px `tabular-nums` (upload status and percentage).
     pub upload_status: TextStyle,
-    /// `text-[12px] italic` (a purged attachment).
+    /// `text-[12px]` (a purged attachment).
     pub tombstone: TextStyle,
-    /// `text-[11px]` (a grid video's scrim line).
+    /// Clean Sans 11.5 px medium (video overlay filename chip).
     pub scrim: TextStyle,
-    /// The same with `tabular-nums` (a grid video's size, the playing video's time).
+    /// The same with `tabular-nums` (video overlay size/duration, playing video's time).
     pub scrim_numbers: TextStyle,
     /// `text-[11px] text-error` (an audio card's "Failed to load" line).
     pub error: TextStyle,
@@ -81,11 +83,14 @@ impl ContentStyle {
         let scaled = &theme.scaled;
         let leading = theme.palette.t_lh_body;
         let mut tombstone = text(FontRole::Sans, 12., 400., theme.color_text_muted);
-        tombstone.face = face(&engine, theme, FontRole::Sans, 400., true);
+        tombstone.face = face(&engine, theme, FontRole::Sans, 400., false);
         let tabular = |mut style: TextStyle| {
             style.face = engine.tabular(style.face);
             style
         };
+        let mut ext_badge = text(FontRole::Sans, 9.5, 700., theme.color_text_muted);
+        ext_badge.letter_spacing = 0.4;
+        ext_badge.line_height = LineHeight::Factor(1.2);
         let viewer_numbers = tabular(text(FontRole::Meta, scaled.text_meta, 400., theme.color_text_muted));
         let viewer_channel = tabular(text(FontRole::Channel, scaled.text_meta, 400., theme.color_text_muted));
         let viewer_zoom = tabular(text(FontRole::Meta, scaled.text_meta, 500., theme.color_text_secondary));
@@ -94,16 +99,17 @@ impl ContentStyle {
         ContentStyle {
             scale,
             // Tailwind's `text-sm`: 0.875 rem with its own 1.25 rem line height.
-            file_name: text(FontRole::Channel, 14., 500., theme.color_text_primary).line_height_px(20.),
-            file_meta: text(FontRole::Sans, 11., 400., theme.color_text_muted),
-            audio_name: text(FontRole::Sans, scaled.text_sender, 500., theme.color_text_primary),
-            meta_105: text(FontRole::Meta, 10.5, 400., theme.color_text_muted),
-            meta_105_numbers: tabular(text(FontRole::Meta, 10.5, 400., theme.color_text_muted)),
-            meta_10: tabular(text(FontRole::Meta, 10., 400., theme.color_text_muted)),
-            upload_status: text(FontRole::Sans, 10., 400., theme.color_text_muted),
+            file_name: text(FontRole::Channel, 13.5, 500., theme.color_text_bright).line_height_px(19.),
+            file_meta: tabular(text(FontRole::Sans, 11.5, 400., theme.color_text_muted)),
+            ext_badge,
+            audio_name: text(FontRole::Sans, scaled.text_sender, 500., theme.color_text_bright),
+            meta_105: text(FontRole::Sans, 11., 400., theme.color_text_muted),
+            meta_105_numbers: tabular(text(FontRole::Sans, 11., 400., theme.color_text_muted)),
+            meta_10: tabular(text(FontRole::Sans, 11., 400., theme.color_text_muted)),
+            upload_status: tabular(text(FontRole::Sans, 11., 400., theme.color_text_muted)),
             tombstone,
-            scrim: text(FontRole::Sans, 11., 400., theme.color_text_secondary),
-            scrim_numbers: tabular(text(FontRole::Sans, 11., 400., theme.color_text_secondary)),
+            scrim: text(FontRole::Sans, 11.5, 500., theme.color_text_primary),
+            scrim_numbers: tabular(text(FontRole::Sans, 11.5, 400., theme.color_text_secondary)),
             error: text(FontRole::Sans, 11., 400., theme.color_error),
             site_name: text(FontRole::Meta, scaled.text_micro, 400., theme.color_text_muted),
             site_title: text(FontRole::Sans, scaled.text_body, 600., theme.color_accent).leading(leading),

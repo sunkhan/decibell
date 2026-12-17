@@ -238,10 +238,10 @@ impl FriendsRail {
                                 .child(
                                     div().min_w_0().child(
                                         StatusMessageText::new(message)
-                                            .size(micro)
-                                            .line_height(15.)
-                                            .color(muted)
-                                            .emoji_size(13.),
+                                            .size(micro + 1.5)
+                                            .line_height(16.)
+                                            .color(secondary)
+                                            .emoji_size(14.),
                                     ),
                                 )
                                 .into_any_element(),

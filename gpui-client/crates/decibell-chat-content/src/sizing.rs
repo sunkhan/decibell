@@ -11,9 +11,9 @@ pub const FALLBACK_W: f32 = 260.;
 pub const FALLBACK_H: f32 = 180.;
 const H_RESERVE: f32 = 80.;
 const V_RESERVE: f32 = 60.;
-/// `MEDIA_ACTION_RESERVE_PX`: the download button beside attachment media.
-pub const ACTION_RESERVE: f32 = 38.;
-pub const GRID_GAP: f32 = 4.;
+/// External gutter beside media is 0: download actions sit inside the media frame as a top-right hover pill.
+pub const ACTION_RESERVE: f32 = 0.;
+pub const GRID_GAP: f32 = 2.;
 pub const GRID_ROW: f32 = 180.;
 const GRID_MAX_W: f32 = 540.;
 const GRID_MIN_W: f32 = 320.;
@@ -128,9 +128,9 @@ mod tests {
             assert_eq!(reserve_box(w, h, "image/gif", view), decibell_chat::media::reserve_box(w, h, true, view));
         }
         assert_eq!(grid_rows(7), decibell_chat::media::grid_rows(7));
-        // A link image keeps no button's room: wider on a narrow panel.
+        // With overlay action pills, attachments use the full available media width (ACTION_RESERVE == 0).
         let narrow = space(500., 600.);
-        assert!(reserve_box_for(1600, 900, narrow, MediaKind::Image, 0.).0 > reserve_box(1600, 900, "image/jpeg", narrow).0);
+        assert_eq!(reserve_box_for(1600, 900, narrow, MediaKind::Image, 0.).0, reserve_box(1600, 900, "image/jpeg", narrow).0);
     }
 
     #[test]

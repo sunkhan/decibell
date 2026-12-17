@@ -2206,7 +2206,6 @@ dependencies = [
  "decibell-core",
  "decibell-harness",
  "decibell-model",
- "decibell-richtext",
  "decibell-text",
  "decibell-theme",
  "decibell-ui",

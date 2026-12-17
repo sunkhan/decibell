@@ -23,12 +23,13 @@ use std::rc::Rc;
 use decibell_richtext::plain::TextPos;
 use decibell_richtext::{Block, Document, EmojiAsset, Span, SpanKind};
 use gpui::{
-    AnyElement, App, AvailableSpace, Bounds, CursorStyle, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox,
+    AnyElement, App, AvailableSpace, Bounds, Corners, CursorStyle, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox,
     HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, SharedString, Style, Window, point, px, size,
+    MouseUpEvent, Pixels, Point, SharedString, Style, Window, fill, point, px, size,
 };
 
 use crate::cache::{Generations, KeyHasher, LayoutCache, layout_key};
+use crate::layout::{DecoKind, FIRST_MARK_ITEM};
 use crate::math::{Formula, Math, MathColors};
 use crate::{Affinity, Chip, Engine, FontSpec, Layout, LineHeight, PaintOptions, ParagraphBuilder, Pos, TextStyle, Wrapping};
 
@@ -37,6 +38,30 @@ pub const EDITED_TAG: u32 = u32::MAX - 8;
 
 /// Bytes of message layouts kept beyond what views hold themselves.
 const CACHE_BYTES: usize = 12 << 20;
+
+/// Colours and corner radius of inline spoilers (`||...||`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpoilerColors {
+    /// Solid pill covering unrevealed spoiler text.
+    pub hidden: Hsla,
+    /// Slightly brighter pill when hovering an unrevealed spoiler.
+    pub hidden_hover: Hsla,
+    /// Subtle background tint behind revealed spoiler text.
+    pub revealed: Hsla,
+    /// Corner radius in px.
+    pub radius: f32,
+}
+
+impl Default for SpoilerColors {
+    fn default() -> Self {
+        Self {
+            hidden: gpui::hsla(0., 0., 0.16, 1.),
+            hidden_hover: gpui::hsla(0., 0., 0.22, 1.),
+            revealed: gpui::hsla(0., 0., 1., 0.08),
+            radius: 4.,
+        }
+    }
+}
 
 /// Everything `MessageText` takes from CSS and the theme.
 #[derive(Clone, Debug, PartialEq)]
@@ -61,6 +86,8 @@ pub struct RichStyle {
     /// Inline code: `bg-bg-darkest rounded-sm`.
     pub code_background: Hsla,
     pub code_radius: f32,
+    /// Inline spoilers (`||...||`).
+    pub spoiler: SpoilerColors,
 }
 
 impl RichStyle {
@@ -68,10 +95,19 @@ impl RichStyle {
         let mut hasher = KeyHasher::default();
         self.family.hash(&mut hasher);
         self.mono_family.hash(&mut hasher);
-        for value in [self.size, self.leading, self.letter_spacing, self.meta_size, self.code_radius] {
+        for value in [self.size, self.leading, self.letter_spacing, self.meta_size, self.code_radius, self.spoiler.radius] {
             value.to_bits().hash(&mut hasher);
         }
-        for color in [self.color, self.link, self.muted, self.error, self.code_background] {
+        for color in [
+            self.color,
+            self.link,
+            self.muted,
+            self.error,
+            self.code_background,
+            self.spoiler.hidden,
+            self.spoiler.hidden_hover,
+            self.spoiler.revealed,
+        ] {
             for value in [color.h, color.s, color.l, color.a] {
                 value.to_bits().hash(&mut hasher);
             }
@@ -199,17 +235,38 @@ pub struct RichHit {
     pub slot: Option<Slot>,
 }
 
+/// One line pill of an inline spoiler group, in its block's coordinates.
+#[derive(Clone, Copy, Debug)]
+struct SpoilerRect {
+    block: u32,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+/// One contiguous inline spoiler (`||...||`) in a [`RichLayout`].
+struct SpoilerGroup {
+    id: u16,
+    /// Inclusive-exclusive span index range `[start, end)` belonging to this spoiler.
+    spans: (u32, u32),
+    rects: Box<[SpoilerRect]>,
+}
+
 /// A message body laid out at a width. See the module docs.
 pub struct RichLayout {
     blocks: Box<[RichBlock]>,
     width: f32,
     height: f32,
     math_colors: MathColors,
+    spoiler_colors: SpoilerColors,
     /// Span indices that are links, sorted.
     links: Box<[u32]>,
     /// Span indices of emoji drawn as characters (no Twemoji drawing), sorted: they are
     /// buttons too (`Twemoji.tsx`'s text fallback keeps its `onClick`).
     text_emojis: Box<[u32]>,
+    /// Inline spoiler groups (empty when the message has no spoilers).
+    spoilers: Box<[SpoilerGroup]>,
 }
 
 pub(crate) struct RichCache {
@@ -362,6 +419,7 @@ impl Engine {
             });
             y += height;
         }
+        let spoilers = build_spoiler_groups(document, &blocks);
         RichLayout {
             blocks: blocks.into(),
             width,
@@ -370,8 +428,10 @@ impl Engine {
                 text: style.color,
                 error: style.error,
             },
+            spoiler_colors: style.spoiler,
             links: links.into(),
             text_emojis: text_emojis.into(),
+            spoilers,
         }
     }
 
@@ -621,6 +681,31 @@ impl RichLayout {
         self.links.binary_search(&span).ok().map(|_| span)
     }
 
+    /// Whether this layout contains any inline spoilers.
+    pub fn has_spoilers(&self) -> bool {
+        !self.spoilers.is_empty()
+    }
+
+    /// The unrevealed inline spoiler group at (`x`, `y`), if any.
+    pub fn spoiler_at(&self, x: f32, y: f32, revealed: &[u16]) -> Option<u16> {
+        if self.spoilers.is_empty() {
+            return None;
+        }
+        for group in &self.spoilers {
+            if revealed.contains(&group.id) {
+                continue;
+            }
+            for rect in &group.rects {
+                let block_y = self.blocks[rect.block as usize].y;
+                let ry = block_y + rect.y;
+                if x >= rect.x && x < rect.x + rect.width && y >= ry && y < ry + rect.height {
+                    return Some(group.id);
+                }
+            }
+        }
+        None
+    }
+
     /// The word around a position (a double click).
     pub fn word_at(&self, pos: RichPos) -> (RichPos, RichPos) {
         self.range_in_block(pos, |layout| layout.word_at(pos.offset))
@@ -700,11 +785,37 @@ impl RichLayout {
 
     /// Paints the text blocks with their top-left corner at `origin` (slots are the
     /// caller's elements). Paint phase only; nothing is allocated.
-    pub fn paint(&self, origin: Point<Pixels>, paint: &RichPaint, window: &mut Window, cx: &mut App) {
+    pub fn paint(&self, origin: Point<Pixels>, paint: &RichPaint<'_>, window: &mut Window, cx: &mut App) {
         let engine = Engine::global(cx);
+        let has_spoilers = !self.spoilers.is_empty();
+        let is_revealed = |id: u16| paint.revealed_spoilers.contains(&id);
+        let is_hidden_tag = |tag: u32| {
+            has_spoilers
+                && self
+                    .spoilers
+                    .iter()
+                    .any(|group| !is_revealed(group.id) && tag >= group.spans.0 && tag < group.spans.1)
+        };
+        let radius = Corners::all(px(self.spoiler_colors.radius));
         for (index, block) in self.blocks.iter().enumerate() {
             let BlockKind::Text { layout, boxes } = &block.kind else { continue };
             let block_origin = point(origin.x, origin.y + px(block.y));
+            if has_spoilers {
+                for group in &self.spoilers {
+                    if !is_revealed(group.id) {
+                        continue;
+                    }
+                    for rect in &group.rects {
+                        if rect.block == index as u32 {
+                            let bounds = Bounds::new(
+                                point(block_origin.x + px(rect.x), block_origin.y + px(rect.y)),
+                                size(px(rect.width), px(rect.height)),
+                            );
+                            window.paint_quad(fill(bounds, self.spoiler_colors.revealed).corner_radii(radius));
+                        }
+                    }
+                }
+            }
             let options = PaintOptions {
                 selection: self.selection_in_block(index, &paint.selection),
                 selection_background: paint.selection_background,
@@ -712,20 +823,47 @@ impl RichLayout {
                 underline_tag: paint.hovered_link,
                 color: None,
             };
-            layout.paint(block_origin, &options, window, cx);
-            if boxes.is_empty() {
-                continue;
+            if has_spoilers {
+                layout.paint_masked(block_origin, &options, is_hidden_tag, window, cx);
+            } else {
+                layout.paint(block_origin, &options, window, cx);
             }
-            for (tag, [x, y, width, height]) in layout.boxes() {
-                let Some((_, content)) = boxes.iter().find(|(known, _)| *known == tag) else { continue };
-                let at = point(block_origin.x + px(x), block_origin.y + px(y));
-                match content {
-                    BoxContent::Emoji(asset) => {
-                        engine.emoji.paint(*asset, Bounds::new(at, size(px(width), px(height))), window, cx);
+            if !boxes.is_empty() {
+                for (tag, [x, y, width, height]) in layout.boxes() {
+                    if is_hidden_tag(tag) {
+                        continue;
                     }
-                    BoxContent::Math(math) => {
-                        let baseline = point(at.x, at.y + px(math.ascent));
-                        math.paint(baseline, width, &self.math_colors, window, cx);
+                    let Some((_, content)) = boxes.iter().find(|(known, _)| *known == tag) else { continue };
+                    let at = point(block_origin.x + px(x), block_origin.y + px(y));
+                    match content {
+                        BoxContent::Emoji(asset) => {
+                            engine.emoji.paint(*asset, Bounds::new(at, size(px(width), px(height))), window, cx);
+                        }
+                        BoxContent::Math(math) => {
+                            let baseline = point(at.x, at.y + px(math.ascent));
+                            math.paint(baseline, width, &self.math_colors, window, cx);
+                        }
+                    }
+                }
+            }
+            if has_spoilers {
+                for group in &self.spoilers {
+                    if is_revealed(group.id) {
+                        continue;
+                    }
+                    let color = if paint.hovered_spoiler == Some(group.id) {
+                        self.spoiler_colors.hidden_hover
+                    } else {
+                        self.spoiler_colors.hidden
+                    };
+                    for rect in &group.rects {
+                        if rect.block == index as u32 {
+                            let bounds = Bounds::new(
+                                point(block_origin.x + px(rect.x), block_origin.y + px(rect.y)),
+                                size(px(rect.width), px(rect.height)),
+                            );
+                            window.paint_quad(fill(bounds, color).corner_radii(radius));
+                        }
                     }
                 }
             }
@@ -733,15 +871,120 @@ impl RichLayout {
     }
 }
 
+/// Precomputes contiguous per-line pill rectangles for each inline spoiler group in `document`.
+fn build_spoiler_groups(document: &Document, blocks: &[RichBlock]) -> Box<[SpoilerGroup]> {
+    if !document.has_spoilers() {
+        return Box::default();
+    }
+    let mut group_spans: Vec<(u16, u32, u32)> = Vec::new();
+    for index in 0..document.spans().len() {
+        let Some(id) = document.spoiler_group(index) else { continue };
+        let span = index as u32;
+        if let Some(entry) = group_spans.iter_mut().find(|(gid, _, _)| *gid == id) {
+            entry.1 = entry.1.min(span);
+            entry.2 = entry.2.max(span + 1);
+        } else {
+            group_spans.push((id, span, span + 1));
+        }
+    }
+    if group_spans.is_empty() {
+        return Box::default();
+    }
+    let mut group_rects: Vec<Vec<SpoilerRect>> = vec![Vec::new(); group_spans.len()];
+    let pad_x = 2.0f32;
+    for (block_index, block) in blocks.iter().enumerate() {
+        let BlockKind::Text { layout, .. } = &block.kind else { continue };
+        let paragraph = &*layout.paragraph;
+        for (line_index, line) in layout.lines.iter().enumerate() {
+            let frags = &layout.frags[line.frags.0 as usize..line.frags.1 as usize];
+            if frags.is_empty() {
+                continue;
+            }
+            let pad_y = 1.0f32;
+            let ry = line.top + pad_y;
+            let rh = (line.height - 2. * pad_y).max(line.height * 0.75);
+            // Collect per-frag `(group_slot, left, right)` on this line so we can merge contiguous
+            // spans of the same spoiler group and pad cleanly without overlapping neighbours.
+            let mut entries: Vec<(Option<usize>, f32, f32)> = Vec::with_capacity(frags.len());
+            for frag in frags {
+                if frag.item >= FIRST_MARK_ITEM {
+                    continue;
+                }
+                let item = &paragraph.items[frag.item as usize];
+                let slot = document
+                    .spoiler_group(item.tag as usize)
+                    .and_then(|gid| group_spans.iter().position(|(id, _, _)| *id == gid));
+                let mut left = frag.x;
+                let mut right = frag.x + frag.width;
+                if slot.is_some() {
+                    for deco in layout.decos.iter().filter(|d| d.line == line_index as u32 && d.kind == DecoKind::Chip && d.tag == item.tag) {
+                        left = left.min(deco.x);
+                        right = right.max(deco.x + deco.width);
+                    }
+                }
+                if right > left {
+                    entries.push((slot, left, right));
+                }
+            }
+            let mut i = 0;
+            while i < entries.len() {
+                let Some(slot) = entries[i].0 else {
+                    i += 1;
+                    continue;
+                };
+                let mut left = entries[i].1;
+                let mut right = entries[i].2;
+                let mut j = i + 1;
+                while j < entries.len() && entries[j].0 == Some(slot) {
+                    left = left.min(entries[j].1);
+                    right = right.max(entries[j].2);
+                    j += 1;
+                }
+                let min_left = if i > 0 { entries[i - 1].2 } else { 0.0 };
+                let padded_left = (left - pad_x).max(min_left).max(0.0);
+                let padded_right = if j < entries.len() {
+                    (right + pad_x).min(entries[j].1)
+                } else {
+                    right + pad_x
+                };
+                let final_left = padded_left.min(left);
+                let final_right = padded_right.max(right);
+                group_rects[slot].push(SpoilerRect {
+                    block: block_index as u32,
+                    x: final_left,
+                    y: ry,
+                    width: (final_right - final_left).max(4.),
+                    height: rh,
+                });
+                i = j;
+            }
+        }
+    }
+    group_spans
+        .into_iter()
+        .zip(group_rects)
+        .filter(|(_, rects)| !rects.is_empty())
+        .map(|((id, start, end), rects)| SpoilerGroup {
+            id,
+            spans: (start, end),
+            rects: rects.into(),
+        })
+        .collect()
+}
+
 /// What varies between two paints of the same rich layout.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct RichPaint {
+pub struct RichPaint<'a> {
     pub selection: RichSelection,
     pub selection_background: Hsla,
     /// The colour of selected text; `None` keeps each run's own.
     pub selection_color: Option<Hsla>,
     /// The link (span index) to underline: the one under the pointer.
     pub hovered_link: Option<u32>,
+    /// 1-based spoiler group ids revealed in this message.
+    pub revealed_spoilers: &'a [u16],
+    /// Unrevealed spoiler group under the pointer (brightens the pill).
+    pub hovered_spoiler: Option<u16>,
 }
 
 type LinkHandler = Rc<dyn Fn(u32, &MouseUpEvent, &mut Window, &mut App)>;
@@ -759,7 +1002,7 @@ type SlotBuilder = Box<dyn FnMut(Slot, &mut Window, &mut App) -> AnyElement>;
 pub struct RichText {
     id: ElementId,
     layout: Rc<RichLayout>,
-    paint: RichPaint,
+    paint: RichPaint<'static>,
     on_link: Option<LinkHandler>,
     slot: Option<SlotBuilder>,
 }

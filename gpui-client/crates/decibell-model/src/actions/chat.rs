@@ -907,11 +907,18 @@ pub fn delete_message(server: ServerId, channel: ChannelId, id: i64, cx: &mut Ap
 
 // ── Composer ────────────────────────────────────────────────────────────────
 
+/// Attach a list of local file paths to a channel's message box (e.g. from drag-and-drop).
+pub fn attach_paths(server: ServerId, channel: ChannelId, paths: &[std::path::PathBuf], cx: &mut App) {
+    for path in paths {
+        attach_file(server, channel.clone(), UploadSource::Path(path.clone()), cx);
+    }
+}
+
 /// Attach a file to a channel's message box (`queueUpload`): probed, queued; bytes leave
 /// with the send. Past the per-message cap: a toast.
 pub fn attach_file(server: ServerId, channel: ChannelId, source: UploadSource, cx: &mut App) {
     let Some(model) = model(cx) else { return };
-    if model.chat.composer.read(cx).for_channel(server, &channel).count() >= crate::chat::composer::MAX_ATTACHMENTS_PER_MESSAGE {
+    if model.chat.composer.read(cx).staged_for_channel(server, &channel).count() >= crate::chat::composer::MAX_ATTACHMENTS_PER_MESSAGE {
         let body = format!(
             "You can attach up to {} files per message. Send this one first, then add more.",
             crate::chat::composer::MAX_ATTACHMENTS_PER_MESSAGE

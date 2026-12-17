@@ -276,12 +276,13 @@ impl RenderOnce for TextField {
         let variant = self.variant;
         let mut focus = self.focus;
         let mut multiline = false;
-        // `text-[13px]`, line-height `normal` in the fixed-height `FIELD` (Inter's 1.21: where the
-        // text sits is the same); the auto-height boxes inherit the body's 1.5.
-        let (text_size, leading) = match variant {
-            TextFieldVariant::Field => (13., 1.2109),
-            TextFieldVariant::Dialog => (13., 1.5),
-            TextFieldVariant::Compact => (12., 1.5),
+        // Follow the theme's body text scale and leading so form inputs match surrounding UI text.
+        let (text_size, leading) = {
+            let theme = cx.theme();
+            match variant {
+                TextFieldVariant::Field | TextFieldVariant::Dialog => (theme.scaled.text_body, theme.palette.t_lh_body),
+                TextFieldVariant::Compact => ((13. * theme.scaled.ui_text_scale).clamp(11., 15.), theme.palette.t_lh_body),
+            }
         };
         let placeholder_color = match variant {
             TextFieldVariant::Compact => cx.theme().color_text_primary.opacity(0.5),

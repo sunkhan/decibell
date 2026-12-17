@@ -83,6 +83,8 @@ pub(crate) struct Deco {
     /// The text the rectangle belongs to, for recolouring under a selection.
     pub text: (u32, u32),
     pub line: u32,
+    /// The run's tag (span index), for masking decorations inside hidden spoilers.
+    pub tag: u32,
 }
 
 /// A paragraph wrapped at a width. Immutable; share it with `Rc`.
@@ -761,6 +763,7 @@ impl<'a> Breaker<'a> {
                     radius: 0.,
                     text,
                     line: 0,
+                    tag: item.tag,
                 });
             }
             if style.strikethrough {
@@ -774,6 +777,7 @@ impl<'a> Breaker<'a> {
                     radius: 0.,
                     text,
                     line: 0,
+                    tag: item.tag,
                 });
             }
         }
@@ -794,6 +798,7 @@ impl<'a> Breaker<'a> {
             radius: chip.radius,
             text: item.text,
             line: 0,
+            tag: item.tag,
         });
     }
 }

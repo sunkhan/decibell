@@ -328,7 +328,7 @@ impl Display {
                                     if at < from {
                                         builder.text(&line[at..from], if in_mark { &underlined } else { &style.text }, 0);
                                     }
-                                    let styled = TextStyle { underline: in_mark, ..*color };
+                                    let styled = TextStyle { underline: in_mark || color.underline, ..*color };
                                     builder.text(&line[from..to], &styled, 0);
                                     at = to;
                                 }
@@ -444,6 +444,45 @@ impl Display {
         };
         let (x, top, height) = block.layout.caret(self.pos(block, offset, affinity));
         (if block.empty { 0. } else { x }, block.top + top, height)
+    }
+
+    /// The first visible selected line's rectangle `(x, top, width, height)` in display-local
+    /// coordinates, falling back to the first selected line when none intersect `visible_top..visible_bottom`.
+    pub fn selection_bounds(&self, selection: Range<usize>, visible_top: f32, visible_bottom: f32) -> Option<(f32, f32, f32, f32)> {
+        if selection.is_empty() {
+            return None;
+        }
+        let mut fallback: Option<(f32, f32, f32, f32)> = None;
+        for block in &self.blocks {
+            if selection.end < block.range.start {
+                break;
+            }
+            if selection.start > block.range.end || block.empty {
+                continue;
+            }
+            let from = self.pos(block, selection.start.max(block.range.start), Affinity::Downstream).offset;
+            let to = self.pos(block, selection.end.min(block.range.end), Affinity::Downstream).offset;
+            if from >= to {
+                continue;
+            }
+            for line_index in 0..block.layout.line_count() {
+                let Some((left, right)) = block.layout.selection_span(line_index, from, to) else {
+                    continue;
+                };
+                let Some(info) = block.layout.line(line_index) else {
+                    continue;
+                };
+                let top = block.top + info.top;
+                let rect = (left, top, (right - left).max(1.), info.height);
+                if fallback.is_none() {
+                    fallback = Some(rect);
+                }
+                if top + info.height >= visible_top && top <= visible_bottom {
+                    return Some(rect);
+                }
+            }
+        }
+        fallback
     }
 
     /// The caret stop nearest to a point (from the text's top-left).

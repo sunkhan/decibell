@@ -16,6 +16,13 @@ pub fn preview_visible(draft: &str) -> bool {
     !draft.is_empty() && has_formatting(draft)
 }
 
+/// Whether the composer's live preview strip above the input should open: only when the draft
+/// contains a code block or math (`$...$` / `$$...$$`). Inline emphasis and spoilers render live
+/// inside the input field itself.
+pub fn preview_needs_panel(draft: &str) -> bool {
+    !draft.is_empty() && with_events(draft, |ev| ev.has_block_or_math())
+}
+
 /// richText.ts `hasFormatting` straight from a string (no document built).
 pub fn has_formatting(text: &str) -> bool {
     with_events(text, |ev| ev.has_formatting())

@@ -23,7 +23,7 @@ use decibell_harness::probes;
 use decibell_model::stores::auth::AuthStore;
 use decibell_model::{Model, actions};
 use decibell_text::input::{InputEvent, InputState, TextInput};
-use decibell_text::{Engine, FontSpec, LineHeight, TextStyle, Wrapping};
+use decibell_text::{Engine, FontSpec, TextStyle, Wrapping};
 use decibell_ui::motion::{Transition, mix};
 use decibell_ui::{ActiveTheme as _, BellMark, FontRole, Label, Spinner, TextField};
 use gpui::{
@@ -296,8 +296,11 @@ impl AuthView {
         let focus = input.read(cx).focus_handle(cx);
         let focused = focus.is_focused(window);
         let accent = decibell_ui::motion::transition_flag(window, cx, (ElementId::from(field.key()), "border"), focused, Transition::TAILWIND);
-        let mut style = TextField::input_style(FontRole::Sans, 14., 20. / 14., cx);
-        style.text.line_height = LineHeight::Px(20.);
+        let (text_size, leading) = {
+            let theme = cx.theme();
+            (theme.scaled.text_body, theme.palette.t_lh_body)
+        };
+        let style = TextField::input_style(FontRole::Sans, text_size, leading, cx);
         if probes::enabled() {
             // What the field holds (a password: how many characters).
             let value = input.read(cx).value();

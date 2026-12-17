@@ -26,7 +26,6 @@ decibell-common.workspace = true
 # Only for the payload types of the core's events (the fixture) and `UiError`'s cert fields.
 # zbus on async-io, as every crate of this client takes the core (HANDOFF.md §5).
 decibell-core = { path = "../../../crates/decibell-core", default-features = false, features = ["zbus-async-io"] }
-decibell-richtext = { path = "../decibell-richtext" }
 anyhow.workspace = true
 futures.workspace = true
 log.workspace = true

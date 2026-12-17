@@ -796,7 +796,11 @@ fn into_columns(results: &[GifResult]) -> [Vec<usize>; 2] {
 type OnClear = Box<dyn Fn(&mut Window, &mut App)>;
 
 fn search_box(input: &Entity<InputState>, on_clear: Option<OnClear>, window: &Window, cx: &mut App) -> AnyElement {
-    let style = TextField::input_style(FontRole::Sans, 13., 1.21, cx);
+    let (size, leading) = {
+        let theme = cx.theme();
+        ((14. * theme.scaled.ui_text_scale).clamp(12., 16.), theme.palette.t_lh_body)
+    };
+    let style = TextField::input_style(FontRole::Sans, size, leading, cx);
     let theme = cx.theme();
     let focused = input.read(cx).focus_handle(cx).is_focused(window);
     let muted = theme.color_text_muted;

@@ -9,7 +9,7 @@
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use decibell_text::{CodeStyle, Engine, Face, FontSpec, KeyHasher, LineHeight, MathColors, RichStyle, TextStyle};
+use decibell_text::{CodeStyle, Engine, Face, FontSpec, KeyHasher, LineHeight, MathColors, RichStyle, SpoilerColors, TextStyle};
 use decibell_ui::{ActiveTheme as _, FontRole, Theme, hsla};
 use gpui::{App, Hsla, Pixels, px};
 
@@ -41,7 +41,13 @@ pub const BODY_MARGIN_TOP: f32 = 4.;
 pub const EDITOR_MARGIN_TOP: f32 = 4.;
 /// Slight scale-up for chat message typography relative to the UI base scale (~15.5 px body /
 /// ~16 px sender at default text size, still scaling proportionally with Settings -> Appearance).
-const CHAT_TEXT_SCALE: f32 = 1.07;
+pub const CHAT_TEXT_SCALE: f32 = 1.07;
+
+/// Chat message body font size in px, shared by the message canvas, the composer, and the inline
+/// message editor so typing and sent messages render identically.
+pub fn chat_body_size(theme: &Theme) -> f32 {
+    theme.scaled.text_body * CHAT_TEXT_SCALE
+}
 /// DayDivider: `pt-5 pb-1 pl-3 pr-2 gap-3`.
 pub const DIVIDER_PAD_TOP: f32 = 20.;
 pub const DIVIDER_PAD_BOTTOM: f32 = 4.;
@@ -208,13 +214,24 @@ impl ChatStyle {
             style
         };
         let scaled = &theme.scaled;
-        let body_size = scaled.text_body * CHAT_TEXT_SCALE;
+        let body_size = chat_body_size(theme);
         let sender_size = scaled.text_sender * CHAT_TEXT_SCALE;
         let meta_size = scaled.text_meta * CHAT_TEXT_SCALE;
         let reply_size = scaled.text_reply * CHAT_TEXT_SCALE;
         let reply_lh = (scaled.text_reply_line_height * CHAT_TEXT_SCALE).ceil();
         let code_bg = hsla(theme.style.code_block_bg);
         let code_header_bg = Some(hsla(theme.style.code_block_header_bg));
+        let spoiler = if theme.color_bg_mid.l < 0.5 {
+            let hidden = Hsla { l: (theme.color_bg_lighter.l + 0.06).min(0.26), a: 1.0, ..theme.color_bg_lighter };
+            let hidden_hover = Hsla { l: (hidden.l + 0.05).min(0.32), a: 1.0, ..hidden };
+            let revealed = Hsla { a: 0.10, ..theme.color_text_primary };
+            SpoilerColors { hidden, hidden_hover, revealed, radius: f32::from(theme.radius_sm).max(4.) }
+        } else {
+            let hidden = Hsla { l: (theme.color_bg_mid.l - 0.18).max(0.70), a: 1.0, ..theme.color_bg_mid };
+            let hidden_hover = Hsla { l: (hidden.l - 0.05).max(0.62), a: 1.0, ..hidden };
+            let revealed = Hsla { a: 0.08, ..theme.color_text_primary };
+            SpoilerColors { hidden, hidden_hover, revealed, radius: f32::from(theme.radius_sm).max(4.) }
+        };
         let rich = RichStyle {
             family: theme.font(FontRole::Sans),
             mono_family: theme.font(FontRole::Mono),
@@ -228,6 +245,7 @@ impl ChatStyle {
             error: theme.color_error,
             code_background: code_bg,
             code_radius: theme.radius_sm.into(),
+            spoiler,
         };
         let rich_pending = RichStyle {
             color: half(rich.color),
@@ -235,6 +253,12 @@ impl ChatStyle {
             muted: half(rich.muted),
             error: half(rich.error),
             code_background: half(rich.code_background),
+            spoiler: SpoilerColors {
+                hidden: half(rich.spoiler.hidden),
+                hidden_hover: half(rich.spoiler.hidden_hover),
+                revealed: half(rich.spoiler.revealed),
+                radius: rich.spoiler.radius,
+            },
             ..rich.clone()
         };
         let mono = |italic| face(FontRole::Mono, 400., italic);

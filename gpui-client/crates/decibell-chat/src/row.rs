@@ -76,6 +76,8 @@ pub enum Target {
     Text,
     /// A link in the body (its span index).
     Link(u32),
+    /// An unrevealed inline spoiler in the body (its 1-based group id).
+    Spoiler(u16),
     /// The sender's name or avatar: the profile popup (left), the user menu (right).
     Sender,
     /// The quoted line: jump to the parent.
@@ -1139,7 +1141,7 @@ impl RowLayout {
     }
 
     /// What is at (`x`, `y`) in the row's own coordinates.
-    pub fn hit(&self, x: f32, y: f32, width: f32, hovered: bool, can_delete: bool) -> RowHit {
+    pub fn hit(&self, x: f32, y: f32, width: f32, hovered: bool, can_delete: bool, revealed_spoilers: &[u16]) -> RowHit {
         let inside = |b: [f32; 4]| x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + b[3];
         let body_start = RowPos { part: Part::Body, pos: RichPos::default() };
         if hovered
@@ -1255,6 +1257,9 @@ impl RowLayout {
                         return RowHit { target: code.target_at(local_x, local_y - code.y), pos };
                     }
                     return RowHit { target: Target::None, pos };
+                }
+                if let Some(group) = layout.spoiler_at(local_x, local_y, revealed_spoilers) {
+                    return RowHit { target: Target::Spoiler(group), pos };
                 }
                 // An emoji is a button (`Twemoji`'s `onClick`), even inside a link's text.
                 let target = match (layout.emoji_at(local_x, local_y), layout.link_at(local_x, local_y)) {
@@ -1677,6 +1682,8 @@ pub struct RowPaint<'a> {
     pub message_copied: bool,
     /// Scroll offsets (x, y) of the row's code blocks, by span.
     pub code_scroll: &'a [(u32, f32, f32)],
+    /// 1-based inline spoiler group ids already revealed in this row.
+    pub revealed_spoilers: &'a [u16],
     pub avatar: Option<&'a Arc<RenderImage>>,
     pub reply_avatar: Option<&'a Arc<RenderImage>>,
     pub thread_avatar: Option<&'a Arc<RenderImage>>,
@@ -1964,6 +1971,11 @@ impl RowLayout {
                     selection_color: style.selection_text,
                     hovered_link: match paint.target {
                         Target::Link(span) => Some(span),
+                        _ => None,
+                    },
+                    revealed_spoilers: paint.revealed_spoilers,
+                    hovered_spoiler: match paint.target {
+                        Target::Spoiler(group) => Some(group),
                         _ => None,
                     },
                 };

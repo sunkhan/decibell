@@ -30,6 +30,19 @@ impl Layout {
     /// Paints the layout with its top-left corner at `origin`. Paint phase only. Inline
     /// boxes are the caller's to fill ([`Layout::boxes`]).
     pub fn paint(&self, origin: Point<Pixels>, options: &PaintOptions, window: &mut Window, cx: &mut App) {
+        self.paint_masked(origin, options, |_| false, window, cx);
+    }
+
+    /// Paints the layout, skipping glyphs, chips and decorations whose tag satisfies `is_hidden`
+    /// (used for unrevealed inline spoilers).
+    pub(crate) fn paint_masked(
+        &self,
+        origin: Point<Pixels>,
+        options: &PaintOptions,
+        is_hidden: impl Fn(u32) -> bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let _ = cx;
         let paragraph = &*self.paragraph;
         let scale = window.scale_factor();
@@ -51,7 +64,7 @@ impl Layout {
                 }
                 &self.decos[first..deco]
             };
-            for rect in line_decos.iter().filter(|rect| rect.kind == DecoKind::Chip) {
+            for rect in line_decos.iter().filter(|rect| rect.kind == DecoKind::Chip && !is_hidden(rect.tag)) {
                 let bounds = Bounds::new(
                     point(px(origin_x + rect.x), px(shift + rect.y)),
                     size(px(rect.width), px(rect.height)),
@@ -71,7 +84,7 @@ impl Layout {
                 ));
             }
 
-            for rect in line_decos.iter().filter(|rect| rect.kind == DecoKind::Underline) {
+            for rect in line_decos.iter().filter(|rect| rect.kind == DecoKind::Underline && !is_hidden(rect.tag)) {
                 self.paint_rule(rect, origin_x, shift, selection, options, window);
             }
 
@@ -90,7 +103,7 @@ impl Layout {
                     continue;
                 }
                 let item = &paragraph.items[frag.item as usize];
-                if frag.glyphs.0 >= frag.glyphs.1 {
+                if frag.glyphs.0 >= frag.glyphs.1 || is_hidden(item.tag) {
                     continue;
                 }
                 let style = &paragraph.styles[item.style as usize];
@@ -130,7 +143,7 @@ impl Layout {
                 }
             }
 
-            for rect in line_decos.iter().filter(|rect| rect.kind == DecoKind::Strike) {
+            for rect in line_decos.iter().filter(|rect| rect.kind == DecoKind::Strike && !is_hidden(rect.tag)) {
                 self.paint_rule(rect, origin_x, shift, selection, options, window);
             }
         }

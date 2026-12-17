@@ -292,23 +292,15 @@ fn row_id_any(peer: Uid, id: i64, cx: &App) -> Option<i64> {
 
 // ── dm-list-order ────────────────────────────────────────────────────────────────────────────
 
-/// The DM list as drawn: (peer, preview) top to bottom (`DmRows` records it with probes on).
-fn drawn_rows() -> Vec<(Uid, String)> {
+/// The DM list as drawn: peers top to bottom (`DmRows` records it with probes on).
+fn drawn_rows() -> Vec<Uid> {
     probes::text_of("dm-rows")
-        .map(|t| {
-            t.lines()
-                .filter_map(|line| {
-                    let (uid, preview) = line.split_once('\t')?;
-                    Some((uid.parse().ok()?, preview.to_string()))
-                })
-                .collect()
-        })
+        .map(|t| t.lines().filter_map(|line| line.parse().ok()).collect())
         .unwrap_or_default()
 }
 
-/// The list's drawn order and previews are `want` (peer, preview), top first, and the rows' probes
-/// sit in that order on screen.
-async fn list_is(cx: &TestCx, what: &str, want: Vec<(Uid, String)>) -> Result<()> {
+/// The list's drawn order is `want`, top first, and the rows' probes sit in that order on screen.
+async fn list_is(cx: &TestCx, what: &str, want: Vec<Uid>) -> Result<()> {
     let expected = want.clone();
     let result = wait_for(cx, Duration::from_secs(10), what, move |_| {
         let drawn = drawn_rows();
@@ -318,9 +310,9 @@ async fn list_is(cx: &TestCx, what: &str, want: Vec<(Uid, String)>) -> Result<()
     if let Err(e) = result {
         bail!("{e:#}: drawn {:?}", drawn_rows());
     }
-    let ys: Vec<f32> = want.iter().filter_map(|(uid, _)| probes::bounds(&format!("dm-row:{uid}")).map(|b| f32::from(b.top()))).collect();
+    let ys: Vec<f32> = want.iter().filter_map(|uid| probes::bounds(&format!("dm-row:{uid}")).map(|b| f32::from(b.top()))).collect();
     ensure!(ys.len() == want.len() && ys.windows(2).all(|w| w[0] < w[1]), "{what}: the rows sit at {ys:?} (top first expected)");
-    cx.log(format_args!("{what}: {:?}", want.iter().map(|(_, p)| p.as_str()).collect::<Vec<_>>()));
+    cx.log(format_args!("{what}: {want:?}"));
     Ok(())
 }
 
@@ -356,27 +348,25 @@ pub(super) async fn check_list_order(cx: TestCx) -> Result<()> {
 
     actor.cue("c1", 1)?;
     c.mark(&cx, "c1").await?;
-    list_is(&cx, "C wrote", vec![(c_uid, c1.clone())]).await?;
+    list_is(&cx, "C wrote", vec![c_uid]).await?;
     // Message times are whole seconds and a tie keeps the lower uid first (both clients sort by
     // activity, then uid): each message goes out in a later second than the one before.
     cx.sleep(NEXT_SECOND).await;
     actor.cue("b1", 1)?;
     b.mark(&cx, "b1").await?;
-    // The preview is the message as plain text (its markup gone), as `MessageText preview`.
-    let b1_plain = b1.replace("**", "");
-    list_is(&cx, "B wrote: B on top", vec![(b_uid, b1_plain.clone()), (c_uid, c1.clone())]).await?;
+    list_is(&cx, "B wrote: B on top", vec![b_uid, c_uid]).await?;
     cx.sleep(NEXT_SECOND).await;
     actor.cue("c2", 1)?;
     c.mark(&cx, "c2").await?;
-    list_is(&cx, "C wrote again: C on top, its preview the new message", vec![(c_uid, c2.clone()), (b_uid, b1_plain.clone())]).await?;
-    // Our own message moves its conversation up too, its text the preview.
+    list_is(&cx, "C wrote again: C on top", vec![c_uid, b_uid]).await?;
+    // Our own message moves its conversation up too.
     cx.sleep(NEXT_SECOND).await;
     open_conversation(&cx, b_uid, &b_name).await?;
     click_probe(&cx, "dm-composer").await?;
     cx.type_text(&a1)?;
     cx.keystroke("enter")?;
     b.mark(&cx, "got-a1").await?;
-    list_is(&cx, "A answered B: B on top again with A's text", vec![(b_uid, a1.clone()), (c_uid, c2.clone())]).await?;
+    list_is(&cx, "A answered B: B on top again", vec![b_uid, c_uid]).await?;
 
     actor.cue("done", 1)?;
     b.line(&cx, "DONE", Duration::from_secs(30)).await?;

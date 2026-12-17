@@ -710,9 +710,10 @@ impl Render for UserPanel {
                 .child(
                     div().min_w_0().child(
                         StatusMessageText::new(message)
-                            .size(cx.theme().scaled.text_micro)
-                            .color(t.color_text_muted)
-                            .emoji_size(13.),
+                            .size(cx.theme().scaled.text_micro + 1.5)
+                            .line_height(16.)
+                            .color(t.color_text_secondary)
+                            .emoji_size(14.),
                     ),
                 )
                 .into_any_element(),

@@ -81,6 +81,8 @@ pub struct Composer {
     preview_cache: PreviewCache,
     preview_scroll: ScrollHandle,
     chat_style: Option<((usize, u32, u32), Rc<ChatStyle>)>,
+    /// Theme/typography stamp for the input's live inline markdown colorizer.
+    colorizer_stamp: (usize, u32, u32),
     /// The slowmode countdown: re-renders once a second while a wait runs.
     slow_tick: Option<Task<()>>,
     nudges: u32,
@@ -98,6 +100,9 @@ pub struct Composer {
     /// A file drag over the window (`dragActive`), and whether it is over the card
     /// (`dragHoveredKey === "active-input"`).
     file_drag: Option<bool>,
+    /// Currently previewed staged image `(attachment_id, decoded_image)` in the local lightbox.
+    staged_preview: Option<(SharedString, Arc<gpui::Image>)>,
+    staged_preview_focus: FocusHandle,
     pub stats: ComposerStats,
     _subscriptions: Vec<Subscription>,
     _target_watch: Vec<Subscription>,
@@ -130,7 +135,13 @@ impl Composer {
         let input = cx.new(|cx| InputState::composer(window, cx).placeholder(placeholder).with_value(&draft));
         let input_scroll = ScrollHandle::new();
         let weak = cx.weak_entity();
-        input.update(cx, |state, _| {
+        let colorizer = chrome::markdown_colorizer(cx);
+        let colorizer_stamp = {
+            let theme = cx.theme();
+            (theme.id.index(), decibell_chat::style::chat_body_size(theme).to_bits(), theme.palette.t_lh_body.to_bits())
+        };
+        input.update(cx, |state, cx| {
+            state.set_colorizer(Some(colorizer), cx);
             let escape = weak.clone();
             state.on_escape(move |window, cx| escape.update(cx, |this, cx| this.escape(window, cx)).unwrap_or(false));
             let paste = weak.clone();
@@ -140,6 +151,7 @@ impl Composer {
         });
         let mut subscriptions = vec![cx.subscribe_in(&input, window, Self::input_event)];
         if let Some(model) = model(cx) {
+            subscriptions.push(cx.observe(&model.chat.drag, |_, _, cx| cx.notify()));
             subscriptions.push(cx.subscribe(&model.chat.drafts, |this, drafts, event: &DraftsEvent, cx| {
                 // A refused or unconfirmed send put its text back: show it.
                 if let DraftsEvent::Restored(key) = event
@@ -150,9 +162,15 @@ impl Composer {
                 }
             }));
             if let Some((server, channel)) = target.slowmode_key() {
-                subscriptions.push(cx.subscribe(&model.chat.composer, move |_, _, event: &ComposerEvent, cx| {
+                subscriptions.push(cx.subscribe(&model.chat.composer, move |this, composer, event: &ComposerEvent, cx| {
                     let ComposerEvent::Changed(s, c) = event;
                     if *s == server && *c == channel {
+                        if let Some((pid, _)) = &this.staged_preview
+                            && composer.read(cx).get(pid).is_none_or(|p| p.claimed)
+                            && let Some((_, old)) = this.staged_preview.take()
+                        {
+                            decibell_common::evict_cached_image(&old, cx);
+                        }
                         cx.notify();
                     }
                 }));
@@ -201,6 +219,7 @@ impl Composer {
             preview_cache: PreviewCache::default(),
             preview_scroll: ScrollHandle::new(),
             chat_style: None,
+            colorizer_stamp,
             slow_tick: None,
             nudges: 0,
             timeout_tick: None,
@@ -212,10 +231,18 @@ impl Composer {
             snippet_anchor: Rc::default(),
             card_bounds: Rc::default(),
             file_drag: None,
+            staged_preview: None,
+            staged_preview_focus: cx.focus_handle(),
             stats: ComposerStats::default(),
             _subscriptions: subscriptions,
             _target_watch: target_watch,
         };
+        cx.on_release(|this, cx| {
+            if let Some((_, image)) = this.staged_preview.take() {
+                decibell_common::evict_cached_image(&image, cx);
+            }
+        })
+        .detach();
         this.draft_changed(cx);
         this.restart_slow_tick(cx);
         this.restart_timeout_tick(cx);
@@ -299,8 +326,14 @@ impl Composer {
             }
             InputEvent::Submit => self.send(window, cx),
             InputEvent::ArrowUpEmpty => self.edit_latest(window, cx),
-            // The card's focus ring follows the input (GPUI redraws the window on a focus change).
-            InputEvent::Focus | InputEvent::Blur | InputEvent::Escape => {}
+            InputEvent::Selection => cx.notify(),
+            // The card's focus ring follows the input; also re-render if a selection toolbar needs to hide/show.
+            InputEvent::Focus | InputEvent::Blur => {
+                if !self.input.read(cx).selection().is_empty() {
+                    cx.notify();
+                }
+            }
+            InputEvent::Escape => {}
         }
     }
 
@@ -308,7 +341,7 @@ impl Composer {
     fn draft_changed(&mut self, cx: &mut Context<Self>) {
         let value = self.input.read(cx).value();
         let has_text = !value.trim().is_empty();
-        let preview = decibell_richtext::composer::preview_visible(value).then(|| SharedString::from(value.to_string()));
+        let preview = decibell_richtext::composer::preview_needs_panel(value).then(|| SharedString::from(value.to_string()));
         if preview.is_none() && self.preview.is_some() {
             self.preview_cache.clear();
         }
@@ -431,15 +464,22 @@ impl Composer {
         cx.notify();
     }
 
-    /// Escape in the input (`escapeReply`): the picker closes first (its own Escape), else a
-    /// pending reply is dropped. `true` swallows the key.
+    /// Escape in the composer: closes overlays first, then pops the most recently staged
+    /// attachment one by one, else drops a pending reply. `true` swallows the key.
     fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.staged_preview.is_some() {
+            self.close_staged_preview(window, cx);
+            return true;
+        }
         if self.picker.is_some() {
             self.close_picker(window, cx);
             return true;
         }
         if self.snippet != Snippet::Closed {
             self.close_snippet(window, cx);
+            return true;
+        }
+        if self.remove_latest_staged_attachment(cx) {
             return true;
         }
         if self.reply.is_some() {
@@ -449,6 +489,13 @@ impl Composer {
         false
     }
 
+    fn remove_latest_staged_attachment(&mut self, cx: &mut Context<Self>) -> bool {
+        let (Some((server, channel)), Some(model)) = (self.target.slowmode_key(), model(cx)) else {
+            return false;
+        };
+        model.chat.composer.update(cx, |c, cx| c.remove_latest_staged(server, &channel, cx))
+    }
+
     // ── Keys from the pane ──────────────────────────────────────────────────────────────────
 
     /// Whether any modal, popup, context menu, or composer popover is currently active.
@@ -456,7 +503,7 @@ impl Composer {
         if decibell_ui::topmost_modal(cx).is_some() || decibell_ui::any_popover_open() {
             return true;
         }
-        if self.picker.is_some() || self.panel.is_some() || !matches!(self.snippet, Snippet::Closed) {
+        if self.staged_preview.is_some() || self.picker.is_some() || self.panel.is_some() || !matches!(self.snippet, Snippet::Closed) {
             return true;
         }
         if self.list.as_ref().and_then(WeakEntity::upgrade).is_some_and(|list| list.read(cx).has_open_popover()) {
@@ -473,7 +520,7 @@ impl Composer {
             {
                 return true;
             }
-            if model.chat.media_menu.read(cx).open.is_some() {
+            if model.chat.media_menu.read(cx).open.is_some() || model.chat.viewer.read(cx).is_open() {
                 return true;
             }
         }
@@ -510,6 +557,9 @@ impl Composer {
         }
         if self.gate_blocks() || self.target.hidden(cx) {
             return false;
+        }
+        if event.keystroke.key == "escape" && !modifiers.modified() {
+            return self.escape(window, cx);
         }
         if is_paste {
             let Some(item) = cx.read_from_clipboard() else {
@@ -730,6 +780,91 @@ impl Composer {
         }
     }
 
+    fn retry_attachment(id: SharedString, cx: &mut App) {
+        if let Some(model) = model(cx) {
+            model.chat.composer.update(cx, |c, cx| c.retry(&id, cx));
+        }
+    }
+
+    fn toggle_attachment_spoiler(id: SharedString, cx: &mut App) {
+        if let Some(model) = model(cx) {
+            model.chat.composer.update(cx, |c, cx| c.toggle_spoiler(&id, cx));
+        }
+    }
+
+    fn clear_channel_attachments(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.staged_preview.is_some() {
+            self.close_staged_preview(window, cx);
+        }
+        if let (Some((server, channel)), Some(model)) = (self.target.slowmode_key(), model(cx)) {
+            model.chat.composer.update(cx, |c, cx| c.clear_channel(server, &channel, cx));
+        }
+    }
+
+    fn staged_image_ids(&self, cx: &App) -> Vec<SharedString> {
+        let (Some((server, channel)), Some(model)) = (self.target.slowmode_key(), model(cx)) else {
+            return Vec::new();
+        };
+        model
+            .chat
+            .composer
+            .read(cx)
+            .staged_for_channel(server, &channel)
+            .filter(|p| p.kind == decibell_attachments::AttachmentKind::Image && p.preview.is_some())
+            .map(|p| p.id.clone())
+            .collect()
+    }
+
+    fn open_staged_preview(&mut self, id: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        let image = model(cx)
+            .and_then(|m| m.chat.composer.read(cx).get(&id).and_then(|p| p.full_preview()));
+        let Some(image) = image else { return };
+        if let Some((_, old)) = self.staged_preview.replace((id, image)) {
+            decibell_common::evict_cached_image(&old, cx);
+        }
+        window.focus(&self.staged_preview_focus, cx);
+        cx.notify();
+    }
+
+    fn close_staged_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, old)) = self.staged_preview.take() {
+            decibell_common::evict_cached_image(&old, cx);
+            self.input.update(cx, |input, cx| input.focus(window, cx));
+            cx.notify();
+        }
+    }
+
+    fn step_staged_preview(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((current, _)) = &self.staged_preview else { return };
+        let ids = self.staged_image_ids(cx);
+        if ids.len() < 2 {
+            return;
+        }
+        let Some(at) = ids.iter().position(|id| id == current) else { return };
+        let next = (at as isize + delta).rem_euclid(ids.len() as isize) as usize;
+        let next_id = ids[next].clone();
+        self.open_staged_preview(next_id, window, cx);
+    }
+
+    fn remove_previewed_attachment(&mut self, id: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        let ids = self.staged_image_ids(cx);
+        let next = ids.iter().position(|x| x == &id).and_then(|at| {
+            if ids.len() <= 1 {
+                None
+            } else if at + 1 < ids.len() {
+                Some(ids[at + 1].clone())
+            } else {
+                Some(ids[at - 1].clone())
+            }
+        });
+        Self::remove_attachment(id, cx);
+        if let Some(next_id) = next {
+            self.open_staged_preview(next_id, window, cx);
+        } else {
+            self.close_staged_preview(window, cx);
+        }
+    }
+
     /// A file drag moved over the window: the pulse, and the overlay while over the card.
     fn drag_moved(&mut self, over_card: bool, cx: &mut Context<Self>) {
         if self.file_drag != Some(over_card) {
@@ -737,7 +872,11 @@ impl Composer {
             if let Some(model) = model(cx) {
                 model.chat.drag.update(cx, |drag, cx| {
                     drag.set_active(true, cx);
-                    drag.set_hovered(over_card.then(|| SharedString::new_static("active-input")), cx);
+                    if over_card {
+                        drag.set_hovered(Some(SharedString::new_static("active-input")), cx);
+                    } else {
+                        drag.clear_hovered("active-input", cx);
+                    }
                 });
             }
             cx.notify();
@@ -911,6 +1050,8 @@ impl Render for Composer {
 
         let focused = self.card_focus.contains_focused(window, cx);
         let over_card = self.file_drag == Some(true);
+        let drag_claimed_elsewhere = model(cx)
+            .is_some_and(|m| m.chat.drag.read(cx).hovered.as_deref().is_some_and(|k| k != "active-input"));
         let dragging = self.file_drag.is_some() && !dm;
         let entity = cx.entity();
 
@@ -978,20 +1119,93 @@ impl Render for Composer {
                 })
         });
 
-        // The attachment chips (channels).
+        // The attachment gallery tray (channels).
         let chips = match (self.target.slowmode_key(), model(cx)) {
             (Some((server, channel)), Some(model)) => {
+                let weak_preview = cx.weak_entity();
+                let weak_clear = cx.weak_entity();
+                let weak_remove = cx.weak_entity();
+                let on_add: Option<Rc<dyn Fn(&mut Window, &mut App)>> = self.gate.can_attach.then(|| {
+                    let weak_add = cx.weak_entity();
+                    Rc::new(move |window: &mut Window, cx: &mut App| {
+                        let _ = weak_add.update(cx, |this, cx| this.pick_files(window, cx));
+                    }) as Rc<dyn Fn(&mut Window, &mut App)>
+                });
+                let actions = chrome::ChipActions {
+                    on_remove: Rc::new(move |id, window, cx| {
+                        let was_previewed = weak_remove
+                            .upgrade()
+                            .is_some_and(|e| e.read(cx).staged_preview.as_ref().is_some_and(|(pid, _)| pid == &id));
+                        if was_previewed {
+                            let _ = weak_remove.update(cx, |this, cx| this.remove_previewed_attachment(id, window, cx));
+                        } else {
+                            Self::remove_attachment(id, cx);
+                        }
+                    }),
+                    on_preview: Rc::new(move |id, window, cx| {
+                        let _ = weak_preview.update(cx, |this, cx| this.open_staged_preview(id, window, cx));
+                    }),
+                    on_toggle_spoiler: Rc::new(|id, _, cx| Self::toggle_attachment_spoiler(id, cx)),
+                    on_retry: Rc::new(|id, _, cx| Self::retry_attachment(id, cx)),
+                    on_add,
+                    on_clear_all: Rc::new(move |window, cx| {
+                        let _ = weak_clear.update(cx, |this, cx| this.clear_channel_attachments(window, cx));
+                    }),
+                };
                 let composer = model.chat.composer.read(cx);
-                chrome::chips(composer.for_channel(server, &channel), |id, _, cx| Self::remove_attachment(id, cx), cx)
+                chrome::chips(composer.staged_for_channel(server, &channel), actions, cx)
             }
             _ => None,
         };
+        let staged_preview_layer = self.staged_preview.clone().and_then(|(id, image)| {
+            let pending = model(cx)?.chat.composer.read(cx).get(&id).filter(|p| !p.claimed).cloned()?;
+            let ids = self.staged_image_ids(cx);
+            let position = (ids.len() >= 2)
+                .then(|| ids.iter().position(|x| x == &id).map(|idx| (idx, ids.len())))
+                .flatten();
+            let weak_prev = cx.weak_entity();
+            let weak_next = cx.weak_entity();
+            let weak_remove = cx.weak_entity();
+            let weak_close = cx.weak_entity();
+            let on_prev: Option<chrome::ActionCb> = position.map(|_| {
+                Rc::new(move |window: &mut Window, cx: &mut App| {
+                    let _ = weak_prev.update(cx, |this, cx| this.step_staged_preview(-1, window, cx));
+                }) as chrome::ActionCb
+            });
+            let on_next: Option<chrome::ActionCb> = position.map(|_| {
+                Rc::new(move |window: &mut Window, cx: &mut App| {
+                    let _ = weak_next.update(cx, |this, cx| this.step_staged_preview(1, window, cx));
+                }) as chrome::ActionCb
+            });
+            let remove_id = id.clone();
+            let on_remove: chrome::ActionCb = Rc::new(move |window: &mut Window, cx: &mut App| {
+                let _ = weak_remove.update(cx, |this, cx| this.remove_previewed_attachment(remove_id.clone(), window, cx));
+            });
+            let on_close: chrome::ActionCb = Rc::new(move |window: &mut Window, cx: &mut App| {
+                let _ = weak_close.update(cx, |this, cx| this.close_staged_preview(window, cx));
+            });
+            let dims = (pending.width > 0 && pending.height > 0).then_some((pending.width, pending.height));
+            Some(chrome::staged_preview_modal(
+                image,
+                decibell_model::chat::strip_spoiler_prefix(&pending.filename).to_string().into(),
+                pending.total_bytes,
+                dims,
+                position,
+                &self.staged_preview_focus,
+                on_prev,
+                on_next,
+                on_remove,
+                on_close,
+                window,
+                cx,
+            ))
+        });
         let live_pendings = match (self.target.slowmode_key(), model(cx)) {
             (Some((server, channel)), Some(model)) => model
                 .chat
                 .composer
                 .read(cx)
-                .for_channel(server, &channel)
+                .staged_for_channel(server, &channel)
                 .any(|p| p.status != decibell_model::chat::composer::PendingStatus::Failed),
             _ => false,
         };
@@ -1062,7 +1276,18 @@ impl Render for Composer {
                 .child(decibell_ui::Icon::new(decibell_ui::IconName::ComposerAttach).size(px(16.)).color(muted).group_hover("attach", accent_fg))
         });
 
-        let input_style = TextField::input_style(FontRole::Sans, 14., 1.4, cx);
+        let (body_size, leading, stamp) = {
+            let theme = cx.theme();
+            let size = decibell_chat::style::chat_body_size(theme);
+            let lh = theme.palette.t_lh_body;
+            (size, lh, (theme.id.index(), size.to_bits(), lh.to_bits()))
+        };
+        if self.colorizer_stamp != stamp {
+            self.colorizer_stamp = stamp;
+            let colorizer = chrome::markdown_colorizer(cx);
+            self.input.update(cx, |input, cx| input.set_colorizer(Some(colorizer), cx));
+        }
+        let input_style = TextField::input_style(FontRole::Sans, body_size, leading, cx);
         let input = ScrollArea::new("composer-input")
             .track_scroll(&self.input_scroll)
             .flex_1()
@@ -1101,6 +1326,11 @@ impl Render for Composer {
                 }
             })
             .when(focused && !dragging, |card| card.shadow(ring))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if chrome::handle_format_shortcut(event, &this.input, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_click(cx.listener(|this, _, window, cx| {
                 // A click on the card's padding puts the caret in the input (the contentEditable
                 // fills its row in the renderer).
@@ -1122,6 +1352,7 @@ impl Render for Composer {
         if dm {
             decibell_shell::probes::text("composer-send-error", send_error.as_ref().unwrap_or(&SharedString::default()));
         }
+        let selection_format_layer = chrome::selection_format_bar(&self.input, "composer-selection-format", window, cx);
         let theme = cx.theme();
         div()
             .w_full()
@@ -1135,7 +1366,9 @@ impl Render for Composer {
             // `px-4 text-xs text-error`: 12 px on Tailwind's 16 px line.
             .children(send_error.map(|error| div().px_4().child(Label::new(error).size(12.).line_height(16.).color(theme.color_error))))
             .child(div().px_3().py_2().child(card))
-            .when(dragging, |this| this.child(drop_catcher(window, cx)))
+            .when(dragging && !drag_claimed_elsewhere, |this| this.child(drop_catcher(window, cx)))
+            .children(selection_format_layer)
+            .children(staged_preview_layer)
             .into_any_element()
     }
 }

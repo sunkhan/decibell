@@ -5,13 +5,14 @@
 use crate::js;
 use crate::links::{is_linkable, starts_with_scheme, url_extent};
 
-/// Emphasis kinds (`bold` | `italic` | `underline` | `strike`).
+/// Emphasis kinds (`bold` | `italic` | `underline` | `strike` | `spoiler`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Emph {
     Bold,
     Italic,
     Underline,
     Strike,
+    Spoiler,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -96,14 +97,22 @@ impl Events {
         }
         false
     }
+
+    /// Whether the parse contains any code block or math (inline or display) that requires the
+    /// composer's live preview strip above the input.
+    pub fn has_block_or_math(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|n| matches!(n, Node::CodeBlock { .. } | Node::Math { .. }))
+    }
 }
 
-const ESCAPABLE: &[u8] = b"*_~`$\\";
+const ESCAPABLE: &[u8] = b"*_~`$|\\";
 
 /// Bytes that can start anything the parser acts on; every other byte is plain text.
 static TRIGGER: [bool; 256] = {
     let mut t = [false; 256];
-    let set = b"\\<hHdD`$*_~";
+    let set = b"\\<hHdD`$*_~|";
     let mut k = 0;
     while k < set.len() {
         t[set[k] as usize] = true;
@@ -423,13 +432,15 @@ impl P<'_> {
                     }
                 }
             }
-            if depth < 8 && (c == b'*' || c == b'_' || c == b'~') {
+            if depth < 8 && (c == b'*' || c == b'_' || c == b'~' || c == b'|') {
                 let (marker, kind): (&[u8], Option<Emph>) = if starts_with(b, i, b"**") {
                     (b"**", Some(Emph::Bold))
                 } else if starts_with(b, i, b"__") {
                     (b"__", Some(Emph::Underline))
                 } else if starts_with(b, i, b"~~") {
                     (b"~~", Some(Emph::Strike))
+                } else if starts_with(b, i, b"||") {
+                    (b"||", Some(Emph::Spoiler))
                 } else if c == b'*' {
                     (b"*", Some(Emph::Italic))
                 } else if c == b'_' {
@@ -440,7 +451,11 @@ impl P<'_> {
                 if let Some(kind) = kind {
                     let ml = marker.len();
                     let close = find_closer(b, i + ml, end, marker);
-                    let content_ok = close.is_some_and(|cl| cl > i + ml && !self.space_at(i + ml) && !self.space_before(cl));
+                    let content_ok = if kind == Emph::Spoiler {
+                        close.is_some_and(|cl| cl > i + ml && !self.s[i + ml..cl].trim().is_empty())
+                    } else {
+                        close.is_some_and(|cl| cl > i + ml && !self.space_at(i + ml) && !self.space_before(cl))
+                    };
                     let underscore_ok = marker != b"_"
                         || (!self.is_word(i as isize - 1) && !self.is_word(close.map_or(-1, |cl| cl as isize) + ml as isize));
                     if content_ok && underscore_ok {

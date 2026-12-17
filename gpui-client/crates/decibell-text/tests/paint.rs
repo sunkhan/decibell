@@ -61,6 +61,8 @@ impl Render for Rows {
                     selection_background: grey(0.4),
                     selection_color: Some(grey(1.)),
                     hovered_link: None,
+                    revealed_spoilers: &[],
+                    hovered_spoiler: None,
                 };
                 // Resolved before the measured stretch: the app does this once per frame too.
                 std::hint::black_box(Engine::global(cx));
@@ -112,6 +114,7 @@ fn painting_cached_rows_allocates_nothing() {
                 error: grey(0.6),
                 code_background: grey(0.1),
                 code_radius: 6.,
+                spoiler: Default::default(),
             };
             // 48 rows: more than a 1440-px-high window of messages shows.
             let rows = (0..48)

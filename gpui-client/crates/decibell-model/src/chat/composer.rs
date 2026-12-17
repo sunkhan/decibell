@@ -24,6 +24,19 @@ use crate::ids::{ChannelId, ServerId};
 
 pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = decibell_attachments::upload::MAX_ATTACHMENTS_PER_MESSAGE;
 
+/// Discord-compatible filename prefix marking an image or video attachment as a spoiler.
+pub const SPOILER_PREFIX: &str = "SPOILER_";
+
+/// Whether `name` carries the [`SPOILER_PREFIX`] convention.
+pub fn is_spoiler_filename(name: &str) -> bool {
+    name.starts_with(SPOILER_PREFIX)
+}
+
+/// Strips the [`SPOILER_PREFIX`] from `name` for display.
+pub fn strip_spoiler_prefix(name: &str) -> &str {
+    name.strip_prefix(SPOILER_PREFIX).unwrap_or(name)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PendingStatus {
@@ -62,6 +75,8 @@ pub struct PendingAttachment {
     /// Claimed by a send in flight (a second Enter while uploads run must not send it
     /// again: `claimedPendingsRef`).
     pub claimed: bool,
+    /// Marked as spoiler by the sender (`SPOILER_` filename prefix, images & videos).
+    pub spoiler: bool,
     pub width: u32,
     pub height: u32,
     pub duration_ms: u32,
@@ -76,6 +91,17 @@ pub struct PendingAttachment {
     pub sealed: Option<EncryptedAttachmentMeta>,
     pub(crate) file: Arc<PreparedUpload>,
     pub(crate) control: UploadControl,
+}
+
+impl PendingAttachment {
+    /// Highest-resolution probed thumbnail (up to 1280 px) for the composer's local image preview
+    /// lightbox, falling back to `self.preview`.
+    pub fn full_preview(&self) -> Option<Arc<gpui::Image>> {
+        if let Some((_, jpeg)) = self.file.thumbnails.iter().max_by_key(|(size, _)| *size) {
+            return Some(Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Jpeg, jpeg.clone())));
+        }
+        self.preview.clone()
+    }
 }
 
 pub enum ComposerEvent {
@@ -144,9 +170,15 @@ impl ComposerAttachments {
         self.pendings.iter().find(|p| &*p.id == id)
     }
 
-    /// A channel's attachments (the composer's row, `selectForChannel`).
+    /// A channel's attachments (all, including claimed uploads in flight).
     pub fn for_channel(&self, server: ServerId, channel: &str) -> impl Iterator<Item = &PendingAttachment> {
         self.pendings.iter().filter(move |p| p.server == server && &*p.channel == channel)
+    }
+
+    /// A channel's unsent/staged attachments shown in the composer (excludes attachments already
+    /// claimed by a sent message whose upload is running in the chat canvas).
+    pub fn staged_for_channel(&self, server: ServerId, channel: &str) -> impl Iterator<Item = &PendingAttachment> {
+        self.for_channel(server, channel).filter(|p| !p.claimed)
     }
 
     /// Every attachment, in the order they were attached (the Transfers panel's source).
@@ -177,11 +209,12 @@ impl ComposerAttachments {
         encrypted: bool,
         cx: &mut Context<Self>,
     ) -> Result<SharedString, &'static str> {
-        if self.for_channel(server, &channel).count() >= MAX_ATTACHMENTS_PER_MESSAGE {
+        if self.staged_for_channel(server, &channel).count() >= MAX_ATTACHMENTS_PER_MESSAGE {
             return Err("limit");
         }
         self.next_id += 1;
         let id: SharedString = format!("att-{}", self.next_id).into();
+        let spoiler = matches!(file.kind, AttachmentKind::Image | AttachmentKind::Video) && is_spoiler_filename(&file.name);
         self.pendings.push(PendingAttachment {
             id: id.clone(),
             server,
@@ -198,6 +231,7 @@ impl ComposerAttachments {
             cancelled: false,
             paused: false,
             claimed: false,
+            spoiler,
             width: file.width,
             height: file.height,
             duration_ms: file.duration_ms,
@@ -210,6 +244,22 @@ impl ComposerAttachments {
         });
         self.changed(server, &channel, cx);
         Ok(id)
+    }
+
+    /// Toggles the spoiler flag on a staged image or video attachment, updating its wire
+    /// filename (`SPOILER_` prefix) before upload starts.
+    pub fn toggle_spoiler(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(p) = self.pendings.iter_mut().find(|p| &*p.id == id) else { return };
+        if p.claimed || !matches!(p.kind, AttachmentKind::Image | AttachmentKind::Video) {
+            return;
+        }
+        p.spoiler = !p.spoiler;
+        let base = strip_spoiler_prefix(&p.filename).to_string();
+        let wire = if p.spoiler { format!("{SPOILER_PREFIX}{base}") } else { base };
+        p.filename = wire.clone().into();
+        Arc::make_mut(&mut p.file).name = wire;
+        let (server, channel) = (p.server, p.channel.clone());
+        self.changed(server, &channel, cx);
     }
 
     /// Send a queued file's bytes (`startQueuedUpload`). No-op for one that isn't queued.
@@ -349,6 +399,60 @@ impl ComposerAttachments {
             let _ = waiter.send(());
         }
         self.changed(p.server, &p.channel, cx);
+    }
+
+    /// Drop every unsent/staged attachment in `(server, channel)` ("Clear all"). Claimed uploads
+    /// belonging to already-sent messages stay untouched.
+    pub fn clear_channel(&mut self, server: ServerId, channel: &str, cx: &mut Context<Self>) {
+        let mut removed = Vec::new();
+        self.pendings.retain(|p| {
+            if p.server == server && &*p.channel == channel && !p.claimed {
+                p.control.cancel();
+                removed.push(p.id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        if removed.is_empty() {
+            return;
+        }
+        for id in &removed {
+            self.uploads.remove(id);
+            for waiter in self.finished.remove(id).unwrap_or_default() {
+                let _ = waiter.send(());
+            }
+        }
+        self.changed(server, &ChannelId::from(channel.to_owned()), cx);
+    }
+
+    /// Remove the most recently added unsent/staged attachment in `(server, channel)`.
+    /// Returns `true` if one was removed.
+    pub fn remove_latest_staged(&mut self, server: ServerId, channel: &str, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.staged_for_channel(server, channel).last().map(|p| p.id.clone()) else {
+            return false;
+        };
+        self.remove(&id, cx);
+        true
+    }
+
+    /// Retry a failed upload: clears its error state, allocates a fresh `UploadControl`, and
+    /// restarts the upload immediately.
+    pub fn retry(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(p) = self.pendings.iter_mut().find(|p| &*p.id == id) else { return };
+        if p.status != PendingStatus::Failed {
+            return;
+        }
+        p.status = PendingStatus::Queued;
+        p.transferred_bytes = 0;
+        p.speed_bps = 0.0;
+        p.error = None;
+        p.cancelled = false;
+        p.paused = false;
+        p.claimed = false;
+        p.control = UploadControl::new();
+        let id = p.id.clone();
+        self.start_upload(&id, cx);
     }
 
     pub fn reset_for_logout(&mut self, cx: &mut Context<Self>) {

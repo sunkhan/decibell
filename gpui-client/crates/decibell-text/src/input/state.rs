@@ -63,6 +63,114 @@ pub enum InputEvent {
     ArrowUpEmpty,
     Focus,
     Blur,
+    /// A non-empty selection appeared, moved, or cleared (not emitted while mouse-dragging).
+    Selection,
+}
+
+/// Inline markdown formatting applied to a text selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineFormat {
+    Bold,
+    Italic,
+    Underline,
+    Strikethrough,
+    Spoiler,
+}
+
+impl InlineFormat {
+    /// Canonical nesting order from outermost to innermost so combined markers (like `***` for
+    /// bold + italic, or `||~~__***text***__~~||`) always parse cleanly.
+    const CANONICAL: [InlineFormat; 5] = [
+        InlineFormat::Spoiler,
+        InlineFormat::Strikethrough,
+        InlineFormat::Underline,
+        InlineFormat::Bold,
+        InlineFormat::Italic,
+    ];
+
+    pub const fn marker(self) -> &'static str {
+        match self {
+            InlineFormat::Bold => "**",
+            InlineFormat::Italic => "*",
+            InlineFormat::Underline => "__",
+            InlineFormat::Strikethrough => "~~",
+            InlineFormat::Spoiler => "||",
+        }
+    }
+}
+
+/// Peels symmetric inline markdown markers surrounding and inside `range` (trimmed of outer
+/// whitespace), returning `(full_outer_range, inner_core_range, active_formats)`.
+fn analyze_selection_formats(text: &str, range: Range<usize>) -> Option<(Range<usize>, Range<usize>, Vec<InlineFormat>)> {
+    let selected = text.get(range.clone())?;
+    let trimmed_start = selected.trim_start();
+    if trimmed_start.is_empty() {
+        return None;
+    }
+    let lead = selected.len() - trimmed_start.len();
+    let core_len = trimmed_start.trim_end().len();
+    let core_start = range.start + lead;
+    let core_end = core_start + core_len;
+
+    // 2-char markers checked before 1-char `*` so `**` peels as Bold and `***` peels as Bold + Italic.
+    const PROBE: [InlineFormat; 5] = [
+        InlineFormat::Bold,
+        InlineFormat::Underline,
+        InlineFormat::Strikethrough,
+        InlineFormat::Spoiler,
+        InlineFormat::Italic,
+    ];
+
+    let mut active = Vec::new();
+    let (mut in_l, mut in_r) = (core_start, core_end);
+    loop {
+        let slice = &text[in_l..in_r];
+        let mut peeled = false;
+        for fmt in PROBE {
+            if active.contains(&fmt) {
+                continue;
+            }
+            let m = fmt.marker();
+            if slice.len() > m.len() * 2 && slice.starts_with(m) && slice.ends_with(m) {
+                let interior = &slice[m.len()..slice.len() - m.len()];
+                if !interior.trim().is_empty() && !interior.contains(m) {
+                    active.push(fmt);
+                    in_l += m.len();
+                    in_r -= m.len();
+                    peeled = true;
+                    break;
+                }
+            }
+        }
+        if !peeled {
+            break;
+        }
+    }
+
+    let (mut out_l, mut out_r) = (core_start, core_end);
+    loop {
+        let before = &text[..out_l];
+        let after = &text[out_r..];
+        let mut peeled = false;
+        for fmt in PROBE {
+            if active.contains(&fmt) {
+                continue;
+            }
+            let m = fmt.marker();
+            if before.ends_with(m) && after.starts_with(m) {
+                active.push(fmt);
+                out_l -= m.len();
+                out_r += m.len();
+                peeled = true;
+                break;
+            }
+        }
+        if !peeled {
+            break;
+        }
+    }
+
+    Some((out_l..out_r, in_l..in_r, active))
 }
 
 /// What Enter does.
@@ -130,6 +238,7 @@ pub struct InputState {
     drag: Option<Drag>,
     pub(crate) drag_point: Point<Pixels>,
     autoscroll: Option<Task<()>>,
+    last_reported_selection: Option<Range<usize>>,
     enter: Enter,
     disabled: bool,
     pub(crate) on_escape: Option<KeyHook>,
@@ -192,6 +301,7 @@ impl InputState {
             drag: None,
             drag_point: Point::default(),
             autoscroll: None,
+            last_reported_selection: None,
             disabled: false,
             on_escape: None,
             on_paste: None,
@@ -432,6 +542,100 @@ impl InputState {
         )
     }
 
+    /// The first visible selected line's rectangle in window coordinates, as last painted.
+    pub fn selection_bounds(&self) -> Option<Bounds<Pixels>> {
+        let range = self.buffer.selection().range();
+        if range.is_empty() {
+            return None;
+        }
+        let has_visible = f32::from(self.visible.size.height) > 0.;
+        let vis_top = if has_visible { f32::from(self.visible.origin.y - self.bounds.origin.y) } else { f32::NEG_INFINITY };
+        let vis_bottom = if has_visible { vis_top + f32::from(self.visible.size.height) } else { f32::INFINITY };
+        let (x, top, width, height) = self.display.selection_bounds(range, vis_top, vis_bottom)?;
+        let mut left = self.bounds.origin.x + px(x - self.scroll_x);
+        let mut right = left + px(width);
+        let mut rect_top = self.bounds.origin.y + px(top);
+        if has_visible {
+            left = left.clamp(self.visible.left(), self.visible.right());
+            right = right.clamp(left, self.visible.right());
+            rect_top = rect_top.clamp(self.visible.top(), self.visible.bottom());
+        }
+        Some(Bounds::new(point(left, rect_top), size((right - left).max(px(1.)), px(height))))
+    }
+
+    /// Whether the current non-empty selection carries `format` (wrapped inside or immediately
+    /// surrounded by its markdown markers).
+    pub fn selection_has_format(&self, format: InlineFormat) -> bool {
+        let sel = self.buffer.selection();
+        if sel.is_empty() || self.buffer.rules().masked {
+            return false;
+        }
+        analyze_selection_formats(self.buffer.text(), sel.range())
+            .is_some_and(|(_, _, active)| active.contains(&format))
+    }
+
+    /// Toggles an inline markdown format (`**`, `*`, `__`, `~~`, `||`) around the current
+    /// non-empty selection while preserving outer whitespace and keeping the inner text selected
+    /// so multiple formats can be combined cleanly. One undoable edit step.
+    pub fn toggle_format_selection(&mut self, format: InlineFormat, cx: &mut Context<Self>) -> bool {
+        if self.disabled || self.buffer.rules().read_only || self.buffer.rules().masked {
+            return false;
+        }
+        let sel = self.buffer.selection();
+        if sel.is_empty() {
+            return false;
+        }
+        let Some((outer, inner, mut active)) = analyze_selection_formats(self.buffer.text(), sel.range()) else {
+            return false;
+        };
+        if let Some(pos) = active.iter().position(|f| *f == format) {
+            active.remove(pos);
+        } else {
+            active.push(format);
+        }
+        let mut prefix = String::new();
+        for fmt in InlineFormat::CANONICAL {
+            if active.contains(&fmt) {
+                prefix.push_str(fmt.marker());
+            }
+        }
+        let mut suffix = String::new();
+        for fmt in InlineFormat::CANONICAL.into_iter().rev() {
+            if active.contains(&fmt) {
+                suffix.push_str(fmt.marker());
+            }
+        }
+        let core = self.buffer.text()[inner].to_string();
+        let replacement = format!("{prefix}{core}{suffix}");
+        let new_sel_start = outer.start + prefix.len();
+        let new_sel_end = new_sel_start + core.len();
+        self.buffer.select(Selection {
+            anchor: outer.start,
+            head: outer.end,
+        });
+        if self.buffer.insert(&replacement, EditKind::Other) {
+            self.buffer.select(Selection {
+                anchor: new_sel_start,
+                head: new_sel_end,
+            });
+            cx.emit(InputEvent::Change);
+            self.after_change(cx);
+            return true;
+        }
+        false
+    }
+
+    /// Whether the current non-empty selection is already wrapped in `||...||` spoiler markers.
+    pub fn selection_is_spoiler(&self) -> bool {
+        self.selection_has_format(InlineFormat::Spoiler)
+    }
+
+    /// Wraps the current non-empty selection in `||...||` spoiler markers (or unwraps it when
+    /// already wrapped). One undoable edit step.
+    pub fn toggle_spoiler_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        self.toggle_format_selection(InlineFormat::Spoiler, cx)
+    }
+
     /// Replaces the text (a restored draft, "edit last message", a controlled value). The
     /// undo history starts over and the caret goes to the end. Emits `Change` when the
     /// text is different.
@@ -556,13 +760,24 @@ impl InputState {
         self.goal_x = None;
         self.touch();
         self.relayout(cx);
+        self.sync_selection_event(cx);
         cx.notify();
     }
 
     fn after_move(&mut self, cx: &mut Context<Self>) {
         self.touch();
         self.relayout(cx);
+        self.sync_selection_event(cx);
         cx.notify();
+    }
+
+    fn sync_selection_event(&mut self, cx: &mut Context<Self>) {
+        let current = (self.drag.is_none() && !self.buffer.selection().is_empty())
+            .then(|| self.buffer.selection().range());
+        if current != self.last_reported_selection {
+            self.last_reported_selection = current;
+            cx.emit(InputEvent::Selection);
+        }
     }
 
     /// The caret shows solid and must be visible.
@@ -625,6 +840,7 @@ impl InputState {
         }
         self.drag = None;
         self.autoscroll = None;
+        self.last_reported_selection = None;
         self.sync_blink(window, cx);
         cx.emit(InputEvent::Blur);
         cx.notify();
@@ -1029,10 +1245,11 @@ impl InputState {
         if self.drag.take().is_some() {
             self.autoscroll = None;
             self.publish_primary(cx);
+            self.sync_selection_event(cx);
         }
     }
 
-    pub(crate) fn is_dragging(&self) -> bool {
+    pub fn is_dragging(&self) -> bool {
         self.drag.is_some()
     }
 

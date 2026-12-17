@@ -35,5 +35,5 @@ pub use label::{Label, MathBlock, TextBlock, TextSelection, copy_label_selection
 pub use math::{Formula, Math, MathColors};
 pub use rich::{
     EDITED_TAG, RichContent, RichHit, RichLayout, RichPaint, RichPos, RichSelection, RichStyle, RichText, Slot,
-    SlotKind,
+    SlotKind, SpoilerColors,
 };

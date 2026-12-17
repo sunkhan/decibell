@@ -46,6 +46,7 @@ fn main() {
         error: grey(0.6),
         code_background: grey(0.1),
         code_radius: 6.,
+        spoiler: Default::default(),
     };
     let documents: Vec<_> = texts.iter().map(|text| parse(text, &ParseOptions::default())).collect();
     let percentile = |sorted: &[f64], q: f64| sorted[((sorted.len() - 1) as f64 * q) as usize];

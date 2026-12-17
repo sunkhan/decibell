@@ -340,7 +340,11 @@ impl Render for CustomStatusModal {
         let chars = self.text.read(cx).value().chars().count();
         let has_content = !self.text.read(cx).value().trim().is_empty() || !self.emoji.is_empty();
         let picker = self.picker(window, cx);
-        let style = TextField::input_style(FontRole::Sans, 14., 1.2109, cx);
+        let (text_size, leading) = {
+            let theme = cx.theme();
+            (theme.scaled.text_body, theme.palette.t_lh_body)
+        };
+        let style = TextField::input_style(FontRole::Sans, text_size, leading, cx);
         let caps_mind = caps_label("What's on your mind?", 11., cx);
         let caps_clear = caps_label("Clear after", 11., cx);
         let clear_after = self.clear_after;
