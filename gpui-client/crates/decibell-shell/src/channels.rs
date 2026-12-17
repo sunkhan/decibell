@@ -354,28 +354,28 @@ fn participant_badges(
             .px_1()
             .py(px(1.))
             .tooltip(title_tooltip(title))
-            .child(Label::new(text).size(8.5).weight(600.).tracking(0.04).color(t.color_error))
+            .child(Label::new(text).size(9.).weight(600.).tracking(0.04).color(t.color_error))
     });
     div()
         .ml_auto()
         .flex()
         .flex_none()
         .items_center()
-        .gap_1()
+        .gap(px(5.))
         .when(local_mute, |this| {
             this.child(
                 div()
                     .id("muted-by-you")
                     .tooltip(title_tooltip("Muted by you"))
-                    .child(Icon::new(IconName::VoiceLocalMute).size(px(12.5)).color(t.color_accent)),
+                    .child(Icon::new(IconName::VoiceLocalMute).size(px(13.5)).color(t.color_accent)),
             )
         })
         .children(server_badge)
         .when(state.muted || state.deafened, |this| {
-            this.child(Icon::new(IconName::VoiceMute).size(px(12.5)).color(t.color_error))
+            this.child(Icon::new(IconName::VoiceMute).size(px(13.5)).color(t.color_error))
         })
         .when(state.deafened, |this| {
-            this.child(Icon::new(IconName::VoiceDeafen).size(px(12.5)).color(t.color_error))
+            this.child(Icon::new(IconName::VoiceDeafen).size(px(13.5)).color(t.color_error))
         })
         .when(live, |this| {
             this.child(
@@ -384,18 +384,18 @@ fn participant_badges(
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(3.))
-                    .h(px(14.))
+                    .gap(px(3.5))
+                    .h(px(15.))
                     .rounded(t.radius_sm)
                     .bg(t.color_live)
-                    .px(px(4.))
+                    .px(px(4.5))
                     .tooltip(title_tooltip("Streaming live"))
-                    .child(div().size(px(4.)).flex_none().rounded_full().bg(gpui::white()))
+                    .child(div().size(px(4.5)).flex_none().rounded_full().bg(gpui::white()))
                     .child(
                         Label::new("LIVE")
                             .font(FontRole::Meta)
-                            .size(8.5)
-                            .line_height(8.5)
+                            .size(9.)
+                            .line_height(9.)
                             .weight(700.)
                             .tracking(0.06)
                             .color(gpui::white()),
@@ -403,7 +403,7 @@ fn participant_badges(
             )
         })
         .when_some(activity, |this, act| {
-            this.child(ActivityBadge::new(("voice-act", uid as u64), act).show_app_icon().size(17.).glyph_size(14.))
+            this.child(ActivityBadge::new(("voice-act", uid as u64), act).show_app_icon().size(18.).glyph_size(15.))
         })
 }
 
@@ -695,10 +695,10 @@ impl Render for ChannelSidebar {
                     .relative()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(7.))
                     .rounded(t.radius_sm)
                     .px_1p5()
-                    .py(px(3.))
+                    .py(px(3.5))
                     .hover(|s| s.bg(t.color_surface_hover))
                     .cursor_pointer()
                     .child(bounds.probe())
@@ -761,7 +761,7 @@ impl Render for ChannelSidebar {
                                 ])
                             })
                             // Not a `.list-row`: the avatar keeps its size at every list density.
-                            .child(UserAvatar::new(uid, username.clone(), 19.)),
+                            .child(UserAvatar::new(uid, username.clone(), 20.)),
                     )
                     .child(
                         div()
@@ -771,7 +771,7 @@ impl Render for ChannelSidebar {
                                 let primary = t.color_text_primary;
                                 this.group_hover(group.clone(), move |s| s.text_color(primary))
                             })
-                            .child(Label::new(name).font(FontRole::Channel).size(text_member - 0.5).truncate()),
+                            .child(Label::new(name).font(FontRole::Channel).size(text_member + 0.25).truncate()),
                     )
                     .child(participant_badges(
                         uid,
@@ -810,7 +810,7 @@ impl Render for ChannelSidebar {
                                     .rounded(radius)
                                     .bg(accent.opacity(0.18 * inv * inv));
                                 if progress < 0.99 {
-                                    el.overflow_hidden().max_h(px(28. * progress))
+                                    el.overflow_hidden().max_h(px(31. * progress))
                                 } else {
                                     el
                                 }
