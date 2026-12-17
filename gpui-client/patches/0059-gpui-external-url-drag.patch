@@ -1,0 +1,1179 @@
+diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
+index 546628e..e4e778e 100644
+--- a/crates/gpui/src/platform.rs
++++ b/crates/gpui/src/platform.rs
+@@ -1497,6 +1497,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+     fn start_external_drag(&self, _payload: &ExternalDragPayload) -> bool {
+         false
+     }
++    /// Starts an OS-level outbound drag-and-drop session carrying a URL (e.g. dragging a link
++    /// onto a browser tab bar, address bar, or desktop).
++    fn start_external_url_drag(&self, _url: &str, _title: Option<&str>) -> bool {
++        false
++    }
+     fn start_window_resize(&self, _edge: ResizeEdge) {}
+     fn set_exclusive_zone(&self, _zone: Pixels) {}
+     #[cfg(all(target_os = "linux", feature = "wayland"))]
+diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
+index c78e50f..605c2b5 100644
+--- a/crates/gpui/src/window.rs
++++ b/crates/gpui/src/window.rs
+@@ -7613,6 +7613,12 @@ impl Window {
+         self.platform_window.set_cursor_clip(bounds);
+     }
+ 
++    /// Starts a native OS drag-and-drop session for `url` (with optional `title`) so the user can
++    /// drag links out to external applications such as a browser tab bar or address bar.
++    pub fn start_external_url_drag(&self, url: &str, title: Option<&str>) -> bool {
++        self.platform_window.start_external_url_drag(url, title)
++    }
++
+     /// Minimize the current window at the platform level.
+     pub fn minimize_window(&self) {
+         self.platform_window.minimize();
+diff --git a/crates/gpui_linux/src/linux/wayland/client.rs b/crates/gpui_linux/src/linux/wayland/client.rs
+index 2afbf28..e7baa88 100644
+--- a/crates/gpui_linux/src/linux/wayland/client.rs
++++ b/crates/gpui_linux/src/linux/wayland/client.rs
+@@ -558,7 +558,7 @@ pub(crate) enum DataSourceKind {
+ 
+ pub(crate) struct ExternalDrag {
+     source: wl_data_source::WlDataSource,
+-    bytes: Vec<u8>,
++    offers: Vec<(String, Vec<u8>)>,
+     window: WaylandWindowStatePtr,
+ }
+ 
+@@ -742,12 +742,72 @@ impl WaylandClientStatePtr {
+ 
+         state.external_drag = Some(ExternalDrag {
+             source,
+-            bytes: uri_list.into_bytes(),
++            offers: vec![(FILE_LIST_MIME_TYPE.to_string(), uri_list.into_bytes())],
+             window,
+         });
+         true
+     }
+ 
++    pub fn start_external_url_drag(
++        &self,
++        surface: &wl_surface::WlSurface,
++        url: &str,
++        title: Option<&str>,
++    ) -> bool {
++        if url.is_empty() {
++            return false;
++        }
++        let client = self.get_client();
++        let mut state = client.borrow_mut();
++
++        let Some(window) = get_window(&mut state, &surface.id()) else {
++            return false;
++        };
++
++        let (Some(data_device_manager), Some(data_device)) = (
++            state.globals.data_device_manager.as_ref(),
++            state.data_device.as_ref(),
++        ) else {
++            return false;
++        };
++
++        let moz_title = title
++            .map(str::trim)
++            .filter(|t| !t.is_empty())
++            .unwrap_or(url);
++        let moz_utf16: Vec<u8> = format!("{url}\n{moz_title}")
++            .encode_utf16()
++            .flat_map(u16::to_le_bytes)
++            .collect();
++        let offers = vec![
++            (
++                FILE_LIST_MIME_TYPE.to_string(),
++                format!("{url}\r\n").into_bytes(),
++            ),
++            ("text/x-moz-url".to_string(), moz_utf16),
++            ("text/plain;charset=utf-8".to_string(), url.as_bytes().to_vec()),
++            ("text/plain".to_string(), url.as_bytes().to_vec()),
++        ];
++
++        let serial = state.serial_tracker.get(SerialKind::MousePress);
++        let source =
++            data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Drag);
++        for (mime, _) in &offers {
++            source.offer(mime.clone());
++        }
++        source.set_actions(DndAction::Copy);
++        data_device.start_drag(Some(&source), surface, None, serial.as_raw());
++
++        if let Some(prev) = state.external_drag.replace(ExternalDrag {
++            source,
++            offers,
++            window,
++        }) {
++            prev.source.destroy();
++        }
++        true
++    }
++
+     pub fn enable_ime(&self) {
+         let client = self.get_client();
+         let mut state = client.borrow_mut();
+@@ -3163,6 +3223,10 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
+             } => {
+                 state.serial_tracker.update(SerialKind::DataDevice, serial);
+                 if let Some(data_offer) = data_offer {
++                    if state.external_drag.is_some() {
++                        data_offer.accept(serial, None);
++                        return;
++                    }
+                     let Some(drag_window) = get_window(&mut state, &surface.id()) else {
+                         return;
+                     };
+@@ -3323,11 +3387,17 @@ impl Dispatch<wl_data_source::WlDataSource, DataSourceKind> for WaylandClientSta
+             (DataSourceKind::Clipboard, wl_data_source::Event::Cancelled) => {
+                 data_source.destroy();
+             }
+-            (DataSourceKind::Drag, wl_data_source::Event::Send { fd, .. }) => {
++            (DataSourceKind::Drag, wl_data_source::Event::Send { mime_type, fd }) => {
+                 let Some(external_drag) = state.external_drag.as_ref() else {
+                     return;
+                 };
+-                let bytes = external_drag.bytes.clone();
++                let bytes = external_drag
++                    .offers
++                    .iter()
++                    .find(|(m, _)| m == &mime_type)
++                    .or_else(|| external_drag.offers.first())
++                    .map(|(_, b)| b.clone())
++                    .unwrap_or_default();
+                 state.clipboard.send_bytes(fd, bytes);
+             }
+             (
+diff --git a/crates/gpui_linux/src/linux/wayland/window.rs b/crates/gpui_linux/src/linux/wayland/window.rs
+index 509560d..1499831 100644
+--- a/crates/gpui_linux/src/linux/wayland/window.rs
++++ b/crates/gpui_linux/src/linux/wayland/window.rs
+@@ -2311,6 +2311,14 @@ impl PlatformWindow for WaylandWindow {
+         client.set_cursor_clip(&surface, bounds);
+     }
+ 
++    fn start_external_url_drag(&self, url: &str, title: Option<&str>) -> bool {
++        let state = self.borrow();
++        let surface = state.surface.clone();
++        let client = state.client.clone();
++        drop(state);
++        client.start_external_url_drag(&surface, url, title)
++    }
++
+     fn play_system_bell(&self) {
+         let state = self.borrow();
+         let surface = if state.surface_state.toplevel().is_some() {
+diff --git a/crates/gpui_linux/src/linux/x11/client.rs b/crates/gpui_linux/src/linux/x11/client.rs
+index 0429ff1..3c83fc7 100644
+--- a/crates/gpui_linux/src/linux/x11/client.rs
++++ b/crates/gpui_linux/src/linux/x11/client.rs
+@@ -199,6 +199,15 @@ struct X11CursorClip {
+     max_y: i16,
+ }
+ 
++struct X11OutboundDrag {
++    source_window: xproto::Window,
++    target_window: Option<xproto::Window>,
++    target_proxy: Option<xproto::Window>,
++    accepted: bool,
++    offers: Vec<(u32, Vec<u8>)>,
++    grabbing: bool,
++}
++
+ pub struct X11ClientState {
+     /// A weak pointer to this state, for event-loop callbacks registered by its methods.
+     this: X11ClientStatePtr,
+@@ -261,6 +270,7 @@ pub struct X11ClientState {
+     pub(crate) clipboard: Clipboard,
+     pub(crate) clipboard_item: Option<ClipboardItem>,
+     pub(crate) xdnd_state: Xdnd,
++    outbound_drag: Option<X11OutboundDrag>,
+ }
+ 
+ #[derive(Clone)]
+@@ -455,6 +465,84 @@ impl X11ClientStatePtr {
+         }
+     }
+ 
++    pub fn start_external_url_drag(
++        &self,
++        x_window: xproto::Window,
++        url: &str,
++        title: Option<&str>,
++    ) -> bool {
++        if url.is_empty() {
++            return false;
++        }
++        let Some(client) = self.get_client() else {
++            return false;
++        };
++        let mut state = client.0.borrow_mut();
++        if state.pointer_lock.is_some() {
++            return false;
++        }
++        state.release_cursor_clip();
++        state.cancel_outbound_drag();
++
++        let moz_title = title
++            .map(str::trim)
++            .filter(|t| !t.is_empty())
++            .unwrap_or(url);
++        let moz_utf16: Vec<u8> = format!("{url}\n{moz_title}")
++            .encode_utf16()
++            .flat_map(u16::to_le_bytes)
++            .collect();
++        let atoms = &state.atoms;
++        let offers = vec![
++            (atoms.TextUriList, format!("{url}\r\n").into_bytes()),
++            (atoms.TextMozUrl, moz_utf16),
++            (atoms.UTF8_STRING, url.as_bytes().to_vec()),
++            (atoms.TEXT_PLAIN_UTF8, url.as_bytes().to_vec()),
++            (atoms.TEXT_PLAIN, url.as_bytes().to_vec()),
++        ];
++        let type_atoms: Vec<u32> = offers.iter().map(|(a, _)| *a).collect();
++        let _ = state.xcb_connection.change_property32(
++            xproto::PropMode::REPLACE,
++            x_window,
++            atoms.XdndTypeList,
++            atoms.XA_ATOM,
++            &type_atoms,
++        );
++        let _ = state.xcb_connection.set_selection_owner(
++            x_window,
++            atoms.XdndSelection,
++            x11rb::CURRENT_TIME,
++        );
++        let grab_ok = state
++            .xcb_connection
++            .grab_pointer(
++                false,
++                x_window,
++                EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
++                xproto::GrabMode::ASYNC,
++                xproto::GrabMode::ASYNC,
++                x11rb::NONE,
++                x11rb::NONE,
++                x11rb::CURRENT_TIME,
++            )
++            .ok()
++            .and_then(|c| c.reply().ok())
++            .is_some_and(|r| r.status == xproto::GrabStatus::SUCCESS);
++        let _ = state.xcb_connection.flush();
++        if !grab_ok {
++            return false;
++        }
++        state.outbound_drag = Some(X11OutboundDrag {
++            source_window: x_window,
++            target_window: None,
++            target_proxy: None,
++            accepted: false,
++            offers,
++            grabbing: true,
++        });
++        true
++    }
++
+     pub fn update_ime_position(&self, bounds: Bounds<Pixels>) {
+         let Some(client) = self.get_client() else {
+             return;
+@@ -737,6 +825,7 @@ impl X11Connection {
+                 clipboard,
+                 clipboard_item: None,
+                 xdnd_state: Xdnd::default(),
++                outbound_drag: None,
+             })
+         })));
+         // From here on, `Drop` removes whatever was registered if a later step fails.
+@@ -1179,6 +1268,87 @@ impl X11Client {
+                     window
+                         .handle_input(PlatformInput::FileDrop(FileDropEvent::Submit { position }));
+                     self.0.borrow_mut().xdnd_state = Xdnd::default();
++                } else if event.type_ == state.atoms.XdndStatus {
++                    if let Some(drag) = state.outbound_drag.as_mut() {
++                        if drag.target_window == Some(atom) || drag.target_proxy == Some(atom) {
++                            drag.accepted = (arg1 & 1) != 0;
++                        }
++                    }
++                } else if event.type_ == state.atoms.XdndFinished {
++                    if state.outbound_drag.as_ref().is_some_and(|d| !d.grabbing) {
++                        state.outbound_drag = None;
++                    }
++                }
++            }
++            Event::SelectionRequest(event) => {
++                let state = self.0.borrow();
++                if event.selection == state.atoms.XdndSelection
++                    && let Some(drag) = state.outbound_drag.as_ref()
++                {
++                    let property = if event.property == x11rb::NONE {
++                        event.target
++                    } else {
++                        event.property
++                    };
++                    let served = if event.target == state.atoms.TARGETS {
++                        let mut targets: Vec<u32> = drag.offers.iter().map(|(a, _)| *a).collect();
++                        targets.push(state.atoms.TARGETS);
++                        state
++                            .xcb_connection
++                            .change_property32(
++                                xproto::PropMode::REPLACE,
++                                event.requestor,
++                                property,
++                                state.atoms.XA_ATOM,
++                                &targets,
++                            )
++                            .is_ok()
++                    } else if let Some((_, bytes)) =
++                        drag.offers.iter().find(|(a, _)| *a == event.target)
++                    {
++                        state
++                            .xcb_connection
++                            .change_property8(
++                                xproto::PropMode::REPLACE,
++                                event.requestor,
++                                property,
++                                event.target,
++                                bytes,
++                            )
++                            .is_ok()
++                    } else {
++                        false
++                    };
++                    let notify = xproto::SelectionNotifyEvent {
++                        response_type: xproto::SELECTION_NOTIFY_EVENT,
++                        sequence: 0,
++                        time: event.time,
++                        requestor: event.requestor,
++                        selection: event.selection,
++                        target: event.target,
++                        property: if served { property } else { x11rb::NONE },
++                    };
++                    let _ = state.xcb_connection.send_event(
++                        false,
++                        event.requestor,
++                        EventMask::NO_EVENT,
++                        notify,
++                    );
++                    let _ = state.xcb_connection.flush();
++                }
++            }
++            Event::MotionNotify(event) => {
++                let mut state = self.0.borrow_mut();
++                if state.outbound_drag.as_ref().is_some_and(|d| d.grabbing) {
++                    state.update_outbound_drag_motion(event.root_x, event.root_y);
++                    return Some(());
++                }
++            }
++            Event::ButtonRelease(_) => {
++                let mut state = self.0.borrow_mut();
++                if state.outbound_drag.as_ref().is_some_and(|d| d.grabbing) {
++                    state.finish_outbound_drag();
++                    return Some(());
+                 }
+             }
+             Event::SelectionNotify(event) => {
+@@ -1508,6 +1678,13 @@ impl X11Client {
+                 }
+             }
+             Event::XinputButtonRelease(event) => {
++                {
++                    let mut state = self.0.borrow_mut();
++                    if state.outbound_drag.as_ref().is_some_and(|d| d.grabbing) {
++                        state.finish_outbound_drag();
++                        return Some(());
++                    }
++                }
+                 let window = self.get_window(event.event)?;
+                 let mut state = self.0.borrow_mut();
+                 let modifiers = modifiers_from_xinput_info(event.mods);
+@@ -1533,6 +1710,15 @@ impl X11Client {
+                 }
+             }
+             Event::XinputMotion(event) => {
++                {
++                    let mut state = self.0.borrow_mut();
++                    if state.outbound_drag.as_ref().is_some_and(|d| d.grabbing) {
++                        let root_x = (event.root_x >> 16) as i16;
++                        let root_y = (event.root_y >> 16) as i16;
++                        state.update_outbound_drag_motion(root_x, root_y);
++                        return Some(());
++                    }
++                }
+                 let window = self.get_window(event.event)?;
+                 let mut state = self.0.borrow_mut();
+                 let pointer_lock_warp = if let Some(lock) = state.pointer_lock.as_mut()
+@@ -2758,6 +2944,148 @@ fn xdnd_send_status(
+     xcb_connection.flush().log_err();
+ }
+ 
++impl X11ClientState {
++    fn find_xdnd_target(&self, root_x: i16, root_y: i16, skip: xproto::Window) -> Option<(xproto::Window, xproto::Window, u32)> {
++        let root = self.xcb_connection.setup().roots[self.x_root_index].root;
++        let mut current = root;
++        let mut last_aware: Option<(xproto::Window, xproto::Window, u32)> = None;
++        for _ in 0..32 {
++            let reply = self
++                .xcb_connection
++                .translate_coordinates(root, current, root_x, root_y)
++                .ok()
++                .and_then(|c| c.reply().ok())?;
++            let child = reply.child;
++            if child == x11rb::NONE || child == skip {
++                break;
++            }
++            if let Some((proxy, version)) = self.query_xdnd_aware(child) {
++                last_aware = Some((child, proxy, version));
++            }
++            current = child;
++        }
++        last_aware
++    }
++
++    fn query_xdnd_aware(&self, win: xproto::Window) -> Option<(xproto::Window, u32)> {
++        let proxy = self
++            .xcb_connection
++            .get_property(false, win, self.atoms.XdndProxy, AtomEnum::WINDOW, 0, 1)
++            .ok()
++            .and_then(|c| c.reply().ok())
++            .and_then(|r| r.value32()?.next())
++            .filter(|&w| w != x11rb::NONE)
++            .unwrap_or(win);
++        let version = self
++            .xcb_connection
++            .get_property(false, proxy, self.atoms.XdndAware, AtomEnum::ANY, 0, 1)
++            .ok()
++            .and_then(|c| c.reply().ok())
++            .and_then(|r| r.value32()?.next())?;
++        if version > 0 {
++            Some((proxy, version.min(5)))
++        } else {
++            None
++        }
++    }
++
++    fn send_xdnd_client_message(&self, dest: xproto::Window, type_: u32, data: [u32; 5]) {
++        let msg = ClientMessageEvent {
++            format: 32,
++            window: dest,
++            type_,
++            data: ClientMessageData::from(data),
++            sequence: 0,
++            response_type: xproto::CLIENT_MESSAGE_EVENT,
++        };
++        let _ = self
++            .xcb_connection
++            .send_event(false, dest, EventMask::NO_EVENT, msg);
++    }
++
++    fn update_outbound_drag_motion(&mut self, root_x: i16, root_y: i16) {
++        let Some(source_window) = self.outbound_drag.as_ref().map(|d| d.source_window) else {
++            return;
++        };
++        let found = self.find_xdnd_target(root_x, root_y, source_window);
++        let new_target = found.map(|(w, _, _)| w);
++        let new_proxy = found.map(|(_, p, _)| p);
++        let new_version = found.map(|(_, _, v)| v).unwrap_or(5);
++
++        let prev_proxy = self.outbound_drag.as_ref().and_then(|d| d.target_proxy);
++        let prev_target = self.outbound_drag.as_ref().and_then(|d| d.target_window);
++        if prev_target != new_target {
++            if let Some(old_dest) = prev_proxy {
++                self.send_xdnd_client_message(old_dest, self.atoms.XdndLeave, [source_window, 0, 0, 0, 0]);
++            }
++            if let Some(dest) = new_proxy {
++                let flags = (new_version << 24) | 1;
++                let a0 = self.outbound_drag.as_ref().and_then(|d| d.offers.first()).map_or(0, |(a, _)| *a);
++                let a1 = self.outbound_drag.as_ref().and_then(|d| d.offers.get(1)).map_or(0, |(a, _)| *a);
++                let a2 = self.outbound_drag.as_ref().and_then(|d| d.offers.get(2)).map_or(0, |(a, _)| *a);
++                self.send_xdnd_client_message(
++                    dest,
++                    self.atoms.XdndEnter,
++                    [source_window, flags, a0, a1, a2],
++                );
++            }
++            if let Some(drag) = self.outbound_drag.as_mut() {
++                drag.target_window = new_target;
++                drag.target_proxy = new_proxy;
++                drag.accepted = false;
++            }
++        }
++        if let Some(dest) = new_proxy {
++            let coords = (((root_x as u16) as u32) << 16) | ((root_y as u16) as u32);
++            self.send_xdnd_client_message(
++                dest,
++                self.atoms.XdndPosition,
++                [
++                    source_window,
++                    0,
++                    coords,
++                    x11rb::CURRENT_TIME,
++                    self.atoms.XdndActionCopy,
++                ],
++            );
++        }
++        let _ = self.xcb_connection.flush();
++    }
++
++    fn finish_outbound_drag(&mut self) {
++        let _ = self.xcb_connection.ungrab_pointer(x11rb::CURRENT_TIME);
++        let action = self.outbound_drag.as_mut().map(|drag| {
++            drag.grabbing = false;
++            (drag.source_window, drag.target_proxy, drag.accepted)
++        });
++        if let Some((source_window, Some(dest), true)) = action {
++            self.send_xdnd_client_message(
++                dest,
++                self.atoms.XdndDrop,
++                [source_window, 0, x11rb::CURRENT_TIME, 0, 0],
++            );
++        } else {
++            if let Some((source_window, Some(dest), false)) = action {
++                self.send_xdnd_client_message(dest, self.atoms.XdndLeave, [source_window, 0, 0, 0, 0]);
++            }
++            self.outbound_drag = None;
++        }
++        let _ = self.xcb_connection.flush();
++    }
++
++    fn cancel_outbound_drag(&mut self) {
++        if let Some(drag) = self.outbound_drag.take() {
++            if drag.grabbing {
++                let _ = self.xcb_connection.ungrab_pointer(x11rb::CURRENT_TIME);
++            }
++            if let Some(dest) = drag.target_proxy {
++                self.send_xdnd_client_message(dest, self.atoms.XdndLeave, [drag.source_window, 0, 0, 0, 0]);
++            }
++            let _ = self.xcb_connection.flush();
++        }
++    }
++}
++
+ /// Recomputes `pointer_device_states` by querying all pointer devices.
+ /// When a device is present in `scroll_values_to_preserve`, its value for `ScrollAxisState.scroll_value` is used.
+ fn current_pointer_device_states(
+diff --git a/crates/gpui_linux/src/linux/x11/window.rs b/crates/gpui_linux/src/linux/x11/window.rs
+index 0332d08..8ef9a9b 100644
+--- a/crates/gpui_linux/src/linux/x11/window.rs
++++ b/crates/gpui_linux/src/linux/x11/window.rs
+@@ -48,7 +48,10 @@ x11rb::atom_manager! {
+         XdndFinished,
+         XdndTypeList,
+         XdndActionCopy,
++        XdndProxy,
++        TARGETS,
+         TextUriList: b"text/uri-list",
++        TextMozUrl: b"text/x-moz-url",
+         UTF8_STRING,
+         TEXT,
+         STRING,
+@@ -2046,6 +2049,11 @@ impl PlatformWindow for X11Window {
+         client.set_cursor_clip(self.0.x_window, bounds);
+     }
+ 
++    fn start_external_url_drag(&self, url: &str, title: Option<&str>) -> bool {
++        let client = self.0.state.borrow().client.clone();
++        client.start_external_url_drag(self.0.x_window, url, title)
++    }
++
+     fn play_system_bell(&self) {
+         // Volume 0% means don't increase or decrease from system volume
+         let _ = self.0.xcb.bell(0);
+diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
+index 64164c4..6c7bb06 100644
+--- a/crates/gpui_windows/src/events.rs
++++ b/crates/gpui_windows/src/events.rs
+@@ -29,6 +29,7 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
+ pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
+ pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_USER + 10;
+ pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_USER + 11;
++pub(crate) const WM_GPUI_START_EXTERNAL_URL_DRAG: u32 = WM_USER + 12;
+ 
+ const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+ 
+@@ -162,7 +163,8 @@ impl WindowsWindowInner {
+             WM_GPUI_PRESENTABILITY_CHANGED => self.handle_presentability_changed(wparam),
+             WM_GPUI_CURSOR_STYLE_CHANGED
+             | WM_GPUI_FORCE_UPDATE_WINDOW
+-            | WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
++            | WM_GPUI_GPU_DEVICE_LOST
++            | WM_GPUI_START_EXTERNAL_URL_DRAG => self.handle_gpui_events(handle, msg, wparam, lparam),
+             _ => None,
+         };
+         if let Some(n) = handled {
+@@ -1360,6 +1362,13 @@ impl WindowsWindowInner {
+             WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
+             WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
+             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
++            WM_GPUI_START_EXTERNAL_URL_DRAG => {
++                let pending = self.state.pending_url_drag.borrow_mut().take();
++                if let Some((url, title)) = pending {
++                    crate::run_url_drag(&url, title.as_deref());
++                }
++                Some(0)
++            }
+             _ => unreachable!(),
+         }
+     }
+diff --git a/crates/gpui_windows/src/gpui_windows.rs b/crates/gpui_windows/src/gpui_windows.rs
+index 726bcf6..c0e6976 100644
+--- a/crates/gpui_windows/src/gpui_windows.rs
++++ b/crates/gpui_windows/src/gpui_windows.rs
+@@ -16,6 +16,7 @@ mod keyboard;
+ mod platform;
+ mod system_notifications;
+ mod system_settings;
++mod url_drag;
+ mod util;
+ mod vsync;
+ mod window;
+@@ -34,6 +35,7 @@ pub(crate) use keyboard::*;
+ pub(crate) use platform::*;
+ pub(crate) use system_notifications::*;
+ pub(crate) use system_settings::*;
++pub(crate) use url_drag::*;
+ pub(crate) use util::*;
+ pub(crate) use vsync::*;
+ pub(crate) use window::*;
+diff --git a/crates/gpui_windows/src/url_drag.rs b/crates/gpui_windows/src/url_drag.rs
+new file mode 100644
+index 0000000..bc084d9
+--- /dev/null
++++ b/crates/gpui_windows/src/url_drag.rs
+@@ -0,0 +1,338 @@
++//! Outbound Windows OLE drag-and-drop for URLs (e.g. dragging a chat link onto a browser tab
++//! bar, address bar, bookmarks bar, or desktop).
++
++use std::cell::Cell;
++use std::sync::LazyLock;
++
++use windows::Win32::{
++    Foundation::{
++        DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC,
++        E_NOTIMPL, E_POINTER, GlobalFree, HGLOBAL, OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK,
++    },
++    System::{
++        Com::{
++            DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
++            IEnumFORMATETC, IEnumFORMATETC_Impl, IEnumSTATDATA, STGMEDIUM, STGMEDIUM_0,
++            TYMED_HGLOBAL,
++        },
++        DataExchange::RegisterClipboardFormatW,
++        Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
++        Ole::{
++            CF_TEXT, CF_UNICODETEXT, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DoDragDrop,
++            IDropSource, IDropSource_Impl,
++        },
++        SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS},
++    },
++    UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_LBUTTON},
++};
++use windows::core::{BOOL, Error, HRESULT, PCWSTR, implement, w};
++
++static CF_UNIFORM_RESOURCE_LOCATOR_W: LazyLock<u16> =
++    LazyLock::new(|| register_format(w!("UniformResourceLocatorW")));
++static CF_UNIFORM_RESOURCE_LOCATOR_A: LazyLock<u16> =
++    LazyLock::new(|| register_format(w!("UniformResourceLocator")));
++static CF_MOZ_URL: LazyLock<u16> = LazyLock::new(|| register_format(w!("text/x-moz-url")));
++
++fn register_format(name: PCWSTR) -> u16 {
++    let id = unsafe { RegisterClipboardFormatW(name) };
++    debug_assert!(id <= u16::MAX as u32);
++    id as u16
++}
++
++fn format_etc(cf: u16) -> FORMATETC {
++    FORMATETC {
++        cfFormat: cf,
++        ptd: std::ptr::null_mut(),
++        dwAspect: DVASPECT_CONTENT.0,
++        lindex: -1,
++        tymed: TYMED_HGLOBAL.0 as u32,
++    }
++}
++
++fn alloc_hglobal(bytes: &[u8]) -> windows::core::Result<HGLOBAL> {
++    unsafe {
++        let hglobal = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;
++        let ptr = GlobalLock(hglobal) as *mut u8;
++        if ptr.is_null() {
++            let _ = GlobalFree(Some(hglobal));
++            return Err(Error::from_thread());
++        }
++        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
++        let _ = GlobalUnlock(hglobal);
++        Ok(hglobal)
++    }
++}
++
++fn encode_utf16_nul(s: &str) -> Vec<u8> {
++    let mut out = Vec::with_capacity((s.len() + 1) * 2);
++    for unit in s.encode_utf16() {
++        out.extend_from_slice(&unit.to_le_bytes());
++    }
++    out.extend_from_slice(&[0, 0]);
++    out
++}
++
++fn encode_ascii_nul(s: &str) -> Vec<u8> {
++    let mut out = Vec::with_capacity(s.len() + 1);
++    out.extend_from_slice(s.as_bytes());
++    out.push(0);
++    out
++}
++
++struct FormatEntry {
++    cf: u16,
++    bytes: Vec<u8>,
++}
++
++#[implement(IEnumFORMATETC)]
++struct FormatEnum {
++    formats: Vec<FORMATETC>,
++    index: Cell<usize>,
++}
++
++#[allow(non_snake_case)]
++impl IEnumFORMATETC_Impl for FormatEnum_Impl {
++    fn Next(&self, celt: u32, rgelt: *mut FORMATETC, pceltfetched: *mut u32) -> HRESULT {
++        if rgelt.is_null() {
++            return E_POINTER;
++        }
++        if celt > 1 && pceltfetched.is_null() {
++            return E_POINTER;
++        }
++        let mut fetched = 0u32;
++        let mut idx = self.index.get();
++        while fetched < celt && idx < self.formats.len() {
++            unsafe {
++                *rgelt.add(fetched as usize) = self.formats[idx];
++            }
++            idx += 1;
++            fetched += 1;
++        }
++        self.index.set(idx);
++        if !pceltfetched.is_null() {
++            unsafe {
++                *pceltfetched = fetched;
++            }
++        }
++        if fetched == celt { S_OK } else { S_FALSE }
++    }
++
++    fn Skip(&self, celt: u32) -> windows::core::Result<()> {
++        let next = self.index.get().saturating_add(celt as usize);
++        if next <= self.formats.len() {
++            self.index.set(next);
++            Ok(())
++        } else {
++            self.index.set(self.formats.len());
++            Err(Error::from(S_FALSE))
++        }
++    }
++
++    fn Reset(&self) -> windows::core::Result<()> {
++        self.index.set(0);
++        Ok(())
++    }
++
++    fn Clone(&self) -> windows::core::Result<IEnumFORMATETC> {
++        let cloned = FormatEnum {
++            formats: self.formats.clone(),
++            index: Cell::new(self.index.get()),
++        };
++        Ok(cloned.into())
++    }
++}
++
++#[implement(IDataObject)]
++struct UrlDataObject {
++    entries: Vec<FormatEntry>,
++}
++
++impl UrlDataObject {
++    fn new(url: &str, title: Option<&str>) -> Self {
++        let utf16_url = encode_utf16_nul(url);
++        let ansi_url = encode_ascii_nul(url);
++        let moz_title = title
++            .map(str::trim)
++            .filter(|t| !t.is_empty())
++            .unwrap_or(url);
++        let moz_url = encode_utf16_nul(&format!("{url}\n{moz_title}"));
++
++        let mut entries = Vec::with_capacity(5);
++        if *CF_UNIFORM_RESOURCE_LOCATOR_W != 0 {
++            entries.push(FormatEntry {
++                cf: *CF_UNIFORM_RESOURCE_LOCATOR_W,
++                bytes: utf16_url.clone(),
++            });
++        }
++        if *CF_UNIFORM_RESOURCE_LOCATOR_A != 0 {
++            entries.push(FormatEntry {
++                cf: *CF_UNIFORM_RESOURCE_LOCATOR_A,
++                bytes: ansi_url.clone(),
++            });
++        }
++        if *CF_MOZ_URL != 0 {
++            entries.push(FormatEntry {
++                cf: *CF_MOZ_URL,
++                bytes: moz_url,
++            });
++        }
++        entries.push(FormatEntry {
++            cf: CF_UNICODETEXT.0,
++            bytes: utf16_url,
++        });
++        entries.push(FormatEntry {
++            cf: CF_TEXT.0,
++            bytes: ansi_url,
++        });
++        Self { entries }
++    }
++
++    fn find(&self, fmt: &FORMATETC) -> Option<&[u8]> {
++        if (fmt.tymed & TYMED_HGLOBAL.0 as u32) == 0 {
++            return None;
++        }
++        if fmt.dwAspect != DVASPECT_CONTENT.0 {
++            return None;
++        }
++        self.entries
++            .iter()
++            .find(|e| e.cf == fmt.cfFormat)
++            .map(|e| e.bytes.as_slice())
++    }
++}
++
++#[allow(non_snake_case)]
++impl IDataObject_Impl for UrlDataObject_Impl {
++    fn GetData(&self, pformatetcin: *const FORMATETC) -> windows::core::Result<STGMEDIUM> {
++        if pformatetcin.is_null() {
++            return Err(Error::from(E_POINTER));
++        }
++        let fmt = unsafe { &*pformatetcin };
++        let Some(bytes) = self.find(fmt) else {
++            return Err(Error::from(DV_E_FORMATETC));
++        };
++        let hglobal = alloc_hglobal(bytes)?;
++        Ok(STGMEDIUM {
++            tymed: TYMED_HGLOBAL.0 as u32,
++            u: STGMEDIUM_0 { hGlobal: hglobal },
++            pUnkForRelease: std::mem::ManuallyDrop::new(None),
++        })
++    }
++
++    fn GetDataHere(
++        &self,
++        _pformatetc: *const FORMATETC,
++        _pmedium: *mut STGMEDIUM,
++    ) -> windows::core::Result<()> {
++        Err(Error::from(E_NOTIMPL))
++    }
++
++    fn QueryGetData(&self, pformatetc: *const FORMATETC) -> HRESULT {
++        if pformatetc.is_null() {
++            return E_POINTER;
++        }
++        let fmt = unsafe { &*pformatetc };
++        if self.find(fmt).is_some() {
++            S_OK
++        } else {
++            DV_E_FORMATETC
++        }
++    }
++
++    fn GetCanonicalFormatEtc(
++        &self,
++        _pformatectin: *const FORMATETC,
++        pformatetcout: *mut FORMATETC,
++    ) -> HRESULT {
++        if !pformatetcout.is_null() {
++            unsafe {
++                (*pformatetcout).ptd = std::ptr::null_mut();
++            }
++        }
++        windows::Win32::Foundation::DATA_S_SAMEFORMATETC
++    }
++
++    fn SetData(
++        &self,
++        _pformatetc: *const FORMATETC,
++        _pmedium: *const STGMEDIUM,
++        _frelease: BOOL,
++    ) -> windows::core::Result<()> {
++        Err(Error::from(E_NOTIMPL))
++    }
++
++    fn EnumFormatEtc(&self, dwdirection: u32) -> windows::core::Result<IEnumFORMATETC> {
++        if dwdirection != DATADIR_GET.0 as u32 {
++            return Err(Error::from(E_NOTIMPL));
++        }
++        let formats = self.entries.iter().map(|e| format_etc(e.cf)).collect();
++        let enumerator = FormatEnum {
++            formats,
++            index: Cell::new(0),
++        };
++        Ok(enumerator.into())
++    }
++
++    fn DAdvise(
++        &self,
++        _pformatetc: *const FORMATETC,
++        _advf: u32,
++        _padvsink: windows::core::Ref<IAdviseSink>,
++    ) -> windows::core::Result<u32> {
++        Err(Error::from(OLE_E_ADVISENOTSUPPORTED))
++    }
++
++    fn DUnadvise(&self, _dwconnection: u32) -> windows::core::Result<()> {
++        Err(Error::from(OLE_E_ADVISENOTSUPPORTED))
++    }
++
++    fn EnumDAdvise(&self) -> windows::core::Result<IEnumSTATDATA> {
++        Err(Error::from(OLE_E_ADVISENOTSUPPORTED))
++    }
++}
++
++#[implement(IDropSource)]
++struct UrlDropSource;
++
++#[allow(non_snake_case)]
++impl IDropSource_Impl for UrlDropSource_Impl {
++    fn QueryContinueDrag(&self, fescapepressed: BOOL, grfkeystate: MODIFIERKEYS_FLAGS) -> HRESULT {
++        if fescapepressed.as_bool() {
++            return DRAGDROP_S_CANCEL;
++        }
++        if (grfkeystate & MK_LBUTTON) == MODIFIERKEYS_FLAGS(0) {
++            return DRAGDROP_S_DROP;
++        }
++        S_OK
++    }
++
++    fn GiveFeedback(&self, _dweffect: DROPEFFECT) -> HRESULT {
++        DRAGDROP_S_USEDEFAULTCURSORS
++    }
++}
++
++/// Runs a native OLE `DoDragDrop` loop for `url` (with optional `title`).
++/// Must be called at the top level of the Win32 message loop (never while GPUI borrows `App`).
++pub(crate) fn run_url_drag(url: &str, title: Option<&str>) {
++    if url.is_empty() {
++        return;
++    }
++    let left_down = (unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } & (0x8000u16 as i16)) != 0;
++    if !left_down {
++        return;
++    }
++    unsafe {
++        let _ = ReleaseCapture();
++    }
++    let data_object: IDataObject = UrlDataObject::new(url, title).into();
++    let drop_source: IDropSource = UrlDropSource.into();
++    let mut effect = DROPEFFECT::default();
++    let _ = unsafe {
++        DoDragDrop(
++            &data_object,
++            &drop_source,
++            DROPEFFECT_COPY | DROPEFFECT_LINK,
++            &mut effect,
++        )
++    };
++}
+diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
+index a467598..c617e5a 100644
+--- a/crates/gpui_windows/src/window.rs
++++ b/crates/gpui_windows/src/window.rs
+@@ -93,6 +93,7 @@ pub struct WindowsWindowState {
+     pub mouse_position: Cell<Point<Pixels>>,
+     pub pointer_lock: RefCell<Option<Box<dyn FnMut(f32, f32)>>>,
+     pub cursor_clip: Cell<Option<Bounds<Pixels>>>,
++    pub pending_url_drag: RefCell<Option<(String, Option<String>)>>,
+ }
+ 
+ pub(crate) struct WindowsWindowInner {
+@@ -197,6 +198,7 @@ impl WindowsWindowState {
+             mouse_position: Cell::new(Point::default()),
+             pointer_lock: RefCell::new(None),
+             cursor_clip: Cell::new(None),
++            pending_url_drag: RefCell::new(None),
+         })
+     }
+ 
+@@ -1247,6 +1249,22 @@ impl PlatformWindow for WindowsWindow {
+         self.0.set_cursor_clip(bounds);
+     }
+ 
++    fn start_external_url_drag(&self, url: &str, title: Option<&str>) -> bool {
++        if url.is_empty() {
++            return false;
++        }
++        *self.0.state.pending_url_drag.borrow_mut() = Some((url.to_string(), title.map(str::to_string)));
++        unsafe {
++            PostMessageW(
++                Some(self.0.hwnd),
++                WM_GPUI_START_EXTERNAL_URL_DRAG,
++                WPARAM(self.0.validation_number),
++                LPARAM(0),
++            )
++            .is_ok()
++        }
++    }
++
+     fn a11y_init(&self, callbacks: gpui::A11yCallbacks) {
+         let action_handler = A11yActionHandler(callbacks.action);
+         let is_focused = unsafe { GetForegroundWindow() } == self.0.hwnd;
+@@ -1312,13 +1330,16 @@ impl accesskit::ActionHandler for A11yActionHandler {
+ }
+ 
+ #[implement(IDropTarget)]
+-struct WindowsDragDropHandler(pub Rc<WindowsWindowInner>);
++struct WindowsDragDropHandler {
++    window: Rc<WindowsWindowInner>,
++    accepts_files: Cell<bool>,
++}
+ 
+ impl WindowsDragDropHandler {
+     fn handle_drag_drop(&self, input: PlatformInput) {
+-        if let Some(mut func) = self.0.state.callbacks.input.take() {
++        if let Some(mut func) = self.window.state.callbacks.input.take() {
+             func(input);
+-            self.0.state.callbacks.input.set(Some(func));
++            self.window.state.callbacks.input.set(Some(func));
+         }
+     }
+ }
+@@ -1343,6 +1364,7 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+             };
+             let cursor_position = POINT { x: pt.x, y: pt.y };
+             if idata_obj.QueryGetData(&config as _) == S_OK {
++                self.accepts_files.set(true);
+                 *pdweffect = DROPEFFECT_COPY;
+                 let Some(mut idata) = idata_obj.GetData(&config as _).log_err() else {
+                     return Ok(());
+@@ -1359,10 +1381,10 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+                 });
+                 ReleaseStgMedium(&mut idata);
+                 let mut cursor_position = cursor_position;
+-                ScreenToClient(self.0.hwnd, &mut cursor_position)
++                ScreenToClient(self.window.hwnd, &mut cursor_position)
+                     .ok()
+                     .log_err();
+-                let scale_factor = self.0.state.scale_factor.get();
++                let scale_factor = self.window.state.scale_factor.get();
+                 let input = PlatformInput::FileDrop(FileDropEvent::Entered {
+                     position: logical_point(
+                         cursor_position.x as f32,
+@@ -1373,11 +1395,12 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+                 });
+                 self.handle_drag_drop(input);
+             } else {
++                self.accepts_files.set(false);
+                 *pdweffect = DROPEFFECT_NONE;
+             }
+-            self.0
++            self.window
+                 .drop_target_helper
+-                .DragEnter(self.0.hwnd, idata_obj, &cursor_position, *pdweffect)
++                .DragEnter(self.window.hwnd, idata_obj, &cursor_position, *pdweffect)
+                 .log_err();
+         }
+         Ok(())
+@@ -1390,17 +1413,27 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+         pdweffect: *mut DROPEFFECT,
+     ) -> windows::core::Result<()> {
+         let mut cursor_position = POINT { x: pt.x, y: pt.y };
++        if !self.accepts_files.get() {
++            unsafe {
++                *pdweffect = DROPEFFECT_NONE;
++                self.window
++                    .drop_target_helper
++                    .DragOver(&cursor_position, *pdweffect)
++                    .log_err();
++            }
++            return Ok(());
++        }
+         unsafe {
+             *pdweffect = DROPEFFECT_COPY;
+-            self.0
++            self.window
+                 .drop_target_helper
+                 .DragOver(&cursor_position, *pdweffect)
+                 .log_err();
+-            ScreenToClient(self.0.hwnd, &mut cursor_position)
++            ScreenToClient(self.window.hwnd, &mut cursor_position)
+                 .ok()
+                 .log_err();
+         }
+-        let scale_factor = self.0.state.scale_factor.get();
++        let scale_factor = self.window.state.scale_factor.get();
+         let input = PlatformInput::FileDrop(FileDropEvent::Pending {
+             position: logical_point(
+                 cursor_position.x as f32,
+@@ -1414,11 +1447,14 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+     }
+ 
+     fn DragLeave(&self) -> windows::core::Result<()> {
++        let was_files = self.accepts_files.replace(false);
+         unsafe {
+-            self.0.drop_target_helper.DragLeave().log_err();
++            self.window.drop_target_helper.DragLeave().log_err();
++        }
++        if was_files {
++            let input = PlatformInput::FileDrop(FileDropEvent::Exited);
++            self.handle_drag_drop(input);
+         }
+-        let input = PlatformInput::FileDrop(FileDropEvent::Exited);
+-        self.handle_drag_drop(input);
+ 
+         Ok(())
+     }
+@@ -1430,19 +1466,30 @@ impl IDropTarget_Impl for WindowsDragDropHandler_Impl {
+         pt: &POINTL,
+         pdweffect: *mut DROPEFFECT,
+     ) -> windows::core::Result<()> {
++        let was_files = self.accepts_files.replace(false);
+         let idata_obj = pdataobj.ok()?;
+         let mut cursor_position = POINT { x: pt.x, y: pt.y };
++        if !was_files {
++            unsafe {
++                *pdweffect = DROPEFFECT_NONE;
++                self.window
++                    .drop_target_helper
++                    .Drop(idata_obj, &cursor_position, *pdweffect)
++                    .log_err();
++            }
++            return Ok(());
++        }
+         unsafe {
+             *pdweffect = DROPEFFECT_COPY;
+-            self.0
++            self.window
+                 .drop_target_helper
+                 .Drop(idata_obj, &cursor_position, *pdweffect)
+                 .log_err();
+-            ScreenToClient(self.0.hwnd, &mut cursor_position)
++            ScreenToClient(self.window.hwnd, &mut cursor_position)
+                 .ok()
+                 .log_err();
+         }
+-        let scale_factor = self.0.state.scale_factor.get();
++        let scale_factor = self.window.state.scale_factor.get();
+         let input = PlatformInput::FileDrop(FileDropEvent::Submit {
+             position: logical_point(
+                 cursor_position.x as f32,
+@@ -1685,7 +1732,10 @@ fn get_module_handle() -> HMODULE {
+ 
+ fn register_drag_drop(window: &Rc<WindowsWindowInner>) -> Result<()> {
+     let window_handle = window.hwnd;
+-    let handler = WindowsDragDropHandler(window.clone());
++    let handler = WindowsDragDropHandler {
++        window: window.clone(),
++        accepts_files: Cell::new(false),
++    };
+     // The lifetime of `IDropTarget` is handled by Windows, it won't release until
+     // we call `RevokeDragDrop`.
+     // So, it's safe to drop it here.

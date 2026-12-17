@@ -217,11 +217,13 @@ pub struct Caret {
     pub pos: RowPos,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Drag {
     None,
     /// Selecting text.
     Select,
+    /// Holding left-click on an external link before dragging past the OS drag threshold.
+    Link { url: String, start: Point<Pixels> },
     /// Dragging the scrollbar thumb: the grab offset inside the thumb.
     Bar(f32),
 }
@@ -2252,7 +2254,7 @@ impl MessageList {
     }
 
     pub(super) fn mouse_move(&mut self, event: &MouseMoveEvent, hitbox: &Hitbox, window: &mut Window, cx: &mut Context<Self>) {
-        match self.drag {
+        match self.drag.clone() {
             Drag::Bar(grab) => {
                 let geometry = super::element::BarGeometry::of(self);
                 let thumb_top = f32::from(event.position.y - self.bounds.top()) - grab;
@@ -2268,6 +2270,29 @@ impl MessageList {
                 }
             }
             Drag::Select => self.drag = Drag::None,
+            Drag::Link { url, start } if event.pressed_button == Some(MouseButton::Left) => {
+                let dx = f32::from(event.position.x - start.x);
+                let dy = f32::from(event.position.y - start.y);
+                if dx * dx + dy * dy >= 36. {
+                    self.drag = Drag::None;
+                    self.pressed = None;
+                    window.release_pointer();
+                    if !window.start_external_url_drag(&url, None) {
+                        self.drag = Drag::Select;
+                        window.capture_pointer(hitbox.id);
+                        self.pointer = event.position;
+                        if self.extend_selection(event.position, cx) {
+                            cx.notify();
+                        }
+                    } else {
+                        cx.notify();
+                    }
+                }
+            }
+            Drag::Link { .. } => {
+                self.drag = Drag::None;
+                window.release_pointer();
+            }
             Drag::None => {
                 if self.update_hover(event.position, hitbox.is_hovered(window), cx) {
                     cx.notify();
@@ -2358,7 +2383,26 @@ impl MessageList {
             _ => Some((caret.clone(), caret)),
         };
         if event.click_count == 1 {
-            self.drag = Drag::Select;
+            let drag_url = if !event.modifiers.shift && !event.modifiers.alt
+                && let Target::Link(span_idx) = hit.target
+            {
+                let entry = &self.core.entries[index];
+                entry.layout.as_ref().and_then(|layout| {
+                    let doc = layout.document()?;
+                    let span = doc.spans().get(span_idx as usize)?;
+                    if matches!(span.kind, decibell_richtext::SpanKind::Link { invite: true, .. }) {
+                        return None;
+                    }
+                    let raw = doc.text(&entry.message.content, span);
+                    decibell_unfurl::links::external_link_target(raw)
+                })
+            } else {
+                None
+            };
+            self.drag = match drag_url {
+                Some(url) => Drag::Link { url, start: event.position },
+                None => Drag::Select,
+            };
             window.capture_pointer(hitbox.id);
         }
         cx.notify();

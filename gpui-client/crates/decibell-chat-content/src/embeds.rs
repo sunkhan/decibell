@@ -26,7 +26,7 @@ use decibell_richtext::EmbedKind;
 use decibell_text::Wrapping;
 use decibell_ui::{ActiveTheme as _, identity};
 use decibell_unfurl::{LinkPreview, LinkPreviewImage, SitePreview};
-use gpui::{AnyElement, App, Bounds, Corners, EntityId, Hsla, MouseButton, Pixels, SharedString, Subscription, Task, Window, div, prelude::*, px};
+use gpui::{AnyElement, App, Bounds, Corners, EntityId, Hsla, MouseButton, MouseMoveEvent, Pixels, Point, SharedString, Subscription, Task, Window, div, prelude::*, px};
 
 use crate::pictures::{Fit, Look, PicKey, Pictures, Source, Spec, Want};
 use crate::sizing::{self, MediaKind};
@@ -90,6 +90,8 @@ pub struct EmbedsSlot {
     sized_by_pixels: Rc<RefCell<HashSet<Source>>>,
     /// Community pictures asked of central (once per version).
     asked_pictures: Rc<RefCell<HashSet<(ServerId, SharedString)>>>,
+    /// In-progress click-and-drag on a link preview title (`(url, title, press_pos, dragged)`).
+    url_drag: Rc<RefCell<Option<(String, Option<String>, Point<Pixels>, bool)>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -149,7 +151,7 @@ impl EmbedsSlot {
                 }
             }));
         }
-        EmbedsSlot { links: RefCell::default(), joins: Rc::default(), sized_by_pixels, asked_pictures, _subscriptions: subscriptions }
+        EmbedsSlot { links: RefCell::default(), joins: Rc::default(), sized_by_pixels, asked_pictures, url_drag: Rc::default(), _subscriptions: subscriptions }
     }
 
     /// The lone-link rule (installed as `ChatSlots::text_hidden`).
@@ -650,15 +652,48 @@ impl EmbedsSlot {
         }
         if let Some(title) = site.title.as_deref().filter(|s| !s.is_empty()) {
             let url = site.url.clone();
+            let drag_url = decibell_unfurl::links::external_link_target(&url);
+            let drag_title = title.to_string();
+            let drag_down = self.url_drag.clone();
+            let drag_move = self.url_drag.clone();
+            let drag_click = self.url_drag.clone();
             column = column.child(
                 div()
                     .id(SharedString::from(format!("site-title-{}-{}", message.id, site.url)))
                     .mt(px(2.))
                     .cursor_pointer()
                     .child(exact(title, &style.site_title, clamp_anywhere(2)))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+                        cx.stop_propagation();
+                        *drag_down.borrow_mut() = drag_url
+                            .as_ref()
+                            .map(|u| (u.clone(), Some(drag_title.clone()), event.position, false));
+                    })
+                    .on_mouse_move(move |event: &MouseMoveEvent, window, _| {
+                        let mut slot = drag_move.borrow_mut();
+                        if event.pressed_button != Some(MouseButton::Left) {
+                            *slot = None;
+                            return;
+                        }
+                        if let Some((u, t, start, dragged)) = slot.as_mut()
+                            && !*dragged
+                        {
+                            let dx = f32::from(event.position.x - start.x);
+                            let dy = f32::from(event.position.y - start.y);
+                            if dx * dx + dy * dy >= 36. {
+                                *dragged = true;
+                                let u = u.clone();
+                                let t = t.clone();
+                                drop(slot);
+                                window.start_external_url_drag(&u, t.as_deref());
+                            }
+                        }
+                    })
                     .on_click(move |_, _, cx| {
-                        if let Some(target) = decibell_unfurl::links::external_link_target(&url) {
+                        let was_dragged = drag_click.borrow_mut().take().is_some_and(|(_, _, _, dragged)| dragged);
+                        if !was_dragged
+                            && let Some(target) = decibell_unfurl::links::external_link_target(&url)
+                        {
                             decibell_ui::open_external(&target, cx);
                         }
                     }),
