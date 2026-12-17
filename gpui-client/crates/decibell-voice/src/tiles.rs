@@ -24,8 +24,9 @@ use decibell_ui::motion::mix;
 use decibell_ui::{ActiveTheme as _, DismissEvent, FontRole, Icon, IconName, Label, Popover, Side, Spinner, title_tooltip};
 use decibell_video::{Fit, VideoView, Viewer};
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, ClickEvent, Context, Hsla, ImageSource, IntoElement, MouseButton,
-    MouseDownEvent, ObjectFit, Pixels, Point, Render, SharedString, Window, div, img, point, prelude::*, px,
+    Animation, AnimationExt as _, AnyElement, App, Bounds, ClickEvent, Context, Element, GlobalElementId, Hsla,
+    ImageSource, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, ObjectFit, Pixels, Point,
+    Render, SharedString, Window, div, img, point, prelude::*, px,
 };
 
 use crate::layout::avatar_for;
@@ -101,6 +102,16 @@ impl ParticipantTile {
     /// The width the stage gave it.
     pub fn width(&self) -> f32 {
         self.data.width
+    }
+
+    /// Last measured window bounds of this tile (used by exit animations when a participant leaves).
+    pub fn last_bounds(&self) -> Bounds<Pixels> {
+        self.bounds.get()
+    }
+
+    /// Latest participant snapshot drawn by this tile.
+    pub fn data(&self) -> &PersonData {
+        &self.data
     }
 
     /// The stage's latest word on this tile: redraws only when it changed. The width alone needs
@@ -291,6 +302,140 @@ impl Render for ParticipantTile {
                 .into_any_element()
         }
     }
+}
+
+// ── leaving participant tile ─────────────────────────────────────────────────────────────
+
+/// Paints a child scaled around its centre on the GPU so exiting tiles shrink smoothly without
+/// reflowing text or avatars.
+struct ScaledTile {
+    scale: f32,
+    child: AnyElement,
+}
+
+impl Element for ScaledTile {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        window.with_scene_scale(bounds.center(), self.scale, |window| {
+            self.child.paint(window, cx);
+        });
+    }
+}
+
+/// Non-interactive exit ghost for a participant who just left the voice stage: drifts slightly
+/// down, scales down smoothly, and fades out at their last screen bounds.
+pub fn render_leaving_tile(
+    d: &PersonData,
+    bounds: Bounds<Pixels>,
+    pane_origin: Point<Pixels>,
+    progress: f32,
+    cx: &App,
+) -> AnyElement {
+    let username = user_name(d.uid, &d.name, cx);
+    let shown = display_name(d.server, d.uid, &username, cx);
+    let theme = cx.theme();
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    let radius = theme.radius_lg;
+    let tint = mix(theme.color_bg_light, avatar_color(theme, person_slot(d.uid, &username)), theme.palette.tile_tint);
+    let avatar = avatar_for(height);
+    let lift = if height < 140. { 20. } else { 0. };
+    let meta = theme.scaled.text_meta;
+    let avatar_radius = theme.avatar_radius(px(avatar));
+    let inv = (1. - progress).max(0.);
+    let scale = 1. - 0.08 * progress;
+
+    let chip = div()
+        .absolute()
+        .bottom_2()
+        .left_2()
+        .flex()
+        .h(px(26.))
+        .max_w(px((width - 16.).max(0.)))
+        .items_center()
+        .gap_1p5()
+        .rounded(theme.radius_sm)
+        .bg(theme.color_bg_mid.opacity(0.8))
+        .px_2()
+        .child(
+            div().min_w_0().child(
+                Label::new(shown)
+                    .font(FontRole::Channel)
+                    .size(meta)
+                    .weight(500.)
+                    .color(theme.color_text_primary)
+                    .truncate(),
+            ),
+        );
+
+    let card = div()
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(bounds.size.width)
+        .h(bounds.size.height)
+        .pb(px(lift))
+        .rounded(radius)
+        .border_1()
+        .border_color(theme.color_border)
+        .bg(tint)
+        .shadow(theme.shadow_raised.clone())
+        .opacity(inv)
+        .child(div().relative().rounded(avatar_radius).child(UserAvatar::new(d.uid, username, avatar)))
+        .child(chip)
+        .into_any_element();
+
+    div()
+        .absolute()
+        .left(bounds.left() - pane_origin.x)
+        .top(bounds.top() - pane_origin.y + px(10. * progress))
+        .w(bounds.size.width)
+        .h(bounds.size.height)
+        .child(ScaledTile { scale, child: card })
+        .into_any_element()
 }
 
 // ── stream tile ──────────────────────────────────────────────────────────────────────────

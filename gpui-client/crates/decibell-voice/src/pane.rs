@@ -25,7 +25,7 @@ use decibell_model::live::voice::speaking::SpeakingChanged;
 use decibell_model::live::voice::streams::StreamInfo;
 use decibell_model::stores::overlays::modal;
 use decibell_model::stores::permissions::perm;
-use decibell_model::{Model, ServerId, Uid};
+use decibell_model::{ChannelId, Model, ServerId, Uid};
 use decibell_ui::motion::{self, CubicBezier, Transition};
 use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, ScrollArea, ScrollHandle, title_tooltip};
 use decibell_video::{Fit, VideoView, Viewer};
@@ -41,7 +41,7 @@ use crate::layout::{self, Mode, Stage, TILE_GAP};
 use crate::people::{People, PeopleHost, TileContext};
 use crate::scrim::black;
 use crate::state::VoiceUi;
-use crate::tiles::{HiddenStreamData, StreamData, StreamOverflowData, StreamOverflowTile, StreamTile};
+use crate::tiles::{HiddenStreamData, PersonData, StreamData, StreamOverflowData, StreamOverflowTile, StreamTile};
 use crate::volume::VolumeControl;
 
 /// Padding of the stage's scroll box (`p-6`): the measured content box is inside it.
@@ -54,6 +54,9 @@ const CHROME_TRANSITION: Transition = Transition::new(220, CubicBezier::new(0.16
 /// Smooth shrink animation when unfocusing a stream back into the grid.
 const UNFOCUS_DURATION: Duration = Duration::from_millis(260);
 const UNFOCUS_EASE: CubicBezier = CubicBezier::new(0.22, 1.0, 0.36, 1.0);
+/// Smooth fade + gentle shrink/drift when a participant leaves the voice channel.
+const LEAVE_TILE_DURATION: Duration = Duration::from_millis(240);
+const LEAVE_TILE_EASE: CubicBezier = CubicBezier::new(0.4, 0.0, 0.2, 1.0);
 
 /// Animates an unfocused stream smoothly from its focused stage bounds back into its grid tile.
 struct UnfocusAnim {
@@ -61,6 +64,14 @@ struct UnfocusAnim {
     viewer: Viewer,
     from: Bounds<Pixels>,
     started: Option<Instant>,
+}
+
+/// Snapshot of a participant tile that just left the voice channel, animating out at its old bounds.
+struct LeavingTile {
+    uid: Uid,
+    data: PersonData,
+    bounds: Bounds<Pixels>,
+    started: Instant,
 }
 
 /// What the pane draws, computed by [`VoicePane::relayout`].
@@ -115,6 +126,10 @@ pub struct VoicePane {
     fs_hide_timer: Option<Task<()>>,
     /// Active shrink animation when returning from a focused stream back to the grid.
     unfocus: Option<UnfocusAnim>,
+    /// Connected `(server, channel)` as of the last relayout (switching channels skips leave ghosts).
+    connected_channel: Option<(ServerId, ChannelId)>,
+    /// Recently departed participant tiles fading/shrinking out at their last measured bounds.
+    leaving_tiles: Vec<LeavingTile>,
     _subs: Vec<Subscription>,
     _watch: Watch,
 }
@@ -215,6 +230,8 @@ impl VoicePane {
             fs_chrome_awake: false,
             fs_hide_timer: None,
             unfocus: None,
+            connected_channel: None,
+            leaving_tiles: Vec::new(),
             _watch: watch,
         };
         pane.relayout(cx);
@@ -274,6 +291,35 @@ impl VoicePane {
             streamers: &streamers,
             width: tile_w,
         };
+        let focused = watching.focused.filter(|u| streamers.contains(u));
+        let same_channel = connected.is_some() && connected == self.connected_channel;
+        if !same_channel || focused.is_some() || cx.reduce_motion() {
+            self.leaving_tiles.clear();
+        } else {
+            let current_uids: HashSet<Uid> = participants.iter().map(|p| p.uid).collect();
+            self.leaving_tiles.retain(|t| !current_uids.contains(&t.uid));
+            if self.shown.focused.is_none() {
+                let now = Instant::now();
+                for (&uid, tile) in &self.people.tiles {
+                    if !current_uids.contains(&uid)
+                        && !self.leaving_tiles.iter().any(|t| t.uid == uid)
+                    {
+                        let t = tile.read(cx);
+                        let bounds = t.last_bounds();
+                        if bounds.size.width >= px(1.) && bounds.size.height >= px(1.) {
+                            self.leaving_tiles.push(LeavingTile {
+                                uid,
+                                data: t.data().clone(),
+                                bounds,
+                                started: now,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        self.connected_channel = connected.clone();
+
         let placed = self.people.place(stage.slots, pinned, &tcx, cx);
         let alone = matches!(stage.mode, Mode::Alone { .. }).then(|| participants.first().map(|p| p.uid).unwrap_or(me));
         // Alone with nobody listed yet: our own tile stands in (the renderer's `roster[0] ?? ownUid`).
@@ -302,7 +348,6 @@ impl VoicePane {
 
         // While a stream is focused the stage is not drawn: its tiles go (a watched tile would
         // otherwise keep a viewer, i.e. a decoder, for a picture nobody sees).
-        let focused = watching.focused.filter(|u| streamers.contains(u));
         let keep: HashSet<Uid> = watching.list().iter().copied().collect();
         let order: Vec<Uid> = streams.iter().map(|s| s.owner_uid).collect();
         let (visible_streams, hidden_streams) = layout::split_streams(&order, stage.stream_slots, &keep);
@@ -687,6 +732,26 @@ impl Render for VoicePane {
             }
         }
 
+        let mut leaving_els: Vec<AnyElement> = Vec::new();
+        if s.focused.is_none() && !self.leaving_tiles.is_empty() {
+            let mut any_active = false;
+            self.leaving_tiles.retain(|anim| {
+                let raw = anim.started.elapsed().as_secs_f32() / LEAVE_TILE_DURATION.as_secs_f32();
+                if raw >= 1. {
+                    return false;
+                }
+                any_active = true;
+                let e = LEAVE_TILE_EASE.y(raw as f64) as f32;
+                if let Some(origin) = pane_origin {
+                    leaving_els.push(crate::tiles::render_leaving_tile(&anim.data, anim.bounds, origin, e, cx));
+                }
+                true
+            });
+            if any_active {
+                window.request_animation_frame();
+            }
+        }
+
         // Floating top header overlay: slides smoothly up and fades away when hidden.
         let header = (chrome_t > 0.).then(|| {
             let offset_y = -22. * (1. - chrome_t);
@@ -848,6 +913,7 @@ impl Render for VoicePane {
             .child(pane_origin_probe)
             .children(takeover_banner)
             .child(body)
+            .children(leaving_els)
             .children(unfocus_el)
             .children(header)
             .children(dock);

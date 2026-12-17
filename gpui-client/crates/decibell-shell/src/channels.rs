@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use decibell_common::{
     ActivityBadge, BoundsCell, PopupSide, UserAvatar, Watch, display_name, open_profile_beside_panel, open_user_menu,
@@ -90,6 +90,34 @@ struct Shown {
     manageable: Vec<Uid>,
 }
 
+/// Per-member animation tracking in voice channel lists: join entrance and FLIP stream-reorder glide.
+#[derive(Clone)]
+struct VoiceMemberAnim {
+    join_seq: u64,
+    float_seq: u64,
+    float_from_y: f32,
+    float_glow: bool,
+    index: usize,
+    live: bool,
+    username: SharedString,
+    name: SharedString,
+}
+
+/// Snapshot of a member who just left a voice channel, held briefly so their row fades and collapses out.
+#[derive(Clone)]
+struct LeavingVoiceMember {
+    channel: ChannelId,
+    uid: Uid,
+    username: SharedString,
+    name: SharedString,
+    index: usize,
+    seq: u64,
+    started: Instant,
+}
+
+/// Duration of the voice-member leave animation in the channel sidebar.
+const LEAVE_DURATION: Duration = Duration::from_millis(260);
+
 pub struct ChannelSidebar {
     model: Model,
     nav: (ActiveView, Option<ServerId>, Option<ChannelId>, Option<ChannelId>),
@@ -106,8 +134,12 @@ pub struct ChannelSidebar {
     speakers: HashSet<Uid>,
     /// Last community whose voice rosters were seeded (switching servers seeds without animating).
     voice_roster_server: Option<ServerId>,
-    /// Present `(channel, uid)` -> join animation generation (`0` = already present on server load).
-    voice_members: HashMap<(ChannelId, Uid), u64>,
+    /// Present `(channel, uid)` -> join & stream-float animation tracking.
+    voice_members: HashMap<(ChannelId, Uid), VoiceMemberAnim>,
+    /// Recently departed voice channel members animating out in place.
+    leaving_voice_members: Vec<LeavingVoiceMember>,
+    /// One-shot cleanup timer that removes finished leaving ghosts and repaints.
+    leave_cleanup: Option<Task<()>>,
     join_seq: u64,
     scroll: ScrollHandle,
     header_bounds: BoundsCell,
@@ -189,6 +221,8 @@ impl ChannelSidebar {
             speakers: HashSet::new(),
             voice_roster_server: None,
             voice_members: HashMap::new(),
+            leaving_voice_members: Vec::new(),
+            leave_cleanup: None,
             join_seq: 0,
             scroll: ScrollHandle::new(),
             header_bounds: BoundsCell::new(),
@@ -603,15 +637,24 @@ impl Render for ChannelSidebar {
 
         let mut people = HashSet::new();
         let mut speakers = HashSet::new();
+        let now = Instant::now();
         if self.voice_roster_server != server {
             self.voice_members.clear();
+            self.leaving_voice_members.clear();
+            self.leave_cleanup = None;
             self.voice_roster_server = None;
         }
         let animate_joins = self.voice_roster_server == server && server.is_some();
         let prev_voice_members = std::mem::take(&mut self.voice_members);
-        let mut next_voice_members: HashMap<(ChannelId, Uid), u64> = HashMap::new();
+        let mut next_voice_members: HashMap<(ChannelId, Uid), VoiceMemberAnim> = HashMap::new();
+        let mut leaving_members = std::mem::take(&mut self.leaving_voice_members);
+        leaving_members.retain(|m| now.duration_since(m.started) < LEAVE_DURATION + Duration::from_millis(16));
+        let mut added_leaving = false;
         let mut join_seq = self.join_seq;
         let reduce_motion = cx.reduce_motion();
+        if reduce_motion {
+            leaving_members.clear();
+        }
         let mut rows: Vec<AnyElement> = Vec::new();
 
         let mut voice_row = |c: &Channel, rows: &mut Vec<AnyElement>| {
@@ -692,7 +735,7 @@ impl Render for ChannelSidebar {
             rows.push(row.into_any_element());
 
             // Who is in it: the live participants when we are, else the community's roster.
-            let list: Vec<(Uid, SharedString, VoiceUserState)> = if is_connected {
+            let mut list: Vec<(Uid, SharedString, VoiceUserState)> = if is_connected {
                 participants
                     .iter()
                     .map(|p| {
@@ -712,12 +755,47 @@ impl Render for ChannelSidebar {
                     None => Vec::new(),
                 }
             };
-            if list.is_empty() {
+            // Float streaming users to the top of the voice channel list while preserving relative order.
+            list.sort_by_key(|(uid, _, _)| !streams.of_user(*uid).is_some_and(|l| l.server == server && l.channel == c.id));
+            // Drop leaving ghosts for anyone who rejoined this channel, and record newly departed members.
+            let current_uids: HashSet<Uid> = list.iter().map(|(uid, _, _)| *uid).collect();
+            leaving_members.retain(|m| m.channel != c.id || !current_uids.contains(&m.uid));
+            if animate_joins && !reduce_motion {
+                for ((ch, uid), prev) in &prev_voice_members {
+                    if ch == &c.id
+                        && !current_uids.contains(uid)
+                        && !leaving_members.iter().any(|m| m.channel == c.id && m.uid == *uid)
+                    {
+                        join_seq += 1;
+                        leaving_members.push(LeavingVoiceMember {
+                            channel: c.id.clone(),
+                            uid: *uid,
+                            username: prev.username.clone(),
+                            name: prev.name.clone(),
+                            index: prev.index,
+                            seq: join_seq,
+                            started: now,
+                        });
+                        added_leaving = true;
+                    }
+                }
+            }
+            let mut leaving_here: Vec<LeavingVoiceMember> =
+                leaving_members.iter().filter(|m| m.channel == c.id).cloned().collect();
+            leaving_here.sort_by_key(|m| m.index);
+            if list.is_empty() && leaving_here.is_empty() {
                 return;
             }
+            // Only FLIP-glide rows when the channel's member set is unchanged (reordering due to
+            // stream start/stop), so joining/leaving rows don't double-offset against height expansion.
+            let prev_count = prev_voice_members.keys().filter(|(ch, _)| ch == &c.id).count();
+            let same_members = animate_joins
+                && prev_count == list.len()
+                && list.iter().all(|(uid, _, _)| prev_voice_members.contains_key(&(c.id.clone(), *uid)));
             let movable = can_move_in(&c.id);
-            let mut items = Vec::with_capacity(list.len());
-            for (uid, fallback, state) in list {
+            let only_leaving = list.is_empty();
+            let mut items = Vec::with_capacity(list.len() + leaving_here.len());
+            for (index, (uid, fallback, state)) in list.into_iter().enumerate() {
                 people.insert(uid);
                 let is_speaking = is_connected && speaking.is_speaking(uid);
                 if is_connected {
@@ -854,7 +932,7 @@ impl Render for ChannelSidebar {
                                 let primary = t.color_text_primary;
                                 this.group_hover(group.clone(), move |s| s.text_color(primary))
                             })
-                            .child(Label::new(name).font(FontRole::Channel).size(text_member + 0.25).truncate()),
+                            .child(Label::new(name.clone()).font(FontRole::Channel).size(text_member + 0.25).truncate()),
                     )
                     .child(participant_badges(
                         uid,
@@ -865,16 +943,80 @@ impl Render for ChannelSidebar {
                         &t,
                     ));
                 let key = (c.id.clone(), uid);
-                let anim_seq = if let Some(&existing) = prev_voice_members.get(&key) {
-                    existing
+                let anim = if let Some(prev) = prev_voice_members.get(&key) {
+                    if same_members && (prev.index != index || (!prev.live && live)) {
+                        // Row pitch = 20px avatar + 7px vertical padding + 2px list gap.
+                        const ROW_PITCH: f32 = 29.0;
+                        join_seq += 1;
+                        VoiceMemberAnim {
+                            join_seq: 0,
+                            float_seq: join_seq,
+                            float_from_y: ((prev.index as f32 - index as f32) * ROW_PITCH).clamp(-290., 290.),
+                            float_glow: !prev.live && live,
+                            index,
+                            live,
+                            username: username.clone(),
+                            name: name.clone(),
+                        }
+                    } else {
+                        VoiceMemberAnim {
+                            index,
+                            live,
+                            username: username.clone(),
+                            name: name.clone(),
+                            ..prev.clone()
+                        }
+                    }
                 } else if animate_joins {
                     join_seq += 1;
-                    join_seq
+                    VoiceMemberAnim {
+                        join_seq,
+                        float_seq: 0,
+                        float_from_y: 0.,
+                        float_glow: false,
+                        index,
+                        live,
+                        username: username.clone(),
+                        name: name.clone(),
+                    }
                 } else {
-                    0
+                    VoiceMemberAnim {
+                        join_seq: 0,
+                        float_seq: 0,
+                        float_from_y: 0.,
+                        float_glow: false,
+                        index,
+                        live,
+                        username: username.clone(),
+                        name: name.clone(),
+                    }
                 };
-                next_voice_members.insert(key, anim_seq);
-                let item: AnyElement = if anim_seq > 0 && !reduce_motion {
+                next_voice_members.insert(key, anim.clone());
+                let item: AnyElement = if anim.float_seq > 0 && !reduce_motion {
+                    const FLOAT_EASE: decibell_ui::motion::CubicBezier =
+                        decibell_ui::motion::CubicBezier::new(0.22, 1.0, 0.36, 1.0);
+                    let from_y = anim.float_from_y;
+                    let glow = anim.float_glow;
+                    let live_color = t.color_live;
+                    let radius = t.radius_sm;
+                    div()
+                        .relative()
+                        .child(row)
+                        .with_animation(
+                            ("voice-member-float", anim.float_seq),
+                            Animation::new(Duration::from_millis(340)).with_easing(FLOAT_EASE.easing()),
+                            move |el, progress| {
+                                let inv = 1. - progress;
+                                let el = el.top(px(from_y * inv));
+                                if glow && progress < 0.99 {
+                                    el.rounded(radius).bg(live_color.opacity(0.18 * inv * inv))
+                                } else {
+                                    el
+                                }
+                            },
+                        )
+                        .into_any_element()
+                } else if anim.join_seq > 0 && !reduce_motion {
                     const JOIN_EASE: decibell_ui::motion::CubicBezier =
                         decibell_ui::motion::CubicBezier::new(0.16, 1.0, 0.3, 1.0);
                     let accent = t.color_accent;
@@ -883,7 +1025,7 @@ impl Render for ChannelSidebar {
                         .relative()
                         .child(row)
                         .with_animation(
-                            ("voice-member-join", anim_seq),
+                            ("voice-member-join", anim.join_seq),
                             Animation::new(Duration::from_millis(300)).with_easing(JOIN_EASE.easing()),
                             move |el, progress| {
                                 let inv = 1. - progress;
@@ -905,6 +1047,46 @@ impl Render for ChannelSidebar {
                 };
                 items.push(item);
             }
+            for leaving in leaving_here {
+                const LEAVE_EASE: decibell_ui::motion::CubicBezier =
+                    decibell_ui::motion::CubicBezier::new(0.4, 0.0, 0.2, 1.0);
+                let ghost = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .rounded(t.radius_sm)
+                    .px_1p5()
+                    .py(px(3.5))
+                    .child(
+                        div()
+                            .flex_none()
+                            .rounded(t.radius_sm)
+                            .child(UserAvatar::new(leaving.uid, leaving.username, 20.)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_color(t.color_text_secondary)
+                            .child(Label::new(leaving.name).font(FontRole::Channel).size(text_member + 0.25).truncate()),
+                    );
+                let leaving_el: AnyElement = div()
+                    .relative()
+                    .child(ghost)
+                    .with_animation(
+                        ("voice-member-leave", leaving.seq),
+                        Animation::new(LEAVE_DURATION).with_easing(LEAVE_EASE.easing()),
+                        move |el, progress| {
+                            let inv = (1. - progress).max(0.);
+                            el.opacity(inv)
+                                .left(px(-10. * progress))
+                                .overflow_hidden()
+                                .max_h(px(29. * inv))
+                        },
+                    )
+                    .into_any_element();
+                let pos = leaving.index.min(items.len());
+                items.insert(pos, leaving_el);
+            }
             // The member list is part of the channel's drop zone (`memberDropHandlers` on the row
             // and its list together).
             let target = c.id.clone();
@@ -914,7 +1096,7 @@ impl Render for ChannelSidebar {
                     .flex()
                     .flex_col()
                     .gap_0p5()
-                    .pb_1()
+                    .when(!only_leaving, |this| this.pb_1())
                     .ml_3()
                     .pl_2()
                     .border_l_1()
@@ -1317,7 +1499,25 @@ impl Render for ChannelSidebar {
         self.people = people;
         self.speakers = speakers;
         self.voice_members = next_voice_members;
+        self.leaving_voice_members = leaving_members;
         self.join_seq = join_seq;
+        if added_leaving {
+            let weak = cx.weak_entity();
+            self.leave_cleanup = Some(cx.spawn(async move |_, cx| {
+                cx.background_executor().timer(LEAVE_DURATION + Duration::from_millis(24)).await;
+                let _ = weak.update(cx, |this, cx| {
+                    let now = Instant::now();
+                    this.leaving_voice_members
+                        .retain(|m| now.duration_since(m.started) < LEAVE_DURATION + Duration::from_millis(16));
+                    if this.leaving_voice_members.is_empty() {
+                        this.leave_cleanup = None;
+                    }
+                    cx.notify();
+                });
+            }));
+        } else if self.leaving_voice_members.is_empty() {
+            self.leave_cleanup = None;
+        }
         if !channels.is_empty() {
             self.voice_roster_server = server;
         }
