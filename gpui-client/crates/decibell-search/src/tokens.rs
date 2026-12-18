@@ -16,6 +16,7 @@ use gpui::SharedString;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Op {
     From,
+    Mentions,
     In,
     Has,
     Before,
@@ -25,11 +26,12 @@ pub enum Op {
 
 impl Op {
     /// `OPS`, in the menu's order.
-    pub const ALL: [Op; 6] = [Op::From, Op::In, Op::Has, Op::Before, Op::During, Op::After];
+    pub const ALL: [Op; 7] = [Op::From, Op::Mentions, Op::In, Op::Has, Op::Before, Op::During, Op::After];
 
     pub fn name(self) -> &'static str {
         match self {
             Op::From => "from",
+            Op::Mentions => "mentions",
             Op::In => "in",
             Op::Has => "has",
             Op::Before => "before",
@@ -100,11 +102,20 @@ pub struct ChannelRef {
     pub encrypted: bool,
 }
 
+/// A community role a `mentions:` filter can name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleRef {
+    pub id: i64,
+    pub name: SharedString,
+    pub color: u32,
+}
+
 /// What filters can name (`TokenContext`): members (the loaded roster, then what the server's
-/// member search found) and the readable text channels.
+/// member search found), community roles, and the readable text channels.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TokenContext {
     pub members: Vec<MemberRef>,
+    pub roles: Vec<RoleRef>,
     pub channels: Vec<ChannelRef>,
 }
 
@@ -153,6 +164,25 @@ pub fn resolve_token(op: Op, value: &str, ctx: &TokenContext, today: Day) -> Opt
                 .find(|m| m.name.to_lowercase() == lower)
                 .or_else(|| ctx.members.iter().find(|m| !m.nickname.is_empty() && m.nickname.to_lowercase() == lower))?;
             Some(SearchFilter::From { uid: m.uid, username: m.name.clone() })
+        }
+        Op::Mentions => {
+            let stripped = v.strip_prefix("@&").or_else(|| v.strip_prefix('@')).unwrap_or(v);
+            let lower = stripped.to_lowercase();
+            if lower == "everyone" || lower == "here" {
+                return Some(SearchFilter::MentionsEveryone);
+            }
+            if let Some(m) = ctx
+                .members
+                .iter()
+                .find(|m| m.name.to_lowercase() == lower)
+                .or_else(|| ctx.members.iter().find(|m| !m.nickname.is_empty() && m.nickname.to_lowercase() == lower))
+            {
+                return Some(SearchFilter::MentionsUser { uid: m.uid, username: m.name.clone() });
+            }
+            if let Some(r) = ctx.roles.iter().find(|r| r.name.to_lowercase() == lower) {
+                return Some(SearchFilter::MentionsRole { role_id: r.id, name: r.name.clone(), color: r.color });
+            }
+            None
         }
         Op::In => {
             let lower = v.strip_prefix('#').unwrap_or(v).to_lowercase();
@@ -275,6 +305,10 @@ mod tests {
                 MemberRef { uid: 2, name: "bob".into(), nickname: "Bobby".into() },
                 MemberRef { uid: 3, name: "Dana".into(), nickname: "".into() },
             ],
+            roles: vec![
+                RoleRef { id: 10, name: "Moderator".into(), color: 0x3498db },
+                RoleRef { id: 11, name: "Raiders".into(), color: 0xe74c3c },
+            ],
             channels: vec![
                 ChannelRef { id: "general".into(), name: "general".into(), encrypted: false },
                 ChannelRef { id: "off-topic".into(), name: "off-topic".into(), encrypted: false },
@@ -303,6 +337,10 @@ mod tests {
         assert_eq!(resolve_token(Op::From, "@ALICE", &ctx, today), Some(SearchFilter::From { uid: 1, username: "alice".into() }));
         assert_eq!(resolve_token(Op::From, "bobby", &ctx, today), Some(SearchFilter::From { uid: 2, username: "bob".into() }));
         assert_eq!(resolve_token(Op::From, "bo", &ctx, today), None);
+        assert_eq!(resolve_token(Op::Mentions, "@alice", &ctx, today), Some(SearchFilter::MentionsUser { uid: 1, username: "alice".into() }));
+        assert_eq!(resolve_token(Op::Mentions, "moderator", &ctx, today), Some(SearchFilter::MentionsRole { role_id: 10, name: "Moderator".into(), color: 0x3498db }));
+        assert_eq!(resolve_token(Op::Mentions, "@everyone", &ctx, today), Some(SearchFilter::MentionsEveryone));
+        assert_eq!(resolve_token(Op::Mentions, "here", &ctx, today), Some(SearchFilter::MentionsEveryone));
         assert_eq!(resolve_token(Op::In, "#Off-Topic", &ctx, today), Some(SearchFilter::In { channel: "off-topic".into() }));
         assert_eq!(resolve_token(Op::Has, "Pictures", &ctx, today), Some(SearchFilter::Has(HasKind::Image)));
         assert_eq!(resolve_token(Op::During, "yesterday", &ctx, today), Some(SearchFilter::During(day("2026-11-25"))));

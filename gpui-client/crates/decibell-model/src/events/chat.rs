@@ -2,7 +2,10 @@
 //! `channel_message_*` listeners of `useServerEvents.ts`, `useSearchEvents.ts`), plus the
 //! message half of the hooks the foundation's handlers call (`todo::m2`).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use decibell_core::api;
 use decibell_core::events::{
@@ -21,7 +24,18 @@ use crate::chat::search::SearchAnswer;
 use crate::chat::slice::MessageSlice;
 use crate::chat::slowmode::interval_for;
 use crate::ids::{ChannelId, ServerId};
+use crate::live::{DesktopNotification, NotificationNavTarget};
 use crate::stores::community::Channel;
+use crate::stores::notifications::{
+    NotifyInput, evaluate_notification, format_notification_body, is_dnd, match_message_mentions, unix_now_secs,
+};
+use crate::stores::typing::TypingTarget;
+
+const SOUND_COOLDOWN: Duration = Duration::from_millis(1500);
+
+thread_local! {
+    static LAST_CHANNEL_SOUND: RefCell<HashMap<(ServerId, ChannelId), Instant>> = RefCell::new(HashMap::new());
+}
 
 fn now(cx: &App) -> std::time::Instant {
     cx.background_executor().now()
@@ -105,14 +119,140 @@ pub fn message_received(model: &Model, p: MessageReceivedPayload, cx: &mut App) 
     let message = Arc::new(message);
     let own = model.auth.read(cx).uid;
     let ours = own != 0 && message.sender_uid == own;
+
+    // Clear sender's typing indicator immediately on message arrival.
+    if message.sender_uid > 0 {
+        let target = TypingTarget::Channel(server, channel.clone());
+        model.typing.update(cx, |t, cx| t.clear_user(&target, message.sender_uid, cx));
+    }
+
+    // Evaluate mentions (server-validated for plaintext; client-side on decrypted body for E2EE).
+    let my_role_ids: Vec<i64> = model
+        .community(server, cx)
+        .and_then(|c| c.roster.read(cx).member(own).map(|m| m.role_ids.to_vec()))
+        .unwrap_or_default();
+    let reply_to_uid = message.reply.as_ref().map_or(0, |r| r.sender_uid);
+    let mention_match = match_message_mentions(
+        message.encrypted,
+        &message.content,
+        own,
+        &my_role_ids,
+        reply_to_uid,
+        message.mentions_everyone,
+        &message.mentioned_uids,
+        &message.mentioned_role_ids,
+    );
+    let now_secs = unix_now_secs();
+    let (level, muted, suppress_everyone, suppress_roles) = {
+        let notif = model.notifications.read(cx);
+        (
+            notif.effective_channel_level(server, &channel),
+            notif.is_channel_muted(server, &channel, now_secs),
+            notif.suppress_everyone(server, &channel),
+            notif.suppress_roles(server, &channel),
+        )
+    };
+    let is_effective_mention = mention_match.effective(suppress_everyone, suppress_roles);
+    let window_focused = cx.active_window().is_some();
+    let actively_reading =
+        window_focused && displayed && model.read_state.read(cx).is_reading(server, &channel);
+
+    // Update read cursor & unread/mention counters.
+    if message.id > 0 {
+        model.read_state.update(cx, |rs, cx| {
+            rs.note_message(server, &channel, message.id, ours, is_effective_mention, actively_reading, cx);
+        });
+        if actively_reading && !ours {
+            crate::actions::notifications::mark_channel_read(server, channel.clone(), message.id, true, cx);
+        }
+    }
+
+    let now_inst = now(cx);
+    let sound_on_cooldown = LAST_CHANNEL_SOUND.with(|m| {
+        m.borrow()
+            .get(&(server, channel.clone()))
+            .is_some_and(|&prev| now_inst.saturating_duration_since(prev) < SOUND_COOLDOWN)
+    });
+    let app_settings = model.settings.read(cx).get();
+    let desktop_enabled = app_settings.desktop_notifications_enabled;
+    let hide_preview = app_settings.hide_notification_preview;
+    let dnd = is_dnd(model.live.presence.own.read(cx).display());
+
+    let decision = if message.id > 0 {
+        evaluate_notification(NotifyInput {
+            is_dm: false,
+            from_self: ours,
+            actively_reading,
+            window_focused,
+            dnd,
+            muted,
+            level,
+            is_mention: is_effective_mention,
+            sound_on_cooldown,
+            desktop_notifications_enabled: desktop_enabled,
+        })
+    } else {
+        Default::default()
+    };
+
     if let Some(slice) = slice {
-        slice.update(cx, |s, cx| s.add_message(message, displayed, cx));
+        slice.update(cx, |s, cx| s.add_message(message.clone(), displayed, cx));
+    }
+    if let Some(sound) = decision.play_sound {
+        LAST_CHANNEL_SOUND.with(|m| {
+            m.borrow_mut().insert((server, channel.clone()), now_inst);
+        });
+        model.live.cues.update(cx, |c, cx| c.play(sound, cx));
+    }
+    if decision.flash_window {
+        model.live.cues.update(cx, |c, cx| c.flash(cx));
+    }
+    if decision.desktop_banner {
+        let sender_name = model.display_name(Some(server), message.sender_uid, &message.sender, cx);
+        let server_name = model.servers.read(cx).get(server).map(|s| s.name.clone()).unwrap_or_default();
+        let ch_name = model
+            .community(server, cx)
+            .and_then(|c| {
+                c.channels
+                    .read(cx)
+                    .get(&channel)
+                    .map(|ch| ch.name.clone())
+                    .or_else(|| c.threads.read(cx).get(&channel).map(|th| th.name.clone()))
+            })
+            .unwrap_or_else(|| channel.clone());
+        let title: SharedString = if server_name.is_empty() {
+            format!("{sender_name} (#{ch_name})").into()
+        } else {
+            format!("{sender_name} — #{ch_name} ({server_name})").into()
+        };
+        let body = format_notification_body(
+            &message.content,
+            message.encrypted,
+            hide_preview,
+            |uid| Some(model.display_name(Some(server), uid, &SharedString::default(), cx)),
+            |rid| {
+                model
+                    .community(server, cx)
+                    .and_then(|c| c.roles.read(cx).get(rid).map(|r| r.name.clone()))
+            },
+        );
+        let tag: SharedString = format!("ch:{}:{}", server.wire(), channel).into();
+        model.live.desktop_notifications.update(cx, |dn, cx| {
+            dn.show(
+                DesktopNotification {
+                    tag,
+                    title,
+                    body,
+                    target: NotificationNavTarget::Channel { server, channel: channel.clone() },
+                },
+                cx,
+            );
+        });
     }
     // One of ours, from this device or another: a slowmode window starts.
     if ours {
         let interval = slowmode_interval(model, server, &channel, cx);
-        let now = now(cx);
-        model.chat.slowmode.update(cx, |s, cx| s.note_own_message((server, channel), interval, now, cx));
+        model.chat.slowmode.update(cx, |s, cx| s.note_own_message((server, channel), interval, now_inst, cx));
     }
 }
 

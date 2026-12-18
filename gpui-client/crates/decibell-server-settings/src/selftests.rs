@@ -1126,7 +1126,7 @@ async fn channel_setup(cx: &TestCx, state_file: &Path) -> Result<()> {
     let name = tag();
     let user = std::env::var("DECIBELL_ST_USER").context("DECIBELL_ST_USER")?;
     // The test's role, held by the throwaway.
-    send(cx, Request::CreateRole { server: daily_gaming(), name: name.clone(), color: 0, permissions: 0, manage_each_other: false }).await?;
+    send(cx, Request::CreateRole { server: daily_gaming(), name: name.clone(), color: 0, permissions: 0, manage_each_other: false, mentionable: false }).await?;
     wait_for(cx, Duration::from_secs(8), "the test role", |cx| {
         model(cx).community(daily_gaming(), cx).is_some_and(|c| c.roles.read(cx).list().iter().any(|r| r.name == name.as_str()))
     })
@@ -1647,7 +1647,7 @@ async fn check_grants(cx: TestCx) -> Result<()> {
     match std::env::var("DECIBELL_ST_PHASE").unwrap_or_default().as_str() {
         "setup" => {
             for (name, bits) in [(&names[0], perm::MANAGE_ROLES), (&names[1], perm::BAN_MEMBERS), (&names[2], perm::ATTACH_FILES)] {
-                send(&cx, Request::CreateRole { server: daily_gaming(), name: name.clone(), color: 0, permissions: bits, manage_each_other: false }).await?;
+                send(&cx, Request::CreateRole { server: daily_gaming(), name: name.clone(), color: 0, permissions: bits, manage_each_other: false, mentionable: false }).await?;
                 let n = name.clone();
                 wait_for(&cx, Duration::from_secs(10), &format!("{name} to be made"), move |cx| role_named(&n, cx).is_some()).await?;
             }

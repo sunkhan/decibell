@@ -55,6 +55,7 @@ fn channel(id: &str) -> ChannelInfoPayload {
         default_auto_archive_minutes: 0,
         default_forum_sort: 0,
         require_forum_tag: false,
+        last_message_id: 0,
     }
 }
 
@@ -96,6 +97,7 @@ fn signed_in(cx: &mut TestAppContext) -> Model {
                 public_listing: true,
                 rejoin: false,
                 threads: vec![],
+                read_states: vec![],
             }),
         ],
     );
@@ -163,6 +165,9 @@ fn stored(id: i64, sender_uid: Uid, attachments: Vec<AttachmentPayload>) -> Chan
         thread_archived: false,
         thread_last_activity_at: 0,
         thread_locked: false,
+        mentions_everyone: false,
+        mentioned_uids: vec![],
+        mentioned_role_ids: vec![],
     }
 }
 

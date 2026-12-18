@@ -1078,6 +1078,7 @@ mod tests {
             default_auto_archive_minutes: 0,
             default_forum_sort: 0,
             require_forum_tag: false,
+            last_message_id: 0,
         };
         let mk_stream = |owner: Uid| StreamInfo {
             stream_id: format!("{owner}_screen").into(),

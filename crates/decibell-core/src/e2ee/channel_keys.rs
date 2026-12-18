@@ -1487,6 +1487,9 @@ async fn handle_msg(state: &Arc<Mutex<AppState>>, server_id: &str, msg: ChannelM
         thread_last_activity_at: msg.thread_last_activity_at,
         thread_archived: msg.thread_archived,
         thread_locked: msg.thread_locked,
+        mentions_everyone: msg.mentions_everyone,
+        mentioned_uids: msg.mentioned_uids,
+        mentioned_role_ids: msg.mentioned_role_ids,
     });
 }
 
@@ -1525,6 +1528,9 @@ fn message_payload(
         thread_last_activity_at: m.thread_last_activity_at,
         thread_archived: m.thread_archived,
         thread_locked: m.thread_locked,
+        mentions_everyone: m.mentions_everyone,
+        mentioned_uids: m.mentioned_uids,
+        mentioned_role_ids: m.mentioned_role_ids,
     }
 }
 

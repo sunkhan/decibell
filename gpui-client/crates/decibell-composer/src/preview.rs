@@ -73,6 +73,9 @@ impl PreviewCache {
             suppress_embeds: false,
             preview: false,
             thread: None,
+            mentions_everyone: false,
+            mentioned_uids: Arc::from([]),
+            mentioned_role_ids: Arc::from([]),
         });
         // A grouped row: no header, no avatar; only the body (and its code / math blocks).
         let facts = RowFacts { grouped: true, ..RowFacts::default() };
@@ -96,6 +99,8 @@ impl PreviewCache {
             space: SlotSpace { width, view_width: 0., view_height: 0., scale: style.scale },
             slot_heights: [None, None, None],
             notice: None,
+            mentioned_me: false,
+            unread_divider: false,
         };
         let engine = Engine::global(cx);
         // A code block's colours arrive later when highlighting is slow: draw the strip again.

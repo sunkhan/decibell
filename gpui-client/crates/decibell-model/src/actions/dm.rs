@@ -263,7 +263,12 @@ pub fn mark_read(peer: Uid, cx: &mut App) {
     cx.spawn(async move |cx| {
         cx.background_executor().timer(MARK_READ_DELAY).await;
         cx.update(|cx| {
-            let args = api::dm::MarkDmReadArgs { peer: name, peer_uid: peer, up_to_id: latest };
+            let args = api::dm::MarkDmReadArgs {
+                peer: name,
+                peer_uid: peer,
+                up_to_id: latest,
+                mark_unread: None,
+            };
             call(cx, api::dm::mark_dm_read(args), |r, _| {
                 if let Err(e) = r {
                     log::error!("mark_dm_read: {e}");

@@ -32,6 +32,7 @@ const MENU_WIDTH: f32 = 360.;
 fn op_info(op: Op) -> (IconName, &'static str) {
     match op {
         Op::From => (IconName::SettingsUser, "a member"),
+        Op::Mentions => (IconName::SettingsUsers, "a user or role"),
         Op::In => (IconName::SettingsHash, "a channel"),
         Op::Has => (IconName::SettingsPaperclip, "link, file, image, video, audio or document"),
         Op::Before | Op::During | Op::After => (IconName::SettingsCalendar, "a date"),
@@ -212,6 +213,7 @@ impl SearchBox {
     fn picker_body(&self, op: Op, ink: Ink, radius_sm: gpui::Pixels, radius_md: gpui::Pixels, cx: &Context<Self>) -> Vec<AnyElement> {
         let title = match op {
             Op::From => "From",
+            Op::Mentions => "Mentions",
             Op::In => "In channel",
             _ => "Has",
         };
@@ -219,6 +221,7 @@ impl SearchBox {
         if self.rows.is_empty() {
             let text = match op {
                 Op::From => "No member by that name.",
+                Op::Mentions => "No user or role by that name.",
                 Op::In => "No channel by that name.",
                 _ => "Nothing by that name.",
             };
@@ -228,7 +231,7 @@ impl SearchBox {
         for (index, row) in self.rows.iter().enumerate() {
             let el = self.row(index, row.clone(), ink, radius_md, cx);
             let el = match row {
-                Row::Member(m) => {
+                Row::Member(m) | Row::MentionMember(m) => {
                     let username = decibell_common::user_name(m.uid, &m.name, cx);
                     let name = decibell_common::display_name(self.server, m.uid, &username, cx);
                     let differs = name != username;
@@ -240,6 +243,15 @@ impl SearchBox {
                             div().flex_1().into_any_element()
                         })
                 }
+                Row::MentionRole(r) => {
+                    let color = if r.color != 0 { gpui::rgb(r.color).into() } else { ink.accent };
+                    el.child(div().size(px(10.)).rounded_full().bg(color).flex_none())
+                        .child(div().min_w_0().flex_1().child(Label::new(format!("@{}", r.name)).size(13.).weight(500.).color(ink.primary).truncate()))
+                        .child(Label::new("role").size(12.).color(ink.muted).nowrap())
+                }
+                Row::MentionEveryone => el
+                    .child(Icon::new(IconName::SettingsUsers).size(px(15.)).color(ink.accent))
+                    .child(div().flex_1().child(Label::new("@everyone / @here").size(13.).weight(500.).color(ink.primary).nowrap())),
                 Row::Channel(c) => {
                     let icon = if c.encrypted { IconName::SettingsLock } else { IconName::SettingsHash };
                     let side: AnyElement = if Some(&c.id) == self.channel.as_ref() {

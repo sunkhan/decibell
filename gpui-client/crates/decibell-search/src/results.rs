@@ -554,7 +554,7 @@ impl ResultsView {
                     if let Some(reply) = message.reply.as_ref().filter(|reply| !reply.sender.is_empty()) {
                         decibell_common::want_member(self.server, reply.sender_uid, cx);
                     }
-                    let height = card_height(message, self.highlighter.as_deref(), column, style, &audio, &engine);
+                    let height = card_height(message, self.highlighter.as_deref(), column, style, &audio, &engine, Some(self.server), Some(cx));
                     self.heights.insert(message.id, height);
                     height
                 }
@@ -617,12 +617,21 @@ impl ResultsView {
 }
 
 /// One card's height (its `mb-1.5` included).
-fn card_height(message: &Message, highlight: Option<&Highlighter>, column: f32, style: &ResultStyle, audio: &AudioSizing, engine: &Rc<Engine>) -> f32 {
+fn card_height(
+    message: &Message,
+    highlight: Option<&Highlighter>,
+    column: f32,
+    style: &ResultStyle,
+    audio: &AudioSizing,
+    engine: &Rc<Engine>,
+    server: Option<ServerId>,
+    cx: Option<&App>,
+) -> f32 {
     let decrypt = message.decrypt_error.as_ref().map_or(0., |e| {
         engine.label_layout(result_row::decrypt_text(e), &style.notice, Wrapping::NORMAL, (column - 18.).max(1.), style.scale).height()
     });
     let body = (message.decrypt_error.is_none() && !message.content.is_empty())
-        .then(|| result_row::body(message, highlight, column, style, engine));
+        .then(|| result_row::body(message, highlight, column, style, engine, server, cx));
     result_row::card_height(message, body.as_ref(), decrypt, column, style, audio)
 }
 
@@ -1105,7 +1114,7 @@ fn result_card(message: &Arc<Message>, rows: &Rc<Rows>, ink: &Ink, window: &mut 
             .entry(message.id)
             .or_insert_with(|| {
                 let engine = Engine::global(cx);
-                Rc::new(result_row::body(message, rows.highlighter.as_deref(), rows.column, style, &engine))
+                Rc::new(result_row::body(message, rows.highlighter.as_deref(), rows.column, style, &engine, Some(server), Some(cx)))
             })
             .clone()
     });

@@ -1037,7 +1037,16 @@ pub fn set_studio_mode(enabled: bool, cx: &mut App) {
 
 pub fn set_ptt_sounds_enabled(enabled: bool, cx: &mut App) {
     let Some(model) = model(cx) else { return };
-    change(&model, |s| s.ptt_sounds_enabled = enabled, cx);
+    change(
+        &model,
+        |s| {
+            s.ptt_sounds_enabled = enabled;
+            if enabled {
+                s.disabled_sounds.retain(|id| id != Sound::PttActivate.id() && id != Sound::PttDeactivate.id());
+            }
+        },
+        cx,
+    );
 }
 
 /// Software pre-DSP microphone gain (0.0..=2.0, saved in 1% steps).

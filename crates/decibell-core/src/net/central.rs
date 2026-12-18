@@ -1113,6 +1113,38 @@ impl CentralClient {
                         },
                     );
                 }
+                Some(packet::Payload::DmTypingEvent(e)) => {
+                    events::emit_dm_typing_received(events::DmTypingReceivedPayload {
+                        uid: e.peer_uid,
+                        username: e.username,
+                    });
+                }
+                Some(packet::Payload::NotificationSettingsRes(resp)) => {
+                    let settings = resp
+                        .settings
+                        .into_iter()
+                        .map(notification_setting_payload)
+                        .collect();
+                    events::emit_notification_settings_received(
+                        events::NotificationSettingsReceivedPayload { settings },
+                    );
+                }
+                Some(packet::Payload::NotificationSettingsSetRes(resp)) => {
+                    events::emit_notification_setting_updated(
+                        events::NotificationSettingUpdatedPayload {
+                            success: resp.success,
+                            message: resp.message,
+                            setting: resp.setting.map(notification_setting_payload),
+                        },
+                    );
+                }
+                Some(packet::Payload::NotificationSettingsSync(sync)) => {
+                    if let Some(setting) = sync.setting {
+                        events::emit_notification_setting_synced(
+                            notification_setting_payload(setting),
+                        );
+                    }
+                }
                 _ => {
                     log::debug!("Unhandled central packet type: {}", packet.r#type);
                 }
@@ -1139,6 +1171,20 @@ impl CentralClient {
 
 /// OWN_PRESENCE as the renderer's `own_presence` event (the same one a
 /// sign-in emits).
+fn notification_setting_payload(
+    s: crate::net::proto::NotificationSetting,
+) -> events::NotificationSettingPayload {
+    events::NotificationSettingPayload {
+        scope: s.scope,
+        server_id: s.server_id,
+        target_id: s.target_id,
+        level: s.level,
+        muted_until: s.muted_until,
+        suppress_everyone: s.suppress_everyone,
+        suppress_roles: s.suppress_roles,
+    }
+}
+
 fn own_presence_payload(own: &crate::net::proto::OwnPresence) -> events::OwnPresencePayload {
     let activities = crate::presence::activities_from_proto(own.activity.clone(), own.activities.clone());
     events::OwnPresencePayload {

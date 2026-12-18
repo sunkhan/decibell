@@ -19,7 +19,7 @@
 //! arriving for it is never counted. Events only: the window's activation and visibility, the
 //! list's at-bottom changes, the slice, the call store.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use decibell_chat::{ComposerParts, ListEvent, MessageList};
 use decibell_common::{UserAvatar, Watch, person_name_color, presence_of, status_message_of};
@@ -27,6 +27,7 @@ use decibell_model::chat::MessageSlice;
 use decibell_model::dm::DmEvent;
 use decibell_model::live::calls::CallStatus;
 use decibell_model::stores::layout::LayoutEvent;
+use decibell_model::stores::typing::{TypingChanged, TypingTarget, format_typing_label};
 use decibell_model::{Model, Uid, actions};
 use decibell_shell::{RIGHT_PANEL_SLIDE, Slot, slide_right_panel};
 use decibell_ui::{ActiveTheme as _, ConfirmModal, ConfirmTone, FontRole, Label, motion};
@@ -99,6 +100,7 @@ impl Conversation {
         watch
             .store(&model.live.calls, cx)
             .event(&model.layout, cx, |_, event: &LayoutEvent| *event == LayoutEvent::Panels)
+            .event(&model.typing, cx, move |_, event: &TypingChanged| event.0 == TypingTarget::Dm(peer))
             .people(cx, move |_, uid| uid == peer);
         let peer_infos = PeerInfos::entity(cx);
         let subscriptions = vec![
@@ -485,6 +487,42 @@ impl Render for Conversation {
                                 // Under the compact call stage the chat keeps at least `CHAT_MIN` (`CallStage.tsx`):
                                 // the stage is drawn shorter, never this.
                                 let chat_min = if self.stage.is_some() { CHAT_MIN } else { 0. };
+                                let typing_strip = {
+                                    let target = TypingTarget::Dm(peer);
+                                    let typers = model.typing.read(cx).typers(&target, Instant::now());
+                                    let names: Vec<SharedString> = typers
+                                        .iter()
+                                        .map(|(uid, username)| decibell_common::user_name(*uid, username, cx))
+                                        .collect();
+                                    format_typing_label(&names).map(|label| {
+                                        let accent = cx.theme().color_text_muted;
+                                        let dots = (0usize..3).map(|i| {
+                                            let phase = i as f32 * 0.25;
+                                            div()
+                                                .size(px(4.))
+                                                .rounded_full()
+                                                .bg(accent)
+                                                .with_animation(
+                                                    ("dm-typing-dot", i),
+                                                    Animation::new(Duration::from_millis(900)).repeat(),
+                                                    move |el, delta| {
+                                                        let t = ((delta + phase) % 1.0) * std::f32::consts::TAU;
+                                                        let op = 0.3 + 0.7 * (0.5 - 0.5 * t.cos());
+                                                        el.opacity(op)
+                                                    },
+                                                )
+                                        });
+                                        div()
+                                            .flex_none()
+                                            .h(px(20.))
+                                            .px_4()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(div().flex().items_center().gap(px(2.5)).children(dots))
+                                            .child(Label::new(label).size(11.5).color(accent).nowrap())
+                                    })
+                                };
                                 // The composer draws the inline send error above its card (`sendError`).
                                 this.child(
                                     div()
@@ -493,6 +531,7 @@ impl Render for Conversation {
                                         .flex_1()
                                         .min_h(px(chat_min))
                                         .child(div().relative().flex().flex_col().flex_1().min_h_0().overflow_hidden().child(body))
+                                        .children(typing_strip)
                                         .children(
                                             self.composer
                                                 .as_ref()

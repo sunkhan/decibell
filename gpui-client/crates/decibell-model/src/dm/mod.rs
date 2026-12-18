@@ -161,6 +161,15 @@ impl DmList {
         self.conversations.values().map(|c| c.unread.max(0)).sum()
     }
 
+    /// Unread DMs excluding muted DM conversations.
+    pub fn total_unread_unmuted(&self, is_muted: impl Fn(Uid) -> bool) -> i64 {
+        self.conversations
+            .values()
+            .filter(|c| !is_muted(c.peer))
+            .map(|c| c.unread.max(0))
+            .sum()
+    }
+
     pub fn resync_epoch(&self) -> u64 {
         self.resync_epoch
     }
@@ -410,13 +419,43 @@ impl DmList {
         true
     }
 
-    /// Another device of ours read the conversation up to `up_to_id` (`applyReadSync`).
-    pub fn apply_read_sync(&mut self, peer: Uid, up_to_id: i64, cx: &mut Context<Self>) {
-        if up_to_id <= 0 {
+    /// Optimistic "Mark as Unread" on a DM conversation: moves cursor backward to `before_id`
+    /// and sets unread to at least 1 until central's authoritative `DM_READ_SYNC` arrives.
+    pub fn mark_unread_optimistic(&mut self, peer: Uid, before_id: i64, cx: &mut Context<Self>) {
+        let Some(conv) = self.conversations.get_mut(&peer) else { return };
+        conv.last_read_id = before_id.max(0);
+        if conv.unread <= 0 {
+            conv.unread = 1;
+        }
+        self.changed(peer, cx);
+    }
+
+    /// Another device of ours read (or marked unread) a conversation (`DM_READ_SYNC`).
+    pub fn apply_read_sync(
+        &mut self,
+        peer: Uid,
+        up_to_id: i64,
+        manual_unread: bool,
+        server_unread_count: i64,
+        cx: &mut Context<Self>,
+    ) {
+        if !manual_unread && up_to_id <= 0 {
             return;
         }
-        let me = self.own_uid;
         let Some(conv) = self.conversations.get(&peer) else { return };
+        let me = self.own_uid;
+        if manual_unread {
+            let unread = server_unread_count.max(1);
+            let last_read = up_to_id.max(0);
+            if unread == conv.unread && last_read == conv.last_read_id {
+                return;
+            }
+            let conv = self.conversations.get_mut(&peer).expect("present");
+            conv.unread = unread;
+            conv.last_read_id = last_read;
+            self.changed(peer, cx);
+            return;
+        }
         let slice = conv.slice.read(cx);
         let unread = unread_after_read_sync(conv.unread, conv.last_message.as_deref(), slice.rows(), slice.has_more_after, up_to_id, me);
         let last_read = conv.last_read_id.max(up_to_id);

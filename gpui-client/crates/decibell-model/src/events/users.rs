@@ -185,6 +185,12 @@ pub fn directory(model: &Model, event: &CoreEvent, cx: &mut App) {
         | E::ThreadMembersReceived(_)
         | E::ThreadMemberUpdated(_)
         | E::ForumTagsUpdated(_)
-        | E::TakeoverStateChanged(_) => {}
+        | E::TakeoverStateChanged(_)
+        | E::ChannelReadSynced(_)
+        | E::TypingReceived(_)
+        | E::DmTypingReceived(_)
+        | E::NotificationSettingsReceived(_)
+        | E::NotificationSettingUpdated(_)
+        | E::NotificationSettingSynced(_) => {}
     }
 }

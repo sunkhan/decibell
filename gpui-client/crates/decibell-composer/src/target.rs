@@ -94,6 +94,10 @@ pub trait ComposerTarget: 'static {
     /// The stores [`gate`](Self::gate) / [`send_error`](Self::send_error) /
     /// [`sending`](Self::sending) read: the composer re-reads them when one of these notifies.
     fn watch(&self, cx: &mut Context<Composer>) -> Vec<Subscription>;
+    /// Sends a throttled typing-start indicator while the user types.
+    fn send_typing(&self, _cx: &mut App) {}
+    /// Resets the outbound typing throttle after sending a message.
+    fn reset_typing(&self, _cx: &mut App) {}
 }
 
 fn model(cx: &App) -> Option<Model> {
@@ -226,6 +230,17 @@ impl ComposerTarget for ChannelTarget {
         subscriptions.push(cx.observe(&model.communities, |this, _, cx| this.refresh_gate(cx)));
         subscriptions
     }
+
+    fn send_typing(&self, cx: &mut App) {
+        actions::notifications::send_channel_typing(self.server, self.channel.clone(), cx);
+    }
+
+    fn reset_typing(&self, cx: &mut App) {
+        if let Some(model) = model(cx) {
+            let target = decibell_model::stores::typing::TypingTarget::Channel(self.server, self.channel.clone());
+            model.typing.update(cx, |t, _| t.reset_outbound_throttle(&target));
+        }
+    }
 }
 
 /// A DM conversation.
@@ -308,6 +323,17 @@ impl ComposerTarget for DmTarget {
             cx.observe(&model.dm.list, |this, _, cx| this.refresh_gate(cx)),
             cx.subscribe(&model.users, |this, _, _: &decibell_model::stores::users::NamesChanged, cx| this.refresh_gate(cx)),
         ]
+    }
+
+    fn send_typing(&self, cx: &mut App) {
+        actions::notifications::send_dm_typing(self.peer, cx);
+    }
+
+    fn reset_typing(&self, cx: &mut App) {
+        if let Some(model) = model(cx) {
+            let target = decibell_model::stores::typing::TypingTarget::Dm(self.peer);
+            model.typing.update(cx, |t, _| t.reset_outbound_throttle(&target));
+        }
     }
 }
 

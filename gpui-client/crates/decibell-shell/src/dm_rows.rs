@@ -7,6 +7,7 @@
 //! move along the list, which keeps the focused row in view. Nothing changes for the pointer.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use decibell_common::{
     ActivityBadge, ActivityLine, AvatarDot, StatusMessageText, StreamingBadge, StreamingLine, UserAvatar, Watch,
@@ -15,14 +16,19 @@ use decibell_common::{
 use decibell_model::dm::Conversation;
 use decibell_model::regional::Regional;
 use decibell_model::stores::navigation::ActiveView;
+use decibell_model::stores::notifications::{NotificationKey, NotificationSettingsEvent, unix_now_secs};
 use decibell_model::{Model, Uid, actions};
-use decibell_ui::{ActiveTheme as _, FontRole, Label, ScrollAlign, ScrollArea, ScrollHandle, StripHandle, title_tooltip};
+use decibell_ui::{
+    ActiveTheme as _, ContextMenu, DismissEvent, FontRole, Icon, IconName, Label, MenuEntry, MenuItem, ScrollAlign,
+    ScrollArea, ScrollHandle, StripHandle, title_tooltip,
+};
 use gpui::{
-    AnyElement, ClickEvent, Context, FocusHandle, IntoElement, KeyDownEvent, Render, SharedString, Window, canvas, div,
-    prelude::*, px,
+    AnyElement, ClickEvent, Context, FocusHandle, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point,
+    Render, SharedString, Window, canvas, div, prelude::*, px,
 };
 
 use crate::ink::Ink;
+use crate::notif_menu::{NotifMenuExpand, append_mute_entries};
 use crate::server_bar::{FocusList, TILE_HEIGHT, arrow_target, is_activation, is_plain, ring};
 
 /// `9` → "9", `120` → "99+".
@@ -67,6 +73,9 @@ pub struct DmRows {
     order: Vec<Uid>,
     /// The row that had the focus at the last render: a newly focused one is brought into view.
     focused: Option<Uid>,
+    /// Right-click context menu on a DM row: `(position, peer_uid)`.
+    dm_menu: Option<(Point<Pixels>, Uid)>,
+    dm_menu_expand: NotifMenuExpand,
     _watch: Watch,
 }
 
@@ -76,9 +85,20 @@ impl DmRows {
         let mut watch = Watch::new();
         watch
             .store(&model.dm.list, cx)
+            .event(&model.notifications, cx, |_, ev: &NotificationSettingsEvent| {
+                matches!(ev, NotificationSettingsEvent::Loaded | NotificationSettingsEvent::Changed(NotificationKey::Dm(_)))
+            })
             .store_if(&model.nav, cx, |_, nav, _| nav.active_view == ActiveView::Dm || nav.active_view == ActiveView::Home)
             .people(cx, |_, _| true);
-        Self { scroll: ScrollHandle::new(), focus: HashMap::new(), order: Vec::new(), focused: None, _watch: watch }
+        Self {
+            scroll: ScrollHandle::new(),
+            focus: HashMap::new(),
+            order: Vec::new(),
+            focused: None,
+            dm_menu: None,
+            dm_menu_expand: NotifMenuExpand::default(),
+            _watch: watch,
+        }
     }
 
     /// ↑ / ↓ / Home / End move along the rows; Enter / Space are the focused row's (its click).
@@ -148,15 +168,18 @@ impl Render for DmRows {
             let what = focused.map_or(String::new(), |p| format!("{p}{}", if ring { " ring" } else { "" }));
             crate::probes::text("dm-rows-focus", &what.into());
         }
+        let now = unix_now_secs();
+        let notif = model.notifications.read(cx);
         for peer in list.sorted().iter() {
             let Some(c) = list.get(*peer) else { continue };
             let name = name_of(c, cx);
             let is_active = active == Some(*peer);
+            let is_muted = notif.is_dm_muted(*peer, now);
             let status = presence_of(*peer, false, cx);
             let message = status_message_of(*peer, cx);
             let activity = activity_of(*peer, cx);
             let streaming = is_streaming(*peer, cx);
-            let (peer, unread) = (*peer, c.unread);
+            let (peer, unread) = (*peer, if is_muted { 0 } else { c.unread });
             let open_name = name.clone();
             let ring = ring.clone();
             rows.push(
@@ -173,7 +196,14 @@ impl Render for DmRows {
                     .gap(px(10. * scale))
                     .rounded(ink.radius_md)
                     .cursor_pointer()
-                    .text_color(if is_active { ink.color_text_bright } else { ink.color_text_secondary })
+                    .when(is_muted && !is_active, |this| this.opacity(0.45))
+                    .text_color(if is_active {
+                        ink.color_text_bright
+                    } else if is_muted {
+                        ink.color_text_muted
+                    } else {
+                        ink.color_text_secondary
+                    })
                     .map(|this| {
                         if is_active {
                             this.bg(ink.color_accent_soft)
@@ -185,6 +215,12 @@ impl Render for DmRows {
                     .relative()
                     .children(crate::probes::probe(format!("dm-row:{peer}")))
                     .on_click(move |_: &ClickEvent, _, cx| actions::dm::open_dm(peer, open_name.clone(), cx))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.dm_menu = Some((e.position, peer));
+                        this.dm_menu_expand = NotifMenuExpand::default();
+                        cx.notify();
+                    }))
                     .child(
                         div()
                             .relative()
@@ -266,6 +302,13 @@ impl Render for DmRows {
                                 (None, false, None) => None,
                             }),
                     )
+                    .when(is_muted, |this| {
+                        this.child(
+                            Icon::new(IconName::ContentVolumeMuted)
+                                .size(px(13.))
+                                .color(ink.color_text_muted),
+                        )
+                    })
                     .into_any_element(),
             );
         }
@@ -276,24 +319,80 @@ impl Render for DmRows {
         }
         let empty = rows.is_empty();
         self.order = order;
-        ScrollArea::new("dm-list").track_scroll(&self.scroll).size_full().child(
-            div()
-                .px_2()
-                .py_2p5()
-                .flex()
-                .flex_col()
-                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.key_down(event, window, cx)))
-                .children(rows)
-                .when(empty, |this| {
-                    this.child(
-                        div()
-                            .flex()
-                            .justify_center()
-                            .pt_8()
-                            .child(Label::new("No conversations yet").size(12.).color(ink.color_text_muted)),
-                    )
+        let dm_menu = self.dm_menu.map(|(at, peer)| {
+            let (unread_count, last_id) = {
+                let dm = model.dm.list.read(cx);
+                let unread = dm.get(peer).map_or(0, |c| c.unread);
+                let from_slice = dm.newest_loaded_id(peer, cx);
+                let from_last = dm.get(peer).and_then(|c| c.last_message.as_ref()).map_or(0, |m| m.id);
+                (unread, from_slice.max(from_last))
+            };
+            let mut entries: Vec<MenuEntry> = Vec::new();
+            if unread_count > 0 {
+                entries.push(
+                    MenuItem::new("Mark as Read")
+                        .icon(IconName::SettingsCheck)
+                        .on_click(move |_, _, cx| actions::notifications::mark_dm_read_now(peer, cx))
+                        .into(),
+                );
+            } else if last_id > 0 {
+                entries.push(
+                    MenuItem::new("Mark as Unread")
+                        .on_click(move |_, _, cx| actions::notifications::mark_dm_unread(peer, last_id, cx))
+                        .into(),
+                );
+            }
+            if !entries.is_empty() {
+                entries.push(MenuEntry::Separator);
+            }
+            let weak_mute = cx.weak_entity();
+            append_mute_entries(
+                &mut entries,
+                NotificationKey::Dm(peer),
+                "Mute User",
+                "Unmute User",
+                self.dm_menu_expand.mute,
+                Rc::new(move |cx| {
+                    let _ = weak_mute.update(cx, |this, cx| {
+                        this.dm_menu_expand.mute = !this.dm_menu_expand.mute;
+                        cx.notify();
+                    });
                 }),
-        )
+                cx,
+            );
+            ContextMenu::new("dm-row-menu", at)
+                .width(px(210.))
+                .entries(entries)
+                .on_dismiss(cx.listener(|this, _: &DismissEvent, _, cx| {
+                    this.dm_menu = None;
+                    this.dm_menu_expand = NotifMenuExpand::default();
+                    cx.notify();
+                }))
+        });
+        div()
+            .relative()
+            .size_full()
+            .child(
+                ScrollArea::new("dm-list").track_scroll(&self.scroll).size_full().child(
+                    div()
+                        .px_2()
+                        .py_2p5()
+                        .flex()
+                        .flex_col()
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.key_down(event, window, cx)))
+                        .children(rows)
+                        .when(empty, |this| {
+                            this.child(
+                                div()
+                                    .flex()
+                                    .justify_center()
+                                    .pt_8()
+                                    .child(Label::new("No conversations yet").size(12.).color(ink.color_text_muted)),
+                            )
+                        }),
+                ),
+            )
+            .children(dm_menu)
     }
 }
 
@@ -315,7 +414,12 @@ impl UnreadDmTiles {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let model = Model::global(cx).clone();
         let mut watch = Watch::new();
-        watch.store(&model.dm.list, cx).people(cx, |_, _| true);
+        watch
+            .store(&model.dm.list, cx)
+            .event(&model.notifications, cx, |_, ev: &NotificationSettingsEvent| {
+                matches!(ev, NotificationSettingsEvent::Loaded | NotificationSettingsEvent::Changed(NotificationKey::Dm(_)))
+            })
+            .people(cx, |_, _| true);
         Self { focus: HashMap::new(), bar: None, shown: Vec::new(), _watch: watch }
     }
 
@@ -329,12 +433,14 @@ impl Render for UnreadDmTiles {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = Model::global(cx).clone();
         let ink = crate::ink::base(cx);
+        let now = unix_now_secs();
+        let notif = model.notifications.read(cx);
         let list = model.dm.list.read(cx);
         let unread: Vec<(Uid, SharedString, i64)> = list
             .sorted()
             .iter()
             .filter_map(|peer| list.get(*peer))
-            .filter(|c| c.unread > 0)
+            .filter(|c| c.unread > 0 && !notif.is_dm_muted(c.peer, now))
             .map(|c| (c.peer, name_of(c, cx), c.unread))
             .collect();
         self.focus.retain(|p, _| unread.iter().any(|(u, ..)| u == p));

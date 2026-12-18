@@ -23,14 +23,21 @@ use std::sync::Arc;
 use base64::Engine as _;
 use decibell_common::Watch;
 use decibell_model::stores::navigation::ActiveView;
+use decibell_model::stores::notifications::{NotificationKey, NotificationSettingsEvent, unix_now_secs};
+use decibell_model::stores::read_state::ReadStateEvent;
 use decibell_model::{Model, ServerId, actions};
 use decibell_ui::identity::ramp_index;
-use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, ScrollStrip, StripHandle, hsla, title_tooltip};
+use decibell_ui::{
+    ActiveTheme as _, ContextMenu, DismissEvent, FontRole, Icon, IconName, Label, MenuEntry, MenuItem, ScrollStrip,
+    StripHandle, hsla, title_tooltip,
+};
 use gpui::{
     AnyElement, App, BoxShadow, ClickEvent, Context, FocusHandle, Hsla, Image, ImageFormat, ImageSource, IntoElement,
-    KeyDownEvent, ObjectFit, Render, SharedString, Window, div, img, linear_color_stop, linear_gradient, prelude::*, px,
+    KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, Pixels, Point, Render, SharedString, Window, div, img,
+    linear_color_stop, linear_gradient, prelude::*, px,
 };
 
+use crate::notif_menu::{NotifMenuExpand, append_level_entries, append_mute_entries, mention_pill};
 use crate::slots::{PaneHost, Slot};
 
 /// Focus handles a view fills as it renders, in drawn order, for the arrow keys of the view
@@ -104,6 +111,9 @@ pub struct ServerBar {
     unread_focus: FocusList,
     /// The tile that had the focus at the last render (a newly focused one is brought into view).
     focused_tile: Option<FocusTarget>,
+    /// Right-click context menu on a server tile: `(position, server_id)`.
+    tile_menu: Option<(Point<Pixels>, ServerId)>,
+    tile_menu_expand: NotifMenuExpand,
     _watch: Watch,
 }
 
@@ -118,7 +128,12 @@ impl ServerBar {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         let model = Model::global(cx).clone();
         let mut watch = Watch::new();
-        watch.store(&model.servers, cx).store(&model.connections, cx).store_if(&model.nav, cx, |this, nav, _| {
+        watch
+            .store(&model.servers, cx)
+            .store(&model.connections, cx)
+            .event(&model.read_state, cx, |_, _: &ReadStateEvent| true)
+            .event(&model.notifications, cx, |_, _: &NotificationSettingsEvent| true)
+            .store_if(&model.nav, cx, |this, nav, _| {
             let next = (nav.active_view, nav.active_server);
             let changed = std::mem::replace(&mut this.nav, next) != next;
             if changed {
@@ -140,6 +155,8 @@ impl ServerBar {
             focusable_tiles: Vec::new(),
             unread_focus: FocusList::default(),
             focused_tile: None,
+            tile_menu: None,
+            tile_menu_expand: NotifMenuExpand::default(),
             _watch: watch,
         }
     }
@@ -350,6 +367,7 @@ impl Render for ServerBar {
             );
 
         let image_cache = decibell_common::shared_image_cache(cx);
+        let now = unix_now_secs();
         let mut tile_elements: Vec<AnyElement> = Vec::with_capacity(tiles.len());
         for (id, name, state, version) in tiles {
             // Active only while the user looks at it (server or voice view): on home / browse /
@@ -357,7 +375,33 @@ impl Render for ServerBar {
             let active = active_server == Some(id) && matches!(view, ActiveView::Server | ActiveView::Voice);
             let picture = if version.is_empty() { None } else { Some(self.picture(id, &version, cx)) };
             let focus = self.tile_focus[&id].clone();
-            tile_elements.push(tile(id, name, state, active, picture, &image_cache, focus, cx));
+            let (has_unread, mentions, is_muted) = {
+                let notif = model.notifications.read(cx);
+                let (unread, mentions) = model.read_state.read(cx).server_summary(id, &notif, now);
+                (unread, mentions, notif.is_server_muted(id, now))
+            };
+            let weak = cx.weak_entity();
+            let on_right_click: Rc<dyn Fn(Point<Pixels>, &mut App)> = Rc::new(move |pos, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.tile_menu = Some((pos, id));
+                    this.tile_menu_expand = NotifMenuExpand::default();
+                    cx.notify();
+                });
+            });
+            tile_elements.push(tile(
+                id,
+                name,
+                state,
+                active,
+                has_unread,
+                mentions,
+                is_muted,
+                picture,
+                &image_cache,
+                focus,
+                on_right_click,
+                cx,
+            ));
         }
         let any_tiles = !tile_elements.is_empty();
 
@@ -415,6 +459,55 @@ impl Render for ServerBar {
             .child(unread)
             .children(tile_elements);
 
+        let tile_menu = self.tile_menu.map(|(at, server_id)| {
+            let mut entries: Vec<MenuEntry> = Vec::new();
+            entries.push(
+                MenuItem::new("Mark Server as Read")
+                    .icon(IconName::SettingsCheck)
+                    .hint("Shift+Esc")
+                    .on_click(move |_, _, cx| actions::notifications::mark_server_read(server_id, cx))
+                    .into(),
+            );
+            entries.push(MenuEntry::Separator);
+            let weak_mute = cx.weak_entity();
+            append_mute_entries(
+                &mut entries,
+                NotificationKey::Server(server_id),
+                "Mute Server",
+                "Unmute Server",
+                self.tile_menu_expand.mute,
+                Rc::new(move |cx| {
+                    let _ = weak_mute.update(cx, |this, cx| {
+                        this.tile_menu_expand.mute = !this.tile_menu_expand.mute;
+                        cx.notify();
+                    });
+                }),
+                cx,
+            );
+            let weak_level = cx.weak_entity();
+            append_level_entries(
+                &mut entries,
+                NotificationKey::Server(server_id),
+                false,
+                self.tile_menu_expand.level,
+                Rc::new(move |cx| {
+                    let _ = weak_level.update(cx, |this, cx| {
+                        this.tile_menu_expand.level = !this.tile_menu_expand.level;
+                        cx.notify();
+                    });
+                }),
+                cx,
+            );
+            ContextMenu::new("server-tile-menu", at)
+                .width(px(230.))
+                .entries(entries)
+                .on_dismiss(cx.listener(|this, _: &DismissEvent, _, cx| {
+                    this.tile_menu = None;
+                    this.tile_menu_expand = NotifMenuExpand::default();
+                    cx.notify();
+                }))
+        });
+
         div()
             .relative()
             .flex()
@@ -428,6 +521,7 @@ impl Render for ServerBar {
             .child(strip)
             .when(any_tiles, |this| this.child(div().mx_1().flex_none().h_6().w(px(1.)).bg(chrome.color_border_divider)))
             .child(div().flex().flex_none().items_center().when(any_tiles, |this| this.pl_2()).pr_2().child(browse))
+            .children(tile_menu)
     }
 }
 
@@ -484,9 +578,13 @@ fn tile(
     name: SharedString,
     state: Pending,
     active: bool,
+    has_unread: bool,
+    mentions: i32,
+    is_muted: bool,
     picture: Option<Option<Arc<Image>>>,
     image_cache: &gpui::Entity<decibell_common::BoundedImageCache>,
     focus: FocusHandle,
+    on_right_click: Rc<dyn Fn(Point<Pixels>, &mut App)>,
     cx: &App,
 ) -> AnyElement {
     let chrome = crate::ink::base(cx);
@@ -515,9 +613,14 @@ fn tile(
         .when(!pending, |this| {
             // The probe marks a tile a click opens: a pending one ("Connecting…") is inert, and a
             // self-test clicking it in the frame before the bar redraws it live opened nothing.
+            let right_click = on_right_click.clone();
             this.children(crate::probes::probe(format!("server-tile:{}", id.get())))
                 .cursor_pointer()
                 .on_click(move |_: &ClickEvent, _, cx| actions::servers::open_server(id, cx))
+                .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    right_click(e.position, cx);
+                })
         })
         .when(matches!(state, Pending::Unreachable | Pending::CertChanged | Pending::WaitingForSignIn), |this| {
             this.children(crate::probes::probe(format!("server-tile-retry:{}", id.get())))
@@ -635,7 +738,34 @@ fn tile(
         .flex_none()
         .w(px(TILE_WIDTH))
         .h(px(TILE_HEIGHT))
+        .when(is_muted && !active && !pending, |this| this.opacity(0.55))
         .child(button)
+        // Left-edge white unread indicator dot when the server has unmuted unreads.
+        .when(has_unread && !active && !pending, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .left(px(-3.))
+                    .top(px((TILE_HEIGHT - 12.) / 2.))
+                    .w(px(4.))
+                    .h(px(12.))
+                    .rounded_full()
+                    .bg(gpui::white()),
+            )
+        })
+        // Top-right red mention badge when the server has unmuted mentions.
+        .when(mentions > 0 && !pending, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .top(px(-4.))
+                    .right(px(-4.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(chrome.color_bg_darkest)
+                    .child(mention_pill(mentions, chrome.color_error)),
+            )
+        })
         .into_any_element()
 }
 

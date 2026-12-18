@@ -22,7 +22,7 @@ use std::sync::Arc;
 use super::todo;
 use crate::Model;
 use crate::actions;
-use crate::ids::ServerId;
+use crate::ids::{ChannelId, ServerId};
 use crate::stores::community::{
     Ban, Channel, ChannelKind, Community, ForumTag, Invite, Member, MemberPage, Overwrite, Role, RosterCounts, Thread,
 };
@@ -211,9 +211,16 @@ pub fn community_auth_responded(model: &Model, p: &CommunityAuthRespondedPayload
             .then_some(first_text)
             .flatten()
     };
+    let last_ids: Vec<(ChannelId, i64)> = channels
+        .iter()
+        .filter(|c| c.kind == ChannelKind::Text)
+        .map(|c| (c.id.clone(), c.last_message_id))
+        .chain(p.threads.iter().map(|t| (t.id.clone().into(), t.last_message_id)))
+        .collect();
     community.channels.update(cx, |c, cx| c.set_all(channels, cx));
     let initial_threads: Vec<Thread> = p.threads.iter().map(Thread::from).collect();
     community.threads.update(cx, |t, cx| t.set_initial(initial_threads, cx));
+    model.read_state.update(cx, |rs, cx| rs.hydrate_server(server, last_ids, &p.read_states, cx));
     crate::stores::overlays::channel_list_replaced(model, server, cx);
     community.meta.update(cx, |m, cx| {
         m.set_identity(&p.server_name, &p.server_description, p.owner_uid, p.public_listing, cx);
@@ -376,7 +383,13 @@ pub fn channel_list_updated(model: &Model, p: &ChannelListUpdatedPayload, cx: &m
         (nav.active_server == Some(server) && nav.active_channel.as_deref().is_some_and(|id| !has(id)))
             .then(|| channels.iter().find(|c| c.kind == ChannelKind::Text).map(|c| c.id.clone()))
     };
+    let last_ids: Vec<(ChannelId, i64)> = channels
+        .iter()
+        .filter(|c| c.kind == ChannelKind::Text)
+        .map(|c| (c.id.clone(), c.last_message_id))
+        .collect();
     community.channels.update(cx, |c, cx| c.set_all(channels, cx));
+    model.read_state.update(cx, |rs, cx| rs.update_channel_last_ids(server, last_ids, cx));
     crate::stores::overlays::channel_list_replaced(model, server, cx);
     if let Some(channel) = reselect {
         model.nav.update(cx, |nav, cx| nav.set_active_channel(channel, cx));

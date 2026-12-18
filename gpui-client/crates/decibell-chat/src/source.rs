@@ -46,6 +46,17 @@ pub trait ListSource: 'static {
     fn notice(&self, _message: &Message, _cx: &App) -> Option<crate::row::RowNotice> {
         None
     }
+    /// Whether messages in this source can be marked as unread from the context menu.
+    fn can_mark_unread(&self) -> bool {
+        false
+    }
+    /// Marks the stream unread starting at `message_id` (moves read cursor just before it).
+    fn mark_unread(&self, _message_id: i64, _cx: &mut App) {}
+    /// If set, draws the horizontal `"NEW"` unread divider above the first message with
+    /// `id > divider_after`.
+    fn unread_divider_after(&self, _cx: &App) -> Option<i64> {
+        None
+    }
 }
 
 /// A server text channel (`ChatPanel`).
@@ -115,5 +126,18 @@ impl ListSource for ChannelSource {
 
     fn delete(&self, id: i64, cx: &mut App) {
         actions::chat::delete_message(self.server, self.channel.clone(), id, cx);
+    }
+
+    fn can_mark_unread(&self) -> bool {
+        true
+    }
+
+    fn mark_unread(&self, id: i64, cx: &mut App) {
+        actions::notifications::mark_channel_unread(self.server, self.channel.clone(), id, cx);
+    }
+
+    fn unread_divider_after(&self, cx: &App) -> Option<i64> {
+        cx.try_global::<Model>()
+            .and_then(|model| model.read_state.read(cx).session_divider_id(self.server, &self.channel))
     }
 }

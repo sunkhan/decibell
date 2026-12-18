@@ -48,11 +48,18 @@ pub struct RoleFields {
     pub color: u32,
     pub permissions: u64,
     pub manage_each_other: bool,
+    pub mentionable: bool,
 }
 
 impl RoleFields {
     fn of(r: &Role) -> RoleFields {
-        RoleFields { name: r.name.to_string(), color: r.color, permissions: r.permissions, manage_each_other: r.manage_each_other }
+        RoleFields {
+            name: r.name.to_string(),
+            color: r.color,
+            permissions: r.permissions,
+            manage_each_other: r.manage_each_other,
+            mentionable: r.mentionable,
+        }
     }
 
     fn trimmed(&self) -> RoleFields {
@@ -474,6 +481,7 @@ impl RolesTab {
                 color: sent.color,
                 permissions: sent.permissions,
                 manage_each_other: sent.manage_each_other,
+                mentionable: sent.mentionable,
             },
             Some(r) => Request::UpdateRole {
                 server,
@@ -483,6 +491,7 @@ impl RolesTab {
                 permissions: sent.permissions,
                 position: r.position,
                 manage_each_other: sent.manage_each_other,
+                mentionable: sent.mentionable,
             },
         };
         self.save.start(SentRole { role_id: role.map(|r| r.id), fields: sent }, cx, |this| &mut this.save);
@@ -538,6 +547,7 @@ impl RolesTab {
                 permissions: r.permissions,
                 position: pos,
                 manage_each_other: r.manage_each_other,
+                mentionable: r.mentionable,
             },
             cx,
             move |result, cx| {
@@ -1362,11 +1372,19 @@ impl RolesTab {
                     )))),
             );
         }
+        let is_default_role = self.role(cx).is_some_and(|r| r.is_default);
         let theme = cx.theme();
         if q.is_empty() {
-            out = out.child(
-                div().child(div().mb_2p5().child(SectionLabel::new("Hierarchy"))).child(
-                    div().overflow_hidden().rounded(theme.radius_lg).border_1().border_color(theme.color_border_divider).bg(theme.color_bg_light).child(perm_row(
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .rounded(theme.radius_lg)
+                .border_1()
+                .border_color(theme.color_border_divider)
+                .bg(theme.color_bg_light)
+                .child(
+                    perm_row(
                         "perm-manage-each-other",
                         "Members with this role can manage each other",
                         "When it's their highest role, they can change each other's nicknames and use voice moderation on each other. Kicks, bans, timeouts and roles still need a higher role.",
@@ -1381,9 +1399,28 @@ impl RolesTab {
                         cx,
                     )
                     .relative()
-                    .children(decibell_harness::probes::probe("roles-manage-each-other"))),
-                ),
-            );
+                    .children(decibell_harness::probes::probe("roles-manage-each-other")),
+                );
+            if !is_default_role {
+                let divider_color = theme.color_border_divider;
+                card = card
+                    .child(div().h(px(1.)).bg(divider_color))
+                    .child(perm_row(
+                        "perm-role-mentionable",
+                        "Allow anyone to mention this role",
+                        "Anyone in the server can @mention this role and notify all members who hold it. Members with the Mention Everyone permission can always mention any role.",
+                        fields.mentionable,
+                        !editable,
+                        {
+                            let weak = cx.weak_entity();
+                            move |_, cx| {
+                                let _ = weak.update(cx, |this, cx| this.change(cx, |f| f.mentionable = !f.mentionable));
+                            }
+                        },
+                        cx,
+                    ));
+            }
+            out = out.child(div().child(div().mb_2p5().child(SectionLabel::new("Hierarchy"))).child(card));
         }
         for group in PERMISSION_GROUPS {
             let rows: Vec<_> = EDITABLE_PERMISSIONS.iter().filter(|p| p.group == group && matches(p.label, p.description)).collect();

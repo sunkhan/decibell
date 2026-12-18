@@ -59,7 +59,7 @@ mod url;
 #[rustfmt::skip]
 mod url_tables;
 
-pub use doc::{parse, Block, Blocks, Document, ParseOptions, Span, SpanKind, Style};
+pub use doc::{parse, replace_mentions, scan_mentions, Block, Blocks, Document, MentionKind, ParseOptions, Span, SpanKind, Style};
 pub use emoji::EmojiAsset;
 pub use lang::Lang;
 pub use links::{EmbedKind, Invite, MediaLabel};

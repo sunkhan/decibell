@@ -21,6 +21,7 @@ pub mod autostart;
 pub mod idle;
 pub mod instance;
 pub mod launch;
+pub mod notifications;
 pub mod progress;
 pub mod quit_guard;
 pub mod selftests;
@@ -69,6 +70,7 @@ pub fn install(
 ) -> AnyView {
     let mut subscriptions = Vec::new();
     subscriptions.extend(attention::install(window, cx));
+    subscriptions.extend(notifications::install(window, cx));
     subscriptions.extend(progress::install(window, cx));
     subscriptions.extend(session::install(cx));
     let (autostart, autostart_sub) = autostart::install(manage_autostart, cx);

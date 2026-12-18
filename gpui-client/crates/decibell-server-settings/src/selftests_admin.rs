@@ -515,7 +515,7 @@ async fn check_roles_reorder(cx: TestCx) -> Result<()> {
     let (a_name, b_name) = (format!("{}-a", tag()), format!("{}-b", tag()));
     // New roles land at position 1: b, made last, starts right under a.
     for name in [&a_name, &b_name] {
-        send(&cx, Request::CreateRole { server: daily_gaming(), name: name.clone(), color: 0, permissions: 0, manage_each_other: false }).await?;
+        send(&cx, Request::CreateRole { server: daily_gaming(), name: name.clone(), color: 0, permissions: 0, manage_each_other: false, mentionable: false }).await?;
         let n = name.clone();
         wait_for(&cx, Duration::from_secs(8), &format!("the role {name}"), move |cx| role_named(cx, &n).is_some()).await?;
     }

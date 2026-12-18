@@ -291,7 +291,7 @@ pub fn items(doc: &Document, src: &str, emoji_size: u8) -> Vec<Value> {
         let t = doc.text(src, sp);
         match sp.kind {
             SpanKind::Text if sp.style.is_code() => out.push(json!([3, st, t])),
-            SpanKind::Text => push_text(&mut out, st, t),
+            SpanKind::Text | SpanKind::Mention(_) => push_text(&mut out, st, t),
             SpanKind::Emoji { asset } => out.push(json!([1, st, t, emoji_key(asset), emoji_size])),
             SpanKind::Link { invite: inv, .. } => {
                 out.push(json!([2, st, t, inv as u8, invite(t), media(t), links::is_gif_url(t) as u8]))

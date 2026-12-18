@@ -21,6 +21,7 @@ pub mod fixture;
 mod ink;
 mod main_view;
 mod members;
+mod notif_menu;
 mod overlays;
 /// Kept here for the crates that reach it as `decibell_shell::probes` (it lives in the harness,
 /// so the kit's components can carry probes too).

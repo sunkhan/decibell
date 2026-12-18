@@ -91,4 +91,12 @@ impl ListSource for DmSource {
     fn delete(&self, id: i64, cx: &mut App) {
         actions::dm::delete_dm(self.peer, id, cx);
     }
+
+    fn can_mark_unread(&self) -> bool {
+        true
+    }
+
+    fn mark_unread(&self, id: i64, cx: &mut App) {
+        actions::notifications::mark_dm_unread(self.peer, id, cx);
+    }
 }

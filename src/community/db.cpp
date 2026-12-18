@@ -289,6 +289,9 @@ void CommunityDb::init_schema_() {
 
     // --- v18: threads & forum channels ---
     migrate_to_v18_threads_forums_();
+
+    // --- v19: mentions, role mentionable, channel read cursors ---
+    migrate_to_v19_notifications_();
 }
 
 void CommunityDb::migrate_to_v17_key_checks_() {
@@ -1420,7 +1423,20 @@ bool CommunityDb::add_member(int64_t uid, const std::string& username, int64_t n
     q.bind_text(2, username);
     q.bind_int64(3, now_seconds());
     q.bind_int64(4, name_iat);
-    return q.step() == SQLITE_DONE && sqlite3_changes(db_) > 0;
+    const bool inserted = (q.step() == SQLITE_DONE && sqlite3_changes(db_) > 0);
+    if (inserted) {
+        // Seed initial read cursors to each existing channel's latest message so
+        // joining an established server doesn't light up old history as unread.
+        Stmt seed(db_,
+            "INSERT OR IGNORE INTO channel_read_cursors(uid, channel_id, last_read_id, manual_unread) "
+            "SELECT ?, c.id, COALESCE((SELECT MAX(id) FROM messages WHERE channel_id = c.id), 0), 0 "
+            "FROM channels c WHERE c.type = 0;");
+        if (seed.s) {
+            seed.bind_int64(1, uid);
+            seed.step();
+        }
+    }
+    return inserted;
 }
 
 void CommunityDb::ensure_legacy_claims_deadline_() {
@@ -1567,6 +1583,10 @@ bool CommunityDb::remove_member(int64_t uid) {
     // starts clean, matching Discord semantics.
     {
         Stmt q(db_, "DELETE FROM member_roles WHERE uid=?;");
+        if (q.s) { q.bind_int64(1, uid); q.step(); }
+    }
+    {
+        Stmt q(db_, "DELETE FROM channel_read_cursors WHERE uid=?;");
         if (q.s) { q.bind_int64(1, uid); q.step(); }
     }
     bool was_member = false;
@@ -1795,10 +1815,11 @@ DbRole role_from_row(const Stmt& q) {
     r.permissions = static_cast<uint64_t>(q.col_int64(4));
     r.is_default = q.col_int(5) != 0;
     r.manage_each_other = q.col_int(6) != 0;
+    r.mentionable = q.col_int(7) != 0;
     return r;
 }
 constexpr const char* kRoleCols =
-    "id, name, color, position, permissions, is_default, manage_each_other";
+    "id, name, color, position, permissions, is_default, manage_each_other, mentionable";
 } // namespace
 
 std::vector<DbRole> CommunityDb::list_roles() const {
@@ -1836,7 +1857,8 @@ int32_t CommunityDb::max_role_position_unlocked_() const {
 std::optional<DbRole> CommunityDb::create_role(const std::string& raw_name,
                                                uint32_t color,
                                                uint64_t permissions,
-                                               bool manage_each_other) {
+                                               bool manage_each_other,
+                                               bool mentionable) {
     // Clamp here too so no future caller can store a mid-codepoint cut.
     const std::string name = clamp_utf8(raw_name, kMaxRoleNameBytes);
     if (name.empty()) return std::nullopt;
@@ -1852,15 +1874,17 @@ std::optional<DbRole> CommunityDb::create_role(const std::string& raw_name,
     r.position = 1;
     r.permissions = permissions;
     r.manage_each_other = manage_each_other;
+    r.mentionable = mentionable;
     {
         Stmt ins(db_,
-            "INSERT INTO roles(name, color, position, permissions, is_default, manage_each_other) "
-            "VALUES(?, ?, 1, ?, 0, ?);");
+            "INSERT INTO roles(name, color, position, permissions, is_default, manage_each_other, mentionable) "
+            "VALUES(?, ?, 1, ?, 0, ?, ?);");
         if (!ins.s) { exec_sql(db_, "ROLLBACK;"); return std::nullopt; }
         ins.bind_text(1, name);
         ins.bind_int64(2, static_cast<int64_t>(color));
         ins.bind_int64(3, static_cast<int64_t>(permissions));
         ins.bind_int(4, manage_each_other ? 1 : 0);
+        ins.bind_int(5, mentionable ? 1 : 0);
         if (ins.step() != SQLITE_DONE) { exec_sql(db_, "ROLLBACK;"); return std::nullopt; }
         r.id = sqlite3_last_insert_rowid(db_);
     }
@@ -1873,7 +1897,8 @@ bool CommunityDb::update_role(int64_t role_id,
                               uint32_t color,
                               uint64_t permissions,
                               int32_t position,
-                              bool manage_each_other) {
+                              bool manage_each_other,
+                              bool mentionable) {
     const std::string name = clamp_utf8(raw_name, kMaxRoleNameBytes);
     std::lock_guard<std::mutex> lock(mutex_);
     auto cur = get_role_unlocked_(role_id);
@@ -1926,7 +1951,7 @@ bool CommunityDb::update_role(int64_t role_id,
     }
     if (ok) {
         Stmt q(db_,
-            "UPDATE roles SET name=?, color=?, permissions=?, position=?, manage_each_other=? "
+            "UPDATE roles SET name=?, color=?, permissions=?, position=?, manage_each_other=?, mentionable=? "
             "WHERE id=?;");
         ok = q.s != nullptr;
         if (ok) {
@@ -1935,7 +1960,8 @@ bool CommunityDb::update_role(int64_t role_id,
             q.bind_int64(3, static_cast<int64_t>(permissions));
             q.bind_int(4, new_pos);
             q.bind_int(5, manage_each_other ? 1 : 0);
-            q.bind_int64(6, role_id);
+            q.bind_int(6, mentionable ? 1 : 0);
+            q.bind_int64(7, role_id);
             ok = q.step() == SQLITE_DONE;
         }
     }
@@ -2740,7 +2766,8 @@ std::vector<DbChannel> CommunityDb::list_channels() const {
         "SELECT id, name, type, position, voice_bitrate_kbps, "
         "  retention_days_text, retention_days_image, retention_days_video, "
         "  retention_days_document, retention_days_audio, slowmode_seconds, encrypted, perm_synced, "
-        "  category_sync, topic, default_auto_archive_minutes, default_forum_sort, require_forum_tag "
+        "  category_sync, topic, default_auto_archive_minutes, default_forum_sort, require_forum_tag, "
+        "  COALESCE((SELECT MAX(id) FROM messages WHERE channel_id = channels.id), 0) "
         "FROM channels ORDER BY position ASC, id ASC;");
     if (!q.s) return out;
     while (q.step() == SQLITE_ROW) {
@@ -2763,6 +2790,7 @@ std::vector<DbChannel> CommunityDb::list_channels() const {
         c.default_auto_archive_minutes = q.col_int(15);
         c.default_forum_sort      = q.col_int(16);
         c.require_forum_tag       = q.col_int(17) != 0;
+        c.last_message_id         = q.col_int64(18);
         out.push_back(std::move(c));
     }
     return out;
@@ -2774,7 +2802,8 @@ std::optional<DbChannel> CommunityDb::get_channel(const std::string& channel_id)
         "SELECT id, name, type, position, voice_bitrate_kbps, "
         "  retention_days_text, retention_days_image, retention_days_video, "
         "  retention_days_document, retention_days_audio, slowmode_seconds, encrypted, perm_synced, "
-        "  category_sync, topic, default_auto_archive_minutes, default_forum_sort, require_forum_tag "
+        "  category_sync, topic, default_auto_archive_minutes, default_forum_sort, require_forum_tag, "
+        "  COALESCE((SELECT MAX(id) FROM messages WHERE channel_id = channels.id), 0) "
         "FROM channels WHERE id=?;");
     if (!q.s) return std::nullopt;
     q.bind_text(1, channel_id);
@@ -2798,6 +2827,7 @@ std::optional<DbChannel> CommunityDb::get_channel(const std::string& channel_id)
     c.default_auto_archive_minutes = q.col_int(15);
     c.default_forum_sort      = q.col_int(16);
     c.require_forum_tag       = q.col_int(17) != 0;
+    c.last_message_id         = q.col_int64(18);
     return c;
 }
 
@@ -3151,9 +3181,14 @@ std::optional<CommunityDb::WipeChannelResult> CommunityDb::delete_channel(
         if (del.s) { del.bind_text(1, channel_id); del.step(); }
     }
     for (const char* sql : {"DELETE FROM channel_key_refusals WHERE channel_id=?;",
-                            "DELETE FROM channel_key_rotations WHERE channel_id=?;"}) {
+                            "DELETE FROM channel_key_rotations WHERE channel_id=?;",
+                            "DELETE FROM channel_read_cursors WHERE channel_id=?;"}) {
         Stmt del(db_, sql);
         if (del.s) { del.bind_text(1, channel_id); del.step(); }
+    }
+    for (const auto& tid : child_threads) {
+        Stmt del(db_, "DELETE FROM channel_read_cursors WHERE channel_id=?;");
+        if (del.s) { del.bind_text(1, tid); del.step(); }
     }
     {
         Stmt del(db_, "DELETE FROM attachments WHERE channel_id=?;");
@@ -3435,6 +3470,7 @@ std::vector<DbMessage> CommunityDb::fetch_messages(const std::string& channel_id
         out.pop_back();
         if (has_more) *has_more = true;
     }
+    hydrate_mentions_unlocked_(out);
     return out;
 }
 
@@ -3490,6 +3526,7 @@ std::vector<DbMessage> CommunityDb::fetch_messages_around(const std::string& cha
     out.reserve(older.size() + newer.size());
     out.assign(older.rbegin(), older.rend());
     for (auto& m : newer) out.push_back(std::move(m));
+    hydrate_mentions_unlocked_(out);
     return out;
 }
 
@@ -3514,6 +3551,7 @@ std::vector<DbMessage> CommunityDb::fetch_messages_after(const std::string& chan
         out.pop_back();
         if (has_more_after) *has_more_after = true;
     }
+    hydrate_mentions_unlocked_(out);
     return out;
 }
 
@@ -3538,11 +3576,12 @@ std::vector<DbMessage> CommunityDb::fetch_messages_by_ids(const std::vector<int6
             DbMessage m = read_message_row(q);
             by_id.emplace(m.id, std::move(m));
         }
-    }
-    out.reserve(by_id.size());
-    for (size_t i = 0; i < n; ++i) {
-        auto it = by_id.find(ids[i]);
-        if (it != by_id.end()) out.push_back(std::move(it->second));
+        out.reserve(by_id.size());
+        for (size_t i = 0; i < n; ++i) {
+            auto it = by_id.find(ids[i]);
+            if (it != by_id.end()) out.push_back(std::move(it->second));
+        }
+        hydrate_mentions_unlocked_(out);
     }
     return out;
 }
@@ -4613,6 +4652,7 @@ std::vector<DbAuditEntry> CommunityDb::list_audit(int64_t before_id, int32_t lim
         out.pop_back();
         if (has_more) *has_more = true;
     }
+    hydrate_mentions_unlocked_(out);
     return out;
 }
 
@@ -5326,6 +5366,7 @@ std::vector<DbThread> CommunityDb::list_threads(const std::string& parent_channe
         out.pop_back();
         if (has_more) *has_more = true;
     }
+    hydrate_mentions_unlocked_(out);
     return out;
 }
 
@@ -5492,6 +5533,7 @@ std::optional<CommunityDb::DeleteThreadResult> CommunityDb::delete_thread(const 
     if (ok) {
         for (const char* sql : {
                 "DELETE FROM messages WHERE channel_id=?;",
+                "DELETE FROM channel_read_cursors WHERE channel_id=?;",
                 "DELETE FROM thread_members WHERE thread_id=?;",
                 "DELETE FROM thread_tags WHERE thread_id=?;",
                 "DELETE FROM threads WHERE id=?;"}) {
@@ -5615,6 +5657,274 @@ std::vector<DbThread> CommunityDb::sweep_inactive_threads(int64_t now_ts) {
                 }
             }
         }
+    }
+    return out;
+}
+
+// ── v19: mentions, role mentionable, channel read cursors ──────────────────
+
+void CommunityDb::migrate_to_v19_notifications_() {
+    if (!column_exists(db_, "roles", "mentionable")) {
+        exec_sql(db_, "ALTER TABLE roles ADD COLUMN mentionable INTEGER NOT NULL DEFAULT 0;");
+    }
+    exec_sql(db_,
+        "CREATE TABLE IF NOT EXISTS channel_read_cursors ("
+        "  uid INTEGER NOT NULL,"
+        "  channel_id TEXT NOT NULL,"
+        "  last_read_id INTEGER NOT NULL DEFAULT 0,"
+        "  manual_unread INTEGER NOT NULL DEFAULT 0,"
+        "  PRIMARY KEY (uid, channel_id)"
+        ");");
+    exec_sql(db_,
+        "CREATE INDEX IF NOT EXISTS idx_read_cursors_channel "
+        "ON channel_read_cursors(channel_id);");
+
+    exec_sql(db_,
+        "CREATE TABLE IF NOT EXISTS message_mentions ("
+        "  channel_id TEXT NOT NULL,"
+        "  message_id INTEGER NOT NULL,"
+        "  target_type INTEGER NOT NULL,"
+        "  target_id INTEGER NOT NULL"
+        ");");
+    exec_sql(db_,
+        "CREATE INDEX IF NOT EXISTS idx_mentions_msg "
+        "ON message_mentions(message_id);");
+    exec_sql(db_,
+        "CREATE INDEX IF NOT EXISTS idx_mentions_chan_msg "
+        "ON message_mentions(channel_id, message_id);");
+    exec_sql(db_,
+        "CREATE INDEX IF NOT EXISTS idx_mentions_target "
+        "ON message_mentions(target_type, target_id, message_id);");
+    exec_sql(db_,
+        "CREATE TRIGGER IF NOT EXISTS trg_messages_delete_mentions "
+        "AFTER DELETE ON messages BEGIN "
+        "  DELETE FROM message_mentions WHERE message_id = OLD.id; "
+        "END;");
+
+    // One-time seed on upgrade from <= v18 so existing members don't suddenly
+    // see every historical channel as unread.
+    if (get_meta_("read_cursors_seeded_v19").empty()) {
+        exec_sql(db_,
+            "INSERT OR IGNORE INTO channel_read_cursors(uid, channel_id, last_read_id, manual_unread) "
+            "SELECT m.uid, c.id, COALESCE((SELECT MAX(id) FROM messages WHERE channel_id = c.id), 0), 0 "
+            "FROM members m CROSS JOIN channels c WHERE c.type = 0;");
+        set_meta_("read_cursors_seeded_v19", "1");
+    }
+    set_meta_("schema_version", "19");
+}
+
+void CommunityDb::hydrate_mentions_unlocked_(std::vector<DbMessage>& msgs) const {
+    if (msgs.empty()) return;
+    std::unordered_map<int64_t, size_t> index;
+    index.reserve(msgs.size());
+    std::string ph;
+    ph.reserve(msgs.size() * 2);
+    for (size_t i = 0; i < msgs.size(); ++i) {
+        index.emplace(msgs[i].id, i);
+        if (i > 0) ph.push_back(',');
+        ph.push_back('?');
+    }
+    const std::string sql =
+        "SELECT message_id, target_type, target_id FROM message_mentions "
+        "WHERE message_id IN (" + ph + ");";
+    Stmt q(db_, sql.c_str());
+    if (!q.s) return;
+    for (size_t i = 0; i < msgs.size(); ++i) {
+        q.bind_int64(static_cast<int>(i + 1), msgs[i].id);
+    }
+    while (q.step() == SQLITE_ROW) {
+        const int64_t mid = q.col_int64(0);
+        const int ttype = q.col_int(1);
+        const int64_t tid = q.col_int64(2);
+        auto it = index.find(mid);
+        if (it == index.end()) continue;
+        auto& m = msgs[it->second];
+        if (ttype == 0) m.mentioned_uids.push_back(tid);
+        else if (ttype == 1) m.mentioned_role_ids.push_back(tid);
+        else if (ttype == 2) m.mentions_everyone = true;
+    }
+}
+
+void CommunityDb::set_message_mentions(const std::string& channel_id, int64_t message_id,
+                                       const DbMentionSet& mentions) {
+    if (message_id <= 0) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!exec_sql(db_, "BEGIN IMMEDIATE;")) return;
+    {
+        Stmt del(db_, "DELETE FROM message_mentions WHERE message_id=?;");
+        if (del.s) {
+            del.bind_int64(1, message_id);
+            del.step();
+        }
+    }
+    auto ins_row = [&](int ttype, int64_t tid) {
+        Stmt ins(db_,
+            "INSERT INTO message_mentions(channel_id, message_id, target_type, target_id) "
+            "VALUES(?, ?, ?, ?);");
+        if (!ins.s) return;
+        ins.bind_text(1, channel_id);
+        ins.bind_int64(2, message_id);
+        ins.bind_int(3, ttype);
+        ins.bind_int64(4, tid);
+        ins.step();
+    };
+    if (mentions.everyone) ins_row(2, 0);
+    for (int64_t uid : mentions.uids) ins_row(0, uid);
+    for (int64_t rid : mentions.role_ids) ins_row(1, rid);
+    exec_sql(db_, "COMMIT;");
+}
+
+int32_t CommunityDb::count_unread_mentions_unlocked_(
+    int64_t uid,
+    const std::string& channel_id,
+    int64_t last_read_id,
+    const std::vector<int64_t>& user_role_ids) const {
+    std::string sql =
+        "SELECT COUNT(DISTINCT mm.message_id) FROM message_mentions mm "
+        "JOIN messages m ON m.id = mm.message_id "
+        "WHERE mm.channel_id = ? AND mm.message_id > ? AND m.sender_uid != ? "
+        "  AND ((mm.target_type = 0 AND mm.target_id = ?) OR (mm.target_type = 2)";
+    if (!user_role_ids.empty()) {
+        sql += " OR (mm.target_type = 1 AND mm.target_id IN (";
+        for (size_t i = 0; i < user_role_ids.size(); ++i) {
+            if (i > 0) sql.push_back(',');
+            sql.push_back('?');
+        }
+        sql += "))";
+    }
+    sql += ");";
+    Stmt q(db_, sql.c_str());
+    if (!q.s) return 0;
+    q.bind_text(1, channel_id);
+    q.bind_int64(2, last_read_id);
+    q.bind_int64(3, uid);
+    q.bind_int64(4, uid);
+    for (size_t i = 0; i < user_role_ids.size(); ++i) {
+        q.bind_int64(static_cast<int>(5 + i), user_role_ids[i]);
+    }
+    if (q.step() != SQLITE_ROW) return 0;
+    return q.col_int(0);
+}
+
+DbChannelReadState CommunityDb::set_channel_read_cursor(
+    int64_t uid,
+    const std::string& channel_id,
+    int64_t up_to_id,
+    bool mark_unread,
+    const std::vector<int64_t>& user_role_ids) {
+    DbChannelReadState out;
+    out.channel_id = channel_id;
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    int64_t max_id = 0;
+    {
+        Stmt q(db_, "SELECT COALESCE(MAX(id), 0) FROM messages WHERE channel_id=?;");
+        if (q.s) {
+            q.bind_text(1, channel_id);
+            if (q.step() == SQLITE_ROW) max_id = q.col_int64(0);
+        }
+    }
+
+    int64_t target = up_to_id;
+    if (!mark_unread && target <= 0) {
+        target = max_id;
+    }
+    if (target < 0) target = 0;
+    if (max_id > 0 && target > max_id) target = max_id;
+
+    int64_t cur_read = 0;
+    bool has_row = false;
+    {
+        Stmt q(db_, "SELECT last_read_id FROM channel_read_cursors WHERE uid=? AND channel_id=?;");
+        if (q.s) {
+            q.bind_int64(1, uid);
+            q.bind_text(2, channel_id);
+            if (q.step() == SQLITE_ROW) {
+                has_row = true;
+                cur_read = q.col_int64(0);
+            }
+        }
+    }
+
+    int64_t next_read = target;
+    if (!mark_unread && has_row && cur_read > next_read) {
+        next_read = cur_read;
+    }
+    const int manual_flag = mark_unread ? 1 : 0;
+
+    {
+        Stmt up(db_,
+            "INSERT INTO channel_read_cursors(uid, channel_id, last_read_id, manual_unread) "
+            "VALUES(?, ?, ?, ?) "
+            "ON CONFLICT(uid, channel_id) DO UPDATE SET "
+            "  last_read_id = excluded.last_read_id, "
+            "  manual_unread = excluded.manual_unread;");
+        if (up.s) {
+            up.bind_int64(1, uid);
+            up.bind_text(2, channel_id);
+            up.bind_int64(3, next_read);
+            up.bind_int(4, manual_flag);
+            up.step();
+        }
+    }
+
+    out.last_read_id = next_read;
+    out.manual_unread = mark_unread;
+    out.mention_count = count_unread_mentions_unlocked_(uid, channel_id, next_read, user_role_ids);
+    return out;
+}
+
+void CommunityDb::mark_server_read(int64_t uid, const std::vector<std::string>& channel_ids) {
+    if (channel_ids.empty()) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!exec_sql(db_, "BEGIN IMMEDIATE;")) return;
+    for (const auto& cid : channel_ids) {
+        Stmt up(db_,
+            "INSERT INTO channel_read_cursors(uid, channel_id, last_read_id, manual_unread) "
+            "VALUES(?, ?, COALESCE((SELECT MAX(id) FROM messages WHERE channel_id=?), 0), 0) "
+            "ON CONFLICT(uid, channel_id) DO UPDATE SET "
+            "  last_read_id = MAX(channel_read_cursors.last_read_id, excluded.last_read_id), "
+            "  manual_unread = 0;");
+        if (up.s) {
+            up.bind_int64(1, uid);
+            up.bind_text(2, cid);
+            up.bind_text(3, cid);
+            up.step();
+        }
+    }
+    exec_sql(db_, "COMMIT;");
+}
+
+std::vector<DbChannelReadState> CommunityDb::get_user_read_states(
+    int64_t uid,
+    const std::vector<std::string>& channel_ids,
+    const std::vector<int64_t>& user_role_ids) const {
+    std::vector<DbChannelReadState> out;
+    if (channel_ids.empty()) return out;
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    std::unordered_map<std::string, std::pair<int64_t, bool>> cursors;
+    {
+        Stmt q(db_, "SELECT channel_id, last_read_id, manual_unread FROM channel_read_cursors WHERE uid=?;");
+        if (q.s) {
+            q.bind_int64(1, uid);
+            while (q.step() == SQLITE_ROW) {
+                cursors.emplace(q.col_text(0), std::make_pair(q.col_int64(1), q.col_int(2) != 0));
+            }
+        }
+    }
+
+    out.reserve(channel_ids.size());
+    for (const auto& cid : channel_ids) {
+        DbChannelReadState rs;
+        rs.channel_id = cid;
+        auto it = cursors.find(cid);
+        if (it != cursors.end()) {
+            rs.last_read_id = it->second.first;
+            rs.manual_unread = it->second.second;
+        }
+        rs.mention_count = count_unread_mentions_unlocked_(uid, cid, rs.last_read_id, user_role_ids);
+        out.push_back(std::move(rs));
     }
     return out;
 }

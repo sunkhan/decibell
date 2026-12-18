@@ -161,8 +161,17 @@ fn resample(pcm: &[i16], from: u32, to: u32) -> Vec<i16> {
 /// context has no such limit, and never comes near it).
 const MAX_VOICES: usize = 8;
 
+const UNITY_GAIN_Q12: i32 = 4096;
+
+fn gain_to_q12(gain: f32) -> i32 {
+    if !gain.is_finite() {
+        return UNITY_GAIN_Q12;
+    }
+    (gain.clamp(0.0, 2.0) * UNITY_GAIN_Q12 as f32).round() as i32
+}
+
 enum Cmd {
-    Play { id: u64, pcm: Arc<[i16]>, looping: bool },
+    Play { id: u64, pcm: Arc<[i16]>, looping: bool, gain_q12: i32 },
     /// Fade out and end (the ring's stop). Unknown ids are ignored.
     Stop { id: u64 },
 }
@@ -172,6 +181,7 @@ struct Voice {
     pcm: Arc<[i16]>,
     pos: usize,
     looping: bool,
+    gain_q12: i32,
     /// Samples left of the stop fade, once stopped.
     fade_left: Option<u32>,
 }
@@ -209,9 +219,9 @@ impl CueVoices {
         self.shared.callbacks.fetch_add(1, Ordering::Relaxed);
         while let Some(cmd) = self.cmds.try_pop() {
             match cmd {
-                Cmd::Play { id, pcm, looping } => match self.voices.iter_mut().find(|v| v.is_none()) {
+                Cmd::Play { id, pcm, looping, gain_q12 } => match self.voices.iter_mut().find(|v| v.is_none()) {
                     Some(slot) => {
-                        *slot = Some(Voice { id, pcm, pos: 0, looping, fade_left: None });
+                        *slot = Some(Voice { id, pcm, pos: 0, looping, gain_q12, fade_left: None });
                         self.live += 1;
                     }
                     None => {
@@ -239,6 +249,9 @@ impl CueVoices {
         for slot in self.voices.iter_mut() {
             let Some(v) = slot else { continue };
             let mut s = v.pcm[v.pos] as i32;
+            if v.gain_q12 != UNITY_GAIN_Q12 {
+                s = (s * v.gain_q12) / UNITY_GAIN_Q12;
+            }
             let mut done = false;
             if let Some(left) = v.fade_left {
                 s = s * left as i32 / self.fade_len.max(1) as i32;
@@ -319,7 +332,7 @@ impl CueBus {
         (Arc::new(CueBus { prod: Mutex::new(prod), rate, shared, keep: Mutex::new(Vec::new()) }), voices)
     }
 
-    fn play(&self, sound: &Sound, id: u64, looping: bool) -> bool {
+    fn play(&self, sound: &Sound, id: u64, looping: bool, gain: f32) -> bool {
         let pcm = sound.at_rate(self.rate);
         if pcm.is_empty() {
             return false;
@@ -330,8 +343,14 @@ impl CueBus {
                 keep.push(Arc::clone(&pcm));
             }
         }
+        let gain_q12 = gain_to_q12(gain);
         self.shared.busy.fetch_add(1, Ordering::AcqRel);
-        let sent = self.prod.lock().unwrap_or_else(|e| e.into_inner()).try_push(Cmd::Play { id, pcm, looping }).is_ok();
+        let sent = self
+            .prod
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_push(Cmd::Play { id, pcm, looping, gain_q12 })
+            .is_ok();
         if !sent {
             self.shared.busy.fetch_sub(1, Ordering::AcqRel);
         }
@@ -393,13 +412,14 @@ struct Standalone {
     /// Set by the thread once the device is open.
     bus: Option<Arc<CueBus>>,
     /// Sounds asked for while it was opening.
-    pending: Vec<(Sound, u64, bool)>,
+    pending: Vec<(Sound, u64, bool, f32)>,
 }
 
 struct Ring {
     id: u64,
     sound: Sound,
     device: Option<String>,
+    gain: f32,
 }
 
 #[derive(Default)]
@@ -428,24 +448,25 @@ impl Router {
         self.next_id
     }
 
-    fn route(&mut self, sound: &Sound, id: u64, looping: bool, device: Option<&str>) {
+    fn route(&mut self, sound: &Sound, id: u64, looping: bool, gain: f32, device: Option<&str>) {
         if let Some(bus) = &self.live {
-            bus.play(sound, id, looping);
+            bus.play(sound, id, looping, gain);
             return;
         }
         if let Some(s) = self.standalone.as_mut().filter(|s| s.device.as_deref() == device) {
             match &s.bus {
                 Some(bus) => {
-                    bus.play(sound, id, looping);
+                    bus.play(sound, id, looping, gain);
                 }
-                None => s.pending.push((sound.clone(), id, looping)),
+                None => s.pending.push((sound.clone(), id, looping, gain)),
             }
             return;
         }
         // None, or one on another device (it finishes what it has and closes).
         self.generation += 1;
         let generation = self.generation;
-        self.standalone = Some(Standalone { generation, device: device.map(str::to_string), bus: None, pending: vec![(sound.clone(), id, looping)] });
+        self.standalone =
+            Some(Standalone { generation, device: device.map(str::to_string), bus: None, pending: vec![(sound.clone(), id, looping, gain)] });
         let device = device.map(str::to_string);
         let spawned = std::thread::Builder::new()
             .name("decibell-cue".into())
@@ -461,7 +482,7 @@ impl Router {
             bus.stop(id);
         }
         if let Some(s) = &mut self.standalone {
-            s.pending.retain(|(_, pid, _)| *pid != id);
+            s.pending.retain(|(_, pid, _, _)| *pid != id);
             if let Some(bus) = &s.bus {
                 bus.stop(id);
             }
@@ -474,31 +495,40 @@ impl Router {
         let Some(ring) = self.ring.take() else { return };
         self.stop_everywhere(ring.id);
         let id = self.id();
-        self.route(&ring.sound, id, true, ring.device.as_deref());
+        self.route(&ring.sound, id, true, ring.gain, ring.device.as_deref());
         self.ring = Some(Ring { id, ..ring });
     }
 }
 
-/// Play `sound` once. `device`: where the cue stream opens when no voice
-/// output is live (None = the OS default, which is what the renderer's
-/// `AudioContext` plays on); in voice it plays on the voice output.
+/// Play `sound` once at unity gain. `device`: where the cue stream opens when no
+/// voice output is live (None = the OS default); in voice it plays on the voice output.
 pub fn play(sound: &Sound, device: Option<&str>) {
+    play_with_gain(sound, device, 1.0);
+}
+
+/// Play `sound` once scaled by `gain` (`0.0..=2.0`, where `1.0` is unity gain).
+pub fn play_with_gain(sound: &Sound, device: Option<&str>, gain: f32) {
     with_router(|r| {
         let id = r.id();
-        r.route(sound, id, false, device);
+        r.route(sound, id, false, gain, device);
     });
 }
 
-/// Loop `sound` until `stop_ring` (the renderer's `loopSound`). A ring
-/// already playing is replaced.
+/// Loop `sound` until `stop_ring` at unity gain. A ring already playing is replaced.
 pub fn start_ring(sound: &Sound, device: Option<&str>) {
+    start_ring_with_gain(sound, device, 1.0);
+}
+
+/// Loop `sound` until `stop_ring` scaled by `gain` (`0.0..=2.0`). A ring
+/// already playing is replaced.
+pub fn start_ring_with_gain(sound: &Sound, device: Option<&str>, gain: f32) {
     with_router(|r| {
         if let Some(old) = r.ring.take() {
             r.stop_everywhere(old.id);
         }
         let id = r.id();
-        r.route(sound, id, true, device);
-        r.ring = Some(Ring { id, sound: sound.clone(), device: device.map(str::to_string) });
+        r.route(sound, id, true, gain, device);
+        r.ring = Some(Ring { id, sound: sound.clone(), device: device.map(str::to_string), gain });
     });
 }
 
@@ -522,7 +552,7 @@ pub(crate) fn register_live(bus: &Arc<CueBus>) {
         r.live = Some(Arc::clone(bus));
         if let Some(ring) = ring {
             let id = r.id();
-            r.route(&ring.sound, id, true, ring.device.as_deref());
+            r.route(&ring.sound, id, true, ring.gain, ring.device.as_deref());
             r.ring = Some(Ring { id, ..ring });
         }
     });
@@ -597,8 +627,8 @@ fn standalone_thread(generation: u64, device: Option<String>) {
     // Hand over what was asked for meanwhile; from here senders use the bus.
     let ours = with_router(|r| match r.standalone.as_mut().filter(|s| s.generation == generation) {
         Some(s) => {
-            for (sound, id, looping) in s.pending.drain(..) {
-                bus.play(&sound, id, looping);
+            for (sound, id, looping, gain) in s.pending.drain(..) {
+                bus.play(&sound, id, looping, gain);
             }
             s.bus = Some(Arc::clone(&bus));
             true
@@ -684,7 +714,7 @@ pub(crate) mod tests {
 
     /// Play `sound` on `bus` directly (no router).
     pub(crate) fn play_on(bus: &Arc<CueBus>, sound: &Sound) {
-        assert!(bus.play(sound, 1_000_000, false));
+        assert!(bus.play(sound, 1_000_000, false, 1.0));
     }
 
     fn bus(rate: u32) -> (Arc<CueBus>, CueMix) {
@@ -719,7 +749,7 @@ pub(crate) mod tests {
             let raw = raw_samples(bytes);
             assert_eq!(sound.len(), raw.len(), "{name}");
             let (bus, mut mix) = bus(sound.rate());
-            assert!(bus.play(&sound, 1, false));
+            assert!(bus.play(&sound, 1, false, 1.0));
             let out = render(&mut mix, raw.len() + 500);
             for (i, &s) in raw.iter().enumerate() {
                 assert_eq!(out[i], s as f32 / 32768.0, "{name} sample {i}");
@@ -748,7 +778,7 @@ pub(crate) mod tests {
         let ring = file("call_ring");
         let raw = ring.at_rate(ring.rate());
         let (bus, mut mix) = bus(ring.rate());
-        assert!(bus.play(&ring, 7, true));
+        assert!(bus.play(&ring, 7, true, 1.0));
         let n = raw.len();
         let out = render(&mut mix, 2 * n + 1000);
         for (i, &o) in out.iter().enumerate() {
@@ -774,9 +804,9 @@ pub(crate) mod tests {
         let (a, b) = (file("mute"), file("deafen"));
         let (ra, rb) = (a.at_rate(48_000), b.at_rate(48_000));
         let (bus, mut mix) = bus(48_000);
-        bus.play(&a, 1, false);
+        bus.play(&a, 1, false, 1.0);
         let first = render(&mut mix, 100);
-        bus.play(&b, 2, false);
+        bus.play(&b, 2, false, 1.0);
         let both = render(&mut mix, rb.len() + 10);
         assert_eq!(first[50], ra[50] as f32 / 32768.0);
         for (i, &o) in both.iter().enumerate() {
@@ -967,6 +997,26 @@ pub(crate) mod tests {
         assert_eq!(live2.busy(), 0);
         retire_live(&live2);
         *TEST_OPENER.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn play_with_gain_scales_samples_and_mutes_at_zero() {
+        let _one = ROUTER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        fresh_router();
+        let (live, mut mix) = bus(48_000);
+        register_live(&live);
+
+        let sound = Sound::from_pcm(vec![16_000, -16_000, 8_000, -8_000], 48_000);
+        play_with_gain(&sound, None, 0.5);
+        let half = render(&mut mix, 4);
+        assert!((half[0] - 8_000.0 / 32768.0).abs() < 1e-4);
+        assert!((half[1] + 8_000.0 / 32768.0).abs() < 1e-4);
+
+        play_with_gain(&sound, None, 0.0);
+        let muted = render(&mut mix, 4);
+        assert!(muted.iter().all(|&s| s == 0.0));
+
+        retire_live(&live);
     }
 
     /// How late a sound is with no voice session: the time to open the

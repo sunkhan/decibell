@@ -19,6 +19,7 @@ pub mod dm;
 pub mod e2ee;
 pub mod friends;
 pub mod misc;
+pub mod notifications;
 pub mod presence;
 pub mod servers;
 #[cfg(test)]
@@ -248,5 +249,16 @@ pub fn route(model: &Model, event: CoreEvent, cx: &mut App) {
         }
         E::ThreadMemberUpdated(p) => servers::thread_member_updated(model, &p, cx),
         E::ForumTagsUpdated(p) => servers::forum_tags_updated(model, &p, cx),
+
+        // ── Notifications, read state, typing ──
+        E::ChannelReadSynced(p) => notifications::channel_read_synced(model, &p, cx),
+        E::TypingReceived(p) => notifications::typing_received(model, &p, cx),
+        E::DmTypingReceived(p) => notifications::dm_typing_received(model, &p, cx),
+        E::NotificationSettingsReceived(p) => notifications::notification_settings_received(model, &p, cx),
+        E::NotificationSettingUpdated(p) => {
+            notifications::notification_setting_updated(model, &p, cx);
+            answer(model, E::NotificationSettingUpdated(p), cx);
+        }
+        E::NotificationSettingSynced(p) => notifications::notification_setting_synced(model, &p, cx),
     }
 }

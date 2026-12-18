@@ -1351,7 +1351,9 @@ async fn run_worker(mut rx: mpsc::Receiver<DmJob>, state: Arc<Mutex<AppState>>) 
                 message_id: b.message_id,
                 deleted_at: b.deleted_at,
             }),
-            DmJob::ReadSync(r) => events::emit_dm_read_synced(r.peer_uid, r.up_to_id),
+            DmJob::ReadSync(r) => {
+                events::emit_dm_read_synced(r.peer_uid, r.up_to_id, r.manual_unread, r.unread_count)
+            }
         }
     }
 }
@@ -1423,6 +1425,9 @@ async fn handle_direct(state: &Arc<Mutex<AppState>>, msg: DirectMessage) {
         thread_last_activity_at: 0,
         thread_archived: false,
         thread_locked: false,
+        mentions_everyone: false,
+        mentioned_uids: Vec::new(),
+        mentioned_role_ids: Vec::new(),
     });
 }
 

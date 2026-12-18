@@ -49,6 +49,7 @@ fn channel(id: &str, slowmode: i32, perms: u64) -> ChannelInfoPayload {
         default_auto_archive_minutes: 0,
         default_forum_sort: 0,
         require_forum_tag: false,
+        last_message_id: 0,
     }
 }
 
@@ -73,6 +74,7 @@ fn auth_ok(channels: Vec<ChannelInfoPayload>) -> CoreEvent {
         public_listing: true,
         rejoin: false,
         threads: vec![],
+        read_states: vec![],
     })
 }
 
@@ -102,6 +104,9 @@ fn stored(id: i64, sender_uid: i64, content: &str, nonce: &str) -> ChannelMessag
         thread_archived: false,
         thread_last_activity_at: 0,
         thread_locked: false,
+        mentions_everyone: false,
+        mentioned_uids: vec![],
+        mentioned_role_ids: vec![],
     }
 }
 
@@ -134,6 +139,9 @@ fn live(channel: &str, id: i64, sender_uid: i64, content: &str, nonce: &str) -> 
         thread_archived: false,
         thread_last_activity_at: 0,
         thread_locked: false,
+        mentions_everyone: false,
+        mentioned_uids: vec![],
+        mentioned_role_ids: vec![],
     })
 }
 
@@ -465,7 +473,7 @@ fn dms_route_by_the_other_side_and_read_sync(cx: &mut TestAppContext) {
         assert_eq!(list.slice(3).unwrap().read(cx).rows().len(), 3);
     });
     // Another device of ours read it.
-    deliver(&model, cx, [CoreEvent::DmReadSynced(DmReadSyncedPayload { peer_uid: 3, up_to_id: 3 })]);
+    deliver(&model, cx, [CoreEvent::DmReadSynced(DmReadSyncedPayload { peer_uid: 3, up_to_id: 3, manual_unread: false, unread_count: 0 })]);
     cx.read(|cx| assert_eq!(model.dm.list.read(cx).get(3).unwrap().unread, 0));
     // Open on screen but not being read (the window unfocused, or the list scrolled up: the
     // view says): unread, the native client's rule (owner, 2026-11-26).
@@ -731,4 +739,135 @@ fn the_retention_sweep_turns_a_loaded_attachment_into_its_tombstone(cx: &mut Tes
         })],
     );
     assert_eq!(ids(&slice, cx), [3, 4, 5]);
+}
+
+#[test]
+fn mentions_user_respects_word_boundaries() {
+    use super::mentions_user;
+    assert!(mentions_user("hey @perf2!", Some("perf2")));
+    assert!(mentions_user("@PERF2 check this", Some("perf2")));
+    assert!(mentions_user("ping @everyone now", Some("perf2")));
+    assert!(mentions_user("ping @here", None));
+    assert!(!mentions_user("email foo@perf2.com", Some("perf2")));
+    assert!(!mentions_user("hey @perf20", Some("perf2")));
+    assert!(!mentions_user("just a normal message", Some("perf2")));
+}
+
+#[gpui::test]
+fn chat_and_dm_messages_emit_expected_notification_cues(cx: &mut TestAppContext) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use crate::live::{Cue, Sound};
+
+    let model = signed_in(cx, vec![channel("general", 0, SEND)]);
+    let heard: Rc<RefCell<Vec<Cue>>> = Rc::default();
+    let rec = heard.clone();
+    cx.update(|cx| {
+        cx.subscribe(&model.live.cues, move |_, cue: &Cue, _| rec.borrow_mut().push(*cue)).detach();
+    });
+
+    // Own message produces no sound.
+    deliver(&model, cx, [live("general", 1, ME, "hi", "")]);
+    assert!(heard.borrow().is_empty());
+
+    // Someone else's channel message → Message.
+    deliver(&model, cx, [live("general", 2, 9, "hello world", "")]);
+    assert_eq!(*heard.borrow(), vec![Cue::Play(Sound::Message)]);
+    heard.borrow_mut().clear();
+
+    // Channel message mentioning us → Mention + Flash (window unfocused).
+    let mut mention_ev = live("general", 3, 9, "hey <@7> look", "");
+    if let CoreEvent::MessageReceived(p) = &mut mention_ev {
+        p.mentioned_uids = vec![ME];
+    }
+    deliver(&model, cx, [mention_ev]);
+    assert_eq!(*heard.borrow(), vec![Cue::Play(Sound::Mention), Cue::Flash]);
+    heard.borrow_mut().clear();
+
+    // Direct message from another user → Dm + Flash (window unfocused).
+    deliver(
+        &model,
+        cx,
+        [CoreEvent::MessageReceived(MessageReceivedPayload {
+            context: "dm".into(),
+            server_id: String::new(),
+            sender: "u9".into(),
+            sender_uid: 9,
+            recipient: "perf2".into(),
+            recipient_uid: ME,
+            content: "secret".into(),
+            timestamp: "1764000050".into(),
+            id: 4,
+            attachments: vec![],
+            nonce: String::new(),
+            edited_at: 0,
+            reply_to: 0,
+            reply_to_sender: String::new(),
+            reply_to_sender_uid: 0,
+            reply_to_content: String::new(),
+            reply_to_attachment_kinds: vec![],
+            encrypted: false,
+            decrypt_error: String::new(),
+            encrypted_attachments: vec![],
+            suppress_embeds: false,
+            thread_id: String::new(),
+            thread_name: String::new(),
+            thread_message_count: 0,
+            thread_archived: false,
+            thread_last_activity_at: 0,
+            thread_locked: false,
+            mentions_everyone: false,
+            mentioned_uids: vec![],
+            mentioned_role_ids: vec![],
+        })],
+    );
+    assert_eq!(*heard.borrow(), vec![Cue::Play(Sound::Dm), Cue::Flash]);
+    heard.borrow_mut().clear();
+
+    // DND silences message, mention, and DM cues.
+    deliver(
+        &model,
+        cx,
+        [CoreEvent::OwnPresence(OwnPresencePayload {
+            supported: true,
+            status: "dnd".into(),
+            status_text: String::new(),
+            status_emoji: String::new(),
+            status_clear_in: 0.0,
+            dm_friends_only: false,
+            account_idle: false,
+            activity: None,
+            activities: vec![],
+        })],
+    );
+    deliver(&model, cx, [live("general", 5, 9, "hey @perf2", "")]);
+    assert!(heard.borrow().is_empty());
+}
+
+#[gpui::test]
+fn sound_settings_actions_toggle_customize_and_reset(cx: &mut TestAppContext) {
+    use crate::actions::sounds;
+    use crate::live::Sound;
+
+    let model = signed_in(cx, vec![]);
+    cx.update(|cx| {
+        assert_eq!(model.settings.read(cx).get().notification_volume, 1.0);
+        assert!(sounds::is_sound_enabled(model.settings.read(cx).get(), Sound::Dm));
+
+        sounds::set_notification_volume(1.35, cx);
+        sounds::set_sound_enabled(Sound::Dm, false, cx);
+        sounds::set_custom_sound(Sound::Mention, Some("C:/sounds/ping.mp3".into()), cx);
+
+        let s = model.settings.read(cx).get();
+        assert_eq!(s.notification_volume, 1.35);
+        assert!(!sounds::is_sound_enabled(s, Sound::Dm));
+        assert!(sounds::is_sound_enabled(s, Sound::Message));
+        assert_eq!(sounds::custom_sound_path(s, Sound::Mention), Some("C:/sounds/ping.mp3"));
+
+        sounds::reset_all_sounds(cx);
+        let s = model.settings.read(cx).get();
+        assert_eq!(s.notification_volume, 1.0);
+        assert!(sounds::is_sound_enabled(s, Sound::Dm));
+        assert_eq!(sounds::custom_sound_path(s, Sound::Mention), None);
+    });
 }

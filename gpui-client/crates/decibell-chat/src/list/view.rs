@@ -161,6 +161,7 @@ struct MessageMenu {
     content: Option<SharedString>,
     can_reply: bool,
     thread_id: Option<decibell_model::ChannelId>,
+    can_mark_unread: bool,
     can_edit: bool,
     can_delete: bool,
 }
@@ -392,6 +393,21 @@ impl MessageList {
                     cx.notify();
                 }
             }));
+            if let (Some(server), Some(channel)) = (source.server(), source.channel().cloned()) {
+                subscriptions.push(cx.subscribe(&model.read_state, move |this, _, ev: &decibell_model::stores::read_state::ReadStateEvent, cx| {
+                    let affects = match ev {
+                        decibell_model::stores::read_state::ReadStateEvent::ChannelChanged(s, c) => {
+                            *s == server && *c == channel
+                        }
+                        decibell_model::stores::read_state::ReadStateEvent::ServerChanged(s) => *s == server,
+                        decibell_model::stores::read_state::ReadStateEvent::Reset => true,
+                    };
+                    if affects {
+                        this.invalidate_where(|_| true);
+                        cx.notify();
+                    }
+                }));
+            }
             subscriptions.push(cx.subscribe(&model.live.presence.avatars, |this, _, changed: &AvatarsChanged, cx| {
                 if changed.0.iter().any(|uid| this.retained.contains(uid)) {
                     cx.notify();
@@ -415,9 +431,10 @@ impl MessageList {
                 let mut any = false;
                 for entry in &mut this.core.entries {
                     let stale = entry.layout.as_ref().is_some_and(|layout| {
-                        (!layout.grouped
-                            && (display_name(Some(server), entry.message.sender_uid, &entry.message.sender, cx) != layout.shown_name
-                                || person_name_color(Some(server), entry.message.sender_uid, cx) != layout.name_color()))
+                        entry.message.content.contains("<@")
+                            || (!layout.grouped
+                                && (display_name(Some(server), entry.message.sender_uid, &entry.message.sender, cx) != layout.shown_name
+                                    || person_name_color(Some(server), entry.message.sender_uid, cx) != layout.name_color()))
                             || layout.reply_author().is_some_and(|(uid, shown, account)| {
                                 display_name(Some(server), uid, account, cx) != *shown
                                     || layout.reply_name_color().is_some_and(|c| c != person_name_color(Some(server), uid, cx))
@@ -663,7 +680,9 @@ impl MessageList {
         let mut any = false;
         for entry in &mut self.core.entries {
             let reply = entry.message.reply.as_ref().map_or(0, |reply| reply.sender_uid);
-            if sender(entry.message.sender_uid) || (reply != 0 && sender(reply)) {
+            let mentions_match = !entry.message.mentioned_uids.is_empty()
+                && entry.message.mentioned_uids.iter().any(|&uid| sender(uid));
+            if sender(entry.message.sender_uid) || (reply != 0 && sender(reply)) || mentions_match {
                 entry.invalidate();
                 any = true;
             }
@@ -865,6 +884,41 @@ impl MessageList {
             (None, true) => crate::list::element::placeholder_editor_height(&style),
             _ => 0.,
         };
+        let mentioned_me = server.is_some_and(|s| {
+            let Some(model) = cx.try_global::<Model>() else { return false };
+            let my_uid = model.auth.read(cx).uid;
+            if my_uid == 0 || message.sender_uid == my_uid {
+                return false;
+            }
+            let my_roles: Rc<[i64]> = model
+                .community(s, cx)
+                .and_then(|c| c.roster.read(cx).member(my_uid).map(|m| m.role_ids.clone()))
+                .unwrap_or_else(|| Rc::from([]));
+            let hit = decibell_model::stores::notifications::match_message_mentions(
+                message.encrypted,
+                &message.content,
+                my_uid,
+                &my_roles,
+                message.reply.as_ref().map_or(0, |r| r.sender_uid),
+                message.mentions_everyone,
+                &message.mentioned_uids,
+                &message.mentioned_role_ids,
+            );
+            hit.direct_or_reply || hit.role || hit.everyone
+        });
+        let unread_divider = if message.id > 0 && !message.pending {
+            self.source.unread_divider_after(cx).is_some_and(|after| {
+                message.id > after
+                    && (index == 0
+                        || self.core.entries[..index]
+                            .iter()
+                            .rev()
+                            .find(|e| e.message.id > 0 && !e.message.pending)
+                            .is_none_or(|prev| prev.message.id <= after))
+            })
+        } else {
+            false
+        };
         let spec = RowSpec {
             message: &message,
             facts,
@@ -885,6 +939,8 @@ impl MessageList {
             space,
             slot_heights: [slot_height(&attachments, cx), slot_height(&inflight, cx), slot_height(&embeds, cx)],
             notice: if editing { None } else { self.source.notice(&message, cx) },
+            mentioned_me,
+            unread_divider,
         };
         let view = cx.weak_entity();
         let ready = move || -> Box<dyn FnOnce(&mut App)> {
@@ -2479,6 +2535,11 @@ impl MessageList {
                     cx.emit(ListEvent::OpenLink(target));
                 }
             }
+            Target::MentionUser(uid) => {
+                if uid != 0 {
+                    decibell_common::open_profile_at(uid, point(event.position.x + px(8.), event.position.y), server, cx);
+                }
+            }
             Target::Sender | Target::ReplyName => {
                 let uid = match target {
                     Target::Sender => message.sender_uid,
@@ -2673,9 +2734,10 @@ impl MessageList {
         let content = layout.can_copy().then(|| entry.message.content.clone());
         let can_reply = entry.facts.can_reply;
         let thread_id = entry.message.thread.as_ref().map(|t| t.id.clone());
+        let can_mark_unread = self.source.can_mark_unread() && entry.message.id > 0 && !entry.message.pending;
         let can_edit = entry.facts.can_edit;
         let can_delete = self.can_delete(index, cx);
-        if content.is_none() && !can_reply && thread_id.is_none() && !can_edit && !can_delete {
+        if content.is_none() && !can_reply && thread_id.is_none() && !can_mark_unread && !can_edit && !can_delete {
             return;
         }
         self.emoji_popover = None;
@@ -2686,6 +2748,7 @@ impl MessageList {
             content,
             can_reply,
             thread_id,
+            can_mark_unread,
             can_edit,
             can_delete,
         });
@@ -3087,6 +3150,15 @@ impl Render for MessageList {
                 menu = menu.entry(MenuItem::new("Open Thread").icon(IconName::ChatThread).on_click(cx.listener(
                     move |_, _: &ClickEvent, _, cx| {
                         cx.emit(ListEvent::OpenThread(tid.clone()));
+                    },
+                )));
+                has_safe = true;
+            }
+            if open.can_mark_unread {
+                let id = open.id;
+                menu = menu.entry(MenuItem::new("Mark as Unread").on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.source.mark_unread(id, cx);
                     },
                 )));
                 has_safe = true;

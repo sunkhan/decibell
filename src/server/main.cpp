@@ -449,10 +449,12 @@ private:
             case P::SERVER_LIST_REQ:
             case P::INVITE_RESOLVE_REQ:
             case P::DEVICE_LIST_REQ:
+            case P::NOTIFICATION_SETTINGS_REQ:
                 return &read_bucket_;
             case P::FRIEND_ACTION_REQ:
             case P::UPDATE_AVATAR_REQ:
             case P::DEVICE_SIGN_OUT_REQ:
+            case P::NOTIFICATION_SETTINGS_SET_REQ:
                 return &write_bucket_;
             case P::LOGIN_REQ:
             case P::REGISTER_REQ:
@@ -1131,12 +1133,19 @@ private:
             if (req.peer_uid() <= 0) return;
             const auto peer = auth_manager_.resolveUser(req.peer_uid(), "");
             if (!peer.found()) return;
-            auth_manager_.markDmRead(uid_, peer.uid, req.up_to_id());
+            const int64_t unread = auth_manager_.markDmRead(uid_, peer.uid, req.up_to_id(), req.mark_unread());
             chatproj::Packet sync;
             sync.set_type(chatproj::Packet::DM_READ_SYNC);
-            sync.mutable_dm_read_sync()->set_peer_uid(peer.uid);
-            sync.mutable_dm_read_sync()->set_up_to_id(req.up_to_id());
-            manager_.deliver_to_user_except(uid_, this, sync);
+            auto* s = sync.mutable_dm_read_sync();
+            s->set_peer_uid(peer.uid);
+            s->set_up_to_id(req.up_to_id());
+            s->set_manual_unread(req.mark_unread());
+            s->set_unread_count(unread);
+            if (req.mark_unread()) {
+                manager_.deliver_to_user(uid_, sync);
+            } else {
+                manager_.deliver_to_user_except(uid_, this, sync);
+            }
         }
 
         // --- DM_DELETE_REQ ---
@@ -2164,6 +2173,97 @@ private:
                 chatproj::create_framed_packet(serialized));
             deliver(framed);
         }
+
+        // --- DM TYPING INDICATOR ---
+        else if (packet.type() == chatproj::Packet::DM_TYPING_START) {
+            if (!authenticated_) return;
+            if (!typing_bucket_.take()) return;  // soft drop over bucket
+            if (manager_.is_invisible(uid_)) return;
+            const auto& req = packet.dm_typing_start();
+            if (req.peer_uid() <= 0 || req.peer_uid() == uid_) return;
+            if (!manager_.check_dm_allowed(uid_, req.peer_uid(), auth_manager_)) return;
+            chatproj::Packet ev;
+            ev.set_type(chatproj::Packet::DM_TYPING_EVENT);
+            auto* t = ev.mutable_dm_typing_event();
+            t->set_peer_uid(uid_);
+            t->set_username(username_);
+            manager_.deliver_to_user(req.peer_uid(), ev);
+        }
+
+        // --- NOTIFICATION SETTINGS (FETCH) ---
+        else if (packet.type() == chatproj::Packet::NOTIFICATION_SETTINGS_REQ) {
+            if (!authenticated_) return;
+            auto rows = auth_manager_.getNotificationSettings(uid_);
+            chatproj::Packet rsp;
+            rsp.set_type(chatproj::Packet::NOTIFICATION_SETTINGS_RES);
+            auto* res = rsp.mutable_notification_settings_res();
+            for (const auto& r : rows) {
+                auto* s = res->add_settings();
+                s->set_scope(static_cast<chatproj::NotificationSetting::Scope>(r.scope));
+                s->set_server_id(r.server_id);
+                s->set_target_id(r.target_id);
+                s->set_level(static_cast<chatproj::NotificationSetting::Level>(r.level));
+                s->set_muted_until(r.muted_until);
+                s->set_suppress_everyone(r.suppress_everyone);
+                s->set_suppress_roles(r.suppress_roles);
+            }
+            deliver(rsp);
+        }
+
+        // --- NOTIFICATION SETTINGS (SET + MULTI-DEVICE SYNC) ---
+        else if (packet.type() == chatproj::Packet::NOTIFICATION_SETTINGS_SET_REQ) {
+            if (!authenticated_) return;
+            const auto& req = packet.notification_settings_set_req();
+            chatproj::Packet rsp;
+            rsp.set_type(chatproj::Packet::NOTIFICATION_SETTINGS_SET_RES);
+            auto* res = rsp.mutable_notification_settings_set_res();
+            if (!req.has_setting()) {
+                res->set_success(false);
+                res->set_message("Missing notification setting.");
+                deliver(rsp);
+                return;
+            }
+            const auto& in = req.setting();
+            const int32_t scope = static_cast<int32_t>(in.scope());
+            const int32_t level = static_cast<int32_t>(in.level());
+            if (scope < 0 || scope > 3 || level < 0 || level > 4 || in.target_id().size() > 64) {
+                res->set_success(false);
+                res->set_message("Invalid notification setting.");
+                deliver(rsp);
+                return;
+            }
+            AuthManager::NotificationSettingRow row;
+            row.scope = scope;
+            row.server_id = (scope == 0 || scope == 3) ? 0 : in.server_id();
+            row.target_id = (scope == 0 || scope == 1) ? std::string() : in.target_id();
+            row.level = level;
+            row.muted_until = in.muted_until() < -1 ? 0 : in.muted_until();
+            row.suppress_everyone = in.suppress_everyone();
+            row.suppress_roles = in.suppress_roles();
+
+            const bool ok = auth_manager_.setNotificationSetting(uid_, row);
+            res->set_success(ok);
+            res->set_message(ok ? "" : "Could not save notification setting.");
+            auto fill_out = [&](chatproj::NotificationSetting* out) {
+                out->set_scope(static_cast<chatproj::NotificationSetting::Scope>(row.scope));
+                out->set_server_id(row.server_id);
+                out->set_target_id(row.target_id);
+                out->set_level(static_cast<chatproj::NotificationSetting::Level>(row.level));
+                out->set_muted_until(row.muted_until);
+                out->set_suppress_everyone(row.suppress_everyone);
+                out->set_suppress_roles(row.suppress_roles);
+            };
+            if (ok) {
+                fill_out(res->mutable_setting());
+            }
+            deliver(rsp);
+            if (ok) {
+                chatproj::Packet sync;
+                sync.set_type(chatproj::Packet::NOTIFICATION_SETTINGS_SYNC);
+                fill_out(sync.mutable_notification_settings_sync()->mutable_setting());
+                manager_.deliver_to_user_except(uid_, this, sync);
+            }
+        }
     }
 
     void send_rename_res(bool success, const std::string& msg, const std::string& token) {
@@ -2500,6 +2600,8 @@ private:
     /// Presence subscriptions: the client sends its whole watch set at most
     /// every 600 ms (throttled); 10 burst / 2 per second never holds it back.
     RateBucket watch_bucket_{10.0, 2.0};
+    /// DM typing indicators: soft drop over bucket (never paces chat).
+    RateBucket typing_bucket_{3.0, 0.5};
 };
 
 
@@ -3562,6 +3664,12 @@ bool SessionManager::check_dm_allowed(int64_t sender, int64_t recipient, AuthMan
 
     // Recipient only allows DMs from friends (a DB round trip, outside the lock).
     return auth_manager.areFriends(sender, recipient);
+}
+
+bool SessionManager::is_invisible(int64_t uid) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = accounts_.find(uid);
+    return it != accounts_.end() && it->second.presence.status == chatproj::PRESENCE_INVISIBLE;
 }
 
 

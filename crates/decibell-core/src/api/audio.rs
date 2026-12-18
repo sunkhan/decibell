@@ -28,10 +28,20 @@ pub fn play_sound(sound: &Sound, device: Option<&str>) {
     cue::play(sound, device);
 }
 
+/// Play `sound` once scaled by `volume` (`0.0..=2.0`, where `1.0` is unity gain).
+pub fn play_sound_with_volume(sound: &Sound, device: Option<&str>, volume: f32) {
+    cue::play_with_gain(sound, device, volume);
+}
+
 /// Loop `sound` (the ringtone / ringback) until [`stop_ring`]. Looped by the
 /// audio callback: no timer per repeat. Replaces a ring already playing.
 pub fn start_ring(sound: &Sound, device: Option<&str>) {
     cue::start_ring(sound, device);
+}
+
+/// Loop `sound` until [`stop_ring`], scaled by `volume` (`0.0..=2.0`).
+pub fn start_ring_with_volume(sound: &Sound, device: Option<&str>, volume: f32) {
+    cue::start_ring_with_gain(sound, device, volume);
 }
 
 /// Stop the ring (a 5 ms fade). Idempotent.

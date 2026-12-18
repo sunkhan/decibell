@@ -35,6 +35,8 @@ pub fn login_succeeded(model: &Model, p: &LoginSucceededPayload, cx: &mut App) {
     todo::m3::seed_own_avatar(model, uid, cx);
     // The public directory, so the server bar and the browse view have data.
     actions::servers::request_server_list(cx);
+    // Synced notification levels & mutes from central.
+    actions::notifications::request_settings(cx);
     // DM previews; and after a reconnect what happened while we were away (review B4).
     todo::m2::signed_in(model, again, cx);
     todo::m3::signed_in(model, again, cx);
@@ -92,6 +94,9 @@ pub fn logged_out(model: &Model, p: &LoggedOutPayload, cx: &mut App) {
     model.servers.update(cx, |s, cx| s.reset_for_logout(cx));
     model.connections.update(cx, |c, cx| c.reset_for_logout(cx));
     model.communities.update(cx, |c, cx| c.reset_for_logout(cx));
+    model.notifications.update(cx, |n, cx| n.reset_for_logout(cx));
+    model.read_state.update(cx, |r, cx| r.reset_for_logout(cx));
+    model.typing.update(cx, |t, cx| t.reset_for_logout(cx));
     model.nav.update(cx, |nav, cx| {
         nav.set_active_server(None, cx);
         nav.set_active_channel(None, cx);

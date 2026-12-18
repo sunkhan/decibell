@@ -33,6 +33,7 @@ pub mod friends;
 pub mod hotkeys;
 pub mod lifecycle;
 pub mod messaging;
+pub mod notifications;
 pub mod presence;
 pub mod servers;
 pub mod settings;

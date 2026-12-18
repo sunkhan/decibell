@@ -73,6 +73,8 @@ struct DbChannel {
     int32_t default_forum_sort = 0;
     // Forum channels: require at least one tag per post.
     bool require_forum_tag = false;
+    // Highest persisted message id in this channel (0 = empty).
+    int64_t last_message_id = 0;
 };
 
 struct DbForumTag {
@@ -143,6 +145,23 @@ struct DbMessage {
     int64_t thread_last_activity_at = 0;
     bool thread_archived = false;
     bool thread_locked = false;
+    // Server-validated mentions (plaintext channels only; empty for encrypted).
+    bool mentions_everyone = false;
+    std::vector<int64_t> mentioned_uids;
+    std::vector<int64_t> mentioned_role_ids;
+};
+
+struct DbMentionSet {
+    bool everyone = false;
+    std::vector<int64_t> uids;
+    std::vector<int64_t> role_ids;
+};
+
+struct DbChannelReadState {
+    std::string channel_id;
+    int64_t last_read_id = 0;
+    bool manual_unread = false;
+    int32_t mention_count = 0;
 };
 
 // One escrowed epoch key blob (opaque to the server).
@@ -262,6 +281,8 @@ struct DbRole {
     // Members whose highest role is this one may manage each other
     // (nicknames, voice moderation) — permissions v3.
     bool manage_each_other = false;
+    // Allow anyone to `@mention` this role regardless of PERM_MENTION_EVERYONE.
+    bool mentionable = false;
 };
 
 // Permission bits — mirror of chatproj::Permission (kept here so the DB
@@ -298,6 +319,8 @@ constexpr uint64_t kSpeak                 = 1ull << 24;
 constexpr uint64_t kCreatePublicThreads   = 1ull << 25;
 constexpr uint64_t kSendMessagesInThreads = 1ull << 26;
 constexpr uint64_t kManageThreads         = 1ull << 27;
+// notifications & mentions
+constexpr uint64_t kMentionEveryone       = 1ull << 28;
 constexpr uint64_t kAll                   = ~0ull;
 // Every currently-defined permission bit. Role create/update mask
 // client-supplied bitfields with this so undefined bits never reach the
@@ -313,7 +336,8 @@ constexpr uint64_t kKnownMask =
     kViewAuditLog | kModerateMembers |
     kMuteMembers | kDeafenMembers | kMoveMembers |
     kCreateInvite | kChangeNickname | kEmbedLinks | kSpeak |
-    kCreatePublicThreads | kSendMessagesInThreads | kManageThreads;
+    kCreatePublicThreads | kSendMessagesInThreads | kManageThreads |
+    kMentionEveryone;
 // What the seeded `everyone` role starts with: every "ordinary member"
 // bit on, so a fresh server behaves like one without permissions until
 // an operator tightens something. Migrations v6 / v11 / v18 OR the bits that
@@ -649,7 +673,8 @@ public:
     std::optional<DbRole> create_role(const std::string& name,
                                       uint32_t color,
                                       uint64_t permissions,
-                                      bool manage_each_other = false);
+                                      bool manage_each_other = false,
+                                      bool mentionable = false);
     // Full-snapshot update. For the default role only `permissions` and
     // `manage_each_other` are applied (name/color/position are fixed). `position` is clamped to
     // [1, N] and the move keeps positions dense. Returns false if the
@@ -659,7 +684,8 @@ public:
                      uint32_t color,
                      uint64_t permissions,
                      int32_t position,
-                     bool manage_each_other = false);
+                     bool manage_each_other = false,
+                     bool mentionable = false);
     // Refuses the default role. Cascades member_roles rows and closes
     // the position gap. Returns false if missing/default/DB error.
     bool delete_role(int64_t role_id);
@@ -925,6 +951,27 @@ public:
     // Ordered by (message_id ASC, position ASC).
     std::vector<DbAttachment> fetch_attachments_for_messages(
         const std::vector<int64_t>& message_ids) const;
+
+    // --- mentions & read cursors (v19) ---
+    // Replaces persisted mention index rows for `message_id` (plaintext channels only).
+    void set_message_mentions(const std::string& channel_id, int64_t message_id,
+                              const DbMentionSet& mentions);
+    // Updates the member's read cursor for `channel_id` (channel or thread).
+    // When `mark_unread` is false, the cursor advances monotonically (or snaps to
+    // MAX(id) when `up_to_id <= 0`). When `mark_unread` is true, allows moving the
+    // cursor backward to `up_to_id` and sets `manual_unread = true`.
+    DbChannelReadState set_channel_read_cursor(int64_t uid,
+                                               const std::string& channel_id,
+                                               int64_t up_to_id,
+                                               bool mark_unread,
+                                               const std::vector<int64_t>& user_role_ids);
+    // Marks every channel/thread in `channel_ids` read up to its current MAX(id).
+    void mark_server_read(int64_t uid, const std::vector<std::string>& channel_ids);
+    // Returns read cursor + unread mention count for every channel/thread in `channel_ids`.
+    std::vector<DbChannelReadState> get_user_read_states(
+        int64_t uid,
+        const std::vector<std::string>& channel_ids,
+        const std::vector<int64_t>& user_role_ids) const;
 
     // --- attachment uploads ---
     // Create a pending attachment row. Returns the new id (0 on failure).
@@ -1194,6 +1241,12 @@ private:
     void migrate_to_v16_name_iat_();
     void migrate_to_v17_key_checks_();
     void migrate_to_v18_threads_forums_();
+    void migrate_to_v19_notifications_();
+    void hydrate_mentions_unlocked_(std::vector<DbMessage>& msgs) const;
+    int32_t count_unread_mentions_unlocked_(int64_t uid,
+                                            const std::string& channel_id,
+                                            int64_t last_read_id,
+                                            const std::vector<int64_t>& user_role_ids) const;
     // Next free placeholder (negative) uid; mutex held.
     int64_t next_placeholder_unlocked_();
     // Creates messages_fts + its triggers and backfills it (once).

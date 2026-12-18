@@ -16,7 +16,7 @@
 use crate::api::CoreError;
 use crate::e2ee::session::{self as e2ee, Outbound, PLACEHOLDER};
 use crate::net::connection::build_packet;
-use crate::net::proto::{packet, DmDeleteReq, DmEditReq, DmHistoryReq, DmMarkReadReq};
+use crate::net::proto::{packet, DmDeleteReq, DmEditReq, DmHistoryReq, DmMarkReadReq, DmTypingStart};
 use crate::state;
 
 pub async fn request_dm_conversations() -> Result<(), CoreError> {
@@ -89,6 +89,8 @@ pub struct MarkDmReadArgs {
     /// The peer's uid (users by uid): the conversation is theirs.
     pub peer_uid: i64,
     pub up_to_id: i64,
+    /// When true, allows moving the read cursor backward ("Mark as Unread").
+    pub mark_unread: Option<bool>,
 }
 
 pub async fn mark_dm_read(args: MarkDmReadArgs) -> Result<(), CoreError> {
@@ -108,6 +110,40 @@ pub async fn mark_dm_read(args: MarkDmReadArgs) -> Result<(), CoreError> {
                 packet::Payload::DmMarkReadReq(DmMarkReadReq {
                     peer: args.peer,
                     up_to_id: args.up_to_id,
+                    peer_uid: args.peer_uid,
+                    mark_unread: args.mark_unread.unwrap_or(false),
+                }),
+                token.as_deref(),
+            );
+            (tx, pkt)
+        };
+
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), write_tx.send(data)).await;
+        Ok(())
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct SendDmTypingStartArgs {
+    pub peer_uid: i64,
+}
+
+pub async fn send_dm_typing_start(args: SendDmTypingStartArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let state_arc = state::shared();
+        let (write_tx, data) = {
+            let s = state_arc.lock().await;
+            let central = s.central.as_ref().ok_or_else(|| {
+                CoreError::other("Not connected to central server")
+            })?;
+            let tx = central.connection_write_tx().ok_or_else(|| {
+                CoreError::other("Central connection lost")
+            })?;
+            let token = s.token.clone();
+            let pkt = build_packet(
+                packet::Type::DmTypingStart,
+                packet::Payload::DmTypingStart(DmTypingStart {
                     peer_uid: args.peer_uid,
                 }),
                 token.as_deref(),

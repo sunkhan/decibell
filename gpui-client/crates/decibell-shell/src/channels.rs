@@ -23,8 +23,10 @@ use decibell_model::live::voice::speaking::SpeakingChanged;
 use decibell_model::live::voice::streams::StreamsChanged;
 use decibell_model::stores::community::{Channel, ChannelKind, Community};
 use decibell_model::stores::navigation::ActiveView;
+use decibell_model::stores::notifications::{NotificationKey, NotificationLevel, NotificationSettingsEvent, unix_now_secs};
 use decibell_model::stores::overlays::modal;
 use decibell_model::stores::permissions::{Hierarchy, has_bits, perm};
+use decibell_model::stores::read_state::ReadStateEvent;
 use decibell_model::{ChannelId, Model, ServerId, Uid, actions, call::call_or_toast};
 use decibell_ui::{
     ActiveTheme as _, ConfirmModal, ConfirmTone, ContextMenu, DismissEvent, FontRole, Icon, IconName, Label, MenuEntry,
@@ -37,6 +39,7 @@ use gpui::{
 };
 
 use crate::ink::Ink;
+use crate::notif_menu::{NotifMenuExpand, append_level_entries, append_mute_entries, mention_pill};
 use crate::requests::{ShellRequests, SidebarMenu, create_channel};
 use crate::sidebar::{ResizeDrag, resize_handle, sidebar_frame};
 use crate::slots::{ChannelMenuTarget, ChannelReorder, channel_menu_extensions, channel_reorder};
@@ -125,6 +128,7 @@ pub struct ChannelSidebar {
     server_menu: bool,
     context_menu: Option<(Point<Pixels>, ChannelMenuTarget)>,
     thread_menu: Option<(Point<Pixels>, ServerId, ChannelId)>,
+    menu_expand: NotifMenuExpand,
     delete: Option<(ChannelId, SharedString, bool)>,
     delete_thread: Option<(ServerId, ChannelId, SharedString)>,
     shown: Shown,
@@ -189,6 +193,17 @@ impl ChannelSidebar {
                 e.key.as_ref().is_some_and(|(server, _)| Some(*server) == this.nav.1)
             })
             .event(&voice.speaking, cx, |this, e: &SpeakingChanged| this.speakers.contains(&e.uid))
+            .event(&model.read_state, cx, |this, e: &ReadStateEvent| match e {
+                ReadStateEvent::ChannelChanged(s, _) | ReadStateEvent::ServerChanged(s) => Some(*s) == this.nav.1,
+                ReadStateEvent::Reset => true,
+            })
+            .event(&model.notifications, cx, |this, e: &NotificationSettingsEvent| match e {
+                NotificationSettingsEvent::Loaded => true,
+                NotificationSettingsEvent::Changed(NotificationKey::Global) => true,
+                NotificationSettingsEvent::Changed(NotificationKey::Server(s))
+                | NotificationSettingsEvent::Changed(NotificationKey::Channel(s, _)) => Some(*s) == this.nav.1,
+                NotificationSettingsEvent::Changed(NotificationKey::Dm(_)) => false,
+            })
             .people(cx, |this, uid| this.people.contains(&uid));
         let nav = model.nav.read(cx);
         let nav = (nav.active_view, nav.active_server, nav.active_channel.clone(), nav.active_thread.clone());
@@ -214,6 +229,7 @@ impl ChannelSidebar {
             server_menu: false,
             context_menu: None,
             thread_menu: None,
+            menu_expand: NotifMenuExpand::default(),
             delete: None,
             delete_thread: None,
             shown: Shown::default(),
@@ -330,6 +346,7 @@ impl ChannelSidebar {
         self.context_menu = Some((at, target));
         self.thread_menu = None;
         self.server_menu = false;
+        self.menu_expand = NotifMenuExpand::default();
         cx.notify();
     }
 
@@ -337,11 +354,13 @@ impl ChannelSidebar {
         self.thread_menu = Some((at, server, thread_id));
         self.context_menu = None;
         self.server_menu = false;
+        self.menu_expand = NotifMenuExpand::default();
         cx.notify();
     }
 
     fn close_menus(&mut self, cx: &mut Context<Self>) {
         if self.context_menu.take().is_some() | self.thread_menu.take().is_some() | std::mem::take(&mut self.server_menu) {
+            self.menu_expand = NotifMenuExpand::default();
             cx.notify();
         }
     }
@@ -563,7 +582,10 @@ impl Render for ChannelSidebar {
         if self.delete.as_ref().is_some_and(|(id, ..)| !channels.iter().any(|c| c.id == *id)) {
             self.delete = None;
         }
-        let context_menu =self.context_menu.clone().map(|(at, target)| channel_context_menu(at, target, &channels, cx));
+        let context_menu = self
+            .context_menu
+            .clone()
+            .map(|(at, target)| channel_context_menu(at, target, &channels, self.shown.manage_channels, self.menu_expand, cx));
         let mut wanted: Vec<(ServerId, Uid)> = Vec::new();
         // Drag to reorder: rows are draggable for MANAGE_CHANNELS holders (`onListDragStart`).
         let reorder = self.reorder.clone().filter(|_| self.shown.manage_channels && server.is_some());
@@ -1107,6 +1129,46 @@ impl Render for ChannelSidebar {
             );
         };
 
+        let now_secs = unix_now_secs();
+        let read_state = model.read_state.read(cx);
+        let notif_settings = model.notifications.read(cx);
+        let channel_markers = |srv: ServerId, cid: &ChannelId| -> (bool, bool, i32) {
+            let muted = notif_settings.is_channel_muted(srv, cid, now_secs);
+            let level = notif_settings.effective_channel_level(srv, cid);
+            if muted || level == NotificationLevel::Nothing {
+                return (muted, false, 0);
+            }
+            let unread = read_state.is_channel_unread(srv, cid);
+            let mentions = read_state.channel_mention_count(srv, cid);
+            (false, unread, mentions)
+        };
+        // Pre-compute unread dot & mention count aggregation for collapsed categories.
+        let mut category_summary: HashMap<ChannelId, (bool, i32)> = HashMap::new();
+        if let Some(srv) = server {
+            let mut cur_cat: Option<ChannelId> = None;
+            for ch in &channels {
+                match ch.kind {
+                    ChannelKind::Category => cur_cat = Some(ch.id.clone()),
+                    ChannelKind::Text | ChannelKind::Forum => {
+                        if let Some(cat_id) = &cur_cat {
+                            let (_, unread, mentions) = channel_markers(srv, &ch.id);
+                            let entry = category_summary.entry(cat_id.clone()).or_default();
+                            entry.0 |= unread;
+                            entry.1 = entry.1.saturating_add(mentions);
+                            if let Some(comm) = &community {
+                                for th in comm.threads.read(cx).sidebar_threads(&ch.id, active_thread.as_deref()) {
+                                    let (_, th_unread, th_mentions) = channel_markers(srv, &th.id);
+                                    entry.0 |= th_unread;
+                                    entry.1 = entry.1.saturating_add(th_mentions);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
         let text_row = |c: &Channel, rows: &mut Vec<AnyElement>| {
             let cx = cxr;
             let Some(server) = server else { return };
@@ -1116,6 +1178,8 @@ impl Render for ChannelSidebar {
                 && active_channel.as_deref() == Some(&*c.id)
                 && active_thread.is_some();
             let active = active_channel.as_deref() == Some(&*c.id) && view == ActiveView::Server && !viewing_child_thread;
+            let (is_muted, is_unread, mention_count) = channel_markers(server, &c.id);
+            let show_unread = is_unread && !active;
             let group: SharedString = format!("text-row-{}", c.id).into();
             let id = c.id.clone();
             let manageable = row_manageable(c);
@@ -1156,8 +1220,21 @@ impl Render for ChannelSidebar {
                             .child(div().absolute().left_0().top(px(4.)).bottom(px(4.)).w(px(2.)).rounded(px(1.)).bg(t.color_accent))
                     } else {
                         this.hover(|s| s.bg(t.color_surface_hover))
+                            .when(show_unread, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .left(px(-3.))
+                                        .top(px(11. * scale))
+                                        .w(px(4.))
+                                        .h(px(7.))
+                                        .rounded_full()
+                                        .bg(gpui::white()),
+                                )
+                            })
                     }
                 })
+                .when(is_muted && !active, |this| this.opacity(0.45))
                 .when(file_drop_open && !file_drop_over, |this| {
                     this.child(drop_pulse(ElementId::Name(format!("file-drop-pulse-{}", c.id).into()), t.color_accent, t.radius_sm))
                 })
@@ -1212,10 +1289,8 @@ impl Render for ChannelSidebar {
                 .on_mouse_down(MouseButton::Right, cx.listener({
                     let id = id.clone();
                     move |this, e: &MouseDownEvent, _, cx| {
-                        if this.shown.manage_channels {
-                            cx.stop_propagation();
-                            this.open_context_menu(e.position, ChannelMenuTarget::Channel { server, channel: id.clone() }, cx);
-                        }
+                        cx.stop_propagation();
+                        this.open_context_menu(e.position, ChannelMenuTarget::Channel { server, channel: id.clone() }, cx);
                     }
                 }))
                 .child(channel_icon(
@@ -1226,6 +1301,8 @@ impl Render for ChannelSidebar {
                         t.color_accent
                     } else if active {
                         t.color_accent_bright
+                    } else if show_unread {
+                        t.color_text_primary
                     } else {
                         t.color_text_muted
                     },
@@ -1234,14 +1311,16 @@ impl Render for ChannelSidebar {
                 .child(
                     div()
                         .min_w_0()
-                        .text_color(if active || file_drop_over {
+                        .text_color(if active || file_drop_over || show_unread {
                             t.color_text_bright
                         } else if file_drop_open {
                             t.color_text_primary
+                        } else if is_muted {
+                            t.color_text_muted
                         } else {
                             t.color_text_secondary
                         })
-                        .when(!active && !file_drop_over && !file_drop_open, |this| {
+                        .when(!active && !file_drop_over && !file_drop_open && !show_unread, |this| {
                             let primary = t.color_text_primary;
                             this.group_hover(group.clone(), move |s| s.text_color(primary))
                         })
@@ -1249,10 +1328,20 @@ impl Render for ChannelSidebar {
                             Label::new(c.name.clone())
                                 .font(FontRole::Channel)
                                 .size(text_channel)
-                                .weight(if active || file_drop_over { 600. } else { 400. })
+                                .weight(if active || file_drop_over || show_unread { 600. } else { 400. })
                                 .truncate(),
                         ),
                 )
+                .when(is_muted && !file_drop_over, |this| {
+                    this.child(
+                        Icon::new(IconName::ContentVolumeMuted)
+                            .size(px(12.))
+                            .color(t.color_text_muted),
+                    )
+                })
+                .when(mention_count > 0 && !file_drop_over, |this| {
+                    this.child(div().ml_auto().child(mention_pill(mention_count, t.color_error)))
+                })
                 .when(file_drop_over, |this| {
                     this.child(
                         div()
@@ -1287,6 +1376,8 @@ impl Render for ChannelSidebar {
                         for th in list {
                             let tid = th.id.clone();
                             let th_active = active_thread.as_deref() == Some(&*tid) && view == ActiveView::Server;
+                            let (th_muted, th_unread, th_mentions) = channel_markers(server, &tid);
+                            let th_show_unread = th_unread && !th_active;
                             let th_joined = th.joined;
                             let th_locked = th.locked;
                             let th_name = th.name.clone();
@@ -1303,12 +1394,25 @@ impl Render for ChannelSidebar {
                                 .px_2()
                                 .py(px(5. * scale))
                                 .cursor_pointer()
+                                .when(th_muted && !th_active, |this| this.opacity(0.45))
                                 .map(|this| {
                                     if th_active {
                                         this.bg(t.color_surface_active)
                                             .child(div().absolute().left_0().top(px(3.)).bottom(px(3.)).w(px(2.)).rounded(px(1.)).bg(t.color_accent))
                                     } else {
                                         this.hover(|s| s.bg(t.color_surface_hover))
+                                            .when(th_show_unread, |d| {
+                                                d.child(
+                                                    div()
+                                                        .absolute()
+                                                        .left(px(-3.))
+                                                        .top(px(8. * scale))
+                                                        .w(px(3.5))
+                                                        .h(px(6.))
+                                                        .rounded_full()
+                                                        .bg(gpui::white()),
+                                                )
+                                            })
                                     }
                                 })
                                 .on_click(move |_: &ClickEvent, _, cx| {
@@ -1321,16 +1425,24 @@ impl Render for ChannelSidebar {
                                 .child(
                                     Icon::new(IconName::ChatThread)
                                         .size(px(13.))
-                                        .color(if th_active { t.color_accent_bright } else { t.color_text_muted }),
+                                        .color(if th_active {
+                                            t.color_accent_bright
+                                        } else if th_show_unread {
+                                            t.color_text_primary
+                                        } else {
+                                            t.color_text_muted
+                                        }),
                                 )
                                 .child(
                                     div().min_w_0().flex_1().child(
                                         Label::new(th_name)
                                             .font(FontRole::Channel)
                                             .size((text_channel - 1.).max(11.5))
-                                            .weight(if th_active { 600. } else { 400. })
-                                            .color(if th_active {
+                                            .weight(if th_active || th_show_unread { 600. } else { 400. })
+                                            .color(if th_active || th_show_unread {
                                                 t.color_text_bright
+                                            } else if th_muted {
+                                                t.color_text_muted
                                             } else if th_joined {
                                                 t.color_text_secondary
                                             } else {
@@ -1339,6 +1451,12 @@ impl Render for ChannelSidebar {
                                             .truncate(),
                                     ),
                                 )
+                                .when(th_muted, |this| {
+                                    this.child(Icon::new(IconName::ContentVolumeMuted).size(px(11.)).color(t.color_text_muted))
+                                })
+                                .when(th_mentions > 0, |this| {
+                                    this.child(mention_pill(th_mentions, t.color_error))
+                                })
                                 .when(!th_joined, |this| {
                                     this.child(
                                         Label::new("Viewing")
@@ -1376,6 +1494,11 @@ impl Render for ChannelSidebar {
             match c.kind {
                 ChannelKind::Category => {
                     let collapsed = self.collapsed.contains(&c.id);
+                    let (cat_unread, cat_mentions) = if collapsed {
+                        category_summary.get(&c.id).copied().unwrap_or((false, 0))
+                    } else {
+                        (false, 0)
+                    };
                     category = Some((c.clone(), collapsed));
                     let Some(server) = server else { continue };
                     let group: SharedString = format!("category-{}", c.id).into();
@@ -1446,11 +1569,18 @@ impl Render for ChannelSidebar {
                                             .font(FontRole::Section)
                                             .size(text_section)
                                             .line_height(text_section)
-                                            .weight(500.)
+                                            .weight(if cat_unread { 600. } else { 500. })
+                                            .color(if cat_unread { t.color_text_primary } else { t.color_text_muted })
                                             .tracking(tracking_section)
                                             .truncate(),
                                     ),
                             )
+                            .when(cat_unread && cat_mentions == 0, |this| {
+                                this.child(div().size(px(6.)).rounded_full().bg(gpui::white()).flex_none())
+                            })
+                            .when(cat_mentions > 0, |this| {
+                                this.child(div().ml_1().child(mention_pill(cat_mentions, t.color_error)))
+                            })
                             .when(manage_channels, |this| {
                                 this.child(
                                     div()
@@ -1685,9 +1815,35 @@ impl Render for ChannelSidebar {
             let is_creator = me > 0 && th.creator_uid == me;
             let can_archive_or_del = can_manage || (is_creator && !th.locked);
             let mut menu = ContextMenu::new("thread-context-menu", at)
-                .width(px(190.))
+                .width(px(210.))
                 .sidebar()
                 .on_dismiss(cx.listener(|this, _: &DismissEvent, _, cx| this.close_menus(cx)));
+            let th_unread = self.model.read_state.read(cx).is_channel_unread(srv, &tid);
+            if th_unread {
+                let tid_r = tid.clone();
+                menu = menu.entry(
+                    MenuItem::new("Mark as Read")
+                        .icon(IconName::SettingsCheck)
+                        .on_click(move |_, _, cx| actions::notifications::mark_channel_read(srv, tid_r.clone(), 0, false, cx)),
+                );
+            }
+            let mut mute_entries = Vec::new();
+            let weak_mute = cx.weak_entity();
+            append_mute_entries(
+                &mut mute_entries,
+                NotificationKey::Channel(srv, tid.clone()),
+                "Mute Thread",
+                "Unmute Thread",
+                self.menu_expand.mute,
+                Rc::new(move |cx| {
+                    let _ = weak_mute.update(cx, |this, cx| {
+                        this.menu_expand.mute = !this.menu_expand.mute;
+                        cx.notify();
+                    });
+                }),
+                cx,
+            );
+            menu = menu.entries(mute_entries).entry(MenuEntry::Separator);
             let is_joined = th.joined;
             let tid_j = tid.clone();
             menu = menu.entry(MenuItem::new(if is_joined { "Leave Thread" } else { "Join Thread" }).on_click(move |_, _, cx| {
@@ -1882,6 +2038,13 @@ fn server_menu(server: ServerId, can_invite: bool, header: BoundsCell, cx: &Cont
             .bg(t.color_bg_light)
             .p(px(5.))
             .shadow(cx.theme().shadow_float.clone())
+            .child(item("server-menu-mark-read", IconName::SettingsCheck, "Mark Server as Read", false).on_click(cx.listener(
+                move |this, _: &ClickEvent, _, cx| {
+                    close(this, cx);
+                    actions::notifications::mark_server_read(server, cx);
+                },
+            )))
+            .child(div().mx_1p5().my_1().h(px(1.)).bg(t.color_border_divider))
             .child(item("server-menu-settings", IconName::ShellServerSettings, "Server Settings", false).on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
                     close(this, cx);
@@ -1917,12 +2080,14 @@ fn channel_context_menu(
     at: Point<Pixels>,
     target: ChannelMenuTarget,
     channels: &[Channel],
+    manage_channels: bool,
+    expand: NotifMenuExpand,
     cx: &mut Context<ChannelSidebar>,
 ) -> impl IntoElement + use<> {
-    // `w-[190px] rounded-md border border-border bg-bg-light p-[5px] shadow-float` with
+    // `w-[220px] rounded-md border border-border bg-bg-light p-[5px] shadow-float` with
     // `ContextMenuItem` rows, in the sidebar's DOM: the chrome's palette.
     let mut menu = ContextMenu::new("channel-menu", at)
-        .width(px(190.))
+        .width(px(220.))
         .sidebar()
         .on_dismiss(cx.listener(|this, _: &DismissEvent, _, cx| this.close_menus(cx)));
     match &target {
@@ -1937,12 +2102,86 @@ fn channel_context_menu(
                 menu = menu.entry(MenuItem::new(label).on_click(move |_, _, cx| create_channel(server, kind, None, false, cx)));
             }
         }
-        ChannelMenuTarget::Channel { channel, .. } | ChannelMenuTarget::Category { channel, .. } => {
-            let category = matches!(target, ChannelMenuTarget::Category { .. });
+        ChannelMenuTarget::Channel { server, channel } => {
+            let server = *server;
+            let ch_info = channels.iter().find(|c| c.id == *channel);
+            let name = ch_info.map(|c| c.name.clone()).unwrap_or_default();
+            let is_text = ch_info.is_none_or(|c| matches!(c.kind, ChannelKind::Text | ChannelKind::Forum));
+            let id = channel.clone();
+            let mut entries: Vec<MenuEntry> = Vec::new();
+            if is_text {
+                let is_unread = Model::global(cx).read_state.read(cx).is_channel_unread(server, &id);
+                let id_read = id.clone();
+                entries.push(
+                    MenuItem::new("Mark as Read")
+                        .icon(IconName::SettingsCheck)
+                        .disabled(!is_unread)
+                        .on_click(move |_, _, cx| actions::notifications::mark_channel_read(server, id_read.clone(), 0, false, cx))
+                        .into(),
+                );
+                entries.push(MenuEntry::Separator);
+                let weak_mute = cx.weak_entity();
+                append_mute_entries(
+                    &mut entries,
+                    NotificationKey::Channel(server, id.clone()),
+                    "Mute Channel",
+                    "Unmute Channel",
+                    expand.mute,
+                    Rc::new(move |cx| {
+                        let _ = weak_mute.update(cx, |this, cx| {
+                            this.menu_expand.mute = !this.menu_expand.mute;
+                            cx.notify();
+                        });
+                    }),
+                    cx,
+                );
+                let weak_level = cx.weak_entity();
+                append_level_entries(
+                    &mut entries,
+                    NotificationKey::Channel(server, id.clone()),
+                    true,
+                    expand.level,
+                    Rc::new(move |cx| {
+                        let _ = weak_level.update(cx, |this, cx| {
+                            this.menu_expand.level = !this.menu_expand.level;
+                            cx.notify();
+                        });
+                    }),
+                    cx,
+                );
+            }
+            if manage_channels {
+                if !entries.is_empty() {
+                    entries.push(MenuEntry::Separator);
+                }
+                entries.push(
+                    MenuItem::new("Channel Settings")
+                        .on_click({
+                            let id = id.clone();
+                            move |_, _, cx| {
+                                let overlays = Model::global(cx).overlays.clone();
+                                overlays.update(cx, |o, cx| o.open_channel_settings(id.clone(), cx));
+                            }
+                        })
+                        .into(),
+                );
+                entries.push(
+                    MenuItem::new("Delete Channel")
+                        .danger()
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.delete = Some((id.clone(), name.clone(), false));
+                            cx.notify();
+                        }))
+                        .into(),
+                );
+            }
+            menu = menu.entries(entries);
+        }
+        ChannelMenuTarget::Category { channel, .. } => {
             let name = channels.iter().find(|c| c.id == *channel).map(|c| c.name.clone()).unwrap_or_default();
             let id = channel.clone();
             menu = menu
-                .entry(MenuItem::new(if category { "Category Settings" } else { "Channel Settings" }).on_click({
+                .entry(MenuItem::new("Category Settings").on_click({
                     let id = id.clone();
                     move |_, _, cx| {
                         let overlays = Model::global(cx).overlays.clone();
@@ -1950,9 +2189,9 @@ fn channel_context_menu(
                     }
                 }))
                 .entry(
-                    MenuItem::new(if category { "Delete Category" } else { "Delete Channel" }).danger().on_click(cx.listener(
+                    MenuItem::new("Delete Category").danger().on_click(cx.listener(
                         move |this, _: &ClickEvent, _, cx| {
-                            this.delete = Some((id.clone(), name.clone(), category));
+                            this.delete = Some((id.clone(), name.clone(), true));
                             cx.notify();
                         },
                     )),

@@ -12,7 +12,9 @@
 //! - A fixed clock for screens ([`SettingsHooks::now`]): "Last active 3 h ago" must be the same
 //!   picture on every run.
 
+use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global, SharedString};
 
@@ -29,11 +31,16 @@ pub trait UpdateHooks: 'static {
     fn failed_notice_seen(&self, _cx: &mut App) {}
 }
 
+/// Validates a user-chosen custom sound file on a background thread before Settings → Sounds
+/// saves it (returns `Ok(())` if the file decodes to playable audio, else a user-facing error).
+pub type SoundValidator = Arc<dyn Fn(&Path) -> Result<(), String> + Send + Sync>;
+
 pub struct SettingsHooks {
     /// The app's version (`env!("CARGO_PKG_VERSION")` of `decibell-app`).
     pub app_version: SharedString,
     pub update: Option<Rc<dyn UpdateHooks>>,
     pub mic_test: Rc<dyn MicTest>,
+    pub sound_validator: Option<SoundValidator>,
     /// Unix seconds that stand for "now" (screens); `None`: the system clock.
     pub now: Option<i64>,
     pub pictures: Entity<PictureRequests>,
@@ -68,6 +75,7 @@ pub(crate) fn ensure(cx: &mut App) {
         app_version: SharedString::new_static(env!("CARGO_PKG_VERSION")),
         update: None,
         mic_test: Rc::new(UnavailableMicTest),
+        sound_validator: None,
         now: None,
         pictures,
         staged: Staged::default(),
@@ -97,6 +105,10 @@ impl SettingsHooks {
 
     pub fn set_mic_test(test: Rc<dyn MicTest>, cx: &mut App) {
         Self::update(cx, |h| h.mic_test = test);
+    }
+
+    pub fn set_sound_validator(validator: SoundValidator, cx: &mut App) {
+        Self::update(cx, |h| h.sound_validator = Some(validator));
     }
 
     /// Unix seconds, from the fixed clock when one is set.

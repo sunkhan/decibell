@@ -89,6 +89,7 @@ fn channel_info_payload(c: ChannelInfo) -> events::ChannelInfoPayload {
         default_auto_archive_minutes: c.default_auto_archive_minutes,
         default_forum_sort: c.default_forum_sort,
         require_forum_tag: c.require_forum_tag,
+        last_message_id: c.last_message_id,
     }
 }
 
@@ -1086,6 +1087,16 @@ impl CommunityClient {
                             );
                         }
                     }
+                    let read_states = resp
+                        .read_states
+                        .into_iter()
+                        .map(|r| events::ChannelReadStatePayload {
+                            channel_id: r.channel_id,
+                            last_read_id: r.last_read_id,
+                            manual_unread: r.manual_unread,
+                            mention_count: r.mention_count,
+                        })
+                        .collect();
                     events::emit_community_auth_responded(events::CommunityAuthRespondedPayload {
                         server_id: server_id.clone(),
                         requested_server_id,
@@ -1104,6 +1115,7 @@ impl CommunityClient {
                         public_listing: resp.public_listing,
                         rejoin: flags.rejoin.load(Ordering::SeqCst),
                         threads,
+                        read_states,
                     });
                 }
                 // Channel messages go through the ordered channel-crypto
@@ -1567,6 +1579,7 @@ impl CommunityClient {
                             is_default: r.is_default,
                             manage_each_other: r.manage_each_other,
                             member_count: r.member_count,
+                            mentionable: r.mentionable,
                         })
                         .collect();
                     events::emit_role_list_received(events::RoleListReceivedPayload {
@@ -1586,6 +1599,7 @@ impl CommunityClient {
                         is_default: r.is_default,
                         manage_each_other: r.manage_each_other,
                         member_count: r.member_count,
+                        mentionable: r.mentionable,
                     });
                     events::emit_role_action_responded(events::RoleActionRespondedPayload {
                         server_id: server_id.clone(),
@@ -1946,6 +1960,24 @@ impl CommunityClient {
                         server_id: server_id.clone(),
                         channel_id: b.channel_id,
                         tags,
+                    });
+                }
+                Some(packet::Payload::ChannelReadSync(b)) => {
+                    events::emit_channel_read_synced(events::ChannelReadSyncedPayload {
+                        server_id: server_id.clone(),
+                        channel_id: b.channel_id,
+                        up_to_id: b.up_to_id,
+                        mention_count: b.mention_count,
+                        manual_unread: b.manual_unread,
+                        server_wide: b.server_wide,
+                    });
+                }
+                Some(packet::Payload::TypingEvent(e)) => {
+                    events::emit_typing_received(events::TypingReceivedPayload {
+                        server_id: server_id.clone(),
+                        channel_id: e.channel_id,
+                        uid: e.uid,
+                        username: e.username,
                     });
                 }
                 _ => {

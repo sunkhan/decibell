@@ -6,7 +6,7 @@ use decibell_model::chat::search::{Day, HasKind, SearchQuery};
 use decibell_model::ChannelId;
 use gpui::SharedString;
 
-use crate::tokens::{ChannelRef, MemberRef, Op, TypedToken, has_kind_for, has_name, js_trim};
+use crate::tokens::{ChannelRef, MemberRef, Op, RoleRef, TypedToken, has_kind_for, has_name, js_trim};
 
 /// One row of the menu (`Row`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,6 +16,9 @@ pub enum Row {
     Op(Op),
     Inside,
     Member(MemberRef),
+    MentionMember(MemberRef),
+    MentionRole(RoleRef),
+    MentionEveryone,
     Channel(ChannelRef),
     Has(HasKind),
     Day { day: Day, label: &'static str },
@@ -26,6 +29,7 @@ pub fn build_rows(
     token: Option<&TypedToken>,
     draft: &SearchQuery,
     members: &[MemberRef],
+    roles: &[RoleRef],
     channels: &[ChannelRef],
     channel: Option<&ChannelId>,
     today: Day,
@@ -43,6 +47,28 @@ pub fn build_rows(
                     .take(8)
                     .map(|m| Row::Member(m.clone()))
                     .collect()
+            }
+            Op::Mentions => {
+                let q = v.strip_prefix("@&").or_else(|| v.strip_prefix('@')).unwrap_or(&v);
+                let mut out: Vec<Row> = members
+                    .iter()
+                    .filter(|m| {
+                        q.is_empty() || m.name.to_lowercase().contains(q) || (!m.nickname.is_empty() && m.nickname.to_lowercase().contains(q))
+                    })
+                    .take(6)
+                    .map(|m| Row::MentionMember(m.clone()))
+                    .collect();
+                out.extend(
+                    roles
+                        .iter()
+                        .filter(|r| q.is_empty() || r.name.to_lowercase().contains(q))
+                        .take(4)
+                        .map(|r| Row::MentionRole(r.clone())),
+                );
+                if q.is_empty() || "everyone".contains(q) || "here".contains(q) {
+                    out.push(Row::MentionEveryone);
+                }
+                out
             }
             Op::In => {
                 let q = v.strip_prefix('#').unwrap_or(&v);
@@ -116,6 +142,13 @@ mod tests {
             .collect()
     }
 
+    fn roles() -> Vec<RoleRef> {
+        vec![
+            RoleRef { id: 10, name: "Moderator".into(), color: 0x3498db },
+            RoleRef { id: 11, name: "Raiders".into(), color: 0xe74c3c },
+        ]
+    }
+
     #[test]
     fn rows_per_token() {
         let today = Day::from_ymd_opt(2026, 11, 26).unwrap();
@@ -123,14 +156,17 @@ mod tests {
         let rows = |text: &str| {
             let draft = q(text);
             let token = trailing_token(&draft.text);
-            build_rows(token.as_ref(), &draft, &members(), &channels(), Some(&ChannelId::from("general")), today)
+            build_rows(token.as_ref(), &draft, &members(), &roles(), &channels(), Some(&ChannelId::from("general")), today)
         };
-        assert_eq!(rows("").len(), 7, "the filters and the option");
+        assert_eq!(rows("").len(), 8, "the filters and the option");
         assert_eq!(rows("  ").first(), Some(&Row::Op(Op::From)));
         assert_eq!(rows("raid ").first(), Some(&Row::Run("raid".into())));
         assert_eq!(rows("from:").len(), 8);
         assert_eq!(rows("from:@BOBB"), vec![Row::Member(members()[1].clone())]);
         assert_eq!(rows("from:perf").len(), 4);
+        assert_eq!(rows("mentions:mod"), vec![Row::MentionRole(roles()[0].clone())]);
+        assert_eq!(rows("mentions:everyone"), vec![Row::MentionEveryone]);
+        assert_eq!(rows("mentions:@bobb"), vec![Row::MentionMember(members()[1].clone())]);
         let r#in = rows("in:");
         assert_eq!(r#in.first(), Some(&Row::Channel(channels()[1].clone())), "the current channel first");
         assert_eq!(r#in.len(), 4);

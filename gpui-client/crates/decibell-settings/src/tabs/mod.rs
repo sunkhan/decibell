@@ -13,6 +13,7 @@ pub mod devices;
 pub mod keybinds;
 pub mod network;
 pub mod privacy;
+pub mod sounds;
 pub mod system;
 
 use decibell_ui::{IconName, ScrollHandle, SettingsPane};
@@ -38,6 +39,7 @@ pub enum TabId {
     Privacy,
     Activity,
     Audio,
+    Sounds,
     Keybinds,
     Network,
     Codecs,
@@ -46,13 +48,14 @@ pub enum TabId {
 }
 
 impl TabId {
-    pub const ALL: [TabId; 11] = [
+    pub const ALL: [TabId; 12] = [
         TabId::Account,
         TabId::Devices,
         TabId::Appearance,
         TabId::Privacy,
         TabId::Activity,
         TabId::Audio,
+        TabId::Sounds,
         TabId::Keybinds,
         TabId::Network,
         TabId::Codecs,
@@ -68,6 +71,7 @@ impl TabId {
             TabId::Privacy => "privacy",
             TabId::Activity => "activity",
             TabId::Audio => "audio",
+            TabId::Sounds => "sounds",
             TabId::Keybinds => "keybinds",
             TabId::Network => "network",
             TabId::Codecs => "codecs",
@@ -88,6 +92,7 @@ impl TabId {
             TabId::Privacy => "Privacy",
             TabId::Activity => "Activity",
             TabId::Audio => "Audio",
+            TabId::Sounds => "Sounds",
             TabId::Keybinds => "Keybinds",
             TabId::Network => "Network",
             TabId::Codecs => "Codecs",
@@ -104,6 +109,7 @@ impl TabId {
             TabId::Privacy => IconName::SettingsTabPrivacy,
             TabId::Activity => IconName::SettingsGamepad,
             TabId::Audio => IconName::SettingsTabAudio,
+            TabId::Sounds => IconName::SettingsTabSounds,
             TabId::Keybinds => IconName::SettingsTabKeybinds,
             TabId::Network => IconName::SettingsTabNetwork,
             TabId::Codecs => IconName::SettingsTabCodecs,
@@ -121,6 +127,7 @@ pub enum TabView {
     Privacy(Entity<privacy::PrivacyTab>),
     Activity(Entity<activity::ActivityTab>),
     Audio(Entity<audio::AudioTab>),
+    Sounds(Entity<sounds::SoundsTab>),
     Keybinds(Entity<keybinds::KeybindsTab>),
     Network(Entity<network::NetworkTab>),
     Codecs(Entity<codecs::CodecsTab>),
@@ -137,6 +144,7 @@ impl TabView {
             TabId::Privacy => TabView::Privacy(cx.new(|cx| privacy::PrivacyTab::new(close, window, cx))),
             TabId::Activity => TabView::Activity(cx.new(|cx| activity::ActivityTab::new(close, window, cx))),
             TabId::Audio => TabView::Audio(cx.new(|cx| audio::AudioTab::new(close, window, cx))),
+            TabId::Sounds => TabView::Sounds(cx.new(|cx| sounds::SoundsTab::new(close, window, cx))),
             TabId::Keybinds => TabView::Keybinds(cx.new(|cx| keybinds::KeybindsTab::new(close, window, cx))),
             TabId::Network => TabView::Network(cx.new(|cx| network::NetworkTab::new(close, window, cx))),
             TabId::Codecs => TabView::Codecs(cx.new(|cx| codecs::CodecsTab::new(close, window, cx))),
@@ -153,6 +161,7 @@ impl TabView {
             TabView::Privacy(_) => TabId::Privacy,
             TabView::Activity(_) => TabId::Activity,
             TabView::Audio(_) => TabId::Audio,
+            TabView::Sounds(_) => TabId::Sounds,
             TabView::Keybinds(_) => TabId::Keybinds,
             TabView::Network(_) => TabId::Network,
             TabView::Codecs(_) => TabId::Codecs,
@@ -169,6 +178,7 @@ impl TabView {
             TabView::Privacy(v) => v.clone().into(),
             TabView::Activity(v) => v.clone().into(),
             TabView::Audio(v) => v.clone().into(),
+            TabView::Sounds(v) => v.clone().into(),
             TabView::Keybinds(v) => v.clone().into(),
             TabView::Network(v) => v.clone().into(),
             TabView::Codecs(v) => v.clone().into(),

@@ -203,6 +203,8 @@ pub struct Channel {
     pub default_forum_sort: i32,
     /// Forum channels: require at least one tag when creating a post.
     pub require_forum_tag: bool,
+    /// Highest persisted message id in this channel (0 = empty).
+    pub last_message_id: i64,
 }
 
 impl From<&ChannelInfoPayload> for Channel {
@@ -237,6 +239,7 @@ impl From<&ChannelInfoPayload> for Channel {
             },
             default_forum_sort: c.default_forum_sort,
             require_forum_tag: c.require_forum_tag,
+            last_message_id: c.last_message_id,
         }
     }
 }
@@ -623,6 +626,8 @@ pub struct Role {
     pub manage_each_other: bool,
     /// Members holding the role (every member for `everyone`).
     pub member_count: i64,
+    /// Allow anyone to `@mention` this role regardless of `MENTION_EVERYONE`.
+    pub mentionable: bool,
 }
 
 impl From<&RoleInfoPayload> for Role {
@@ -636,6 +641,7 @@ impl From<&RoleInfoPayload> for Role {
             is_default: r.is_default,
             manage_each_other: r.manage_each_other,
             member_count: r.member_count,
+            mentionable: r.mentionable,
         }
     }
 }
@@ -1535,7 +1541,7 @@ mod tests {
     #[gpui::test]
     fn a_deleted_role_leaves_its_holders(cx: &mut TestAppContext) {
         let roster = cx.new(|_| Roster::new(ServerId::from_central(1)));
-        let role = |id| Role { id, name: "r".into(), color: 0, position: id as i32, permissions: 0, is_default: id == 0, manage_each_other: false, member_count: 0 };
+        let role = |id| Role { id, name: "r".into(), color: 0, position: id as i32, permissions: 0, is_default: id == 0, manage_each_other: false, member_count: 0, mentionable: false };
         roster.update(cx, |r, cx| {
             let members = vec![Member::for_test(1, "alice", "", true, &[10, 20]), Member::for_test(2, "bob", "", true, &[10])];
             assert!(r.apply_page(page(members, 1, true, true, false), cx));
@@ -1572,6 +1578,7 @@ mod tests {
             default_auto_archive_minutes: 0,
             default_forum_sort: 0,
             require_forum_tag: false,
+            last_message_id: 0,
         };
         let view_send = perm::VIEW_CHANNEL | perm::SEND_MESSAGES;
         channels.update(cx, |c, cx| {

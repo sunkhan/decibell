@@ -53,6 +53,19 @@ impl std::ops::BitOr for Style {
     }
 }
 
+/// A mention token parsed from message text outside code and math.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MentionKind {
+    /// `<@uid>` — user mention.
+    User(i64),
+    /// `<@&role_id>` — role mention.
+    Role(i64),
+    /// `@everyone` — broadcast mention to all members.
+    Everyone,
+    /// `@here` — broadcast mention to online members.
+    Here,
+}
+
 /// What a span is.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum SpanKind {
@@ -62,6 +75,8 @@ pub enum SpanKind {
     /// An autolink; its text is the href. `embed: false` for the `<url>` form (no preview);
     /// `invite`: a `decibell://invite/…` link (click opens the join confirmation, not a browser).
     Link { embed: bool, invite: bool },
+    /// A mention (`<@uid>`, `<@&role_id>`, `@everyone`, `@here`) outside code and math.
+    Mention(MentionKind),
     /// Inline TeX (`$…$`); text is the TeX source.
     Math,
     /// One emoji-regex match; text is the sequence (from the source, or a `:shortcode:`'s
@@ -438,11 +453,38 @@ impl B<'_> {
             }
             if s.ident {
                 let off = s.src.0 + (x - a) as u32;
-                self.push_src(off, off + (y - x) as u32, style, SpanKind::Text);
+                self.push_text_with_mentions(off, off + (y - x) as u32, style);
             } else {
                 let s0 = if x == a { s.src.0 } else { s.src.1 };
                 self.push_buf(&logical[x..y], (s0, s.src.1), style, SpanKind::Text);
             }
+        }
+    }
+
+    /// Splits mention tokens (`<@uid>`, `<@&role_id>`, `@everyone`, `@here`) out of a plain text
+    /// source range when not inside code.
+    fn push_text_with_mentions(&mut self, start: u32, end: u32, style: Style) {
+        if style.is_code() || start >= end {
+            if start < end {
+                self.push_src(start, end, style, SpanKind::Text);
+            }
+            return;
+        }
+        let slice = &self.src[start as usize..end as usize];
+        if !slice.as_bytes().contains(&b'@') {
+            self.push_src(start, end, style, SpanKind::Text);
+            return;
+        }
+        let mut cursor = 0usize;
+        for (m_start, m_end, kind) in scan_mentions(slice) {
+            if m_start > cursor {
+                self.push_src(start + cursor as u32, start + m_start as u32, style, SpanKind::Text);
+            }
+            self.push_src(start + m_start as u32, start + m_end as u32, style, SpanKind::Mention(kind));
+            cursor = m_end;
+        }
+        if cursor < slice.len() {
+            self.push_src(start + cursor as u32, end, style, SpanKind::Text);
         }
     }
 
@@ -455,7 +497,7 @@ impl B<'_> {
         for m in emoji::find_iter(text) {
             if m.start > prev {
                 gaps_space &= text[prev..m.start].chars().all(js::is_space);
-                self.push_src(a + prev as u32, a + m.start as u32, style, SpanKind::Text);
+                self.push_text_with_mentions(a + prev as u32, a + m.start as u32, style);
             }
             count += 1;
             let asset = emoji::twemoji_asset(&text[m.clone()]);
@@ -464,10 +506,89 @@ impl B<'_> {
         }
         if prev < text.len() {
             gaps_space &= text[prev..].chars().all(js::is_space);
-            self.push_src(a + prev as u32, b, style, SpanKind::Text);
+            self.push_text_with_mentions(a + prev as u32, b, style);
         }
         (count, gaps_space)
     }
+}
+
+fn is_mention_word_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Finds non-overlapping mention tokens in a plain-text slice:
+/// `<@uid>`, `<@&role_id>`, `@everyone`, and `@here`.
+pub fn scan_mentions(text: &str) -> Vec<(usize, usize, MentionKind)> {
+    let b = text.as_bytes();
+    let n = b.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if b[i] == b'<' && i + 3 < n && b[i + 1] == b'@' {
+            let (is_role, mut j) = if b[i + 2] == b'&' { (true, i + 3) } else { (false, i + 2) };
+            let digits_start = j;
+            while j < n && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            let digits_len = j - digits_start;
+            if digits_len > 0 && digits_len <= 19 && j < n && b[j] == b'>' {
+                if let Ok(id) = text[digits_start..j].parse::<i64>() {
+                    if id > 0 {
+                        let kind = if is_role { MentionKind::Role(id) } else { MentionKind::User(id) };
+                        out.push((i, j + 1, kind));
+                        i = j + 1;
+                        continue;
+                    }
+                }
+            }
+        } else if b[i] == b'@' {
+            let prev_ok = i == 0 || !is_mention_word_char(b[i - 1]);
+            if prev_ok {
+                if b[i..].starts_with(b"@everyone") {
+                    let end = i + 9;
+                    if end == n || !is_mention_word_char(b[end]) {
+                        out.push((i, end, MentionKind::Everyone));
+                        i = end;
+                        continue;
+                    }
+                } else if b[i..].starts_with(b"@here") {
+                    let end = i + 5;
+                    if end == n || !is_mention_word_char(b[end]) {
+                        out.push((i, end, MentionKind::Here));
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Replaces canonical mention tokens (`<@uid>`, `<@&role_id>`) in a plain-text string using
+/// `resolve`. Leaves `@everyone` / `@here` and non-mention text untouched.
+pub fn replace_mentions(text: &str, mut resolve: impl FnMut(MentionKind) -> Option<String>) -> String {
+    if !text.as_bytes().contains(&b'@') {
+        return text.to_string();
+    }
+    let mentions = scan_mentions(text);
+    if mentions.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    for (start, end, kind) in mentions {
+        out.push_str(&text[cursor..start]);
+        if let Some(replacement) = resolve(kind) {
+            out.push_str(&replacement);
+        } else {
+            out.push_str(&text[start..end]);
+        }
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
 }
 
 fn emph_style(e: Emph) -> Style {
@@ -643,4 +764,43 @@ pub(crate) fn with_events<R>(src: &str, f: impl FnOnce(&Events) -> R) -> R {
         parse_events(src, &mut sc.ev);
         f(&sc.ev)
     })
+}
+
+#[cfg(test)]
+mod mention_tests {
+    use super::*;
+
+    #[test]
+    fn parses_mentions_outside_code_only() {
+        let src = "Hi <@42> and <@&7> @everyone @here `<@99> @everyone` foo@everyone **<@5>**";
+        let doc = parse(src, &ParseOptions::default());
+        let mentions: Vec<MentionKind> = doc
+            .spans()
+            .iter()
+            .filter_map(|s| match s.kind {
+                SpanKind::Mention(k) => Some(k),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            mentions,
+            vec![
+                MentionKind::User(42),
+                MentionKind::Role(7),
+                MentionKind::Everyone,
+                MentionKind::Here,
+                MentionKind::User(5),
+            ]
+        );
+    }
+
+    #[test]
+    fn replaces_canonical_mentions_for_preview() {
+        let out = replace_mentions("Hey <@42> and <@&7> @everyone!", |k| match k {
+            MentionKind::User(42) => Some("@Alice".into()),
+            MentionKind::Role(7) => Some("@Mods".into()),
+            _ => None,
+        });
+        assert_eq!(out, "Hey @Alice and @Mods @everyone!");
+    }
 }

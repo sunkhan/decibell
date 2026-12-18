@@ -27,8 +27,8 @@ pub enum Request {
     TimeoutMember { server: ServerId, username: String, uid: i64, until: i64, reason: String },
     SetNickname { server: ServerId, username: String, uid: i64, nickname: String },
     SetMemberRoles { server: ServerId, username: String, uid: i64, role_ids: Vec<i64> },
-    CreateRole { server: ServerId, name: String, color: u32, permissions: u64, manage_each_other: bool },
-    UpdateRole { server: ServerId, role_id: i64, name: String, color: u32, permissions: u64, position: i32, manage_each_other: bool },
+    CreateRole { server: ServerId, name: String, color: u32, permissions: u64, manage_each_other: bool, mentionable: bool },
+    UpdateRole { server: ServerId, role_id: i64, name: String, color: u32, permissions: u64, position: i32, manage_each_other: bool, mentionable: bool },
     DeleteRole { server: ServerId, role_id: i64 },
     UnbanMember { server: ServerId, username: String, uid: i64 },
     ListAuditLog { server: ServerId, before_id: i64, limit: i32, query: String, actions: Vec<String>, seq: u32 },
@@ -202,7 +202,7 @@ fn real(request: Request, cx: &mut App, done: impl FnOnce(Sent, &mut App) + 'sta
             co::set_member_roles(co::SetMemberRolesArgs { server_id: server.wire(), username: opt(username), uid, role_ids }),
             done,
         ),
-        Request::CreateRole { server, name, color, permissions, manage_each_other } => call(
+        Request::CreateRole { server, name, color, permissions, manage_each_other, mentionable } => call(
             cx,
             co::create_role(co::CreateRoleArgs {
                 server_id: server.wire(),
@@ -210,10 +210,11 @@ fn real(request: Request, cx: &mut App, done: impl FnOnce(Sent, &mut App) + 'sta
                 color,
                 permissions: permissions as i64,
                 manage_each_other: Some(manage_each_other),
+                mentionable: Some(mentionable),
             }),
             done,
         ),
-        Request::UpdateRole { server, role_id, name, color, permissions, position, manage_each_other } => call(
+        Request::UpdateRole { server, role_id, name, color, permissions, position, manage_each_other, mentionable } => call(
             cx,
             co::update_role(co::UpdateRoleArgs {
                 server_id: server.wire(),
@@ -223,6 +224,7 @@ fn real(request: Request, cx: &mut App, done: impl FnOnce(Sent, &mut App) + 'sta
                 permissions: permissions as i64,
                 position,
                 manage_each_other: Some(manage_each_other),
+                mentionable: Some(mentionable),
             }),
             done,
         ),

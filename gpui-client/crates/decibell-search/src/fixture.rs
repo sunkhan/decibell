@@ -222,6 +222,9 @@ fn payload(id: i64, sender: (&str, i64), channel: &str, content: &str, timestamp
         thread_archived: false,
         thread_last_activity_at: 0,
         thread_locked: false,
+        mentions_everyone: false,
+        mentioned_uids: Vec::new(),
+        mentioned_role_ids: Vec::new(),
     }
 }
 
@@ -461,6 +464,9 @@ fn filter_json(f: &SearchFilter) -> serde_json::Value {
     use serde_json::json;
     match f {
         SearchFilter::From { uid, username } => json!({ "kind": "from", "uid": uid, "username": username.as_ref() }),
+        SearchFilter::MentionsUser { uid, username } => json!({ "kind": "mentions_user", "uid": uid, "username": username.as_ref() }),
+        SearchFilter::MentionsRole { role_id, name, .. } => json!({ "kind": "mentions_role", "roleId": role_id, "name": name.as_ref() }),
+        SearchFilter::MentionsEveryone => json!({ "kind": "mentions_everyone" }),
         SearchFilter::In { channel } => json!({ "kind": "in", "channelId": channel.as_ref() }),
         SearchFilter::Has(kind) => json!({ "kind": "has", "has": crate::tokens::has_name(*kind) }),
         SearchFilter::Before(day) => json!({ "kind": "before", "date": day.format("%Y-%m-%d").to_string() }),

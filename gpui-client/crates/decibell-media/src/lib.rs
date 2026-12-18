@@ -75,3 +75,90 @@ pub fn probe(source: Box<dyn Source>) -> Result<Probe, OpenError> {
         container: demuxer.container.clone(),
     })
 }
+
+/// Decodes a sound file's audio track (WAV, MP3, OGG, Opus, FLAC, M4A, AAC, …) into mono
+/// 16-bit PCM at `target_rate` Hz, capped at `max_secs` seconds (with a short fade-out if
+/// truncated) so custom notification sounds can be any format without exhausting memory.
+/// Blocking: call off the UI thread.
+pub fn decode_audio_file(path: &std::path::Path, target_rate: u32, max_secs: f32) -> Result<Vec<i16>, OpenError> {
+    let file = std::fs::File::open(path).map_err(|e| OpenError::Read(e.to_string()))?;
+    decode_audio_to_mono_pcm(Box::new(file), target_rate, max_secs)
+}
+
+/// Decodes `source`'s audio track into mono 16-bit PCM at `target_rate` Hz, capped at
+/// `max_secs` seconds. Blocking.
+pub fn decode_audio_to_mono_pcm(source: Box<dyn Source>, target_rate: u32, max_secs: f32) -> Result<Vec<i16>, OpenError> {
+    let mut demuxer = demux::Demuxer::open(source, Default::default())?;
+    demuxer.drop_video();
+    let Some((params, time_base, start)) = demuxer.audio_parameters() else {
+        return Err(OpenError::Format("file has no audio track".into()));
+    };
+    let mut decoder = audio::AudioDecoder::open(params, time_base, start, target_rate)?;
+    let max_samples = ((target_rate as f64) * (max_secs.max(0.1) as f64)).round() as usize;
+    let mut pcm: Vec<i16> = Vec::new();
+    let mut truncated = false;
+
+    let mut drain = |decoder: &mut audio::AudioDecoder, pts: Option<i64>| -> Result<bool, OpenError> {
+        while let Some(decoded) = decoder.receive(pts).map_err(OpenError::Format)? {
+            for pair in decoded.samples.chunks_exact(render::CHANNELS) {
+                if pcm.len() >= max_samples {
+                    return Ok(true);
+                }
+                let mono = (pair[0] + pair[1]) * 0.5;
+                pcm.push((mono.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+            }
+        }
+        Ok(false)
+    };
+
+    loop {
+        match demuxer.read()? {
+            demux::Read::Video { .. } => {}
+            demux::Read::Audio { pts } => {
+                decoder.send(demuxer.packet()).map_err(OpenError::Format)?;
+                if drain(&mut decoder, pts)? {
+                    truncated = true;
+                    break;
+                }
+            }
+            demux::Read::End => {
+                decoder.send(std::ptr::null()).map_err(OpenError::Format)?;
+                if drain(&mut decoder, None)? {
+                    truncated = true;
+                }
+                break;
+            }
+        }
+    }
+
+    if pcm.is_empty() {
+        return Err(OpenError::Format("audio track is empty".into()));
+    }
+    if truncated {
+        // 15 ms cosine fade-out so a capped custom file never ends in an abrupt click.
+        let fade = ((target_rate as usize * 15) / 1000).min(pcm.len());
+        let start_idx = pcm.len() - fade;
+        for (i, sample) in pcm[start_idx..].iter_mut().enumerate() {
+            let u = i as f32 / fade.max(1) as f32;
+            let gain = 0.5 * (1.0 + (std::f32::consts::PI * u).cos());
+            *sample = (*sample as f32 * gain).round() as i16;
+        }
+    }
+    Ok(pcm)
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::*;
+
+    #[test]
+    fn decodes_common_audio_formats_to_mono_pcm() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/assets");
+        for name in ["s16.wav", "cbr.mp3", "opus.ogg", "flac.flac"] {
+            let pcm = decode_audio_file(&dir.join(name), 48_000, 15.0)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert!(!pcm.is_empty(), "{name} decoded empty");
+            assert!(pcm.iter().any(|&s| s.abs() > 100), "{name} decoded silence");
+        }
+    }
+}

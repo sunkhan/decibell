@@ -18,7 +18,12 @@ use crate::call::call;
 use crate::chat::history::{HistoryReply, Scope, WaitKey};
 use crate::chat::message::{DecryptError, Message};
 use crate::dm::PreviewInput;
+use crate::live::{DesktopNotification, NotificationNavTarget};
 use crate::stores::navigation::ActiveView;
+use crate::stores::notifications::{
+    NotificationLevel, NotifyInput, evaluate_notification, format_notification_body, is_dnd, unix_now_secs,
+};
+use crate::stores::typing::TypingTarget;
 
 pub fn message_received(model: &Model, p: MessageReceivedPayload, cx: &mut App) {
     let me = model.auth.read(cx).uid;
@@ -51,6 +56,10 @@ pub fn message_received(model: &Model, p: MessageReceivedPayload, cx: &mut App) 
         return;
     }
     let message = Arc::new(Message::from_received(p));
+    // Clear peer's typing indicator immediately on message arrival.
+    if !from_self {
+        model.typing.update(cx, |t, cx| t.clear_user(&TypingTarget::Dm(other), other, cx));
+    }
     // Being read: this conversation open in the DM view on screen, the window focused and its
     // list at the live bottom (the view keeps `DmList::reading`; owner, 2026-11-26). The
     // renderer took the first two alone.
@@ -58,7 +67,59 @@ pub fn message_received(model: &Model, p: MessageReceivedPayload, cx: &mut App) 
         let list = model.dm.list.read(cx);
         model.nav.read(cx).active_view == ActiveView::Dm && list.active_peer == Some(other) && list.reading() == Some(other)
     };
-    model.dm.list.update(cx, |l, cx| l.add_message(other, message, from_self, other_name, viewing, cx));
+    let window_focused = cx.active_window().is_some();
+    let dm_muted = model.notifications.read(cx).is_dm_muted(other, unix_now_secs());
+    let dnd = is_dnd(model.live.presence.own.read(cx).display());
+    let app_settings = model.settings.read(cx).get();
+    let desktop_enabled = app_settings.desktop_notifications_enabled;
+    let hide_preview = app_settings.hide_notification_preview;
+
+    let decision = if message.id > 0 {
+        evaluate_notification(NotifyInput {
+            is_dm: true,
+            from_self,
+            actively_reading: viewing && window_focused,
+            window_focused,
+            dnd,
+            muted: dm_muted,
+            level: NotificationLevel::All,
+            is_mention: false,
+            sound_on_cooldown: false,
+            desktop_notifications_enabled: desktop_enabled,
+        })
+    } else {
+        Default::default()
+    };
+
+    model.dm.list.update(cx, |l, cx| l.add_message(other, message.clone(), from_self, other_name.clone(), viewing, cx));
+    if let Some(sound) = decision.play_sound {
+        model.live.cues.update(cx, |c, cx| c.play(sound, cx));
+    }
+    if decision.flash_window {
+        model.live.cues.update(cx, |c, cx| c.flash(cx));
+    }
+    if decision.desktop_banner {
+        let sender_name = model.name_of(other, &other_name, cx);
+        let body = format_notification_body(
+            &message.content,
+            message.encrypted,
+            hide_preview,
+            |uid| Some(model.name_of(uid, &SharedString::default(), cx)),
+            |_| None,
+        );
+        let tag: SharedString = format!("dm:{other}").into();
+        model.live.desktop_notifications.update(cx, |dn, cx| {
+            dn.show(
+                DesktopNotification {
+                    tag,
+                    title: sender_name,
+                    body,
+                    target: NotificationNavTarget::Dm { peer: other },
+                },
+                cx,
+            );
+        });
+    }
 }
 
 /// Central's conversation previews (on every sign-in).
@@ -112,10 +173,12 @@ pub fn dm_history_received(model: &Model, p: DmHistoryReceivedPayload, cx: &mut 
     model.chat.history.update(cx, |h, _| h.settle(&WaitKey::Dm(peer), around, after, HistoryReply { newest_id, has_more_after }));
 }
 
-/// Another device of ours read a conversation: its unread badge clears here too.
+/// Another device of ours read (or marked unread) a conversation.
 pub fn dm_read_synced(model: &Model, p: &DmReadSyncedPayload, cx: &mut App) {
     if p.peer_uid > 0 {
-        model.dm.list.update(cx, |l, cx| l.apply_read_sync(p.peer_uid, p.up_to_id, cx));
+        model.dm.list.update(cx, |l, cx| {
+            l.apply_read_sync(p.peer_uid, p.up_to_id, p.manual_unread, p.unread_count, cx);
+        });
     }
 }
 

@@ -149,6 +149,9 @@ pub(crate) fn send_search_request(a: SearchArgs, cx: &mut App, done: crate::chat
         offset: Some(a.offset),
         limit: Some(a.limit),
         match_within_words: Some(a.match_within_words),
+        mention_uids: (!a.mention_uids.is_empty()).then_some(a.mention_uids),
+        mention_role_ids: (!a.mention_role_ids.is_empty()).then_some(a.mention_role_ids),
+        mentions_everyone: a.mentions_everyone.then_some(true),
     };
     call(cx, api::channels::search_messages(args), done);
 }

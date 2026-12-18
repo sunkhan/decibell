@@ -28,6 +28,7 @@ pub mod target;
 mod chrome;
 mod composer;
 mod ink;
+pub mod mentions;
 #[cfg(feature = "fixtures")]
 mod screens;
 #[cfg(feature = "fixtures")]

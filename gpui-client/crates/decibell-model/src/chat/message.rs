@@ -173,6 +173,8 @@ pub struct Edit {
 static NO_ATTACHMENTS: LazyLock<Arc<[Attachment]>> = LazyLock::new(|| Arc::from([]));
 static NO_PENDING: LazyLock<Arc<[SharedString]>> = LazyLock::new(|| Arc::from([]));
 static NO_KINDS: LazyLock<Arc<[AttachmentKind]>> = LazyLock::new(|| Arc::from([]));
+static NO_UIDS: LazyLock<Arc<[Uid]>> = LazyLock::new(|| Arc::from([]));
+static NO_ROLES: LazyLock<Arc<[i64]>> = LazyLock::new(|| Arc::from([]));
 
 fn attachments_of(list: &[AttachmentPayload], metas: &[EncryptedAttachmentMetaPayload]) -> Arc<[Attachment]> {
     if list.is_empty() {
@@ -220,6 +222,10 @@ pub struct Message {
     pub preview: bool,
     /// Inline child thread summary when a thread was started from this message.
     pub thread: Option<Arc<ThreadSummary>>,
+    /// Server-validated mentions (plaintext channels; empty for encrypted channels / DMs).
+    pub mentions_everyone: bool,
+    pub mentioned_uids: Arc<[Uid]>,
+    pub mentioned_role_ids: Arc<[i64]>,
 }
 
 impl Message {
@@ -262,6 +268,9 @@ impl Message {
             suppress_embeds: false,
             preview: false,
             thread: None,
+            mentions_everyone: false,
+            mentioned_uids: NO_UIDS.clone(),
+            mentioned_role_ids: NO_ROLES.clone(),
         }
     }
 
@@ -319,6 +328,9 @@ impl Message {
             thread_last_activity_at,
             thread_archived,
             thread_locked,
+            mentions_everyone,
+            mentioned_uids,
+            mentioned_role_ids,
             ..
         } = p;
         let mut m = Message::base(sender.into(), sender_uid, content.into(), timestamp.trim().parse::<i64>().ok());
@@ -342,6 +354,13 @@ impl Message {
                 archived: thread_archived,
                 locked: thread_locked,
             }));
+        }
+        m.mentions_everyone = mentions_everyone;
+        if !mentioned_uids.is_empty() {
+            m.mentioned_uids = mentioned_uids.into();
+        }
+        if !mentioned_role_ids.is_empty() {
+            m.mentioned_role_ids = mentioned_role_ids.into();
         }
         m
     }
@@ -373,6 +392,9 @@ impl Message {
             thread_last_activity_at,
             thread_archived,
             thread_locked,
+            mentions_everyone,
+            mentioned_uids,
+            mentioned_role_ids,
         } = p;
         let mut m = Message::base(sender.into(), sender_uid, content.into(), Some(timestamp));
         m.id = id.max(0);
@@ -393,6 +415,13 @@ impl Message {
                 archived: thread_archived,
                 locked: thread_locked,
             }));
+        }
+        m.mentions_everyone = mentions_everyone;
+        if !mentioned_uids.is_empty() {
+            m.mentioned_uids = mentioned_uids.into();
+        }
+        if !mentioned_role_ids.is_empty() {
+            m.mentioned_role_ids = mentioned_role_ids.into();
         }
         m
     }

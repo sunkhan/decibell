@@ -102,6 +102,17 @@ pub struct AppSettings {
     /// Master voice output volume (0.0..=2.0, default 1.0 = 100%).
     #[serde(default = "default_one")]
     pub output_volume: f64,
+    /// Master notification & interface sound volume (0.0..=2.0, default 1.0 = 100%).
+    #[serde(default = "default_one")]
+    pub notification_volume: f64,
+    /// Sound cue ids (snake_case, e.g. `"message"`, `"user_join"`) turned off in
+    /// Settings → Sounds. Empty by default (every sound plays).
+    #[serde(default)]
+    pub disabled_sounds: Vec<String>,
+    /// Custom audio file paths keyed by sound cue id (e.g. `"dm"` → `"/path/to/chime.mp3"`).
+    /// Absent or empty entries use Decibell's built-in default sound.
+    #[serde(default)]
+    pub custom_sounds: std::collections::HashMap<String, String>,
     /// Automatically lower watched stream volume when others speak in voice.
     #[serde(default)]
     pub stream_ducking_enabled: bool,
@@ -277,6 +288,12 @@ pub struct AppSettings {
     /// Launch Decibell automatically when the user logs in to their computer. Default on.
     #[serde(default = "default_true")]
     pub start_on_boot: bool,
+    /// Show OS desktop notification banners while the window is unfocused. Default on.
+    #[serde(default = "default_true")]
+    pub desktop_notifications_enabled: bool,
+    /// Hide message body preview in OS desktop notifications (privacy mode). Default off.
+    #[serde(default)]
+    pub hide_notification_preview: bool,
 }
 
 /// One user-configured game or app override in Settings → Activity.
@@ -867,6 +884,9 @@ mod tests {
         let d = AppSettings::default();
         assert!(d.auto_sensitivity);
         assert!(d.ptt_sounds_enabled);
+        assert_eq!(d.notification_volume, 1.0);
+        assert!(d.disabled_sounds.is_empty());
+        assert!(d.custom_sounds.is_empty());
         assert!(!d.studio_mode);
         assert!(!d.spatial_audio_enabled);
         assert!(d.spatial_positions_by_uid.is_empty());

@@ -541,6 +541,8 @@ pub struct CreateRoleArgs {
     pub permissions: i64,
     /// Members whose highest role is this one may manage each other.
     pub manage_each_other: Option<bool>,
+    /// Allow anyone to `@mention` this role regardless of PERM_MENTION_EVERYONE.
+    pub mentionable: Option<bool>,
 }
 
 pub async fn create_role(args: CreateRoleArgs) -> Result<(), CoreError> {
@@ -553,6 +555,7 @@ pub async fn create_role(args: CreateRoleArgs) -> Result<(), CoreError> {
                 color: args.color,
                 permissions: args.permissions.max(0) as u64,
                 manage_each_other: args.manage_each_other.unwrap_or(false),
+                mentionable: args.mentionable.unwrap_or(false),
             }),
         )
         .await
@@ -570,6 +573,8 @@ pub struct UpdateRoleArgs {
     pub position: i32,
     /// Full snapshot like the rest: omitting it clears the flag.
     pub manage_each_other: Option<bool>,
+    /// Allow anyone to `@mention` this role regardless of PERM_MENTION_EVERYONE.
+    pub mentionable: Option<bool>,
 }
 
 pub async fn update_role(args: UpdateRoleArgs) -> Result<(), CoreError> {
@@ -584,6 +589,7 @@ pub async fn update_role(args: UpdateRoleArgs) -> Result<(), CoreError> {
                 permissions: args.permissions.max(0) as u64,
                 position: args.position,
                 manage_each_other: args.manage_each_other.unwrap_or(false),
+                mentionable: args.mentionable.unwrap_or(false),
             }),
         )
         .await

@@ -1235,6 +1235,8 @@
           "resolutionHeight": 1440,
           "resolutionWidth": 2560,
           "streamId": "1001_screen",
+          "takeoverEnabled": false,
+          "takeoverFriendsOnly": false,
           "watcherCount": 2
         }
       ]
@@ -1510,6 +1512,8 @@
         "fps": 60,
         "hasAudio": true,
         "height": 1080,
+        "takeoverEnabled": false,
+        "takeoverFriendsOnly": false,
         "width": 1920
       },
       "timestamp": 1764000456,
@@ -1799,6 +1803,77 @@
           "position": 0
         }
       ]
+    }
+  },
+  {
+    "name": "channel_read_synced",
+    "payload": {
+      "channelId": "12",
+      "manualUnread": false,
+      "mentionCount": 0,
+      "serverId": "7",
+      "serverWide": false,
+      "upToId": 9007199254740993
+    }
+  },
+  {
+    "name": "typing_received",
+    "payload": {
+      "channelId": "12",
+      "serverId": "7",
+      "uid": 1002,
+      "username": "bob"
+    }
+  },
+  {
+    "name": "dm_typing_received",
+    "payload": {
+      "uid": 1002,
+      "username": "bob"
+    }
+  },
+  {
+    "name": "notification_settings_received",
+    "payload": {
+      "settings": [
+        {
+          "level": 2,
+          "mutedUntil": 0,
+          "scope": 1,
+          "serverId": 7,
+          "suppressEveryone": false,
+          "suppressRoles": false,
+          "targetId": ""
+        }
+      ]
+    }
+  },
+  {
+    "name": "notification_setting_updated",
+    "payload": {
+      "message": "",
+      "setting": {
+        "level": 2,
+        "mutedUntil": 0,
+        "scope": 1,
+        "serverId": 7,
+        "suppressEveryone": false,
+        "suppressRoles": false,
+        "targetId": ""
+      },
+      "success": true
+    }
+  },
+  {
+    "name": "notification_setting_synced",
+    "payload": {
+      "level": 2,
+      "mutedUntil": 0,
+      "scope": 1,
+      "serverId": 7,
+      "suppressEveryone": false,
+      "suppressRoles": false,
+      "targetId": ""
     }
   }
 ]

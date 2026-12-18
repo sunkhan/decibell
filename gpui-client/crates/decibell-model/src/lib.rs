@@ -53,11 +53,14 @@ use crate::stores::connections::Connections;
 use crate::stores::invites::InviteResolve;
 use crate::stores::layout::Layout;
 use crate::stores::navigation::Navigation;
+use crate::stores::notifications::NotificationSettingsStore;
 use crate::stores::overlays::Overlays;
 use crate::stores::permissions::{compute_effective_permissions, has_bits};
+use crate::stores::read_state::ReadStateStore;
 use crate::stores::servers::ServersStore;
 use crate::stores::settings::{Settings, SettingsEvent};
 use crate::stores::toasts::Toasts;
+use crate::stores::typing::TypingStore;
 use crate::stores::update::UpdateStore;
 use crate::stores::users::UsersStore;
 
@@ -75,6 +78,9 @@ pub struct Model {
     pub servers: Entity<ServersStore>,
     pub connections: Entity<Connections>,
     pub communities: Entity<Communities>,
+    pub notifications: Entity<NotificationSettingsStore>,
+    pub read_state: Entity<ReadStateStore>,
+    pub typing: Entity<TypingStore>,
     pub toasts: Entity<Toasts>,
     pub invites: Entity<InviteResolve>,
     pub update: Entity<UpdateStore>,
@@ -156,6 +162,9 @@ impl Model {
             servers: cx.new(|_| ServersStore::default()),
             connections: cx.new(|_| Connections::default()),
             communities: cx.new(|_| Communities::new(Rc::new(actions::servers::send_member_request))),
+            notifications: cx.new(|_| NotificationSettingsStore::default()),
+            read_state: cx.new(|_| ReadStateStore::default()),
+            typing: cx.new(|_| TypingStore::default()),
             toasts: cx.new(|_| Toasts::default()),
             invites: cx.new(|_| InviteResolve::new(Rc::new(actions::servers::resolve_invite))),
             update: cx.new(|_| UpdateStore::default()),

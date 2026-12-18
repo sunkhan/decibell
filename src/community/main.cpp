@@ -200,6 +200,107 @@ chatproj::Packet build_role_list_packet(chatproj::CommunityDb* db) {
     return p;
 }
 
+/// Parses plaintext mentions out of `content`, skipping fenced (```...```) and
+/// inline (`...`) code spans. Enforces `PERM_MENTION_EVERYONE` and per-role
+/// `mentionable` flags, and includes `reply_to_sender_uid` (if != sender_uid)
+/// as a user mention. Never called for encrypted channels (zero metadata).
+chatproj::DbMentionSet parse_plaintext_mentions(
+    const std::string& content,
+    uint64_t channel_perms,
+    chatproj::CommunityDb* db,
+    int64_t reply_to_sender_uid,
+    int64_t sender_uid) {
+    chatproj::DbMentionSet out;
+    const bool can_mention_everyone = (channel_perms & chatproj::perms::kMentionEveryone) != 0;
+    std::unordered_set<int64_t> seen_uids;
+    std::unordered_set<int64_t> seen_roles;
+    constexpr size_t kMaxUserMentions = 50;
+    constexpr size_t kMaxRoleMentions = 20;
+
+    auto is_word = [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '_';
+    };
+
+    const size_t n = content.size();
+    size_t i = 0;
+    while (i < n) {
+        // Skip fenced code blocks ```...```
+        if (i + 2 < n && content[i] == '`' && content[i + 1] == '`' && content[i + 2] == '`') {
+            const size_t close = content.find("```", i + 3);
+            if (close == std::string::npos) break;
+            i = close + 3;
+            continue;
+        }
+        // Skip inline code `...`
+        if (content[i] == '`') {
+            const size_t close = content.find('`', i + 1);
+            if (close == std::string::npos) {
+                ++i;
+                continue;
+            }
+            i = close + 1;
+            continue;
+        }
+        // Canonical ID tokens: <@uid> and <@&role_id>
+        if (content[i] == '<' && i + 2 < n && content[i + 1] == '@') {
+            const bool is_role = (i + 3 < n && content[i + 2] == '&');
+            size_t j = i + (is_role ? 3 : 2);
+            const size_t digits_start = j;
+            int64_t id = 0;
+            bool overflow = false;
+            while (j < n && content[j] >= '0' && content[j] <= '9') {
+                if (id > ((std::numeric_limits<int64_t>::max)() - 9) / 10) { overflow = true; break; }
+                id = id * 10 + (content[j] - '0');
+                ++j;
+            }
+            if (!overflow && j > digits_start && j < n && content[j] == '>' && id > 0) {
+                if (is_role) {
+                    if (seen_roles.size() < kMaxRoleMentions && db) {
+                        if (auto role = db->get_role(id)) {
+                            if (!role->is_default && (role->mentionable || can_mention_everyone)) {
+                                if (seen_roles.insert(id).second) out.role_ids.push_back(id);
+                            }
+                        }
+                    }
+                } else {
+                    if (seen_uids.size() < kMaxUserMentions && seen_uids.insert(id).second) {
+                        out.uids.push_back(id);
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        // @everyone and @here (word-bounded)
+        if (content[i] == '@' && (i == 0 || !is_word(static_cast<unsigned char>(content[i - 1])))) {
+            auto match_kw = [&](const char* kw, size_t len) {
+                if (i + 1 + len > n) return false;
+                if (content.compare(i + 1, len, kw, len) != 0) return false;
+                if (i + 1 + len < n && is_word(static_cast<unsigned char>(content[i + 1 + len]))) return false;
+                return true;
+            };
+            if (match_kw("everyone", 8)) {
+                if (can_mention_everyone) out.everyone = true;
+                i += 9;
+                continue;
+            }
+            if (match_kw("here", 4)) {
+                if (can_mention_everyone) out.everyone = true;
+                i += 5;
+                continue;
+            }
+        }
+        ++i;
+    }
+
+    if (reply_to_sender_uid > 0 && reply_to_sender_uid != sender_uid &&
+        seen_uids.size() < kMaxUserMentions && seen_uids.insert(reply_to_sender_uid).second) {
+        out.uids.push_back(reply_to_sender_uid);
+    }
+    return out;
+}
+
 /// Copies a DbRole into a RoleActionResponse's role field.
 void fill_role_info(chatproj::RoleInfo* info, const chatproj::DbRole& r) {
     info->set_id(r.id);
@@ -209,6 +310,7 @@ void fill_role_info(chatproj::RoleInfo* info, const chatproj::DbRole& r) {
     info->set_permissions(r.permissions);
     info->set_is_default(r.is_default);
     info->set_manage_each_other(r.manage_each_other);
+    info->set_mentionable(r.mentionable);
 }
 
 /// DbChannel.type → wire enum (0 text, 1 voice, 2 category, 3 forum).
@@ -270,6 +372,7 @@ void fill_channel_info(chatproj::ChannelInfo* info, const chatproj::DbChannel& c
     info->set_default_auto_archive_minutes(ch.default_auto_archive_minutes);
     info->set_default_forum_sort(ch.default_forum_sort);
     info->set_require_forum_tag(ch.require_forum_tag);
+    info->set_last_message_id(ch.last_message_id);
     if (ch.type == 3 && db) {
         for (const auto& tag : db->list_forum_tags(ch.id)) {
             fill_forum_tag(info->add_forum_tags(), tag);
@@ -357,6 +460,9 @@ void fill_channel_message(chatproj::ChannelMessage* cm, const chatproj::DbMessag
         cm->set_thread_archived(m.thread_archived);
         cm->set_thread_locked(m.thread_locked);
     }
+    cm->set_mentions_everyone(m.mentions_everyone);
+    for (int64_t uid : m.mentioned_uids) cm->add_mentioned_uids(uid);
+    for (int64_t rid : m.mentioned_role_ids) cm->add_mentioned_role_ids(rid);
     if (!atts) return;
     for (const auto* a : *atts) {
         fill_attachment_proto(cm->add_attachments(), *a);
@@ -482,6 +588,9 @@ public:
     // through this so a private channel's traffic never reaches members
     // who can't see it.
     void broadcast_to_channel(const chatproj::Packet& packet, const std::string& channel_id);
+    void broadcast_to_channel_except(const chatproj::Packet& packet, const std::string& channel_id,
+                                     int64_t except_uid);
+    void send_to_user_except(int64_t uid, const Session* except, const chatproj::Packet& packet);
     // CHANNEL_UPDATE_RES to every viewer of the channel, each stamped with
     // their own my_permissions (an unstamped copy reads as "no permissions"
     // to a client that replaces its channel record — review B1).
@@ -2473,6 +2582,22 @@ private:
                                 msg->add_reply_to_attachment_kinds(k);
                         }
                     }
+                    // Persist & stamp server-validated mentions on plaintext channels only.
+                    // Encrypted channels remain strictly zero-metadata.
+                    msg->set_mentions_everyone(false);
+                    msg->clear_mentioned_uids();
+                    msg->clear_mentioned_role_ids();
+                    if (!channel_encrypted) {
+                        const uint64_t ch_perms = manager_.authz().channel_permissions(uid_, perm_channel_id);
+                        auto mentions = parse_plaintext_mentions(
+                            msg->content(), ch_perms, db, msg->reply_to_sender_uid(), uid_);
+                        if (mentions.everyone || !mentions.uids.empty() || !mentions.role_ids.empty()) {
+                            db->set_message_mentions(msg->channel_id(), new_id, mentions);
+                            msg->set_mentions_everyone(mentions.everyone);
+                            for (int64_t muid : mentions.uids) msg->add_mentioned_uids(muid);
+                            for (int64_t mrid : mentions.role_ids) msg->add_mentioned_role_ids(mrid);
+                        }
+                    }
                 } else {
                     // Don't broadcast a message that isn't in history:
                     // clients would get an id=0 row they can never
@@ -3035,6 +3160,11 @@ private:
                 fail("You can only edit your own messages.");
                 return;
             }
+            if (!(ech && ech->encrypted)) {
+                const uint64_t ch_perms = manager_.authz().channel_permissions(uid_, edit_perm_channel);
+                auto mentions = parse_plaintext_mentions(content, ch_perms, db, 0, uid_);
+                db->set_message_mentions(req.channel_id(), req.message_id(), mentions);
+            }
 
             res->set_success(true);
             res->set_message("");
@@ -3531,7 +3661,8 @@ private:
                 return;
             }
             auto created = db->create_role(name, req.color() & 0xFFFFFF,
-                                           requested_perms, req.manage_each_other());
+                                           requested_perms, req.manage_each_other(),
+                                           req.mentionable());
             if (!created) {
                 res->set_success(false);
                 res->set_message("Failed to create role.");
@@ -3594,7 +3725,8 @@ private:
             }
             std::string name = chatproj::clamp_utf8(req.name(), chatproj::kMaxRoleNameBytes);
             if (!db->update_role(req.role_id(), name, req.color() & 0xFFFFFF,
-                                 requested_perms, req.position(), req.manage_each_other())) {
+                                 requested_perms, req.position(), req.manage_each_other(),
+                                 req.mentionable())) {
                 fail("Failed to update role.");
                 return;
             }
@@ -4939,6 +5071,87 @@ private:
             manager_.broadcast_channels();
             db->add_audit(uid_, username_, "forum_tag_delete", 0, std::to_string(req.tag_id()), ch->id, "");
         }
+
+        // --- READ CURSORS & TYPING INDICATORS ---
+        else if (packet.type() == chatproj::Packet::CHANNEL_MARK_READ_REQ) {
+            auto* db = manager_.db();
+            if (!db) return;
+            const auto& req = packet.channel_mark_read_req();
+            if (req.channel_id().empty() || req.channel_id().size() > 64) return;
+            std::string perm_channel_id = req.channel_id();
+            if (auto th = db->get_thread(req.channel_id())) {
+                perm_channel_id = th->parent_channel_id;
+            } else if (!db->get_channel(req.channel_id())) {
+                return;
+            }
+            if (!manager_.authz().check(chatproj::Action::ViewChannel, {uid_, perm_channel_id, 0})) {
+                return;
+            }
+            auto role_ids = db->get_member_role_ids(uid_);
+            auto rs = db->set_channel_read_cursor(
+                uid_, req.channel_id(), req.up_to_id(), req.mark_unread(), role_ids);
+            chatproj::Packet sync;
+            sync.set_type(chatproj::Packet::CHANNEL_READ_SYNC);
+            auto* s = sync.mutable_channel_read_sync();
+            s->set_channel_id(rs.channel_id);
+            s->set_up_to_id(rs.last_read_id);
+            s->set_mention_count(rs.mention_count);
+            s->set_manual_unread(rs.manual_unread);
+            s->set_server_wide(false);
+            manager_.send_to_user_except(uid_, this, sync);
+        }
+
+        else if (packet.type() == chatproj::Packet::SERVER_MARK_READ_REQ) {
+            auto* db = manager_.db();
+            if (!db) return;
+            std::vector<std::string> ids;
+            std::vector<std::string> visible_text;
+            for (const auto& ch : manager_.authz().visible_channels(uid_)) {
+                if (ch.type == 0) {
+                    ids.push_back(ch.id);
+                    visible_text.push_back(ch.id);
+                }
+            }
+            for (const auto& th : db->list_active_joined_threads(uid_)) ids.push_back(th.id);
+            for (const auto& th : db->list_active_threads_for_channels(visible_text)) ids.push_back(th.id);
+            db->mark_server_read(uid_, ids);
+            chatproj::Packet sync;
+            sync.set_type(chatproj::Packet::CHANNEL_READ_SYNC);
+            auto* s = sync.mutable_channel_read_sync();
+            s->set_server_wide(true);
+            manager_.send_to_user_except(uid_, this, sync);
+        }
+
+        else if (packet.type() == chatproj::Packet::TYPING_START) {
+            // Soft rate limit: drop silently over bucket, never block chat.
+            if (!typing_bucket_.try_take()) return;
+            // Invisible users never leak typing indicators.
+            if (presence_hidden_) return;
+            auto* db = manager_.db();
+            if (!db) return;
+            const auto& req = packet.typing_start();
+            if (req.channel_id().empty() || req.channel_id().size() > 64) return;
+            std::string perm_channel_id = req.channel_id();
+            bool is_thread = false;
+            if (auto th = db->get_thread(req.channel_id())) {
+                if (th->locked) return;
+                perm_channel_id = th->parent_channel_id;
+                is_thread = true;
+            } else {
+                auto ch = db->get_channel(req.channel_id());
+                if (!ch || ch->type != 0) return;
+            }
+            const auto action = is_thread ? chatproj::Action::SendMessageInThread
+                                          : chatproj::Action::SendMessage;
+            if (!manager_.authz().check(action, {uid_, perm_channel_id, 0})) return;
+            chatproj::Packet ev;
+            ev.set_type(chatproj::Packet::TYPING_EVENT);
+            auto* t = ev.mutable_typing_event();
+            t->set_channel_id(req.channel_id());
+            t->set_uid(uid_);
+            t->set_username(username_);
+            manager_.broadcast_to_channel_except(ev, perm_channel_id, uid_);
+        }
     }
 
     // Helper used by moderation paths to send a short response (KICK/BAN/LEAVE
@@ -5089,6 +5302,11 @@ private:
         int people = 0;
         for (int64_t uid : req.author_uids()) if (uid != 0) ++people;
         if (people > 10) { fail("Search for at most 10 people at once."); return; }
+        int mention_targets = 0;
+        for (int64_t uid : req.mention_uids()) if (uid != 0) ++mention_targets;
+        for (int64_t rid : req.mention_role_ids()) if (rid > 0) ++mention_targets;
+        if (mention_targets > 10) { fail("Search for at most 10 mentions at once."); return; }
+        const bool has_mention_filter = mention_targets > 0 || req.mentions_everyone();
         if (req.channel_ids_size() > 100) { fail("Search at most 100 channels at once."); return; }
         if (req.after() < 0 || req.before() < 0 ||
             (req.after() > 0 && req.before() > 0 && req.after() >= req.before())) {
@@ -5120,14 +5338,16 @@ private:
         if (spec.has & has::kLink) spec.match = words.empty() ? kLinkMatch : "(" + words + ") AND " + kLinkMatch;
         else spec.match = words;
         if (words.empty() && spec.contains.empty() && people == 0 && spec.has == 0 &&
+            !has_mention_filter &&
             req.after() == 0 && req.before() == 0 && req.channel_ids_size() == 0) {
             fail("Type a word to search for, or pick a filter.");
             return;
         }
 
         // Scope: text & forum channels (plus their threads) the requester can
-        // read (VIEW + READ_HISTORY). Words can't match an encrypted channel's
-        // sealed text — those are reported, not searched.
+        // read (VIEW + READ_HISTORY). Words and mention filters can't match an
+        // encrypted channel's sealed text — those are reported, not searched.
+        const bool needs_plaintext = !spec.match.empty() || !spec.contains.empty() || has_mention_filter;
         constexpr uint64_t kRead = chatproj::perms::kViewChannel | chatproj::perms::kReadHistory;
         std::unordered_set<std::string> wanted(req.channel_ids().begin(), req.channel_ids().end());
         std::vector<std::string> readable_parents;
@@ -5135,7 +5355,7 @@ private:
             if (ch.type != 0 && ch.type != 3) continue;
             if (!wanted.empty() && !wanted.count(ch.id)) continue;
             if ((manager_.authz().channel_permissions(uid_, ch.id) & kRead) != kRead) continue;
-            if ((!spec.match.empty() || !spec.contains.empty()) && ch.encrypted) {
+            if (needs_plaintext && ch.encrypted) {
                 reply.text_skipped.push_back(ch.id);
                 continue;
             }
@@ -5153,7 +5373,7 @@ private:
             if (auto th = db->get_thread(wid)) {
                 if ((manager_.authz().channel_permissions(uid_, th->parent_channel_id) & kRead) == kRead) {
                     auto pch = db->get_channel(th->parent_channel_id);
-                    if ((!spec.match.empty() || !spec.contains.empty()) && pch && pch->encrypted) continue;
+                    if (needs_plaintext && pch && pch->encrypted) continue;
                     spec.channels.push_back(th->id);
                 }
             }
@@ -5164,6 +5384,15 @@ private:
         for (int64_t uid : req.author_uids()) {
             if (uid != 0 && seen_uids.insert(uid).second) spec.author_uids.push_back(uid);
         }
+        std::unordered_set<int64_t> seen_mention_uids;
+        for (int64_t uid : req.mention_uids()) {
+            if (uid != 0 && seen_mention_uids.insert(uid).second) spec.mention_uids.push_back(uid);
+        }
+        std::unordered_set<int64_t> seen_mention_roles;
+        for (int64_t rid : req.mention_role_ids()) {
+            if (rid > 0 && seen_mention_roles.insert(rid).second) spec.mention_role_ids.push_back(rid);
+        }
+        spec.mentions_everyone = req.mentions_everyone();
         spec.after = req.after();
         spec.before = req.before();
         switch (req.sort()) {
@@ -5338,6 +5567,8 @@ private:
             case T::PRESENCE_VISIBILITY:
             case T::THREAD_JOIN_REQ:
             case T::THREAD_LEAVE_REQ:
+            case T::CHANNEL_MARK_READ_REQ:
+            case T::SERVER_MARK_READ_REQ:
                 return &presence_bucket_;
             case T::MLS_GROUP_INFO_REQ:
             case T::MLS_GROUP_CREATE_REQ:
@@ -5559,6 +5790,17 @@ private:
                     if (!emitted_threads.insert(th.id).second) continue;
                     fill_thread_info(res->add_threads(), th, db, joined_ids.count(th.id) > 0);
                 }
+                // Include read cursors & unread mention counts for all visible text channels & threads.
+                std::vector<std::string> state_ids = visible_text_ids;
+                for (const auto& tid : emitted_threads) state_ids.push_back(tid);
+                const auto role_ids = db->get_member_role_ids(uid_);
+                for (const auto& rs : db->get_user_read_states(uid_, state_ids, role_ids)) {
+                    auto* out_rs = res->add_read_states();
+                    out_rs->set_channel_id(rs.channel_id);
+                    out_rs->set_last_read_id(rs.last_read_id);
+                    out_rs->set_manual_unread(rs.manual_unread);
+                    out_rs->set_mention_count(rs.mention_count);
+                }
                 res->set_server_name(db->server_name());
                 res->set_server_description(db->server_description());
                 const int64_t owner = db->owner_uid();
@@ -5630,6 +5872,7 @@ private:
     chatproj::TokenBucket search_bucket_{6, 1.0};
     chatproj::TokenBucket admin_bucket_{20, 2.0};     // management + moderation
     chatproj::TokenBucket mls_bucket_{20, 5.0};       // MLS relay + channel key escrow
+    chatproj::TokenBucket typing_bucket_{3, 0.5};     // TYPING_START soft drop (1 per 2s sustained)
     chatproj::TokenBucket rate_limit_log_bucket_{3, 0.2};
     std::vector<uint8_t> inbound_body_;
 
@@ -6833,6 +7076,42 @@ void SessionManager::broadcast_to_channel(const chatproj::Packet& packet, const 
             session->deliver(framed);
         }
     }
+}
+
+void SessionManager::broadcast_to_channel_except(const chatproj::Packet& packet,
+                                                 const std::string& channel_id,
+                                                 int64_t except_uid) {
+    if (!authz_) return;
+    auto framed = frame_packet(packet);
+    std::vector<std::pair<std::shared_ptr<Session>, int64_t>> targets;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& s : sessions_) {
+            if (s->is_authenticated() && s->get_uid() != except_uid) {
+                targets.emplace_back(s, s->get_uid());
+            }
+        }
+    }
+    for (const auto& [session, uid] : targets) {
+        if (authz_->channel_permissions(uid, channel_id) & chatproj::perms::kViewChannel) {
+            session->deliver(framed);
+        }
+    }
+}
+
+void SessionManager::send_to_user_except(int64_t uid, const Session* except,
+                                         const chatproj::Packet& packet) {
+    auto framed = frame_packet(packet);
+    std::vector<std::shared_ptr<Session>> targets;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto& s : sessions_) {
+            if (s->is_authenticated() && s->get_uid() == uid && s.get() != except) {
+                targets.push_back(s);
+            }
+        }
+    }
+    for (const auto& s : targets) s->deliver(framed);
 }
 
 void SessionManager::broadcast_channel_update(chatproj::Packet packet, const std::string& channel_id) {

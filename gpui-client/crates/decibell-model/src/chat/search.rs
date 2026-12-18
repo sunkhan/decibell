@@ -76,6 +76,12 @@ pub type Day = NaiveDate;
 pub enum SearchFilter {
     /// A member by account; `username` is the name it was picked under.
     From { uid: Uid, username: SharedString },
+    /// Messages mentioning a member by account.
+    MentionsUser { uid: Uid, username: SharedString },
+    /// Messages mentioning a role by id.
+    MentionsRole { role_id: i64, name: SharedString, color: u32 },
+    /// Messages mentioning `@everyone` or `@here`.
+    MentionsEveryone,
     In { channel: ChannelId },
     Has(HasKind),
     Before(Day),
@@ -91,6 +97,9 @@ impl SearchFilter {
         use SearchFilter as F;
         match (self, other) {
             (F::From { uid: a, .. }, F::From { uid: b, .. }) => a == b,
+            (F::MentionsUser { uid: a, .. }, F::MentionsUser { uid: b, .. }) => a == b,
+            (F::MentionsRole { role_id: a, .. }, F::MentionsRole { role_id: b, .. }) => a == b,
+            (F::MentionsEveryone, F::MentionsEveryone) => true,
             (F::In { channel: a }, F::In { channel: b }) => a == b,
             (F::Has(a), F::Has(b)) => a == b,
             (F::Before(_), F::Before(_)) | (F::During(_), F::During(_)) | (F::After(_), F::After(_)) | (F::Inside, F::Inside) => true,
@@ -320,6 +329,9 @@ pub struct SearchArgs {
     pub query: String,
     pub channel_ids: Vec<String>,
     pub author_uids: Vec<Uid>,
+    pub mention_uids: Vec<Uid>,
+    pub mention_role_ids: Vec<i64>,
+    pub mentions_everyone: bool,
     pub after: i64,
     pub before: i64,
     pub has: u32,
@@ -334,11 +346,17 @@ pub fn to_search_args(server: ServerId, q: &SearchQuery, sort: SearchSort, seq: 
     let (after, before) = date_bounds(&q.filters);
     let mut has = 0;
     let mut author_uids = Vec::new();
+    let mut mention_uids = Vec::new();
+    let mut mention_role_ids = Vec::new();
+    let mut mentions_everyone = false;
     let mut channel_ids = Vec::new();
     for f in &q.filters {
         match f {
             SearchFilter::Has(k) => has |= k.bit(),
             SearchFilter::From { uid, .. } => author_uids.push(*uid),
+            SearchFilter::MentionsUser { uid, .. } => mention_uids.push(*uid),
+            SearchFilter::MentionsRole { role_id, .. } => mention_role_ids.push(*role_id),
+            SearchFilter::MentionsEveryone => mentions_everyone = true,
             SearchFilter::In { channel } => channel_ids.push(channel.to_string()),
             _ => {}
         }
@@ -349,6 +367,9 @@ pub fn to_search_args(server: ServerId, q: &SearchQuery, sort: SearchSort, seq: 
         query: q.text.trim().to_string(),
         channel_ids,
         author_uids,
+        mention_uids,
+        mention_role_ids,
+        mentions_everyone,
         after,
         before,
         has,

@@ -543,6 +543,8 @@ pub struct ChannelInfoPayload {
     pub default_forum_sort: i32,
     #[serde(default, skip_serializing_if = "is_false")]
     pub require_forum_tag: bool,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub last_message_id: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -648,6 +650,12 @@ pub struct ChannelMessagePayload {
     pub thread_archived: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub thread_locked: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mentions_everyone: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentioned_uids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentioned_role_ids: Vec<i64>,
 }
 
 /// One entry of `EncryptedMessageBody.attachments`, opened for the
@@ -721,6 +729,12 @@ pub struct MessageReceivedPayload {
     pub thread_archived: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub thread_locked: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mentions_everyone: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentioned_uids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentioned_role_ids: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -833,6 +847,8 @@ pub struct CommunityAuthRespondedPayload {
     pub rejoin: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub threads: Vec<ThreadInfoPayload>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_states: Vec<ChannelReadStatePayload>,
 }
 
 // ── Emit helpers ──────────────────────────────────────────────────
@@ -1464,6 +1480,8 @@ pub struct RoleInfoPayload {
     pub manage_each_other: bool,
     /// Members holding the role (every member for `everyone`).
     pub member_count: i64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub mentionable: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2048,17 +2066,26 @@ pub fn emit_dm_history_received(payload: DmHistoryReceivedPayload) {
     emit(CoreEvent::DmHistoryReceived(payload));
 }
 
-/// `dm_read_synced`: another device of ours read the conversation with
-/// `peer_uid` up to message `up_to_id` (multi-device read sync).
+/// `dm_read_synced`: another device of ours read (or marked unread) the
+/// conversation with `peer_uid` up to message `up_to_id`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DmReadSyncedPayload {
     pub peer_uid: i64,
     pub up_to_id: i64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub manual_unread: bool,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub unread_count: i64,
 }
 
-pub fn emit_dm_read_synced(peer_uid: i64, up_to_id: i64) {
-    emit(CoreEvent::DmReadSynced(DmReadSyncedPayload { peer_uid, up_to_id }));
+pub fn emit_dm_read_synced(peer_uid: i64, up_to_id: i64, manual_unread: bool, unread_count: i64) {
+    emit(CoreEvent::DmReadSynced(DmReadSyncedPayload {
+        peer_uid,
+        up_to_id,
+        manual_unread,
+        unread_count,
+    }));
 }
 
 // --- Message deletion ---
@@ -2505,3 +2532,98 @@ pub fn emit_thread_deleted(p: ThreadDeletedPayload) { emit(CoreEvent::ThreadDele
 pub fn emit_thread_members_received(p: ThreadMembersReceivedPayload) { emit(CoreEvent::ThreadMembersReceived(p)); }
 pub fn emit_thread_member_updated(p: ThreadMemberUpdatedPayload) { emit(CoreEvent::ThreadMemberUpdated(p)); }
 pub fn emit_forum_tags_updated(p: ForumTagsUpdatedPayload) { emit(CoreEvent::ForumTagsUpdated(p)); }
+
+// ── Notifications, read state, typing ────────────────────────────
+
+pub const CHANNEL_READ_SYNCED: &str = "channel_read_synced";
+pub const TYPING_RECEIVED: &str = "typing_received";
+pub const DM_TYPING_RECEIVED: &str = "dm_typing_received";
+pub const NOTIFICATION_SETTINGS_RECEIVED: &str = "notification_settings_received";
+pub const NOTIFICATION_SETTING_UPDATED: &str = "notification_setting_updated";
+pub const NOTIFICATION_SETTING_SYNCED: &str = "notification_setting_synced";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelReadStatePayload {
+    pub channel_id: String,
+    pub last_read_id: i64,
+    pub manual_unread: bool,
+    pub mention_count: i32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelReadSyncedPayload {
+    pub server_id: String,
+    pub channel_id: String,
+    pub up_to_id: i64,
+    pub mention_count: i32,
+    pub manual_unread: bool,
+    pub server_wide: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TypingReceivedPayload {
+    pub server_id: String,
+    pub channel_id: String,
+    pub uid: i64,
+    pub username: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DmTypingReceivedPayload {
+    pub uid: i64,
+    pub username: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationSettingPayload {
+    pub scope: i32,
+    pub server_id: i64,
+    pub target_id: String,
+    pub level: i32,
+    pub muted_until: i64,
+    pub suppress_everyone: bool,
+    pub suppress_roles: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationSettingsReceivedPayload {
+    pub settings: Vec<NotificationSettingPayload>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotificationSettingUpdatedPayload {
+    pub success: bool,
+    pub message: String,
+    pub setting: Option<NotificationSettingPayload>,
+}
+
+pub fn emit_channel_read_synced(p: ChannelReadSyncedPayload) {
+    emit(CoreEvent::ChannelReadSynced(p));
+}
+
+pub fn emit_typing_received(p: TypingReceivedPayload) {
+    emit(CoreEvent::TypingReceived(p));
+}
+
+pub fn emit_dm_typing_received(p: DmTypingReceivedPayload) {
+    emit(CoreEvent::DmTypingReceived(p));
+}
+
+pub fn emit_notification_settings_received(p: NotificationSettingsReceivedPayload) {
+    emit(CoreEvent::NotificationSettingsReceived(p));
+}
+
+pub fn emit_notification_setting_updated(p: NotificationSettingUpdatedPayload) {
+    emit(CoreEvent::NotificationSettingUpdated(p));
+}
+
+pub fn emit_notification_setting_synced(p: NotificationSettingPayload) {
+    emit(CoreEvent::NotificationSettingSynced(p));
+}

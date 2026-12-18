@@ -22,9 +22,9 @@ use decibell_chat_content::attachments::{audio_card_height, endpoint_known, pict
 use decibell_chat_content::pictures::{Fit, PicKey, Source, Spec};
 use decibell_chat_content::sizing::{FALLBACK_H, FALLBACK_W};
 use decibell_chat_content::style::ContentStyle;
-use decibell_model::ServerId;
+use decibell_model::{Model, ServerId};
 use decibell_model::chat::{Attachment, DecryptError, Message};
-use decibell_richtext::{Document, EmojiAsset, ParseOptions, SpanKind};
+use decibell_richtext::{Document, EmojiAsset, MentionKind, ParseOptions, SpanKind};
 use decibell_text::{Chip, Engine, FontSpec, Layout, LineHeight, OverflowWrap, ParagraphBuilder, TextStyle, WhiteSpace, Wrapping};
 use decibell_ui::{ActiveTheme as _, FontRole, Theme};
 use gpui::{
@@ -208,7 +208,15 @@ pub struct Body {
 }
 
 /// Lays out `message`'s body at `width` with `highlight`'s marks.
-pub fn body(message: &Message, highlight: Option<&Highlighter>, width: f32, style: &ResultStyle, engine: &Rc<Engine>) -> Body {
+pub fn body(
+    message: &Message,
+    highlight: Option<&Highlighter>,
+    width: f32,
+    style: &ResultStyle,
+    engine: &Rc<Engine>,
+    server: Option<ServerId>,
+    cx: Option<&App>,
+) -> Body {
     let source: &str = &message.content;
     let document: Document = decibell_richtext::parse(source, &ParseOptions::default());
     let emoji_size = document.jumbo_size().unwrap_or(decibell_richtext::INLINE_EMOJI_SIZE) as f32;
@@ -266,6 +274,38 @@ pub fn body(message: &Message, highlight: Option<&Highlighter>, width: f32, styl
         match span.kind {
             SpanKind::Text => push(&mut builder, text, style.run(engine, span.style, style.primary), tag),
             SpanKind::Link { .. } => push(&mut builder, text, style.run(engine, span.style, style.link), tag),
+            SpanKind::Mention(kind) => {
+                let (label, tint): (String, Hsla) = match (kind, cx) {
+                    (MentionKind::Everyone, _) => ("@everyone".to_string(), style.link),
+                    (MentionKind::Here, _) => ("@here".to_string(), style.link),
+                    (MentionKind::User(uid), Some(cx)) => {
+                        let fallback: SharedString = format!("user-{uid}").into();
+                        let name = decibell_common::display_name(server, uid, &fallback, cx);
+                        (format!("@{name}"), style.link)
+                    }
+                    (MentionKind::Role(role_id), Some(cx)) => {
+                        let role = server
+                            .and_then(|s| cx.try_global::<Model>().and_then(|m| m.community(s, cx)))
+                            .and_then(|c| c.roles.read(cx).get(role_id).cloned());
+                        match role {
+                            Some(r) => (
+                                format!("@{}", r.name),
+                                if r.color != 0 { gpui::rgb(r.color).into() } else { style.link },
+                            ),
+                            None => ("@deleted-role".to_string(), style.link),
+                        }
+                    }
+                    _ => (text.to_string(), style.link),
+                };
+                let mut run = style.run(engine, span.style, tint);
+                run.chip = Some(Chip {
+                    background: Hsla { a: 0.16, ..tint },
+                    radius: style.radius_sm.max(4.),
+                    pad_x: 4.,
+                    pad_y: 1.,
+                });
+                push(&mut builder, &label, run, tag);
+            }
             SpanKind::Emoji { asset } => {
                 let device_px = (emoji_size * style.scale).round() as u32;
                 match asset.filter(|asset| engine.emoji.prepare(*asset, device_px).is_some()) {

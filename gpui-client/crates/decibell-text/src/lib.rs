@@ -34,6 +34,6 @@ pub use emoji::{EmojiStore, emoji_svg, packed_emoji_bytes, packed_emoji_count, r
 pub use label::{Label, MathBlock, TextBlock, TextSelection, copy_label_selection, selected_label_text};
 pub use math::{Formula, Math, MathColors};
 pub use rich::{
-    EDITED_TAG, RichContent, RichHit, RichLayout, RichPaint, RichPos, RichSelection, RichStyle, RichText, Slot,
+    EDITED_TAG, ResolvedMention, RichContent, RichHit, RichLayout, RichPaint, RichPos, RichSelection, RichStyle, RichText, Slot,
     SlotKind, SpoilerColors,
 };

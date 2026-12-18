@@ -105,6 +105,12 @@ pub struct SearchMessagesArgs {
     /// Match words anywhere inside words ("abc" finds "xabcy"): a scan on
     /// the server, sorted newest first.
     pub match_within_words: Option<bool>,
+    /// Filter to messages mentioning any of these user uids.
+    pub mention_uids: Option<Vec<i64>>,
+    /// Filter to messages mentioning any of these role ids.
+    pub mention_role_ids: Option<Vec<i64>>,
+    /// Filter to messages mentioning `@everyone` or `@here`.
+    pub mentions_everyone: Option<bool>,
 }
 
 pub async fn search_messages(args: SearchMessagesArgs) -> Result<(), CoreError> {
@@ -130,6 +136,9 @@ pub async fn search_messages(args: SearchMessagesArgs) -> Result<(), CoreError> 
                 limit: args.limit.unwrap_or(0),
                 match_within_words: args.match_within_words.unwrap_or(false),
                 author_uids: args.author_uids.unwrap_or_default(),
+                mention_uids: args.mention_uids.unwrap_or_default(),
+                mention_role_ids: args.mention_role_ids.unwrap_or_default(),
+                mentions_everyone: args.mentions_everyone.unwrap_or(false),
             }),
         )
         .await
@@ -399,6 +408,9 @@ pub async fn send_channel_message(args: SendChannelMessageArgs) -> Result<(), Co
                     thread_last_activity_at: 0,
                     thread_archived: false,
                     thread_locked: false,
+                    mentions_everyone: false,
+                    mentioned_uids: Vec::new(),
+                    mentioned_role_ids: Vec::new(),
                 }),
                 None,
             );
@@ -993,6 +1005,69 @@ pub async fn delete_forum_tag(args: DeleteForumTagArgs) -> Result<(), CoreError>
             packet::Payload::ForumTagDeleteReq(ForumTagDeleteRequest {
                 channel_id: args.channel_id,
                 tag_id: args.tag_id,
+            }),
+        )
+        .await
+    })
+    .await
+}
+
+// ── Read cursors & typing indicators ─────────────────────────────
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct MarkChannelReadArgs {
+    pub server_id: String,
+    pub channel_id: String,
+    pub up_to_id: i64,
+    pub mark_unread: Option<bool>,
+}
+
+pub async fn mark_channel_read(args: MarkChannelReadArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        send_for_server(
+            &args.server_id,
+            packet::Type::ChannelMarkReadReq,
+            packet::Payload::ChannelMarkReadReq(ChannelMarkReadRequest {
+                channel_id: args.channel_id,
+                up_to_id: args.up_to_id,
+                mark_unread: args.mark_unread.unwrap_or(false),
+            }),
+        )
+        .await
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct MarkServerReadArgs {
+    pub server_id: String,
+}
+
+pub async fn mark_server_read(args: MarkServerReadArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        send_for_server(
+            &args.server_id,
+            packet::Type::ServerMarkReadReq,
+            packet::Payload::ServerMarkReadReq(ServerMarkReadRequest {}),
+        )
+        .await
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct SendTypingStartArgs {
+    pub server_id: String,
+    pub channel_id: String,
+}
+
+pub async fn send_typing_start(args: SendTypingStartArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        send_for_server(
+            &args.server_id,
+            packet::Type::TypingStart,
+            packet::Payload::TypingStart(TypingStart {
+                channel_id: args.channel_id,
             }),
         )
         .await

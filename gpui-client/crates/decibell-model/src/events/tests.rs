@@ -53,6 +53,7 @@ fn channel(id: &str, kind: &str, my_permissions: u64) -> ChannelInfoPayload {
         default_auto_archive_minutes: 0,
         default_forum_sort: 0,
         require_forum_tag: false,
+        last_message_id: 0,
     }
 }
 
@@ -87,6 +88,7 @@ fn auth_ok(server_id: &str, requested: &str, name: &str, owner_uid: i64, channel
         public_listing: true,
         rejoin: false,
         threads: vec![],
+        read_states: vec![],
     })
 }
 
@@ -109,6 +111,7 @@ fn auth_refused(server_id: &str, message: &str) -> CoreEvent {
         public_listing: false,
         rejoin: false,
         threads: vec![],
+        read_states: vec![],
     })
 }
 
@@ -163,6 +166,7 @@ fn role(id: i64, name: &str, position: i32, permissions: u64) -> RoleInfoPayload
         is_default: position == 0,
         manage_each_other: false,
         member_count: 1,
+        mentionable: false,
     }
 }
 
@@ -1040,7 +1044,11 @@ fn every_event_name_is_routed(_cx: &mut TestAppContext) {
     // `thread_list_received`, `thread_updated`, `thread_update_responded`, `thread_deleted`,
     // `thread_delete_responded`, `thread_members_received`, `thread_member_updated`,
     // `forum_tags_updated`).
-    assert_eq!(CoreEvent::NAMES.len(), 104);
+    // 105: +1 remote takeover (`takeover_state_changed`).
+    // 111: +6 notifications/read-sync/typing events (`channel_read_synced`, `typing_received`,
+    // `dm_typing_received`, `notification_settings_received`, `notification_setting_updated`,
+    // `notification_setting_synced`).
+    assert_eq!(CoreEvent::NAMES.len(), 111);
 }
 
 #[gpui::test]

@@ -34,7 +34,7 @@ const MEMBER: u64 = 8192 | 16384 | 1024 | 32768 | 8388608 | 2048 | 16777216 | 40
 const READ_ONLY: u64 = 8192 | 16384;
 
 fn role(id: i64, name: &str, color: u32, position: i32, permissions: u64, members: i64, each_other: bool) -> RoleInfoPayload {
-    RoleInfoPayload { id, name: name.into(), color, position, permissions, is_default: id == 1, manage_each_other: each_other, member_count: members }
+    RoleInfoPayload { id, name: name.into(), color, position, permissions, is_default: id == 1, manage_each_other: each_other, member_count: members, mentionable: false }
 }
 
 pub fn roles() -> Vec<RoleInfoPayload> {

@@ -159,6 +159,55 @@ impl Render for Root {
                 }
                 if decibell_composer::type_to_focus(event, window, cx) {
                     cx.stop_propagation();
+                    return;
+                }
+                // Discord-style read shortcuts (only when no modal, popover, or text field took Escape):
+                // Escape marks the active channel/thread/DM as read; Shift+Escape marks the active server as read.
+                if event.keystroke.key == "escape"
+                    && !m.control
+                    && !m.alt
+                    && !m.platform
+                    && !decibell_text::input::text_field_focused(window)
+                    && decibell_ui::topmost_modal(cx).is_none()
+                    && !decibell_ui::any_popover_open()
+                {
+                    if let Some(model) = cx.try_global::<decibell_model::Model>().cloned() {
+                        let overlays = model.overlays.read(cx);
+                        let overlay_open = overlays.active_modal.is_some()
+                            || overlays.profile_popup.is_some()
+                            || overlays.context_menu.is_some();
+                        if !overlay_open {
+                            let nav = model.nav.read(cx);
+                            if m.shift {
+                                if let Some(server) = nav.active_server {
+                                    decibell_model::actions::notifications::mark_server_read(server, cx);
+                                    cx.stop_propagation();
+                                }
+                            } else {
+                                match nav.active_view {
+                                    decibell_model::stores::navigation::ActiveView::Server => {
+                                        if let Some((server, channel)) = nav.active_stream_key() {
+                                            decibell_model::actions::notifications::mark_channel_read(
+                                                server,
+                                                channel.clone(),
+                                                0,
+                                                false,
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }
+                                    }
+                                    decibell_model::stores::navigation::ActiveView::Dm => {
+                                        if let Some(peer) = model.dm.list.read(cx).active_peer {
+                                            decibell_model::actions::notifications::mark_dm_read_now(peer, cx);
+                                            cx.stop_propagation();
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                 }
             })
             .track_focus(&self.focus)

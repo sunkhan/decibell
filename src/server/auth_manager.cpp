@@ -360,6 +360,23 @@ void AuthManager::initializeDatabase() {
                             static_cast<int64_t>(std::time(nullptr)));
             std::cout << "[DB] Migration 6: devices\n";
         }
+        if (version < 7) {
+            txn.exec(
+                "CREATE TABLE user_notification_settings ("
+                "  uid BIGINT NOT NULL REFERENCES users (uid),"
+                "  scope SMALLINT NOT NULL,"
+                "  server_id BIGINT NOT NULL DEFAULT 0,"
+                "  target_id TEXT NOT NULL DEFAULT '',"
+                "  level SMALLINT NOT NULL DEFAULT 0,"
+                "  muted_until BIGINT NOT NULL DEFAULT 0,"
+                "  suppress_everyone BOOLEAN NOT NULL DEFAULT FALSE,"
+                "  suppress_roles BOOLEAN NOT NULL DEFAULT FALSE,"
+                "  PRIMARY KEY (uid, scope, server_id, target_id)"
+                ")"
+            );
+            txn.exec("UPDATE central_schema SET version = 7 WHERE id = 1");
+            std::cout << "[DB] Migration 7: user_notification_settings\n";
+        }
 
         txn.exec(
             "CREATE TABLE IF NOT EXISTS community_invites ("
@@ -2278,7 +2295,7 @@ AuthManager::fetchDmConversations(int64_t uid, int64_t before_id, bool& has_more
     }
 }
 
-void AuthManager::markDmRead(int64_t reader, int64_t peer, int64_t up_to_id) {
+int64_t AuthManager::markDmRead(int64_t reader, int64_t peer, int64_t up_to_id, bool mark_unread) {
     try {
         auto lease = pool_.acquire();
         pqxx::connection& conn = *lease;
@@ -2286,19 +2303,115 @@ void AuthManager::markDmRead(int64_t reader, int64_t peer, int64_t up_to_id) {
         // The peer must be an account (the caller resolved it; this keeps
         // a forged uid from tripping the foreign key into an error log).
         if (txn.exec_params("SELECT 1 FROM users WHERE uid = $1", peer).empty()) {
-            return;
+            return 0;
         }
-        // Upsert with GREATEST so out-of-order or duplicate mark-read
-        // calls never regress the read cursor.
-        txn.exec_params(
-            "INSERT INTO dm_read_cursors (reader_uid, peer_uid, last_read_id) "
-            "VALUES ($1, $2, $3) "
-            "ON CONFLICT (reader_uid, peer_uid) DO UPDATE "
-            "SET last_read_id = GREATEST(dm_read_cursors.last_read_id, EXCLUDED.last_read_id)",
-            reader, peer, up_to_id);
+        const int64_t clamped_id = up_to_id < 0 ? 0 : up_to_id;
+        pqxx::result up;
+        if (mark_unread) {
+            up = txn.exec_params(
+                "INSERT INTO dm_read_cursors (reader_uid, peer_uid, last_read_id) "
+                "VALUES ($1, $2, $3) "
+                "ON CONFLICT (reader_uid, peer_uid) DO UPDATE "
+                "SET last_read_id = EXCLUDED.last_read_id "
+                "RETURNING last_read_id",
+                reader, peer, clamped_id);
+        } else {
+            // Upsert with GREATEST so out-of-order or duplicate mark-read
+            // calls never regress the read cursor.
+            up = txn.exec_params(
+                "INSERT INTO dm_read_cursors (reader_uid, peer_uid, last_read_id) "
+                "VALUES ($1, $2, $3) "
+                "ON CONFLICT (reader_uid, peer_uid) DO UPDATE "
+                "SET last_read_id = GREATEST(dm_read_cursors.last_read_id, EXCLUDED.last_read_id) "
+                "RETURNING last_read_id",
+                reader, peer, clamped_id);
+        }
+        const int64_t effective_read = up.empty() ? clamped_id : up[0][0].as<int64_t>();
+        pqxx::result cnt = txn.exec_params(
+            "SELECT COUNT(*) FROM dm_messages "
+            "WHERE recipient_uid = $1 AND sender_uid = $2 AND id > $3",
+            reader, peer, effective_read);
         txn.commit();
+        return cnt.empty() ? 0 : cnt[0][0].as<int64_t>();
     } catch (const std::exception& e) {
         std::cerr << "[DB Error] markDmRead: " << e.what() << "\n";
+        return 0;
+    }
+}
+
+std::vector<AuthManager::NotificationSettingRow> AuthManager::getNotificationSettings(int64_t uid) {
+    std::vector<NotificationSettingRow> out;
+    try {
+        auto lease = pool_.acquire();
+        pqxx::connection& conn = *lease;
+        pqxx::work txn(conn);
+        pqxx::result rs = txn.exec_params(
+            "SELECT scope, server_id, target_id, level, muted_until, suppress_everyone, suppress_roles "
+            "FROM user_notification_settings WHERE uid = $1",
+            uid);
+        txn.commit();
+        out.reserve(rs.size());
+        for (const auto& row : rs) {
+            NotificationSettingRow item;
+            item.scope = row[0].as<int32_t>();
+            item.server_id = row[1].as<int64_t>();
+            item.target_id = row[2].as<std::string>();
+            item.level = row[3].as<int32_t>();
+            item.muted_until = row[4].as<int64_t>();
+            item.suppress_everyone = row[5].as<bool>();
+            item.suppress_roles = row[6].as<bool>();
+            out.push_back(std::move(item));
+        }
+        return out;
+    } catch (const std::exception& e) {
+        std::cerr << "[DB Error] getNotificationSettings: " << e.what() << "\n";
+        return {};
+    }
+}
+
+bool AuthManager::setNotificationSetting(int64_t uid, const NotificationSettingRow& row) {
+    try {
+        auto lease = pool_.acquire();
+        pqxx::connection& conn = *lease;
+        pqxx::work txn(conn);
+        const bool is_default =
+            row.level == 0 && row.muted_until == 0 && !row.suppress_everyone && !row.suppress_roles;
+        if (is_default) {
+            txn.exec_params(
+                "DELETE FROM user_notification_settings "
+                "WHERE uid = $1 AND scope = $2 AND server_id = $3 AND target_id = $4",
+                uid, row.scope, row.server_id, row.target_id);
+            txn.commit();
+            return true;
+        }
+        // Cap total persisted rows per account to prevent abuse.
+        pqxx::result exists = txn.exec_params(
+            "SELECT 1 FROM user_notification_settings "
+            "WHERE uid = $1 AND scope = $2 AND server_id = $3 AND target_id = $4",
+            uid, row.scope, row.server_id, row.target_id);
+        if (exists.empty()) {
+            pqxx::result cnt = txn.exec_params(
+                "SELECT COUNT(*) FROM user_notification_settings WHERE uid = $1", uid);
+            if (!cnt.empty() && cnt[0][0].as<int64_t>() >= static_cast<int64_t>(MAX_NOTIFICATION_SETTINGS)) {
+                return false;
+            }
+        }
+        txn.exec_params(
+            "INSERT INTO user_notification_settings "
+            "  (uid, scope, server_id, target_id, level, muted_until, suppress_everyone, suppress_roles) "
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8) "
+            "ON CONFLICT (uid, scope, server_id, target_id) DO UPDATE SET "
+            "  level = EXCLUDED.level, "
+            "  muted_until = EXCLUDED.muted_until, "
+            "  suppress_everyone = EXCLUDED.suppress_everyone, "
+            "  suppress_roles = EXCLUDED.suppress_roles",
+            uid, row.scope, row.server_id, row.target_id,
+            row.level, row.muted_until, row.suppress_everyone, row.suppress_roles);
+        txn.commit();
+        return true;
+    } catch (const std::exception& e) {
+        std::cerr << "[DB Error] setNotificationSetting: " << e.what() << "\n";
+        return false;
     }
 }
 

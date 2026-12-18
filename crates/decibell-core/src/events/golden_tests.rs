@@ -60,6 +60,7 @@ fn channel_info(id: &str, kind: &str) -> ChannelInfoPayload {
         default_auto_archive_minutes: 0,
         default_forum_sort: 0,
         require_forum_tag: false,
+        last_message_id: 0,
     }
 }
 
@@ -127,6 +128,9 @@ fn channel_message(id: i64) -> ChannelMessagePayload {
         thread_archived: false,
         thread_last_activity_at: 0,
         thread_locked: false,
+        mentions_everyone: false,
+        mentioned_uids: vec![],
+        mentioned_role_ids: vec![],
     }
 }
 
@@ -153,6 +157,7 @@ fn role(id: i64) -> RoleInfoPayload {
         is_default: false,
         manage_each_other: true,
         member_count: 4,
+        mentionable: false,
     }
 }
 
@@ -271,6 +276,7 @@ fn emit_samples() {
         public_listing: true,
         rejoin: false,
         threads: vec![],
+        read_states: vec![],
     });
     emit_message_received(MessageReceivedPayload {
         context: "12".into(),
@@ -300,6 +306,9 @@ fn emit_samples() {
         thread_archived: false,
         thread_last_activity_at: 0,
         thread_locked: false,
+        mentions_everyone: false,
+        mentioned_uids: vec![],
+        mentioned_role_ids: vec![],
     });
     emit_channel_history_received(ChannelHistoryReceivedPayload {
         server_id: "7".into(),
@@ -727,7 +736,7 @@ fn emit_samples() {
         after_id: 0,
         before_id: 0,
     });
-    emit_dm_read_synced(1002, BIG_ID);
+    emit_dm_read_synced(1002, BIG_ID, false, 0);
     emit_dm_message_delete_responded(DmMessageDeleteRespondedPayload {
         success: true,
         message: "".into(),
@@ -929,6 +938,42 @@ fn emit_samples() {
         channel_id: "14".into(),
         tags: vec![sample_tag],
     });
+    emit_channel_read_synced(ChannelReadSyncedPayload {
+        server_id: "7".into(),
+        channel_id: "12".into(),
+        up_to_id: BIG_ID,
+        mention_count: 0,
+        manual_unread: false,
+        server_wide: false,
+    });
+    emit_typing_received(TypingReceivedPayload {
+        server_id: "7".into(),
+        channel_id: "12".into(),
+        uid: 1002,
+        username: "bob".into(),
+    });
+    emit_dm_typing_received(DmTypingReceivedPayload {
+        uid: 1002,
+        username: "bob".into(),
+    });
+    let sample_notif = NotificationSettingPayload {
+        scope: 1,
+        server_id: 7,
+        target_id: String::new(),
+        level: 2,
+        muted_until: 0,
+        suppress_everyone: false,
+        suppress_roles: false,
+    };
+    emit_notification_settings_received(NotificationSettingsReceivedPayload {
+        settings: vec![sample_notif.clone()],
+    });
+    emit_notification_setting_updated(NotificationSettingUpdatedPayload {
+        success: true,
+        message: String::new(),
+        setting: Some(sample_notif.clone()),
+    });
+    emit_notification_setting_synced(sample_notif);
 }
 
 /// What this thread emitted, as the `{name, payload}` envelopes the napi sink
@@ -1048,6 +1093,13 @@ const NOT_LISTENED: &[&str] = &[
     "thread_members_received",
     "thread_member_updated",
     "forum_tags_updated",
+    // Native client only: Notifications, read state, typing.
+    "channel_read_synced",
+    "typing_received",
+    "dm_typing_received",
+    "notification_settings_received",
+    "notification_setting_updated",
+    "notification_setting_synced",
 ];
 
 /// The renderer's listeners (the committed list) against the core's event

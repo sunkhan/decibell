@@ -28,43 +28,180 @@ use crate::Model;
 use crate::stores::navigation::ActiveView;
 use crate::stores::overlays::MembershipRevocationNotice;
 
-/// A UI sound (`utils/sounds.ts`); the files are `gpui-client/assets/sounds/<name>.wav`.
+/// Logical grouping for Settings → Sounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SoundCategory {
+    Notifications,
+    Voice,
+    Toggles,
+    Streams,
+    Calls,
+}
+
+impl SoundCategory {
+    pub const ALL: [SoundCategory; 5] = [
+        SoundCategory::Notifications,
+        SoundCategory::Voice,
+        SoundCategory::Toggles,
+        SoundCategory::Streams,
+        SoundCategory::Calls,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            SoundCategory::Notifications => "Chat Notifications",
+            SoundCategory::Voice => "Voice Channel",
+            SoundCategory::Toggles => "Microphone & Audio",
+            SoundCategory::Streams => "Streams",
+            SoundCategory::Calls => "Calls",
+        }
+    }
+}
+
+/// A UI / notification sound; the built-in files live in `gpui-client/assets/sounds/<id>.wav`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Sound {
+    Message,
+    Mention,
+    Dm,
+    Connect,
+    Disconnect,
+    UserJoin,
+    UserLeave,
     Mute,
     Unmute,
     Deafen,
     Undeafen,
-    UserJoin,
-    UserLeave,
-    StreamStart,
-    StreamStop,
-    Connect,
-    Disconnect,
-    CallRing,
-    CallEnd,
     PttActivate,
     PttDeactivate,
+    StreamStart,
+    StreamStop,
+    CallRing,
+    CallEnd,
 }
 
 impl Sound {
+    pub const COUNT: usize = 17;
+
+    pub const ALL: [Sound; Self::COUNT] = [
+        Sound::Message,
+        Sound::Mention,
+        Sound::Dm,
+        Sound::Connect,
+        Sound::Disconnect,
+        Sound::UserJoin,
+        Sound::UserLeave,
+        Sound::Mute,
+        Sound::Unmute,
+        Sound::Deafen,
+        Sound::Undeafen,
+        Sound::PttActivate,
+        Sound::PttDeactivate,
+        Sound::StreamStart,
+        Sound::StreamStop,
+        Sound::CallRing,
+        Sound::CallEnd,
+    ];
+
+    /// Stable snake_case identifier used in `config.json` (`disabled_sounds`, `custom_sounds`).
+    pub const fn id(self) -> &'static str {
+        match self {
+            Sound::Message => "message",
+            Sound::Mention => "mention",
+            Sound::Dm => "dm",
+            Sound::Connect => "connect",
+            Sound::Disconnect => "disconnect",
+            Sound::UserJoin => "user_join",
+            Sound::UserLeave => "user_leave",
+            Sound::Mute => "mute",
+            Sound::Unmute => "unmute",
+            Sound::Deafen => "deafen",
+            Sound::Undeafen => "undeafen",
+            Sound::PttActivate => "ptt_activate",
+            Sound::PttDeactivate => "ptt_deactivate",
+            Sound::StreamStart => "stream_start",
+            Sound::StreamStop => "stream_stop",
+            Sound::CallRing => "call_ring",
+            Sound::CallEnd => "call_end",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Sound::Message => "Message",
+            Sound::Mention => "Mention / Reply",
+            Sound::Dm => "Direct Message",
+            Sound::Connect => "Voice Connect",
+            Sound::Disconnect => "Voice Disconnect",
+            Sound::UserJoin => "User Joined",
+            Sound::UserLeave => "User Left",
+            Sound::Mute => "Mute",
+            Sound::Unmute => "Unmute",
+            Sound::Deafen => "Deafen",
+            Sound::Undeafen => "Undeafen",
+            Sound::PttActivate => "Push-to-Talk Press",
+            Sound::PttDeactivate => "Push-to-Talk Release",
+            Sound::StreamStart => "Stream Start",
+            Sound::StreamStop => "Stream Stop",
+            Sound::CallRing => "Call Ring",
+            Sound::CallEnd => "Call End",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Sound::Message => "New message in a community channel",
+            Sound::Mention => "Someone @mentions you or replies to your message",
+            Sound::Dm => "Incoming direct message",
+            Sound::Connect => "You joined a voice channel or connected a call",
+            Sound::Disconnect => "You left a voice channel",
+            Sound::UserJoin => "Someone joined your voice channel",
+            Sound::UserLeave => "Someone left your voice channel",
+            Sound::Mute => "Microphone muted",
+            Sound::Unmute => "Microphone unmuted",
+            Sound::Deafen => "Audio deafened",
+            Sound::Undeafen => "Audio undeafened",
+            Sound::PttActivate => "Push-to-talk or push-to-mute key pressed",
+            Sound::PttDeactivate => "Push-to-talk or push-to-mute key released",
+            Sound::StreamStart => "Started screen sharing",
+            Sound::StreamStop => "Stopped screen sharing",
+            Sound::CallRing => "Incoming or outgoing call ringtone",
+            Sound::CallEnd => "Call ended or declined",
+        }
+    }
+
+    pub const fn category(self) -> SoundCategory {
+        match self {
+            Sound::Message | Sound::Mention | Sound::Dm => SoundCategory::Notifications,
+            Sound::Connect | Sound::Disconnect | Sound::UserJoin | Sound::UserLeave => SoundCategory::Voice,
+            Sound::Mute | Sound::Unmute | Sound::Deafen | Sound::Undeafen | Sound::PttActivate | Sound::PttDeactivate => {
+                SoundCategory::Toggles
+            }
+            Sound::StreamStart | Sound::StreamStop => SoundCategory::Streams,
+            Sound::CallRing | Sound::CallEnd => SoundCategory::Calls,
+        }
+    }
+
     pub fn asset(self) -> &'static str {
         match self {
+            Sound::Message => "sounds/message.wav",
+            Sound::Mention => "sounds/mention.wav",
+            Sound::Dm => "sounds/dm.wav",
+            Sound::Connect => "sounds/connect.wav",
+            Sound::Disconnect => "sounds/disconnect.wav",
+            Sound::UserJoin => "sounds/user_join.wav",
+            Sound::UserLeave => "sounds/user_leave.wav",
             Sound::Mute => "sounds/mute.wav",
             Sound::Unmute => "sounds/unmute.wav",
             Sound::Deafen => "sounds/deafen.wav",
             Sound::Undeafen => "sounds/undeafen.wav",
-            Sound::UserJoin => "sounds/user_join.wav",
-            Sound::UserLeave => "sounds/user_leave.wav",
+            Sound::PttActivate => "sounds/ptt_activate.wav",
+            Sound::PttDeactivate => "sounds/ptt_deactivate.wav",
             Sound::StreamStart => "sounds/stream_start.wav",
             Sound::StreamStop => "sounds/stream_stop.wav",
-            Sound::Connect => "sounds/connect.wav",
-            Sound::Disconnect => "sounds/disconnect.wav",
             Sound::CallRing => "sounds/call_ring.wav",
             Sound::CallEnd => "sounds/call_end.wav",
-            Sound::PttActivate => "sounds/ptt_activate",
-            Sound::PttDeactivate => "sounds/ptt_deactivate",
         }
     }
 }
@@ -73,8 +210,10 @@ impl Sound {
 /// nothing itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cue {
-    /// Play once (concurrent plays mix).
+    /// Play once (concurrent plays mix), honouring the sound's enabled toggle.
     Play(Sound),
+    /// Play once from Settings → Sounds preview (plays even when that sound is toggled off).
+    Preview(Sound),
     /// Loop the ringtone / ringback until [`Cue::StopRing`] (`loopSound("call_ring")`).
     StartRing,
     StopRing,
@@ -94,6 +233,10 @@ impl EventEmitter<Cue> for Cues {}
 impl Cues {
     pub fn play(&mut self, sound: Sound, cx: &mut Context<Self>) {
         cx.emit(Cue::Play(sound));
+    }
+
+    pub fn preview(&mut self, sound: Sound, cx: &mut Context<Self>) {
+        cx.emit(Cue::Preview(sound));
     }
 
     pub fn start_ring(&mut self, cx: &mut Context<Self>) {
@@ -118,6 +261,35 @@ impl Cues {
 
     pub fn ringing(&self) -> bool {
         self.ringing
+    }
+}
+
+/// Destination opened when the user clicks an OS desktop notification banner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotificationNavTarget {
+    Channel { server: crate::ids::ServerId, channel: crate::ids::ChannelId },
+    Dm { peer: crate::ids::Uid },
+}
+
+/// Payload emitted to `decibell-platform` to display a native OS desktop notification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopNotification {
+    /// Stable coalescing tag (per channel or DM peer) so bursts replace instead of stacking.
+    pub tag: SharedString,
+    pub title: SharedString,
+    pub body: SharedString,
+    pub target: NotificationNavTarget,
+}
+
+/// Emits [`DesktopNotification`]s for `decibell-platform` to present natively.
+#[derive(Default)]
+pub struct DesktopNotifications;
+
+impl EventEmitter<DesktopNotification> for DesktopNotifications {}
+
+impl DesktopNotifications {
+    pub fn show(&mut self, notification: DesktopNotification, cx: &mut Context<Self>) {
+        cx.emit(notification);
     }
 }
 
@@ -202,6 +374,7 @@ pub struct LiveStores {
     pub devices: Entity<devices::Devices>,
     pub transfers: Entity<transfers::Transfers>,
     pub cues: Entity<Cues>,
+    pub desktop_notifications: Entity<DesktopNotifications>,
     pub notices: Entity<Notices>,
 }
 
@@ -219,6 +392,7 @@ impl LiveStores {
             devices: cx.new(|_| devices::Devices::default()),
             transfers: cx.new(|_| transfers::Transfers::default()),
             cues: cx.new(|_| Cues::default()),
+            desktop_notifications: cx.new(|_| DesktopNotifications),
             notices: cx.new(|_| Notices::default()),
         }
     }

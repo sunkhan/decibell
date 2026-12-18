@@ -26,5 +26,8 @@ pub fn message(id: i64, sender_uid: i64, content: &str, timestamp: i64) -> Arc<M
         suppress_embeds: false,
         preview: false,
         thread: None,
+        mentions_everyone: false,
+        mentioned_uids: Arc::from([]),
+        mentioned_role_ids: Arc::from([]),
     })
 }

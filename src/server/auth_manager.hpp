@@ -443,9 +443,25 @@ public:
     /// DM_CONVERSATIONS_PAGE. Sets has_more if more conversations follow.
     std::vector<DmConversationPreviewRow> fetchDmConversations(int64_t uid, int64_t before_id, bool& has_more);
 
-    /// Upsert dm_read_state, setting last_read_id =
-    /// GREATEST(existing, up_to_id). Idempotent and race-safe.
-    void markDmRead(int64_t reader, int64_t peer, int64_t up_to_id);
+    /// Upsert dm_read_cursors. When `mark_unread` is false, sets last_read_id =
+    /// GREATEST(existing, up_to_id) (idempotent and race-safe). When `mark_unread`
+    /// is true, allows moving last_read_id backward to `up_to_id`. Returns the
+    /// resulting unread count for (reader, peer).
+    int64_t markDmRead(int64_t reader, int64_t peer, int64_t up_to_id, bool mark_unread = false);
+
+    // --- Account-scoped notification settings & mutes (migration 7) ---
+    struct NotificationSettingRow {
+        int32_t scope = 0;       // NotificationSetting::Scope
+        int64_t server_id = 0;
+        std::string target_id;
+        int32_t level = 0;       // NotificationSetting::Level
+        int64_t muted_until = 0; // 0 = unmuted, -1 = indefinite, >0 = unix seconds
+        bool suppress_everyone = false;
+        bool suppress_roles = false;
+    };
+    static constexpr size_t MAX_NOTIFICATION_SETTINGS = 2000;
+    std::vector<NotificationSettingRow> getNotificationSettings(int64_t uid);
+    bool setNotificationSetting(int64_t uid, const NotificationSettingRow& row);
 
     /// Sender-enforced atomic delete. The WHERE clause is the
     /// authorization check — only the row's sender can delete it,

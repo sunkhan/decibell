@@ -431,12 +431,16 @@ SearchOutcome SearchWorker::execute_(const SearchSpec& spec) {
     if (min_id > 0 && max_id > 0 && min_id > max_id) return empty_result();
 
     // The driver: the index the walk follows, in id order.
-    enum class Driver { Fts, Author, Files, Channel, Scan };
+    enum class Driver { Fts, Author, Mention, Files, Channel, Scan };
     const uint32_t file_bits = spec.has & (search_has::kFile | search_has::kImage | search_has::kVideo |
                                            search_has::kAudio | search_has::kDocument);
+    const size_t mention_target_count =
+        spec.mention_uids.size() + spec.mention_role_ids.size() + (spec.mentions_everyone ? 1 : 0);
+    const bool single_mention = mention_target_count == 1;
     const Driver driver =
         fts ? Driver::Fts
         : !spec.author_uids.empty() ? Driver::Author
+        : single_mention ? Driver::Mention
         : file_bits ? Driver::Files
         : spec.channels.size() == 1 ? Driver::Channel
         : Driver::Scan;
@@ -462,6 +466,22 @@ SearchOutcome SearchWorker::execute_(const SearchSpec& spec) {
             sql = "SELECT m.id FROM messages m WHERE m.sender_uid IN (" +
                   placeholders(spec.author_uids.size()) + ")";
             for (int64_t uid : spec.author_uids) binds.emplace_back(uid);
+            break;
+        case Driver::Mention:
+            sql = "SELECT mm.message_id FROM message_mentions mm "
+                  "CROSS JOIN messages m ON m.id = mm.message_id "
+                  "WHERE mm.target_type = ? AND mm.target_id = ?";
+            if (!spec.mention_uids.empty()) {
+                binds.emplace_back(static_cast<int64_t>(0));
+                binds.emplace_back(spec.mention_uids.front());
+            } else if (!spec.mention_role_ids.empty()) {
+                binds.emplace_back(static_cast<int64_t>(1));
+                binds.emplace_back(spec.mention_role_ids.front());
+            } else {
+                binds.emplace_back(static_cast<int64_t>(2));
+                binds.emplace_back(static_cast<int64_t>(0));
+            }
+            idcol = "mm.message_id";
             break;
         case Driver::Files:
             sql = "SELECT a.message_id FROM attachments a CROSS JOIN messages m ON m.id = a.message_id "
@@ -525,6 +545,28 @@ SearchOutcome SearchWorker::execute_(const SearchSpec& spec) {
     if (spec.has & search_has::kLink) {
         // The FTS side already narrowed to rows with an http/https token.
         sql += " AND (instr(m.content, 'http://') > 0 OR instr(m.content, 'https://') > 0)";
+    }
+    if (mention_target_count > 0 && driver != Driver::Mention) {
+        sql += " AND EXISTS (SELECT 1 FROM message_mentions mm WHERE mm.message_id = m.id AND (";
+        bool first_clause = true;
+        if (!spec.mention_uids.empty()) {
+            sql += "(mm.target_type = 0 AND mm.target_id IN (" +
+                   placeholders(spec.mention_uids.size()) + "))";
+            for (int64_t uid : spec.mention_uids) binds.emplace_back(uid);
+            first_clause = false;
+        }
+        if (!spec.mention_role_ids.empty()) {
+            if (!first_clause) sql += " OR ";
+            sql += "(mm.target_type = 1 AND mm.target_id IN (" +
+                   placeholders(spec.mention_role_ids.size()) + "))";
+            for (int64_t rid : spec.mention_role_ids) binds.emplace_back(rid);
+            first_clause = false;
+        }
+        if (spec.mentions_everyone) {
+            if (!first_clause) sql += " OR ";
+            sql += "(mm.target_type = 2 AND mm.target_id = 0)";
+        }
+        sql += "))";
     }
     // Relevance walks newest first too and sorts its pool afterwards (file
     // names weigh less than the message text in the score).

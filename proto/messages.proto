@@ -349,6 +349,19 @@ message Packet {
     // ephemeral consent / grant / revoke / state sync between a streamer and
     // viewers in the same voice channel. Server stamps from_uid and never persists.
     TAKEOVER_SIGNAL       = 200;  // client→community→target client in same voice channel
+    // Notifications, read state, typing indicators & synced preferences.
+    CHANNEL_MARK_READ_REQ         = 201;  // client→community; fire-and-forget
+    SERVER_MARK_READ_REQ          = 202;  // client→community; mark all viewable channels/threads read
+    CHANNEL_READ_SYNC             = 203;  // community→user's sessions
+    TYPING_START                  = 204;  // client→community; ephemeral
+    TYPING_EVENT                  = 205;  // community→channel viewers (except sender)
+    DM_TYPING_START               = 206;  // client→central; ephemeral
+    DM_TYPING_EVENT               = 207;  // central→peer's sessions
+    NOTIFICATION_SETTINGS_REQ     = 208;  // client→central
+    NOTIFICATION_SETTINGS_RES     = 209;  // central→requester
+    NOTIFICATION_SETTINGS_SET_REQ = 210;  // client→central
+    NOTIFICATION_SETTINGS_SET_RES = 211;  // central→requester
+    NOTIFICATION_SETTINGS_SYNC    = 212;  // central→account's other sessions
   }
 
   Type type = 1;
@@ -592,6 +605,18 @@ message Packet {
     ForumTagDeleteRequest    forum_tag_delete_req   = 200;
     ForumTagsUpdated         forum_tags_updated     = 201;
     TakeoverSignal           takeover_signal        = 202;
+    ChannelMarkReadRequest        channel_mark_read_req         = 203;
+    ServerMarkReadRequest         server_mark_read_req          = 204;
+    ChannelReadSync               channel_read_sync             = 205;
+    TypingStart                   typing_start                  = 206;
+    TypingEvent                   typing_event                  = 207;
+    DmTypingStart                 dm_typing_start               = 208;
+    DmTypingEvent                 dm_typing_event               = 209;
+    NotificationSettingsRequest   notification_settings_req     = 210;
+    NotificationSettingsResponse  notification_settings_res     = 211;
+    NotificationSettingsSetRequest notification_settings_set_req = 212;
+    NotificationSettingsSetResponse notification_settings_set_res = 213;
+    NotificationSettingsSync      notification_settings_sync    = 214;
   }
 }
 
@@ -1099,6 +1124,8 @@ message ChannelInfo {
   int32 default_forum_sort = 18;
   // Forum channels: require at least one tag when creating a post.
   bool require_forum_tag = 19;
+  // Newest stored message id in this channel (0 when empty or non-text).
+  int64 last_message_id = 20;
 }
 
 message CommunityAuthRequest {
@@ -1147,6 +1174,8 @@ message CommunityAuthResponse {
   // Active (non-archived) threads in visible channels that the user is joined to
   // (plus active text-channel threads), so the channel sidebar populates immediately.
   repeated ThreadInfo threads = 13;
+  // Per-channel / per-thread read cursors & unread mention counts for this user.
+  repeated ChannelReadState read_states = 14;
 }
 
 message ChannelMessage {
@@ -1205,6 +1234,10 @@ message ChannelMessage {
   int64 thread_last_activity_at = 23;
   bool thread_archived = 24;
   bool thread_locked = 25;
+  // Validated mentions (plaintext channels only; empty for encrypted channels).
+  bool mentions_everyone = 26;
+  repeated int64 mentioned_uids = 27;
+  repeated int64 mentioned_role_ids = 28;
 }
 
 message Attachment {
@@ -1914,6 +1947,11 @@ message MessageSearchRequest {
   // Senders (<= 10): each matches every message their account sent, under
   // any name.
   repeated int64 author_uids = 13;
+  // Mention filters (plaintext channels only; encrypted channels skipped).
+  // Matches messages that validly mention any of these users/roles (or @everyone/@here).
+  repeated int64 mention_uids = 14;
+  repeated int64 mention_role_ids = 15;
+  bool mentions_everyone = 16;
 }
 
 message MessageSearchResponse {
@@ -2022,6 +2060,7 @@ enum Permission {
   PERM_CREATE_PUBLIC_THREADS    = 33554432;  // 1<<25 — start threads in text channels / create forum posts
   PERM_SEND_MESSAGES_IN_THREADS = 67108864;  // 1<<26 — reply in existing unlocked threads & forum posts
   PERM_MANAGE_THREADS           = 134217728; // 1<<27 — archive, lock, rename, pin, tag, delete any thread
+  PERM_MENTION_EVERYONE         = 268435456; // 1<<28 — ping @everyone, @here, and non-mentionable roles
 }
 
 message RoleInfo {
@@ -2045,6 +2084,8 @@ message RoleInfo {
   // Members holding the role (every member for `everyone`). Filled in
   // role-list pushes, which go out again whenever a count changes.
   int64 member_count = 8;
+  // When true, any member can @mention this role without PERM_MENTION_EVERYONE.
+  bool mentionable = 9;
 }
 
 message RoleListRequest {}
@@ -2063,6 +2104,7 @@ message RoleCreateRequest {
   // New roles are always inserted at position 1 (just above `everyone`);
   // move them afterwards with RoleUpdateRequest.position.
   bool manage_each_other = 4;
+  bool mentionable = 5;
 }
 
 // Full snapshot — the client sends every field (it has the current role
@@ -2075,6 +2117,7 @@ message RoleUpdateRequest {
   uint64 permissions = 4;
   int32 position = 5;
   bool manage_each_other = 6;
+  bool mentionable = 7;
 }
 
 message RoleDeleteRequest {
@@ -2533,14 +2576,17 @@ message DmMarkReadReq {
   string peer = 1;
   int64  up_to_id = 2;
   int64  peer_uid = 3;   // preferred over peer
+  // When true, allows moving the read cursor backward ("Mark as Unread").
+  bool   mark_unread = 4;
 }
 
 // To the reader's other sessions after a DmMarkReadReq (multi-device): the
-// conversation with `peer_uid` is read up to `up_to_id` (the request's
-// value; central's cursor never moves back).
+// conversation with `peer_uid` is read up to `up_to_id`.
 message DmReadSync {
   int64 peer_uid = 1;
   int64 up_to_id = 2;
+  bool  manual_unread = 3;
+  int64 unread_count = 4;
 }
 
 // --- Auto-rejoin community memberships ---
@@ -3269,4 +3315,98 @@ message ForumTagDeleteRequest {
 message ForumTagsUpdated {
   string channel_id = 1;
   repeated ForumTag tags = 2;
+}
+
+// --- Notifications, read state, typing indicators & synced preferences ---
+
+message ChannelReadState {
+  string channel_id = 1;
+  int64  last_read_id = 2;
+  int32  mention_count = 3;
+  bool   manual_unread = 4;
+}
+
+message ChannelMarkReadRequest {
+  string channel_id = 1;
+  int64  up_to_id = 2;
+  // When true, moves the cursor backward to `up_to_id` ("Mark as Unread").
+  bool   mark_unread = 3;
+}
+
+message ServerMarkReadRequest {}
+
+message ChannelReadSync {
+  string channel_id = 1;
+  int64  up_to_id = 2;
+  int32  mention_count = 3;
+  bool   manual_unread = 4;
+  // When true, every viewable channel & joined thread on this server was marked read.
+  bool   server_wide = 5;
+}
+
+message TypingStart {
+  string channel_id = 1;
+}
+
+message TypingEvent {
+  string channel_id = 1;
+  int64  uid = 2;
+  string username = 3;
+}
+
+message DmTypingStart {
+  int64 peer_uid = 1;
+}
+
+message DmTypingEvent {
+  int64  peer_uid = 1;
+  string username = 2;
+}
+
+message NotificationSetting {
+  enum Scope {
+    SCOPE_GLOBAL  = 0;
+    SCOPE_SERVER  = 1;
+    SCOPE_CHANNEL = 2;
+    SCOPE_DM      = 3;
+  }
+  enum Level {
+    LEVEL_INHERIT  = 0;
+    LEVEL_ALL      = 1;
+    LEVEL_MENTIONS = 2;
+    LEVEL_MARKERS  = 3;
+    LEVEL_NOTHING  = 4;
+  }
+  Scope  scope = 1;
+  // Central server_id for SCOPE_SERVER / SCOPE_CHANNEL; 0 for SCOPE_GLOBAL / SCOPE_DM.
+  int64  server_id = 2;
+  // channel_id for SCOPE_CHANNEL, decimal peer_uid for SCOPE_DM, "" for SCOPE_GLOBAL / SCOPE_SERVER.
+  string target_id = 3;
+  Level  level = 4;
+  // 0 = not muted, -1 = muted indefinitely, >0 = unix seconds when mute expires.
+  int64  muted_until = 5;
+  bool   suppress_everyone = 6;
+  bool   suppress_roles = 7;
+}
+
+message NotificationSettingsRequest {}
+
+message NotificationSettingsResponse {
+  bool   success = 1;
+  string message = 2;
+  repeated NotificationSetting settings = 3;
+}
+
+message NotificationSettingsSetRequest {
+  NotificationSetting setting = 1;
+}
+
+message NotificationSettingsSetResponse {
+  bool   success = 1;
+  string message = 2;
+  NotificationSetting setting = 3;
+}
+
+message NotificationSettingsSync {
+  NotificationSetting setting = 1;
 }

@@ -73,6 +73,7 @@ fn channel(id: &str, kind: &str) -> ChannelInfoPayload {
         default_auto_archive_minutes: 0,
         default_forum_sort: 0,
         require_forum_tag: false,
+        last_message_id: 0,
     }
 }
 
@@ -95,6 +96,7 @@ fn auth_ok() -> CoreEvent {
         public_listing: true,
         rejoin: false,
         threads: vec![],
+        read_states: vec![],
     })
 }
 

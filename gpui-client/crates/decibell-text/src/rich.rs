@@ -21,7 +21,7 @@ use std::hash::{Hash as _, Hasher as _};
 use std::rc::Rc;
 
 use decibell_richtext::plain::TextPos;
-use decibell_richtext::{Block, Document, EmojiAsset, Span, SpanKind};
+use decibell_richtext::{Block, Document, EmojiAsset, MentionKind, Span, SpanKind};
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Corners, CursorStyle, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox,
     HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
@@ -253,6 +253,15 @@ struct SpoilerGroup {
     rects: Box<[SpoilerRect]>,
 }
 
+/// Resolved display info for a mention span (`<@uid>`, `<@&role_id>`, `@everyone`, `@here`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedMention {
+    /// Text drawn inside the pill (e.g. `"@Alice"`, `"@Mods"`, `"@everyone"`).
+    pub label: SharedString,
+    /// Optional tint color (role color); `None` uses `RichStyle::link` (theme accent).
+    pub color: Option<Hsla>,
+}
+
 /// A message body laid out at a width. See the module docs.
 pub struct RichLayout {
     blocks: Box<[RichBlock]>,
@@ -262,6 +271,8 @@ pub struct RichLayout {
     spoiler_colors: SpoilerColors,
     /// Span indices that are links, sorted.
     links: Box<[u32]>,
+    /// Span indices that are mentions (sorted by span index).
+    mentions: Box<[(u32, MentionKind)]>,
     /// Span indices of emoji drawn as characters (no Twemoji drawing), sorted: they are
     /// buttons too (`Twemoji.tsx`'s text fallback keeps its `onClick`).
     text_emojis: Box<[u32]>,
@@ -318,14 +329,45 @@ impl Engine {
         scale: f32,
         slot_height: &mut dyn FnMut(u32, SlotKind, f32) -> f32,
     ) -> Rc<RichLayout> {
+        self.rich_layout_with_mentions(key, content, style, width, scale, None, slot_height)
+    }
+
+    /// Like [`Self::rich_layout`], resolving mention spans (`<@uid>`, `<@&role_id>`, `@everyone`,
+    /// `@here`) into styled pills with caller-supplied labels and colors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rich_layout_with_mentions(
+        &self,
+        key: u64,
+        content: RichContent<'_>,
+        style: &RichStyle,
+        width: f32,
+        scale: f32,
+        resolve_mention: Option<&dyn Fn(MentionKind) -> ResolvedMention>,
+        slot_height: &mut dyn FnMut(u32, SlotKind, f32) -> f32,
+    ) -> Rc<RichLayout> {
         let mut hasher = KeyHasher::default();
         (key, style.key(), content.edited).hash(&mut hasher);
+        if let Some(resolve) = resolve_mention {
+            for span in content.document.spans() {
+                if let SpanKind::Mention(kind) = span.kind {
+                    let m = resolve(kind);
+                    m.label.hash(&mut hasher);
+                    if let Some(c) = m.color {
+                        for v in [c.h, c.s, c.l, c.a] {
+                            v.to_bits().hash(&mut hasher);
+                        }
+                    } else {
+                        0u8.hash(&mut hasher);
+                    }
+                }
+            }
+        }
         let content_key = hasher.finish();
         let cache_key = layout_key(content_key, width, scale);
         if let Some(hit) = self.rich.layouts.borrow_mut().get(cache_key) {
             return hit;
         }
-        let layout = Rc::new(self.build_rich(content_key, content, style, width, scale, slot_height));
+        let layout = Rc::new(self.build_rich(content_key, content, style, width, scale, resolve_mention, slot_height));
         let bytes = size_of::<RichLayout>() + size_of_val(&*layout.blocks);
         self.rich.layouts.borrow_mut().insert(cache_key, layout.clone(), bytes);
         layout
@@ -336,6 +378,7 @@ impl Engine {
         self.rich.texts.usage()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_rich(
         &self,
         content_key: u64,
@@ -343,11 +386,13 @@ impl Engine {
         style: &RichStyle,
         width: f32,
         scale: f32,
+        resolve_mention: Option<&dyn Fn(MentionKind) -> ResolvedMention>,
         slot_height: &mut dyn FnMut(u32, SlotKind, f32) -> f32,
     ) -> RichLayout {
         let RichContent { document, source, edited } = content;
         let mut blocks = Vec::new();
         let mut links = Vec::new();
+        let mut mentions = Vec::new();
         let mut text_emojis = Vec::new();
         let mut y = 0.0f32;
         let mut span_index = 0u32;
@@ -365,10 +410,10 @@ impl Engine {
                     let key = block_key(content_key, block_index as u32);
                     // Boxes are found again on a cache hit: they are cheap, and the
                     // emoji must be rasterised before the row is shown either way.
-                    self.collect_boxes(document, source, spans, first_span, style, scale, &mut boxes, &mut links, &mut text_emojis);
+                    self.collect_boxes(document, source, spans, first_span, style, scale, &mut boxes, &mut links, &mut mentions, &mut text_emojis);
                     let layout = self.rich.texts.layout(key, width, scale, || {
                         let paragraph = self.rich.texts.paragraph(key, || {
-                            self.rich_paragraph(document, source, spans, first_span, marker, style, scale)
+                            self.rich_paragraph(document, source, spans, first_span, marker, style, scale, resolve_mention)
                         });
                         Layout::new(paragraph, width, self)
                     });
@@ -405,7 +450,7 @@ impl Engine {
             // The marker after a block (or alone): a line of its own.
             let key = block_key(content_key, u32::MAX);
             let layout = self.rich.texts.layout(key, width, scale, || {
-                let paragraph = self.rich.texts.paragraph(key, || self.rich_paragraph(document, source, &[], span_index, true, style, scale));
+                let paragraph = self.rich.texts.paragraph(key, || self.rich_paragraph(document, source, &[], span_index, true, style, scale, None));
                 Layout::new(paragraph, width, self)
             });
             let height = layout.height();
@@ -430,6 +475,7 @@ impl Engine {
             },
             spoiler_colors: style.spoiler,
             links: links.into(),
+            mentions: mentions.into(),
             text_emojis: text_emojis.into(),
             spoilers,
         }
@@ -452,6 +498,7 @@ impl Engine {
         scale: f32,
         boxes: &mut Vec<(u32, BoxContent)>,
         links: &mut Vec<u32>,
+        mentions: &mut Vec<(u32, MentionKind)>,
         text_emojis: &mut Vec<u32>,
     ) {
         let emoji_size = Self::emoji_size(document);
@@ -472,6 +519,7 @@ impl Engine {
                     }
                 }
                 SpanKind::Link { .. } => links.push(tag),
+                SpanKind::Mention(kind) => mentions.push((tag, kind)),
                 _ => {}
             }
         }
@@ -487,6 +535,7 @@ impl Engine {
         edited: bool,
         style: &RichStyle,
         scale: f32,
+        resolve_mention: Option<&dyn Fn(MentionKind) -> ResolvedMention>,
     ) -> crate::Paragraph {
         let base = style.body(self);
         let emoji_size = Self::emoji_size(document);
@@ -500,6 +549,29 @@ impl Engine {
                 }
                 SpanKind::Link { .. } => {
                     builder.text(text, &style.run(self, span.style, style.link), tag);
+                }
+                SpanKind::Mention(kind) => {
+                    let (label, tint) = if let Some(resolve) = resolve_mention {
+                        let resolved = resolve(kind);
+                        (Some(resolved.label), resolved.color.unwrap_or(style.link))
+                    } else {
+                        (None, style.link)
+                    };
+                    let mut run = style.run(self, span.style, tint);
+                    let face = self.face(&FontSpec {
+                        family: style.family.clone(),
+                        weight: if span.style.is_bold() { 700 } else { 500 },
+                        italic: span.style.is_italic(),
+                    });
+                    run.face = face;
+                    run.chip = Some(Chip {
+                        background: Hsla { a: 0.16, ..tint },
+                        radius: 4.,
+                        pad_x: 4.,
+                        pad_y: 1.,
+                    });
+                    let drawn: &str = label.as_deref().unwrap_or(text);
+                    builder.text(drawn, &run, tag);
                 }
                 SpanKind::Emoji { asset } => {
                     let device_px = (emoji_size * scale).round() as u32;
@@ -679,6 +751,18 @@ impl RichLayout {
         }
         let span = self.hit(x, y).span?;
         self.links.binary_search(&span).ok().map(|_| span)
+    }
+
+    /// The mention `(span, kind)` at a point, if any.
+    pub fn mention_at(&self, x: f32, y: f32) -> Option<(u32, MentionKind)> {
+        if self.mentions.is_empty() {
+            return None;
+        }
+        let span = self.hit(x, y).span?;
+        self.mentions
+            .binary_search_by_key(&span, |&(s, _)| s)
+            .ok()
+            .map(|i| self.mentions[i])
     }
 
     /// Whether this layout contains any inline spoilers.

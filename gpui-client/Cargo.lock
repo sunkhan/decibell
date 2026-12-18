@@ -1740,6 +1740,7 @@ dependencies = [
  "decibell-core",
  "decibell-harness",
  "decibell-home",
+ "decibell-media",
  "decibell-model",
  "decibell-panic",
  "decibell-picture-editor",

@@ -180,6 +180,7 @@ public:
     std::string account_name(int64_t uid, const std::string& fallback);
 
     bool check_dm_allowed(int64_t sender, int64_t recipient, AuthManager& auth_manager);
+    bool is_invisible(int64_t uid);
 
     // --- Calls (multi-device design §Calls) ---
     enum class CallRoute {

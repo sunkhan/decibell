@@ -42,6 +42,9 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # checked against the same bindings as GPUI's own.
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
+    "Data_Xml_Dom",
+    "Foundation",
+    "UI_Notifications",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",

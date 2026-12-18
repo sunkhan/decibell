@@ -105,16 +105,16 @@ fn read_sync_from_another_device(cx: &mut TestAppContext) {
         }
         assert_eq!(l.get(PEER).unwrap().unread, 4);
         // Read up to 2 elsewhere: the two above it stay unread.
-        l.apply_read_sync(PEER, 2, cx);
+        l.apply_read_sync(PEER, 2, false, 0, cx);
         assert_eq!((l.get(PEER).unwrap().unread, l.get(PEER).unwrap().last_read_id), (2, 2));
         // A live message at or below the marker another device set isn't unread.
-        l.apply_read_sync(PEER, 4, cx);
+        l.apply_read_sync(PEER, 4, false, 0, cx);
         assert_eq!(l.get(PEER).unwrap().unread, 0);
         l.add_message(PEER, stored(5, PEER, "x", 106), false, "carol".into(), false, cx);
         assert_eq!(l.get(PEER).unwrap().unread, 1);
         // Ignored for an unknown conversation or a zero cursor.
-        l.apply_read_sync(99, 4, cx);
-        l.apply_read_sync(PEER, 0, cx);
+        l.apply_read_sync(99, 4, false, 0, cx);
+        l.apply_read_sync(PEER, 0, false, 0, cx);
         assert_eq!(l.get(PEER).unwrap().unread, 1);
     });
 }

@@ -27,7 +27,7 @@ use crate::calendar;
 use crate::format::{format_day, today};
 use crate::menu::{Row, build_rows, default_active, step_active};
 use crate::tokens::{
-    self, ChannelRef, MemberRef, Op, TokenContext, TypedToken, add_chip, chip_tokens, is_searchable_channel, on_text, resolve_token,
+    self, ChannelRef, MemberRef, Op, RoleRef, TokenContext, TypedToken, add_chip, chip_tokens, is_searchable_channel, on_text, resolve_token,
     start_op, toggle_inside, trailing_token,
 };
 
@@ -69,7 +69,7 @@ pub struct SearchBox {
     found: Vec<MemberRef>,
     lookup: Option<Lookup>,
     next_seq: u32,
-    community: Option<(ServerId, [Subscription; 2])>,
+    community: Option<(ServerId, [Subscription; 3])>,
     focus_seen: u64,
     pub(crate) chips_scroll: gpui::ScrollHandle,
     /// Where the menu was last drawn (a press there must not count as outside the box).
@@ -161,8 +161,13 @@ impl SearchBox {
     }
 
     fn shows_person(&self, uid: Uid) -> bool {
-        self.draft.filters.iter().any(|f| matches!(f, SearchFilter::From { uid: u, .. } if *u == uid))
-            || (self.menu && self.rows.iter().any(|r| matches!(r, Row::Member(m) if m.uid == uid)))
+        self.draft.filters.iter().any(|f| {
+            matches!(f, SearchFilter::From { uid: u, .. } | SearchFilter::MentionsUser { uid: u, .. } if *u == uid)
+        }) || (self.menu
+            && self
+                .rows
+                .iter()
+                .any(|r| matches!(r, Row::Member(m) | Row::MentionMember(m) if m.uid == uid)))
     }
 
     /// The navigation moved: another community's draft, or another channel (`this channel`).
@@ -205,14 +210,26 @@ impl SearchBox {
             if this.menu {
                 this.refresh_rows(cx);
                 cx.notify();
-            } else if this.draft.filters.iter().any(|f| matches!(f, SearchFilter::From { .. } | SearchFilter::In { .. })) {
-                // A chip names a member (their nickname) or a channel (its name).
+            } else if this.draft.filters.iter().any(|f| {
+                matches!(
+                    f,
+                    SearchFilter::From { .. }
+                        | SearchFilter::In { .. }
+                        | SearchFilter::MentionsUser { .. }
+                        | SearchFilter::MentionsRole { .. }
+                )
+            }) {
+                // A chip names a member (their nickname), a role, or a channel (its name).
                 cx.notify();
             }
         };
         self.community = Some((
             server,
-            [cx.observe(&community.channels, move |this, _, cx| stale(this, cx)), cx.observe(&community.roster, move |this, _, cx| stale(this, cx))],
+            [
+                cx.observe(&community.channels, move |this, _, cx| stale(this, cx)),
+                cx.observe(&community.roster, move |this, _, cx| stale(this, cx)),
+                cx.observe(&community.roles, move |this, _, cx| stale(this, cx)),
+            ],
         ));
     }
 
@@ -251,7 +268,16 @@ impl SearchBox {
                 members.push(MemberRef { name: self.model.name_of(m.uid, &m.name, cx), ..m.clone() });
             }
         }
-        TokenContext { members, channels }
+        let mut roles: Vec<RoleRef> = community
+            .roles
+            .read(cx)
+            .list()
+            .iter()
+            .filter(|r| !r.is_default)
+            .map(|r| RoleRef { id: r.id, name: r.name.clone(), color: r.color })
+            .collect();
+        roles.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        TokenContext { members, roles, channels }
     }
 
     /// Replace the box's contents. `to_input`: also put the text in the field.
@@ -290,7 +316,7 @@ impl SearchBox {
             self.cal_day = day;
         }
         let ctx = self.ctx(cx);
-        self.rows = build_rows(self.token.as_ref(), &self.draft, &ctx.members, &ctx.channels, self.channel.as_ref(), today);
+        self.rows = build_rows(self.token.as_ref(), &self.draft, &ctx.members, &ctx.roles, &ctx.channels, self.channel.as_ref(), today);
         let default = default_active(self.token.as_ref(), &self.rows);
         let key = (self.token.as_ref().map(|t| t.op), self.rows.len(), default);
         if key != self.active_key {
@@ -304,8 +330,8 @@ impl SearchBox {
         let query = self
             .token
             .as_ref()
-            .filter(|t| t.op == Op::From)
-            .map(|t| tokens::js_trim(t.value.strip_prefix('@').unwrap_or(&t.value)).to_string())
+            .filter(|t| matches!(t.op, Op::From | Op::Mentions))
+            .map(|t| tokens::js_trim(t.value.strip_prefix("@&").or_else(|| t.value.strip_prefix('@')).unwrap_or(&t.value)).to_string())
             .filter(|q| !q.is_empty());
         let (Some(query), Some(server)) = (query, self.server) else {
             self.lookup = None;
@@ -455,6 +481,9 @@ impl SearchBox {
                 self.focus_input(window, cx);
             }
             Row::Member(m) => self.add_chip(SearchFilter::From { uid: m.uid, username: m.name }, window, cx),
+            Row::MentionMember(m) => self.add_chip(SearchFilter::MentionsUser { uid: m.uid, username: m.name }, window, cx),
+            Row::MentionRole(r) => self.add_chip(SearchFilter::MentionsRole { role_id: r.id, name: r.name, color: r.color }, window, cx),
+            Row::MentionEveryone => self.add_chip(SearchFilter::MentionsEveryone, window, cx),
             Row::Channel(c) => self.add_chip(SearchFilter::In { channel: c.id }, window, cx),
             Row::Has(kind) => self.add_chip(SearchFilter::Has(kind), window, cx),
             Row::Day { day, .. } => {
@@ -602,6 +631,18 @@ impl SearchBox {
     pub(crate) fn chip_text(&self, f: &SearchFilter, cx: &App) -> (&'static str, SharedString) {
         match f {
             SearchFilter::From { uid, username } => ("from", decibell_common::display_name(self.server, *uid, username, cx)),
+            SearchFilter::MentionsUser { uid, username } => {
+                ("mentions", format!("@{}", decibell_common::display_name(self.server, *uid, username, cx)).into())
+            }
+            SearchFilter::MentionsRole { role_id, name, .. } => {
+                let current = self
+                    .server
+                    .and_then(|s| self.model.community(s, cx))
+                    .and_then(|c| c.roles.read(cx).get(*role_id).map(|r| r.name.clone()))
+                    .unwrap_or_else(|| name.clone());
+                ("mentions", format!("@{current}").into())
+            }
+            SearchFilter::MentionsEveryone => ("mentions", "@everyone".into()),
             SearchFilter::In { channel } => {
                 let name = self
                     .server

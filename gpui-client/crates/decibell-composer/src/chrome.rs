@@ -1210,13 +1210,23 @@ pub fn markdown_colorizer_with(engine: &Engine, cx: &App) -> Colorizer {
         pad_x: 0.,
         pad_y: 1.5,
     };
+    let mention_style = TextStyle {
+        color: theme.color_accent_bright,
+        chip: Some(Chip {
+            background: Hsla { a: 0.16, ..theme.color_accent },
+            radius: f32::from(theme.radius_sm).max(4.),
+            pad_x: 0.,
+            pad_y: 1.5,
+        }),
+        ..base
+    };
 
     Rc::new(move |text: &str| {
-        if text.is_empty() || !text.bytes().any(|b| matches!(b, b'*' | b'_' | b'~' | b'|' | b'`' | b'\\')) {
+        if text.is_empty() || !text.bytes().any(|b| matches!(b, b'*' | b'_' | b'~' | b'|' | b'`' | b'\\' | b'@')) {
             return Vec::new();
         }
         let doc = decibell_richtext::parse(text, &decibell_richtext::ParseOptions::default());
-        if doc.is_plain() {
+        if doc.is_plain() && !text.as_bytes().contains(&b'@') {
             return Vec::new();
         }
 
@@ -1288,7 +1298,9 @@ pub fn markdown_colorizer_with(engine: &Engine, cx: &App) -> Colorizer {
 
             push_gap(&mut out, cursor, start, prev_sp, cur_sp, !prev_block_or_math && !cur_block_or_math);
 
-            if !cur_block_or_math && span.style != decibell_richtext::Style::NONE {
+            if matches!(span.kind, decibell_richtext::SpanKind::Mention(_)) {
+                out.push((start..end, mention_style));
+            } else if !cur_block_or_math && span.style != decibell_richtext::Style::NONE {
                 let code = span.style.is_code();
                 let bold = span.style.is_bold();
                 let italic = span.style.is_italic();

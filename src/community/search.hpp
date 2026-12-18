@@ -52,6 +52,9 @@ struct SearchSpec {
     std::vector<std::string> contains;
     std::vector<std::string> excludes;
     std::vector<int64_t> author_uids;       // senders: every row their account sent
+    std::vector<int64_t> mention_uids;      // messages mentioning any of these users
+    std::vector<int64_t> mention_role_ids;  // messages mentioning any of these roles
+    bool mentions_everyone = false;         // messages mentioning @everyone / @here
     int64_t after = 0;                      // unix seconds, inclusive; 0 = unbounded
     int64_t before = 0;                     // unix seconds, exclusive; 0 = unbounded
     uint32_t has = 0;                       // search_has bits, each must hold

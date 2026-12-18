@@ -312,4 +312,18 @@ core_events! {
     ThreadMembersReceived(ThreadMembersReceivedPayload) => THREAD_MEMBERS_RECEIVED;
     ThreadMemberUpdated(ThreadMemberUpdatedPayload) => THREAD_MEMBER_UPDATED;
     ForumTagsUpdated(ForumTagsUpdatedPayload) => FORUM_TAGS_UPDATED;
+
+    // ── Notifications, read state, typing ──
+    /// Another session/device updated a community channel/thread read cursor (or marked a server read).
+    ChannelReadSynced(ChannelReadSyncedPayload) => CHANNEL_READ_SYNCED;
+    /// A member started typing in a community channel or thread.
+    TypingReceived(TypingReceivedPayload) => TYPING_RECEIVED;
+    /// A DM peer started typing.
+    DmTypingReceived(DmTypingReceivedPayload) => DM_TYPING_RECEIVED;
+    /// Full snapshot of per-account notification levels and mutes from central.
+    NotificationSettingsReceived(NotificationSettingsReceivedPayload) => NOTIFICATION_SETTINGS_RECEIVED;
+    /// Central answered a notification setting update.
+    NotificationSettingUpdated(NotificationSettingUpdatedPayload) => NOTIFICATION_SETTING_UPDATED;
+    /// Another device updated a notification setting or mute.
+    NotificationSettingSynced(NotificationSettingPayload) => NOTIFICATION_SETTING_SYNCED;
 }

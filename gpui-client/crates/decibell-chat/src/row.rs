@@ -17,10 +17,10 @@ use decibell_highlight::Language;
 use decibell_model::chat::{DecryptError, Message, RowFacts};
 use decibell_model::regional::{Date, Regional};
 use decibell_model::stores::settings::TimeFormat;
-use decibell_model::{ServerId, Uid};
-use decibell_richtext::{Document, ParseOptions, SpanKind};
+use decibell_model::{Model, ServerId, Uid};
+use decibell_richtext::{Document, MentionKind, ParseOptions, SpanKind};
 use decibell_text::{
-    Engine, Formula, Layout, Math, PaintOptions, RichContent, RichLayout, RichPaint, RichPos, RichSelection, SlotKind, Wrapping,
+    Engine, Formula, Layout, Math, PaintOptions, ResolvedMention, RichContent, RichLayout, RichPaint, RichPos, RichSelection, SlotKind, Wrapping,
 };
 use decibell_ui::IconName;
 use gpui::{
@@ -76,6 +76,8 @@ pub enum Target {
     Text,
     /// A link in the body (its span index).
     Link(u32),
+    /// A user mention (`<@uid>`) in the body: opens the user's profile popup.
+    MentionUser(Uid),
     /// An unrevealed inline spoiler in the body (its 1-based group id).
     Spoiler(u16),
     /// The sender's name or avatar: the profile popup (left), the user menu (right).
@@ -172,6 +174,10 @@ pub struct RowSpec<'a> {
     pub slot_heights: [Option<f32>; 3],
     /// Draw the row as a notice card (no avatar, header, actions or slots).
     pub notice: Option<RowNotice>,
+    /// True when this message mentions the local user (directly, by role, or @everyone/@here).
+    pub mentioned_me: bool,
+    /// True when the horizontal `"NEW"` unread divider renders immediately above this row.
+    pub unread_divider: bool,
 }
 
 /// A fenced code block's box (CodeBlock.tsx).
@@ -291,6 +297,9 @@ pub struct RowLayout {
     content_x: f32,
     content_width: f32,
     divider: Option<Rc<Layout>>,
+    unread_divider: Option<Rc<Layout>>,
+    unread_divider_y: f32,
+    mentioned_me: bool,
     reply: Option<ReplyLine>,
     avatar_letter: Option<Rc<Layout>>,
     avatar_color: Hsla,
@@ -407,6 +416,52 @@ fn code_label(lang: Option<decibell_richtext::Lang>) -> String {
     lang.map_or("CODE".to_string(), |lang| lang.tag().to_uppercase())
 }
 
+fn resolve_mention_info(kind: MentionKind, server: Option<ServerId>, cx: &mut App) -> ResolvedMention {
+    match kind {
+        MentionKind::Everyone => ResolvedMention {
+            label: SharedString::new_static("@everyone"),
+            color: None,
+        },
+        MentionKind::Here => ResolvedMention {
+            label: SharedString::new_static("@here"),
+            color: None,
+        },
+        MentionKind::User(uid) => {
+            if let Some(s) = server {
+                decibell_common::want_member(s, uid, cx);
+            }
+            let fallback: SharedString = format!("user-{uid}").into();
+            let name = decibell_common::display_name(server, uid, &fallback, cx);
+            ResolvedMention {
+                label: format!("@{name}").into(),
+                color: None,
+            }
+        }
+        MentionKind::Role(role_id) => {
+            let role = server
+                .and_then(|s| cx.try_global::<Model>().and_then(|m| m.community(s, cx)))
+                .and_then(|c| c.roles.read(cx).get(role_id).cloned());
+            match role {
+                Some(r) => ResolvedMention {
+                    label: format!("@{}", r.name).into(),
+                    color: (r.color != 0).then(|| gpui::rgb(r.color as u32).into()),
+                },
+                None => ResolvedMention {
+                    label: SharedString::new_static("@deleted-role"),
+                    color: None,
+                },
+            }
+        }
+    }
+}
+
+fn replace_mentions_text(text: &str, server: Option<ServerId>, cx: &mut App) -> String {
+    decibell_richtext::replace_mentions(text, |kind| match kind {
+        MentionKind::User(_) | MentionKind::Role(_) => Some(resolve_mention_info(kind, server, cx).label.to_string()),
+        MentionKind::Everyone | MentionKind::Here => None,
+    })
+}
+
 /// Geometry of a hovered row's floating action dock (row-local coordinates).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ActionBar {
@@ -456,16 +511,21 @@ impl RowLayout {
         };
 
         let divider = facts.new_day.then(|| label(&day_label(message.day), &style.day, Wrapping::NOWRAP, f32::INFINITY));
+        let unread_divider = spec.unread_divider.then(|| label("NEW", &style.day, Wrapping::NOWRAP, f32::INFINITY));
         let mut y = match &divider {
             Some(layout) => DIVIDER_PAD_TOP + layout.height() + DIVIDER_PAD_BOTTOM,
-            None if !grouped && spec.notice.is_none() => GROUP_MARGIN_TOP,
+            None if !grouped && spec.notice.is_none() && unread_divider.is_none() => GROUP_MARGIN_TOP,
             None => 0.,
         };
+        let unread_divider_y = y;
+        if let Some(ud) = &unread_divider {
+            y += 6. + ud.height() + 4. + 6.;
+        }
         let bubble_y = y;
         y = 0.;
 
         if let Some(notice) = &spec.notice {
-            return Self::card_row(spec, notice, divider, bubble_y, width, style, engine);
+            return Self::card_row(spec, notice, divider, unread_divider, unread_divider_y, bubble_y, width, style, engine);
         }
 
         // The quoted line (only a row that opens a group has one: a reply never groups).
@@ -501,7 +561,8 @@ impl RowLayout {
                     let text = if has_text {
                         // The preview form: one line, markup gone, block content flattened.
                         let document = decibell_richtext::plain::preview(&spec_reply.content);
-                        Some(decibell_richtext::plain::as_displayed(&document, &spec_reply.content).replace('\n', " "))
+                        let raw = decibell_richtext::plain::as_displayed(&document, &spec_reply.content).replace('\n', " ");
+                        Some(replace_mentions_text(&raw, spec.server, cx))
                     } else if glyph.is_some() {
                         Some(kind_label(&spec_reply.kinds))
                     } else {
@@ -602,6 +663,16 @@ impl RowLayout {
                 after_block = span.is_block();
             }
             let rich_style = if message.pending { &style.rich_pending } else { &style.rich };
+            // Pre-resolve any mentions in this message before laying out (zero alloc for messages
+            // without mentions).
+            let mut resolved_mentions: Vec<(MentionKind, ResolvedMention)> = Vec::new();
+            for span in document.spans() {
+                if let SpanKind::Mention(kind) = span.kind
+                    && !resolved_mentions.iter().any(|(k, _)| *k == kind)
+                {
+                    resolved_mentions.push((kind, resolve_mention_info(kind, spec.server, cx)));
+                }
+            }
             let key = {
                 use std::hash::{Hash, Hasher};
                 let mut hasher = decibell_text::KeyHasher::default();
@@ -609,12 +680,23 @@ impl RowLayout {
                 spec.expanded.hash(&mut hasher);
                 hasher.finish()
             };
-            let layout = engine.rich_layout(
+            let resolver = |kind: MentionKind| -> ResolvedMention {
+                resolved_mentions
+                    .iter()
+                    .find(|(k, _)| *k == kind)
+                    .map(|(_, m)| m.clone())
+                    .unwrap_or_else(|| ResolvedMention {
+                        label: SharedString::new_static("@unknown"),
+                        color: None,
+                    })
+            };
+            let layout = engine.rich_layout_with_mentions(
                 key,
                 RichContent { document: &document, source, edited: facts.edited },
                 rich_style,
                 content_width,
                 scale,
+                (!resolved_mentions.is_empty()).then_some(&resolver as &dyn Fn(MentionKind) -> ResolvedMention),
                 &mut |span, kind, _| match kind {
                     SlotKind::Code => codes.iter().find(|code| code.span == span).map_or(0., |code| code.height),
                     SlotKind::Math => maths.iter().find(|math| math.span == span).map_or(0., |math| math.height),
@@ -840,6 +922,9 @@ impl RowLayout {
             content_x,
             content_width,
             divider,
+            unread_divider,
+            unread_divider_y,
+            mentioned_me: spec.mentioned_me,
             reply,
             avatar_letter,
             avatar_color: spec.avatar_color,
@@ -863,7 +948,17 @@ impl RowLayout {
     /// A notice card row (`<div className="pl-4 pr-2 py-1.5"><ErrorCard>…</ErrorCard></div>`):
     /// the card is at most 520 px wide, its paragraph wraps beside the 32 px icon, and the row is
     /// the card plus 6 px above and below (exact, as every row's height).
-    fn card_row(spec: &RowSpec<'_>, notice: &RowNotice, divider: Option<Rc<Layout>>, bubble_y: f32, width: f32, style: &ChatStyle, engine: &Rc<Engine>) -> RowLayout {
+    fn card_row(
+        spec: &RowSpec<'_>,
+        notice: &RowNotice,
+        divider: Option<Rc<Layout>>,
+        unread_divider: Option<Rc<Layout>>,
+        unread_divider_y: f32,
+        bubble_y: f32,
+        width: f32,
+        style: &ChatStyle,
+        engine: &Rc<Engine>,
+    ) -> RowLayout {
         let message = spec.message;
         let card_width = (width - CARD_ROW_PAD_LEFT - CARD_ROW_PAD_RIGHT).clamp(1., CARD_MAX_WIDTH);
         let text_width = (card_width - 2. * CARD_BORDER - 2. * CARD_PAD_X - CARD_ICON - CARD_GAP).max(1.);
@@ -885,6 +980,9 @@ impl RowLayout {
             content_x,
             content_width: text_width,
             divider,
+            unread_divider,
+            unread_divider_y,
+            mentioned_me: false,
             reply: None,
             avatar_letter: None,
             avatar_color: spec.avatar_color,
@@ -1262,11 +1360,12 @@ impl RowLayout {
                     return RowHit { target: Target::Spoiler(group), pos };
                 }
                 // An emoji is a button (`Twemoji`'s `onClick`), even inside a link's text.
-                let target = match (layout.emoji_at(local_x, local_y), layout.link_at(local_x, local_y)) {
-                    (Some((span, _)), _) => Target::Emoji(span),
-                    (None, Some(span)) => Target::Link(span),
-                    (None, None) if hit.span.is_some() => Target::Text,
-                    (None, None) => Target::None,
+                let target = match (layout.emoji_at(local_x, local_y), layout.link_at(local_x, local_y), layout.mention_at(local_x, local_y)) {
+                    (Some((span, _)), _, _) => Target::Emoji(span),
+                    (None, Some(span), _) => Target::Link(span),
+                    (None, None, Some((_, MentionKind::User(uid)))) => Target::MentionUser(uid),
+                    (None, None, _) if hit.span.is_some() => Target::Text,
+                    (None, None, _) => Target::None,
                 };
                 RowHit { target, pos }
             }
@@ -1785,6 +1884,21 @@ impl RowLayout {
             }
             label.paint(at(ROW_PAD_LEFT + side + DIVIDER_GAP, DIVIDER_PAD_TOP), &label_options(style.text_muted, None, style), window, cx);
         }
+        // The `"NEW"` unread divider: a red hairline with a compact red pill badge on the right.
+        if let Some(label) = &self.unread_divider {
+            let pill_h = label.height() + 4.;
+            let pill_w = label.width() + 10.;
+            let pill_y = self.unread_divider_y + 6.;
+            let line_y = pill_y + pill_h / 2.;
+            let pill_x = (width - ROW_PAD_RIGHT - pill_w).max(ROW_PAD_LEFT);
+            let line_w = (pill_x - ROW_PAD_LEFT - 4.).max(0.);
+            if line_w > 0. {
+                window.paint_quad(fill(Bounds::new(at(ROW_PAD_LEFT, line_y), size(px(line_w), px(1.))), style.error));
+            }
+            let pill = Bounds::new(at(pill_x, pill_y), size(px(pill_w), px(pill_h)));
+            window.paint_quad(quad(pill, Corners::all(px(pill_h / 2.)), style.error, Edges::default(), transparent_black(), BorderStyle::default()));
+            label.paint(at(pill_x + 5., pill_y + 2.), &label_options(gpui::white(), None, style), window, cx);
+        }
         if !self.overlaid.get() {
             self.paint_bubble(origin, width, paint, style, window, cx);
         }
@@ -1798,9 +1912,9 @@ impl RowLayout {
         let at = |x: f32, y: f32| point(origin.x + snap(x), origin.y + snap(y));
         let faded = |color: Hsla| if self.message.pending { Hsla { a: color.a * 0.5, ..color } } else { color };
 
-        // The row's wash: jump flash > reply rail > hover.
+        // The row's wash: jump flash > mention/reply rail > hover.
         let bubble = Bounds::new(at(0., self.bubble_y), size(px(width), px(self.height - self.bubble_y)));
-        let railed = paint.reply_target || self.facts.replies_to_me;
+        let railed = paint.reply_target || self.facts.replies_to_me || self.mentioned_me;
         let card = matches!(self.body, Body::Card { .. });
         let wash = if paint.highlighted || railed {
             Some(style.accent_soft)
