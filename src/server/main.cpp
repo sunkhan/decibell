@@ -2197,6 +2197,7 @@ private:
             chatproj::Packet rsp;
             rsp.set_type(chatproj::Packet::NOTIFICATION_SETTINGS_RES);
             auto* res = rsp.mutable_notification_settings_res();
+            res->set_success(true);
             for (const auto& r : rows) {
                 auto* s = res->add_settings();
                 s->set_scope(static_cast<chatproj::NotificationSetting::Scope>(r.scope));

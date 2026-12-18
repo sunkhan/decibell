@@ -4652,7 +4652,6 @@ std::vector<DbAuditEntry> CommunityDb::list_audit(int64_t before_id, int32_t lim
         out.pop_back();
         if (has_more) *has_more = true;
     }
-    hydrate_mentions_unlocked_(out);
     return out;
 }
 
@@ -5366,7 +5365,6 @@ std::vector<DbThread> CommunityDb::list_threads(const std::string& parent_channe
         out.pop_back();
         if (has_more) *has_more = true;
     }
-    hydrate_mentions_unlocked_(out);
     return out;
 }
 
