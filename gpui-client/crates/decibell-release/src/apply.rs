@@ -218,7 +218,7 @@ pub(crate) fn swap_and_trial(new: &Path, target: &Path, version: &str, args: &[O
 #[cfg(windows)]
 fn platform_apply(dir: &Path, staged: &Staged, args: &[OsString], timeout: Duration) -> Outcome {
     use std::os::windows::process::CommandExt as _;
-    let install = crate::install::current().dir.clone();
+    let install = crate::install::strip_verbatim_prefix(crate::install::current().dir.clone());
     let exe = install.join("decibell.exe");
     // NSIS: `/D=` comes last and unquoted, spaces and all.
     let status = Command::new(staged.path(dir)).args(["/S", "/UPDATE"]).raw_arg(format!("/D={}", install.display())).status();

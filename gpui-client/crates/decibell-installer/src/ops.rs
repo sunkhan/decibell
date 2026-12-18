@@ -236,9 +236,23 @@ pub fn close_running_decibell(install_dir: &Path) -> bool {
 }
 
 fn normalize_cmp_path(p: &Path) -> String {
-    let s = p.to_string_lossy();
-    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    stripped.to_ascii_lowercase()
+    crate::args::strip_verbatim_prefix(p)
+        .to_string_lossy()
+        .to_ascii_lowercase()
+}
+
+/// Normalizes a quoted command string stored in the Windows registry (e.g. `Run` or `decibell://`)
+/// by stripping any legacy `\\?\` verbatim prefix inside the leading quoted executable path.
+fn normalize_registry_cmd(cmd: &str) -> String {
+    let trimmed = cmd.trim();
+    if let Some(after_open) = trimmed.strip_prefix('"')
+        && let Some(close) = after_open.find('"')
+    {
+        let exe = crate::args::strip_windows_verbatim_str(&after_open[..close]);
+        let rest = &after_open[close + 1..];
+        return format!("\"{exe}\"{rest}").to_ascii_lowercase();
+    }
+    crate::args::strip_windows_verbatim_str(trimmed).to_ascii_lowercase()
 }
 
 /// Runs the full installation or `/UPDATE` sequence, reporting progress via `on_progress`.
@@ -248,7 +262,8 @@ pub fn perform_install(
     opts: &InstallOptions,
     mut on_progress: impl FnMut(ProgressUpdate),
 ) -> Result<()> {
-    let dir = &opts.install_dir;
+    let dir_buf = crate::args::strip_verbatim_prefix(&opts.install_dir);
+    let dir = dir_buf.as_path();
     fs::create_dir_all(dir)
         .with_context(|| format!("failed to create install directory {}", dir.display()))?;
 
@@ -469,7 +484,8 @@ pub fn relocate_uninstaller_to_temp(
     if purge {
         cmd.arg("/PURGE");
     }
-    cmd.arg(format!("/UNINSTALL-STAGE={}", install_dir.display()));
+    let clean_install_dir = crate::args::strip_verbatim_prefix(install_dir);
+    cmd.arg(format!("/UNINSTALL-STAGE={}", clean_install_dir.display()));
     cmd.spawn()
         .with_context(|| format!("failed to spawn relocated uninstaller {}", temp.display()))?;
     Ok(())
@@ -495,6 +511,8 @@ pub fn perform_uninstall(
     remove_user_data: bool,
     mut on_progress: impl FnMut(ProgressUpdate),
 ) -> Result<()> {
+    let install_dir = crate::args::strip_verbatim_prefix(install_dir);
+    let install_dir = install_dir.as_path();
     on_progress(ProgressUpdate {
         fraction: 0.15,
         detail: "Removing shortcuts…".into(),
@@ -511,21 +529,21 @@ pub fn perform_uninstall(
         detail: "Cleaning up registry entries…".into(),
     });
     let exe_str = install_dir.join("decibell.exe").to_string_lossy().into_owned();
-    let expected_run = format!("\"{exe_str}\"");
+    let expected_run = format!("\"{exe_str}\"").to_ascii_lowercase();
     if get_hkcu_string(RUN_KEY, RUN_VALUE_NAME)
         .ok()
         .flatten()
-        .is_some_and(|v| v.eq_ignore_ascii_case(&expected_run))
+        .is_some_and(|v| normalize_registry_cmd(&v) == expected_run)
     {
         let _ = delete_hkcu_value(RUN_KEY, RUN_VALUE_NAME);
         let _ = delete_hkcu_value(STARTUP_APPROVED_KEY, RUN_VALUE_NAME);
     }
 
-    let expected_proto = format!("\"{exe_str}\" \"%1\"");
+    let expected_proto = format!("\"{exe_str}\" \"%1\"").to_ascii_lowercase();
     if get_hkcu_string(&format!(r"{PROTOCOL_KEY}\shell\open\command"), "")
         .ok()
         .flatten()
-        .is_some_and(|v| v.eq_ignore_ascii_case(&expected_proto))
+        .is_some_and(|v| normalize_registry_cmd(&v) == expected_proto)
     {
         let _ = delete_hkcu_tree(PROTOCOL_KEY);
     }
@@ -612,7 +630,7 @@ pub fn browse_for_folder(owner: HWND, initial: &Path) -> Option<PathBuf> {
         let raw = result.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
         let path_str = raw.to_string().ok();
         CoTaskMemFree(Some(raw.0 as *const _));
-        path_str.map(PathBuf::from)
+        path_str.map(|s| crate::args::strip_verbatim_prefix(Path::new(&s)))
     }
 }
 
@@ -837,5 +855,16 @@ mod tests {
         assert!(!dir.join("decibell.exe").exists());
         assert_eq!(fs::read(dir.join("previous/decibell.exe")).unwrap(), b"old-exe");
         assert_eq!(fs::read(dir.join("previous/resources/install.json")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn normalize_registry_cmd_matches_legacy_verbatim_entries() {
+        let clean_run = r#""C:\Users\Alice\AppData\Local\Programs\Decibell Native\decibell.exe""#;
+        let legacy_run = r#""\\?\C:\Users\Alice\AppData\Local\Programs\Decibell Native\decibell.exe""#;
+        assert_eq!(normalize_registry_cmd(legacy_run), clean_run.to_ascii_lowercase());
+
+        let clean_proto = r#""C:\Users\Alice\AppData\Local\Programs\Decibell Native\decibell.exe" "%1""#;
+        let legacy_proto = r#""\\?\C:\Users\Alice\AppData\Local\Programs\Decibell Native\decibell.exe" "%1""#;
+        assert_eq!(normalize_registry_cmd(legacy_proto), clean_proto.to_ascii_lowercase());
     }
 }

@@ -71,10 +71,34 @@ pub fn current() -> &'static Install {
     static INSTALL: OnceLock<Install> = OnceLock::new();
     INSTALL.get_or_init(|| {
         let exe = std::env::current_exe().ok();
-        let exe = exe.map(|e| e.canonicalize().unwrap_or(e));
+        let exe = exe.map(|e| strip_verbatim_prefix(e.canonicalize().unwrap_or(e)));
         let dir = exe.as_deref().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
         read(&dir)
     })
+}
+
+/// Strips Windows verbatim path prefixes (`\\?\C:\...` -> `C:\...`, `\\?\UNC\host\share` ->
+/// `\\host\share`) returned by `Path::canonicalize()`. Windows Control Panel (`appwiz.cpl`) and
+/// other Win32 shell APIs reject `\\?\` paths in `UninstallString` with an access error.
+pub(crate) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path;
+    };
+    let cleaned = strip_windows_verbatim_str(s);
+    if cleaned.len() == s.len() { path } else { PathBuf::from(cleaned) }
+}
+
+fn strip_windows_verbatim_str(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+            return format!(r"\\{}", &rest[4..]);
+        }
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return rest.to_string();
+        }
+    }
+    s.to_string()
 }
 
 /// The install whose executable lives in `dir`.
@@ -147,5 +171,22 @@ mod tests {
     #[test]
     fn names_the_platform_as_electron() {
         assert!(["linux", "win32", "darwin"].contains(&platform()) || !platform().is_empty());
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefixes() {
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\Users\Alice\AppData\Local\Programs\Decibell Native"),
+            r"C:\Users\Alice\AppData\Local\Programs\Decibell Native"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\UNC\server\share\Decibell Native"),
+            r"\\server\share\Decibell Native"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"C:\Users\Alice\AppData\Local\Programs\Decibell Native"),
+            r"C:\Users\Alice\AppData\Local\Programs\Decibell Native"
+        );
+        assert_eq!(strip_windows_verbatim_str("/opt/decibell"), "/opt/decibell");
     }
 }

@@ -8,7 +8,7 @@
 //! - `/UNINSTALL-STAGE=<dir>` — internal switch used after self-relocating to `%TEMP%`
 //! - `--preview-installer` / `--preview-uninstaller` — opens the UI in interactive preview mode
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SetupArgs {
@@ -44,7 +44,7 @@ pub fn parse_windows_cmdline(cmdline: &str) -> SetupArgs {
         {
             let dir = strip_outer_quotes(s[3..].trim());
             if !dir.is_empty() {
-                args.install_dir = Some(PathBuf::from(dir));
+                args.install_dir = Some(strip_verbatim_prefix(Path::new(dir)));
             }
             break;
         }
@@ -76,7 +76,7 @@ where
         {
             let dir = strip_outer_quotes(tok[3..].trim());
             if !dir.is_empty() {
-                args.install_dir = Some(PathBuf::from(dir));
+                args.install_dir = Some(strip_verbatim_prefix(Path::new(dir)));
             }
             continue;
         }
@@ -104,9 +104,32 @@ fn apply_token(args: &mut SetupArgs, token: &str) {
     } else if let Some(val) = strip_prefix_ignore_ascii_case(token, "/UNINSTALL-STAGE=") {
         let dir = strip_outer_quotes(val.trim());
         if !dir.is_empty() {
-            args.uninstall_stage_dir = Some(PathBuf::from(dir));
+            args.uninstall_stage_dir = Some(strip_verbatim_prefix(Path::new(dir)));
         }
     }
+}
+
+/// Strips Windows verbatim path prefixes (`\\?\C:\...` -> `C:\...`, `\\?\UNC\host\share` ->
+/// `\\host\share`). Older auto-updaters passed `Path::canonicalize()` results via `/D=\\?\...`,
+/// which breaks Windows Control Panel (`appwiz.cpl`) when written into `UninstallString`.
+pub fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let Some(s) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    PathBuf::from(strip_windows_verbatim_str(s))
+}
+
+pub fn strip_windows_verbatim_str(s: &str) -> String {
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case(r"UNC\") {
+            return format!(r"\\{}", &rest[4..]);
+        }
+        let b = rest.as_bytes();
+        if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+            return rest.to_string();
+        }
+    }
+    s.to_string()
 }
 
 fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -175,6 +198,28 @@ mod tests {
         assert!(parsed.purge);
         assert_eq!(
             parsed.uninstall_stage_dir,
+            Some(PathBuf::from(r"C:\Users\Alice\AppData\Local\Programs\Decibell Native"))
+        );
+    }
+
+    #[test]
+    fn strips_verbatim_prefix_from_install_and_uninstall_stage_dirs() {
+        let cmd = r#""C:\Users\Alice\AppData\Roaming\decibell\update\Decibell-0.9.4-x64-setup.exe" /S /UPDATE /D=\\?\C:\Users\Alice\AppData\Local\Programs\Decibell Native"#;
+        let parsed = parse_windows_cmdline(cmd);
+        assert_eq!(
+            parsed.install_dir,
+            Some(PathBuf::from(r"C:\Users\Alice\AppData\Local\Programs\Decibell Native"))
+        );
+
+        let unc = r#""setup.exe" /S /UPDATE /D=\\?\UNC\fileserver\apps\Decibell Native"#;
+        assert_eq!(
+            parse_windows_cmdline(unc).install_dir,
+            Some(PathBuf::from(r"\\fileserver\apps\Decibell Native"))
+        );
+
+        let uninst = r#""C:\Temp\decibell-uninstall-1.exe" "/UNINSTALL-STAGE=\\?\C:\Users\Alice\AppData\Local\Programs\Decibell Native""#;
+        assert_eq!(
+            parse_windows_cmdline(uninst).uninstall_stage_dir,
             Some(PathBuf::from(r"C:\Users\Alice\AppData\Local\Programs\Decibell Native"))
         );
     }

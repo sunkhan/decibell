@@ -53,11 +53,15 @@ $said = (Get-Content $out -Raw).Trim()
 if ($said -ne "decibell $Version") { Fail "--version said '$said'" }
 Write-Host "installed and ran: $said"
 
-# Verify `/S /UPDATE` stages existing files into `previous\` and replaces cleanly.
-$up = Start-Process -FilePath $Installer -ArgumentList '/S', '/UPDATE', "/D=$dir" -Wait -PassThru
+# Verify `/S /UPDATE` stages existing files into `previous\`, strips any legacy `\\?\` verbatim
+# prefix from `/D=`, and writes clean Control Panel registry paths.
+$up = Start-Process -FilePath $Installer -ArgumentList '/S', '/UPDATE', "/D=\\?\$dir" -Wait -PassThru
 if ($up.ExitCode -ne 0) { Fail "the /UPDATE run exited $($up.ExitCode)" }
 if (-not (Test-Path "$dir\previous\decibell.exe")) { Fail "/UPDATE did not stage previous\\decibell.exe" }
 if (Test-Path $startMenuLnk) { Fail "/UPDATE created an unchecked Start Menu shortcut" }
+$uninstallAfter = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\DecibellNative'
+if ($uninstallAfter.InstallLocation -ne $dir) { Fail "InstallLocation = '$($uninstallAfter.InstallLocation)', expected '$dir'" }
+if ($uninstallAfter.UninstallString -ne "`"$dir\Uninstall Decibell.exe`"") { Fail "UninstallString = '$($uninstallAfter.UninstallString)'" }
 Write-Host "update staging verified"
 
 $u = Start-Process -FilePath "$dir\Uninstall Decibell.exe" -ArgumentList '/S' -Wait -PassThru
