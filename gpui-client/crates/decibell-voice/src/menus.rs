@@ -852,7 +852,17 @@ fn device_menu(input: bool, anchor: Bounds<Pixels>, cx: &mut Context<PanelPopove
             )
             .into_any_element()
     };
-    let mut rows = vec![row("device-default".into(), None, "Default".into(), selected.is_none())];
+    use decibell_model::actions::voice::DEFAULT_COMMUNICATIONS_DEVICE;
+    let is_default_on = selected.is_none()
+        || (cfg!(not(target_os = "windows")) && selected.as_deref() == Some(DEFAULT_COMMUNICATIONS_DEVICE));
+    let mut rows = vec![row("device-default".into(), None, "Default".into(), is_default_on)];
+    #[cfg(target_os = "windows")]
+    rows.push(row(
+        "device-default-comms".into(),
+        Some(DEFAULT_COMMUNICATIONS_DEVICE.to_string()),
+        "Default (Communications)".into(),
+        selected.as_deref() == Some(DEFAULT_COMMUNICATIONS_DEVICE),
+    ));
     for d in &list {
         let on = selected.as_deref() == Some(&*d.name);
         let label = if d.label.is_empty() { d.name.clone() } else { d.label.clone() };

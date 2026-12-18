@@ -81,13 +81,14 @@ pub enum ControlMessage {
     SetStreamDucking(bool, u8),
     /// In-voice "Hear myself" local loopback of the post-processing microphone frame.
     SetMicLoopback(bool),
-    /// The OS default capture / render device became a different device
-    /// (default_device_watch.rs). Followed only by what's on "Default".
+    /// The OS default capture / render device for the given role became a
+    /// different device (default_device_watch.rs). Followed only by streams
+    /// configured for that role ("Default" or "Default (Communications)").
     /// Never sent on Linux, where PipeWire / PulseAudio follow by themselves.
     #[cfg_attr(target_os = "linux", allow(dead_code))]
-    DefaultInputChanged,
+    DefaultInputChanged(super::default_device_watch::DefaultRole),
     #[cfg_attr(target_os = "linux", allow(dead_code))]
-    DefaultOutputChanged,
+    DefaultOutputChanged(super::default_device_watch::DefaultRole),
     Shutdown,
 }
 
@@ -523,11 +524,12 @@ pub fn run_audio_pipeline(
     let render_ref_prod = Arc::new(std::sync::Mutex::new(render_ref_prod));
     let render_ref_cons = Arc::new(std::sync::Mutex::new(render_ref_cons));
 
-    // The user's device selections (None = the system default), kept so a
-    // default-device change only moves what follows the default, and so
-    // rebuilding the voice output keeps the chosen device.
-    let mut input_device_name = initial_input_device.clone();
-    let mut output_device_name = initial_output_device.clone();
+    // The user's device selections (None = the system default, or
+    // DEFAULT_COMMUNICATIONS_DEVICE on Windows), kept so a default-device
+    // change only moves what follows that role, and so rebuilding the voice
+    // output keeps the chosen device.
+    let mut input_device_name = super::audio_device::normalize_device_name(initial_input_device.clone());
+    let mut output_device_name = super::audio_device::normalize_device_name(initial_output_device.clone());
 
     // ── Build output stream first (we need its sample rate for input matching) ─
     let stream_stereo = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -822,26 +824,33 @@ pub fn run_audio_pipeline(
                 None => control_rx.try_recv(),
             };
             match next {
-                Ok(ControlMessage::DefaultInputChanged) => {
-                    if input_device_name.is_none() {
-                        log::info!("[pipeline] System default input changed — following it");
-                        follow_default.push_back(ControlMessage::SetInputDevice(None));
-                    } else if secondary_input.is_enabled() && secondary_input.device_name().is_none() {
-                        log::info!("[pipeline] System default input changed — following it for secondary input");
+                Ok(ControlMessage::DefaultInputChanged(role)) => {
+                    use super::default_device_watch::followed_default_role;
+                    if followed_default_role(input_device_name.as_deref()) == Some(role) {
+                        log::info!("[pipeline] System default input ({:?}) changed — following it", role);
+                        follow_default.push_back(ControlMessage::SetInputDevice(input_device_name.clone()));
+                    } else if secondary_input.is_enabled()
+                        && followed_default_role(secondary_input.device_name()) == Some(role)
+                    {
+                        log::info!("[pipeline] System default input ({:?}) changed — following it for secondary input", role);
                         secondary_input.reopen(&host, input_device_name.as_deref(), None);
                     }
                 }
-                Ok(ControlMessage::DefaultOutputChanged) => {
-                    if output_device_name.is_none() {
-                        log::info!("[pipeline] System default output changed — following it");
-                        follow_default.push_back(ControlMessage::SetOutputDevice(None));
-                    } else if chain.aec_enabled() && !studio_mode {
+                Ok(ControlMessage::DefaultOutputChanged(role)) => {
+                    use super::default_device_watch::{followed_default_role, DefaultRole};
+                    if followed_default_role(output_device_name.as_deref()) == Some(role) {
+                        log::info!("[pipeline] System default output ({:?}) changed — following it", role);
+                        follow_default.push_back(ControlMessage::SetOutputDevice(output_device_name.clone()));
+                    } else if chain.aec_enabled() && !studio_mode && role == DefaultRole::Console {
                         // Voice stays on its device; the echo canceller's
-                        // second stage follows the default (audit 2, C-6).
+                        // second stage follows the OS console default (audit 2, C-6).
                         aec.default_output_changed(&mut aec_cx!());
                     }
-                    if separate_stream_enabled && stream_output_device_name.is_none() {
-                        follow_default.push_back(ControlMessage::SetStreamOutputDevice(None));
+                    if separate_stream_enabled
+                        && followed_default_role(stream_output_device_name.as_deref()) == Some(role)
+                    {
+                        log::info!("[pipeline] System default output ({:?}) changed — following it for stream output", role);
+                        follow_default.push_back(ControlMessage::SetStreamOutputDevice(stream_output_device_name.clone()));
                     }
                 }
                 Ok(ControlMessage::Shutdown) => break 'main,
@@ -877,6 +886,7 @@ pub fn run_audio_pipeline(
                     user_volumes.insert(username, gain);
                 }
                 Ok(ControlMessage::SetInputDevice(name)) => {
+                    let name = super::audio_device::normalize_device_name(name);
                     log::info!("[pipeline] Hot-swapping input device to: {:?}", name);
                     // Mid-word: the talkspurt ends on the wire before the old
                     // device closes. The flagged frame makes the listener fade
@@ -929,6 +939,7 @@ pub fn run_audio_pipeline(
                     }
                 }
                 Ok(ControlMessage::SetSecondaryInput(enabled, device)) => {
+                    let device = super::audio_device::normalize_device_name(device);
                     log::info!("[pipeline] Secondary input: enabled={}, device={:?}", enabled, device);
                     secondary_input.configure(
                         &host,
@@ -940,6 +951,7 @@ pub fn run_audio_pipeline(
                     );
                 }
                 Ok(ControlMessage::SetSecondaryInputDevice(device)) => {
+                    let device = super::audio_device::normalize_device_name(device);
                     log::info!("[pipeline] Secondary input device: {:?}", device);
                     secondary_input.configure(
                         &host,
@@ -958,6 +970,7 @@ pub fn run_audio_pipeline(
                     secondary_input.set_processing(enabled);
                 }
                 Ok(ControlMessage::SetOutputDevice(name)) => {
+                    let name = super::audio_device::normalize_device_name(name);
                     log::info!("[pipeline] Hot-swapping output device to: {:?}", name);
                     output_device_name = name.clone();
                     // The old stream fades out before the rings it reads are
@@ -1003,6 +1016,7 @@ pub fn run_audio_pipeline(
                     }
                 }
                 Ok(ControlMessage::SetSeparateStreamOutput(enabled, device)) => {
+                    let device = super::audio_device::normalize_device_name(device);
                     log::info!("[pipeline] Separate stream output: enabled={}, device={:?}", enabled, device);
                     separate_stream_enabled = enabled;
                     stream_output_device_name = device.clone();
@@ -1059,6 +1073,7 @@ pub fn run_audio_pipeline(
                 }
                 Ok(ControlMessage::SetStreamOutputDevice(name)) => {
                     if separate_stream_enabled {
+                        let name = super::audio_device::normalize_device_name(name);
                         log::info!("[pipeline] Hot-swapping stream output device to: {:?}", name);
                         stream_output_device_name = name.clone();
                         if let Some(old) = stream_output.take() {

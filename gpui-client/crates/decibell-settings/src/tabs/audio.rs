@@ -644,14 +644,26 @@ fn device_selector(
     on_change: impl Fn(Option<String>, &mut App) + 'static,
     cx: &App,
 ) -> AnyElement {
+    use decibell_model::actions::voice::DEFAULT_COMMUNICATIONS_DEVICE;
     let theme = cx.theme();
-    let missing = selected.filter(|s| !devices.iter().any(|d| d.name.as_ref() == *s));
+    let effective_selected = match selected.filter(|s| !s.is_empty()) {
+        #[cfg(not(target_os = "windows"))]
+        Some(s) if s == DEFAULT_COMMUNICATIONS_DEVICE => None,
+        other => other,
+    };
+    let missing = effective_selected
+        .filter(|s| *s != DEFAULT_COMMUNICATIONS_DEVICE && !devices.iter().any(|d| d.name.as_ref() == *s));
     let mut options = vec![SelectOption::new(SharedString::default(), "Default").hint("Follows the system")];
+    #[cfg(target_os = "windows")]
+    options.push(
+        SelectOption::new(SharedString::new_static(DEFAULT_COMMUNICATIONS_DEVICE), "Default (Communications)")
+            .hint("Follows Windows communications device"),
+    );
     options.extend(devices.iter().map(|d| SelectOption::new(d.name.clone(), d.label.clone())));
     if let Some(m) = missing {
         options.push(SelectOption::new(SharedString::from(m.to_string()), m.to_string()).hint("Not connected").disabled(true));
     }
-    let value = SharedString::from(selected.unwrap_or("").to_string());
+    let value = SharedString::from(effective_selected.unwrap_or("").to_string());
     div()
         .rounded(theme.radius_md)
         .border_1()

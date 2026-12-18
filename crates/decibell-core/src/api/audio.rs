@@ -9,7 +9,9 @@
 use crate::api::CoreError;
 use crate::media::cue;
 
+pub use crate::media::audio_device::DEFAULT_COMMUNICATIONS_DEVICE;
 pub use crate::media::cue::Sound;
+pub use crate::media::default_device_watch::{followed_default_role, DefaultRole};
 
 /// Load an interface sound from a WAVE file's bytes (16-bit PCM, mono or
 /// stereo: the renderer's `assets/sounds/*.wav`). Keep the result; playing
@@ -129,4 +131,28 @@ pub fn watch_devices(watch: bool) -> bool {
         crate::media::device_watch::unsubscribe();
         false
     }
+}
+
+/// RAII handle for watching OS default output changes (Windows / macOS).
+/// Dropping it stops the watcher thread.
+pub struct DefaultOutputWatch(
+    #[allow(dead_code)] Option<crate::media::default_device_watch::DefaultDeviceWatch>,
+);
+
+/// Watch OS default output changes and invoke `on_change(role)` whenever the
+/// default output for `role` becomes a different device (or returns after being
+/// unplugged). Returns `None` on Linux (where PipeWire / PulseAudio reroute
+/// unpinned streams automatically) or if the watcher could not be started.
+pub fn watch_default_output(
+    on_change: impl Fn(DefaultRole) + Send + Sync + 'static,
+) -> Option<DefaultOutputWatch> {
+    let watch = crate::media::default_device_watch::DefaultDeviceWatch::start_with(
+        move |input, role| {
+            if !input {
+                on_change(role);
+            }
+            true
+        },
+    )?;
+    Some(DefaultOutputWatch(Some(watch)))
 }

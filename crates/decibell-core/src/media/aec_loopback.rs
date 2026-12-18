@@ -44,6 +44,12 @@ pub(crate) struct AecTargets {
 }
 
 /// Pure planner for primary + optional cascaded secondary AEC3 render targets.
+///
+/// `voice_device` / `stream_device`:
+/// - `None` (or `""`) follows the OS default output (`eConsole` on Windows).
+/// - `Some(DEFAULT_COMMUNICATIONS_DEVICE)` follows Windows' Default
+///   Communications Device (`eCommunications`, falling back to `eConsole`).
+/// - Any other `Some(name)` is an explicit device name.
 pub(crate) fn plan_aec_targets(
     voice_device: Option<&str>,
     separate_stream: bool,
@@ -51,6 +57,7 @@ pub(crate) fn plan_aec_targets(
     default_console: Option<&str>,
     default_comms: Option<&str>,
 ) -> AecTargets {
+    use super::audio_device::DEFAULT_COMMUNICATIONS_DEVICE;
     fn clean(opt: Option<&str>) -> Option<&str> {
         opt.map(str::trim).filter(|s| !s.is_empty())
     }
@@ -60,30 +67,41 @@ pub(crate) fn plan_aec_targets(
     let comms = clean(default_comms);
 
     // Effective physical device where Decibell's voice chat plays.
-    let eff_voice = voice.or(comms).or(console);
+    let eff_voice = match voice {
+        None => console,
+        Some(v) if v == DEFAULT_COMMUNICATIONS_DEVICE => comms.or(console),
+        Some(v) => Some(v),
+    };
 
-    // Primary target: explicit voice device, else Windows comms default when it
-    // differs from console default (so primary covers headset and secondary
-    // covers speakers), else None (follow OS default).
+    // Primary target: explicit voice device, or the Windows communications
+    // endpoint when selected and distinct from console default, else None
+    // (follow OS console default).
     let primary = match voice {
-        Some(v) => Some(v.to_string()),
-        None => match (comms, console) {
-            (Some(cm), Some(cn)) if cm != cn => Some(cm.to_string()),
+        None => None,
+        Some(v) if v == DEFAULT_COMMUNICATIONS_DEVICE => match (comms, console) {
+            (Some(cm), Some(cn)) if cm != cn => Some(DEFAULT_COMMUNICATIONS_DEVICE.to_string()),
             _ => None,
         },
+        Some(v) => Some(v.to_string()),
     };
 
     // Secondary candidate: separate stream output device (or OS console default
     // speakers) whenever it differs from the voice device.
-    let candidate = if separate_stream {
-        stream.or(console)
+    let (candidate_phys, candidate_target) = if separate_stream {
+        match stream {
+            None => (console, console.map(str::to_string)),
+            Some(s) if s == DEFAULT_COMMUNICATIONS_DEVICE => {
+                (comms.or(console), Some(DEFAULT_COMMUNICATIONS_DEVICE.to_string()))
+            }
+            Some(s) => (Some(s), Some(s.to_string())),
+        }
     } else {
-        console
+        (console, console.map(str::to_string))
     };
 
-    let secondary = match (candidate, eff_voice) {
-        (Some(cand), Some(ev)) if cand != ev => Some(cand.to_string()),
-        (Some(cand), None) if separate_stream && Some(cand) != voice => Some(cand.to_string()),
+    let secondary = match (candidate_phys, eff_voice) {
+        (Some(cand), Some(ev)) if cand != ev => candidate_target,
+        (Some(cand), None) if separate_stream && Some(cand) != voice => candidate_target,
         _ => None,
     };
 
@@ -965,6 +983,17 @@ mod windows_wasapi {
         target_name: Option<&str>,
     ) -> Result<IMMDevice, String> {
         if let Some(wanted) = target_name.filter(|s| !s.is_empty()) {
+            if wanted == super::super::audio_device::DEFAULT_COMMUNICATIONS_DEVICE {
+                if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, eCommunications) {
+                    return Ok(dev);
+                }
+                log::info!(
+                    "[aec-loopback] Windows default communications render endpoint unavailable; falling back to default console endpoint"
+                );
+                return enumerator
+                    .GetDefaultAudioEndpoint(eRender, eConsole)
+                    .map_err(|e| format!("GetDefaultAudioEndpoint(eRender, eConsole): {}", e));
+            }
             if let Ok(collection) = enumerator.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) {
                 let count = collection.GetCount().unwrap_or(0);
                 for i in 0..count {
@@ -1203,20 +1232,31 @@ pub(crate) mod tests {
             plan_aec_targets(Some("speakers"), true, Some("speakers"), Some("speakers"), None),
             AecTargets { primary: Some("speakers".into()), secondary: None }
         );
-        // 6. Windows default: comms = Headset, console = Speakers -> dual AEC3.
+        // 6. Windows "Default" (eConsole) even when comms differs -> 1 AEC3 on eConsole.
         assert_eq!(
             plan_aec_targets(None, false, None, Some("Speakers"), Some("Headset")),
-            AecTargets { primary: Some("Headset".into()), secondary: Some("Speakers".into()) }
-        );
-        // 7. Windows default: comms == console -> 1 AEC3.
-        assert_eq!(
-            plan_aec_targets(None, false, None, Some("Speakers"), Some("Speakers")),
             AecTargets { primary: None, secondary: None }
         );
-        // 8. Separate stream output on speakers when voice follows default (headset).
+        // 7. Windows "Default (Communications)" when comms != console -> dual AEC3.
+        let comms = super::super::audio_device::DEFAULT_COMMUNICATIONS_DEVICE;
+        assert_eq!(
+            plan_aec_targets(Some(comms), false, None, Some("Speakers"), Some("Headset")),
+            AecTargets { primary: Some(comms.into()), secondary: Some("Speakers".into()) }
+        );
+        // 8. Windows "Default (Communications)" when comms == console -> 1 AEC3.
+        assert_eq!(
+            plan_aec_targets(Some(comms), false, None, Some("Speakers"), Some("Speakers")),
+            AecTargets { primary: None, secondary: None }
+        );
+        // 9. Separate stream output on speakers when voice follows default (headset).
         assert_eq!(
             plan_aec_targets(None, true, Some("speakers"), Some("headset"), None),
             AecTargets { primary: None, secondary: Some("speakers".into()) }
+        );
+        // 10. Separate stream output on Windows comms while voice follows eConsole (speakers).
+        assert_eq!(
+            plan_aec_targets(None, true, Some(comms), Some("Speakers"), Some("Headset")),
+            AecTargets { primary: None, secondary: Some(comms.into()) }
         );
     }
 

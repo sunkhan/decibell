@@ -30,6 +30,7 @@ use ringbuf::{
 use rubato::Resampler;
 
 use super::audio_device::make_sinc_resampler;
+use super::default_device_watch::{followed_default_role, DefaultDeviceWatch, DefaultRole};
 
 // ── Sounds ───────────────────────────────────────────────────────────────────
 
@@ -428,6 +429,9 @@ struct Router {
     live: Option<Arc<CueBus>>,
     standalone: Option<Standalone>,
     ring: Option<Ring>,
+    /// Watches OS default output changes while ringing outside voice on a
+    /// default device (Windows / macOS; always None on Linux and for one-shots).
+    ring_watch: Option<DefaultDeviceWatch>,
     next_id: u64,
     generation: u64,
 }
@@ -498,6 +502,40 @@ impl Router {
         self.route(&ring.sound, id, true, ring.gain, ring.device.as_deref());
         self.ring = Some(Ring { id, ..ring });
     }
+
+    /// Reopen the standalone ring stream on the updated OS default output
+    /// (fading out the old stream over 5 ms so it closes cleanly).
+    fn reopen_standalone_ring(&mut self) {
+        if self.live.is_some() {
+            return;
+        }
+        let Some(ring) = self.ring.take() else { return };
+        self.stop_everywhere(ring.id);
+        self.standalone = None;
+        let id = self.id();
+        self.route(&ring.sound, id, true, ring.gain, ring.device.as_deref());
+        self.ring = Some(Ring { id, ..ring });
+    }
+
+    /// Ensure `ring_watch` runs iff a ring is active outside voice on a default
+    /// output. Returns any old watcher to drop outside `ROUTER`'s lock.
+    fn sync_ring_watch(&mut self) -> Option<DefaultDeviceWatch> {
+        let wanted: Option<DefaultRole> = if self.live.is_none() {
+            self.ring.as_ref().and_then(|ring| followed_default_role(ring.device.as_deref()))
+        } else {
+            None
+        };
+        let old = self.ring_watch.take();
+        if let Some(wanted_role) = wanted {
+            self.ring_watch = DefaultDeviceWatch::start_with(move |input, role| {
+                if !input && role == wanted_role {
+                    with_router(|r| r.reopen_standalone_ring());
+                }
+                true
+            });
+        }
+        old
+    }
 }
 
 /// Play `sound` once at unity gain. `device`: where the cue stream opens when no
@@ -522,28 +560,32 @@ pub fn start_ring(sound: &Sound, device: Option<&str>) {
 /// Loop `sound` until `stop_ring` scaled by `gain` (`0.0..=2.0`). A ring
 /// already playing is replaced.
 pub fn start_ring_with_gain(sound: &Sound, device: Option<&str>, gain: f32) {
-    with_router(|r| {
+    let old_watch = with_router(|r| {
         if let Some(old) = r.ring.take() {
             r.stop_everywhere(old.id);
         }
         let id = r.id();
         r.route(sound, id, true, gain, device);
         r.ring = Some(Ring { id, sound: sound.clone(), device: device.map(str::to_string), gain });
+        r.sync_ring_watch()
     });
+    drop(old_watch);
 }
 
 /// End the ring (5 ms fade). Idempotent.
 pub fn stop_ring() {
-    with_router(|r| {
+    let old_watch = with_router(|r| {
         if let Some(ring) = r.ring.take() {
             r.stop_everywhere(ring.id);
         }
+        r.sync_ring_watch()
     });
+    drop(old_watch);
 }
 
 /// A voice output with this bus went live: sounds play in its mix from now.
 pub(crate) fn register_live(bus: &Arc<CueBus>) {
-    with_router(|r| {
+    let old_watch = with_router(|r| {
         // Stop the ring where it plays before the route changes.
         let ring = r.ring.take();
         if let Some(ring) = &ring {
@@ -555,22 +597,28 @@ pub(crate) fn register_live(bus: &Arc<CueBus>) {
             r.route(&ring.sound, id, true, ring.gain, ring.device.as_deref());
             r.ring = Some(Ring { id, ..ring });
         }
+        r.sync_ring_watch()
     });
+    drop(old_watch);
 }
 
 /// That output is going away: later sounds play elsewhere; what it is
 /// playing finishes on it (the pipeline waits for `busy() == 0`), except the
 /// ring, which moves.
 pub(crate) fn retire_live(bus: &Arc<CueBus>) {
-    with_router(|r| {
+    let old_watch = with_router(|r| {
         if r.live.as_ref().is_some_and(|l| Arc::ptr_eq(l, bus)) {
             if let Some(ring) = &r.ring {
                 bus.stop(ring.id);
             }
             r.live = None;
             r.move_ring();
+            r.sync_ring_watch()
+        } else {
+            None
         }
     });
+    drop(old_watch);
 }
 
 /// 250 ms of silence after the last sound: the device's own buffer (40 ms

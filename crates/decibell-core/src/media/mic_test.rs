@@ -11,17 +11,18 @@
 //! the device. A voice session or call holds the microphone itself: a test is
 //! refused while one runs and stopped when one starts.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use ringbuf::{traits::{Observer, Producer, Split}, HeapProd, HeapRb};
+use ringbuf::{traits::{Consumer, Observer, Producer, Split}, HeapProd, HeapRb};
 use rubato::{Resampler, SincFixedOut};
 
 use super::aec_loopback::AecLoopback;
-use super::audio_device::make_sinc_resampler;
+use super::audio_device::{make_sinc_resampler, normalize_device_name};
 use super::capture_chain::{rms_db, CaptureChain, ClipDetector, TxGate};
 use super::codec::{FRAME_SIZE, SAMPLE_RATE};
+use super::default_device_watch::{followed_default_role, DefaultDeviceWatch, DefaultRole};
 use super::secondary_input::{mix_frames_i16, SecondaryInput};
 use super::voice_gate::Gate as VoiceGate;
 
@@ -246,13 +247,40 @@ impl LoopbackOut {
     }
 }
 
-fn run(device: Option<String>, processing: Processing, level: LevelSink, stop: Arc<AtomicBool>) {
+const DIRTY_IN_CONSOLE: u8 = 1 << 0;
+const DIRTY_IN_COMMS: u8 = 1 << 1;
+const DIRTY_OUT_CONSOLE: u8 = 1 << 2;
+const DIRTY_OUT_COMMS: u8 = 1 << 3;
+
+#[inline]
+fn dirty_bit(input: bool, role: DefaultRole) -> u8 {
+    match (input, role) {
+        (true, DefaultRole::Console) => DIRTY_IN_CONSOLE,
+        (true, DefaultRole::Communications) => DIRTY_IN_COMMS,
+        (false, DefaultRole::Console) => DIRTY_OUT_CONSOLE,
+        (false, DefaultRole::Communications) => DIRTY_OUT_COMMS,
+    }
+}
+
+#[inline]
+fn role_dirty(flags: u8, input: bool, wanted: Option<DefaultRole>) -> bool {
+    wanted.is_some_and(|role| (flags & dirty_bit(input, role)) != 0)
+}
+
+fn run(device: Option<String>, mut processing: Processing, level: LevelSink, stop: Arc<AtomicBool>) {
+    let device = normalize_device_name(device);
+    processing.output_device = normalize_device_name(processing.output_device);
+    processing.secondary_device = normalize_device_name(processing.secondary_device);
+
     // As the voice pipeline: ~1 s of capture ring at 48 kHz.
     let (prod, mut cons) = HeapRb::<i16>::new(FRAME_SIZE * 48).split();
     let prod = Arc::new(Mutex::new(prod));
-    let Some((stream, rate)) = opener()(device.as_deref(), prod, std::thread::current()) else {
-        log::warn!("[mic-test] couldn't open the input device ({:?})", device);
-        return;
+    let (mut stream, rate) = match opener()(device.as_deref(), Arc::clone(&prod), std::thread::current()) {
+        Some((s, r)) => (Some(s), r),
+        None => {
+            log::warn!("[mic-test] couldn't open the input device ({:?})", device);
+            return;
+        }
     };
     let mut loopback = processing
         .loopback
@@ -260,6 +288,7 @@ fn run(device: Option<String>, processing: Processing, level: LevelSink, stop: A
         .flatten();
     let mut chain = CaptureChain::new(rate);
     chain.set_input_gain(processing.input_gain);
+    let want_aec_loopback = !processing.studio_mode && processing.echo_cancellation && !processing.loopback;
     let mut aec_loopback = if !processing.studio_mode && processing.echo_cancellation {
         chain.set_aec(true);
         // Never capture system loopback while "Hear myself" (`loopback`) plays
@@ -301,12 +330,82 @@ fn run(device: Option<String>, processing: Processing, level: LevelSink, stop: A
             Some(std::thread::current()),
         );
     }
+
+    // Follow OS default device changes (Windows / macOS) for whichever streams
+    // in this mic test are set to "Default" or "Default (Communications)".
+    // None on Linux, and skipped when every active stream is pinned explicitly.
+    let primary_role = followed_default_role(device.as_deref());
+    let secondary_role = processing
+        .secondary_enabled
+        .then(|| followed_default_role(processing.secondary_device.as_deref()))
+        .flatten();
+    let loopback_role = processing
+        .loopback
+        .then(|| followed_default_role(processing.output_device.as_deref()))
+        .flatten();
+    let aec_role = want_aec_loopback
+        .then(|| followed_default_role(processing.output_device.as_deref()))
+        .flatten();
+    let dirty_defaults = Arc::new(AtomicU8::new(0));
+    let _default_watch = if primary_role.is_some()
+        || secondary_role.is_some()
+        || loopback_role.is_some()
+        || aec_role.is_some()
+    {
+        let dirty = Arc::clone(&dirty_defaults);
+        let me = std::thread::current();
+        DefaultDeviceWatch::start_with(move |input, role| {
+            dirty.fetch_or(dirty_bit(input, role), Ordering::Release);
+            me.unpark();
+            true
+        })
+    } else {
+        None
+    };
+
     let silence = [0i16; FRAME_SIZE];
     GATE_OPEN.store(false, Ordering::Release);
     MIC_CLIPPING.store(false, Ordering::Release);
     // The voice pipeline's cadence: every third frame's level.
     let mut frames = 0u32;
     while !stop.load(Ordering::Acquire) {
+        let dirty = dirty_defaults.swap(0, Ordering::AcqRel);
+        if dirty != 0 {
+            if role_dirty(dirty, true, primary_role) {
+                log::info!("[mic-test] OS default input changed — reopening mic test input ({:?})", device);
+                stream = None;
+                while cons.try_pop().is_some() {}
+                chain.clear_capture();
+                if let Some((new_stream, new_rate)) =
+                    opener()(device.as_deref(), Arc::clone(&prod), std::thread::current())
+                {
+                    stream = Some(new_stream);
+                    chain.set_input_rate(new_rate);
+                    chain.reset_processor();
+                }
+                if processing.secondary_enabled {
+                    let host = cpal::default_host();
+                    secondary.reopen(&host, device.as_deref(), Some(std::thread::current()));
+                }
+            } else if role_dirty(dirty, true, secondary_role) {
+                log::info!("[mic-test] OS default input changed — reopening secondary input");
+                let host = cpal::default_host();
+                secondary.reopen(&host, device.as_deref(), Some(std::thread::current()));
+            }
+            if role_dirty(dirty, false, loopback_role) {
+                log::info!("[mic-test] OS default output changed — reopening loopback output");
+                drop(loopback.take());
+                loopback = LoopbackOut::open(processing.output_device.as_deref(), processing.output_volume);
+            }
+            if role_dirty(dirty, false, aec_role) && loopback.is_none() {
+                log::info!("[mic-test] OS default output changed — reopening AEC loopback");
+                drop(aec_loopback.take());
+                aec_loopback = AecLoopback::start(processing.output_device.as_deref());
+                aec_render_rate = SAMPLE_RATE;
+                chain.set_render_rate(aec_render_rate);
+                chain.reset_processor();
+            }
+        }
         if let Some(ref mut lb) = aec_loopback {
             if lb.is_failed() {
                 aec_loopback = None;
@@ -383,6 +482,7 @@ fn run(device: Option<String>, processing: Processing, level: LevelSink, stop: A
     }
     GATE_OPEN.store(false, Ordering::Release);
     MIC_CLIPPING.store(false, Ordering::Release);
+    drop(_default_watch);
     drop(loopback);
     drop(stream);
     // The meter rests (the renderer's test set -96 as it ended).

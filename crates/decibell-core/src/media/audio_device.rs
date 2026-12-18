@@ -35,70 +35,45 @@ pub fn make_sinc_resampler(from_rate: u32, to_rate: u32, chunk_size: usize, chan
     ).expect("failed to create sinc resampler")
 }
 
-// ── Windows: default communications device ───────────────────────────────────
+// ── Windows: default device (`eConsole`) vs communications (`eCommunications`) ─
 //
-// CPAL's default_input_device / default_output_device use the eConsole role,
-// which is the "Default Device" in Windows Sound settings. For a voice chat app
-// we want the "Default Communications Device" (eCommunications) instead, since
-// many users set their headset as comms device and speakers as default.
+// CPAL's `default_input_device` / `default_output_device` use the `eConsole`
+// role ("Default Device" in Windows 11 Quick Settings and Settings → System →
+// Sound). That is what `"Default"` (`None`) follows everywhere so switching the
+// OS default device in Windows 11 moves Decibell immediately.
+//
+// Users who want voice (or any picker) to follow Windows' separate "Default
+// Communications Device" (`eCommunications`, e.g. dual-endpoint Game/Chat
+// headsets) can pick `"Default (Communications)"`, stored as
+// [`DEFAULT_COMMUNICATIONS_DEVICE`].
 
-#[cfg(target_os = "windows")]
-fn default_comms_device_name(input: bool) -> Option<String> {
-    use windows::Win32::Media::Audio::*;
-    use windows::Win32::System::Com::{*, STGM};
-    use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-    unsafe {
-        // COM must be initialized on this thread
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+/// Saved device-name sentinel for Windows' "Default Communications Device"
+/// (`eCommunications`), distinct from `None` (system "Default", `eConsole`).
+/// On non-Windows platforms this resolves to the OS default.
+pub const DEFAULT_COMMUNICATIONS_DEVICE: &str = "__default_communications__";
 
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-
-        let flow = if input { eCapture } else { eRender };
-        let device = enumerator.GetDefaultAudioEndpoint(flow, eCommunications).ok()?;
-
-        // STGM_READ = 0
-        let store = device.OpenPropertyStore(STGM(0)).ok()?;
-        let prop = store.GetValue(&PKEY_Device_FriendlyName).ok()?;
-
-        // The friendly name is a VT_LPWSTR PROPVARIANT
-        let name = prop.to_string();
-        if name.is_empty() { None } else { Some(name) }
-    }
+/// True when `device_name` names the Windows Default Communications sentinel.
+#[inline]
+pub fn is_default_communications_device(device_name: Option<&str>) -> bool {
+    device_name == Some(DEFAULT_COMMUNICATIONS_DEVICE)
 }
 
-/// Get the default device for voice — on Windows, prefer the communications
-/// device; on Linux, just use CPAL's default.
-///
-/// Last-resort fallback: if both the platform-specific path AND CPAL's
-/// `default_*_device()` come up empty, pick the first device from the
-/// host's enumeration. We've seen this on Windows with SteelSeries Sonar
-/// (and similar virtual-driver setups) where Windows' default endpoint
-/// lookup fails even though the host has perfectly usable devices. Same
-/// shape fires on any OS where the user's audio state is unusual but
-/// real devices exist. Without this final fallback the voice pipeline
-/// gives up before the user has a chance to pick a device from
-/// Settings → Audio.
-pub fn get_default_device(host: &cpal::Host, input: bool) -> Option<cpal::Device> {
-    #[cfg(target_os = "windows")]
-    {
-        // Try to find the communications device by name in CPAL's list
-        if let Some(comms_name) = default_comms_device_name(input) {
-            let devices = if input {
-                host.input_devices()
-            } else {
-                host.output_devices()
-            };
-            if let Ok(mut devs) = devices {
-                if let Some(d) = devs.find(|d| d.name().map(|n| n == comms_name).unwrap_or(false)) {
-                    log::info!("[pipeline] Using Windows communications device: {}", comms_name);
-                    return Some(d);
-                }
-            }
-            log::info!("[pipeline] Communications device '{}' not found in CPAL, falling back to default", comms_name);
-        }
-    }
+/// Normalize an optional device name from settings/API: empty string becomes `None`.
+#[inline]
+pub fn normalize_device_name(device_name: Option<String>) -> Option<String> {
+    device_name.filter(|s| !s.is_empty())
+}
 
+/// Get the OS default device (`eConsole` on Windows, CPAL default elsewhere).
+///
+/// Last-resort fallback: if CPAL's `default_*_device()` comes up empty, pick
+/// the first device from the host's enumeration. We've seen this on Windows
+/// with SteelSeries Sonar (and similar virtual-driver setups) where Windows'
+/// default endpoint lookup fails even though the host has perfectly usable
+/// devices. Same shape fires on any OS where the user's audio state is unusual
+/// but real devices exist. Without this final fallback the voice pipeline gives
+/// up before the user has a chance to pick a device from Settings → Audio.
+pub fn get_default_device(host: &cpal::Host, input: bool) -> Option<cpal::Device> {
     let cpal_default = if input {
         host.default_input_device()
     } else {
@@ -123,6 +98,36 @@ pub fn get_default_device(host: &cpal::Host, input: bool) -> Option<cpal::Device
         );
     }
     Some(picked)
+}
+
+/// Get Windows' Default Communications Device (`eCommunications`), falling back
+/// to [`get_default_device`] (`eConsole` → first available) if unavailable.
+/// On non-Windows platforms this is identical to [`get_default_device`].
+pub fn get_default_communications_device(host: &cpal::Host, input: bool) -> Option<cpal::Device> {
+    #[cfg(target_os = "windows")]
+    {
+        let comms = if input {
+            cpal::platform::WasapiDevice::default_communications_input()
+        } else {
+            cpal::platform::WasapiDevice::default_communications_output()
+        };
+        if let Some(dev) = comms {
+            let d = cpal::Device::from(dev);
+            if let Ok(name) = d.name() {
+                log::info!(
+                    "[pipeline] Using Windows default communications {} device: {}",
+                    if input { "input" } else { "output" },
+                    name,
+                );
+            }
+            return Some(d);
+        }
+        log::info!(
+            "[pipeline] No Windows default communications {} device; falling back to default",
+            if input { "input" } else { "output" },
+        );
+    }
+    get_default_device(host, input)
 }
 
 /// Held while a stream is opened. Streams are opened from more than one thread
@@ -196,11 +201,16 @@ fn pulse_routed_device(host: &cpal::Host, node_name: &str, input: bool) -> Optio
 
 /// Resolve a stored input-device name to a CPAL capture device. On Linux this
 /// routes the pactl node name through Pulse/PipeWire (see `pulse_routed_device`);
-/// elsewhere it matches CPAL's own device names directly.
+/// elsewhere it matches CPAL's own device names directly. `None` (or `""`) uses
+/// the OS default (`eConsole` on Windows); [`DEFAULT_COMMUNICATIONS_DEVICE`]
+/// uses Windows' Default Communications Device (`eCommunications`).
 fn resolve_capture_device(host: &cpal::Host, device_name: Option<&str>) -> Option<cpal::Device> {
-    let Some(name) = device_name else {
+    let Some(name) = device_name.filter(|s| !s.is_empty()) else {
         return get_default_device(host, true);
     };
+    if name == DEFAULT_COMMUNICATIONS_DEVICE {
+        return get_default_communications_device(host, true);
+    }
     #[cfg(target_os = "linux")]
     { pulse_routed_device(host, name, true) }
     #[cfg(not(target_os = "linux"))]
@@ -219,43 +229,83 @@ fn resolve_capture_device(host: &cpal::Host, device_name: Option<&str>) -> Optio
 /// device (so we don't open two streams on the same mic, which causes +6 dB
 /// comb-filtering or exclusive-mode driver errors).
 pub(crate) fn same_capture_device(host: &cpal::Host, primary: Option<&str>, secondary: Option<&str>) -> bool {
+    let primary = primary.filter(|s| !s.is_empty());
+    let secondary = secondary.filter(|s| !s.is_empty());
     if primary == secondary {
         return true;
     }
-    let default_name = || -> Option<String> {
-        #[cfg(target_os = "linux")]
-        {
-            let _ = host;
-            let out = std::process::Command::new("pactl")
-                .args(["get-default-source"])
-                .output()
-                .ok()?;
-            if !out.status.success() {
-                return None;
+    let resolve_name = |sel: Option<&str>| -> Option<String> {
+        match sel {
+            None => {
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = host;
+                    let out = std::process::Command::new("pactl")
+                        .args(["get-default-source"])
+                        .output()
+                        .ok()?;
+                    if !out.status.success() {
+                        return None;
+                    }
+                    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                    (!s.is_empty()).then_some(s)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    get_default_device(host, true).and_then(|d| d.name().ok())
+                }
             }
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            (!s.is_empty()).then_some(s)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            get_default_device(host, true).and_then(|d| d.name().ok())
+            Some(DEFAULT_COMMUNICATIONS_DEVICE) => {
+                #[cfg(target_os = "windows")]
+                {
+                    get_default_communications_device(host, true).and_then(|d| d.name().ok())
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    // Same as system default off Windows.
+                    #[cfg(target_os = "linux")]
+                    {
+                        let _ = host;
+                        let out = std::process::Command::new("pactl")
+                            .args(["get-default-source"])
+                            .output()
+                            .ok()?;
+                        if !out.status.success() {
+                            return None;
+                        }
+                        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        (!s.is_empty()).then_some(s)
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        get_default_device(host, true).and_then(|d| d.name().ok())
+                    }
+                }
+            }
+            Some(explicit) => Some(explicit.to_string()),
         }
     };
-    match (primary, secondary) {
-        (None, Some(explicit)) | (Some(explicit), None) => {
-            default_name().is_some_and(|def| def == explicit)
+    let is_virtual = |s: Option<&str>| s.is_none() || s == Some(DEFAULT_COMMUNICATIONS_DEVICE);
+    if is_virtual(primary) || is_virtual(secondary) {
+        if let (Some(a), Some(b)) = (resolve_name(primary), resolve_name(secondary)) {
+            return a == b;
         }
-        _ => false,
     }
+    false
 }
 
 /// Resolve a stored output-device name to a CPAL playback device. On Linux this
 /// routes the pactl node name through Pulse/PipeWire; elsewhere it matches
-/// CPAL's own device names directly.
+/// CPAL's own device names directly. `None` (or `""`) uses the OS default
+/// (`eConsole` on Windows); [`DEFAULT_COMMUNICATIONS_DEVICE`] uses Windows'
+/// Default Communications Device (`eCommunications`).
 fn resolve_playback_device(host: &cpal::Host, device_name: Option<&str>) -> Option<cpal::Device> {
-    let Some(name) = device_name else {
+    let Some(name) = device_name.filter(|s| !s.is_empty()) else {
         return get_default_device(host, false);
     };
+    if name == DEFAULT_COMMUNICATIONS_DEVICE {
+        return get_default_communications_device(host, false);
+    }
     #[cfg(target_os = "linux")]
     { pulse_routed_device(host, name, false) }
     #[cfg(not(target_os = "linux"))]
@@ -2167,5 +2217,68 @@ pub(crate) mod mix_tests {
 
         assert_eq!(std::env::var_os("PULSE_SINK"), prev_sink, "PULSE_SINK was modified on fallback");
         assert_eq!(std::env::var_os("PULSE_SOURCE"), prev_source, "PULSE_SOURCE was modified on fallback");
+    }
+
+    #[test]
+    fn device_name_normalization_and_comms_sentinel() {
+        assert_eq!(normalize_device_name(None), None);
+        assert_eq!(normalize_device_name(Some(String::new())), None);
+        assert_eq!(normalize_device_name(Some("Speakers".into())), Some("Speakers".into()));
+        assert_eq!(
+            normalize_device_name(Some(DEFAULT_COMMUNICATIONS_DEVICE.into())),
+            Some(DEFAULT_COMMUNICATIONS_DEVICE.into())
+        );
+        assert!(!is_default_communications_device(None));
+        assert!(!is_default_communications_device(Some("Speakers")));
+        assert!(is_default_communications_device(Some(DEFAULT_COMMUNICATIONS_DEVICE)));
+    }
+
+    /// On Windows, `None` ("Default") resolves to `eConsole` (CPAL's default),
+    /// while `Some(DEFAULT_COMMUNICATIONS_DEVICE)` resolves to `eCommunications`.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_default_follows_console_and_sentinel_follows_communications() {
+        let host = cpal::default_host();
+        for input in [true, false] {
+            let expected_console = if input {
+                host.default_input_device().and_then(|d| d.name().ok())
+            } else {
+                host.default_output_device().and_then(|d| d.name().ok())
+            };
+            if let Some(expected) = expected_console {
+                let resolved = if input {
+                    resolve_capture_device(&host, None)
+                } else {
+                    resolve_playback_device(&host, None)
+                }
+                .and_then(|d| d.name().ok());
+                assert_eq!(
+                    resolved.as_deref(),
+                    Some(expected.as_str()),
+                    "Default (None) must resolve to Windows eConsole"
+                );
+            }
+
+            let expected_comms = if input {
+                cpal::platform::WasapiDevice::default_communications_input()
+            } else {
+                cpal::platform::WasapiDevice::default_communications_output()
+            }
+            .map(cpal::Device::from)
+            .and_then(|d| d.name().ok());
+            if let Some(expected) = expected_comms {
+                let resolved = if input {
+                    resolve_capture_device(&host, Some(DEFAULT_COMMUNICATIONS_DEVICE))
+                } else {
+                    resolve_playback_device(&host, Some(DEFAULT_COMMUNICATIONS_DEVICE))
+                }
+                .and_then(|d| d.name().ok());
+                assert_eq!(
+                    resolved.as_deref(),
+                    Some(expected.as_str()),
+                    "DEFAULT_COMMUNICATIONS_DEVICE must resolve to Windows eCommunications"
+                );
+            }
+        }
     }
 }

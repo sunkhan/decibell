@@ -331,6 +331,18 @@ impl Device {
         }
     }
 
+    /// Decibell: Windows Default Communications input endpoint (`eCommunications`),
+    /// resolved directly by `IMMDevice` handle without friendly-name matching.
+    pub fn default_communications_input() -> Option<Self> {
+        default_device_for_role(Audio::eCapture, Audio::eCommunications)
+    }
+
+    /// Decibell: Windows Default Communications output endpoint (`eCommunications`),
+    /// resolved directly by `IMMDevice` handle without friendly-name matching.
+    pub fn default_communications_output() -> Option<Self> {
+        default_device_for_role(Audio::eRender, Audio::eCommunications)
+    }
+
     #[inline]
     fn from_immdevice(device: Audio::IMMDevice) -> Self {
         Device {
@@ -914,15 +926,19 @@ impl Iterator for Devices {
     }
 }
 
-fn default_device(data_flow: Audio::EDataFlow) -> Option<Device> {
+fn default_device_for_role(data_flow: Audio::EDataFlow, role: Audio::ERole) -> Option<Device> {
     unsafe {
         let device = get_enumerator()
             .0
-            .GetDefaultAudioEndpoint(data_flow, Audio::eConsole)
+            .GetDefaultAudioEndpoint(data_flow, role)
             .ok()?;
         // TODO: check specifically for `E_NOTFOUND`, and panic otherwise
         Some(Device::from_immdevice(device))
     }
+}
+
+fn default_device(data_flow: Audio::EDataFlow) -> Option<Device> {
+    default_device_for_role(data_flow, Audio::eConsole)
 }
 
 pub fn default_input_device() -> Option<Device> {

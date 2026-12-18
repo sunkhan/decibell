@@ -70,6 +70,11 @@ pub enum Drag {
     AudioVolume,
 }
 
+enum PlaybackWake {
+    Status,
+    DefaultOutput(decibell_model::actions::voice::DefaultRole),
+}
+
 struct Playing {
     media: ActiveMedia,
     player: Player,
@@ -103,13 +108,19 @@ pub struct Playback {
     idle_timer: Option<Task<()>>,
     click_timer: Option<Task<()>>,
     provider: Option<SourceProvider>,
-    changed: futures::channel::mpsc::UnboundedSender<()>,
+    changed: futures::channel::mpsc::UnboundedSender<PlaybackWake>,
     channel: Option<ChannelId>,
     /// The open DM conversation (`model.dm.list.active_peer`).
     conversation: Option<Uid>,
     volumes: (f64, bool, f64, bool),
     /// The saved name of the device players open their sound on ([`output_device`]).
     output: Option<String>,
+    /// Active OS default-output watcher while a player is open on a default role
+    /// (Windows / macOS; always None on Linux, at rest, or with an explicit device).
+    default_output_watch: Option<(
+        decibell_model::actions::voice::DefaultRole,
+        decibell_model::actions::voice::DefaultOutputWatch,
+    )>,
     /// (channel, attachment, picture): the frame each played video stopped on, newest last
     /// (`setVideoPoster`; as many per channel as positions, gone with the channel).
     posters: Vec<(ChannelId, i64, decibell_video::Still)>,
@@ -207,12 +218,36 @@ impl Playback {
         }
         let Some(model) = cx.try_global::<Model>().cloned() else { return };
         let entity = cx.new(|cx: &mut Context<Playback>| {
-            let (changed, mut changes) = futures::channel::mpsc::unbounded::<()>();
-            // Every player's "my status changed" lands here: one wake for however many.
+            let (changed, mut changes) = futures::channel::mpsc::unbounded::<PlaybackWake>();
+            // Every player's "my status changed" and OS default-output notifications land here:
+            // one wake for however many.
             let pump = cx.spawn(async move |this, cx| {
-                while changes.next().await.is_some() {
-                    while changes.try_recv().is_ok() {}
-                    if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
+                while let Some(first) = changes.next().await {
+                    let mut status = false;
+                    let mut roles: [bool; 2] = [false; 2];
+                    let mut record = |wake: PlaybackWake| match wake {
+                        PlaybackWake::Status => status = true,
+                        PlaybackWake::DefaultOutput(decibell_model::actions::voice::DefaultRole::Console) => roles[0] = true,
+                        PlaybackWake::DefaultOutput(decibell_model::actions::voice::DefaultRole::Communications) => roles[1] = true,
+                    };
+                    record(first);
+                    while let Ok(more) = changes.try_recv() {
+                        record(more);
+                    }
+                    if this
+                        .update(cx, |this, cx| {
+                            if roles[0] {
+                                this.os_default_output_changed(decibell_model::actions::voice::DefaultRole::Console);
+                            }
+                            if roles[1] {
+                                this.os_default_output_changed(decibell_model::actions::voice::DefaultRole::Communications);
+                            }
+                            if status {
+                                this.refresh(cx);
+                            }
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -255,6 +290,7 @@ impl Playback {
                 conversation: model.dm.list.read(cx).active_peer,
                 volumes: volumes(cx),
                 output: output_device(cx),
+                default_output_watch: None,
                 posters: Vec::new(),
                 left: None,
                 #[cfg(feature = "fixtures")]
@@ -350,7 +386,7 @@ impl Playback {
             volume: if video { video_volume } else { audio_volume } as f32,
             muted: if video { video_muted } else { audio_muted },
             on_change: Box::new(move || {
-                let _ = changed.unbounded_send(());
+                let _ = changed.unbounded_send(PlaybackWake::Status);
             }),
         });
         let status = player.status();
@@ -416,6 +452,7 @@ impl Playback {
             self.fullscreen = false;
         }
         self.timers(cx);
+        self.sync_default_output_watch();
         cx.notify();
     }
 
@@ -441,6 +478,7 @@ impl Playback {
             playing.player.toggle();
         }
         self.timers(cx);
+        self.sync_default_output_watch();
     }
 
     /// Leaving a channel stops what plays in it (`clearChannel`).
@@ -494,6 +532,40 @@ impl Playback {
             return;
         }
         self.output = now;
+        self.sync_default_output_watch();
+        for playing in self.video.iter().chain(&self.audio) {
+            playing.player.set_output(decibell_media::device_output(self.output.clone()));
+        }
+    }
+
+    /// Keep an OS default-output watcher alive only while a player is open on a
+    /// default device (Windows / macOS; no-op on Linux or with an explicit device).
+    fn sync_default_output_watch(&mut self) {
+        use decibell_model::actions::voice::{followed_default_role, watch_default_output};
+        let active = self.video.is_some() || self.audio.is_some();
+        let want = active.then(|| followed_default_role(self.output.as_deref())).flatten();
+        if self.default_output_watch.as_ref().map(|(r, _)| *r) == want {
+            return;
+        }
+        self.default_output_watch = None;
+        if let Some(role) = want {
+            let tx = self.changed.clone();
+            if let Some(watch) = watch_default_output(move |changed| {
+                if changed == role {
+                    let _ = tx.unbounded_send(PlaybackWake::DefaultOutput(changed));
+                }
+            }) {
+                self.default_output_watch = Some((role, watch));
+            }
+        }
+    }
+
+    /// The OS default output for `role` changed while playback follows it: move
+    /// active players smoothly to the new endpoint.
+    fn os_default_output_changed(&mut self, role: decibell_model::actions::voice::DefaultRole) {
+        if decibell_model::actions::voice::followed_default_role(self.output.as_deref()) != Some(role) {
+            return;
+        }
         for playing in self.video.iter().chain(&self.audio) {
             playing.player.set_output(decibell_media::device_output(self.output.clone()));
         }
@@ -792,6 +864,7 @@ impl Playback {
             video.player.set_visible(on || self.video_visible);
         }
         self.timers(cx);
+        self.sync_default_output_watch();
         cx.notify();
     }
 

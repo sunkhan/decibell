@@ -44,11 +44,17 @@ pub trait OutputStream {
     }
 }
 
+/// Saved device-name sentinel for Windows' "Default Communications Device"
+/// (`eCommunications`), matching `decibell_core::media::audio_device::DEFAULT_COMMUNICATIONS_DEVICE`
+/// (repeated here because `decibell-media` does not depend on `decibell-core`).
+pub const DEFAULT_COMMUNICATIONS_DEVICE: &str = "__default_communications__";
+
 /// An output device by its saved name (`None`: the system's default). Resolved at every open,
 /// as the core does for the voice path: on Linux the name is a PulseAudio / PipeWire sink,
 /// reached through ALSA's parameterized `pulse:DEVICE='<sink>'` PCM (without mutating the
 /// process environment), and a sink that is not there leaves the stream on the server's
-/// default; elsewhere it is cpal's device name, and a device that is not connected falls back
+/// default; on Windows [`DEFAULT_COMMUNICATIONS_DEVICE`] opens the `eCommunications` endpoint;
+/// elsewhere it is cpal's device name, and a device that is not connected falls back
 /// to the default one.
 pub struct Device {
     name: Option<String>,
@@ -69,8 +75,9 @@ impl Device {
 
     fn config(&self) -> Result<(cpal::Device, cpal::SupportedStreamConfig), String> {
         let host = cpal::default_host();
-        let device = match &self.name {
+        let device = match self.name.as_deref() {
             None => host.default_output_device(),
+            Some(name) if name == DEFAULT_COMMUNICATIONS_DEVICE => default_communications_output(&host),
             Some(name) => named_device(&host, name),
         }
         .ok_or_else(|| "No audio output device".to_string())?;
@@ -84,6 +91,17 @@ impl Device {
         };
         Ok((device, config))
     }
+}
+
+fn default_communications_output(host: &cpal::Host) -> Option<cpal::Device> {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(dev) = cpal::platform::WasapiDevice::default_communications_output() {
+            return Some(cpal::Device::from(dev));
+        }
+        log::info!("media: Windows default communications output unavailable; using default");
+    }
+    host.default_output_device()
 }
 
 /// Same 48 kHz preference as `crates/decibell-core/src/media/audio_device.rs` (`at_voice_rate`;

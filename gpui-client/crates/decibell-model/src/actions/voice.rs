@@ -72,6 +72,21 @@ pub(crate) fn watch_audio_devices(on: bool) -> bool {
     true
 }
 
+pub use api::audio::{
+    DEFAULT_COMMUNICATIONS_DEVICE, DefaultOutputWatch, DefaultRole, followed_default_role,
+};
+
+/// Watch OS default output device changes (Windows / macOS; `None` on Linux or when the core
+/// is not running, e.g. fixture screens). Drop the returned handle to stop watching.
+pub fn watch_default_output(
+    on_change: impl Fn(DefaultRole) + Send + Sync + 'static,
+) -> Option<DefaultOutputWatch> {
+    if !crate::core::is_running() {
+        return None;
+    }
+    api::audio::watch_default_output(on_change)
+}
+
 pub(crate) fn list_audio_devices() -> LocalBoxFuture<'static, Result<DeviceList, UiError>> {
     Box::pin(async {
         let list = core(api::settings::list_audio_devices()).await?;
