@@ -25,8 +25,8 @@ use windows::Win32::System::Pipes::{
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+    REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification};
 use windows::Win32::System::SystemInformation::GetTickCount;
@@ -804,4 +804,30 @@ pub fn set_hkcu_string(subkey: &str, name: &str, value: Option<&str>) -> windows
         }
         None => delete_hkcu_value(subkey, name),
     }
+}
+
+/// Sets a `REG_DWORD` value under `HKCU\<subkey>\<name>`.
+pub fn set_hkcu_dword(subkey: &str, name: &str, value: u32) -> windows::core::Result<()> {
+    let mut hkey = HKEY::default();
+    // SAFETY: creates or opens the subkey with write permission.
+    unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(subkey),
+            None,
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE,
+            None,
+            &mut hkey,
+            None,
+        )
+    }
+    .ok()?;
+    let bytes = value.to_le_bytes();
+    // SAFETY: `bytes` is a 4-byte little-endian buffer matching `REG_DWORD`.
+    let write = unsafe { RegSetValueExW(hkey, &HSTRING::from(name), None, REG_DWORD, Some(&bytes)) };
+    // SAFETY: closes the handle opened above.
+    let _ = unsafe { RegCloseKey(hkey) };
+    write.ok()
 }

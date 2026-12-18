@@ -139,58 +139,151 @@ pub(crate) fn build_toast_xml(title: &str, body: &str) -> String {
 #[cfg(windows)]
 struct Backend {
     click_tx: mpsc::UnboundedSender<NotificationNavTarget>,
+    /// Retains live `ToastNotification` COM objects until they are activated, dismissed, or fail,
+    /// so their in-process `Activated` click handlers stay wired up while the banner is on screen.
+    active: std::sync::Arc<std::sync::Mutex<Vec<(u64, windows::UI::Notifications::ToastNotification)>>>,
+    next_seq: AtomicU64,
+}
+
+#[cfg(windows)]
+const MAX_ACTIVE_TOASTS: usize = 32;
+
+/// Registers `HKCU\Software\Classes\AppUserModelId\com.decibell.native` with a display name and
+/// icon PNG so Windows 10/11 renders toast banners even without a Start menu shortcut (e.g.
+/// portable builds, dev builds, or before Start menu indexing catches up) and lists Decibell in
+/// Windows Settings → System → Notifications.
+#[cfg(windows)]
+pub(crate) fn ensure_windows_aumid_registered() {
+    static ICON_PNG: &[u8] = include_bytes!("../../../assets/linux/icons/hicolor/128x128/apps/decibell.png");
+
+    let subkey = format!("Software\\Classes\\AppUserModelId\\{APP_USER_MODEL_ID}");
+    if let Err(e) = crate::win32::set_hkcu_string(&subkey, "DisplayName", Some("Decibell")) {
+        log::warn!("[notifications] failed to register AUMID DisplayName: {e}");
+        return;
+    }
+    let _ = crate::win32::set_hkcu_string(&subkey, "IconBackgroundColor", Some("0"));
+    let _ = crate::win32::set_hkcu_dword(&subkey, "ShowInSettings", 1);
+
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        let dir = std::path::PathBuf::from(local).join("Decibell");
+        let icon_path = dir.join("toast_icon.png");
+        let needs_write = std::fs::read(&icon_path).ok().as_deref() != Some(ICON_PNG);
+        if needs_write {
+            if let Err(e) = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&icon_path, ICON_PNG)) {
+                log::warn!("[notifications] failed to write toast icon {}: {e}", icon_path.display());
+            }
+        }
+        if icon_path.is_file() {
+            let path_str = icon_path.to_string_lossy();
+            let clean = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str);
+            let _ = crate::win32::set_hkcu_string(&subkey, "IconUri", Some(clean));
+        }
+    }
 }
 
 #[cfg(windows)]
 impl Backend {
     fn new(click_tx: mpsc::UnboundedSender<NotificationNavTarget>) -> Self {
-        Self { click_tx }
+        if !decibell_harness::probes::enabled() {
+            ensure_windows_aumid_registered();
+        }
+        Self {
+            click_tx,
+            active: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            next_seq: AtomicU64::new(1),
+        }
     }
 
     fn show(&self, notif: DesktopNotification) {
         use windows::Data::Xml::Dom::XmlDocument;
         use windows::Foundation::TypedEventHandler;
-        use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+        use windows::UI::Notifications::{
+            NotificationSetting, ToastDismissedEventArgs, ToastFailedEventArgs, ToastNotification,
+            ToastNotificationManager,
+        };
         use windows::core::{HSTRING, IInspectable};
 
         let xml_str = build_toast_xml(&notif.title, &notif.body);
         let doc = match XmlDocument::new() {
             Ok(d) => d,
             Err(e) => {
-                log::debug!("[notifications] XmlDocument::new: {e}");
+                log::warn!("[notifications] XmlDocument::new: {e}");
                 return;
             }
         };
         if let Err(e) = doc.LoadXml(&HSTRING::from(xml_str)) {
-            log::debug!("[notifications] XmlDocument::LoadXml: {e}");
+            log::warn!("[notifications] XmlDocument::LoadXml: {e}");
             return;
         }
         let toast = match ToastNotification::CreateToastNotification(&doc) {
             Ok(t) => t,
             Err(e) => {
-                log::debug!("[notifications] CreateToastNotification: {e}");
+                log::warn!("[notifications] CreateToastNotification: {e}");
                 return;
             }
         };
         let _ = toast.SetTag(&HSTRING::from(winrt_tag(&notif.tag)));
         let _ = toast.SetGroup(&HSTRING::from("decibell"));
 
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+
         let tx = self.click_tx.clone();
         let target = notif.target;
-        let handler = TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, _| {
+        let active_on_click = self.active.clone();
+        let activated_handler = TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, _| {
             let _ = tx.unbounded_send(target.clone());
+            if let Ok(mut list) = active_on_click.lock() {
+                list.retain(|(id, _)| *id != seq);
+            }
             Ok(())
         });
-        let _ = toast.Activated(&handler);
+        let _ = toast.Activated(&activated_handler);
 
-        match ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_USER_MODEL_ID)) {
-            Ok(notifier) => {
-                if let Err(e) = notifier.Show(&toast) {
-                    log::debug!("[notifications] ToastNotifier::Show: {e}");
-                }
+        let active_on_dismiss = self.active.clone();
+        let dismissed_handler = TypedEventHandler::<ToastNotification, ToastDismissedEventArgs>::new(move |_, _| {
+            if let Ok(mut list) = active_on_dismiss.lock() {
+                list.retain(|(id, _)| *id != seq);
             }
+            Ok(())
+        });
+        let _ = toast.Dismissed(&dismissed_handler);
+
+        let active_on_fail = self.active.clone();
+        let failed_handler = TypedEventHandler::<ToastNotification, ToastFailedEventArgs>::new(move |_, args| {
+            let code = args.as_ref().and_then(|a| a.ErrorCode().ok()).map(|h| h.0).unwrap_or(0);
+            log::warn!("[notifications] Windows toast delivery failed: 0x{code:08x}");
+            if let Ok(mut list) = active_on_fail.lock() {
+                list.retain(|(id, _)| *id != seq);
+            }
+            Ok(())
+        });
+        let _ = toast.Failed(&failed_handler);
+
+        let notifier = match ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_USER_MODEL_ID)) {
+            Ok(n) => n,
             Err(e) => {
-                log::debug!("[notifications] CreateToastNotifierWithId: {e}");
+                log::warn!("[notifications] CreateToastNotifierWithId({APP_USER_MODEL_ID}): {e}");
+                return;
+            }
+        };
+        if let Ok(setting) = notifier.Setting()
+            && setting != NotificationSetting::Enabled
+        {
+            log::warn!("[notifications] Windows notifications blocked for {APP_USER_MODEL_ID}: {setting:?}");
+        }
+
+        if let Ok(mut list) = self.active.lock() {
+            if list.len() >= MAX_ACTIVE_TOASTS {
+                let drop_count = list.len() + 1 - MAX_ACTIVE_TOASTS;
+                list.drain(0..drop_count);
+            }
+            list.push((seq, toast.clone()));
+        }
+
+        if let Err(e) = notifier.Show(&toast) {
+            log::warn!("[notifications] ToastNotifier::Show: {e}");
+            if let Ok(mut list) = self.active.lock() {
+                list.retain(|(id, _)| *id != seq);
             }
         }
     }

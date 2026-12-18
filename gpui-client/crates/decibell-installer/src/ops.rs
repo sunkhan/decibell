@@ -548,6 +548,7 @@ pub fn perform_uninstall(
         let _ = delete_hkcu_tree(PROTOCOL_KEY);
     }
     let _ = delete_hkcu_tree(UNINSTALL_KEY);
+    let _ = delete_hkcu_tree(r"Software\Classes\AppUserModelId\com.decibell.native");
 
     on_progress(ProgressUpdate {
         fraction: 0.60,
