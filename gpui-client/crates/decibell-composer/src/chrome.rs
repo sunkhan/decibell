@@ -1168,10 +1168,26 @@ pub fn drop_pulse(cx: &App) -> AnyElement {
 /// preview strip).
 pub fn markdown_colorizer(cx: &mut App) -> Colorizer {
     let engine = Engine::global(cx);
-    markdown_colorizer_with(&engine, cx)
+    markdown_colorizer_with_mentions(&engine, None, cx)
+}
+
+pub fn markdown_colorizer_for_composer(
+    resolved_mentions: std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>>,
+    cx: &mut App,
+) -> Colorizer {
+    let engine = Engine::global(cx);
+    markdown_colorizer_with_mentions(&engine, Some(resolved_mentions), cx)
 }
 
 pub fn markdown_colorizer_with(engine: &Engine, cx: &App) -> Colorizer {
+    markdown_colorizer_with_mentions(engine, None, cx)
+}
+
+fn markdown_colorizer_with_mentions(
+    engine: &Engine,
+    resolved_mentions: Option<std::rc::Rc<std::cell::RefCell<std::collections::HashMap<String, String>>>>,
+    cx: &App,
+) -> Colorizer {
     let theme = cx.theme();
     let body_size = decibell_chat::style::chat_body_size(theme);
     let leading = theme.palette.t_lh_body;
@@ -1336,6 +1352,24 @@ pub fn markdown_colorizer_with(engine: &Engine, cx: &App) -> Colorizer {
         }
 
         push_gap(&mut out, cursor, text.len(), prev_sp, None, !prev_block_or_math);
+
+        if let Some(mentions) = &resolved_mentions {
+            let map = mentions.borrow();
+            let resolved = crate::mentions::find_resolved_mention_ranges(text, &map);
+            if !resolved.is_empty() {
+                let mut added = false;
+                for (range, _) in resolved {
+                    // Don't overlap existing inline-code / mention / styled spans.
+                    if !out.iter().any(|(existing, _)| existing.start < range.end && range.start < existing.end) {
+                        out.push((range, mention_style));
+                        added = true;
+                    }
+                }
+                if added {
+                    out.sort_by_key(|(r, _)| r.start);
+                }
+            }
+        }
         out
     })
 }

@@ -11,7 +11,8 @@
 //! (only while a file is dragged over the window), the caret blink (the input's, only while it is
 //! focused in the active window). Nothing runs at rest.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -110,6 +111,9 @@ pub struct Composer {
     /// If the user explicitly pressed Escape on a `@` at this byte offset, keep it closed until
     /// they move out of that trigger.
     mention_dismissed_at: Option<usize>,
+    /// Human-readable `@DisplayName` / `@RoleName` → canonical `<@uid>` / `<@&role_id>` tokens
+    /// picked in this composer (shared with the input colorizer for live mention-chip styling).
+    resolved_mentions: Rc<RefCell<HashMap<String, String>>>,
     pub stats: ComposerStats,
     _subscriptions: Vec<Subscription>,
     _target_watch: Vec<Subscription>,
@@ -136,13 +140,16 @@ impl Composer {
     /// A composer sending through `target`, under `list` (its reply arrows and "edit last").
     pub fn new(target: Rc<dyn ComposerTarget>, list: Option<Entity<MessageList>>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let key = target.draft_key();
-        let draft = model(cx).map(|m| m.chat.drafts.read(cx).get(&key)).unwrap_or_default();
+        let raw_draft = model(cx).map(|m| m.chat.drafts.read(cx).get(&key)).unwrap_or_default();
+        let (draft, initial_mentions) =
+            crate::mentions::humanize_mentions(&raw_draft, target.slowmode_key().map(|(s, _)| s), cx);
+        let resolved_mentions = Rc::new(RefCell::new(initial_mentions));
         let gate = target.gate(cx);
         let placeholder = target.placeholder(&gate, cx);
         let input = cx.new(|cx| InputState::composer(window, cx).placeholder(placeholder).with_value(&draft));
         let input_scroll = ScrollHandle::new();
         let weak = cx.weak_entity();
-        let colorizer = chrome::markdown_colorizer(cx);
+        let colorizer = chrome::markdown_colorizer_for_composer(resolved_mentions.clone(), cx);
         let colorizer_stamp = {
             let theme = cx.theme();
             (theme.id.index(), decibell_chat::style::chat_body_size(theme).to_bits(), theme.palette.t_lh_body.to_bits())
@@ -165,19 +172,27 @@ impl Composer {
                 if m.control || m.alt || m.platform {
                     return false;
                 }
-                matches!(keystroke.key.as_str(), "up" | "down" | "enter" | "tab")
+                match keystroke.key.as_str() {
+                    "up" | "down" | "tab" => true,
+                    "enter" => !m.shift,
+                    _ => false,
+                }
             });
         });
         let mut subscriptions = vec![cx.subscribe_in(&input, window, Self::input_event)];
         if let Some(model) = model(cx) {
             subscriptions.push(cx.observe(&model.chat.drag, |_, _, cx| cx.notify()));
             subscriptions.push(cx.subscribe(&model.chat.drafts, |this, drafts, event: &DraftsEvent, cx| {
-                // A refused or unconfirmed send put its text back: show it.
+                // A refused or unconfirmed send put its text back: humanize `<@uid>` mentions so
+                // the user sees readable `@Nickname` in the input box.
                 if let DraftsEvent::Restored(key) = event
                     && *key == this.key
                 {
-                    let text = drafts.read(cx).get(key);
-                    this.input.update(cx, |input, cx| input.set_value(&text, cx));
+                    let raw = drafts.read(cx).get(key);
+                    let (human, map) =
+                        crate::mentions::humanize_mentions(&raw, this.target.slowmode_key().map(|(s, _)| s), cx);
+                    this.resolved_mentions.borrow_mut().extend(map);
+                    this.input.update(cx, |input, cx| input.set_value(&human, cx));
                 }
             }));
             if let Some((server, channel)) = target.slowmode_key() {
@@ -255,6 +270,7 @@ impl Composer {
             mention_popup: None,
             mention_open_flag,
             mention_dismissed_at: None,
+            resolved_mentions,
             stats: ComposerStats::default(),
             _subscriptions: subscriptions,
             _target_watch: target_watch,
@@ -342,9 +358,11 @@ impl Composer {
     fn input_event(&mut self, _: &Entity<InputState>, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             InputEvent::Change => {
-                let value: SharedString = self.input.read(cx).value().to_string().into();
-                let non_empty = !value.trim().is_empty();
-                self.target.set_draft(value, cx);
+                let raw = self.input.read(cx).value().to_string();
+                let non_empty = !raw.trim().is_empty();
+                let canonical: SharedString =
+                    crate::mentions::serialize_mentions(&raw, &self.resolved_mentions.borrow()).into();
+                self.target.set_draft(canonical, cx);
                 self.draft_changed(cx);
                 self.refresh_mentions(cx);
                 if non_empty && !self.gate_blocks() {
@@ -378,7 +396,9 @@ impl Composer {
     fn draft_changed(&mut self, cx: &mut Context<Self>) {
         let value = self.input.read(cx).value();
         let has_text = !value.trim().is_empty();
-        let preview = decibell_richtext::composer::preview_needs_panel(value).then(|| SharedString::from(value.to_string()));
+        let preview = decibell_richtext::composer::preview_needs_panel(value).then(|| {
+            SharedString::from(crate::mentions::serialize_mentions(value, &self.resolved_mentions.borrow()))
+        });
         if preview.is_none() && self.preview.is_some() {
             self.preview_cache.clear();
         }
@@ -420,7 +440,8 @@ impl Composer {
 
     /// Enter or the send button (`handleSend`).
     pub fn send(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        let text = self.input.read(cx).value().to_string();
+        let raw = self.input.read(cx).value().to_string();
+        let text = crate::mentions::serialize_mentions(&raw, &self.resolved_mentions.borrow());
         let reply_to = self.reply.as_ref().map_or(0, |m| m.id);
         let was_scrolled_up = self.list.as_ref().and_then(WeakEntity::upgrade).is_some_and(|list| {
             let list = list.read(cx);
@@ -429,6 +450,7 @@ impl Composer {
         match self.target.send(&text, reply_to, cx) {
             SendOutcome::Sent { .. } => {
                 self.close_mentions(cx);
+                self.resolved_mentions.borrow_mut().clear();
                 self.target.reset_typing(cx);
                 self.input.update(cx, |input, cx| input.clear(cx));
                 self.set_reply(None, cx);
@@ -1329,7 +1351,7 @@ impl Render for Composer {
         };
         if self.colorizer_stamp != stamp {
             self.colorizer_stamp = stamp;
-            let colorizer = chrome::markdown_colorizer(cx);
+            let colorizer = chrome::markdown_colorizer_for_composer(self.resolved_mentions.clone(), cx);
             self.input.update(cx, |input, cx| input.set_colorizer(Some(colorizer), cx));
         }
         let input_style = TextField::input_style(FontRole::Sans, body_size, leading, cx);
@@ -1371,8 +1393,19 @@ impl Render for Composer {
                 }
             })
             .when(focused && !dragging, |card| card.shadow(ring))
+            .capture_action(cx.listener(|this, _: &decibell_ui::FocusNext, _, cx| {
+                if this.step_mention_selection(true, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &decibell_ui::FocusPrev, _, cx| {
+                if this.step_mention_selection(false, cx) {
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.handle_mention_key(event, window, cx) {
+                    window.prevent_default();
                     cx.stop_propagation();
                     return;
                 }
@@ -1490,32 +1523,42 @@ impl Composer {
         cx.notify();
     }
 
-    fn handle_mention_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn step_mention_selection(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
         let Some((_, ref items, ref mut selected)) = self.mention_popup else {
+            return false;
+        };
+        let len = items.len();
+        if len == 0 {
+            return false;
+        }
+        *selected = if forward {
+            (*selected + 1) % len
+        } else if *selected == 0 {
+            len - 1
+        } else {
+            *selected - 1
+        };
+        cx.notify();
+        true
+    }
+
+    fn handle_mention_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((_, ref items, selected)) = self.mention_popup else {
             return false;
         };
         let m = event.keystroke.modifiers;
         if m.control || m.alt || m.platform {
             return false;
         }
-        let len = items.len();
-        if len == 0 {
+        if items.is_empty() {
             return false;
         }
         match event.keystroke.key.as_str() {
-            "up" => {
-                *selected = if *selected == 0 { len - 1 } else { *selected - 1 };
-                cx.notify();
-                true
-            }
-            "down" => {
-                *selected = (*selected + 1) % len;
-                cx.notify();
-                true
-            }
-            "enter" | "tab" => {
-                let idx = *selected;
-                self.accept_mention(idx, window, cx);
+            "up" => self.step_mention_selection(false, cx),
+            "down" => self.step_mention_selection(true, cx),
+            "tab" => self.step_mention_selection(!m.shift, cx),
+            "enter" if !m.shift => {
+                self.accept_mention(selected, window, cx);
                 true
             }
             _ => false,
@@ -1532,13 +1575,16 @@ impl Composer {
             cx.notify();
             return;
         };
-        let token = item.insert_token();
+        if let Some(canonical) = item.canonical_token() {
+            self.resolved_mentions.borrow_mut().insert(item.display_token(), canonical);
+        }
+        let inserted = item.insert_text();
         let head = self.input.read(cx).selection().head;
         let end = head.max(at).min(self.input.read(cx).value().len());
         self.input.update(cx, |input, cx| {
             input.focus(window, cx);
             input.select(decibell_text::input::Selection { anchor: at, head: end }, cx);
-            input.insert_text(&token, cx);
+            input.insert_text(&inserted, cx);
         });
         cx.notify();
     }

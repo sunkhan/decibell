@@ -59,13 +59,38 @@ pub fn open_server(server: ServerId, cx: &mut App) {
     });
 }
 
-/// The server bar's Home tile.
+/// Switch directly to the Home / Friends page.
 pub fn go_home(cx: &mut App) {
     let Some(model) = cx.try_global::<Model>().cloned() else { return };
     model.nav.update(cx, |nav, cx| {
         nav.set_active_server(None, cx);
         nav.set_active_channel(None, cx);
         nav.set_active_view(ActiveView::Home, cx);
+    });
+}
+
+/// The server bar's Home tile: when returning from a server or Browse, lands back on the
+/// previously open DM conversation if the user left from a DM; clicking Home while already
+/// in a DM goes to the Friends / Home page.
+pub fn open_home(cx: &mut App) {
+    let Some(model) = cx.try_global::<Model>().cloned() else { return };
+    let (current_view, last_home_was_dm) = {
+        let nav = model.nav.read(cx);
+        (nav.active_view, nav.last_home_was_dm)
+    };
+    let has_active_dm = model.dm.list.read(cx).active_peer.is_some();
+    let target_view = if !matches!(current_view, ActiveView::Home | ActiveView::Dm)
+        && last_home_was_dm
+        && has_active_dm
+    {
+        ActiveView::Dm
+    } else {
+        ActiveView::Home
+    };
+    model.nav.update(cx, |nav, cx| {
+        nav.set_active_server(None, cx);
+        nav.set_active_channel(None, cx);
+        nav.set_active_view(target_view, cx);
     });
 }
 
@@ -460,5 +485,45 @@ mod tests {
             vec![(Severity::Error, "Couldn't re-trust certificate".to_string(), Some("Error: Not connected to central server".to_string()))]
         );
         assert!(model.overlays.read_with(cx, |o, _| o.cert_mismatch.is_some()), "the prompt stays");
+    }
+
+    #[gpui::test]
+    fn open_home_remembers_dm_or_friends_state_across_server_switches(cx: &mut TestAppContext) {
+        let model = cx.update(|cx| Model::init(cx, None));
+        let server = ServerId::from_wire("42");
+
+        // Starting on Friends (Home): leaving for a server and pressing Home returns to Friends.
+        cx.update(|cx| open_server(server, cx));
+        assert_eq!(model.nav.read_with(cx, |n, _| n.active_view), ActiveView::Server);
+        cx.update(open_home);
+        assert_eq!(model.nav.read_with(cx, |n, _| (n.active_view, n.active_server)), (ActiveView::Home, None));
+
+        // Open a DM, switch to a server, press Home -> lands back on the same DM conversation.
+        cx.update(|cx| crate::actions::dm::open_dm(7, "alice".into(), cx));
+        assert_eq!(model.nav.read_with(cx, |n, _| (n.active_view, n.last_home_was_dm)), (ActiveView::Dm, true));
+        assert_eq!(model.dm.list.read_with(cx, |l, _| l.active_peer), Some(7));
+
+        cx.update(|cx| open_server(server, cx));
+        assert_eq!(model.nav.read_with(cx, |n, _| (n.active_view, n.active_server, n.last_home_was_dm)), (ActiveView::Server, Some(server), true));
+
+        cx.update(open_home);
+        assert_eq!(model.nav.read_with(cx, |n, _| (n.active_view, n.active_server)), (ActiveView::Dm, None));
+        assert_eq!(model.dm.list.read_with(cx, |l, _| l.active_peer), Some(7));
+
+        // Pressing Home while already in a DM switches to Friends and remembers Home.
+        cx.update(open_home);
+        assert_eq!(model.nav.read_with(cx, |n, _| (n.active_view, n.last_home_was_dm)), (ActiveView::Home, false));
+
+        // Leaving from Friends to a server and pressing Home returns to Friends (not the old DM).
+        cx.update(|cx| open_server(server, cx));
+        cx.update(open_home);
+        assert_eq!(model.nav.read_with(cx, |n, _| n.active_view), ActiveView::Home);
+
+        // If the active DM peer was cleared (e.g. sign-out) while away, Home falls back to Friends.
+        cx.update(|cx| crate::actions::dm::open_dm(9, "bob".into(), cx));
+        cx.update(|cx| open_server(server, cx));
+        model.dm.list.update(cx, |l, cx| l.set_active(None, cx));
+        cx.update(open_home);
+        assert_eq!(model.nav.read_with(cx, |n, _| n.active_view), ActiveView::Home);
     }
 }

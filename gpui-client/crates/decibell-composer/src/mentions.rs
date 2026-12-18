@@ -1,5 +1,7 @@
 //! `@` mention autocomplete for community channel composers.
 
+use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 
 use decibell_common::{UserAvatar, display_name, person_name_color, user_name};
@@ -27,15 +29,184 @@ pub enum MentionCandidate {
 }
 
 impl MentionCandidate {
-    /// Canonical token inserted into the composer text (with a trailing space).
-    pub fn insert_token(&self) -> String {
+    /// Human-readable `@name` shown inside the composer text box (never exposes numeric UIDs).
+    pub fn display_token(&self) -> String {
         match self {
-            MentionCandidate::User { uid, .. } => format!("<@{uid}> "),
-            MentionCandidate::Role { id, .. } => format!("<@&{id}> "),
-            MentionCandidate::Everyone => "@everyone ".to_string(),
-            MentionCandidate::Here => "@here ".to_string(),
+            MentionCandidate::User { display, .. } => format!("@{display}"),
+            MentionCandidate::Role { name, .. } => format!("@{name}"),
+            MentionCandidate::Everyone => "@everyone".to_string(),
+            MentionCandidate::Here => "@here".to_string(),
         }
     }
+
+    /// Text inserted into the composer input box when the user picks this candidate.
+    pub fn insert_text(&self) -> String {
+        format!("{} ", self.display_token())
+    }
+
+    /// Canonical wire token (`<@uid>` / `<@&role_id>`) sent over the network, or `None` when
+    /// `display_token()` is already canonical (`@everyone` / `@here`).
+    pub fn canonical_token(&self) -> Option<String> {
+        match self {
+            MentionCandidate::User { uid, .. } => Some(format!("<@{uid}>")),
+            MentionCandidate::Role { id, .. } => Some(format!("<@&{id}>")),
+            MentionCandidate::Everyone | MentionCandidate::Here => None,
+        }
+    }
+}
+
+/// Finds non-overlapping byte ranges of resolved `@DisplayName` / `@RoleName` mentions in `text`,
+/// skipping fenced code blocks and inline code, with longest-match priority and word boundaries.
+pub fn find_resolved_mention_ranges(text: &str, resolved: &HashMap<String, String>) -> Vec<(Range<usize>, String)> {
+    if resolved.is_empty() || !text.as_bytes().contains(&b'@') {
+        return Vec::new();
+    }
+    let mut keys: Vec<(&str, &str)> = resolved
+        .iter()
+        .filter(|(k, _)| k.starts_with('@') && k.len() > 1)
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    // Longest keys first so `@Dark King` wins over `@Dark`.
+    keys.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
+
+    let bytes = text.as_bytes();
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut in_fence = false;
+    let mut in_inline = false;
+    while i < bytes.len() {
+        if !in_inline && i + 2 < bytes.len() && bytes[i] == b'`' && bytes[i + 1] == b'`' && bytes[i + 2] == b'`' {
+            in_fence = !in_fence;
+            i += 3;
+            continue;
+        }
+        if !in_fence && bytes[i] == b'`' {
+            in_inline = !in_inline;
+            i += 1;
+            continue;
+        }
+        if !in_fence && !in_inline && bytes[i] == b'@' {
+            let prev_ok = i == 0 || (!is_word(bytes[i - 1]) && bytes[i - 1] != b'<');
+            if prev_ok {
+                let rest = &text[i..];
+                if let Some((key, canonical)) = keys.iter().find(|(k, _)| {
+                    rest.starts_with(*k)
+                        && bytes.get(i + k.len()).is_none_or(|&next| !is_word(next))
+                }) {
+                    let end = i + key.len();
+                    out.push((i..end, (*canonical).to_string()));
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Converts human-readable `@DisplayName` / `@RoleName` mentions back into canonical wire tokens
+/// (`<@uid>` / `<@&role_id>`) using `resolved`, leaving code spans and unmatched `@` text intact.
+pub fn serialize_mentions(text: &str, resolved: &HashMap<String, String>) -> String {
+    let matches = find_resolved_mention_ranges(text, resolved);
+    if matches.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (range, canonical) in matches {
+        out.push_str(&text[cursor..range.start]);
+        out.push_str(&canonical);
+        cursor = range.end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
+/// Converts canonical `<@uid>` / `<@&role_id>` wire mentions in a restored draft into readable
+/// `@DisplayName` / `@RoleName` text for the composer input, returning `(display_text, map)`.
+pub fn humanize_mentions(
+    text: &str,
+    server: Option<ServerId>,
+    cx: &App,
+) -> (String, HashMap<String, String>) {
+    let Some(server) = server else {
+        return (text.to_string(), HashMap::new());
+    };
+    if !text.contains("<@") {
+        return (text.to_string(), HashMap::new());
+    }
+    let Some(model) = cx.try_global::<Model>() else {
+        return (text.to_string(), HashMap::new());
+    };
+    let Some(community) = model.community(server, cx) else {
+        return (text.to_string(), HashMap::new());
+    };
+
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut map = HashMap::new();
+    let mut cursor = 0;
+    let mut i = 0;
+    let mut in_fence = false;
+    let mut in_inline = false;
+
+    while i < bytes.len() {
+        if !in_inline && i + 2 < bytes.len() && bytes[i] == b'`' && bytes[i + 1] == b'`' && bytes[i + 2] == b'`' {
+            in_fence = !in_fence;
+            i += 3;
+            continue;
+        }
+        if !in_fence && bytes[i] == b'`' {
+            in_inline = !in_inline;
+            i += 1;
+            continue;
+        }
+        if !in_fence && !in_inline && i + 3 < bytes.len() && bytes[i] == b'<' && bytes[i + 1] == b'@' {
+            let is_role = bytes[i + 2] == b'&';
+            let num_start = if is_role { i + 3 } else { i + 2 };
+            let mut j = num_start;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > num_start && j < bytes.len() && bytes[j] == b'>' {
+                let raw_token = &text[i..=j];
+                let resolved_display = if is_role {
+                    text[num_start..j]
+                        .parse::<i64>()
+                        .ok()
+                        .and_then(|rid| community.roles.read(cx).list().iter().find(|r| r.id == rid).map(|r| r.name.clone()))
+                } else {
+                    text[num_start..j].parse::<Uid>().ok().and_then(|uid| {
+                        let fallback = community
+                            .roster
+                            .read(cx)
+                            .member(uid)
+                            .map(|m| m.username.clone())
+                            .unwrap_or_default();
+                        let shown = display_name(Some(server), uid, &fallback, cx);
+                        (!shown.is_empty()).then_some(shown)
+                    })
+                };
+                if let Some(name) = resolved_display {
+                    let display_tok = format!("@{name}");
+                    out.push_str(&text[cursor..i]);
+                    out.push_str(&display_tok);
+                    map.insert(display_tok, raw_token.to_string());
+                    cursor = j + 1;
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&text[cursor..]);
+    (out, map)
 }
 
 /// Detects an active `@query` mention trigger immediately before `caret` (byte offset).
@@ -331,5 +502,23 @@ mod tests {
         assert_eq!(active_mention_query("`code` @al", 10), Some((7, "al")));
         assert_eq!(active_mention_query("```\n@al", 7), None);
         assert_eq!(active_mention_query("hello @bob ", 11), None);
+    }
+
+    #[test]
+    fn serialize_mentions_maps_display_names_and_skips_code() {
+        let mut map = HashMap::new();
+        map.insert("@Dark King".to_string(), "<@42>".to_string());
+        map.insert("@Dark".to_string(), "<@7>".to_string());
+        map.insert("@Mods".to_string(), "<@&9>".to_string());
+
+        assert_eq!(
+            serialize_mentions("hey @Dark King and @Dark, ping @Mods!", &map),
+            "hey <@42> and <@7>, ping <@&9>!"
+        );
+        // Word boundary & inline/fenced code are respected.
+        assert_eq!(
+            serialize_mentions("`@Dark` and @Darkness and foo@Dark", &map),
+            "`@Dark` and @Darkness and foo@Dark"
+        );
     }
 }

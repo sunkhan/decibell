@@ -28,6 +28,9 @@ pub struct Navigation {
     pub active_thread: Option<ChannelId>,
     /// Settings → the open tab (`uiStore.settingsTab`).
     pub settings_tab: SharedString,
+    /// Whether the user was last viewing a DM conversation (`ActiveView::Dm`) vs the Friends
+    /// page (`ActiveView::Home`) before navigating away to a server or Browse.
+    pub last_home_was_dm: bool,
 }
 
 impl Default for Navigation {
@@ -38,6 +41,7 @@ impl Default for Navigation {
             active_channel: None,
             active_thread: None,
             settings_tab: SharedString::new_static("account"),
+            last_home_was_dm: false,
         }
     }
 }
@@ -53,6 +57,11 @@ impl EventEmitter<NavEvent> for Navigation {}
 
 impl Navigation {
     pub fn set_active_view(&mut self, view: ActiveView, cx: &mut Context<Self>) {
+        match view {
+            ActiveView::Dm => self.last_home_was_dm = true,
+            ActiveView::Home => self.last_home_was_dm = false,
+            _ => {}
+        }
         if self.active_view != view {
             self.active_view = view;
             cx.notify();

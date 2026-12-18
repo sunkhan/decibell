@@ -334,7 +334,7 @@ impl Render for ServerBar {
         }
 
         let ring = ring(cx);
-        let home_active = view == ActiveView::Home;
+        let home_active = matches!(view, ActiveView::Home | ActiveView::Dm);
         let home = square("server-bar-home")
             .track_focus(&self.home_focus)
             .focus_visible({
@@ -355,7 +355,7 @@ impl Render for ServerBar {
                 }
             })
             .group("server-bar-home")
-            .on_click(|_: &ClickEvent, _, cx| actions::servers::go_home(cx))
+            .on_click(|_: &ClickEvent, _, cx| actions::servers::open_home(cx))
             .child(
                 Icon::new(IconName::ShellHome)
                     .size(px(22.))
