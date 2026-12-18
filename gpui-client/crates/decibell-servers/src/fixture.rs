@@ -128,7 +128,7 @@ const CREATE_INVITE: u64 = 2097152;
 const MANAGE_INVITES: u64 = 128;
 
 fn role(id: i64, name: &str, color: u32, position: i32, permissions: u64, members: i64) -> RoleInfoPayload {
-    RoleInfoPayload { id, name: name.into(), color, position, permissions, is_default: id == 1, manage_each_other: false, member_count: members }
+    RoleInfoPayload { id, name: name.into(), color, position, permissions, is_default: id == 1, manage_each_other: false, member_count: members, mentionable: false }
 }
 
 fn roles(everyone: u64, moderator: u64) -> CoreEvent {
@@ -277,6 +277,7 @@ fn channel(id: &str, name: &str, kind: &str, perms: u64, encrypted: bool, sync: 
         default_auto_archive_minutes: 0,
         default_forum_sort: 0,
         require_forum_tag: false,
+        last_message_id: 0,
     }
 }
 

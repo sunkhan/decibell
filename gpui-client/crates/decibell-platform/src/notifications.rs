@@ -227,6 +227,7 @@ async fn run_dbus_loop(
     click_tx: mpsc::UnboundedSender<NotificationNavTarget>,
 ) {
     use std::collections::HashMap;
+    use futures::FutureExt as _;
     use zbus::zvariant::Value;
 
     let Ok(conn) = zbus::Connection::session().await else {

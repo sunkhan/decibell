@@ -37,6 +37,7 @@ fn ctx() -> TokenContext {
     let c = |id: &str, encrypted| ChannelRef { id: id.into(), name: id.into(), encrypted };
     TokenContext {
         members: vec![m(1, "alice", ""), m(2, "bob", "Bobby"), m(3, "Dana", ""), m(4, "İlkay", ""), m(5, "ışık", "Işık")],
+        roles: vec![],
         channels: vec![c("general", false), c("off-topic", false), c("vault", true), c("Oyun-Gecesi", false)],
     }
 }
@@ -45,6 +46,9 @@ fn ctx() -> TokenContext {
 fn filter_json(f: &SearchFilter) -> Value {
     match f {
         SearchFilter::From { uid, username } => json!({ "kind": "from", "uid": uid, "username": username.as_ref() }),
+        SearchFilter::MentionsUser { uid, username } => json!({ "kind": "mentions_user", "uid": uid, "username": username.as_ref() }),
+        SearchFilter::MentionsRole { role_id, name, color } => json!({ "kind": "mentions_role", "roleId": role_id, "name": name.as_ref(), "color": color }),
+        SearchFilter::MentionsEveryone => json!({ "kind": "mentions_everyone" }),
         SearchFilter::In { channel } => json!({ "kind": "in", "channelId": channel.as_ref() }),
         SearchFilter::Has(kind) => json!({ "kind": "has", "has": has_name(*kind) }),
         SearchFilter::Before(d) => json!({ "kind": "before", "date": d.format("%Y-%m-%d").to_string() }),

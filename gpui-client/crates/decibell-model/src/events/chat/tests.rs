@@ -743,14 +743,13 @@ fn the_retention_sweep_turns_a_loaded_attachment_into_its_tombstone(cx: &mut Tes
 
 #[test]
 fn mentions_user_respects_word_boundaries() {
-    use super::mentions_user;
-    assert!(mentions_user("hey @perf2!", Some("perf2")));
-    assert!(mentions_user("@PERF2 check this", Some("perf2")));
-    assert!(mentions_user("ping @everyone now", Some("perf2")));
-    assert!(mentions_user("ping @here", None));
-    assert!(!mentions_user("email foo@perf2.com", Some("perf2")));
-    assert!(!mentions_user("hey @perf20", Some("perf2")));
-    assert!(!mentions_user("just a normal message", Some("perf2")));
+    use crate::stores::notifications::parse_client_mentions;
+    assert!(parse_client_mentions("hey <@7>!", ME, &[]).direct_or_reply);
+    assert!(parse_client_mentions("ping @everyone now", ME, &[]).everyone);
+    assert!(parse_client_mentions("ping @here", ME, &[]).everyone);
+    assert!(!parse_client_mentions("email foo@everyone.com", ME, &[]).any());
+    assert!(!parse_client_mentions("hey @everyone0", ME, &[]).any());
+    assert!(!parse_client_mentions("just a normal message", ME, &[]).any());
 }
 
 #[gpui::test]

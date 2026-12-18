@@ -65,6 +65,7 @@ fn channel(id: &str, name: &str, kind: &str, perms: u64, topic: &str, encrypted:
         default_auto_archive_minutes: 0,
         default_forum_sort: 0,
         require_forum_tag: false,
+        last_message_id: 0,
     }
 }
 
@@ -87,6 +88,7 @@ fn auth(id: i32, name: &str, description: &str, host: &str, owner: (&str, i64), 
         public_listing: true,
         rejoin: false,
         threads: vec![],
+        read_states: vec![],
     })
 }
 
@@ -113,6 +115,7 @@ fn role(id: i64, name: &str, color: u32, position: i32, permissions: u64, member
         is_default: id == 1,
         manage_each_other: false,
         member_count: members,
+        mentionable: false,
     }
 }
 
