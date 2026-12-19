@@ -17,6 +17,7 @@ pub mod list;
 mod live;
 pub mod media;
 mod pane;
+pub mod reactions_modal;
 pub mod row;
 #[cfg(feature = "fixtures")]
 mod screens;
@@ -30,7 +31,7 @@ pub(crate) mod testing;
 pub use forum::ForumPane;
 pub use list::{ListEvent, ListStats, MessageList};
 pub use media::{
-    CancelEdit, ChatSlots, ComposerBuilder, ComposerParts, EditSent, EditorSlot, RowSlot, SlotSpace, SubmitEdit, TextHidden, TypeToFocus,
+    CancelEdit, ChatSlots, ComposerBuilder, ComposerParts, EditSent, EditorSlot, EmojiPickerBuilder, RowSlot, SlotSpace, SubmitEdit, TextHidden, TypeToFocus,
     WelcomeBuilder,
     invalidate_slots, slots,
 };

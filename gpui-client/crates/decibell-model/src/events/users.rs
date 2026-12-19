@@ -191,6 +191,11 @@ pub fn directory(model: &Model, event: &CoreEvent, cx: &mut App) {
         | E::DmTypingReceived(_)
         | E::NotificationSettingsReceived(_)
         | E::NotificationSettingUpdated(_)
-        | E::NotificationSettingSynced(_) => {}
+        | E::NotificationSettingSynced(_)
+        | E::MessageReactionsUpdated(_)
+        | E::ReactionActionResponded(_)
+        | E::ReactionUsersReceived(_)
+        | E::DmReactionUpdated(_)
+        | E::DmReactionActionResponded(_) => {}
     }
 }

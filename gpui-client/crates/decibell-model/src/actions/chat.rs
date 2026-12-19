@@ -26,7 +26,7 @@ use crate::chat::pacing::pace;
 use crate::chat::search::SearchArgs;
 use crate::chat::slice::{MessageSlice, ScrollPosition};
 use crate::events::chat::{channel_encrypted, ensure_slice, slowmode_interval};
-use crate::ids::{ChannelId, ServerId};
+use crate::ids::{ChannelId, ServerId, Uid};
 use crate::stores::navigation::ActiveView;
 use crate::stores::permissions::perm;
 
@@ -876,6 +876,153 @@ pub fn latest_own_editable(server: ServerId, channel: &str, cx: &App) -> Option<
 /// server-wide Manage Messages, as the renderer checks it).
 pub fn can_delete_others(server: ServerId, cx: &App) -> bool {
     model(cx).is_some_and(|m| m.has_permission(server, perm::MANAGE_MESSAGES, cx))
+}
+
+/// Whether the local user may add emoji reactions in this channel or thread.
+pub fn can_add_reactions(server: ServerId, channel: &str, cx: &App) -> bool {
+    model(cx).is_some_and(|m| m.channel_or_thread_permission(server, channel, perm::ADD_REACTIONS, cx))
+}
+
+/// Whether the local user may remove other members' reactions in this channel or thread.
+pub fn can_manage_reactions(server: ServerId, channel: &str, cx: &App) -> bool {
+    model(cx).is_some_and(|m| m.channel_or_thread_permission(server, channel, perm::MANAGE_REACTIONS, cx))
+}
+
+/// Toggle the local user's reaction on a channel/thread message (optimistic + rollback on error).
+pub fn toggle_reaction(server: ServerId, channel: ChannelId, message_id: i64, emoji: SharedString, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    if message_id <= 0 || emoji.trim().is_empty() {
+        return;
+    }
+    let Some(slice) = slice_of(&model, server, &channel, cx) else { return };
+    let own_uid = model.auth.read(cx).uid;
+    let already_reacted = slice
+        .read(cx)
+        .rows()
+        .iter()
+        .find(|m| m.id == message_id)
+        .is_some_and(|m| m.reactions.iter().any(|r| r.emoji == emoji && r.me));
+    if !already_reacted && !can_add_reactions(server, &channel, cx) {
+        model.toasts.update(cx, |t, cx| t.error("You don't have permission to add reactions here.", None, cx));
+        return;
+    }
+    let Some((added, _)) = slice.update(cx, |s, cx| s.toggle_reaction_optimistic(message_id, &emoji, own_uid, cx)) else {
+        return;
+    };
+    if added {
+        model.layout.update(cx, |l, cx| l.record_reaction_emoji(&emoji, cx));
+    }
+    let args = api::channels::ToggleReactionArgs {
+        server_id: server.wire(),
+        channel_id: channel.to_string(),
+        message_id,
+        emoji: emoji.to_string(),
+    };
+    let emoji_err = emoji.clone();
+    call(cx, api::channels::toggle_reaction(args), move |r, cx| {
+        if let Err(e) = r {
+            log::error!("toggle_reaction: {e}");
+            slice.update(cx, |s, cx| s.settle_reaction(message_id, &emoji_err, false, cx));
+            model.toasts.update(cx, |t, cx| t.error("Couldn't update reaction", Some("Please try again.".into()), cx));
+        }
+    });
+}
+
+/// Moderator action (`PERM_MANAGE_REACTIONS`): remove one user's reaction, all reactions of one
+/// emoji (`emoji != ""`, `target_uid == None`), or clear all reactions (`emoji == ""`, `target_uid == None`).
+pub fn remove_reaction(
+    server: ServerId,
+    channel: ChannelId,
+    message_id: i64,
+    emoji: SharedString,
+    target_uid: Option<Uid>,
+    cx: &mut App,
+) {
+    let Some(model) = model(cx) else { return };
+    if message_id <= 0 {
+        return;
+    }
+    let args = api::channels::RemoveReactionArgs {
+        server_id: server.wire(),
+        channel_id: channel.to_string(),
+        message_id,
+        emoji: emoji.to_string(),
+        target_uid: target_uid.unwrap_or(0),
+    };
+    call(cx, api::channels::remove_reaction(args), move |r, cx| {
+        if let Err(e) = r {
+            log::error!("remove_reaction: {e}");
+            model.toasts.update(cx, |t, cx| t.error("Couldn't remove reaction", Some("Please try again.".into()), cx));
+        }
+    });
+}
+
+/// Fetch the list of members who reacted to a message (for the Reactions Inspector modal).
+pub fn fetch_reaction_users(
+    server: ServerId,
+    channel: ChannelId,
+    message_id: i64,
+    emoji: SharedString,
+    cx: &mut App,
+) -> Option<Task<Option<crate::chat::message::ReactionUsersList>>> {
+    let model = model(cx)?;
+    if message_id <= 0 {
+        return None;
+    }
+    let (tx, rx) = futures::channel::oneshot::channel();
+    let tx = std::rc::Rc::new(std::cell::RefCell::new(Some(tx)));
+    let expected_server = server.wire();
+    let expected_channel = channel.to_string();
+    let sub = cx.subscribe(&model.answers, move |_, event: &decibell_core::events::CoreEvent, _| {
+        if let decibell_core::events::CoreEvent::ReactionUsersReceived(p) = event
+            && p.server_id == expected_server
+            && p.channel_id == expected_channel
+            && p.message_id == message_id
+            && let Some(sender) = tx.borrow_mut().take()
+        {
+            let list = crate::chat::message::ReactionUsersList {
+                message_id: p.message_id,
+                success: p.success,
+                groups: p
+                    .groups
+                    .iter()
+                    .map(|g| crate::chat::message::ReactionUserGroup {
+                        emoji: g.emoji.clone().into(),
+                        total_count: g.total_count,
+                        users: g
+                            .users
+                            .iter()
+                            .map(|u| crate::chat::message::ReactionUser {
+                                uid: u.uid,
+                                username: u.username.clone().into(),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            };
+            let _ = sender.send(list);
+        }
+    });
+    let args = api::channels::FetchReactionUsersArgs {
+        server_id: server.wire(),
+        channel_id: channel.to_string(),
+        message_id,
+        emoji: emoji.to_string(),
+    };
+    call(cx, api::channels::fetch_reaction_users(args), move |r, _| {
+        if let Err(e) = r {
+            log::error!("fetch_reaction_users: {e}");
+        }
+    });
+    Some(cx.spawn(async move |cx| {
+        let _keep = sub;
+        let timeout = cx.background_executor().timer(Duration::from_secs(6));
+        futures::pin_mut!(rx, timeout);
+        match futures::future::select(rx, timeout).await {
+            futures::future::Either::Left((Ok(list), _)) => Some(list),
+            _ => None,
+        }
+    }))
 }
 
 /// Delete a message (`handleDeleteChannelMessage`): it goes at once; the server's answer

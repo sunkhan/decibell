@@ -1,9 +1,9 @@
 //! What a [`MessageList`](crate::MessageList) shows and what it may ask for: a slice of the
 //! model plus a few capabilities. A server text channel and a DM conversation differ only here.
 
-use decibell_model::chat::{Message, MessageSlice};
-use decibell_model::{ChannelId, Model, ServerId, actions};
-use gpui::{App, Entity, Task};
+use decibell_model::chat::{Message, MessageSlice, ReactionUsersList};
+use decibell_model::{ChannelId, Model, ServerId, Uid, actions};
+use gpui::{App, Entity, SharedString, Task};
 
 /// How a jump to a message starts.
 pub enum Jump {
@@ -55,6 +55,26 @@ pub trait ListSource: 'static {
     /// If set, draws the horizontal `"NEW"` unread divider above the first message with
     /// `id > divider_after`.
     fn unread_divider_after(&self, _cx: &App) -> Option<i64> {
+        None
+    }
+    /// Whether the local user may add new emoji reactions in this view.
+    fn can_add_reactions(&self, _cx: &App) -> bool {
+        false
+    }
+    /// Whether the local user may remove other members' reactions or clear reactions.
+    fn can_manage_reactions(&self, _cx: &App) -> bool {
+        false
+    }
+    /// Whether the Reactions Inspector modal can fetch reactor lists here (community channels).
+    fn can_view_reaction_users(&self) -> bool {
+        false
+    }
+    /// Toggle the local user's emoji reaction on `message_id`.
+    fn toggle_reaction(&self, _message_id: i64, _emoji: SharedString, _cx: &mut App) {}
+    /// Moderator action: remove one user's reaction, all reactions of `emoji`, or all reactions (`emoji == ""`).
+    fn remove_reaction(&self, _message_id: i64, _emoji: SharedString, _target_uid: Option<Uid>, _cx: &mut App) {}
+    /// Fetch reactor user lists for a message (`emoji == ""` fetches all groups).
+    fn fetch_reaction_users(&self, _message_id: i64, _emoji: SharedString, _cx: &mut App) -> Option<Task<Option<ReactionUsersList>>> {
         None
     }
 }
@@ -139,5 +159,29 @@ impl ListSource for ChannelSource {
     fn unread_divider_after(&self, cx: &App) -> Option<i64> {
         cx.try_global::<Model>()
             .and_then(|model| model.read_state.read(cx).session_divider_id(self.server, &self.channel))
+    }
+
+    fn can_add_reactions(&self, cx: &App) -> bool {
+        actions::chat::can_add_reactions(self.server, &self.channel, cx)
+    }
+
+    fn can_manage_reactions(&self, cx: &App) -> bool {
+        actions::chat::can_manage_reactions(self.server, &self.channel, cx)
+    }
+
+    fn can_view_reaction_users(&self) -> bool {
+        true
+    }
+
+    fn toggle_reaction(&self, message_id: i64, emoji: SharedString, cx: &mut App) {
+        actions::chat::toggle_reaction(self.server, self.channel.clone(), message_id, emoji, cx);
+    }
+
+    fn remove_reaction(&self, message_id: i64, emoji: SharedString, target_uid: Option<Uid>, cx: &mut App) {
+        actions::chat::remove_reaction(self.server, self.channel.clone(), message_id, emoji, target_uid, cx);
+    }
+
+    fn fetch_reaction_users(&self, message_id: i64, emoji: SharedString, cx: &mut App) -> Option<Task<Option<ReactionUsersList>>> {
+        actions::chat::fetch_reaction_users(self.server, self.channel.clone(), message_id, emoji, cx)
     }
 }

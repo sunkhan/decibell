@@ -29,5 +29,6 @@ pub fn message(id: i64, sender_uid: i64, content: &str, timestamp: i64) -> Arc<M
         mentions_everyone: false,
         mentioned_uids: Arc::from([]),
         mentioned_role_ids: Arc::from([]),
+        reactions: decibell_model::chat::message::NO_REACTIONS.clone(),
     })
 }

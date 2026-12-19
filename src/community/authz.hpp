@@ -65,6 +65,9 @@ enum class Action {
     CreatePublicThread,
     SendMessageInThread,
     ManageThreads,
+    // Message reactions.
+    AddReaction,        // ADD_REACTIONS in the channel (or thread's parent)
+    ManageReactions,    // MANAGE_REACTIONS in the channel (or thread's parent)
 };
 
 // Users by uid (docs/superpowers/specs/2026-10-15-uid-identity-design.md).
@@ -258,6 +261,10 @@ public:
                 return channel(ctx, perms::kSendMessagesInThreads, "You don't have permission to send messages in threads here.");
             case Action::ManageThreads:
                 return channel(ctx, perms::kManageThreads, "You don't have permission to manage threads here.");
+            case Action::AddReaction:
+                return channel(ctx, perms::kAddReactions, "You don't have permission to add reactions here.");
+            case Action::ManageReactions:
+                return channel(ctx, perms::kManageReactions, "You don't have permission to manage reactions here.");
         }
         return deny("Not allowed.");
     }

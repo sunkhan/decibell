@@ -99,4 +99,12 @@ impl ListSource for DmSource {
     fn mark_unread(&self, id: i64, cx: &mut App) {
         actions::notifications::mark_dm_unread(self.peer, id, cx);
     }
+
+    fn can_add_reactions(&self, _: &App) -> bool {
+        true
+    }
+
+    fn toggle_reaction(&self, message_id: i64, emoji: SharedString, cx: &mut App) {
+        actions::dm::toggle_dm_reaction(self.peer, message_id, emoji, cx);
+    }
 }

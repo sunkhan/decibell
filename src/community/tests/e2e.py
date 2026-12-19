@@ -3733,6 +3733,135 @@ def test_message_edit():
     ed.close(); owner.close()
 
 
+def test_message_reactions():
+    print("[reactions] toggle, broadcast, history hydration, perms, mod remove/clear, cap, cascade")
+    owner = Client("alice"); assert auth_ok(owner)[0]
+    member = join("rxm", owner)
+    other = join("rxo", owner)
+    owner.flush(0.5); member.flush(0.5); other.flush(0.5)
+
+    # Create a dedicated channel so overwrites don't disturb other tests.
+    room = create_channel(owner, "rx-room", pb.ChannelInfo.TEXT).id
+    assert room
+    owner.flush(0.3); member.flush(0.3); other.flush(0.3)
+
+    # Post a message.
+    member.send(pb.Packet.CHANNEL_MSG, channel_msg=pb.ChannelMessage(channel_id=room, content="react here"))
+    bc = owner.wait(pb.Packet.CHANNEL_MSG, timeout=2, pred=lambda p: p.channel_msg.channel_id == room and p.channel_msg.content == "react here")
+    mid = bc.channel_msg.id if bc else 0
+    check("rx: message posted", mid > 0)
+    owner.flush(0.2); member.flush(0.2); other.flush(0.2)
+
+    # Default @everyone member can add a reaction; delta broadcasts to viewers.
+    member.send(pb.Packet.REACTION_TOGGLE_REQ, reaction_toggle_req=pb.ReactionToggleRequest(channel_id=room, message_id=mid, emoji="👍"))
+    res = member.wait(pb.Packet.REACTION_TOGGLE_RES, timeout=2)
+    check("rx: default member can react", res is not None and res.reaction_toggle_res.success, res.reaction_toggle_res.message if res else None)
+    delta = owner.wait(pb.Packet.MESSAGE_REACTIONS_UPDATED, timeout=2, pred=lambda p: p.reaction_delta.message_id == mid and p.reaction_delta.emoji == "👍")
+    check("rx: ADDED delta broadcast", delta is not None and delta.reaction_delta.op == pb.ReactionDelta.ADDED and delta.reaction_delta.new_count == 1)
+
+    # History hydrates reactions with viewer-specific `me` flag.
+    member.send(pb.Packet.CHANNEL_HISTORY_REQ, channel_history_req=pb.ChannelHistoryRequest(channel_id=room, limit=20))
+    hm = member.wait(pb.Packet.CHANNEL_HISTORY_RES, timeout=2)
+    row_m = next((m for m in hm.channel_history_res.messages if m.id == mid), None) if hm else None
+    check("rx: history hydrates me=True for reactor", row_m is not None and len(row_m.reactions) == 1
+          and row_m.reactions[0].emoji == "👍" and row_m.reactions[0].count == 1 and row_m.reactions[0].me)
+    other.send(pb.Packet.CHANNEL_HISTORY_REQ, channel_history_req=pb.ChannelHistoryRequest(channel_id=room, limit=20))
+    ho = other.wait(pb.Packet.CHANNEL_HISTORY_RES, timeout=2)
+    row_o = next((m for m in ho.channel_history_res.messages if m.id == mid), None) if ho else None
+    check("rx: history hydrates me=False for other", row_o is not None and len(row_o.reactions) == 1
+          and row_o.reactions[0].emoji == "👍" and row_o.reactions[0].count == 1 and not row_o.reactions[0].me)
+
+    # Toggle again removes own reaction.
+    member.send(pb.Packet.REACTION_TOGGLE_REQ, reaction_toggle_req=pb.ReactionToggleRequest(channel_id=room, message_id=mid, emoji="👍"))
+    res = member.wait(pb.Packet.REACTION_TOGGLE_RES, timeout=2)
+    delta = owner.wait(pb.Packet.MESSAGE_REACTIONS_UPDATED, timeout=2, pred=lambda p: p.reaction_delta.message_id == mid and p.reaction_delta.op == pb.ReactionDelta.REMOVED)
+    check("rx: toggle off removes reaction", res is not None and res.reaction_toggle_res.success and delta is not None and delta.reaction_delta.new_count == 0)
+
+    # Re-add 👍, then deny PERM_ADD_REACTIONS for @everyone on this channel:
+    # adding a new emoji is blocked, removing own existing reaction is still allowed.
+    member.send(pb.Packet.REACTION_TOGGLE_REQ, reaction_toggle_req=pb.ReactionToggleRequest(channel_id=room, message_id=mid, emoji="👍"))
+    assert member.wait(pb.Packet.REACTION_TOGGLE_RES, timeout=2).reaction_toggle_res.success
+    ev = everyone_role(owner)
+    set_overwrite(owner, room, pb.ChannelOverwrite.ROLE, ev.id, allow=0, deny=pb.PERM_ADD_REACTIONS)
+    owner.flush(0.2); member.flush(0.2)
+    member.send(pb.Packet.REACTION_TOGGLE_REQ, reaction_toggle_req=pb.ReactionToggleRequest(channel_id=room, message_id=mid, emoji="🔥"))
+    res = member.wait(pb.Packet.REACTION_TOGGLE_RES, timeout=2)
+    check("rx: deny PERM_ADD_REACTIONS blocks adding", res is not None and not res.reaction_toggle_res.success)
+    member.send(pb.Packet.REACTION_TOGGLE_REQ, reaction_toggle_req=pb.ReactionToggleRequest(channel_id=room, message_id=mid, emoji="👍"))
+    res = member.wait(pb.Packet.REACTION_TOGGLE_RES, timeout=2)
+    check("rx: deny PERM_ADD_REACTIONS still allows removing own", res is not None and res.reaction_toggle_res.success)
+    set_overwrite(owner, room, pb.ChannelOverwrite.ROLE, ev.id, allow=0, deny=0)
+    owner.flush(0.2); member.flush(0.2); other.flush(0.2)
+
+    # Non-mod cannot remove reactions; mod/owner with PERM_MANAGE_REACTIONS can.
+    for u, em in ((member, "👍"), (other, "👍"), (other, "❤️"), (member, "😂")):
+        u.send(pb.Packet.REACTION_TOGGLE_REQ, reaction_toggle_req=pb.ReactionToggleRequest(channel_id=room, message_id=mid, emoji=em))
+        assert u.wait(pb.Packet.REACTION_TOGGLE_RES, timeout=2).reaction_toggle_res.success
+    owner.flush(0.2); member.flush(0.2); other.flush(0.2)
+
+    # Reaction users inspector returns grouped lists.
+    member.send(pb.Packet.REACTION_USERS_REQ, reaction_users_req=pb.ReactionUsersRequest(channel_id=room, message_id=mid, emoji=""))
+    ur = member.wait(pb.Packet.REACTION_USERS_RES, timeout=2)
+    groups = {g.emoji: g for g in ur.reaction_users_res.groups} if ur else {}
+    check("rx: REACTION_USERS_REQ groups reactors", ur is not None and ur.reaction_users_res.success
+          and "👍" in groups and groups["👍"].total_count == 2 and len(groups["👍"].users) == 2)
+
+    # Non-moderator removal rejected.
+    member.send(pb.Packet.REACTION_REMOVE_REQ, reaction_remove_req=pb.ReactionRemoveRequest(
+        channel_id=room, message_id=mid, emoji="❤️", target_uid=uid_of("rxo")))
+    r = member.wait(pb.Packet.REACTION_REMOVE_RES, timeout=2)
+    check("rx: non-mod REACTION_REMOVE_REQ rejected", r is not None and not r.reaction_remove_res.success)
+
+    # Owner removes one user's reaction.
+    owner.send(pb.Packet.REACTION_REMOVE_REQ, reaction_remove_req=pb.ReactionRemoveRequest(
+        channel_id=room, message_id=mid, emoji="👍", target_uid=uid_of("rxo")))
+    r = owner.wait(pb.Packet.REACTION_REMOVE_RES, timeout=2)
+    d = member.wait(pb.Packet.MESSAGE_REACTIONS_UPDATED, timeout=2, pred=lambda p: p.reaction_delta.message_id == mid and p.reaction_delta.op == pb.ReactionDelta.REMOVED)
+    check("rx: mod removes single user's reaction", r is not None and r.reaction_remove_res.success
+          and d is not None and d.reaction_delta.target_uid == uid_of("rxo") and d.reaction_delta.new_count == 1)
+
+    # Owner clears one emoji.
+    owner.send(pb.Packet.REACTION_REMOVE_REQ, reaction_remove_req=pb.ReactionRemoveRequest(
+        channel_id=room, message_id=mid, emoji="👍", target_uid=0))
+    r = owner.wait(pb.Packet.REACTION_REMOVE_RES, timeout=2)
+    d = member.wait(pb.Packet.MESSAGE_REACTIONS_UPDATED, timeout=2, pred=lambda p: p.reaction_delta.message_id == mid and p.reaction_delta.op == pb.ReactionDelta.CLEARED_EMOJI)
+    check("rx: mod clears one emoji", r is not None and r.reaction_remove_res.success and d is not None and d.reaction_delta.emoji == "👍")
+
+    # Owner clears all reactions.
+    owner.send(pb.Packet.REACTION_REMOVE_REQ, reaction_remove_req=pb.ReactionRemoveRequest(
+        channel_id=room, message_id=mid, emoji="", target_uid=0))
+    r = owner.wait(pb.Packet.REACTION_REMOVE_RES, timeout=2)
+    d = member.wait(pb.Packet.MESSAGE_REACTIONS_UPDATED, timeout=2, pred=lambda p: p.reaction_delta.message_id == mid and p.reaction_delta.op == pb.ReactionDelta.CLEARED_ALL)
+    check("rx: mod clears all reactions", r is not None and r.reaction_remove_res.success and d is not None)
+
+    # Audit log recorded reaction_remove and reaction_clear.
+    audit_actions = [row[0] for row in sql("select action from audit_log where channel_id=?", room)]
+    check("rx: audit log records reaction_remove + reaction_clear",
+          "reaction_remove" in audit_actions and "reaction_clear" in audit_actions, str(audit_actions))
+
+    # Max 20 unique emojis per message enforced.
+    distinct_emojis = [chr(0x1F600 + i) for i in range(21)]
+    ok_20 = True
+    for i in range(20):
+        member.send(pb.Packet.REACTION_TOGGLE_REQ, reaction_toggle_req=pb.ReactionToggleRequest(
+            channel_id=room, message_id=mid, emoji=distinct_emojis[i]))
+        rr = member.wait(pb.Packet.REACTION_TOGGLE_RES, timeout=2)
+        ok_20 = ok_20 and rr is not None and rr.reaction_toggle_res.success
+    member.send(pb.Packet.REACTION_TOGGLE_REQ, reaction_toggle_req=pb.ReactionToggleRequest(
+        channel_id=room, message_id=mid, emoji=distinct_emojis[20]))
+    rr21 = member.wait(pb.Packet.REACTION_TOGGLE_RES, timeout=2)
+    check("rx: max 20 unique emojis enforced", ok_20 and rr21 is not None and not rr21.reaction_toggle_res.success)
+
+    # Deleting the message cascades removal of message_reactions rows.
+    owner.send(pb.Packet.MESSAGE_DELETE_REQ, message_delete_req=pb.MessageDeleteReq(channel_id=room, message_id=mid))
+    owner.wait(pb.Packet.MESSAGE_DELETE_RES, timeout=2)
+    rem = sql("select count(*) from message_reactions where message_id=?", mid)[0][0]
+    check("rx: deleting message cascades reactions", rem == 0, f"{rem} rows left")
+
+    delete_channel(owner, room)
+    other.close(); member.close(); owner.close()
+
+
 def test_storage():
     print("[storage] MANAGE_SERVER-gated info; editable headroom; 507 when below it")
     owner = Client("alice"); assert auth_ok(owner)[0]; owner.flush(0.5)
@@ -5333,6 +5462,7 @@ if __name__ == "__main__":
         test_encrypted_channels()
         test_http_keepalive_and_fts()
         test_message_edit()
+        test_message_reactions()
         test_message_reply()
         test_history_around_and_after()
         test_b4_history_nonce()

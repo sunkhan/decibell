@@ -1048,7 +1048,9 @@ fn every_event_name_is_routed(_cx: &mut TestAppContext) {
     // 111: +6 notifications/read-sync/typing events (`channel_read_synced`, `typing_received`,
     // `dm_typing_received`, `notification_settings_received`, `notification_setting_updated`,
     // `notification_setting_synced`).
-    assert_eq!(CoreEvent::NAMES.len(), 111);
+    // 116: +5 message reaction events (`message_reactions_updated`, `reaction_action_responded`,
+    // `reaction_users_received`, `dm_reaction_updated`, `dm_reaction_action_responded`).
+    assert_eq!(CoreEvent::NAMES.len(), 116);
 }
 
 #[gpui::test]

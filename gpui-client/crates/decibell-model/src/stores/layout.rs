@@ -32,6 +32,8 @@ pub const CALL_STAGE_STREAM_DEFAULT: u32 = 470;
 
 const WRITE_DEBOUNCE: Duration = Duration::from_millis(200);
 const FILE_NAME: &str = "ui.json";
+pub const DEFAULT_QUICK_REACT_EMOJIS: [&str; 3] = ["👍", "❤️", "😂"];
+const REACTION_RECENT_MAX: usize = 12;
 
 /// Which corner the floating pop-out stream player snaps to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -70,6 +72,8 @@ pub struct UiPrefs {
     pub dm_friends_panel: bool,
     /// The emoji picker's recently used ids, newest first (`decibell.emoji.recent`).
     pub emoji_recent: Vec<String>,
+    /// Recently used reaction emojis (native strings), newest first — drives the 3 hover quick-react buttons.
+    pub reaction_recent: Vec<String>,
     /// The picker's last tab, "emoji" or "gifs" (`decibell.picker.tab`).
     pub picker_tab: String,
     /// Anything else a feature keeps per install (codec-capability caches, …), under
@@ -91,6 +95,7 @@ impl Default for UiPrefs {
             members_panel: true,
             dm_friends_panel: true,
             emoji_recent: Vec::new(),
+            reaction_recent: Vec::new(),
             picker_tab: "emoji".into(),
             extra: BTreeMap::new(),
         }
@@ -154,6 +159,7 @@ pub enum LayoutEvent {
     CallStage,
     Panels,
     Picker,
+    Reactions,
     Extra,
 }
 
@@ -281,6 +287,46 @@ impl Layout {
             self.prefs.emoji_recent = ids;
             self.changed(Some(LayoutEvent::Picker), cx);
         }
+    }
+
+    /// The 3 quick-react emojis shown on message hover: newest used reactions first,
+    /// falling back to `["👍", "❤️", "😂"]` with no duplicates.
+    pub fn quick_react_emojis(&self) -> [gpui::SharedString; 3] {
+        let mut out: Vec<gpui::SharedString> = Vec::with_capacity(3);
+        for emoji in &self.prefs.reaction_recent {
+            let trimmed = emoji.trim();
+            if trimmed.is_empty() || out.iter().any(|e| e.as_ref() == trimmed) {
+                continue;
+            }
+            out.push(trimmed.to_string().into());
+            if out.len() == 3 {
+                break;
+            }
+        }
+        for default in DEFAULT_QUICK_REACT_EMOJIS {
+            if out.len() == 3 {
+                break;
+            }
+            if !out.iter().any(|e| e.as_ref() == default) {
+                out.push(gpui::SharedString::new_static(default));
+            }
+        }
+        [out[0].clone(), out[1].clone(), out[2].clone()]
+    }
+
+    /// Record a reaction emoji as most-recently-used (deduplicated, capped at 12).
+    pub fn record_reaction_emoji(&mut self, emoji: &str, cx: &mut Context<Self>) {
+        let trimmed = emoji.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.prefs.reaction_recent.first().map(String::as_str) == Some(trimmed) {
+            return;
+        }
+        self.prefs.reaction_recent.retain(|e| e != trimmed);
+        self.prefs.reaction_recent.insert(0, trimmed.to_string());
+        self.prefs.reaction_recent.truncate(REACTION_RECENT_MAX);
+        self.changed(Some(LayoutEvent::Reactions), cx);
     }
 
     /// The appearance mirror (see [`UiPrefs::theme`]). Nobody reads it while the app
@@ -434,6 +480,36 @@ mod tests {
             l.set_sidebar_width(400.0, cx);
             assert!(!l.write_pending());
             assert_eq!(l.prefs().sidebar_width, 400);
+        });
+    }
+
+    #[gpui::test]
+    fn quick_react_emojis_track_recency_and_deduplicate(cx: &mut TestAppContext) {
+        let layout = cx.new(|_| Layout::new(None));
+        layout.read_with(cx, |l, _| {
+            assert_eq!(
+                l.quick_react_emojis().map(|e| e.to_string()),
+                ["👍", "❤️", "😂"]
+            );
+        });
+        layout.update(cx, |l, cx| {
+            l.record_reaction_emoji("🔥", cx);
+            assert_eq!(l.quick_react_emojis().map(|e| e.to_string()), ["🔥", "👍", "❤️"]);
+            l.record_reaction_emoji("🚀", cx);
+            l.record_reaction_emoji("✨", cx);
+            assert_eq!(l.quick_react_emojis().map(|e| e.to_string()), ["✨", "🚀", "🔥"]);
+            // Re-using an older emoji moves it to the front without duplicates.
+            l.record_reaction_emoji("🔥", cx);
+            assert_eq!(l.quick_react_emojis().map(|e| e.to_string()), ["🔥", "✨", "🚀"]);
+            assert_eq!(l.prefs().reaction_recent, vec!["🔥", "✨", "🚀"]);
+            // Blank entries are ignored.
+            l.record_reaction_emoji("   ", cx);
+            assert_eq!(l.prefs().reaction_recent.len(), 3);
+            // Cap at REACTION_RECENT_MAX.
+            for i in 0..20 {
+                l.record_reaction_emoji(&format!("e{i}"), cx);
+            }
+            assert_eq!(l.prefs().reaction_recent.len(), REACTION_RECENT_MAX);
         });
     }
 }

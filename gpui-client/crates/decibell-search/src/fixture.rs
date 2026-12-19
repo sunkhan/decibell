@@ -226,6 +226,7 @@ fn payload(id: i64, sender: (&str, i64), channel: &str, content: &str, timestamp
         mentions_everyone: false,
         mentioned_uids: Vec::new(),
         mentioned_role_ids: Vec::new(),
+        reactions: Vec::new(),
     }
 }
 

@@ -377,6 +377,20 @@ void AuthManager::initializeDatabase() {
             txn.exec("UPDATE central_schema SET version = 7 WHERE id = 1");
             std::cout << "[DB] Migration 7: user_notification_settings\n";
         }
+        if (version < 8) {
+            txn.exec(
+                "CREATE TABLE IF NOT EXISTS dm_reactions ("
+                "  message_id BIGINT NOT NULL REFERENCES dm_messages (id) ON DELETE CASCADE,"
+                "  uid BIGINT NOT NULL REFERENCES users (uid),"
+                "  emoji TEXT NOT NULL,"
+                "  created_at BIGINT NOT NULL,"
+                "  PRIMARY KEY (message_id, uid, emoji)"
+                ")"
+            );
+            txn.exec("CREATE INDEX IF NOT EXISTS dm_reactions_msg_idx ON dm_reactions (message_id, created_at)");
+            txn.exec("UPDATE central_schema SET version = 8 WHERE id = 1");
+            std::cout << "[DB] Migration 8: dm_reactions\n";
+        }
 
         txn.exec(
             "CREATE TABLE IF NOT EXISTS community_invites ("
@@ -2077,6 +2091,58 @@ static AuthManager::DmHistoryRow dmRowFrom(const pqxx::row& row) {
     return r;
 }
 
+static void hydrateDmReactions(pqxx::work& txn,
+                               std::vector<AuthManager::DmHistoryRow>& rows,
+                               int64_t viewer_uid) {
+    if (rows.empty()) return;
+    std::string id_list;
+    id_list.reserve(rows.size() * 8 + 2);
+    id_list.push_back('{');
+    std::unordered_map<int64_t, size_t> index;
+    index.reserve(rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (i > 0) id_list.push_back(',');
+        id_list += std::to_string(rows[i].id);
+        index.emplace(rows[i].id, i);
+    }
+    id_list.push_back('}');
+
+    pqxx::result rs = txn.exec_params(
+        "SELECT message_id, emoji, uid, created_at "
+        "FROM dm_reactions "
+        "WHERE message_id = ANY($1::bigint[]) "
+        "ORDER BY message_id, created_at ASC, uid ASC",
+        id_list);
+
+    std::vector<std::unordered_map<std::string, size_t>> emoji_pos(rows.size());
+    for (const auto& r : rs) {
+        const int64_t mid = r[0].as<int64_t>();
+        const std::string emoji = r[1].as<std::string>();
+        const int64_t uid = r[2].as<int64_t>();
+        auto it = index.find(mid);
+        if (it == index.end()) continue;
+        const size_t ri = it->second;
+        auto& map = emoji_pos[ri];
+        auto& list = rows[ri].reactions;
+        auto eit = map.find(emoji);
+        if (eit == map.end()) {
+            const size_t idx = list.size();
+            map.emplace(emoji, idx);
+            AuthManager::DmReactionSummary s;
+            s.emoji = emoji;
+            s.count = 1;
+            s.me = (viewer_uid > 0 && uid == viewer_uid);
+            s.sample_uids.push_back(uid);
+            list.push_back(std::move(s));
+        } else {
+            auto& s = list[eit->second];
+            s.count += 1;
+            if (viewer_uid > 0 && uid == viewer_uid) s.me = true;
+            if (s.sample_uids.size() < 5) s.sample_uids.push_back(uid);
+        }
+    }
+}
+
 std::vector<AuthManager::DmHistoryRow> AuthManager::fetchDmHistory(
     int64_t user_a, int64_t user_b,
     int64_t before_id, int32_t limit, bool& has_more) {
@@ -2094,7 +2160,6 @@ std::vector<AuthManager::DmHistoryRow> AuthManager::fetchDmHistory(
         pqxx::result rs = txn.exec_params(
             DM_ROW_SELECT + "AND ($3::bigint = 0 OR m.id < $3::bigint) ORDER BY m.id DESC LIMIT $4",
             user_a, user_b, before_id, fetch_n);
-        txn.commit();
 
         out.reserve(rs.size());
         for (const auto& row : rs) {
@@ -2104,6 +2169,8 @@ std::vector<AuthManager::DmHistoryRow> AuthManager::fetchDmHistory(
             out.pop_back();
             has_more = true;
         }
+        hydrateDmReactions(txn, out, user_a);
+        txn.commit();
         return out;
     } catch (const std::exception& e) {
         std::cerr << "[DB Error] fetchDmHistory: " << e.what() << "\n";
@@ -2132,7 +2199,6 @@ std::vector<AuthManager::DmHistoryRow> AuthManager::fetchDmHistoryAround(
         pqxx::result newer = txn.exec_params(
             DM_ROW_SELECT + "AND m.id > $3::bigint ORDER BY m.id ASC LIMIT $4",
             user_a, user_b, around_id, fetch_n);
-        txn.commit();
 
         std::vector<DmHistoryRow> older_vec;
         older_vec.reserve(older.size());
@@ -2156,6 +2222,8 @@ std::vector<AuthManager::DmHistoryRow> AuthManager::fetchDmHistoryAround(
             has_more_after = true;
         }
         for (auto& r : newer_vec) out.push_back(std::move(r));
+        hydrateDmReactions(txn, out, user_a);
+        txn.commit();
         return out;  // oldest→newest, target included
     } catch (const std::exception& e) {
         std::cerr << "[DB Error] fetchDmHistoryAround: " << e.what() << "\n";
@@ -2177,7 +2245,6 @@ std::vector<AuthManager::DmHistoryRow> AuthManager::fetchDmHistoryAfter(
         pqxx::result rs = txn.exec_params(
             DM_ROW_SELECT + "AND m.id > $3::bigint ORDER BY m.id ASC LIMIT $4",
             user_a, user_b, after_id, fetch_n);
-        txn.commit();
 
         out.reserve(rs.size());
         for (const auto& row : rs) {
@@ -2187,6 +2254,8 @@ std::vector<AuthManager::DmHistoryRow> AuthManager::fetchDmHistoryAfter(
             out.pop_back();
             has_more_after = true;
         }
+        hydrateDmReactions(txn, out, user_a);
+        txn.commit();
         return out;  // oldest→newest
     } catch (const std::exception& e) {
         std::cerr << "[DB Error] fetchDmHistoryAfter: " << e.what() << "\n";
@@ -2462,6 +2531,80 @@ bool AuthManager::editDmMessage(int64_t sender, int64_t peer,
     } catch (const std::exception& e) {
         std::cerr << "[DB Error] editDmMessage: " << e.what() << "\n";
         return false;
+    }
+}
+
+AuthManager::DmReactionToggleResult AuthManager::toggleDmReaction(
+    int64_t actor_uid, int64_t peer_uid, int64_t message_id, const std::string& emoji) {
+    DmReactionToggleResult res;
+    if (actor_uid <= 0 || peer_uid <= 0 || message_id <= 0 || emoji.empty()) {
+        res.error = "Invalid reaction request.";
+        return res;
+    }
+    try {
+        auto lease = pool_.acquire();
+        pqxx::connection& conn = *lease;
+        pqxx::work txn(conn);
+
+        pqxx::result msg_chk = txn.exec_params(
+            "SELECT 1 FROM dm_messages "
+            "WHERE id = $1 "
+            "  AND LEAST(sender_uid, recipient_uid) = LEAST($2::bigint, $3::bigint) "
+            "  AND GREATEST(sender_uid, recipient_uid) = GREATEST($2::bigint, $3::bigint) "
+            "FOR SHARE",
+            message_id, actor_uid, peer_uid);
+        if (msg_chk.empty()) {
+            res.error = "Message not found.";
+            return res;
+        }
+
+        pqxx::result del = txn.exec_params(
+            "DELETE FROM dm_reactions WHERE message_id = $1 AND uid = $2 AND emoji = $3",
+            message_id, actor_uid, emoji);
+        if (del.affected_rows() > 0) {
+            res.added = false;
+        } else {
+            pqxx::result present = txn.exec_params(
+                "SELECT 1 FROM dm_reactions WHERE message_id = $1 AND emoji = $2 LIMIT 1",
+                message_id, emoji);
+            if (present.empty()) {
+                pqxx::result cnt = txn.exec_params(
+                    "SELECT COUNT(DISTINCT emoji) FROM dm_reactions WHERE message_id = $1",
+                    message_id);
+                if (!cnt.empty() && cnt[0][0].as<int64_t>() >= 20) {
+                    res.error = "This message has reached the maximum of 20 reactions.";
+                    return res;
+                }
+            }
+            const int64_t now = static_cast<int64_t>(std::time(nullptr));
+            txn.exec_params(
+                "INSERT INTO dm_reactions (message_id, uid, emoji, created_at) "
+                "VALUES ($1, $2, $3, $4)",
+                message_id, actor_uid, emoji, now);
+            res.added = true;
+        }
+
+        pqxx::result tot = txn.exec_params(
+            "SELECT COUNT(*) FROM dm_reactions WHERE message_id = $1 AND emoji = $2",
+            message_id, emoji);
+        res.new_count = tot.empty() ? 0 : static_cast<int32_t>(tot[0][0].as<int64_t>());
+
+        if (res.new_count > 0) {
+            pqxx::result smp = txn.exec_params(
+                "SELECT uid FROM dm_reactions WHERE message_id = $1 AND emoji = $2 "
+                "ORDER BY created_at ASC, uid ASC LIMIT 5",
+                message_id, emoji);
+            for (const auto& r : smp) {
+                res.sample_uids.push_back(r[0].as<int64_t>());
+            }
+        }
+        txn.commit();
+        res.ok = true;
+        return res;
+    } catch (const std::exception& e) {
+        std::cerr << "[DB Error] toggleDmReaction: " << e.what() << "\n";
+        res.error = "Failed to update reaction.";
+        return res;
     }
 }
 

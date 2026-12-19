@@ -16,7 +16,7 @@
 use crate::api::CoreError;
 use crate::e2ee::session::{self as e2ee, Outbound, PLACEHOLDER};
 use crate::net::connection::build_packet;
-use crate::net::proto::{packet, DmDeleteReq, DmEditReq, DmHistoryReq, DmMarkReadReq, DmTypingStart};
+use crate::net::proto::{packet, DmDeleteReq, DmEditReq, DmHistoryReq, DmMarkReadReq, DmReactionToggleRequest, DmTypingStart};
 use crate::state;
 
 pub async fn request_dm_conversations() -> Result<(), CoreError> {
@@ -246,6 +246,46 @@ pub async fn edit_dm_message(args: EditDmMessageArgs) -> Result<(), CoreError> {
                     content,
                     envelope,
                     peer_uid: args.peer_uid,
+                }),
+                token.as_deref(),
+            );
+            (tx, pkt)
+        };
+
+        match tokio::time::timeout(std::time::Duration::from_secs(5), write_tx.send(data)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) => Err(CoreError::other("Connection closed")),
+            Err(_) => Err(CoreError::other("Send timed out")),
+        }
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct ToggleDmReactionArgs {
+    pub peer_uid: i64,
+    pub message_id: i64,
+    pub emoji: String,
+}
+
+pub async fn toggle_dm_reaction(args: ToggleDmReactionArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        let state_arc = state::shared();
+        let (write_tx, data) = {
+            let s = state_arc.lock().await;
+            let central = s.central.as_ref().ok_or_else(|| {
+                CoreError::other("Not connected to central server")
+            })?;
+            let tx = central.connection_write_tx().ok_or_else(|| {
+                CoreError::other("Central connection lost")
+            })?;
+            let token = s.token.clone();
+            let pkt = build_packet(
+                packet::Type::DmReactionToggleReq,
+                packet::Payload::DmReactionToggleReq(DmReactionToggleRequest {
+                    peer_uid: args.peer_uid,
+                    message_id: args.message_id,
+                    emoji: args.emoji,
                 }),
                 token.as_deref(),
             );

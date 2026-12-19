@@ -326,4 +326,16 @@ core_events! {
     NotificationSettingUpdated(NotificationSettingUpdatedPayload) => NOTIFICATION_SETTING_UPDATED;
     /// Another device updated a notification setting or mute.
     NotificationSettingSynced(NotificationSettingPayload) => NOTIFICATION_SETTING_SYNCED;
+
+    // ── Message reactions ──
+    /// A reaction was added, removed, or cleared on a community message.
+    MessageReactionsUpdated(MessageReactionsUpdatedPayload) => MESSAGE_REACTIONS_UPDATED;
+    /// Answer to REACTION_TOGGLE_REQ or REACTION_REMOVE_REQ.
+    ReactionActionResponded(ReactionActionRespondedPayload) => REACTION_ACTION_RESPONDED;
+    /// Answer to REACTION_USERS_REQ.
+    ReactionUsersReceived(ReactionUsersReceivedPayload) => REACTION_USERS_RECEIVED;
+    /// A reaction was added or removed on a DM message.
+    DmReactionUpdated(DmReactionUpdatedPayload) => DM_REACTION_UPDATED;
+    /// Answer to DM_REACTION_TOGGLE_REQ.
+    DmReactionActionResponded(DmReactionActionRespondedPayload) => DM_REACTION_ACTION_RESPONDED;
 }

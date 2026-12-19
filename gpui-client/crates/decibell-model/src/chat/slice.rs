@@ -189,6 +189,8 @@ pub struct MessageSlice {
     held: Held,
     scroll: Option<ScrollPosition>,
     pending_deletions: HashMap<i64, PendingDeletion>,
+    /// Pending optimistic reaction toggles (keyed by `(message_id, emoji)` → previous reactions snapshot).
+    pending_reactions: HashMap<(i64, SharedString), Arc<[crate::chat::message::Reaction]>>,
     /// The 30 s echo watchdog of each optimistic send: exists while its bubble is pending.
     echo_watchdogs: HashMap<SharedString, Task<()>>,
     /// Paging guards (the panels' `lastRequestedBeforeIdRef` / `…AfterIdRef`): a boundary
@@ -221,6 +223,7 @@ impl MessageSlice {
             held: Held::Off,
             scroll: None,
             pending_deletions: HashMap::new(),
+            pending_reactions: HashMap::new(),
             echo_watchdogs: HashMap::new(),
             last_before: 0,
             last_after: 0,
@@ -884,6 +887,166 @@ impl MessageSlice {
         Some(row)
     }
 
+    /// Optimistically toggle the local user's reaction on `message_id`.
+    /// Returns `(now_added, previous_reactions)` if the row exists in this slice.
+    pub fn toggle_reaction_optimistic(
+        &mut self,
+        message_id: i64,
+        emoji: &str,
+        own_uid: Uid,
+        cx: &mut Context<Self>,
+    ) -> Option<(bool, Arc<[crate::chat::message::Reaction]>)> {
+        use crate::chat::message::{NO_REACTIONS, Reaction};
+        if message_id <= 0 || emoji.is_empty() {
+            return None;
+        }
+        let i = self.rows.iter().position(|m| m.id == message_id)?;
+        let prev = self.rows[i].reactions.clone();
+        let mut next: Vec<Reaction> = prev.iter().cloned().collect();
+        let added;
+        if let Some(pos) = next.iter().position(|r| r.emoji.as_ref() == emoji) {
+            if next[pos].me {
+                added = false;
+                if next[pos].count <= 1 {
+                    next.remove(pos);
+                } else {
+                    next[pos].count -= 1;
+                    next[pos].me = false;
+                    let uids: Vec<Uid> = next[pos].sample_uids.iter().copied().filter(|&u| u != own_uid).collect();
+                    next[pos].sample_uids = uids.into();
+                }
+            } else {
+                added = true;
+                next[pos].count += 1;
+                next[pos].me = true;
+                if own_uid > 0 && next[pos].sample_uids.len() < 5 && !next[pos].sample_uids.contains(&own_uid) {
+                    let mut uids: Vec<Uid> = next[pos].sample_uids.iter().copied().collect();
+                    uids.push(own_uid);
+                    next[pos].sample_uids = uids.into();
+                }
+            }
+        } else {
+            added = true;
+            let sample_uids: Arc<[Uid]> = if own_uid > 0 { Arc::from([own_uid]) } else { Arc::from([]) };
+            next.push(Reaction {
+                emoji: emoji.to_string().into(),
+                count: 1,
+                me: true,
+                sample_uids,
+            });
+        }
+        let key = (message_id, SharedString::from(emoji.to_string()));
+        self.pending_reactions.entry(key).or_insert_with(|| prev.clone());
+        let arc: Arc<[Reaction]> = if next.is_empty() { NO_REACTIONS.clone() } else { Arc::from(next) };
+        let row = Arc::new(self.rows[i].with_reactions(arc));
+        self.replace_row(i, row);
+        cx.notify();
+        Some((added, prev))
+    }
+
+    /// Clear a pending optimistic reaction snapshot on ack, or roll back on error.
+    pub fn settle_reaction(&mut self, message_id: i64, emoji: &str, success: bool, cx: &mut Context<Self>) {
+        let key = (message_id, SharedString::from(emoji.to_string()));
+        let Some(prev) = self.pending_reactions.remove(&key) else { return };
+        if !success {
+            self.restore_reactions(message_id, prev, cx);
+        }
+    }
+
+    /// Restore a message's reactions snapshot (rollback on failed toggle).
+    pub fn restore_reactions(
+        &mut self,
+        message_id: i64,
+        reactions: Arc<[crate::chat::message::Reaction]>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(i) = self.rows.iter().position(|m| m.id == message_id) {
+            let row = Arc::new(self.rows[i].with_reactions(reactions));
+            self.replace_row(i, row);
+            cx.notify();
+        }
+    }
+
+    /// Apply a server-authoritative reaction delta broadcast.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_reaction_delta(
+        &mut self,
+        message_id: i64,
+        op: decibell_core::events::ReactionDeltaOp,
+        emoji: &str,
+        target_uid: Uid,
+        new_count: i32,
+        sample_uids: &[Uid],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::chat::message::{NO_REACTIONS, Reaction};
+        use decibell_core::events::ReactionDeltaOp;
+        if message_id <= 0 {
+            return false;
+        }
+        let own = self.own_uid;
+        let transform = |prev: &Arc<[Reaction]>| -> Arc<[Reaction]> {
+            match op {
+                ReactionDeltaOp::ClearedAll => NO_REACTIONS.clone(),
+                ReactionDeltaOp::ClearedEmoji => {
+                    let next: Vec<Reaction> = prev.iter().filter(|r| r.emoji.as_ref() != emoji).cloned().collect();
+                    if next.is_empty() { NO_REACTIONS.clone() } else { Arc::from(next) }
+                }
+                ReactionDeltaOp::Added | ReactionDeltaOp::Removed => {
+                    let mut next: Vec<Reaction> = prev.iter().cloned().collect();
+                    let sample: Arc<[Uid]> = Arc::from(sample_uids.iter().copied().collect::<Vec<_>>());
+                    if new_count <= 0 {
+                        next.retain(|r| r.emoji.as_ref() != emoji);
+                    } else if let Some(pos) = next.iter().position(|r| r.emoji.as_ref() == emoji) {
+                        let me = if own > 0 && target_uid == own {
+                            op == ReactionDeltaOp::Added
+                        } else {
+                            next[pos].me
+                        };
+                        next[pos].count = new_count;
+                        next[pos].me = me;
+                        next[pos].sample_uids = sample;
+                    } else if op == ReactionDeltaOp::Added {
+                        let me = own > 0 && target_uid == own;
+                        next.push(Reaction {
+                            emoji: emoji.to_string().into(),
+                            count: new_count,
+                            me,
+                            sample_uids: sample,
+                        });
+                    }
+                    if next.is_empty() { NO_REACTIONS.clone() } else { Arc::from(next) }
+                }
+            }
+        };
+
+        // Any authoritative delta for `(message_id, emoji)` supersedes an older optimistic snapshot.
+        match op {
+            ReactionDeltaOp::ClearedAll => {
+                self.pending_reactions.retain(|(mid, _), _| *mid != message_id);
+            }
+            ReactionDeltaOp::ClearedEmoji | ReactionDeltaOp::Added | ReactionDeltaOp::Removed => {
+                let key = (message_id, SharedString::from(emoji.to_string()));
+                self.pending_reactions.remove(&key);
+            }
+        }
+
+        self.update_held(|held| {
+            for m in held.iter_mut().filter(|m| m.id == message_id) {
+                let next = transform(&m.reactions);
+                *m = Arc::new(m.with_reactions(next));
+            }
+        });
+        let Some(i) = self.rows.iter().position(|m| m.id == message_id) else {
+            return false;
+        };
+        let next = transform(&self.rows[i].reactions);
+        let row = Arc::new(self.rows[i].with_reactions(next));
+        self.replace_row(i, row);
+        cx.notify();
+        true
+    }
+
     /// Update or clear the inline child thread summary on `parent_message_id` and any
     /// thread-announcement rows in this slice referencing `thread_id`.
     pub fn apply_thread_summary(
@@ -1123,3 +1286,65 @@ fn diff(old: &[Row], old_facts: &[RowFacts], new: &[Row], new_facts: &[RowFacts]
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod reaction_tests {
+    use gpui::{AppContext, TestAppContext};
+
+    use super::*;
+    use crate::chat::message::testing;
+    use decibell_core::events::ReactionDeltaOp;
+
+    fn slice_with_msg(cx: &mut TestAppContext, msg_id: i64) -> gpui::Entity<MessageSlice> {
+        let slice = cx.new(|_| MessageSlice::new(SliceKind::Channel { server: ServerId::from_central(1), channel: "general".into() }, 42, false));
+        slice.update(cx, |s, cx| {
+            s.add_message(testing::stored(msg_id, 7, "hello", 100), true, cx);
+        });
+        slice
+    }
+
+    #[gpui::test]
+    fn optimistic_toggle_and_rollback(cx: &mut TestAppContext) {
+        let slice = slice_with_msg(cx, 10);
+        slice.update(cx, |s, cx| {
+            let (added, _) = s.toggle_reaction_optimistic(10, "👍", 42, cx).unwrap();
+            assert!(added);
+            assert_eq!(s.rows()[0].reactions.len(), 1);
+            assert_eq!(s.rows()[0].reactions[0].count, 1);
+            assert!(s.rows()[0].reactions[0].me);
+
+            // Failure rolls back cleanly.
+            s.settle_reaction(10, "👍", false, cx);
+            assert!(s.rows()[0].reactions.is_empty());
+
+            // Toggle on then off.
+            s.toggle_reaction_optimistic(10, "🔥", 42, cx).unwrap();
+            let (added2, _) = s.toggle_reaction_optimistic(10, "🔥", 42, cx).unwrap();
+            assert!(!added2);
+            assert!(s.rows()[0].reactions.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn apply_reaction_delta_ops(cx: &mut TestAppContext) {
+        let slice = slice_with_msg(cx, 11);
+        slice.update(cx, |s, cx| {
+            assert!(s.apply_reaction_delta(11, ReactionDeltaOp::Added, "👍", 7, 1, &[7], cx));
+            assert!(s.apply_reaction_delta(11, ReactionDeltaOp::Added, "👍", 42, 2, &[7, 42], cx));
+            assert!(s.apply_reaction_delta(11, ReactionDeltaOp::Added, "🎉", 9, 1, &[9], cx));
+            assert_eq!(s.rows()[0].reactions.len(), 2);
+            assert_eq!(s.rows()[0].reactions[0].count, 2);
+            assert!(s.rows()[0].reactions[0].me);
+
+            assert!(s.apply_reaction_delta(11, ReactionDeltaOp::Removed, "👍", 42, 1, &[7], cx));
+            assert_eq!(s.rows()[0].reactions[0].count, 1);
+            assert!(!s.rows()[0].reactions[0].me);
+
+            assert!(s.apply_reaction_delta(11, ReactionDeltaOp::ClearedEmoji, "🎉", 1, 0, &[], cx));
+            assert_eq!(s.rows()[0].reactions.len(), 1);
+
+            assert!(s.apply_reaction_delta(11, ReactionDeltaOp::ClearedAll, "", 1, 0, &[], cx));
+            assert!(s.rows()[0].reactions.is_empty());
+        });
+    }
+}

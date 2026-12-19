@@ -1490,6 +1490,16 @@ async fn handle_msg(state: &Arc<Mutex<AppState>>, server_id: &str, msg: ChannelM
         mentions_everyone: msg.mentions_everyone,
         mentioned_uids: msg.mentioned_uids,
         mentioned_role_ids: msg.mentioned_role_ids,
+        reactions: msg
+            .reactions
+            .into_iter()
+            .map(|r| events::ReactionSummaryPayload {
+                emoji: r.emoji,
+                count: r.count,
+                me: r.me,
+                sample_uids: r.sample_uids,
+            })
+            .collect(),
     });
 }
 
@@ -1531,6 +1541,16 @@ fn message_payload(
         mentions_everyone: m.mentions_everyone,
         mentioned_uids: m.mentioned_uids,
         mentioned_role_ids: m.mentioned_role_ids,
+        reactions: m
+            .reactions
+            .into_iter()
+            .map(|r| events::ReactionSummaryPayload {
+                emoji: r.emoji,
+                count: r.count,
+                me: r.me,
+                sample_uids: r.sample_uids,
+            })
+            .collect(),
     }
 }
 

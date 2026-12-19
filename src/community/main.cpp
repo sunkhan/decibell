@@ -463,6 +463,13 @@ void fill_channel_message(chatproj::ChannelMessage* cm, const chatproj::DbMessag
     cm->set_mentions_everyone(m.mentions_everyone);
     for (int64_t uid : m.mentioned_uids) cm->add_mentioned_uids(uid);
     for (int64_t rid : m.mentioned_role_ids) cm->add_mentioned_role_ids(rid);
+    for (const auto& r : m.reactions) {
+        auto* out = cm->add_reactions();
+        out->set_emoji(r.emoji);
+        out->set_count(r.count);
+        out->set_me(r.me);
+        for (int64_t suid : r.sample_uids) out->add_sample_uids(suid);
+    }
     if (!atts) return;
     for (const auto* a : *atts) {
         fill_attachment_proto(cm->add_attachments(), *a);
@@ -2713,15 +2720,15 @@ private:
                 msgs = db->fetch_messages_around(
                     req.channel_id(), req.around_id(),
                     req.limit() > 0 ? req.limit() : 25,
-                    &has_more, &has_more_after);
+                    &has_more, &has_more_after, uid_);
             } else if (req.after_id() > 0) {
                 // Downward pagination from a jumped/windowed view.
                 msgs = db->fetch_messages_after(
-                    req.channel_id(), req.after_id(), req.limit(), &has_more_after);
+                    req.channel_id(), req.after_id(), req.limit(), &has_more_after, uid_);
             } else {
                 // Most-recent / older page (newest-first from the DB → reverse).
                 auto desc = db->fetch_messages(
-                    req.channel_id(), req.before_id(), req.limit(), &has_more);
+                    req.channel_id(), req.before_id(), req.limit(), &has_more, uid_);
                 msgs.assign(desc.rbegin(), desc.rend());
             }
 
@@ -3194,6 +3201,237 @@ private:
 
             std::cout << "[Community] message " << req.message_id()
                       << " in #" << req.channel_id() << " edited by " << username_ << "\n";
+        }
+
+        // --- REACTION_TOGGLE_REQ ---
+        else if (packet.type() == chatproj::Packet::REACTION_TOGGLE_REQ) {
+            auto* db = manager_.db();
+            const auto& req = packet.reaction_toggle_req();
+            chatproj::Packet rsp;
+            rsp.set_type(chatproj::Packet::REACTION_TOGGLE_RES);
+            auto* res = rsp.mutable_reaction_toggle_res();
+            res->set_channel_id(req.channel_id());
+            res->set_message_id(req.message_id());
+            res->set_emoji(req.emoji());
+            auto fail = [&](const std::string& msg) {
+                res->set_success(false);
+                res->set_message(msg);
+                send_packet(rsp);
+            };
+            if (!db) { fail("Server misconfigured."); return; }
+
+            auto normalize_reaction_emoji = [](const std::string& raw) -> std::string {
+                size_t start = 0;
+                while (start < raw.size() && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r' || raw[start] == '\n')) ++start;
+                size_t end = raw.size();
+                while (end > start && (raw[end - 1] == ' ' || raw[end - 1] == '\t' || raw[end - 1] == '\r' || raw[end - 1] == '\n')) --end;
+                if (end <= start) return {};
+                const std::string trimmed = raw.substr(start, end - start);
+                if (trimmed.size() > chatproj::kMaxReactionEmojiBytes) return {};
+                for (unsigned char c : trimmed) {
+                    if (c < 0x20 || c == 0x7F) return {};
+                }
+                return trimmed;
+            };
+
+            const std::string emoji = normalize_reaction_emoji(req.emoji());
+            res->set_emoji(emoji);
+            if (req.channel_id().empty() || req.message_id() <= 0 || emoji.empty()) {
+                fail("Invalid reaction request.");
+                return;
+            }
+
+            std::string perm_channel = req.channel_id();
+            std::optional<chatproj::DbThread> rx_thread;
+            if (!db->get_channel(perm_channel)) {
+                rx_thread = db->get_thread(perm_channel);
+                if (!rx_thread) { fail("Channel not found."); return; }
+                perm_channel = rx_thread->parent_channel_id;
+            }
+            if (auto a = manager_.authz().check(chatproj::Action::ViewChannel, {uid_, perm_channel, 0}); !a) {
+                fail(a.reason);
+                return;
+            }
+            if (manager_.authz().timeout_until(uid_) > 0) {
+                fail("You can't react to messages while timed out.");
+                return;
+            }
+            bool can_add = bool(manager_.authz().check(chatproj::Action::AddReaction, {uid_, perm_channel, 0}));
+            if (rx_thread && (rx_thread->archived || rx_thread->locked)) {
+                if (!manager_.authz().check(chatproj::Action::ManageThreads, {uid_, perm_channel, 0})) {
+                    can_add = false;
+                }
+            }
+
+            auto out = db->toggle_reaction(req.channel_id(), req.message_id(), uid_, emoji, can_add);
+            if (!out.ok) {
+                if (out.permission_denied && rx_thread && (rx_thread->archived || rx_thread->locked)) {
+                    fail("This thread is closed to new reactions.");
+                } else {
+                    fail(out.error.empty() ? "Failed to update reaction." : out.error);
+                }
+                return;
+            }
+
+            res->set_success(true);
+            res->set_message("");
+            send_packet(rsp);
+
+            chatproj::Packet bcast;
+            bcast.set_type(chatproj::Packet::MESSAGE_REACTIONS_UPDATED);
+            auto* d = bcast.mutable_reaction_delta();
+            d->set_channel_id(req.channel_id());
+            d->set_message_id(req.message_id());
+            d->set_op(out.added ? chatproj::ReactionDelta::ADDED : chatproj::ReactionDelta::REMOVED);
+            d->set_emoji(emoji);
+            d->set_actor_uid(uid_);
+            d->set_target_uid(uid_);
+            d->set_new_count(out.new_count);
+            for (int64_t suid : out.sample_uids) d->add_sample_uids(suid);
+            manager_.broadcast_to_channel(bcast, perm_channel);
+        }
+
+        // --- REACTION_REMOVE_REQ ---
+        // Moderator action (PERM_MANAGE_REACTIONS): remove one user's reaction,
+        // all reactions of one emoji, or clear all reactions on a message.
+        else if (packet.type() == chatproj::Packet::REACTION_REMOVE_REQ) {
+            auto* db = manager_.db();
+            const auto& req = packet.reaction_remove_req();
+            chatproj::Packet rsp;
+            rsp.set_type(chatproj::Packet::REACTION_REMOVE_RES);
+            auto* res = rsp.mutable_reaction_remove_res();
+            res->set_channel_id(req.channel_id());
+            res->set_message_id(req.message_id());
+            res->set_emoji(req.emoji());
+            auto fail = [&](const std::string& msg) {
+                res->set_success(false);
+                res->set_message(msg);
+                send_packet(rsp);
+            };
+            if (!db) { fail("Server misconfigured."); return; }
+            if (req.channel_id().empty() || req.message_id() <= 0) {
+                fail("Invalid request.");
+                return;
+            }
+            if (req.target_uid() > 0 && req.emoji().empty()) {
+                fail("Emoji is required when removing a user's reaction.");
+                return;
+            }
+            std::string emoji = req.emoji();
+            if (!emoji.empty()) {
+                if (emoji.size() > chatproj::kMaxReactionEmojiBytes) {
+                    fail("Invalid emoji.");
+                    return;
+                }
+                for (unsigned char c : emoji) {
+                    if (c < 0x20 || c == 0x7F) { fail("Invalid emoji."); return; }
+                }
+            }
+
+            std::string perm_channel = req.channel_id();
+            if (!db->get_channel(perm_channel)) {
+                auto th = db->get_thread(perm_channel);
+                if (!th) { fail("Channel not found."); return; }
+                perm_channel = th->parent_channel_id;
+            }
+            if (auto a = manager_.authz().check(chatproj::Action::ViewChannel, {uid_, perm_channel, 0}); !a) {
+                fail(a.reason);
+                return;
+            }
+            if (auto a = manager_.authz().check(chatproj::Action::ManageReactions, {uid_, perm_channel, 0}); !a) {
+                fail(a.reason);
+                return;
+            }
+
+            auto out = db->remove_reactions(req.channel_id(), req.message_id(), emoji, req.target_uid());
+            if (!out.ok) {
+                fail(out.error.empty() ? "Failed to remove reactions." : out.error);
+                return;
+            }
+
+            res->set_success(true);
+            res->set_message("");
+            send_packet(rsp);
+
+            if (out.removed_count > 0) {
+                int64_t target_uid = req.target_uid();
+                std::string target_name;
+                if (target_uid > 0) {
+                    if (auto tm = db->get_member(target_uid)) target_name = tm->username;
+                }
+                if (emoji.empty()) {
+                    db->add_audit(uid_, username_, "reaction_clear", 0, "",
+                                  req.channel_id(), "message " + std::to_string(req.message_id()) +
+                                  " (" + std::to_string(out.removed_count) + " removed)");
+                } else {
+                    std::string details = "message " + std::to_string(req.message_id()) + " " + emoji;
+                    if (target_uid == 0) {
+                        details += " (" + std::to_string(out.removed_count) + " removed)";
+                    }
+                    db->add_audit(uid_, username_, "reaction_remove", target_uid, target_name,
+                                  req.channel_id(), details);
+                }
+
+                chatproj::Packet bcast;
+                bcast.set_type(chatproj::Packet::MESSAGE_REACTIONS_UPDATED);
+                auto* d = bcast.mutable_reaction_delta();
+                d->set_channel_id(req.channel_id());
+                d->set_message_id(req.message_id());
+                if (emoji.empty()) {
+                    d->set_op(chatproj::ReactionDelta::CLEARED_ALL);
+                } else if (req.target_uid() <= 0) {
+                    d->set_op(chatproj::ReactionDelta::CLEARED_EMOJI);
+                    d->set_emoji(emoji);
+                } else {
+                    d->set_op(chatproj::ReactionDelta::REMOVED);
+                    d->set_emoji(emoji);
+                    d->set_target_uid(req.target_uid());
+                    d->set_new_count(out.new_count);
+                    for (int64_t suid : out.sample_uids) d->add_sample_uids(suid);
+                }
+                d->set_actor_uid(uid_);
+                manager_.broadcast_to_channel(bcast, perm_channel);
+            }
+        }
+
+        // --- REACTION_USERS_REQ ---
+        else if (packet.type() == chatproj::Packet::REACTION_USERS_REQ) {
+            auto* db = manager_.db();
+            const auto& req = packet.reaction_users_req();
+            chatproj::Packet rsp;
+            rsp.set_type(chatproj::Packet::REACTION_USERS_RES);
+            auto* res = rsp.mutable_reaction_users_res();
+            res->set_channel_id(req.channel_id());
+            res->set_message_id(req.message_id());
+            if (!db || req.channel_id().empty() || req.message_id() <= 0) {
+                res->set_success(false);
+                send_packet(rsp);
+                return;
+            }
+            std::string perm_channel = req.channel_id();
+            if (!db->get_channel(perm_channel)) {
+                auto th = db->get_thread(perm_channel);
+                if (!th) { res->set_success(false); send_packet(rsp); return; }
+                perm_channel = th->parent_channel_id;
+            }
+            if (!manager_.authz().check(chatproj::Action::ViewChannel, {uid_, perm_channel, 0})) {
+                res->set_success(false);
+                send_packet(rsp);
+                return;
+            }
+            auto groups = db->list_reaction_users(req.channel_id(), req.message_id(), req.emoji());
+            res->set_success(true);
+            for (const auto& g : groups) {
+                auto* og = res->add_groups();
+                og->set_emoji(g.emoji);
+                og->set_total_count(g.total_count);
+                for (const auto& u : g.users) {
+                    auto* ou = og->add_users();
+                    ou->set_uid(u.uid);
+                    ou->set_username(u.username);
+                }
+            }
+            send_packet(rsp);
         }
 
         // --- UPDATE_SERVER_PICTURE_REQ ---
@@ -5551,6 +5789,8 @@ private:
                 return &msg_bucket_;
             case T::MESSAGE_EDIT_REQ:
                 return &msg_bucket_;
+            case T::REACTION_TOGGLE_REQ:
+                return &reaction_bucket_;
             case T::STREAM_THUMBNAIL_UPDATE:
                 *rule = RateRule::Latest;
                 return &thumb_bucket_;
@@ -5590,10 +5830,12 @@ private:
             case T::FETCH_STREAM_THUMBNAIL_REQ:
             case T::THREAD_LIST_REQ:
             case T::THREAD_MEMBERS_REQ:
+            case T::REACTION_USERS_REQ:
                 return &query_bucket_;
             case T::CHANNEL_UPDATE_REQ:
             case T::CHANNEL_WIPE_REQ:
             case T::MESSAGE_DELETE_REQ:
+            case T::REACTION_REMOVE_REQ:
             case T::UPDATE_SERVER_PICTURE_REQ:
             case T::INVITE_CREATE_REQ:
             case T::INVITE_REVOKE_REQ:
@@ -5871,6 +6113,7 @@ private:
     // 1 per s covers a search plus quick scrolling through result pages.
     chatproj::TokenBucket search_bucket_{6, 1.0};
     chatproj::TokenBucket admin_bucket_{20, 2.0};     // management + moderation
+    chatproj::TokenBucket reaction_bucket_{20, 5.0};  // reaction toggles
     chatproj::TokenBucket mls_bucket_{20, 5.0};       // MLS relay + channel key escrow
     chatproj::TokenBucket typing_bucket_{3, 0.5};     // TYPING_START soft drop (1 per 2s sustained)
     chatproj::TokenBucket rate_limit_log_bucket_{3, 0.2};

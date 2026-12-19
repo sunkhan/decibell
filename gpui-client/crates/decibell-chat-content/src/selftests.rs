@@ -1287,6 +1287,7 @@ fn inject_with(channel: &ChannelId, id: i64, content: &str, suppress_embeds: boo
         mentions_everyone: false,
         mentioned_uids: Vec::new(),
         mentioned_role_ids: Vec::new(),
+        reactions: Vec::new(),
     });
     decibell_model::events::route(&model(cx), event, cx);
 }

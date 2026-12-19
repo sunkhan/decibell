@@ -184,6 +184,7 @@ fn dm(id: i64, sender: (&str, Uid), content: &str, at: i64, edited: i64, reply: 
         reply_to_content: reply_content.into(),
         encrypted,
         decrypt_error: error.into(),
+        reactions: Vec::new(),
     }
 }
 

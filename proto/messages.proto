@@ -362,6 +362,17 @@ message Packet {
     NOTIFICATION_SETTINGS_SET_REQ = 210;  // client→central
     NOTIFICATION_SETTINGS_SET_RES = 211;  // central→requester
     NOTIFICATION_SETTINGS_SYNC    = 212;  // central→account's other sessions
+    // Message reactions (community channels & threads, plus DMs via central).
+    REACTION_TOGGLE_REQ           = 215;  // client→community
+    REACTION_TOGGLE_RES           = 216;  // community→requester
+    REACTION_REMOVE_REQ           = 217;  // client→community (PERM_MANAGE_REACTIONS)
+    REACTION_REMOVE_RES           = 218;  // community→requester
+    MESSAGE_REACTIONS_UPDATED     = 219;  // community→channel viewers
+    REACTION_USERS_REQ            = 220;  // client→community
+    REACTION_USERS_RES            = 221;  // community→requester
+    DM_REACTION_TOGGLE_REQ        = 222;  // client→central
+    DM_REACTION_TOGGLE_RES        = 223;  // central→requester
+    DM_REACTION_UPDATED           = 224;  // central→both users' sessions
   }
 
   Type type = 1;
@@ -617,6 +628,16 @@ message Packet {
     NotificationSettingsSetRequest notification_settings_set_req = 212;
     NotificationSettingsSetResponse notification_settings_set_res = 213;
     NotificationSettingsSync      notification_settings_sync    = 214;
+    ReactionToggleRequest         reaction_toggle_req           = 215;
+    ReactionActionResponse        reaction_toggle_res           = 216;
+    ReactionRemoveRequest         reaction_remove_req           = 217;
+    ReactionActionResponse        reaction_remove_res           = 218;
+    ReactionDelta                 reaction_delta                = 219;
+    ReactionUsersRequest          reaction_users_req            = 220;
+    ReactionUsersResponse         reaction_users_res            = 221;
+    DmReactionToggleRequest       dm_reaction_toggle_req        = 222;
+    DmReactionActionResponse      dm_reaction_toggle_res        = 223;
+    DmReactionUpdated             dm_reaction_updated           = 224;
   }
 }
 
@@ -860,6 +881,8 @@ message DirectMessage {
   // under, which a v1 envelope binds (they can predate a rename).
   string reply_to_sealed_sender = 16;
   string reply_to_sealed_recipient = 17;
+  // Aggregated emoji reactions on this message (ordered by first reaction time).
+  repeated ReactionSummary reactions = 18;
 }
 
 // A user's status. The chosen value is saved on central; AWAY is also
@@ -1238,6 +1261,8 @@ message ChannelMessage {
   bool mentions_everyone = 26;
   repeated int64 mentioned_uids = 27;
   repeated int64 mentioned_role_ids = 28;
+  // Aggregated emoji reactions on this message (ordered by first reaction time).
+  repeated ReactionSummary reactions = 29;
 }
 
 message Attachment {
@@ -2061,6 +2086,9 @@ enum Permission {
   PERM_SEND_MESSAGES_IN_THREADS = 67108864;  // 1<<26 — reply in existing unlocked threads & forum posts
   PERM_MANAGE_THREADS           = 134217728; // 1<<27 — archive, lock, rename, pin, tag, delete any thread
   PERM_MENTION_EVERYONE         = 268435456; // 1<<28 — ping @everyone, @here, and non-mentionable roles
+  // --- message reactions ---
+  PERM_ADD_REACTIONS            = 536870912;  // 1<<29 — add emoji reactions to messages (default on)
+  PERM_MANAGE_REACTIONS         = 1073741824; // 1<<30 — remove other members' reactions / clear reactions
 }
 
 message RoleInfo {
@@ -2556,6 +2584,8 @@ message DmHistoryMessage {
   string sealed_recipient = 14;
   string reply_to_sealed_sender = 15;
   string reply_to_sealed_recipient = 16;
+  // Aggregated emoji reactions on this DM (ordered by first reaction time).
+  repeated ReactionSummary reactions = 17;
 }
 // A page holds the rows asked for, cut short where they would pass 1.5 MiB
 // (review A1); has_more / has_more_after then stand for the rows left out,
@@ -3409,4 +3439,104 @@ message NotificationSettingsSetResponse {
 
 message NotificationSettingsSync {
   NotificationSetting setting = 1;
+}
+
+// --- Message reactions ---
+
+message ReactionSummary {
+  string emoji = 1;
+  int32 count = 2;
+  bool me = 3;
+  // Up to 5 sample reactor UIDs for instant hover tooltips.
+  repeated int64 sample_uids = 4;
+}
+
+message ReactionToggleRequest {
+  string channel_id = 1;
+  int64 message_id = 2;
+  string emoji = 3;
+}
+
+message ReactionRemoveRequest {
+  string channel_id = 1;
+  int64 message_id = 2;
+  // Empty emoji with target_uid == 0 clears all reactions on the message.
+  string emoji = 3;
+  // 0 removes all reactions of `emoji`; >0 removes only that user's reaction.
+  int64 target_uid = 4;
+}
+
+message ReactionActionResponse {
+  bool success = 1;
+  string message = 2;
+  string channel_id = 3;
+  int64 message_id = 4;
+  string emoji = 5;
+}
+
+message ReactionDelta {
+  enum Op {
+    ADDED = 0;
+    REMOVED = 1;
+    CLEARED_EMOJI = 2;
+    CLEARED_ALL = 3;
+  }
+  string channel_id = 1;
+  int64 message_id = 2;
+  Op op = 3;
+  string emoji = 4;
+  int64 actor_uid = 5;
+  int64 target_uid = 6;
+  int32 new_count = 7;
+  repeated int64 sample_uids = 8;
+}
+
+message ReactionUsersRequest {
+  string channel_id = 1;
+  int64 message_id = 2;
+  // Empty fetches groups for all emojis on the message.
+  string emoji = 3;
+}
+
+message ReactionUser {
+  int64 uid = 1;
+  string username = 2;
+}
+
+message ReactionUserGroup {
+  string emoji = 1;
+  int32 total_count = 2;
+  repeated ReactionUser users = 3;
+}
+
+message ReactionUsersResponse {
+  bool success = 1;
+  string channel_id = 2;
+  int64 message_id = 3;
+  repeated ReactionUserGroup groups = 4;
+}
+
+message DmReactionToggleRequest {
+  int64 peer_uid = 1;
+  int64 message_id = 2;
+  string emoji = 3;
+}
+
+message DmReactionActionResponse {
+  bool success = 1;
+  string message = 2;
+  int64 peer_uid = 3;
+  int64 message_id = 4;
+  string emoji = 5;
+}
+
+message DmReactionUpdated {
+  int64 user_a_uid = 1;
+  int64 user_b_uid = 2;
+  int64 message_id = 3;
+  ReactionDelta.Op op = 4;
+  string emoji = 5;
+  int64 actor_uid = 6;
+  int32 new_count = 7;
+  repeated int64 sample_uids = 8;
 }

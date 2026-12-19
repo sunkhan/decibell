@@ -927,6 +927,29 @@ impl CentralClient {
                     crate::e2ee::session::enqueue(&state, crate::e2ee::session::DmJob::Edited(b))
                         .await;
                 }
+                Some(packet::Payload::DmReactionToggleRes(resp)) => {
+                    events::emit_dm_reaction_action_responded(
+                        events::DmReactionActionRespondedPayload {
+                            peer_uid: resp.peer_uid,
+                            message_id: resp.message_id,
+                            emoji: resp.emoji,
+                            success: resp.success,
+                            message: resp.message,
+                        },
+                    );
+                }
+                Some(packet::Payload::DmReactionUpdated(d)) => {
+                    events::emit_dm_reaction_updated(events::DmReactionUpdatedPayload {
+                        user_a_uid: d.user_a_uid,
+                        user_b_uid: d.user_b_uid,
+                        message_id: d.message_id,
+                        op: events::ReactionDeltaOp::from_proto(d.op),
+                        emoji: d.emoji,
+                        actor_uid: d.actor_uid,
+                        new_count: d.new_count,
+                        sample_uids: d.sample_uids,
+                    });
+                }
                 // E2EE key traffic: resolve the waiters registered by
                 // e2ee/session.rs; a key-change broadcast drops the
                 // cached "current" bundle for that user.

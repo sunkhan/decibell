@@ -419,6 +419,59 @@ def test_dms():
     a.close(); b.close()
 
 
+def test_dm_reactions():
+    print("dm reactions")
+    check("central schema bumped to 8", sql("SELECT version FROM central_schema")[0][0] == 8)
+    a, b, c = User("alice"), User("bob"), User("carol")
+    m = a.dm("bob", "react to this dm", nonce="rx1")
+    check("dmrx: sent", m and m.id > 0)
+    b.wait(pb.Packet.DIRECT_MSG, pred=lambda p: p.direct_msg.id == m.id)
+
+    # Bob reacts; both Bob and Alice receive DM_REACTION_UPDATED.
+    b.send(pb.Packet.DM_REACTION_TOGGLE_REQ, dm_reaction_toggle_req=pb.DmReactionToggleRequest(
+        peer_uid=uid_of("alice"), message_id=m.id, emoji="❤️"))
+    res = b.wait(pb.Packet.DM_REACTION_TOGGLE_RES)
+    check("dmrx: bob toggle accepted", res and res.dm_reaction_toggle_res.success)
+    ua = a.wait(pb.Packet.DM_REACTION_UPDATED, pred=lambda p: p.dm_reaction_updated.message_id == m.id)
+    ub = b.wait(pb.Packet.DM_REACTION_UPDATED, pred=lambda p: p.dm_reaction_updated.message_id == m.id)
+    check("dmrx: ADDED delivered to both peers",
+          ua and ub and ua.dm_reaction_updated.op == pb.ReactionDelta.ADDED and ua.dm_reaction_updated.new_count == 1
+          and ub.dm_reaction_updated.op == pb.ReactionDelta.ADDED and ub.dm_reaction_updated.emoji == "❤️")
+
+    # History hydrates reactions with viewer-specific `me` flag.
+    hb = b.history("alice", uid_of("alice"))
+    rb = next((x for x in hb.messages if x.id == m.id), None) if hb else None
+    check("dmrx: history hydrates me=True for reactor", rb is not None and len(rb.reactions) == 1
+          and rb.reactions[0].emoji == "❤️" and rb.reactions[0].count == 1 and rb.reactions[0].me)
+    ha = a.history("bob", uid_of("bob"))
+    ra = next((x for x in ha.messages if x.id == m.id), None) if ha else None
+    check("dmrx: history hydrates me=False for peer", ra is not None and len(ra.reactions) == 1
+          and ra.reactions[0].emoji == "❤️" and ra.reactions[0].count == 1 and not ra.reactions[0].me)
+
+    # Third party cannot react to Alice/Bob's DM.
+    c.send(pb.Packet.DM_REACTION_TOGGLE_REQ, dm_reaction_toggle_req=pb.DmReactionToggleRequest(
+        peer_uid=uid_of("alice"), message_id=m.id, emoji="👍"))
+    rc = c.wait(pb.Packet.DM_REACTION_TOGGLE_RES)
+    check("dmrx: third party refused", rc and not rc.dm_reaction_toggle_res.success)
+
+    # Toggle again removes reaction.
+    b.send(pb.Packet.DM_REACTION_TOGGLE_REQ, dm_reaction_toggle_req=pb.DmReactionToggleRequest(
+        peer_uid=uid_of("alice"), message_id=m.id, emoji="❤️"))
+    res = b.wait(pb.Packet.DM_REACTION_TOGGLE_RES)
+    ua = a.wait(pb.Packet.DM_REACTION_UPDATED, pred=lambda p: p.dm_reaction_updated.message_id == m.id and p.dm_reaction_updated.op == pb.ReactionDelta.REMOVED)
+    check("dmrx: toggle off removes reaction", res and res.dm_reaction_toggle_res.success and ua and ua.dm_reaction_updated.new_count == 0)
+
+    # Re-add and delete DM: cascade removes dm_reactions row.
+    b.send(pb.Packet.DM_REACTION_TOGGLE_REQ, dm_reaction_toggle_req=pb.DmReactionToggleRequest(
+        peer_uid=uid_of("alice"), message_id=m.id, emoji="🔥"))
+    assert b.wait(pb.Packet.DM_REACTION_TOGGLE_RES).dm_reaction_toggle_res.success
+    a.send(pb.Packet.DM_DELETE_REQ, dm_delete_req=pb.DmDeleteReq(peer="bob", peer_uid=uid_of("bob"), message_id=m.id))
+    assert a.wait(pb.Packet.DM_DELETE_RES).dm_delete_res.success
+    rem = sql("SELECT count(*) FROM dm_reactions WHERE message_id = %s", m.id)[0][0]
+    check("dmrx: deleting DM cascades reactions", rem == 0, f"{rem} rows left")
+    a.close(); b.close(); c.close()
+
+
 def test_dm_conversation_rows():
     """Review B11: the conversation list comes from dm_conversations (one row
     per owner and peer, kept by triggers on dm_messages) instead of grouping
@@ -2773,6 +2826,7 @@ def main():
         test_register_login()
         test_friends()
         test_dms()
+        test_dm_reactions()
         test_dm_conversation_rows()
         test_dm_gates()
         test_blocks()

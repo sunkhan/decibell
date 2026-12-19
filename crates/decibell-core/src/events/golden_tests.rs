@@ -131,6 +131,7 @@ fn channel_message(id: i64) -> ChannelMessagePayload {
         mentions_everyone: false,
         mentioned_uids: vec![],
         mentioned_role_ids: vec![],
+        reactions: vec![],
     }
 }
 
@@ -309,6 +310,7 @@ fn emit_samples() {
         mentions_everyone: false,
         mentioned_uids: vec![],
         mentioned_role_ids: vec![],
+        reactions: vec![],
     });
     emit_channel_history_received(ChannelHistoryReceivedPayload {
         server_id: "7".into(),
@@ -729,6 +731,7 @@ fn emit_samples() {
             reply_to_content: "hey".into(),
             encrypted: true,
             decrypt_error: "".into(),
+            reactions: vec![],
         }],
         has_more: false,
         has_more_after: true,
@@ -974,6 +977,57 @@ fn emit_samples() {
         setting: Some(sample_notif.clone()),
     });
     emit_notification_setting_synced(sample_notif);
+    emit_message_reactions_updated(MessageReactionsUpdatedPayload {
+        server_id: "7".into(),
+        channel_id: "12".into(),
+        message_id: 99,
+        op: ReactionDeltaOp::Added,
+        emoji: "👍".into(),
+        actor_uid: 1001,
+        target_uid: 1001,
+        new_count: 1,
+        sample_uids: vec![1001],
+    });
+    emit_reaction_action_responded(ReactionActionRespondedPayload {
+        server_id: "7".into(),
+        channel_id: "12".into(),
+        message_id: 99,
+        emoji: "👍".into(),
+        success: true,
+        message: String::new(),
+        is_remove: false,
+    });
+    emit_reaction_users_received(ReactionUsersReceivedPayload {
+        server_id: "7".into(),
+        channel_id: "12".into(),
+        message_id: 99,
+        success: true,
+        groups: vec![ReactionUserGroupPayload {
+            emoji: "👍".into(),
+            total_count: 1,
+            users: vec![ReactionUserPayload {
+                uid: 1001,
+                username: "alice".into(),
+            }],
+        }],
+    });
+    emit_dm_reaction_updated(DmReactionUpdatedPayload {
+        user_a_uid: 1001,
+        user_b_uid: 1002,
+        message_id: 500,
+        op: ReactionDeltaOp::Added,
+        emoji: "❤️".into(),
+        actor_uid: 1001,
+        new_count: 1,
+        sample_uids: vec![1001],
+    });
+    emit_dm_reaction_action_responded(DmReactionActionRespondedPayload {
+        peer_uid: 1002,
+        message_id: 500,
+        emoji: "❤️".into(),
+        success: true,
+        message: String::new(),
+    });
 }
 
 /// What this thread emitted, as the `{name, payload}` envelopes the napi sink
@@ -1100,6 +1154,12 @@ const NOT_LISTENED: &[&str] = &[
     "notification_settings_received",
     "notification_setting_updated",
     "notification_setting_synced",
+    // Native client only: Message reactions.
+    "message_reactions_updated",
+    "reaction_action_responded",
+    "reaction_users_received",
+    "dm_reaction_updated",
+    "dm_reaction_action_responded",
 ];
 
 /// The renderer's listeners (the committed list) against the core's event

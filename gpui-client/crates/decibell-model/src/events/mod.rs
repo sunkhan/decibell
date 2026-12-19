@@ -260,5 +260,12 @@ pub fn route(model: &Model, event: CoreEvent, cx: &mut App) {
             answer(model, E::NotificationSettingUpdated(p), cx);
         }
         E::NotificationSettingSynced(p) => notifications::notification_setting_synced(model, &p, cx),
+
+        // ── Message reactions ──
+        E::MessageReactionsUpdated(p) => chat::message_reactions_updated(model, &p, cx),
+        E::ReactionActionResponded(p) => chat::reaction_action_responded(model, &p, cx),
+        E::ReactionUsersReceived(p) => answer(model, E::ReactionUsersReceived(p), cx),
+        E::DmReactionUpdated(p) => dm::dm_reaction_updated(model, &p, cx),
+        E::DmReactionActionResponded(p) => dm::dm_reaction_action_responded(model, &p, cx),
     }
 }

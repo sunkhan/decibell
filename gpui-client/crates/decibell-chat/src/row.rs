@@ -60,6 +60,8 @@ impl RowPos {
 /// A row action button.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowAction {
+    QuickReact(u8),
+    React,
     Copy,
     Reply,
     Edit,
@@ -100,6 +102,10 @@ pub enum Target {
     Media,
     /// Inline child thread preview card beneath a starter message.
     ThreadCard,
+    /// A reaction pill under the message (index into `RowLayout::reactions_layout`).
+    Reaction(u16),
+    /// The trailing `+` add-reaction button next to reaction pills.
+    AddReaction,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -178,6 +184,8 @@ pub struct RowSpec<'a> {
     pub mentioned_me: bool,
     /// True when the horizontal `"NEW"` unread divider renders immediately above this row.
     pub unread_divider: bool,
+    /// True when the local user may add new reactions (reserves the trailing `+` pill slot).
+    pub can_react: bool,
 }
 
 /// A fenced code block's box (CodeBlock.tsx).
@@ -284,6 +292,72 @@ struct ThreadCardLayout {
     row2_h: f32,
 }
 
+/// Layout of one rendered reaction pill beneath a message (row-local coordinates).
+#[derive(Clone)]
+pub struct ReactionPillLayout {
+    pub emoji: SharedString,
+    pub asset: Option<decibell_richtext::EmojiAsset>,
+    pub count: i32,
+    pub me: bool,
+    pub count_layout: Rc<Layout>,
+    pub fallback_emoji_layout: Option<Rc<Layout>>,
+    /// `[x, y, w, h]` relative to `bubble_y`.
+    pub bounds: [f32; 4],
+}
+
+/// Active animation parameters for one reaction pill (computed once per frame by `MessageList`).
+#[derive(Clone, Default)]
+pub struct ReactionPillAnim {
+    /// 0..1 pop-in progress (1 = settled).
+    pub pop_t: f32,
+    /// Scale multiplier for the entire pill (e.g. 0.55 → 1.07 → 1.0).
+    pub pill_scale: f32,
+    /// Opacity multiplier for the entire pill.
+    pub pill_opacity: f32,
+    /// Vertical lift in px (e.g. +4 → 0).
+    pub pill_offset_y: f32,
+    /// Emoji boop scale multiplier (1.0 → 1.32 → 0.94 → 1.0).
+    pub emoji_scale: f32,
+    /// 0..1 color crossfade progress toward current `me` state.
+    pub color_from_me: bool,
+    pub color_mix_t: f32,
+    /// Accent ripple ring progress (0 = hidden, >0..1 = expanding & fading).
+    pub ripple_t: f32,
+    /// Count roll progress (None when settled; else `(progress 0..1, direction +1/-1, old count layout)`).
+    pub count_roll: Option<(f32, f32, Rc<Layout>)>,
+}
+
+/// Exiting pill ghost animating out after a reaction hits count 0 or is cleared.
+#[derive(Clone)]
+pub struct ExitingReactionGhost {
+    pub emoji: SharedString,
+    pub asset: Option<decibell_richtext::EmojiAsset>,
+    pub count_layout: Rc<Layout>,
+    pub fallback_emoji_layout: Option<Rc<Layout>>,
+    pub was_me: bool,
+    /// `[x, y, w, h]` relative to `bubble_y`.
+    pub bounds: [f32; 4],
+    /// 0..1 exit progress (0 = just removed, 1 = gone).
+    pub progress: f32,
+}
+
+/// Per-row reaction animation frame data (empty/zero-cost when idle).
+pub struct ReactionAnimFrame<'a> {
+    pub pills: &'a [(u16, ReactionPillAnim)],
+    pub exiting: &'a [ExitingReactionGhost],
+    /// Quick-react emojis (`["👍", "❤️", "😂"]` or newest 3 used).
+    pub quick_react: &'a [SharedString; 3],
+    pub quick_react_assets: [Option<decibell_richtext::EmojiAsset>; 3],
+    /// Pop scale/lift `(scale, offset_y)` for each hovered quick-react button (0..3).
+    pub quick_react_pop: [(f32, f32); 3],
+}
+
+impl ReactionAnimFrame<'_> {
+    pub fn pill(&self, index: u16) -> Option<&ReactionPillAnim> {
+        self.pills.iter().find(|(i, _)| *i == index).map(|(_, a)| a)
+    }
+}
+
 /// See the module doc.
 pub struct RowLayout {
     pub height: f32,
@@ -318,6 +392,8 @@ pub struct RowLayout {
     slots: [(f32, f32); 3],
     media: Vec<MediaBox>,
     thread_card: Option<ThreadCardLayout>,
+    pub reactions_layout: Vec<ReactionPillLayout>,
+    pub add_reaction_bounds: Option<[f32; 4]>,
     sender: Uid,
     /// The list draws this row's bubble itself for now (the last row's `fadeUp` entrance, with
     /// an opacity the rows' own paint can't apply): [`Self::paint`] draws only the day divider.
@@ -467,10 +543,9 @@ fn replace_mentions_text(text: &str, server: Option<ServerId>, cx: &mut App) -> 
 pub struct ActionBar {
     /// Outer frame `[x, y, w, h]` of the floating dock.
     pub bounds: [f32; 4],
-    /// Row-local x coordinate of the 1 px vertical hairline before Delete, when safe actions and
-    /// Delete are both present.
-    pub divider_x: Option<f32>,
-    buttons: [Option<(RowAction, [f32; 4])>; 4],
+    /// Row-local x coordinates of vertical hairlines (up to 2: after reactions, before Delete).
+    pub dividers: [Option<f32>; 2],
+    buttons: [Option<(RowAction, [f32; 4])>; 8],
     len: usize,
 }
 
@@ -900,6 +975,53 @@ impl RowLayout {
         };
 
         let is_announcement = thread_card.as_ref().is_some_and(|card| card.announcement);
+
+        // Wrapped reaction pills beneath the message body / media / thread card.
+        let mut reactions_layout: Vec<ReactionPillLayout> = Vec::new();
+        let mut add_reaction_bounds: Option<[f32; 4]> = None;
+        if !message.reactions.is_empty() && !spec.editing {
+            cy += REACTION_MARGIN_TOP;
+            let mut rx = 0.0_f32;
+            let mut ry = cy;
+            let max_w = content_width.max(REACTION_MIN_W);
+            let count_style = style.reaction_count;
+            let emoji_fallback_style = decibell_text::TextStyle::new(count_style.face.clone(), REACTION_EMOJI_PX * 0.9, style.text_primary).leading(1.0);
+            for reaction in message.reactions.iter() {
+                let count_str = reaction.count.max(1).to_string();
+                let count_layout = engine.label_layout(&count_str, &count_style, Wrapping::NOWRAP, f32::INFINITY, scale);
+                let asset = decibell_richtext::emoji::twemoji_asset(&reaction.emoji);
+                let fallback_emoji_layout = if asset.is_none() {
+                    Some(engine.label_layout(&reaction.emoji, &emoji_fallback_style, Wrapping::NOWRAP, f32::INFINITY, scale))
+                } else {
+                    None
+                };
+                let emoji_w = fallback_emoji_layout.as_ref().map_or(REACTION_EMOJI_PX, |l| l.width().max(REACTION_EMOJI_PX));
+                let pill_w = (REACTION_PAD_X * 2. + emoji_w + REACTION_INNER_GAP + count_layout.width()).max(REACTION_MIN_W);
+                if rx > 0. && rx + pill_w > max_w {
+                    rx = 0.;
+                    ry += REACTION_PILL_H + REACTION_GAP_Y;
+                }
+                reactions_layout.push(ReactionPillLayout {
+                    emoji: reaction.emoji.clone(),
+                    asset,
+                    count: reaction.count,
+                    me: reaction.me,
+                    count_layout,
+                    fallback_emoji_layout,
+                    bounds: [content_x + rx, flex_top + ry, pill_w, REACTION_PILL_H],
+                });
+                rx += pill_w + REACTION_GAP_X;
+            }
+            if spec.can_react {
+                if rx > 0. && rx + REACTION_ADD_W > max_w {
+                    rx = 0.;
+                    ry += REACTION_PILL_H + REACTION_GAP_Y;
+                }
+                add_reaction_bounds = Some([content_x + rx, flex_top + ry, REACTION_ADD_W, REACTION_PILL_H]);
+            }
+            cy = ry + REACTION_PILL_H;
+        }
+
         let height = if grouped {
             let gutter = time.as_ref().map_or(0., |time| time.height());
             GROUPED_PAD_Y + cy.max(gutter) + GROUPED_PAD_Y
@@ -940,6 +1062,8 @@ impl RowLayout {
             slots,
             media,
             thread_card,
+            reactions_layout,
+            add_reaction_bounds,
             sender: message.sender_uid,
             overlaid: std::cell::Cell::new(false),
         }
@@ -998,6 +1122,8 @@ impl RowLayout {
             slots: [(0., 0.); 3],
             media: Vec::new(),
             thread_card: None,
+            reactions_layout: Vec::new(),
+            add_reaction_bounds: None,
             sender: message.sender_uid,
             overlaid: std::cell::Cell::new(false),
         }
@@ -1149,9 +1275,19 @@ impl RowLayout {
     /// The floating hover action dock, straddling the top-right edge of the message bubble
     /// (`bubble_y - ACTION_OVERHANG`, clamped to at least `min_top` so it never clips above the
     /// viewport). `None` when the row has no actions or is an editor / notice card.
-    pub fn action_bar(&self, width: f32, can_delete: bool, min_top: f32) -> Option<ActionBar> {
+    pub fn action_bar(&self, width: f32, can_delete: bool, can_react: bool, min_top: f32) -> Option<ActionBar> {
         if matches!(self.body, Body::Editor { .. } | Body::Card { .. }) {
             return None;
+        }
+        let show_react = can_react && self.message.is_stored() && !self.message.is_thread_announcement();
+        let mut react_group = [None; 4];
+        let mut react_len = 0usize;
+        if show_react {
+            react_group[0] = Some(RowAction::QuickReact(0));
+            react_group[1] = Some(RowAction::QuickReact(1));
+            react_group[2] = Some(RowAction::QuickReact(2));
+            react_group[3] = Some(RowAction::React);
+            react_len = 4;
         }
         let mut safe = [None; 3];
         let mut safe_len = 0usize;
@@ -1167,23 +1303,42 @@ impl RowLayout {
             safe[safe_len] = Some(RowAction::Edit);
             safe_len += 1;
         }
-        let total = safe_len + usize::from(can_delete);
+        let total = react_len + safe_len + usize::from(can_delete);
         if total == 0 {
             return None;
         }
-        let has_divider = safe_len > 0 && can_delete;
+        let has_div_1 = react_len > 0 && (safe_len > 0 || can_delete);
+        let has_div_2 = safe_len > 0 && can_delete;
+        let div_count = usize::from(has_div_1) + usize::from(has_div_2);
+        let gaps = react_len.saturating_sub(1) + safe_len.saturating_sub(1);
         let inner_w = total as f32 * ACTION_W
-            + safe_len.saturating_sub(1) as f32 * ACTION_GAP
-            + if has_divider { ACTION_DIVIDER_GAP * 2. + ACTION_DIVIDER_W } else { 0. };
+            + gaps as f32 * ACTION_GAP
+            + div_count as f32 * (ACTION_DIVIDER_GAP * 2. + ACTION_DIVIDER_W);
         let bar_w = inner_w + 2. * ACTION_BAR_PAD;
         let bar_h = ACTION_BAR_H;
         let bar_x = (width - ACTION_RIGHT - bar_w).max(0.);
         let bar_y = (self.bubble_y - ACTION_OVERHANG).max(min_top);
         let btn_y = bar_y + ACTION_BAR_PAD;
 
-        let mut buttons = [None; 4];
+        let mut buttons = [None; 8];
         let mut len = 0usize;
+        let mut dividers = [None; 2];
+        let mut div_len = 0usize;
         let mut x = bar_x + ACTION_BAR_PAD;
+        for (i, action) in react_group[..react_len].iter().flatten().enumerate() {
+            if i > 0 {
+                x += ACTION_GAP;
+            }
+            buttons[len] = Some((*action, [x, btn_y, ACTION_W, ACTION_H]));
+            len += 1;
+            x += ACTION_W;
+        }
+        if has_div_1 {
+            x += ACTION_DIVIDER_GAP;
+            dividers[div_len] = Some(x);
+            div_len += 1;
+            x += ACTION_DIVIDER_W + ACTION_DIVIDER_GAP;
+        }
         for (i, action) in safe[..safe_len].iter().flatten().enumerate() {
             if i > 0 {
                 x += ACTION_GAP;
@@ -1192,19 +1347,16 @@ impl RowLayout {
             len += 1;
             x += ACTION_W;
         }
-        let divider_x = if has_divider {
+        if has_div_2 {
             x += ACTION_DIVIDER_GAP;
-            let dx = x;
+            dividers[div_len] = Some(x);
             x += ACTION_DIVIDER_W + ACTION_DIVIDER_GAP;
-            Some(dx)
-        } else {
-            None
-        };
+        }
         if can_delete {
             buttons[len] = Some((RowAction::Delete, [x, btn_y, ACTION_W, ACTION_H]));
             len += 1;
         }
-        Some(ActionBar { bounds: [bar_x, bar_y, bar_w, bar_h], divider_x, buttons, len })
+        Some(ActionBar { bounds: [bar_x, bar_y, bar_w, bar_h], dividers, buttons, len })
     }
 
     /// The box (`[x, y, w, h]`, the row's own coordinates) of the element that a [`Target::Sender`]
@@ -1239,11 +1391,12 @@ impl RowLayout {
     }
 
     /// What is at (`x`, `y`) in the row's own coordinates.
-    pub fn hit(&self, x: f32, y: f32, width: f32, hovered: bool, can_delete: bool, revealed_spoilers: &[u16]) -> RowHit {
+    #[allow(clippy::too_many_arguments)]
+    pub fn hit(&self, x: f32, y: f32, width: f32, hovered: bool, can_delete: bool, can_react: bool, revealed_spoilers: &[u16]) -> RowHit {
         let inside = |b: [f32; 4]| x >= b[0] && x < b[0] + b[2] && y >= b[1] && y < b[1] + b[3];
         let body_start = RowPos { part: Part::Body, pos: RichPos::default() };
         if hovered
-            && let Some(bar) = self.action_bar(width, can_delete, f32::NEG_INFINITY)
+            && let Some(bar) = self.action_bar(width, can_delete, can_react, f32::NEG_INFINITY)
             && let Some(hit) = bar.hit(x, y)
         {
             let target = hit.map_or(Target::None, Target::Action);
@@ -1333,6 +1486,19 @@ impl RowLayout {
             let [cx, cy, cw, ch] = card.bounds;
             if inside([cx, self.bubble_y + cy, cw, ch]) {
                 return RowHit { target: Target::ThreadCard, pos: RowPos::END };
+            }
+        }
+        if !self.reactions_layout.is_empty() {
+            for (i, pill) in self.reactions_layout.iter().enumerate() {
+                let [px_, py_, pw_, ph_] = pill.bounds;
+                if inside([px_, self.bubble_y + py_, pw_, ph_]) {
+                    return RowHit { target: Target::Reaction(i as u16), pos: RowPos::END };
+                }
+            }
+            if let Some([ax, ay, aw, ah]) = self.add_reaction_bounds
+                && inside([ax, self.bubble_y + ay, aw, ah])
+            {
+                return RowHit { target: Target::AddReaction, pos: RowPos::END };
             }
         }
         for boxed in &self.media {
@@ -1773,6 +1939,8 @@ pub struct RowPaint<'a> {
     /// The composer is replying to this row.
     pub reply_target: bool,
     pub can_delete: bool,
+    pub can_react: bool,
+    pub reactions_anim: Option<&'a ReactionAnimFrame<'a>>,
     /// The selection's share of the row.
     pub selection: Option<(RowPos, RowPos)>,
     /// The code block whose "copied" tick shows.
@@ -2289,6 +2457,155 @@ impl RowLayout {
             }
         }
 
+        // Reaction pills below the message + trailing `+` button + exiting ghost pills.
+        if !self.reactions_layout.is_empty() || paint.reactions_anim.is_some_and(|a| !a.exiting.is_empty()) {
+            let emoji_engine = decibell_text::Engine::global(cx);
+            let pill_radius = Corners::all(style.radius_md.max(px(6.)));
+            let neutral_bg = style.bg_secondary;
+            let neutral_hover_bg = style.bg_light;
+            let neutral_border = style.border;
+            let me_bg = Hsla { a: style.accent.a * 0.16, ..style.accent };
+            let me_hover_bg = Hsla { a: style.accent.a * 0.24, ..style.accent };
+            let me_border = Hsla { a: style.accent.a * 0.65, ..style.accent };
+
+            let mix = decibell_ui::motion::mix;
+            let fade_c = |c: Hsla, a: f32| Hsla { a: c.a * a, ..c };
+
+            for (i, pill) in self.reactions_layout.iter().enumerate() {
+                let anim = paint.reactions_anim.and_then(|a| a.pill(i as u16));
+                let over = paint.target == Target::Reaction(i as u16);
+                let pill_scale = anim.map_or(1., |a| a.pill_scale);
+                let pill_opacity = anim.map_or(1., |a| a.pill_opacity);
+                let offset_y = anim.map_or(0., |a| a.pill_offset_y);
+                let emoji_scale = anim.map_or(1., |a| a.emoji_scale);
+
+                let [bx, by, bw, bh] = pill.bounds;
+                let cx_p = bx + bw / 2.;
+                let cy_p = self.bubble_y + by + bh / 2. + offset_y;
+                let sw = bw * pill_scale;
+                let sh = bh * pill_scale;
+                let bounds = Bounds::new(at(cx_p - sw / 2., cy_p - sh / 2.), size(px(sw), px(sh)));
+
+                let (base_bg, base_border, base_fg) = if pill.me {
+                    (if over { me_hover_bg } else { me_bg }, me_border, style.accent_bright)
+                } else {
+                    (if over { neutral_hover_bg } else { neutral_bg }, if over { style.border_divider } else { neutral_border }, style.text_secondary)
+                };
+                let (bg, border, fg) = if let Some(a) = anim
+                    && a.color_mix_t < 1.
+                {
+                    let (old_bg, old_border, old_fg) = if a.color_from_me {
+                        (me_bg, me_border, style.accent_bright)
+                    } else {
+                        (neutral_bg, neutral_border, style.text_secondary)
+                    };
+                    (mix(old_bg, base_bg, a.color_mix_t), mix(old_border, base_border, a.color_mix_t), mix(old_fg, base_fg, a.color_mix_t))
+                } else {
+                    (base_bg, base_border, base_fg)
+                };
+
+                // Expanding accent ripple ring on local react.
+                if let Some(a) = anim
+                    && a.ripple_t > 0.
+                    && a.ripple_t < 1.
+                {
+                    let expand = 1. + a.ripple_t * 0.24;
+                    let rw = bw * expand;
+                    let rh = bh * expand;
+                    let r_bounds = Bounds::new(at(cx_p - rw / 2., cy_p - rh / 2.), size(px(rw), px(rh)));
+                    let r_alpha = (1. - a.ripple_t) * 0.55;
+                    let r_color = Hsla { a: style.accent.a * r_alpha, ..style.accent };
+                    window.paint_quad(quad(r_bounds, Corners::all(px(sh * 0.35)), transparent_black(), Edges::all(px(1.5)), r_color, BorderStyle::default()));
+                }
+
+                window.paint_quad(quad(bounds, pill_radius, fade_c(bg, pill_opacity), Edges::all(px(1.)), fade_c(border, pill_opacity), BorderStyle::default()));
+
+                // Emoji (Twemoji or system font fallback) with boop pulse.
+                let base_emoji_w = pill.fallback_emoji_layout.as_ref().map_or(REACTION_EMOJI_PX, |l| l.width().max(REACTION_EMOJI_PX));
+                let esize = REACTION_EMOJI_PX * emoji_scale * pill_scale;
+                let ex = bx + REACTION_PAD_X + base_emoji_w / 2.;
+                let ey = self.bubble_y + by + bh / 2. + offset_y;
+                let e_bounds = Bounds::new(at(ex - esize / 2., ey - esize / 2.), size(px(esize), px(esize)));
+                if let Some(asset) = pill.asset {
+                    emoji_engine.emoji.paint(asset, e_bounds, window, cx);
+                } else if let Some(fl) = &pill.fallback_emoji_layout {
+                    let fx = ex - fl.width() / 2.;
+                    let fy = ey - fl.height() / 2.;
+                    fl.paint(at(fx, fy), &label_options(fade_c(style.text_primary, pill_opacity), None, style), window, cx);
+                }
+
+                // Count label with clipped vertical odometer roll when count changes.
+                let count_x = bx + REACTION_PAD_X + base_emoji_w + REACTION_INNER_GAP;
+                let count_y = self.bubble_y + by + (bh - pill.count_layout.height()) / 2. + offset_y;
+                if let Some(a) = anim
+                    && let Some((rt, dir, old_layout)) = &a.count_roll
+                {
+                    let mask_bounds = Bounds::new(
+                        at(count_x - 2., self.bubble_y + by + 2. + offset_y),
+                        size(px(pill.count_layout.width().max(old_layout.width()) + 4.), px(bh - 4.)),
+                    );
+                    let travel = 11.;
+                    let old_y = count_y - dir * travel * rt;
+                    let new_y = count_y + dir * travel * (1. - rt);
+                    let old_alpha = (1. - rt) * pill_opacity;
+                    let new_alpha = rt * pill_opacity;
+                    window.with_content_mask(Some(gpui::ContentMask { bounds: mask_bounds }), |window| {
+                        old_layout.paint(at(count_x, old_y), &label_options(fade_c(fg, old_alpha), None, style), window, cx);
+                        pill.count_layout.paint(at(count_x, new_y), &label_options(fade_c(fg, new_alpha), None, style), window, cx);
+                    });
+                } else {
+                    pill.count_layout.paint(at(count_x, count_y), &label_options(fade_c(fg, pill_opacity), None, style), window, cx);
+                }
+            }
+
+            // Exiting ghost pills smoothly shrinking & fading out.
+            if let Some(anim_frame) = paint.reactions_anim {
+                for ghost in anim_frame.exiting {
+                    let t = ghost.progress.clamp(0., 1.);
+                    let g_scale = 1. - 0.38 * t;
+                    let g_opacity = 1. - t;
+                    let [bx, by, bw, bh] = ghost.bounds;
+                    let cx_p = bx + bw / 2.;
+                    let cy_p = self.bubble_y + by + bh / 2.;
+                    let sw = bw * g_scale;
+                    let sh = bh * g_scale;
+                    let bounds = Bounds::new(at(cx_p - sw / 2., cy_p - sh / 2.), size(px(sw), px(sh)));
+                    let (bg, border, fg) = if ghost.was_me {
+                        (me_bg, me_border, style.accent_bright)
+                    } else {
+                        (neutral_bg, neutral_border, style.text_secondary)
+                    };
+                    window.paint_quad(quad(bounds, pill_radius, fade_c(bg, g_opacity), Edges::all(px(1.)), fade_c(border, g_opacity), BorderStyle::default()));
+                    let base_emoji_w = ghost.fallback_emoji_layout.as_ref().map_or(REACTION_EMOJI_PX, |l| l.width().max(REACTION_EMOJI_PX));
+                    let esize = REACTION_EMOJI_PX * g_scale;
+                    let ex = bx + REACTION_PAD_X + base_emoji_w / 2.;
+                    let e_bounds = Bounds::new(at(ex - esize / 2., cy_p - esize / 2.), size(px(esize), px(esize)));
+                    if let Some(asset) = ghost.asset {
+                        emoji_engine.emoji.paint(asset, e_bounds, window, cx);
+                    } else if let Some(fl) = &ghost.fallback_emoji_layout {
+                        fl.paint(at(ex - fl.width() / 2., cy_p - fl.height() / 2.), &label_options(fade_c(style.text_primary, g_opacity), None, style), window, cx);
+                    }
+                    let count_x = bx + REACTION_PAD_X + base_emoji_w + REACTION_INNER_GAP;
+                    let count_y = cy_p - ghost.count_layout.height() / 2.;
+                    ghost.count_layout.paint(at(count_x, count_y), &label_options(fade_c(fg, g_opacity), None, style), window, cx);
+                }
+            }
+
+            // Trailing `+` add-reaction button (shown when hovering row or when it's itself hovered).
+            if paint.hovered
+                && let Some([ax, ay, aw, ah]) = self.add_reaction_bounds
+            {
+                let over = paint.target == Target::AddReaction;
+                let bounds = Bounds::new(at(ax, self.bubble_y + ay), size(px(aw), px(ah)));
+                let bg = if over { style.bg_light } else { style.bg_secondary };
+                let border = if over { style.border_divider } else { style.border };
+                window.paint_quad(quad(bounds, pill_radius, bg, Edges::all(px(1.)), border, BorderStyle::default()));
+                let g = 14.;
+                let glyph = Bounds::new(bounds.origin + point(px((aw - g) / 2.), px((ah - g) / 2.)), size(px(g), px(g)));
+                icon(IconName::ChatReact, glyph, if over { style.text_bright } else { style.text_muted }, window, cx);
+            }
+        }
+
         // Hover actions are painted in the list's top-most pass (`MessageList::paint_hover_actions`)
         // so the overhanging floating dock always renders above neighbouring rows and media slots.
     }
@@ -2309,7 +2626,7 @@ impl RowLayout {
         if !paint.hovered || appear <= 0. {
             return;
         }
-        let Some(bar) = self.action_bar(width, paint.can_delete, min_top) else { return };
+        let Some(bar) = self.action_bar(width, paint.can_delete, paint.can_react, min_top) else { return };
         let alpha = appear.clamp(0., 1.);
         let lift_y = 3. * (1. - alpha);
         let shift = point(origin.x, origin.y + px(lift_y));
@@ -2351,8 +2668,8 @@ impl RowLayout {
         let sheen = Hsla { h: 0., s: 0., l: 1., a: 0.06 * alpha };
         window.paint_quad(fill(specular, sheen));
 
-        // Vertical hairline divider separating safe actions (Reply/Edit) from Delete.
-        if let Some(dx) = bar.divider_x {
+        // Vertical hairline dividers separating [reactions] | [Copy/Reply/Edit] | [Delete].
+        for dx in bar.dividers.into_iter().flatten() {
             let dy = bar.bounds[1] + (bar.bounds[3] - ACTION_DIVIDER_H) / 2.;
             let divider = rect(shift, [dx, dy, ACTION_DIVIDER_W, ACTION_DIVIDER_H]);
             window.paint_quad(fill(divider, fade(style.border_divider)));
@@ -2360,6 +2677,7 @@ impl RowLayout {
 
         // Action buttons.
         let btn_radius = Corners::all(px(5.));
+        let emoji_engine = decibell_text::Engine::global(cx);
         for (action, bounds) in bar.buttons() {
             let over = paint.target == Target::Action(action);
             let button = rect(shift, bounds);
@@ -2370,7 +2688,25 @@ impl RowLayout {
                 };
                 window.paint_quad(quad(button, btn_radius, hover_bg, Edges::default(), transparent_black(), BorderStyle::default()));
             }
+            if let RowAction::QuickReact(slot) = action {
+                let idx = (slot as usize).min(2);
+                let (pop_scale, pop_y) = paint.reactions_anim.map_or((if over { 1.15 } else { 1. }, if over { -1. } else { 0. }), |a| a.quick_react_pop[idx]);
+                let esize = QUICK_REACT_EMOJI_PX * pop_scale;
+                let gx = (ACTION_W - esize) / 2.;
+                let gy = (ACTION_H - esize) / 2. + pop_y;
+                let glyph = Bounds::new(button.origin + point(px(gx), px(gy)), size(px(esize), px(esize)));
+                if let Some(asset) = paint.reactions_anim.and_then(|a| a.quick_react_assets[idx]) {
+                    emoji_engine.emoji.paint(asset, glyph, window, cx);
+                } else if let Some(em) = paint.reactions_anim.map(|a| &a.quick_react[idx]) {
+                    let estyle = decibell_text::TextStyle::new(style.reaction_count.face.clone(), esize * 0.85, style.text_primary).leading(1.0);
+                    let layout = emoji_engine.label_layout(em, &estyle, Wrapping::NOWRAP, f32::INFINITY, style.scale);
+                    layout.paint(button.origin + point(px((ACTION_W - layout.width()) / 2.), px((ACTION_H - layout.height()) / 2. + pop_y)), &label_options(fade(style.text_primary), None, style), window, cx);
+                }
+                continue;
+            }
             let (name, color) = match action {
+                RowAction::QuickReact(_) => unreachable!(),
+                RowAction::React => (IconName::ChatReact, if over { style.text_bright } else { style.text_secondary }),
                 RowAction::Copy if paint.message_copied => (IconName::ChatCopied, style.success),
                 RowAction::Copy => (IconName::ChatCopy, if over { style.text_bright } else { style.text_secondary }),
                 RowAction::Reply => (IconName::ChatReply, if over { style.text_bright } else { style.text_secondary }),
@@ -2621,5 +2957,65 @@ mod tests {
         assert!(RowPos::START < RowPos::at(Part::Time, 0));
         assert!(RowPos::at(Part::Time, 99) < body);
         assert!(body < RowPos::END);
+    }
+
+    #[gpui::test]
+    fn action_bar_includes_quick_react_buttons_when_allowed(cx: &mut gpui::TestAppContext) {
+        let mut msg_val = (*crate::testing::message(50, 1, "nice!", 1_764_000_000)).clone();
+        msg_val.reactions = Arc::from([decibell_model::chat::Reaction {
+            emoji: "👍".into(),
+            count: 2,
+            me: true,
+            sample_uids: Arc::from([1, 2]),
+        }]);
+        let msg = Arc::new(msg_val);
+        let engine = cx.update(|cx| decibell_text::Engine::global(cx));
+        let style = cx.update(|cx| {
+            decibell_ui::Theme::init(cx, Default::default());
+            ChatStyle::new(1., cx)
+        });
+        let spec = RowSpec {
+            message: &msg,
+            facts: RowFacts { can_reply: true, ..RowFacts::default() },
+            server: None,
+            display_name: "alice".into(),
+            user_name: "alice".into(),
+            name_color: style.text_primary,
+            avatar_color: style.accent,
+            reply: None,
+            reply_colors: (style.text_primary, style.accent),
+            thread_preview: None,
+            expanded: 0,
+            text_hidden: false,
+            editing: false,
+            editor_height: 0.,
+            today: 0,
+            time_format: TimeFormat::Auto,
+            space: SlotSpace { width: 600., view_width: 800., view_height: 600., scale: 1. },
+            slot_heights: [None; 3],
+            notice: None,
+            mentioned_me: false,
+            unread_divider: false,
+            can_react: true,
+        };
+        let row = cx.update(|cx| RowLayout::build(&spec, 600., &style, &engine, cx, &|| Box::new(|_| {})));
+        assert_eq!(row.reactions_layout.len(), 1);
+        assert!(row.add_reaction_bounds.is_some());
+        let bar_with_react = row.action_bar(600., false, true, f32::NEG_INFINITY).unwrap();
+        let actions: Vec<RowAction> = bar_with_react.buttons().map(|(a, _)| a).collect();
+        assert_eq!(
+            actions,
+            vec![
+                RowAction::QuickReact(0),
+                RowAction::QuickReact(1),
+                RowAction::QuickReact(2),
+                RowAction::React,
+                RowAction::Copy,
+                RowAction::Reply,
+            ]
+        );
+        let bar_without_react = row.action_bar(600., false, false, f32::NEG_INFINITY).unwrap();
+        let actions_no_react: Vec<RowAction> = bar_without_react.buttons().map(|(a, _)| a).collect();
+        assert_eq!(actions_no_react, vec![RowAction::Copy, RowAction::Reply]);
     }
 }

@@ -1235,6 +1235,73 @@ impl CommunityClient {
                     )
                     .await;
                 }
+                Some(packet::Payload::ReactionToggleRes(resp)) => {
+                    events::emit_reaction_action_responded(
+                        events::ReactionActionRespondedPayload {
+                            server_id: server_id.clone(),
+                            channel_id: resp.channel_id,
+                            message_id: resp.message_id,
+                            emoji: resp.emoji,
+                            success: resp.success,
+                            message: resp.message,
+                            is_remove: false,
+                        },
+                    );
+                }
+                Some(packet::Payload::ReactionRemoveRes(resp)) => {
+                    events::emit_reaction_action_responded(
+                        events::ReactionActionRespondedPayload {
+                            server_id: server_id.clone(),
+                            channel_id: resp.channel_id,
+                            message_id: resp.message_id,
+                            emoji: resp.emoji,
+                            success: resp.success,
+                            message: resp.message,
+                            is_remove: true,
+                        },
+                    );
+                }
+                Some(packet::Payload::ReactionDelta(d)) => {
+                    events::emit_message_reactions_updated(
+                        events::MessageReactionsUpdatedPayload {
+                            server_id: server_id.clone(),
+                            channel_id: d.channel_id,
+                            message_id: d.message_id,
+                            op: events::ReactionDeltaOp::from_proto(d.op),
+                            emoji: d.emoji,
+                            actor_uid: d.actor_uid,
+                            target_uid: d.target_uid,
+                            new_count: d.new_count,
+                            sample_uids: d.sample_uids,
+                        },
+                    );
+                }
+                Some(packet::Payload::ReactionUsersRes(resp)) => {
+                    events::emit_reaction_users_received(
+                        events::ReactionUsersReceivedPayload {
+                            server_id: server_id.clone(),
+                            channel_id: resp.channel_id,
+                            message_id: resp.message_id,
+                            success: resp.success,
+                            groups: resp
+                                .groups
+                                .into_iter()
+                                .map(|g| events::ReactionUserGroupPayload {
+                                    emoji: g.emoji,
+                                    total_count: g.total_count,
+                                    users: g
+                                        .users
+                                        .into_iter()
+                                        .map(|u| events::ReactionUserPayload {
+                                            uid: u.uid,
+                                            username: u.username,
+                                        })
+                                        .collect(),
+                                })
+                                .collect(),
+                        },
+                    );
+                }
                 Some(packet::Payload::UpdateServerPictureRes(resp)) => {
                     events::emit_server_picture_update_responded(
                         events::ServerPictureUpdateRespondedPayload {

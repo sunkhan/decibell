@@ -292,6 +292,9 @@ void CommunityDb::init_schema_() {
 
     // --- v19: mentions, role mentionable, channel read cursors ---
     migrate_to_v19_notifications_();
+
+    // --- v20: message reactions + permissions ---
+    migrate_to_v20_reactions_();
 }
 
 void CommunityDb::migrate_to_v17_key_checks_() {
@@ -3438,7 +3441,8 @@ DbMessage read_message_row(Stmt& q) {
 std::vector<DbMessage> CommunityDb::fetch_messages(const std::string& channel_id,
                                                    int64_t before_id,
                                                    int32_t limit,
-                                                   bool* has_more) const {
+                                                   bool* has_more,
+                                                   int64_t viewer_uid) const {
     if (has_more) *has_more = false;
     // Cap limit server-side regardless of client input.
     if (limit <= 0) limit = 50;
@@ -3471,6 +3475,7 @@ std::vector<DbMessage> CommunityDb::fetch_messages(const std::string& channel_id
         if (has_more) *has_more = true;
     }
     hydrate_mentions_unlocked_(out);
+    hydrate_reactions_unlocked_(out, viewer_uid);
     return out;
 }
 
@@ -3478,7 +3483,8 @@ std::vector<DbMessage> CommunityDb::fetch_messages_around(const std::string& cha
                                                          int64_t around_id,
                                                          int32_t limit,
                                                          bool* has_more_before,
-                                                         bool* has_more_after) const {
+                                                         bool* has_more_after,
+                                                         int64_t viewer_uid) const {
     if (has_more_before) *has_more_before = false;
     if (has_more_after) *has_more_after = false;
     if (limit <= 0) limit = 25;
@@ -3527,13 +3533,15 @@ std::vector<DbMessage> CommunityDb::fetch_messages_around(const std::string& cha
     out.assign(older.rbegin(), older.rend());
     for (auto& m : newer) out.push_back(std::move(m));
     hydrate_mentions_unlocked_(out);
+    hydrate_reactions_unlocked_(out, viewer_uid);
     return out;
 }
 
 std::vector<DbMessage> CommunityDb::fetch_messages_after(const std::string& channel_id,
                                                         int64_t after_id,
                                                         int32_t limit,
-                                                        bool* has_more_after) const {
+                                                        bool* has_more_after,
+                                                        int64_t viewer_uid) const {
     if (has_more_after) *has_more_after = false;
     if (limit <= 0) limit = 50;
     if (limit > 200) limit = 200;
@@ -3552,10 +3560,12 @@ std::vector<DbMessage> CommunityDb::fetch_messages_after(const std::string& chan
         if (has_more_after) *has_more_after = true;
     }
     hydrate_mentions_unlocked_(out);
+    hydrate_reactions_unlocked_(out, viewer_uid);
     return out;
 }
 
-std::vector<DbMessage> CommunityDb::fetch_messages_by_ids(const std::vector<int64_t>& ids) const {
+std::vector<DbMessage> CommunityDb::fetch_messages_by_ids(const std::vector<int64_t>& ids,
+                                                          int64_t viewer_uid) const {
     std::vector<DbMessage> out;
     if (ids.empty()) return out;
     const size_t n = std::min<size_t>(ids.size(), 200);
@@ -3582,6 +3592,7 @@ std::vector<DbMessage> CommunityDb::fetch_messages_by_ids(const std::vector<int6
             if (it != by_id.end()) out.push_back(std::move(it->second));
         }
         hydrate_mentions_unlocked_(out);
+        hydrate_reactions_unlocked_(out, viewer_uid);
     }
     return out;
 }
@@ -3974,6 +3985,12 @@ CommunityDb::WipeChannelResult CommunityDb::wipe_channel(const std::string& chan
         del.bind_text(1, channel_id);
         if (del.step() != SQLITE_DONE) return rollback_and_return(out);
         out.deleted_attachment_count = sqlite3_changes(db_);
+    }
+    {
+        Stmt del(db_, "DELETE FROM message_reactions WHERE channel_id=?;");
+        if (!del.s) return rollback_and_return(out);
+        del.bind_text(1, channel_id);
+        if (del.step() != SQLITE_DONE) return rollback_and_return(out);
     }
     {
         Stmt del(db_, "DELETE FROM messages WHERE channel_id=?;");
@@ -5923,6 +5940,362 @@ std::vector<DbChannelReadState> CommunityDb::get_user_read_states(
         }
         rs.mention_count = count_unread_mentions_unlocked_(uid, cid, rs.last_read_id, user_role_ids);
         out.push_back(std::move(rs));
+    }
+    return out;
+}
+
+// ── v20: message reactions ─────────────────────────────────────────────────
+
+void CommunityDb::migrate_to_v20_reactions_() {
+    exec_sql(db_,
+        "CREATE TABLE IF NOT EXISTS message_reactions ("
+        "  channel_id TEXT NOT NULL,"
+        "  message_id INTEGER NOT NULL,"
+        "  uid INTEGER NOT NULL,"
+        "  emoji TEXT NOT NULL,"
+        "  created_at INTEGER NOT NULL,"
+        "  PRIMARY KEY (message_id, uid, emoji)"
+        ");");
+    exec_sql(db_,
+        "CREATE INDEX IF NOT EXISTS idx_reactions_msg "
+        "ON message_reactions(message_id, created_at);");
+    exec_sql(db_,
+        "CREATE INDEX IF NOT EXISTS idx_reactions_chan "
+        "ON message_reactions(channel_id, message_id);");
+    exec_sql(db_,
+        "CREATE TRIGGER IF NOT EXISTS trg_messages_delete_reactions "
+        "AFTER DELETE ON messages BEGIN "
+        "  DELETE FROM message_reactions WHERE message_id = OLD.id; "
+        "END;");
+    if (get_meta_("reaction_perms_seeded_v20").empty()) {
+        Stmt q(db_, "UPDATE roles SET permissions = permissions | ? WHERE is_default = 1;");
+        if (q.s) {
+            q.bind_int64(1, static_cast<int64_t>(perms::kReactionBits));
+            q.step();
+        }
+        set_meta_("reaction_perms_seeded_v20", "1");
+    }
+    set_meta_("schema_version", "20");
+}
+
+void CommunityDb::hydrate_reactions_unlocked_(std::vector<DbMessage>& msgs, int64_t viewer_uid) const {
+    if (msgs.empty()) return;
+    std::unordered_map<int64_t, size_t> msg_index;
+    msg_index.reserve(msgs.size());
+    std::string ph;
+    ph.reserve(msgs.size() * 2);
+    for (size_t i = 0; i < msgs.size(); ++i) {
+        msg_index.emplace(msgs[i].id, i);
+        if (i > 0) ph.push_back(',');
+        ph.push_back('?');
+    }
+    const std::string sql =
+        "SELECT message_id, emoji, uid, created_at FROM message_reactions "
+        "WHERE message_id IN (" + ph + ") ORDER BY message_id, created_at ASC, uid ASC;";
+    Stmt q(db_, sql.c_str());
+    if (!q.s) return;
+    for (size_t i = 0; i < msgs.size(); ++i) {
+        q.bind_int64(static_cast<int>(i + 1), msgs[i].id);
+    }
+
+    struct GroupKey {
+        std::string emoji;
+        size_t pos = 0;
+    };
+    std::vector<std::unordered_map<std::string, size_t>> emoji_pos(msgs.size());
+    while (q.step() == SQLITE_ROW) {
+        const int64_t mid = q.col_int64(0);
+        const std::string emoji = q.col_text(1);
+        const int64_t uid = q.col_int64(2);
+        auto it = msg_index.find(mid);
+        if (it == msg_index.end()) continue;
+        const size_t mi = it->second;
+        auto& map = emoji_pos[mi];
+        auto& list = msgs[mi].reactions;
+        auto eit = map.find(emoji);
+        if (eit == map.end()) {
+            const size_t idx = list.size();
+            map.emplace(emoji, idx);
+            DbReactionSummary s;
+            s.emoji = emoji;
+            s.count = 1;
+            s.me = (viewer_uid > 0 && uid == viewer_uid);
+            s.sample_uids.push_back(uid);
+            list.push_back(std::move(s));
+        } else {
+            auto& s = list[eit->second];
+            s.count += 1;
+            if (viewer_uid > 0 && uid == viewer_uid) s.me = true;
+            if (s.sample_uids.size() < kReactionSampleUidsCap) s.sample_uids.push_back(uid);
+        }
+    }
+}
+
+static void fetch_emoji_reaction_state(sqlite3* db, int64_t message_id, const std::string& emoji,
+                                       int32_t& out_count, std::vector<int64_t>& out_sample_uids) {
+    out_count = 0;
+    out_sample_uids.clear();
+    {
+        Stmt c(db, "SELECT COUNT(*) FROM message_reactions WHERE message_id=? AND emoji=?;");
+        if (c.s) {
+            c.bind_int64(1, message_id);
+            c.bind_text(2, emoji);
+            if (c.step() == SQLITE_ROW) out_count = c.col_int(0);
+        }
+    }
+    if (out_count > 0) {
+        Stmt s(db,
+            "SELECT uid FROM message_reactions WHERE message_id=? AND emoji=? "
+            "ORDER BY created_at ASC, uid ASC LIMIT ?;");
+        if (s.s) {
+            s.bind_int64(1, message_id);
+            s.bind_text(2, emoji);
+            s.bind_int(3, static_cast<int>(kReactionSampleUidsCap));
+            while (s.step() == SQLITE_ROW) out_sample_uids.push_back(s.col_int64(0));
+        }
+    }
+}
+
+DbReactionToggleResult CommunityDb::toggle_reaction(const std::string& channel_id,
+                                                    int64_t message_id,
+                                                    int64_t uid,
+                                                    const std::string& emoji,
+                                                    bool can_add) {
+    DbReactionToggleResult res;
+    if (channel_id.empty() || message_id <= 0 || uid <= 0 || emoji.empty()) {
+        res.error = "Invalid reaction request.";
+        return res;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!exec_sql(db_, "BEGIN IMMEDIATE;")) {
+        res.error = "Database busy.";
+        return res;
+    }
+
+    bool msg_exists = false;
+    {
+        Stmt chk(db_, "SELECT 1 FROM messages WHERE id=? AND channel_id=?;");
+        if (chk.s) {
+            chk.bind_int64(1, message_id);
+            chk.bind_text(2, channel_id);
+            msg_exists = (chk.step() == SQLITE_ROW);
+        }
+    }
+    if (!msg_exists) {
+        exec_sql(db_, "ROLLBACK;");
+        res.error = "Message not found.";
+        return res;
+    }
+    res.message_found = true;
+
+    bool exists = false;
+    {
+        Stmt chk(db_, "SELECT 1 FROM message_reactions WHERE message_id=? AND uid=? AND emoji=?;");
+        if (chk.s) {
+            chk.bind_int64(1, message_id);
+            chk.bind_int64(2, uid);
+            chk.bind_text(3, emoji);
+            exists = (chk.step() == SQLITE_ROW);
+        }
+    }
+
+    if (exists) {
+        Stmt del(db_, "DELETE FROM message_reactions WHERE message_id=? AND uid=? AND emoji=?;");
+        if (!del.s) {
+            exec_sql(db_, "ROLLBACK;");
+            res.error = "Failed to remove reaction.";
+            return res;
+        }
+        del.bind_int64(1, message_id);
+        del.bind_int64(2, uid);
+        del.bind_text(3, emoji);
+        if (del.step() != SQLITE_DONE) {
+            exec_sql(db_, "ROLLBACK;");
+            res.error = "Failed to remove reaction.";
+            return res;
+        }
+        res.added = false;
+    } else {
+        if (!can_add) {
+            exec_sql(db_, "ROLLBACK;");
+            res.permission_denied = true;
+            res.error = "You don't have permission to add reactions here.";
+            return res;
+        }
+        bool emoji_present = false;
+        {
+            Stmt echk(db_, "SELECT 1 FROM message_reactions WHERE message_id=? AND emoji=? LIMIT 1;");
+            if (echk.s) {
+                echk.bind_int64(1, message_id);
+                echk.bind_text(2, emoji);
+                emoji_present = (echk.step() == SQLITE_ROW);
+            }
+        }
+        if (!emoji_present) {
+            int32_t distinct = 0;
+            Stmt dchk(db_, "SELECT COUNT(DISTINCT emoji) FROM message_reactions WHERE message_id=?;");
+            if (dchk.s) {
+                dchk.bind_int64(1, message_id);
+                if (dchk.step() == SQLITE_ROW) distinct = dchk.col_int(0);
+            }
+            if (distinct >= kMaxUniqueReactionsPerMessage) {
+                exec_sql(db_, "ROLLBACK;");
+                res.limit_reached = true;
+                res.error = "This message has reached the maximum of 20 reactions.";
+                return res;
+            }
+        }
+        const int64_t now = static_cast<int64_t>(std::time(nullptr));
+        Stmt ins(db_,
+            "INSERT INTO message_reactions(channel_id, message_id, uid, emoji, created_at) "
+            "VALUES(?, ?, ?, ?, ?);");
+        if (!ins.s) {
+            exec_sql(db_, "ROLLBACK;");
+            res.error = "Failed to add reaction.";
+            return res;
+        }
+        ins.bind_text(1, channel_id);
+        ins.bind_int64(2, message_id);
+        ins.bind_int64(3, uid);
+        ins.bind_text(4, emoji);
+        ins.bind_int64(5, now);
+        if (ins.step() != SQLITE_DONE) {
+            exec_sql(db_, "ROLLBACK;");
+            res.error = "Failed to add reaction.";
+            return res;
+        }
+        res.added = true;
+    }
+
+    fetch_emoji_reaction_state(db_, message_id, emoji, res.new_count, res.sample_uids);
+    if (!exec_sql(db_, "COMMIT;")) {
+        exec_sql(db_, "ROLLBACK;");
+        res.error = "Failed to save reaction.";
+        return res;
+    }
+    res.ok = true;
+    return res;
+}
+
+DbReactionRemoveResult CommunityDb::remove_reactions(const std::string& channel_id,
+                                                     int64_t message_id,
+                                                     const std::string& emoji,
+                                                     int64_t target_uid) {
+    DbReactionRemoveResult res;
+    if (channel_id.empty() || message_id <= 0) {
+        res.error = "Invalid reaction remove request.";
+        return res;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!exec_sql(db_, "BEGIN IMMEDIATE;")) {
+        res.error = "Database busy.";
+        return res;
+    }
+
+    bool msg_exists = false;
+    {
+        Stmt chk(db_, "SELECT 1 FROM messages WHERE id=? AND channel_id=?;");
+        if (chk.s) {
+            chk.bind_int64(1, message_id);
+            chk.bind_text(2, channel_id);
+            msg_exists = (chk.step() == SQLITE_ROW);
+        }
+    }
+    if (!msg_exists) {
+        exec_sql(db_, "ROLLBACK;");
+        res.error = "Message not found.";
+        return res;
+    }
+    res.message_found = true;
+
+    if (emoji.empty() && target_uid <= 0) {
+        Stmt del(db_, "DELETE FROM message_reactions WHERE message_id=? AND channel_id=?;");
+        if (!del.s) { exec_sql(db_, "ROLLBACK;"); res.error = "Failed to clear reactions."; return res; }
+        del.bind_int64(1, message_id);
+        del.bind_text(2, channel_id);
+        if (del.step() != SQLITE_DONE) { exec_sql(db_, "ROLLBACK;"); res.error = "Failed to clear reactions."; return res; }
+        res.removed_count = sqlite3_changes(db_);
+    } else if (!emoji.empty() && target_uid <= 0) {
+        Stmt del(db_, "DELETE FROM message_reactions WHERE message_id=? AND channel_id=? AND emoji=?;");
+        if (!del.s) { exec_sql(db_, "ROLLBACK;"); res.error = "Failed to clear emoji reactions."; return res; }
+        del.bind_int64(1, message_id);
+        del.bind_text(2, channel_id);
+        del.bind_text(3, emoji);
+        if (del.step() != SQLITE_DONE) { exec_sql(db_, "ROLLBACK;"); res.error = "Failed to clear emoji reactions."; return res; }
+        res.removed_count = sqlite3_changes(db_);
+    } else if (!emoji.empty() && target_uid > 0) {
+        Stmt del(db_, "DELETE FROM message_reactions WHERE message_id=? AND channel_id=? AND emoji=? AND uid=?;");
+        if (!del.s) { exec_sql(db_, "ROLLBACK;"); res.error = "Failed to remove reaction."; return res; }
+        del.bind_int64(1, message_id);
+        del.bind_text(2, channel_id);
+        del.bind_text(3, emoji);
+        del.bind_int64(4, target_uid);
+        if (del.step() != SQLITE_DONE) { exec_sql(db_, "ROLLBACK;"); res.error = "Failed to remove reaction."; return res; }
+        res.removed_count = sqlite3_changes(db_);
+        fetch_emoji_reaction_state(db_, message_id, emoji, res.new_count, res.sample_uids);
+    } else {
+        exec_sql(db_, "ROLLBACK;");
+        res.error = "Emoji is required when specifying a target user.";
+        return res;
+    }
+
+    if (!exec_sql(db_, "COMMIT;")) {
+        exec_sql(db_, "ROLLBACK;");
+        res.error = "Failed to save reaction removal.";
+        return res;
+    }
+    res.ok = true;
+    return res;
+}
+
+std::vector<DbReactionUserGroup> CommunityDb::list_reaction_users(const std::string& channel_id,
+                                                                  int64_t message_id,
+                                                                  const std::string& emoji) const {
+    std::vector<DbReactionUserGroup> out;
+    if (channel_id.empty() || message_id <= 0) return out;
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    const std::string sql = emoji.empty()
+        ? "SELECT r.emoji, r.uid, COALESCE(m.username, '') "
+          "FROM message_reactions r "
+          "LEFT JOIN members m ON m.uid = r.uid "
+          "WHERE r.message_id=? AND r.channel_id=? "
+          "ORDER BY (SELECT MIN(r2.created_at) FROM message_reactions r2 "
+          "          WHERE r2.message_id = r.message_id AND r2.emoji = r.emoji) ASC, "
+          "         r.emoji ASC, r.created_at ASC, r.uid ASC;"
+        : "SELECT r.emoji, r.uid, COALESCE(m.username, '') "
+          "FROM message_reactions r "
+          "LEFT JOIN members m ON m.uid = r.uid "
+          "WHERE r.message_id=? AND r.channel_id=? AND r.emoji=? "
+          "ORDER BY r.created_at ASC, r.uid ASC;";
+
+    Stmt q(db_, sql.c_str());
+    if (!q.s) return out;
+    q.bind_int64(1, message_id);
+    q.bind_text(2, channel_id);
+    if (!emoji.empty()) q.bind_text(3, emoji);
+
+    std::unordered_map<std::string, size_t> pos;
+    while (q.step() == SQLITE_ROW) {
+        const std::string em = q.col_text(0);
+        const int64_t uid = q.col_int64(1);
+        const std::string uname = q.col_text(2);
+        auto it = pos.find(em);
+        size_t idx = 0;
+        if (it == pos.end()) {
+            idx = out.size();
+            pos.emplace(em, idx);
+            DbReactionUserGroup g;
+            g.emoji = em;
+            out.push_back(std::move(g));
+        } else {
+            idx = it->second;
+        }
+        auto& g = out[idx];
+        g.total_count += 1;
+        if (static_cast<int32_t>(g.users.size()) < kMaxReactionUsersPerEmoji) {
+            g.users.push_back(DbReactionUser{uid, uname});
+        }
     }
     return out;
 }

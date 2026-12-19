@@ -113,6 +113,44 @@ struct DbThread {
     std::string parent_message_preview;
 };
 
+struct DbReactionSummary {
+    std::string emoji;
+    int32_t count = 0;
+    bool me = false;
+    std::vector<int64_t> sample_uids;
+};
+
+struct DbReactionToggleResult {
+    bool ok = false;
+    bool added = false;
+    bool message_found = false;
+    bool permission_denied = false;
+    bool limit_reached = false;
+    int32_t new_count = 0;
+    std::vector<int64_t> sample_uids;
+    std::string error;
+};
+
+struct DbReactionRemoveResult {
+    bool ok = false;
+    bool message_found = false;
+    int32_t removed_count = 0;
+    int32_t new_count = 0;
+    std::vector<int64_t> sample_uids;
+    std::string error;
+};
+
+struct DbReactionUser {
+    int64_t uid = 0;
+    std::string username;
+};
+
+struct DbReactionUserGroup {
+    std::string emoji;
+    int32_t total_count = 0;
+    std::vector<DbReactionUser> users;
+};
+
 struct DbMessage {
     int64_t id = 0;
     std::string channel_id;
@@ -149,6 +187,7 @@ struct DbMessage {
     bool mentions_everyone = false;
     std::vector<int64_t> mentioned_uids;
     std::vector<int64_t> mentioned_role_ids;
+    std::vector<DbReactionSummary> reactions;
 };
 
 struct DbMentionSet {
@@ -321,6 +360,9 @@ constexpr uint64_t kSendMessagesInThreads = 1ull << 26;
 constexpr uint64_t kManageThreads         = 1ull << 27;
 // notifications & mentions
 constexpr uint64_t kMentionEveryone       = 1ull << 28;
+// message reactions
+constexpr uint64_t kAddReactions          = 1ull << 29;
+constexpr uint64_t kManageReactions       = 1ull << 30;
 constexpr uint64_t kAll                   = ~0ull;
 // Every currently-defined permission bit. Role create/update mask
 // client-supplied bitfields with this so undefined bits never reach the
@@ -337,16 +379,17 @@ constexpr uint64_t kKnownMask =
     kMuteMembers | kDeafenMembers | kMoveMembers |
     kCreateInvite | kChangeNickname | kEmbedLinks | kSpeak |
     kCreatePublicThreads | kSendMessagesInThreads | kManageThreads |
-    kMentionEveryone;
+    kMentionEveryone | kAddReactions | kManageReactions;
 // What the seeded `everyone` role starts with: every "ordinary member"
 // bit on, so a fresh server behaves like one without permissions until
-// an operator tightens something. Migrations v6 / v11 / v18 OR the bits that
+// an operator tightens something. Migrations v6 / v11 / v18 / v20 OR the bits that
 // arrived later into an existing `everyone` once.
 constexpr uint64_t kV2Bits = kViewChannel | kReadHistory | kAttachFiles;
 constexpr uint64_t kV3Bits = kCreateInvite | kChangeNickname | kEmbedLinks | kSpeak;
 constexpr uint64_t kThreadBits = kCreatePublicThreads | kSendMessagesInThreads;
+constexpr uint64_t kReactionBits = kAddReactions;
 constexpr uint64_t kDefaultEveryone =
-    kSendMessages | kConnectVoice | kStream | kV2Bits | kV3Bits | kThreadBits;
+    kSendMessages | kConnectVoice | kStream | kV2Bits | kV3Bits | kThreadBits | kReactionBits;
 } // namespace perms
 
 // Bounds a user-supplied display string (role/channel name, nickname) to
@@ -415,6 +458,10 @@ constexpr size_t kMaxThreadNameBytes     = 100;
 constexpr size_t kMaxForumTagNameBytes   = 32;
 constexpr size_t kMaxForumTagsPerChannel = 20;
 constexpr size_t kMaxTagsPerThread       = 5;
+constexpr size_t kMaxReactionEmojiBytes  = 32;
+constexpr int32_t kMaxUniqueReactionsPerMessage = 20;
+constexpr size_t kReactionSampleUidsCap  = 5;
+constexpr int32_t kMaxReactionUsersPerEmoji = 100;
 constexpr size_t kMaxNicknameBytes       = 32;
 // Kick / ban / timeout reasons (review A1: a ban reason was stored and
 // re-sent to every ban viewer unbounded).
@@ -924,7 +971,8 @@ public:
     std::vector<DbMessage> fetch_messages(const std::string& channel_id,
                                           int64_t before_id,
                                           int32_t limit,
-                                          bool* has_more) const;
+                                          bool* has_more,
+                                          int64_t viewer_uid = 0) const;
     // Jump-to-message context window, ordered OLDEST→newest: up to `limit`
     // messages with id <= around_id (including it) plus up to `limit` with
     // id > around_id. `has_more_before` / `has_more_after` report whether more
@@ -933,16 +981,19 @@ public:
                                                  int64_t around_id,
                                                  int32_t limit,
                                                  bool* has_more_before,
-                                                 bool* has_more_after) const;
+                                                 bool* has_more_after,
+                                                 int64_t viewer_uid = 0) const;
     // Downward pagination, ordered OLDEST→newest: up to `limit` messages with
     // id > after_id. `has_more_after` = more newer than the page exist.
     std::vector<DbMessage> fetch_messages_after(const std::string& channel_id,
                                                 int64_t after_id,
                                                 int32_t limit,
-                                                bool* has_more_after) const;
+                                                bool* has_more_after,
+                                                int64_t viewer_uid = 0) const;
     // Message search: the rows behind a result page, in the order given.
     // Ids that no longer exist are skipped. At most 200.
-    std::vector<DbMessage> fetch_messages_by_ids(const std::vector<int64_t>& ids) const;
+    std::vector<DbMessage> fetch_messages_by_ids(const std::vector<int64_t>& ids,
+                                                 int64_t viewer_uid = 0) const;
     // Message search (spec 2026-10-14): the FTS index exists and is kept
     // current. False when the SQLite library lacks FTS5 / contentless-delete
     // (< 3.43); searches then answer "isn't available".
@@ -956,6 +1007,19 @@ public:
     // Replaces persisted mention index rows for `message_id` (plaintext channels only).
     void set_message_mentions(const std::string& channel_id, int64_t message_id,
                               const DbMentionSet& mentions);
+    // --- message reactions (v20) ---
+    DbReactionToggleResult toggle_reaction(const std::string& channel_id,
+                                           int64_t message_id,
+                                           int64_t uid,
+                                           const std::string& emoji,
+                                           bool can_add);
+    DbReactionRemoveResult remove_reactions(const std::string& channel_id,
+                                            int64_t message_id,
+                                            const std::string& emoji,
+                                            int64_t target_uid);
+    std::vector<DbReactionUserGroup> list_reaction_users(const std::string& channel_id,
+                                                         int64_t message_id,
+                                                         const std::string& emoji) const;
     // Updates the member's read cursor for `channel_id` (channel or thread).
     // When `mark_unread` is false, the cursor advances monotonically (or snaps to
     // MAX(id) when `up_to_id <= 0`). When `mark_unread` is true, allows moving the
@@ -1242,7 +1306,9 @@ private:
     void migrate_to_v17_key_checks_();
     void migrate_to_v18_threads_forums_();
     void migrate_to_v19_notifications_();
+    void migrate_to_v20_reactions_();
     void hydrate_mentions_unlocked_(std::vector<DbMessage>& msgs) const;
+    void hydrate_reactions_unlocked_(std::vector<DbMessage>& msgs, int64_t viewer_uid) const;
     int32_t count_unread_mentions_unlocked_(int64_t uid,
                                             const std::string& channel_id,
                                             int64_t last_read_id,

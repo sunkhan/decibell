@@ -8,8 +8,8 @@ use std::sync::Arc;
 use decibell_core::api;
 use decibell_core::events::{
     ConnectionEventPayload, DmConversationsReceivedPayload, DmHistoryReceivedPayload, DmMessageDeleteRespondedPayload,
-    DmMessageDeletedPayload, DmMessageEditRespondedPayload, DmMessageEditedPayload, DmReadSyncedPayload,
-    MessageReceivedPayload,
+    DmMessageDeletedPayload, DmMessageEditRespondedPayload, DmMessageEditedPayload, DmReactionActionRespondedPayload,
+    DmReactionUpdatedPayload, DmReadSyncedPayload, MessageReceivedPayload,
 };
 use gpui::{App, SharedString};
 
@@ -247,4 +247,25 @@ pub fn dm_message_edited(model: &Model, p: DmMessageEditedPayload, cx: &mut App)
         suppress_embeds: None,
     };
     model.dm.list.update(cx, |l, cx| l.apply_edit(p.peer_uid, p.message_id, &edit, cx));
+}
+
+pub fn dm_reaction_updated(model: &Model, p: &DmReactionUpdatedPayload, cx: &mut App) {
+    let own_uid = model.auth.read(cx).uid;
+    let peer = if p.user_a_uid == own_uid { p.user_b_uid } else { p.user_a_uid };
+    if let Some(slice) = model.dm.list.read(cx).slice(peer).cloned() {
+        slice.update(cx, |s, cx| {
+            s.apply_reaction_delta(p.message_id, p.op, &p.emoji, p.actor_uid, p.new_count, &p.sample_uids, cx);
+        });
+    }
+}
+
+pub fn dm_reaction_action_responded(model: &Model, p: &DmReactionActionRespondedPayload, cx: &mut App) {
+    if let Some(slice) = model.dm.list.read(cx).slice(p.peer_uid).cloned() {
+        slice.update(cx, |s, cx| s.settle_reaction(p.message_id, &p.emoji, p.success, cx));
+    }
+    if !p.success {
+        let body: SharedString =
+            if p.message.is_empty() { "Server rejected the request.".into() } else { p.message.clone().into() };
+        model.toasts.update(cx, |t, cx| t.error("Couldn't update reaction", Some(body), cx));
+    }
 }

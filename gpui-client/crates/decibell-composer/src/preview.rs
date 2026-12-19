@@ -76,6 +76,7 @@ impl PreviewCache {
             mentions_everyone: false,
             mentioned_uids: Arc::from([]),
             mentioned_role_ids: Arc::from([]),
+            reactions: decibell_model::chat::message::NO_REACTIONS.clone(),
         });
         // A grouped row: no header, no avatar; only the body (and its code / math blocks).
         let facts = RowFacts { grouped: true, ..RowFacts::default() };
@@ -101,6 +102,7 @@ impl PreviewCache {
             notice: None,
             mentioned_me: false,
             unread_divider: false,
+            can_react: false,
         };
         let engine = Engine::global(cx);
         // A code block's colours arrive later when highlighting is slow: draw the strip again.

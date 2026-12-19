@@ -280,4 +280,23 @@ impl Model {
         let is_owner = me != 0 && community.meta.read(cx).owner == me;
         community.channels.read(cx).permits(channel, perm, is_owner)
     }
+
+    /// True when the local user holds `perm` in a channel or thread (resolving a thread id to its
+    /// parent channel id). The owner always passes.
+    pub fn channel_or_thread_permission(&self, server: ServerId, channel_or_thread: &str, perm: u64, cx: &App) -> bool {
+        let Some(community) = self.communities.read(cx).get(server) else {
+            return false;
+        };
+        let me = self.auth.read(cx).uid;
+        let is_owner = me != 0 && community.meta.read(cx).owner == me;
+        let channels = community.channels.read(cx);
+        if channels.get(channel_or_thread).is_some() {
+            return channels.permits(channel_or_thread, perm, is_owner);
+        }
+        let threads = community.threads.read(cx);
+        if let Some(parent) = threads.parent_channel_of(channel_or_thread) {
+            return channels.permits(parent, perm, is_owner);
+        }
+        is_owner
+    }
 }

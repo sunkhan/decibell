@@ -59,6 +59,11 @@ pub fn init(cx: &mut App) {
     let slot = Rc::new(editor::InlineEditorSlot::new(engine));
     cx.set_global(editor::EditorRegistry(slot.clone()));
     decibell_chat::slots(cx).editor = Some(slot);
+    let emoji_picker: decibell_chat::EmojiPickerBuilder = Rc::new(|on_pick, on_close, anchor, window, cx| {
+        let pick: picker::OnEmoji = Rc::new(move |native, window, cx| on_pick(native.into(), window, cx));
+        cx.new(|cx| picker::Picker::emoji_only(pick, on_close, anchor, window, cx)).into()
+    });
+    decibell_chat::slots(cx).emoji_picker = Some(emoji_picker);
 }
 
 /// The DM conversation's composer (`DmChatPanel`'s input bar): a [`Composer`] on a [`DmTarget`]

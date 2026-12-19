@@ -168,6 +168,7 @@ fn stored(id: i64, sender_uid: Uid, attachments: Vec<AttachmentPayload>) -> Chan
         mentions_everyone: false,
         mentioned_uids: vec![],
         mentioned_role_ids: vec![],
+        reactions: vec![],
     }
 }
 
@@ -204,6 +205,7 @@ fn dm_page(peer: Uid, ids: std::ops::RangeInclusive<i64>, content: &str) -> Core
                 reply_to_content: String::new(),
                 encrypted: true,
                 decrypt_error: if content.is_empty() { "locked".into() } else { String::new() },
+                reactions: vec![],
             })
             .collect(),
         has_more: false,

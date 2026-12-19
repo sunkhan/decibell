@@ -340,6 +340,19 @@ public:
     /// MAX_DM_CONTENT (rows stored before that cap come cut, ending in "…"),
     /// reply previews and conversation previews at DM_PREVIEW_MAX_BYTES.
     /// Envelopes were capped since they exist.
+    struct DmReactionSummary {
+        std::string emoji;
+        int32_t count = 0;
+        bool me = false;
+        std::vector<int64_t> sample_uids;
+    };
+    struct DmReactionToggleResult {
+        bool ok = false;
+        bool added = false;
+        int32_t new_count = 0;
+        std::vector<int64_t> sample_uids;
+        std::string error;
+    };
     struct DmHistoryRow {
         int64_t id = 0;
         int64_t sender_uid = 0;
@@ -360,6 +373,8 @@ public:
         // E2EE envelopes (opaque bytes); empty for plaintext rows.
         std::string envelope;
         std::string reply_to_envelope;
+        // Aggregated reactions (ordered by first reaction time).
+        std::vector<DmReactionSummary> reactions;
     };
     struct DmConversationPreviewRow {
         int64_t peer_uid = 0;
@@ -477,6 +492,11 @@ public:
                        const std::string& content,
                        int64_t edited_at,
                        const std::string& envelope = std::string());
+
+    /// Toggle an emoji reaction on a DM between actor_uid and peer_uid.
+    /// Enforces a cap of 20 unique emojis per message.
+    DmReactionToggleResult toggleDmReaction(int64_t actor_uid, int64_t peer_uid,
+                                            int64_t message_id, const std::string& emoji);
 
     // --- End-to-end encrypted DMs ---
     // (see docs/superpowers/specs/2026-09-03-e2ee-dms-design.md)

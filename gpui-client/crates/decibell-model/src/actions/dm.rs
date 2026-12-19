@@ -538,3 +538,28 @@ pub fn set_draft(peer: Uid, text: SharedString, cx: &mut App) {
         model.chat.drafts.update(cx, |d, cx| d.set(DraftKey::Dm(peer), text, cx));
     }
 }
+
+/// Toggle the local user's emoji reaction on a DM message (optimistic + rollback on error).
+pub fn toggle_dm_reaction(peer: Uid, message_id: i64, emoji: SharedString, cx: &mut App) {
+    let Some(model) = model(cx) else { return };
+    if peer <= 0 || message_id <= 0 || emoji.trim().is_empty() {
+        return;
+    }
+    let Some(slice) = slice_of(&model, peer, cx) else { return };
+    let own_uid = model.auth.read(cx).uid;
+    let Some((added, _)) = slice.update(cx, |s, cx| s.toggle_reaction_optimistic(message_id, &emoji, own_uid, cx)) else {
+        return;
+    };
+    if added {
+        model.layout.update(cx, |l, cx| l.record_reaction_emoji(&emoji, cx));
+    }
+    let args = api::dm::ToggleDmReactionArgs { peer_uid: peer, message_id, emoji: emoji.to_string() };
+    let emoji_err = emoji.clone();
+    call(cx, api::dm::toggle_dm_reaction(args), move |r, cx| {
+        if let Err(e) = r {
+            log::error!("toggle_dm_reaction: {e}");
+            slice.update(cx, |s, cx| s.settle_reaction(message_id, &emoji_err, false, cx));
+            model.toasts.update(cx, |t, cx| t.error("Couldn't update reaction", Some("Please try again.".into()), cx));
+        }
+    });
+}

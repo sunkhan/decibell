@@ -107,6 +107,7 @@ fn stored(id: i64, sender_uid: i64, content: &str, nonce: &str) -> ChannelMessag
         mentions_everyone: false,
         mentioned_uids: vec![],
         mentioned_role_ids: vec![],
+        reactions: vec![],
     }
 }
 
@@ -142,6 +143,7 @@ fn live(channel: &str, id: i64, sender_uid: i64, content: &str, nonce: &str) -> 
         mentions_everyone: false,
         mentioned_uids: vec![],
         mentioned_role_ids: vec![],
+        reactions: vec![],
     })
 }
 
@@ -818,6 +820,7 @@ fn chat_and_dm_messages_emit_expected_notification_cues(cx: &mut TestAppContext)
             mentions_everyone: false,
             mentioned_uids: vec![],
             mentioned_role_ids: vec![],
+            reactions: vec![],
         })],
     );
     assert_eq!(*heard.borrow(), vec![Cue::Play(Sound::Dm), Cue::Flash]);

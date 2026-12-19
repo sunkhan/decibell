@@ -100,6 +100,17 @@ pub struct ComposerParts {
 pub type ComposerBuilder =
     Rc<dyn Fn(ServerId, decibell_model::ChannelId, &Entity<crate::MessageList>, &mut Window, &mut App) -> ComposerParts>;
 
+/// Builds the emoji-only picker used by message reactions (`Picker::emoji_only`).
+pub type EmojiPickerBuilder = Rc<
+    dyn Fn(
+        Rc<dyn Fn(gpui::SharedString, &mut Window, &mut App)>,
+        Rc<dyn Fn(&mut Window, &mut App)>,
+        Rc<std::cell::Cell<gpui::Bounds<gpui::Pixels>>>,
+        &mut Window,
+        &mut App,
+    ) -> AnyView,
+>;
+
 /// Builds what a channel nobody wrote in shows in place of the list (`WelcomeState`): drawn
 /// uncached, centred in the pane, built the first time the empty channel shows.
 pub type WelcomeBuilder = Rc<dyn Fn(ServerId, decibell_model::ChannelId, &mut Window, &mut App) -> AnyView>;
@@ -119,6 +130,8 @@ pub struct ChatSlots {
     pub text_hidden: Option<TextHidden>,
     /// The welcome banner (`decibell-servers`); until one is registered the pane draws its own.
     pub welcome: Option<WelcomeBuilder>,
+    /// The emoji-only picker for message reactions (`decibell-composer`).
+    pub emoji_picker: Option<EmojiPickerBuilder>,
     /// Bumped by [`invalidate_slots`]; lists observe it.
     pub(crate) epoch: Option<Entity<SlotEpoch>>,
 }

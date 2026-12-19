@@ -342,6 +342,13 @@ pub const VOICE_E2EE_STATE: &str = "voice_e2ee_state";
 pub const CHANNEL_MESSAGE_EDIT_RESPONDED: &str = "channel_message_edit_responded";
 pub const CHANNEL_MESSAGE_EDITED: &str = "channel_message_edited";
 
+// --- Message reactions ---
+pub const MESSAGE_REACTIONS_UPDATED: &str = "message_reactions_updated";
+pub const REACTION_ACTION_RESPONDED: &str = "reaction_action_responded";
+pub const REACTION_USERS_RECEIVED: &str = "reaction_users_received";
+pub const DM_REACTION_UPDATED: &str = "dm_reaction_updated";
+pub const DM_REACTION_ACTION_RESPONDED: &str = "dm_reaction_action_responded";
+
 // --- Custom server pictures ---
 pub const SERVER_PICTURE_UPDATE_RESPONDED: &str = "server_picture_update_responded";
 pub const SERVER_PICTURE_RECEIVED: &str = "server_picture_received";
@@ -656,6 +663,8 @@ pub struct ChannelMessagePayload {
     pub mentioned_uids: Vec<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentioned_role_ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<ReactionSummaryPayload>,
 }
 
 /// One entry of `EncryptedMessageBody.attachments`, opened for the
@@ -735,6 +744,8 @@ pub struct MessageReceivedPayload {
     pub mentioned_uids: Vec<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mentioned_role_ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<ReactionSummaryPayload>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2039,6 +2050,8 @@ pub struct DmHistoryMessagePayload {
     /// See MessageReceivedPayload.encrypted / decrypt_error.
     pub encrypted: bool,
     pub decrypt_error: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reactions: Vec<ReactionSummaryPayload>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2626,4 +2639,130 @@ pub fn emit_notification_setting_updated(p: NotificationSettingUpdatedPayload) {
 
 pub fn emit_notification_setting_synced(p: NotificationSettingPayload) {
     emit(CoreEvent::NotificationSettingSynced(p));
+}
+
+// ── Message reactions ────────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReactionSummaryPayload {
+    pub emoji: String,
+    pub count: i32,
+    pub me: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sample_uids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReactionDeltaOp {
+    Added,
+    Removed,
+    ClearedEmoji,
+    ClearedAll,
+}
+
+impl ReactionDeltaOp {
+    pub fn from_proto(value: i32) -> Self {
+        match value {
+            1 => Self::Removed,
+            2 => Self::ClearedEmoji,
+            3 => Self::ClearedAll,
+            _ => Self::Added,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageReactionsUpdatedPayload {
+    pub server_id: String,
+    pub channel_id: String,
+    pub message_id: i64,
+    pub op: ReactionDeltaOp,
+    pub emoji: String,
+    pub actor_uid: i64,
+    pub target_uid: i64,
+    pub new_count: i32,
+    pub sample_uids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReactionActionRespondedPayload {
+    pub server_id: String,
+    pub channel_id: String,
+    pub message_id: i64,
+    pub emoji: String,
+    pub success: bool,
+    pub message: String,
+    pub is_remove: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReactionUserPayload {
+    pub uid: i64,
+    pub username: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReactionUserGroupPayload {
+    pub emoji: String,
+    pub total_count: i32,
+    pub users: Vec<ReactionUserPayload>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReactionUsersReceivedPayload {
+    pub server_id: String,
+    pub channel_id: String,
+    pub message_id: i64,
+    pub success: bool,
+    pub groups: Vec<ReactionUserGroupPayload>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DmReactionUpdatedPayload {
+    pub user_a_uid: i64,
+    pub user_b_uid: i64,
+    pub message_id: i64,
+    pub op: ReactionDeltaOp,
+    pub emoji: String,
+    pub actor_uid: i64,
+    pub new_count: i32,
+    pub sample_uids: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DmReactionActionRespondedPayload {
+    pub peer_uid: i64,
+    pub message_id: i64,
+    pub emoji: String,
+    pub success: bool,
+    pub message: String,
+}
+
+pub fn emit_message_reactions_updated(p: MessageReactionsUpdatedPayload) {
+    emit(CoreEvent::MessageReactionsUpdated(p));
+}
+
+pub fn emit_reaction_action_responded(p: ReactionActionRespondedPayload) {
+    emit(CoreEvent::ReactionActionResponded(p));
+}
+
+pub fn emit_reaction_users_received(p: ReactionUsersReceivedPayload) {
+    emit(CoreEvent::ReactionUsersReceived(p));
+}
+
+pub fn emit_dm_reaction_updated(p: DmReactionUpdatedPayload) {
+    emit(CoreEvent::DmReactionUpdated(p));
+}
+
+pub fn emit_dm_reaction_action_responded(p: DmReactionActionRespondedPayload) {
+    emit(CoreEvent::DmReactionActionResponded(p));
 }

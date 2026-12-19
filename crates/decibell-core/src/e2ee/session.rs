@@ -1428,6 +1428,16 @@ async fn handle_direct(state: &Arc<Mutex<AppState>>, msg: DirectMessage) {
         mentions_everyone: false,
         mentioned_uids: Vec::new(),
         mentioned_role_ids: Vec::new(),
+        reactions: msg
+            .reactions
+            .into_iter()
+            .map(|r| events::ReactionSummaryPayload {
+                emoji: r.emoji,
+                count: r.count,
+                me: r.me,
+                sample_uids: r.sample_uids,
+            })
+            .collect(),
     });
 }
 
@@ -1473,6 +1483,16 @@ async fn handle_history(state: &Arc<Mutex<AppState>>, res: DmHistoryRes) {
             reply_to_content,
             encrypted,
             decrypt_error: err,
+            reactions: m
+                .reactions
+                .into_iter()
+                .map(|r| events::ReactionSummaryPayload {
+                    emoji: r.emoji,
+                    count: r.count,
+                    me: r.me,
+                    sample_uids: r.sample_uids,
+                })
+                .collect(),
         });
     }
     events::emit_dm_history_received(events::DmHistoryReceivedPayload {

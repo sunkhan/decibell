@@ -60,13 +60,15 @@ pub enum Category {
 /// Every action the community server writes (`src/community/main.cpp` add_audit), with its
 /// filter group, icon and tone. Tone is the verb's weight, not its subject: destructive =
 /// danger, moderation that ends on its own = warning, things that add or restore = success.
-pub const ACTIONS: [(&str, Category, IconName, Tone); 25] = [
+pub const ACTIONS: [(&str, Category, IconName, Tone); 27] = [
     ("kick", Category::Moderation, IconName::SettingsUserX, Tone::Danger),
     ("ban", Category::Moderation, IconName::SettingsBan, Tone::Danger),
     ("unban", Category::Moderation, IconName::SettingsUserCheck, Tone::Success),
     ("timeout", Category::Moderation, IconName::SettingsClock, Tone::Warning),
     ("timeout_clear", Category::Moderation, IconName::SettingsClock, Tone::Success),
     ("message_delete", Category::Moderation, IconName::SettingsMessageX, Tone::Danger),
+    ("reaction_remove", Category::Moderation, IconName::SettingsMessageX, Tone::Warning),
+    ("reaction_clear", Category::Moderation, IconName::SettingsMessageX, Tone::Danger),
     ("voice_mod", Category::Moderation, IconName::SettingsMicOff, Tone::Warning),
     ("nickname", Category::Members, IconName::SettingsPencil, Tone::Neutral),
     ("member_roles", Category::Members, IconName::SettingsTag, Tone::Neutral),
@@ -344,6 +346,23 @@ pub fn describe(e: &AuditEntryPayload, look: &Lookup) -> Described {
             b.t("deleted a message by ").run(look.member(&e.target, e.target_uid));
             ch_in(&mut b);
             // "message <id>": the id means nothing to a reader.
+            rest.clear();
+        }
+        "reaction_remove" => {
+            if e.target_uid > 0 || !e.target.is_empty() {
+                b.t("removed a reaction by ").run(look.member(&e.target, e.target_uid));
+            } else {
+                b.t("removed reactions");
+            }
+            ch_in(&mut b);
+            if let Some(emoji) = rest.first().and_then(|s| s.split_whitespace().nth(2)) {
+                b.t(" (").t(emoji).t(")");
+            }
+            rest.clear();
+        }
+        "reaction_clear" => {
+            b.t("cleared all reactions from a message");
+            ch_in(&mut b);
             rest.clear();
         }
         "voice_mod" => {
@@ -1241,7 +1260,7 @@ mod tests {
     fn categories_filter_to_their_actions() {
         assert!(actions_of(Category::All).is_empty());
         assert_eq!(actions_of(Category::Invites), vec!["invite_create".to_string(), "invite_revoke".to_string()]);
-        assert_eq!(actions_of(Category::Moderation).len(), 7);
+        assert_eq!(actions_of(Category::Moderation).len(), 9);
     }
 
     #[test]

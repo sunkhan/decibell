@@ -291,6 +291,7 @@ fn payload(id: i64, sender: (&str, i64), channel: &str, content: &str, timestamp
         mentions_everyone: false,
         mentioned_uids: Vec::new(),
         mentioned_role_ids: Vec::new(),
+        reactions: Vec::new(),
     }
 }
 
@@ -515,6 +516,7 @@ impl FixtureSource {
             mentions_everyone: false,
             mentioned_uids: Vec::new(),
             mentioned_role_ids: Vec::new(),
+            reactions: Vec::new(),
         });
         let model = Model::global(cx).clone();
         decibell_model::events::route(&model, event, cx);

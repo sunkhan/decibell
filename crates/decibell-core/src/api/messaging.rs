@@ -85,6 +85,7 @@ pub async fn send_private_message(args: SendPrivateMessageArgs) -> Result<(), Co
                     reply_to_sender_uid: 0,
                     reply_to_sealed_sender: String::new(),
                     reply_to_sealed_recipient: String::new(),
+                    reactions: Vec::new(),
                 }),
                 token.as_deref(),
             );

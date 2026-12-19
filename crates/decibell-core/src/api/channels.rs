@@ -411,6 +411,7 @@ pub async fn send_channel_message(args: SendChannelMessageArgs) -> Result<(), Co
                     mentions_everyone: false,
                     mentioned_uids: Vec::new(),
                     mentioned_role_ids: Vec::new(),
+                    reactions: Vec::new(),
                 }),
                 None,
             );
@@ -1068,6 +1069,84 @@ pub async fn send_typing_start(args: SendTypingStartArgs) -> Result<(), CoreErro
             packet::Type::TypingStart,
             packet::Payload::TypingStart(TypingStart {
                 channel_id: args.channel_id,
+            }),
+        )
+        .await
+    })
+    .await
+}
+
+// ── Message reactions ────────────────────────────────────────────
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct ToggleReactionArgs {
+    pub server_id: String,
+    pub channel_id: String,
+    pub message_id: i64,
+    pub emoji: String,
+}
+
+pub async fn toggle_reaction(args: ToggleReactionArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        send_for_server(
+            &args.server_id,
+            packet::Type::ReactionToggleReq,
+            packet::Payload::ReactionToggleReq(ReactionToggleRequest {
+                channel_id: args.channel_id,
+                message_id: args.message_id,
+                emoji: args.emoji,
+            }),
+        )
+        .await
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct RemoveReactionArgs {
+    pub server_id: String,
+    pub channel_id: String,
+    pub message_id: i64,
+    /// Empty with `target_uid == 0` clears all reactions on the message.
+    pub emoji: String,
+    /// 0 removes all reactions of `emoji`; >0 removes only that user's reaction.
+    pub target_uid: i64,
+}
+
+pub async fn remove_reaction(args: RemoveReactionArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        send_for_server(
+            &args.server_id,
+            packet::Type::ReactionRemoveReq,
+            packet::Payload::ReactionRemoveReq(ReactionRemoveRequest {
+                channel_id: args.channel_id,
+                message_id: args.message_id,
+                emoji: args.emoji,
+                target_uid: args.target_uid,
+            }),
+        )
+        .await
+    })
+    .await
+}
+
+#[cfg_attr(feature = "napi", napi_derive::napi(object))]
+pub struct FetchReactionUsersArgs {
+    pub server_id: String,
+    pub channel_id: String,
+    pub message_id: i64,
+    pub emoji: String,
+}
+
+pub async fn fetch_reaction_users(args: FetchReactionUsersArgs) -> Result<(), CoreError> {
+    crate::rt::run(async move {
+        send_for_server(
+            &args.server_id,
+            packet::Type::ReactionUsersReq,
+            packet::Payload::ReactionUsersReq(ReactionUsersRequest {
+                channel_id: args.channel_id,
+                message_id: args.message_id,
+                emoji: args.emoji,
             }),
         )
         .await

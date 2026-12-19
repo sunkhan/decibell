@@ -303,8 +303,12 @@ impl MessageList {
         const EASE_OUT: decibell_ui::motion::CubicBezier = decibell_ui::motion::CubicBezier::new(0.16, 1.0, 0.3, 1.0);
         let Some(style) = self.style.clone() else { return };
         let Some((index, target)) = self.hover else { return };
-        let Some(entry) = self.core.entries.get(index) else { return };
-        let Some(layout) = entry.layout.clone() else { return };
+        let Some((layout, entry_key, can_delete_row)) = self.core.entries.get(index).and_then(|entry| {
+            let layout = entry.layout.clone()?;
+            Some((layout, entry.key.clone(), entry.facts.can_delete(self.source.can_delete_others(cx))))
+        }) else {
+            return;
+        };
         let origin = self.row_origin(index, bounds, style.scale);
         let min_top = f32::from(bounds.top() + px(4.) - origin.y);
         let appear = if cx.reduce_motion() {
@@ -322,11 +326,21 @@ impl MessageList {
         } else {
             1.
         };
+        let (pills, exiting, quick_assets, quick_pop) = self.build_hover_reaction_frame(index, window, cx);
+        let reaction_frame = crate::row::ReactionAnimFrame {
+            pills: &pills,
+            exiting: &exiting,
+            quick_react: self.quick_react_emojis(),
+            quick_react_assets: quick_assets,
+            quick_react_pop: quick_pop,
+        };
         let paint = RowPaint {
             hovered: true,
             target,
-            can_delete: entry.facts.can_delete(self.source.can_delete_others(cx)),
-            message_copied: self.copied_message.as_ref() == Some(&entry.key),
+            can_delete: can_delete_row,
+            can_react: self.source.can_add_reactions(cx),
+            reactions_anim: Some(&reaction_frame),
+            message_copied: self.copied_message.as_ref() == Some(&entry_key),
             ..RowPaint::default()
         };
         let width = self.width;
@@ -340,6 +354,7 @@ impl MessageList {
         let scale = style.scale;
         let width = self.width;
         let can_delete_others = self.source.can_delete_others(cx);
+        let can_react = self.source.can_add_reactions(cx);
         let slots_filled = slots_filled(cx);
         let has_editor = cx.try_global::<crate::media::ChatSlots>().is_some_and(|slots| slots.editor.is_some());
         let avatars = cx.try_global::<Model>().map(|model| model.live.presence.avatars.clone());
@@ -354,7 +369,19 @@ impl MessageList {
                     window.set_cursor_style(CursorStyle::IBeam, hitbox)
                 }
             }
-            Some((_, Target::Link(_) | Target::MentionUser(_) | Target::Spoiler(_) | Target::Emoji(_) | Target::Sender | Target::ReplyLine | Target::ReplyName | Target::Action(_) | Target::CodeCopy(_) | Target::CodeToggle(_) | Target::Media | Target::ThreadCard)) => {
+            Some((row, Target::Reaction(i))) => {
+                let interactive = can_react
+                    || self
+                        .core
+                        .entries
+                        .get(row)
+                        .and_then(|e| e.message.reactions.get(i as usize))
+                        .is_some_and(|r| r.me);
+                if interactive {
+                    window.set_cursor_style(CursorStyle::PointingHand, hitbox);
+                }
+            }
+            Some((_, Target::Link(_) | Target::MentionUser(_) | Target::Spoiler(_) | Target::Emoji(_) | Target::Sender | Target::ReplyLine | Target::ReplyName | Target::Action(_) | Target::CodeCopy(_) | Target::CodeToggle(_) | Target::Media | Target::ThreadCard | Target::AddReaction)) => {
                 window.set_cursor_style(CursorStyle::PointingHand, hitbox)
             }
             _ => {}
@@ -362,6 +389,7 @@ impl MessageList {
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for index in self.drawn.first..self.drawn.last.min(self.core.len()) {
+                let row_anim = self.build_row_reaction_frame(index, window, cx);
                 let entry = &self.core.entries[index];
                 let Some(layout) = &entry.layout else { continue };
                 let origin = self.row_origin(index, bounds, scale);
@@ -389,12 +417,21 @@ impl MessageList {
                 let avatar = if !layout.grouped { load_avatar(layout.sender(), window, cx) } else { None };
                 let reply_avatar = layout.reply_author().and_then(|(uid, ..)| load_avatar(uid, window, cx));
                 let thread_avatar = layout.thread_preview_author().and_then(|(uid, ..)| load_avatar(uid, window, cx));
+                let frame_storage = row_anim.as_ref().map(|(pills, exiting, assets, pop)| crate::row::ReactionAnimFrame {
+                    pills,
+                    exiting,
+                    quick_react: self.quick_react_emojis(),
+                    quick_react_assets: *assets,
+                    quick_react_pop: *pop,
+                });
                 let paint = RowPaint {
                     hovered: hover.is_some(),
                     target: hover.map_or(Target::None, |(_, target)| target),
                     highlighted: self.highlighted == Some(entry.message.id) && entry.message.id > 0,
                     reply_target: self.reply_target == Some(entry.message.id) && entry.message.id > 0,
                     can_delete: entry.facts.can_delete(can_delete_others),
+                    can_react,
+                    reactions_anim: frame_storage.as_ref(),
                     selection: self.selection_in(index),
                     copied: self.copied.as_ref().filter(|(key, _)| key == &entry.key).map(|(_, span)| *span),
                     message_copied: false,

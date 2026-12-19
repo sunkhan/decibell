@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock};
 use decibell_attachments::AttachmentKind;
 use decibell_core::events::{
     AttachmentPayload, ChannelMessagePayload, DmHistoryMessagePayload, EncryptedAttachmentMetaPayload,
-    MessageReceivedPayload,
+    MessageReceivedPayload, ReactionSummaryPayload,
 };
 use gpui::SharedString;
 
@@ -168,6 +168,38 @@ pub struct Edit {
     pub suppress_embeds: Option<bool>,
 }
 
+/// One aggregated emoji reaction pill on a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reaction {
+    pub emoji: SharedString,
+    pub count: i32,
+    pub me: bool,
+    pub sample_uids: Arc<[Uid]>,
+}
+
+/// One user inside the reaction-users inspector modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReactionUser {
+    pub uid: Uid,
+    pub username: SharedString,
+}
+
+/// One emoji tab inside the reaction-users inspector modal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReactionUserGroup {
+    pub emoji: SharedString,
+    pub total_count: i32,
+    pub users: Vec<ReactionUser>,
+}
+
+/// Response to fetching the users who reacted to a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReactionUsersList {
+    pub message_id: i64,
+    pub success: bool,
+    pub groups: Vec<ReactionUserGroup>,
+}
+
 /// The empty lists most rows carry, allocated once (an empty `Arc<[T]>` still allocates
 /// its counts: two allocations a row saved).
 static NO_ATTACHMENTS: LazyLock<Arc<[Attachment]>> = LazyLock::new(|| Arc::from([]));
@@ -175,6 +207,21 @@ static NO_PENDING: LazyLock<Arc<[SharedString]>> = LazyLock::new(|| Arc::from([]
 static NO_KINDS: LazyLock<Arc<[AttachmentKind]>> = LazyLock::new(|| Arc::from([]));
 static NO_UIDS: LazyLock<Arc<[Uid]>> = LazyLock::new(|| Arc::from([]));
 static NO_ROLES: LazyLock<Arc<[i64]>> = LazyLock::new(|| Arc::from([]));
+pub static NO_REACTIONS: LazyLock<Arc<[Reaction]>> = LazyLock::new(|| Arc::from([]));
+
+fn reactions_of(list: Vec<ReactionSummaryPayload>) -> Arc<[Reaction]> {
+    if list.is_empty() {
+        return NO_REACTIONS.clone();
+    }
+    list.into_iter()
+        .map(|r| Reaction {
+            emoji: r.emoji.into(),
+            count: r.count,
+            me: r.me,
+            sample_uids: if r.sample_uids.is_empty() { NO_UIDS.clone() } else { r.sample_uids.into() },
+        })
+        .collect()
+}
 
 fn attachments_of(list: &[AttachmentPayload], metas: &[EncryptedAttachmentMetaPayload]) -> Arc<[Attachment]> {
     if list.is_empty() {
@@ -226,6 +273,8 @@ pub struct Message {
     pub mentions_everyone: bool,
     pub mentioned_uids: Arc<[Uid]>,
     pub mentioned_role_ids: Arc<[i64]>,
+    /// Aggregated emoji reactions on this message (ordered by first reaction time).
+    pub reactions: Arc<[Reaction]>,
 }
 
 impl Message {
@@ -271,6 +320,7 @@ impl Message {
             mentions_everyone: false,
             mentioned_uids: NO_UIDS.clone(),
             mentioned_role_ids: NO_ROLES.clone(),
+            reactions: NO_REACTIONS.clone(),
         }
     }
 
@@ -331,6 +381,7 @@ impl Message {
             mentions_everyone,
             mentioned_uids,
             mentioned_role_ids,
+            reactions,
             ..
         } = p;
         let mut m = Message::base(sender.into(), sender_uid, content.into(), timestamp.trim().parse::<i64>().ok());
@@ -362,6 +413,7 @@ impl Message {
         if !mentioned_role_ids.is_empty() {
             m.mentioned_role_ids = mentioned_role_ids.into();
         }
+        m.reactions = reactions_of(reactions);
         m
     }
 
@@ -395,6 +447,7 @@ impl Message {
             mentions_everyone,
             mentioned_uids,
             mentioned_role_ids,
+            reactions,
         } = p;
         let mut m = Message::base(sender.into(), sender_uid, content.into(), Some(timestamp));
         m.id = id.max(0);
@@ -423,6 +476,7 @@ impl Message {
         if !mentioned_role_ids.is_empty() {
             m.mentioned_role_ids = mentioned_role_ids.into();
         }
+        m.reactions = reactions_of(reactions);
         m
     }
 
@@ -441,6 +495,7 @@ impl Message {
             reply_to_content,
             encrypted,
             decrypt_error,
+            reactions,
         } = p;
         let mut m = Message::base(sender.into(), sender_uid, content.into(), Some(timestamp));
         m.id = id.max(0);
@@ -448,6 +503,7 @@ impl Message {
         m.reply = reply(reply_to, reply_to_sender, reply_to_sender_uid, reply_to_content, &[]);
         m.encrypted = encrypted;
         m.decrypt_error = DecryptError::from_wire(&decrypt_error);
+        m.reactions = reactions_of(reactions);
         m
     }
 
@@ -506,6 +562,13 @@ impl Message {
     pub fn with_thread(&self, thread: Option<Arc<ThreadSummary>>) -> Message {
         let mut m = self.clone();
         m.thread = thread;
+        m
+    }
+
+    /// Return a copy with replaced reaction summaries.
+    pub fn with_reactions(&self, reactions: Arc<[Reaction]>) -> Message {
+        let mut m = self.clone();
+        m.reactions = reactions;
         m
     }
 }

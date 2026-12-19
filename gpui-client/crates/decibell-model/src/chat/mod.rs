@@ -43,7 +43,7 @@ pub use composer::{
 pub use drafts::{DraftKey, Drafts, DraftsEvent};
 pub use history::HistoryRequests;
 pub use link_previews::{LinkPreviewMemo, PreviewChanged, PreviewEntry};
-pub use message::{Attachment, DecryptError, Message, Reply, RowKey};
+pub use message::{Attachment, DecryptError, Message, Reaction, ReactionUser, ReactionUserGroup, ReactionUsersList, Reply, RowKey};
 pub use pacing::SendPacing;
 pub use search::SearchStore;
 pub use slice::{Changes, MessageSlice, RowFacts, RowOp, ScrollPosition};

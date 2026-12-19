@@ -655,6 +655,7 @@ pub(crate) async fn check_panel_ui(cx: TestCx) -> Result<()> {
             mentions_everyone: false,
             mentioned_uids: Vec::new(),
             mentioned_role_ids: Vec::new(),
+            reactions: Vec::new(),
         });
         decibell_model::events::route(&model(cx), event, cx);
     })?;

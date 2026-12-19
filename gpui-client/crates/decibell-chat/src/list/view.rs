@@ -34,7 +34,8 @@ use gpui::{
 use super::core::{ListCore, NEAR_PX, OVERDRAW_PX, Placement, RETAIN_PX, Side};
 use super::element::ListElement;
 use crate::media::{SlotSpace, slot_epoch, slots};
-use crate::row::{ReplySpec, RowAction, RowLayout, RowPos, RowSpec, Target, ThreadPreviewSpec};
+use crate::reactions_modal::ReactionsModal;
+use crate::row::{ExitingReactionGhost, ReactionPillAnim, ReplySpec, RowAction, RowLayout, RowPos, RowSpec, Target, ThreadPreviewSpec};
 use crate::source::{Jump, ListSource};
 use crate::style::{BAR, ChatStyle};
 
@@ -164,7 +165,71 @@ struct MessageMenu {
     can_mark_unread: bool,
     can_edit: bool,
     can_delete: bool,
+    can_react: bool,
+    can_view_reactions: bool,
+    can_manage_reactions: bool,
+    has_reactions: bool,
 }
+
+/// Right-click context menu anchored to a specific reaction pill.
+#[derive(Clone)]
+struct ReactionMenu {
+    at: Point<Pixels>,
+    id: i64,
+    emoji: SharedString,
+    me: bool,
+    can_add: bool,
+    can_view: bool,
+    can_manage: bool,
+}
+
+/// Reaction emoji picker overlay opened from a message's `+` button or hover dock.
+struct ReactionPickerOverlay {
+    message_id: i64,
+    anchor: Rc<Cell<Bounds<Pixels>>>,
+    view: AnyView,
+    position: f64,
+    _escape: Subscription,
+}
+
+#[derive(Clone)]
+struct PillAnimState {
+    start: Instant,
+    kind: PillAnimKind,
+}
+
+#[derive(Clone)]
+enum PillAnimKind {
+    PopIn { me: bool },
+    CountRoll {
+        from_count: i32,
+        to_count: i32,
+        from_layout: Rc<decibell_text::Layout>,
+        from_me: bool,
+        to_me: bool,
+    },
+}
+
+#[derive(Clone)]
+struct ExitingGhostState {
+    key: RowKey,
+    emoji: SharedString,
+    asset: Option<decibell_richtext::EmojiAsset>,
+    count_layout: Rc<decibell_text::Layout>,
+    fallback_emoji_layout: Option<Rc<decibell_text::Layout>>,
+    was_me: bool,
+    bounds: [f32; 4],
+    start: Instant,
+}
+
+const REACTION_POP_MS: f32 = 240.;
+const REACTION_ROLL_MS: f32 = 200.;
+const REACTION_BOOP_MS: f32 = 260.;
+const REACTION_RIPPLE_MS: f32 = 320.;
+const REACTION_COLOR_MS: f32 = 180.;
+const REACTION_EXIT_MS: f32 = 180.;
+const QUICK_REACT_POP_MS: f32 = 140.;
+const REACTION_SPRING: motion::CubicBezier = motion::CubicBezier::new(0.34, 1.56, 0.64, 1.0);
 
 /// Above the window's content, as the renderer's portal at `z-50`.
 const EMOJI_POPOVER_PRIORITY: usize = 2;
@@ -172,12 +237,52 @@ const EMOJI_POPOVER_PRIORITY: usize = 2;
 /// What a part of a row says on hover (`title=`), as the renderer writes it: the buttons, the
 /// quoted line ("Jump to message", its name included: the title is the line's button's), and the
 /// message's time (`formatFullDateTime`, through the regional formats).
-fn title_of(target: Target, message: &decibell_model::chat::Message, time_format: TimeFormat) -> Option<SharedString> {
+fn title_of(
+    target: Target,
+    message: &decibell_model::chat::Message,
+    time_format: TimeFormat,
+    quick_react: &[SharedString; 3],
+    server: Option<decibell_model::ServerId>,
+    cx: &App,
+) -> Option<SharedString> {
     Some(match target {
+        Target::Action(RowAction::QuickReact(i)) => {
+            let emoji = &quick_react[(i as usize).min(2)];
+            format!("React with {emoji}").into()
+        }
+        Target::Action(RowAction::React) | Target::AddReaction => SharedString::new_static("Add Reaction"),
         Target::Action(RowAction::Copy) => SharedString::new_static("Copy message"),
         Target::Action(RowAction::Reply) => SharedString::new_static("Reply"),
         Target::Action(RowAction::Edit) => SharedString::new_static("Edit message"),
         Target::Action(RowAction::Delete) => SharedString::new_static("Delete message (Shift+click to skip confirmation)"),
+        Target::Reaction(i) => {
+            let r = message.reactions.get(i as usize)?;
+            let model = cx.try_global::<Model>();
+            let own_uid = model.map_or(0, |m| m.auth.read(cx).uid);
+            let mut names: Vec<String> = Vec::with_capacity(r.sample_uids.len());
+            for &uid in r.sample_uids.iter() {
+                if uid == own_uid && own_uid > 0 {
+                    names.push("You".to_string());
+                } else if model.is_some() {
+                    let fallback = SharedString::default();
+                    let n = display_name(server, uid, &fallback, cx);
+                    if !n.is_empty() {
+                        names.push(n.to_string());
+                    }
+                }
+            }
+            let others = (r.count as usize).saturating_sub(names.len());
+            let who = match (names.as_slice(), others) {
+                ([], 0) => format!("{} user{}", r.count, if r.count == 1 { "" } else { "s" }),
+                ([], n) => format!("{n} user{}", if n == 1 { "" } else { "s" }),
+                ([a], 0) => a.clone(),
+                ([a, b], 0) => format!("{a} and {b}"),
+                (list, 0) => format!("{}, and {}", list[..list.len() - 1].join(", "), list[list.len() - 1]),
+                (list, 1) => format!("{}, and 1 other", list.join(", ")),
+                (list, n) => format!("{}, and {n} others", list.join(", ")),
+            };
+            format!("{who} reacted with {}", r.emoji).into()
+        }
         Target::ThreadCard => SharedString::new_static("Open thread"),
         Target::CodeCopy(_) => SharedString::new_static("Copy code"),
         Target::ReplyLine => SharedString::new_static("Jump to message"),
@@ -295,6 +400,14 @@ pub struct MessageList {
     /// Popovers opened so far (the self-tests: one that opened and closed at once).
     emoji_popover_opens: u32,
     message_menu: Option<MessageMenu>,
+    reaction_menu: Option<ReactionMenu>,
+    reaction_picker: Option<ReactionPickerOverlay>,
+    reactions_modal: Option<(Entity<ReactionsModal>, Subscription)>,
+    quick_react_emojis: [SharedString; 3],
+    quick_react_assets: [Option<decibell_richtext::EmojiAsset>; 3],
+    pill_anims: HashMap<(RowKey, SharedString), PillAnimState>,
+    exiting_reactions: Vec<ExitingGhostState>,
+    hover_quick_react: Option<(RowKey, u8, Instant)>,
     /// A press on a button hides its tooltip until the pointer leaves it (Chromium's).
     tip_suppressed: Option<(RowKey, Target)>,
     /// Rows currently fading/rising in at the tail of the list.
@@ -476,6 +589,25 @@ impl MessageList {
             cx.notify();
         }));
         let time_format = cx.try_global::<Model>().map_or(TimeFormat::Auto, |model| model.settings.read(cx).time_format());
+        let quick_react_emojis = cx
+            .try_global::<Model>()
+            .map_or_else(
+                || decibell_model::stores::layout::DEFAULT_QUICK_REACT_EMOJIS.map(SharedString::new_static),
+                |model| model.layout.read(cx).quick_react_emojis(),
+            );
+        let quick_react_assets = quick_react_emojis.each_ref().map(|e| decibell_richtext::emoji::twemoji_asset(e));
+        if let Some(model) = cx.try_global::<Model>() {
+            let layout = model.layout.clone();
+            subscriptions.push(cx.subscribe(&layout, |this, layout, event: &decibell_model::stores::layout::LayoutEvent, cx| {
+                if *event == decibell_model::stores::layout::LayoutEvent::Reactions {
+                    let next = layout.read(cx).quick_react_emojis();
+                    let assets = next.each_ref().map(|e| decibell_richtext::emoji::twemoji_asset(e));
+                    this.quick_react_emojis = next;
+                    this.quick_react_assets = assets;
+                    cx.notify();
+                }
+            }));
+        }
         cx.on_release(|this, cx| this.leave(cx)).detach();
         // The midnight timer runs on the monotonic clock, which stops while the machine sleeps: a
         // laptop suspended across midnight would wake with yesterday as "today" until the timer's
@@ -517,6 +649,14 @@ impl MessageList {
             emoji_popover: None,
             emoji_popover_opens: 0,
             message_menu: None,
+            reaction_menu: None,
+            reaction_picker: None,
+            reactions_modal: None,
+            quick_react_emojis,
+            quick_react_assets,
+            pill_anims: HashMap::new(),
+            exiting_reactions: Vec::new(),
+            hover_quick_react: None,
             tip_suppressed: None,
             appearing: Vec::new(),
             deleting: Vec::new(),
@@ -711,9 +851,86 @@ impl MessageList {
             self.placement = Placement::Center { id };
         }
         let placement = self.placement.clone();
+        // Diff reactions on existing rows before applying updates so local & remote toggles animate cleanly.
+        let prev_reactions: HashMap<i64, (RowKey, Arc<[decibell_model::chat::Reaction]>, Option<Rc<RowLayout>>)> =
+            if !first && !cx.reduce_motion() {
+                let mut map = HashMap::new();
+                if let Changes::Ops(ops) = slice.changes_since(self.core.seen) {
+                    for op in ops {
+                        if let RowOp::Update { at } = *op
+                            && let Some(entry) = self.core.entries.get(at as usize)
+                            && entry.message.id > 0
+                        {
+                            map.insert(entry.message.id, (entry.key.clone(), entry.message.reactions.clone(), entry.layout.clone()));
+                        }
+                    }
+                }
+                map
+            } else {
+                HashMap::new()
+            };
         match slice.changes_since(self.core.seen) {
             Changes::Ops(ops) if !first => self.core.apply(slice.rows(), slice.facts(), Some(ops), &placement, pinned, now),
             _ => self.core.apply(slice.rows(), slice.facts(), None, &placement, pinned, now),
+        }
+        if !prev_reactions.is_empty() {
+            for (msg_id, (key, old_rx, old_layout)) in prev_reactions {
+                let Some(idx) = self.core.index_of_id(msg_id) else { continue };
+                let new_rx = &self.core.entries[idx].message.reactions;
+                if old_rx.as_ref() == new_rx.as_ref() {
+                    continue;
+                }
+                // Detect newly added & changed reactions.
+                for r in new_rx.iter() {
+                    match old_rx.iter().find(|o| o.emoji == r.emoji) {
+                        None => {
+                            self.pill_anims.insert(
+                                (key.clone(), r.emoji.clone()),
+                                PillAnimState { start: now, kind: PillAnimKind::PopIn { me: r.me } },
+                            );
+                        }
+                        Some(old) if old.count != r.count || old.me != r.me => {
+                            let from_layout = old_layout
+                                .as_ref()
+                                .and_then(|l| l.reactions_layout.iter().find(|p| p.emoji == r.emoji).map(|p| p.count_layout.clone()));
+                            if let Some(from_layout) = from_layout {
+                                self.pill_anims.insert(
+                                    (key.clone(), r.emoji.clone()),
+                                    PillAnimState {
+                                        start: now,
+                                        kind: PillAnimKind::CountRoll {
+                                            from_count: old.count,
+                                            to_count: r.count,
+                                            from_layout,
+                                            from_me: old.me,
+                                            to_me: r.me,
+                                        },
+                                    },
+                                );
+                            }
+                        }
+                        Some(_) => {}
+                    }
+                }
+                // Detect removed reactions → exiting ghost pills.
+                if let Some(layout) = old_layout {
+                    for old_pill in &layout.reactions_layout {
+                        if !new_rx.iter().any(|r| r.emoji == old_pill.emoji) {
+                            self.pill_anims.remove(&(key.clone(), old_pill.emoji.clone()));
+                            self.exiting_reactions.push(ExitingGhostState {
+                                key: key.clone(),
+                                emoji: old_pill.emoji.clone(),
+                                asset: old_pill.asset,
+                                count_layout: old_pill.count_layout.clone(),
+                                fallback_emoji_layout: old_pill.fallback_emoji_layout.clone(),
+                                was_me: old_pill.me,
+                                bounds: old_pill.bounds,
+                                start: now,
+                            });
+                        }
+                    }
+                }
+            }
         }
         self.core.seen = revision;
         if matches!(placement, Placement::Bottom) {
@@ -941,6 +1158,7 @@ impl MessageList {
             notice: if editing { None } else { self.source.notice(&message, cx) },
             mentioned_me,
             unread_divider,
+            can_react: self.source.can_add_reactions(cx),
         };
         let view = cx.weak_entity();
         let ready = move || -> Box<dyn FnOnce(&mut App)> {
@@ -1782,7 +2000,7 @@ impl MessageList {
         let layout = self.core.entries[index].layout.as_ref()?;
         let row_y = self.row_screen_y(id)?;
         let min_top = 4. - (row_y + self.drawn.slide);
-        let bar = layout.action_bar(self.width, self.can_delete(index, cx), min_top)?;
+        let bar = layout.action_bar(self.width, self.can_delete(index, cx), self.source.can_add_reactions(cx), min_top)?;
         let (_, [x, y, w, h]) = bar.buttons().find(|(a, _)| *a == action)?;
         Some(point(self.bounds.left() + px(x + w / 2.), self.bounds.top() + px(row_y + self.drawn.slide + y + h / 2.)))
     }
@@ -1931,7 +2149,7 @@ impl MessageList {
         let x = f32::from(position.x - self.bounds.left());
         let y = f32::from(position.y - self.bounds.top()) - row_top;
         let min_top = 4. - row_top;
-        let bar = layout.action_bar(self.width, self.can_delete(index, cx), min_top)?;
+        let bar = layout.action_bar(self.width, self.can_delete(index, cx), self.source.can_add_reactions(cx), min_top)?;
         let hit = bar.hit(x, y)?;
         Some((index, hit.map_or(Target::None, Target::Action)))
     }
@@ -1952,7 +2170,7 @@ impl MessageList {
         let layout = entry.layout.as_ref()?;
         let hovered = self.hover.is_some_and(|(row, _)| row == index);
         let revealed = self.revealed_spoilers_for(&entry.key);
-        Some((index, layout.hit(x, y, self.width, hovered, self.can_delete(index, cx), revealed)))
+        Some((index, layout.hit(x, y, self.width, hovered, self.can_delete(index, cx), self.source.can_add_reactions(cx), revealed)))
     }
 
     fn caret(&self, position: Point<Pixels>, cx: &App) -> Option<Caret> {
@@ -1974,7 +2192,7 @@ impl MessageList {
                     let entry = &self.core.entries[index];
                     let layout = entry.layout.as_ref()?;
                     let revealed = self.revealed_spoilers_for(&entry.key);
-                    (y >= layout.bubble_top()).then(|| (index, layout.hit(x, y, self.width, true, self.can_delete(index, cx), revealed).target))
+                    (y >= layout.bubble_top()).then(|| (index, layout.hit(x, y, self.width, true, self.can_delete(index, cx), self.source.can_add_reactions(cx), revealed).target))
                 })
             })
         } else {
@@ -1987,6 +2205,17 @@ impl MessageList {
         let next_row = hover.map(|(row, _)| row);
         if next_row != prev_row {
             self.hover_started = next_row.map(|row| (row, cx.background_executor().now()));
+        }
+        if let Some((row, Target::Action(RowAction::QuickReact(slot)))) = hover {
+            let key = self.core.entries.get(row).map(|e| e.key.clone());
+            if let Some(key) = key {
+                let same = self.hover_quick_react.as_ref().is_some_and(|(k, s, _)| k == &key && *s == slot);
+                if !same {
+                    self.hover_quick_react = Some((key, slot, cx.background_executor().now()));
+                }
+            }
+        } else {
+            self.hover_quick_react = None;
         }
         self.hover = hover;
         self.retarget_tip(cx);
@@ -2001,9 +2230,11 @@ impl MessageList {
         let box_in_row = match target {
             Target::Action(action) => {
                 let min_top = 4. - row_y;
-                let bar = layout.action_bar(self.width, self.can_delete(index, cx), min_top)?;
+                let bar = layout.action_bar(self.width, self.can_delete(index, cx), self.source.can_add_reactions(cx), min_top)?;
                 bar.buttons().find(|(a, _)| *a == action).map(|(_, b)| b)?
             }
+            Target::Reaction(i) => layout.reactions_layout.get(i as usize)?.bounds,
+            Target::AddReaction => layout.add_reaction_bounds?,
             Target::Time => layout.time_bounds()?,
             _ => return None,
         };
@@ -2018,7 +2249,7 @@ impl MessageList {
     fn retarget_tip(&mut self, cx: &mut Context<Self>) {
         let want = self.hover.and_then(|(index, target)| {
             let entry = self.core.entries.get(index)?;
-            let label = title_of(target, &entry.message, self.time_format)?;
+            let label = title_of(target, &entry.message, self.time_format, &self.quick_react_emojis, self.source.server(), cx)?;
             let anchor = self.tip_anchor(index, target, cx);
             Some((entry.key.clone(), target, label, anchor))
         });
@@ -2193,6 +2424,8 @@ impl MessageList {
             reply_avatar: reply_avatar.as_ref(),
             thread_avatar: thread_avatar.as_ref(),
             slots_filled: true,
+            can_react: false,
+            reactions_anim: None,
             ..crate::row::RowPaint::default()
         };
         let bubble_y = layout.bubble_top();
@@ -2311,6 +2544,8 @@ impl MessageList {
             highlighted: self.highlighted == Some(entry.message.id) && entry.message.id > 0,
             reply_target: self.reply_target == Some(entry.message.id) && entry.message.id > 0,
             can_delete: entry.facts.can_delete(can_delete_others),
+            can_react: self.source.can_add_reactions(cx),
+            reactions_anim: None,
             selection: self.selection_in(index),
             copied: self.copied.as_ref().filter(|(key, _)| key == &entry.key).map(|(_, span)| *span),
             message_copied: false,
@@ -2505,10 +2740,10 @@ impl MessageList {
         if self.core.entries[index].key != key || hit.target != target {
             return;
         }
-        self.activate(index, target, event, cx);
+        self.activate(index, target, event, window, cx);
     }
 
-    fn activate(&mut self, index: usize, target: Target, event: &MouseUpEvent, cx: &mut Context<Self>) {
+    fn activate(&mut self, index: usize, target: Target, event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let entry = &self.core.entries[index];
         let (message, key) = (entry.message.clone(), entry.key.clone());
         let Some(layout) = entry.layout.clone() else { return };
@@ -2561,6 +2796,36 @@ impl MessageList {
             Target::ReplyLine => {
                 if let Some(reply) = &message.reply {
                     self.jump_to_message(reply.id, cx);
+                }
+            }
+            Target::Action(RowAction::QuickReact(slot)) => {
+                let emoji = self.quick_react_emojis[(slot as usize).min(2)].clone();
+                if message.is_stored() {
+                    self.source.toggle_reaction(message.id, emoji, cx);
+                }
+            }
+            Target::Action(RowAction::React) => {
+                if message.is_stored() {
+                    let anchor = self.tip_anchor(index, Target::Action(RowAction::React), cx).unwrap_or_else(|| {
+                        Bounds::new(event.position, gpui::size(px(28.), px(28.)))
+                    });
+                    self.open_reaction_picker(message.id, anchor, window, cx);
+                }
+            }
+            Target::AddReaction => {
+                if message.is_stored() {
+                    let anchor = self.tip_anchor(index, Target::AddReaction, cx).unwrap_or_else(|| {
+                        Bounds::new(event.position, gpui::size(px(30.), px(26.)))
+                    });
+                    self.open_reaction_picker(message.id, anchor, window, cx);
+                }
+            }
+            Target::Reaction(i) => {
+                if message.is_stored()
+                    && let Some(r) = message.reactions.get(i as usize)
+                    && (r.me || self.source.can_add_reactions(cx))
+                {
+                    self.source.toggle_reaction(message.id, r.emoji.clone(), cx);
                 }
             }
             Target::Action(RowAction::Copy) => {
@@ -2652,7 +2917,209 @@ impl MessageList {
 
     /// Whether an inline message popover or context menu is currently open over the list.
     pub fn has_open_popover(&self) -> bool {
-        self.emoji_popover.is_some() || self.message_menu.is_some()
+        self.emoji_popover.is_some()
+            || self.message_menu.is_some()
+            || self.reaction_menu.is_some()
+            || self.reaction_picker.is_some()
+            || self.reactions_modal.is_some()
+    }
+
+    pub(super) fn quick_react_emojis(&self) -> &[SharedString; 3] {
+        &self.quick_react_emojis
+    }
+
+    /// Compute active quick-react hover pop state for `paint_actions`.
+    pub(super) fn build_hover_reaction_frame(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &App,
+    ) -> (Vec<(u16, ReactionPillAnim)>, Vec<ExitingReactionGhost>, [Option<decibell_richtext::EmojiAsset>; 3], [(f32, f32); 3]) {
+        let mut pop = [(1.0_f32, 0.0_f32); 3];
+        if let Some((ref key, slot, started)) = self.hover_quick_react
+            && let Some(entry) = self.core.entries.get(index)
+            && &entry.key == key
+        {
+            let i = (slot as usize).min(2);
+            if cx.reduce_motion() {
+                pop[i] = (1.18, -1.5);
+            } else {
+                let elapsed = cx.background_executor().now().saturating_duration_since(started).as_secs_f32() * 1000.;
+                if elapsed < QUICK_REACT_POP_MS {
+                    let t = (elapsed / QUICK_REACT_POP_MS).clamp(0., 1.);
+                    let eased = REACTION_SPRING.y(t as f64) as f32;
+                    pop[i] = (1. + 0.24 * eased, -1.5 * eased);
+                    window.request_animation_frame();
+                } else {
+                    pop[i] = (1.24, -1.5);
+                }
+            }
+        }
+        (Vec::new(), Vec::new(), self.quick_react_assets, pop)
+    }
+
+    /// Compute active reaction pill animations & exiting ghosts for row `index`.
+    /// Returns `None` when idle (zero heap allocations on normal frames!).
+    pub(super) fn build_row_reaction_frame(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &App,
+    ) -> Option<(Vec<(u16, ReactionPillAnim)>, Vec<ExitingReactionGhost>, [Option<decibell_richtext::EmojiAsset>; 3], [(f32, f32); 3])> {
+        if self.pill_anims.is_empty() && self.exiting_reactions.is_empty() {
+            return None;
+        }
+        let now = cx.background_executor().now();
+        let entry = self.core.entries.get(index)?;
+        let key = &entry.key;
+        let layout = entry.layout.as_ref()?;
+        let max_pill_ms = REACTION_POP_MS.max(REACTION_ROLL_MS).max(REACTION_BOOP_MS).max(REACTION_RIPPLE_MS).max(REACTION_COLOR_MS);
+
+        // Prune completed animations lazily.
+        self.pill_anims.retain(|_, a| now.saturating_duration_since(a.start).as_secs_f32() * 1000. < max_pill_ms);
+        self.exiting_reactions.retain(|g| now.saturating_duration_since(g.start).as_secs_f32() * 1000. < REACTION_EXIT_MS);
+
+        let mut pills: Vec<(u16, ReactionPillAnim)> = Vec::new();
+        for (pi, pill) in layout.reactions_layout.iter().enumerate() {
+            let Some(anim) = self.pill_anims.get(&(key.clone(), pill.emoji.clone())) else { continue };
+            let ms = now.saturating_duration_since(anim.start).as_secs_f32() * 1000.;
+            match &anim.kind {
+                PillAnimKind::PopIn { me } => {
+                    if ms < REACTION_POP_MS || (*me && ms < REACTION_RIPPLE_MS) {
+                        let pt = (ms / REACTION_POP_MS).clamp(0., 1.);
+                        let spring = REACTION_SPRING.y(pt as f64) as f32;
+                        let ease_out = motion::EASE_OUT.y(pt as f64) as f32;
+                        let ripple_t = if *me { (ms / REACTION_RIPPLE_MS).clamp(0., 1.) } else { 0. };
+                        pills.push((
+                            pi as u16,
+                            ReactionPillAnim {
+                                pop_t: pt,
+                                pill_scale: 0.55 + 0.45 * spring,
+                                pill_opacity: ease_out,
+                                pill_offset_y: 4. * (1. - ease_out),
+                                emoji_scale: 0.8 + 0.2 * spring,
+                                color_from_me: *me,
+                                color_mix_t: 1.,
+                                ripple_t,
+                                count_roll: None,
+                            },
+                        ));
+                    }
+                }
+                PillAnimKind::CountRoll { from_count, to_count, from_layout, from_me, to_me } => {
+                    let dir = if to_count >= from_count { 1.0_f32 } else { -1.0_f32 };
+                    let rt = (ms / REACTION_ROLL_MS).clamp(0., 1.);
+                    let bt = (ms / REACTION_BOOP_MS).clamp(0., 1.);
+                    // Smooth emoji boop curve: 1.0 → 1.32 → 0.94 → 1.0
+                    let emoji_scale = if bt < 0.38 {
+                        let u = bt / 0.38;
+                        1. + 0.32 * motion::EASE_OUT.y(u as f64) as f32
+                    } else if bt < 0.72 {
+                        let u = (bt - 0.38) / 0.34;
+                        1.32 - 0.38 * motion::EASE_IN_OUT.y(u as f64) as f32
+                    } else {
+                        let u = (bt - 0.72) / 0.28;
+                        0.94 + 0.06 * motion::EASE_OUT.y(u as f64) as f32
+                    };
+                    let color_mix_t = motion::EASE_OUT.y((ms / REACTION_COLOR_MS).clamp(0., 1.) as f64) as f32;
+                    let ripple_t = if *to_me && !*from_me { (ms / REACTION_RIPPLE_MS).clamp(0., 1.) } else { 0. };
+                    let count_roll = (rt < 1.).then(|| (motion::EASE_OUT.y(rt as f64) as f32, dir, from_layout.clone()));
+                    pills.push((
+                        pi as u16,
+                        ReactionPillAnim {
+                            pop_t: 1.,
+                            pill_scale: 1.,
+                            pill_opacity: 1.,
+                            pill_offset_y: 0.,
+                            emoji_scale,
+                            color_from_me: *from_me,
+                            color_mix_t,
+                            ripple_t,
+                            count_roll,
+                        },
+                    ));
+                }
+            }
+        }
+
+        let mut exiting: Vec<ExitingReactionGhost> = Vec::new();
+        for g in &self.exiting_reactions {
+            if &g.key == key {
+                let t = (now.saturating_duration_since(g.start).as_secs_f32() * 1000. / REACTION_EXIT_MS).clamp(0., 1.);
+                exiting.push(ExitingReactionGhost {
+                    emoji: g.emoji.clone(),
+                    asset: g.asset,
+                    count_layout: g.count_layout.clone(),
+                    fallback_emoji_layout: g.fallback_emoji_layout.clone(),
+                    was_me: g.was_me,
+                    bounds: g.bounds,
+                    progress: motion::EASE_OUT.y(t as f64) as f32,
+                });
+            }
+        }
+
+        if pills.is_empty() && exiting.is_empty() {
+            return None;
+        }
+        window.request_animation_frame();
+        Some((pills, exiting, self.quick_react_assets, [(1., 0.); 3]))
+    }
+
+    pub(super) fn open_reaction_picker(&mut self, message_id: i64, anchor_bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(builder) = cx.try_global::<crate::media::ChatSlots>().and_then(|s| s.emoji_picker.clone()) else {
+            return;
+        };
+        self.message_menu = None;
+        self.reaction_menu = None;
+        self.emoji_popover = None;
+        let anchor = Rc::new(Cell::new(anchor_bounds));
+        let list_pick = cx.entity().downgrade();
+        let on_pick: Rc<dyn Fn(SharedString, &mut Window, &mut App)> = Rc::new(move |emoji, _, cx| {
+            let _ = list_pick.update(cx, |list, cx| {
+                list.source.toggle_reaction(message_id, emoji, cx);
+                list.reaction_picker = None;
+                cx.notify();
+            });
+        });
+        let list_close = cx.entity().downgrade();
+        let on_close: Rc<dyn Fn(&mut Window, &mut App)> = Rc::new(move |_, cx| {
+            let _ = list_close.update(cx, |list, cx| {
+                if list.reaction_picker.take().is_some() {
+                    cx.notify();
+                }
+            });
+        });
+        let view = builder(on_pick, on_close, anchor.clone(), window, cx);
+        let list_esc = cx.entity().downgrade();
+        let escape = cx.intercept_keystrokes(move |event, _, cx| {
+            if event.keystroke.key == "escape" {
+                let _ = list_esc.update(cx, |list, cx| {
+                    if list.reaction_picker.take().is_some() {
+                        cx.notify();
+                    }
+                });
+            }
+        });
+        self.reaction_picker = Some(ReactionPickerOverlay { message_id, anchor, view, position: self.drawn.position, _escape: escape });
+        cx.notify();
+    }
+
+    pub(super) fn open_reactions_modal(&mut self, message_id: i64, initial_emoji: SharedString, cx: &mut Context<Self>) {
+        if !self.source.can_view_reaction_users() || message_id <= 0 {
+            return;
+        }
+        self.message_menu = None;
+        self.reaction_menu = None;
+        self.reaction_picker = None;
+        let source = self.source.clone();
+        let slice = self.slice.clone();
+        let modal = cx.new(|cx| ReactionsModal::new(source, slice, message_id, initial_emoji, cx));
+        let sub = cx.subscribe(&modal, |this, _, _: &DismissEvent, cx| {
+            this.reactions_modal = None;
+            cx.notify();
+        });
+        self.reactions_modal = Some((modal, sub));
+        cx.notify();
     }
 
     /// Closes the emoji info popover (a press outside it, Escape, a scroll).
@@ -2720,10 +3187,29 @@ impl MessageList {
         let Some((index, hit)) = self.hit(position, cx) else { return };
         let entry = &self.core.entries[index];
         if hit.target == Target::Sender && entry.message.sender_uid != 0 {
-            if self.message_menu.take().is_some() {
+            if self.message_menu.take().is_some() || self.reaction_menu.take().is_some() {
                 cx.notify();
             }
             decibell_common::open_user_menu(entry.message.sender_uid, position, self.source.server(), cx);
+            return;
+        }
+        if let Target::Reaction(i) = hit.target
+            && entry.message.is_stored()
+            && let Some(r) = entry.message.reactions.get(i as usize)
+        {
+            self.emoji_popover = None;
+            self.message_menu = None;
+            self.reaction_picker = None;
+            self.reaction_menu = Some(ReactionMenu {
+                at: position,
+                id: entry.message.id,
+                emoji: r.emoji.clone(),
+                me: r.me,
+                can_add: self.source.can_add_reactions(cx),
+                can_view: self.source.can_view_reaction_users(),
+                can_manage: self.source.can_manage_reactions(cx),
+            });
+            cx.notify();
             return;
         }
         let Some((_, _, y)) = self.locate(position).filter(|(row, ..)| *row == index) else { return };
@@ -2737,10 +3223,24 @@ impl MessageList {
         let can_mark_unread = self.source.can_mark_unread() && entry.message.id > 0 && !entry.message.pending;
         let can_edit = entry.facts.can_edit;
         let can_delete = self.can_delete(index, cx);
-        if content.is_none() && !can_reply && thread_id.is_none() && !can_mark_unread && !can_edit && !can_delete {
+        let can_react = self.source.can_add_reactions(cx) && entry.message.is_stored() && !entry.message.is_thread_announcement();
+        let has_reactions = !entry.message.reactions.is_empty();
+        let can_view_reactions = has_reactions && self.source.can_view_reaction_users();
+        let can_manage_reactions = has_reactions && self.source.can_manage_reactions(cx);
+        if content.is_none()
+            && !can_reply
+            && thread_id.is_none()
+            && !can_mark_unread
+            && !can_edit
+            && !can_delete
+            && !can_react
+            && !can_view_reactions
+            && !can_manage_reactions
+        {
             return;
         }
         self.emoji_popover = None;
+        self.reaction_menu = None;
         self.message_menu = Some(MessageMenu {
             at: position,
             key: entry.key.clone(),
@@ -2751,6 +3251,10 @@ impl MessageList {
             can_mark_unread,
             can_edit,
             can_delete,
+            can_react,
+            can_view_reactions,
+            can_manage_reactions,
+            has_reactions,
         });
         cx.notify();
     }
@@ -3163,6 +3667,25 @@ impl Render for MessageList {
                 )));
                 has_safe = true;
             }
+            if open.can_react {
+                let id = open.id;
+                let anchor_pos = open.at;
+                menu = menu.entry(MenuItem::new("Add Reaction").icon(IconName::ChatReact).on_click(cx.listener(
+                    move |this, _: &ClickEvent, window, cx| {
+                        this.open_reaction_picker(id, Bounds::new(anchor_pos, gpui::size(px(28.), px(28.))), window, cx);
+                    },
+                )));
+                has_safe = true;
+            }
+            if open.can_view_reactions {
+                let id = open.id;
+                menu = menu.entry(MenuItem::new("Reactions").on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.open_reactions_modal(id, SharedString::default(), cx);
+                    },
+                )));
+                has_safe = true;
+            }
             if open.can_edit {
                 let id = open.id;
                 menu = menu.entry(MenuItem::new("Edit Message").icon(IconName::ChatEdit).on_click(cx.listener(
@@ -3172,10 +3695,21 @@ impl Render for MessageList {
                 )));
                 has_safe = true;
             }
-            if open.can_delete {
+            let _ = open.has_reactions;
+            if open.can_manage_reactions || open.can_delete {
                 if has_safe {
                     menu = menu.entry(MenuEntry::Separator);
                 }
+            }
+            if open.can_manage_reactions {
+                let id = open.id;
+                menu = menu.entry(MenuItem::new("Remove All Reactions").danger().on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.source.remove_reaction(id, SharedString::default(), None, cx);
+                    },
+                )));
+            }
+            if open.can_delete {
                 let id = open.id;
                 menu = menu.entry(MenuItem::new("Delete Message").icon(IconName::ChatTrash).danger().on_click(cx.listener(
                     move |_, event: &ClickEvent, _, cx| {
@@ -3185,6 +3719,73 @@ impl Render for MessageList {
             }
             menu
         });
+        let reaction_menu = self.reaction_menu.clone().map(|open| {
+            let mut menu = ContextMenu::new("reaction-menu", open.at)
+                .width(px(210.))
+                .on_dismiss(cx.listener(|this, _: &DismissEvent, _, cx| {
+                    this.reaction_menu = None;
+                    cx.notify();
+                }));
+            let mut has_safe = false;
+            if open.can_view {
+                let (id, emoji) = (open.id, open.emoji.clone());
+                menu = menu.entry(MenuItem::new("View Reactions").on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.open_reactions_modal(id, emoji.clone(), cx);
+                    },
+                )));
+                has_safe = true;
+            }
+            if open.me {
+                let (id, emoji) = (open.id, open.emoji.clone());
+                menu = menu.entry(MenuItem::new("Remove Reaction").on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.source.toggle_reaction(id, emoji.clone(), cx);
+                    },
+                )));
+                has_safe = true;
+            } else if open.can_add {
+                let (id, emoji) = (open.id, open.emoji.clone());
+                menu = menu.entry(MenuItem::new("Add Reaction").icon(IconName::ChatReact).on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.source.toggle_reaction(id, emoji.clone(), cx);
+                    },
+                )));
+                has_safe = true;
+            }
+            if open.can_manage {
+                if has_safe {
+                    menu = menu.entry(MenuEntry::Separator);
+                }
+                let (id, emoji) = (open.id, open.emoji.clone());
+                let clear_one_label: SharedString = format!("Remove All {} Reactions", open.emoji).into();
+                menu = menu.entry(MenuItem::new(clear_one_label).danger().on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.source.remove_reaction(id, emoji.clone(), None, cx);
+                    },
+                )));
+                let id_all = open.id;
+                menu = menu.entry(MenuItem::new("Remove All Reactions").danger().on_click(cx.listener(
+                    move |this, _: &ClickEvent, _, cx| {
+                        this.source.remove_reaction(id_all, SharedString::default(), None, cx);
+                    },
+                )));
+            }
+            menu
+        });
+        if self.reaction_picker.as_ref().is_some_and(|open| open.position != self.drawn.position) {
+            self.reaction_picker = None;
+        }
+        let reaction_picker = self.reaction_picker.as_ref().map(|open| {
+            let _ = open.message_id;
+            let anchor = open.anchor.get();
+            let view = open.view.clone();
+            decibell_ui::layer(
+                EMOJI_POPOVER_PRIORITY,
+                Placed::new(LayerPlacement::Beside { anchor, gap: px(6.) }).child(div().w(px(352.)).h(px(420.)).occlude().child(view)),
+            )
+        });
+        let reactions_modal = self.reactions_modal.as_ref().map(|(modal, _)| modal.clone());
         div()
             .size_full()
             .relative()
@@ -3195,6 +3796,9 @@ impl Render for MessageList {
             .children(tip)
             .children(emoji_popover)
             .children(message_menu)
+            .children(reaction_menu)
+            .children(reaction_picker)
+            .children(reactions_modal)
     }
 }
 

@@ -1875,5 +1875,79 @@
       "suppressRoles": false,
       "targetId": ""
     }
+  },
+  {
+    "name": "message_reactions_updated",
+    "payload": {
+      "actorUid": 1001,
+      "channelId": "12",
+      "emoji": "👍",
+      "messageId": 99,
+      "newCount": 1,
+      "op": "added",
+      "sampleUids": [
+        1001
+      ],
+      "serverId": "7",
+      "targetUid": 1001
+    }
+  },
+  {
+    "name": "reaction_action_responded",
+    "payload": {
+      "channelId": "12",
+      "emoji": "👍",
+      "isRemove": false,
+      "message": "",
+      "messageId": 99,
+      "serverId": "7",
+      "success": true
+    }
+  },
+  {
+    "name": "reaction_users_received",
+    "payload": {
+      "channelId": "12",
+      "groups": [
+        {
+          "emoji": "👍",
+          "totalCount": 1,
+          "users": [
+            {
+              "uid": 1001,
+              "username": "alice"
+            }
+          ]
+        }
+      ],
+      "messageId": 99,
+      "serverId": "7",
+      "success": true
+    }
+  },
+  {
+    "name": "dm_reaction_updated",
+    "payload": {
+      "actorUid": 1001,
+      "emoji": "❤️",
+      "messageId": 500,
+      "newCount": 1,
+      "op": "added",
+      "sampleUids": [
+        1001
+      ],
+      "userAUid": 1001,
+      "userBUid": 1002
+    }
+  },
+  {
+    "name": "dm_reaction_action_responded",
+    "payload": {
+      "emoji": "❤️",
+      "message": "",
+      "messageId": 500,
+      "peerUid": 1002,
+      "success": true
+    }
   }
 ]

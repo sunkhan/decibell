@@ -80,6 +80,18 @@ pub const ACTION_GLYPH: f32 = 14.;
 pub const RAIL_INSET_Y: f32 = 4.;
 pub const RAIL_WIDTH: f32 = 2.;
 
+/// Message reaction pills below a message bubble, plus the quick-react emojis in the hover dock.
+pub const REACTION_MARGIN_TOP: f32 = 6.;
+pub const REACTION_PILL_H: f32 = 26.;
+pub const REACTION_PAD_X: f32 = 7.;
+pub const REACTION_INNER_GAP: f32 = 5.;
+pub const REACTION_EMOJI_PX: f32 = 16.;
+pub const REACTION_GAP_X: f32 = 5.;
+pub const REACTION_GAP_Y: f32 = 4.;
+pub const REACTION_MIN_W: f32 = 44.;
+pub const REACTION_ADD_W: f32 = 30.;
+pub const QUICK_REACT_EMOJI_PX: f32 = 17.;
+
 /// CodeBlock.tsx: `my-1`, the 1 px border, the header (`px-3 py-1` around the `h-6` copy
 /// button, `border-b`), the `<pre>` (`px-3 py-2.5`, 12.5 px / 1.5), `max-h-60` while collapsed,
 /// the expand bar (`border-t`, `px-3 py-1.5`), `min-w-48`.
@@ -155,6 +167,8 @@ pub struct ChatStyle {
     pub code_foot: TextStyle,
     /// The placeholder caption inside a media box.
     pub caption: TextStyle,
+    /// Reaction count inside a pill (`12.5 px` medium, `line_height: 1.0`).
+    pub reaction_count: TextStyle,
     pub reply_line: f32,
 
     pub text_primary: Hsla,
@@ -312,6 +326,9 @@ impl ChatStyle {
         // `tracking-wide`: 0.025em. The bar inherits the body's `leading-body`.
         let mut code_foot = TextStyle::new(mono(false), 10.5, theme.color_text_muted).leading(theme.palette.t_lh_body);
         code_foot.letter_spacing = 0.025 * 10.5;
+        let mut reaction_count = text(FontRole::Sans, 12.5, 600.);
+        reaction_count.line_height = LineHeight::Factor(1.0);
+        reaction_count.letter_spacing = 0.;
 
         let mut hasher = KeyHasher::default();
         (theme.id.index(), scale.to_bits(), scaled.text_body.to_bits(), scaled.text_meta.to_bits()).hash(&mut hasher);
@@ -344,6 +361,7 @@ impl ChatStyle {
             code_label,
             code_foot,
             caption: text(FontRole::Meta, scaled.text_meta, 400.),
+            reaction_count,
             reply_line: reply_lh.max(REPLY_AVATAR),
             text_primary: theme.color_text_primary,
             text_bright: theme.color_text_bright,

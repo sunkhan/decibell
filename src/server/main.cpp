@@ -438,6 +438,7 @@ private:
             case P::DIRECT_MSG:
             case P::DM_EDIT_REQ:
             case P::DM_DELETE_REQ:
+            case P::DM_REACTION_TOGGLE_REQ:
                 return &dm_bucket_;
             case P::DM_HISTORY_REQ:
             case P::DM_CONVERSATIONS_REQ:
@@ -1089,6 +1090,13 @@ private:
                     msg->set_reply_to_sealed_sender(r.reply_to_sent_sender);
                     msg->set_reply_to_sealed_recipient(r.reply_to_sent_recipient);
                 }
+                for (const auto& rx : r.reactions) {
+                    auto* out = msg->add_reactions();
+                    out->set_emoji(rx.emoji);
+                    out->set_count(rx.count);
+                    out->set_me(rx.me);
+                    for (int64_t suid : rx.sample_uids) out->add_sample_uids(suid);
+                }
             }
 
             // The page within its byte budget (dm_page_slice).
@@ -1280,6 +1288,62 @@ private:
             rb->set_sender_uid(uid_);
             if (!envelope.empty()) rb->set_envelope(envelope);
             manager_.deliver_to_user(peer.uid, recv_bcast);
+        }
+
+        // --- DM_REACTION_TOGGLE_REQ ---
+        else if (packet.type() == chatproj::Packet::DM_REACTION_TOGGLE_REQ) {
+            if (!authenticated_) return;
+            const auto& req = packet.dm_reaction_toggle_req();
+
+            auto build_res = [&](bool success, const std::string& msg, const std::string& emoji) {
+                chatproj::Packet rsp;
+                rsp.set_type(chatproj::Packet::DM_REACTION_TOGGLE_RES);
+                auto* res = rsp.mutable_dm_reaction_toggle_res();
+                res->set_success(success);
+                res->set_message(msg);
+                res->set_peer_uid(req.peer_uid());
+                res->set_message_id(req.message_id());
+                res->set_emoji(emoji);
+                std::string serialized;
+                rsp.SerializeToString(&serialized);
+                deliver(std::make_shared<std::vector<uint8_t>>(
+                    chatproj::create_framed_packet(serialized)));
+            };
+
+            const std::string& raw = req.emoji();
+            size_t start = 0;
+            while (start < raw.size() && (raw[start] == ' ' || raw[start] == '\t' || raw[start] == '\r' || raw[start] == '\n')) ++start;
+            size_t end = raw.size();
+            while (end > start && (raw[end - 1] == ' ' || raw[end - 1] == '\t' || raw[end - 1] == '\r' || raw[end - 1] == '\n')) --end;
+            const std::string emoji = (end > start) ? raw.substr(start, end - start) : std::string();
+            bool valid_emoji = !emoji.empty() && emoji.size() <= 32;
+            for (unsigned char c : emoji) {
+                if (c < 0x20 || c == 0x7F) valid_emoji = false;
+            }
+            if (req.peer_uid() <= 0 || req.message_id() <= 0 || !valid_emoji) {
+                build_res(false, "Invalid reaction request.", emoji);
+                return;
+            }
+
+            auto out = auth_manager_.toggleDmReaction(uid_, req.peer_uid(), req.message_id(), emoji);
+            build_res(out.ok, out.ok ? "" : out.error, emoji);
+            if (!out.ok) return;
+
+            chatproj::Packet bcast;
+            bcast.set_type(chatproj::Packet::DM_REACTION_UPDATED);
+            auto* d = bcast.mutable_dm_reaction_updated();
+            d->set_user_a_uid(uid_);
+            d->set_user_b_uid(req.peer_uid());
+            d->set_message_id(req.message_id());
+            d->set_op(out.added ? chatproj::ReactionDelta::ADDED : chatproj::ReactionDelta::REMOVED);
+            d->set_emoji(emoji);
+            d->set_actor_uid(uid_);
+            d->set_new_count(out.new_count);
+            for (int64_t suid : out.sample_uids) d->add_sample_uids(suid);
+            manager_.deliver_to_user(uid_, bcast);
+            if (req.peer_uid() != uid_) {
+                manager_.deliver_to_user(req.peer_uid(), bcast);
+            }
         }
 
         // --- E2EE: PUBLISH KEYS ---

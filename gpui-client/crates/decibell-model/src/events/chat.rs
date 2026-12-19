@@ -11,7 +11,8 @@ use decibell_core::api;
 use decibell_core::events::{
     ChannelHistoryReceivedPayload, ChannelMessageDeleteRespondedPayload, ChannelMessageDeletedPayload,
     ChannelMessageEditRespondedPayload, ChannelMessageEditedPayload, ChannelMessageRejectedPayload, ChannelPrunedPayload,
-    ChannelWipedPayload, MessageReceivedPayload, MessageSearchReceivedPayload,
+    ChannelWipedPayload, MessageReactionsUpdatedPayload, MessageReceivedPayload, MessageSearchReceivedPayload,
+    ReactionActionRespondedPayload,
 };
 use gpui::{App, Entity, SharedString};
 
@@ -398,6 +399,27 @@ pub fn channel_message_edited(model: &Model, p: ChannelMessageEditedPayload, cx:
         suppress_embeds: Some(p.suppress_embeds),
     };
     slice.update(cx, |s, cx| s.apply_edit(p.message_id, &edit, cx));
+}
+
+pub fn message_reactions_updated(model: &Model, p: &MessageReactionsUpdatedPayload, cx: &mut App) {
+    let Some(slice) = existing_slice(model, &p.server_id, &p.channel_id, cx) else { return };
+    slice.update(cx, |s, cx| {
+        s.apply_reaction_delta(p.message_id, p.op, &p.emoji, p.target_uid, p.new_count, &p.sample_uids, cx);
+    });
+}
+
+pub fn reaction_action_responded(model: &Model, p: &ReactionActionRespondedPayload, cx: &mut App) {
+    if let Some(slice) = existing_slice(model, &p.server_id, &p.channel_id, cx)
+        && !p.is_remove
+    {
+        slice.update(cx, |s, cx| s.settle_reaction(p.message_id, &p.emoji, p.success, cx));
+    }
+    if !p.success {
+        let title = if p.is_remove { "Couldn't remove reaction" } else { "Couldn't update reaction" };
+        let body: SharedString =
+            if p.message.is_empty() { "Server rejected the request.".into() } else { p.message.clone().into() };
+        model.toasts.update(cx, |t, cx| t.error(title, Some(body), cx));
+    }
 }
 
 /// A page of search results (`useSearchEvents`).
