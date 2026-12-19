@@ -897,6 +897,16 @@ pub struct SetStreamFrameSinkArgs {
 /// place before that keyframe can arrive. NOT the watch filter
 /// (media::WATCHED_STREAMS) — that one gates the server-side watch.
 pub fn set_stream_frame_sink(args: SetStreamFrameSinkArgs) {
+    if args.enabled {
+        // Re-enabling a stream (e.g. restoring a hidden window or refocusing
+        // own preview) needs an immediate IDR keyframe without being throttled
+        // by a pre-pause PLI.
+        if let Some(map) = KEYFRAME_REQ_LAST.get() {
+            if let Ok(mut guard) = map.lock() {
+                guard.remove(&args.key);
+            }
+        }
+    }
     crate::events::set_stream_frame_sink(&args.key, args.enabled);
 }
 

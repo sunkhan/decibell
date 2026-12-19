@@ -50,7 +50,7 @@ pub fn red_500() -> Hsla {
 /// inset-0 bg-black/40`, a pill `rounded-md border border-white/10 bg-black/70 px-3 py-2
 /// text-[12px] font-medium text-white/90` with a 16 px warning spinner and "Reconnecting…").
 /// Takes no pointer events, as the renderer's (`pointer-events-none`): it has no handlers.
-pub fn reconnecting(cx: &App) -> impl IntoElement {
+pub fn reconnecting(cx: &App) -> Div {
     let theme = cx.theme();
     div()
         .absolute()
@@ -74,6 +74,42 @@ pub fn reconnecting(cx: &App) -> impl IntoElement {
                 .py_2()
                 .child(Spinner::new().size(px(16.)).color(theme.color_warning))
                 .child(Label::new("Reconnecting…").size(12.).weight(500.).color(white(0.9)).nowrap()),
+        )
+}
+
+/// Cover drawn over our own stream preview while Decibell is unfocused (decoding is stopped and
+/// the surface is cleared so no footage is decoded or visible until Decibell is focused again).
+/// Takes no pointer events so clicking the tile still focuses the stream.
+pub fn preview_paused(compact: bool, cx: &App) -> Div {
+    let theme = cx.theme();
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(if compact { 4. } else { 6. }))
+        .px_3()
+        .bg(theme.color_bg_darkest)
+        .children(decibell_shell::probes::probe("stream-preview-paused"))
+        .child(
+            Icon::new(IconName::StageEyeOff)
+                .size(px(if compact { 16. } else { 22. }))
+                .color(white(0.45)),
+        )
+        .child(
+            Label::new("Preview paused")
+                .size(if compact { 11. } else { 13. })
+                .weight(600.)
+                .color(white(0.8))
+                .nowrap(),
+        )
+        .child(
+            Label::new("Your stream is still live!")
+                .size(if compact { 10. } else { 11.5 })
+                .color(white(0.42))
+                .nowrap(),
         )
 }
 

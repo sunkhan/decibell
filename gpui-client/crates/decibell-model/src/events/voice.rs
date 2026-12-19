@@ -248,6 +248,11 @@ pub fn stream_presence_updated(model: &Model, p: &StreamPresenceUpdatedPayload, 
         if focused.is_some_and(|f| !owners.contains(&f)) {
             w.set_focused(None, cx);
         }
+        // Our own stream is always watched while live in the connected channel
+        // (its preview decodes only while Decibell is focused).
+        if me > 0 && owners.contains(&me) {
+            w.add(me, cx);
+        }
     });
     act::fetch_missing_thumbnails(model, cx);
 }

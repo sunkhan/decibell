@@ -304,6 +304,7 @@ pub fn chips<'a>(items: impl Iterator<Item = &'a PendingAttachment>, actions: Ch
             border
         };
 
+        let card_inner = (radius_lg - px(1.)).max(px(0.));
         let visual: AnyElement = match (&p.preview, p.kind) {
             (Some(preview), AttachmentKind::Image) => {
                 let id = p.id.clone();
@@ -314,13 +315,14 @@ pub fn chips<'a>(items: impl Iterator<Item = &'a PendingAttachment>, actions: Ch
                     .h(px(86.))
                     .w_full()
                     .overflow_hidden()
+                    .rounded_t(card_inner)
                     .bg(bg_dark)
                     .cursor_pointer()
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         on_preview(id.clone(), window, cx);
                     })
-                    .child(img(preview.clone()).size_full().object_fit(ObjectFit::Cover))
+                    .child(img(preview.clone()).size_full().object_fit(ObjectFit::Cover).rounded_t(card_inner))
                     .when_some(dims, |this, dims| {
                         this.child(
                             div()
@@ -343,8 +345,9 @@ pub fn chips<'a>(items: impl Iterator<Item = &'a PendingAttachment>, actions: Ch
                 .h(px(86.))
                 .w_full()
                 .overflow_hidden()
+                .rounded_t(card_inner)
                 .bg(bg_dark)
-                .child(img(preview.clone()).size_full().object_fit(ObjectFit::Cover))
+                .child(img(preview.clone()).size_full().object_fit(ObjectFit::Cover).rounded_t(card_inner))
                 .child(
                     div()
                         .absolute()
@@ -387,6 +390,7 @@ pub fn chips<'a>(items: impl Iterator<Item = &'a PendingAttachment>, actions: Ch
                 .items_center()
                 .justify_center()
                 .gap_1p5()
+                .rounded_t(card_inner)
                 .bg(bg_dark)
                 .child(
                     div()
@@ -420,6 +424,7 @@ pub fn chips<'a>(items: impl Iterator<Item = &'a PendingAttachment>, actions: Ch
                     .items_center()
                     .justify_center()
                     .gap_1p5()
+                    .rounded_t(card_inner)
                     .bg(bg_dark)
                     .child(
                         div()
@@ -583,6 +588,7 @@ pub fn chips<'a>(items: impl Iterator<Item = &'a PendingAttachment>, actions: Ch
                                 div()
                                     .absolute()
                                     .inset_0()
+                                    .rounded_t(card_inner)
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -861,6 +867,7 @@ pub fn staged_preview_modal(
                                     .flex()
                                     .items_center()
                                     .justify_center()
+                                    .rounded_t((radius_xl - px(1.)).max(px(0.)))
                                     .bg(bg_darkest)
                                     .p_4()
                                     .child(

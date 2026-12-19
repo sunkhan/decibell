@@ -678,7 +678,7 @@ impl Render for UserPanel {
         let avatar = div()
             .relative()
             .flex_none()
-            .rounded(t.radius_md)
+            .rounded(cx.theme().avatar_radius(px(36.)))
             // The speaking ring flips instantly (no transition), as in the renderer.
             .when(speaking, |this| this.shadow(vec![gpui::BoxShadow {
                 color: t.color_success,

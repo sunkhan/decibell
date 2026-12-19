@@ -15,9 +15,12 @@
 
 use std::collections::HashSet;
 
+use decibell_model::stores::navigation::ActiveView;
 use decibell_model::{Model, Uid};
 use decibell_video::{VideoHub, Viewer};
 use gpui::{App, AppContext as _, Context, Entity, Global, Subscription};
+
+use crate::state::VoiceUi;
 
 pub struct Players {
     /// The loaded stream and the viewer that keeps its decoder alive across views.
@@ -33,8 +36,13 @@ impl Global for Handle {}
 
 /// A viewer of `uid`'s stream: while it lives the hub decodes the stream (one decoder for every
 /// viewer of it). Create the new viewer before dropping the old one when a stream moves.
+/// Our own stream is marked focus-gated (`set_require_active(true)`) so it only decodes while
+/// Decibell is the focused window.
 pub fn viewer(uid: Uid, cx: &mut App) -> Viewer {
-    VideoHub::global(cx).stream(&uid.to_string()).viewer()
+    let stream = VideoHub::global(cx).stream(&uid.to_string());
+    let own = cx.try_global::<Model>().is_some_and(|m| m.auth.read(cx).is_me(uid));
+    stream.set_require_active(own);
+    stream.viewer()
 }
 
 impl Players {
@@ -44,12 +52,17 @@ impl Players {
             return;
         }
         let Some(model) = cx.try_global::<Model>().cloned() else { return };
+        let ui = VoiceUi::global(cx);
         let entity = cx.new(|cx: &mut Context<Players>| {
             let voice = &model.live.voice;
             let subscriptions = vec![
                 cx.observe(&voice.watching, |this, _, cx| this.follow(cx)),
                 cx.observe(&voice.streams, |this, _, cx| this.follow(cx)),
                 cx.observe(&voice.session, |this, _, cx| this.follow(cx)),
+                cx.observe(&model.nav, |this, _, cx| this.follow(cx)),
+                cx.observe(&model.dm.list, |this, _, cx| this.follow(cx)),
+                cx.observe(&model.settings, |this, _, cx| this.follow(cx)),
+                cx.observe(&ui, |this, _, cx| this.follow(cx)),
             ];
             Players { pip: None, live: HashSet::new(), fullscreen: false, _subscriptions: subscriptions }
         });
@@ -64,10 +77,12 @@ impl Players {
     fn follow(&mut self, cx: &mut Context<Self>) {
         let model = Model::global(cx).clone();
         let voice = model.live.voice.clone();
-        let (connected, in_call) = {
+        let (connected, call_peer) = {
             let s = voice.session.read(cx);
-            (s.connected(), s.call_peer.is_some())
+            (s.connected(), s.call_peer)
         };
+        let in_call = call_peer.is_some();
+        let me = model.auth.read(cx).uid;
         let session: HashSet<Uid> =
             voice.streams.read(cx).session(connected.as_ref(), in_call).iter().map(|s| s.owner_uid).collect();
         let (focused, pip, watched, fullscreen) = {
@@ -90,12 +105,25 @@ impl Players {
         if next != pip {
             voice.watching.update(cx, |w, cx| w.set_pip(next, cx));
         }
-        match next {
+        // Hold the keeper only while some surface in the current view actually shows the stream
+        // (the voice view, the active DM call stage, or a non-dismissed mini player). When the
+        // user navigates to a text channel with the mini player off or dismissed, dropping the
+        // keeper stops decoding immediately while keeping the watch and stream audio alive.
+        let view = model.nav.read(cx).active_view;
+        let dm_peer = model.dm.list.read(cx).active_peer;
+        let mini_enabled = model.settings.read(cx).get().mini_player_enabled;
+        let dm_shows_stream = call_peer.is_some() && view == ActiveView::Dm && dm_peer == call_peer;
+        let away_from_stream = view != ActiveView::Voice && !dm_shows_stream;
+        let mini_dismissed = VoiceUi::global(cx).update(cx, |u, cx| u.sync_mini_dismiss(next, away_from_stream, cx));
+        let keep_uid = next.filter(|_| !away_from_stream || (mini_enabled && !mini_dismissed));
+        match keep_uid {
             Some(uid) if self.pip.as_ref().map(|(u, _)| *u) != Some(uid) => {
                 // The new viewer first, then the old one goes. It is never drawn itself (the
                 // places that show the stream hold their own): a keeper, so a hidden window still
-                // pauses the stream.
-                let viewer = VideoHub::global(cx).stream(&uid.to_string()).keeper();
+                // pauses the stream (and an unfocused window pauses our own preview).
+                let stream = VideoHub::global(cx).stream(&uid.to_string());
+                stream.set_require_active(uid == me && me > 0);
+                let viewer = stream.keeper();
                 self.pip = Some((uid, viewer));
             }
             None => self.pip = None,

@@ -861,6 +861,8 @@ fn run_video_recv_thread(
         }
 
         if last_maintenance.elapsed() >= MAINTENANCE_EVERY {
+            path.receiver()
+                .retain_senders(|id| is_watched(id) && events::is_stream_frame_sink(id));
             let (nacks, pli_targets) = path.receiver().check_missing();
             for nack in &nacks {
                 for part in nack.missing.chunks(NACK_MAX_ENTRIES) {

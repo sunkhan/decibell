@@ -826,7 +826,7 @@ impl Render for ProfileModal {
             .bg(bg_dark)
             .shadow(t.shadow_modal.clone())
             .child(
-                div().relative().h(px(120.)).flex_none().bg(gradient).child(
+                div().relative().h(px(120.)).flex_none().rounded_t((t.radius_xl - px(1.)).max(px(0.))).bg(gradient).child(
                     // `bg-black/30 text-white/80 hover:bg-black/50 hover:text-white`: literals.
                     div()
                         .id("profile-close")

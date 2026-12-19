@@ -633,14 +633,15 @@ fn tile(
         // on hover and while active.
         Some(image) => {
             let veiled = !active;
-            let mut face = div().absolute().inset_0().rounded(chrome.radius_md).overflow_hidden();
+            let inner = (chrome.radius_md - px(1.)).max(px(0.));
+            let mut face = div().absolute().inset_0().rounded(inner).overflow_hidden();
             if let Some(image) = image {
                 face = face.child(
                     img(ImageSource::Image(image))
                         .image_cache(image_cache)
                         .size_full()
                         .object_fit(ObjectFit::Cover)
-                        .rounded(chrome.radius_md),
+                        .rounded(inner),
                 );
             }
             button
@@ -656,7 +657,7 @@ fn tile(
                 .child(face)
                 .when(veiled, |this| {
                     // A literal of the renderer: `bg-black/45` over the picture.
-                    let veil = div().absolute().inset_0().rounded(chrome.radius_md).bg(gpui::black().opacity(0.45));
+                    let veil = div().absolute().inset_0().rounded(inner).bg(gpui::black().opacity(0.45));
                     this.child(if pending { veil } else { veil.group_hover(group.clone(), |s| s.opacity(0.)) })
                 })
                 .when(veiled, |this| {

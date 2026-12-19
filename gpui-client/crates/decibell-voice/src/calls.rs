@@ -807,9 +807,10 @@ impl Render for CallStage {
                     .into_any_element()
             });
             let docked = dock(true, volume, cx);
-            let (picture, stalled) = {
+            let (picture, stalled, preview_paused) = {
                 let state = crate::video_events::StreamStates::global(cx).read(cx).get(uid);
-                (state.picture, state.picture.is_some() && state.stalled && viewer.stream().is_stalled())
+                let paused = own && (state.paused || !decibell_harness::focus::window_focused(window, cx));
+                (state.picture, state.picture.is_some() && state.stalled && viewer.stream().is_stalled(), paused)
             };
             let chips = (stage_w >= CHIPS_MIN_W).then(|| {
                 div()
@@ -885,6 +886,7 @@ impl Render for CallStage {
             let has_picture = picture.is_some();
             let zoom_frame = self.zoom.sample(viewport, picture_size, window);
             let zoomed = self.zoom.is_zoomed();
+            let dragging_zoom = self.zoom.is_dragging();
             let call_bottom_inset = if stage_w >= CHIPS_MIN_W {
                 70.
             } else if fullscreen {
@@ -914,7 +916,7 @@ impl Render for CallStage {
                     }
                 },
             );
-            let minimap = (!kbm_engaged_now)
+            let minimap = (!kbm_engaged_now && !preview_paused)
                 .then(|| {
                     let entity_down = me_entity.clone();
                     let entity_reset = me_entity.clone();
@@ -977,7 +979,9 @@ impl Render for CallStage {
                 .overflow_hidden()
                 .bg(black(1.))
                 .child(self.video_bounds.probe())
-                .when(!takeover_kbm && zoomed, |this| this.cursor_pointer())
+                .when(!takeover_kbm && zoomed, |this| {
+                    if dragging_zoom { this.cursor_grabbing() } else { this.cursor_grab() }
+                })
                 .when(!fullscreen, |this| {
                     let bounds = self.video_bounds.clone();
                     crate::tiles::tab_stop(this.track_focus(&self.video_focus), &[], cx)
@@ -1097,7 +1101,7 @@ impl Render for CallStage {
                         cx.stop_propagation();
                         return;
                     }
-                    if kbm_engaged_now || !has_picture {
+                    if kbm_engaged_now || !has_picture || preview_paused {
                         return;
                     }
                     if this.zoom.on_wheel(e, bounds_for_scroll.get(), picture_size, cx.reduce_motion()) {
@@ -1124,7 +1128,8 @@ impl Render for CallStage {
                     stream_h,
                 ))
                 .child(video_content)
-                .when(stalled, |this| this.child(scrim::reconnecting(cx)))
+                .when(preview_paused, |this| this.child(scrim::preview_paused(false, cx)))
+                .when(!preview_paused && stalled, |this| this.child(scrim::reconnecting(cx)))
                 .children(takeover_chip)
                 .children(minimap)
                 .children(stats)

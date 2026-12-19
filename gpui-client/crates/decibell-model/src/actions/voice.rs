@@ -388,7 +388,11 @@ pub(crate) async fn carry_stream(model: &Model, server: ServerId, channel: Chann
         Ok(()) => cx.update(|cx| {
             model.live.voice.own_stream.update(cx, |o, cx| {
                 o.set_phase(OwnStreamPhase::Live(LiveStream { server: Some(server), channel: Some(channel), ..live }), cx)
-            })
+            });
+            let me = model.auth.read(cx).uid;
+            if me > 0 {
+                model.live.voice.watching.update(cx, |w, cx| w.add(me, cx));
+            }
         }),
         Err(e) => {
             log::error!("[joinVoiceChannel] failed to carry stream to new channel: {e}");
@@ -1209,10 +1213,20 @@ pub fn watch_stream_too(uid: Uid, cx: &mut App) {
     start_watching(&model, uid, cx);
 }
 
-/// Stop every other watched stream, then focus this one.
+/// Stop every other watched stream (except our own, which stays watched while live), then focus this one.
 pub fn switch_to_stream(uid: Uid, cx: &mut App) {
     let Some(model) = model(cx) else { return };
-    let others: Vec<Uid> = model.live.voice.watching.read(cx).list().iter().copied().filter(|u| *u != uid).collect();
+    let me = model.auth.read(cx).uid;
+    let others: Vec<Uid> = model
+        .live
+        .voice
+        .watching
+        .read(cx)
+        .list()
+        .iter()
+        .copied()
+        .filter(|u| *u != uid && *u != me)
+        .collect();
     for other in others {
         stop_watching_stream(other, cx);
     }
@@ -1222,7 +1236,31 @@ pub fn switch_to_stream(uid: Uid, cx: &mut App) {
 pub fn stop_watching_stream(uid: Uid, cx: &mut App) {
     let Some(model) = model(cx) else { return };
     super::takeover::viewer_release_if_host(uid, cx);
-    if uid != model.auth.read(cx).uid
+    let me = model.auth.read(cx).uid;
+    if uid == me && me > 0 {
+        let own_live = model.live.voice.own_stream.read(cx).is_live()
+            || model
+                .live
+                .voice
+                .session
+                .read(cx)
+                .connected()
+                .is_some_and(|k| model.live.voice.streams.read(cx).in_channel(&k).any(|s| s.owner_uid == me));
+        if own_live {
+            // Our own stream stays watched while live (decoding is focus-gated instead):
+            // closing its preview unfocuses back to the grid without unwatching it.
+            model.live.voice.watching.update(cx, |w, cx| {
+                if w.focused == Some(me) {
+                    w.set_focused(None, cx);
+                }
+                if w.pip == Some(me) {
+                    w.set_pip(None, cx);
+                }
+            });
+            return;
+        }
+    }
+    if uid != me
         && let Some(key) = model.live.voice.session.read(cx).connected()
     {
         let name = model.name_of(uid, &SharedString::default(), cx).to_string();
@@ -1520,6 +1558,10 @@ fn launch_screen_share(
                     channel: key.as_ref().map(|k| k.1.clone()),
                 };
                 model.live.voice.own_stream.update(cx, |o, cx| o.set_phase(OwnStreamPhase::Live(live.clone()), cx));
+                let me = model.auth.read(cx).uid;
+                if me > 0 {
+                    model.live.voice.watching.update(cx, |w, cx| w.add(me, cx));
+                }
                 super::calls::announce_stream_start(&model, &live, cx);
                 play(&model, Sound::StreamStart, cx);
             }
@@ -1546,6 +1588,10 @@ pub fn stop_stream(cx: &mut App) {
     let key = model.live.voice.session.read(cx).connected();
     cx.spawn(async move |_| stop_stream_engine(key.as_ref()).await).detach();
     model.live.voice.own_stream.update(cx, |o, cx| o.set_phase(OwnStreamPhase::Idle, cx));
+    let me = model.auth.read(cx).uid;
+    if me > 0 {
+        model.live.voice.watching.update(cx, |w, cx| w.remove(me, cx));
+    }
     super::calls::announce_stream_stop(&model, cx);
 }
 
@@ -1575,11 +1621,11 @@ pub fn end_stream_from_capture(end: StreamEnd, notify: bool, cx: &mut App) {
     let me = model.auth.read(cx).uid;
     let in_call = model.live.voice.session.read(cx).call_peer.is_some();
     model.live.voice.watching.update(cx, |w, cx| {
-        if w.focused == Some(me) {
-            w.set_focused(None, cx);
-            if in_call && w.fullscreen {
-                w.set_fullscreen(false, cx);
-            }
+        if w.focused == Some(me) && in_call && w.fullscreen {
+            w.set_fullscreen(false, cx);
+        }
+        if me > 0 {
+            w.remove(me, cx);
         }
     });
     super::calls::announce_stream_stop(&model, cx);

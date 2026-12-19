@@ -242,6 +242,7 @@ impl RenderOnce for SettingsWindow {
             .flex_none()
             .gap_0p5()
             .w(px(if rail { 64. } else { 240. }))
+            .rounded_l((theme.radius_xl - px(1.)).max(px(0.)))
             .border_r_1()
             .border_color(theme.color_border_divider)
             .bg(theme.color_bg_darkest)

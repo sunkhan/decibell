@@ -191,6 +191,7 @@ impl RenderOnce for Avatar {
                 img(ImageSource::Render(image))
                     .size(size)
                     .flex_none()
+                    .object_fit(gpui::ObjectFit::Cover)
                     .rounded(cx.theme().avatar_radius(size))
                     .into_any_element()
             }

@@ -1,0 +1,173 @@
+diff --git a/crates/gpui_windows/src/util.rs b/crates/gpui_windows/src/util.rs
+index 57716dc..5c08b05 100644
+--- a/crates/gpui_windows/src/util.rs
++++ b/crates/gpui_windows/src/util.rs
+@@ -88,16 +88,147 @@ pub(crate) fn windows_credentials_target_name(url: &str) -> String {
+     format!("Decibell:url={}", url)
+ }
+ 
++/// Classic 17×17 open-hand (`grab`) sprite: `#` black outline, `W` white fill, `.` transparent.
++const OPEN_HAND_SPRITE: [&[u8; 17]; 17] = [
++    b"........##.......",
++    b".....###WW###....",
++    b"....#WW#WW#WW#...",
++    b"....#WW#WW#WW###.",
++    b"....#WW#WW#WW#WW#",
++    b"....#WW#WW#WW#WW#",
++    b".##.#WW#WW#WW#WW#",
++    b"#WW##WW#WW#WW#WW#",
++    b"#WWW#WWWWWWWWWWW#",
++    b".#WW#WWWWWWWWWWW#",
++    b".#WWWWWWWWWWWWWW#",
++    b"..#WWWWWWWWWWWWW#",
++    b"..#WWWWWWWWWWWW#.",
++    b"...#WWWWWWWWWWW#.",
++    b"....#WWWWWWWWW#..",
++    b"....#WWWWWWWWW#..",
++    b"....###########..",
++];
++
++/// Matching 17×17 closed-hand (`grabbing`) sprite with curled fingers on the same wrist baseline.
++const CLOSED_HAND_SPRITE: [&[u8; 17]; 17] = [
++    b".................",
++    b".................",
++    b".................",
++    b".....########....",
++    b"....#WW#WW#WW###.",
++    b"..###WW#WW#WW#WW#",
++    b".#WW#WW#WW#WW#WW#",
++    b".#WW#WWWWWWWWWWW#",
++    b".#WWWWWWWWWWWWWW#",
++    b"..#WWWWWWWWWWWWW#",
++    b"..#WWWWWWWWWWWWW#",
++    b"..#WWWWWWWWWWWW#.",
++    b"...#WWWWWWWWWWW#.",
++    b"....#WWWWWWWWW#..",
++    b"....#WWWWWWWWW#..",
++    b"....###########..",
++    b".................",
++];
++
++/// Builds a 32-bit BGRA cursor resource (`RT_CURSOR` layout) from a 17×17 sprite and creates a
++/// DPI-scaled `HCURSOR` via `CreateIconFromResourceEx` (`LR_DEFAULTSIZE` scales both the bitmap
++/// and the hotspot to `SM_CXCURSOR` × `SM_CYCURSOR`).
++fn build_hand_cursor(sprite: &[&[u8; 17]; 17], hotspot: (u16, u16)) -> Option<HCURSOR> {
++    const SIZE: usize = 32;
++    const OFF: usize = 7;
++    const SPRITE_W: usize = 17;
++    const SPRITE_H: usize = 17;
++
++    let sample = |x: usize, y: usize| -> u8 {
++        if x >= OFF && x < OFF + SPRITE_W && y >= OFF && y < OFF + SPRITE_H {
++            sprite[y - OFF][x - OFF]
++        } else {
++            b'.'
++        }
++    };
++
++    // 4-byte hotspot + 40-byte BITMAPINFOHEADER + 32×32×4 BGRA pixels + 32×4 1-bit AND mask.
++    let mut buf = Vec::with_capacity(4 + 40 + SIZE * SIZE * 4 + SIZE * (SIZE / 8));
++    buf.extend_from_slice(&hotspot.0.to_le_bytes());
++    buf.extend_from_slice(&hotspot.1.to_le_bytes());
++    // BITMAPINFOHEADER (biHeight = 2 * SIZE for color + AND mask).
++    buf.extend_from_slice(&40u32.to_le_bytes());
++    buf.extend_from_slice(&(SIZE as i32).to_le_bytes());
++    buf.extend_from_slice(&((SIZE * 2) as i32).to_le_bytes());
++    buf.extend_from_slice(&1u16.to_le_bytes());
++    buf.extend_from_slice(&32u16.to_le_bytes());
++    buf.extend_from_slice(&0u32.to_le_bytes());
++    buf.extend_from_slice(&((SIZE * SIZE * 4) as u32).to_le_bytes());
++    buf.extend_from_slice(&0i32.to_le_bytes());
++    buf.extend_from_slice(&0i32.to_le_bytes());
++    buf.extend_from_slice(&0u32.to_le_bytes());
++    buf.extend_from_slice(&0u32.to_le_bytes());
++
++    let mut mask = vec![0u8; SIZE * (SIZE / 8)];
++    for row in 0..SIZE {
++        // DIB rows are stored bottom-up.
++        let y = SIZE - 1 - row;
++        for x in 0..SIZE {
++            let px: [u8; 4] = match sample(x, y) {
++                b'#' => [0x00, 0x00, 0x00, 0xFF],
++                b'W' => [0xFF, 0xFF, 0xFF, 0xFF],
++                _ if x > 0 && y > 0 && sample(x - 1, y - 1) != b'.' => [0x00, 0x00, 0x00, 0x48],
++                _ => [0x00, 0x00, 0x00, 0x00],
++            };
++            buf.extend_from_slice(&px);
++            if px[3] == 0 {
++                mask[row * (SIZE / 8) + (x / 8)] |= 1 << (7 - (x & 7));
++            }
++        }
++    }
++    buf.extend_from_slice(&mask);
++
++    unsafe {
++        CreateIconFromResourceEx(
++            &buf,
++            false,
++            0x0003_0000,
++            0,
++            0,
++            LR_DEFAULTCOLOR | LR_DEFAULTSIZE,
++        )
++    }
++    .log_err()
++    .map(|hicon| HCURSOR(hicon.0))
++}
++
+ pub(crate) fn load_cursor(style: CursorStyle) -> Option<HCURSOR> {
+     static ARROW: OnceLock<SafeCursor> = OnceLock::new();
+     static IBEAM: OnceLock<SafeCursor> = OnceLock::new();
+     static CROSS: OnceLock<SafeCursor> = OnceLock::new();
+     static HAND: OnceLock<SafeCursor> = OnceLock::new();
++    static OPEN_HAND: OnceLock<SafeCursor> = OnceLock::new();
++    static CLOSED_HAND: OnceLock<SafeCursor> = OnceLock::new();
+     static SIZEWE: OnceLock<SafeCursor> = OnceLock::new();
+     static SIZENS: OnceLock<SafeCursor> = OnceLock::new();
+     static SIZENWSE: OnceLock<SafeCursor> = OnceLock::new();
+     static SIZENESW: OnceLock<SafeCursor> = OnceLock::new();
+     static NO: OnceLock<SafeCursor> = OnceLock::new();
++    if matches!(style, CursorStyle::OpenHand | CursorStyle::ClosedHand) {
++        let (lock, sprite) = match style {
++            CursorStyle::OpenHand => (&OPEN_HAND, &OPEN_HAND_SPRITE),
++            CursorStyle::ClosedHand => (&CLOSED_HAND, &CLOSED_HAND_SPRITE),
++            _ => unreachable!(),
++        };
++        let cursor = *(*lock.get_or_init(|| {
++            build_hand_cursor(sprite, (15, 15))
++                .unwrap_or_else(|| {
++                    HCURSOR(
++                        unsafe { LoadImageW(None, IDC_ARROW, IMAGE_CURSOR, 0, 0, LR_DEFAULTSIZE | LR_SHARED) }
++                            .log_err()
++                            .unwrap_or_default()
++                            .0,
++                    )
++                })
++                .into()
++        }));
++        return Some(cursor);
++    }
+     let (lock, name) = match style {
+         CursorStyle::IBeam | CursorStyle::IBeamCursorForVerticalLayout => (&IBEAM, IDC_IBEAM),
+         CursorStyle::Crosshair => (&CROSS, IDC_CROSS),
+@@ -171,3 +302,20 @@ pub(crate) fn system_appearance() -> Result<WindowAppearance> {
+ fn is_color_light(color: &Color) -> bool {
+     ((5 * color.G as u32) + (2 * color.R as u32) + color.B as u32) > (8 * 128)
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[core::prelude::v1::test]
++    fn grab_cursors_build_distinct_non_null_handles() {
++        let arrow = load_cursor(CursorStyle::Arrow).expect("arrow cursor");
++        let open = load_cursor(CursorStyle::OpenHand).expect("open hand cursor");
++        let closed = load_cursor(CursorStyle::ClosedHand).expect("closed hand cursor");
++        assert!(!open.0.is_null());
++        assert!(!closed.0.is_null());
++        assert_ne!(open, arrow);
++        assert_ne!(closed, arrow);
++        assert_ne!(open, closed);
++    }
++}

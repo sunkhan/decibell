@@ -31,8 +31,10 @@ const ZOOM_EASE: CubicBezier = CubicBezier::new(0.16, 1.0, 0.3, 1.0);
 const WHEEL_TWEEN: Duration = Duration::from_millis(120);
 const RESET_TWEEN: Duration = Duration::from_millis(200);
 
-/// Smooth entrance & exit transition for the bottom-right minimap.
-const MINIMAP_TRANSITION: Transition = Transition::new(240, CubicBezier::new(0.16, 1.0, 0.3, 1.0));
+/// Smooth entrance & exit transitions for the bottom-right minimap.
+/// Separate curves prevent a lingering ease-out tail on exit while keeping entrance snappy.
+const MINIMAP_ENTER: Transition = Transition::new(220, CubicBezier::new(0.16, 1.0, 0.3, 1.0));
+const MINIMAP_EXIT: Transition = Transition::new(190, CubicBezier::new(0.4, 0.0, 0.2, 1.0));
 
 /// Maximum dimensions of the minimap's live stream preview (aspect-matched to the stream).
 const MINIMAP_MAX_W: f32 = 184.;
@@ -489,6 +491,7 @@ impl StreamZoom {
             canvas(
                 |_, _, _| {},
                 move |_, _, window, _| {
+                    window.set_window_cursor_style(gpui::CursorStyle::ClosedHand);
                     let on_move = on_move.clone();
                     window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture {
@@ -527,14 +530,15 @@ impl StreamZoom {
         on_minimap_down: impl Fn(Point<Pixels>, (f32, f32), &mut Window, &mut App) + 'static,
         on_reset: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Option<AnyElement> {
+        let wants = self.wants_minimap();
         let anim_t = motion::transition_flag(
             window,
             cx,
             (id_prefix, 99usize),
-            self.wants_minimap(),
-            MINIMAP_TRANSITION,
+            wants,
+            if wants { MINIMAP_ENTER } else { MINIMAP_EXIT },
         );
-        if anim_t <= 0.002 {
+        if anim_t <= 0.01 {
             return None;
         }
         let (pw, ph) = match picture {
@@ -545,12 +549,24 @@ impl StreamZoom {
         let base_w = (pw * k).round().max(64.);
         let base_h = (ph * k).round().max(40.);
 
-        // Gentle scale-in (0.88 → 1.0) + vertical slide (14 px → 0) + opacity fade (0 → 1)
-        // anchored at bottom-right.
-        let pop = 0.88 + 0.12 * anim_t;
-        let w = (base_w * pop).round();
-        let h = (base_h * pop).round();
-        let slide_y = 14. * (1. - anim_t);
+        // `VideoView` paints a GPU `PaintSurface` which does not inherit GPUI element opacity.
+        // To avoid an opaque video box snapping out at the end of exit, smoothly collapse the
+        // entire card toward its bottom-right anchor (0 → full size) while dimming the video
+        // surface with a dark curtain quad and fading the chrome/pill out before the frame shrinks.
+        let full_pad = 5.;
+        let full_w = base_w + full_pad * 2.;
+        let full_h = base_h + full_pad * 2.;
+        let card_w = (full_w * anim_t).round();
+        let card_h = (full_h * anim_t).round();
+        if card_w < 2. || card_h < 2. {
+            return None;
+        }
+        let pad = (full_pad * anim_t).round();
+        let inner_w = (card_w - pad * 2. - 2.).max(0.);
+        let inner_h = (card_h - pad * 2. - 2.).max(0.);
+        let card_radius = (9. * anim_t).clamp(2., 9.);
+        let inner_radius = (5. * anim_t).clamp(1., 5.);
+        let slide_y = 6. * (1. - anim_t);
 
         let frac = self.visible_fraction(frame, viewport, picture);
         let theme = cx.theme();
@@ -560,47 +576,66 @@ impl StreamZoom {
         let pill_bg = gpui::hsla(225. / 360., 0.28, 0.04, 0.86);
         let origin_cell = self.minimap_origin.clone();
         let zoom_label: SharedString = format!("{:.1}×", frame.scale.max(1.0)).into();
-        let interactive = self.wants_minimap();
+        let interactive = wants;
+        let pill_alpha = ((anim_t - 0.45) / 0.55).clamp(0., 1.);
+        let veil_alpha = (1. - anim_t).powf(1.35) * 0.92;
 
         let preview = div()
             .id((id_prefix, 1usize))
             .relative()
-            .w(px(w))
-            .h(px(h))
-            .rounded(px(5.))
+            .size_full()
+            .rounded(px(inner_radius))
             .overflow_hidden()
-            .when(interactive, |d| d.cursor_pointer())
-            .child(VideoView::new(viewer).fit(Fit::Fill).rounded(px(5.)))
+            .when(interactive, |d| {
+                if self.minimap_drag.is_some() { d.cursor_grabbing() } else { d.cursor_grab() }
+            })
+            .when(inner_w >= 2. && inner_h >= 2., |d| {
+                d.child(VideoView::new(viewer).fit(Fit::Fill).rounded(px(inner_radius)))
+            })
             .child(
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, _| {
                         origin_cell.set(Some(bounds.origin));
-                        let r = Bounds::new(
-                            bounds.origin + point(px(frac[0] * w), px(frac[1] * h)),
-                            size(px(((frac[2] - frac[0]) * w).max(8.)), px(((frac[3] - frac[1]) * h).max(8.))),
-                        );
-                        // Dim everything outside the zoomed viewport region.
-                        let dim = Hsla { h: 0., s: 0., l: 0., a: 0.54 };
-                        for b in [
-                            Bounds::from_corners(bounds.origin, point(bounds.right(), r.top())),
-                            Bounds::from_corners(point(bounds.left(), r.bottom()), bounds.bottom_right()),
-                            Bounds::from_corners(point(bounds.left(), r.top()), point(r.left(), r.bottom())),
-                            Bounds::from_corners(point(r.right(), r.top()), point(bounds.right(), r.bottom())),
-                        ] {
-                            if b.size.width > px(0.) && b.size.height > px(0.) {
-                                window.paint_quad(fill(b, dim));
+                        let bw = f32::from(bounds.size.width);
+                        let bh = f32::from(bounds.size.height);
+                        if bw >= 16. && bh >= 12. {
+                            let r = Bounds::new(
+                                bounds.origin + point(px(frac[0] * bw), px(frac[1] * bh)),
+                                size(
+                                    px(((frac[2] - frac[0]) * bw).max(8.).min(bw)),
+                                    px(((frac[3] - frac[1]) * bh).max(8.).min(bh)),
+                                ),
+                            );
+                            // Dim everything outside the zoomed viewport region.
+                            let dim = Hsla { h: 0., s: 0., l: 0., a: 0.54 * anim_t };
+                            for b in [
+                                Bounds::from_corners(bounds.origin, point(bounds.right(), r.top())),
+                                Bounds::from_corners(point(bounds.left(), r.bottom()), bounds.bottom_right()),
+                                Bounds::from_corners(point(bounds.left(), r.top()), point(r.left(), r.bottom())),
+                                Bounds::from_corners(point(r.right(), r.top()), point(bounds.right(), r.bottom())),
+                            ] {
+                                if b.size.width > px(0.) && b.size.height > px(0.) {
+                                    window.paint_quad(fill(b, dim));
+                                }
                             }
+                            // Crisp accent viewport reticle with subtle inner highlight.
+                            window.paint_quad(quad(
+                                r,
+                                Corners::all(px(3.)),
+                                transparent_black(),
+                                Edges::all(px(1.5)),
+                                accent.opacity(anim_t),
+                                gpui::BorderStyle::default(),
+                            ));
                         }
-                        // Crisp accent viewport reticle with subtle inner highlight.
-                        window.paint_quad(quad(
-                            r,
-                            Corners::all(px(3.)),
-                            transparent_black(),
-                            Edges::all(px(1.5)),
-                            accent,
-                            gpui::BorderStyle::default(),
-                        ));
+                        // Dark dissolve curtain over the opaque GPU video surface while entering/exiting.
+                        if veil_alpha > 0.005 {
+                            window.paint_quad(
+                                fill(bounds, Hsla { h: 0., s: 0., l: 0.02, a: veil_alpha })
+                                    .corner_radii(Corners::all(px(inner_radius))),
+                            );
+                        }
                     },
                 )
                 .absolute()
@@ -609,43 +644,49 @@ impl StreamZoom {
             .when(interactive, |d| {
                 d.on_mouse_down(MouseButton::Left, move |e: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    on_minimap_down(e.position, (w, h), window, cx);
+                    on_minimap_down(e.position, (inner_w.max(1.), inner_h.max(1.)), window, cx);
                 })
                 .on_click(|_, _, cx| cx.stop_propagation())
             });
 
-        // Subtle zoom factor chip (clickable to reset zoom cleanly to 1.0×).
-        let reset_pill = div()
-            .id((id_prefix, 2usize))
-            .absolute()
-            .left(px(5.))
-            .bottom(px(5.))
-            .px(px(6.))
-            .py(px(2.))
-            .rounded(px(5.))
-            .border_1()
-            .border_color(white(0.14))
-            .bg(pill_bg)
-            .when(interactive, |d| {
-                d.cursor_pointer()
-                    .hover(|s| s.bg(gpui::hsla(225. / 360., 0.24, 0.14, 0.94)))
-                    .tooltip(title_tooltip("Reset zoom (double-click stream)"))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        on_reset(window, cx);
-                    })
-            })
-            .child(Label::new(zoom_label).size(10.5).weight(600.).color(theme.color_text_bright).nowrap());
+        // Subtle zoom factor chip (fades out cleanly before the card collapses smaller than the pill).
+        let reset_pill = (pill_alpha > 0.01).then(|| {
+            div()
+                .id((id_prefix, 2usize))
+                .absolute()
+                .left(px(5.))
+                .bottom(px(5.))
+                .opacity(pill_alpha)
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(white(0.14))
+                .bg(pill_bg)
+                .when(interactive, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(gpui::hsla(225. / 360., 0.24, 0.14, 0.94)))
+                        .tooltip(title_tooltip("Reset zoom (double-click stream)"))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            on_reset(window, cx);
+                        })
+                })
+                .child(Label::new(zoom_label).size(10.5).weight(600.).color(theme.color_text_bright).nowrap())
+        });
 
         let card = div()
             .id((id_prefix, 0usize))
             .absolute()
             .right(px(right_inset))
             .bottom(px(bottom_inset - slide_y))
-            .opacity(anim_t)
-            .p(px(5.))
-            .rounded(px(9.))
+            .w(px(card_w))
+            .h(px(card_h))
+            .overflow_hidden()
+            .opacity(anim_t.sqrt())
+            .p(px(pad))
+            .rounded(px(card_radius))
             .border_1()
             .border_color(card_border)
             .bg(card_bg)
@@ -654,7 +695,7 @@ impl StreamZoom {
                 d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(|_, _, cx| cx.stop_propagation())
             })
-            .child(div().relative().child(preview).child(reset_pill));
+            .child(div().relative().size_full().child(preview).children(reset_pill));
 
         Some(card.into_any_element())
     }

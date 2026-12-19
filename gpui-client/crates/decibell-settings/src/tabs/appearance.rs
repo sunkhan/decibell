@@ -128,6 +128,7 @@ fn theme_card(this: &AppearanceTab, id: ThemeId, window: &mut Window, cx: &mut C
     );
     let ring = theme.shadow_ring.clone();
     let focus_ring = ring.clone();
+    let preview_inner = (theme.radius_md - px(1.)).max(px(0.));
     let preview = div()
         .relative()
         .flex()
@@ -137,7 +138,7 @@ fn theme_card(this: &AppearanceTab, id: ThemeId, window: &mut Window, cx: &mut C
         .rounded(theme.radius_md)
         .border_1()
         .border_color(hsla(id.palette().color_border))
-        .child(div().w(px(10.)).flex_none().bg(chrome))
+        .child(div().w(px(10.)).flex_none().rounded_l(preview_inner).bg(chrome))
         .child(div().w(px(26.)).flex_none().border_r_1().border_color(divider).bg(sidebar))
         .child(
             div()
@@ -146,6 +147,7 @@ fn theme_card(this: &AppearanceTab, id: ThemeId, window: &mut Window, cx: &mut C
                 .flex_col()
                 .justify_center()
                 .gap_1p5()
+                .rounded_r(preview_inner)
                 .bg(content)
                 .px_2p5()
                 .child(div().h_1().w(relative(0.6)).rounded_full().bg(secondary))

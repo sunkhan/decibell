@@ -1827,7 +1827,8 @@ fn avatar(
     cx: &mut App,
 ) {
     if let Some(image) = image {
-        let _ = window.paint_image(bounds, bounds, Corners::all(radius), image.clone(), 0, false);
+        let image_bounds = gpui::ObjectFit::Cover.get_bounds(bounds, image.size(0));
+        let _ = window.paint_image(bounds, image_bounds, Corners::all(radius), image.clone(), 0, false);
         return;
     }
     let background = linear_gradient(135., linear_color_stop(color, 0.), linear_color_stop(darker(color), 1.));

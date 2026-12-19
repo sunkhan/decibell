@@ -143,7 +143,7 @@ pub(crate) fn avatar_previews(state: &CropState, uid: i64, name: &SharedString, 
                                     .top(px(-32. - 4.))
                                     .left(px(-4.))
                                     .p_1()
-                                    .rounded(radius(72.))
+                                    .rounded(radius(64.) + px(4.))
                                     .bg(theme.color_bg_light)
                                     .child(
                                         div()

@@ -571,6 +571,7 @@ impl Render for FocusView {
         let label: SharedString = if own { "Your screen".into() } else { format!("{shown_name}'s screen").into() };
         decibell_shell::probes::text("focus-label", &label);
         let state = StreamStates::global(cx).read(cx).get(uid);
+        let preview_paused = own && (state.paused || !decibell_harness::focus::window_focused(window, cx));
         let (has_picture, stalled) = (state.picture.is_some(), state.stalled && viewer.stream().is_stalled());
         let stats = viewer.stream().stats();
         let picture_size = stream_dimensions(state.picture, (stats.width, stats.height), &info);
@@ -730,6 +731,7 @@ impl Render for FocusView {
         };
         let zoom_frame = self.zoom.sample(viewport, picture_size, window);
         let zoomed = self.zoom.is_zoomed();
+        let dragging_zoom = self.zoom.is_dragging();
         let (stream_w, stream_h) = picture_size;
         let bounds_for_move = self.bounds.clone();
         let bounds_for_down = self.bounds.clone();
@@ -775,7 +777,7 @@ impl Render for FocusView {
                 }
             },
         );
-        let minimap = (!growing && !kbm_engaged_now)
+        let minimap = (!growing && !kbm_engaged_now && !preview_paused)
             .then(|| {
                 let entity_down = drag_entity.clone();
                 let entity_reset = drag_entity;
@@ -841,7 +843,9 @@ impl Render for FocusView {
                     this.track_focus(&self.focus)
                 }
             })
-            .when(!takeover_kbm && zoomed, |this| this.cursor_pointer())
+            .when(!takeover_kbm && zoomed, |this| {
+                if dragging_zoom { this.cursor_grabbing() } else { this.cursor_grab() }
+            })
             .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| {
                 cx.stop_propagation();
                 if !crate::takeover::handle_viewer_mouse_down(uid, bounds_for_rdown.get(), stream_w, stream_h, e, cx) {
@@ -929,7 +933,7 @@ impl Render for FocusView {
                     cx.stop_propagation();
                     return;
                 }
-                if growing || kbm_engaged_now || !has_picture {
+                if growing || kbm_engaged_now || !has_picture || preview_paused {
                     return;
                 }
                 let mut inner = bounds_for_scroll.get();
@@ -966,7 +970,10 @@ impl Render for FocusView {
             .child(record)
             .child(div().size_full().when(!growing, |this| this.child(video_content)))
             .children(grow_layer)
-            .when(!has_picture, |this| {
+            .when(preview_paused && !growing, |this| {
+                this.child(scrim::preview_paused(false, cx).when(!fullscreen, |d| d.rounded(radius - px(1.))))
+            })
+            .when(!preview_paused && !has_picture, |this| {
                 this.child(
                     div()
                         .absolute()
@@ -977,7 +984,9 @@ impl Render for FocusView {
                         .child(decibell_ui::Spinner::new().size(px(32.)).color(theme.color_accent)),
                 )
             })
-            .when(has_picture && stalled, |this| this.child(scrim::reconnecting(cx)))
+            .when(!preview_paused && has_picture && stalled, |this| {
+                this.child(scrim::reconnecting(cx).when(!fullscreen, |d| d.rounded(radius - px(1.))))
+            })
             .children(takeover_chip)
             .children(minimap)
             .when(self.stats && !growing, |this| {

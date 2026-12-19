@@ -48,6 +48,11 @@ pub struct VoiceUi {
     tile_focus_rect: Option<(Uid, Bounds<Pixels>, std::time::Instant)>,
     /// Open Advanced with the dialog regardless of the preset (screens and self-tests).
     pub advanced_on_open: Option<bool>,
+    /// Last live stream uid considered for PiP (switching streams clears any prior dismissal).
+    mini_tracked_stream: Option<Uid>,
+    /// Mini player dismissed via `×`: stays hidden (and unloaded while away from voice/call) until
+    /// returning to the stream view and leaving again.
+    pub mini_dismissed: bool,
 }
 
 impl Default for VoiceUi {
@@ -63,6 +68,8 @@ impl Default for VoiceUi {
             mini_left: None,
             tile_focus_rect: None,
             advanced_on_open: None,
+            mini_tracked_stream: None,
+            mini_dismissed: false,
         }
     }
 }
@@ -138,8 +145,34 @@ impl VoiceUi {
         if session_popover {
             self.popover = None;
         }
-        if session_popover || self.go_live {
+        let reset_mini = self.mini_dismissed || self.mini_tracked_stream.is_some();
+        self.mini_dismissed = false;
+        self.mini_tracked_stream = None;
+        if session_popover || self.go_live || reset_mini {
             self.go_live = false;
+            cx.notify();
+        }
+    }
+
+    /// Keep the mini-player dismissal state in sync with navigation and the loaded PiP stream:
+    /// returning to the stream view (or switching/ending the stream) clears any prior dismissal.
+    /// Returns whether the mini player is currently dismissed.
+    pub fn sync_mini_dismiss(&mut self, stream: Option<Uid>, away_from_stream: bool, cx: &mut Context<Self>) -> bool {
+        let prev = self.mini_dismissed;
+        if !away_from_stream || stream != self.mini_tracked_stream {
+            self.mini_dismissed = false;
+        }
+        self.mini_tracked_stream = stream;
+        if self.mini_dismissed != prev {
+            cx.notify();
+        }
+        self.mini_dismissed
+    }
+
+    /// Dismiss the mini player until returning to the stream view and navigating away again.
+    pub fn dismiss_mini(&mut self, cx: &mut Context<Self>) {
+        if !self.mini_dismissed {
+            self.mini_dismissed = true;
             cx.notify();
         }
     }

@@ -1511,6 +1511,32 @@ impl VideoReceiver {
         }
     }
 
+    /// Drop all reassembly, delivery-hold, and NACK/PLI state for `id`,
+    /// returning any held scratch buffers to the spare pool (zero allocations).
+    pub fn remove_sender(&mut self, id: &[u8; SENDER_ID_SIZE]) {
+        if let Some(mut sender) = self.senders.remove(id) {
+            for (_, mut assembly) in sender.frames_in_progress.drain() {
+                spare_put(&mut self.spare, assembly.take_scratch());
+            }
+        }
+    }
+
+    /// Keep only senders for which `keep(sender_id)` returns true, returning
+    /// held scratch buffers of dropped senders to the spare pool.
+    pub fn retain_senders(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        let spare = &mut self.spare;
+        self.senders.retain(|_, sender| {
+            if keep(&sender.id) {
+                true
+            } else {
+                for (_, mut assembly) in sender.frames_in_progress.drain() {
+                    spare_put(spare, assembly.take_scratch());
+                }
+                false
+            }
+        });
+    }
+
     /// Whether the periodic maintenance (`check_missing`, `cleanup_stale`)
     /// has anything to act on: a frame still being reassembled (NACKs, stale
     /// drop), a completed frame held for its predecessor (delivery hold), or

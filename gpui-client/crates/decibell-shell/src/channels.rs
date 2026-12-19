@@ -526,23 +526,75 @@ fn drop_pulse(id: impl Into<ElementId>, accent: Hsla, radius: Pixels) -> impl In
         )
 }
 
-/// What the drag of a voice member shows under the pointer.
+/// What the drag of a voice member shows under the pointer: a lifted copy of their row entry.
 struct DragGhost {
+    uid: Uid,
+    username: SharedString,
     name: SharedString,
+    is_speaking: bool,
+    live: bool,
+    local_mute: bool,
+    state: VoiceUserState,
+    activity: Option<UserActivity>,
+    width: Pixels,
 }
 
 impl Render for DragGhost {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = crate::ink::base(cx);
+        let text_member = cx.theme().scaled.text_member;
+        let border = decibell_ui::motion::mix(t.color_border, t.color_text_bright, 0.14);
         div()
+            .w(self.width)
+            .flex()
+            .items_center()
+            .gap(px(7.))
             .rounded(t.radius_sm)
-            .bg(t.color_bg_light)
+            .bg(t.color_bg_secondary)
             .border_1()
-            .border_color(t.color_border)
-            .px_2()
-            .py_1()
+            .border_color(border)
+            .px(px(5.))
+            .py(px(2.5))
+            .opacity(0.95)
             .shadow(cx.theme().shadow_float.clone())
-            .child(Label::new(self.name.clone()).size(cx.theme().scaled.text_member).color(t.color_text_primary))
+            .child(
+                div()
+                    .flex_none()
+                    .rounded(cx.theme().avatar_radius(px(20.)))
+                    .when(self.is_speaking, |this| {
+                        this.shadow(vec![
+                            gpui::BoxShadow {
+                                color: t.color_success,
+                                offset: point(px(0.), px(0.)),
+                                blur_radius: px(0.),
+                                spread_radius: px(2.),
+                                inset: false,
+                            },
+                            gpui::BoxShadow {
+                                color: t.color_success,
+                                offset: point(px(0.), px(0.)),
+                                blur_radius: px(3.),
+                                spread_radius: px(0.),
+                                inset: false,
+                            },
+                        ])
+                    })
+                    .child(UserAvatar::new(self.uid, self.username.clone(), 20.)),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .text_color(if self.is_speaking { t.color_success } else { t.color_text_primary })
+                    .child(Label::new(self.name.clone()).font(FontRole::Channel).size(text_member + 0.25).truncate()),
+            )
+            .child(participant_badges(
+                self.uid,
+                self.live,
+                self.local_mute,
+                self.state,
+                self.activity.clone(),
+                &t,
+            ))
     }
 }
 
@@ -832,6 +884,10 @@ impl Render for ChannelSidebar {
                 }
                 let bounds = BoundsCell::new();
                 let group: SharedString = format!("voice-member-{}-{uid}", c.id).into();
+                let activity = decibell_common::activity_of(uid, cx);
+                let being_dragged = member_drag
+                    .as_ref()
+                    .is_some_and(|d| d.server == server && d.from == c.id && d.uid == uid);
                 let drag = MemberDrag { server, from: c.id.clone(), uid, name: name.clone() };
                 let row = div()
                     .id(("voice-member", uid as u64))
@@ -843,6 +899,7 @@ impl Render for ChannelSidebar {
                     .rounded(t.radius_sm)
                     .px_1p5()
                     .py(px(3.5))
+                    .when(being_dragged, |this| this.opacity(0.35))
                     .hover(|s| s.bg(t.color_surface_hover))
                     .cursor_pointer()
                     .child(bounds.probe())
@@ -898,6 +955,9 @@ impl Render for ChannelSidebar {
                     })
                     .when(can_move_member(me, owner, uid, movable, &hierarchy), |this| {
                         let sidebar = sidebar.clone();
+                        let bounds = bounds.clone();
+                        let username = username.clone();
+                        let activity = activity.clone();
                         this.on_drag(drag, move |drag: &MemberDrag, _, _, cx| {
                             // The channels it may land on pulse until the ghost goes.
                             log::info!("[memberDrag] {} picked up in {}", drag.uid, drag.from);
@@ -906,6 +966,19 @@ impl Render for ChannelSidebar {
                                 this.member_drag = Some(drag.clone());
                                 cx.notify();
                             });
+                            let row_w = bounds.get().size.width;
+                            let width = if row_w > px(0.) { row_w } else { px(208.) };
+                            let ghost = DragGhost {
+                                uid: drag.uid,
+                                username: username.clone(),
+                                name: drag.name.clone(),
+                                is_speaking,
+                                live,
+                                local_mute,
+                                state,
+                                activity: activity.clone(),
+                                width,
+                            };
                             let sidebar = sidebar.clone();
                             cx.new(move |cx| {
                                 cx.on_release(move |_, cx| {
@@ -916,14 +989,14 @@ impl Render for ChannelSidebar {
                                     });
                                 })
                                 .detach();
-                                DragGhost { name: drag.name.clone() }
+                                ghost
                             })
                         })
                     })
                     .child(
                         div()
                             .flex_none()
-                            .rounded(t.radius_sm)
+                            .rounded(cx.theme().avatar_radius(px(20.)))
                             // The speaking ring flips instantly, as in the renderer.
                             .when(is_speaking, |this| {
                                 this.shadow(vec![
@@ -961,7 +1034,7 @@ impl Render for ChannelSidebar {
                         live,
                         local_mute,
                         state,
-                        decibell_common::activity_of(uid, cx),
+                        activity,
                         &t,
                     ));
                 let key = (c.id.clone(), uid);
@@ -1082,7 +1155,7 @@ impl Render for ChannelSidebar {
                     .child(
                         div()
                             .flex_none()
-                            .rounded(t.radius_sm)
+                            .rounded(cx.theme().avatar_radius(px(20.)))
                             .child(UserAvatar::new(leaving.uid, leaving.username, 20.)),
                     )
                     .child(

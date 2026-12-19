@@ -473,7 +473,7 @@ impl Render for SpatialStage {
             .left(px(STAGE_CENTER - SELF_NODE * 0.5))
             .top(px(STAGE_CENTER - SELF_NODE * 0.5))
             .size(px(SELF_NODE))
-            .rounded(radius_md)
+            .rounded(cx.theme().avatar_radius(px(SELF_NODE)))
             .shadow(vec![gpui::BoxShadow {
                 color: if enabled { accent } else { divider },
                 offset: point(px(0.), px(0.)),
@@ -536,7 +536,7 @@ impl Render for SpatialStage {
                         .relative()
                         .children(decibell_shell::probes::probe(SharedString::from(format!("spatial-node:{uid}"))))
                         .size(px(PEER_NODE))
-                        .rounded(radius_md)
+                        .rounded(cx.theme().avatar_radius(px(PEER_NODE)))
                         .cursor(if is_dragging { gpui::CursorStyle::ClosedHand } else { gpui::CursorStyle::OpenHand })
                         .shadow(ring)
                         .focus_visible(move |style| style.shadow(focused_ring))

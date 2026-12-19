@@ -364,7 +364,7 @@ impl VoicePane {
                     server: tcx.server,
                     watching: watching.is_watching(owner),
                     own,
-                    watching_others: watching.list().iter().any(|u| *u != owner),
+                    watching_others: watching.list().iter().any(|u| *u != owner && *u != me),
                     blocked: if own { None } else { can_watch(info, &decode).err() },
                     width: tile_w,
                     call: false,
@@ -392,7 +392,7 @@ impl VoicePane {
                             info: info.clone(),
                             watching: watching.is_watching(owner),
                             own,
-                            watching_others: watching.list().iter().any(|u| *u != owner),
+                            watching_others: watching.list().iter().any(|u| *u != owner && *u != me),
                             blocked: if own { None } else { can_watch(info, &decode).err() },
                         }
                     })

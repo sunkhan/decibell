@@ -862,6 +862,7 @@ impl Render for ServerPane {
                 });
 
                 Popover::new("threads-popover", anchor)
+                    .trigger(b)
                     .on_dismiss(cx.listener(|this, _: &DismissEvent, _, cx| {
                         this.threads_popover_open = false;
                         this.creating_thread = false;
@@ -943,6 +944,7 @@ impl Render for ServerPane {
             .flex()
             .flex_col()
             .size_full()
+            .rounded_r((theme.radius_lg - px(1.)).max(px(0.)))
             .bg(theme.color_bg_mid)
             .children(header)
             .child(

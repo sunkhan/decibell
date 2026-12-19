@@ -400,6 +400,7 @@ impl ProfilePopup {
             linear_color_stop(gpui::black().opacity(0.0), 0.),
             linear_color_stop(gpui::black().opacity(0.82), 1.),
         );
+        let stream_inner = (radius_lg - px(1.)).max(px(0.));
         Some(
             div()
                 .id("popup-stream")
@@ -421,7 +422,7 @@ impl ProfilePopup {
                     })
                 })
                 .child({
-                    let placeholder = div().absolute().inset_0().bg(gradient);
+                    let placeholder = div().absolute().inset_0().rounded(stream_inner).bg(gradient);
                     if self.thumbnail.is_none() && !cx.reduce_motion() {
                         placeholder
                             .with_animation(
@@ -447,6 +448,7 @@ impl ProfilePopup {
                             .inset_0()
                             .size_full()
                             .object_fit(ObjectFit::Cover)
+                            .rounded(stream_inner)
                     })
                 })
                 // Top-left overlay pills: single LIVE badge + #channel.
@@ -499,6 +501,7 @@ impl ProfilePopup {
                         .flex()
                         .items_end()
                         .justify_between()
+                        .rounded_b(stream_inner)
                         .bg(bottom_scrim)
                         .child(
                             div()
@@ -525,6 +528,7 @@ impl ProfilePopup {
                         div()
                             .absolute()
                             .inset_0()
+                            .rounded(stream_inner)
                             .flex()
                             .items_center()
                             .justify_center()
@@ -883,8 +887,9 @@ impl Render for ProfilePopup {
                     .relative()
                     .flex_none()
                     .h(px(64.))
+                    .rounded_t((radius_xl - px(1.)).max(px(0.)))
                     .bg(gradient)
-                    .child(div().absolute().inset_0().bg(banner_fade))
+                    .child(div().absolute().inset_0().rounded_t((radius_xl - px(1.)).max(px(0.))).bg(banner_fade))
                     .children(banner_actions),
             )
             // Clean overlapping 60 px avatar.

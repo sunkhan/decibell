@@ -1122,7 +1122,13 @@ impl Picker {
                             .tooltip(title_tooltip(g.title.clone()))
                             .on_click(cx.listener(move |this, _, window, cx| this.send_gif(url.clone(), window, cx)))
                             // An id: GPUI animates only an image with one (and only while the window is active).
-                            .children(image.map(|image| img(image).id(ElementId::Name(format!("gif-img-{}", g.id).into())).size_full().object_fit(ObjectFit::Cover)))
+                            .children(image.map(|image| {
+                                img(image)
+                                    .id(ElementId::Name(format!("gif-img-{}", g.id).into()))
+                                    .size_full()
+                                    .object_fit(ObjectFit::Cover)
+                                    .rounded(theme.radius_md)
+                            }))
                             // `outline-accent -outline-offset-2 hover:outline-2`.
                             .child(
                                 div()

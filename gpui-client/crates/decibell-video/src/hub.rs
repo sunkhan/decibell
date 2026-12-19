@@ -98,6 +98,10 @@ pub enum StreamEvent {
     Stalled,
     /// A picture again after [`StreamEvent::Stalled`].
     Resumed,
+    /// Decoding paused and the surface was cleared because this stream requires window focus
+    /// ([`Stream::set_require_active`]) and no window viewing it is focused. Views hide footage
+    /// until the next [`StreamEvent::Picture`] after focus returns.
+    Paused,
 }
 
 /// How the hub reaches the rest of the client. Called from decoder threads and from the thread
@@ -235,8 +239,13 @@ pub(crate) struct StreamShared {
     removed: AtomicBool,
     /// [`crate::Orientation`]'s bits: how the stream's pictures are turned when drawn.
     orientation: AtomicU8,
-    /// Every viewer is in a hidden window: no decoder, no frames (see the module docs).
+    /// Every viewer is in a hidden window (or unfocused when `require_active` is set): no
+    /// decoder, no frames (see the module docs).
     paused: AtomicBool,
+    /// Require the viewing window to be OS-active (focused), not merely visible: used for our own
+    /// stream preview so it stops decoding and clears its picture while the user is focused on
+    /// another app (e.g. a game on another monitor).
+    require_active: AtomicBool,
 }
 
 /// Wakes the presenter task: at most once per turn it has not handled yet, however many
@@ -270,6 +279,12 @@ impl StreamShared {
     }
 }
 
+struct WindowState {
+    handle: AnyWindowHandle,
+    visible: bool,
+    active: bool,
+}
+
 pub(crate) struct HubInner {
     streams: RwLock<HashMap<Box<str>, Arc<StreamShared>>>,
     callbacks: RwLock<Arc<HubCallbacks>>,
@@ -290,8 +305,9 @@ pub(crate) struct HubInner {
     unknown_frames: AtomicU64,
     presenter: Mutex<Option<gpui::Task<()>>>,
     /// The app's windows the hub was told about, and whether each is shown (not minimised or
-    /// suspended): viewers in hidden ones don't count.
-    windows: Mutex<Vec<(AnyWindowHandle, bool)>>,
+    /// suspended) and active (focused): viewers in hidden ones (or inactive ones for
+    /// `require_active` streams) don't count.
+    windows: Mutex<Vec<WindowState>>,
     /// Streams pause while only hidden windows view them (off: the old behaviour, for
     /// measurements).
     pause_hidden: AtomicBool,
@@ -515,6 +531,7 @@ impl VideoHub {
                     removed: AtomicBool::new(false),
                     orientation: AtomicU8::new(0),
                     paused: AtomicBool::new(false),
+                    require_active: AtomicBool::new(false),
                 })
             })
             .clone();
@@ -601,13 +618,46 @@ impl VideoHub {
     pub fn set_window_visible(&self, window: AnyWindowHandle, visible: bool) {
         {
             let mut windows = self.inner.windows.lock();
-            match windows.iter_mut().find(|(w, _)| *w == window) {
-                Some((_, shown)) if *shown == visible => return,
-                Some((_, shown)) => *shown = visible,
-                None => windows.push((window, visible)),
+            match windows.iter_mut().find(|w| w.handle == window) {
+                Some(w) if w.visible == visible => return,
+                Some(w) => w.visible = visible,
+                None => windows.push(WindowState {
+                    handle: window,
+                    visible,
+                    active: true,
+                }),
             }
         }
-        log::info!("video: window {:?} {}", window.window_id(), if visible { "shown" } else { "hidden" });
+        log::info!(
+            "video: window {:?} {}",
+            window.window_id(),
+            if visible { "shown" } else { "hidden" }
+        );
+        self.inner.reconsider_all();
+    }
+
+    /// The window `window` gained or lost OS focus (`Window::is_window_active` /
+    /// `decibell_harness::focus::window_active`). Streams marked with [`Stream::set_require_active`]
+    /// pause and clear their picture while no window viewing them is both visible and active, and
+    /// resume with a fresh keyframe when one becomes active again.
+    pub fn set_window_active(&self, window: AnyWindowHandle, active: bool) {
+        {
+            let mut windows = self.inner.windows.lock();
+            match windows.iter_mut().find(|w| w.handle == window) {
+                Some(w) if w.active == active => return,
+                Some(w) => w.active = active,
+                None => windows.push(WindowState {
+                    handle: window,
+                    visible: true,
+                    active,
+                }),
+            }
+        }
+        log::debug!(
+            "video: window {:?} {}",
+            window.window_id(),
+            if active { "active" } else { "inactive" }
+        );
         self.inner.reconsider_all();
     }
 
@@ -742,8 +792,8 @@ fn present_windows(cx: &mut gpui::AsyncApp, windows: &[AnyWindowHandle]) {
 }
 
 impl HubInner {
-    fn any_window_hidden(&self) -> bool {
-        self.windows.lock().iter().any(|(_, shown)| !*shown)
+    fn any_window_blocked(&self) -> bool {
+        self.windows.lock().iter().any(|w| !w.visible || !w.active)
     }
 
     /// Pause or resume every stream as its viewers' windows are now (see [`Self::reconsider`]).
@@ -754,36 +804,82 @@ impl HubInner {
         }
     }
 
-    /// A stream pauses while all its viewers are in hidden windows and resumes when one of them
-    /// is shown again (or a viewer in a window not yet known comes). Timed streams (attachments)
-    /// pause by their own player's `set_visible`.
+    fn should_pause(&self, stream: &StreamShared) -> bool {
+        if stream.is_timed() || stream.removed.load(RELAXED) {
+            return false;
+        }
+        let require_active = stream.require_active.load(RELAXED);
+        if !require_active && !self.pause_hidden.load(RELAXED) {
+            return false;
+        }
+        // Lock order: the windows, then the stream's viewers (nothing takes them the other
+        // way round).
+        let windows = self.windows.lock();
+        let blocked = |w: AnyWindowHandle| {
+            windows
+                .iter()
+                .any(|st| st.handle == w && (!st.visible || (require_active && !st.active)))
+        };
+        let all_blocked = !windows.is_empty()
+            && windows
+                .iter()
+                .all(|st| !st.visible || (require_active && !st.active));
+        let viewers = stream.viewers.lock();
+        !viewers.is_empty()
+            && viewers.iter().all(|v| {
+                if v.keeper {
+                    all_blocked
+                } else if let Some(w) = v.window {
+                    blocked(w)
+                } else {
+                    // Focus-gated streams (own preview) pause immediately when every known
+                    // window is unfocused/hidden so no frame decodes before the first paint.
+                    require_active && all_blocked
+                }
+            })
+    }
+
+    /// A stream pauses while all its viewers are in hidden windows (or unfocused windows when
+    /// `require_active` is set) and resumes when one of them qualifies again. Timed streams
+    /// (attachments) pause by their own player's `set_visible`.
     fn reconsider(&self, stream: &StreamShared) {
         if stream.is_timed() || stream.removed.load(RELAXED) {
             return;
         }
-        let hide = self.pause_hidden.load(RELAXED) && {
-            // Lock order: the windows, then the stream's viewers (nothing takes them the other
-            // way round).
-            let windows = self.windows.lock();
-            let hidden = |w: AnyWindowHandle| windows.iter().any(|(h, shown)| *h == w && !*shown);
-            let all_hidden = !windows.is_empty() && windows.iter().all(|(_, shown)| !*shown);
-            let viewers = stream.viewers.lock();
-            !viewers.is_empty()
-                && viewers.iter().all(|v| if v.keeper { all_hidden } else { v.window.is_some_and(hidden) })
-        };
+        let hide = self.should_pause(stream);
         if hide {
             if stream.viewer_count.load(RELAXED) > 0 && !stream.paused.swap(true, Ordering::AcqRel) {
-                log::info!("video: stream {}: paused (only hidden windows show it)", stream.key);
-                // The decoder thread leaves (keeping the picture: see `decoder_thread`), the core
-                // stops delivering.
+                let clear_surface = stream.require_active.load(RELAXED);
+                log::info!(
+                    "video: stream {}: paused ({})",
+                    stream.key,
+                    if clear_surface {
+                        "window unfocused or hidden"
+                    } else {
+                        "only hidden windows show it"
+                    }
+                );
+                // The decoder thread leaves (keeping the picture for normal streams, clearing it
+                // for focus-gated previews), and the core stops delivering.
                 stream.queue.stop();
+                if clear_surface {
+                    stream.has_picture.store(false, RELAXED);
+                    stream.target.clear();
+                    self.release(stream);
+                }
                 let callbacks = self.callbacks.read().clone();
                 (callbacks.interest)(&stream.key, false);
+                if clear_surface {
+                    self.event(stream, StreamEvent::Paused);
+                }
             }
         } else if stream.paused.swap(false, Ordering::AcqRel)
             && stream.viewer_count.load(RELAXED) > 0
         {
-            log::info!("video: stream {}: resumed (shown again): asking for a keyframe", stream.key);
+            log::info!(
+                "video: stream {}: resumed (shown again): asking for a keyframe",
+                stream.key
+            );
             // The reference chain broke while paused: decode from a fresh keyframe (the queue
             // gates deltas until one), as the renderer does on `visibilitychange`.
             stream.queue.start();
@@ -959,8 +1055,10 @@ fn decoder_thread(hub: Arc<HubInner>, stream: Arc<StreamShared>) {
     drop(decoding);
     counters.clear_decoder();
     counters.presentation_paused();
-    // A pause keeps the last picture for when the window is shown again.
-    if stopped && !stream.paused.load(Ordering::Acquire) {
+    // A normal visibility pause keeps the last picture for when the window is shown again;
+    // a focus-gated stream (own preview) clears it so no in-flight frame stays visible after
+    // focus leaves.
+    if stopped && (!stream.paused.load(Ordering::Acquire) || stream.require_active.load(Ordering::Acquire)) {
         stream.target.clear();
         hub.release(&stream);
     }
@@ -1118,6 +1216,11 @@ fn decode_one(
     match result {
         Ok(0) => {}
         Ok(_) => {
+            if stream.paused.load(Ordering::Acquire) && stream.require_active.load(Ordering::Acquire) {
+                // Focus left while this frame was decoding: drop it instead of publishing over
+                // the paused state.
+                return;
+            }
             decoding.pictures += 1;
             decoding.last_picture = counters.frame_published(serial, arrived, handed);
             stream.dirty.store(true, Ordering::Release);
@@ -1343,16 +1446,22 @@ impl Stream {
             if self.shared.stalled.swap(false, Ordering::AcqRel) {
                 self.hub.event(&self.shared, StreamEvent::Resumed);
             }
-            self.shared.queue.start();
-            if !self.shared.is_timed() {
-                let callbacks = self.hub.callbacks.read().clone();
-                (callbacks.interest)(&self.shared.key, true);
-                self.shared.last_keyframe_request_ms.store(0, RELAXED);
-                self.hub.request_keyframe(&self.shared);
+            if !self.shared.is_timed() && self.hub.should_pause(&self.shared) {
+                self.shared.paused.store(true, Ordering::Release);
+                if self.shared.require_active.load(RELAXED) {
+                    self.hub.event(&self.shared, StreamEvent::Paused);
+                }
+            } else {
+                self.shared.queue.start();
+                if !self.shared.is_timed() {
+                    let callbacks = self.hub.callbacks.read().clone();
+                    (callbacks.interest)(&self.shared.key, true);
+                    self.shared.last_keyframe_request_ms.store(0, RELAXED);
+                    self.hub.request_keyframe(&self.shared);
+                }
             }
-        }
-        if self.shared.paused.load(RELAXED) {
-            // A viewer in a window not known yet counts as shown.
+        } else if !first && self.shared.paused.load(RELAXED) {
+            // A viewer in a window not known yet counts as shown (unless focus-gated).
             self.hub.reconsider(&self.shared);
         }
         Viewer {
@@ -1432,6 +1541,21 @@ impl Stream {
     /// Whether the stream has a decoder thread right now.
     pub fn is_decoding(&self) -> bool {
         self.shared.queue.has_consumer()
+    }
+
+    /// Whether the stream is currently paused because no qualifying window shows it.
+    pub fn is_paused(&self) -> bool {
+        self.shared.paused.load(Ordering::Acquire)
+    }
+
+    /// Require the viewing window to be OS-active (focused), not merely visible. Used for our
+    /// own stream preview so decoding stops and the picture clears when the user focuses another
+    /// application (such as a game on another monitor), and resumes immediately with a keyframe
+    /// when Decibell regains focus.
+    pub fn set_require_active(&self, require: bool) {
+        if self.shared.require_active.swap(require, Ordering::AcqRel) != require {
+            self.hub.reconsider(&self.shared);
+        }
     }
 
     /// Decode this stream in software from its next decoder on (`false`: with every decoder
@@ -1526,8 +1650,8 @@ impl Viewer {
                 _ => false,
             }
         };
-        if changed && self.inner.stream.hub.any_window_hidden() {
-            // Its window is known now: it may be a hidden one.
+        if changed && self.inner.stream.hub.any_window_blocked() {
+            // Its window is known now: it may be hidden or unfocused.
             self.inner.stream.hub.reconsider(&self.inner.stream.shared);
         }
     }
@@ -1583,8 +1707,8 @@ impl Drop for ViewerInner {
                 .release_pending
                 .store(true, Ordering::Release);
             self.stream.hub.signal.notify();
-        } else if !last && self.stream.hub.any_window_hidden() {
-            // The viewers left may all be in hidden windows.
+        } else if !last && self.stream.hub.any_window_blocked() {
+            // The viewers left may all be in hidden or unfocused windows.
             self.stream.hub.reconsider(shared);
         }
     }
@@ -1918,6 +2042,81 @@ mod tests {
         wait_for("the decoder thread to leave", || hub.decoder_threads() == 0);
         drop(viewer);
         assert_eq!(log.lock().last().map(String::as_str), Some("interest 9 false"));
+    }
+
+    #[test]
+    fn focus_gated_stream_pauses_on_unfocus_and_keeper_starts_paused_when_hidden() {
+        let hub = VideoHub::headless();
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
+        hub.set_callbacks(HubCallbacks {
+            request_keyframe: Box::new({
+                let log = log.clone();
+                move |key| log.lock().push(format!("keyframe {key}"))
+            }),
+            interest: Box::new({
+                let log = log.clone();
+                move |key, on| log.lock().push(format!("interest {key} {on}"))
+            }),
+            event: Box::new({
+                let log = log.clone();
+                move |key, event| log.lock().push(format!("event {key} {event:?}"))
+            }),
+        });
+        let main = window(1);
+        hub.set_window_visible(main, true);
+        hub.set_window_active(main, true);
+
+        // Regular stream and own (focus-gated) stream both viewed in `main`.
+        let remote = hub.stream("20");
+        let own = hub.stream("10");
+        own.set_require_active(true);
+        let remote_viewer = remote.viewer();
+        remote_viewer.shown_in(main);
+        let own_viewer = own.viewer();
+        own_viewer.shown_in(main);
+        assert!(!remote.is_paused());
+        assert!(!own.is_paused());
+        log.lock().clear();
+
+        // Window loses focus while staying visible (e.g. second monitor while gaming):
+        // remote stream keeps running, own stream pauses and emits `Paused`.
+        hub.set_window_active(main, false);
+        assert!(!remote.is_paused(), "remote stream stays active while window is visible");
+        assert!(own.is_paused(), "focus-gated own stream pauses while window is unfocused");
+        assert_eq!(*log.lock(), ["interest 10 false", "event 10 Paused"]);
+        log.lock().clear();
+
+        // Refocusing immediately resumes own stream with a keyframe request.
+        hub.set_window_active(main, true);
+        assert!(!own.is_paused());
+        assert_eq!(*log.lock(), ["interest 10 true", "keyframe 10"]);
+        log.lock().clear();
+
+        // Creating a first viewer for a focus-gated stream while unfocused starts paused
+        // without enabling interest or requesting a keyframe.
+        drop(own_viewer);
+        hub.set_window_active(main, false);
+        log.lock().clear();
+        let own_unfocused = own.viewer();
+        assert!(own.is_paused(), "own viewer created while unfocused starts paused");
+        assert_eq!(*log.lock(), ["event 10 Paused"]);
+        log.lock().clear();
+        hub.set_window_active(main, true);
+        assert!(!own.is_paused());
+        assert_eq!(*log.lock(), ["interest 10 true", "keyframe 10"]);
+        drop(own_unfocused);
+
+        // Creating a keeper while every window is hidden starts paused immediately.
+        drop(remote_viewer);
+        hub.set_window_visible(main, false);
+        log.lock().clear();
+        let hidden_keeper = remote.keeper();
+        assert!(remote.is_paused(), "keeper created while all windows hidden starts paused");
+        assert!(log.lock().is_empty(), "no interest/keyframe while hidden: {:?}", log.lock());
+        hub.set_window_visible(main, true);
+        assert!(!remote.is_paused());
+        assert_eq!(*log.lock(), ["interest 20 true", "keyframe 20"]);
+        drop(hidden_keeper);
     }
 
     /// A platform with scripted hardware decoders (software decode underneath, so pictures are

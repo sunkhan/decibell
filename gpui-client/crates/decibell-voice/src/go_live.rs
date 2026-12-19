@@ -1400,22 +1400,30 @@ impl GoLiveDialog {
                     let group = SharedString::from(format!("source:{id}"));
                     let this_entity = this_entity.clone();
 
+                    let frame_top_radius = (theme.radius_md - px(1.)).max(px(0.));
                     let frame = div()
                         .relative()
                         .w_full()
                         .aspect_ratio(16. / 9.)
                         .overflow_hidden()
+                        .rounded_t(frame_top_radius)
                         .border_b_1()
                         .border_color(theme.color_border_divider)
                         .bg(theme.color_bg_darkest)
                         .when_some(source.still.clone(), |this, still| {
-                            this.child(img(ImageSource::Render(still)).size_full().object_fit(ObjectFit::Contain))
+                            this.child(
+                                img(ImageSource::Render(still))
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain)
+                                    .rounded_t(frame_top_radius),
+                            )
                         })
                         .when(is_starting_this, |this| {
                             this.child(
                                 div()
                                     .absolute()
                                     .inset_0()
+                                    .rounded_t(frame_top_radius)
                                     .flex()
                                     .items_center()
                                     .justify_center()

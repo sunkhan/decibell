@@ -563,7 +563,7 @@ pub fn action_button(
 }
 
 impl Render for StreamTile {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::trace("StreamTile");
         let d = self.data.clone();
         let owner = d.info.owner_uid;
@@ -578,6 +578,7 @@ impl Render for StreamTile {
         let poster_shown = self.viewer.is_none() && thumbnail.is_some();
         let image_cache = poster_shown.then(|| decibell_common::shared_image_cache(cx));
         let state = StreamStates::global(cx).read(cx).get(owner);
+        let preview_paused = d.own && (state.paused || !decibell_harness::focus::window_focused(window, cx));
         let (has_picture, stalled) = (
             state.picture.is_some(),
             state.stalled && self.viewer.as_ref().is_some_and(|v| v.stream().is_stalled()),
@@ -585,14 +586,18 @@ impl Render for StreamTile {
         let theme = cx.theme();
         let height = crate::layout::tile_height(d.width);
         let radius = theme.radius_lg;
+        let inner = (radius - px(1.)).max(px(0.));
         let can_watch = d.blocked.is_none();
 
         let content: AnyElement = match &self.viewer {
             Some(viewer) => div()
                 .size_full()
                 .relative()
-                .child(VideoView::new(viewer).fit(Fit::Cover).rounded(radius))
-                .when(!has_picture, |this| {
+                .child(VideoView::new(viewer).fit(Fit::Cover).rounded(inner))
+                .when(preview_paused, |this| {
+                    this.child(crate::scrim::preview_paused(height < 160., cx).rounded(inner))
+                })
+                .when(!preview_paused && !has_picture, |this| {
                     this.child(
                         div()
                             .absolute()
@@ -603,14 +608,16 @@ impl Render for StreamTile {
                             .child(Spinner::new().size(px(32.)).color(theme.color_accent)),
                     )
                 })
-                .when(has_picture && stalled, |this| this.child(div().absolute().inset_0().rounded(radius).overflow_hidden().child(crate::scrim::reconnecting(cx))))
+                .when(!preview_paused && has_picture && stalled, |this| {
+                    this.child(crate::scrim::reconnecting(cx).rounded(inner))
+                })
                 .into_any_element(),
             None => match thumbnail.zip(image_cache) {
                 Some((image, cache)) => img(ImageSource::Image(image))
                     .image_cache(&cache)
                     .size_full()
                     .object_fit(ObjectFit::Cover)
-                    .rounded(radius)
+                    .rounded(inner)
                     .into_any_element(),
                 None => div()
                     .size_full()
@@ -633,7 +640,7 @@ impl Render for StreamTile {
                 div()
                     .absolute()
                     .inset_0()
-                    .rounded(radius)
+                    .rounded(inner)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -717,7 +724,7 @@ impl Render for StreamTile {
                 div()
                     .absolute()
                     .inset_0()
-                    .rounded(radius)
+                    .rounded(inner)
                     .flex()
                     .flex_wrap()
                     .content_center()

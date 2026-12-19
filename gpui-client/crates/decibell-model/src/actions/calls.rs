@@ -505,6 +505,9 @@ pub fn announce_stream_start(model: &Model, live: &LiveStream, cx: &mut App) {
         takeover_friends_only,
     };
     model.live.voice.streams.update(cx, |s, cx| s.call_started(info, cx));
+    if me > 0 {
+        model.live.voice.watching.update(cx, |w, cx| w.add(me, cx));
+    }
 }
 
 /// Our stream ended inside the active call. No-op outside a call.
@@ -547,11 +550,31 @@ pub fn watch_call_stream(owner: Uid, cx: &mut App) {
     });
 }
 
-/// Leave `owner`'s stream (full view + mini player).
+/// Leave `owner`'s stream (full view + mini player). Our own stream stays watched while live
+/// (decoding is focus-gated instead), so closing its preview returns to the tiles.
 pub fn unwatch_call_stream(owner: Uid, cx: &mut App) {
     let Some(model) = model(cx) else { return };
     super::takeover::viewer_release_if_host(owner, cx);
-    if owner != model.auth.read(cx).uid {
+    let me = model.auth.read(cx).uid;
+    if owner == me && me > 0 {
+        let own_live = model.live.voice.own_stream.read(cx).is_live()
+            || model.live.voice.streams.read(cx).is_live_in_call(me);
+        if own_live {
+            model.live.voice.watching.update(cx, |w, cx| {
+                if w.focused == Some(me) {
+                    if w.fullscreen {
+                        w.set_fullscreen(false, cx);
+                    }
+                    w.set_focused(None, cx);
+                }
+                if w.pip == Some(me) {
+                    w.set_pip(None, cx);
+                }
+            });
+            return;
+        }
+    }
+    if owner != me {
         let watch = model.live.calls.read(cx).transport().watch_stream(false);
         cx.spawn(async move |_| {
             let _ = watch.await;

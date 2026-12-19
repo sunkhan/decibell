@@ -245,8 +245,9 @@ impl Dock {
     pub fn size(&self, cx: &App) -> gpui::Size<gpui::Pixels> {
         let model = Model::global(cx);
         let streaming = model.live.voice.own_stream.read(cx).is_live();
+        let me = model.auth.read(cx).uid;
         let show_share = self.can_stream || streaming;
-        let show_stop_watching = self.focused.is_some();
+        let show_stop_watching = self.focused.is_some_and(|u| u != me);
         let mut items: Vec<f32> = vec![BUTTON, BUTTON, BUTTON];
         if show_share || show_stop_watching {
             items.push(DIVIDER);
@@ -286,10 +287,11 @@ impl Render for Dock {
         let show_muted_bubble = self.fullscreen && decibell_shell::shows_muted_bubble(muted_speaking, speak_blocked);
         decibell_shell::probes::flag("fs-muted-speaking-shown", show_muted_bubble);
         let streaming = model.live.voice.own_stream.read(cx).is_live();
+        let me = model.auth.read(cx).uid;
         let show_share = self.can_stream || streaming;
         let show_audio = show_share && streaming_audio_button_shown(cx);
         let focused = self.focused;
-        let show_stop = focused.is_some();
+        let show_stop = focused.is_some_and(|u| u != me);
         let show_mid_divider = show_share || show_stop;
 
         let takeover_state = viewer_dock_state(focused, cx);
@@ -364,7 +366,7 @@ impl Render for Dock {
             animated_slot(audio_t, BUTTON, btn)
         }).flatten();
         let stop_slot = (stop_t > 0.001).then(|| {
-            let btn = if let Some(uid) = focused {
+            let btn = if let Some(uid) = focused.filter(|u| *u != me) {
                 dock_button(
                     "dock-stop-watching",
                     "Stop watching",

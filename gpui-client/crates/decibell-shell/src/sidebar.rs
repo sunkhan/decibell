@@ -65,6 +65,7 @@ pub fn sidebar_frame(id: &'static str, width: f32, padding_bottom: Pixels, t: &I
         .flex_col()
         .w(px(width))
         .h_full()
+        .rounded_l((t.radius_lg - px(1.)).max(px(0.)))
         .border_r_1()
         .border_color(t.color_border)
         .bg(t.color_bg_dark)

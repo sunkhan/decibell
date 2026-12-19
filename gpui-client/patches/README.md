@@ -40,6 +40,7 @@ folder applied in lexical order. Pin: `a3ce8d5e88e35697b2ba1cf9cb3c6816089b8281`
 | `0056-gpui-cursor-clip.patch` | `Window::set_cursor_clip(Option<Bounds<Pixels>>)` (`PlatformWindow::set_cursor_clip`): confines the visible cursor to a sub-rectangle of the window (Windows `ClipCursor` re-applied on `WM_MOVE`/`WM_SIZE`, Wayland `zwp_pointer_constraints_v1::confine_pointer` with a `wl_region`, X11 `grab_pointer` + motion clamp). Auto-releases on focus loss, minimize, or window close; yields to `set_pointer_lock`. | Remote game takeover edge-panning in RTS/MOBA games (Dota 2, LoL, etc.) in both windowed and fullscreen modes without the cursor escaping onto adjacent UI or another monitor. |
 | `0057-gpui-scene-scale.patch` | `Window::with_scene_scale(center, scale, f)` (`Scene::scale`, `Primitive::scale_around`, `PathTiles::scaled_around`): uniformly scales every scene primitive inserted within a paint closure around a center point in scaled pixels (including replayed cached views and animated sprites). No-op when `scale == 1.0`. | Smooth center-origin pop-in and shrink-out modal/dialog animations without layout reflow, text re-wrapping, or per-frame rasterization. |
 | `0059-gpui-external-url-drag.patch` | `Window::start_external_url_drag(url, title)` (`PlatformWindow::start_external_url_drag`): native outbound OS drag-and-drop carrying a URL across Windows OLE `DoDragDrop` (`UniformResourceLocatorW`, `UniformResourceLocator`, `text/x-moz-url`, `CF_UNICODETEXT`, `CF_TEXT` posted via `WM_GPUI_START_EXTERNAL_URL_DRAG`, plus fixing `WindowsDragDropHandler` to reject non-`CF_HDROP` drags over self), Wayland (`wl_data_device::start_drag` with multi-MIME `ExternalDrag`), and X11 outbound XDND (`XdndSelection` + `XdndTypeList`). | Clicking and dragging chat links and link preview titles out to a browser tab bar, address bar, bookmarks bar, or desktop. |
+| `0060-windows-grab-cursors.patch` | `gpui_windows::util::load_cursor`: builds cached, DPI-scaled 32-bit BGRA open-hand (`CursorStyle::OpenHand`) and closed-hand (`CursorStyle::ClosedHand`) cursors via `CreateIconFromResourceEx` (`LR_DEFAULTSIZE`). | Windows has no stock `IDC_GRAB`/`IDC_GRABBING` system cursor, so GPUI fell back to `IDC_ARROW` for `cursor_grab()` / `cursor_grabbing()` (zoomed streams, image viewer minimap, picture editor). |
 
 ## How the patches are applied
 
@@ -952,3 +953,13 @@ Upstream: plausible, as a test-support convenience.
 **Why.** Remote game takeover in RTS/MOBA games (such as Dota 2) relies on pushing the visible cursor to the edges of the stream picture for camera edge-panning without escaping into surrounding app chrome, letterbox bars, or a second monitor.
 
 **Cost.** Zero when confinement is `None`. Upstream: yes.
+
+## 0060: Windows grab and grabbing hand cursors
+
+`crates/gpui_windows/src/util.rs` (+148).
+
+**What.** Handles `CursorStyle::OpenHand` (`cursor_grab()`) and `CursorStyle::ClosedHand` (`cursor_grabbing()`) in `gpui_windows::util::load_cursor` by building 32-bit BGRA `RT_CURSOR` resources (crisp 1px black outline, white fill, subtle Aero drop shadow) and creating cached `HCURSOR` handles via `CreateIconFromResourceEx(..., LR_DEFAULTCOLOR | LR_DEFAULTSIZE)`, which scales both the bitmap and the hotspot to `SM_CXCURSOR` × `SM_CYCURSOR` on HiDPI displays.
+
+**Why.** Windows has no built-in open-hand or closed-hand `IDC_*` system cursor, so GPUI previously mapped both styles to `IDC_ARROW` on Windows, breaking grab/grabbing cursors on zoomed streams, the image viewer minimap, and the picture editor.
+
+**Cost.** Two lazy `OnceLock<SafeCursor>` allocations on first use; zero ongoing cost. Upstream: yes.

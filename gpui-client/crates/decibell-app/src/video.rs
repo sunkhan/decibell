@@ -205,17 +205,23 @@ pub fn install(model: &Model, cx: &mut App) {
     .detach();
 }
 
-/// Tell the hub whether `window` is shown, now and at each change (minimised, suspended by the
-/// compositor: `Window::is_visible`): a stream seen only in a hidden window stops decoding and is
-/// asked for a keyframe when the window comes back (`StreamVideoPlayer.tsx`'s
-/// `visibilitychange`). The stream's sound is the core's and goes on.
-pub fn follow_window_visibility(window: &mut Window, cx: &mut App) {
+/// Tell the hub whether `window` is shown and active (focused), now and at each change
+/// (minimised, suspended by the compositor: `Window::is_visible`; OS focus:
+/// `decibell_harness::focus::window_active`): a stream seen only in a hidden window stops
+/// decoding and is asked for a keyframe when the window comes back (`StreamVideoPlayer.tsx`'s
+/// `visibilitychange`), while a focus-gated stream (our own preview) stops decoding and clears
+/// its picture whenever the window is unfocused. The stream's sound is the core's and goes on.
+pub fn follow_window_visibility<T: 'static>(window: &mut Window, cx: &mut gpui::Context<T>) {
     let hub = VideoHub::global(cx);
     let handle = window.window_handle();
     hub.set_window_visible(handle, window.is_visible());
-    window
-        .observe_window_visibility(move |visibility, _, _| hub.set_window_visible(handle, visibility.is_visible()))
-        .detach();
+    hub.set_window_active(handle, decibell_harness::focus::window_active(window, cx));
+    for sub in decibell_harness::focus::observe_window_focus(window, cx, move |_, window, cx| {
+        hub.set_window_visible(handle, window.is_visible());
+        hub.set_window_active(handle, decibell_harness::focus::window_active(window, cx));
+    }) {
+        sub.detach();
+    }
 }
 
 /// Run the capability probe once `window`'s first frame is on screen (the app's main window):

@@ -199,10 +199,6 @@ struct Resize {
 pub struct MiniPlayer {
     viewer: Option<(Uid, Viewer)>,
     visible: bool,
-    /// Last live stream uid considered for PiP (switching streams clears any prior dismissal).
-    tracked_stream: Option<Uid>,
-    /// Dismissed via `×`: stays hidden until the user returns to the stream and leaves again.
-    dismissed: bool,
     /// The main view's bounds (window coordinates), as last laid out.
     main: Rc<Cell<Bounds<Pixels>>>,
     drag: Option<Drag>,
@@ -222,6 +218,7 @@ impl MiniPlayer {
         let voice = model.live.voice.clone();
         let ui = VoiceUi::global(cx);
         let mut last_vol = ui.read(cx).stream_gain.volume;
+        let mut last_dismissed = ui.read(cx).mini_dismissed;
         let subs = vec![
             cx.observe(&voice.watching, |this, _, cx| this.follow_now(cx)),
             cx.observe(&voice.streams, |this, _, cx| this.follow_now(cx)),
@@ -230,7 +227,14 @@ impl MiniPlayer {
             cx.observe(&model.dm.list, |this, _, cx| this.follow_now(cx)),
             cx.observe(&model.settings, |this, _, cx| this.follow_now(cx)),
             cx.observe(&ui, move |this, ui, cx| {
-                let vol = ui.read(cx).stream_gain.volume;
+                let (vol, dismissed) = {
+                    let u = ui.read(cx);
+                    (u.stream_gain.volume, u.mini_dismissed)
+                };
+                if dismissed != last_dismissed {
+                    last_dismissed = dismissed;
+                    this.follow_now(cx);
+                }
                 if vol != last_vol {
                     last_vol = vol;
                     if this.visible {
@@ -251,8 +255,6 @@ impl MiniPlayer {
         let mut this = Self {
             viewer: None,
             visible: false,
-            tracked_stream: None,
-            dismissed: false,
             main: Rc::new(Cell::new(Bounds::default())),
             drag: None,
             ghost_timer: None,
@@ -289,14 +291,9 @@ impl MiniPlayer {
         let dm_shows_stream = call_peer.is_some() && view == ActiveView::Dm && dm_peer == call_peer;
         let away_from_stream = view != ActiveView::Voice && !dm_shows_stream;
 
-        // Returning to the stream view (or changing/stopping the stream) clears any prior dismissal
-        // so the mini player reappears the next time the user leaves the stream view.
-        if !away_from_stream || stream != self.tracked_stream {
-            self.dismissed = false;
-        }
-        self.tracked_stream = stream;
+        let dismissed = VoiceUi::global(cx).update(cx, |u, cx| u.sync_mini_dismiss(stream, away_from_stream, cx));
 
-        let visible = enabled && stream.is_some() && away_from_stream && !self.dismissed;
+        let visible = enabled && stream.is_some() && away_from_stream && !dismissed;
         let uid = stream.filter(|_| visible);
         self.nickname.follow(voice.session.read(cx).server, uid.unwrap_or(0), cx);
         let changed = uid != self.viewer.as_ref().map(|(u, _)| *u) || visible != self.visible;
@@ -368,7 +365,7 @@ impl MiniPlayer {
     /// Dismisses the mini player without stopping the watched stream. Returning to the stream
     /// view and navigating away again brings it back.
     fn dismiss(&mut self, cx: &mut Context<Self>) {
-        self.dismissed = true;
+        VoiceUi::global(cx).update(cx, |u, cx| u.dismiss_mini(cx));
         self.follow_now(cx);
     }
 
@@ -533,6 +530,7 @@ impl Render for MiniPlayer {
         let name = display_name(server, uid, &account_name, cx);
         decibell_shell::probes::text("mini-name", &name);
         let state = crate::video_events::StreamStates::global(cx).read(cx).get(uid);
+        let preview_paused = own && (state.paused || !decibell_harness::focus::window_focused(window, cx));
         let (has_picture, stalled) = (state.picture.is_some(), state.stalled && viewer.stream().is_stalled());
         let muted = !own && VoiceUi::try_global(cx).is_some_and(|ui| ui.read(cx).stream_gain.volume == 0);
         let dragging = self.drag.is_some();
@@ -821,7 +819,10 @@ impl Render for MiniPlayer {
             )
             .children(decibell_shell::probes::probe("mini-player"))
             .child(div().absolute().inset_0().child(VideoView::new(&viewer).fit(Fit::Contain).rounded(px(CARD_RADIUS - 1.))))
-            .when(!has_picture, |this| {
+            .when(preview_paused, |this| {
+                this.child(crate::scrim::preview_paused(true, cx).rounded(px(CARD_RADIUS - 1.)))
+            })
+            .when(!preview_paused && !has_picture, |this| {
                 this.child(
                     div()
                         .absolute()
@@ -832,8 +833,8 @@ impl Render for MiniPlayer {
                         .child(decibell_ui::Spinner::new().size(px(28.)).color(theme.color_accent)),
                 )
             })
-            .when(has_picture && stalled, |this| {
-                this.child(div().absolute().inset_0().rounded(px(CARD_RADIUS - 1.)).overflow_hidden().child(crate::scrim::reconnecting(cx)))
+            .when(!preview_paused && has_picture && stalled, |this| {
+                this.child(crate::scrim::reconnecting(cx).rounded(px(CARD_RADIUS - 1.)))
             })
             .children(rest_pill)
             .children(hover_bar)

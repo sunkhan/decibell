@@ -322,6 +322,44 @@ fn streams_in_the_connected_channel(cx: &mut TestAppContext) {
     model.live.voice.streams.read_with(cx, |s, _| assert!(s.of_user(9).is_some(), "other channels keep theirs"));
 }
 
+/// Our own stream is always watched while live in the connected channel, survives switching
+/// between other streams, unfocuses on `stop_watching_stream(ME)` without unwatching, and leaves
+/// `watching` once the stream ends.
+#[gpui::test]
+fn own_stream_stays_watched_while_live(cx: &mut TestAppContext) {
+    let model = signed_in(cx);
+    cx.update(|cx| crate::actions::voice::enter_channel(&model, key("lounge"), true, false, cx));
+    deliver(&model, cx, [streams("lounge", &[ME, 2, 3])]);
+    model.live.voice.watching.read_with(cx, |w, _| {
+        assert_eq!(w.list(), &[ME], "own stream is watched automatically once live");
+        assert_eq!(w.focused, None, "auto-watching own stream does not steal focus");
+    });
+
+    // Focusing own stream then calling `stop_watching_stream(ME)` returns to the grid while
+    // keeping our own stream watched.
+    cx.update(|cx| crate::actions::voice::focus_stream(ME, cx));
+    model.live.voice.watching.read_with(cx, |w, _| assert_eq!(w.focused, Some(ME)));
+    cx.update(|cx| crate::actions::voice::stop_watching_stream(ME, cx));
+    model.live.voice.watching.read_with(cx, |w, _| {
+        assert_eq!(w.list(), &[ME]);
+        assert_eq!(w.focused, None);
+    });
+
+    // Watching and switching between other people's streams never unwatches our own.
+    cx.update(|cx| crate::actions::voice::focus_stream(2, cx));
+    cx.update(|cx| crate::actions::voice::switch_to_stream(3, cx));
+    model.live.voice.watching.read_with(cx, |w, _| {
+        assert_eq!(w.list(), &[ME, 3]);
+        assert_eq!(w.focused, Some(3));
+    });
+
+    // Once our own stream ends, it leaves `watching`.
+    deliver(&model, cx, [streams("lounge", &[3])]);
+    model.live.voice.watching.read_with(cx, |w, _| {
+        assert_eq!(w.list(), &[3]);
+    });
+}
+
 /// Strict voice: without keys the passphrase prompt opens instead of a join.
 #[gpui::test]
 fn no_keys_no_voice(cx: &mut TestAppContext) {

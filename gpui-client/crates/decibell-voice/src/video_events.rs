@@ -30,6 +30,7 @@ pub fn video_event(key: &str, event: StreamEvent) {
         StreamEvent::BackendFailed { backend, reason } => log::warn!("[video] {key}: {} gave up, trying the next decoder: {reason}", backend.label()),
         StreamEvent::Stalled => log::warn!("[video] {key}: no picture for {} s, reconnecting", decibell_video::STALLED_AFTER.as_secs()),
         StreamEvent::Resumed => log::info!("[video] {key}: pictures again"),
+        StreamEvent::Paused => log::debug!("[video] {key}: preview paused"),
         StreamEvent::Picture { .. } => {}
     }
     if let Some(tx) = TX.get().and_then(|m| m.lock().ok()).and_then(|g| g.clone()) {
@@ -46,6 +47,10 @@ pub struct StreamState {
     /// The stream had a picture and has had no new one for `decibell_video::STALLED_AFTER`
     /// (`StreamVideoPlayer`'s `stalled`): the views draw [`crate::scrim::reconnecting`] over it.
     pub stalled: bool,
+    /// Focus-gated stream (our own preview) paused because Decibell isn't focused; stays set
+    /// until the first fresh [`StreamEvent::Picture`] lands after focus returns so views never
+    /// flash a spinner or stale footage.
+    pub paused: bool,
 }
 
 #[derive(Default)]
@@ -83,11 +88,17 @@ impl StreamStates {
             StreamEvent::Picture { width, height } => {
                 state.picture = Some((*width, *height));
                 state.stalled = false;
+                state.paused = false;
             }
             StreamEvent::DecoderOpened { path, .. } => state.path = Some(*path),
             StreamEvent::FellBackToSoftware { .. } => state.path = Some(DecodePath::Software),
             StreamEvent::Stalled => state.stalled = true,
             StreamEvent::Resumed => state.stalled = false,
+            StreamEvent::Paused => {
+                state.paused = true;
+                state.picture = None;
+                state.stalled = false;
+            }
             // A new decoder waits for a keyframe: the last picture stays on screen meanwhile.
             // (A decoder given up for the next in the order is the same: `DecoderOpened` follows.)
             StreamEvent::DecoderError { .. } | StreamEvent::BackendFailed { .. } | StreamEvent::DeviceLost => {}

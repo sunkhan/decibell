@@ -104,6 +104,15 @@ impl VideoRecvPath {
         };
         if packet_type == self.accepted_video_type {
             if let Some(frag) = VideoFragment::parse(dgram) {
+                let want = sender_id_slice(frag.sender_id)
+                    .is_some_and(|id| super::is_watched(id) && events::is_stream_frame_sink(id));
+                if !want {
+                    // Paused or unwatched stream: drop before touching the
+                    // reassembly buffer or frame pool, and clear any partial
+                    // state so maintenance stops sending NACKs/PLIs.
+                    self.receiver.remove_sender(frag.sender_id);
+                    return Control::None;
+                }
                 // The receiver keys every piece of state by sender, so
                 // concurrent streams reassemble independently and frames
                 // come back already in delivery order per streamer.
@@ -113,6 +122,12 @@ impl VideoRecvPath {
         } else if packet_type == PACKET_TYPE_FEC {
             // Only a full-size FEC datagram parses (see FecFragment).
             if let Some(fec) = FecFragment::parse(dgram) {
+                let want = sender_id_slice(fec.sender_id)
+                    .is_some_and(|id| super::is_watched(id) && events::is_stream_frame_sink(id));
+                if !want {
+                    self.receiver.remove_sender(fec.sender_id);
+                    return Control::None;
+                }
                 self.receiver.process_fec(&fec, &mut self.ready);
                 self.deliver_ready(true, deliver);
             }
@@ -277,6 +292,12 @@ impl VideoRecvPath {
         });
         None
     }
+}
+
+/// Zero-allocation slice view of a null-padded wire sender id.
+fn sender_id_slice(id: &[u8; super::packet::SENDER_ID_SIZE]) -> Option<&str> {
+    let end = id.iter().position(|&b| b == 0).unwrap_or(id.len());
+    std::str::from_utf8(&id[..end]).ok()
 }
 
 /// HEVC/AV1 keyframes carry the sender's decoder description in-band:
@@ -618,6 +639,53 @@ mod tests {
         let ping = crate::media::packet::UdpAudioPacket::new_ping("me", 1).to_bytes();
         assert_eq!(path.on_datagram(&ping, &mut |_| {}), Control::PingEcho);
         assert_eq!(path.on_datagram(&[], &mut |_| {}), Control::None);
+    }
+
+    /// Paused (sink disabled while watched) streams skip reassembly and FEC,
+    /// clear partial frames so maintenance generates no NACKs/PLIs, and resume
+    /// cleanly on the next keyframe once the sink is re-enabled.
+    #[test]
+    fn paused_sink_skips_reassembly_and_resumes_cleanly() {
+        static POOL: std::sync::LazyLock<FramePool> = std::sync::LazyLock::new(|| FramePool::new(8, 256 * 1024));
+        const KEY: &str = "4247";
+        watch(KEY);
+
+        let frames = vec![
+            (true, bytes(10, 4_000)),
+            (false, bytes(11, 4_000)),
+            (true, bytes(12, 4_000)),
+        ];
+        let (dgrams, starts) = datagrams(KEY, &frames, 1, None, true);
+        let mut path = VideoRecvPath::new(None, Instant::now(), &POOL);
+        let mut got = Vec::new();
+
+        // Feed only the first fragment of frame 0 so it sits incomplete in
+        // frames_in_progress, then disable the sink (app minimized / hidden).
+        path.on_datagram(&dgrams[starts[0]], &mut |f| got.push(f));
+        assert!(path.receiver().has_pending(), "partial frame is pending before pause");
+
+        events::set_stream_frame_sink(KEY, false);
+        // Feeding remaining packets of frame 0 + frame 1 must drop immediately
+        // and purge the sender's partial state.
+        for d in &dgrams[starts[0] + 1..starts[2]] {
+            assert_eq!(path.on_datagram(d, &mut |f| got.push(f)), Control::None);
+        }
+        assert!(got.is_empty(), "no frames delivered while sink is off");
+        assert!(!path.receiver().has_pending(), "partial state cleared while paused");
+        let (nacks, plis) = path.receiver().check_missing();
+        assert!(nacks.is_empty() && plis.is_empty(), "no NACKs or PLIs while paused");
+
+        // Resume: re-enable sink and feed the new keyframe (frame 2).
+        events::set_stream_frame_sink(KEY, true);
+        for d in &dgrams[starts[2]..] {
+            assert_eq!(path.on_datagram(d, &mut |f| got.push(f)), Control::None);
+        }
+        assert_eq!(got.len(), 1, "keyframe after resume delivered immediately");
+        assert!(got[0].keyframe);
+        assert_eq!(&got[0].data[..], &frames[2].1[..]);
+
+        events::set_stream_frame_sink(KEY, false);
+        crate::media::watch_stream_remove(KEY);
     }
 
     fn video_packet_keyframe_request() -> Vec<u8> {

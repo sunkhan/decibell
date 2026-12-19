@@ -1517,6 +1517,7 @@ fn stream_menu(
         );
     }
 
+    let own = owner == me && me > 0;
     let stop_bg = error.opacity(0.1);
     let stop_row = div()
         .id("stream-menu-stop")
@@ -1535,11 +1536,15 @@ fn stream_menu(
         .focus_visible(move |s| s.bg(stop_bg))
         .cursor_pointer()
         .on_click(move |_: &ClickEvent, _, cx| {
-            crate::focus::stop_watching(owner, cx);
+            if own {
+                actions::voice::stop_stream(cx);
+            } else {
+                crate::focus::stop_watching(owner, cx);
+            }
             close_popover(cx);
         })
-        .child(Icon::new(IconName::StageEyeOff).size(px(16.)).color(error))
-        .child(Label::new("Stop watching").size(13.).weight(500.));
+        .child(Icon::new(if own { IconName::StageStopShare } else { IconName::StageEyeOff }).size(px(16.)).color(error))
+        .child(Label::new(if own { "Stop sharing" } else { "Stop watching" }).size(13.).weight(500.));
 
     content = content.child(
         div()
