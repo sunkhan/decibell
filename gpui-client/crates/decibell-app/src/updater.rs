@@ -4,7 +4,7 @@
 //!   About, the user panel's chip), with the mode and this build's version.
 //! - **When**: once, [`decibell_release::update::FIRST_CHECK_DELAY`] after the main window's
 //!   first frame (`kickoffInitialCheck`), then every [`decibell_release::update::RECHECK_EVERY`]
-//!   (6 hours) after each check ends, and on "Check now" / "Try again"; a single GPUI one-shot
+//!   (4 hours) after each check ends, and on "Check now" / "Try again"; a single GPUI one-shot
 //!   timer (re-arming cancels the previous one); on system wake (`App::on_system_wake`), re-armed
 //!   from the wall-clock time the last check ended (after [`decibell_release::update::WAKE_CHECK_DELAY`]
 //!   if the interval has passed); never while a check runs; a check that fails and that a wake
@@ -40,11 +40,11 @@ use decibell_model::stores::update::{UpdateChannel, UpdateMode, UpdateStatus, Up
 use decibell_release::apply::{Failed, Staged};
 use decibell_release::update::{self, Channel, Mode, Schedule, Settings, Status, TimerFired, Updater};
 use decibell_settings::{SettingsHooks, UpdateHooks};
-use decibell_ui::{ActiveTheme as _, Icon, IconName, Label, Placed, Placement, title_tooltip};
+use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, Placed, Placement, motion, title_tooltip};
 use futures::StreamExt as _;
 use gpui::{
-    AnyElement, AnyView, AnyWindowHandle, App, ClickEvent, Context, Entity, Global, IntoElement, MouseButton, Render,
-    SharedString, Subscription, Task, Window, div, prelude::*, px,
+    Animation, AnimationExt as _, AnyElement, AnyView, AnyWindowHandle, App, ClickEvent, Context, Entity, Global,
+    IntoElement, MouseButton, Render, SharedString, Subscription, Task, Window, div, prelude::*, px,
 };
 
 /// Restart was asked for: after the event loop, start again to apply.
@@ -484,6 +484,8 @@ pub fn title_bar_button(cx: &mut App) -> Option<AnyView> {
 
 struct UpdateTitleButton {
     in_fullscreen: bool,
+    callout_shown: bool,
+    callout_gen: u64,
     _subs: Vec<Subscription>,
 }
 
@@ -501,7 +503,7 @@ impl UpdateTitleButton {
                 }
             }),
         ];
-        Self { in_fullscreen, _subs: subs }
+        Self { in_fullscreen, callout_shown: false, callout_gen: 0, _subs: subs }
     }
 }
 
@@ -517,25 +519,19 @@ impl Render for UpdateTitleButton {
         let (version, self_update) = match (status, mode) {
             (UpdateStatus::Downloaded { version }, UpdateMode::SelfUpdate) => (version, true),
             (UpdateStatus::Available { version }, UpdateMode::NotifyOnly) => (version, false),
-            _ => return div().into_any_element(),
+            _ => {
+                self.callout_shown = false;
+                return div().into_any_element();
+            }
         };
 
         let theme = cx.theme();
         let accent_fg = if self_update { theme.color_success } else { theme.color_accent_bright };
-        let idle_bg = if self_update {
-            theme.color_success.opacity(0.14)
-        } else {
-            theme.color_accent_soft
-        };
-        let hover_bg = if self_update {
-            theme.color_success.opacity(0.24)
-        } else {
-            theme.color_accent_mid
-        };
+        let hover_bg = theme.color_surface_active;
         let tip = if self_update {
-            format!("Update ready (v{version}) — click to restart and update")
+            format!("Update ready (Decibell {version}) — click to restart")
         } else {
-            format!("Decibell v{version} is available — click to open release page")
+            format!("Decibell {version} is available — click to open release page")
         };
         let icon = if self_update {
             IconName::SettingsRefresh
@@ -544,58 +540,109 @@ impl Render for UpdateTitleButton {
         };
 
         let show_callout = self_update && dismissed.as_ref() != Some(&version) && !self.in_fullscreen;
+        if show_callout && !self.callout_shown {
+            self.callout_gen = self.callout_gen.wrapping_add(1);
+        }
+        self.callout_shown = show_callout;
+
         let callout: Option<AnyElement> = show_callout.then(|| {
             let dismiss_version = version.clone();
             let dismiss_model = model.clone();
+            let card_border = motion::mix(theme.color_border, theme.color_text_bright, 0.08);
+            let restart_fg = motion::mix(theme.color_success, theme.color_text_bright, 0.28);
+            let restart_idle = theme.color_success.opacity(0.16);
+            let restart_hover = theme.color_success.opacity(0.25);
+
             let card = div()
                 .id("update-titlebar-callout")
                 .occlude()
+                .relative()
                 .flex()
                 .items_center()
-                .gap_2p5()
-                .rounded(theme.radius_md)
+                .gap(px(10.))
+                .rounded(px(11.))
                 .border_1()
-                .border_color(theme.color_success.opacity(0.55))
+                .border_color(card_border)
                 .bg(theme.color_bg_secondary)
                 .shadow(theme.shadow_modal.clone())
-                .px_3()
-                .py_2()
-                .cursor_pointer()
-                .hover(|s| s.bg(theme.color_bg_light))
+                .pl(px(10.))
+                .pr(px(8.))
+                .py(px(8.))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(|_: &ClickEvent, window, cx| {
-                    cx.stop_propagation();
-                    window.dispatch_action(Box::new(decibell_shell::RestartToUpdate), cx);
-                })
-                .child(div().size_2().flex_none().rounded_full().bg(theme.color_success))
+                .child(
+                    div()
+                        .flex_none()
+                        .size(px(28.))
+                        .rounded(px(8.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(theme.color_success.opacity(0.12))
+                        .border_1()
+                        .border_color(theme.color_success.opacity(0.24))
+                        .child(Icon::new(IconName::SettingsRefresh).size(px(13.)).color(theme.color_success)),
+                )
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap_0p5()
+                        .pr(px(4.))
+                        .gap(px(1.))
                         .child(
                             Label::new("Update ready")
-                                .size(12.)
+                                .font(FontRole::Sans)
+                                .size(12.5)
                                 .weight(600.)
                                 .color(theme.color_text_bright)
                                 .nowrap(),
                         )
                         .child(
-                            Label::new(SharedString::from(format!("v{version} · Click to restart")))
-                                .size(11.5)
+                            Label::new(SharedString::from(format!("Decibell {version}")))
+                                .font(FontRole::Sans)
+                                .size(11.)
                                 .color(theme.color_text_secondary)
                                 .nowrap(),
                         ),
                 )
                 .child(
                     div()
-                        .id("update-callout-dismiss")
-                        .flex()
+                        .id("update-callout-restart")
                         .flex_none()
-                        .size_5()
+                        .h(px(26.))
+                        .px(px(10.))
+                        .rounded(px(7.))
+                        .flex()
                         .items_center()
                         .justify_center()
-                        .rounded(theme.radius_sm)
+                        .bg(restart_idle)
+                        .border_1()
+                        .border_color(theme.color_success.opacity(0.34))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(restart_hover))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(|_: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            window.dispatch_action(Box::new(decibell_shell::RestartToUpdate), cx);
+                        })
+                        .child(
+                            Label::new("Restart")
+                                .font(FontRole::Sans)
+                                .size(11.5)
+                                .weight(600.)
+                                .color(restart_fg)
+                                .nowrap(),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("update-callout-dismiss")
+                        .group("update-callout-dismiss")
+                        .flex_none()
+                        .size(px(24.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.color_surface_hover))
                         .tooltip(title_tooltip("Dismiss"))
@@ -606,21 +653,38 @@ impl Render for UpdateTitleButton {
                                 .update
                                 .update(cx, |u, cx| u.dismiss_callout(dismiss_version.clone(), cx));
                         })
-                        .child(Icon::new(IconName::SettingsX).size(px(12.)).color(theme.color_text_muted)),
+                        .child(
+                            Icon::new(IconName::SettingsX)
+                                .size(px(11.))
+                                .color(theme.color_text_muted)
+                                .group_hover("update-callout-dismiss", theme.color_text_primary),
+                        ),
                 );
-            decibell_ui::layer(2, Placed::new(Placement::Attached { above: false, gap: px(6.) }).child(card))
+
+            let card: AnyElement = if !cx.reduce_motion() {
+                card.with_animation(
+                    ("update-callout-enter", self.callout_gen),
+                    Animation::new(Duration::from_millis(190)).with_easing(motion::POP.easing()),
+                    |card, t| card.opacity(t).top(px(-7. * (1. - t))),
+                )
+                .into_any_element()
+            } else {
+                card.into_any_element()
+            };
+
+            decibell_ui::layer(2, Placed::new(Placement::Attached { above: false, gap: px(7.) }).child(card))
                 .into_any_element()
         });
 
         div()
             .id("update-titlebar-button")
+            .group("update-titlebar-button")
             .relative()
             .h_full()
             .w_11()
             .flex()
             .items_center()
             .justify_center()
-            .bg(idle_bg)
             .hover(move |s| s.bg(hover_bg))
             .cursor_pointer()
             .tooltip(title_tooltip(tip))
@@ -636,14 +700,21 @@ impl Render for UpdateTitleButton {
                     open_release_page(cx);
                 }
             })
-            .child(Icon::new(icon).size(px(14.)).color(accent_fg))
+            .child(
+                Icon::new(icon)
+                    .size(px(14.))
+                    .color(theme.color_text_secondary)
+                    .group_hover("update-titlebar-button", theme.color_text_primary),
+            )
             .child(
                 div()
                     .absolute()
-                    .right(px(10.))
-                    .top(px(6.))
-                    .size(px(6.))
+                    .right(px(9.))
+                    .top(px(5.))
+                    .size(px(10.))
                     .rounded_full()
+                    .border_2()
+                    .border_color(theme.color_bg_titlebar)
                     .bg(accent_fg),
             )
             .children(callout)
