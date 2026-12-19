@@ -1853,7 +1853,13 @@ impl CommunityClient {
                         crate::remote_input::on_inbound_signal(inbound);
                     }
                 }
+                Some(packet::Payload::StreamPluginData(msg)) => {
+                    crate::api::plugin_sideband::handle_inbound_community(&state, msg).await;
+                }
                 Some(packet::Payload::StreamWatcherNotify(notify)) => {
+                    if notify.action == 1 {
+                        crate::plugin_sideband::on_watcher_joined();
+                    }
                     let evt = crate::state::WatcherEvent {
                         channel_id: notify.channel_id,
                         streamer_uid: notify.streamer_uid,

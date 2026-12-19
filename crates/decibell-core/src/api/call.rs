@@ -186,6 +186,7 @@ pub async fn send_call_signal(args: SendCallSignalArgs) -> Result<(), CoreError>
                     from_uid: 0, // central stamps it
                     to_uid: args.to_uid,
                     takeover: None,
+                    plugin_data: None,
                 }),
                 token.as_deref(),
             );
@@ -492,6 +493,7 @@ pub async fn call_connect(args: CallConnectArgs) -> Result<(), CoreError> {
                 peer_uid,
                 stop: stop.clone(),
                 watchdog: None,
+                plugin_data_crypto: None,
             });
             (pending, username, stop)
         };
@@ -504,6 +506,16 @@ pub async fn call_connect(args: CallConnectArgs) -> Result<(), CoreError> {
                 return Err(CoreError::other(format!("Key agreement failed: {e}")));
             }
         };
+        {
+            let mut s = state_arc.lock().await;
+            if let Some(ac) = s.active_call.as_mut() {
+                if ac.call_id == args.call_id {
+                    ac.plugin_data_crypto = Some(Arc::new(call_crypto::PluginCallCrypto::new(
+                        keys.plugin_data,
+                    )));
+                }
+            }
+        }
         let voice = Arc::new(MediaSocket::sealed(pending.voice, keys.voice, &username));
         let media = Arc::new(MediaSocket::sealed(pending.media, keys.media, &username));
         let remote_voice = parse_remote(&args.remote_candidates, "VOICE");
@@ -663,6 +675,7 @@ pub async fn call_connect(args: CallConnectArgs) -> Result<(), CoreError> {
 
 pub async fn call_end() -> Result<(), CoreError> {
     crate::rt::run(async move {
+        crate::plugin_sideband::clear_snapshots();
         let state_arc = state::shared();
         let (old_voice, video, audio, is_muted, is_deafened, had_call) = {
             let mut s = state_arc.lock().await;

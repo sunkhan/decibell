@@ -240,6 +240,15 @@ pub fn user_data_dir() -> Option<PathBuf> {
         .map(|r| r.user_data_dir.clone())
 }
 
+/// Clone a handle to the core's Tokio runtime while the core is running.
+pub fn runtime_handle() -> Option<tokio::runtime::Handle> {
+    RUNNING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|r| r.runtime.handle().clone())
+}
+
 /// Run a future on the core's runtime without waiting for it (a settings save on quit:
 /// it must not depend on the UI thread polling it). Dropped when the core isn't running.
 pub fn spawn_detached(future: impl std::future::Future<Output = ()> + Send + 'static) {

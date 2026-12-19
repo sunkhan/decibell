@@ -12,6 +12,7 @@ pub mod navigation;
 pub mod notifications;
 pub mod overlays;
 pub mod permissions;
+pub mod plugins;
 pub mod read_state;
 pub mod roster_order;
 pub mod servers;

@@ -56,6 +56,7 @@ use crate::stores::navigation::Navigation;
 use crate::stores::notifications::NotificationSettingsStore;
 use crate::stores::overlays::Overlays;
 use crate::stores::permissions::{compute_effective_permissions, has_bits};
+use crate::stores::plugins::PluginsStore;
 use crate::stores::read_state::ReadStateStore;
 use crate::stores::servers::ServersStore;
 use crate::stores::settings::{Settings, SettingsEvent};
@@ -91,6 +92,8 @@ pub struct Model {
     pub dm: dm::DmStores,
     /// Voice, streams, calls, presence, friends, E2EE, hotkeys, devices, transfers (M3).
     pub live: live::LiveStores,
+    /// Sandboxed WASM plugin manager & active stream overlays (lazy; zero threads at boot).
+    pub plugins: Entity<PluginsStore>,
     sink: Arc<ModelSink>,
     _pump: Rc<Task<()>>,
 }
@@ -110,6 +113,19 @@ impl Model {
         bridge::install(&model, cx);
         // Modals about a community or a channel close when it goes.
         stores::overlays::follow_targets(&model, cx);
+        // Activate/deactivate stream plugins lazily when watching or streaming changes.
+        let plugins_for_watch = model.plugins.clone();
+        cx.observe(&model.live.voice.watching, move |watching, cx| {
+            let id = watching.read(cx).focused.map(|u| u.to_string());
+            plugins_for_watch.update(cx, |p, cx| p.on_stream_watch_changed(id, cx));
+        })
+        .detach();
+        let plugins_for_own = model.plugins.clone();
+        cx.observe(&model.live.voice.own_stream, move |own, cx| {
+            let streaming = matches!(own.read(cx).phase, live::voice::streams::OwnStreamPhase::Live(_));
+            plugins_for_own.update(cx, |p, cx| p.on_local_streaming_changed(streaming, None, cx));
+        })
+        .detach();
         // Quit: what is still inside a debounce is written now.
         cx.on_app_quit(|cx| {
             Model::flush(cx);
@@ -132,6 +148,7 @@ impl Model {
             }
         });
         let settings = cx.new(|_| Settings::new(actions::settings::save_blob));
+        let plugins = cx.new(|_| PluginsStore::new(user_data_dir.clone()));
         let layout = cx.new(|_| Layout::new(user_data_dir));
         // Keep the boot mirror of the appearance in step (the next start opens the
         // window with it, before the core has read config.json).
@@ -172,6 +189,7 @@ impl Model {
             chat: chat::ChatStores::new(cx),
             dm: dm::DmStores::new(cx),
             live: live::LiveStores::new(cx),
+            plugins,
             sink,
             _pump: Rc::new(pump),
         }
@@ -203,6 +221,7 @@ impl Model {
         let Some(model) = cx.try_global::<Model>().cloned() else { return };
         model.layout.update(cx, |layout, _| layout.flush());
         model.settings.update(cx, |settings, _| settings.flush());
+        model.plugins.update(cx, |plugins, _| plugins.shutdown());
     }
 
     /// Queue counters of the event pump (docs/model.md §3).

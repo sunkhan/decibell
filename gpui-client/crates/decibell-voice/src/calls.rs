@@ -306,6 +306,7 @@ pub struct CallStage {
     streams: Vec<(Uid, Entity<StreamTile>)>,
     focused: Option<(Uid, Viewer)>,
     overlay: bool,
+    window_hovered: bool,
     hide_timer: Option<Task<()>>,
     duration_timer: Option<Task<()>>,
     stats: bool,
@@ -323,6 +324,7 @@ pub struct CallStage {
     cursor_clip_active: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     takeover_was_engaged: bool,
     zoom: StreamZoom,
+    plugin_hover: crate::plugin_overlay::HoverState,
     _subs: Vec<Subscription>,
     _watch: Watch,
 }
@@ -339,6 +341,10 @@ impl CallStage {
             cx.observe(&voice.session, |this, _, cx| this.sync(cx)),
             cx.observe(&voice.own_stream, |this, _, cx| this.sync(cx)),
             cx.observe(&voice.takeover, |_, _, cx| cx.notify()),
+            cx.observe(&model.plugins, |this, _, cx| {
+                this.plugin_hover.clear();
+                cx.notify();
+            }),
             cx.observe(&model.live.friends, |_, _, cx| cx.notify()),
             cx.observe(&model.dm.list, |this, _, cx| this.sync(cx)),
             cx.observe(&model.settings, |this, s, cx| {
@@ -377,6 +383,7 @@ impl CallStage {
             streams: Vec::new(),
             focused: None,
             overlay: true,
+            window_hovered: false,
             hide_timer: None,
             duration_timer: None,
             stats: model.settings.read(cx).get().show_stream_stats,
@@ -390,6 +397,7 @@ impl CallStage {
             cursor_clip_active: Rc::new(Cell::new(None)),
             takeover_was_engaged: false,
             zoom: StreamZoom::new(),
+            plugin_hover: crate::plugin_overlay::HoverState::default(),
             _subs: subs,
             _watch: watch,
         };
@@ -779,6 +787,13 @@ impl Render for CallStage {
             crate::focus::record_stage_focus(uid, &self.video_focus);
             let owner_name = info.as_ref().map(|i| user_name(uid, &i.owner_name, cx)).unwrap_or_default();
             let label: SharedString = if own { "Your screen".into() } else { format!("{owner_name}'s screen").into() };
+            let win_hovered = window.is_window_hovered();
+            if !win_hovered && self.window_hovered {
+                self.hide_timer = None;
+                self.overlay = false;
+                self.plugin_hover.clear();
+            }
+            self.window_hovered = win_hovered;
             // The overlays fade in and out in 150 ms (`transition-opacity duration-150`: frames
             // only while they move) and take no clicks while hidden (`pointer-events-none`). They go
             // 2.5 s after the pointer last moved, also when it rests on a control: in the renderer
@@ -965,6 +980,8 @@ impl Render for CallStage {
             let bounds_for_x1 = self.video_bounds.clone();
             let bounds_for_x2 = self.video_bounds.clone();
             let bounds_for_scroll = self.video_bounds.clone();
+            let bounds_for_plugin = self.video_bounds.clone();
+            let model_for_plugin = model.clone();
             let video_focus = self.video_focus.clone();
 
             div()
@@ -1111,10 +1128,25 @@ impl Render for CallStage {
                 }))
                 .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
                     crate::takeover::handle_viewer_mouse_move(uid, bounds_for_move.get(), stream_w, stream_h, e, cx);
+                    let suppressed = kbm_engaged_now || this.zoom.is_dragging() || preview_paused || !has_picture;
+                    if this.plugin_hover.update_pointer(
+                        e.position,
+                        bounds_for_plugin.get(),
+                        picture_size,
+                        &this.zoom,
+                        suppressed,
+                        &model_for_plugin,
+                        cx,
+                    ) {
+                        cx.notify();
+                    }
                     this.poke(cx)
                 }))
                 .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                     if !*hovered {
+                        if this.plugin_hover.clear() {
+                            cx.notify();
+                        }
                         this.hide(cx)
                     }
                 }))
@@ -1132,6 +1164,12 @@ impl Render for CallStage {
                 .when(!preview_paused && stalled, |this| this.child(scrim::reconnecting(cx)))
                 .children(takeover_chip)
                 .children(minimap)
+                .children((!kbm_engaged_now && !dragging_zoom && !preview_paused && has_picture)
+                    .then(|| crate::plugin_overlay::render_tooltip_card(&self.plugin_hover, viewport, cx))
+                    .flatten())
+                .children((!kbm_engaged_now && !preview_paused)
+                    .then(|| crate::plugin_overlay::render_inspector_drawer(&model, 12., call_bottom_inset, cx))
+                    .flatten())
                 .children(stats)
                 .child(
                     div()
@@ -1143,7 +1181,8 @@ impl Render for CallStage {
                         .opacity(t)
                         .when(t == 0., |this| this.invisible())
                         .child(scrim::scrim_lg(cx).child(UserAvatar::new(uid, owner_name.clone(), 18.)).child(scrim::scrim_text(label, white(1.), cx)))
-                        .children(info.as_ref().filter(|_| stage_w >= QUALITY_MIN_W).and_then(|i| scrim::quality_pill(i, true, cx))),
+                        .children(info.as_ref().filter(|_| stage_w >= QUALITY_MIN_W).and_then(|i| scrim::quality_pill(i, true, cx)))
+                        .children(crate::plugin_overlay::render_scrim_pills(&model, cx)),
                 )
                 .child(
                     div()

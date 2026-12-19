@@ -25,6 +25,7 @@ fixtures = []
 [dependencies]
 # The runtime's thread names the panic hook reads.
 decibell-panic.workspace = true
+decibell-plugins.workspace = true
 gpui.workspace = true
 # Only the headless binary uses it (the platform with no windowing).
 gpui_platform.workspace = true

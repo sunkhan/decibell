@@ -45,6 +45,7 @@ pub struct FocusView {
     /// `watching.fullscreen` at the last look (entering it arms the overlays' timer).
     fullscreen: bool,
     overlay: bool,
+    window_hovered: bool,
     hide_timer: Option<Task<()>>,
     stats: bool,
     stats_timer: Option<Task<()>>,
@@ -69,6 +70,7 @@ pub struct FocusView {
     cursor_clip_active: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     takeover_was_engaged: bool,
     zoom: StreamZoom,
+    plugin_hover: crate::plugin_overlay::HoverState,
     _subs: Vec<Subscription>,
     _watch: Watch,
 }
@@ -101,6 +103,10 @@ impl FocusView {
             cx.observe(&voice.streams, |this, _, cx| this.follow(cx)),
             cx.observe(&voice.session, |_, _, cx| cx.notify()),
             cx.observe(&voice.takeover, |_, _, cx| cx.notify()),
+            cx.observe(&model.plugins, |this, _, cx| {
+                this.plugin_hover.clear();
+                cx.notify();
+            }),
             cx.observe(&model.live.friends, |_, _, cx| cx.notify()),
             cx.observe(&model.settings, |this, s, cx| {
                 let want = s.read(cx).get().show_stream_stats;
@@ -115,6 +121,7 @@ impl FocusView {
             shown: None,
             fullscreen: false,
             overlay: false,
+            window_hovered: false,
             hide_timer: None,
             stats: model.settings.read(cx).get().show_stream_stats,
             stats_timer: None,
@@ -131,6 +138,7 @@ impl FocusView {
             cursor_clip_active: Rc::new(Cell::new(None)),
             takeover_was_engaged: false,
             zoom: StreamZoom::new(),
+            plugin_hover: crate::plugin_overlay::HoverState::default(),
             _subs: subs,
             _watch: watch,
         };
@@ -553,6 +561,7 @@ impl Render for FocusView {
             crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, false, window);
             self.takeover_was_engaged = false;
             self.zoom.reset_immediate();
+            self.plugin_hover.clear();
             return div().size_full().into_any_element();
         };
         let Some(info) = model.live.voice.streams.read(cx).session(connected.as_ref(), in_call).into_iter().find(|s| s.owner_uid == uid)
@@ -561,6 +570,7 @@ impl Render for FocusView {
             crate::takeover::sync_pointer_lock(&mut self.pointer_lock_active, false, window);
             self.takeover_was_engaged = false;
             self.zoom.reset_immediate();
+            self.plugin_hover.clear();
             return div().size_full().into_any_element();
         };
         let own = uid == me;
@@ -578,6 +588,13 @@ impl Render for FocusView {
         let fitted = (!fullscreen).then(|| fit_card(self.stage_size, picture_size, 1.)).flatten();
         let video_fit = if !fullscreen && fitted.is_some() && has_picture { Fit::Cover } else { Fit::Contain };
         let encoder = own.then(|| model.live.voice.own_stream.read(cx).live().map(|l| l.encoder.clone())).flatten();
+        let win_hovered = window.is_window_hovered();
+        if !win_hovered && self.window_hovered {
+            self.hide_timer = None;
+            self.overlay = false;
+            self.plugin_hover.clear();
+        }
+        self.window_hovered = win_hovered;
         // The overlays fade in 150 ms (`transition-opacity duration-150`): frames only while
         // they move.
         let t = motion::transition_flag(window, cx, "focus-overlay", self.overlay, Transition::new(150, motion::EASE));
@@ -741,6 +758,8 @@ impl Render for FocusView {
         let bounds_for_x2 = self.bounds.clone();
         let bounds_for_key = self.bounds.clone();
         let bounds_for_scroll = self.bounds.clone();
+        let bounds_for_plugin = self.bounds.clone();
+        let model_for_plugin = model.clone();
         let focus_handle = self.focus.clone();
         let takeover_chip = crate::takeover::viewer_status_chip(uid, &label, cx);
 
@@ -952,9 +971,30 @@ impl Render for FocusView {
                 if !kbm_engaged_now {
                     this.poke(cx);
                 }
+                let suppressed = growing || kbm_engaged_now || this.zoom.is_dragging() || preview_paused || !has_picture;
+                let mut inner = bounds_for_plugin.get();
+                if !fullscreen {
+                    inner.origin += gpui::point(px(1.), px(1.));
+                    inner.size.width = (inner.size.width - px(2.)).max(px(0.));
+                    inner.size.height = (inner.size.height - px(2.)).max(px(0.));
+                }
+                if this.plugin_hover.update_pointer(
+                    e.position,
+                    inner,
+                    picture_size,
+                    &this.zoom,
+                    suppressed,
+                    &model_for_plugin,
+                    cx,
+                ) {
+                    cx.notify();
+                }
             }))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if !*hovered {
+                    if this.plugin_hover.clear() {
+                        cx.notify();
+                    }
                     this.hide(cx)
                 }
             }))
@@ -989,6 +1029,12 @@ impl Render for FocusView {
             })
             .children(takeover_chip)
             .children(minimap)
+            .children((!growing && !kbm_engaged_now && !dragging_zoom && !preview_paused && has_picture)
+                .then(|| crate::plugin_overlay::render_tooltip_card(&self.plugin_hover, viewport, cx))
+                .flatten())
+            .children((!growing && !kbm_engaged_now && !preview_paused)
+                .then(|| crate::plugin_overlay::render_inspector_drawer(&model, top_inset, bottom_inset, cx))
+                .flatten())
             .when(self.stats && !growing, |this| {
                 this.child(
                     div()
@@ -1013,7 +1059,8 @@ impl Render for FocusView {
                             .child(UserAvatar::new(uid, owner_name.clone(), 18.))
                             .child(scrim::scrim_text(label, white(1.), cx)),
                     )
-                    .children(scrim::quality_pill(&info, true, cx)),
+                    .children(scrim::quality_pill(&info, true, cx))
+                    .children((!growing).then(|| crate::plugin_overlay::render_scrim_pills(&model, cx)).into_iter().flatten()),
             )
             // Top right: subtle exit hint while in fullscreen (all stream controls live in
             // `VoicePane`'s unified floating bottom islands, and "Show stream stats" lives in the

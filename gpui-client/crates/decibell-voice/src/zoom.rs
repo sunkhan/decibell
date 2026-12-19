@@ -180,6 +180,60 @@ impl StreamZoom {
         std::mem::take(&mut self.suppress_next_click)
     }
 
+    /// Maps a window pointer position into normalized `[0.0, 1.0]` decoded video
+    /// frame coordinates `(u, v)`, accounting for letterboxing and active zoom/pan.
+    /// Returns `None` when the pointer lies outside the displayed video picture.
+    pub fn pointer_to_frame(
+        &self,
+        pos: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        picture: (u32, u32),
+    ) -> Option<(f32, f32)> {
+        let vw = f32::from(bounds.size.width);
+        let vh = f32::from(bounds.size.height);
+        if vw <= 1. || vh <= 1. || picture.0 == 0 || picture.1 == 0 {
+            return None;
+        }
+        let frame = self.eval_at(Instant::now());
+        let (cx, cy) = clamp_center(frame.scale, frame.cx, frame.cy, (vw, vh), picture);
+        let (fw, fh) = fitted_picture((vw, vh), picture);
+        let pw = (fw * frame.scale).max(1.);
+        let ph = (fh * frame.scale).max(1.);
+        let mx = f32::from(pos.x - bounds.origin.x);
+        let my = f32::from(pos.y - bounds.origin.y);
+        let left = vw * 0.5 - cx * pw;
+        let top = vh * 0.5 - cy * ph;
+        let u = (mx - left) / pw;
+        let v = (my - top) / ph;
+        if (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v) {
+            Some((u, v))
+        } else {
+            None
+        }
+    }
+
+    /// Maps a normalized `[0.0, 1.0]` video frame rectangle back into viewport
+    /// pixel coordinates `(left, top, width, height)` for anchoring plugin tooltips.
+    pub fn frame_rect_to_viewport(
+        &self,
+        rect: decibell_plugins::NormalizedRect,
+        viewport: (f32, f32),
+        picture: (u32, u32),
+    ) -> (f32, f32, f32, f32) {
+        let (vw, vh) = viewport;
+        if vw <= 1. || vh <= 1. || picture.0 == 0 || picture.1 == 0 {
+            return (0., 0., 0., 0.);
+        }
+        let frame = self.eval_at(Instant::now());
+        let (cx, cy) = clamp_center(frame.scale, frame.cx, frame.cy, (vw, vh), picture);
+        let (fw, fh) = fitted_picture((vw, vh), picture);
+        let pw = (fw * frame.scale).max(1.);
+        let ph = (fh * frame.scale).max(1.);
+        let left = vw * 0.5 - cx * pw;
+        let top = vh * 0.5 - cy * ph;
+        (left + rect.x * pw, top + rect.y * ph, rect.w * pw, rect.h * ph)
+    }
+
     fn eval_at(&self, now: Instant) -> ZoomFrame {
         let Some(tw) = self.tween else {
             return ZoomFrame { scale: self.scale, cx: self.cx, cy: self.cy };
@@ -761,5 +815,35 @@ mod tests {
         assert!((frac[1] - 0.0).abs() < 1e-4);
         assert!((frac[2] - 1.0).abs() < 1e-4);
         assert!((frac[3] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn pointer_and_frame_rect_round_trip_zoomed_and_letterboxed() {
+        let mut zoom = StreamZoom::new();
+        let bounds = Bounds::new(point(px(100.), px(50.)), size(px(1280.), px(720.)));
+        // 1.0× unzoomed 16:9 picture fills the viewport exactly.
+        let center = zoom.pointer_to_frame(point(px(740.), px(410.)), bounds, (1920, 1080)).unwrap();
+        assert!((center.0 - 0.5).abs() < 1e-4);
+        assert!((center.1 - 0.5).abs() < 1e-4);
+
+        // 21:9 picture inside 16:9 viewport: top/bottom letterbox bars return None.
+        assert!(zoom.pointer_to_frame(point(px(740.), px(60.)), bounds, (2560, 1080)).is_none());
+
+        // 2.0× zoom panned to top-left quadrant (cx=0.25, cy=0.25).
+        zoom.scale = 2.0;
+        zoom.cx = 0.25;
+        zoom.cy = 0.25;
+        let rect = decibell_plugins::NormalizedRect { x: 0.25, y: 0.25, w: 0.1, h: 0.1 };
+        let (x, y, w, h) = zoom.frame_rect_to_viewport(rect, (1280., 720.), (1920, 1080));
+        // Frame center (0.25, 0.25) maps to viewport center (640, 360).
+        assert!((x - 640.).abs() < 1e-2);
+        assert!((y - 360.).abs() < 1e-2);
+        assert!((w - 256.).abs() < 1e-2);
+        assert!((h - 144.).abs() < 1e-2);
+        let back = zoom
+            .pointer_to_frame(point(px(100. + x), px(50. + y)), bounds, (1920, 1080))
+            .unwrap();
+        assert!((back.0 - 0.25).abs() < 1e-4);
+        assert!((back.1 - 0.25).abs() < 1e-4);
     }
 }

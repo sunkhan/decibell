@@ -62,6 +62,9 @@ using boost::asio::ip::tcp;
 #endif
 
 namespace {
+/// Maximum opaque E2EE payload for STREAM_PLUGIN_DATA (matches core + central).
+constexpr size_t kMaxStreamPluginDataBytes = 16384;
+
 /// A uid from a media packet's 32-byte id field (`target_id`): the
 /// decimal uid, NUL-padded. 0 when it isn't one.
 int64_t parse_media_uid(const char (&field)[chatproj::SENDER_ID_SIZE]) {
@@ -751,6 +754,7 @@ public:
     void relay_remote_input(const char* data, size_t length, std::shared_ptr<Session> sender,
                             int64_t target_uid, boost::asio::ip::udp::socket& udp_socket);
     void relay_takeover_signal(std::shared_ptr<Session> sender, const chatproj::TakeoverSignal& sig);
+    void relay_stream_plugin_data(std::shared_ptr<Session> sender, const chatproj::StreamPluginData& msg);
     void broadcast_voice_presence(const std::string& channel_id);
     void send_initial_voice_presences(std::shared_ptr<Session> session);
     std::shared_ptr<Session> find_session_by_token(const std::string& token, const std::string& jwt_secret);
@@ -2320,6 +2324,15 @@ private:
         else if (packet.type() == chatproj::Packet::TAKEOVER_SIGNAL) {
             if (packet.has_takeover_signal()) {
                 manager_.relay_takeover_signal(shared_from_this(), packet.takeover_signal());
+            }
+        }
+
+        // --- STREAM PLUGIN E2EE SIDEBAND ---
+        // Soft-dropped via plugin_data_bucket_ (kept out of rate_bucket() so
+        // bursts never pause TCP reads for chat or voice signaling).
+        else if (packet.type() == chatproj::Packet::STREAM_PLUGIN_DATA) {
+            if (packet.has_stream_plugin_data() && plugin_data_bucket_.try_take()) {
+                manager_.relay_stream_plugin_data(shared_from_this(), packet.stream_plugin_data());
             }
         }
 
@@ -6108,6 +6121,7 @@ private:
     chatproj::TokenBucket thumb_bucket_{3, 0.2};
     chatproj::TokenBucket presence_bucket_{10, 2.0};  // voice/stream signalling
     chatproj::TokenBucket remote_input_bucket_{500.0, 300.0}; // UDP remote game takeover input
+    chatproj::TokenBucket plugin_data_bucket_{10.0, 5.0};     // TCP STREAM_PLUGIN_DATA soft drop
     chatproj::TokenBucket query_bucket_{20, 4.0};     // history / list fetches
     // Message search: each one is real work on the search worker. 6 burst /
     // 1 per s covers a search plus quick scrolling through result pages.
@@ -7885,6 +7899,57 @@ void SessionManager::relay_takeover_signal(std::shared_ptr<Session> sender,
             }
         }
     }
+    for (auto& s : recipients) {
+        s->deliver(framed);
+    }
+}
+
+void SessionManager::relay_stream_plugin_data(std::shared_ptr<Session> sender,
+                                              const chatproj::StreamPluginData& msg) {
+    if (!sender) return;
+    const std::string ch = sender->get_current_voice_channel();
+    if (ch.empty()) return;
+    if (msg.sealed_payload().empty() || msg.sealed_payload().size() > kMaxStreamPluginDataBytes) return;
+    if (msg.stream_id().size() > 64) return;
+
+    const int64_t sender_uid = sender->get_uid();
+    std::vector<std::shared_ptr<Session>> recipients;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto ch_it = active_streams_.find(ch);
+        if (ch_it == active_streams_.end() || ch_it->second.find(sender_uid) == ch_it->second.end()) {
+            return;
+        }
+        auto wch_it = stream_watchers_.find(ch);
+        if (wch_it == stream_watchers_.end()) return;
+        auto ws_it = wch_it->second.find(sender_uid);
+        if (ws_it == wch_it->second.end()) return;
+        recipients.reserve(ws_it->second.size());
+        for (const auto& s : ws_it->second) {
+            if (s && s != sender) {
+                recipients.push_back(s);
+            }
+        }
+    }
+    if (recipients.empty()) return;
+
+    // Rebuild field-by-field so client auth_token or unknown fields never leak.
+    chatproj::Packet out;
+    out.set_type(chatproj::Packet::STREAM_PLUGIN_DATA);
+    auto* fwd = out.mutable_stream_plugin_data();
+    fwd->set_from_uid(sender_uid);
+    fwd->set_stream_id(std::to_string(sender_uid) + "_screen");
+    fwd->set_seq(msg.seq());
+    fwd->set_is_snapshot(msg.is_snapshot());
+    fwd->set_sealed_payload(msg.sealed_payload());
+
+    std::string serialized;
+    out.SerializeToString(&serialized);
+    uint32_t len = htonl(static_cast<uint32_t>(serialized.size()));
+    auto framed = std::make_shared<std::vector<uint8_t>>(4 + serialized.size());
+    std::memcpy(framed->data(), &len, 4);
+    std::memcpy(framed->data() + 4, serialized.data(), serialized.size());
+
     for (auto& s : recipients) {
         s->deliver(framed);
     }

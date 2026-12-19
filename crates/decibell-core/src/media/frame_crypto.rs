@@ -85,6 +85,7 @@ pub enum Kind {
     StreamAudio,
     Video,
     RemoteInput,
+    PluginData,
 }
 
 impl Kind {
@@ -94,6 +95,7 @@ impl Kind {
             Kind::StreamAudio => b"stream-audio",
             Kind::Video => b"video",
             Kind::RemoteInput => b"remote-input",
+            Kind::PluginData => b"plugin-data",
         }
     }
     pub fn packet_type(self) -> u8 {
@@ -102,6 +104,8 @@ impl Kind {
             Kind::StreamAudio => PACKET_TYPE_STREAM_AUDIO_SEALED,
             Kind::Video => PACKET_TYPE_VIDEO_SEALED,
             Kind::RemoteInput => PACKET_TYPE_REMOTE_INPUT_SEALED,
+            // TCP-only (`STREAM_PLUGIN_DATA`): does not occupy a UDP packet type byte.
+            Kind::PluginData => 0,
         }
     }
     fn index(self) -> usize {
@@ -110,6 +114,7 @@ impl Kind {
             Kind::StreamAudio => 1,
             Kind::Video => 2,
             Kind::RemoteInput => 3,
+            Kind::PluginData => 4,
         }
     }
 }
@@ -129,7 +134,7 @@ impl Kind {
 const REPLAY_WINDOW: u64 = 2048;
 const REPLAY_WORDS: usize = (REPLAY_WINDOW / 64) as usize;
 
-struct ReplayWindow {
+pub(crate) struct ReplayWindow {
     seen_any: bool,
     highest: u64,
     /// bit `i` == counter `highest.wrapping_sub(i)` was already opened.
@@ -137,7 +142,7 @@ struct ReplayWindow {
 }
 
 impl ReplayWindow {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             seen_any: false,
             highest: 0,
@@ -181,7 +186,7 @@ impl ReplayWindow {
     /// too-old replays are dropped in ~4 ns without spending cipher CPU or
     /// mutating the caller's in-place buffer.
     #[inline]
-    fn would_accept(&self, ctr: u64) -> bool {
+    pub(crate) fn would_accept(&self, ctr: u64) -> bool {
         if !self.seen_any {
             return true;
         }
@@ -196,7 +201,7 @@ impl ReplayWindow {
     /// Record `ctr` after AES-256-GCM authentication succeeded. Never call
     /// before tag verification, or forged packets could advance `highest`.
     #[inline]
-    fn accept(&mut self, ctr: u64) -> bool {
+    pub(crate) fn accept(&mut self, ctr: u64) -> bool {
         if !self.seen_any {
             self.seen_any = true;
             self.highest = ctr;
@@ -241,7 +246,8 @@ pub struct MemberKeys {
     stream_audio: [u8; 32],
     video: [u8; 32],
     remote_input: [u8; 32],
-    replays: Arc<[Mutex<ReplayWindow>; 4]>,
+    plugin_data: [u8; 32],
+    replays: Arc<[Mutex<ReplayWindow>; 5]>,
 }
 
 impl MemberKeys {
@@ -265,7 +271,9 @@ impl MemberKeys {
             stream_audio: one(Kind::StreamAudio),
             video: one(Kind::Video),
             remote_input: one(Kind::RemoteInput),
+            plugin_data: one(Kind::PluginData),
             replays: Arc::new([
+                Mutex::new(ReplayWindow::new()),
                 Mutex::new(ReplayWindow::new()),
                 Mutex::new(ReplayWindow::new()),
                 Mutex::new(ReplayWindow::new()),
@@ -279,6 +287,7 @@ impl MemberKeys {
             Kind::StreamAudio => &self.stream_audio,
             Kind::Video => &self.video,
             Kind::RemoteInput => &self.remote_input,
+            Kind::PluginData => &self.plugin_data,
         }
     }
     #[inline]
@@ -441,6 +450,58 @@ impl KeyRing {
         }
         None
     }
+
+    /// Seal a TCP `STREAM_PLUGIN_DATA` inner frame under the current epoch's
+    /// `Kind::PluginData` key. Output format:
+    /// `[epoch u32 LE][counter u64 LE][AES-256-GCM ct][16 B tag]`.
+    pub fn seal_plugin_data(&self, from_uid: i64, seq: u64, plaintext: &[u8]) -> Option<Vec<u8>> {
+        let (epoch, key) = self.own_key_at(Kind::PluginData, Instant::now)?;
+        let counter = next_audio_counter();
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&counter.to_le_bytes());
+        let cipher = Aes256Gcm::new_from_slice(key).ok()?;
+        let aad = plugin_data_aad(from_uid, seq);
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&nonce), Payload { msg: plaintext, aad: &aad })
+            .ok()?;
+        let mut out = Vec::with_capacity(12 + ct.len());
+        out.extend_from_slice(&epoch.to_le_bytes());
+        out.extend_from_slice(&counter.to_le_bytes());
+        out.extend_from_slice(&ct);
+        Some(out)
+    }
+
+    /// Open a sealed TCP `STREAM_PLUGIN_DATA` payload from `sender_id`.
+    /// Rejects unknown epochs/members, tampered AAD/tag, and replays.
+    pub fn open_plugin_data(
+        &self,
+        sender_id: &str,
+        from_uid: i64,
+        seq: u64,
+        sealed: &[u8],
+    ) -> Option<Vec<u8>> {
+        if sealed.len() < AUDIO_SEAL_OVERHEAD {
+            return None;
+        }
+        let epoch = u32::from_le_bytes(sealed[0..4].try_into().ok()?);
+        let counter = u64::from_le_bytes(sealed[4..12].try_into().ok()?);
+        let member = self.peer_member(sender_id, epoch)?;
+        let replay = member.replay(Kind::PluginData);
+        if !replay.lock().unwrap_or_else(|e| e.into_inner()).would_accept(counter) {
+            return None;
+        }
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&counter.to_le_bytes());
+        let cipher = Aes256Gcm::new_from_slice(member.key(Kind::PluginData)).ok()?;
+        let aad = plugin_data_aad(from_uid, seq);
+        let plain = cipher
+            .decrypt(Nonce::from_slice(&nonce), Payload { msg: &sealed[12..], aad: &aad })
+            .ok()?;
+        if !replay.lock().unwrap_or_else(|e| e.into_inner()).accept(counter) {
+            return None;
+        }
+        Some(plain)
+    }
 }
 
 /// Shared handle: pipelines `load()` it per packet (an atomic pointer read).
@@ -473,6 +534,14 @@ fn video_aad(username: &str, frame_id: u32, is_keyframe: bool, codec: u8) -> [u8
     aad[1 + SENDER_ID_SIZE..1 + SENDER_ID_SIZE + 4].copy_from_slice(&frame_id.to_le_bytes());
     aad[1 + SENDER_ID_SIZE + 4] = is_keyframe as u8;
     aad[1 + SENDER_ID_SIZE + 5] = codec;
+    aad
+}
+
+pub(crate) fn plugin_data_aad(from_uid: i64, seq: u64) -> [u8; 27] {
+    let mut aad = [0u8; 27];
+    aad[..11].copy_from_slice(b"plugin-data");
+    aad[11..19].copy_from_slice(&from_uid.to_le_bytes());
+    aad[19..27].copy_from_slice(&seq.to_le_bytes());
     aad
 }
 
@@ -575,7 +644,7 @@ pub fn open_remote_input_into(
 /// independent stretch of the 2^64 space (two runs of n packets overlap
 /// with probability about 2n / 2^64). Wrapping is harmless: the space is
 /// 2^64 wide whatever the start.
-fn next_audio_counter() -> u64 {
+pub(crate) fn next_audio_counter() -> u64 {
     static NEXT: OnceLock<AtomicU64> = OnceLock::new();
     NEXT.get_or_init(|| AtomicU64::new(random_u64())).fetch_add(1, Ordering::Relaxed)
 }
@@ -1156,6 +1225,45 @@ mod tests {
         assert!(w.accept(1));
         assert!(!w.accept(u64::MAX));
         assert!(!w.accept(0));
+    }
+
+    #[test]
+    fn plugin_data_round_trip_aad_replay_and_grace() {
+        let ex1 = [11u8; 32];
+        let ex2 = [22u8; 32];
+        let members = vec!["101".to_string(), "202".to_string()];
+        let alice = KeyRing::empty("101").rotated(EpochKeys::derive(4, &ex1, &members));
+        let mut bob = KeyRing::empty("202").rotated(EpochKeys::derive(4, &ex1, &members));
+
+        let sealed = alice.seal_plugin_data(101, 7, b"dota-gsi-snap").unwrap();
+        assert_eq!(sealed.len(), b"dota-gsi-snap".len() + AUDIO_SEAL_OVERHEAD);
+
+        // Happy path round-trip.
+        assert_eq!(
+            bob.open_plugin_data("101", 101, 7, &sealed).unwrap(),
+            b"dota-gsi-snap"
+        );
+        // Replay rejected.
+        assert!(bob.open_plugin_data("101", 101, 7, &sealed).is_none());
+
+        // AAD tamper (wrong from_uid or seq) and ciphertext tamper rejected.
+        let s2 = alice.seal_plugin_data(101, 8, b"delta").unwrap();
+        assert!(bob.open_plugin_data("101", 999, 8, &s2).is_none());
+        assert!(bob.open_plugin_data("101", 101, 9, &s2).is_none());
+        let mut flipped = s2.clone();
+        *flipped.last_mut().unwrap() ^= 0x80;
+        assert!(bob.open_plugin_data("101", 101, 8, &flipped).is_none());
+
+        // Previous-epoch grace window accepts an in-flight epoch-4 payload after rotating to epoch 5.
+        let in_flight = alice.seal_plugin_data(101, 10, b"in-flight").unwrap();
+        bob = bob.rotated(EpochKeys::derive(5, &ex2, &members));
+        assert_eq!(
+            bob.open_plugin_data("101", 101, 10, &in_flight).unwrap(),
+            b"in-flight"
+        );
+
+        // Wrong member cannot open even in the same epoch.
+        assert!(bob.open_plugin_data("202", 101, 10, &in_flight).is_none());
     }
 }
 

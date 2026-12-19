@@ -31,6 +31,7 @@ pub mod mini;
 pub mod pane;
 pub mod people;
 pub mod players;
+pub mod plugin_overlay;
 pub mod scrim;
 pub mod spatial;
 #[cfg(feature = "fixtures")]

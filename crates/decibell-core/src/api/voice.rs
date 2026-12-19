@@ -281,6 +281,7 @@ pub async fn join_voice_channel(args: JoinVoiceChannelArgs) -> Result<(), CoreEr
 
 pub async fn leave_voice_channel() -> Result<(), CoreError> {
     crate::rt::run(async move {
+        crate::plugin_sideband::clear_snapshots();
         let state_arc = state::shared();
 
         let (old_voice, leave_sends, is_muted, is_deafened) = {

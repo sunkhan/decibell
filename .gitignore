@@ -37,3 +37,6 @@ electron-client/release/
 
 .superpowers/
 .worktrees/
+
+# Plugin Rust build artifacts
+plugins/**/target/

@@ -23,6 +23,7 @@ pub mod events;
 pub mod hotkeys;
 pub mod media;
 pub mod net;
+pub mod plugin_sideband;
 pub mod presence;
 pub mod remote_input;
 pub mod rt;

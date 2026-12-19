@@ -1,0 +1,46 @@
+[plugin]
+id = "org.decibell.dota2-tooltips"
+name = "Dota 2 Tooltips"
+version = "0.1.0"
+api_version = 1
+entry = "plugin.wasm"
+description = "Interactive hover tooltips for Dota 2 streams powered by Valve Game State Integration (GSI)."
+author = "Decibell Contributors"
+license = "MIT"
+homepage = "https://github.com/sunkhan/decibell"
+
+[runtime]
+memory_limit_mb = 32
+fuel_per_call = 15000000
+
+[activation]
+on_stream_start = true
+on_stream_watch = true
+steam_app_ids = [570]
+
+[capabilities]
+stream_sideband = true
+stream_overlay = true
+local_http_ingest = { path = "/ingest/org.decibell.dota2-tooltips", max_body_kb = 256 }
+http_fetch = { allow_hosts = ["www.dota2.com"], max_response_mb = 8 }
+steam_game_config = { app_id = 570, allowed_paths = ["game/dota/cfg/gamestate_integration/gamestate_integration_decibell.cfg"] }
+plugin_storage = { max_mb = 32 }
+
+[ui]
+overlay_toggle_label = "Dota 2 Tooltips"
+inspector_title = "Hero Inspector"
+
+[[ui.actions]]
+id = "install_gsi"
+label = "Install Dota 2 GSI config"
+description = "Requests consent to write gamestate_integration_decibell.cfg inside your Dota 2 Steam folder."
+
+[[ui.actions]]
+id = "remove_gsi"
+label = "Remove GSI config"
+description = "Removes gamestate_integration_decibell.cfg from your Dota 2 Steam folder."
+
+[[ui.actions]]
+id = "refresh_data"
+label = "Refresh patch data"
+description = "Re-fetches latest hero and item descriptions from www.dota2.com/datafeed/."

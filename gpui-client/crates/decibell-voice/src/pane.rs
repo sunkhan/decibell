@@ -121,6 +121,9 @@ pub struct VoicePane {
     header_hovered: bool,
     dock_hovered: bool,
     utility_dock_hovered: bool,
+    /// Last observed `window.is_window_hovered()`, so leaving the window to another monitor
+    /// hides fullscreen/windowed chrome immediately instead of waiting for the idle timer.
+    window_hovered: bool,
     /// Fullscreen auto-hide chrome visibility & 2.5 s idle timer (active only while in fullscreen).
     fs_chrome_awake: bool,
     fs_hide_timer: Option<Task<()>>,
@@ -227,6 +230,7 @@ impl VoicePane {
             header_hovered: false,
             dock_hovered: false,
             utility_dock_hovered: false,
+            window_hovered: false,
             fs_chrome_awake: false,
             fs_hide_timer: None,
             unfocus: None,
@@ -493,6 +497,10 @@ impl VoicePane {
     fn set_pane_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
         if self.pane_hovered != hovered {
             self.pane_hovered = hovered;
+            if !hovered && self.shown.fullscreen {
+                self.fs_hide_timer = None;
+                self.fs_chrome_awake = false;
+            }
             cx.notify();
         }
     }
@@ -500,7 +508,7 @@ impl VoicePane {
     fn set_header_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
         if self.header_hovered != hovered {
             self.header_hovered = hovered;
-            if !hovered && self.shown.fullscreen {
+            if !hovered && self.shown.fullscreen && self.window_hovered {
                 self.poke_fullscreen_chrome(cx);
             }
             cx.notify();
@@ -510,7 +518,7 @@ impl VoicePane {
     fn set_dock_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
         if self.dock_hovered != hovered {
             self.dock_hovered = hovered;
-            if !hovered && self.shown.fullscreen {
+            if !hovered && self.shown.fullscreen && self.window_hovered {
                 self.poke_fullscreen_chrome(cx);
             }
             cx.notify();
@@ -520,7 +528,7 @@ impl VoicePane {
     fn set_utility_dock_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
         if self.utility_dock_hovered != hovered {
             self.utility_dock_hovered = hovered;
-            if !hovered && self.shown.fullscreen {
+            if !hovered && self.shown.fullscreen && self.window_hovered {
                 self.poke_fullscreen_chrome(cx);
             }
             cx.notify();
@@ -627,6 +635,17 @@ impl Render for VoicePane {
         )
         .absolute()
         .size_full();
+
+        let win_hovered = window.is_window_hovered();
+        if !win_hovered && self.window_hovered {
+            self.fs_hide_timer = None;
+            self.fs_chrome_awake = false;
+            self.pane_hovered = false;
+            self.header_hovered = false;
+            self.dock_hovered = false;
+            self.utility_dock_hovered = false;
+        }
+        self.window_hovered = win_hovered;
 
         let popover_open = self.chrome_popover_open(cx);
         let chrome_visible = if s.fullscreen {

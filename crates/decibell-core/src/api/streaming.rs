@@ -644,6 +644,7 @@ pub async fn stop_screen_share(args: StopScreenShareArgs) -> Result<(), CoreErro
             let was_streaming = s.video_engine.is_some();
             if was_streaming {
                 crate::remote_input::set_host_streaming(false, None, false, false);
+                crate::plugin_sideband::clear_snapshots();
             }
             let video = s.video_engine.take();
             let audio = s.audio_stream_engine.take();

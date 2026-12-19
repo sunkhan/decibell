@@ -23,6 +23,7 @@ decibell-ui.workspace = true
 decibell-model.workspace = true
 decibell-common.workspace = true
 decibell-shell.workspace = true
+decibell-plugins.workspace = true
 decibell-video.workspace = true
 # The core's API (stream volume, keyframe requests) and its event payloads (the fixtures).
 # zbus on async-io, as every crate of this client takes the core (HANDOFF.md §5).

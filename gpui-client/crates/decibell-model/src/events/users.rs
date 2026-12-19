@@ -186,6 +186,7 @@ pub fn directory(model: &Model, event: &CoreEvent, cx: &mut App) {
         | E::ThreadMemberUpdated(_)
         | E::ForumTagsUpdated(_)
         | E::TakeoverStateChanged(_)
+        | E::StreamPluginData(_)
         | E::ChannelReadSynced(_)
         | E::TypingReceived(_)
         | E::DmTypingReceived(_)

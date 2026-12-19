@@ -373,6 +373,9 @@ message Packet {
     DM_REACTION_TOGGLE_REQ        = 222;  // client→central
     DM_REACTION_TOGGLE_RES        = 223;  // central→requester
     DM_REACTION_UPDATED           = 224;  // central→both users' sessions
+    // Stream plugin E2EE sideband (docs/superpowers/specs/2026-12-19-plugin-system-and-dota2-overlay-design.md):
+    // opaque encrypted payload from an active streamer to current watchers (never persisted).
+    STREAM_PLUGIN_DATA            = 225;  // streamer→community→stream_watchers_
   }
 
   Type type = 1;
@@ -638,6 +641,7 @@ message Packet {
     DmReactionToggleRequest       dm_reaction_toggle_req        = 222;
     DmReactionActionResponse      dm_reaction_toggle_res        = 223;
     DmReactionUpdated             dm_reaction_updated           = 224;
+    StreamPluginData              stream_plugin_data            = 225;
   }
 }
 
@@ -2893,6 +2897,16 @@ message TakeoverSignal {
   bool friends_only = 10;   // ENABLED_CHANGED: new takeover_friends_only flag
 }
 
+// Generic E2EE stream plugin sideband (docs/superpowers/specs/2026-12-19-plugin-system-and-dota2-overlay-design.md).
+// Inner plaintext inside `sealed_payload` carries `plugin_id` so servers never see which plugin/game is active.
+message StreamPluginData {
+  int64  from_uid       = 1;  // server-stamped; clients never trust sender value
+  string stream_id      = 2;  // active stream identifier (or call_id in DM calls)
+  uint64 seq            = 3;  // monotonic per-streamer sequence number
+  bool   is_snapshot    = 4;  // true when payload is a full replaceable state snapshot
+  bytes  sealed_payload = 5;  // E2EE ciphertext (<= 16384 bytes)
+}
+
 message CallSignal {
   enum Kind {
     INVITE = 0;        // caller→callee: pub_key + candidates
@@ -2912,6 +2926,7 @@ message CallSignal {
     ANSWERED_ELSEWHERE = 11;
     DECLINED_ELSEWHERE = 12;
     TAKEOVER = 13;     // either side in an answered call: remote game takeover control
+    PLUGIN_DATA = 14;  // streamer→peer in an answered call: opaque stream plugin sideband
   }
   Kind kind = 1;
   string call_id = 2;                     // caller-minted UUID
@@ -2934,6 +2949,7 @@ message CallSignal {
   int64 from_uid = 11;                    // central-stamped, like `from`
   int64 to_uid = 12;                      // routes the signal; `to` is read only on an INVITE to a typed name
   TakeoverSignal takeover = 13;           // TAKEOVER only
+  StreamPluginData plugin_data = 14;      // PLUGIN_DATA only
 }
 
 // --- End-to-end encrypted DMs ---

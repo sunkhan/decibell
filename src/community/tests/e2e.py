@@ -808,6 +808,64 @@ def test_b26_stop_watching_spoof():
     ned.close(); oli.close(); owner.close()
 
 
+def test_stream_plugin_data():
+    print("[plugin_data] watcher-only relay, server-stamped from_uid/stream_id, 16 KB cap, 10 burst / 5 s")
+    owner = Client("alice"); assert auth_ok(owner)[0]
+    streamer = join("pstr", owner)
+    watcher = join("pwat", owner)
+    bystander = join("pby", owner)
+    for c in (streamer, watcher, bystander):
+        c.send(pb.Packet.JOIN_VOICE_REQ, join_voice_req=pb.JoinVoiceRequest(channel_id="voice-lounge"))
+    streamer.send(pb.Packet.START_STREAM_REQ, start_stream_req=pb.StartStreamRequest(channel_id="voice-lounge", target_fps=30))
+    time.sleep(0.5); streamer.flush(0.3); watcher.flush(0.3); bystander.flush(0.3)
+    watcher.send(pb.Packet.WATCH_STREAM_REQ, watch_stream_req=pb.WatchStreamRequest(
+        channel_id="voice-lounge", target_username="pstr", target_uid=uid_of("pstr")))
+    n = streamer.wait(pb.Packet.STREAM_WATCHER_NOTIFY, timeout=2,
+                      pred=lambda p: p.stream_watcher_notify.action == pb.StreamWatcherNotify.JOINED)
+    check("watcher JOINED notify delivered", n is not None)
+
+    def send_pd(client, payload, seq, spoof_uid=99999, stream_id="spoofed"):
+        client.send(pb.Packet.STREAM_PLUGIN_DATA, stream_plugin_data=pb.StreamPluginData(
+            from_uid=spoof_uid, stream_id=stream_id, seq=seq, is_snapshot=True, sealed_payload=payload))
+
+    # Non-streamer send is dropped.
+    send_pd(bystander, b"not-streaming", 1)
+    check("non-streamer payload dropped", watcher.wait(pb.Packet.STREAM_PLUGIN_DATA, timeout=0.6) is None)
+
+    # Streamer payload reaches watcher (server-stamped) and NOT bystander.
+    send_pd(streamer, b"opaque-cipher-1", 10)
+    got = watcher.wait(pb.Packet.STREAM_PLUGIN_DATA, timeout=2)
+    check("watcher received stamped payload",
+          got is not None
+          and got.stream_plugin_data.from_uid == uid_of("pstr")
+          and got.stream_plugin_data.stream_id == f"{uid_of('pstr')}_screen"
+          and got.stream_plugin_data.seq == 10
+          and got.stream_plugin_data.is_snapshot
+          and got.stream_plugin_data.sealed_payload == b"opaque-cipher-1")
+    check("non-watcher did not receive payload",
+          bystander.wait(pb.Packet.STREAM_PLUGIN_DATA, timeout=0.6) is None)
+
+    # Oversized (> 16384 B) payload is dropped.
+    send_pd(streamer, b"x" * 16385, 11)
+    check("oversized (>16 KB) payload dropped",
+          watcher.wait(pb.Packet.STREAM_PLUGIN_DATA, timeout=0.6) is None)
+
+    # Burst > 10 is soft-dropped by plugin_data_bucket_{10, 5.0}.
+    time.sleep(2.2)  # refill burst bucket fully
+    watcher.flush(0.2)
+    for seq in range(100, 120):
+        send_pd(streamer, b"b", seq)
+    received = 0
+    deadline = time.time() + 1.0
+    while time.time() < deadline:
+        p = watcher.wait(pb.Packet.STREAM_PLUGIN_DATA, timeout=0.2)
+        if p is not None:
+            received += 1
+    check("burst of 20 is rate-limited (<= 15 delivered)", 1 <= received <= 15, f"received={received}")
+
+    streamer.close(); watcher.close(); bystander.close(); owner.close()
+
+
 def test_stream_thumbnails():
     print("[thumbs] 256 KB cap, 3 burst / 1 per 5 s, last one cached for fetch")
     owner = Client("alice"); assert auth_ok(owner)[0]
@@ -5421,6 +5479,7 @@ if __name__ == "__main__":
         test_b10_caps_cap()
         test_b25_invite_params()
         test_b26_stop_watching_spoof()
+        test_stream_plugin_data()
         test_stream_thumbnails()
         test_p2_perm_cache_invalidation()
         test_b20_attachment_url()

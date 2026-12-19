@@ -1,0 +1,20 @@
+[package]
+name = "dota2-tooltips"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Official Decibell reference plugin: Dota 2 GSI hover tooltips overlay."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+base64 = "0.22"
+decibell-plugin-sdk = { path = "../sdk/rust/decibell-plugin-sdk" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

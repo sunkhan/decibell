@@ -55,6 +55,8 @@ pub struct ActiveCall {
     /// Set by `call_end` to abort an in-flight punch / silence the watchdog.
     pub stop: Arc<std::sync::atomic::AtomicBool>,
     pub watchdog: Option<tokio::task::JoinHandle<()>>,
+    /// E2EE cipher state for TCP `CallSignal::PLUGIN_DATA` sideband payloads.
+    pub plugin_data_crypto: Option<Arc<crate::media::call_crypto::PluginCallCrypto>>,
 }
 
 pub struct BootConfig {

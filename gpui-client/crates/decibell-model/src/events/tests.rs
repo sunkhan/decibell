@@ -1050,7 +1050,8 @@ fn every_event_name_is_routed(_cx: &mut TestAppContext) {
     // `notification_setting_synced`).
     // 116: +5 message reaction events (`message_reactions_updated`, `reaction_action_responded`,
     // `reaction_users_received`, `dm_reaction_updated`, `dm_reaction_action_responded`).
-    assert_eq!(CoreEvent::NAMES.len(), 116);
+    // 117: +1 generic stream plugin sideband (`stream_plugin_data`).
+    assert_eq!(CoreEvent::NAMES.len(), 117);
 }
 
 #[gpui::test]

@@ -27,6 +27,7 @@ decibell-ui.workspace = true
 decibell-text.workspace = true
 decibell-model.workspace = true
 decibell-common.workspace = true
+decibell-plugins.workspace = true
 decibell-shell.workspace = true
 # The core's API types (devices, hotkey status, encoder probe) and the register call of the
 # self-tests. zbus on async-io, as every crate of this client takes the core (HANDOFF.md §5).

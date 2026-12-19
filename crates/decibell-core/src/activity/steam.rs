@@ -16,6 +16,9 @@ pub struct SteamGame {
     /// Full canonical-ish lowercase path prefix of `<library>/steamapps/common/<installdir>/`
     /// with forward slashes, for fast prefix matching on both Windows and Linux.
     pub install_prefix: String,
+    /// Original-case filesystem path to `<library>/steamapps/common/<installdir>`,
+    /// or empty if `install_dir` is empty. Needed on case-sensitive filesystems (Linux).
+    pub install_path: PathBuf,
     pub install_dir: String,
 }
 
@@ -240,10 +243,15 @@ pub fn parse_app_manifest(acf: &str, common_dir: &Path) -> Option<SteamGame> {
     let app_id = app_id?;
     let name = name?;
     let install_dir = install_dir.unwrap_or_default();
+    let install_path = if install_dir.is_empty() {
+        PathBuf::new()
+    } else {
+        common_dir.join(&install_dir)
+    };
     let install_prefix = if install_dir.is_empty() {
         String::new()
     } else {
-        let mut p = normalize_path_for_prefix(&common_dir.join(&install_dir).to_string_lossy());
+        let mut p = normalize_path_for_prefix(&install_path.to_string_lossy());
         if !p.ends_with('/') {
             p.push('/');
         }
@@ -254,6 +262,7 @@ pub fn parse_app_manifest(acf: &str, common_dir: &Path) -> Option<SteamGame> {
         app_id,
         name,
         install_prefix,
+        install_path,
         install_dir,
     })
 }
@@ -354,6 +363,10 @@ mod tests {
         assert_eq!(game.app_id, 1245620);
         assert_eq!(game.name, "ELDEN RING");
         assert_eq!(game.install_prefix, "d:/steamlibrary/steamapps/common/elden ring/");
+        assert_eq!(
+            game.install_path,
+            Path::new(r"D:\SteamLibrary\steamapps\common").join("ELDEN RING")
+        );
 
         let mut idx = SteamIndex {
             initialized: true,

@@ -1105,6 +1105,18 @@ impl CentralClient {
                         }
                         continue;
                     }
+                    if sig.kind == call_signal::Kind::PluginData as i32 {
+                        if let Some(pd) = sig.plugin_data {
+                            crate::api::plugin_sideband::handle_inbound_call(
+                                &state,
+                                &sig.call_id,
+                                sig.from_uid,
+                                pd,
+                            )
+                            .await;
+                        }
+                        continue;
+                    }
                     let stream = sig.stream.as_ref().map(|m| events::CallStreamMetaPayload {
                         codec: m.codec,
                         width: m.width,

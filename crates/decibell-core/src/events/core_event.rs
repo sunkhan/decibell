@@ -250,6 +250,8 @@ core_events! {
     CapsRefreshed => CAPS_REFRESHED;
     /// Remote game takeover host/viewer state snapshot changed.
     TakeoverStateChanged(crate::remote_input::TakeoverSnapshot) => TAKEOVER_STATE_CHANGED;
+    /// Decrypted generic stream plugin sideband payload (`STREAM_PLUGIN_DATA` / `CallSignal::PLUGIN_DATA`).
+    StreamPluginData(StreamPluginDataPayload) => STREAM_PLUGIN_DATA;
 
     // ── DMs ──
     /// The DM conversation list with last-message previews (decrypted).

@@ -728,6 +728,62 @@ def test_calls():
     a.close(); b.close()
 
 
+def test_call_plugin_data():
+    print("call plugin data")
+    a, b = User("alice"), User("bob")
+    ua, ub = uid_of("alice"), uid_of("bob")
+    a.send(pb.Packet.CALL_SIGNAL, call_signal=pb.CallSignal(kind=pb.CallSignal.INVITE, call_id="cpd1", to="bob"))
+    check("invite delivered", b.wait(pb.Packet.CALL_SIGNAL, pred=lambda p: p.call_signal.kind == pb.CallSignal.INVITE) is not None)
+
+    # Before ACCEPT: PLUGIN_DATA must be dropped.
+    a.send(pb.Packet.CALL_SIGNAL, call_signal=pb.CallSignal(
+        kind=pb.CallSignal.PLUGIN_DATA, call_id="cpd1", to_uid=ub,
+        plugin_data=pb.StreamPluginData(from_uid=99999, stream_id="cpd1", seq=1, is_snapshot=True, sealed_payload=b"early")))
+    check("pre-ACCEPT PLUGIN_DATA dropped",
+          b.wait(pb.Packet.CALL_SIGNAL, timeout=0.6, pred=lambda p: p.call_signal.kind == pb.CallSignal.PLUGIN_DATA) is None)
+
+    # Accept the call.
+    b.send(pb.Packet.CALL_SIGNAL, call_signal=pb.CallSignal(kind=pb.CallSignal.ACCEPT, call_id="cpd1", to_uid=ua))
+    check("accept delivered", a.wait(pb.Packet.CALL_SIGNAL, pred=lambda p: p.call_signal.kind == pb.CallSignal.ACCEPT) is not None)
+
+    # After ACCEPT: PLUGIN_DATA relayed with central-stamped from_uid.
+    a.send(pb.Packet.CALL_SIGNAL, call_signal=pb.CallSignal(
+        kind=pb.CallSignal.PLUGIN_DATA, call_id="cpd1", to_uid=ub,
+        plugin_data=pb.StreamPluginData(from_uid=99999, stream_id="cpd1", seq=2, is_snapshot=True, sealed_payload=b"cipher-ok")))
+    r = b.wait(pb.Packet.CALL_SIGNAL, timeout=2.0, pred=lambda p: p.call_signal.kind == pb.CallSignal.PLUGIN_DATA)
+    check("post-ACCEPT PLUGIN_DATA relayed and stamped",
+          r is not None
+          and r.call_signal.from_uid == ua
+          and r.call_signal.plugin_data.from_uid == ua
+          and r.call_signal.plugin_data.seq == 2
+          and r.call_signal.plugin_data.is_snapshot
+          and r.call_signal.plugin_data.sealed_payload == b"cipher-ok")
+
+    # Oversized (> 16384 B) dropped.
+    a.send(pb.Packet.CALL_SIGNAL, call_signal=pb.CallSignal(
+        kind=pb.CallSignal.PLUGIN_DATA, call_id="cpd1", to_uid=ub,
+        plugin_data=pb.StreamPluginData(stream_id="cpd1", seq=3, sealed_payload=b"x" * 16385)))
+    check("oversized (>16 KB) PLUGIN_DATA dropped",
+          b.wait(pb.Packet.CALL_SIGNAL, timeout=0.6, pred=lambda p: p.call_signal.kind == pb.CallSignal.PLUGIN_DATA) is None)
+
+    # Burst > 10 rate-limited by plugin_data_bucket_{10.0, 5.0}.
+    time.sleep(2.2)
+    b.clear()
+    for seq in range(100, 120):
+        a.send(pb.Packet.CALL_SIGNAL, call_signal=pb.CallSignal(
+            kind=pb.CallSignal.PLUGIN_DATA, call_id="cpd1", to_uid=ub,
+            plugin_data=pb.StreamPluginData(stream_id="cpd1", seq=seq, sealed_payload=b"b")))
+    received = 0
+    deadline = time.time() + 1.0
+    while time.time() < deadline:
+        p = b.wait(pb.Packet.CALL_SIGNAL, timeout=0.2, pred=lambda p: p.call_signal.kind == pb.CallSignal.PLUGIN_DATA)
+        if p is not None:
+            received += 1
+    check("call PLUGIN_DATA burst of 20 is rate-limited (<= 15 delivered)", 1 <= received <= 15, f"received={received}")
+
+    a.close(); b.close()
+
+
 def test_blocks():
     """S12 (review 2026-10-17): a block belongs to whoever placed it."""
     print("blocks")
@@ -2834,6 +2890,7 @@ def main():
         test_watch_cleanup()
         test_login_storm()
         test_calls()
+        test_call_plugin_data()
         test_e2ee_keys()
         test_e2ee_binding()
         test_memberships()

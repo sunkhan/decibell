@@ -324,6 +324,7 @@ pub const NATIVE_STREAM_FAILED: &str = "native_stream_failed";
 // channel now (see EventSink::stream_frame / send_stream_frame).
 pub const CAPS_REFRESHED: &str = "caps_refreshed";
 pub const TAKEOVER_STATE_CHANGED: &str = "takeover_state_changed";
+pub const STREAM_PLUGIN_DATA: &str = "stream_plugin_data";
 pub const DM_CONVERSATIONS_RECEIVED: &str = "dm_conversations_received";
 pub const DM_HISTORY_RECEIVED: &str = "dm_history_received";
 /// Another device of ours read a DM conversation (DM_READ_SYNC).
@@ -2765,4 +2766,19 @@ pub fn emit_dm_reaction_updated(p: DmReactionUpdatedPayload) {
 
 pub fn emit_dm_reaction_action_responded(p: DmReactionActionRespondedPayload) {
     emit(CoreEvent::DmReactionActionResponded(p));
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamPluginDataPayload {
+    pub from_uid: i64,
+    pub stream_id: String,
+    pub plugin_id: String,
+    pub seq: u64,
+    pub is_snapshot: bool,
+    pub body: Vec<u8>,
+}
+
+pub fn emit_stream_plugin_data(p: StreamPluginDataPayload) {
+    emit(CoreEvent::StreamPluginData(p));
 }

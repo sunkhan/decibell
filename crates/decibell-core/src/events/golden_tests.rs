@@ -1028,6 +1028,14 @@ fn emit_samples() {
         success: true,
         message: String::new(),
     });
+    emit_stream_plugin_data(StreamPluginDataPayload {
+        from_uid: 1001,
+        stream_id: "1001_screen".into(),
+        plugin_id: "org.decibell.dota2-tooltips".into(),
+        seq: 42,
+        is_snapshot: true,
+        body: b"{}".to_vec(),
+    });
 }
 
 /// What this thread emitted, as the `{name, payload}` envelopes the napi sink
@@ -1160,6 +1168,8 @@ const NOT_LISTENED: &[&str] = &[
     "reaction_users_received",
     "dm_reaction_updated",
     "dm_reaction_action_responded",
+    // Native client only: Plugin sideband.
+    "stream_plugin_data",
 ];
 
 /// The renderer's listeners (the committed list) against the core's event

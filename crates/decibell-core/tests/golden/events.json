@@ -1949,5 +1949,19 @@
       "peerUid": 1002,
       "success": true
     }
+  },
+  {
+    "name": "stream_plugin_data",
+    "payload": {
+      "body": [
+        123,
+        125
+      ],
+      "fromUid": 1001,
+      "isSnapshot": true,
+      "pluginId": "org.decibell.dota2-tooltips",
+      "seq": 42,
+      "streamId": "1001_screen"
+    }
   }
 ]

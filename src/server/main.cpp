@@ -67,6 +67,8 @@ constexpr size_t MAX_DEVICE_ID = 64;
 constexpr int MAX_SIGN_OUT_IDS = 128;
 /// A call candidate's address: the longest IPv6 literal is 45 bytes.
 constexpr size_t MAX_CALL_CANDIDATE_IP = 45;
+/// Maximum opaque E2EE payload for CallSignal::PLUGIN_DATA (matches core + community).
+constexpr size_t kMaxStreamPluginDataBytes = 16384;
 /// Identity-bundle field sizes (X25519 / Ed25519 public keys, Ed25519
 /// signature) and the passphrase-wrapped backup blob cap.
 constexpr size_t E2EE_PUB_LEN = 32;
@@ -883,6 +885,15 @@ private:
             for (const auto& c : req.candidates()) {
                 if (c.ip().size() > MAX_CALL_CANDIDATE_IP) return;
             }
+            if (req.kind() == chatproj::CallSignal::PLUGIN_DATA) {
+                if (!req.has_plugin_data() ||
+                    req.plugin_data().sealed_payload().empty() ||
+                    req.plugin_data().sealed_payload().size() > kMaxStreamPluginDataBytes ||
+                    req.plugin_data().stream_id().size() > 64) {
+                    return;
+                }
+                if (!plugin_data_bucket_.take()) return;
+            }
             const auto peer = auth_manager_.resolveUser(req.to_uid(), invite ? req.to() : std::string());
             if (!peer.found()) {
                 // No such account: offline to the caller, as before.
@@ -956,6 +967,16 @@ private:
                 }
                 t->set_enabled(req.takeover().enabled());
                 t->set_friends_only(req.takeover().friends_only());
+            }
+            if (req.kind() == chatproj::CallSignal::PLUGIN_DATA && req.has_plugin_data()) {
+                auto* pd = sig->mutable_plugin_data();
+                pd->set_from_uid(uid_);
+                pd->set_stream_id(req.plugin_data().stream_id().empty()
+                    ? req.call_id()
+                    : req.plugin_data().stream_id());
+                pd->set_seq(req.plugin_data().seq());
+                pd->set_is_snapshot(req.plugin_data().is_snapshot());
+                pd->set_sealed_payload(req.plugin_data().sealed_payload());
             }
             sig->set_to(peer.username);
             sig->set_to_uid(peer.uid);
@@ -2643,6 +2664,8 @@ private:
     // endpoints, status changes and presence subscriptions. Renames and
     // token renewals are refused over the rate, with an answer.
     RateBucket call_bucket_{20.0, 5.0};
+    /// Soft-drop bucket for CallSignal::PLUGIN_DATA (10 burst / 5 per s).
+    RateBucket plugin_data_bucket_{10.0, 5.0};
     /// Same shape for the E2EE key endpoints (publish / fetch / backup):
     /// each is a database round-trip. A channel key fill or an MLS leaf
     /// check fetches one bundle per member; past the burst they wait.
@@ -3564,6 +3587,7 @@ SessionManager::CallRoute SessionManager::route_call(const std::shared_ptr<Sessi
                     case K::STREAM_START:
                     case K::STREAM_STOP:
                     case K::TAKEOVER:
+                    case K::PLUGIN_DATA:
                         if (!c.answered) return CallRoute::dropped;
                         out.add(target(c.callee, c.callee_uid, c.callee_device), frame);
                         break;
@@ -3633,6 +3657,7 @@ SessionManager::CallRoute SessionManager::route_call(const std::shared_ptr<Sessi
                     case K::STREAM_START:
                     case K::STREAM_STOP:
                     case K::TAKEOVER:
+                    case K::PLUGIN_DATA:
                         out.add(target(c.caller, c.caller_uid, c.caller_device), frame);
                         break;
                     default:
