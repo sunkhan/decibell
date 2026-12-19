@@ -1966,8 +1966,9 @@ fn option_rows(
             let list_est = if s.audio_mode == StreamAudioMode::All {
                 0.
             } else {
-                let n = apps.apps.len();
-                10. + if n == 0 { 50. } else { (10. + n as f32 * 31.).min(200.) }
+                let not_running = s.audio_apps.iter().filter(|id| !apps.apps.iter().any(|a| *a.id == **id)).count();
+                let total = apps.apps.len() + not_running;
+                audio_apps_list_height(false, total)
             };
             58. + list_est
         };
@@ -2495,6 +2496,27 @@ fn advanced_panel(
 
 // ── the stream-audio app picker ─────────────────────────────────────────────────────────
 
+/// Fixed row & empty-state heights for the stream-audio app picker so the accordion height is
+/// exact from frame 0 with zero end-of-transition snap in both the user-panel popover and Go Live.
+const APP_ROW_H: f32 = 32.;
+const EMPTY_ROW_H: f32 = 44.;
+/// 2 px border (`border_1`) + 8 px vertical padding (`p_1`).
+const LIST_CHROME_H: f32 = 10.;
+
+fn audio_apps_inner_height(dense: bool, row_count: usize) -> f32 {
+    let max_list_h = if dense { 180. } else { 200. };
+    if row_count == 0 {
+        LIST_CHROME_H + EMPTY_ROW_H
+    } else {
+        (LIST_CHROME_H + row_count as f32 * APP_ROW_H + row_count.saturating_sub(1) as f32).min(max_list_h)
+    }
+}
+
+fn audio_apps_list_height(dense: bool, row_count: usize) -> f32 {
+    let gap_top = if dense { 8. } else { 10. };
+    gap_top + audio_apps_inner_height(dense, row_count)
+}
+
 /// `StreamAudioAppPicker`: `All apps` / `Only these` mode and, in `Only these`, the running apps
 /// with checkboxes, the 3-bar active audio indicator, and smooth accordion + staggered row motion.
 pub fn audio_app_picker(dense: bool, window: &mut Window, cx: &mut App) -> AnyElement {
@@ -2522,17 +2544,28 @@ fn audio_app_picker_inner(
     let ticked: Vec<String> = own.effective_audio_apps(&s.audio_apps);
     let listed: Vec<String> = apps.apps.iter().map(|a| a.id.to_string()).collect();
     let app_items = apps.apps.clone();
-    let not_running: Vec<String> = if all_mode {
-        Vec::new()
-    } else {
-        s.audio_apps.iter().filter(|id| !listed.contains(id)).cloned().collect()
-    };
 
     let list_t = motion::transition_flag(
         window,
         cx,
         SharedString::from(format!("stream-audio-list-{key}")),
         !all_mode,
+        APPS_REVEAL,
+    );
+    let not_running: Vec<String> = if all_mode && list_t <= 0.001 {
+        Vec::new()
+    } else {
+        s.audio_apps.iter().filter(|id| !listed.contains(id)).cloned().collect()
+    };
+    let row_count = app_items.len() + not_running.len();
+    let gap_top = if dense { 8. } else { 10. };
+    let inner_h = audio_apps_inner_height(dense, row_count);
+    let target_h = if all_mode { 0. } else { gap_top + inner_h };
+    let cur_h = motion::transition(
+        window,
+        cx,
+        SharedString::from(format!("stream-audio-list-h-{key}")),
+        target_h,
         APPS_REVEAL,
     );
 
@@ -2563,11 +2596,12 @@ fn audio_app_picker_inner(
             .opacity(p)
             .children(probe)
             .flex()
+            .flex_none()
+            .h(px(APP_ROW_H))
             .items_center()
             .gap_2p5()
             .rounded(theme.radius_sm)
             .px_2()
-            .py_1p5()
             .when(list_active, |this| {
                 this.hover(|st| st.bg(theme.color_surface_hover))
                     .cursor_pointer()
@@ -2625,8 +2659,7 @@ fn audio_app_picker_inner(
             .into_any_element()
     };
 
-    let max_list_h = if dense { 180. } else { 200. };
-    let list = (!all_mode || list_t > 0.001).then(|| {
+    let list = (!all_mode || cur_h > 0.5 || list_t > 0.001).then(|| {
         let mut rows: Vec<AnyElement> = app_items
             .iter()
             .enumerate()
@@ -2639,14 +2672,13 @@ fn audio_app_picker_inner(
                 .enumerate()
                 .map(|(i, id)| row(base_idx + i, id.clone().into(), id.clone().into(), true, false, false, true)),
         );
-        let row_count = rows.len();
         let empty = rows.is_empty();
         let list_box = div()
             .id("stream-audio-apps")
             .flex()
             .flex_col()
             .gap(px(1.))
-            .max_h(px(max_list_h))
+            .h(px(inner_h))
             .overflow_y_scroll()
             .rounded(theme.radius_md)
             .border_1()
@@ -2656,19 +2688,16 @@ fn audio_app_picker_inner(
             .when(empty, |this| {
                 this.child(
                     div()
+                        .h(px(EMPTY_ROW_H))
                         .px_2()
-                        .py_3()
                         .flex()
+                        .items_center()
                         .justify_center()
                         .child(Label::new("No apps playing sound").size(12.).color(theme.color_text_muted)),
                 )
             })
             .children(rows);
 
-        let gap_top = if dense { 8. } else { 10. };
-        let measured = list_h.as_ref().map(|h| h.get()).unwrap_or(0.);
-        let est_h = gap_top + if empty { 50. } else { (10. + row_count as f32 * 31.).min(max_list_h) };
-        let target_h = if measured > 1. { measured } else { est_h };
         let list_fade = stagger(list_t, 0.08, 0.95);
 
         let wrapped = div()
@@ -2685,17 +2714,13 @@ fn audio_app_picker_inner(
                     .when(list_active, |this| this.children(decibell_shell::probes::probe("stream-audio-apps"))),
             );
 
-        if list_t >= 1. {
-            wrapped.into_any_element()
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .h(px(target_h * list_t))
-                .overflow_hidden()
-                .child(wrapped)
-                .into_any_element()
-        }
+        div()
+            .flex()
+            .flex_col()
+            .h(px(cur_h.max(0.)))
+            .overflow_hidden()
+            .child(wrapped)
+            .into_any_element()
     });
 
     div()

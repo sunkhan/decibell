@@ -1913,15 +1913,15 @@ async fn check_mini_player(cx: TestCx) -> Result<()> {
     wait_for(&cx, Duration::from_secs(5), "a wider width saved", move |cx| prefs(cx).1 > width).await?;
     let wider = cx.update(|_, cx| prefs(cx).1)?;
     cx.log(format_args!("the grip dragged 120 px: width {width} → {wider}, saved"));
-    // ×: stops watching; the mini-player goes.
+    // ×: hides the mini-player while keeping the stream watched.
     settle_drawn(&cx).await?;
     let close = wait_probe(&cx, "mini-close").await?;
     cx.mouse_move(close.center())?;
     cx.sleep(Duration::from_millis(200)).await;
     cx.click(close.center())?;
-    wait_for(&cx, Duration::from_secs(5), "× to stop watching", move |cx| !model(cx).live.voice.watching.read(cx).is_watching(peer_uid)).await?;
     wait_for(&cx, Duration::from_secs(5), "the mini-player to go", |_| !probes::flag_set("mini-player")).await?;
-    cx.log("×: watching stopped, the mini-player gone");
+    ensure!(cx.update(|_, cx| model(cx).live.voice.watching.read(cx).is_watching(peer_uid))?, "× stopped watching instead of hiding mini-player");
+    cx.log("×: mini-player dismissed while stream stays watched");
     // Put the corner and width back (the profile is the test's own; tidy all the same).
     cx.update(move |_, cx| {
         model(cx).layout.update(cx, |l, cx| {

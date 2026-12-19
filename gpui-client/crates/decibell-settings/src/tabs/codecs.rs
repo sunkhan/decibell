@@ -30,6 +30,7 @@ pub struct CodecsTab {
     /// A fixture's encoder backends (screens have no probe); the model's win.
     labels: HashMap<VideoCodec, SharedString>,
     take_stream: bool,
+    mini_player_enabled: bool,
     allow_remote_control: bool,
     remote_control_friends_only: bool,
     _refresh: Subscription,
@@ -43,12 +44,14 @@ impl CodecsTab {
         let mut watch = Watch::new();
         watch.store_if(&model.settings, cx, |this: &mut CodecsTab, s, _| {
             let take = s.get().take_stream_on_channel_switch;
+            let mini = s.get().mini_player_enabled;
             let rc = s.get().allow_remote_control;
             let rc_friends = s.get().remote_control_friends_only;
             let a = std::mem::replace(&mut this.take_stream, take) != take;
+            let m = std::mem::replace(&mut this.mini_player_enabled, mini) != mini;
             let b = std::mem::replace(&mut this.allow_remote_control, rc) != rc;
             let c = std::mem::replace(&mut this.remote_control_friends_only, rc_friends) != rc_friends;
-            a || b || c
+            a || m || b || c
         });
         let refresh = cx.observe(&model.live.voice.codecs, |_, _, cx| cx.notify());
         let takeover = cx.observe(&model.live.voice.takeover, |_, _, cx| cx.notify());
@@ -65,6 +68,7 @@ impl CodecsTab {
             close,
             labels: staged.unwrap_or_default(),
             take_stream: model.settings.read(cx).get().take_stream_on_channel_switch,
+            mini_player_enabled: model.settings.read(cx).get().mini_player_enabled,
             allow_remote_control: model.settings.read(cx).get().allow_remote_control,
             remote_control_friends_only: model.settings.read(cx).get().remote_control_friends_only,
             _refresh: refresh,
@@ -133,6 +137,7 @@ impl Render for CodecsTab {
         let has_av1 = encode.iter().any(|c| c.codec == VideoCodec::Av1);
         let has_h265 = encode.iter().any(|c| c.codec == VideoCodec::H265);
         let take = self.take_stream;
+        let mini_player = self.mini_player_enabled;
         let theme = cx.theme();
 
         let refresh = Btn::new(
@@ -250,6 +255,19 @@ impl Render for CodecsTab {
                 .on_toggle(move |_, _, cx| {
                     let settings = Model::global(cx).settings.clone();
                     settings.update(cx, |s, cx| s.change(|v| v.take_stream_on_channel_switch = !take, cx));
+                }),
+            )
+            .child(
+                ToggleRow::new(
+                    "codecs-mini-player",
+                    "Show mini stream player",
+                    "Float a compact picture-in-picture preview of the stream you're watching when navigating away from the voice view.",
+                    mini_player,
+                )
+                .probe("codecs-mini-player")
+                .on_toggle(move |_, _, cx| {
+                    let settings = Model::global(cx).settings.clone();
+                    settings.update(cx, |s, cx| s.change(|v| v.mini_player_enabled = !mini_player, cx));
                 }),
             )
             .child(

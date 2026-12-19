@@ -122,6 +122,10 @@ pub struct AppSettings {
     /// Show the stream stats overlay (codec, bitrate, fps, RTT, loss) on focused streams.
     #[serde(default)]
     pub show_stream_stats: bool,
+    /// Float a picture-in-picture mini stream player when navigating away from a watched stream.
+    /// Default on; turning this off disables the mini player completely.
+    #[serde(default = "default_true")]
+    pub mini_player_enabled: bool,
     /// Echo cancellation (AEC3) — removes speaker audio bleeding into the mic.
     /// Default on; a config that already carries the field keeps whatever it says.
     #[serde(default = "default_true")]

@@ -23,19 +23,22 @@ pub const ROW_PAD_LEFT: f32 = 12.;
 pub const ROW_PAD_RIGHT: f32 = 8.;
 /// Transparent vertical gap above a new message group (outside the hover highlight).
 pub const GROUP_MARGIN_TOP: f32 = 8.;
-/// Symmetric vertical padding inside a group-opening message's hover highlight.
+/// Top padding inside a group-opening message's hover highlight.
 pub const ROW_PAD_TOP: f32 = 5.;
-pub const ROW_PAD_BOTTOM: f32 = 5.;
+/// Bottom padding of a group-opening message, matching `GROUPED_PAD_Y` so the vertical gap from
+/// the first message in a group to the next continuation row equals the gap between continuation rows.
+pub const ROW_PAD_BOTTOM: f32 = GROUPED_PAD_Y;
 /// Vertical padding of a grouped continuation row.
 pub const GROUPED_PAD_Y: f32 = 2.;
-/// Message avatar size and the grouped row's time gutter width.
-pub const AVATAR: f32 = 42.;
+/// Message avatar size and the grouped row's time gutter width (fits flush within a single-line
+/// sender header + message body so it never pushes down the first continuation message).
+pub const AVATAR: f32 = 40.;
 /// Horizontal gap between the avatar and the message content column.
 pub const GUTTER: f32 = 14.;
 /// `gap-2` between the name and the time.
 pub const HEADER_GAP: f32 = 8.;
 /// Vertical gap between the sender header and the message body (keeps the username crisp near
-/// the top of the 42 px avatar and the first body line cleanly framed above its bottom edge).
+/// the top of the 40 px avatar and the first body line cleanly framed above its bottom edge).
 pub const BODY_MARGIN_TOP: f32 = 4.;
 /// Vertical gap between the sender header and the inline edit card while editing.
 pub const EDITOR_MARGIN_TOP: f32 = 4.;
