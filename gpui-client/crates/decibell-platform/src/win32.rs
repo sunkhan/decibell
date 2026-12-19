@@ -18,7 +18,9 @@ use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, FlushFileBuffers,
     OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerProcessId, PIPE_READMODE_BYTE,
@@ -41,7 +43,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetMessageW, GetSystemMetrics, HICON, HWND_MESSAGE, IDI_APPLICATION, IMAGE_ICON, IsIconic, IsWindowVisible,
     LR_DEFAULTCOLOR, LR_SHARED, LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
     RegisterClassW, RegisterWindowMessageW, SM_CXSMICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SendMessageW,
-    SetForegroundWindow, SetMenuDefaultItem, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    SetForegroundWindow, SetMenuDefaultItem, ShowWindowAsync, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu,
     TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CONTEXTMENU, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
     WM_RBUTTONUP, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_OVERLAPPED, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
@@ -81,11 +84,12 @@ pub fn flash(window: &gpui::Window) {
     let _ = unsafe { FlashWindowEx(&info) };
 }
 
-/// The taskbar button's progress (`setProgressBar`): `ITaskbarList3` on the UI thread, which GPUI
-/// initialised as a single-threaded COM apartment (`OleInitialize`).
+/// The taskbar button's progress (`setProgressBar`): `ITaskbarList3` on a lazy, dedicated STA
+/// background thread so out-of-process COM RPC to Explorer never pumps `WM_PAINT` back into
+/// GPUI's UI thread while `App` is mutably borrowed.
 #[derive(Default)]
 pub struct TaskbarProgress {
-    list: Option<ITaskbarList3>,
+    tx: Option<std::sync::mpsc::Sender<(isize, Option<(f64, bool)>)>>,
     failed: bool,
 }
 
@@ -93,40 +97,82 @@ impl TaskbarProgress {
     /// `None` clears it; `Some((fraction, paused))` shows it.
     pub fn set(&mut self, window: &gpui::Window, value: Option<(f64, bool)>) {
         let Some(hwnd) = hwnd(window) else { return };
-        if self.list.is_none() && !self.failed {
-            // SAFETY: COM is initialised on this thread (GPUI's UI thread); the CLSID is the
-            // shell's TaskbarList and no outer object is passed.
-            let created: windows::core::Result<ITaskbarList3> = unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER) };
+        let raw_hwnd = hwnd.0 as isize;
+        if self.tx.is_none() && !self.failed {
+            let (tx, rx) = std::sync::mpsc::channel::<(isize, Option<(f64, bool)>)>();
+            match std::thread::Builder::new().name("decibell-taskbar".into()).spawn(move || {
+                run_taskbar_worker(rx);
+            }) {
+                Ok(_) => self.tx = Some(tx),
+                Err(e) => {
+                    log::warn!("[progress] couldn't start taskbar worker thread: {e}");
+                    self.failed = true;
+                    return;
+                }
+            }
+        }
+        if let Some(tx) = &self.tx
+            && tx.send((raw_hwnd, value)).is_err()
+        {
+            self.tx = None;
+            self.failed = true;
+        }
+    }
+}
+
+fn run_taskbar_worker(rx: std::sync::mpsc::Receiver<(isize, Option<(f64, bool)>)>) {
+    // SAFETY: initialise STA COM for this dedicated worker thread (required by `ITaskbarList3`).
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+    let mut list: Option<ITaskbarList3> = None;
+    let mut init_failed = false;
+
+    while let Ok(mut cmd) = rx.recv() {
+        // Coalesce any queued updates so we only ever send the latest progress state to Explorer.
+        while let Ok(newer) = rx.try_recv() {
+            cmd = newer;
+        }
+        if list.is_none() && !init_failed {
+            // SAFETY: COM is initialised on this thread; CLSID is the shell's TaskbarList.
+            let created: windows::core::Result<ITaskbarList3> =
+                unsafe { CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER) };
             match created {
-                // SAFETY: a fresh interface pointer, initialised once before use as documented.
-                Ok(list) => match unsafe { list.HrInit() } {
-                    Ok(()) => self.list = Some(list),
+                // SAFETY: fresh interface pointer, initialised once before use as documented.
+                Ok(created_list) => match unsafe { created_list.HrInit() } {
+                    Ok(()) => list = Some(created_list),
                     Err(e) => {
                         log::warn!("[progress] ITaskbarList3::HrInit: {e}");
-                        self.failed = true;
+                        init_failed = true;
                     }
                 },
                 Err(e) => {
                     log::warn!("[progress] no ITaskbarList3: {e}");
-                    self.failed = true;
+                    init_failed = true;
                 }
             }
         }
-        let Some(list) = &self.list else { return };
-        let result = match value {
-            // SAFETY: a live, initialised interface and this process's own top-level window.
-            None => unsafe { list.SetProgressState(hwnd, TBPF_NOPROGRESS) },
+        let Some(ref taskbar) = list else { continue };
+        let hwnd = HWND(cmd.0 as *mut core::ffi::c_void);
+        let result = match cmd.1 {
+            // SAFETY: live initialised interface and this process's top-level window handle.
+            None => unsafe { taskbar.SetProgressState(hwnd, TBPF_NOPROGRESS) },
             Some((fraction, paused)) => {
                 // SAFETY: as above.
-                let state = unsafe { list.SetProgressState(hwnd, if paused { TBPF_PAUSED } else { TBPF_NORMAL }) };
+                let state = unsafe { taskbar.SetProgressState(hwnd, if paused { TBPF_PAUSED } else { TBPF_NORMAL }) };
                 let done = (fraction.clamp(0.0, 1.0) * 1000.0).round() as u64;
                 // SAFETY: as above.
-                state.and_then(|()| unsafe { list.SetProgressValue(hwnd, done, 1000) })
+                state.and_then(|()| unsafe { taskbar.SetProgressValue(hwnd, done, 1000) })
             }
         };
         if let Err(e) = result {
             log::warn!("[progress] taskbar: {e}");
         }
+    }
+
+    // Release the COM pointer before tearing down this thread's COM apartment.
+    drop(list);
+    if com_ok {
+        // SAFETY: paired with the successful `CoInitializeEx` above on this thread.
+        unsafe { CoUninitialize() };
     }
 }
 
@@ -384,21 +430,23 @@ fn run_session_window() -> windows::core::Result<()> {
 /// Hides the window from the screen, taskbar and Alt-Tab without destroying it.
 pub fn hide_window(window: &gpui::Window) -> bool {
     let Some(hwnd) = hwnd(window) else { return false };
-    // SAFETY: `hwnd` is this process's live top-level window on the UI thread.
-    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+    // SAFETY: `hwnd` is this process's live top-level window; `ShowWindowAsync` avoids
+    // synchronously re-entering `WndProc` while GPUI holds a mutable `App` borrow.
+    let _ = unsafe { ShowWindowAsync(hwnd, SW_HIDE) };
     true
 }
 
 /// Shows the window if hidden and un-minimises it if iconic, preserving maximised state.
 pub fn show_window(window: &gpui::Window) {
     let Some(hwnd) = hwnd(window) else { return };
-    // SAFETY: `hwnd` is this process's live top-level window on the UI thread.
+    // SAFETY: `hwnd` is this process's live top-level window; `ShowWindowAsync` posts the
+    // visibility change asynchronously so `WM_SHOWWINDOW` / `WM_PAINT` run after `App` unlocks.
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindowAsync(hwnd, SW_SHOW);
         }
         if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         }
     }
 }

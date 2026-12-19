@@ -138,11 +138,9 @@ pub(crate) fn build_toast_xml(title: &str, body: &str) -> String {
 
 #[cfg(windows)]
 struct Backend {
-    click_tx: mpsc::UnboundedSender<NotificationNavTarget>,
-    /// Retains live `ToastNotification` COM objects until they are activated, dismissed, or fail,
-    /// so their in-process `Activated` click handlers stay wired up while the banner is on screen.
-    active: std::sync::Arc<std::sync::Mutex<Vec<(u64, windows::UI::Notifications::ToastNotification)>>>,
-    next_seq: AtomicU64,
+    /// Dedicated MTA worker thread channel; keeps out-of-process WinRT toast RPC off GPUI's STA
+    /// UI thread so COM's modal loop can never re-enter `WM_PAINT` while `App` is borrowed.
+    tx: Option<std::sync::mpsc::Sender<DesktopNotification>>,
 }
 
 #[cfg(windows)]
@@ -184,52 +182,83 @@ pub(crate) fn ensure_windows_aumid_registered() {
 #[cfg(windows)]
 impl Backend {
     fn new(click_tx: mpsc::UnboundedSender<NotificationNavTarget>) -> Self {
-        if !decibell_harness::probes::enabled() {
-            ensure_windows_aumid_registered();
+        if decibell_harness::probes::enabled() {
+            return Self { tx: None };
         }
-        Self {
-            click_tx,
-            active: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
-            next_seq: AtomicU64::new(1),
+        let (tx, rx) = std::sync::mpsc::channel::<DesktopNotification>();
+        let spawned = std::thread::Builder::new().name("decibell-toasts".into()).spawn(move || {
+            run_windows_toast_worker(rx, click_tx);
+        });
+        match spawned {
+            Ok(_) => Self { tx: Some(tx) },
+            Err(e) => {
+                log::warn!("[notifications] couldn't start Windows toast worker thread: {e}");
+                Self { tx: None }
+            }
         }
     }
 
     fn show(&self, notif: DesktopNotification) {
-        use windows::Data::Xml::Dom::XmlDocument;
-        use windows::Foundation::TypedEventHandler;
-        use windows::UI::Notifications::{
-            NotificationSetting, ToastDismissedEventArgs, ToastFailedEventArgs, ToastNotification,
-            ToastNotificationManager,
-        };
-        use windows::core::{HSTRING, IInspectable};
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(notif);
+        }
+    }
+}
 
+#[cfg(windows)]
+fn run_windows_toast_worker(
+    rx: std::sync::mpsc::Receiver<DesktopNotification>,
+    click_tx: mpsc::UnboundedSender<NotificationNavTarget>,
+) {
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::Foundation::TypedEventHandler;
+    use windows::UI::Notifications::{
+        NotificationSetting, ToastDismissedEventArgs, ToastFailedEventArgs, ToastNotification,
+        ToastNotificationManager, ToastNotifier,
+    };
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    use windows::core::{HSTRING, IInspectable};
+
+    // SAFETY: initialise MTA COM for this dedicated worker thread (WinRT's native apartment).
+    let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    ensure_windows_aumid_registered();
+
+    // Retains live `ToastNotification` COM objects until they are activated, dismissed, or fail,
+    // so their in-process `Activated` click handlers stay wired up while the banner is on screen.
+    let active: std::sync::Arc<std::sync::Mutex<Vec<(u64, ToastNotification)>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut next_seq: u64 = 0;
+    let mut cached_notifier: Option<ToastNotifier> = None;
+
+    while let Ok(notif) = rx.recv() {
         let xml_str = build_toast_xml(&notif.title, &notif.body);
         let doc = match XmlDocument::new() {
             Ok(d) => d,
             Err(e) => {
                 log::warn!("[notifications] XmlDocument::new: {e}");
-                return;
+                continue;
             }
         };
         if let Err(e) = doc.LoadXml(&HSTRING::from(xml_str)) {
             log::warn!("[notifications] XmlDocument::LoadXml: {e}");
-            return;
+            continue;
         }
         let toast = match ToastNotification::CreateToastNotification(&doc) {
             Ok(t) => t,
             Err(e) => {
                 log::warn!("[notifications] CreateToastNotification: {e}");
-                return;
+                continue;
             }
         };
         let _ = toast.SetTag(&HSTRING::from(winrt_tag(&notif.tag)));
         let _ = toast.SetGroup(&HSTRING::from("decibell"));
 
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let seq = next_seq;
+        next_seq = next_seq.wrapping_add(1);
 
-        let tx = self.click_tx.clone();
+        let tx = click_tx.clone();
         let target = notif.target;
-        let active_on_click = self.active.clone();
+        let active_on_click = active.clone();
         let activated_handler = TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, _| {
             let _ = tx.unbounded_send(target.clone());
             if let Ok(mut list) = active_on_click.lock() {
@@ -239,7 +268,7 @@ impl Backend {
         });
         let _ = toast.Activated(&activated_handler);
 
-        let active_on_dismiss = self.active.clone();
+        let active_on_dismiss = active.clone();
         let dismissed_handler = TypedEventHandler::<ToastNotification, ToastDismissedEventArgs>::new(move |_, _| {
             if let Ok(mut list) = active_on_dismiss.lock() {
                 list.retain(|(id, _)| *id != seq);
@@ -248,7 +277,7 @@ impl Backend {
         });
         let _ = toast.Dismissed(&dismissed_handler);
 
-        let active_on_fail = self.active.clone();
+        let active_on_fail = active.clone();
         let failed_handler = TypedEventHandler::<ToastNotification, ToastFailedEventArgs>::new(move |_, args| {
             let code = args.as_ref().and_then(|a| a.ErrorCode().ok()).map(|h| h.0).unwrap_or(0);
             log::warn!("[notifications] Windows toast delivery failed: 0x{code:08x}");
@@ -259,20 +288,25 @@ impl Backend {
         });
         let _ = toast.Failed(&failed_handler);
 
-        let notifier = match ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_USER_MODEL_ID)) {
-            Ok(n) => n,
-            Err(e) => {
-                log::warn!("[notifications] CreateToastNotifierWithId({APP_USER_MODEL_ID}): {e}");
-                return;
+        if cached_notifier.is_none() {
+            match ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_USER_MODEL_ID)) {
+                Ok(n) => {
+                    if let Ok(setting) = n.Setting()
+                        && setting != NotificationSetting::Enabled
+                    {
+                        log::warn!("[notifications] Windows notifications blocked for {APP_USER_MODEL_ID}: {setting:?}");
+                    }
+                    cached_notifier = Some(n);
+                }
+                Err(e) => {
+                    log::warn!("[notifications] CreateToastNotifierWithId({APP_USER_MODEL_ID}): {e}");
+                    continue;
+                }
             }
-        };
-        if let Ok(setting) = notifier.Setting()
-            && setting != NotificationSetting::Enabled
-        {
-            log::warn!("[notifications] Windows notifications blocked for {APP_USER_MODEL_ID}: {setting:?}");
         }
+        let Some(ref notifier) = cached_notifier else { continue };
 
-        if let Ok(mut list) = self.active.lock() {
+        if let Ok(mut list) = active.lock() {
             if list.len() >= MAX_ACTIVE_TOASTS {
                 let drop_count = list.len() + 1 - MAX_ACTIVE_TOASTS;
                 list.drain(0..drop_count);
@@ -282,10 +316,21 @@ impl Backend {
 
         if let Err(e) = notifier.Show(&toast) {
             log::warn!("[notifications] ToastNotifier::Show: {e}");
-            if let Ok(mut list) = self.active.lock() {
+            cached_notifier = None;
+            if let Ok(mut list) = active.lock() {
                 list.retain(|(id, _)| *id != seq);
             }
         }
+    }
+
+    // Release COM/WinRT objects before uninitialising this thread's COM apartment.
+    drop(cached_notifier);
+    if let Ok(mut list) = active.lock() {
+        list.clear();
+    }
+    if com_ok {
+        // SAFETY: paired with the successful `CoInitializeEx` above on this thread.
+        unsafe { CoUninitialize() };
     }
 }
 
