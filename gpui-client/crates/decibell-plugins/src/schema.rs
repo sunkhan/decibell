@@ -213,11 +213,30 @@ impl Anchor {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StatIcon {
+    Mana,
+    Cooldown,
+    Gold,
+    Health,
+    Charges,
+    CastRange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatItem {
+    pub icon: StatIcon,
+    pub spans: Vec<RichSpan>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RichSpan {
     pub text: String,
     #[serde(default)]
     pub bold: bool,
+    #[serde(default)]
+    pub italic: bool,
     #[serde(default)]
     pub dim: bool,
     #[serde(default)]
@@ -239,6 +258,18 @@ pub enum Widget {
         #[serde(default)]
         children: Vec<Widget>,
     },
+    Panel {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        badge: Option<StatusBadge>,
+        #[serde(default)]
+        tone: Option<Tone>,
+        #[serde(default)]
+        recessed: bool,
+        #[serde(default)]
+        children: Vec<Widget>,
+    },
     Header {
         title: String,
         #[serde(default)]
@@ -257,6 +288,8 @@ pub enum Widget {
         #[serde(default)]
         bold: bool,
         #[serde(default)]
+        italic: bool,
+        #[serde(default)]
         dim: bool,
     },
     RichText {
@@ -267,6 +300,18 @@ pub enum Widget {
         value: String,
         #[serde(default)]
         tone: Option<Tone>,
+    },
+    ChoiceRow {
+        center_label: String,
+        left: String,
+        right: String,
+        #[serde(default)]
+        left_active: bool,
+        #[serde(default)]
+        right_active: bool,
+    },
+    StatRow {
+        items: Vec<StatItem>,
     },
     TagRow {
         tags: Vec<StatusBadge>,
@@ -308,6 +353,9 @@ fn validate_widgets(widgets: &[Widget], depth: usize, count: &mut usize) -> Resu
                 }
                 validate_widgets(children, depth + 1, count)?;
             }
+            Widget::Panel { children, .. } => {
+                validate_widgets(children, depth + 1, count)?;
+            }
             Widget::ProgressBar { value, max, .. } => {
                 if !value.is_finite() || !max.is_finite() || *max <= 0.0 {
                     return Err(PluginError::Manifest(
@@ -328,6 +376,10 @@ pub struct OverlayCard {
     pub subtitle: Option<String>,
     #[serde(default)]
     pub badge: Option<StatusBadge>,
+    #[serde(default)]
+    pub accent: Option<Tone>,
+    #[serde(default)]
+    pub header_meta: Option<StatItem>,
     #[serde(default)]
     pub body: Vec<Widget>,
 }
@@ -491,6 +543,7 @@ mod tests {
             content: "leaf".into(),
             tone: None,
             bold: false,
+            italic: false,
             dim: false,
         };
         for _ in 0..=MAX_WIDGET_DEPTH + 1 {
@@ -503,6 +556,8 @@ mod tests {
             title: "deep".into(),
             subtitle: None,
             badge: None,
+            accent: None,
+            header_meta: None,
             body: vec![w],
         };
         assert!(card.validate().is_err());

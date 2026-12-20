@@ -167,6 +167,8 @@ mod tests {
                 title: "Test".into(),
                 subtitle: None,
                 badge: None,
+                accent: None,
+                header_meta: None,
                 body: vec![Widget::Divider],
             })
         }

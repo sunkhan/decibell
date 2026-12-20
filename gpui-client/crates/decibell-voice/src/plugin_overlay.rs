@@ -5,7 +5,7 @@
 //! `on_hover` is queried lazily only when the hovered hitbox ID changes.
 
 use decibell_model::Model;
-use decibell_plugins::{OverlayCard, StatusBadge, Tone, Widget};
+use decibell_plugins::{OverlayCard, RichSpan, StatIcon, StatItem, StatusBadge, Tone, Widget};
 use decibell_ui::{ActiveTheme as _, Label};
 use gpui::{
     AnyElement, App, Bounds, Hsla, MouseButton, Pixels, Point, SharedString, div, hsla,
@@ -15,9 +15,8 @@ use gpui::{
 use crate::scrim::{self, black, white};
 use crate::zoom::StreamZoom;
 
-const TOOLTIP_WIDTH: f32 = 300.;
-const TOOLTIP_EST_HEIGHT: f32 = 200.;
-const INSPECTOR_WIDTH: f32 = 300.;
+const TOOLTIP_WIDTH: f32 = 356.;
+const INSPECTOR_WIDTH: f32 = 316.;
 
 /// Cached hover hit state for one stream video view (`FocusView` or `CallStage`).
 #[derive(Default, Debug, Clone)]
@@ -96,23 +95,115 @@ impl HoverState {
     }
 }
 
-/// Maps a semantic plugin [`Tone`] onto Decibell's active theme or fixed game accents.
+/// Maps a semantic plugin [`Tone`] onto a refined dark-slate tooltip palette.
 pub fn tone_color(tone: Tone, cx: &App) -> Hsla {
     let theme = cx.theme();
     match tone {
-        Tone::Primary => white(0.92),
-        Tone::Muted => white(0.58),
+        Tone::Primary => rgb(0xbccad6).into(),
+        Tone::Muted => rgb(0x738599).into(),
         Tone::Accent => theme.color_accent.into(),
-        Tone::Positive => scrim::on_video_green(),
-        Tone::Warning => theme.color_warning.into(),
-        Tone::Danger => scrim::red_400(),
-        Tone::Gold => rgb(0xfacc15).into(),
-        Tone::Mana => rgb(0x38bdf8).into(),
-        Tone::Cooldown => rgb(0x94a3b8).into(),
-        Tone::Scepter => rgb(0x60a5fa).into(),
-        Tone::Shard => rgb(0xc084fc).into(),
-        Tone::Facet => rgb(0xf59e0b).into(),
+        Tone::Positive => rgb(0x74d65a).into(),
+        Tone::Warning => rgb(0xe0624b).into(),
+        Tone::Danger => rgb(0xe05252).into(),
+        Tone::Gold => rgb(0xf5c842).into(),
+        Tone::Mana => rgb(0x3ea8ff).into(),
+        Tone::Cooldown => rgb(0xc7d3df).into(),
+        Tone::Scepter => rgb(0x4ba3ff).into(),
+        Tone::Shard => rgb(0xb57aff).into(),
+        Tone::Facet => rgb(0xe8a838).into(),
     }
+}
+
+fn render_stat_icon(icon: StatIcon) -> AnyElement {
+    match icon {
+        StatIcon::Mana => div()
+            .flex_none()
+            .size(px(11.))
+            .rounded(px(2.))
+            .bg(rgb(0x1f8fff))
+            .border_1()
+            .border_color(rgb(0x7acbff))
+            .into_any_element(),
+        StatIcon::Cooldown => div()
+            .flex_none()
+            .size(px(11.))
+            .rounded(px(3.))
+            .bg(rgb(0x22303e))
+            .border_1()
+            .border_color(rgb(0x93a8bd))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().size(px(3.)).rounded_full().bg(rgb(0xd5e2ee)))
+            .into_any_element(),
+        StatIcon::Gold => div()
+            .flex_none()
+            .size(px(10.))
+            .rounded_full()
+            .bg(rgb(0xf5c542))
+            .border_1()
+            .border_color(rgb(0xffe78a))
+            .into_any_element(),
+        StatIcon::Health => div()
+            .flex_none()
+            .size(px(11.))
+            .rounded(px(2.))
+            .bg(rgb(0x3ac258))
+            .border_1()
+            .border_color(rgb(0x88eb9d))
+            .into_any_element(),
+        StatIcon::Charges => div()
+            .flex_none()
+            .size(px(11.))
+            .rounded(px(2.))
+            .bg(rgb(0xe8a838))
+            .border_1()
+            .border_color(rgb(0xffd782))
+            .into_any_element(),
+        StatIcon::CastRange => div()
+            .flex_none()
+            .size(px(10.))
+            .rounded_full()
+            .bg(rgb(0x1b3347))
+            .border_1()
+            .border_color(rgb(0x52c4ff))
+            .into_any_element(),
+    }
+}
+
+fn render_rich_spans(spans: &[RichSpan], size: f32, cx: &App) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .flex_wrap()
+        .items_baseline()
+        .gap(px(0.))
+        .children(spans.iter().map(|sp| {
+            let mut color = sp
+                .tone
+                .map(|t| tone_color(t, cx))
+                .unwrap_or_else(|| rgb(0xbccad6).into());
+            if sp.dim {
+                color = color.opacity(0.62);
+            }
+            Label::new(SharedString::from(sp.text.clone()))
+                .size(size)
+                .weight(if sp.bold { 600. } else { 400. })
+                .when(sp.italic, |l| l.italic())
+                .color(color)
+        }))
+        .into_any_element()
+}
+
+fn render_stat_item(item: &StatItem, cx: &App) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .child(render_stat_icon(item.icon))
+        .child(render_rich_spans(&item.spans, 12., cx))
+        .into_any_element()
 }
 
 fn render_badge(badge: &StatusBadge, cx: &App) -> AnyElement {
@@ -150,6 +241,93 @@ fn render_widget(widget: &Widget, cx: &App) -> AnyElement {
             .gap(px((*gap).max(0.)))
             .children(render_widgets(children, cx))
             .into_any_element(),
+        Widget::Panel {
+            title,
+            badge,
+            tone,
+            recessed,
+            children,
+        } => {
+            if *recessed {
+                return div()
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(3.))
+                    .bg(rgb(0x0b1017))
+                    .border_1()
+                    .border_color(rgb(0x1d2734))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(render_widgets(children, cx))
+                    .into_any_element();
+            }
+            let accent = tone.map(|t| tone_color(t, cx));
+            let panel_bg = accent
+                .map(|c| c.opacity(0.08))
+                .unwrap_or_else(|| Hsla::from(rgb(0x15202c)));
+            let border_col = accent
+                .map(|c| c.opacity(0.36))
+                .unwrap_or_else(|| Hsla::from(rgb(0x2a394a)));
+            let header_bg = accent
+                .map(|c| c.opacity(0.16))
+                .unwrap_or_else(|| Hsla::from(rgb(0x1c2938)));
+            let header_border = accent
+                .map(|c| c.opacity(0.26))
+                .unwrap_or_else(|| Hsla::from(rgb(0x2a394a)));
+            let title_col = accent.unwrap_or_else(|| Hsla::from(rgb(0xe6eef5)));
+            div()
+                .w_full()
+                .rounded(px(3.))
+                .overflow_hidden()
+                .bg(rgb(0x111923))
+                .border_1()
+                .border_color(border_col)
+                .when_some(accent, |d, c| d.border_l_2().border_color(c.opacity(0.75)))
+                .child(
+                    div()
+                        .w_full()
+                        .bg(panel_bg)
+                        .flex()
+                        .flex_col()
+                        .when_some(title.as_ref(), |d, t| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .px(px(10.))
+                                    .py(px(5.))
+                                    .bg(header_bg)
+                                    .border_b_1()
+                                    .border_color(header_border)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        Label::new(SharedString::from(t.clone()))
+                                            .size(11.5)
+                                            .weight(700.)
+                                            .color(title_col),
+                                    )
+                                    .children(badge.as_ref().map(|b| render_badge(b, cx))),
+                            )
+                        })
+                        .when(!children.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .w_full()
+                                    .px(px(10.))
+                                    .py(px(7.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .children(render_widgets(children, cx)),
+                            )
+                        }),
+                )
+                .into_any_element()
+        }
         Widget::Header {
             title,
             subtitle,
@@ -179,7 +357,7 @@ fn render_widget(widget: &Widget, cx: &App) -> AnyElement {
                 .children(subtitle.as_ref().map(|s| {
                     Label::new(SharedString::from(s.clone()))
                         .size(11.)
-                        .color(white(0.62))
+                        .color(rgb(0x8396ab).into())
                 }))
                 .into_any_element()
         }
@@ -187,55 +365,105 @@ fn render_widget(widget: &Widget, cx: &App) -> AnyElement {
             content,
             tone,
             bold,
+            italic,
             dim,
         } => {
-            let mut color = tone.map(|t| tone_color(t, cx)).unwrap_or_else(|| white(0.86));
+            let mut color = tone.map(|t| tone_color(t, cx)).unwrap_or_else(|| rgb(0xbccad6).into());
             if *dim {
-                color = color.opacity(0.65);
+                color = color.opacity(0.62);
             }
             Label::new(SharedString::from(content.clone()))
-                .size(11.5)
+                .size(12.)
                 .weight(if *bold { 600. } else { 400. })
+                .when(*italic, |l| l.italic())
                 .color(color)
-                .line_height(15.5)
+                .line_height(16.5)
                 .into_any_element()
         }
-        Widget::RichText { spans } => div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_baseline()
-            .gap(px(0.))
-            .children(spans.iter().map(|sp| {
-                let mut color = sp
-                    .tone
-                    .map(|t| tone_color(t, cx))
-                    .unwrap_or_else(|| white(0.86));
-                if sp.dim {
-                    color = color.opacity(0.6);
-                }
-                Label::new(SharedString::from(sp.text.clone()))
-                    .size(11.5)
-                    .weight(if sp.bold { 600. } else { 400. })
-                    .color(color)
-            }))
-            .into_any_element(),
+        Widget::RichText { spans } => render_rich_spans(spans, 11.5, cx),
         Widget::KeyValue { label, value, tone } => {
-            let val_color = tone.map(|t| tone_color(t, cx)).unwrap_or_else(|| white(0.92));
+            let val_color = tone.map(|t| tone_color(t, cx)).unwrap_or_else(|| rgb(0xdde6ef).into());
             div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap_3()
-                .child(Label::new(SharedString::from(label.clone())).size(11.).color(white(0.6)))
+                .child(Label::new(SharedString::from(label.clone())).size(11.5).color(rgb(0x738599).into()))
                 .child(
                     Label::new(SharedString::from(value.clone()))
-                        .size(11.)
+                        .size(11.5)
                         .weight(600.)
                         .color(val_color),
                 )
                 .into_any_element()
         }
+        Widget::ChoiceRow {
+            center_label,
+            left,
+            right,
+            left_active,
+            right_active,
+        } => {
+            let side = |text: &str, active: bool, align_right: bool| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px_2()
+                    .py_1p5()
+                    .rounded(px(3.))
+                    .border_1()
+                    .border_color(if active { rgb(0xc99c3c) } else { rgb(0x253241) })
+                    .bg(if active { rgb(0x2c2312) } else { rgb(0x141c26) })
+                    .flex()
+                    .items_center()
+                    .when(align_right, |d| d.justify_end())
+                    .child(
+                        Label::new(SharedString::from(text.to_string()))
+                            .size(11.)
+                            .weight(if active { 600. } else { 400. })
+                            .color(if active { rgb(0xffe38f).into() } else { rgb(0x7e8fa3).into() })
+                            .line_height(14.),
+                    )
+            };
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(side(left, *left_active, true))
+                .child(
+                    div()
+                        .w(px(28.))
+                        .h(px(28.))
+                        .flex_none()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgb(0xc49a3a))
+                        .bg(rgb(0x121922))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Label::new(SharedString::from(center_label.clone()))
+                                .size(11.5)
+                                .weight(700.)
+                                .color(rgb(0xf5d061).into()),
+                        ),
+                )
+                .child(side(right, *right_active, false))
+                .into_any_element()
+        }
+        Widget::StatRow { items } => div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .gap_4()
+            .pt_1()
+            .children(items.iter().map(|it| render_stat_item(it, cx)))
+            .into_any_element(),
         Widget::TagRow { tags } => div()
             .flex()
             .flex_row()
@@ -281,61 +509,96 @@ fn render_widget(widget: &Widget, cx: &App) -> AnyElement {
     }
 }
 
-/// Floating hover tooltip card anchored near `hover.anchor_px` and clamped inside
-/// `viewport`. Never accepts clicks or wheel events so stream interaction continues.
+/// Floating hover tooltip card anchored above lower-HUD slots (growing upward
+/// so it never overlaps the HUD) or below top-bar portraits, clamped inside `viewport`.
 pub fn render_tooltip_card(hover: &HoverState, viewport: (f32, f32), cx: &App) -> Option<AnyElement> {
     let card = hover.card.as_ref()?;
-    let (ax, ay, aw, _ah) = hover.anchor_px?;
+    let (ax, ay, aw, ah) = hover.anchor_px?;
     let (vw, vh) = viewport;
 
     let left = (ax + aw * 0.5 - TOOLTIP_WIDTH * 0.5)
         .clamp(12., (vw - TOOLTIP_WIDTH - 12.).max(12.));
-    let preferred_top = ay - TOOLTIP_EST_HEIGHT - 12.;
-    let top = if preferred_top >= 12. {
-        preferred_top
-    } else {
-        (ay + 24.).clamp(12., (vh - 100.).max(12.))
-    };
+    let anchor_above = ay > vh * 0.45;
+    let accent_color = card.accent.map(|t| tone_color(t, cx));
 
-    let theme = cx.theme();
+    let mut shell = div()
+        .id("plugin-tooltip-card")
+        .absolute()
+        .left(px(left))
+        .w(px(TOOLTIP_WIDTH))
+        .flex()
+        .flex_col()
+        .rounded(px(4.))
+        .overflow_hidden()
+        .border_1()
+        .border_color(rgb(0x324254))
+        .bg(hsla(213. / 360., 0.32, 0.09, 0.97))
+        .shadow_lg();
+
+    if anchor_above {
+        let bottom = (vh - ay + 12.).clamp(12., (vh - 60.).max(12.));
+        shell = shell.bottom(px(bottom));
+    } else {
+        let top = (ay + ah + 10.).clamp(12., (vh - 100.).max(12.));
+        shell = shell.top(px(top));
+    }
+
+    if let Some(color) = accent_color {
+        shell = shell.child(div().w_full().h(px(2.)).bg(color));
+    }
+
+    let header = div()
+        .w_full()
+        .px_3()
+        .py_2()
+        .bg(rgb(0x1b2532))
+        .border_b_1()
+        .border_color(rgb(0x2c3b4c))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .child(
+                    Label::new(SharedString::from(card.title.clone()))
+                        .size(14.)
+                        .weight(700.)
+                        .color(rgb(0xf4f7fa).into()),
+                )
+                .children(card.subtitle.as_ref().map(|s| {
+                    Label::new(SharedString::from(s.clone()))
+                        .size(11.)
+                        .color(rgb(0x8396ab).into())
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .children(card.header_meta.as_ref().map(|m| render_stat_item(m, cx)))
+                .children(card.badge.as_ref().map(|b| render_badge(b, cx))),
+        );
+
     Some(
-        div()
-            .id("plugin-tooltip-card")
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .w(px(TOOLTIP_WIDTH))
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_1p5()
-            .rounded(theme.radius_md)
-            .border_1()
-            .border_color(white(0.16))
-            .bg(hsla(0., 0., 0.05, 0.94))
-            .shadow_lg()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        Label::new(SharedString::from(card.title.clone()))
-                            .size(13.5)
-                            .weight(700.)
-                            .color(white(0.98)),
-                    )
-                    .children(card.badge.as_ref().map(|b| render_badge(b, cx))),
-            )
-            .children(card.subtitle.as_ref().map(|s| {
-                Label::new(SharedString::from(s.clone()))
-                    .size(11.)
-                    .color(white(0.62))
-            }))
+        shell
+            .child(header)
             .when(!card.body.is_empty(), |this| {
-                this.child(div().w_full().h(px(1.)).bg(white(0.1)).my(px(2.)))
-                    .children(render_widgets(&card.body, cx))
+                this.child(
+                    div()
+                        .w_full()
+                        .px_3()
+                        .py_2p5()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(render_widgets(&card.body, cx)),
+                )
             })
             .into_any_element(),
     )
@@ -534,6 +797,8 @@ mod tests {
                     title: "Blade Fury".into(),
                     subtitle: None,
                     badge: None,
+                    accent: None,
+                    header_meta: None,
                     body: vec![],
                 }),
             }],

@@ -183,11 +183,16 @@ fn dota2_plugin_streamer_to_viewer_wasmi_e2e() {
 
     let ab_card = viewer.on_hover("ability:0").expect("hover ability").expect("card");
     assert_eq!(ab_card.title, "Blade Fury");
-    assert_eq!(ab_card.badge.unwrap().label, "Lv. 3");
+    assert_eq!(ab_card.badge.unwrap().label, "Level 3");
 
     let item_card = viewer.on_hover("item:slot0").expect("hover item").expect("card");
     assert_eq!(item_card.title, "Phase Boots");
-    assert_eq!(item_card.badge.unwrap().label, "1500g");
+    let gold_text = item_card
+        .header_meta
+        .as_ref()
+        .and_then(|m| m.spans.first())
+        .map(|s| s.text.as_str());
+    assert_eq!(gold_text, Some("1500"));
 
     let talents_card = viewer.on_hover("hero:talents").expect("hover talents").expect("card");
     assert_eq!(talents_card.title, "Talent Tree");

@@ -39,7 +39,25 @@ pub fn build_hitboxes(state: &LiveMatchState, db: &GameDatabase) -> Vec<Hitbox> 
     let hero = &state.active_hero;
     let hero_info = db.hero(&hero.name);
 
-    // Hero portrait, facet/innate badge, talent tree button, Aghs indicator.
+    // Collect visible ability-bar entries while excluding the hero's innate
+    // (which lives in the facet/innate badge, not as an ability slot).
+    // Preserve original indices so `ability:{orig_idx}` matches `hero.abilities`.
+    let innate_name = hero_info.and_then(|h| h.innate_name.as_deref());
+    let bar_abilities: Vec<(usize, &crate::gsi::AbilityLive)> = hero
+        .abilities
+        .iter()
+        .enumerate()
+        .filter(|(_, ab)| innate_name != Some(ab.name.as_str()))
+        .collect();
+    let ab_count = bar_abilities.len().min(6);
+    let (half_expand, slot_w, step) = match ab_count {
+        0..=4 => (0.0, 58.0, 65.0),
+        5 => (32.0, 58.0, 65.0),
+        _ => (44.0, 52.0, 58.0),
+    };
+    let ab_start_dx = -136.0 - half_expand;
+
+    // Hero portrait, talent tree button, facet/innate badge, Aghs indicator.
     hitboxes.push(Hitbox {
         id: "hero:portrait".into(),
         label: Some(
@@ -47,53 +65,45 @@ pub fn build_hitboxes(state: &LiveMatchState, db: &GameDatabase) -> Vec<Hitbox> 
                 .map(|h| h.name_loc.clone())
                 .unwrap_or_else(|| humanize_internal_name(&hero.name)),
         ),
-        anchor: bottom(-360.0, -136.0, 120.0, 128.0),
+        anchor: bottom(-420.0 - half_expand, -145.0, 158.0, 145.0),
         layer: 0,
-        card: None,
-    });
-    hitboxes.push(Hitbox {
-        id: "hero:facet".into(),
-        label: Some("Facet & Innate".into()),
-        anchor: bottom(-242.0, -138.0, 32.0, 32.0),
-        layer: 2,
         card: None,
     });
     hitboxes.push(Hitbox {
         id: "hero:talents".into(),
         label: Some("Talents".into()),
-        anchor: bottom(-232.0, -102.0, 54.0, 54.0),
+        anchor: bottom(-246.0 - half_expand, -138.0, 60.0, 60.0),
         layer: 1,
+        card: None,
+    });
+    hitboxes.push(Hitbox {
+        id: "hero:facet".into(),
+        label: Some("Facet & Innate".into()),
+        anchor: bottom(-182.0 - half_expand, -138.0, 40.0, 58.0),
+        layer: 2,
         card: None,
     });
     hitboxes.push(Hitbox {
         id: "hero:aghs".into(),
         label: Some("Aghanim's Upgrades".into()),
-        anchor: bottom(128.0, -102.0, 32.0, 58.0),
+        anchor: bottom(122.0 + half_expand, -138.0, 44.0, 60.0),
         layer: 1,
         card: None,
     });
 
     // Dynamic ability bar (adapts to 4-, 5-, 6-slot heroes cleanly).
-    let ab_count = hero.abilities.len().min(6);
-    if ab_count > 0 {
-        let (start_dx, slot_w, step) = match ab_count {
-            1..=4 => (-176.0, 62.0, 66.0),
-            5 => (-206.0, 56.0, 60.0),
-            _ => (-228.0, 52.0, 56.0),
-        };
-        for (idx, ab) in hero.abilities.iter().take(ab_count).enumerate() {
-            let label = hero_info
-                .and_then(|h| h.abilities.get(&ab.name))
-                .map(|a| a.name_loc.clone())
-                .unwrap_or_else(|| humanize_internal_name(&ab.name));
-            hitboxes.push(Hitbox {
-                id: format!("ability:{idx}"),
-                label: Some(label),
-                anchor: bottom(start_dx + (idx as f32) * step, -102.0, slot_w, 62.0),
-                layer: 1,
-                card: None,
-            });
-        }
+    for (bar_idx, (orig_idx, ab)) in bar_abilities.into_iter().take(ab_count).enumerate() {
+        let label = hero_info
+            .and_then(|h| h.abilities.get(&ab.name))
+            .map(|a| a.name_loc.clone())
+            .unwrap_or_else(|| humanize_internal_name(&ab.name));
+        hitboxes.push(Hitbox {
+            id: format!("ability:{orig_idx}"),
+            label: Some(label),
+            anchor: bottom(ab_start_dx + (bar_idx as f32) * step, -136.0, slot_w, 58.0),
+            layer: 1,
+            card: None,
+        });
     }
 
     // Inventory (3x2 grid: slot0..5).
@@ -110,7 +120,7 @@ pub fn build_hitboxes(state: &LiveMatchState, db: &GameDatabase) -> Vec<Hitbox> 
         hitboxes.push(Hitbox {
             id: format!("item:slot{idx}"),
             label: Some(label),
-            anchor: bottom(172.0 + col * 64.0, -128.0 + row * 48.0, 60.0, 44.0),
+            anchor: bottom(181.0 + half_expand + col * 67.0, -138.0 + row * 49.0, 60.0, 45.0),
             layer: 1,
             card: None,
         });
@@ -128,7 +138,7 @@ pub fn build_hitboxes(state: &LiveMatchState, db: &GameDatabase) -> Vec<Hitbox> 
         hitboxes.push(Hitbox {
             id: format!("item:backpack{idx}"),
             label: Some(label),
-            anchor: bottom(172.0 + (idx as f32) * 64.0, -32.0, 60.0, 32.0),
+            anchor: bottom(181.0 + half_expand + (idx as f32) * 67.0, -40.0, 60.0, 33.0),
             layer: 1,
             card: None,
         });
@@ -143,7 +153,7 @@ pub fn build_hitboxes(state: &LiveMatchState, db: &GameDatabase) -> Vec<Hitbox> 
         hitboxes.push(Hitbox {
             id: "item:neutral".into(),
             label: Some(label),
-            anchor: bottom(368.0, -122.0, 46.0, 46.0),
+            anchor: bottom(382.0 + half_expand, -104.0, 44.0, 44.0),
             layer: 1,
             card: None,
         });
@@ -158,7 +168,7 @@ pub fn build_hitboxes(state: &LiveMatchState, db: &GameDatabase) -> Vec<Hitbox> 
         hitboxes.push(Hitbox {
             id: "item:tp".into(),
             label: Some(label),
-            anchor: bottom(368.0, -62.0, 46.0, 46.0),
+            anchor: bottom(382.0 + half_expand, -58.0, 44.0, 44.0),
             layer: 1,
             card: None,
         });
@@ -173,16 +183,13 @@ pub fn build_hitboxes(state: &LiveMatchState, db: &GameDatabase) -> Vec<Hitbox> 
                 .map(|h| h.name_loc.clone())
                 .unwrap_or_else(|| humanize_internal_name(&p.hero.name));
             let (team_str, dx) = match p.team {
-                Team::Radiant => {
-                    // Right-aligned to -56 (slot 4 closest to clock, slot 0 furthest left).
-                    ("radiant", -56.0 - ((5 - slot) as f32) * 66.0)
-                }
-                Team::Dire => ("dire", 56.0 + (slot as f32) * 66.0),
+                Team::Radiant => ("radiant", -96.0 - ((5 - slot) as f32) * 64.0 + 2.0),
+                Team::Dire => ("dire", 96.0 + (slot as f32) * 64.0),
             };
             hitboxes.push(Hitbox {
                 id: format!("topbar:{team_str}:{slot}"),
                 label: Some(label),
-                anchor: top(dx, 0.0, 64.0, 38.0),
+                anchor: top(dx, 0.0, 62.0, 38.0),
                 layer: 1,
                 card: None,
             });

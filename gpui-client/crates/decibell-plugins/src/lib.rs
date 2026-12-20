@@ -23,6 +23,6 @@ pub use manager::{HostHooks, PluginManager, PluginStatus};
 pub use manifest::PluginManifest;
 pub use schema::{
     Anchor, AnchorOrigin, CalibrationMeta, Hitbox, HostEvent, InspectorPanel, NormalizedRect,
-    OverlayCard, OverlayScene, PluginInitContext, PluginRole, RichSpan, StatusBadge,
-    SteamConfigOp, SteamConfigRequestPayload, Tone, Widget,
+    OverlayCard, OverlayScene, PluginInitContext, PluginRole, RichSpan, StatIcon, StatItem,
+    StatusBadge, SteamConfigOp, SteamConfigRequestPayload, Tone, Widget,
 };

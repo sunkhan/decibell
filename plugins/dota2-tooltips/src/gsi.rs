@@ -166,6 +166,22 @@ fn parse_talents_mask(hero: &Value) -> u8 {
     mask
 }
 
+fn is_non_hud_ability(name: &str) -> bool {
+    name.starts_with("special_bonus_")
+        || name.starts_with("plus_")
+        || name.starts_with("seasonal_")
+        || matches!(
+            name,
+            "generic_hidden"
+                | "ability_capture"
+                | "ability_lamp_use"
+                | "ability_pluck_famango"
+                | "twin_gate_portal_warp"
+                | "high_five"
+                | "guild_banner"
+        )
+}
+
 fn parse_abilities(val: Option<&Value>) -> Vec<AbilityLive> {
     let Some(obj) = val.and_then(|v| v.as_object()) else {
         return Vec::new();
@@ -181,7 +197,7 @@ fn parse_abilities(val: Option<&Value>) -> Vec<AbilityLive> {
         let Some(name) = ab.get("name").and_then(|v| v.as_str()) else {
             continue;
         };
-        if !is_valid_name(name) || name.starts_with("special_bonus_") {
+        if !is_valid_name(name) || is_non_hud_ability(name) {
             continue;
         }
         let level = ab.get("level").and_then(|v| v.as_u64()).unwrap_or(0).min(255) as u8;
@@ -475,5 +491,39 @@ mod tests {
         let cfg = render_gsi_cfg(41970);
         assert!(cfg.contains("http://127.0.0.1:41970/ingest/org.decibell.dota2-tooltips"));
         assert!(cfg.contains("\"allplayers\""));
+    }
+
+    #[test]
+    fn filters_non_hud_utility_abilities() {
+        let raw = r#"{
+            "hero": { "name": "npc_dota_hero_axe", "level": 1 },
+            "abilities": {
+                "ability0": { "name": "axe_berserkers_call", "level": 1 },
+                "ability1": { "name": "axe_battle_hunger", "level": 0 },
+                "ability2": { "name": "axe_counter_helix", "level": 0 },
+                "ability3": { "name": "axe_culling_blade", "level": 0, "ultimate": true },
+                "ability4": { "name": "plus_high_five", "level": 1 },
+                "ability5": { "name": "plus_guild_banner", "level": 1 },
+                "ability6": { "name": "seasonal_festive_firework", "level": 1 },
+                "ability7": { "name": "generic_hidden", "level": 0 },
+                "ability8": { "name": "special_bonus_unique_axe", "level": 0 }
+            }
+        }"#;
+        let state = parse_gsi_json(raw).expect("axe");
+        let names: Vec<&str> = state
+            .active_hero
+            .abilities
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "axe_berserkers_call",
+                "axe_battle_hunger",
+                "axe_counter_helix",
+                "axe_culling_blade",
+            ]
+        );
     }
 }

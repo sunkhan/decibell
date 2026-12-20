@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const DB_STORAGE_KEY: &str = "dota2_db_v1.json";
+pub const DB_STORAGE_KEY: &str = "dota2_db_v2.json";
 pub const DB_TTL_MS: i64 = 86_400_000; // 24 hours
 
 pub const URL_HEROLIST: &str = "https://www.dota2.com/datafeed/herolist?language=english";
@@ -27,11 +27,20 @@ pub struct FacetInfo {
     pub description: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DescSection {
+    #[serde(default)]
+    pub header: Option<String>,
+    pub body: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct AbilityAttribute {
     pub key: String,
     pub header: String,
     pub values: Vec<String>,
+    #[serde(default)]
+    pub is_percentage: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -46,13 +55,23 @@ pub struct AbilityInfo {
     #[serde(default)]
     pub scepter_loc: String,
     #[serde(default)]
+    pub behavior: Option<String>,
+    #[serde(default)]
+    pub affects: Option<String>,
+    #[serde(default)]
     pub damage_type: Option<String>,
     #[serde(default)]
     pub bkb_pierce: Option<String>,
     #[serde(default)]
+    pub dispellable: Option<String>,
+    #[serde(default)]
     pub cooldowns: Vec<f32>,
     #[serde(default)]
     pub mana_costs: Vec<f32>,
+    #[serde(default)]
+    pub cast_ranges: Vec<f32>,
+    #[serde(default)]
+    pub notes_loc: Vec<String>,
     #[serde(default)]
     pub attributes: Vec<AbilityAttribute>,
 }
@@ -80,7 +99,11 @@ pub struct ItemInfo {
     pub name_loc: String,
     pub desc_loc: String,
     #[serde(default)]
+    pub sections: Vec<DescSection>,
+    #[serde(default)]
     pub lore_loc: String,
+    #[serde(default)]
+    pub notes_loc: Vec<String>,
     #[serde(default)]
     pub cost: u32,
     #[serde(default)]
@@ -144,14 +167,29 @@ pub fn humanize_internal_name(internal: &str) -> String {
         .join(" ")
 }
 
-/// Replaces `%key%` placeholders using attribute values and strips basic HTML tags.
+/// Replaces `%key%` and `{s:key}` placeholders using attribute values and strips basic HTML tags.
 pub fn strip_html_and_expand(template: &str, attributes: &[AbilityAttribute]) -> String {
     let mut text = template.to_string();
     for attr in attributes {
-        let token = format!("%{}%", attr.key);
-        if text.contains(&token) && !attr.values.is_empty() {
-            let replacement = attr.values.join(" / ");
-            text = text.replace(&token, &replacement);
+        if attr.values.is_empty() {
+            continue;
+        }
+        let joined = attr.values.join(" / ");
+        let with_pct = if attr.is_percentage && !joined.ends_with('%') {
+            format!("{joined}%")
+        } else {
+            joined.clone()
+        };
+        for token in [format!("%{}%", attr.key), format!("{{s:{}}}", attr.key)] {
+            if let Some(pos) = text.find(&token) {
+                let after = text.get(pos + token.len()..).unwrap_or("");
+                let rep = if attr.is_percentage && !after.starts_with('%') && !after.starts_with("%%") {
+                    &with_pct
+                } else {
+                    &joined
+                };
+                text = text.replace(&token, rep);
+            }
         }
     }
     text = text
@@ -172,6 +210,121 @@ pub fn strip_html_and_expand(template: &str, attributes: &[AbilityAttribute]) ->
         }
     }
     out.trim().to_string()
+}
+
+/// Splits Valve item descriptions containing `<h1>Header</h1>Body` blocks into
+/// structured sections so Active / Passive blocks render in separate inset panels.
+pub fn parse_desc_sections(raw: &str, attributes: &[AbilityAttribute]) -> Vec<DescSection> {
+    let mut sections = Vec::new();
+    let mut rest = raw;
+
+    while let Some(open_pos) = rest.find("<h1>") {
+        let before = strip_html_and_expand(&rest[..open_pos], attributes);
+        if !before.is_empty() {
+            sections.push(DescSection {
+                header: None,
+                body: before,
+            });
+        }
+        let after_open = &rest[open_pos + 4..];
+        let Some(close_pos) = after_open.find("</h1>") else {
+            let tail = strip_html_and_expand(after_open, attributes);
+            if !tail.is_empty() {
+                sections.push(DescSection {
+                    header: None,
+                    body: tail,
+                });
+            }
+            return sections;
+        };
+        let header = strip_html_and_expand(&after_open[..close_pos], attributes);
+        let after_close = &after_open[close_pos + 5..];
+        let next_open = after_close.find("<h1>").unwrap_or(after_close.len());
+        let body = strip_html_and_expand(&after_close[..next_open], attributes);
+        if !header.is_empty() || !body.is_empty() {
+            sections.push(DescSection {
+                header: (!header.is_empty()).then_some(header),
+                body,
+            });
+        }
+        rest = &after_close[next_open..];
+    }
+
+    let tail = strip_html_and_expand(rest, attributes);
+    if !tail.is_empty() {
+        sections.push(DescSection {
+            header: None,
+            body: tail,
+        });
+    }
+    sections
+}
+
+fn decode_behavior(val: Option<&Value>) -> Option<String> {
+    let mask = val?.as_u64().or_else(|| val?.as_str()?.parse::<u64>().ok())?;
+    let mut parts = Vec::new();
+    if mask & 2 != 0 {
+        parts.push("Passive");
+    }
+    if mask & 4 != 0 {
+        parts.push("No Target");
+    }
+    if mask & 8 != 0 {
+        parts.push("Unit Target");
+    }
+    if mask & 16 != 0 {
+        parts.push("Point Target");
+    }
+    if mask & 128 != 0 {
+        parts.push("Channeled");
+    }
+    if mask & 512 != 0 {
+        parts.push("Toggle");
+    }
+    if mask & 4096 != 0 {
+        parts.push("Autocast");
+    }
+    if mask & 65536 != 0 {
+        parts.push("Aura");
+    }
+    if mask & 1_073_741_824 != 0 {
+        parts.push("Vector Target");
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+fn decode_affects(team_val: Option<&Value>, type_val: Option<&Value>) -> Option<String> {
+    let team = team_val
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok()))
+        .unwrap_or(0);
+    let team_label = match team {
+        1 => "Allied",
+        2 => "Enemy",
+        3 => "All",
+        _ => return None,
+    };
+    let ttype = type_val
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok()))
+        .unwrap_or(0);
+    let type_label = match ttype {
+        1 => "Heroes",
+        2 => "Creeps",
+        3 | 19 => "Units",
+        _ => "Units",
+    };
+    Some(format!("{team_label} {type_label}"))
+}
+
+fn parse_notes_loc(val: Option<&Value>, attributes: &[AbilityAttribute]) -> Vec<String> {
+    val.and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str())
+                .map(|s| strip_html_and_expand(s, attributes))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn primary_attr_label(raw: Option<u64>) -> String {
@@ -223,7 +376,16 @@ fn parse_attributes(val: Option<&Value>) -> Vec<AbilityAttribute> {
             } else {
                 Vec::new()
             };
-            Some(AbilityAttribute { key, header, values })
+            let is_percentage = item
+                .get("is_percentage")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            Some(AbilityAttribute {
+                key,
+                header,
+                values,
+                is_percentage,
+            })
         })
         .collect()
 }
@@ -270,6 +432,19 @@ fn parse_ability(val: &Value) -> Option<AbilityInfo> {
             _ => None,
         });
 
+    let dispellable = val
+        .get("dispellable")
+        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
+        .and_then(|d| match d {
+            1 => Some("Strong Dispels Only".into()),
+            2 => Some("Yes".into()),
+            3 => Some("No".into()),
+            _ => None,
+        });
+    let behavior = decode_behavior(val.get("behavior"));
+    let affects = decode_affects(val.get("target_team"), val.get("target_type"));
+    let notes_loc = parse_notes_loc(val.get("notes_loc"), &attributes);
+
     Some(AbilityInfo {
         name,
         name_loc,
@@ -277,10 +452,15 @@ fn parse_ability(val: &Value) -> Option<AbilityInfo> {
         lore_loc: strip_html_and_expand(lore_raw, &attributes),
         shard_loc: strip_html_and_expand(shard_raw, &attributes),
         scepter_loc: strip_html_and_expand(scepter_raw, &attributes),
+        behavior,
+        affects,
         damage_type,
         bkb_pierce,
+        dispellable,
         cooldowns: parse_float_array(val.get("cooldowns")),
         mana_costs: parse_float_array(val.get("mana_costs")),
+        cast_ranges: parse_float_array(val.get("cast_ranges")),
+        notes_loc,
         attributes,
     })
 }
@@ -449,6 +629,8 @@ pub fn parse_itemdata(raw: &str) -> Option<ItemInfo> {
     );
     let desc_raw = it.get("desc_loc").and_then(|v| v.as_str()).unwrap_or("");
     let lore_raw = it.get("lore_loc").and_then(|v| v.as_str()).unwrap_or("");
+    let sections = parse_desc_sections(desc_raw, &attributes);
+    let notes_loc = parse_notes_loc(it.get("notes_loc"), &attributes);
     let cooldowns = parse_float_array(it.get("cooldowns"));
     let mana_costs = parse_float_array(it.get("mana_costs"));
 
@@ -457,7 +639,9 @@ pub fn parse_itemdata(raw: &str) -> Option<ItemInfo> {
         name,
         name_loc,
         desc_loc: strip_html_and_expand(desc_raw, &attributes),
+        sections,
         lore_loc: strip_html_and_expand(lore_raw, &attributes),
+        notes_loc,
         cost,
         cooldowns,
         mana_costs,
@@ -491,6 +675,11 @@ mod tests {
                                 "scepter_loc": "",
                                 "damage": 2,
                                 "immunity": 4,
+                                "behavior": 4,
+                                "target_team": 2,
+                                "target_type": 19,
+                                "dispellable": 2,
+                                "notes_loc": ["Cannot be cast while rooted."],
                                 "cooldowns": [42, 34, 26, 18],
                                 "mana_costs": [120, 110, 100, 90],
                                 "attributes": [
@@ -521,7 +710,38 @@ mod tests {
         assert_eq!(bf.desc_loc, "Deals 90 / 120 / 150 / 180 DPS.\nImmune to magic.");
         assert_eq!(bf.damage_type.as_deref(), Some("Magical"));
         assert_eq!(bf.bkb_pierce.as_deref(), Some("No"));
+        assert_eq!(bf.behavior.as_deref(), Some("No Target"));
+        assert_eq!(bf.affects.as_deref(), Some("Enemy Units"));
+        assert_eq!(bf.dispellable.as_deref(), Some("Yes"));
+        assert_eq!(bf.notes_loc, vec!["Cannot be cast while rooted."]);
         assert!(!bf.shard_loc.is_empty());
+    }
+
+    #[test]
+    fn parses_item_h1_sections_and_percentage_placeholders() {
+        let raw = r#"{
+            "result": {
+                "data": {
+                    "itemabilities": [{
+                        "id": 50,
+                        "name": "item_phase_boots",
+                        "name_loc": "Phase Boots",
+                        "item_cost": 1500,
+                        "desc_loc": "<h1>Active: Phase</h1>Gives %bonus_ms% increased movement speed.",
+                        "notes_loc": ["Stacks with boots."],
+                        "special_values": [
+                            { "name": "bonus_ms", "heading_loc": "MOVE SPEED:", "values_float": [20], "is_percentage": true }
+                        ]
+                    }]
+                }
+            }
+        }"#;
+        let item = parse_itemdata(raw).expect("phase boots");
+        assert_eq!(item.sections.len(), 1);
+        assert_eq!(item.sections[0].header.as_deref(), Some("Active: Phase"));
+        assert_eq!(item.sections[0].body, "Gives 20% increased movement speed.");
+        assert_eq!(item.notes_loc, vec!["Stacks with boots."]);
+        assert!(item.attributes[0].is_percentage);
     }
 
     #[test]

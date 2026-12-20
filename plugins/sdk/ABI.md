@@ -89,6 +89,20 @@ stream_overlay = true
 | `-4` | `ERR_TOO_LARGE` |
 | `-5` | `ERR_INTERNAL` |
 
+## Overlay Card Schema Extensions
+
+In addition to `vstack`, `hstack`, `header`, `text`, `rich_text`, `key_value`,
+`tag_row`, `progress_bar`, `divider`, and `icon_ref`, `decibell_v1` supports:
+
+- `panel`: `{ title?, badge?, tone?, recessed?, children }` — inset shaded or
+  recessed sub-card (validated recursively against widget depth/node limits).
+- `choice_row`: `{ center_label, left, right, left_active?, right_active? }` —
+  two-sided choice row with a centered circular level badge (e.g. talent trees).
+- `stat_row`: `{ items: [{ icon, spans }] }` — inline icon + scaling text row.
+  `icon` is one of `mana`, `cooldown`, `gold`, `health`, `charges`, `cast_range`.
+- Optional `italic: bool` on `rich_span` and `text`.
+- Optional `accent: Tone` (2px top edge bar) and `header_meta: StatItem` on `OverlayCard`.
+
 ## Fault Isolation
 
 Every guest call runs with a fresh fuel budget (`runtime.fuel_per_call`). Traps,
