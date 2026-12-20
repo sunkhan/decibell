@@ -1610,8 +1610,15 @@ async fn check_keybinds(cx: TestCx) -> Result<()> {
     let status = cx.update(|_, cx| model(cx).live.hotkeys.read(cx).status.clone())?;
     let status = status.context("no listener status from the core")?;
     cx.log(format_args!("the core's listener: {} ({}): \"{}\"", status.backend, status.state, crate::tabs::keybinds::backend_summary(Some(&status))));
-    // Add: a new row records at once; the core's listener is paused meanwhile.
+    // Add: a new unassigned row appears without auto-recording; clicking its binding area starts
+    // recording and pauses the core's listener meanwhile.
     click_probe(&cx, "keybind-add").await?;
+    wait_for(&cx, Duration::from_secs(3), "the new unassigned row", move |cx| {
+        let list = hotkeys(cx);
+        !recording(cx) && list.len() == 1 && list[0].action.is_empty()
+    })
+    .await?;
+    click_probe(&cx, "keybind-record:0").await?;
     wait_for(&cx, Duration::from_secs(3), "the new row to record", move |cx| recording(cx) && hotkeys(cx).len() == 1).await?;
     let paused = cx.update(|_, cx| model(cx).live.hotkeys.read(cx).recording)?;
     ensure!(paused, "the listener isn't paused while recording");
@@ -1632,21 +1639,23 @@ async fn check_keybinds(cx: TestCx) -> Result<()> {
     })
     .await?;
     let first = cx.update(move |_, cx| hotkeys(cx))?;
-    cx.log(format_args!("recorded {} as {:?} under a fresh id", first[0].action, first[0].keys));
+    cx.log(format_args!("recorded {:?} as {:?} under a fresh id", first[0].action, first[0].keys));
     // Recording over: the core takes presses again.
     cx.sleep(Duration::from_millis(300)).await;
     let (baseline, after) = core_ptm_press();
     cx.log(format_args!("recording over: the same press: the gate {baseline:?} → {after:?}"));
     ensure!(after == decibell_core::media::voice_gate::Gate::Closed, "the core's listener stayed paused after recording: the gate {after:?}");
-    // Escape alone cancels: the new row goes.
+    // Escape alone cancels recording while keeping the empty row.
     click_probe(&cx, "keybind-add").await?;
-    wait_for(&cx, Duration::from_secs(3), "the second row to record", move |cx| recording(cx) && hotkeys(cx).len() == 2).await?;
+    wait_for(&cx, Duration::from_secs(3), "the second unassigned row", move |cx| !recording(cx) && hotkeys(cx).len() == 2).await?;
+    click_probe(&cx, "keybind-record:1").await?;
+    wait_for(&cx, Duration::from_secs(3), "the second row to record", move |cx| recording(cx)).await?;
     press(&cx, "escape", None, ESCAPE, Modifiers::default())?;
-    wait_for(&cx, Duration::from_secs(3), "Escape to cancel and drop the empty row", move |cx| !recording(cx) && hotkeys(cx).len() == 1).await?;
+    wait_for(&cx, Duration::from_secs(3), "Escape to cancel recording without dropping the row", move |cx| !recording(cx) && hotkeys(cx).len() == 2).await?;
     ensure!(cx.update(|_, cx| settings_open(cx))?, "Escape while recording closed Settings");
-    // The same combo on a second action is named as a conflict.
-    click_probe(&cx, "keybind-add").await?;
-    wait_for(&cx, Duration::from_secs(3), "the third row to record", move |cx| recording(cx) && hotkeys(cx).len() == 2).await?;
+    // The same combo on a second row is named as a conflict.
+    click_probe(&cx, "keybind-record:1").await?;
+    wait_for(&cx, Duration::from_secs(3), "the second row to record again", move |cx| recording(cx)).await?;
     modifier(&cx, CONTROL_L, true, ctrl)?;
     modifier(&cx, SHIFT_L, true, ctrl_shift())?;
     press(&cx, "f9", None, F9, ctrl_shift())?;

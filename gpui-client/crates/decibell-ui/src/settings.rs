@@ -25,6 +25,13 @@ use crate::{
 /// The width below which the settings frame folds its sidebar into an icon rail (`max-lg:`).
 pub const RAIL_BREAKPOINT: f32 = decibell_theme::tailwind::BREAKPOINT_LG;
 
+/// Maximum width of a standard settings pane column (including its horizontal padding), keeping
+/// inputs, sliders, and toggle rows at a comfortable reading width with breathing room around them.
+pub const CONTENT_MAX_WIDTH: f32 = 760.;
+
+/// Maximum width of a multi-column or tabular settings pane (e.g. Roles, Members, Permissions).
+pub const WIDE_CONTENT_MAX_WIDTH: f32 = 920.;
+
 type Handler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 type CloseHandler = Rc<dyn Fn(CloseRequest, &mut Window, &mut App) + 'static>;
 
@@ -145,6 +152,7 @@ pub struct SettingsWindow {
     foot: Vec<NavItem>,
     title: SharedString,
     context: Option<SharedString>,
+    wide_pane: bool,
     on_close: Option<CloseHandler>,
     pane: Option<AnyElement>,
     children: Vec<AnyElement>,
@@ -162,6 +170,7 @@ impl SettingsWindow {
             foot: Vec::new(),
             title: SharedString::default(),
             context: None,
+            wide_pane: false,
             on_close: None,
             pane: None,
             children: Vec::new(),
@@ -209,6 +218,12 @@ impl SettingsWindow {
     /// Shown beside the title on the rail, where the sidebar's heading is hidden.
     pub fn context(mut self, context: impl Into<SharedString>) -> Self {
         self.context = Some(context.into());
+        self
+    }
+
+    /// Use the wider content column ([`WIDE_CONTENT_MAX_WIDTH`]) for multi-column or tabular tabs.
+    pub fn wide_pane(mut self, wide: bool) -> Self {
+        self.wide_pane = wide;
         self
     }
 
@@ -280,7 +295,9 @@ impl RenderOnce for SettingsWindow {
         let pane = match self.pane {
             Some(pane) => pane,
             None => {
-                let mut pane = SettingsPane::new((id.clone(), "pane"), &self.scroll).title(self.title);
+                let mut pane = SettingsPane::new((id.clone(), "pane"), &self.scroll)
+                    .title(self.title)
+                    .wide(self.wide_pane);
                 if let Some(context) = self.context {
                     pane = pane.context(context);
                 }
@@ -339,6 +356,7 @@ pub struct SettingsPane {
     scroll: ScrollHandle,
     title: SharedString,
     context: Option<SharedString>,
+    wide: bool,
     on_close: Option<CloseHandler>,
     children: Vec<AnyElement>,
 }
@@ -350,6 +368,7 @@ impl SettingsPane {
             scroll: scroll.clone(),
             title: SharedString::default(),
             context: None,
+            wide: false,
             on_close: None,
             children: Vec::new(),
         }
@@ -363,6 +382,12 @@ impl SettingsPane {
     /// Shown beside the title on the rail, where the sidebar's heading is hidden.
     pub fn context(mut self, context: impl Into<SharedString>) -> Self {
         self.context = Some(context.into());
+        self
+    }
+
+    /// Use the wider content column ([`WIDE_CONTENT_MAX_WIDTH`]) for multi-column or tabular tabs.
+    pub fn wide(mut self, wide: bool) -> Self {
+        self.wide = wide;
         self
     }
 
@@ -441,19 +466,35 @@ impl RenderOnce for SettingsPane {
                 ),
             );
 
+        let max_w = if self.wide { WIDE_CONTENT_MAX_WIDTH } else { CONTENT_MAX_WIDTH };
+
         ScrollArea::new(id)
             .track_scroll(&self.scroll)
             .gutter_stable()
             .size_full()
-            .child(header)
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .flex_1()
-                    .pb_7()
-                    .map(|this| if rail { this.px_6() } else { this.px_8() })
-                    .children(self.children),
+                    .w_full()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .max_w(px(max_w))
+                            .child(header)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_1()
+                                    .pb_7()
+                                    .map(|this| if rail { this.px_6() } else { this.px_8() })
+                                    .children(self.children),
+                            ),
+                    ),
             )
     }
 }

@@ -646,6 +646,7 @@ impl Render for ChannelSettingsWindow {
             .nav_header(header, rail_header)
             .title(active.label())
             .context(format!("{prefix}{}", channel.name))
+            .wide_pane(active == Tab::Permissions)
             .on_close(cx.listener(|this, _: &CloseRequest, _, cx| this.request_close(cx)));
         for t in tabs {
             frame = frame.item(

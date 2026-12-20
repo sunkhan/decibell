@@ -207,6 +207,7 @@ pub fn binding_problem(b: &HotkeyBindingSetting, all: &[HotkeyBindingSetting], s
     if let Some(twin) = all.iter().find(|o| o.id != b.id && !o.keys.is_empty() && same_combo(&o.keys, &b.keys)) {
         let label = match Action::parse(&twin.action) {
             Some(a) => action_label(a).to_string(),
+            None if twin.action.is_empty() => "Unassigned".to_string(),
             None => twin.action.clone(),
         };
         return Some(format!("Same keys as “{label}”."));
@@ -388,31 +389,22 @@ impl KeybindsTab {
                     }
                 });
             }
-            (Recorded::Cancelled, Some(b)) if b.keys.is_empty() => {
-                self.change(cx, move |list| list.retain(|x| x.id != id));
-            }
+            (Recorded::Cancelled, _) => {}
             _ => {}
         }
         cx.notify();
     }
 
-    /// `addBinding`: the first action not bound yet (push to talk first while that is the mode).
+    /// Add a blank keybind row starting with an unassigned action; recording only begins when
+    /// the user explicitly clicks its binding area.
     pub fn add_binding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let bound: Vec<&str> = self.shown.bindings.iter().map(|(_, a, _)| a.as_str()).collect();
-        let wire = |a: Action| serde_json::to_value(a).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
-        let action = if self.shown.input_mode == InputMode::PushToTalk && !bound.contains(&"push_to_talk") {
-            "push_to_talk".to_string()
-        } else {
-            HOTKEY_ACTIONS
-                .iter()
-                .map(|(a, _, _)| wire(*a))
-                .find(|a| !bound.contains(&a.as_str()))
-                .unwrap_or_else(|| "toggle_mute".into())
-        };
+        if self.recording.is_some() {
+            self.start_recording(None, window, cx);
+        }
         let id = new_binding_id();
-        let row = HotkeyBindingSetting { id: id.clone(), action, keys: Vec::new() };
+        let row = HotkeyBindingSetting { id, action: String::new(), keys: Vec::new() };
         self.change(cx, move |list| list.push(row));
-        self.start_recording(Some(id), window, cx);
+        cx.notify();
     }
 
     fn set_action(&self, id: String, action: Action, cx: &mut App) {
@@ -439,13 +431,9 @@ impl KeybindsTab {
 
     /// The guide's Dismiss.
     pub fn dismiss_guide(&mut self, cx: &mut Context<Self>) {
-        let Some((id, _)) = self.mouse_guide.take() else { return };
-        // A new row that never got a key isn't worth keeping.
-        let empty = Model::global(cx).settings.read(cx).get().hotkeys.iter().any(|b| b.id == id && b.keys.is_empty());
-        if empty {
-            self.change(cx, move |list| list.retain(|b| b.id != id));
+        if self.mouse_guide.take().is_some() {
+            cx.notify();
         }
-        cx.notify();
     }
 
     /// The row whose mouse guide is open and the button it is about (self-tests).
@@ -626,11 +614,18 @@ impl KeybindsTab {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(action) = Action::parse(&b.action) else { return div().into_any_element() };
+        let action = if b.action.is_empty() {
+            None
+        } else {
+            match Action::parse(&b.action) {
+                Some(a) => Some(a),
+                None => return div().into_any_element(),
+            }
+        };
         let recording = self.recording.as_deref() == Some(b.id.as_str());
         let problem = binding_problem(b, all, status);
         let assigned = assigned_trigger(&b.id, &b.keys, status);
-        let portal_note = if status.map(|s| s.backend) != Some("portal") || b.keys.is_empty() || problem.is_some() {
+        let portal_note = if status.map(|s| s.backend) != Some("portal") || b.keys.is_empty() || action.is_none() || problem.is_some() {
             None
         } else if let Some(assigned) = &assigned {
             Some(format!("Your desktop assigned {assigned}."))
@@ -639,7 +634,7 @@ impl KeybindsTab {
         } else {
             None
         };
-        let swallowed = problem.is_none() && is_swallowed(&b.id, &b.keys, action, status);
+        let swallowed = problem.is_none() && action.is_some_and(|a| is_swallowed(&b.id, &b.keys, a, status));
         let guide = self.mouse_guide.as_ref().filter(|(id, _)| *id == b.id).map(|(_, button)| button.clone());
         let record_id: gpui::ElementId = ("keybind-record", index).into();
         let theme = cx.theme();
@@ -653,9 +648,9 @@ impl KeybindsTab {
             .collect();
         let id_for_action = b.id.clone();
         let select = div().w(px(210.)).flex_none().relative().children(decibell_shell::probes::probe(format!("keybind-action:{index}"))).child(
-            Select::options(("keybind-action", index), Some(action), options).on_change(cx.listener(
-                move |this, a: &Action, _, cx| this.set_action(id_for_action.clone(), *a, cx),
-            )),
+            Select::options(("keybind-action", index), action, options)
+                .placeholder("Unassigned")
+                .on_change(cx.listener(move |this, a: &Action, _, cx| this.set_action(id_for_action.clone(), *a, cx))),
         );
         let content: AnyElement = if recording {
             Label::new("Press keys…").size(13.).color(theme.color_accent_bright).into_any_element()
@@ -679,6 +674,7 @@ impl KeybindsTab {
             theme.color_border
         };
         let hover_border = theme.color_accent.opacity(0.4);
+        let record_tip = if b.keys.is_empty() { "Click to record" } else { "Click to change" };
         let id_for_record = b.id.clone();
         let record = div()
             .id(record_id)
@@ -697,7 +693,7 @@ impl KeybindsTab {
             .cursor_pointer()
             .when(recording, |this| this.shadow(theme.shadow_ring.clone()))
             .when(!recording, move |this| {
-                this.tooltip(title_tooltip("Click to change"))
+                this.tooltip(title_tooltip(record_tip))
                     .hover(move |style| style.border_color(hover_border))
             })
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -753,6 +749,9 @@ impl KeybindsTab {
             let theme = cx.theme();
             if let Some(problem) = problem {
                 row = row.child(note(problem, theme.color_danger));
+            }
+            if action.is_none() && !b.keys.is_empty() {
+                row = row.child(note("Choose an action for this keybind.", theme.color_text_muted));
             }
             if let Some(portal_note) = portal_note {
                 row = row.child(note(portal_note, theme.color_text_muted));

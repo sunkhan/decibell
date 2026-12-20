@@ -341,6 +341,7 @@ impl Render for ServerSettingsWindow {
             .nav_label(name.clone())
             .title(active.label())
             .context(name.clone())
+            .wide_pane(matches!(active, TabId::Members | TabId::Roles))
             .on_close(cx.listener(|this, _: &CloseRequest, _, cx| this.request_close(cx)));
         for id in tabs {
             frame = frame.item(
