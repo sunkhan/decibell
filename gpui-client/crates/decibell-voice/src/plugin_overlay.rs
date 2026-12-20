@@ -93,6 +93,36 @@ impl HoverState {
         self.anchor_px = Some(anchor_px);
         true
     }
+
+    /// Refreshes the currently hovered card in place when `PluginsStore` updates
+    /// (e.g. patch data finishes loading under a stationary cursor). Clears hover
+    /// if the overlay or hovered hitbox is no longer present.
+    pub fn refresh_from_store(&mut self, model: &Model, cx: &App) {
+        let (Some(pid), Some(hbid)) = (self.plugin_id.clone(), self.hitbox_id.clone()) else {
+            return;
+        };
+        let plugins = model.plugins.read(cx);
+        if !plugins.overlay_visible() {
+            self.clear();
+            return;
+        }
+        let Some((active_id, scene)) = plugins.active_overlay() else {
+            self.clear();
+            return;
+        };
+        if active_id != pid {
+            self.clear();
+            return;
+        }
+        let Some(hb) = scene.hitboxes.iter().find(|h| h.id == hbid) else {
+            self.clear();
+            return;
+        };
+        self.card = hb
+            .card
+            .clone()
+            .or_else(|| plugins.query_hover(&pid, &hbid));
+    }
 }
 
 /// Maps a semantic plugin [`Tone`] onto a refined dark-slate tooltip palette.

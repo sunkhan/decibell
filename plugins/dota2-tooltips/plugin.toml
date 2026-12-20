@@ -1,7 +1,7 @@
 [plugin]
 id = "org.decibell.dota2-tooltips"
 name = "Dota 2 Tooltips"
-version = "0.2.0"
+version = "0.2.1"
 api_version = 1
 entry = "plugin.wasm"
 description = "Interactive hover tooltips for Dota 2 streams powered by Valve Game State Integration (GSI)."
@@ -11,7 +11,7 @@ homepage = "https://github.com/sunkhan/decibell"
 
 [runtime]
 memory_limit_mb = 32
-fuel_per_call = 15000000
+fuel_per_call = 100000000
 
 [activation]
 on_stream_start = true

@@ -295,3 +295,154 @@ async fn dcplugin_archive_installs_and_runs_install_gsi_while_idle() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn dota2_plugin_handles_full_sized_itemlist_and_large_herodata_within_fuel() {
+    let (manifest, wasm) = load_artifacts();
+
+    let http_reqs = Arc::new(Mutex::new(Vec::<(i64, String)>::new()));
+    let http_reqs_c = http_reqs.clone();
+    let host = InstanceHost {
+        send_sideband: Arc::new(|_, _, _| {}),
+        set_overlay: Arc::new(|_, _| {}),
+        request_http_get: Arc::new(move |_id, req_id, url, _allow, _max| {
+            http_reqs_c.lock().unwrap().push((req_id, url));
+        }),
+        request_steam_config: Arc::new(|_| {}),
+        steam_locator: Arc::new(|_| None),
+        storage: None,
+    };
+    let mut inst = WasmPluginInstance::load(manifest, &wasm, host).expect("load plugin");
+    inst.init(&PluginInitContext {
+        role: PluginRole::Viewer,
+        locale: "en-US".into(),
+        stream_id: Some("101_screen".into()),
+        frame_size: Some((2560, 1440)),
+    })
+    .expect("init plugin");
+
+    // Feed a synthetic 566-item (~145 KB) itemlist matching Valve's live payload size.
+    let mut items_json = String::with_capacity(160_000);
+    items_json.push_str(r#"{"result":{"data":{"itemabilities":["#);
+    for i in 1..=566 {
+        if i > 1 {
+            items_json.push(',');
+        }
+        let name = if i == 50 { "item_phase_boots".to_string() } else { format!("item_synthetic_{i}") };
+        items_json.push_str(&format!(
+            r#"{{"id":{i},"name":"{name}","name_loc":"Item {i}","name_english_loc":"Item {i}","neutral_item_tier":-1,"is_pregame_suggested":false,"is_earlygame_suggested":false,"is_lategame_suggested":true,"recipes":[],"is_innate":false}}"#
+        ));
+    }
+    items_json.push_str(r#"]}}}"#);
+    assert!(items_json.len() > 130_000);
+
+    // Feed a matching 128-hero herolist (~17 KB).
+    let mut heroes_json = String::with_capacity(20_000);
+    heroes_json.push_str(r#"{"result":{"data":{"heroes":["#);
+    for i in 1..=128 {
+        if i > 1 {
+            heroes_json.push(',');
+        }
+        let name = if i == 74 { "npc_dota_hero_invoker".to_string() } else { format!("npc_dota_hero_synth_{i}") };
+        heroes_json.push_str(&format!(
+            r#"{{"id":{i},"name":"{name}","name_loc":"Hero {i}","name_english_loc":"Hero {i}","primary_attr":1,"complexity":2}}"#
+        ));
+    }
+    heroes_json.push_str(r#"]}}}"#);
+
+    let init_reqs = std::mem::take(&mut *http_reqs.lock().unwrap());
+    for (req_id, url) in init_reqs {
+        let body = if url.contains("herolist") {
+            &heroes_json
+        } else if url.contains("itemlist") {
+            &items_json
+        } else {
+            continue;
+        };
+        inst.on_event(&HostEvent::HttpResponse {
+            req_id,
+            status: 200,
+            body_b64: Some(base64::engine::general_purpose::STANDARD.encode(body)),
+            error: None,
+        })
+        .expect("list response must fit within fuel_per_call");
+    }
+
+    // Feed a snapshot containing Invoker and Phase Boots so detail fetches fire.
+    let snap = r#"{
+        "mode": "player_pov",
+        "active_hero": {
+            "name": "npc_dota_hero_invoker",
+            "level": 18,
+            "abilities": [
+                { "name": "invoker_quas", "level": 4, "passive": false, "ultimate": false }
+            ],
+            "inventory": [
+                { "name": "item_phase_boots" },
+                null, null, null, null, null
+            ],
+            "backpack": [null, null, null]
+        },
+        "top_bar": []
+    }"#;
+    inst.on_event(&HostEvent::SidebandMessage {
+        from_uid: 101,
+        stream_id: "101_screen".into(),
+        seq: 1,
+        is_snapshot: true,
+        body_b64: base64::engine::general_purpose::STANDARD.encode(snap),
+    })
+    .expect("sideband");
+
+    let detail_reqs = std::mem::take(&mut *http_reqs.lock().unwrap());
+    assert!(detail_reqs.iter().any(|(_, u)| u.contains("herodata") && u.contains("hero_id=74")));
+    assert!(detail_reqs.iter().any(|(_, u)| u.contains("itemdata") && u.contains("item_id=50")));
+
+    // Build a large 14-ability (~65 KB) herodata payload with unused bio/lore fields.
+    let pad = "Lore text filling Valve payload size budget. ".repeat(60);
+    let mut inv_json = format!(
+        r#"{{"result":{{"data":{{"heroes":[{{"id":74,"name":"npc_dota_hero_invoker","name_loc":"Invoker","bio_loc":"{pad}","primary_attr":2,"abilities":["#,
+    );
+    for i in 0..14 {
+        if i > 0 {
+            inv_json.push(',');
+        }
+        let ab_name = if i == 0 { "invoker_quas".to_string() } else { format!("invoker_spell_{i}") };
+        inv_json.push_str(&format!(
+            r#"{{"name":"{ab_name}","name_loc":"Quas","desc_loc":"Manipulates ice energy.","lore_loc":"{pad}","behavior":"4","cooldowns":[0],"mana_costs":[0],"special_values":[{{"name":"strength_bonus","heading_loc":"BONUS STRENGTH:","values_float":[2,4,6,8]}}]}}"#
+        ));
+    }
+    inv_json.push_str(r#"],"talents":[]}]}}}"#);
+    assert!(inv_json.len() > 35_000);
+
+    let phase_json = r#"{"result":{"data":{"items":[{"id":50,"name":"item_phase_boots","name_loc":"Phase Boots","item_cost":1450,"behavior":"4196356","desc_loc":"<h1>Active: Phase</h1>Gives %phase_movement_speed%%% speed.","cooldowns":[8],"special_values":[{"name":"bonus_damage","heading_loc":"+$damage","values_float":[15]},{"name":"phase_movement_speed","heading_loc":"","values_float":[20]}]}]}}}"#;
+
+    for (req_id, url) in detail_reqs {
+        let body = if url.contains("herodata") {
+            &inv_json
+        } else if url.contains("itemdata") {
+            phase_json
+        } else {
+            continue;
+        };
+        inst.on_event(&HostEvent::HttpResponse {
+            req_id,
+            status: 200,
+            body_b64: Some(base64::engine::general_purpose::STANDARD.encode(body)),
+            error: None,
+        })
+        .expect("detail response must fit within fuel_per_call");
+    }
+
+    let ab = inst.on_hover("ability:0").expect("hover ab").expect("ab card");
+    assert_eq!(ab.title, "Quas");
+    let it = inst.on_hover("item:slot0").expect("hover item").expect("item card");
+    assert_eq!(it.title, "Phase Boots");
+    let body_dbg = format!("{:?}", it.body);
+    assert!(
+        body_dbg.contains("Attack Damage") && body_dbg.contains("\"15\""),
+        "expected localized Attack Damage + 15 stat in {body_dbg}"
+    );
+
+    inst.shutdown();
+}

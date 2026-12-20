@@ -4,7 +4,7 @@
 //! runtime is running, and spawns its worker thread only when at least one
 //! plugin is actively running.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -42,7 +42,11 @@ pub struct PluginsStore {
     inspector_open: bool,
     unknown_stream_plugins: BTreeSet<String>,
     pending_steam_config: Option<ValidatedSteamConfigRequest>,
-    watching_stream: Option<String>,
+    watched_streams: BTreeSet<String>,
+    focused_stream: Option<String>,
+    display_stream: Option<String>,
+    viewer_active: bool,
+    last_snapshots: HashMap<(String, String), StreamPluginDataPayload>,
     local_streaming: bool,
     _pump: Option<Task<()>>,
 }
@@ -58,7 +62,11 @@ impl PluginsStore {
             inspector_open: false,
             unknown_stream_plugins: BTreeSet::new(),
             pending_steam_config: None,
-            watching_stream: None,
+            watched_streams: BTreeSet::new(),
+            focused_stream: None,
+            display_stream: None,
+            viewer_active: false,
+            last_snapshots: HashMap::new(),
             local_streaming: false,
             _pump: None,
         }
@@ -234,7 +242,44 @@ impl PluginsStore {
         Ok(())
     }
 
+    fn replay_snapshots_for(&self, uid_str: &str) {
+        let Some(mgr) = self.manager.as_ref() else {
+            return;
+        };
+        let active_ids: BTreeSet<String> = mgr
+            .list_plugins()
+            .into_iter()
+            .filter(|(_, st)| *st == PluginStatus::Active)
+            .map(|(inst, _)| inst.manifest.plugin.id)
+            .collect();
+        for ((from_uid, plugin_id), p) in &self.last_snapshots {
+            if from_uid == uid_str && active_ids.contains(plugin_id) {
+                mgr.dispatch_sideband(
+                    &p.plugin_id,
+                    p.from_uid,
+                    p.stream_id.clone(),
+                    p.seq,
+                    p.is_snapshot,
+                    &p.body,
+                );
+            }
+        }
+    }
+
     pub fn on_inbound_sideband(&mut self, p: &StreamPluginDataPayload, cx: &mut Context<Self>) {
+        let from_str = p.from_uid.to_string();
+        self.last_snapshots
+            .insert((from_str.clone(), p.plugin_id.clone()), p.clone());
+
+        if self.display_stream.is_none() && self.watched_streams.contains(&from_str) {
+            self.display_stream = Some(from_str.clone());
+        }
+        let should_dispatch =
+            self.display_stream.is_none() || self.display_stream.as_deref() == Some(from_str.as_str());
+        if !should_dispatch {
+            return;
+        }
+
         let Some(mgr) = self.manager.as_ref() else {
             if self.unknown_stream_plugins.insert(p.plugin_id.clone()) {
                 cx.notify();
@@ -302,24 +347,89 @@ impl PluginsStore {
         }
     }
 
-    pub fn on_stream_watch_changed(&mut self, stream_id: Option<String>, cx: &mut Context<Self>) {
-        if self.watching_stream == stream_id {
+    /// Keeps viewer plugins and the active overlay alive as long as the user is
+    /// still subscribed to the stream (even if unfocused back to the grid),
+    /// while preventing own-stream preview from downgrading a `Streamer` plugin
+    /// into `Viewer` mode.
+    pub fn on_watch_state_changed(
+        &mut self,
+        watched: Vec<String>,
+        focused: Option<String>,
+        own_uid: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let remote_watched: BTreeSet<String> = watched
+            .into_iter()
+            .filter(|u| !(self.local_streaming && own_uid.as_deref() == Some(u.as_str())))
+            .collect();
+        self.last_snapshots
+            .retain(|(uid, _), _| remote_watched.contains(uid));
+
+        let mut changed = self.watched_streams != remote_watched || self.focused_stream != focused;
+        self.focused_stream = focused.clone();
+
+        if remote_watched.is_empty() {
+            self.watched_streams.clear();
+            if !self.local_streaming {
+                if self.display_stream.take().is_some() {
+                    changed = true;
+                }
+                if !self.overlays.is_empty() {
+                    self.overlays.clear();
+                    changed = true;
+                }
+                if !self.unknown_stream_plugins.is_empty() {
+                    self.unknown_stream_plugins.clear();
+                    changed = true;
+                }
+                if self.inspector_open {
+                    self.inspector_open = false;
+                    changed = true;
+                }
+                if self.viewer_active {
+                    self.viewer_active = false;
+                    if let Some(mgr) = &self.manager {
+                        mgr.deactivate_all();
+                    }
+                    changed = true;
+                }
+            }
+            if changed {
+                cx.notify();
+            }
             return;
         }
-        self.watching_stream = stream_id.clone();
-        self.overlays.clear();
-        self.unknown_stream_plugins.clear();
-        self.inspector_open = false;
-        if let Some(id) = stream_id {
+
+        self.watched_streams = remote_watched;
+        let next_display = if let Some(f) = focused.as_ref().filter(|f| self.watched_streams.contains(*f)) {
+            Some(f.clone())
+        } else if let Some(d) = self.display_stream.as_ref().filter(|d| self.watched_streams.contains(*d)) {
+            Some(d.clone())
+        } else {
+            self.watched_streams.iter().next().cloned()
+        };
+
+        if !self.viewer_active && !self.local_streaming {
             if let Some(mgr) = self.ensure_manager(cx) {
-                mgr.activate_for_stream_watch(id, None);
-            }
-        } else if !self.local_streaming {
-            if let Some(mgr) = &self.manager {
-                mgr.deactivate_all();
+                mgr.activate_for_stream_watch(next_display.clone().unwrap_or_default(), None);
+                self.viewer_active = true;
+                changed = true;
             }
         }
-        cx.notify();
+
+        if next_display != self.display_stream {
+            self.display_stream = next_display.clone();
+            self.overlays.clear();
+            self.unknown_stream_plugins.clear();
+            if let Some(uid_str) = &self.display_stream {
+                self.replay_snapshots_for(uid_str);
+            }
+            changed = true;
+        }
+
+        if changed {
+            cx.notify();
+        }
     }
 
     pub fn on_local_streaming_changed(
@@ -333,12 +443,25 @@ impl PluginsStore {
         }
         self.local_streaming = streaming;
         if streaming {
+            self.viewer_active = false;
             if let Some(mgr) = self.ensure_manager(cx) {
                 mgr.activate_for_stream_send(stream_id, None);
             }
-        } else if self.watching_stream.is_none() {
+        } else if self.watched_streams.is_empty() {
+            self.display_stream = None;
+            self.overlays.clear();
+            self.unknown_stream_plugins.clear();
+            self.inspector_open = false;
             if let Some(mgr) = &self.manager {
                 mgr.deactivate_all();
+            }
+        } else if let Some(mgr) = self.ensure_manager(cx) {
+            mgr.deactivate_all();
+            if let Some(uid_str) = self.display_stream.clone().or_else(|| self.watched_streams.iter().next().cloned()) {
+                self.display_stream = Some(uid_str.clone());
+                mgr.activate_for_stream_watch(uid_str.clone(), None);
+                self.viewer_active = true;
+                self.replay_snapshots_for(&uid_str);
             }
         }
         cx.notify();
@@ -387,7 +510,7 @@ mod tests {
             s.toggle_inspector(cx);
             assert!(s.inspector_open());
 
-            s.on_stream_watch_changed(Some("101".into()), cx);
+            s.on_watch_state_changed(vec!["101".into()], Some("101".into()), None, cx);
             s.set_overlay_for_test(
                 "org.decibell.dota2-tooltips".into(),
                 Some(OverlayScene::default()),
@@ -395,7 +518,33 @@ mod tests {
             );
             assert_eq!(s.active_overlay().unwrap().0, "org.decibell.dota2-tooltips");
 
-            s.on_stream_watch_changed(None, cx);
+            s.on_watch_state_changed(vec![], None, None, cx);
+            assert!(s.active_overlay().is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn unfocus_and_refocus_preserves_overlay_until_unwatch(cx: &mut TestAppContext) {
+        let store = cx.new(|_| PluginsStore::new(None));
+        store.update(cx, |s, cx| {
+            s.on_watch_state_changed(vec!["101".into()], Some("101".into()), Some("999".into()), cx);
+            s.set_overlay_for_test(
+                "org.decibell.dota2-tooltips".into(),
+                Some(OverlayScene::default()),
+                cx,
+            );
+            assert_eq!(s.active_overlay().unwrap().0, "org.decibell.dota2-tooltips");
+
+            // Unfocus back to grid while still subscribed: overlay must remain intact.
+            s.on_watch_state_changed(vec!["101".into()], None, Some("999".into()), cx);
+            assert_eq!(s.active_overlay().unwrap().0, "org.decibell.dota2-tooltips");
+
+            // Refocus the same stream: overlay is still immediately present.
+            s.on_watch_state_changed(vec!["101".into()], Some("101".into()), Some("999".into()), cx);
+            assert_eq!(s.active_overlay().unwrap().0, "org.decibell.dota2-tooltips");
+
+            // Stop watching entirely: overlay clears cleanly.
+            s.on_watch_state_changed(vec![], None, Some("999".into()), cx);
             assert!(s.active_overlay().is_none());
         });
     }

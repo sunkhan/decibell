@@ -115,9 +115,14 @@ impl Model {
         stores::overlays::follow_targets(&model, cx);
         // Activate/deactivate stream plugins lazily when watching or streaming changes.
         let plugins_for_watch = model.plugins.clone();
+        let auth_for_watch = model.auth.clone();
         cx.observe(&model.live.voice.watching, move |watching, cx| {
-            let id = watching.read(cx).focused.map(|u| u.to_string());
-            plugins_for_watch.update(cx, |p, cx| p.on_stream_watch_changed(id, cx));
+            let w = watching.read(cx);
+            let watched: Vec<String> = w.list().iter().map(|u| u.to_string()).collect();
+            let focused = w.focused.map(|u| u.to_string());
+            let own_uid = auth_for_watch.read(cx).uid;
+            let own = (own_uid > 0).then(|| own_uid.to_string());
+            plugins_for_watch.update(cx, |p, cx| p.on_watch_state_changed(watched, focused, own, cx));
         })
         .detach();
         let plugins_for_own = model.plugins.clone();

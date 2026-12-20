@@ -333,6 +333,7 @@ impl CallStage {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let model = Model::global(cx).clone();
         let voice = model.live.voice.clone();
+        let model_for_plugins_obs = model.clone();
         let mut subs = vec![
             cx.observe(&model.live.calls, |this, _, cx| this.sync(cx)),
             cx.observe(&voice.participants, |this, _, cx| this.sync(cx)),
@@ -341,8 +342,8 @@ impl CallStage {
             cx.observe(&voice.session, |this, _, cx| this.sync(cx)),
             cx.observe(&voice.own_stream, |this, _, cx| this.sync(cx)),
             cx.observe(&voice.takeover, |_, _, cx| cx.notify()),
-            cx.observe(&model.plugins, |this, _, cx| {
-                this.plugin_hover.clear();
+            cx.observe(&model.plugins, move |this, _, cx| {
+                this.plugin_hover.refresh_from_store(&model_for_plugins_obs, cx);
                 cx.notify();
             }),
             cx.observe(&model.live.friends, |_, _, cx| cx.notify()),

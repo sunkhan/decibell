@@ -98,13 +98,14 @@ impl FocusView {
         let model = Model::global(cx).clone();
         let voice = model.live.voice.clone();
         let states = StreamStates::global(cx);
+        let model_for_plugins_obs = model.clone();
         let subs = vec![
             cx.observe(&voice.watching, |this, _, cx| this.follow(cx)),
             cx.observe(&voice.streams, |this, _, cx| this.follow(cx)),
             cx.observe(&voice.session, |_, _, cx| cx.notify()),
             cx.observe(&voice.takeover, |_, _, cx| cx.notify()),
-            cx.observe(&model.plugins, |this, _, cx| {
-                this.plugin_hover.clear();
+            cx.observe(&model.plugins, move |this, _, cx| {
+                this.plugin_hover.refresh_from_store(&model_for_plugins_obs, cx);
                 cx.notify();
             }),
             cx.observe(&model.live.friends, |_, _, cx| cx.notify()),

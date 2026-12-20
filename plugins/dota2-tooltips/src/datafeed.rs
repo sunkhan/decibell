@@ -1,15 +1,28 @@
-//! Valve `www.dota2.com/datafeed/` JSON parser, cache model, and name formatting.
+//! Valve `www.dota2.com/datafeed/` JSON parser, per-entity cache model, and
+//! localization formatting.
+//!
+//! Uses typed minimal `serde::Deserialize` structs instead of `serde_json::Value`
+//! so parsing Valve's full 141 KB `itemlist` and 65 KB `herodata` payloads runs
+//! fast and well within the `wasmi` fuel limit.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Deserializer, Serialize};
 
-pub const DB_STORAGE_KEY: &str = "dota2_db_v2.json";
+pub const HERO_IDS_KEY: &str = "hero_ids_v3.json";
+pub const ITEM_IDS_KEY: &str = "item_ids_v3.json";
 pub const DB_TTL_MS: i64 = 86_400_000; // 24 hours
 
 pub const URL_HEROLIST: &str = "https://www.dota2.com/datafeed/herolist?language=english";
 pub const URL_ITEMLIST: &str = "https://www.dota2.com/datafeed/itemlist?language=english";
+
+pub fn hero_storage_key(id: u32) -> String {
+    format!("hero_v3_{id}.json")
+}
+
+pub fn item_storage_key(id: u32) -> String {
+    format!("item_v3_{id}.json")
+}
 
 pub fn url_herodata(hero_id: u32) -> String {
     format!("https://www.dota2.com/datafeed/herodata?language=english&hero_id={hero_id}")
@@ -17,6 +30,33 @@ pub fn url_herodata(hero_id: u32) -> String {
 
 pub fn url_itemdata(item_id: u32) -> String {
     format!("https://www.dota2.com/datafeed/itemdata?language=english&item_id={item_id}")
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdIndex {
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub ids: BTreeMap<String, u32>,
+}
+
+impl IdIndex {
+    pub fn is_stale(&self, now_ms: i64) -> bool {
+        self.ids.is_empty()
+            || self.updated_at_ms <= 0
+            || now_ms.saturating_sub(self.updated_at_ms) > DB_TTL_MS
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CachedHero {
+    pub updated_at_ms: i64,
+    pub hero: HeroInfo,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct CachedItem {
+    pub updated_at_ms: i64,
+    pub item: ItemInfo,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,7 +156,8 @@ pub struct ItemInfo {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GameDatabase {
-    pub updated_at_ms: i64,
+    pub hero_ids_updated_at_ms: i64,
+    pub item_ids_updated_at_ms: i64,
     #[serde(default)]
     pub hero_ids: BTreeMap<String, u32>,
     #[serde(default)]
@@ -128,8 +169,16 @@ pub struct GameDatabase {
 }
 
 impl GameDatabase {
-    pub fn is_stale(&self, now_ms: i64) -> bool {
-        self.updated_at_ms <= 0 || now_ms.saturating_sub(self.updated_at_ms) > DB_TTL_MS
+    pub fn hero_ids_stale(&self, now_ms: i64) -> bool {
+        self.hero_ids.is_empty()
+            || self.hero_ids_updated_at_ms <= 0
+            || now_ms.saturating_sub(self.hero_ids_updated_at_ms) > DB_TTL_MS
+    }
+
+    pub fn item_ids_stale(&self, now_ms: i64) -> bool {
+        self.item_ids.is_empty()
+            || self.item_ids_updated_at_ms <= 0
+            || now_ms.saturating_sub(self.item_ids_updated_at_ms) > DB_TTL_MS
     }
 
     pub fn hero(&self, internal_name: &str) -> Option<&HeroInfo> {
@@ -167,6 +216,39 @@ pub fn humanize_internal_name(internal: &str) -> String {
         .join(" ")
 }
 
+/// Maps Valve's `+$token` item stat headings into readable English labels.
+pub fn localize_heading(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(':');
+    let key = trimmed.strip_prefix("+$");
+    if let Some(tok) = key {
+        let label = match tok {
+            "damage" => "Attack Damage",
+            "armor" => "Armor",
+            "str" => "Strength",
+            "agi" => "Agility",
+            "int" => "Intelligence",
+            "all" => "All Attributes",
+            "selected_attrib" => "Selected Attribute",
+            "health" => "Health",
+            "mana" => "Mana",
+            "hp_regen" | "health_regen" => "Health Regeneration",
+            "mana_regen" => "Mana Regeneration",
+            "attack" => "Attack Speed",
+            "move_speed" => "Movement Speed",
+            "spell_resist" => "Magic Resistance",
+            "evasion" => "Evasion",
+            "lifesteal" => "Lifesteal",
+            "cast_range" => "Cast Range",
+            "spell_amp" => "Spell Amplification",
+            "status_resistance" => "Status Resistance",
+            "cooldown_reduction" => "Cooldown Reduction",
+            other => return format!("+{}", humanize_internal_name(other)),
+        };
+        return format!("+{label}");
+    }
+    trimmed.to_string()
+}
+
 /// Replaces `%key%` and `{s:key}` placeholders using attribute values and strips basic HTML tags.
 pub fn strip_html_and_expand(template: &str, attributes: &[AbilityAttribute]) -> String {
     let mut text = template.to_string();
@@ -198,7 +280,6 @@ pub fn strip_html_and_expand(template: &str, attributes: &[AbilityAttribute]) ->
         .replace("<br />", "\n")
         .replace("%%", "%");
 
-    // Strip simple `<...>` HTML tags.
     let mut out = String::with_capacity(text.len());
     let mut in_tag = false;
     for ch in text.chars() {
@@ -260,8 +341,19 @@ pub fn parse_desc_sections(raw: &str, attributes: &[AbilityAttribute]) -> Vec<De
     sections
 }
 
-fn decode_behavior(val: Option<&Value>) -> Option<String> {
-    let mask = val?.as_u64().or_else(|| val?.as_str()?.parse::<u64>().ok())?;
+fn primary_attr_label(raw: Option<u64>) -> String {
+    match raw {
+        Some(0) => "Strength",
+        Some(1) => "Agility",
+        Some(2) => "Intelligence",
+        Some(3) => "Universal",
+        _ => "Hero",
+    }
+    .to_string()
+}
+
+fn decode_behavior(mask: Option<u64>) -> Option<String> {
+    let mask = mask?;
     let mut parts = Vec::new();
     if mask & 2 != 0 {
         parts.push("Passive");
@@ -293,101 +385,20 @@ fn decode_behavior(val: Option<&Value>) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
-fn decode_affects(team_val: Option<&Value>, type_val: Option<&Value>) -> Option<String> {
-    let team = team_val
-        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok()))
-        .unwrap_or(0);
-    let team_label = match team {
+fn decode_affects(team: Option<u64>, ttype: Option<u64>) -> Option<String> {
+    let team_label = match team.unwrap_or(0) {
         1 => "Allied",
         2 => "Enemy",
         3 => "All",
         _ => return None,
     };
-    let ttype = type_val
-        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok()))
-        .unwrap_or(0);
-    let type_label = match ttype {
+    let type_label = match ttype.unwrap_or(0) {
         1 => "Heroes",
         2 => "Creeps",
         3 | 19 => "Units",
         _ => "Units",
     };
     Some(format!("{team_label} {type_label}"))
-}
-
-fn parse_notes_loc(val: Option<&Value>, attributes: &[AbilityAttribute]) -> Vec<String> {
-    val.and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str())
-                .map(|s| strip_html_and_expand(s, attributes))
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn primary_attr_label(raw: Option<u64>) -> String {
-    match raw {
-        Some(0) => "Strength",
-        Some(1) => "Agility",
-        Some(2) => "Intelligence",
-        Some(3) => "Universal",
-        _ => "Hero",
-    }
-    .to_string()
-}
-
-fn parse_float_array(val: Option<&Value>) -> Vec<f32> {
-    val.and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_f64().map(|f| f as f32))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn parse_attributes(val: Option<&Value>) -> Vec<AbilityAttribute> {
-    let Some(arr) = val.and_then(|v| v.as_array()) else {
-        return Vec::new();
-    };
-    arr.iter()
-        .filter_map(|item| {
-            let key = item.get("key").or_else(|| item.get("name"))?.as_str()?.to_string();
-            let header = item
-                .get("header")
-                .or_else(|| item.get("heading_loc"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim()
-                .trim_end_matches(':')
-                .to_string();
-            let values = if let Some(arr_vals) = item.get("values_float").and_then(|v| v.as_array()) {
-                arr_vals
-                    .iter()
-                    .filter_map(|v| v.as_f64().map(format_num))
-                    .collect()
-            } else if let Some(s) = item.get("value").and_then(|v| v.as_str()) {
-                s.split('/')
-                    .map(|p| p.trim().to_string())
-                    .filter(|p| !p.is_empty())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let is_percentage = item
-                .get("is_percentage")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            Some(AbilityAttribute {
-                key,
-                header,
-                values,
-                is_percentage,
-            })
-        })
-        .collect()
 }
 
 fn format_num(v: f64) -> String {
@@ -398,90 +409,330 @@ fn format_num(v: f64) -> String {
     }
 }
 
-fn parse_ability(val: &Value) -> Option<AbilityInfo> {
-    let name = val.get("name")?.as_str()?.to_string();
-    let name_loc = val
-        .get("name_loc")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| humanize_internal_name(&name));
-    let attributes = parse_attributes(
-        val.get("attributes")
-            .or_else(|| val.get("special_values")),
-    );
-    let desc_raw = val.get("desc_loc").and_then(|v| v.as_str()).unwrap_or("");
-    let shard_raw = val.get("shard_loc").and_then(|v| v.as_str()).unwrap_or("");
-    let scepter_raw = val.get("scepter_loc").and_then(|v| v.as_str()).unwrap_or("");
-    let lore_raw = val.get("lore_loc").and_then(|v| v.as_str()).unwrap_or("");
-    let damage_type = val
-        .get("damage")
-        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-        .and_then(|d| match d {
-            1 => Some("Physical".into()),
-            2 => Some("Magical".into()),
-            4 => Some("Pure".into()),
-            _ => None,
-        });
-    let bkb_pierce = val
-        .get("immunity")
-        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-        .and_then(|i| match i {
-            3 => Some("Yes".into()),
-            4 => Some("No".into()),
-            _ => None,
-        });
+/// Deserializes an optional integer that Valve occasionally encodes as a string
+/// (e.g. `"behavior": "274878432272"`).
+fn de_opt_u64_lenient<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = Option<u64>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("u64, numeric string, or null")
+        }
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E> {
+            Ok((v >= 0).then_some(v as u64))
+        }
+        fn visit_str<E>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(v.trim().parse::<u64>().ok())
+        }
+        fn visit_string<E>(self, v: String) -> Result<Self::Value, E> {
+            Ok(v.trim().parse::<u64>().ok())
+        }
+        fn visit_some<D2>(self, d: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: Deserializer<'de>,
+        {
+            d.deserialize_any(Visitor)
+        }
+    }
+    deserializer.deserialize_option(Visitor)
+}
 
-    let dispellable = val
-        .get("dispellable")
-        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-        .and_then(|d| match d {
-            1 => Some("Strong Dispels Only".into()),
-            2 => Some("Yes".into()),
-            3 => Some("No".into()),
-            _ => None,
-        });
-    let behavior = decode_behavior(val.get("behavior"));
-    let affects = decode_affects(val.get("target_team"), val.get("target_type"));
-    let notes_loc = parse_notes_loc(val.get("notes_loc"), &attributes);
+// ── Minimal typed wire structs (zero `serde_json::Value` allocations) ──
 
-    Some(AbilityInfo {
-        name,
-        name_loc,
-        desc_loc: strip_html_and_expand(desc_raw, &attributes),
-        lore_loc: strip_html_and_expand(lore_raw, &attributes),
-        shard_loc: strip_html_and_expand(shard_raw, &attributes),
-        scepter_loc: strip_html_and_expand(scepter_raw, &attributes),
-        behavior,
-        affects,
-        damage_type,
-        bkb_pierce,
-        dispellable,
-        cooldowns: parse_float_array(val.get("cooldowns")),
-        mana_costs: parse_float_array(val.get("mana_costs")),
-        cast_ranges: parse_float_array(val.get("cast_ranges")),
-        notes_loc,
-        attributes,
-    })
+#[derive(Deserialize)]
+struct RawListEntry {
+    #[serde(default)]
+    id: u32,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Deserialize)]
+struct RawHeroListEnvelope {
+    #[serde(default)]
+    result: Option<RawHeroListResult>,
+}
+
+#[derive(Deserialize)]
+struct RawHeroListResult {
+    #[serde(default)]
+    data: Option<RawHeroListData>,
+    #[serde(default)]
+    heroes: Vec<RawListEntry>,
+}
+
+#[derive(Deserialize)]
+struct RawHeroListData {
+    #[serde(default)]
+    heroes: Vec<RawListEntry>,
+}
+
+#[derive(Deserialize)]
+struct RawItemListEnvelope {
+    #[serde(default)]
+    result: Option<RawItemListResult>,
+}
+
+#[derive(Deserialize)]
+struct RawItemListResult {
+    #[serde(default)]
+    data: Option<RawItemListData>,
+    #[serde(default)]
+    items: Vec<RawListEntry>,
+    #[serde(default)]
+    itemabilities: Vec<RawListEntry>,
+}
+
+#[derive(Deserialize)]
+struct RawItemListData {
+    #[serde(default)]
+    itemabilities: Vec<RawListEntry>,
+    #[serde(default)]
+    items: Vec<RawListEntry>,
+}
+
+#[derive(Deserialize)]
+struct RawBonus {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    value: f64,
+}
+
+#[derive(Deserialize)]
+struct RawSpecialValue {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    heading_loc: String,
+    #[serde(default)]
+    header: String,
+    #[serde(default)]
+    values_float: Vec<f64>,
+    #[serde(default)]
+    value: Option<String>,
+    #[serde(default)]
+    is_percentage: bool,
+    #[serde(default)]
+    bonuses: Vec<RawBonus>,
+}
+
+#[derive(Deserialize)]
+struct RawFacet {
+    #[serde(default)]
+    facet_id: Option<u32>,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    title_loc: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    desc_loc: String,
+    #[serde(default)]
+    description: String,
+}
+
+#[derive(Deserialize)]
+struct RawAbility {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    name_loc: String,
+    #[serde(default)]
+    desc_loc: String,
+    #[serde(default)]
+    lore_loc: String,
+    #[serde(default)]
+    shard_loc: String,
+    #[serde(default)]
+    scepter_loc: String,
+    #[serde(default)]
+    notes_loc: Vec<String>,
+    #[serde(default)]
+    ability_is_innate: bool,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    behavior: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    target_team: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    target_type: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    damage: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    immunity: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_u64_lenient")]
+    dispellable: Option<u64>,
+    #[serde(default)]
+    cooldowns: Vec<f32>,
+    #[serde(default)]
+    mana_costs: Vec<f32>,
+    #[serde(default)]
+    cast_ranges: Vec<f32>,
+    #[serde(default)]
+    special_values: Vec<RawSpecialValue>,
+    #[serde(default)]
+    attributes: Vec<RawSpecialValue>,
+}
+
+#[derive(Deserialize)]
+struct RawHero {
+    #[serde(default)]
+    id: u32,
+    #[serde(default)]
+    hero_id: u32,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    name_loc: String,
+    #[serde(default)]
+    primary_attr: Option<u64>,
+    #[serde(default)]
+    facets: Vec<RawFacet>,
+    #[serde(default)]
+    abilities: Vec<RawAbility>,
+    #[serde(default)]
+    talents: Vec<RawAbility>,
+}
+
+#[derive(Deserialize)]
+struct RawHeroDataEnvelope {
+    #[serde(default)]
+    result: Option<RawHeroDataResult>,
+}
+
+#[derive(Deserialize)]
+struct RawHeroDataResult {
+    #[serde(default)]
+    data: Option<RawHeroDataData>,
+    #[serde(flatten)]
+    flat: Option<RawHero>,
+}
+
+#[derive(Deserialize)]
+struct RawHeroDataData {
+    #[serde(default)]
+    heroes: Vec<RawHero>,
+}
+
+#[derive(Deserialize)]
+struct RawItem {
+    #[serde(default)]
+    id: u32,
+    #[serde(default)]
+    item_id: u32,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    name_loc: String,
+    #[serde(default)]
+    desc_loc: String,
+    #[serde(default)]
+    lore_loc: String,
+    #[serde(default)]
+    notes_loc: Vec<String>,
+    #[serde(default)]
+    item_cost: u32,
+    #[serde(default)]
+    cost: u32,
+    #[serde(default)]
+    cooldowns: Vec<f32>,
+    #[serde(default)]
+    mana_costs: Vec<f32>,
+    #[serde(default)]
+    special_values: Vec<RawSpecialValue>,
+    #[serde(default)]
+    attributes: Vec<RawSpecialValue>,
+}
+
+#[derive(Deserialize)]
+struct RawItemDataEnvelope {
+    #[serde(default)]
+    result: Option<RawItemDataResult>,
+}
+
+#[derive(Deserialize)]
+struct RawItemDataResult {
+    #[serde(default)]
+    data: Option<RawItemDataData>,
+    #[serde(flatten)]
+    flat: Option<RawItem>,
+}
+
+#[derive(Deserialize)]
+struct RawItemDataData {
+    #[serde(default)]
+    items: Vec<RawItem>,
+    #[serde(default)]
+    itemabilities: Vec<RawItem>,
+}
+
+fn convert_special_values(raw: &[RawSpecialValue]) -> Vec<AbilityAttribute> {
+    raw.iter()
+        .filter_map(|sv| {
+            let key = if !sv.name.is_empty() {
+                sv.name.clone()
+            } else if !sv.key.is_empty() {
+                sv.key.clone()
+            } else {
+                return None;
+            };
+            let raw_heading = if !sv.heading_loc.is_empty() {
+                &sv.heading_loc
+            } else {
+                &sv.header
+            };
+            let header = localize_heading(raw_heading);
+            let values = if !sv.values_float.is_empty() {
+                sv.values_float.iter().copied().map(format_num).collect()
+            } else if let Some(s) = &sv.value {
+                s.split('/')
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            Some(AbilityAttribute {
+                key,
+                header,
+                values,
+                is_percentage: sv.is_percentage,
+            })
+        })
+        .collect()
 }
 
 pub fn parse_herolist(raw: &str) -> BTreeMap<String, u32> {
     let mut map = BTreeMap::new();
-    let Ok(root) = serde_json::from_str::<Value>(raw) else {
+    let Ok(env) = serde_json::from_str::<RawHeroListEnvelope>(raw) else {
         return map;
     };
-    let arr = root
-        .pointer("/result/data/heroes")
-        .or_else(|| root.pointer("/result/heroes"))
-        .and_then(|v| v.as_array());
-    if let Some(heroes) = arr {
-        for h in heroes {
-            if let (Some(name), Some(id)) = (
-                h.get("name").and_then(|v| v.as_str()),
-                h.get("id").and_then(|v| v.as_u64()),
-            ) {
-                map.insert(name.to_string(), id as u32);
-            }
+    let Some(res) = env.result else {
+        return map;
+    };
+    let entries = res
+        .data
+        .map(|d| d.heroes)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(res.heroes);
+    for h in entries {
+        if h.id > 0 && !h.name.is_empty() {
+            map.insert(h.name, h.id);
         }
     }
     map
@@ -489,108 +740,196 @@ pub fn parse_herolist(raw: &str) -> BTreeMap<String, u32> {
 
 pub fn parse_itemlist(raw: &str) -> BTreeMap<String, u32> {
     let mut map = BTreeMap::new();
-    let Ok(root) = serde_json::from_str::<Value>(raw) else {
+    let Ok(env) = serde_json::from_str::<RawItemListEnvelope>(raw) else {
         return map;
     };
-    let arr = root
-        .pointer("/result/data/itemabilities")
-        .or_else(|| root.pointer("/result/items"))
-        .and_then(|v| v.as_array());
-    if let Some(items) = arr {
-        for it in items {
-            if let (Some(name), Some(id)) = (
-                it.get("name").and_then(|v| v.as_str()),
-                it.get("id").and_then(|v| v.as_u64()),
-            ) {
-                map.insert(name.to_string(), id as u32);
-            }
+    let Some(res) = env.result else {
+        return map;
+    };
+    let entries = if let Some(data) = res.data {
+        if !data.itemabilities.is_empty() {
+            data.itemabilities
+        } else {
+            data.items
+        }
+    } else if !res.itemabilities.is_empty() {
+        res.itemabilities
+    } else {
+        res.items
+    };
+    for it in entries {
+        if it.id > 0 && !it.name.is_empty() {
+            map.insert(it.name, it.id);
         }
     }
     map
 }
 
 pub fn parse_herodata(raw: &str) -> Option<HeroInfo> {
-    let root: Value = serde_json::from_str(raw).ok()?;
-    let h = root
-        .pointer("/result/data/heroes/0")
-        .or_else(|| root.get("result"))?;
-    let name = h.get("name")?.as_str()?.to_string();
-    let id = h
-        .get("id")
-        .or_else(|| h.get("hero_id"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as u32;
-    let name_loc = h
-        .get("name_loc")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| humanize_internal_name(&name));
-    let primary_attr = primary_attr_label(h.get("primary_attr").and_then(|v| v.as_u64()));
-
-    let mut facets = Vec::new();
-    if let Some(arr) = h.get("facets").and_then(|v| v.as_array()) {
-        for (idx, f) in arr.iter().enumerate() {
-            let facet_id = f
-                .get("facet_id")
-                .and_then(|v| v.as_u64())
-                .map(|v| v as u32)
-                .unwrap_or(idx as u32);
-            let fname = f.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let title = f
-                .get("title_loc")
-                .or_else(|| f.get("title"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let desc = f
-                .get("desc_loc")
-                .or_else(|| f.get("description"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            facets.push(FacetInfo {
-                facet_id,
-                name: fname.clone(),
-                title: if title.is_empty() { humanize_internal_name(&fname) } else { title },
-                description: strip_html_and_expand(desc, &[]),
-            });
-        }
+    let env = serde_json::from_str::<RawHeroDataEnvelope>(raw).ok()?;
+    let res = env.result?;
+    let h = res
+        .data
+        .and_then(|mut d| (!d.heroes.is_empty()).then(|| d.heroes.remove(0)))
+        .or(res.flat)?;
+    if h.name.is_empty() {
+        return None;
     }
 
+    let id = if h.id > 0 { h.id } else { h.hero_id };
+    let name_loc = if !h.name_loc.is_empty() {
+        h.name_loc
+    } else {
+        humanize_internal_name(&h.name)
+    };
+    let primary_attr = primary_attr_label(h.primary_attr);
+
+    let facets = h
+        .facets
+        .into_iter()
+        .enumerate()
+        .map(|(idx, f)| {
+            let facet_id = f.facet_id.unwrap_or(idx as u32);
+            let title_raw = if !f.title_loc.is_empty() {
+                &f.title_loc
+            } else {
+                &f.title
+            };
+            let title = if title_raw.is_empty() {
+                humanize_internal_name(&f.name)
+            } else {
+                title_raw.clone()
+            };
+            let desc_raw = if !f.desc_loc.is_empty() {
+                &f.desc_loc
+            } else {
+                &f.description
+            };
+            FacetInfo {
+                facet_id,
+                name: f.name,
+                title,
+                description: strip_html_and_expand(desc_raw, &[]),
+            }
+        })
+        .collect();
+
+    // Collect talent bonus values from every ability's `special_values[].bonuses[]`
+    // so talent labels like `+{s:bonus_speed_duration}s ...` expand cleanly.
+    let mut talent_bonuses: HashMap<String, Vec<(String, String)>> = HashMap::new();
     let mut abilities = BTreeMap::new();
     let mut innate_name = None;
-    if let Some(arr) = h.get("abilities").and_then(|v| v.as_array()) {
-        for ab_val in arr {
-            if let Some(ab) = parse_ability(ab_val) {
-                if ab_val
-                    .get("ability_is_innate")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                {
-                    innate_name = Some(ab.name.clone());
+
+    for ab in h.abilities {
+        if ab.name.is_empty() {
+            continue;
+        }
+        let raw_sv = if !ab.special_values.is_empty() {
+            &ab.special_values
+        } else {
+            &ab.attributes
+        };
+        for sv in raw_sv {
+            let sv_key = if !sv.name.is_empty() {
+                &sv.name
+            } else {
+                &sv.key
+            };
+            for bonus in &sv.bonuses {
+                if !bonus.name.is_empty() {
+                    let val_str = format_num(bonus.value);
+                    let entry = talent_bonuses.entry(bonus.name.clone()).or_default();
+                    if !sv_key.is_empty() {
+                        entry.push((sv_key.clone(), val_str.clone()));
+                        entry.push((format!("bonus_{sv_key}"), val_str.clone()));
+                    }
+                    entry.push(("value".into(), val_str));
                 }
-                abilities.insert(ab.name.clone(), ab);
             }
         }
+        let attributes = convert_special_values(raw_sv);
+        let name_loc = if !ab.name_loc.is_empty() {
+            ab.name_loc
+        } else {
+            humanize_internal_name(&ab.name)
+        };
+        let damage_type = ab.damage.and_then(|d| match d {
+            1 => Some("Physical".into()),
+            2 => Some("Magical".into()),
+            4 => Some("Pure".into()),
+            _ => None,
+        });
+        let bkb_pierce = ab.immunity.and_then(|i| match i {
+            3 => Some("Yes".into()),
+            4 => Some("No".into()),
+            _ => None,
+        });
+        let dispellable = ab.dispellable.and_then(|d| match d {
+            1 => Some("Strong Dispels Only".into()),
+            2 => Some("Yes".into()),
+            3 => Some("No".into()),
+            _ => None,
+        });
+        let notes_loc = ab
+            .notes_loc
+            .iter()
+            .map(|n| strip_html_and_expand(n, &attributes))
+            .filter(|n| !n.is_empty())
+            .collect();
+
+        if ab.ability_is_innate {
+            innate_name = Some(ab.name.clone());
+        }
+        let key = ab.name.clone();
+        abilities.insert(
+            key,
+            AbilityInfo {
+                name: ab.name,
+                name_loc,
+                desc_loc: strip_html_and_expand(&ab.desc_loc, &attributes),
+                lore_loc: strip_html_and_expand(&ab.lore_loc, &attributes),
+                shard_loc: strip_html_and_expand(&ab.shard_loc, &attributes),
+                scepter_loc: strip_html_and_expand(&ab.scepter_loc, &attributes),
+                behavior: decode_behavior(ab.behavior),
+                affects: decode_affects(ab.target_team, ab.target_type),
+                damage_type,
+                bkb_pierce,
+                dispellable,
+                cooldowns: ab.cooldowns,
+                mana_costs: ab.mana_costs,
+                cast_ranges: ab.cast_ranges,
+                notes_loc,
+                attributes,
+            },
+        );
     }
 
     let talents = h
-        .get("talents")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|t| {
-                    t.get("name_loc")
-                        .and_then(|v| v.as_str())
-                        .map(|s| strip_html_and_expand(s, &[]))
-                })
-                .collect()
+        .talents
+        .into_iter()
+        .map(|t| {
+            let mut t_attrs = convert_special_values(if !t.special_values.is_empty() {
+                &t.special_values
+            } else {
+                &t.attributes
+            });
+            if let Some(pairs) = talent_bonuses.get(&t.name) {
+                for (k, v) in pairs {
+                    t_attrs.push(AbilityAttribute {
+                        key: k.clone(),
+                        header: String::new(),
+                        values: vec![v.clone()],
+                        is_percentage: false,
+                    });
+                }
+            }
+            strip_html_and_expand(&t.name_loc, &t_attrs)
         })
-        .unwrap_or_default();
+        .collect();
 
     Some(HeroInfo {
         id,
-        name,
+        name: h.name,
         name_loc,
         primary_attr,
         facets,
@@ -601,50 +940,60 @@ pub fn parse_herodata(raw: &str) -> Option<HeroInfo> {
 }
 
 pub fn parse_itemdata(raw: &str) -> Option<ItemInfo> {
-    let root: Value = serde_json::from_str(raw).ok()?;
-    let it = root
-        .pointer("/result/data/items/0")
-        .or_else(|| root.pointer("/result/data/itemabilities/0"))
-        .or_else(|| root.get("result"))?;
-    let name = it.get("name")?.as_str()?.to_string();
-    let id = it
-        .get("id")
-        .or_else(|| it.get("item_id"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as u32;
-    let name_loc = it
-        .get("name_loc")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .unwrap_or_else(|| humanize_internal_name(&name));
-    let cost = it
-        .get("item_cost")
-        .or_else(|| it.get("cost"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as u32;
-    let attributes = parse_attributes(
-        it.get("attributes")
-            .or_else(|| it.get("special_values")),
-    );
-    let desc_raw = it.get("desc_loc").and_then(|v| v.as_str()).unwrap_or("");
-    let lore_raw = it.get("lore_loc").and_then(|v| v.as_str()).unwrap_or("");
-    let sections = parse_desc_sections(desc_raw, &attributes);
-    let notes_loc = parse_notes_loc(it.get("notes_loc"), &attributes);
-    let cooldowns = parse_float_array(it.get("cooldowns"));
-    let mana_costs = parse_float_array(it.get("mana_costs"));
+    let env = serde_json::from_str::<RawItemDataEnvelope>(raw).ok()?;
+    let res = env.result?;
+    let it = res
+        .data
+        .and_then(|mut d| {
+            if !d.items.is_empty() {
+                Some(d.items.remove(0))
+            } else if !d.itemabilities.is_empty() {
+                Some(d.itemabilities.remove(0))
+            } else {
+                None
+            }
+        })
+        .or(res.flat)?;
+    if it.name.is_empty() {
+        return None;
+    }
+
+    let id = if it.id > 0 { it.id } else { it.item_id };
+    let name_loc = if !it.name_loc.is_empty() {
+        it.name_loc
+    } else {
+        humanize_internal_name(&it.name)
+    };
+    let cost = if it.item_cost > 0 {
+        it.item_cost
+    } else {
+        it.cost
+    };
+    let raw_sv = if !it.special_values.is_empty() {
+        &it.special_values
+    } else {
+        &it.attributes
+    };
+    let attributes = convert_special_values(raw_sv);
+    let sections = parse_desc_sections(&it.desc_loc, &attributes);
+    let notes_loc = it
+        .notes_loc
+        .iter()
+        .map(|n| strip_html_and_expand(n, &attributes))
+        .filter(|n| !n.is_empty())
+        .collect();
 
     Some(ItemInfo {
         id,
-        name,
+        name: it.name,
         name_loc,
-        desc_loc: strip_html_and_expand(desc_raw, &attributes),
+        desc_loc: strip_html_and_expand(&it.desc_loc, &attributes),
         sections,
-        lore_loc: strip_html_and_expand(lore_raw, &attributes),
+        lore_loc: strip_html_and_expand(&it.lore_loc, &attributes),
         notes_loc,
         cost,
-        cooldowns,
-        mana_costs,
+        cooldowns: it.cooldowns,
+        mana_costs: it.mana_costs,
         attributes,
     })
 }
@@ -682,8 +1031,15 @@ mod tests {
                                 "notes_loc": ["Cannot be cast while rooted."],
                                 "cooldowns": [42, 34, 26, 18],
                                 "mana_costs": [120, 110, 100, 90],
-                                "attributes": [
-                                    { "key": "damage", "header": "DAMAGE:", "value": "90 / 120 / 150 / 180" }
+                                "special_values": [
+                                    {
+                                        "name": "damage",
+                                        "heading_loc": "DAMAGE:",
+                                        "values_float": [90, 120, 150, 180],
+                                        "bonuses": [
+                                            { "name": "special_bonus_unique_jugg_dmg", "value": 40 }
+                                        ]
+                                    }
                                 ]
                             },
                             {
@@ -694,8 +1050,8 @@ mod tests {
                             }
                         ],
                         "talents": [
-                            { "name_loc": "+5 All Stats" },
-                            { "name_loc": "+15% Blade Dance Crit" }
+                            { "name": "special_bonus_unique_jugg_dmg", "name_loc": "+{s:bonus_damage} Blade Fury DPS" },
+                            { "name": "t2", "name_loc": "+15% Blade Dance Crit" }
                         ]
                     }]
                 }
@@ -715,22 +1071,28 @@ mod tests {
         assert_eq!(bf.dispellable.as_deref(), Some("Yes"));
         assert_eq!(bf.notes_loc, vec!["Cannot be cast while rooted."]);
         assert!(!bf.shard_loc.is_empty());
+        assert_eq!(hero.talents[0], "+40 Blade Fury DPS");
     }
 
     #[test]
-    fn parses_item_h1_sections_and_percentage_placeholders() {
+    fn parses_item_h1_sections_tokens_and_percentage_placeholders() {
         let raw = r#"{
             "result": {
                 "data": {
-                    "itemabilities": [{
+                    "items": [{
                         "id": 50,
                         "name": "item_phase_boots",
                         "name_loc": "Phase Boots",
-                        "item_cost": 1500,
+                        "item_cost": 1450,
+                        "behavior": "4196356",
                         "desc_loc": "<h1>Active: Phase</h1>Gives %bonus_ms% increased movement speed.",
                         "notes_loc": ["Stacks with boots."],
                         "special_values": [
-                            { "name": "bonus_ms", "heading_loc": "MOVE SPEED:", "values_float": [20], "is_percentage": true }
+                            { "name": "bonus_ms", "heading_loc": "MOVE SPEED:", "values_float": [20], "is_percentage": true },
+                            { "name": "bonus_damage", "heading_loc": "+$damage", "values_float": [15] },
+                            { "name": "bonus_armor", "heading_loc": "+$armor", "values_float": [4] },
+                            { "name": "bonus_str", "heading_loc": "+$str", "values_float": [6] },
+                            { "name": "bonus_all", "heading_loc": "+$all", "values_float": [2] }
                         ]
                     }]
                 }
@@ -742,6 +1104,10 @@ mod tests {
         assert_eq!(item.sections[0].body, "Gives 20% increased movement speed.");
         assert_eq!(item.notes_loc, vec!["Stacks with boots."]);
         assert!(item.attributes[0].is_percentage);
+        assert_eq!(item.attributes[1].header, "+Attack Damage");
+        assert_eq!(item.attributes[2].header, "+Armor");
+        assert_eq!(item.attributes[3].header, "+Strength");
+        assert_eq!(item.attributes[4].header, "+All Attributes");
     }
 
     #[test]

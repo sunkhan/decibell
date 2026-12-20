@@ -124,6 +124,10 @@ fn metadata_line(label: &str, value: impl Into<String>, value_tone: Tone) -> Wid
     }
 }
 
+fn is_all_zero(values: &[String]) -> bool {
+    !values.is_empty() && values.iter().all(|v| v == "0" || v == "0%" || v == "0.0")
+}
+
 fn render_attribute_row(attr: &AbilityAttribute, level: u8) -> Widget {
     let mut spans = Vec::new();
     let header_upper = attr.header.to_ascii_uppercase();
@@ -249,7 +253,7 @@ fn build_ability_card(ab: &AbilityLive, hero: &HeroLiveState, db: &GameDatabase)
         let labelled: Vec<&AbilityAttribute> = info
             .attributes
             .iter()
-            .filter(|a| !a.header.is_empty() && !a.values.is_empty())
+            .filter(|a| !a.header.is_empty() && !a.values.is_empty() && !is_all_zero(&a.values))
             .take(8)
             .collect();
         if !labelled.is_empty() {
@@ -397,7 +401,11 @@ fn build_item_card(item: &ItemLive, db: &GameDatabase) -> OverlayCard {
         let bonus_attrs: Vec<&AbilityAttribute> = info
             .attributes
             .iter()
-            .filter(|a| a.header.trim_start().starts_with('+') && !a.values.is_empty())
+            .filter(|a| {
+                a.header.trim_start().starts_with('+')
+                    && !a.values.is_empty()
+                    && !is_all_zero(&a.values)
+            })
             .collect();
         if !bonus_attrs.is_empty() {
             body.push(Widget::VStack {
@@ -457,6 +465,7 @@ fn build_item_card(item: &ItemLive, db: &GameDatabase) -> OverlayCard {
                 !a.header.is_empty()
                     && !a.header.trim_start().starts_with('+')
                     && !a.values.is_empty()
+                    && !is_all_zero(&a.values)
             })
             .take(6)
             .collect();

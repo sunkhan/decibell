@@ -2,9 +2,9 @@
 //!
 //! Uses Valve's Game State Integration (GSI) on the streamer's machine, sends
 //! compact tooltip snapshots over Decibell's E2EE `stream_sideband`, lazily
-//! fetches patch-accurate descriptions from `www.dota2.com/datafeed/`, and
-//! publishes declarative `OverlayScene` hitboxes & hover cards rendered
-//! natively in GPUI.
+//! fetches patch-accurate descriptions from `www.dota2.com/datafeed/`, caches
+//! each hero/item individually, and publishes declarative `OverlayScene`
+//! hitboxes & hover cards rendered natively in GPUI.
 
 pub mod datafeed;
 pub mod gsi;
@@ -20,20 +20,34 @@ use decibell_plugin_sdk::{
 };
 
 use crate::datafeed::{
-    parse_herodata, parse_herolist, parse_itemdata, parse_itemlist, url_herodata, url_itemdata,
-    GameDatabase, DB_STORAGE_KEY, URL_HEROLIST, URL_ITEMLIST,
+    hero_storage_key, item_storage_key, parse_herodata, parse_herolist, parse_itemdata,
+    parse_itemlist, url_herodata, url_itemdata, CachedHero, CachedItem, GameDatabase, IdIndex,
+    DB_TTL_MS, HERO_IDS_KEY, ITEM_IDS_KEY, URL_HEROLIST, URL_ITEMLIST,
 };
 use crate::gsi::{
     parse_gsi_json, render_gsi_cfg, LiveMatchState, MatchMode, DEFAULT_INGEST_PORT,
     GSI_CONFIG_PATH, STEAM_APP_ID_DOTA2,
 };
 
+const MAX_FETCH_ATTEMPTS: u8 = 3;
+
 #[derive(Debug, Clone)]
 enum PendingFetch {
     HeroList,
     ItemList,
-    HeroData,
-    ItemData,
+    HeroData(String),
+    ItemData(String),
+}
+
+impl PendingFetch {
+    fn retry_key(&self) -> String {
+        match self {
+            PendingFetch::HeroList => "__herolist__".into(),
+            PendingFetch::ItemList => "__itemlist__".into(),
+            PendingFetch::HeroData(n) => format!("hero:{n}"),
+            PendingFetch::ItemData(n) => format!("item:{n}"),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -45,6 +59,7 @@ pub struct Dota2TooltipsPlugin {
     db_loaded: bool,
     next_req_id: i64,
     pending_fetches: BTreeMap<i64, PendingFetch>,
+    failed_attempts: BTreeMap<String, u8>,
     requested_heroes: BTreeSet<String>,
     requested_items: BTreeSet<String>,
     herolist_requested: bool,
@@ -52,22 +67,52 @@ pub struct Dota2TooltipsPlugin {
 }
 
 impl Dota2TooltipsPlugin {
-    fn load_db_once(&mut self) {
+    fn load_indices_once(&mut self) {
         if self.db_loaded {
             return;
         }
         self.db_loaded = true;
-        if let Some(bytes) = host::storage_read(DB_STORAGE_KEY) {
-            if let Ok(db) = serde_json::from_slice::<GameDatabase>(&bytes) {
-                self.db = db;
+        if let Some(bytes) = host::storage_read(HERO_IDS_KEY) {
+            if let Ok(idx) = serde_json::from_slice::<IdIndex>(&bytes) {
+                self.db.hero_ids_updated_at_ms = idx.updated_at_ms;
+                self.db.hero_ids = idx.ids;
+            }
+        }
+        if let Some(bytes) = host::storage_read(ITEM_IDS_KEY) {
+            if let Ok(idx) = serde_json::from_slice::<IdIndex>(&bytes) {
+                self.db.item_ids_updated_at_ms = idx.updated_at_ms;
+                self.db.item_ids = idx.ids;
             }
         }
     }
 
-    fn save_db(&mut self) {
-        self.db.updated_at_ms = host::now_ms();
-        if let Ok(json) = serde_json::to_vec(&self.db) {
-            let _ = host::storage_write(DB_STORAGE_KEY, &json);
+    fn save_index(&self, key: &str, updated_at_ms: i64, ids: &BTreeMap<String, u32>) {
+        let idx = IdIndex {
+            updated_at_ms,
+            ids: ids.clone(),
+        };
+        if let Ok(json) = serde_json::to_vec(&idx) {
+            let _ = host::storage_write(key, &json);
+        }
+    }
+
+    fn can_retry(&self, key: &str) -> bool {
+        self.failed_attempts.get(key).copied().unwrap_or(0) < MAX_FETCH_ATTEMPTS
+    }
+
+    fn record_failure(&mut self, kind: &PendingFetch) {
+        let rk = kind.retry_key();
+        let count = self.failed_attempts.entry(rk).or_insert(0);
+        *count = count.saturating_add(1);
+        match kind {
+            PendingFetch::HeroList => self.herolist_requested = false,
+            PendingFetch::ItemList => self.itemlist_requested = false,
+            PendingFetch::HeroData(name) => {
+                self.requested_heroes.remove(name);
+            }
+            PendingFetch::ItemData(name) => {
+                self.requested_items.remove(name);
+            }
         }
     }
 
@@ -76,17 +121,42 @@ impl Dota2TooltipsPlugin {
         let req_id = self.next_req_id;
         if host::http_get(req_id, &url).is_ok() {
             self.pending_fetches.insert(req_id, kind);
+        } else {
+            self.record_failure(&kind);
         }
+    }
+
+    fn load_cached_hero(&mut self, name: &str, id: u32, now: i64) -> bool {
+        if let Some(bytes) = host::storage_read(&hero_storage_key(id)) {
+            if let Ok(cached) = serde_json::from_slice::<CachedHero>(&bytes) {
+                if cached.updated_at_ms > 0 && now.saturating_sub(cached.updated_at_ms) <= DB_TTL_MS {
+                    self.db.heroes.insert(name.to_string(), cached.hero);
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn load_cached_item(&mut self, name: &str, id: u32, now: i64) -> bool {
+        if let Some(bytes) = host::storage_read(&item_storage_key(id)) {
+            if let Ok(cached) = serde_json::from_slice::<CachedItem>(&bytes) {
+                if cached.updated_at_ms > 0 && now.saturating_sub(cached.updated_at_ms) <= DB_TTL_MS {
+                    self.db.items.insert(name.to_string(), cached.item);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn ensure_patch_data(&mut self) {
         let now = host::now_ms();
-        let stale = self.db.is_stale(now);
-        if (stale || self.db.hero_ids.is_empty()) && !self.herolist_requested {
+        if self.db.hero_ids_stale(now) && !self.herolist_requested && self.can_retry("__herolist__") {
             self.herolist_requested = true;
             self.dispatch_fetch(PendingFetch::HeroList, URL_HEROLIST.into());
         }
-        if (stale || self.db.item_ids.is_empty()) && !self.itemlist_requested {
+        if self.db.item_ids_stale(now) && !self.itemlist_requested && self.can_retry("__itemlist__") {
             self.itemlist_requested = true;
             self.dispatch_fetch(PendingFetch::ItemList, URL_ITEMLIST.into());
         }
@@ -98,11 +168,19 @@ impl Dota2TooltipsPlugin {
             hero_names.push(p.hero.name.clone());
         }
         for name in hero_names {
-            if !self.db.heroes.contains_key(&name) && !self.requested_heroes.contains(&name) {
-                if let Some(&id) = self.db.hero_ids.get(&name) {
-                    self.requested_heroes.insert(name);
-                    self.dispatch_fetch(PendingFetch::HeroData, url_herodata(id));
-                }
+            if self.db.heroes.contains_key(&name) {
+                continue;
+            }
+            let Some(&id) = self.db.hero_ids.get(&name) else {
+                continue;
+            };
+            if self.load_cached_hero(&name, id, now) {
+                continue;
+            }
+            let rk = format!("hero:{name}");
+            if !self.requested_heroes.contains(&name) && self.can_retry(&rk) {
+                self.requested_heroes.insert(name.clone());
+                self.dispatch_fetch(PendingFetch::HeroData(name), url_herodata(id));
             }
         }
 
@@ -123,11 +201,19 @@ impl Dota2TooltipsPlugin {
             item_names.push(it.name.clone());
         }
         for name in item_names {
-            if !self.db.items.contains_key(&name) && !self.requested_items.contains(&name) {
-                if let Some(&id) = self.db.item_ids.get(&name) {
-                    self.requested_items.insert(name);
-                    self.dispatch_fetch(PendingFetch::ItemData, url_itemdata(id));
-                }
+            if self.db.items.contains_key(&name) {
+                continue;
+            }
+            let Some(&id) = self.db.item_ids.get(&name) else {
+                continue;
+            };
+            if self.load_cached_item(&name, id, now) {
+                continue;
+            }
+            let rk = format!("item:{name}");
+            if !self.requested_items.contains(&name) && self.can_retry(&rk) {
+                self.requested_items.insert(name.clone());
+                self.dispatch_fetch(PendingFetch::ItemData(name), url_itemdata(id));
             }
         }
     }
@@ -163,7 +249,6 @@ impl Dota2TooltipsPlugin {
         let Some(next) = parse_gsi_json(body) else {
             return;
         };
-        // Skip unchanged snapshots so sideband stays quiet during idle farming.
         if self.last_sent.as_ref() == Some(&next) {
             return;
         }
@@ -199,53 +284,90 @@ impl Dota2TooltipsPlugin {
             return;
         };
         if let Some(err) = error {
-            host::log(LogLevel::Warn, &format!("datafeed fetch failed: {err}"));
+            host::log(LogLevel::Warn, &format!("datafeed fetch failed ({}): {err}", kind.retry_key()));
+            self.record_failure(&kind);
             return;
         }
         if !(200..300).contains(&status) {
+            host::log(
+                LogLevel::Warn,
+                &format!("datafeed fetch HTTP {status} ({})", kind.retry_key()),
+            );
+            self.record_failure(&kind);
             return;
         }
         let Some(b64) = body_b64 else {
+            self.record_failure(&kind);
             return;
         };
         let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+            self.record_failure(&kind);
             return;
         };
         let Ok(raw) = String::from_utf8(bytes) else {
+            self.record_failure(&kind);
             return;
         };
 
+        let now = host::now_ms();
         let mut changed = false;
-        match kind {
+        match &kind {
             PendingFetch::HeroList => {
                 let ids = parse_herolist(&raw);
                 if !ids.is_empty() {
+                    self.db.hero_ids_updated_at_ms = now;
                     self.db.hero_ids = ids;
+                    self.save_index(HERO_IDS_KEY, now, &self.db.hero_ids);
+                    self.failed_attempts.remove("__herolist__");
                     changed = true;
+                } else {
+                    self.record_failure(&kind);
                 }
             }
             PendingFetch::ItemList => {
                 let ids = parse_itemlist(&raw);
                 if !ids.is_empty() {
+                    self.db.item_ids_updated_at_ms = now;
                     self.db.item_ids = ids;
+                    self.save_index(ITEM_IDS_KEY, now, &self.db.item_ids);
+                    self.failed_attempts.remove("__itemlist__");
                     changed = true;
+                } else {
+                    self.record_failure(&kind);
                 }
             }
-            PendingFetch::HeroData => {
+            PendingFetch::HeroData(req_name) => {
                 if let Some(hero) = parse_herodata(&raw) {
+                    if let Ok(json) = serde_json::to_vec(&CachedHero {
+                        updated_at_ms: now,
+                        hero: hero.clone(),
+                    }) {
+                        let _ = host::storage_write(&hero_storage_key(hero.id), &json);
+                    }
                     self.db.heroes.insert(hero.name.clone(), hero);
+                    self.failed_attempts.remove(&format!("hero:{req_name}"));
                     changed = true;
+                } else {
+                    self.record_failure(&kind);
                 }
             }
-            PendingFetch::ItemData => {
+            PendingFetch::ItemData(req_name) => {
                 if let Some(item) = parse_itemdata(&raw) {
+                    if let Ok(json) = serde_json::to_vec(&CachedItem {
+                        updated_at_ms: now,
+                        item: item.clone(),
+                    }) {
+                        let _ = host::storage_write(&item_storage_key(item.id), &json);
+                    }
                     self.db.items.insert(item.name.clone(), item);
+                    self.failed_attempts.remove(&format!("item:{req_name}"));
                     changed = true;
+                } else {
+                    self.record_failure(&kind);
                 }
             }
         }
         if changed {
-            self.save_db();
             self.ensure_patch_data();
             self.publish_overlay();
         }
@@ -255,7 +377,7 @@ impl Dota2TooltipsPlugin {
 impl Plugin for Dota2TooltipsPlugin {
     fn init(&mut self, ctx: PluginInitContext) -> i32 {
         self.role = Some(ctx.role);
-        self.load_db_once();
+        self.load_indices_once();
         self.ensure_patch_data();
         0
     }
@@ -302,9 +424,11 @@ impl Plugin for Dota2TooltipsPlugin {
                 let _ = host::request_steam_config(&req);
             }
             "refresh_data" => {
-                self.db.updated_at_ms = 0;
+                self.db.hero_ids_updated_at_ms = 0;
+                self.db.item_ids_updated_at_ms = 0;
                 self.db.heroes.clear();
                 self.db.items.clear();
+                self.failed_attempts.clear();
                 self.herolist_requested = false;
                 self.itemlist_requested = false;
                 self.requested_heroes.clear();
