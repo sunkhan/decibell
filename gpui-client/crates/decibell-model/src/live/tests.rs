@@ -949,6 +949,41 @@ fn hotkey_actions_route(cx: &mut TestAppContext) {
     assert_eq!(status(&model, cx), CallStatus::Idle);
 }
 
+#[gpui::test]
+fn overlay_hotkey_actions_emit_commands(cx: &mut TestAppContext) {
+    use crate::live::OverlayCommand;
+    let model = signed_in(cx);
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let _sub = cx.update(|cx| {
+        let seen = seen.clone();
+        cx.subscribe(&model.live.overlay_commands, move |_, cmd: &OverlayCommand, _| {
+            seen.borrow_mut().push(*cmd);
+        })
+    });
+    let hk = |action, pressed| CoreEvent::HotkeyAction(HotkeyActionPayload { action, pressed });
+    deliver(
+        &model,
+        cx,
+        [
+            hk(Action::ToggleOverlayLock, true),
+            hk(Action::ToggleOverlayLock, false),
+            hk(Action::HoldOverlayInteract, true),
+            hk(Action::HoldOverlayInteract, false),
+            hk(Action::ToggleOverlayVisible, true),
+            hk(Action::ToggleOverlayVisible, false),
+        ],
+    );
+    assert_eq!(
+        *seen.borrow(),
+        vec![
+            OverlayCommand::ToggleLock,
+            OverlayCommand::SetUnlocked(true),
+            OverlayCommand::SetUnlocked(false),
+            OverlayCommand::ToggleVisible,
+        ]
+    );
+}
+
 /// Audit 2, L-7: the mic button while deafened (the dock's and the user panel's call
 /// `toggle_mute`, as the mute hotkey does) undeafens and unmutes with one core call, one change of
 /// its record, and plays one sound; not deafened, it is one mute call as before.

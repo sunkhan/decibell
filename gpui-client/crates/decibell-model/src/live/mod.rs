@@ -271,17 +271,21 @@ pub enum NotificationNavTarget {
     Dm { peer: crate::ids::Uid },
 }
 
-/// Payload emitted to `decibell-platform` to display a native OS desktop notification.
+/// Payload emitted to `decibell-platform` and `decibell-overlay` to display a notification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopNotification {
     /// Stable coalescing tag (per channel or DM peer) so bursts replace instead of stacking.
     pub tag: SharedString,
     pub title: SharedString,
     pub body: SharedString,
+    pub sender_uid: crate::ids::Uid,
+    pub sender_name: SharedString,
+    pub context_label: SharedString,
+    pub is_mention: bool,
     pub target: NotificationNavTarget,
 }
 
-/// Emits [`DesktopNotification`]s for `decibell-platform` to present natively.
+/// Emits [`DesktopNotification`]s for `decibell-platform` and `decibell-overlay`.
 #[derive(Default)]
 pub struct DesktopNotifications;
 
@@ -290,6 +294,38 @@ impl EventEmitter<DesktopNotification> for DesktopNotifications {}
 impl DesktopNotifications {
     pub fn show(&mut self, notification: DesktopNotification, cx: &mut Context<Self>) {
         cx.emit(notification);
+    }
+}
+
+/// Commands dispatched from global hotkeys or Settings UI to the native overlay manager.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayCommand {
+    ToggleLock,
+    ToggleVisible,
+    SetUnlocked(bool),
+}
+
+/// Event bus for [`OverlayCommand`]s (never notifies; consumed by `decibell-overlay`).
+#[derive(Default)]
+pub struct OverlayCommands {
+    suppressing_os_notifications: bool,
+}
+
+impl EventEmitter<OverlayCommand> for OverlayCommands {}
+
+impl OverlayCommands {
+    pub fn send(&mut self, command: OverlayCommand, cx: &mut Context<Self>) {
+        cx.emit(command);
+    }
+
+    /// Updated silently by `OverlayManager` so `decibell-platform` suppresses duplicate OS
+    /// banners while overlay notifications are active.
+    pub fn set_suppressing_os_notifications(&mut self, suppressing: bool) {
+        self.suppressing_os_notifications = suppressing;
+    }
+
+    pub fn is_suppressing_os_notifications(&self) -> bool {
+        self.suppressing_os_notifications
     }
 }
 
@@ -375,6 +411,7 @@ pub struct LiveStores {
     pub transfers: Entity<transfers::Transfers>,
     pub cues: Entity<Cues>,
     pub desktop_notifications: Entity<DesktopNotifications>,
+    pub overlay_commands: Entity<OverlayCommands>,
     pub notices: Entity<Notices>,
 }
 
@@ -393,6 +430,7 @@ impl LiveStores {
             transfers: cx.new(|_| transfers::Transfers::default()),
             cues: cx.new(|_| Cues::default()),
             desktop_notifications: cx.new(|_| DesktopNotifications),
+            overlay_commands: cx.new(|_| OverlayCommands::default()),
             notices: cx.new(|_| Notices::default()),
         }
     }

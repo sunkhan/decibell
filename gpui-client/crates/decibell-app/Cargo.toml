@@ -94,6 +94,7 @@ decibell-picture-editor.workspace = true
 decibell-search.workspace = true
 decibell-servers.workspace = true
 decibell-platform.workspace = true
+decibell-overlay.workspace = true
 decibell-media.workspace = true
 # The version, the updater, the install facts.
 decibell-release.workspace = true

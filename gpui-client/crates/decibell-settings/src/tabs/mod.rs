@@ -12,6 +12,7 @@ pub mod codecs;
 pub mod devices;
 pub mod keybinds;
 pub mod network;
+pub mod overlay;
 pub mod plugins;
 pub mod privacy;
 pub mod sounds;
@@ -37,6 +38,7 @@ pub enum TabId {
     Account,
     Devices,
     Appearance,
+    Overlay,
     Privacy,
     Activity,
     Plugins,
@@ -50,10 +52,11 @@ pub enum TabId {
 }
 
 impl TabId {
-    pub const ALL: [TabId; 13] = [
+    pub const ALL: [TabId; 14] = [
         TabId::Account,
         TabId::Devices,
         TabId::Appearance,
+        TabId::Overlay,
         TabId::Privacy,
         TabId::Activity,
         TabId::Plugins,
@@ -71,6 +74,7 @@ impl TabId {
             TabId::Account => "account",
             TabId::Devices => "devices",
             TabId::Appearance => "appearance",
+            TabId::Overlay => "overlay",
             TabId::Privacy => "privacy",
             TabId::Activity => "activity",
             TabId::Plugins => "plugins",
@@ -93,6 +97,7 @@ impl TabId {
             TabId::Account => "Account",
             TabId::Devices => "Devices",
             TabId::Appearance => "Appearance",
+            TabId::Overlay => "Overlay",
             TabId::Privacy => "Privacy",
             TabId::Activity => "Activity",
             TabId::Plugins => "Plugins",
@@ -111,6 +116,7 @@ impl TabId {
             TabId::Account => IconName::SettingsTabAccount,
             TabId::Devices => IconName::SettingsTabDevices,
             TabId::Appearance => IconName::SettingsTabAppearance,
+            TabId::Overlay => IconName::StageScreen,
             TabId::Privacy => IconName::SettingsTabPrivacy,
             TabId::Activity => IconName::SettingsGamepad,
             TabId::Plugins => IconName::SettingsTabCodecs,
@@ -130,6 +136,7 @@ pub enum TabView {
     Account(Entity<account::AccountTab>),
     Devices(Entity<devices::DevicesTab>),
     Appearance(Entity<appearance::AppearanceTab>),
+    Overlay(Entity<overlay::OverlayTab>),
     Privacy(Entity<privacy::PrivacyTab>),
     Activity(Entity<activity::ActivityTab>),
     Plugins(Entity<plugins::PluginsTab>),
@@ -148,6 +155,7 @@ impl TabView {
             TabId::Account => TabView::Account(cx.new(|cx| account::AccountTab::new(close, window, cx))),
             TabId::Devices => TabView::Devices(cx.new(|cx| devices::DevicesTab::new(close, window, cx))),
             TabId::Appearance => TabView::Appearance(cx.new(|cx| appearance::AppearanceTab::new(close, window, cx))),
+            TabId::Overlay => TabView::Overlay(cx.new(|cx| overlay::OverlayTab::new(close, window, cx))),
             TabId::Privacy => TabView::Privacy(cx.new(|cx| privacy::PrivacyTab::new(close, window, cx))),
             TabId::Activity => TabView::Activity(cx.new(|cx| activity::ActivityTab::new(close, window, cx))),
             TabId::Plugins => TabView::Plugins(cx.new(|cx| plugins::PluginsTab::new(close, window, cx))),
@@ -166,6 +174,7 @@ impl TabView {
             TabView::Account(_) => TabId::Account,
             TabView::Devices(_) => TabId::Devices,
             TabView::Appearance(_) => TabId::Appearance,
+            TabView::Overlay(_) => TabId::Overlay,
             TabView::Privacy(_) => TabId::Privacy,
             TabView::Activity(_) => TabId::Activity,
             TabView::Plugins(_) => TabId::Plugins,
@@ -184,6 +193,7 @@ impl TabView {
             TabView::Account(v) => v.clone().into(),
             TabView::Devices(v) => v.clone().into(),
             TabView::Appearance(v) => v.clone().into(),
+            TabView::Overlay(v) => v.clone().into(),
             TabView::Privacy(v) => v.clone().into(),
             TabView::Activity(v) => v.clone().into(),
             TabView::Plugins(v) => v.clone().into(),

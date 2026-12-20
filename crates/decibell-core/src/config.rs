@@ -298,6 +298,320 @@ pub struct AppSettings {
     /// Hide message body preview in OS desktop notifications (privacy mode). Default off.
     #[serde(default)]
     pub hide_notification_preview: bool,
+    /// Native compositor overlay settings (Windows DirectComposition / Wayland wlr-layer-shell).
+    #[serde(default)]
+    pub overlay: OverlaySettings,
+}
+
+/// Screen anchor point for an overlay zone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayAnchor {
+    #[default]
+    TopLeft,
+    TopCenter,
+    TopRight,
+    MiddleLeft,
+    Center,
+    MiddleRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+/// Visual layout mode for the Voice HUD overlay.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayLayout {
+    AvatarsOnly,
+    #[default]
+    #[serde(other)]
+    Vertical,
+}
+
+/// Visual chrome style for Voice HUD participants.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceOverlayStyle {
+    #[default]
+    Card,
+    Pills,
+    Transparent,
+}
+
+/// Which participants are displayed in the Voice HUD overlay.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceOverlayDisplayMode {
+    #[default]
+    OnlySpeaking,
+    All,
+    SpeakingFirst,
+}
+
+/// Anchor + inset offset placement for an independent overlay zone.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlayPlacement {
+    pub anchor: OverlayAnchor,
+    pub offset_x: f32,
+    pub offset_y: f32,
+}
+
+impl OverlayPlacement {
+    pub const fn voice_default() -> Self {
+        Self {
+            anchor: OverlayAnchor::TopLeft,
+            offset_x: 24.0,
+            offset_y: 224.0,
+        }
+    }
+
+    pub const fn notifications_default() -> Self {
+        Self {
+            anchor: OverlayAnchor::TopLeft,
+            offset_x: 24.0,
+            offset_y: 24.0,
+        }
+    }
+
+    pub const fn quick_actions_default() -> Self {
+        Self {
+            anchor: OverlayAnchor::TopLeft,
+            offset_x: 24.0,
+            offset_y: 132.0,
+        }
+    }
+
+    pub const fn toolbar_default() -> Self {
+        Self {
+            anchor: OverlayAnchor::TopRight,
+            offset_x: 24.0,
+            offset_y: 24.0,
+        }
+    }
+
+    pub fn clamped(&self) -> Self {
+        let clamp_offset = |v: f32| {
+            if v.is_finite() {
+                v.clamp(0.0, 4096.0)
+            } else {
+                16.0
+            }
+        };
+        Self {
+            anchor: self.anchor,
+            offset_x: clamp_offset(self.offset_x),
+            offset_y: clamp_offset(self.offset_y),
+        }
+    }
+}
+
+impl Default for OverlayPlacement {
+    fn default() -> Self {
+        Self::voice_default()
+    }
+}
+
+/// Settings for the Voice HUD overlay zone.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VoiceOverlaySettings {
+    pub enabled: bool,
+    pub layout: OverlayLayout,
+    pub style: VoiceOverlayStyle,
+    pub display_mode: VoiceOverlayDisplayMode,
+    pub max_users: u8,
+    pub speaking_hold_ms: u32,
+    pub show_channel_header: bool,
+    pub show_avatars: bool,
+    pub show_names: bool,
+    pub show_self_muted_cue: bool,
+    pub placement: OverlayPlacement,
+}
+
+impl Default for VoiceOverlaySettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            layout: OverlayLayout::Vertical,
+            style: VoiceOverlayStyle::Card,
+            display_mode: VoiceOverlayDisplayMode::OnlySpeaking,
+            max_users: 8,
+            speaking_hold_ms: 600,
+            show_channel_header: true,
+            show_avatars: true,
+            show_names: true,
+            show_self_muted_cue: true,
+            placement: OverlayPlacement::voice_default(),
+        }
+    }
+}
+
+/// Settings for the Notifications & Incoming Calls overlay zone.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationOverlaySettings {
+    pub enabled: bool,
+    pub show_dm_messages: bool,
+    pub show_mentions: bool,
+    pub show_incoming_calls: bool,
+    pub hide_message_content: bool,
+    pub duration_secs: u8,
+    pub max_visible: u8,
+    pub placement: OverlayPlacement,
+}
+
+impl Default for NotificationOverlaySettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            show_dm_messages: true,
+            show_mentions: true,
+            show_incoming_calls: true,
+            hide_message_content: false,
+            duration_secs: 5,
+            max_visible: 3,
+            placement: OverlayPlacement::notifications_default(),
+        }
+    }
+}
+
+/// Settings for the movable Quick Actions bar widget.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuickActionsOverlaySettings {
+    pub enabled: bool,
+    pub pinned: bool,
+    pub placement: OverlayPlacement,
+}
+
+impl Default for QuickActionsOverlaySettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            pinned: false,
+            placement: OverlayPlacement::quick_actions_default(),
+        }
+    }
+}
+
+/// Shared visual styling for overlay surfaces.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlayStyleSettings {
+    pub opacity: f32,
+    pub blur: bool,
+    pub scale: f32,
+    pub compact: bool,
+}
+
+impl Default for OverlayStyleSettings {
+    fn default() -> Self {
+        Self {
+            opacity: 0.82,
+            blur: true,
+            scale: 1.0,
+            compact: false,
+        }
+    }
+}
+
+/// Top-level native overlay configuration persisted in `config.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OverlaySettings {
+    pub enabled: bool,
+    pub monitor: Option<String>,
+    pub hide_when_focused: bool,
+    pub exclude_from_capture: bool,
+    pub suppress_os_notifications: bool,
+    pub voice: VoiceOverlaySettings,
+    pub notifications: NotificationOverlaySettings,
+    pub quick_actions: QuickActionsOverlaySettings,
+    pub toolbar_placement: OverlayPlacement,
+    pub style: OverlayStyleSettings,
+}
+
+impl Default for OverlaySettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            monitor: None,
+            hide_when_focused: true,
+            exclude_from_capture: false,
+            suppress_os_notifications: true,
+            voice: VoiceOverlaySettings::default(),
+            notifications: NotificationOverlaySettings::default(),
+            quick_actions: QuickActionsOverlaySettings::default(),
+            toolbar_placement: OverlayPlacement::toolbar_default(),
+            style: OverlayStyleSettings::default(),
+        }
+    }
+}
+
+impl OverlaySettings {
+    /// Returns a copy with all numeric values clamped to safe bounds and non-finite floats reset
+    /// to their defaults.
+    pub fn clamped(&self) -> Self {
+        let opacity = if self.style.opacity.is_finite() {
+            self.style.opacity.clamp(0.15, 1.0)
+        } else {
+            0.82
+        };
+        let scale = if self.style.scale.is_finite() {
+            self.style.scale.clamp(0.75, 1.5)
+        } else {
+            1.0
+        };
+        let show_avatars = if !self.voice.show_avatars && !self.voice.show_names {
+            true
+        } else {
+            self.voice.show_avatars
+        };
+        Self {
+            enabled: self.enabled,
+            monitor: self.monitor.clone(),
+            hide_when_focused: self.hide_when_focused,
+            exclude_from_capture: self.exclude_from_capture,
+            suppress_os_notifications: self.suppress_os_notifications,
+            voice: VoiceOverlaySettings {
+                enabled: self.voice.enabled,
+                layout: self.voice.layout,
+                style: self.voice.style,
+                display_mode: self.voice.display_mode,
+                max_users: self.voice.max_users.clamp(1, 20),
+                speaking_hold_ms: self.voice.speaking_hold_ms.clamp(0, 5000),
+                show_channel_header: self.voice.show_channel_header,
+                show_avatars,
+                show_names: self.voice.show_names,
+                show_self_muted_cue: self.voice.show_self_muted_cue,
+                placement: self.voice.placement.clamped(),
+            },
+            notifications: NotificationOverlaySettings {
+                enabled: self.notifications.enabled,
+                show_dm_messages: self.notifications.show_dm_messages,
+                show_mentions: self.notifications.show_mentions,
+                show_incoming_calls: self.notifications.show_incoming_calls,
+                hide_message_content: self.notifications.hide_message_content,
+                duration_secs: self.notifications.duration_secs.clamp(2, 15),
+                max_visible: self.notifications.max_visible.clamp(1, 5),
+                placement: self.notifications.placement.clamped(),
+            },
+            quick_actions: QuickActionsOverlaySettings {
+                enabled: self.quick_actions.enabled,
+                pinned: self.quick_actions.pinned,
+                placement: self.quick_actions.placement.clamped(),
+            },
+            toolbar_placement: self.toolbar_placement.clamped(),
+            style: OverlayStyleSettings {
+                opacity,
+                blur: self.style.blur,
+                scale,
+                compact: self.style.compact,
+            },
+        }
+    }
 }
 
 /// One user-configured game or app override in Settings → Activity.
@@ -1174,5 +1488,100 @@ mod tests {
         let parsed: AppSettings = serde_json::from_str(&json).unwrap();
         assert!(!parsed.minimize_to_tray);
         assert!(!parsed.start_on_boot);
+    }
+
+    #[test]
+    fn overlay_settings_defaults_round_trip_and_clamp() {
+        let from_empty: OverlaySettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty, OverlaySettings::default());
+        assert!(!from_empty.enabled);
+        assert!(from_empty.hide_when_focused);
+        assert!(!from_empty.exclude_from_capture);
+        assert!(from_empty.suppress_os_notifications);
+        assert_eq!(from_empty.voice.placement.anchor, OverlayAnchor::TopLeft);
+        assert_eq!(from_empty.notifications.placement.anchor, OverlayAnchor::TopLeft);
+        assert_eq!(from_empty.quick_actions.placement.anchor, OverlayAnchor::TopLeft);
+        assert!(!from_empty.quick_actions.pinned);
+        assert_eq!(from_empty.toolbar_placement.anchor, OverlayAnchor::TopRight);
+        assert_eq!(from_empty.voice.style, VoiceOverlayStyle::Card);
+
+        // Legacy configs carrying removed `avatar_size` still deserialize cleanly.
+        let legacy: OverlaySettings =
+            serde_json::from_str(r#"{"voice":{"avatar_size":"large"}}"#).unwrap();
+        assert_eq!(legacy, OverlaySettings::default());
+
+        // Legacy configs carrying removed `horizontal` layout fall back to Vertical.
+        let legacy_layout: OverlaySettings =
+            serde_json::from_str(r#"{"voice":{"layout":"horizontal"}}"#).unwrap();
+        assert_eq!(legacy_layout.voice.layout, OverlayLayout::Vertical);
+
+        let app_defaults = AppSettings::default();
+        assert_eq!(app_defaults.overlay, OverlaySettings::default());
+
+        let mut custom = OverlaySettings::default();
+        custom.enabled = true;
+        custom.monitor = Some("display-uuid-123".into());
+        custom.voice.layout = OverlayLayout::AvatarsOnly;
+        custom.voice.style = VoiceOverlayStyle::Transparent;
+        custom.voice.display_mode = VoiceOverlayDisplayMode::SpeakingFirst;
+        custom.voice.placement = OverlayPlacement {
+            anchor: OverlayAnchor::TopRight,
+            offset_x: 24.0,
+            offset_y: 32.0,
+        };
+        custom.notifications.hide_message_content = true;
+        custom.notifications.duration_secs = 8;
+        custom.quick_actions.pinned = true;
+        custom.quick_actions.placement = OverlayPlacement {
+            anchor: OverlayAnchor::BottomLeft,
+            offset_x: 30.0,
+            offset_y: 48.0,
+        };
+        custom.toolbar_placement = OverlayPlacement {
+            anchor: OverlayAnchor::TopCenter,
+            offset_x: 10.0,
+            offset_y: 28.0,
+        };
+        custom.style.opacity = 0.65;
+        custom.style.scale = 1.25;
+        custom.style.compact = true;
+
+        let json = serde_json::to_string(&custom).unwrap();
+        let parsed: OverlaySettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, custom);
+
+        let mut pills = custom.clone();
+        pills.voice.style = VoiceOverlayStyle::Pills;
+        let pills_json = serde_json::to_string(&pills).unwrap();
+        let pills_parsed: OverlaySettings = serde_json::from_str(&pills_json).unwrap();
+        assert_eq!(pills_parsed.voice.style, VoiceOverlayStyle::Pills);
+
+        let mut wild = OverlaySettings::default();
+        wild.voice.max_users = 99;
+        wild.voice.speaking_hold_ms = 20_000;
+        wild.voice.show_avatars = false;
+        wild.voice.show_names = false;
+        wild.voice.placement.offset_x = f32::NAN;
+        wild.voice.placement.offset_y = -10.0;
+        wild.notifications.duration_secs = 0;
+        wild.notifications.max_visible = 12;
+        wild.notifications.placement.offset_x = f32::INFINITY;
+        wild.notifications.placement.offset_y = 9000.0;
+        wild.style.opacity = f32::NAN;
+        wild.style.scale = f32::INFINITY;
+
+        let clamped = wild.clamped();
+        assert_eq!(clamped.voice.max_users, 20);
+        assert_eq!(clamped.voice.speaking_hold_ms, 5000);
+        assert!(clamped.voice.show_avatars);
+        assert!(!clamped.voice.show_names);
+        assert_eq!(clamped.voice.placement.offset_x, 16.0);
+        assert_eq!(clamped.voice.placement.offset_y, 0.0);
+        assert_eq!(clamped.notifications.duration_secs, 2);
+        assert_eq!(clamped.notifications.max_visible, 5);
+        assert_eq!(clamped.notifications.placement.offset_x, 16.0);
+        assert_eq!(clamped.notifications.placement.offset_y, 4096.0);
+        assert!((clamped.style.opacity - 0.82).abs() < 1e-6);
+        assert!((clamped.style.scale - 1.0).abs() < 1e-6);
     }
 }

@@ -323,6 +323,9 @@ fn start(
                 cx,
             );
             window.update(cx, |root, _, cx| root.set_overlay(overlay, cx))?;
+            if args.check.is_none() {
+                decibell_overlay::OverlayManager::install(window.into(), cx);
+            }
             #[cfg(feature = "dev-local")]
             crate::dev::serve_control(window.into(), cx);
             window

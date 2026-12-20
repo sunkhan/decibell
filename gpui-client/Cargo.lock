@@ -1742,6 +1742,7 @@ dependencies = [
  "decibell-home",
  "decibell-media",
  "decibell-model",
+ "decibell-overlay",
  "decibell-panic",
  "decibell-picture-editor",
  "decibell-platform",
@@ -2037,6 +2038,20 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "xkbcommon",
+]
+
+[[package]]
+name = "decibell-overlay"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "decibell-common",
+ "decibell-core",
+ "decibell-model",
+ "decibell-theme",
+ "decibell-ui",
+ "gpui",
+ "log",
 ]
 
 [[package]]

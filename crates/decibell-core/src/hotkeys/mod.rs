@@ -44,6 +44,9 @@ pub enum Action {
     AnswerCall,
     DeclineCall,
     RevokeRemoteControl,
+    ToggleOverlayLock,
+    HoldOverlayInteract,
+    ToggleOverlayVisible,
 }
 
 impl Action {
@@ -53,7 +56,10 @@ impl Action {
 
     /// Held actions have a release; the rest fire on press only.
     pub fn is_hold(self) -> bool {
-        matches!(self, Action::PushToTalk | Action::PushToMute)
+        matches!(
+            self,
+            Action::PushToTalk | Action::PushToMute | Action::HoldOverlayInteract
+        )
     }
 
     /// Shown in the desktop's shortcut settings (portal description).
@@ -67,6 +73,9 @@ impl Action {
             Action::AnswerCall => "Answer call",
             Action::DeclineCall => "Decline call",
             Action::RevokeRemoteControl => "Stop remote control",
+            Action::ToggleOverlayLock => "Toggle overlay interaction",
+            Action::HoldOverlayInteract => "Hold to interact with overlay",
+            Action::ToggleOverlayVisible => "Toggle overlay visibility",
         }
     }
 }
@@ -510,11 +519,23 @@ mod tests {
             Action::AnswerCall,
             Action::DeclineCall,
             Action::RevokeRemoteControl,
+            Action::ToggleOverlayLock,
+            Action::HoldOverlayInteract,
+            Action::ToggleOverlayVisible,
         ] {
             let name = serde_json::to_value(a).unwrap();
             assert_eq!(Action::parse(name.as_str().unwrap()), Some(a));
         }
         assert_eq!(Action::parse("toggle_mute"), Some(Action::ToggleMute));
+        assert_eq!(Action::parse("toggle_overlay_lock"), Some(Action::ToggleOverlayLock));
+        assert_eq!(Action::parse("hold_overlay_interact"), Some(Action::HoldOverlayInteract));
+        assert_eq!(Action::parse("toggle_overlay_visible"), Some(Action::ToggleOverlayVisible));
+        assert!(!Action::ToggleOverlayLock.is_hold());
+        assert!(Action::HoldOverlayInteract.is_hold());
+        assert!(!Action::ToggleOverlayVisible.is_hold());
+        assert_eq!(Action::ToggleOverlayLock.label(), "Toggle overlay interaction");
+        assert_eq!(Action::HoldOverlayInteract.label(), "Hold to interact with overlay");
+        assert_eq!(Action::ToggleOverlayVisible.label(), "Toggle overlay visibility");
         assert_eq!(Action::parse("launch_rockets"), None);
     }
 }

@@ -32,6 +32,7 @@ members = [
     "crates/decibell-installer",
     "crates/decibell-panic",
     "crates/decibell-plugins",
+    "crates/decibell-overlay",
 ]
 # Path dependencies under the workspace directory would otherwise become members: GPUI's
 # crates must keep resolving `workspace = true` against Zed's own root manifest.
@@ -73,6 +74,7 @@ decibell-media = { path = "crates/decibell-media" }
 decibell-release = { path = "crates/decibell-release" }
 decibell-panic = { path = "crates/decibell-panic" }
 decibell-plugins = { path = "crates/decibell-plugins" }
+decibell-overlay = { path = "crates/decibell-overlay" }
 anyhow = "1"
 futures = "0.3"
 libc = "0.2"

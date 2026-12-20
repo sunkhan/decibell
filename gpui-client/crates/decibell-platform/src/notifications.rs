@@ -56,6 +56,9 @@ pub(crate) fn install(window: AnyWindowHandle, cx: &mut App) -> Option<Subscript
             if !m.settings.read(cx).get().desktop_notifications_enabled {
                 return;
             }
+            if m.live.overlay_commands.read(cx).is_suppressing_os_notifications() {
+                return;
+            }
         }
         let focused = window
             .update(cx, |_, window, _| window.is_window_active())

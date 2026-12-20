@@ -39,6 +39,7 @@ pub fn screens() -> Vec<Screen> {
         screen!("settings-account", "Settings → Account: profile card, picture, username / password links, Log Out", Stage::Tab(TabId::Account)),
         screen!("settings-devices", "Settings → Devices: this device and three others, relative times on a fixed clock", Stage::Tab(TabId::Devices)),
         screen!("settings-appearance", "Settings → Appearance: the seven theme cards, text size, density, time format", Stage::Tab(TabId::Appearance)),
+        screen!("settings-overlay", "Settings → Overlay: master toggle, live preview, monitor, Voice HUD, notifications, and style controls", Stage::Tab(TabId::Overlay)),
         screen!("settings-privacy", "Settings → Privacy: encryption on (fingerprint), the toggles, Show me as Away", Stage::Tab(TabId::Privacy)),
         screen!("settings-privacy-locked", "Settings → Privacy with the keys backed up but locked on this device", Stage::PrivacyLocked),
         screen!("settings-audio", "Settings → Audio: devices, voice activity with the meter, processing, stream audio", Stage::Tab(TabId::Audio)),

@@ -176,6 +176,7 @@ pub fn message_received(model: &Model, p: MessageReceivedPayload, cx: &mut App) 
     });
     let app_settings = model.settings.read(cx).get();
     let desktop_enabled = app_settings.desktop_notifications_enabled;
+    let overlay_notif_enabled = app_settings.overlay.enabled && app_settings.overlay.notifications.enabled;
     let hide_preview = app_settings.hide_notification_preview;
     let dnd = is_dnd(model.live.presence.own.read(cx).display());
 
@@ -190,7 +191,7 @@ pub fn message_received(model: &Model, p: MessageReceivedPayload, cx: &mut App) 
             level,
             is_mention: is_effective_mention,
             sound_on_cooldown,
-            desktop_notifications_enabled: desktop_enabled,
+            desktop_notifications_enabled: desktop_enabled || overlay_notif_enabled,
         })
     } else {
         Default::default()
@@ -237,6 +238,11 @@ pub fn message_received(model: &Model, p: MessageReceivedPayload, cx: &mut App) 
                     .and_then(|c| c.roles.read(cx).get(rid).map(|r| r.name.clone()))
             },
         );
+        let context_label: SharedString = if server_name.is_empty() {
+            format!("#{ch_name}").into()
+        } else {
+            format!("#{ch_name} · {server_name}").into()
+        };
         let tag: SharedString = format!("ch:{}:{}", server.wire(), channel).into();
         model.live.desktop_notifications.update(cx, |dn, cx| {
             dn.show(
@@ -244,6 +250,10 @@ pub fn message_received(model: &Model, p: MessageReceivedPayload, cx: &mut App) 
                     tag,
                     title,
                     body,
+                    sender_uid: message.sender_uid,
+                    sender_name: sender_name.clone(),
+                    context_label,
+                    is_mention: is_effective_mention,
                     target: NotificationNavTarget::Channel { server, channel: channel.clone() },
                 },
                 cx,

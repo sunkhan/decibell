@@ -72,6 +72,7 @@ pub fn message_received(model: &Model, p: MessageReceivedPayload, cx: &mut App) 
     let dnd = is_dnd(model.live.presence.own.read(cx).display());
     let app_settings = model.settings.read(cx).get();
     let desktop_enabled = app_settings.desktop_notifications_enabled;
+    let overlay_notif_enabled = app_settings.overlay.enabled && app_settings.overlay.notifications.enabled;
     let hide_preview = app_settings.hide_notification_preview;
 
     let decision = if message.id > 0 {
@@ -85,7 +86,7 @@ pub fn message_received(model: &Model, p: MessageReceivedPayload, cx: &mut App) 
             level: NotificationLevel::All,
             is_mention: false,
             sound_on_cooldown: false,
-            desktop_notifications_enabled: desktop_enabled,
+            desktop_notifications_enabled: desktop_enabled || overlay_notif_enabled,
         })
     } else {
         Default::default()
@@ -112,8 +113,12 @@ pub fn message_received(model: &Model, p: MessageReceivedPayload, cx: &mut App) 
             dn.show(
                 DesktopNotification {
                     tag,
-                    title: sender_name,
+                    title: sender_name.clone(),
                     body,
+                    sender_uid: other,
+                    sender_name,
+                    context_label: "Direct Message".into(),
+                    is_mention: false,
                     target: NotificationNavTarget::Dm { peer: other },
                 },
                 cx,

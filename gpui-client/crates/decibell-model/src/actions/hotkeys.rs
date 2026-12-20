@@ -61,6 +61,12 @@ pub(crate) fn backend() -> HotkeyBackend {
 /// play their subtle activate/deactivate audio cues when in a live voice session.
 pub fn run_action(action: Action, pressed: bool, cx: &mut App) {
     let Some(model) = model(cx) else { return };
+    if action == Action::HoldOverlayInteract {
+        model.live.overlay_commands.update(cx, |o, cx| {
+            o.send(crate::live::OverlayCommand::SetUnlocked(pressed), cx);
+        });
+        return;
+    }
     if action.is_hold() {
         let settings = model.settings.read(cx).get();
         if !settings.ptt_sounds_enabled {
@@ -100,6 +106,12 @@ pub fn run_action(action: Action, pressed: bool, cx: &mut App) {
         Action::AnswerCall if incoming => super::calls::accept_call(cx),
         Action::DeclineCall if incoming => super::calls::decline_call(cx),
         Action::RevokeRemoteControl => super::takeover::host_revoke_all(cx),
+        Action::ToggleOverlayLock => model.live.overlay_commands.update(cx, |o, cx| {
+            o.send(crate::live::OverlayCommand::ToggleLock, cx);
+        }),
+        Action::ToggleOverlayVisible => model.live.overlay_commands.update(cx, |o, cx| {
+            o.send(crate::live::OverlayCommand::ToggleVisible, cx);
+        }),
         _ => {}
     }
 }
