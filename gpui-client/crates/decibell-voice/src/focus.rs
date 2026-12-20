@@ -884,6 +884,7 @@ impl Render for FocusView {
                 }
             })
             .on_click(cx.listener(move |this, e: &ClickEvent, _, cx| {
+                cx.stop_propagation();
                 if this.zoom.take_drag_click_suppressed() {
                     return;
                 }
@@ -893,7 +894,7 @@ impl Render for FocusView {
                     }
                     return;
                 }
-                if !takeover_kbm && e.click_count() == 1 {
+                if !takeover_kbm {
                     unfocus_to_grid(cx)
                 }
             }))
@@ -1113,10 +1114,21 @@ impl Render for FocusView {
             .child(stage_probe)
             .child(video_box)
             .children(grow_inline);
-        if fullscreen {
-            return stage.into_any_element();
-        }
-        div().size_full().px_4().py_4().child(stage).into_any_element()
+        let root = if fullscreen {
+            stage
+        } else {
+            div().size_full().px_4().py_4().child(stage)
+        };
+        root.id("focus-backdrop")
+            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                if this.zoom.take_drag_click_suppressed() || this.zoom.is_zoomed() {
+                    return;
+                }
+                if !takeover_kbm {
+                    unfocus_to_grid(cx);
+                }
+            }))
+            .into_any_element()
     }
 }
 

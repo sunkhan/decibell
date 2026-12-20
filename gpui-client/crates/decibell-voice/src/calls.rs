@@ -1030,7 +1030,7 @@ impl Render for CallStage {
                                 }
                                 return;
                             }
-                            if !takeover_kbm && e.click_count() == 1 {
+                            if !takeover_kbm {
                                 back_to_tiles(cx)
                             }
                         }))

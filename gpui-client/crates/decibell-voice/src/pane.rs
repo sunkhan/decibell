@@ -1266,7 +1266,11 @@ fn copyable_code(el: gpui::Stateful<gpui::Div>, code: SharedString, focus: &gpui
     el.track_focus(focus)
         .focus_visible(move |st| st.shadow(ring))
         .cursor_pointer()
-        .on_click(move |_: &ClickEvent, _, cx| copy_privacy_code(&code, cx))
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            copy_privacy_code(&code, cx);
+        })
 }
 
 fn copy_privacy_code(code: &SharedString, cx: &mut App) {
