@@ -1377,17 +1377,15 @@ pub fn run_audio_pipeline(
                     }
                 }
 
-                let local_voice = sec_active
-                    || match hotkey_gate {
-                        VoiceGate::Vad => rms_db >= voice_threshold_db,
-                        VoiceGate::Open => rms_db >= -50.0,
-                        VoiceGate::Closed => false,
-                    };
-                if let Some(state) = local_speaking.process_threshold(!muted && !testing && local_voice) {
+                let net_transmit = !testing && !muted && transmit_voice;
+                let speaking_change = if muted || testing || hotkey_gate == VoiceGate::Closed {
+                    local_speaking.clear_immediate()
+                } else {
+                    local_speaking.process_transmitted(net_transmit, meter_db)
+                };
+                if let Some(state) = speaking_change {
                     let _ = event_tx.send(VoiceEvent::SpeakingChanged("__local__".to_string(), state));
                 }
-
-                let net_transmit = !testing && !muted && transmit_voice;
                 let net_tail = (!testing && !muted).then_some(tail_index).flatten();
                 let net_pre_roll = (!testing && !muted).then_some(pre_roll_frame).flatten();
 
@@ -1461,10 +1459,15 @@ pub fn run_audio_pipeline(
                             lb.push_frame(&mono);
                         }
                     }
-                    if let Some(state) = local_speaking.process_threshold(!muted && !testing && transmit_voice) {
+                    let net_transmit = !testing && !muted && transmit_voice;
+                    let speaking_change = if muted || testing || hotkey_gate == VoiceGate::Closed {
+                        local_speaking.clear_immediate()
+                    } else {
+                        local_speaking.process_transmitted(net_transmit, meter_db)
+                    };
+                    if let Some(state) = speaking_change {
                         let _ = event_tx.send(VoiceEvent::SpeakingChanged("__local__".to_string(), state));
                     }
-                    let net_transmit = !testing && !muted && transmit_voice;
                     let net_tail = (!testing && !muted).then_some(tail_index).flatten();
                     let should_send = if net_transmit || net_tail.is_some() {
                         last_voice_send = loop_start;
@@ -1500,19 +1503,24 @@ pub fn run_audio_pipeline(
                             }
                         }
                     }
-                } else if !secondary_input.has_stream() && last_voice_send.elapsed() >= KEEPALIVE_INTERVAL {
-                    last_voice_send = loop_start;
-                    if let Some(ref se) = stereo_encoder {
-                        let mut opus_out = [0u8; MAX_OPUS_FRAME_SIZE];
-                        if let Ok(len) = se.encode_silence(&mut opus_out) {
-                            let flags = FLAG_STEREO | FLAG_MUTED | FLAG_SILENCE;
-                            let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
-                            flagged[0] = flags;
-                            flagged[1..1 + len].copy_from_slice(&opus_out[..len]);
-                            if let Some(packet) = make_audio_packet(sequence, &flagged[..1 + len]) {
-                                let _ = socket.send(&packet.to_bytes());
+                } else if !secondary_input.has_stream() {
+                    if let Some(state) = local_speaking.clear_immediate() {
+                        let _ = event_tx.send(VoiceEvent::SpeakingChanged("__local__".to_string(), state));
+                    }
+                    if last_voice_send.elapsed() >= KEEPALIVE_INTERVAL {
+                        last_voice_send = loop_start;
+                        if let Some(ref se) = stereo_encoder {
+                            let mut opus_out = [0u8; MAX_OPUS_FRAME_SIZE];
+                            if let Ok(len) = se.encode_silence(&mut opus_out) {
+                                let flags = FLAG_STEREO | FLAG_MUTED | FLAG_SILENCE;
+                                let mut flagged = [0u8; MAX_OPUS_FRAME_SIZE + 1];
+                                flagged[0] = flags;
+                                flagged[1..1 + len].copy_from_slice(&opus_out[..len]);
+                                if let Some(packet) = make_audio_packet(sequence, &flagged[..1 + len]) {
+                                    let _ = socket.send(&packet.to_bytes());
+                                }
+                                sequence = sequence.wrapping_add(1);
                             }
-                            sequence = sequence.wrapping_add(1);
                         }
                     }
                 }
@@ -1605,21 +1613,18 @@ pub fn run_audio_pipeline(
                     }
                 }
 
-                // Speaking detection for the UI speaking ring: follows auto-sensitivity
-                // gate when enabled, otherwise reacts immediately to the threshold.
-                let local_voice = sec_active
-                    || match hotkey_gate {
-                        VoiceGate::Vad if auto_sensitivity => primary_transmit,
-                        VoiceGate::Vad => rms_db >= voice_threshold_db,
-                        VoiceGate::Open => rms_db >= -50.0,
-                        VoiceGate::Closed => false,
-                    };
-                if let Some(state) = local_speaking.process_threshold(!muted && !testing && local_voice) {
+                // Speaking detection for the UI speaking ring: mirrors actual audible transmission
+                // across auto-sensitivity, manual threshold, push-to-talk, and secondary inputs.
+                let net_transmit = !testing && !muted && transmit_voice;
+                let speaking_change = if muted || testing || hotkey_gate == VoiceGate::Closed {
+                    local_speaking.clear_immediate()
+                } else {
+                    local_speaking.process_transmitted(net_transmit, meter_db)
+                };
+                if let Some(state) = speaking_change {
                     let _ =
                         event_tx.send(VoiceEvent::SpeakingChanged("__local__".to_string(), state));
                 }
-
-                let net_transmit = !testing && !muted && transmit_voice;
                 let net_tail = (!testing && !muted).then_some(tail_index).flatten();
                 let net_pre_roll = (!testing && !muted).then_some(pre_roll_frame).flatten();
 
@@ -1713,10 +1718,15 @@ pub fn run_audio_pipeline(
                             lb.push_frame(&frame);
                         }
                     }
-                    if let Some(state) = local_speaking.process_threshold(!muted && !testing && transmit_voice) {
+                    let net_transmit = !testing && !muted && transmit_voice;
+                    let speaking_change = if muted || testing || hotkey_gate == VoiceGate::Closed {
+                        local_speaking.clear_immediate()
+                    } else {
+                        local_speaking.process_transmitted(net_transmit, meter_db)
+                    };
+                    if let Some(state) = speaking_change {
                         let _ = event_tx.send(VoiceEvent::SpeakingChanged("__local__".to_string(), state));
                     }
-                    let net_transmit = !testing && !muted && transmit_voice;
                     let net_tail = (!testing && !muted).then_some(tail_index).flatten();
                     let should_send = if net_transmit || net_tail.is_some() {
                         last_voice_send = loop_start;
@@ -1750,6 +1760,9 @@ pub fn run_audio_pipeline(
                         }
                     }
                 } else if !secondary_input.has_stream() {
+                    if let Some(state) = local_speaking.clear_immediate() {
+                        let _ = event_tx.send(VoiceEvent::SpeakingChanged("__local__".to_string(), state));
+                    }
                     // No mic — send a keepalive at KEEPALIVE_INTERVAL (NOT every
                     // ~5ms loop iteration) so the server keeps our endpoint mapping
                     // and we can still hear other participants.
@@ -2505,7 +2518,10 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
                 }
             }
             let rms_db = capture_chain::rms_db(&pcm);
-            if let Some(state) = peer.speaking.process_threshold(rms_db >= -50.0) {
+            let user_gain = cx.user_volumes.get(peer.name.as_str()).copied().unwrap_or(1.0);
+            let effective_db = if user_gain > 1.0 { rms_db + 20.0 * user_gain.log10() } else { rms_db };
+            let peer_transmitting = !peer.voice_jitter.last_was_silence();
+            if let Some(state) = peer.speaking.process_transmitted(peer_transmitting, effective_db) {
                 let _ = cx.event_tx.send(VoiceEvent::SpeakingChanged(peer.name.clone(), state));
             }
             if !fade_this && peer.voice_jitter.should_drop_excess(rms_db < -45.0) {
@@ -2665,12 +2681,11 @@ pub(crate) fn drain_peer_voice(peer: &mut PeerAudio, cx: &mut VoiceDrain<'_>) {
             }
         }
 
-        let rms = {
-            let sum_sq: f64 = pcm.iter().map(|&s| (s as f64) * (s as f64)).sum();
-            (sum_sq / pcm.len() as f64).sqrt() as f32
-        };
-        let rms_db = if rms > 0.0 { 20.0 * (rms / 32768.0).log10() } else { -96.0 };
-        if let Some(state) = peer.speaking.process_threshold(rms_db >= -50.0) {
+        let rms_db = capture_chain::rms_db(&pcm);
+        let user_gain = cx.user_volumes.get(peer.name.as_str()).copied().unwrap_or(1.0);
+        let effective_db = if user_gain > 1.0 { rms_db + 20.0 * user_gain.log10() } else { rms_db };
+        let peer_transmitting = !peer.voice_jitter.last_was_silence();
+        if let Some(state) = peer.speaking.process_transmitted(peer_transmitting, effective_db) {
             let _ = cx.event_tx.send(VoiceEvent::SpeakingChanged(peer.name.clone(), state));
         }
         // Latency trim: over target, drop quiet frames (decoded, so
