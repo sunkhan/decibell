@@ -1411,7 +1411,15 @@ impl Render for CallStage {
             .w_full()
             .bg(if fullscreen { black(1.) } else { c_bg_dark })
             .when(!fullscreen, |this| this.border_b_1().border_color(c_border))
-            .map(|this| if compact { this.flex_shrink(1.).h(px(height)).min_h(px(CALL_STAGE_MIN as f32)) } else { this.flex_1().min_h_0() })
+            .map(|this| {
+                if fullscreen {
+                    this.h_full()
+                } else if compact {
+                    this.flex_shrink(1.).h(px(height)).min_h(px(CALL_STAGE_MIN as f32))
+                } else {
+                    this.flex_1().min_h_0()
+                }
+            })
             .child(measure)
             .children(takeover_banner)
             .child(body)
@@ -1419,8 +1427,13 @@ impl Render for CallStage {
             .children(track);
         if fullscreen {
             let bounds = decibell_ui::visible_window_bounds(window, cx);
-            return decibell_ui::layer(8, anchored().position(bounds.origin).child(div().w(bounds.size.width).h(bounds.size.height).child(root)))
-                .into_any_element();
+            return decibell_ui::layer(
+                1,
+                anchored()
+                    .position(bounds.origin)
+                    .child(div().w(bounds.size.width).h(bounds.size.height).flex().flex_col().occlude().child(root)),
+            )
+            .into_any_element();
         }
         root.into_any_element()
     }
