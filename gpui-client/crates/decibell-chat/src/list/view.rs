@@ -218,8 +218,30 @@ struct ExitingGhostState {
     count_layout: Rc<decibell_text::Layout>,
     fallback_emoji_layout: Option<Rc<decibell_text::Layout>>,
     was_me: bool,
+    bubble_y: f32,
     bounds: [f32; 4],
     start: Instant,
+}
+
+/// Smooth vertical collapse when a row's reaction strip shrinks (e.g. removing its last reaction).
+struct ReactionCollapse {
+    key: RowKey,
+    split_below_key: Option<RowKey>,
+    split_top: f64,
+    delta_above: f32,
+    delta_below: f32,
+    start: Instant,
+    resolved_split: usize,
+    cur_above: f32,
+    cur_below: f32,
+}
+
+struct PreReactionResize {
+    key: RowKey,
+    screen_y: f32,
+    old_height: f32,
+    below_key: Option<RowKey>,
+    below_screen_y: f32,
 }
 
 const REACTION_POP_MS: f32 = 240.;
@@ -227,7 +249,9 @@ const REACTION_ROLL_MS: f32 = 200.;
 const REACTION_BOOP_MS: f32 = 260.;
 const REACTION_RIPPLE_MS: f32 = 320.;
 const REACTION_COLOR_MS: f32 = 180.;
-const REACTION_EXIT_MS: f32 = 180.;
+const REACTION_EXIT_MS: f32 = 160.;
+const REACTION_COLLAPSE_MS: f32 = 220.;
+const REACTION_COLLAPSE_DELAY: f32 = 0.25;
 const QUICK_REACT_POP_MS: f32 = 140.;
 const REACTION_SPRING: motion::CubicBezier = motion::CubicBezier::new(0.34, 1.56, 0.64, 1.0);
 
@@ -407,6 +431,7 @@ pub struct MessageList {
     quick_react_assets: [Option<decibell_richtext::EmojiAsset>; 3],
     pill_anims: HashMap<(RowKey, SharedString), PillAnimState>,
     exiting_reactions: Vec<ExitingGhostState>,
+    reaction_collapses: Vec<ReactionCollapse>,
     hover_quick_react: Option<(RowKey, u8, Instant)>,
     /// A press on a button hides its tooltip until the pointer leaves it (Chromium's).
     tip_suppressed: Option<(RowKey, Target)>,
@@ -656,6 +681,7 @@ impl MessageList {
             quick_react_assets,
             pill_anims: HashMap::new(),
             exiting_reactions: Vec::new(),
+            reaction_collapses: Vec::new(),
             hover_quick_react: None,
             tip_suppressed: None,
             appearing: Vec::new(),
@@ -884,6 +910,7 @@ impl MessageList {
                 for r in new_rx.iter() {
                     match old_rx.iter().find(|o| o.emoji == r.emoji) {
                         None => {
+                            self.exiting_reactions.retain(|g| !(g.key == key && g.emoji == r.emoji));
                             self.pill_anims.insert(
                                 (key.clone(), r.emoji.clone()),
                                 PillAnimState { start: now, kind: PillAnimKind::PopIn { me: r.me } },
@@ -924,6 +951,7 @@ impl MessageList {
                                 count_layout: old_pill.count_layout.clone(),
                                 fallback_emoji_layout: old_pill.fallback_emoji_layout.clone(),
                                 was_me: old_pill.me,
+                                bubble_y: layout.bubble_y,
                                 bounds: old_pill.bounds,
                                 start: now,
                             });
@@ -1342,6 +1370,49 @@ impl MessageList {
             Vec::new()
         };
 
+        let pre_reaction_resize: Vec<PreReactionResize> =
+            if prev_placement_hold && !cx.reduce_motion() && self.drawn.last > self.drawn.first {
+                let slice_ref = self.slice.read(cx);
+                if let Changes::Ops(ops) = slice_ref.changes_since(self.core.seen) {
+                    let prev_scroll = self.core.scroller.position(now);
+                    let prev_base_slide = prev_jump_slide + prev_feed_slide;
+                    let first = self.drawn.first;
+                    let last = self.drawn.last.min(self.core.len());
+                    let mut out = Vec::new();
+                    for op in ops {
+                        if let RowOp::Update { at } = *op {
+                            let i = at as usize;
+                            if i >= first
+                                && i < last
+                                && let Some(entry) = self.core.entries.get(i)
+                                && !entry.message.reactions.is_empty()
+                                && let Some(layout) = &entry.layout
+                            {
+                                let screen_y = (self.core.top(i) - prev_scroll) as f32 + prev_base_slide + self.delete_offset_for_index_at(i, now);
+                                let (below_key, below_screen_y) = if i + 1 < self.core.len() {
+                                    let b_y = (self.core.top(i + 1) - prev_scroll) as f32 + prev_base_slide + self.delete_offset_for_index_at(i + 1, now);
+                                    (Some(self.core.entries[i + 1].key.clone()), b_y)
+                                } else {
+                                    (None, 0.)
+                                };
+                                out.push(PreReactionResize {
+                                    key: entry.key.clone(),
+                                    screen_y,
+                                    old_height: layout.height,
+                                    below_key,
+                                    below_screen_y,
+                                });
+                            }
+                        }
+                    }
+                    out
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+
         let changed = self.sync(now, cx);
         let pinned = !self.windowed(cx);
 
@@ -1353,6 +1424,9 @@ impl MessageList {
         if width != self.width {
             self.width = width;
             self.deleting.clear();
+            self.reaction_collapses.clear();
+            self.exiting_reactions.clear();
+            self.pill_anims.clear();
             self.invalidate_where(|_| true);
         }
         self.core.set_viewport(height, pinned, now);
@@ -1368,6 +1442,9 @@ impl MessageList {
             // Measuring made it overflow: the rows get the narrower width in this same frame.
             self.width = (full - BAR - self.pad_right).max(1.);
             self.deleting.clear();
+            self.reaction_collapses.clear();
+            self.exiting_reactions.clear();
+            self.pill_anims.clear();
             self.invalidate_where(|_| true);
             self.measure_visible(now, cx);
         }
@@ -1428,6 +1505,53 @@ impl MessageList {
                     ghost_opacity: 1.,
                     fade_t: 0.,
                 });
+            }
+        }
+
+        // Rows whose reaction strip shrank on this frame: hold neighbouring rows at their exact
+        // previous pixel while the pill dissolves, then smoothly glide them closed.
+        if changed && !pre_reaction_resize.is_empty() && matches!(self.placement, Placement::Hold) && !cx.reduce_motion() {
+            let new_scroll = self.core.scroller.position(now);
+            let cur_base_slide = self.jump_slide_offset(now) + self.feed_slide_offset(now);
+            for r in &pre_reaction_resize {
+                let Some(idx) = self.core.index_of(&r.key) else { continue };
+                let Some(new_height) = self.core.entries[idx].layout.as_ref().map(|l| l.height) else { continue };
+                if new_height > r.old_height + 0.5 {
+                    self.reaction_collapses.retain(|c| c.key != r.key);
+                } else if new_height < r.old_height - 0.5
+                    && self.exiting_reactions.iter().any(|g| g.key == r.key && g.start == now)
+                {
+                    self.reaction_collapses.retain(|c| c.key != r.key);
+                    let cur_y = (self.core.top(idx) - new_scroll) as f32 + cur_base_slide + self.delete_offset_for_index_at(idx, now);
+                    let raw_above = (r.screen_y - cur_y).clamp(-MAX_DELETE_SHIFT_PX, MAX_DELETE_SHIFT_PX);
+                    let delta_above = if raw_above.abs() > 0.5 { raw_above } else { 0. };
+                    let below = r.below_key.as_ref().and_then(|bk| self.core.index_of(bk).map(|bidx| (bidx, bk.clone(), r.below_screen_y)));
+                    let delta_below = match &below {
+                        Some((bidx, _, old_y)) => {
+                            let cur_by = (self.core.top(*bidx) - new_scroll) as f32 + cur_base_slide + self.delete_offset_for_index_at(*bidx, now);
+                            let delta = (old_y - cur_by).clamp(-MAX_DELETE_SHIFT_PX, MAX_DELETE_SHIFT_PX);
+                            if delta.abs() > 0.5 { delta } else { 0. }
+                        }
+                        None => 0.,
+                    };
+                    let (split_below_key, split_top, resolved_split) = match below {
+                        Some((bidx, bk, _)) => (Some(bk), self.core.top(bidx), bidx),
+                        None => (None, f64::INFINITY, self.core.len()),
+                    };
+                    if delta_above != 0. || delta_below != 0. {
+                        self.reaction_collapses.push(ReactionCollapse {
+                            key: r.key.clone(),
+                            split_below_key,
+                            split_top,
+                            delta_above,
+                            delta_below,
+                            start: now,
+                            resolved_split,
+                            cur_above: delta_above,
+                            cur_below: delta_below,
+                        });
+                    }
+                }
             }
         }
 
@@ -2137,7 +2261,7 @@ impl MessageList {
     fn row_top_in_viewport(&self, index: usize) -> Option<f32> {
         let scale = self.style.as_ref()?.scale as f64;
         let row_top = ((self.core.top(index) * scale).round() - (self.drawn.position * scale).round()) / scale;
-        Some(row_top as f32 + self.drawn.slide)
+        Some(row_top as f32 + self.drawn.slide + self.row_delete_offset(index))
     }
 
     /// Sticky overhang hit-test for the currently hovered row's floating action dock, so gliding
@@ -2296,6 +2420,9 @@ impl MessageList {
     fn clear_appear(&mut self) {
         self.feed_slide = None;
         self.deleting.clear();
+        self.reaction_collapses.clear();
+        self.exiting_reactions.clear();
+        self.pill_anims.clear();
         for a in std::mem::take(&mut self.appearing) {
             if let Some(index) = self.resolve_appearing_index(&a)
                 && let Some(layout) = self.core.entries[index].layout.as_ref()
@@ -2308,7 +2435,7 @@ impl MessageList {
     /// Vertical collapse offset (px) for row `index` at `now` (used while building new delete
     /// snapshots before `prepare_delete` caches this frame's values).
     fn delete_offset_for_index_at(&self, index: usize, now: Instant) -> f32 {
-        if self.deleting.is_empty() {
+        if self.deleting.is_empty() && self.reaction_collapses.is_empty() {
             return 0.;
         }
         let mut sum = 0.;
@@ -2322,37 +2449,55 @@ impl MessageList {
             let split = self.resolve_delete_split(d);
             sum += if index < split { d.delta_above * remaining } else { d.delta_below * remaining };
         }
+        for c in &self.reaction_collapses {
+            let t = now.saturating_duration_since(c.start).as_secs_f32() * 1000. / REACTION_COLLAPSE_MS;
+            if t >= 1. {
+                continue;
+            }
+            let collapse_t = ((t - REACTION_COLLAPSE_DELAY) / (1. - REACTION_COLLAPSE_DELAY)).clamp(0., 1.);
+            let remaining = 1. - motion::EASE_OUT.y(collapse_t as f64) as f32;
+            let split = self.resolve_collapse_split(c.split_below_key.as_ref(), c.split_top);
+            sum += if index < split { c.delta_above * remaining } else { c.delta_below * remaining };
+        }
         sum
     }
 
-    fn resolve_delete_split(&self, d: &Deleting) -> usize {
-        if let Some(key) = &d.split_below_key
+    fn resolve_collapse_split(&self, split_below_key: Option<&RowKey>, split_top: f64) -> usize {
+        if let Some(key) = split_below_key
             && let Some(idx) = self.core.index_of(key)
         {
             return idx;
         }
-        if !d.split_top.is_finite() {
+        if !split_top.is_finite() {
             return self.core.len();
         }
-        self.core.rows_between(d.split_top, d.split_top + 1.).start.min(self.core.len())
+        self.core.rows_between(split_top, split_top + 1.).start.min(self.core.len())
+    }
+
+    fn resolve_delete_split(&self, d: &Deleting) -> usize {
+        self.resolve_collapse_split(d.split_below_key.as_ref(), d.split_top)
     }
 
     /// Fast per-row vertical collapse offset (px) using values cached by [`Self::prepare_delete`].
     pub(super) fn row_delete_offset(&self, index: usize) -> f32 {
-        if self.deleting.is_empty() {
+        if self.deleting.is_empty() && self.reaction_collapses.is_empty() {
             return 0.;
         }
         let mut sum = 0.;
         for d in &self.deleting {
             sum += if index < d.resolved_split { d.cur_above } else { d.cur_below };
         }
+        for c in &self.reaction_collapses {
+            sum += if index < c.resolved_split { c.cur_above } else { c.cur_below };
+        }
         sum
     }
 
-    /// Prunes expired delete animations and caches this frame's collapse offsets & ghost opacities.
-    /// Returns `(min_shift, max_shift)` so the visible row range covers rows gliding into view.
+    /// Prunes expired delete & reaction-collapse animations and caches this frame's collapse
+    /// offsets & ghost opacities. Returns `(min_shift, max_shift)` so the visible row range covers
+    /// rows gliding into view.
     fn prepare_delete(&mut self, now: Instant, window: &mut Window) -> (f32, f32) {
-        if self.deleting.is_empty() {
+        if self.deleting.is_empty() && self.reaction_collapses.is_empty() {
             return (0., 0.);
         }
         let mut kept = Vec::with_capacity(self.deleting.len());
@@ -2376,7 +2521,23 @@ impl MessageList {
             kept.push(d);
         }
         self.deleting = kept;
-        if !self.deleting.is_empty() {
+        let mut kept_c = Vec::with_capacity(self.reaction_collapses.len());
+        for mut c in std::mem::take(&mut self.reaction_collapses) {
+            let t = now.saturating_duration_since(c.start).as_secs_f32() * 1000. / REACTION_COLLAPSE_MS;
+            if t >= 1. {
+                continue;
+            }
+            let collapse_t = ((t - REACTION_COLLAPSE_DELAY) / (1. - REACTION_COLLAPSE_DELAY)).clamp(0., 1.);
+            let remaining = 1. - motion::EASE_OUT.y(collapse_t as f64) as f32;
+            c.resolved_split = self.resolve_collapse_split(c.split_below_key.as_ref(), c.split_top);
+            c.cur_above = c.delta_above * remaining;
+            c.cur_below = c.delta_below * remaining;
+            min_shift += c.cur_above.min(c.cur_below).min(0.);
+            max_shift += c.cur_above.max(c.cur_below).max(0.);
+            kept_c.push(c);
+        }
+        self.reaction_collapses = kept_c;
+        if !self.deleting.is_empty() || !self.reaction_collapses.is_empty() {
             window.request_animation_frame();
         }
         (min_shift, max_shift)
@@ -2958,7 +3119,53 @@ impl MessageList {
         (Vec::new(), Vec::new(), self.quick_react_assets, pop)
     }
 
-    /// Compute active reaction pill animations & exiting ghosts for row `index`.
+    /// Prunes expired exiting reaction pills and returns active `(index, opacity)` pairs to paint
+    /// inside GPUI opacity wrappers so Twemoji PNGs, text, and quads fade uniformly.
+    pub(super) fn exiting_reaction_ghosts(&mut self, now: Instant, window: &mut Window) -> Vec<(usize, f32)> {
+        if self.exiting_reactions.is_empty() {
+            return Vec::new();
+        }
+        self.exiting_reactions.retain(|g| now.saturating_duration_since(g.start).as_secs_f32() * 1000. < REACTION_EXIT_MS);
+        if self.exiting_reactions.is_empty() {
+            return Vec::new();
+        }
+        window.request_animation_frame();
+        self.exiting_reactions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, g)| {
+                let t = (now.saturating_duration_since(g.start).as_secs_f32() * 1000. / REACTION_EXIT_MS).clamp(0., 1.);
+                let opacity = (1. - motion::EASE_OUT.y(t as f64) as f32).clamp(0., 1.);
+                (opacity > 0.005).then_some((i, opacity))
+            })
+            .collect()
+    }
+
+    /// Paints one exiting reaction pill anchored to its row's current gliding position.
+    pub(super) fn paint_exiting_reaction(&mut self, ghost_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(style) = self.style.clone() else { return };
+        let Some(g) = self.exiting_reactions.get(ghost_idx) else { return };
+        let Some(row_idx) = self.core.index_of(&g.key) else { return };
+        let now = cx.background_executor().now();
+        let t = (now.saturating_duration_since(g.start).as_secs_f32() * 1000. / REACTION_EXIT_MS).clamp(0., 1.);
+        let ghost = ExitingReactionGhost {
+            emoji: g.emoji.clone(),
+            asset: g.asset,
+            count_layout: g.count_layout.clone(),
+            fallback_emoji_layout: g.fallback_emoji_layout.clone(),
+            was_me: g.was_me,
+            bounds: g.bounds,
+            progress: motion::EASE_OUT.y(t as f64) as f32,
+        };
+        let bubble_y = g.bubble_y;
+        let origin = self.row_origin(row_idx, self.bounds, style.scale);
+        let clip = self.bounds;
+        window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+            RowLayout::paint_exiting_reaction_pill(origin, bubble_y, &ghost, &style, window, cx);
+        });
+    }
+
+    /// Compute active reaction pill animations for row `index`.
     /// Returns `None` when idle (zero heap allocations on normal frames!).
     pub(super) fn build_row_reaction_frame(
         &mut self,
@@ -2966,7 +3173,7 @@ impl MessageList {
         window: &mut Window,
         cx: &App,
     ) -> Option<(Vec<(u16, ReactionPillAnim)>, Vec<ExitingReactionGhost>, [Option<decibell_richtext::EmojiAsset>; 3], [(f32, f32); 3])> {
-        if self.pill_anims.is_empty() && self.exiting_reactions.is_empty() {
+        if self.pill_anims.is_empty() {
             return None;
         }
         let now = cx.background_executor().now();
@@ -2977,7 +3184,6 @@ impl MessageList {
 
         // Prune completed animations lazily.
         self.pill_anims.retain(|_, a| now.saturating_duration_since(a.start).as_secs_f32() * 1000. < max_pill_ms);
-        self.exiting_reactions.retain(|g| now.saturating_duration_since(g.start).as_secs_f32() * 1000. < REACTION_EXIT_MS);
 
         let mut pills: Vec<(u16, ReactionPillAnim)> = Vec::new();
         for (pi, pill) in layout.reactions_layout.iter().enumerate() {
@@ -3042,27 +3248,11 @@ impl MessageList {
             }
         }
 
-        let mut exiting: Vec<ExitingReactionGhost> = Vec::new();
-        for g in &self.exiting_reactions {
-            if &g.key == key {
-                let t = (now.saturating_duration_since(g.start).as_secs_f32() * 1000. / REACTION_EXIT_MS).clamp(0., 1.);
-                exiting.push(ExitingReactionGhost {
-                    emoji: g.emoji.clone(),
-                    asset: g.asset,
-                    count_layout: g.count_layout.clone(),
-                    fallback_emoji_layout: g.fallback_emoji_layout.clone(),
-                    was_me: g.was_me,
-                    bounds: g.bounds,
-                    progress: motion::EASE_OUT.y(t as f64) as f32,
-                });
-            }
-        }
-
-        if pills.is_empty() && exiting.is_empty() {
+        if pills.is_empty() {
             return None;
         }
         window.request_animation_frame();
-        Some((pills, exiting, self.quick_react_assets, [(1., 0.); 3]))
+        Some((pills, Vec::new(), self.quick_react_assets, [(1., 0.); 3]))
     }
 
     pub(super) fn open_reaction_picker(&mut self, message_id: i64, anchor_bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {

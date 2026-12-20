@@ -197,7 +197,7 @@ impl Element for ListElement {
 
 impl MessageList {
     /// Screen origin of row `index` for this frame: whole device pixels.
-    fn row_origin(&self, index: usize, bounds: Bounds<Pixels>, scale: f32) -> gpui::Point<Pixels> {
+    pub(super) fn row_origin(&self, index: usize, bounds: Bounds<Pixels>, scale: f32) -> gpui::Point<Pixels> {
         let device = (self.core.top(index) * scale as f64).round() - (self.drawn.position * scale as f64).round();
         point(bounds.left(), bounds.top() + px(device as f32 / scale + self.drawn.slide + self.row_delete_offset(index)))
     }
@@ -208,12 +208,13 @@ impl MessageList {
         let now = cx.background_executor().now();
         let active = self.appearing_rows(now);
         let deleting = self.deleting_ghosts();
-        if active.is_empty() && deleting.is_empty() {
+        let exiting_rx = self.exiting_reaction_ghosts(now, window);
+        if active.is_empty() && deleting.is_empty() && exiting_rx.is_empty() {
             return Vec::new();
         }
         let view = cx.entity();
         let space = size(AvailableSpace::Definite(bounds.size.width), AvailableSpace::Definite(bounds.size.height));
-        let mut elements = Vec::with_capacity(active.len() + deleting.len());
+        let mut elements = Vec::with_capacity(active.len() + deleting.len() + exiting_rx.len());
         for (index, opacity, extra_lift) in active {
             if index < self.drawn.first || index >= self.drawn.last {
                 continue;
@@ -233,6 +234,16 @@ impl MessageList {
                 .size_full()
                 .opacity(opacity)
                 .child(canvas(|_, _, _| {}, move |_, _, window, cx| view.update(cx, |list, cx| list.paint_deleting_row(index, window, cx))).size_full())
+                .into_any_element();
+            element.prepaint_as_root(bounds.origin, space, window, cx);
+            elements.push(element);
+        }
+        for (ghost_idx, opacity) in exiting_rx {
+            let view = view.clone();
+            let mut element = div()
+                .size_full()
+                .opacity(opacity)
+                .child(canvas(|_, _, _| {}, move |_, _, window, cx| view.update(cx, |list, cx| list.paint_exiting_reaction(ghost_idx, window, cx))).size_full())
                 .into_any_element();
             element.prepaint_as_root(bounds.origin, space, window, cx);
             elements.push(element);

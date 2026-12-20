@@ -367,7 +367,7 @@ pub struct RowLayout {
     /// The sender's name as the row shows it (a nickname may arrive, or change, later).
     pub shown_name: SharedString,
     /// The bubble's top (under the day divider) and the content column's left.
-    bubble_y: f32,
+    pub(crate) bubble_y: f32,
     content_x: f32,
     content_width: f32,
     divider: Option<Rc<Layout>>,
@@ -2457,8 +2457,10 @@ impl RowLayout {
             }
         }
 
-        // Reaction pills below the message + trailing `+` button + exiting ghost pills.
-        if !self.reactions_layout.is_empty() || paint.reactions_anim.is_some_and(|a| !a.exiting.is_empty()) {
+        // Reaction pills below the message + trailing `+` button.
+        // Exiting ghost pills are painted by `MessageList::fade_elements` inside GPUI opacity
+        // wrappers so Twemoji PNGs, text, and quads fade uniformly without clipping.
+        if !self.reactions_layout.is_empty() {
             let emoji_engine = decibell_text::Engine::global(cx);
             let pill_radius = Corners::all(style.radius_md.max(px(6.)));
             let neutral_bg = style.bg_secondary;
@@ -2558,39 +2560,6 @@ impl RowLayout {
                 }
             }
 
-            // Exiting ghost pills smoothly shrinking & fading out.
-            if let Some(anim_frame) = paint.reactions_anim {
-                for ghost in anim_frame.exiting {
-                    let t = ghost.progress.clamp(0., 1.);
-                    let g_scale = 1. - 0.38 * t;
-                    let g_opacity = 1. - t;
-                    let [bx, by, bw, bh] = ghost.bounds;
-                    let cx_p = bx + bw / 2.;
-                    let cy_p = self.bubble_y + by + bh / 2.;
-                    let sw = bw * g_scale;
-                    let sh = bh * g_scale;
-                    let bounds = Bounds::new(at(cx_p - sw / 2., cy_p - sh / 2.), size(px(sw), px(sh)));
-                    let (bg, border, fg) = if ghost.was_me {
-                        (me_bg, me_border, style.accent_bright)
-                    } else {
-                        (neutral_bg, neutral_border, style.text_secondary)
-                    };
-                    window.paint_quad(quad(bounds, pill_radius, fade_c(bg, g_opacity), Edges::all(px(1.)), fade_c(border, g_opacity), BorderStyle::default()));
-                    let base_emoji_w = ghost.fallback_emoji_layout.as_ref().map_or(REACTION_EMOJI_PX, |l| l.width().max(REACTION_EMOJI_PX));
-                    let esize = REACTION_EMOJI_PX * g_scale;
-                    let ex = bx + REACTION_PAD_X + base_emoji_w / 2.;
-                    let e_bounds = Bounds::new(at(ex - esize / 2., cy_p - esize / 2.), size(px(esize), px(esize)));
-                    if let Some(asset) = ghost.asset {
-                        emoji_engine.emoji.paint(asset, e_bounds, window, cx);
-                    } else if let Some(fl) = &ghost.fallback_emoji_layout {
-                        fl.paint(at(ex - fl.width() / 2., cy_p - fl.height() / 2.), &label_options(fade_c(style.text_primary, g_opacity), None, style), window, cx);
-                    }
-                    let count_x = bx + REACTION_PAD_X + base_emoji_w + REACTION_INNER_GAP;
-                    let count_y = cy_p - ghost.count_layout.height() / 2.;
-                    ghost.count_layout.paint(at(count_x, count_y), &label_options(fade_c(fg, g_opacity), None, style), window, cx);
-                }
-            }
-
             // Trailing `+` add-reaction button (shown when hovering row or when it's itself hovered).
             if paint.hovered
                 && let Some([ax, ay, aw, ah]) = self.add_reaction_bounds
@@ -2608,6 +2577,48 @@ impl RowLayout {
 
         // Hover actions are painted in the list's top-most pass (`MessageList::paint_hover_actions`)
         // so the overhanging floating dock always renders above neighbouring rows and media slots.
+    }
+
+    /// Paints a single exiting reaction pill shrinking around its center at full alpha; the caller
+    /// wraps this in a GPUI `div().opacity(...)` so the pill quad, count text, and Twemoji PNG fade
+    /// uniformly as one layer.
+    pub fn paint_exiting_reaction_pill(
+        origin: Point<Pixels>,
+        bubble_y: f32,
+        ghost: &ExitingReactionGhost,
+        style: &ChatStyle,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let emoji_engine = decibell_text::Engine::global(cx);
+        let at = |x: f32, y: f32| origin + point(px(x), px(y));
+        let pill_radius = Corners::all(style.radius_md.max(px(6.)));
+        let (bg, border, fg) = if ghost.was_me {
+            (Hsla { a: style.accent.a * 0.16, ..style.accent }, Hsla { a: style.accent.a * 0.65, ..style.accent }, style.accent_bright)
+        } else {
+            (style.bg_secondary, style.border, style.text_secondary)
+        };
+        let t = ghost.progress.clamp(0., 1.);
+        let g_scale = 1. - 0.45 * t;
+        let [bx, by, bw, bh] = ghost.bounds;
+        let cx_p = bx + bw / 2.;
+        let cy_p = bubble_y + by + bh / 2.;
+        let sw = bw * g_scale;
+        let sh = bh * g_scale;
+        let bounds = Bounds::new(at(cx_p - sw / 2., cy_p - sh / 2.), size(px(sw), px(sh)));
+        window.paint_quad(quad(bounds, pill_radius, bg, Edges::all(px(1.)), border, BorderStyle::default()));
+        let base_emoji_w = ghost.fallback_emoji_layout.as_ref().map_or(REACTION_EMOJI_PX, |l| l.width().max(REACTION_EMOJI_PX));
+        let esize = REACTION_EMOJI_PX * g_scale;
+        let ex = bx + REACTION_PAD_X + base_emoji_w / 2.;
+        let e_bounds = Bounds::new(at(ex - esize / 2., cy_p - esize / 2.), size(px(esize), px(esize)));
+        if let Some(asset) = ghost.asset {
+            emoji_engine.emoji.paint(asset, e_bounds, window, cx);
+        } else if let Some(fl) = &ghost.fallback_emoji_layout {
+            fl.paint(at(ex - fl.width() / 2., cy_p - fl.height() / 2.), &label_options(style.text_primary, None, style), window, cx);
+        }
+        let count_x = bx + REACTION_PAD_X + base_emoji_w + REACTION_INNER_GAP;
+        let count_y = cy_p - ghost.count_layout.height() / 2.;
+        ghost.count_layout.paint(at(count_x, count_y), &label_options(fg, None, style), window, cx);
     }
 
     /// The 3D overhanging floating action dock straddling the hovered message's top-right edge.

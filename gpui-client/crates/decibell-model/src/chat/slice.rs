@@ -1041,6 +1041,9 @@ impl MessageSlice {
             return false;
         };
         let next = transform(&self.rows[i].reactions);
+        if self.rows[i].reactions.as_ref() == next.as_ref() {
+            return true;
+        }
         let row = Arc::new(self.rows[i].with_reactions(next));
         self.replace_row(i, row);
         cx.notify();
@@ -1345,6 +1348,26 @@ mod reaction_tests {
 
             assert!(s.apply_reaction_delta(11, ReactionDeltaOp::ClearedAll, "", 1, 0, &[], cx));
             assert!(s.rows()[0].reactions.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn matching_delta_does_not_bump_revision(cx: &mut TestAppContext) {
+        let slice = slice_with_msg(cx, 12);
+        slice.update(cx, |s, cx| {
+            let (added, _) = s.toggle_reaction_optimistic(12, "👍", 42, cx).unwrap();
+            assert!(added);
+            let rev_after_opt = s.revision();
+            // Echo matching our optimistic add clears pending_reactions without bumping revision.
+            assert!(s.apply_reaction_delta(12, ReactionDeltaOp::Added, "👍", 42, 1, &[42], cx));
+            assert_eq!(s.revision(), rev_after_opt);
+
+            // Optimistic remove + matching echo also leaves revision untouched.
+            let (added2, _) = s.toggle_reaction_optimistic(12, "👍", 42, cx).unwrap();
+            assert!(!added2);
+            let rev_after_rm = s.revision();
+            assert!(s.apply_reaction_delta(12, ReactionDeltaOp::Removed, "👍", 42, 0, &[], cx));
+            assert_eq!(s.revision(), rev_after_rm);
         });
     }
 }
