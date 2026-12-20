@@ -51,6 +51,11 @@ pub const APPLY_ARG: &str = "--apply-update";
 
 const STAGED: &str = "staged.json";
 const FAILED: &str = "failed.json";
+const REJOIN_VOICE: &str = "rejoin_voice.json";
+
+/// Maximum age of a saved voice-channel rejoin record (seconds).
+/// An update restart finishes well within a minute; anything older is ignored as stale.
+pub const REJOIN_VOICE_TTL_SECS: u64 = 5 * 60;
 
 /// A verified download waiting to be applied.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -123,6 +128,45 @@ impl Failed {
     /// Whether `version` is the one that failed here.
     pub fn is(dir: &Path, version: &str) -> bool {
         Failed::read(dir).is_some_and(|f| f.version == version)
+    }
+}
+
+/// Voice channel the user was connected to when restarting to apply an update, so the restarted
+/// client can automatically reconnect and switch to that server and voice view.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VoiceRejoin {
+    pub uid: i64,
+    pub server_id: String,
+    pub channel_id: String,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub deafened: bool,
+    pub saved_at: u64,
+}
+
+impl VoiceRejoin {
+    pub fn write(&self, dir: &Path) {
+        let _ = std::fs::create_dir_all(dir);
+        let _ = write_atomic(&dir.join(REJOIN_VOICE), &serde_json::to_vec(self).unwrap_or_default());
+    }
+
+    pub fn clear(dir: &Path) {
+        let _ = std::fs::remove_file(dir.join(REJOIN_VOICE));
+    }
+
+    /// Reads and removes the pending voice rejoin record (strictly one-shot).
+    /// Returns `None` if missing, malformed, incomplete, or older than [`REJOIN_VOICE_TTL_SECS`].
+    pub fn take(dir: &Path, now_secs: u64) -> Option<VoiceRejoin> {
+        let path = dir.join(REJOIN_VOICE);
+        let bytes = std::fs::read(&path).ok()?;
+        let _ = std::fs::remove_file(&path);
+        let record: VoiceRejoin = serde_json::from_slice(&bytes).ok()?;
+        let valid = record.uid > 0
+            && !record.server_id.is_empty()
+            && !record.channel_id.is_empty()
+            && now_secs.saturating_sub(record.saved_at) <= REJOIN_VOICE_TTL_SECS;
+        valid.then_some(record)
     }
 }
 
@@ -617,5 +661,44 @@ mod tests {
         use std::os::fd::AsRawFd as _;
         report_started(&file.as_raw_fd().to_string());
         assert_eq!(file.metadata().unwrap().len(), 0, "a regular file is not a trial pipe");
+    }
+}
+
+#[cfg(test)]
+mod rejoin_tests {
+    use super::*;
+
+    #[test]
+    fn voice_rejoin_round_trip_one_shot_and_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let rec = VoiceRejoin {
+            uid: 42,
+            server_id: "7".into(),
+            channel_id: "lounge".into(),
+            muted: true,
+            deafened: false,
+            saved_at: 10_000,
+        };
+        rec.write(dir.path());
+        assert_eq!(VoiceRejoin::take(dir.path(), 10_015), Some(rec.clone()));
+        // Strictly one-shot: second take returns None and the file is gone.
+        assert_eq!(VoiceRejoin::take(dir.path(), 10_015), None);
+        assert!(!dir.path().join(REJOIN_VOICE).exists());
+
+        // Stale record beyond TTL is ignored and cleaned up.
+        rec.write(dir.path());
+        assert_eq!(VoiceRejoin::take(dir.path(), 10_000 + REJOIN_VOICE_TTL_SECS + 1), None);
+        assert!(!dir.path().join(REJOIN_VOICE).exists());
+
+        // Clear removes an existing record.
+        rec.write(dir.path());
+        VoiceRejoin::clear(dir.path());
+        assert_eq!(VoiceRejoin::take(dir.path(), 10_005), None);
+
+        // Invalid fields are rejected.
+        VoiceRejoin { uid: 0, ..rec.clone() }.write(dir.path());
+        assert_eq!(VoiceRejoin::take(dir.path(), 10_005), None);
+        VoiceRejoin { server_id: String::new(), ..rec }.write(dir.path());
+        assert_eq!(VoiceRejoin::take(dir.path(), 10_005), None);
     }
 }

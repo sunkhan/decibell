@@ -35,9 +35,13 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
-use decibell_model::Model;
+use decibell_model::live::calls::CallStatus;
+use decibell_model::live::e2ee::E2eeStatus;
+use decibell_model::stores::community::ChannelKind;
+use decibell_model::stores::permissions::{has_bits, perm};
 use decibell_model::stores::update::{UpdateChannel, UpdateMode, UpdateStatus, UpdateStore};
-use decibell_release::apply::{Failed, Staged};
+use decibell_model::{ChannelId, Model, ServerId};
+use decibell_release::apply::{Failed, Staged, VoiceRejoin};
 use decibell_release::update::{self, Channel, Mode, Schedule, Settings, Status, TimerFired, Updater};
 use decibell_settings::{SettingsHooks, UpdateHooks};
 use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, Placed, Placement, motion, title_tooltip};
@@ -146,9 +150,17 @@ pub fn install(
     });
     let wake = cx.on_system_wake(on_wake);
     let schedule = Schedule::new(recheck_every(), wake_check_delay());
+    let now_secs = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let pending_rejoin = VoiceRejoin::take(&dir, now_secs);
     cx.set_global(Installed { updater, store, dir, timer: None, schedule, _wake: wake });
     SettingsHooks::set_update_hooks(Rc::new(Hooks), cx);
     cx.on_action(|_: &decibell_shell::RestartToUpdate, cx| quit_and_install(cx));
+    if let Some(rejoin) = pending_rejoin {
+        schedule_voice_rejoin(model, rejoin, cx);
+    }
 
     let _ = window.update(cx, |_, window, _| {
         after_first_frame(window, 0, move |cx| {
@@ -380,6 +392,176 @@ fn check_from(origin: Origin, cx: &mut App) {
     .detach();
 }
 
+/// Wait up to this long after an update restart for sign-in, E2EE keys, and the target
+/// community connection to settle before giving up on automatic voice rejoin.
+const VOICE_REJOIN_TIMEOUT: Duration = Duration::from_secs(60);
+
+struct PendingVoiceRejoin {
+    target: VoiceRejoin,
+    _subs: Vec<Subscription>,
+    _timeout: Task<()>,
+}
+
+impl Global for PendingVoiceRejoin {}
+
+/// Persist the currently connected voice channel (if any) right before restarting for an update.
+fn save_voice_rejoin(cx: &App) {
+    let Some(installed) = cx.try_global::<Installed>() else { return };
+    let dir = &installed.dir;
+    let Some(model) = cx.try_global::<Model>() else {
+        VoiceRejoin::clear(dir);
+        return;
+    };
+    let uid = model.auth.read(cx).uid;
+    let (connected, muted, deafened) = {
+        let s = model.live.voice.session.read(cx);
+        (s.connected(), s.muted, s.deafened)
+    };
+    let Some((server, channel)) = connected else {
+        VoiceRejoin::clear(dir);
+        return;
+    };
+    let server_id = server.wire();
+    if uid <= 0 || server_id.is_empty() || channel.is_empty() {
+        VoiceRejoin::clear(dir);
+        return;
+    }
+    let saved_at = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    log::info!(
+        "[update] saving voice rejoin for server={} channel={} (muted={}, deafened={})",
+        server_id,
+        channel,
+        muted,
+        deafened
+    );
+    VoiceRejoin {
+        uid,
+        server_id,
+        channel_id: channel.to_string(),
+        muted,
+        deafened,
+        saved_at,
+    }
+    .write(dir);
+}
+
+/// Watch startup stores and automatically reconnect to `rejoin`'s voice channel and open that
+/// server + voice view as soon as sign-in, E2EE keys, and the community connection are ready.
+fn schedule_voice_rejoin(model: &Model, target: VoiceRejoin, cx: &mut App) {
+    log::info!(
+        "[update] armed voice rejoin for server={} channel={}",
+        target.server_id,
+        target.channel_id
+    );
+    let subs = vec![
+        cx.observe(&model.auth, |_, cx| try_voice_rejoin(cx)),
+        cx.observe(&model.connections, |_, cx| try_voice_rejoin(cx)),
+        cx.observe(&model.live.e2ee, |_, cx| try_voice_rejoin(cx)),
+        cx.observe(&model.live.voice.session, |_, cx| try_voice_rejoin(cx)),
+        cx.observe(&model.live.calls, |_, cx| try_voice_rejoin(cx)),
+    ];
+    let timeout = cx.spawn(async move |cx| {
+        cx.background_executor().timer(VOICE_REJOIN_TIMEOUT).await;
+        cx.update(|cx| {
+            if cx.try_global::<PendingVoiceRejoin>().is_some() {
+                log::info!("[update] voice rejoin timed out; giving up");
+                cx.remove_global::<PendingVoiceRejoin>();
+            }
+        });
+    });
+    cx.set_global(PendingVoiceRejoin { target, _subs: subs, _timeout: timeout });
+    try_voice_rejoin(cx);
+}
+
+fn try_voice_rejoin(cx: &mut App) {
+    let Some(target) = cx.try_global::<PendingVoiceRejoin>().map(|p| p.target.clone()) else {
+        return;
+    };
+    let Some(model) = cx.try_global::<Model>().cloned() else {
+        cx.remove_global::<PendingVoiceRejoin>();
+        return;
+    };
+    let in_voice_or_call = {
+        let s = model.live.voice.session.read(cx);
+        s.connected().is_some()
+            || s.call_peer.is_some()
+            || model.live.calls.read(cx).status != CallStatus::Idle
+    };
+    if in_voice_or_call {
+        log::info!("[update] cancelling voice rejoin: already in voice or a call");
+        cx.remove_global::<PendingVoiceRejoin>();
+        return;
+    }
+    let uid = model.auth.read(cx).uid;
+    if uid == 0 {
+        return;
+    }
+    if uid != target.uid {
+        log::info!("[update] cancelling voice rejoin: signed in as a different account");
+        cx.remove_global::<PendingVoiceRejoin>();
+        return;
+    }
+    match model.live.e2ee.read(cx).status {
+        E2eeStatus::Ready => {}
+        E2eeStatus::NotSetUp => {
+            log::info!("[update] cancelling voice rejoin: E2EE is not set up");
+            cx.remove_global::<PendingVoiceRejoin>();
+            return;
+        }
+        E2eeStatus::Unavailable | E2eeStatus::Locked => return,
+    }
+    let server = ServerId::from_wire(&target.server_id);
+    if server.is_none() || !model.connections.read(cx).is_connected(server) {
+        return;
+    }
+    let channel_id = ChannelId::from(target.channel_id.clone());
+    let channel = model
+        .community(server, cx)
+        .and_then(|c| c.channels.read(cx).get(&channel_id).cloned());
+    let Some(channel) = channel else {
+        log::info!(
+            "[update] cancelling voice rejoin: channel {} no longer exists on server {}",
+            target.channel_id,
+            target.server_id
+        );
+        cx.remove_global::<PendingVoiceRejoin>();
+        return;
+    };
+    if channel.kind != ChannelKind::Voice {
+        log::info!("[update] cancelling voice rejoin: channel {} is not a voice channel", target.channel_id);
+        cx.remove_global::<PendingVoiceRejoin>();
+        return;
+    }
+    if channel.my_permissions != 0 && !has_bits(channel.my_permissions, perm::CONNECT_VOICE) {
+        log::info!("[update] cancelling voice rejoin: missing CONNECT_VOICE permission on {}", target.channel_id);
+        cx.remove_global::<PendingVoiceRejoin>();
+        return;
+    }
+
+    cx.remove_global::<PendingVoiceRejoin>();
+    let muted = target.muted;
+    let deafened = target.deafened;
+    cx.defer(move |cx| {
+        log::info!(
+            "[update] rejoining voice channel {} on server {} (muted={}, deafened={})",
+            channel_id,
+            server.wire(),
+            muted,
+            deafened
+        );
+        if deafened {
+            decibell_model::actions::voice::set_deafen(true, cx);
+        } else if muted {
+            decibell_model::actions::voice::set_mute(true, cx);
+        }
+        decibell_model::actions::servers::open_server(server, cx);
+        decibell_model::actions::voice::click_voice_channel(server, channel_id, cx);
+    });
+}
+
 /// `quitAndInstall()`: only a self-updating install with a download ready. It quits as
 /// `app.quit()` does, through `before-quit`: while files upload the quit guard asks first, and
 /// "Keep uploading" calls the restart off.
@@ -389,8 +571,9 @@ fn quit_and_install(cx: &mut App) {
     if installed.updater.mode() != Mode::SelfUpdate || !ready {
         return;
     }
-    let restart = |_: &mut App| {
+    let restart = |cx: &mut App| {
         log::info!("[update] restarting to apply the update");
+        save_voice_rejoin(cx);
         RESTART.store(true, Ordering::Release);
     };
     match decibell_platform::quit_guard(cx) {
