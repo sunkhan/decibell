@@ -23,7 +23,7 @@ fn italic_span(text: impl Into<String>, tone: Option<Tone>) -> RichSpan {
         text: text.into(),
         bold: false,
         italic: true,
-        dim: true,
+        dim: false,
         tone,
     }
 }
@@ -41,7 +41,7 @@ fn format_scaling_spans(values: &[String], active_level: u8, suffix: &str) -> Ve
     let mut spans = Vec::with_capacity(values.len() * 2);
     for (i, v) in values.iter().enumerate() {
         if i > 0 {
-            spans.push(span(" / ", false, true, Some(Tone::Muted)));
+            spans.push(span(" / ", false, false, Some(Tone::Muted)));
         }
         let is_active = active_idx == Some(i);
         let text = if !suffix.is_empty() && !v.ends_with(suffix) {
@@ -52,9 +52,9 @@ fn format_scaling_spans(values: &[String], active_level: u8, suffix: &str) -> Ve
         spans.push(span(
             text,
             is_active,
-            active_idx.is_some() && !is_active,
+            false,
             if is_active {
-                Some(Tone::Gold)
+                Some(Tone::Cooldown)
             } else {
                 Some(Tone::Muted)
             },
@@ -93,7 +93,7 @@ fn format_float_scaling_spans(values: &[f32], active_level: u8, suffix: &str) ->
     let mut spans = Vec::with_capacity(strs.len() * 2);
     for (i, s) in strs.iter().enumerate() {
         if i > 0 {
-            spans.push(span(" / ", false, true, Some(Tone::Muted)));
+            spans.push(span(" / ", false, false, Some(Tone::Muted)));
         }
         let is_active = active_idx == Some(i);
         let text = if !suffix.is_empty() {
@@ -103,23 +103,23 @@ fn format_float_scaling_spans(values: &[f32], active_level: u8, suffix: &str) ->
         };
         spans.push(span(
             text,
-            is_active || active_idx.is_none(),
-            active_idx.is_some() && !is_active,
+            is_active,
+            false,
             if is_active {
-                Some(Tone::Gold)
-            } else {
                 Some(Tone::Cooldown)
+            } else {
+                Some(Tone::Muted)
             },
         ));
     }
     Some(spans)
 }
 
-fn metadata_line(label: &str, value: impl Into<String>, value_tone: Tone) -> Widget {
+fn metadata_line(label: &str, value: impl Into<String>, value_tone: Tone, bold: bool) -> Widget {
     Widget::RichText {
         spans: vec![
             span(format!("{label}: "), false, false, Some(Tone::Muted)),
-            span(value, true, false, Some(value_tone)),
+            span(value, bold, false, Some(value_tone)),
         ],
     }
 }
@@ -154,12 +154,12 @@ fn build_notes_panel(notes: &[String]) -> Widget {
         title: None,
         badge: None,
         tone: None,
-        recessed: true,
+        recessed: false,
         children: notes
             .iter()
             .map(|n| Widget::Text {
                 content: n.clone(),
-                tone: Some(Tone::Muted),
+                tone: Some(Tone::Primary),
                 bold: false,
                 italic: false,
                 dim: false,
@@ -184,18 +184,12 @@ fn build_ability_card(ab: &AbilityLive, hero: &HeroLiveState, db: &GameDatabase)
     let info = db.ability(&hero.name, &ab.name);
     let title = info
         .map(|i| i.name_loc.clone())
-        .unwrap_or_else(|| humanize_internal_name(&ab.name));
-    let badge = if ab.level > 0 {
-        Some(StatusBadge {
-            label: format!("Level {}", ab.level),
-            tone: Tone::Gold,
-        })
-    } else {
-        Some(StatusBadge {
-            label: "Unlearned".into(),
-            tone: Tone::Muted,
-        })
-    };
+        .unwrap_or_else(|| humanize_internal_name(&ab.name))
+        .to_ascii_uppercase();
+    let badge = Some(StatusBadge {
+        label: format!("Level {}", ab.level),
+        tone: Tone::Primary,
+    });
 
     let mut body = Vec::new();
     let mut meta_lines = Vec::new();
@@ -206,10 +200,10 @@ fn build_ability_card(ab: &AbilityLive, hero: &HeroLiveState, db: &GameDatabase)
             .as_deref()
             .or_else(|| ab.passive.then_some("Passive"));
         if let Some(b) = behavior {
-            meta_lines.push(metadata_line("ABILITY", b, Tone::Primary));
+            meta_lines.push(metadata_line("ABILITY", b, Tone::Primary, false));
         }
         if let Some(affects) = &info.affects {
-            meta_lines.push(metadata_line("AFFECTS", affects, Tone::Primary));
+            meta_lines.push(metadata_line("AFFECTS", affects, Tone::Primary, false));
         }
         if let Some(dt) = &info.damage_type {
             let tone = match dt.as_str() {
@@ -217,25 +211,28 @@ fn build_ability_card(ab: &AbilityLive, hero: &HeroLiveState, db: &GameDatabase)
                 "Magical" => Tone::Mana,
                 _ => Tone::Warning,
             };
-            meta_lines.push(metadata_line("DAMAGE TYPE", dt, tone));
+            meta_lines.push(metadata_line("DAMAGE TYPE", dt, tone, true));
         }
         if let Some(bkb) = &info.bkb_pierce {
-            let tone = if bkb == "Yes" {
-                Tone::Positive
+            let (tone, bold) = if bkb == "Yes" {
+                (Tone::Positive, true)
             } else {
-                Tone::Primary
+                (Tone::Primary, false)
             };
-            meta_lines.push(metadata_line("PIERCES DEBUFF IMMUNITY", bkb, tone));
+            meta_lines.push(metadata_line("PIERCES DEBUFF IMMUNITY", bkb, tone, bold));
         }
         if let Some(disp) = &info.dispellable {
-            meta_lines.push(metadata_line("DISPELLABLE", disp, Tone::Primary));
+            meta_lines.push(metadata_line("DISPELLABLE", disp, Tone::Primary, false));
         }
     } else if ab.passive {
-        meta_lines.push(metadata_line("ABILITY", "Passive", Tone::Primary));
+        meta_lines.push(metadata_line("ABILITY", "Passive", Tone::Primary, false));
     }
 
     if !meta_lines.is_empty() {
-        body.extend(meta_lines);
+        body.push(Widget::VStack {
+            gap: 2.0,
+            children: meta_lines,
+        });
         body.push(Widget::Divider);
     }
 
@@ -267,15 +264,21 @@ fn build_ability_card(ab: &AbilityLive, hero: &HeroLiveState, db: &GameDatabase)
         }
 
         let mut stats = Vec::new();
+        if let Some(spans) = format_float_scaling_spans(&info.cooldowns, ab.level, "") {
+            stats.push(StatItem {
+                icon: StatIcon::Cooldown,
+                spans,
+            });
+        }
         if let Some(spans) = format_float_scaling_spans(&info.mana_costs, ab.level, "") {
             stats.push(StatItem {
                 icon: StatIcon::Mana,
                 spans,
             });
         }
-        if let Some(spans) = format_float_scaling_spans(&info.cooldowns, ab.level, "") {
+        if let Some(spans) = format_float_scaling_spans(&info.cast_ranges, ab.level, "") {
             stats.push(StatItem {
-                icon: StatIcon::Cooldown,
+                icon: StatIcon::CastRange,
                 spans,
             });
         }
@@ -295,7 +298,7 @@ fn build_ability_card(ab: &AbilityLive, hero: &HeroLiveState, db: &GameDatabase)
 
         if !info.scepter_loc.is_empty() {
             body.push(Widget::Panel {
-                title: Some("Aghanim's Scepter".into()),
+                title: Some("SCEPTER".into()),
                 badge: Some(StatusBadge {
                     label: if hero.has_scepter {
                         "Owned"
@@ -322,7 +325,7 @@ fn build_ability_card(ab: &AbilityLive, hero: &HeroLiveState, db: &GameDatabase)
         }
         if !info.shard_loc.is_empty() {
             body.push(Widget::Panel {
-                title: Some("Aghanim's Shard".into()),
+                title: Some("SHARD".into()),
                 badge: Some(StatusBadge {
                     label: if hero.has_shard {
                         "Owned"
@@ -364,7 +367,7 @@ fn build_ability_card(ab: &AbilityLive, hero: &HeroLiveState, db: &GameDatabase)
         title,
         subtitle: None,
         badge,
-        accent: ab.ultimate.then_some(Tone::Facet),
+        accent: None,
         header_meta: None,
         body,
     }
@@ -383,7 +386,8 @@ fn build_item_card(item: &ItemLive, db: &GameDatabase) -> OverlayCard {
     let info = db.item(&item.name);
     let title = info
         .map(|i| i.name_loc.clone())
-        .unwrap_or_else(|| humanize_internal_name(&item.name));
+        .unwrap_or_else(|| humanize_internal_name(&item.name))
+        .to_ascii_uppercase();
     let header_meta = info.filter(|i| i.cost > 0).map(|i| StatItem {
         icon: StatIcon::Gold,
         spans: vec![span(i.cost.to_string(), true, false, Some(Tone::Gold))],
@@ -480,15 +484,15 @@ fn build_item_card(item: &ItemLive, db: &GameDatabase) -> OverlayCard {
         }
 
         let mut stats = Vec::new();
-        if let Some(spans) = format_float_scaling_spans(&info.mana_costs, 1, "") {
-            stats.push(StatItem {
-                icon: StatIcon::Mana,
-                spans,
-            });
-        }
         if let Some(spans) = format_float_scaling_spans(&info.cooldowns, 1, "") {
             stats.push(StatItem {
                 icon: StatIcon::Cooldown,
+                spans,
+            });
+        }
+        if let Some(spans) = format_float_scaling_spans(&info.mana_costs, 1, "") {
+            stats.push(StatItem {
+                icon: StatIcon::Mana,
                 spans,
             });
         }
@@ -670,7 +674,7 @@ fn build_facet_card(hero: &HeroLiveState, db: &GameDatabase) -> OverlayCard {
         });
     }
     OverlayCard {
-        title: "Facet & Innate".into(),
+        title: "FACET & INNATE".into(),
         subtitle: Some(
             info.map(|h| h.name_loc.clone())
                 .unwrap_or_else(|| humanize_internal_name(&hero.name)),
@@ -708,7 +712,7 @@ fn build_talents_card(hero: &HeroLiveState, db: &GameDatabase) -> OverlayCard {
         });
     }
     OverlayCard {
-        title: "Talent Tree".into(),
+        title: "TALENT TREE".into(),
         subtitle: Some(
             info.map(|h| h.name_loc.clone())
                 .unwrap_or_else(|| humanize_internal_name(&hero.name)),
@@ -794,7 +798,7 @@ fn build_aghs_card(hero: &HeroLiveState, db: &GameDatabase) -> OverlayCard {
     }
 
     OverlayCard {
-        title: "Aghanim's Upgrades".into(),
+        title: "AGHANIM'S UPGRADES".into(),
         subtitle: Some(
             info.map(|h| h.name_loc.clone())
                 .unwrap_or_else(|| humanize_internal_name(&hero.name)),
@@ -1146,7 +1150,7 @@ mod tests {
         };
 
         let card = build_card("ability:0", &state, &db).expect("ability card");
-        assert_eq!(card.title, "Blade Fury");
+        assert_eq!(card.title, "BLADE FURY");
         assert_eq!(card.badge.as_ref().unwrap().label, "Level 3");
 
         // Verify level 3 value "150" is bolded inside the attributes VStack.
@@ -1160,7 +1164,7 @@ mod tests {
         });
         assert!(has_bold_150);
 
-        // Verify Mana/Cooldown StatRow is present.
+        // Verify Cooldown/Mana StatRow is present.
         assert!(card.body.iter().any(|w| matches!(w, Widget::StatRow { .. })));
 
         // Verify Shard panel is marked Owned.
@@ -1168,7 +1172,7 @@ mod tests {
             Widget::Panel {
                 title, badge, ..
             } => {
-                title.as_deref() == Some("Aghanim's Shard")
+                title.as_deref() == Some("SHARD")
                     && badge.as_ref().map(|b| b.label.as_str()) == Some("Owned")
             }
             _ => false,

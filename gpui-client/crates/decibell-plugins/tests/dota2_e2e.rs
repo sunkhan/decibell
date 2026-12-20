@@ -182,11 +182,11 @@ fn dota2_plugin_streamer_to_viewer_wasmi_e2e() {
     assert!(last_scene.inspector_panel.is_some());
 
     let ab_card = viewer.on_hover("ability:0").expect("hover ability").expect("card");
-    assert_eq!(ab_card.title, "Blade Fury");
+    assert_eq!(ab_card.title, "BLADE FURY");
     assert_eq!(ab_card.badge.unwrap().label, "Level 3");
 
     let item_card = viewer.on_hover("item:slot0").expect("hover item").expect("card");
-    assert_eq!(item_card.title, "Phase Boots");
+    assert_eq!(item_card.title, "PHASE BOOTS");
     let gold_text = item_card
         .header_meta
         .as_ref()
@@ -195,10 +195,10 @@ fn dota2_plugin_streamer_to_viewer_wasmi_e2e() {
     assert_eq!(gold_text, Some("1500"));
 
     let talents_card = viewer.on_hover("hero:talents").expect("hover talents").expect("card");
-    assert_eq!(talents_card.title, "Talent Tree");
+    assert_eq!(talents_card.title, "TALENT TREE");
 
     let aghs_card = viewer.on_hover("hero:aghs").expect("hover aghs").expect("card");
-    assert_eq!(aghs_card.title, "Aghanim's Upgrades");
+    assert_eq!(aghs_card.title, "AGHANIM'S UPGRADES");
 
     // 3. Feed Spectator GSI JSON through streamer → viewer and hover Dire top bar card.
     let gsi_spec = r#"{
@@ -435,9 +435,9 @@ fn dota2_plugin_handles_full_sized_itemlist_and_large_herodata_within_fuel() {
     }
 
     let ab = inst.on_hover("ability:0").expect("hover ab").expect("ab card");
-    assert_eq!(ab.title, "Quas");
+    assert_eq!(ab.title, "QUAS");
     let it = inst.on_hover("item:slot0").expect("hover item").expect("item card");
-    assert_eq!(it.title, "Phase Boots");
+    assert_eq!(it.title, "PHASE BOOTS");
     let body_dbg = format!("{:?}", it.body);
     assert!(
         body_dbg.contains("Attack Damage") && body_dbg.contains("\"15\""),

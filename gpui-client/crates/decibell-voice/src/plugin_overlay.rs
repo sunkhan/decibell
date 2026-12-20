@@ -9,14 +9,17 @@ use decibell_plugins::{OverlayCard, RichSpan, StatIcon, StatItem, StatusBadge, T
 use decibell_ui::{ActiveTheme as _, Label};
 use gpui::{
     AnyElement, App, Bounds, Hsla, MouseButton, Pixels, Point, SharedString, div, hsla,
-    prelude::*, px, rgb,
+    prelude::*, px, rgb, svg,
 };
 
 use crate::scrim::{self, black, white};
 use crate::zoom::StreamZoom;
 
-const TOOLTIP_WIDTH: f32 = 356.;
+const TOOLTIP_WIDTH: f32 = 368.;
 const INSPECTOR_WIDTH: f32 = 316.;
+
+const COOLDOWN_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14"><path d="M7,7 L7,1 A6,6 0 1,1 1.8,10 Z" fill="#ffffff"/></svg>"##;
+const CAST_RANGE_SVG: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14"><path d="M5,1.5 A5.8,5.8 0 0,1 5,12.5 L5,9.9 A3.2,3.2 0 0,0 5,4.1 Z" fill="#ffffff"/></svg>"##;
 
 /// Cached hover hit state for one stream video view (`FocusView` or `CallStage`).
 #[derive(Default, Debug, Clone)]
@@ -125,19 +128,19 @@ impl HoverState {
     }
 }
 
-/// Maps a semantic plugin [`Tone`] onto a refined dark-slate tooltip palette.
+/// Maps a semantic plugin [`Tone`] onto Dota 2's exact in-game tooltip palette.
 pub fn tone_color(tone: Tone, cx: &App) -> Hsla {
     let theme = cx.theme();
     match tone {
-        Tone::Primary => rgb(0xbccad6).into(),
-        Tone::Muted => rgb(0x738599).into(),
+        Tone::Primary => rgb(0xa5bbd4).into(),
+        Tone::Muted => rgb(0x62768e).into(),
         Tone::Accent => theme.color_accent.into(),
-        Tone::Positive => rgb(0x74d65a).into(),
-        Tone::Warning => rgb(0xe0624b).into(),
+        Tone::Positive => rgb(0x71ea73).into(),
+        Tone::Warning => rgb(0xd94238).into(),
         Tone::Danger => rgb(0xe05252).into(),
-        Tone::Gold => rgb(0xf5c842).into(),
+        Tone::Gold => rgb(0xf2c446).into(),
         Tone::Mana => rgb(0x3ea8ff).into(),
-        Tone::Cooldown => rgb(0xc7d3df).into(),
+        Tone::Cooldown => rgb(0xe8eef5).into(),
         Tone::Scepter => rgb(0x4ba3ff).into(),
         Tone::Shard => rgb(0xb57aff).into(),
         Tone::Facet => rgb(0xe8a838).into(),
@@ -146,57 +149,78 @@ pub fn tone_color(tone: Tone, cx: &App) -> Hsla {
 
 fn render_stat_icon(icon: StatIcon) -> AnyElement {
     match icon {
-        StatIcon::Mana => div()
-            .flex_none()
-            .size(px(11.))
-            .rounded(px(2.))
-            .bg(rgb(0x1f8fff))
-            .border_1()
-            .border_color(rgb(0x7acbff))
-            .into_any_element(),
         StatIcon::Cooldown => div()
             .flex_none()
-            .size(px(11.))
-            .rounded(px(3.))
-            .bg(rgb(0x22303e))
+            .size(px(15.))
+            .rounded(px(2.))
+            .bg(rgb(0x282f36))
             .border_1()
-            .border_color(rgb(0x93a8bd))
+            .border_color(rgb(0x0b0f13))
             .flex()
             .items_center()
             .justify_center()
-            .child(div().size(px(3.)).rounded_full().bg(rgb(0xd5e2ee)))
+            .child(
+                svg()
+                    .data(COOLDOWN_SVG)
+                    .size(px(13.))
+                    .text_color(rgb(0xebeff2)),
+            )
             .into_any_element(),
-        StatIcon::Gold => div()
+        StatIcon::Mana => div()
             .flex_none()
-            .size(px(10.))
-            .rounded_full()
-            .bg(rgb(0xf5c542))
-            .border_1()
-            .border_color(rgb(0xffe78a))
-            .into_any_element(),
-        StatIcon::Health => div()
-            .flex_none()
-            .size(px(11.))
+            .size(px(15.))
             .rounded(px(2.))
-            .bg(rgb(0x3ac258))
+            .bg(rgb(0x009ed2))
             .border_1()
-            .border_color(rgb(0x88eb9d))
-            .into_any_element(),
-        StatIcon::Charges => div()
-            .flex_none()
-            .size(px(11.))
-            .rounded(px(2.))
-            .bg(rgb(0xe8a838))
-            .border_1()
-            .border_color(rgb(0xffd782))
+            .border_color(rgb(0x081016))
+            .overflow_hidden()
+            .child(
+                div()
+                    .w_full()
+                    .h(px(2.))
+                    .bg(hsla(195. / 360., 1., 0.72, 0.45)),
+            )
             .into_any_element(),
         StatIcon::CastRange => div()
             .flex_none()
-            .size(px(10.))
-            .rounded_full()
-            .bg(rgb(0x1b3347))
+            .size(px(15.))
+            .rounded(px(2.))
+            .bg(rgb(0x1b2329))
             .border_1()
-            .border_color(rgb(0x52c4ff))
+            .border_color(rgb(0x0b0f13))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                svg()
+                    .data(CAST_RANGE_SVG)
+                    .size(px(13.))
+                    .text_color(rgb(0x52df24)),
+            )
+            .into_any_element(),
+        StatIcon::Gold => div()
+            .flex_none()
+            .size(px(13.))
+            .rounded_full()
+            .bg(rgb(0xf2be36))
+            .border_1()
+            .border_color(rgb(0xffe680))
+            .into_any_element(),
+        StatIcon::Health => div()
+            .flex_none()
+            .size(px(15.))
+            .rounded(px(2.))
+            .bg(rgb(0x3ac258))
+            .border_1()
+            .border_color(rgb(0x0b0f13))
+            .into_any_element(),
+        StatIcon::Charges => div()
+            .flex_none()
+            .size(px(15.))
+            .rounded(px(2.))
+            .bg(rgb(0xe8a838))
+            .border_1()
+            .border_color(rgb(0x0b0f13))
             .into_any_element(),
     }
 }
@@ -209,13 +233,16 @@ fn render_rich_spans(spans: &[RichSpan], size: f32, cx: &App) -> AnyElement {
         .items_baseline()
         .gap(px(0.))
         .children(spans.iter().map(|sp| {
-            let mut color = sp
-                .tone
-                .map(|t| tone_color(t, cx))
-                .unwrap_or_else(|| rgb(0xbccad6).into());
-            if sp.dim {
-                color = color.opacity(0.62);
-            }
+            let color: Hsla = if sp.dim {
+                match sp.tone {
+                    Some(Tone::Muted) | None => rgb(0x636e7b).into(),
+                    Some(t) => tone_color(t, cx).opacity(0.72),
+                }
+            } else {
+                sp.tone
+                    .map(|t| tone_color(t, cx))
+                    .unwrap_or_else(|| rgb(0xa5bbd4).into())
+            };
             Label::new(SharedString::from(sp.text.clone()))
                 .size(size)
                 .weight(if sp.bold { 600. } else { 400. })
@@ -232,7 +259,7 @@ fn render_stat_item(item: &StatItem, cx: &App) -> AnyElement {
         .items_center()
         .gap_1p5()
         .child(render_stat_icon(item.icon))
-        .child(render_rich_spans(&item.spans, 12., cx))
+        .child(render_rich_spans(&item.spans, 12.5, cx))
         .into_any_element()
 }
 
@@ -281,12 +308,27 @@ fn render_widget(widget: &Widget, cx: &App) -> AnyElement {
             if *recessed {
                 return div()
                     .w_full()
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(3.))
-                    .bg(rgb(0x0b1017))
+                    .px(px(12.))
+                    .py(px(9.))
+                    .rounded(px(1.))
+                    .bg(rgb(0x060a0d))
                     .border_1()
-                    .border_color(rgb(0x1d2734))
+                    .border_color(rgb(0x141d24))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(render_widgets(children, cx))
+                    .into_any_element();
+            }
+            if title.is_none() && tone.is_none() {
+                return div()
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(7.))
+                    .rounded(px(1.))
+                    .bg(rgb(0x19222b))
+                    .border_1()
+                    .border_color(rgb(0x222e3a))
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -309,9 +351,9 @@ fn render_widget(widget: &Widget, cx: &App) -> AnyElement {
             let title_col = accent.unwrap_or_else(|| Hsla::from(rgb(0xe6eef5)));
             div()
                 .w_full()
-                .rounded(px(3.))
+                .rounded(px(2.))
                 .overflow_hidden()
-                .bg(rgb(0x111923))
+                .bg(rgb(0x10171d))
                 .border_1()
                 .border_color(border_col)
                 .when_some(accent, |d, c| d.border_l_2().border_color(c.opacity(0.75)))
@@ -398,19 +440,23 @@ fn render_widget(widget: &Widget, cx: &App) -> AnyElement {
             italic,
             dim,
         } => {
-            let mut color = tone.map(|t| tone_color(t, cx)).unwrap_or_else(|| rgb(0xbccad6).into());
-            if *dim {
-                color = color.opacity(0.62);
-            }
+            let color: Hsla = if *dim {
+                match tone {
+                    Some(Tone::Muted) | None => rgb(0x636e7b).into(),
+                    Some(t) => tone_color(*t, cx).opacity(0.72),
+                }
+            } else {
+                tone.map(|t| tone_color(t, cx)).unwrap_or_else(|| rgb(0xa5bbd4).into())
+            };
             Label::new(SharedString::from(content.clone()))
-                .size(12.)
+                .size(12.5)
                 .weight(if *bold { 600. } else { 400. })
                 .when(*italic, |l| l.italic())
                 .color(color)
-                .line_height(16.5)
+                .line_height(17.5)
                 .into_any_element()
         }
-        Widget::RichText { spans } => render_rich_spans(spans, 11.5, cx),
+        Widget::RichText { spans } => render_rich_spans(spans, 12.5, cx),
         Widget::KeyValue { label, value, tone } => {
             let val_color = tone.map(|t| tone_color(t, cx)).unwrap_or_else(|| rgb(0xdde6ef).into());
             div()
@@ -517,7 +563,7 @@ fn render_widget(widget: &Widget, cx: &App) -> AnyElement {
                 .child(div().h_full().w(gpui::relative(frac)).bg(color))
                 .into_any_element()
         }
-        Widget::Divider => div().w_full().h(px(1.)).bg(white(0.1)).my(px(2.)).into_any_element(),
+        Widget::Divider => div().w_full().h(px(1.)).bg(rgb(0x2b383e)).my(px(1.)).into_any_element(),
         Widget::IconRef { path, size } => div()
             .flex_none()
             .size(px((*size).clamp(12, 64) as f32))
@@ -558,11 +604,11 @@ pub fn render_tooltip_card(hover: &HoverState, viewport: (f32, f32), cx: &App) -
         .w(px(TOOLTIP_WIDTH))
         .flex()
         .flex_col()
-        .rounded(px(4.))
+        .rounded(px(1.))
         .overflow_hidden()
-        .border_1()
-        .border_color(rgb(0x324254))
-        .bg(hsla(213. / 360., 0.32, 0.09, 0.97))
+        .border_2()
+        .border_color(rgb(0x000000))
+        .bg(rgb(0x131b21))
         .shadow_lg();
 
     if anchor_above {
@@ -579,11 +625,11 @@ pub fn render_tooltip_card(hover: &HoverState, viewport: (f32, f32), cx: &App) -
 
     let header = div()
         .w_full()
-        .px_3()
-        .py_2()
-        .bg(rgb(0x1b2532))
+        .px(px(14.))
+        .py(px(10.))
+        .bg(rgb(0x2b343c))
         .border_b_1()
-        .border_color(rgb(0x2c3b4c))
+        .border_color(rgb(0x353e46))
         .flex()
         .items_center()
         .justify_between()
@@ -595,9 +641,10 @@ pub fn render_tooltip_card(hover: &HoverState, viewport: (f32, f32), cx: &App) -
                 .min_w_0()
                 .child(
                     Label::new(SharedString::from(card.title.clone()))
-                        .size(14.)
+                        .size(15.5)
                         .weight(700.)
-                        .color(rgb(0xf4f7fa).into()),
+                        .tracking(0.025)
+                        .color(rgb(0xe8edf2).into()),
                 )
                 .children(card.subtitle.as_ref().map(|s| {
                     Label::new(SharedString::from(s.clone()))
@@ -612,7 +659,17 @@ pub fn render_tooltip_card(hover: &HoverState, viewport: (f32, f32), cx: &App) -
                 .items_center()
                 .gap_2()
                 .children(card.header_meta.as_ref().map(|m| render_stat_item(m, cx)))
-                .children(card.badge.as_ref().map(|b| render_badge(b, cx))),
+                .children(card.badge.as_ref().map(|b| {
+                    let color: Hsla = match b.tone {
+                        Tone::Muted | Tone::Primary | Tone::Cooldown => rgb(0xe8edf2).into(),
+                        other => tone_color(other, cx),
+                    };
+                    Label::new(SharedString::from(b.label.clone()))
+                        .size(13.)
+                        .weight(500.)
+                        .color(color)
+                        .nowrap()
+                })),
         );
 
     Some(
@@ -622,11 +679,11 @@ pub fn render_tooltip_card(hover: &HoverState, viewport: (f32, f32), cx: &App) -
                 this.child(
                     div()
                         .w_full()
-                        .px_3()
-                        .py_2p5()
+                        .px(px(14.))
+                        .py(px(11.))
                         .flex()
                         .flex_col()
-                        .gap_2()
+                        .gap(px(9.))
                         .children(render_widgets(&card.body, cx)),
                 )
             })

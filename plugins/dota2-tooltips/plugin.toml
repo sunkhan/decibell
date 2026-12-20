@@ -1,7 +1,7 @@
 [plugin]
 id = "org.decibell.dota2-tooltips"
 name = "Dota 2 Tooltips"
-version = "0.2.1"
+version = "0.2.2"
 api_version = 1
 entry = "plugin.wasm"
 description = "Interactive hover tooltips for Dota 2 streams powered by Valve Game State Integration (GSI)."
