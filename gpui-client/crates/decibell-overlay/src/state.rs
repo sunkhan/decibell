@@ -72,6 +72,20 @@ pub fn compute_surface_plan(settings: &OverlaySettings, input: SurfaceInputs) ->
     }
 }
 
+/// Whether the interactive edit canvas should stay pre-warmed (hidden) so Toggle-Interact and
+/// Hold-to-Interact reveal it instantaneously without cold DirectX window/pipeline creation.
+pub fn should_prewarm_edit_canvas(
+    settings: &OverlaySettings,
+    input: SurfaceInputs,
+    has_interact_binding: bool,
+) -> bool {
+    has_interact_binding
+        && input.supported
+        && settings.enabled
+        && !input.manually_hidden
+        && !(settings.hide_when_focused && input.main_window_focused)
+}
+
 /// Whether `decibell-platform` should suppress native OS toast banners because the overlay
 /// notification surface is handling them.
 pub fn should_suppress_os_notifications(
@@ -773,5 +787,40 @@ mod tests {
         // Filtering disables mentions.
         settings.show_mentions = false;
         assert!(!q.push(mention("ch:1:random"), &settings, t0 + Duration::from_secs(6)));
+    }
+
+    #[test]
+    fn prewarm_edit_canvas_requires_interact_binding_and_active_overlay() {
+        let mut settings = OverlaySettings::default();
+        settings.enabled = true;
+        settings.hide_when_focused = true;
+        let base = SurfaceInputs {
+            supported: true,
+            unlocked: false,
+            manually_hidden: false,
+            main_window_focused: false,
+            ..Default::default()
+        };
+
+        assert!(should_prewarm_edit_canvas(&settings, base, true));
+        assert!(!should_prewarm_edit_canvas(&settings, base, false));
+
+        let mut focused = base;
+        focused.main_window_focused = true;
+        assert!(!should_prewarm_edit_canvas(&settings, focused, true));
+        settings.hide_when_focused = false;
+        assert!(should_prewarm_edit_canvas(&settings, focused, true));
+
+        settings.hide_when_focused = true;
+        let mut hidden = base;
+        hidden.manually_hidden = true;
+        assert!(!should_prewarm_edit_canvas(&settings, hidden, true));
+
+        let mut unsupported = base;
+        unsupported.supported = false;
+        assert!(!should_prewarm_edit_canvas(&settings, unsupported, true));
+
+        settings.enabled = false;
+        assert!(!should_prewarm_edit_canvas(&settings, base, true));
     }
 }

@@ -5,8 +5,10 @@
 //! or disabled. Phase 4 plugs the full-output interactive edit canvas into `plan.show_edit_canvas`.
 
 use decibell_core::config::{OverlayPlacement, OverlaySettings};
+use decibell_core::hotkeys::Action;
 use decibell_model::Model;
 use decibell_model::live::calls::CallStatus;
+use decibell_model::live::hotkeys::bindings as hotkey_bindings;
 use decibell_model::live::voice::speaking::SpeakingChanged;
 use decibell_model::live::{DesktopNotification, OverlayCommand};
 use gpui::{
@@ -21,6 +23,7 @@ use crate::placement::{compute_window_bounds, resolve_display};
 use crate::quick_actions_hud::{QuickActionsHudView, estimate_quick_actions_hud_size};
 use crate::state::{
     OverlayRuntimeState, SurfaceInputs, compute_surface_plan, select_voice_participants,
+    should_prewarm_edit_canvas,
 };
 use crate::voice_hud::{VoiceHudView, estimate_voice_hud_size};
 
@@ -31,6 +34,7 @@ struct ManagedWindow {
     last_placement: OverlayPlacement,
     exclude_from_capture: bool,
     blur: bool,
+    visible: bool,
 }
 
 /// Keeps `OverlayManager` alive for the lifetime of the app session.
@@ -45,6 +49,7 @@ pub struct OverlayManager {
     notif_window: Option<ManagedWindow>,
     quick_actions_window: Option<ManagedWindow>,
     edit_window: Option<ManagedWindow>,
+    saved_cursor_hide_mode: Option<gpui::CursorHideMode>,
     _subs: Vec<Subscription>,
     _focus_watcher: Option<Entity<FocusWatcher>>,
 }
@@ -149,6 +154,7 @@ impl OverlayManager {
                 notif_window: None,
                 quick_actions_window: None,
                 edit_window: None,
+                saved_cursor_hide_mode: None,
                 _subs: subs,
                 _focus_watcher: focus_watcher,
             };
@@ -167,6 +173,7 @@ impl OverlayManager {
 
     /// Closes every open overlay surface and clears OS notification suppression.
     pub fn close_all(&mut self, cx: &mut Context<Self>) {
+        self.restore_cursor_hide_mode(cx);
         close_window(&mut self.voice_window, cx);
         close_window(&mut self.notif_window, cx);
         close_window(&mut self.quick_actions_window, cx);
@@ -176,6 +183,12 @@ impl OverlayManager {
                 .live
                 .overlay_commands
                 .update(cx, |o, _| o.set_suppressing_os_notifications(false));
+        }
+    }
+
+    fn restore_cursor_hide_mode(&mut self, cx: &mut App) {
+        if let Some(prev) = self.saved_cursor_hide_mode.take() {
+            cx.set_cursor_hide_mode(prev);
         }
     }
 
@@ -238,19 +251,27 @@ impl OverlayManager {
         let has_active_toasts = toast_count > 0;
         let incoming_call_active = model.live.calls.read(cx).status == CallStatus::Incoming;
 
-        let plan = compute_surface_plan(
-            &settings,
-            SurfaceInputs {
-                supported,
-                unlocked: rt_ref.unlocked,
-                manually_hidden: rt_ref.manually_hidden,
-                main_window_focused: rt_ref.main_window_focused,
-                in_voice_or_call,
-                has_voice_content,
-                has_active_toasts,
-                incoming_call_active,
-            },
-        );
+        let surface_inputs = SurfaceInputs {
+            supported,
+            unlocked: rt_ref.unlocked,
+            manually_hidden: rt_ref.manually_hidden,
+            main_window_focused: rt_ref.main_window_focused,
+            in_voice_or_call,
+            has_voice_content,
+            has_active_toasts,
+            incoming_call_active,
+        };
+        let plan = compute_surface_plan(&settings, surface_inputs);
+        let has_interact_binding = hotkey_bindings(model.settings.read(cx).get())
+            .iter()
+            .any(|b| {
+                matches!(
+                    b.action,
+                    Action::HoldOverlayInteract | Action::ToggleOverlayLock
+                ) && !b.keys.is_empty()
+            });
+        let prewarm_edit = cfg!(windows)
+            && should_prewarm_edit_canvas(&settings, surface_inputs, has_interact_binding);
         model
             .live
             .overlay_commands
@@ -261,9 +282,13 @@ impl OverlayManager {
         if plan.show_edit_canvas
             && let Some(display) = display.as_ref()
         {
-            close_window(&mut self.voice_window, cx);
-            close_window(&mut self.notif_window, cx);
-            close_window(&mut self.quick_actions_window, cx);
+            if self.saved_cursor_hide_mode.is_none() {
+                self.saved_cursor_hide_mode = Some(cx.cursor_hide_mode());
+                cx.set_cursor_hide_mode(gpui::CursorHideMode::Never);
+            }
+            hide_window(&mut self.voice_window, cx);
+            hide_window(&mut self.notif_window, cx);
+            hide_window(&mut self.quick_actions_window, cx);
             let runtime = self.runtime.clone();
             let main_window = self.main_window;
             sync_edit_canvas_window(
@@ -271,12 +296,30 @@ impl OverlayManager {
                 display.id(),
                 display.bounds(),
                 &settings,
+                true,
                 move |_, cx| cx.new(|cx| EditCanvasView::new(runtime, main_window, cx)),
                 cx,
             );
             return;
         }
-        close_window(&mut self.edit_window, cx);
+        self.restore_cursor_hide_mode(cx);
+        if prewarm_edit
+            && let Some(display) = display.as_ref()
+        {
+            let runtime = self.runtime.clone();
+            let main_window = self.main_window;
+            sync_edit_canvas_window(
+                &mut self.edit_window,
+                display.id(),
+                display.bounds(),
+                &settings,
+                false,
+                move |_, cx| cx.new(|cx| EditCanvasView::new(runtime, main_window, cx)),
+                cx,
+            );
+        } else {
+            close_window(&mut self.edit_window, cx);
+        }
 
         if plan.show_voice_hud
             && let Some(display) = display.as_ref()
@@ -352,6 +395,32 @@ fn close_window(slot: &mut Option<ManagedWindow>, cx: &mut App) {
     }
 }
 
+fn hide_window(slot: &mut Option<ManagedWindow>, cx: &mut App) {
+    #[cfg(windows)]
+    {
+        if let Some(managed) = slot.as_mut() {
+            if !managed.visible {
+                return;
+            }
+            let ok = managed
+                .handle
+                .update(cx, |_, window, _| {
+                    window.set_overlay_visible(false, false);
+                })
+                .is_ok();
+            if ok {
+                managed.visible = false;
+            } else {
+                *slot = None;
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        close_window(slot, cx);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn sync_compact_window<V: gpui::Render + 'static>(
     slot: &mut Option<ManagedWindow>,
@@ -382,8 +451,14 @@ fn sync_compact_window<V: gpui::Render + 'static>(
         let placement_changed = managed.last_placement != *placement;
         let capture_changed = managed.exclude_from_capture != settings.exclude_from_capture;
         let blur_changed = managed.blur != settings.style.blur;
+        let visibility_changed = !managed.visible;
 
-        if !size_changed && !placement_changed && !capture_changed && !blur_changed {
+        if !size_changed
+            && !placement_changed
+            && !capture_changed
+            && !blur_changed
+            && !visibility_changed
+        {
             return;
         }
 
@@ -415,6 +490,10 @@ fn sync_compact_window<V: gpui::Render + 'static>(
                         window.set_window_bounds(target_bounds);
                     }
                 }
+                if visibility_changed {
+                    window.set_overlay_visible(true, false);
+                    window.refresh();
+                }
             })
             .is_ok();
 
@@ -423,6 +502,7 @@ fn sync_compact_window<V: gpui::Render + 'static>(
             managed.last_placement = placement.clone();
             managed.exclude_from_capture = settings.exclude_from_capture;
             managed.blur = settings.style.blur;
+            managed.visible = true;
             return;
         }
         *slot = None;
@@ -450,6 +530,7 @@ fn sync_compact_window<V: gpui::Render + 'static>(
                 last_placement: placement.clone(),
                 exclude_from_capture: settings.exclude_from_capture,
                 blur: settings.style.blur,
+                visible: true,
             });
         }
         Err(err) => {
@@ -463,6 +544,7 @@ fn sync_edit_canvas_window<V: gpui::Render + 'static>(
     display_id: DisplayId,
     display_bounds: Bounds<Pixels>,
     settings: &OverlaySettings,
+    visible: bool,
     build: impl FnOnce(&mut gpui::Window, &mut App) -> Entity<V> + 'static,
     cx: &mut App,
 ) {
@@ -470,13 +552,34 @@ fn sync_edit_canvas_window<V: gpui::Render + 'static>(
         && managed.display_id == display_id
     {
         let capture_changed = managed.exclude_from_capture != settings.exclude_from_capture;
-        if capture_changed {
-            let _ = managed.handle.update(cx, |_, window, _| {
-                window.set_exclude_from_capture(settings.exclude_from_capture);
-            });
-            managed.exclude_from_capture = settings.exclude_from_capture;
+        let size_changed = managed.last_size != display_bounds.size;
+        let visibility_changed = managed.visible != visible;
+        if capture_changed || size_changed || visibility_changed {
+            let ok = managed
+                .handle
+                .update(cx, |_, window, _| {
+                    if capture_changed {
+                        window.set_exclude_from_capture(settings.exclude_from_capture);
+                    }
+                    if size_changed {
+                        window.set_window_bounds(display_bounds);
+                    }
+                    if visibility_changed {
+                        window.set_overlay_visible(visible, visible);
+                        window.refresh();
+                    }
+                })
+                .is_ok();
+            if ok {
+                managed.exclude_from_capture = settings.exclude_from_capture;
+                managed.last_size = display_bounds.size;
+                managed.visible = visible;
+                return;
+            }
+            *slot = None;
+        } else {
+            return;
         }
-        return;
     }
 
     close_window(slot, cx);
@@ -485,6 +588,7 @@ fn sync_edit_canvas_window<V: gpui::Render + 'static>(
         display_id,
         display_bounds,
         settings.exclude_from_capture,
+        visible,
     );
     match cx.open_window(options, build) {
         Ok(handle) => {
@@ -495,6 +599,7 @@ fn sync_edit_canvas_window<V: gpui::Render + 'static>(
                 last_placement: OverlayPlacement::default(),
                 exclude_from_capture: settings.exclude_from_capture,
                 blur: false,
+                visible,
             });
         }
         Err(err) => {
@@ -507,6 +612,7 @@ fn build_edit_canvas_window_options(
     display_id: DisplayId,
     display_bounds: Bounds<Pixels>,
     exclude_from_capture: bool,
+    visible: bool,
 ) -> WindowOptions {
     #[cfg(target_os = "linux")]
     let layer_shell = {
@@ -526,8 +632,8 @@ fn build_edit_canvas_window_options(
         window_bounds: Some(WindowBounds::Windowed(display_bounds)),
         display_id: Some(display_id),
         titlebar: None,
-        focus: true,
-        show: true,
+        focus: visible,
+        show: visible,
         kind: WindowKind::Overlay(OverlayWindowOptions {
             click_through: false,
             no_activate: false,

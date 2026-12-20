@@ -10,8 +10,8 @@
 //!   Open Decibell, Settings, Leave when in voice) with external floating micro-bar
 //!   (`Quick Actions` + pin + eye-off).
 //! - **Voice** (default below Quick Actions): translucent rounded placeholder (or live
-//!   participants with click-for-volume drawer) with external floating micro-bar (`Voice` + gear
-//!   + eye-off).
+//!   participants showing speaking highlights, streaming/studio/mute badges) — grabbable from
+//!   anywhere inside its frame — with external floating micro-bar (`Voice` + gear + eye-off).
 //! - **Settings & Widgets Panel** (opened from `Widgets` or any widget gear): movable tabbed
 //!   popover (`Widgets` | `Voice` | `Alerts` | `Style`) with direct link to Full Settings.
 
@@ -20,17 +20,12 @@ use decibell_core::config::{
     OverlayLayout, OverlayPlacement, OverlaySettings, VoiceOverlayDisplayMode, VoiceOverlayStyle,
 };
 use decibell_core::hotkeys::Action;
-use decibell_model::ids::Uid;
 use decibell_model::live::calls::CallStatus;
 use decibell_model::live::hotkeys::{bindings as hotkey_bindings, combo_label};
-use decibell_model::live::voice::gain::{
-    DEFAULT_DB, MAX_PERCENT, MIN_PERCENT, db_to_loudness_percent, locally_muted, percent_to_db,
-    user_db,
-};
 use decibell_model::stores::overlays::modal;
 use decibell_model::{Model, actions};
 use decibell_ui::identity::{avatar_color, person_slot};
-use decibell_ui::motion::{self, EASE_OUT, POP, Transition};
+use decibell_ui::motion;
 use decibell_ui::{
     ActiveTheme as _, FontRole, Icon, IconName, Label, ScrollArea, ScrollHandle, Segment,
     SegmentedControl, Slider, Switch,
@@ -46,13 +41,12 @@ use crate::placement::{
     ClampResult, OVERLAY_EDGE_INSET_PX, clamp_drag_position, compute_window_bounds,
 };
 use crate::state::{OverlayRuntimeState, OverlayToast, select_voice_participants};
-use crate::voice_hud::{OVERLAY_AVATAR_PX, estimate_voice_hud_size};
+use crate::voice_hud::{
+    OVERLAY_AVATAR_PX, estimate_voice_hud_size, idle_avatar_veil_alpha, idle_participant_opacity,
+};
 
-const INLINE_VOLUME_HEIGHT: f32 = 38.0;
 const MICRO_BAR_HEIGHT: f32 = 24.0;
 const MICRO_BAR_GAP: f32 = 5.0;
-const BACKDROP_FADE: Transition = Transition::new(70, EASE_OUT);
-const DOCK_POP: Transition = Transition::new(85, POP);
 const TOOLBAR_WIDTH: f32 = 396.0;
 const TOOLBAR_HEIGHT: f32 = 40.0;
 const QUICK_ACTIONS_HEIGHT: f32 = 48.0;
@@ -95,11 +89,6 @@ fn is_left_button_held(pressed: Option<MouseButton>) -> bool {
 /// Subtracts `offset` from `position` to compute a dragged widget's raw top-left origin.
 fn drag_raw_origin(position: Point<Pixels>, grab_offset: Point<Pixels>) -> Point<Pixels> {
     point(position.x - grab_offset.x, position.y - grab_offset.y)
-}
-
-/// Converts a slider percentage (`0..=200`) into a clamped dB gain value for voice users.
-fn slider_percent_to_db(percent: f32) -> f64 {
-    percent_to_db((percent as f64).clamp(MIN_PERCENT, MAX_PERCENT))
 }
 
 /// Places a floating widget's external micro-bar directly below it, or above if near the bottom
@@ -276,9 +265,8 @@ pub struct EditCanvasView {
     runtime: Entity<OverlayRuntimeState>,
     main_window: AnyWindowHandle,
     focus_handle: FocusHandle,
-    focused_once: bool,
+    was_visible: bool,
     drag: Option<ActiveDrag>,
-    selected_volume_uid: Option<Uid>,
     settings_open: bool,
     settings_tab: SettingsTab,
     settings_origin: Option<Point<Pixels>>,
@@ -299,15 +287,15 @@ impl EditCanvasView {
             cx.observe(&model.live.voice.session, |_, _, cx| cx.notify()),
             cx.observe(&model.live.voice.participants, |_, _, cx| cx.notify()),
             cx.observe(&model.live.voice.speaking, |_, _, cx| cx.notify()),
+            cx.observe(&model.live.voice.streams, |_, _, cx| cx.notify()),
             cx.observe(&model.live.calls, |_, _, cx| cx.notify()),
         ];
         Self {
             runtime,
             main_window,
             focus_handle: cx.focus_handle(),
-            focused_once: false,
+            was_visible: false,
             drag: None,
-            selected_volume_uid: None,
             settings_open: false,
             settings_tab: SettingsTab::Widgets,
             settings_origin: None,
@@ -318,7 +306,6 @@ impl EditCanvasView {
 
     fn relock(&mut self, cx: &mut Context<Self>) {
         self.drag = None;
-        self.selected_volume_uid = None;
         self.settings_open = false;
         self.runtime.update(cx, |rt, cx| rt.set_unlocked(false, cx));
     }
@@ -1021,6 +1008,17 @@ impl EditCanvasView {
         let server_id = model.live.voice.session.read(cx).server;
         let participants = model.live.voice.participants.read(cx).list().to_vec();
         let muted_speaking = model.live.voice.session.read(cx).muted_speaking;
+        let streaming_owners: Option<Vec<i64>> =
+            model.live.voice.session.read(cx).connected().map(|key| {
+                model
+                    .live
+                    .voice
+                    .streams
+                    .read(cx)
+                    .in_channel(&key)
+                    .map(|info| info.owner_uid)
+                    .collect()
+            });
         let now = OverlayRuntimeState::now(cx);
 
         let (selected, overflow) = if in_voice_or_call {
@@ -1035,7 +1033,11 @@ impl EditCanvasView {
                 &rt.speaking,
                 now,
                 |uid, fallback| model.display_name(server_id, uid, fallback, cx),
-                |_| false,
+                |uid| {
+                    streaming_owners
+                        .as_ref()
+                        .is_some_and(|list| list.contains(&uid))
+                },
                 |uid| model.live.voice.session.read(cx).is_studio_peer(uid),
             )
         } else {
@@ -1046,10 +1048,6 @@ impl EditCanvasView {
         let scale = settings.style.scale;
         let avatar_px = OVERLAY_AVATAR_PX * scale;
         let is_avatars_only = settings.voice.layout == OverlayLayout::AvatarsOnly;
-        let selected_remote = selected
-            .iter()
-            .find(|p| p.uid != my_uid && p.uid > 0 && self.selected_volume_uid == Some(p.uid))
-            .cloned();
 
         let widget_size = if is_empty {
             size(px(EMPTY_VOICE_SIZE.0), px(EMPTY_VOICE_SIZE.1))
@@ -1057,19 +1055,13 @@ impl EditCanvasView {
             let chip_px = avatar_px + 3.0 * scale + 8.0;
             let row_gap = 6.0 * scale;
             let count = selected.len() as f32;
-            let row_w = 14.0 * scale + count * chip_px + (count - 1.0).max(0.0) * row_gap;
-            let expanded = selected_remote.is_some();
-            let width = if expanded {
-                row_w.max(248.0 * scale)
-            } else {
-                row_w.max(chip_px + 14.0 * scale)
-            };
-            let drawer_h = if expanded {
-                INLINE_VOLUME_HEIGHT + 22.0
-            } else {
-                0.0
-            };
-            let height = 14.0 * scale + chip_px + drawer_h + 6.0;
+            let overflow_w = if overflow > 0 { 34.0 * scale } else { 0.0 };
+            let width = (14.0 * scale
+                + count * chip_px
+                + (count - 1.0).max(0.0) * row_gap
+                + overflow_w)
+                .max(chip_px + 14.0 * scale);
+            let height = 14.0 * scale + chip_px + 4.0;
             size(px(width.ceil()), px(height.ceil()))
         } else {
             let base = estimate_voice_hud_size(
@@ -1078,15 +1070,7 @@ impl EditCanvasView {
                 overflow,
                 muted_speaking && settings.voice.show_self_muted_cue,
             );
-            let expanded_extra = if selected_remote.is_some() {
-                INLINE_VOLUME_HEIGHT + 6.0
-            } else {
-                0.0
-            };
-            size(
-                base.width.max(px(264.0)),
-                base.height + px(expanded_extra + 6.0),
-            )
+            size(base.width.max(px(264.0)), base.height + px(4.0))
         };
 
         let origin = match &self.drag {
@@ -1114,54 +1098,50 @@ impl EditCanvasView {
                 )
                 .into_any_element()
         } else if is_avatars_only {
-            let app_settings = model.settings.read(cx).get().clone();
             let theme = cx.theme();
             let avatar_chips: Vec<AnyElement> = selected
                 .iter()
                 .map(|p| {
                     let uid = p.uid;
-                    let can_adjust = uid != my_uid && uid > 0;
-                    let is_open = can_adjust && self.selected_volume_uid == Some(uid);
                     let muted = p.state.muted || p.state.server_muted;
                     let deafened = p.state.deafened || p.state.server_deafened;
+                    let active_t = if p.speaking { 1.0 } else { 0.0 };
+                    let chip_opacity =
+                        idle_participant_opacity(settings.voice.display_mode, active_t);
+                    let veil_alpha =
+                        idle_avatar_veil_alpha(settings.voice.display_mode, active_t);
+                    let avatar_radius = theme.avatar_radius(px(avatar_px));
                     div()
-                        .id(("ov-edit-avatar", uid as u64))
                         .relative()
                         .flex()
                         .flex_none()
                         .items_center()
                         .justify_center()
-                        .rounded(theme.avatar_radius(px(avatar_px)) + px(4.0))
+                        .rounded(avatar_radius + px(4.0))
                         .p(px(1.5 * scale))
-                        .bg(if is_open {
-                            theme.t_high
-                        } else {
-                            theme.t_raised.opacity(0.85)
-                        })
+                        .opacity(chip_opacity)
+                        .bg(theme.t_raised.opacity(0.85))
                         .border_2()
-                        .border_color(if is_open {
-                            theme.color_text_primary
-                        } else if p.speaking {
+                        .border_color(if p.speaking {
                             theme.color_success
                         } else {
                             theme.t_border
                         })
-                        .when(can_adjust, |el| {
-                            el.cursor_pointer()
-                                .hover(|s| s.border_color(theme.color_text_muted))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.selected_volume_uid =
-                                        if this.selected_volume_uid == Some(uid) {
-                                            None
-                                        } else {
-                                            Some(uid)
-                                        };
-                                    cx.notify();
-                                }))
-                        })
-                        .child(UserAvatar::new(uid, p.name.clone(), avatar_px))
+                        .child(
+                            div()
+                                .relative()
+                                .rounded(avatar_radius)
+                                .overflow_hidden()
+                                .child(UserAvatar::new(uid, p.name.clone(), avatar_px))
+                                .when(veil_alpha > 0.01, |el| {
+                                    el.child(
+                                        div()
+                                            .absolute()
+                                            .inset_0()
+                                            .bg(theme.t_sidebar.opacity(veil_alpha)),
+                                    )
+                                }),
+                        )
                         .when(deafened || muted, |this| {
                             this.child(
                                 div()
@@ -1185,165 +1165,143 @@ impl EditCanvasView {
                                     ),
                             )
                         })
+                        .when(p.streaming && settings.voice.show_names, |this| {
+                            this.child(
+                                div()
+                                    .absolute()
+                                    .left(px(-2.0))
+                                    .bottom(px(-2.0))
+                                    .size(px(8.0 * scale))
+                                    .rounded_full()
+                                    .bg(theme.color_live)
+                                    .border_1()
+                                    .border_color(theme.t_sidebar),
+                            )
+                        })
                         .into_any_element()
                 })
                 .collect();
 
-            let drawer = selected_remote.map(|p| {
-                let uid = p.uid;
-                let is_muted_locally = locally_muted(&app_settings, uid);
-                let db = user_db(&app_settings, uid).unwrap_or(DEFAULT_DB);
-                let pct = if is_muted_locally {
-                    0.0
-                } else {
-                    db_to_loudness_percent(db) as f32
-                };
-                div()
-                    .flex()
-                    .w_full()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .px_2p5()
-                    .py_1p5()
-                    .rounded(theme.radius_md)
-                    .bg(theme.color_bg_dark)
-                    .border_1()
-                    .border_color(theme.t_border)
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                Label::new(p.name)
-                                    .size(11.5)
-                                    .weight(600.)
-                                    .color(theme.color_text_bright)
-                                    .truncate(),
-                            )
-                            .child(
-                                Label::new(if is_muted_locally {
-                                    "Muted".to_string()
-                                } else {
-                                    format!("{}%", pct.round() as i32)
-                                })
-                                .font(FontRole::Meta)
-                                .size(10.5)
-                                .color(if is_muted_locally {
-                                    theme.color_error
-                                } else if pct > 100.0 {
-                                    theme.color_warning
-                                } else {
-                                    theme.color_text_primary
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .w_full()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id(("ov-av-vol-mute", uid as u64))
-                                    .flex()
-                                    .size_6()
-                                    .flex_none()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(theme.radius_sm)
-                                    .cursor_pointer()
-                                    .bg(if is_muted_locally {
-                                        theme.color_error.opacity(0.18)
-                                    } else {
-                                        theme.color_surface_hover
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        actions::voice::toggle_local_mute(uid, cx);
-                                    })
-                                    .child(
-                                        Icon::new(if is_muted_locally {
-                                            IconName::StageSpeakerMuted
-                                        } else {
-                                            IconName::StageSpeaker
-                                        })
-                                        .size(px(13.0))
-                                        .color(if is_muted_locally {
-                                            theme.color_error
-                                        } else {
-                                            theme.color_text_secondary
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Slider::new(
-                                        ("ov-av-vol-slider", uid as u64),
-                                        pct,
-                                        MIN_PERCENT as f32,
-                                        MAX_PERCENT as f32,
-                                    )
-                                    .step(5.0)
-                                    .fill()
-                                    .on_change(move |value, _, cx| {
-                                        let db = slider_percent_to_db(*value);
-                                        actions::voice::set_user_volume(uid, db, cx);
-                                    }),
-                                ),
-                            ),
-                    )
-            });
-
             div()
                 .size_full()
                 .flex()
-                .flex_col()
+                .flex_row()
+                .items_center()
                 .bg(theme.t_sidebar.opacity(0.92))
                 .p(px(7.0 * scale))
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0 * scale))
-                        .children(avatar_chips),
-                )
-                .children(drawer)
+                .gap(px(6.0 * scale))
+                .children(avatar_chips)
+                .when(overflow > 0, |this| {
+                    this.child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .px(px(6.0 * scale))
+                            .py(px(2.0 * scale))
+                            .rounded(theme.radius_sm)
+                            .bg(theme.t_high)
+                            .border_1()
+                            .border_color(theme.t_border)
+                            .child(
+                                Label::new(format!("+{overflow}"))
+                                    .font(FontRole::Meta)
+                                    .size((10.0 * scale).max(9.0))
+                                    .color(theme.color_text_muted),
+                            ),
+                    )
+                })
                 .into_any_element()
         } else {
-            let app_settings = model.settings.read(cx).get().clone();
             let theme = cx.theme();
-            let mut elements = Vec::with_capacity(selected.len() * 2);
+            let icon_sz = (12.0 * scale).max(10.0);
+            let mut elements = Vec::with_capacity(selected.len() + 1);
             for p in selected {
                 let uid = p.uid;
-                let can_adjust = uid != my_uid && uid > 0;
-                let is_open = can_adjust && self.selected_volume_uid == Some(uid);
-                let is_muted_locally = locally_muted(&app_settings, uid);
-                let db = user_db(&app_settings, uid).unwrap_or(DEFAULT_DB);
-                let pct = if is_muted_locally {
-                    0.0
-                } else {
-                    db_to_loudness_percent(db) as f32
-                };
+                let muted = p.state.muted || p.state.server_muted;
+                let deafened = p.state.deafened || p.state.server_deafened;
+                let suppressed = p.state.suppressed;
+                let active_t = if p.speaking { 1.0 } else { 0.0 };
+                let row_opacity =
+                    idle_participant_opacity(settings.voice.display_mode, active_t);
+                let veil_alpha = idle_avatar_veil_alpha(settings.voice.display_mode, active_t);
+                let avatar_radius = theme.avatar_radius(px(avatar_px));
+
+                let badges = div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(4.0 * scale))
+                    .when(p.studio && settings.voice.show_names, |this| {
+                        this.child(
+                            div()
+                                .rounded(theme.radius_sm)
+                                .bg(theme.t_high)
+                                .border_1()
+                                .border_color(theme.t_border)
+                                .px(px(4.5 * scale))
+                                .py(px(1.5 * scale))
+                                .child(
+                                    Label::new("STUDIO")
+                                        .font(FontRole::Meta)
+                                        .size((9.0 * scale).max(8.0))
+                                        .weight(600.)
+                                        .color(theme.color_text_primary),
+                                ),
+                        )
+                    })
+                    .when(p.streaming && settings.voice.show_names, |this| {
+                        this.child(
+                            div()
+                                .rounded(theme.radius_sm)
+                                .bg(theme.color_live)
+                                .px(px(4.5 * scale))
+                                .py(px(1.5 * scale))
+                                .child(
+                                    Label::new("LIVE")
+                                        .font(FontRole::Meta)
+                                        .size((9.0 * scale).max(8.0))
+                                        .weight(700.)
+                                        .color(theme.color_av_fg),
+                                ),
+                        )
+                    })
+                    .when(deafened, |this| {
+                        this.child(
+                            Icon::new(IconName::StageHeadphonesOff)
+                                .size(px(icon_sz))
+                                .stroke_width(2.2)
+                                .color(theme.color_error),
+                        )
+                    })
+                    .when(!deafened && muted, |this| {
+                        this.child(
+                            Icon::new(IconName::StageMicOff)
+                                .size(px(icon_sz))
+                                .stroke_width(2.2)
+                                .color(theme.color_error),
+                        )
+                    })
+                    .when(suppressed, |this| {
+                        this.child(
+                            Icon::new(IconName::StageSpeakerMuted)
+                                .size(px(icon_sz))
+                                .stroke_width(2.2)
+                                .color(theme.color_warning),
+                        )
+                    });
 
                 elements.push(
                     div()
-                        .id(("ov-edit-user", uid as u64))
                         .relative()
                         .flex()
                         .w_full()
                         .items_center()
                         .gap(px(9.0 * scale))
                         .rounded(theme.radius_md)
+                        .opacity(row_opacity)
                         .bg(if p.speaking {
                             theme.color_success.opacity(0.075)
-                        } else if is_open {
-                            theme.t_high.opacity(0.6)
                         } else {
                             gpui::transparent_black()
                         })
@@ -1361,174 +1319,73 @@ impl EditCanvasView {
                                     .bg(theme.color_success),
                             )
                         })
-                        .when(can_adjust, |el| {
-                            el.cursor_pointer()
-                                .hover(|s| s.bg(theme.color_surface_hover))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.selected_volume_uid =
-                                        if this.selected_volume_uid == Some(uid) {
-                                            None
-                                        } else {
-                                            Some(uid)
-                                        };
-                                    cx.notify();
-                                }))
-                        })
-                        .child(
-                            div()
-                                .flex_none()
-                                .rounded(theme.avatar_radius(px(avatar_px)) + px(2.0))
-                                .p(px(1.5 * scale))
-                                .border_2()
-                                .border_color(if p.speaking {
-                                    theme.color_success
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .child(UserAvatar::new(uid, p.name.clone(), avatar_px)),
-                        )
-                        .child(
-                            div().min_w_0().flex_1().overflow_hidden().child(
-                                Label::new(p.name)
-                                    .size(12.5 * scale)
-                                    .weight(if p.speaking { 600. } else { 500. })
-                                    .color(if p.speaking {
-                                        theme.color_text_bright
-                                    } else {
-                                        theme.color_text_primary
-                                    })
-                                    .truncate(),
-                            ),
-                        )
-                        .when(can_adjust, |el| {
-                            el.child(
+                        .when(settings.voice.show_avatars, |this| {
+                            this.child(
                                 div()
-                                    .flex()
                                     .flex_none()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .rounded(theme.radius_sm)
-                                    .bg(if is_open {
-                                        theme.t_high
+                                    .rounded(avatar_radius + px(2.0))
+                                    .p(px(1.5 * scale))
+                                    .border_2()
+                                    .border_color(if p.speaking {
+                                        theme.color_success
                                     } else {
                                         gpui::transparent_black()
                                     })
-                                    .px(px(5.0))
-                                    .py(px(2.0))
                                     .child(
-                                        Icon::new(if is_muted_locally {
-                                            IconName::StageSpeakerMuted
-                                        } else {
-                                            IconName::StageSpeaker
-                                        })
-                                        .size(px(12.0))
-                                        .color(if is_muted_locally {
-                                            theme.color_error
-                                        } else if is_open {
-                                            theme.color_text_bright
-                                        } else {
-                                            theme.color_text_muted
-                                        }),
-                                    )
-                                    .child(
-                                        Label::new(if is_muted_locally {
-                                            "Muted".to_string()
-                                        } else {
-                                            format!("{}%", pct.round() as i32)
-                                        })
-                                        .font(FontRole::Meta)
-                                        .size(10.0)
-                                        .color(if is_muted_locally {
-                                            theme.color_error
-                                        } else if is_open {
-                                            theme.color_text_bright
-                                        } else {
-                                            theme.color_text_muted
-                                        }),
+                                        div()
+                                            .relative()
+                                            .rounded(avatar_radius)
+                                            .overflow_hidden()
+                                            .child(UserAvatar::new(uid, p.name.clone(), avatar_px))
+                                            .when(veil_alpha > 0.01, |el| {
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .inset_0()
+                                                        .bg(theme.t_sidebar.opacity(veil_alpha)),
+                                                )
+                                            }),
                                     ),
                             )
                         })
-                        .into_any_element(),
-                );
-
-                if is_open {
-                    elements.push(
-                        div()
-                            .flex()
-                            .h(px(INLINE_VOLUME_HEIGHT - 4.0))
-                            .w_full()
-                            .items_center()
-                            .gap_2()
-                            .px_2p5()
-                            .rounded(theme.radius_md)
-                            .bg(theme.color_bg_dark)
-                            .border_1()
-                            .border_color(theme.t_border)
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(
-                                div()
-                                    .id(("ov-vol-mute", uid as u64))
-                                    .flex()
-                                    .size_6()
-                                    .flex_none()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(theme.radius_sm)
-                                    .cursor_pointer()
-                                    .bg(if is_muted_locally {
-                                        theme.color_error.opacity(0.18)
-                                    } else {
-                                        theme.color_surface_hover
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        actions::voice::toggle_local_mute(uid, cx);
-                                    })
-                                    .child(
-                                        Icon::new(if is_muted_locally {
-                                            IconName::StageSpeakerMuted
-                                        } else {
-                                            IconName::StageSpeaker
-                                        })
-                                        .size(px(13.0))
-                                        .color(if is_muted_locally {
-                                            theme.color_error
+                        .when(settings.voice.show_names, |this| {
+                            this.child(
+                                div().min_w_0().flex_1().overflow_hidden().child(
+                                    Label::new(p.name)
+                                        .size(12.5 * scale)
+                                        .weight(if p.speaking { 600. } else { 500. })
+                                        .color(if p.speaking {
+                                            theme.color_text_bright
                                         } else {
                                             theme.color_text_secondary
-                                        }),
-                                    ),
-                            )
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Slider::new(
-                                        ("ov-vol-slider", uid as u64),
-                                        pct,
-                                        MIN_PERCENT as f32,
-                                        MAX_PERCENT as f32,
-                                    )
-                                    .step(5.0)
-                                    .fill()
-                                    .on_change(move |value, _, cx| {
-                                        let db = slider_percent_to_db(*value);
-                                        actions::voice::set_user_volume(uid, db, cx);
-                                    }),
+                                        })
+                                        .truncate(),
                                 ),
                             )
-                            .child(
-                                Label::new(format!("{}%", pct.round() as i32))
-                                    .font(FontRole::Meta)
-                                    .size(10.5)
-                                    .color(if pct > 100.0 {
-                                        theme.color_warning
-                                    } else {
-                                        theme.color_text_primary
-                                    }),
-                            )
-                            .into_any_element(),
-                    );
-                }
+                        })
+                        .child(badges)
+                        .into_any_element(),
+                );
+            }
+            if overflow > 0 {
+                elements.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .px(px(6.0 * scale))
+                        .py(px(2.0 * scale))
+                        .rounded(theme.radius_sm)
+                        .bg(theme.t_high)
+                        .border_1()
+                        .border_color(theme.t_border)
+                        .child(
+                            Label::new(format!("+{overflow} more"))
+                                .font(FontRole::Meta)
+                                .size((10.0 * scale).max(9.0))
+                                .color(theme.color_text_muted),
+                        )
+                        .into_any_element(),
+                );
             }
             div()
                 .size_full()
@@ -1576,7 +1433,6 @@ impl EditCanvasView {
         &self,
         settings: &OverlaySettings,
         viewport: Size<Pixels>,
-        dock_t: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let widget_size = size(px(TOOLBAR_WIDTH), px(TOOLBAR_HEIGHT));
@@ -1657,7 +1513,6 @@ impl EditCanvasView {
             .flex_col()
             .items_end()
             .gap(px(4.0))
-            .opacity(dock_t)
             .child(
                 div()
                     .id("ov-toolbar")
@@ -2324,13 +2179,20 @@ impl EditCanvasView {
 
 impl Render for EditCanvasView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.focused_once {
-            self.focused_once = true;
+        let visible = self.runtime.read(cx).unlocked;
+        if !visible {
+            if self.was_visible {
+                self.was_visible = false;
+                self.drag = None;
+                self.settings_open = false;
+            }
+            return div().size_full().into_any_element();
+        }
+        if !self.was_visible {
+            self.was_visible = true;
             window.focus(&self.focus_handle, cx);
         }
 
-        let backdrop_t = motion::transition_from(window, cx, "ov-edit-bg", 0.0, 1.0, BACKDROP_FADE);
-        let dock_t = motion::transition_from(window, cx, "ov-edit-dock-in", 0.0, 1.0, DOCK_POP);
         let viewport = window.viewport_size();
         let model = Model::global(cx).clone();
         let settings = model.settings.read(cx).get().overlay.clamped();
@@ -2350,7 +2212,7 @@ impl Render for EditCanvasView {
             .voice
             .enabled
             .then(|| self.render_voice_zone(&settings, viewport, in_voice_or_call, cx));
-        let toolbar = self.render_toolbar(&settings, viewport, dock_t, cx);
+        let toolbar = self.render_toolbar(&settings, viewport, cx);
         let settings_panel = self
             .settings_open
             .then(|| self.render_settings_panel(&settings, viewport, cx));
@@ -2366,7 +2228,7 @@ impl Render for EditCanvasView {
             .left(px(OVERLAY_EDGE_INSET_PX))
             .rounded(px(12.0))
             .border_1()
-            .border_color(theme.color_text_muted.opacity(0.32 * backdrop_t));
+            .border_color(theme.color_text_muted.opacity(0.32));
 
         // Window-level Capture-phase pointer tracker while dragging so releasing LMB anywhere
         // (even directly over a child element or outside the dragged frame) always ends the drag.
@@ -2404,7 +2266,7 @@ impl Render for EditCanvasView {
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
-            .bg(theme.color_bg_darkest.opacity(0.42 * backdrop_t))
+            .bg(theme.color_bg_darkest.opacity(0.42))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 if ev.keystroke.key == "escape" {
                     this.dismiss_layer(cx);
@@ -2437,25 +2299,18 @@ impl Render for EditCanvasView {
             .children(voice_zone)
             .child(toolbar)
             .children(settings_panel)
+            .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use decibell_model::live::voice::gain::{MAX_DB, MIN_DB};
 
     #[test]
     fn drag_raw_origin_subtracts_grab_offset() {
         let origin = drag_raw_origin(point(px(240.0), px(180.0)), point(px(40.0), px(20.0)));
         assert_eq!(origin, point(px(200.0), px(160.0)));
-    }
-
-    #[test]
-    fn slider_percent_clamps_to_db_bounds() {
-        assert_eq!(slider_percent_to_db(-10.0), MIN_DB);
-        assert!((slider_percent_to_db(100.0) - DEFAULT_DB).abs() < 1e-6);
-        assert!((slider_percent_to_db(300.0) - MAX_DB).abs() < 1e-6);
     }
 
     #[test]

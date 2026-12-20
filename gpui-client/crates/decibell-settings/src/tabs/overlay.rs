@@ -215,9 +215,13 @@ fn render_mini_preview(s: &OverlaySettings, cx: &App) -> AnyElement {
         }
     };
     let overall_opacity = s.style.opacity.clamp(0.15, 1.0);
+    let dim_idle = s.voice.display_mode != VoiceOverlayDisplayMode::OnlySpeaking;
     let card_bg = decibell_ui::motion::mix(theme.t_sidebar, theme.t_raised, 0.35).opacity(0.94);
 
     let sample_row = |uid: i64, name: &'static str, speaking: bool, studio: bool, muted: bool| {
+        let row_opacity = if dim_idle && !speaking { 0.50 } else { 1.0 };
+        let veil_alpha = if dim_idle && !speaking { 0.28 } else { 0.0 };
+        let avatar_radius = theme.avatar_radius(px(avatar));
         let pill_bg =
             decibell_ui::motion::mix(theme.t_sidebar, theme.t_raised, if speaking { 1.0 } else { 0.0 })
                 .opacity(0.94);
@@ -226,10 +230,25 @@ fn render_mini_preview(s: &OverlaySettings, cx: &App) -> AnyElement {
         } else {
             theme.t_border
         };
+        let make_avatar = || {
+            div()
+                .relative()
+                .rounded(avatar_radius)
+                .overflow_hidden()
+                .child(LetterAvatar::new(uid, name, avatar))
+                .when(veil_alpha > 0.01, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(theme.t_sidebar.opacity(veil_alpha)),
+                    )
+                })
+        };
         let avatar_el = s.voice.show_avatars.then(|| {
             div()
                 .flex_none()
-                .rounded(theme.avatar_radius(px(avatar)) + px(2.0))
+                .rounded(avatar_radius + px(2.0))
                 .p(px(2.0))
                 .border_2()
                 .border_color(if speaking {
@@ -238,12 +257,12 @@ fn render_mini_preview(s: &OverlaySettings, cx: &App) -> AnyElement {
                     gpui::transparent_black()
                 })
                 .when(is_transparent, |el| el.shadow(theme.shadow_raised.clone()))
-                .child(LetterAvatar::new(uid, name, avatar))
+                .child(make_avatar())
         });
         let name_el = s.voice.show_names.then(|| {
             let fg = if speaking {
                 theme.color_text_bright
-            } else if is_transparent {
+            } else if is_transparent && !dim_idle {
                 theme.color_text_primary
             } else {
                 theme.color_text_secondary
@@ -269,8 +288,9 @@ fn render_mini_preview(s: &OverlaySettings, cx: &App) -> AnyElement {
         });
         match s.voice.layout {
             OverlayLayout::AvatarsOnly => div()
-                .rounded(theme.avatar_radius(px(avatar)) + px(4.0))
+                .rounded(avatar_radius + px(4.0))
                 .p(px(2.0))
+                .opacity(row_opacity)
                 .when(!is_transparent, |el| {
                     el.bg(pill_bg)
                         .border_1()
@@ -286,7 +306,7 @@ fn render_mini_preview(s: &OverlaySettings, cx: &App) -> AnyElement {
                         })
                         .shadow(theme.shadow_raised.clone())
                 })
-                .child(LetterAvatar::new(uid, name, avatar))
+                .child(make_avatar())
                 .into_any_element(),
             OverlayLayout::Vertical => div()
                 .relative()
@@ -294,6 +314,7 @@ fn render_mini_preview(s: &OverlaySettings, cx: &App) -> AnyElement {
                 .items_center()
                 .gap(px(7.0))
                 .rounded(theme.radius_md)
+                .opacity(row_opacity)
                 .when(is_pills, |el| {
                     el.bg(pill_bg)
                         .border_1()

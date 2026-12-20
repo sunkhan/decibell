@@ -15,7 +15,7 @@ index b14c435..0c90961 100644
      pub fn platform_info(&self) -> crate::PlatformInfo {
          self.platform.platform_info()
 diff --git a/crates/gpui/src/platform.rs b/crates/gpui/src/platform.rs
-index e4e778e..649ef0b 100644
+index e4e778e..ac43160 100644
 --- a/crates/gpui/src/platform.rs
 +++ b/crates/gpui/src/platform.rs
 @@ -609,6 +609,10 @@ pub trait Platform: 'static {
@@ -29,12 +29,13 @@ index e4e778e..649ef0b 100644
      /// The environment of the display server a platform that can switch windowing modes is
      /// connected to. See [`App::graphical_environment`].
      fn graphical_environment(&self) -> Option<GraphicalEnvironment> {
-@@ -1507,6 +1511,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
+@@ -1507,6 +1511,15 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
      #[cfg(all(target_os = "linux", feature = "wayland"))]
      fn set_exclusive_edge(&self, _edge: layer_shell::Anchor) {}
      fn set_input_region(&self, _region: Option<&[Bounds<Pixels>]>) {}
 +    fn set_window_bounds(&self, _bounds: Bounds<Pixels>) {}
 +    fn set_exclude_from_capture(&self, _exclude: bool) {}
++    fn set_overlay_visible(&self, _visible: bool, _focus: bool) {}
 +    #[cfg(all(target_os = "linux", feature = "wayland"))]
 +    fn set_layer_shell_anchor(&self, _anchor: layer_shell::Anchor) {}
 +    #[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -44,14 +45,14 @@ index e4e778e..649ef0b 100644
      fn window_decorations(&self) -> Decorations {
          Decorations::Server
      }
-@@ -2961,6 +2973,23 @@ pub struct TitlebarOptions {
+@@ -2961,6 +2974,23 @@ pub struct TitlebarOptions {
      pub traffic_light_position: Option<Point<Pixels>>,
  }
  
 +/// Options for creating a cross-platform overlay window (`WindowKind::Overlay`).
 +#[derive(Clone, Debug, Default, PartialEq, Eq)]
 +pub struct OverlayWindowOptions {
-+    /// When `true`, pointer input passes through to windows below (`WS_EX_TRANSPARENT`
++    /// When `true`, pointer input passes through to windows below (`WS_EX_LAYERED | WS_EX_TRANSPARENT`
 +    /// on Windows; empty `wl_region` input region on Wayland).
 +    pub click_through: bool,
 +    /// When `true`, the window never activates or steals focus when shown or clicked
@@ -68,7 +69,7 @@ index e4e778e..649ef0b 100644
  /// The kind of window to create
  #[derive(Clone, Debug, PartialEq, Eq)]
  pub enum WindowKind {
-@@ -2987,6 +3016,10 @@ pub enum WindowKind {
+@@ -2987,6 +3017,10 @@ pub enum WindowKind {
      #[cfg(all(target_os = "linux", feature = "wayland"))]
      LayerShell(layer_shell::LayerShellOptions),
  
@@ -80,10 +81,10 @@ index e4e778e..649ef0b 100644
      /// until the modal window is closed
      Dialog,
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 605c2b5..01aeb7a 100644
+index 605c2b5..850b968 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
-@@ -2984,16 +2984,51 @@ impl Window {
+@@ -2984,16 +2984,56 @@ impl Window {
          }
      }
  
@@ -97,9 +98,9 @@ index 605c2b5..01aeb7a 100644
 -    /// - `None` resets the region to the default, so the whole window receives input again.
 +    /// - `Some(rects)` restricts input to the union of `rects`, in window coordinates (Wayland).
 +    /// - `Some(&[])` is an empty region, so the window receives no pointer or touch input
-+    ///   (on Windows, enables `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` for overlay windows).
++    ///   (on Windows, enables `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` for overlay windows).
 +    /// - `None` resets the region to the default, so the whole window receives input again
-+    ///   (on Windows, clears `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` for overlay windows).
++    ///   (on Windows, clears `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` for overlay windows).
      pub fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
          self.platform_window.set_input_region(region);
      }
@@ -113,6 +114,11 @@ index 605c2b5..01aeb7a 100644
 +    /// (`WDA_EXCLUDEFROMCAPTURE` on Windows; no-op on other platforms).
 +    pub fn set_exclude_from_capture(&self, exclude: bool) {
 +        self.platform_window.set_exclude_from_capture(exclude);
++    }
++
++    /// Show or hide an overlay window without destroying its GPU resources.
++    pub fn set_overlay_visible(&self, visible: bool, focus: bool) {
++        self.platform_window.set_overlay_visible(visible, focus);
 +    }
 +
 +    /// Update a Wayland layer-shell surface's anchor edges at runtime.
@@ -353,7 +359,7 @@ index 8ef9a9b..69260be 100644
          let x_screen_index = params
              .display_id
 diff --git a/crates/gpui_windows/src/events.rs b/crates/gpui_windows/src/events.rs
-index 6c7bb06..7cd11cb 100644
+index 6c7bb06..3a2aacc 100644
 --- a/crates/gpui_windows/src/events.rs
 +++ b/crates/gpui_windows/src/events.rs
 @@ -94,7 +94,11 @@ impl WindowsWindowInner {
@@ -379,12 +385,16 @@ index 6c7bb06..7cd11cb 100644
          if !self.hide_title_bar || self.state.is_fullscreen() || wparam.0 == 0 {
              return None;
          }
-@@ -997,6 +1004,9 @@ impl WindowsWindowInner {
+@@ -997,6 +1004,13 @@ impl WindowsWindowInner {
      }
  
      fn handle_hit_test_msg(&self, handle: HWND, lparam: LPARAM) -> Option<isize> {
 +        if self.is_overlay {
-+            return Some(HTCLIENT as isize);
++            return Some(if self.state.click_through.get() {
++                HTTRANSPARENT as isize
++            } else {
++                HTCLIENT as isize
++            });
 +        }
          if self.state.is_fullscreen() {
              return None;
@@ -405,19 +415,20 @@ index 5332589..fd55944 100644
          WindowsDisplay::primary_monitor().map(|display| Rc::new(display) as Rc<dyn PlatformDisplay>)
      }
 diff --git a/crates/gpui_windows/src/window.rs b/crates/gpui_windows/src/window.rs
-index c617e5a..3bb616d 100644
+index c617e5a..7d33170 100644
 --- a/crates/gpui_windows/src/window.rs
 +++ b/crates/gpui_windows/src/window.rs
-@@ -94,6 +94,8 @@ pub struct WindowsWindowState {
+@@ -94,6 +94,9 @@ pub struct WindowsWindowState {
      pub pointer_lock: RefCell<Option<Box<dyn FnMut(f32, f32)>>>,
      pub cursor_clip: Cell<Option<Bounds<Pixels>>>,
      pub pending_url_drag: RefCell<Option<(String, Option<String>)>>,
 +    pub no_activate: Cell<bool>,
++    pub click_through: Cell<bool>,
 +    pub disable_direct_composition: bool,
  }
  
  pub(crate) struct WindowsWindowInner {
-@@ -104,6 +106,7 @@ pub(crate) struct WindowsWindowInner {
+@@ -104,6 +107,7 @@ pub(crate) struct WindowsWindowInner {
      system_settings: WindowsSystemSettings,
      pub(crate) handle: AnyWindowHandle,
      pub(crate) hide_title_bar: bool,
@@ -425,32 +436,35 @@ index c617e5a..3bb616d 100644
      pub(crate) is_movable: bool,
      pub(crate) is_resizable: bool,
      pub(crate) is_minimizable: bool,
-@@ -125,6 +128,7 @@ impl WindowsWindowState {
+@@ -125,6 +129,8 @@ impl WindowsWindowState {
          min_size: Option<Size<Pixels>>,
          appearance: WindowAppearance,
          disable_direct_composition: bool,
 +        no_activate: bool,
++        click_through: bool,
          invalidate_devices: Arc<AtomicBool>,
          draw_coordinator: Rc<DrawCoordinator>,
      ) -> Result<Self> {
-@@ -199,6 +203,8 @@ impl WindowsWindowState {
+@@ -199,6 +205,9 @@ impl WindowsWindowState {
              pointer_lock: RefCell::new(None),
              cursor_clip: Cell::new(None),
              pending_url_drag: RefCell::new(None),
 +            no_activate: Cell::new(no_activate),
++            click_through: Cell::new(click_through),
 +            disable_direct_composition,
          })
      }
  
-@@ -284,6 +290,7 @@ impl WindowsWindowInner {
+@@ -284,6 +293,8 @@ impl WindowsWindowInner {
              context.min_size,
              context.appearance,
              context.disable_direct_composition,
 +            context.no_activate,
++            context.click_through,
              context.invalidate_devices.clone(),
              context.draw_coordinator.clone(),
          )?;
-@@ -295,6 +302,7 @@ impl WindowsWindowInner {
+@@ -295,6 +306,7 @@ impl WindowsWindowInner {
              state,
              handle: context.handle,
              hide_title_bar: context.hide_title_bar,
@@ -458,16 +472,17 @@ index c617e5a..3bb616d 100644
              is_movable: context.is_movable,
              is_resizable: context.is_resizable,
              is_minimizable: context.is_minimizable,
-@@ -557,6 +565,8 @@ struct WindowCreateContext {
+@@ -557,6 +569,9 @@ struct WindowCreateContext {
      inner: Option<Result<Rc<WindowsWindowInner>>>,
      handle: AnyWindowHandle,
      hide_title_bar: bool,
 +    is_overlay: bool,
 +    no_activate: bool,
++    click_through: bool,
      display: WindowsDisplay,
      is_movable: bool,
      is_resizable: bool,
-@@ -632,7 +642,23 @@ impl WindowsWindow {
+@@ -632,7 +647,20 @@ impl WindowsWindow {
                  .unwrap_or(""),
          );
  
@@ -478,30 +493,37 @@ index c617e5a..3bb616d 100644
 +        };
 +        let is_overlay = overlay_opts.is_some();
 +        let no_activate = overlay_opts.as_ref().is_some_and(|o| o.no_activate);
++        let click_through = overlay_opts.as_ref().is_some_and(|o| o.click_through);
 +
-+        let (mut dwexstyle, dwstyle) = if let Some(opts) = &overlay_opts {
-+            let mut ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-+            if opts.click_through {
-+                ex |= WS_EX_TRANSPARENT;
-+            }
-+            if opts.no_activate {
-+                ex |= WS_EX_NOACTIVATE;
-+            }
-+            (ex, WS_POPUP)
++        let (mut dwexstyle, dwstyle) = if is_overlay {
++            (
++                overlay_ex_style(click_through, no_activate, disable_direct_composition),
++                WS_POPUP,
++            )
 +        } else if params.kind == WindowKind::PopUp {
              (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WINDOW_STYLE(0x0))
          } else {
              let mut dwstyle = WS_SYSMENU;
-@@ -670,6 +696,8 @@ impl WindowsWindow {
+@@ -653,7 +681,7 @@ impl WindowsWindow {
+ 
+             (dwexstyle, dwstyle)
+         };
+-        if !disable_direct_composition {
++        if !is_overlay && !disable_direct_composition {
+             dwexstyle |= WS_EX_NOREDIRECTIONBITMAP;
+         }
+ 
+@@ -670,6 +698,9 @@ impl WindowsWindow {
              inner: None,
              handle,
              hide_title_bar,
 +            is_overlay,
 +            no_activate,
++            click_through,
              display,
              is_movable: params.is_movable,
              is_resizable: params.is_resizable,
-@@ -712,23 +740,53 @@ impl WindowsWindow {
+@@ -712,23 +743,56 @@ impl WindowsWindow {
          let hwnd = creation_result?;
          let this = this.unwrap();
  
@@ -520,6 +542,9 @@ index c617e5a..3bb616d 100644
 -                placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
 +        if is_overlay {
 +            configure_overlay_dwm(hwnd);
++            if click_through {
++                unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) }.log_err();
++            }
 +            if overlay_opts.as_ref().is_some_and(|o| o.exclude_from_capture) {
 +                unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }.log_err();
 +            }
@@ -568,7 +593,7 @@ index c617e5a..3bb616d 100644
          }
  
          Ok(Self(this))
-@@ -766,7 +824,9 @@ impl Drop for WindowsWindow {
+@@ -766,7 +830,9 @@ impl Drop for WindowsWindow {
                  this.dialog_owner.when_idle().await;
                  let handle = this.hwnd;
                  unsafe {
@@ -579,7 +604,7 @@ index c617e5a..3bb616d 100644
                      DestroyWindow(handle).log_err();
                  }
              })
-@@ -1067,7 +1127,13 @@ impl PlatformWindow for WindowsWindow {
+@@ -1067,7 +1133,13 @@ impl PlatformWindow for WindowsWindow {
                  set_window_composition_attribute(hwnd, None, 0);
              }
              WindowBackgroundAppearance::Transparent => {
@@ -594,13 +619,14 @@ index c617e5a..3bb616d 100644
              }
              WindowBackgroundAppearance::Blurred => {
                  set_window_composition_attribute(hwnd, Some((0, 0, 0, 0)), 4);
-@@ -1241,6 +1307,92 @@ impl PlatformWindow for WindowsWindow {
+@@ -1241,6 +1313,118 @@ impl PlatformWindow for WindowsWindow {
          let _ = unsafe { MessageBeep(MB_OK) };
      }
  
 +    fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
 +        let click_through = matches!(region, Some([]));
 +        let is_overlay = self.is_overlay;
++        self.state.click_through.set(click_through);
 +        if is_overlay {
 +            self.state.no_activate.set(click_through);
 +        }
@@ -610,20 +636,23 @@ index c617e5a..3bb616d 100644
 +            .spawn(async move {
 +                unsafe {
 +                    let mut ex_style = get_window_long(hwnd, GWL_EXSTYLE);
++                    let layered = WS_EX_LAYERED.0 as isize;
 +                    let transparent = WS_EX_TRANSPARENT.0 as isize;
 +                    let no_activate = WS_EX_NOACTIVATE.0 as isize;
 +                    if click_through {
-+                        ex_style |= transparent;
++                        ex_style |= layered | transparent;
 +                        if is_overlay {
 +                            ex_style |= no_activate;
 +                        }
++                        set_window_long(hwnd, GWL_EXSTYLE, ex_style);
++                        SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA).log_err();
 +                    } else {
-+                        ex_style &= !transparent;
++                        ex_style &= !(layered | transparent);
 +                        if is_overlay {
 +                            ex_style &= !no_activate;
 +                        }
++                        set_window_long(hwnd, GWL_EXSTYLE, ex_style);
 +                    }
-+                    set_window_long(hwnd, GWL_EXSTYLE, ex_style);
 +                    let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED;
 +                    let insert_after = if is_overlay {
 +                        Some(HWND_TOPMOST)
@@ -684,13 +713,55 @@ index c617e5a..3bb616d 100644
 +        unsafe { SetWindowDisplayAffinity(self.0.hwnd, affinity) }.log_err();
 +    }
 +
++    fn set_overlay_visible(&self, visible: bool, focus: bool) {
++        let hwnd = self.0.hwnd;
++        unsafe {
++            if visible {
++                let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
++                if !focus || self.state.no_activate.get() {
++                    flags |= SWP_NOACTIVATE;
++                }
++                SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags).log_err();
++                if focus && !self.state.no_activate.get() {
++                    let _ = SetForegroundWindow(hwnd);
++                }
++                let _ = InvalidateRect(Some(hwnd), None, false);
++            } else {
++                let _ = ShowWindow(hwnd, SW_HIDE);
++            }
++        }
++        if visible {
++            request_vsync();
++        }
++    }
++
      fn set_pointer_lock(&self, on_delta: Option<Box<dyn FnMut(f32, f32)>>) {
          self.0.set_pointer_lock(on_delta);
      }
-@@ -1895,6 +2047,32 @@ fn set_window_composition_attribute(hwnd: HWND, color: Option<Color>, state: u32
+@@ -1895,6 +2079,52 @@ fn set_window_composition_attribute(hwnd: HWND, color: Option<Color>, state: u32
  // When the platform title bar is hidden, Windows may think that our application is meant to appear 'fullscreen'
  // and will stop the taskbar from appearing on top of our window. Prevent this.
  // https://devblogs.microsoft.com/oldnewthing/20250522-00/?p=111211
++fn overlay_ex_style(
++    click_through: bool,
++    no_activate: bool,
++    disable_direct_composition: bool,
++) -> WINDOW_EX_STYLE {
++    let mut ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
++    if click_through {
++        // On Windows, WS_EX_TRANSPARENT only bypasses cross-process hit-testing
++        // when combined with WS_EX_LAYERED.
++        ex |= WS_EX_LAYERED | WS_EX_TRANSPARENT;
++    }
++    if no_activate {
++        ex |= WS_EX_NOACTIVATE;
++    }
++    if !disable_direct_composition {
++        ex |= WS_EX_NOREDIRECTIONBITMAP;
++    }
++    ex
++}
++
 +fn configure_overlay_dwm(hwnd: HWND) {
 +    unsafe {
 +        let corners = DWMWCP_DONOTROUND;
@@ -720,3 +791,33 @@ index c617e5a..3bb616d 100644
  fn set_non_rude_hwnd(hwnd: HWND, non_rude: bool) {
      if non_rude {
          unsafe { SetPropW(hwnd, w!("NonRudeHWND"), Some(HANDLE(1 as _))) }.log_err();
+@@ -1977,4 +2207,29 @@ mod tests {
+             1
+         );
+     }
++
++    #[test]
++    fn test_overlay_ex_style_click_through_sets_layered_and_transparent() {
++        use super::overlay_ex_style;
++        use windows::Win32::UI::WindowsAndMessaging::{
++            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
++            WS_EX_TOPMOST, WS_EX_TRANSPARENT,
++        };
++
++        let passive = overlay_ex_style(true, true, false);
++        assert!(passive.contains(WS_EX_LAYERED));
++        assert!(passive.contains(WS_EX_TRANSPARENT));
++        assert!(passive.contains(WS_EX_NOACTIVATE));
++        assert!(passive.contains(WS_EX_TOPMOST));
++        assert!(passive.contains(WS_EX_TOOLWINDOW));
++        assert!(passive.contains(WS_EX_NOREDIRECTIONBITMAP));
++
++        let interactive = overlay_ex_style(false, false, false);
++        assert!(!interactive.contains(WS_EX_LAYERED));
++        assert!(!interactive.contains(WS_EX_TRANSPARENT));
++        assert!(!interactive.contains(WS_EX_NOACTIVATE));
++        assert!(interactive.contains(WS_EX_TOPMOST));
++        assert!(interactive.contains(WS_EX_TOOLWINDOW));
++        assert!(interactive.contains(WS_EX_NOREDIRECTIONBITMAP));
++    }
+ }

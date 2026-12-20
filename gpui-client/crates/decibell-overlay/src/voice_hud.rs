@@ -6,7 +6,9 @@
 use std::collections::HashMap;
 
 use decibell_common::UserAvatar;
-use decibell_core::config::{OverlayLayout, OverlaySettings, VoiceOverlayStyle};
+use decibell_core::config::{
+    OverlayLayout, OverlaySettings, VoiceOverlayDisplayMode, VoiceOverlayStyle,
+};
 use decibell_core::hotkeys::Action;
 use decibell_model::Model;
 use decibell_model::ids::Uid;
@@ -30,6 +32,26 @@ const OUTER_CLEARANCE: f32 = 2.0;
 const DPI_SAFETY_SLACK: f32 = 4.0;
 const SPEAKING_TRANSITION: Transition = Transition::new(90, EASE_OUT);
 const ENTER_TRANSITION: Transition = Transition::new(160, POP);
+const IDLE_PARTICIPANT_OPACITY: f32 = 0.50;
+const IDLE_AVATAR_VEIL_ALPHA: f32 = 0.28;
+
+pub(crate) fn should_dim_idle(display_mode: VoiceOverlayDisplayMode) -> bool {
+    display_mode != VoiceOverlayDisplayMode::OnlySpeaking
+}
+
+pub(crate) fn idle_participant_opacity(display_mode: VoiceOverlayDisplayMode, speak_t: f32) -> f32 {
+    if !should_dim_idle(display_mode) {
+        return 1.0;
+    }
+    IDLE_PARTICIPANT_OPACITY + (1.0 - IDLE_PARTICIPANT_OPACITY) * speak_t.clamp(0.0, 1.0)
+}
+
+pub(crate) fn idle_avatar_veil_alpha(display_mode: VoiceOverlayDisplayMode, speak_t: f32) -> f32 {
+    if !should_dim_idle(display_mode) {
+        return 0.0;
+    }
+    IDLE_AVATAR_VEIL_ALPHA * (1.0 - speak_t.clamp(0.0, 1.0))
+}
 
 /// Single-source-of-truth outer box size for an avatar wrapped in `p(1.5 * scale) + border_2()`.
 pub(crate) fn avatar_box_px(scale: f32) -> f32 {
@@ -256,6 +278,7 @@ struct VoiceRowView {
     data: OverlayParticipant,
     layout: OverlayLayout,
     voice_style: VoiceOverlayStyle,
+    display_mode: VoiceOverlayDisplayMode,
     show_avatars: bool,
     show_names: bool,
     compact: bool,
@@ -286,6 +309,7 @@ impl VoiceRowView {
             data,
             layout: settings.voice.layout,
             voice_style: settings.voice.style,
+            display_mode: settings.voice.display_mode,
             show_avatars: settings.voice.show_avatars,
             show_names: settings.voice.show_names,
             compact: settings.style.compact,
@@ -298,6 +322,7 @@ impl VoiceRowView {
     fn sync(&mut self, data: OverlayParticipant, settings: &OverlaySettings, cx: &mut Context<Self>) {
         let layout = settings.voice.layout;
         let voice_style = settings.voice.style;
+        let display_mode = settings.voice.display_mode;
         let show_avatars = settings.voice.show_avatars;
         let show_names = settings.voice.show_names;
         let compact = settings.style.compact;
@@ -306,6 +331,7 @@ impl VoiceRowView {
         if self.data != data
             || self.layout != layout
             || self.voice_style != voice_style
+            || self.display_mode != display_mode
             || self.show_avatars != show_avatars
             || self.show_names != show_names
             || self.compact != compact
@@ -315,6 +341,7 @@ impl VoiceRowView {
             self.data = data;
             self.layout = layout;
             self.voice_style = voice_style;
+            self.display_mode = display_mode;
             self.show_avatars = show_avatars;
             self.show_names = show_names;
             self.compact = compact;
@@ -348,6 +375,9 @@ impl Render for VoiceRowView {
 
         let scale = self.scale;
         let avatar_sz = OVERLAY_AVATAR_PX * scale;
+        let dim_idle = should_dim_idle(self.display_mode);
+        let activity_opacity = idle_participant_opacity(self.display_mode, speak_t);
+        let veil_alpha = idle_avatar_veil_alpha(self.display_mode, speak_t);
         let ring_color = theme.color_success.opacity(speak_t);
         let muted = self.data.state.muted || self.data.state.server_muted;
         let deafened = self.data.state.deafened || self.data.state.server_deafened;
@@ -356,16 +386,32 @@ impl Render for VoiceRowView {
 
         let pill_bg = motion::mix(theme.t_sidebar, theme.t_raised, speak_t).opacity(0.94);
         let pill_border = motion::mix(theme.t_border, theme.color_success.opacity(0.75), speak_t);
+        let avatar_radius = theme.avatar_radius(px(avatar_sz));
+        let make_avatar = || {
+            div()
+                .relative()
+                .rounded(avatar_radius)
+                .overflow_hidden()
+                .child(UserAvatar::new(self.uid, self.data.name.clone(), avatar_sz))
+                .when(veil_alpha > 0.01, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .bg(theme.t_sidebar.opacity(veil_alpha)),
+                    )
+                })
+        };
 
         let avatar_el = self.show_avatars.then(|| {
             div()
                 .flex_none()
-                .rounded(theme.avatar_radius(px(avatar_sz)) + px(2.0))
+                .rounded(avatar_radius + px(2.0))
                 .p(px(1.5 * scale))
                 .border_2()
                 .border_color(ring_color)
                 .when(is_transparent, |this| this.shadow(theme.shadow_raised.clone()))
-                .child(UserAvatar::new(self.uid, self.data.name.clone(), avatar_sz))
+                .child(make_avatar())
         });
 
         let badges = div()
@@ -444,7 +490,7 @@ impl Render for VoiceRowView {
             8.0
         }) * scale;
 
-        let name_color = if is_transparent {
+        let name_color = if is_transparent && !dim_idle {
             motion::mix(theme.color_text_primary, theme.color_text_bright, speak_t)
         } else {
             motion::mix(theme.color_text_secondary, theme.color_text_bright, speak_t)
@@ -482,7 +528,7 @@ impl Render for VoiceRowView {
                             .shadow(theme.shadow_raised.clone())
                     });
                 tile = tile
-                    .child(UserAvatar::new(self.uid, self.data.name.clone(), avatar_sz))
+                    .child(make_avatar())
                     .when(deafened || muted, |this| {
                         this.child(
                             div()
@@ -577,7 +623,7 @@ impl Render for VoiceRowView {
             }
         };
 
-        inner.opacity(enter_t)
+        inner.opacity(enter_t * activity_opacity)
     }
 }
 
@@ -1038,6 +1084,39 @@ mod tests {
                 );
                 assert!(h7 > h1);
                 assert!(h12 > h7);
+            }
+        }
+    }
+
+    #[test]
+    fn idle_dimming_applies_only_when_all_participants_can_be_shown() {
+        let eps = 1e-5;
+        for (mode, expect_dim) in [
+            (VoiceOverlayDisplayMode::OnlySpeaking, false),
+            (VoiceOverlayDisplayMode::SpeakingFirst, true),
+            (VoiceOverlayDisplayMode::All, true),
+        ] {
+            let o0 = idle_participant_opacity(mode, 0.0);
+            let o_mid = idle_participant_opacity(mode, 0.5);
+            let o1 = idle_participant_opacity(mode, 1.0);
+            let v0 = idle_avatar_veil_alpha(mode, 0.0);
+            let v_mid = idle_avatar_veil_alpha(mode, 0.5);
+            let v1 = idle_avatar_veil_alpha(mode, 1.0);
+
+            if expect_dim {
+                assert!((o0 - IDLE_PARTICIPANT_OPACITY).abs() < eps);
+                assert!((o_mid - 0.75).abs() < eps);
+                assert!((o1 - 1.0).abs() < eps);
+                assert!((v0 - IDLE_AVATAR_VEIL_ALPHA).abs() < eps);
+                assert!((v_mid - IDLE_AVATAR_VEIL_ALPHA * 0.5).abs() < eps);
+                assert!(v1.abs() < eps);
+            } else {
+                assert!((o0 - 1.0).abs() < eps);
+                assert!((o_mid - 1.0).abs() < eps);
+                assert!((o1 - 1.0).abs() < eps);
+                assert!(v0.abs() < eps);
+                assert!(v_mid.abs() < eps);
+                assert!(v1.abs() < eps);
             }
         }
     }
