@@ -409,21 +409,27 @@ impl Render for UserPanel {
                             this.child(
                                 div()
                                     .id("user-panel-studio-badge")
+                                    .flex()
                                     .flex_none()
+                                    .h(px(16.))
+                                    .items_center()
                                     .relative()
                                     .children(crate::probes::probe("user-panel-studio"))
                                     .rounded(t.radius_sm)
-                                    .bg(t.color_accent.opacity(0.14))
-                                    .px_1()
-                                    .py(px(1.))
+                                    .border_1()
+                                    .border_color(t.color_accent.opacity(0.30))
+                                    .bg(t.color_accent.opacity(0.10))
+                                    .px(px(5.))
                                     .tooltip(title_tooltip("Music / Studio Mode — unprocessed stereo audio"))
                                     .child(
                                         Label::new("STUDIO")
                                             .font(FontRole::Meta)
-                                            .size(8.5)
-                                            .weight(700.)
+                                            .size(9.)
+                                            .line_height(9.)
+                                            .weight(600.)
                                             .tracking(0.05)
-                                            .color(t.color_accent_bright),
+                                            .color(t.color_accent_bright)
+                                            .nowrap(),
                                     ),
                             )
                         }),

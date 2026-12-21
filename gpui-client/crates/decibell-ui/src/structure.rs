@@ -105,18 +105,17 @@ impl RenderOnce for Heading {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BadgeTone {
-    /// `bg-accent-soft px-1.5 py-px text-[11px] font-semibold text-accent-bright`.
+    /// Subtle hairline accent pill.
     Accent,
-    /// `bg-accent-mid px-1.5 py-0.5 text-[11px] font-semibold text-accent-bright` ("this window").
+    /// Emphasized accent pill ("this window").
     AccentMid,
-    /// `bg-error/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-error`.
+    /// Compact uppercase error tag.
     Error,
-    /// `bg-accent-soft px-2 py-0.5 text-[12px] font-medium text-accent-bright` (a value readout:
-    /// "120 ms").
+    /// Numeric value readout ("120 ms").
     Value,
 }
 
-/// A small `rounded-sm` pill.
+/// A crisp hairline capsule badge in the client's UI sans face.
 ///
 /// ```ignore
 /// Badge::new("this window").tone(BadgeTone::AccentMid)
@@ -144,11 +143,51 @@ impl Badge {
 impl RenderOnce for Badge {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
-        let (bg, color, size, weight, py, px_, upper) = match self.tone {
-            BadgeTone::Accent => (theme.color_accent_soft, theme.color_accent_bright, 11., 600., 1., 6., false),
-            BadgeTone::AccentMid => (theme.color_accent_mid, theme.color_accent_bright, 11., 600., 2., 6., false),
-            BadgeTone::Error => (theme.color_error.opacity(0.15), theme.color_error, 10., 600., 2., 6., true),
-            BadgeTone::Value => (theme.color_accent_soft, theme.color_accent_bright, 12., 500., 2., 8., false),
+        let (bg, border, color, size, weight, py, px_, radius, upper) = match self.tone {
+            BadgeTone::Accent => (
+                theme.color_accent.opacity(0.09),
+                theme.color_accent.opacity(0.28),
+                theme.color_accent_bright,
+                11.,
+                500.,
+                1.5,
+                6.,
+                theme.radius_md,
+                false,
+            ),
+            BadgeTone::AccentMid => (
+                theme.color_accent.opacity(0.15),
+                theme.color_accent.opacity(0.36),
+                theme.color_accent_bright,
+                11.,
+                600.,
+                1.5,
+                6.5,
+                theme.radius_md,
+                false,
+            ),
+            BadgeTone::Error => (
+                theme.color_error.opacity(0.10),
+                theme.color_error.opacity(0.30),
+                theme.color_error,
+                9.5,
+                600.,
+                1.5,
+                5.5,
+                theme.radius_sm,
+                true,
+            ),
+            BadgeTone::Value => (
+                theme.color_accent.opacity(0.09),
+                theme.color_accent.opacity(0.26),
+                theme.color_accent_bright,
+                11.5,
+                500.,
+                1.5,
+                7.,
+                theme.radius_md,
+                false,
+            ),
         };
         let text = if upper {
             SharedString::from(self.text.to_uppercase())
@@ -156,12 +195,16 @@ impl RenderOnce for Badge {
             self.text
         };
         div()
+            .flex()
             .flex_none()
-            .rounded(theme.radius_sm)
+            .items_center()
+            .rounded(radius)
+            .border_1()
+            .border_color(border)
             .bg(bg)
             .px(px(px_))
             .py(px(py))
-            .child(Label::new(text).size(size).weight(weight).color(color))
+            .child(Label::new(text).size(size).weight(weight).color(color).nowrap())
     }
 }
 

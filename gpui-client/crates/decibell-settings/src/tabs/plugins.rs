@@ -88,14 +88,17 @@ impl PluginsTab {
         };
         div()
             .flex()
+            .flex_none()
+            .h(px(22.))
             .items_center()
+            .gap_1p5()
             .px_2()
-            .py(px(2.))
-            .rounded(px(4.))
+            .rounded(theme.radius_md)
             .border_1()
-            .border_color(color.opacity(0.45))
-            .bg(color.opacity(0.12))
-            .child(Label::new(SharedString::from(label)).size(11.).weight(600.).color(color).nowrap())
+            .border_color(color.opacity(0.28))
+            .bg(color.opacity(0.09))
+            .child(div().size(px(5.5)).flex_none().rounded_full().bg(color))
+            .child(Label::new(SharedString::from(label)).size(11.).weight(500.).color(color).nowrap())
     }
 
     fn render_plugin_card(

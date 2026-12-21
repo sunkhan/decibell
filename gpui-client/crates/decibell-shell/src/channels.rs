@@ -405,21 +405,35 @@ fn participant_badges(
     t: &Ink,
 ) -> impl IntoElement + use<> {
     let server_badge = (state.server_muted || state.server_deafened || state.suppressed).then(|| {
-        let (text, title) = if state.server_deafened {
-            ("SRV DEAF", "Server deafened by a moderator")
+        let (text, title, color) = if state.server_deafened {
+            ("SRV DEAF", "Server deafened by a moderator", t.color_error)
         } else if !state.server_muted && state.suppressed {
-            ("NO SPEAK", "Can't speak in this channel")
+            ("NO SPEAK", "Can't speak in this channel", t.color_warning)
         } else {
-            ("SRV MUTE", "Server muted by a moderator")
+            ("SRV MUTE", "Server muted by a moderator", t.color_error)
         };
         div()
             .id(title)
+            .flex()
+            .flex_none()
+            .h(px(16.))
+            .items_center()
             .rounded(t.radius_sm)
-            .bg(t.color_error.opacity(0.15))
-            .px_1()
-            .py(px(1.))
+            .border_1()
+            .border_color(color.opacity(0.28))
+            .bg(color.opacity(0.10))
+            .px(px(5.))
             .tooltip(title_tooltip(title))
-            .child(Label::new(text).size(9.).weight(600.).tracking(0.04).color(t.color_error))
+            .child(
+                Label::new(text)
+                    .font(FontRole::Meta)
+                    .size(9.)
+                    .line_height(9.)
+                    .weight(600.)
+                    .tracking(0.05)
+                    .color(color)
+                    .nowrap(),
+            )
     });
     div()
         .ml_auto()

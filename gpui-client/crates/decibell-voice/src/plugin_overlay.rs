@@ -6,13 +6,13 @@
 
 use decibell_model::Model;
 use decibell_plugins::{OverlayCard, RichSpan, StatIcon, StatItem, StatusBadge, Tone, Widget};
-use decibell_ui::{ActiveTheme as _, Label};
+use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, title_tooltip};
 use gpui::{
     AnyElement, App, Bounds, Hsla, MouseButton, Pixels, Point, SharedString, div, hsla,
     prelude::*, px, rgb, svg,
 };
 
-use crate::scrim::{self, black, white};
+use crate::scrim::{self, white};
 use crate::zoom::StreamZoom;
 
 const TOOLTIP_WIDTH: f32 = 368.;
@@ -718,11 +718,11 @@ pub fn render_inspector_drawer(
             .w(px(INSPECTOR_WIDTH))
             .flex()
             .flex_col()
-            .rounded(theme.radius_md)
+            .rounded(px(7.))
             .border_1()
-            .border_color(white(0.14))
-            .bg(hsla(0., 0., 0.04, 0.92))
-            .shadow_lg()
+            .border_color(scrim::hud_border())
+            .bg(scrim::hud_bg())
+            .shadow(theme.shadow_float.clone())
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_, _, cx| cx.stop_propagation())
@@ -784,9 +784,10 @@ pub fn render_inspector_drawer(
     )
 }
 
-/// Compact toggle pills mounted inside the focused stream's top-left scrim row.
+/// Segmented interactive plugin toggle capsule mounted at the top left of focused streams.
 pub fn render_scrim_pills(model: &Model, cx: &App) -> Vec<AnyElement> {
     let plugins = model.plugins.read(cx);
+    let theme = cx.theme();
     let mut out = Vec::new();
     if let Some((_, scene)) = plugins.active_overlay() {
         let visible = plugins.overlay_visible();
@@ -798,58 +799,100 @@ pub fn render_scrim_pills(model: &Model, cx: &App) -> Vec<AnyElement> {
             .map(|b| b.label.clone())
             .unwrap_or_else(|| "Overlay".into());
         let entity_vis = model.plugins.clone();
-        out.push(
-            div()
-                .id("plugin-overlay-toggle")
+        let accent = theme.color_accent;
+        let active_bg = accent.opacity(0.16);
+        let active_hover = accent.opacity(0.24);
+        let idle_hover = white(0.08);
+        let vis_seg = div()
+            .id("plugin-overlay-toggle")
+            .h(px(24.))
+            .px_2()
+            .rounded(px(5.))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .when(visible, |d| d.bg(active_bg))
+            .hover(move |s| s.bg(if visible { active_hover } else { idle_hover }))
+            .tooltip(title_tooltip(if visible { "Hide plugin overlay" } else { "Show plugin overlay" }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                entity_vis.update(cx, |p, cx| p.toggle_overlay_visible(cx));
+            })
+            .child(
+                div()
+                    .size(px(6.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(if visible { accent } else { theme.color_text_faint }),
+            )
+            .child(
+                Label::new(SharedString::from(label))
+                    .font(FontRole::Meta)
+                    .size(11.5)
+                    .weight(500.)
+                    .color(if visible { theme.color_text_bright } else { theme.color_text_secondary })
+                    .nowrap(),
+            );
+
+        let mut capsule = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(28.))
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(scrim::hud_border())
+            .bg(scrim::hud_bg())
+            .shadow(theme.shadow_float.clone())
+            .child(vis_seg);
+
+        if has_inspector {
+            let entity_ins = model.plugins.clone();
+            let ins_seg = div()
+                .id("plugin-inspector-toggle")
+                .h(px(24.))
+                .px_2()
+                .rounded(px(5.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(5.))
                 .cursor_pointer()
+                .when(inspector_open, |d| d.bg(active_bg))
+                .hover(move |s| s.bg(if inspector_open { active_hover } else { idle_hover }))
+                .tooltip(title_tooltip(if inspector_open { "Hide inspector" } else { "Open inspector" }))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
-                    entity_vis.update(cx, |p, cx| p.toggle_overlay_visible(cx));
+                    entity_ins.update(cx, |p, cx| p.toggle_inspector(cx));
                 })
                 .child(
-                    scrim::scrim_lg(cx)
-                        .border_1()
-                        .border_color(if visible { white(0.28) } else { white(0.08) })
-                        .bg(if visible { black(0.75) } else { black(0.45) })
-                        .child(scrim::scrim_text(
-                            format!("{} · {}", label, if visible { "On" } else { "Off" }),
-                            if visible { white(0.95) } else { white(0.55) },
-                            cx,
-                        )),
+                    Icon::new(IconName::ShellPanel)
+                        .size(px(12.))
+                        .color(if inspector_open { theme.color_accent_bright } else { theme.color_text_secondary }),
                 )
-                .into_any_element(),
-        );
-        if has_inspector {
-            let entity_ins = model.plugins.clone();
-            out.push(
-                div()
-                    .id("plugin-inspector-toggle")
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        entity_ins.update(cx, |p, cx| p.toggle_inspector(cx));
-                    })
-                    .child(
-                        scrim::scrim_lg(cx)
-                            .border_1()
-                            .border_color(if inspector_open { white(0.32) } else { white(0.1) })
-                            .child(scrim::scrim_text(
-                                if inspector_open { "Hide Inspector" } else { "Inspector" },
-                                white(0.9),
-                                cx,
-                            )),
-                    )
-                    .into_any_element(),
-            );
+                .child(
+                    Label::new("Inspector")
+                        .font(FontRole::Meta)
+                        .size(11.5)
+                        .weight(500.)
+                        .color(if inspector_open { theme.color_text_bright } else { theme.color_text_secondary })
+                        .nowrap(),
+                );
+            capsule = capsule.child(scrim::hud_divider()).child(ins_seg);
         }
+        out.push(capsule.into_any_element());
     } else if let Some(first_unknown) = plugins.unknown_plugins().iter().next() {
         out.push(
             scrim::scrim_lg(cx)
                 .child(scrim::scrim_text(
                     format!("Overlay available: {first_unknown}"),
-                    white(0.75),
+                    theme.color_text_secondary,
                     cx,
                 ))
                 .into_any_element(),

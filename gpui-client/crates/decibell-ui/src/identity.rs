@@ -297,8 +297,7 @@ impl RenderOnce for StatusDot {
     }
 }
 
-/// "● Online" (`StatusPill`): `inline-flex items-center gap-1.5 rounded-sm px-2 py-0.5
-/// text-[11px] font-medium`, tinted by the status (`bg-success/15 text-success` …).
+/// "● Online" (`StatusPill`): a 22 px hairline capsule tinted by presence.
 #[derive(IntoElement)]
 pub struct StatusPill {
     presence: Presence,
@@ -317,14 +316,16 @@ impl RenderOnce for StatusPill {
         div()
             .flex()
             .flex_none()
+            .h(px(22.))
             .items_center()
             .gap_1p5()
-            .rounded(theme.radius_sm)
-            .bg(color.opacity(0.15))
+            .rounded(theme.radius_md)
+            .border_1()
+            .border_color(color.opacity(0.28))
+            .bg(color.opacity(0.09))
             .px_2()
-            .py_0p5()
-            .child(div().size_1p5().rounded_full().bg(color))
-            .child(Label::new(self.presence.label()).size(11.).weight(500.).color(color))
+            .child(div().size_1p5().flex_none().rounded_full().bg(color))
+            .child(Label::new(self.presence.label()).size(11.).weight(500.).color(color).nowrap())
     }
 }
 

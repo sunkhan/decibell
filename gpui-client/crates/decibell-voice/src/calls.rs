@@ -841,16 +841,23 @@ impl Render for CallStage {
                     .child(peer_chip(me, true, cx))
                     .child(peer_chip(peer, false, cx))
             });
+            let plugin_pills = crate::plugin_overlay::render_scrim_pills(&model, cx);
+            let has_plugin_pills = !plugin_pills.is_empty();
+            let stats_top = if has_plugin_pills { 48. } else { 12. };
             let stats = self.stats.then(|| {
-                info.as_ref().map(|i| div().absolute().left_3().top(px(56.)).child(stats_overlay(i, &viewer, self.rates, None, cx)))
+                info.as_ref().map(|i| div().absolute().left_3().top(px(stats_top)).child(stats_overlay(i, &viewer, self.rates, None, cx)))
             }).flatten();
+            let quality_capsule = info.as_ref().filter(|_| stage_w >= QUALITY_MIN_W).and_then(|i| scrim::quality_pill(i, true, cx));
             let status_on_video = (live && stage_w >= STATUS_MIN_W).then(|| {
+                let theme = cx.theme();
                 scrim::scrim_lg(cx)
-                    .child(div().size_2().rounded_full().bg(on_video_green()))
-                    .child(scrim::scrim_text(duration.clone(), white(1.), cx))
-                    .when_some(latency, |this, ms| this.child(scrim::scrim_text(format!("{ms} ms"), white(0.6), cx)))
+                    .child(div().size(px(6.)).flex_none().rounded_full().bg(on_video_green()))
+                    .child(scrim::scrim_text(duration.clone(), theme.color_text_bright, cx))
+                    .when_some(latency, |this, ms| {
+                        this.child(scrim::hud_divider()).child(scrim::scrim_text(format!("{ms} ms"), theme.color_text_secondary, cx))
+                    })
                     .when_some(verified, |this, v| {
-                        this.child(
+                        this.child(scrim::hud_divider()).child(
                             div()
                                 .id("call-verified-video")
                                 .tooltip(title_tooltip(verified_title(v, &peer_name)))
@@ -1172,19 +1179,20 @@ impl Render for CallStage {
                     .then(|| crate::plugin_overlay::render_inspector_drawer(&model, 12., call_bottom_inset, cx))
                     .flatten())
                 .children(stats)
-                .child(
-                    div()
-                        .absolute()
-                        .left_3()
-                        .top_3()
-                        .flex()
-                        .gap_1p5()
-                        .opacity(t)
-                        .when(t == 0., |this| this.invisible())
-                        .child(scrim::scrim_lg(cx).child(UserAvatar::new(uid, owner_name.clone(), 18.)).child(scrim::scrim_text(label, white(1.), cx)))
-                        .children(info.as_ref().filter(|_| stage_w >= QUALITY_MIN_W).and_then(|i| scrim::quality_pill(i, true, cx)))
-                        .children(crate::plugin_overlay::render_scrim_pills(&model, cx)),
-                )
+                .when(has_plugin_pills, |this| {
+                    this.child(
+                        div()
+                            .absolute()
+                            .left_3()
+                            .top_3()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .opacity(t)
+                            .when(t == 0., |this| this.invisible())
+                            .children(plugin_pills),
+                    )
+                })
                 .child(
                     div()
                         .id("call-video-controls")
@@ -1198,6 +1206,7 @@ impl Render for CallStage {
                         .opacity(t)
                         .when(t == 0., |this| this.invisible())
                         .when(fullscreen, |this| this.child(div().mr_1p5().child(Label::new("Esc to exit").size(11.).color(white(0.5)))))
+                        .children(quality_capsule)
                         .children(takeover_btn)
                         .children(status_on_video)
                         .child(overlay_button("call-stats", "Stream stats", IconName::StageStats, self.stats, cx, {
@@ -1603,16 +1612,12 @@ fn peer_chip(uid: Uid, local: bool, cx: &mut Context<CallStage>) -> impl IntoEle
     scrim::scrim_lg(cx)
         .id(("peer-chip", uid as u64))
         .pl_1()
+        .when(speaking, |this| this.border_color(on_video_green().opacity(0.55)))
         .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, _, cx| decibell_common::open_user_menu(uid, e.position, None, cx))
-        .child(
-            div()
-                .rounded(theme.avatar_radius(px(22.)))
-                .when(speaking, |this| this.shadow(crate::tiles::ring(on_video_green(), 2.)))
-                .child(UserAvatar::new(uid, name.clone(), 22.)),
-        )
-        .child(scrim::scrim_text(name, white(1.), cx))
-        .when(deafened, |this| this.child(Icon::new(IconName::StageHeadphonesOff).size(px(13.)).stroke_width(2.5).color(error)))
-        .when(!deafened && muted, |this| this.child(Icon::new(IconName::StageMicOff).size(px(13.)).stroke_width(2.5).color(error)))
+        .child(UserAvatar::new(uid, name.clone(), 20.))
+        .child(scrim::scrim_text(name, if speaking { theme.color_text_bright } else { theme.color_text_primary }, cx))
+        .when(deafened, |this| this.child(Icon::new(IconName::StageHeadphonesOff).size(px(13.)).stroke_width(2.0).color(error)))
+        .when(!deafened && muted, |this| this.child(Icon::new(IconName::StageMicOff).size(px(13.)).stroke_width(2.0).color(error)))
 }
 
 // ── a stand-in host (screens and self-tests only) ────────────────────────────────────────

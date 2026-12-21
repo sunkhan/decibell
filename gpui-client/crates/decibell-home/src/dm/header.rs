@@ -67,19 +67,21 @@ pub fn encryption_badge(f: &HeaderFacts, cx: &App) -> Option<AnyElement> {
             .id("dm-encryption-badge")
             .flex()
             .flex_none()
+            .h(px(22.))
             .items_center()
             .gap(px(5.))
-            .rounded(t.radius_sm)
+            .rounded(t.radius_md)
+            .border_1()
+            .border_color(color.opacity(0.28))
             .px_2()
-            .py_0p5()
-            .bg(color.opacity(0.15))
+            .bg(color.opacity(0.09))
             .tooltip(title_tooltip(title))
             .child(if on || missing {
                 lock_glyph(11., color)
             } else {
                 Icon::new(IconName::HomeLockOpen).size(px(11.)).color(color)
             })
-            .child(Label::new(label).font(FontRole::Channel).size(11.).weight(500.).color(color))
+            .child(Label::new(label).font(FontRole::Meta).size(11.).weight(500.).color(color).nowrap())
             .into_any_element(),
     )
 }

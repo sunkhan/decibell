@@ -187,8 +187,10 @@ impl Render for ParticipantTile {
             .max_w(px(d.width - 16.))
             .items_center()
             .gap_1p5()
-            .rounded(theme.radius_sm)
-            .bg(theme.color_bg_mid.opacity(0.8))
+            .rounded(theme.radius_md)
+            .border_1()
+            .border_color(theme.color_border)
+            .bg(theme.color_bg_dark.opacity(0.86))
             .px_2()
             .child(
                 div().min_w_0().child(
@@ -395,8 +397,10 @@ pub fn render_leaving_tile(
         .max_w(px((width - 16.).max(0.)))
         .items_center()
         .gap_1p5()
-        .rounded(theme.radius_sm)
-        .bg(theme.color_bg_mid.opacity(0.8))
+        .rounded(theme.radius_md)
+        .border_1()
+        .border_color(theme.color_border)
+        .bg(theme.color_bg_dark.opacity(0.86))
         .px_2()
         .child(
             div().min_w_0().child(
@@ -753,19 +757,19 @@ impl Render for StreamTile {
         let footer = div()
             .absolute()
             .inset_0()
-            .child(div().absolute().right_2().top_2().children(scrim::quality_pill(&d.info, false, cx)))
             .child(
                 div().absolute().bottom_2().left_2().flex().max_w(px(d.width - if d.call { 16. } else { 72. })).child(
                     scrim::scrim(cx)
                         .min_w_0()
+                        .pl(px(5.))
                         .child(UserAvatar::new(owner, owner_name.clone(), 16.))
-                        .child(div().min_w_0().child(scrim::scrim_text(label.clone(), white(1.), cx).truncate()))
+                        .child(div().min_w_0().child(scrim::scrim_text(label.clone(), theme.color_text_bright, cx).truncate()))
                         .when(d.info.has_audio && !d.call, |this| {
-                            this.child(
+                            this.child(scrim::hud_tile_divider()).child(
                                 div()
                                     .id("has-audio")
                                     .tooltip(title_tooltip("Has audio"))
-                                    .child(Icon::new(IconName::StageSpeaker).size(px(13.)).color(white(0.7))),
+                                    .child(Icon::new(IconName::StageSpeaker).size(px(12.5)).color(theme.color_text_secondary)),
                             )
                         }),
                 ),
@@ -777,8 +781,8 @@ impl Render for StreamTile {
                         scrim::scrim(cx)
                             .id("watching")
                             .tooltip(title_tooltip(SharedString::from(format!("{count} watching"))))
-                            .child(Icon::new(IconName::StageEye).size(px(13.)).color(white(1.)))
-                            .child(scrim::scrim_text(count, white(1.), cx)),
+                            .child(Icon::new(IconName::StageEye).size(px(12.5)).color(theme.color_text_secondary))
+                            .child(scrim::scrim_text(count, theme.color_text_primary, cx)),
                     ),
                 )
             });

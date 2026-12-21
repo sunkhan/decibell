@@ -646,13 +646,15 @@ pub fn host_banner(cx: &App) -> Option<AnyElement> {
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .rounded(theme.radius_sm)
-                    .bg(theme.color_bg_tertiary)
+                    .rounded(theme.radius_md)
+                    .border_1()
+                    .border_color(theme.color_border)
+                    .bg(theme.color_bg_light)
                     .px_2()
                     .py_0p5()
                     .child(
                         Label::new(tag)
-                            .size(12.)
+                            .size(11.5)
                             .weight(500.)
                             .color(theme.color_text_bright),
                     )
@@ -1315,10 +1317,11 @@ pub fn viewer_status_chip(host_uid: Uid, host_label: &str, cx: &App) -> Option<A
         String::new()
     };
 
-    let (text, border_color) = if grant.paused {
+    let (text, dot_color, border_color) = if grant.paused {
         (
             "Paused — waiting for host's game window".to_string(),
-            theme.color_warning.opacity(0.6),
+            theme.color_warning,
+            theme.color_warning.opacity(0.45),
         )
     } else if has_kbm && grant.uipi_blocked {
         let msg = if has_pad {
@@ -1326,11 +1329,12 @@ pub fn viewer_status_chip(host_uid: Uid, host_label: &str, cx: &App) -> Option<A
         } else {
             "KB/Mouse blocked — host's focused app is running as Administrator".to_string()
         };
-        (msg, theme.color_warning.opacity(0.75))
+        (msg, theme.color_warning, theme.color_warning.opacity(0.55))
     } else if !has_kbm && has_pad {
         (
             format!("{pad_tag} active on {host_label}"),
-            theme.color_accent.opacity(0.7),
+            theme.color_accent,
+            theme.color_accent.opacity(0.45),
         )
     } else if grant.engaged {
         if grant.relative_mouse {
@@ -1341,7 +1345,8 @@ pub fn viewer_status_chip(host_uid: Uid, host_label: &str, cx: &App) -> Option<A
             };
             (
                 format!("{prefix} — Shift+Esc to unlock · Ctrl+Alt+L for cursor"),
-                theme.color_accent.opacity(0.85),
+                theme.color_accent,
+                theme.color_accent.opacity(0.55),
             )
         } else {
             let prefix = if has_pad {
@@ -1354,17 +1359,19 @@ pub fn viewer_status_chip(host_uid: Uid, host_label: &str, cx: &App) -> Option<A
             } else {
                 "Shift+Esc to pause · Ctrl+Alt+L for 3D mouse"
             };
-            (format!("{prefix} — {hint}"), theme.color_accent.opacity(0.7))
+            (format!("{prefix} — {hint}"), theme.color_accent, theme.color_accent.opacity(0.45))
         }
     } else if has_pad {
         (
             format!("{pad_tag} active — click video to resume KB/Mouse"),
-            white(0.3),
+            theme.color_text_secondary,
+            crate::scrim::hud_border(),
         )
     } else {
         (
             "Control paused — click video to resume".to_string(),
-            white(0.25),
+            theme.color_text_muted,
+            crate::scrim::hud_border(),
         )
     };
     Some(
@@ -1377,13 +1384,18 @@ pub fn viewer_status_chip(host_uid: Uid, host_label: &str, cx: &App) -> Option<A
             .justify_center()
             .child(
                 div()
-                    .px_3()
-                    .py_1()
-                    .rounded(theme.radius_md)
-                    .bg(black(0.75))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .h(px(28.))
+                    .px_2p5()
+                    .rounded(px(7.))
+                    .bg(crate::scrim::hud_bg())
                     .border_1()
                     .border_color(border_color)
-                    .child(Label::new(text).size(12.).weight(500.).color(white(0.95)).nowrap()),
+                    .shadow(theme.shadow_float.clone())
+                    .child(div().size(px(6.)).flex_none().rounded_full().bg(dot_color))
+                    .child(Label::new(text).size(11.5).weight(500.).color(theme.color_text_bright).nowrap()),
             )
             .into_any_element(),
     )

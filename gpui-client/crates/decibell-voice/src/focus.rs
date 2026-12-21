@@ -18,7 +18,7 @@ use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
-use decibell_common::{NicknameWatch, UserAvatar, Watch, display_name, user_name};
+use decibell_common::{NicknameWatch, Watch, display_name, user_name};
 use decibell_model::live::voice::streams::StreamInfo;
 use decibell_model::{Model, Uid, actions};
 use decibell_ui::motion::{self, Transition};
@@ -460,8 +460,8 @@ pub(crate) fn set_fullscreen(on: bool, cx: &mut App) {
     model.live.voice.watching.update(cx, |w, cx| w.set_fullscreen(on, cx));
 }
 
-/// The square button over video (`OverlayButton`): `h-8 w-8 rounded-sm border border-white/10`,
-/// `bg-black/70 text-white hover:bg-black/85`, or the accent while active.
+/// The square button over video (`OverlayButton`): 28 × 28 obsidian HUD button matching the
+/// focused stream capsules, or the accent while active.
 pub fn overlay_button(
     id: &'static str,
     title: &'static str,
@@ -471,22 +471,28 @@ pub fn overlay_button(
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let theme = cx.theme();
-    let (bg, hover, fg) = if active {
-        (theme.color_accent, theme.color_accent, theme.color_on_accent)
+    let (bg, hover, fg, border) = if active {
+        (theme.color_accent, theme.color_accent_hover, theme.color_on_accent, theme.color_accent)
     } else {
-        (black(0.7), black(0.85), white(1.))
+        (
+            scrim::hud_bg(),
+            gpui::hsla(225. / 360., 0.24, 0.14, 0.92),
+            theme.color_text_bright,
+            scrim::hud_border(),
+        )
     };
     div()
         .id(id)
         .flex()
         .flex_none()
-        .size_8()
+        .size(px(28.))
         .items_center()
         .justify_center()
-        .rounded(theme.radius_sm)
+        .rounded(px(7.))
         .border_1()
-        .border_color(white(0.1))
+        .border_color(border)
         .bg(bg)
+        .shadow(theme.shadow_float.clone())
         .hover(move |s| s.bg(hover))
         .cursor_pointer()
         .tooltip(title_tooltip(title))
@@ -497,13 +503,12 @@ pub fn overlay_button(
         })
         .relative()
         .children(decibell_shell::probes::probe(id))
-        .child(Icon::new(icon).size(px(16.)).color(fg))
+        .child(Icon::new(icon).size(px(15.)).color(fg))
 }
 
-/// `StreamStatsOverlay`: `min-w-[150px] rounded-md border border-white/10 bg-black/70 px-3 py-2
-/// font-mono text-[11px] leading-relaxed text-white/90 shadow-float`. One row more than the
-/// renderer's: how the stream is decoded (hardware / software), and for our own stream the
-/// encoder, which the native client reports (the owner's "report which path is in use").
+/// `StreamStatsOverlay`: diagnostic stats card over video in the shared obsidian HUD surface.
+/// One row more than the renderer's: how the stream is decoded (hardware / software), and for our
+/// own stream the encoder, which the native client reports (the owner's "report which path is in use").
 pub fn stats_overlay(info: &StreamInfo, viewer: &Viewer, rates: Option<StreamRates>, encoder: Option<SharedString>, cx: &App) -> impl IntoElement {
     let stats = viewer.stream().stats();
     let theme = cx.theme();
@@ -523,11 +528,11 @@ pub fn stats_overlay(info: &StreamInfo, viewer: &Viewer, rates: Option<StreamRat
         rows.push(("Encoder", encoder.to_string(), false));
     }
     div()
-        .min_w(px(150.))
-        .rounded(theme.radius_md)
+        .min_w(px(156.))
+        .rounded(px(7.))
         .border_1()
-        .border_color(white(0.1))
-        .bg(black(0.7))
+        .border_color(scrim::hud_border())
+        .bg(scrim::hud_bg())
         .px_3()
         .py_2()
         .shadow(theme.shadow_float.clone())
@@ -536,13 +541,14 @@ pub fn stats_overlay(info: &StreamInfo, viewer: &Viewer, rates: Option<StreamRat
                 .flex()
                 .justify_between()
                 .gap_4()
-                .child(Label::new(k).font(FontRole::Mono).size(11.).line_height(17.875).color(white(0.5)))
+                .child(Label::new(k).font(FontRole::Meta).size(11.).line_height(17.5).color(theme.color_text_muted))
                 .child(
                     Label::new(SharedString::from(v))
-                        .font(FontRole::Mono)
+                        .font(FontRole::Meta)
                         .size(11.)
-                        .line_height(17.875)
-                        .color(if warn { theme.color_warning } else { white(0.9) }),
+                        .weight(500.)
+                        .line_height(17.5)
+                        .color(if warn { theme.color_warning } else { theme.color_text_primary }),
                 )
         }))
 }
@@ -836,6 +842,12 @@ impl Render for FocusView {
             viewport,
             picture_size,
         );
+        let plugin_pills = (!growing)
+            .then(|| crate::plugin_overlay::render_scrim_pills(&model, cx))
+            .unwrap_or_default();
+        let has_plugin_pills = !plugin_pills.is_empty();
+        let quality_capsule = scrim::quality_pill(&info, true, cx);
+        let stats_top = if has_plugin_pills { top_inset + 36. } else { top_inset };
         let theme = cx.theme();
 
         let video_box = div()
@@ -1042,32 +1054,28 @@ impl Render for FocusView {
                     div()
                         .absolute()
                         .left_3()
-                        .top(px(top_inset + 44.))
+                        .top(px(stats_top))
                         .child(stats_overlay(&info, &viewer, self.rates, encoder.clone(), cx)),
                 )
             })
-            // Top left: what this is.
-            .child(
-                div()
-                    .absolute()
-                    .left_3()
-                    .top(px(top_inset))
-                    .flex()
-                    .gap_1p5()
-                    .opacity(overlay_t)
-                    .when(overlay_t == 0., |this| this.invisible())
-                    .child(
-                        scrim::scrim_lg(cx)
-                            .child(UserAvatar::new(uid, owner_name.clone(), 18.))
-                            .child(scrim::scrim_text(label, white(1.), cx)),
-                    )
-                    .children(scrim::quality_pill(&info, true, cx))
-                    .children((!growing).then(|| crate::plugin_overlay::render_scrim_pills(&model, cx)).into_iter().flatten()),
-            )
-            // Top right: subtle exit hint while in fullscreen (all stream controls live in
-            // `VoicePane`'s unified floating bottom islands, and "Show stream stats" lives in the
-            // right-click context menu).
-            .when(fullscreen, |this| {
+            // Top left: empty unless a plugin overlay capsule is active (stream owner & avatar live
+            // in the floating voice header; quality & codec sit at the top right).
+            .when(has_plugin_pills, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .left_3()
+                        .top(px(top_inset))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .opacity(overlay_t)
+                        .when(overlay_t == 0., |this| this.invisible())
+                        .children(plugin_pills),
+                )
+            })
+            // Top right: fullscreen exit hint (when fullscreen) + segmented quality & codec capsule.
+            .when(fullscreen || quality_capsule.is_some(), |this| {
                 this.child(
                     div()
                         .id("focus-controls")
@@ -1076,11 +1084,14 @@ impl Render for FocusView {
                         .top(px(top_inset))
                         .flex()
                         .items_center()
-                        .gap_1p5()
+                        .gap_2()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .opacity(overlay_t)
                         .when(overlay_t == 0., |this| this.invisible())
-                        .child(Label::new("Esc to exit").size(11.).color(white(0.5)).nowrap()),
+                        .when(fullscreen, |this| {
+                            this.child(Label::new("Esc to exit").size(11.).color(white(0.5)).nowrap())
+                        })
+                        .children(quality_capsule),
                 )
             });
 

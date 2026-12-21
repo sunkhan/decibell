@@ -436,25 +436,27 @@ pub fn description(text: impl Into<SharedString>, cx: &App) -> AnyElement {
     Label::new(text.into()).size(12.).line_height(12. * 1.55).color(cx.theme().color_text_muted).into_any_element()
 }
 
-/// A small status pill for read-only values (`Pill`).
+/// A small hairline status capsule for read-only values (`Pill`).
 pub fn pill(good: bool, icon: Option<IconName>, text: &'static str, cx: &App) -> gpui::Div {
     let theme = cx.theme();
-    let (bg, fg) = if good {
-        (theme.color_success.opacity(0.15), theme.color_success)
+    let (bg, border, fg) = if good {
+        (theme.color_success.opacity(0.09), theme.color_success.opacity(0.28), theme.color_success)
     } else {
-        (theme.color_surface_active, theme.color_text_secondary)
+        (theme.color_bg_lighter, theme.color_border, theme.color_text_secondary)
     };
     div()
         .flex()
         .flex_none()
-        .h_6()
+        .h(px(22.))
         .items_center()
         .gap_1p5()
-        .rounded(theme.radius_sm)
+        .rounded(theme.radius_md)
+        .border_1()
+        .border_color(border)
         .bg(bg)
         .px_2()
-        .when_some(icon, |this, icon| this.child(Icon::new(icon).size(px(12.)).stroke_width(2.5).color(fg)))
-        .child(Label::new(text).size(12.).weight(600.).color(fg))
+        .when_some(icon, |this, icon| this.child(Icon::new(icon).size(px(11.5)).color(fg)))
+        .child(Label::new(text).size(11.).weight(500.).color(fg).nowrap())
 }
 
 /// The bordered secondary button ("Show 198 more", "Load older entries", "Sync now"):

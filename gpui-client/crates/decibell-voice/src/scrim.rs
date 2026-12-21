@@ -1,55 +1,65 @@
-//! What is drawn over video (`stage/StageTiles.tsx`' scrims, `CodecBadge.tsx`' colours): a fixed
-//! dark scrim with white type in every theme, because the picture under it is not themed. These
-//! colours are the renderer's own literals (`bg-black/70`, `border-white/10`, `text-white`, the
-//! codec accents), the one place they are named; everything else in this crate is a token.
+//! What is drawn over video: cool obsidian glass capsules (`hud_bg` + `hud_border`, matching
+//! `MiniPlayer` and `StreamZoom`) paired with Decibell's restrained Pure Black / One Dark status
+//! tones and clean UI sans typography (`IBM Plex Sans`).
 
 use decibell_model::live::voice::{VideoCodec, streams::StreamInfo};
 use decibell_ui::{ActiveTheme as _, FontRole, Icon, IconName, Label, Spinner};
 use gpui::{App, Div, Hsla, IntoElement, SharedString, div, hsla, prelude::*, px, rgb};
 
-/// `#000` at `alpha` (`bg-black/70` …): the renderer's scrim literal.
+/// `#000` at `alpha`: opaque backdrop or dim veil over video.
 pub fn black(alpha: f32) -> Hsla {
     hsla(0., 0., 0., alpha)
 }
 
-/// `#fff` at `alpha` (`text-white/70`, `border-white/10` …).
+/// `#fff` at `alpha` (`text-white/70`, `border-white/12` …).
 pub fn white(alpha: f32) -> Hsla {
     hsla(0., 0., 1., alpha)
 }
 
-/// `CODEC_COLOR` (`CodecBadge.tsx`): theme-independent, the badge floats over video.
+/// Cool obsidian glass fill shared across floating stream HUD capsules (`MiniPlayer`, `StreamZoom`,
+/// focused stream HUD, and grid tile overlays).
+pub fn hud_bg() -> Hsla {
+    hsla(225. / 360., 0.28, 0.04, 0.84)
+}
+
+/// Crisp 1 px hairline border for floating over-video HUD capsules.
+pub fn hud_border() -> Hsla {
+    white(0.12)
+}
+
+/// Subtle vertical hairline separating segments inside a focused-stream HUD capsule.
+pub fn hud_divider() -> Div {
+    div().w(px(1.)).h(px(12.)).flex_none().bg(white(0.11))
+}
+
+/// Compact vertical hairline separating segments inside a grid-tile HUD chip.
+pub fn hud_tile_divider() -> Div {
+    div().w(px(1.)).h(px(10.)).flex_none().bg(white(0.10))
+}
+
+/// Codec accent colour harmonized with Decibell's Pure Black / One Dark palette.
 pub fn codec_color(codec: VideoCodec) -> Hsla {
     match codec {
-        VideoCodec::Av1 => rgb(0x4ade80).into(),
-        VideoCodec::H265 => rgb(0x93c5fd).into(),
-        VideoCodec::H264Hw => rgb(0x22d3ee).into(),
-        _ => white(0.7),
+        VideoCodec::Av1 => rgb(0x98c379).into(),
+        VideoCodec::H265 => rgb(0x74ade8).into(),
+        VideoCodec::H264Hw => rgb(0x56b6c2).into(),
+        _ => rgb(0x8c93a2).into(),
     }
 }
 
-/// The lock of an enforced codec (`#e0b050`).
+/// The lock of an enforced codec (`color_warning` / `#e5c07b`).
 pub fn lock_color() -> Hsla {
-    rgb(0xe0b050).into()
+    rgb(0xe5c07b).into()
 }
 
-/// `ON_VIDEO_GREEN` (`CallStage.tsx`): the theme's green can be too dark on black.
+/// Calm sage green for call status & speaking rings over video (`color_success` / `#98c379`).
 pub fn on_video_green() -> Hsla {
-    rgb(0x65d097).into()
+    rgb(0x98c379).into()
 }
 
-/// The mini-player's LIVE tag (`text-red-400`, `bg-red-500`: Tailwind's palette, as written).
-pub fn red_400() -> Hsla {
-    rgb(0xf87171).into()
-}
-
-pub fn red_500() -> Hsla {
-    rgb(0xef4444).into()
-}
-
-/// The stall indicator over a stream whose pictures stopped (`StreamVideoPlayer.tsx`: `absolute
-/// inset-0 bg-black/40`, a pill `rounded-md border border-white/10 bg-black/70 px-3 py-2
-/// text-[12px] font-medium text-white/90` with a 16 px warning spinner and "Reconnecting…").
-/// Takes no pointer events, as the renderer's (`pointer-events-none`): it has no handlers.
+/// The stall indicator over a stream whose pictures stopped: `absolute inset-0 bg-black/40` with
+/// an obsidian HUD capsule, a 16 px warning spinner, and "Reconnecting…".
+/// Takes no pointer events: it has no handlers.
 pub fn reconnecting(cx: &App) -> Div {
     let theme = cx.theme();
     div()
@@ -66,14 +76,15 @@ pub fn reconnecting(cx: &App) -> Div {
                 .flex_none()
                 .items_center()
                 .gap_2()
-                .rounded(theme.radius_md)
+                .rounded(px(7.))
                 .border_1()
-                .border_color(white(0.1))
-                .bg(black(0.7))
+                .border_color(hud_border())
+                .bg(hud_bg())
+                .shadow(theme.shadow_float.clone())
                 .px_3()
                 .py_2()
                 .child(Spinner::new().size(px(16.)).color(theme.color_warning))
-                .child(Label::new("Reconnecting…").size(12.).weight(500.).color(white(0.9)).nowrap()),
+                .child(Label::new("Reconnecting…").size(12.).weight(500.).color(theme.color_text_bright).nowrap()),
         )
 }
 
@@ -134,31 +145,43 @@ pub fn format_resolution(w: u32, h: u32) -> String {
     }
 }
 
-/// `SCRIM_BASE`: `flex items-center whitespace-nowrap rounded-sm border border-white/10
-/// bg-black/70 font-meta text-meta font-medium text-white`, without a size.
+/// Base obsidian HUD capsule over video (without height / padding).
 pub fn scrim_base(cx: &App) -> Div {
     let theme = cx.theme();
     div()
         .flex()
         .flex_none()
         .items_center()
-        .rounded(theme.radius_sm)
+        .rounded(theme.radius_md)
         .border_1()
-        .border_color(white(0.1))
-        .bg(black(0.7))
+        .border_color(hud_border())
+        .bg(hud_bg())
+        .shadow(theme.shadow_raised.clone())
 }
 
-/// `SCRIM`: tile chips, `h-6 gap-1.5 px-2`.
+/// Tile HUD chip (`h-6 gap-1.5 px-2 rounded-md`).
 pub fn scrim(cx: &App) -> Div {
     scrim_base(cx).h_6().gap_1p5().px_2()
 }
 
-/// `SCRIM_LG`: the focused view, `h-8 gap-2 px-2.5`.
+/// Focused-stream HUD capsule (`h-7 gap-2 px-2.5 rounded-[7px]` + float shadow).
 pub fn scrim_lg(cx: &App) -> Div {
-    scrim_base(cx).h_8().gap_2().px_2p5()
+    let theme = cx.theme();
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(28.))
+        .gap_2()
+        .px_2p5()
+        .rounded(px(7.))
+        .border_1()
+        .border_color(hud_border())
+        .bg(hud_bg())
+        .shadow(theme.shadow_float.clone())
 }
 
-/// Text on a scrim: `font-meta text-meta font-medium`, white unless told otherwise.
+/// Clean UI-sans text on a HUD capsule (`FontRole::Meta`, medium weight).
 pub fn scrim_text(text: impl Into<SharedString>, color: Hsla, cx: &App) -> Label {
     Label::new(text).font(FontRole::Meta).size(cx.theme().scaled.text_meta).weight(500.).color(color).nowrap()
 }
@@ -200,27 +223,94 @@ pub fn live_pill(size: LiveSize, cx: &App) -> impl IntoElement + use<> {
         )
 }
 
-/// `QualityPill`: "1080p60 · AV1" (+ a lock when the streamer pinned the codec), on a scrim; none
-/// when there is nothing to say.
+/// Segmented quality & codec capsule for focused streams: `[ 1440p 60 │ [AV1 🔒] ]` in clean UI
+/// sans (`IBM Plex Sans`) with a hairline divider and restrained One Dark codec chip.
 pub fn quality_pill(stream: &StreamInfo, large: bool, cx: &App) -> Option<impl IntoElement + use<>> {
     let codec = short_codec(stream.current_codec);
     let has_res = stream.width > 0 && stream.height > 0 && stream.fps > 0;
     if codec.is_none() && !has_res {
         return None;
     }
-    let base = if large { scrim_lg(cx) } else { scrim(cx) };
-    // `title={enforcedCodec ? "Stream locked to <codec>" : undefined}`
+    let theme = cx.theme();
     let locked = (stream.enforced_codec != VideoCodec::Unknown)
         .then(|| SharedString::from(format!("Stream locked to {}", codec.unwrap_or_default())));
+    let base = if large {
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h(px(28.))
+            .gap(px(8.))
+            .pl(px(9.))
+            .pr(px(if codec.is_some() { 5. } else { 9. }))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(hud_border())
+            .bg(hud_bg())
+            .shadow(theme.shadow_float.clone())
+    } else {
+        scrim(cx)
+    };
     Some(
         base.id("quality-pill")
             .when_some(locked, |this, title| this.tooltip(decibell_ui::title_tooltip(title)))
             .when(has_res, |this| {
-            this.child(scrim_text(format!("{}{}", format_resolution(stream.width, stream.height), stream.fps), white(0.7), cx))
-        })
-        .when_some(codec, |this, codec| this.child(scrim_text(codec, codec_color(stream.current_codec), cx)))
-        .when(stream.enforced_codec != VideoCodec::Unknown, |this| {
-            this.child(Icon::new(IconName::StageLock).size(px(11.)).stroke_width(2.5).color(lock_color()))
-        }),
+                this.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            Label::new(format_resolution(stream.width, stream.height))
+                                .font(FontRole::Meta)
+                                .size(if large { 11.5 } else { 11. })
+                                .weight(500.)
+                                .color(theme.color_text_primary)
+                                .nowrap(),
+                        )
+                        .child(
+                            Label::new(format!("{} fps", stream.fps))
+                                .font(FontRole::Meta)
+                                .size(if large { 11.5 } else { 11. })
+                                .weight(500.)
+                                .color(white(0.5))
+                                .nowrap(),
+                        ),
+                )
+            })
+            .when(has_res && codec.is_some(), |this| {
+                this.child(if large { hud_divider() } else { hud_tile_divider() })
+            })
+            .when_some(codec, |this, codec| {
+                let col = codec_color(stream.current_codec);
+                let is_locked = stream.enforced_codec != VideoCodec::Unknown;
+                this.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(px(4.))
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(4.5))
+                        .border_1()
+                        .border_color(col.opacity(0.32))
+                        .bg(col.opacity(0.13))
+                        .child(
+                            Label::new(codec)
+                                .font(FontRole::Meta)
+                                .size(if large { 10.5 } else { 10. })
+                                .weight(600.)
+                                .line_height(if large { 12. } else { 11. })
+                                .tracking(0.03)
+                                .color(col)
+                                .nowrap(),
+                        )
+                        .when(is_locked, |d| {
+                            d.child(Icon::new(IconName::StageLock).size(px(9.5)).stroke_width(1.9).color(lock_color()))
+                        }),
+                )
+            }),
     )
 }

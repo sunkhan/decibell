@@ -18,7 +18,7 @@ use std::rc::Rc;
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-use decibell_common::{NicknameWatch, Watch};
+use decibell_common::{NicknameWatch, UserAvatar, Watch, user_name};
 use decibell_model::live::voice::codecs::can_watch;
 use decibell_model::live::voice::session::{Participant, VoiceE2ee, VoiceE2eePhase};
 use decibell_model::live::voice::speaking::SpeakingChanged;
@@ -964,13 +964,15 @@ impl VoicePane {
         let model = Model::global(cx).clone();
         let me = model.auth.read(cx).uid;
         let server = model.live.voice.session.read(cx).server;
-        let focused_name = s.focused.map(|uid| {
-            if uid == me {
+        let focused_owner = s.focused.map(|uid| {
+            let account_name = user_name(uid, &SharedString::default(), cx);
+            let title_text = if uid == me {
                 SharedString::new_static("Your screen")
             } else {
-                let name = decibell_common::display_name(server, uid, &SharedString::default(), cx);
+                let name = decibell_common::display_name(server, uid, &account_name, cx);
                 SharedString::from(format!("{name}'s screen"))
-            }
+            };
+            (uid, account_name, title_text)
         });
         let badge = s.connected.then(|| encryption_badge(&s.e2ee, &self.e2ee_focus, cx));
         let theme = cx.theme();
@@ -983,8 +985,8 @@ impl VoicePane {
                 .color(theme.color_text_bright)
                 .truncate()
         };
-        let lead: AnyElement = match focused_name {
-            Some(name) => div()
+        let lead: AnyElement = match focused_owner {
+            Some((uid, account_name, name)) => div()
                 .flex()
                 .min_w_0()
                 .items_center()
@@ -1014,7 +1016,15 @@ impl VoicePane {
                         ),
                 )
                 .child(div().mx(px(-4.)).child(Icon::new(IconName::StageChevronRight).size(px(14.)).color(theme.color_text_muted)))
-                .child(div().min_w_0().child(title(name)))
+                .child(
+                    div()
+                        .flex()
+                        .min_w_0()
+                        .items_center()
+                        .gap_2()
+                        .child(UserAvatar::new(uid, account_name, 20.))
+                        .child(div().min_w_0().child(title(name))),
+                )
                 .into_any_element(),
             None => div().min_w_0().child(title(s.channel_name.clone())).into_any_element(),
         };
@@ -1223,7 +1233,13 @@ fn encryption_badge(e2ee: &Option<VoiceE2ee>, focus: &gpui::FocusHandle, cx: &mu
         VoiceE2eePhase::Failed => theme.color_error,
         _ => theme.color_text_muted,
     };
-    let (bg, hover_bg, fg) = (tone.opacity(0.15), tone.opacity(0.24), tone);
+    let (bg, border, hover_bg, hover_border, fg) = (
+        tone.opacity(0.09),
+        tone.opacity(0.28),
+        tone.opacity(0.16),
+        tone.opacity(0.42),
+        tone,
+    );
     let copy_code = (phase == VoiceE2eePhase::Ready)
         .then(|| e2ee.as_ref().map(|e| e.privacy_code.clone()))
         .flatten()
@@ -1236,15 +1252,17 @@ fn encryption_badge(e2ee: &Option<VoiceE2ee>, focus: &gpui::FocusHandle, cx: &mu
         .flex_none()
         .h(px(22.))
         .items_center()
-        .gap_1p5()
-        .rounded(theme.radius_sm)
+        .gap(px(5.))
+        .rounded(theme.radius_md)
+        .border_1()
+        .border_color(border)
         .bg(bg)
         .px_2()
         .tooltip(title_tooltip(title))
         .child(Icon::new(IconName::ChatLock).size(px(11.)).color(fg))
-        .child(Label::new(label).font(FontRole::Meta).size(theme.scaled.text_micro).weight(500.).color(fg).nowrap());
+        .child(Label::new(label).font(FontRole::Meta).size(11.).weight(500.).color(fg).nowrap());
     match copy_code {
-        Some(code) => copyable_code(badge.hover(move |st| st.bg(hover_bg)), code, focus, cx).into_any_element(),
+        Some(code) => copyable_code(badge.hover(move |st| st.bg(hover_bg).border_color(hover_border)), code, focus, cx).into_any_element(),
         None => badge.into_any_element(),
     }
 }
