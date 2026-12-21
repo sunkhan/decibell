@@ -31,8 +31,46 @@ mod screens;
 mod selftests;
 
 use std::cell::Cell;
+use std::rc::Rc;
 
-use gpui::{App, AppContext as _};
+use gpui::{AnyView, App, AppContext as _, Bounds, Global, Pixels, SharedString, Window};
+
+/// The chosen emoji, and the window and app it is chosen in.
+pub type OnPickEmoji = Rc<dyn Fn(SharedString, &mut Window, &mut App)>;
+/// The picker closed without a choice.
+pub type OnCloseEmoji = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// What a registered single-emoji picker is built with, once per opening.
+pub struct EmojiPickerRequest {
+    pub anchor: Rc<Cell<Bounds<Pixels>>>,
+    pub on_pick: OnPickEmoji,
+    pub on_close: OnCloseEmoji,
+}
+
+/// The picker view (`EMOJI_PICKER_SIZE`, 352 × 420): built when the emoji button opens it, kept
+/// while it is open, dropped when it closes.
+pub type EmojiPickerBuilder = Rc<dyn Fn(EmojiPickerRequest, &mut Window, &mut App) -> AnyView>;
+
+pub const EMOJI_PICKER_SIZE: (f32, f32) = (352., 420.);
+
+#[derive(Default)]
+struct EmojiPickerSlot(Option<EmojiPickerBuilder>);
+
+impl Global for EmojiPickerSlot {}
+
+/// Register the single-emoji picker used by Server Settings (soundboard upload & edit modals).
+pub fn set_emoji_picker(cx: &mut App, build: impl Fn(EmojiPickerRequest, &mut Window, &mut App) -> AnyView + 'static) {
+    cx.default_global::<EmojiPickerSlot>().0 = Some(Rc::new(build));
+}
+
+pub(crate) fn build_emoji_picker(
+    request: EmojiPickerRequest,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<AnyView> {
+    let build = cx.try_global::<EmojiPickerSlot>().and_then(|s| s.0.clone())?;
+    Some(build(request, window, cx))
+}
 
 thread_local! {
     /// The screens pin "now" (the role preview's "Today at", time-out countdowns), so a capture

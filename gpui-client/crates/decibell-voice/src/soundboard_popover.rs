@@ -221,11 +221,17 @@ impl Render for SoundboardPopover {
             });
 
         let search_bar = (!sounds.is_empty()).then(|| {
-            div().px_3().pt_2().child(
-                TextField::new("sb-popover-search")
-                    .editor(&self.search)
-                    .leading_icon(IconName::SettingsSearch),
-            )
+            div()
+                .px_3()
+                .pt_2p5()
+                .pb_3()
+                .border_b_1()
+                .border_color(divider.opacity(0.6))
+                .child(
+                    TextField::new("sb-popover-search")
+                        .editor(&self.search)
+                        .leading_icon(IconName::SettingsSearch),
+                )
         });
 
         let notice = disabled_reason.map(|reason| {
@@ -278,25 +284,26 @@ impl Render for SoundboardPopover {
                 let dur = format_duration(s.duration_ms);
                 let emoji = (!s.emoji.is_empty()).then(|| SharedString::from(s.emoji.clone()));
                 let name = SharedString::from(s.name.clone());
+                let group_name = SharedString::from(format!("sb-tile-{sid}"));
                 let tip = if can_play {
-                    SharedString::from(format!("Play {} (right-click to preview locally)", s.name))
+                    SharedString::from(format!("Play {} ({}) — right-click to preview", s.name, dur))
                 } else {
                     SharedString::from(disabled_reason.unwrap_or("Unavailable"))
                 };
                 div()
                     .id(("sb-tile", sid as u64))
-                    .group(SharedString::from(format!("sb-tile-{sid}")))
+                    .group(group_name.clone())
                     .relative()
                     .flex()
-                    .flex_col()
-                    .justify_between()
-                    .w(px(100.))
-                    .h(px(64.))
+                    .items_center()
+                    .gap_1p5()
+                    .w(px(110.))
+                    .h(px(36.))
                     .rounded(radius_md)
                     .border_1()
                     .border_color(border)
                     .bg(bg_tile)
-                    .p_2()
+                    .px_2p5()
                     .when(can_play, |el| {
                         el.cursor_pointer()
                             .hover(move |st| st.bg(bg_tile_hover).border_color(sb_blue.opacity(0.65)))
@@ -310,67 +317,53 @@ impl Render for SoundboardPopover {
                         actions::soundboard::preview_sound(srv_id, s_preview.clone(), cx);
                     })
                     .tooltip(title_tooltip(tip))
-                    .child(
+                    .children(emoji.map(|em| {
                         div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .min_w_0()
-                                    .children(emoji.map(|em| Label::new(em).size(14.)))
-                                    .when(s.emoji.is_empty(), |el| {
-                                        el.child(Icon::new(IconName::SettingsMusic).size(px(13.)).color(sb_blue))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id(("sb-tile-prev", sid as u64))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .size(px(18.))
-                                    .rounded(radius_sm)
-                                    .cursor_pointer()
-                                    .hover(move |st| st.bg(bg_card))
-                                    .tooltip(title_tooltip("Preview locally"))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                    .on_click(move |_: &ClickEvent, _, cx| {
-                                        cx.stop_propagation();
-                                        actions::soundboard::preview_sound(srv_id, s_preview_btn.clone(), cx);
-                                    })
-                                    .child(Icon::new(IconName::ContentPlay).size(px(10.)).color(text_muted)),
-                            ),
+                            .flex_none()
+                            .child(Label::new(em).size(14.).line_height(14.).emoji(14.))
+                    }))
+                    .child(
+                        div().min_w_0().flex_1().child(
+                            Label::new(name)
+                                .font(FontRole::Sans)
+                                .size(13.)
+                                .weight(400.)
+                                .line_height(18.)
+                                .color(text_primary)
+                                .truncate(),
+                        ),
                     )
                     .child(
                         div()
+                            .id(("sb-tile-prev", sid as u64))
                             .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .child(
-                                Label::new(name)
-                                    .font(FontRole::Channel)
-                                    .size(12.)
-                                    .weight(500.)
-                                    .color(text_primary)
-                                    .truncate(),
-                            )
-                            .child(Label::new(dur).font(FontRole::Meta).size(10.).color(text_muted)),
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(px(18.))
+                            .rounded(radius_sm)
+                            .invisible()
+                            .group_hover(group_name, |st| st.visible())
+                            .cursor_pointer()
+                            .hover(move |st| st.bg(bg_card))
+                            .tooltip(title_tooltip("Preview locally"))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                actions::soundboard::preview_sound(srv_id, s_preview_btn.clone(), cx);
+                            })
+                            .child(Icon::new(IconName::ContentPlay).size(px(10.)).color(text_muted)),
                     )
             });
 
             div()
                 .id("sb-popover-grid")
-                .max_h(px(236.))
+                .max_h(px(264.))
                 .overflow_y_scroll()
                 .track_scroll(&self.scroll)
                 .px_3()
-                .py_2p5()
-                .child(div().flex().flex_wrap().gap_2().children(tiles))
+                .py_3()
+                .child(div().flex().flex_wrap().gap_1p5().children(tiles))
                 .into_any_element()
         };
 
@@ -441,7 +434,7 @@ impl Render for SoundboardPopover {
             );
 
         div()
-            .w(px(344.))
+            .w(px(368.))
             .flex()
             .flex_col()
             .rounded(theme.radius_lg)

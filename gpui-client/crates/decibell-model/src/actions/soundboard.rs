@@ -389,7 +389,11 @@ pub fn handle_play_event(model: &Model, ev: &SoundboardPlayEventPayload, cx: &mu
 
 /// Locally audition a server soundboard clip (never broadcasts to voice).
 pub fn preview_sound(server: ServerId, sound: SoundboardSoundPayload, cx: &mut App) {
-    let output_device = cx.try_global::<Model>().and_then(|m| m.settings.read(cx).get().output_device.clone());
+    let output_device = cx.try_global::<Model>().and_then(|m| {
+        let s = m.settings.read(cx).get();
+        core_sb::set_soundboard_master_volume(s.soundboard_master_volume as f32, s.soundboard_muted_all);
+        s.output_device.clone()
+    });
     let gain = (sound.volume_percent.clamp(10, 200) as f32) / 100.0;
     if let Some(decoded) = ram_cache()
         .lock()
@@ -413,12 +417,20 @@ pub fn preview_pcm(pcm_l: Vec<f32>, pcm_r: Vec<f32>, stereo: bool, gain: f32, cx
     if pcm_l.is_empty() {
         return;
     }
-    let output_device = cx.try_global::<Model>().and_then(|m| m.settings.read(cx).get().output_device.clone());
+    let output_device = cx.try_global::<Model>().and_then(|m| {
+        let s = m.settings.read(cx).get();
+        core_sb::set_soundboard_master_volume(s.soundboard_master_volume as f32, s.soundboard_muted_all);
+        s.output_device.clone()
+    });
     let duration_ms = ((pcm_l.len() as u64 * 1000) / 48_000).max(1) as u32;
     let arc_l: Arc<[f32]> = pcm_l.into();
     let arc_r: Arc<[f32]> = if stereo { pcm_r.into() } else { Arc::clone(&arc_l) };
     let sound = DecodedSoundboard { pcm_l: arc_l, pcm_r: arc_r, stereo, rate: 48_000, duration_ms };
     core_sb::play_preview(sound, gain.clamp(0.0, 2.5), output_device);
+}
+
+pub fn set_preview_gain(gain: f32) {
+    core_sb::set_preview_gain(gain);
 }
 
 pub fn stop_preview() {

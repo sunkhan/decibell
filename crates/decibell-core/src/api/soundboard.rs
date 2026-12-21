@@ -139,6 +139,10 @@ pub fn set_soundboard_master_volume(volume: f32, muted_all: bool) {
     soundboard::set_master_volume(volume, muted_all);
 }
 
+pub fn set_preview_gain(linear_gain: f32) {
+    soundboard::set_preview_gain(linear_gain);
+}
+
 pub fn play_decoded_in_voice(
     play_id: u64,
     uid: i64,

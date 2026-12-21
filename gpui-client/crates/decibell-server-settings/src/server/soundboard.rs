@@ -4,6 +4,9 @@
 //! - Adjust server-wide limits (count, file size, length, max simultaneous plays) for
 //!   `MANAGE_SERVER` holders using the standard `EchoSave` + sticky `SaveBar` + `leaveGuard`.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use decibell_common::{Watch, display_name, user_name};
 use decibell_core::events::{CoreEvent, SoundboardConfigPayload, SoundboardSoundPayload};
 use decibell_model::live::transfers::format_size;
@@ -16,14 +19,16 @@ use decibell_ui::{
     SaveBar, Slider, TextField, title_tooltip,
 };
 use gpui::{
-    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, IntoElement, PathPromptOptions,
-    Render, SharedString, Subscription, Window, div, prelude::*, px,
+    AnyElement, AnyView, App, AppContext as _, Bounds, ClickEvent, Context, Entity, IntoElement,
+    PathPromptOptions, Pixels, Render, SharedString, Subscription, Window, anchored, canvas, div,
+    point, prelude::*, px,
 };
 
 use super::overview::toast_error;
 use super::soundboard_editor::SoundboardEditorModal;
 use super::storage::parse_float;
 use super::{SettingsTab, TabContext};
+use crate::{EMOJI_PICKER_SIZE, EmojiPickerRequest, build_emoji_picker};
 use crate::ui::InputBox;
 
 const KIB: f64 = 1024.0;
@@ -31,7 +36,9 @@ const KIB: f64 = 1024.0;
 struct EditingSound {
     sound_id: i64,
     name: Entity<InputState>,
-    emoji: Entity<InputState>,
+    emoji: SharedString,
+    emoji_picker: Option<AnyView>,
+    emoji_anchor: Rc<Cell<Bounds<Pixels>>>,
     volume_percent: i32,
 }
 
@@ -295,19 +302,52 @@ impl SoundboardTab {
         let name = cx.new(|cx| {
             let mut s = InputState::single_line(window, cx).placeholder("Sound name");
             s.set_value(&sound.name, cx);
-            s
-        });
-        let emoji = cx.new(|cx| {
-            let mut s = InputState::single_line(window, cx).placeholder("🎵 (optional)");
-            s.set_value(&sound.emoji, cx);
+            s.focus(window, cx);
             s
         });
         self.editing = Some(EditingSound {
             sound_id: sound.id,
             name,
-            emoji,
+            emoji: sound.emoji.clone().into(),
+            emoji_picker: None,
+            emoji_anchor: Rc::new(Cell::new(Bounds::default())),
             volume_percent: sound.volume_percent.clamp(10, 200),
         });
+        cx.notify();
+    }
+
+    fn toggle_edit_emoji_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ref mut ed) = self.editing else { return };
+        if ed.emoji_picker.is_some() {
+            ed.emoji_picker = None;
+            cx.notify();
+            return;
+        }
+        let anchor = ed.emoji_anchor.clone();
+        let pick_weak = cx.weak_entity();
+        let close_weak = cx.weak_entity();
+        let request = EmojiPickerRequest {
+            anchor,
+            on_pick: Rc::new(move |emoji, window, cx| {
+                let _ = pick_weak.update(cx, |this, cx| {
+                    if let Some(ref mut ed) = this.editing {
+                        ed.emoji = emoji.trim().to_string().into();
+                        ed.emoji_picker = None;
+                        ed.name.update(cx, |s, cx| s.focus(window, cx));
+                        cx.notify();
+                    }
+                });
+            }),
+            on_close: Rc::new(move |_, cx| {
+                let _ = close_weak.update(cx, |this, cx| {
+                    if let Some(ref mut ed) = this.editing {
+                        ed.emoji_picker = None;
+                        cx.notify();
+                    }
+                });
+            }),
+        };
+        ed.emoji_picker = build_emoji_picker(request, window, cx);
         cx.notify();
     }
 
@@ -319,7 +359,7 @@ impl SoundboardTab {
             self.editing = Some(ed);
             return;
         }
-        let emoji = ed.emoji.read(cx).value().trim().to_string();
+        let emoji = ed.emoji.trim().to_string();
         actions::soundboard::update_soundboard(
             self.ctx.server,
             ed.sound_id,
@@ -370,7 +410,7 @@ fn limit_field(
 }
 
 impl Render for SoundboardTab {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let model = Model::global(cx).clone();
         let server = self.ctx.server;
         let can_manage_sb = model.has_permission(server, perm::MANAGE_SOUNDBOARD, cx);
@@ -581,12 +621,13 @@ impl Render for SoundboardTab {
                                             .items_center()
                                             .gap_1p5()
                                             .when(!s.emoji.is_empty(), |el| {
-                                                el.child(Label::new(SharedString::from(s.emoji.clone())).size(14.))
+                                                el.child(Label::new(SharedString::from(s.emoji.clone())).size(14.).emoji(14.))
                                             })
                                             .child(
                                                 Label::new(SharedString::from(s.name.clone()))
-                                                    .size(13.5)
-                                                    .weight(500.)
+                                                    .font(FontRole::Sans)
+                                                    .size(13.)
+                                                    .weight(400.)
                                                     .color(text_primary)
                                                     .truncate(),
                                             ),
@@ -684,10 +725,45 @@ impl Render for SoundboardTab {
         };
 
         // 4. Edit modal (if open)
+        let edit_picker_layer = self.editing.as_ref().and_then(|ed| {
+            let view = ed.emoji_picker.clone()?;
+            let anchor = ed.emoji_anchor.get();
+            let area = decibell_ui::popover::visible_window_bounds(window, cx);
+            let (width, height, gap) = (px(EMOJI_PICKER_SIZE.0), px(EMOJI_PICKER_SIZE.1), px(8.));
+            let top = if area.bottom() - anchor.bottom() >= height + gap * 2. {
+                anchor.bottom() + gap
+            } else if anchor.top() - area.top() >= height + gap * 2. {
+                anchor.top() - gap - height
+            } else {
+                (area.bottom() - height - gap).max(area.top() + gap)
+            };
+            let left = (anchor.right() - width)
+                .max(area.left() + gap)
+                .min(area.right() - width - gap);
+            Some(decibell_ui::layer(2, anchored().position(point(left, top)).child(view)).into_any_element())
+        });
         let edit_modal = self.editing.as_ref().map(|ed| {
             let vol = ed.volume_percent;
+            let has_emoji = !ed.emoji.is_empty();
+            let chosen_emoji = ed.emoji.clone();
+            let emoji_anchor = ed.emoji_anchor.clone();
+            let picker_open = ed.emoji_picker.is_some();
+            let enter_weak = cx.weak_entity();
+            let hover_bg = theme.color_surface_hover;
             Modal::new("sb-edit-modal", true)
+                .when(!picker_open, |m| {
+                    m.on_enter(move |_, cx| {
+                        let _ = enter_weak.update(cx, |this, cx| this.commit_edit(cx));
+                    })
+                })
                 .on_close(cx.listener(|this, _, _, cx| {
+                    if let Some(ref mut ed) = this.editing
+                        && ed.emoji_picker.is_some()
+                    {
+                        ed.emoji_picker = None;
+                        cx.notify();
+                        return;
+                    }
                     this.editing = None;
                     cx.notify();
                 }))
@@ -708,6 +784,7 @@ impl Render for SoundboardTab {
                         .child(
                             div()
                                 .flex()
+                                .items_end()
                                 .gap_3()
                                 .child(
                                     div()
@@ -720,12 +797,71 @@ impl Render for SoundboardTab {
                                 )
                                 .child(
                                     div()
-                                        .w(px(110.))
                                         .flex()
                                         .flex_col()
                                         .gap_1()
                                         .child(Label::new("EMOJI").size(11.).weight(600.).color(text_muted))
-                                        .child(InputBox::new("sb-edit-emoji", &ed.emoji).text(13., 400).pad(10., 7.).bg(bg_card)),
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .id("sb-edit-emoji-btn")
+                                                        .relative()
+                                                        .flex()
+                                                        .h(px(34.))
+                                                        .min_w(px(44.))
+                                                        .px_2p5()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .rounded(radius_sm)
+                                                        .border_1()
+                                                        .border_color(if picker_open { sb_blue } else { border })
+                                                        .bg(bg_card)
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(hover_bg))
+                                                        .tooltip(title_tooltip(if has_emoji { "Change emoji" } else { "Pick an emoji (optional)" }))
+                                                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                                            this.toggle_edit_emoji_picker(window, cx);
+                                                        }))
+                                                        .child(
+                                                            canvas(move |b, _, _| emoji_anchor.set(b), |_, _, _, _| {})
+                                                                .absolute()
+                                                                .size_full(),
+                                                        )
+                                                        .child(if has_emoji {
+                                                            Label::new(chosen_emoji.clone()).size(18.).line_height(18.).into_any_element()
+                                                        } else {
+                                                            Icon::new(IconName::ShellSmile).size(px(17.)).color(text_muted).into_any_element()
+                                                        }),
+                                                )
+                                                .when(has_emoji, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .id("sb-edit-emoji-clear")
+                                                            .flex()
+                                                            .size(px(34.))
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .rounded(radius_sm)
+                                                            .border_1()
+                                                            .border_color(border)
+                                                            .bg(bg_card)
+                                                            .cursor_pointer()
+                                                            .hover(move |s| s.bg(hover_bg))
+                                                            .tooltip(title_tooltip("Remove emoji"))
+                                                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                                                if let Some(ref mut ed) = this.editing {
+                                                                    ed.emoji = SharedString::default();
+                                                                    cx.notify();
+                                                                }
+                                                            }))
+                                                            .child(Icon::new(IconName::Close).size(px(13.)).color(text_muted)),
+                                                    )
+                                                }),
+                                        ),
                                 ),
                         )
                         .child(
@@ -855,6 +991,7 @@ impl Render for SoundboardTab {
             .children(save_bar)
             .children(self.editor.clone())
             .children(edit_modal)
+            .children(edit_picker_layer)
             .children(delete_modal)
     }
 }

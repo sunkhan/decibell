@@ -94,6 +94,9 @@ enum Cmd {
     SetMasterGain {
         gain: f32,
     },
+    SetPreviewGain {
+        gain: f32,
+    },
     StopPreview,
     StopAll,
 }
@@ -304,6 +307,13 @@ impl SoundboardVoices {
                 Cmd::SetMasterGain { gain } => {
                     self.target_master_gain = gain;
                 }
+                Cmd::SetPreviewGain { gain } => {
+                    for v in self.voices.iter_mut().flatten() {
+                        if v.is_preview {
+                            v.target_gain = gain;
+                        }
+                    }
+                }
                 Cmd::StopPreview => {
                     for v in self.voices.iter_mut().flatten() {
                         if v.is_preview && v.fade_left.is_none() {
@@ -401,11 +411,7 @@ impl SoundboardVoices {
                                 }
                             }
                         }
-                        let gain = if v.is_preview {
-                            v.clip_gain * v.current_gain * env
-                        } else {
-                            v.clip_gain * v.current_gain * self.master_gain * env
-                        };
+                        let gain = v.clip_gain * v.current_gain * self.master_gain * env;
                         sum_l += sl * gain;
                         sum_r += sr * gain;
                     }
@@ -620,6 +626,14 @@ impl SoundboardBus {
             .try_push(Cmd::SetMasterGain { gain });
     }
 
+    pub fn set_preview_gain(&self, gain: f32) {
+        let _ = self
+            .prod
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .try_push(Cmd::SetPreviewGain { gain });
+    }
+
     pub fn stop_preview(&self) {
         let _ = self.prod.lock().unwrap_or_else(|e| e.into_inner()).try_push(Cmd::StopPreview);
     }
@@ -795,6 +809,27 @@ pub fn set_master_volume(volume: f32, muted_all: bool) {
     if let Some(ref bus) = g.live {
         bus.set_master_gain(eff);
     }
+    if let Some(ref st) = g.standalone {
+        if let Some(ref bus) = st.bus {
+            bus.set_master_gain(eff);
+        }
+    }
+}
+
+pub fn set_preview_gain(linear_gain: f32) {
+    let gain = if linear_gain.is_finite() { linear_gain.clamp(0.0, 2.5) } else { 1.0 };
+    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref bus) = g.live {
+        bus.set_preview_gain(gain);
+    }
+    if let Some(ref mut st) = g.standalone {
+        if let Some(ref bus) = st.bus {
+            bus.set_preview_gain(gain);
+        }
+        if let Some((_, ref mut pending_gain)) = st.pending {
+            *pending_gain = gain;
+        }
+    }
 }
 
 pub fn play_in_voice(
@@ -829,13 +864,13 @@ pub fn play_preview(sound: DecodedSoundboard, gain: f32, output_device: Option<S
     let gain = if gain.is_finite() { gain.clamp(0.0, 2.5) } else { 1.0 };
     let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ref bus) = g.live {
-        bus.play(0, PREVIEW_UID, 0, &sound, gain, 1.0, true);
+        bus.play(0, PREVIEW_UID, 0, &sound, 1.0, gain, true);
         return;
     }
     if let Some(ref mut st) = g.standalone {
         if st.device == output_device {
             if let Some(ref bus) = st.bus {
-                bus.play(0, PREVIEW_UID, 0, &sound, gain, 1.0, true);
+                bus.play(0, PREVIEW_UID, 0, &sound, 1.0, gain, true);
                 return;
             }
             st.pending = Some((sound, gain));
@@ -927,12 +962,14 @@ fn run_standalone_preview(generation: u64, device_name: Option<String>) {
 
     {
         let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+        let eff_master = g.effective_master();
         let Some(st) = g.standalone.as_mut().filter(|s| s.generation == generation) else {
             return;
         };
+        bus.set_master_gain(eff_master);
         st.bus = Some(Arc::clone(&bus));
         if let Some((sound, gain)) = st.pending.take() {
-            bus.play(0, PREVIEW_UID, 0, &sound, gain, 1.0, true);
+            bus.play(0, PREVIEW_UID, 0, &sound, 1.0, gain, true);
         }
     }
 
@@ -1063,5 +1100,35 @@ mod tests {
         assert!(bus.drain_activity().is_empty());
         voices.sample_stereo();
         assert_eq!(bus.drain_activity(), vec![(99, false)]);
+    }
+
+    #[test]
+    fn preview_respects_master_and_live_preview_gain() {
+        let (bus, mut voices) = SoundboardBus::new(48_000, None, u64::MAX, None);
+        let s = test_sound(0.5, 0.5, 4800);
+        bus.set_master_gain(0.5);
+        assert!(bus.play(0, PREVIEW_UID, 0, &s, 1.0, 1.0, true));
+        voices.begin();
+        let mut last = 0.0f32;
+        for _ in 0..400 {
+            last = voices.sample_stereo().0;
+        }
+        assert!((last - 0.25).abs() < 1e-4, "expected 0.5 * 0.5 = 0.25, got {last}");
+
+        // Live preview volume slider update (e.g. 200% in upload cropper).
+        bus.set_preview_gain(2.0);
+        voices.begin();
+        for _ in 0..400 {
+            last = voices.sample_stereo().0;
+        }
+        assert!((last - 0.5).abs() < 1e-4, "expected 0.5 * 2.0 * 0.5 = 0.5, got {last}");
+
+        // Live master soundboard mute zeroes the preview cleanly.
+        bus.set_master_gain(0.0);
+        voices.begin();
+        for _ in 0..400 {
+            last = voices.sample_stereo().0;
+        }
+        assert!(last.abs() < 1e-5, "muted master should silence preview, got {last}");
     }
 }

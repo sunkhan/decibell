@@ -97,6 +97,10 @@ pub fn join_features(cx: &mut gpui::App) {
     decibell_home::status::set_emoji_picker(cx, |request, window, cx| {
         decibell_composer::status_emoji_picker(request.on_pick, request.on_close, request.anchor, window, cx)
     });
+    // Server Settings soundboard upload/edit single-emoji picker: same composer emoji picker.
+    decibell_server_settings::set_emoji_picker(cx, |request, window, cx| {
+        decibell_composer::status_emoji_picker(request.on_pick, request.on_close, request.anchor, window, cx)
+    });
     join_user_menu(cx);
     // Settings → Account's picture: the picture editor over Settings (`avatar.rs`).
     crate::avatar::join(cx);
