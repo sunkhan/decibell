@@ -571,6 +571,7 @@ fn sync_compact_window<V: gpui::Render + 'static>(
             return;
         }
 
+        #[cfg(not(target_os = "linux"))]
         let target_bounds = compute_window_bounds(display_bounds, target_size, placement);
         let ok = managed
             .handle

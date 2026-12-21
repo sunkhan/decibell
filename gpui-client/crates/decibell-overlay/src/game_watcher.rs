@@ -349,7 +349,7 @@ mod platform {
     use decibell_core::config::RegisteredGame;
     use futures::StreamExt as _;
     use futures::channel::mpsc;
-    use gpui::{App, Task};
+    use gpui::{App, AppContext as _, Task};
 
     const POLL_INTERVAL: Duration = Duration::from_secs(5);
 
