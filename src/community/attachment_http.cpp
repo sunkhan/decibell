@@ -1152,28 +1152,32 @@ private:
     // ---- endpoint: POST /soundboard (upload Ogg/Opus clip) ----
 
     void handle_soundboard_upload() {
+        auto reject_before_body = [&](int status, const char* reason, const std::string& msg) {
+            force_close_ = true;
+            send_json(status, reason, json{{"error", msg}}.dump());
+        };
         if (!db_.is_member(uid_)) { send_error(403, "Forbidden"); return; }
         if (authz_) {
             if (auto a = authz_->check(chatproj::Action::ManageSoundboard, {uid_, "", 0}); !a) {
-                send_json(403, "Forbidden", json{{"error", a.reason}});
+                reject_before_body(403, "Forbidden", a.reason);
                 return;
             }
         }
         if (!init_rate_limiter().allow(username_)) {
-            send_json(429, "Too Many Requests", json{{"error", "Too many uploads, try again shortly."}});
+            reject_before_body(429, "Too Many Requests", "Too many uploads, try again shortly.");
             return;
         }
         const auto cfg = db_.soundboard_config();
         if (cfg.max_sounds <= 0 || db_.count_soundboard_sounds() >= cfg.max_sounds) {
-            send_json(409, "Conflict", json{{"error", "Server soundboard limit reached (" + std::to_string(cfg.max_sounds) + ")."}});
+            reject_before_body(409, "Conflict", "Server soundboard limit reached (" + std::to_string(cfg.max_sounds) + ").");
             return;
         }
         if (req_.content_length <= 0) {
-            send_json(400, "Bad Request", json{{"error", "Empty audio payload."}});
+            reject_before_body(400, "Bad Request", "Empty audio payload.");
             return;
         }
         if (req_.content_length > cfg.max_file_bytes) {
-            send_json(413, "Payload Too Large", json{{"error", "Sound exceeds server file size limit."}});
+            reject_before_body(413, "Payload Too Large", "Sound exceeds server file size limit.");
             return;
         }
         {
@@ -1182,7 +1186,7 @@ private:
                 std::error_code sp_ec;
                 const auto sp = std::filesystem::space(storage_root_, sp_ec);
                 if (!sp_ec && static_cast<int64_t>(sp.available) - req_.content_length < min_free) {
-                    send_json(507, "Insufficient Storage", json{{"error", "Server storage headroom limit reached."}});
+                    reject_before_body(507, "Insufficient Storage", "Server storage headroom limit reached.");
                     return;
                 }
             }
@@ -1192,7 +1196,7 @@ private:
         while (!sb_name_.empty() && std::isspace(static_cast<unsigned char>(sb_name_.front()))) sb_name_.erase(sb_name_.begin());
         while (!sb_name_.empty() && std::isspace(static_cast<unsigned char>(sb_name_.back()))) sb_name_.pop_back();
         if (sb_name_.empty()) {
-            send_json(400, "Bad Request", json{{"error", "Sound name is required."}});
+            reject_before_body(400, "Bad Request", "Sound name is required.");
             return;
         }
         sb_emoji_ = chatproj::clamp_utf8(percent_decode(req_.header("x-sound-emoji")), chatproj::kMaxSoundboardEmojiBytes);
@@ -1236,26 +1240,26 @@ private:
         if (!db_.is_member(uid_)) { send_error(403, "Forbidden"); return; }
         const auto cfg = db_.soundboard_config();
         if (cfg.max_sounds <= 0 || db_.count_soundboard_sounds() >= cfg.max_sounds) {
-            send_json(409, "Conflict", json{{"error", "Server soundboard limit reached."}});
+            send_json(409, "Conflict", json{{"error", "Server soundboard limit reached."}}.dump());
             return;
         }
         if (static_cast<int64_t>(sb_buf_.size()) > cfg.max_file_bytes) {
-            send_json(413, "Payload Too Large", json{{"error", "Sound exceeds server file size limit."}});
+            send_json(413, "Payload Too Large", json{{"error", "Sound exceeds server file size limit."}}.dump());
             return;
         }
 
         int32_t duration_ms = 0;
         std::string err;
         if (!validate_ogg_opus(sb_buf_.data(), sb_buf_.size(), duration_ms, err)) {
-            send_json(422, "Unprocessable Entity", json{{"error", err}});
+            send_json(422, "Unprocessable Entity", json{{"error", err}}.dump());
             return;
         }
         if (duration_ms < 100) {
-            send_json(422, "Unprocessable Entity", json{{"error", "Sound clip is too short (minimum 0.1s)."}});
+            send_json(422, "Unprocessable Entity", json{{"error", "Sound clip is too short (minimum 0.1s)."}}.dump());
             return;
         }
         if (duration_ms > cfg.max_duration_ms) {
-            send_json(422, "Unprocessable Entity", json{{"error", "Sound exceeds server length limit."}});
+            send_json(422, "Unprocessable Entity", json{{"error", "Sound exceeds server length limit."}}.dump());
             return;
         }
 
@@ -1335,7 +1339,7 @@ private:
             {"size_bytes", saved->size_bytes},
             {"volume_percent", saved->volume_percent},
             {"sha256", saved->sha256},
-        });
+        }.dump());
     }
 
     // ---- endpoint: GET /soundboard/<id> ----
@@ -1357,7 +1361,7 @@ private:
             boost::asio::async_write(socket_, boost::asio::buffer(*buf),
                 [this, self, buf](const boost::system::error_code& ec, std::size_t) {
                     if (ec) { close_now(); return; }
-                    after_response();
+                    finish_request();
                 });
             return;
         }
@@ -1590,6 +1594,7 @@ private:
         body_.clear();
         patch_id_ = 0; patch_final_ = 0; patch_remain_ = 0; patch_fp_.reset(); patch_chunk_.clear();
         thumb_id_ = 0; thumb_remain_ = 0; thumb_size_px_ = 0; thumb_path_.clear(); thumb_buf_.clear();
+        sb_remain_ = 0; sb_name_.clear(); sb_emoji_.clear(); sb_volume_ = 100; sb_buf_.clear();
         arm_deadline();
         read_head();
     }

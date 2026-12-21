@@ -7,6 +7,7 @@
 #endif
 #endif
 
+#include <cctype>
 #include <cmath>
 #include <ctime>
 #include <filesystem>
