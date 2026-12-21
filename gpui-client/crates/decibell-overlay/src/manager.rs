@@ -4,7 +4,7 @@
 //! removes them immediately when idle, focused (when `hide_when_focused` is set), manually hidden,
 //! or disabled. Phase 4 plugs the full-output interactive edit canvas into `plan.show_edit_canvas`.
 
-use decibell_core::config::{OverlayPlacement, OverlaySettings};
+use decibell_core::config::{OverlayPlacement, OverlaySettings, RegisteredGame};
 use decibell_core::hotkeys::Action;
 use decibell_model::Model;
 use decibell_model::live::calls::CallStatus;
@@ -18,6 +18,7 @@ use gpui::{
 };
 
 use crate::edit_canvas::EditCanvasView;
+use crate::game_watcher::GameWatcher;
 use crate::notifications_hud::{NotificationsHudView, estimate_notifications_hud_size};
 use crate::placement::{compute_window_bounds, resolve_display};
 use crate::quick_actions_hud::{QuickActionsHudView, estimate_quick_actions_hud_size};
@@ -54,6 +55,8 @@ pub struct OverlayManager {
     stream_window: Option<ManagedWindow>,
     edit_window: Option<ManagedWindow>,
     saved_cursor_hide_mode: Option<gpui::CursorHideMode>,
+    game_watcher: Option<GameWatcher>,
+    last_registered_games: Vec<RegisteredGame>,
     _subs: Vec<Subscription>,
     _focus_watcher: Option<Entity<FocusWatcher>>,
 }
@@ -143,6 +146,9 @@ impl OverlayManager {
                         if !settings.enabled || !settings.notifications.enabled {
                             return;
                         }
+                        if settings.only_over_games && !rt.read(cx).game_active {
+                            return;
+                        }
                         rt.update(cx, |rt, cx| {
                             rt.on_notification(notif.clone(), &settings.notifications, cx);
                         });
@@ -186,6 +192,8 @@ impl OverlayManager {
                 stream_window: None,
                 edit_window: None,
                 saved_cursor_hide_mode: None,
+                game_watcher: None,
+                last_registered_games: Vec::new(),
                 _subs: subs,
                 _focus_watcher: focus_watcher,
             };
@@ -205,6 +213,8 @@ impl OverlayManager {
     /// Closes every open overlay surface and clears OS notification suppression.
     pub fn close_all(&mut self, cx: &mut Context<Self>) {
         self.restore_cursor_hide_mode(cx);
+        self.game_watcher = None;
+        self.last_registered_games.clear();
         close_window(&mut self.voice_window, cx);
         close_window(&mut self.notif_window, cx);
         close_window(&mut self.quick_actions_window, cx);
@@ -237,7 +247,33 @@ impl OverlayManager {
         }
         let model = Model::global(cx).clone();
         let settings = model.settings.read(cx).get().overlay.clamped();
+        let registered_games = model.settings.read(cx).get().registered_games.clone();
         let supported = cx.supports_native_overlay();
+
+        let need_watcher = supported && settings.enabled && settings.only_over_games;
+        if need_watcher {
+            if let Some(watcher) = self.game_watcher.as_ref() {
+                if self.last_registered_games != registered_games {
+                    watcher.update_registered_games(registered_games.clone());
+                    self.last_registered_games = registered_games;
+                }
+            } else {
+                self.game_watcher = Some(GameWatcher::start(
+                    registered_games.clone(),
+                    self.runtime.clone(),
+                    cx,
+                ));
+                self.last_registered_games = registered_games;
+            }
+        } else {
+            self.game_watcher = None;
+            self.last_registered_games.clear();
+            if self.runtime.read(cx).game_active {
+                self.runtime
+                    .update(cx, |rt, cx| rt.set_game_active(false, cx));
+                return;
+            }
+        }
 
         let (in_voice_or_call, muted_speaking, server_id) = {
             let s = model.live.voice.session.read(cx);
@@ -293,6 +329,7 @@ impl OverlayManager {
             rt_ref.main_window_focused,
             rt_ref.manually_hidden,
             supported,
+            rt_ref.game_active,
         );
         let toast_count = rt_ref.toasts.items().len();
         let has_active_toasts = toast_count > 0;
@@ -308,6 +345,7 @@ impl OverlayManager {
             has_active_toasts,
             incoming_call_active,
             has_active_stream,
+            game_active: rt_ref.game_active,
         };
         let plan = compute_surface_plan(&settings, surface_inputs);
         let has_interact_binding = hotkey_bindings(model.settings.read(cx).get())

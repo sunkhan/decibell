@@ -563,6 +563,7 @@ impl Default for OverlayStyleSettings {
 #[serde(default)]
 pub struct OverlaySettings {
     pub enabled: bool,
+    pub only_over_games: bool,
     pub monitor: Option<String>,
     pub hide_when_focused: bool,
     pub exclude_from_capture: bool,
@@ -579,6 +580,7 @@ impl Default for OverlaySettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            only_over_games: true,
             monitor: None,
             hide_when_focused: true,
             exclude_from_capture: false,
@@ -633,6 +635,7 @@ impl OverlaySettings {
         };
         Self {
             enabled: self.enabled,
+            only_over_games: self.only_over_games,
             monitor: self.monitor.clone(),
             hide_when_focused: self.hide_when_focused,
             exclude_from_capture: self.exclude_from_capture,
@@ -1564,6 +1567,7 @@ mod tests {
         let from_empty: OverlaySettings = serde_json::from_str("{}").unwrap();
         assert_eq!(from_empty, OverlaySettings::default());
         assert!(!from_empty.enabled);
+        assert!(from_empty.only_over_games);
         assert!(from_empty.hide_when_focused);
         assert!(!from_empty.exclude_from_capture);
         assert!(from_empty.suppress_os_notifications);
@@ -1598,6 +1602,7 @@ mod tests {
 
         let mut custom = OverlaySettings::default();
         custom.enabled = true;
+        custom.only_over_games = false;
         custom.monitor = Some("display-uuid-123".into());
         custom.voice.style = VoiceOverlayStyle::Transparent;
         custom.voice.display_mode = VoiceOverlayDisplayMode::SpeakingFirst;

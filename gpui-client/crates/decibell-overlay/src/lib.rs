@@ -8,6 +8,7 @@
 //!   their own uid.
 
 pub mod edit_canvas;
+pub mod game_watcher;
 pub mod manager;
 pub mod notifications_hud;
 pub mod placement;

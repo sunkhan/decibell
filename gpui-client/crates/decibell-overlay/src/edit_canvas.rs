@@ -2790,6 +2790,14 @@ impl EditCanvasView {
                     cx,
                 ))
                 .child(panel_toggle_row(
+                    "ov-qs-only-over-games",
+                    "Only show over games",
+                    settings.only_over_games,
+                    false,
+                    |on, _, cx| change_overlay(cx, |o| o.only_over_games = *on),
+                    cx,
+                ))
+                .child(panel_toggle_row(
                     "ov-qs-hide-focused",
                     "Hide when Decibell is focused",
                     settings.hide_when_focused,

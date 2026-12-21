@@ -29,6 +29,7 @@ pub struct SurfaceInputs {
     pub has_active_toasts: bool,
     pub incoming_call_active: bool,
     pub has_active_stream: bool,
+    pub game_active: bool,
 }
 
 /// Which native overlay windows should be open.
@@ -54,6 +55,9 @@ pub fn compute_surface_plan(settings: &OverlaySettings, input: SurfaceInputs) ->
             show_quick_actions: false,
             show_stream_hud: false,
         };
+    }
+    if settings.only_over_games && !input.game_active {
+        return SurfacePlan::default();
     }
     if settings.hide_when_focused && input.main_window_focused {
         return SurfacePlan::default();
@@ -89,6 +93,7 @@ pub fn should_prewarm_edit_canvas(
         && input.supported
         && settings.enabled
         && !input.manually_hidden
+        && (!settings.only_over_games || input.game_active)
         && !(settings.hide_when_focused && input.main_window_focused)
 }
 
@@ -99,6 +104,7 @@ pub fn should_suppress_os_notifications(
     main_focused: bool,
     manually_hidden: bool,
     supported: bool,
+    game_active: bool,
 ) -> bool {
     supported
         && settings.enabled
@@ -106,6 +112,7 @@ pub fn should_suppress_os_notifications(
         && settings.suppress_os_notifications
         && !manually_hidden
         && !main_focused
+        && (!settings.only_over_games || game_active)
 }
 
 /// Tracks active speakers plus short hold-decay expiries so rows don't flicker between syllables.
@@ -397,6 +404,7 @@ pub struct OverlayRuntimeState {
     pub unlocked: bool,
     pub manually_hidden: bool,
     pub main_window_focused: bool,
+    pub game_active: bool,
     pub watched_stream_uid: Option<Uid>,
     pub speaking: SpeakingHoldTracker,
     pub toasts: OverlayToastQueue,
@@ -410,6 +418,7 @@ impl Default for OverlayRuntimeState {
             unlocked: false,
             manually_hidden: false,
             main_window_focused: true,
+            game_active: false,
             watched_stream_uid: None,
             speaking: SpeakingHoldTracker::default(),
             toasts: OverlayToastQueue::default(),
@@ -449,6 +458,13 @@ impl OverlayRuntimeState {
     pub fn set_main_focused(&mut self, focused: bool, cx: &mut Context<Self>) {
         if self.main_window_focused != focused {
             self.main_window_focused = focused;
+            cx.notify();
+        }
+    }
+
+    pub fn set_game_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if self.game_active != active {
+            self.game_active = active;
             cx.notify();
         }
     }
@@ -575,6 +591,7 @@ mod tests {
             in_voice_or_call: true,
             has_voice_content: true,
             has_active_toasts: true,
+            game_active: true,
             ..Default::default()
         };
         // Disabled -> nothing.
@@ -586,6 +603,27 @@ mod tests {
             compute_surface_plan(&s, SurfaceInputs { supported: false, ..active }),
             SurfacePlan::default()
         );
+        // Desktop / non-game window with only_over_games (default true) -> no passive HUDs.
+        let on_desktop = SurfaceInputs {
+            game_active: false,
+            ..active
+        };
+        assert_eq!(compute_surface_plan(&s, on_desktop), SurfacePlan::default());
+        // Explicit unlock still works on the desktop.
+        assert!(
+            compute_surface_plan(
+                &s,
+                SurfaceInputs {
+                    unlocked: true,
+                    ..on_desktop
+                }
+            )
+            .show_edit_canvas
+        );
+        // Turning off only_over_games allows passive HUDs on the desktop.
+        let mut desktop_allowed = s.clone();
+        desktop_allowed.only_over_games = false;
+        assert!(compute_surface_plan(&desktop_allowed, on_desktop).show_voice_hud);
         // Focused with hide_when_focused -> nothing.
         assert_eq!(
             compute_surface_plan(
@@ -694,14 +732,20 @@ mod tests {
     #[test]
     fn suppress_os_notifications_matches_active_overlay_state() {
         let s = base_settings();
-        assert!(should_suppress_os_notifications(&s, false, false, true));
-        assert!(!should_suppress_os_notifications(&s, true, false, true));
-        assert!(!should_suppress_os_notifications(&s, false, true, true));
-        assert!(!should_suppress_os_notifications(&s, false, false, false));
+        // With only_over_games = true (default), suppress only while a game is active.
+        assert!(should_suppress_os_notifications(&s, false, false, true, true));
+        assert!(!should_suppress_os_notifications(&s, false, false, true, false));
+        assert!(!should_suppress_os_notifications(&s, true, false, true, true));
+        assert!(!should_suppress_os_notifications(&s, false, true, true, true));
+        assert!(!should_suppress_os_notifications(&s, false, false, false, true));
+
+        let mut desktop_ok = s.clone();
+        desktop_ok.only_over_games = false;
+        assert!(should_suppress_os_notifications(&desktop_ok, false, false, true, false));
 
         let mut no_suppress = s;
         no_suppress.suppress_os_notifications = false;
-        assert!(!should_suppress_os_notifications(&no_suppress, false, false, true));
+        assert!(!should_suppress_os_notifications(&no_suppress, false, false, true, true));
     }
 
     #[test]
@@ -860,11 +904,22 @@ mod tests {
             unlocked: false,
             manually_hidden: false,
             main_window_focused: false,
+            game_active: true,
             ..Default::default()
         };
 
         assert!(should_prewarm_edit_canvas(&settings, base, true));
         assert!(!should_prewarm_edit_canvas(&settings, base, false));
+
+        // On desktop with only_over_games = true, never pre-warm.
+        let desktop = SurfaceInputs {
+            game_active: false,
+            ..base
+        };
+        assert!(!should_prewarm_edit_canvas(&settings, desktop, true));
+        settings.only_over_games = false;
+        assert!(should_prewarm_edit_canvas(&settings, desktop, true));
+        settings.only_over_games = true;
 
         let mut focused = base;
         focused.main_window_focused = true;

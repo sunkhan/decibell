@@ -612,6 +612,16 @@ impl Render for OverlayTab {
                 .disabled(!supported)
                 .on_toggle(move |on, _, cx| change(cx, |o| o.enabled = *on)),
             )
+            .child(
+                ToggleRow::new(
+                    "overlay-only-over-games",
+                    "Only show over detected games",
+                    "Keep overlay HUDs hidden on the desktop and over non-game apps. Add or hide custom games in Settings → Activity.",
+                    s.only_over_games,
+                )
+                .disabled(controls_disabled)
+                .on_toggle(move |on, _, cx| change(cx, |o| o.only_over_games = *on)),
+            )
             .child(select_row::<Option<String>>(
                 "Monitor",
                 "Choose which display the overlay attaches to.",
