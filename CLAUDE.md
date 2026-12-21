@@ -10,39 +10,14 @@ deeper docs are linked at the bottom.
 |---|---|---|
 | Community server (one per hosted community) | `src/community/` | C++20, Boost.Asio single io_context/thread, SQLite (WAL) |
 | Central server (accounts, DMs, friends, community index) | `src/server/` | C++20, Boost.Asio, Postgres via libpqxx, Ed25519 JWTs |
-| Client | `electron-client/` | Electron; React + zustand + Tailwind v4 renderer; thin Rust napi-rs addon (`electron-client/native/`: `init`, the napi event sink, the `#[napi]` commands) over the shared core |
 | Shared native core | `crates/decibell-core/` | Rust lib (tokio, prost): connections + packet routers, voice / UDP media, capture + encode, all E2EE, hotkeys, settings; reaches the UI only through the `events::EventSink` a client installs. No root Cargo workspace: each client builds it by path with its own `Cargo.lock` / `target/` |
-| Native client (in progress, branch `gpui-client`) | `gpui-client/` | Rust + GPUI (Zed's UI framework, pinned commit) over the shared core; replaces Electron once it reaches parity |
+| Native desktop client | `gpui-client/` | Rust + GPUI (Zed's UI framework, pinned commit) over the shared core; lives on `main` |
+| WASM plugins | `plugins/` | Sandboxed WASM plugin SDK and plugins (e.g. `dota2-tooltips`) |
 | Wire contract | `proto/messages.proto` | Shared by C++ (protoc) and Rust (prost via `crates/decibell-core/build.rs`) |
 | Community e2e harness | `src/community/tests/` | Standalone build + Python black-box tests (see its README) |
 | Central e2e + load harness | `src/server/tests/` | Standalone build against a bundled PostgreSQL 16 + Python tests, `load.py` (see its README) |
 
-`tauri-client/` and `src/client/` are the retired Tauri-era client — don't build on them.
-**The Electron client is abandoned** (owner, 2026-12-02: "We are abandoning Electron, it not building correctly
-is not an issue"). The native client in `gpui-client/` is the client. On `gpui-client` the Electron steps of the
-verification bar (renderer typecheck, `npx napi build`, the smoke load, the addon's tests) no longer gate a
-change, including changes to `crates/decibell-core`, and the addon is not kept building against the core (on
-2026-12-02 it did not: a stale lock and an `f32` in a napi value, `api/voice.rs`). `electron-client/` and the
-sections of this file about its renderer stay as the record of how each ported feature behaved, and the released
-Electron 0.9.4 stays the baseline the resource targets were set against. **The final quiet-desktop comparison
-run against Electron is cancelled** (owner, 2026-12-04: "Cancel this. We did some fundamental changes that broke
-the Electron compilation and it doesn't matter since we're abandoning it anyways."): don't run it and don't build
-Electron for it; a side-by-side table is no longer owed. The last numbers taken of both clients are the short,
-indicative ones in `tools/perf/results/compare-quick.md` and `gpui-client/HANDOFF.md` §4. The native client's own
-resource rules (below: no polling timers, no frames while nothing changes, no per-frame allocation on hot paths)
-stand as before. Not decided here: what happens to Electron releases from `main` and how its users move over
-(`gpui-client/PACKAGING.md`).
-**The native client is GPUI, not Qt** (owner, 2026-11-26): `gpui-client/`, built on the `gpui-client`
-branch. It was built for full parity with the Electron client (`gpui-client/PARITY.md`); since 2026-12-02 it
-also has features Electron never had (below, and `docs/FEATURES.md` rows marked native only). Read `gpui-client/HANDOFF.md` when resuming it; the design record is
-`docs/superpowers/specs/2026-11-26-gpui-native-client-design.md`, the parity checklist
-`gpui-client/PARITY.md` (one row per `docs/FEATURES.md` row). `qt-client/` is the set-aside Qt spike:
-its measurements, tools (`tools/perf/`) and the toolkit-neutral parts of its design (targets, core
-split, threads, what replaces Electron's services) still hold, but don't build on its code.
-`ARCHITECTURE.md` §7.3 maps what the shared core gives a client and what Electron's side did that a
-native client replaces.
-`.github/workflows/release.yml` is the dead Tauri workflow (fires on `v*` tags); the live
-one is `electron-release.yml` on `ev*` tags.
+Retired clients (`electron-client/`, `tauri-client/`, `qt-client/`, `src/client/`) and their dead workflows (`release.yml`, `electron-release.yml`) were removed on 2026-12-21 when `gpui-client` merged to `main`. The native client in `gpui-client/` is the sole desktop client (`gpui-client/HANDOFF.md`, `gpui-client/PACKAGING.md`, `gpui-client/PARITY.md`), released via `.github/workflows/gpui-release.yml` on `native-v*` tags. The mobile native clients (SwiftUI + Jetpack Compose over UniFFI) are specified in `docs/superpowers/specs/2026-12-21-mobile-native-clients-design.md`.
 
 ## Wire-contract rule (bites every feature)
 
@@ -50,27 +25,19 @@ Any change to `proto/messages.proto` must be carried through all three sides:
 1. **Community**: `src/community/tests/setup_deps.sh` regenerates the C++ pb into the deps
    dir; the tracked `src/common/proto/messages.pb.*` are stale and regenerated at build time.
 2. **Central**: same protoc regen on the host (it is built on the Hetzner box, not locally).
-3. **Rust**: `npx napi build` regenerates prost (core's `build.rs`). Prost struct literals are
+3. **Rust**: `cargo build`/`cargo test` regenerates prost (core's `build.rs`). Prost struct literals are
    **exhaustive** — every `ChannelMessage { .. }` / `DirectMessage { .. }` literal in
-   `crates/decibell-core/src` and `electron-client/native/src` must gain any new field or the build
-   fails. Renderer payload types are hand-written in `electron-client/src/types/index.ts`; mirror new
-   fields there.
-- napi args: fields declared non-`Option` in Rust (e.g. `beforeId`) are **required** at
-  runtime — omitting them from an `invoke()` fails silently-ish. Large `i64` event fields
-  can arrive as `BigInt`; coerce with `Number()` at the listener.
+   `crates/decibell-core/src` must gain any new field or the build fails.
 
 ## Verification bar (do all that apply before committing)
 
 ```sh
-# Renderer typecheck (0 errors expected)
-cd electron-client && npx tsc -p tsconfig.web.json --noEmit
-# Native (also regenerates prost + index.d.ts; builds crates/decibell-core by path)
-cd electron-client/native && npx napi build --platform --js index.js --dts index.d.ts
-# The addon loads, inits, emits through the event sink and shuts down, outside Electron (no network)
-cd electron-client/native && node scripts/smoke-load.cjs
-# Native unit tests: the core's (transport / crypto / STUN / punch / voice sim), then the napi crate's
+# Shared core unit tests (transport / crypto / STUN / punch / voice sim / cue / golden events)
 cd crates/decibell-core && cargo test --lib
-cd electron-client/native && cargo test --lib
+# Native GPUI client workspace check and unit tests
+cd gpui-client && cargo test --locked --workspace --lib --bins
+# Asset pins check
+node gpui-client/tools/fetch-assets.mjs --check
 # Community server build + e2e (proto regen included) — see src/community/tests/README.md
 cd src/community/tests && D=/tmp/decibell-deps && ./setup_deps.sh "$D" ../../.. \
   && ./build.sh "$D" ../../.. "$D/community_server" \
@@ -82,11 +49,10 @@ cd src/server/tests && D=/tmp/decibell-central-deps && ./setup_deps.sh "$D" ../.
 # Central is multi-threaded: after touching src/server, also run the suite under ThreadSanitizer and
 # AddressSanitizer + UBSan (README §Sanitizers; both must report nothing)
 ```
-`crates/decibell-core` has its own `.cargo/config.toml` (pkg-config at `electron-client/native/vendor/`'s
-static FFmpeg, built by the addon's `scripts/build-ffmpeg-linux.sh`) and its own `Cargo.lock`, which only
-serves its tests and CI's check: it is the addon's lock trimmed, same versions. After a dependency change,
-update the addon's lock, then re-seed core's: in `crates/decibell-core`,
-`cp ../../electron-client/native/Cargo.lock . && cargo metadata --format-version 1 >/dev/null`.
+`crates/decibell-core` has its own `.cargo/config.toml` (pkg-config at `gpui-client/vendor/ffmpeg`'s
+static FFmpeg, built by `gpui-client/tools/build-ffmpeg.sh`) and its own `Cargo.lock`, which serves
+its standalone tests and CI's check. After a dependency change in `gpui-client`, re-seed core's lock
+from `gpui-client/Cargo.lock` and run `cargo metadata --format-version 1 >/dev/null` in `crates/decibell-core`.
 For a change that could move central's capacity (threads, locks, per-connection memory, the login
 path), rerun `src/server/tests/load.py` (see its README section) and compare with the numbers in the
 review log.

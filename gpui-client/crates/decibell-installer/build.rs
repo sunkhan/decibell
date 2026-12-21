@@ -18,7 +18,7 @@ fn main() {
         return;
     }
 
-    let icon_path = manifest_dir.join("../../../electron-client/resources/icon.ico");
+    let icon_path = manifest_dir.join("../../assets/app/icon.ico");
     println!("cargo::rerun-if-changed={}", icon_path.display());
     let ico = std::fs::read(&icon_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", icon_path.display()));

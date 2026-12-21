@@ -1,15 +1,14 @@
 <#
 .SYNOPSIS
-  Sets up a Windows machine to build Decibell's clients: the Electron native addon (electron-client/HANDOFF.md
-  §6.1) and the Qt client (qt-client/HANDOFF.md). Idempotent; re-run to resume after a failure.
+  Sets up a Windows machine to build the Decibell native GPUI client and shared Rust core.
+  Idempotent; re-run to resume after a failure.
 
 .DESCRIPTION
   Installs per user, portable, into C:\dev (no admin), except Visual Studio 2022 Build Tools (winget, UAC):
     VS 2022 Build Tools (C++ workload: MSVC, Windows SDK, CMake/Ninja component)
-    Node 20 (CI pins 20), CMake 4.x, protoc 27.x (CI pins 27.x), LLVM (libclang for ffmpeg-sys-next's bindgen),
-    uv (runs Python tools with a managed interpreter), Rust stable (MSVC host),
-    vcpkg at CI's pinned commit + ffmpeg[nvcodec,amf,qsv]:x64-windows (~11 min on a 12700K),
-    Qt (default 6.12.0 msvc2022_64 + qtshadertools + qtimageformats) into C:\Qt via tools/qt/fetch_qt.py.
+    Node 20 (CI pins 20, for gpui-client/tools/fetch-assets.mjs), CMake 4.x, protoc 27.x (CI pins 27.x),
+    LLVM (libclang for ffmpeg-sys-next's bindgen), uv, Rust stable (MSVC host),
+    vcpkg at CI's pinned commit + ffmpeg[nvcodec,amf,qsv,dav1d,svt-av1]:x64-windows using gpui-client's overlay.
   Sets user env: PATH (+ node, cmake, protoc, uv, cargo), VCPKG_ROOT, LIBCLANG_PATH.
   Per build shell you still need CMAKE_POLICY_VERSION_MINIMUM=3.5 (audiopus_sys vs CMake 4), as CI does.
 
@@ -18,10 +17,8 @@
 #>
 param(
   [string] $Dev = 'C:\dev',
-  [string] $QtVersion = '6.12.0',
   [switch] $SkipVisualStudio,
-  [switch] $SkipFFmpeg,
-  [switch] $SkipQt
+  [switch] $SkipFFmpeg
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -73,7 +70,7 @@ if (-not (Test-Path "$Dev\llvm\bin\libclang.dll")) {
 
 $cargoBin = "$env:USERPROFILE\.cargo\bin"
 if (-not (Test-Path "$cargoBin\rustup.exe")) {
-  $ri = Fetch 'https://static.rust-lang.org/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe' 'rustup-init.exe'
+  $ri = Fetch 'https://static.rustup.sh/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe' 'rustup-init.exe'
   Run "`"$ri`" -y --no-modify-path --default-toolchain none --default-host x86_64-pc-windows-msvc"
 }
 Run "`"$cargoBin\rustup.exe`" toolchain install stable-x86_64-pc-windows-msvc --profile minimal -c clippy -c rustfmt"
@@ -83,13 +80,8 @@ if (-not (Test-Path "$Dev\vcpkg\.git")) { Run "git clone --quiet https://github.
 Run "git -C `"$Dev\vcpkg`" fetch --quiet origin"
 Run "git -C `"$Dev\vcpkg`" checkout --quiet $VcpkgCommit"
 if (-not (Test-Path "$Dev\vcpkg\vcpkg.exe")) { Run "`"$Dev\vcpkg\bootstrap-vcpkg.bat`" -disableMetrics" }
-if (-not $SkipFFmpeg) { Run "`"$Dev\vcpkg\vcpkg.exe`" install ffmpeg[nvcodec,amf,qsv]:x64-windows" }
-
-if (-not $SkipQt) {
-  $env:UV_PYTHON_INSTALL_DIR = "$Dev\uv\python"; $env:UV_CACHE_DIR = "$Dev\uv\cache"
-  if (-not (Test-Path "C:\Qt\$QtVersion\msvc2022_64\bin\qtpaths.exe")) {
-    Run "`"$Dev\uv\uv.exe`" run --no-project --python 3.12 --with py7zr --with truststore python -I `"$repo\tools\qt\fetch_qt.py`" --version $QtVersion --arch msvc2022_64 --dest C:\Qt --addons qtshadertools qtimageformats"
-  }
+if (-not $SkipFFmpeg) {
+  Run "`"$Dev\vcpkg\vcpkg.exe`" install `"ffmpeg[nvcodec,amf,qsv,dav1d,svt-av1]:x64-windows`" `"--overlay-ports=$repo\gpui-client\tools\vcpkg-overlay`""
 }
 
 $add = @("$Dev\node20", "$Dev\cmake\bin", "$Dev\protoc\bin", "$Dev\uv", $cargoBin)

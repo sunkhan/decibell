@@ -18,22 +18,8 @@ vcpkg/
 *.key
 *.crt
 
-# Tauri Build Artifacts
-tauri-client/node_modules/
-tauri-client/src-tauri/target/
-tauri-client/dist/
-
-# Electron Client Build Artifacts
-electron-client/node_modules/
-electron-client/native/node_modules/
-electron-client/native/target/
-electron-client/native/*.node
-# Bundled FFmpeg DLLs (Windows) — placed by copy-dlls.cjs from vcpkg.
-# Build artefact, not tracked source. electron-builder picks them up
-# from this directory at package time.
-electron-client/native/*.dll
-electron-client/dist/
-electron-client/release/
+# Local dev secrets (GIF key)
+gpui-client/resources/gifs.json
 
 .superpowers/
 .worktrees/

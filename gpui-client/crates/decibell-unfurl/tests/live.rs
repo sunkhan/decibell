@@ -42,7 +42,7 @@ async fn unfurls_a_public_page_over_real_tls() {
 #[ignore = "network; spends one request of the GIF key's quota"]
 async fn klipy_or_giphy_search_for_cat() {
     let file =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../electron-client/resources/gifs.json");
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources/gifs.json");
     let Some(config) = GifConfig::load(&[file]) else {
         eprintln!("no GIF key (gifs.json or GIF_API_KEY): skipped");
         return;

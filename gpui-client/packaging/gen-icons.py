@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Cuts the hicolor PNGs the Linux packages install (and the X11 window icon the app embeds) from
-the app icon, electron-client/resources/icon.png (512 x 512), with Pillow's Lanczos filter.
+the app icon, gpui-client/assets/app/icon.png (512 x 512), with Pillow's Lanczos filter.
 
     python3 gpui-client/packaging/gen-icons.py           # write gpui-client/assets/linux/icons/
     python3 gpui-client/packaging/gen-icons.py --check   # exit 1 if a committed file differs
@@ -13,7 +13,7 @@ import sys
 from PIL import Image
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-SOURCE = ROOT / "electron-client/resources/icon.png"
+SOURCE = ROOT / "gpui-client/assets/app/icon.png"
 OUT = ROOT / "gpui-client/assets/linux/icons/hicolor"
 SIZES = [16, 22, 24, 32, 48, 64, 128, 256, 512]
 

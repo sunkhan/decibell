@@ -8,8 +8,8 @@ not updated after it ships (later changes are in the running feature log).
 | `../CLAUDE.md` | Working rules, verification bar, the owner's standing decisions |
 | `../ARCHITECTURE.md` | System reference: servers, tokens, wire protocol per feature, encryption, UDP media plane, client layers, reusing the native crate |
 | `FEATURES.md` | Every user-visible feature, where it lives, which design record covers it, and what isn't built |
-| `../electron-client/HANDOFF.md` | The Electron client: release history, gotchas, building on Linux / Windows, open items |
-| `../electron-client/PACKAGING.md` | Packaging, CI, AUR |
+| `../gpui-client/HANDOFF.md` | The native GPUI client: build notes, gotchas, open items |
+| `../gpui-client/PACKAGING.md` | Packaging, CI, AUR (`decibell-native-bin`) |
 | `reviews/2026-08-23-community-server-review.md` | The **running feature log**: one entry per shipped feature or fix since 2026-08-23, with rationale |
 
 ## Design records (`superpowers/specs/`)
@@ -68,11 +68,7 @@ deltas); **partly** = some of it shipped; **history** = superseded or never buil
 | `2026-12-13-remote-game-takeover-design.md` | design: native-only remote game takeover (KB+mouse + multi-viewer virtual gamepads, voice channels & P2P DM calls, E2EE UDP input) |
 | `2026-12-21-mobile-native-clients-design.md` | design + plan (`superpowers/plans/2026-12-21-mobile-native-clients.md`): native iOS (SwiftUI) + Android (Jetpack Compose) clients over shared Rust (`UniFFI`), V1 push notifications (APNs/PushKit, FCM, UnifiedPush) with zero-knowledge E2EE decryption, hardware stream decode (`VideoToolbox` / `MediaCodec`) |
 
-`superpowers/plans/` holds the step-by-step implementation plans for the 2026-03 … 2026-05 specs (same
-names). They're history: useful for why code is shaped the way it is, never as a to-do list. The
-`2026-04-02-dmabuf-zero-copy-capture.md` plan describes the Linux path that was closed.
-
-`design/` holds two HTML design proposals committed 2026-08-17 (a design overhaul and a design-system v2); history.
+`superpowers/plans/` holds the step-by-step implementation plans (historical 2026-03 … 2026-05 plans and active mobile plan). The `2026-04-02-dmabuf-zero-copy-capture.md` plan describes the Linux path that was closed.
 
 ## Reviews (`reviews/`)
 
@@ -84,8 +80,4 @@ names). They're history: useful for why code is shaped the way it is, never as a
 | `2026-08-21-community-server-review.md` | history: the findings behind fix batches 13–19 and permissions v2 / v3; superseded by the running log |
 | `2026-08-23-community-server-review.md` | **the running feature log** (see above) |
 | `2026-10-17-pre-1.0-review.md` | §1 all fixed (2026-10-18); §2–§6 not started |
-| `2026-11-07-qt-client-spike-report.md` | the Qt client spike's Windows half, measured against Electron (on the `qt-spike` branch); the owner chose GPUI instead (2026-11-26), the measurements and tools stay in use |
-
-Elsewhere: `../CODE_REVIEW.md` (2026-07 whole-codebase review, history), `../design_handoff_theme_switcher/`
-(the five-palette theme hand-off, implemented in 0.6.10, since restyled), `../tauri-rebuild-prompt.md`
-and `../tauri-client/docs/` (Tauri era, history).
+| `2026-11-07-qt-client-spike-report.md` | the Qt client spike's Windows half, measured against Electron; the owner chose GPUI instead (2026-11-26), the measurements and tools stay in use |

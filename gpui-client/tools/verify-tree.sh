@@ -24,7 +24,7 @@ $H cargo build --locked --release -p decibell-model --features local-central --b
 ls -l target/release/decibell | awk '{print "dev-local binary bytes: "$5}'
 echo "== ship build  $(date +%H:%M)"
 CARGO_TARGET_DIR=$SHIP $H cargo build --locked --release -p decibell-app --no-default-features --features ship 2>&1 | tail -1
-V=$(python3 -I -c 'import json; print(json.load(open("../electron-client/package.json"))["version"])')
+V=$(tr -d '[:space:]' < VERSION)
 cp "$SHIP/release/decibell" "$SHIP/decibell-stripped" && strip "$SHIP/decibell-stripped" && ls -l "$SHIP/decibell-stripped" | awk '{print "ship binary bytes (stripped): "$5}'
 echo "== check-ship"
 packaging/check-ship.sh "$SHIP/decibell-stripped" "$V" 2>&1 | tail -4; echo "rc=${PIPESTATUS[0]}"

@@ -2,12 +2,10 @@
 //! Tenor) run on the core's runtime, never on the UI thread, behind [`GifSource`] so the screens
 //! and the self-tests can use a canned provider.
 //!
-//! **Where the key comes from** (HANDOFF §5.9a, mirrored for this client): the `GIF_API_KEY`
-//! environment variable (provider from `GIF_API_PROVIDER`, default KLIPY) first; else
-//! `resources/gifs.json` beside the executable — what a packaged install ships, written by the
-//! release workflow from the same repository secret as Electron's; else, in a dev checkout,
-//! `electron-client/resources/gifs.json` found by walking up from the executable (the file the
-//! Electron client's dev setup already uses, gitignored). The key never leaves the process except
+//! **Where the key comes from**: the `GIF_API_KEY` environment variable (provider from
+//! `GIF_API_PROVIDER`, default KLIPY) first; else `resources/gifs.json` beside the executable
+//! (what a packaged install ships); else, in a dev checkout, `gpui-client/resources/gifs.json`
+//! found by walking up from the executable (gitignored). The key never leaves the process except
 //! in the provider's URL, and is never printed (`GifConfig`'s `Debug` hides it).
 
 use std::path::PathBuf;
@@ -34,7 +32,7 @@ pub fn key_file_candidates() -> Vec<PathBuf> {
             out.push(dir.join("resources").join("gifs.json"));
             // A dev checkout: target/<profile>/decibell → gpui-client → the repository.
             for ancestor in dir.ancestors().skip(1).take(5) {
-                let candidate = ancestor.join("electron-client").join("resources").join("gifs.json");
+                let candidate = ancestor.join("gpui-client").join("resources").join("gifs.json");
                 if candidate.parent().is_some_and(|p| p.is_dir()) {
                     out.push(candidate);
                     break;

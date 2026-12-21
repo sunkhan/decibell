@@ -733,21 +733,20 @@ pub(crate) mod tests {
     /// Tests that use the router (a process-wide static) run one at a time.
     pub(crate) static ROUTER_TESTS: Mutex<()> = Mutex::new(());
 
-    /// The renderer's files (`electron-client/src/assets/sounds`), which the
-    /// native client ships as its own assets.
+    /// The native client's interface sound files (`gpui-client/assets/sounds`).
     pub(crate) const FILES: [(&str, &[u8]); 12] = [
-        ("mute", include_bytes!("../../../../electron-client/src/assets/sounds/mute.wav")),
-        ("unmute", include_bytes!("../../../../electron-client/src/assets/sounds/unmute.wav")),
-        ("deafen", include_bytes!("../../../../electron-client/src/assets/sounds/deafen.wav")),
-        ("undeafen", include_bytes!("../../../../electron-client/src/assets/sounds/undeafen.wav")),
-        ("user_join", include_bytes!("../../../../electron-client/src/assets/sounds/user_join.wav")),
-        ("user_leave", include_bytes!("../../../../electron-client/src/assets/sounds/user_leave.wav")),
-        ("stream_start", include_bytes!("../../../../electron-client/src/assets/sounds/stream_start.wav")),
-        ("stream_stop", include_bytes!("../../../../electron-client/src/assets/sounds/stream_stop.wav")),
-        ("connect", include_bytes!("../../../../electron-client/src/assets/sounds/connect.wav")),
-        ("disconnect", include_bytes!("../../../../electron-client/src/assets/sounds/disconnect.wav")),
-        ("call_ring", include_bytes!("../../../../electron-client/src/assets/sounds/call_ring.wav")),
-        ("call_end", include_bytes!("../../../../electron-client/src/assets/sounds/call_end.wav")),
+        ("mute", include_bytes!("../../../../gpui-client/assets/sounds/mute.wav")),
+        ("unmute", include_bytes!("../../../../gpui-client/assets/sounds/unmute.wav")),
+        ("deafen", include_bytes!("../../../../gpui-client/assets/sounds/deafen.wav")),
+        ("undeafen", include_bytes!("../../../../gpui-client/assets/sounds/undeafen.wav")),
+        ("user_join", include_bytes!("../../../../gpui-client/assets/sounds/user_join.wav")),
+        ("user_leave", include_bytes!("../../../../gpui-client/assets/sounds/user_leave.wav")),
+        ("stream_start", include_bytes!("../../../../gpui-client/assets/sounds/stream_start.wav")),
+        ("stream_stop", include_bytes!("../../../../gpui-client/assets/sounds/stream_stop.wav")),
+        ("connect", include_bytes!("../../../../gpui-client/assets/sounds/connect.wav")),
+        ("disconnect", include_bytes!("../../../../gpui-client/assets/sounds/disconnect.wav")),
+        ("call_ring", include_bytes!("../../../../gpui-client/assets/sounds/call_ring.wav")),
+        ("call_end", include_bytes!("../../../../gpui-client/assets/sounds/call_end.wav")),
     ];
 
     pub(crate) fn file(name: &str) -> Sound {

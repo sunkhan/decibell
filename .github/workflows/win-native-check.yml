@@ -1,19 +1,15 @@
 name: Windows Native Check
 
-# Compile-checks the cfg(target_os = "windows") half of the native
-# addon (electron-client/native + the crates/decibell-core it builds on),
-# which the Linux dev box can't build (`cargo test --lib` only covers the
-# host cfg). Runs on pushes touching either so a Windows compile break
-# surfaces before the next `ev*` release tag, and the full compiler
-# output is uploaded as an artifact — run logs need admin-scoped tokens
-# to download, artifacts don't.
+# Compile-checks the cfg(target_os = "windows") half of crates/decibell-core
+# and the GPUI native client (gpui-client/), which the Linux dev box can't build
+# (`cargo test --lib` only covers the host cfg). Runs on pushes touching either
+# and uploads the full compiler output as an artifact and to ci/*-log branches.
 
 on:
   workflow_dispatch:
   push:
-    branches: [main, gpui-client]
+    branches: [main]
     paths:
-      - "electron-client/native/**"
       - "crates/**"
       - "gpui-client/**"
       - "proto/messages.proto"
@@ -29,7 +25,7 @@ jobs:
     runs-on: windows-latest
     defaults:
       run:
-        working-directory: electron-client/native
+        working-directory: crates/decibell-core
 
     steps:
       - uses: actions/checkout@v4
@@ -40,7 +36,7 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
-          workspaces: electron-client/native
+          workspaces: crates/decibell-core
           shared-key: win-native-check
 
       - name: Install Protoc
@@ -58,7 +54,7 @@ jobs:
           path: ~\AppData\Local\vcpkg\archives
           key: vcpkg-archives-ffmpeg-e5a1490e-x64-windows
 
-      # Same pinned vcpkg commit as electron-release.yml — ffmpeg-sys's
+      # Same pinned vcpkg commit as gpui-release.yml — ffmpeg-sys's
       # build script needs the FFmpeg libs even for `cargo check`.
       - name: Install FFmpeg via vcpkg
         shell: pwsh
@@ -75,20 +71,15 @@ jobs:
         env:
           # audiopus_sys vendors a libopus whose CMakeLists says
           # cmake_minimum_required(VERSION 3.1); CMake 4.x on the runner
-          # refuses that without this shim (same as electron-release.yml).
+          # refuses that without this shim.
           CMAKE_POLICY_VERSION_MINIMUM: "3.5"
-        # The Electron client was abandoned on 2026-12-02 (CLAUDE.md), so its
-        # addon is no longer checked here: it does not build against the core
-        # any more and is not meant to. What stays is decibell-core on its own,
-        # tests included (its cfg(windows) test code lives there), against its
-        # own Cargo.lock. The gpui-client job below checks the core again as
-        # the native client builds it.
+        # Checks decibell-core on its own, tests included (its cfg(windows) test
+        # code lives here), against its own Cargo.lock. The gpui-client job below
+        # checks the core again as the native client builds it.
         run: |
           set -o pipefail
           status=0
-          ( cd ../../crates/decibell-core \
-            && CARGO_TARGET_DIR=../../electron-client/native/target cargo check --locked --all-targets ) \
-            2>&1 | tee cargo-check.log || status=1
+          cargo check --locked --all-targets 2>&1 | tee cargo-check.log || status=1
           exit $status
 
       - name: Upload compiler output
@@ -96,7 +87,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: win-cargo-check-log
-          path: electron-client/native/cargo-check.log
+          path: crates/decibell-core/cargo-check.log
           if-no-files-found: ignore
 
       # Artifacts and run logs both need an authenticated token to
@@ -115,8 +106,8 @@ jobs:
         run: |
           set -e
           rm -rf /tmp/win-check-log && mkdir -p /tmp/win-check-log
-          if [ -f electron-client/native/cargo-check.log ]; then
-            cp electron-client/native/cargo-check.log /tmp/win-check-log/
+          if [ -f crates/decibell-core/cargo-check.log ]; then
+            cp crates/decibell-core/cargo-check.log /tmp/win-check-log/
           else
             echo "(no cargo-check.log — a step before cargo check failed)" > /tmp/win-check-log/cargo-check.log
           fi

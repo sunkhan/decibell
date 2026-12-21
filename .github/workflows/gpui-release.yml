@@ -19,7 +19,7 @@ on:
     tags:
       - "native-v*"
     branches:
-      - gpui-client
+      - main
     paths:
       - ".github/workflows/gpui-release.yml"
       - "gpui-client/VERSION"

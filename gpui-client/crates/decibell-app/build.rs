@@ -72,7 +72,7 @@ fn main() {
 /// the `decibell` binary only. The application manifest is GPUI's own (see build/winres.rs).
 fn windows_resources() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let icon = manifest_dir.join("../../../electron-client/resources/icon.ico");
+    let icon = manifest_dir.join("../../assets/app/icon.ico");
     println!("cargo::rerun-if-changed={}", icon.display());
     println!("cargo::rerun-if-changed=build/winres.rs");
     println!("cargo::rerun-if-env-changed=DEP_DECIBELL_RELEASE_VERSION");
