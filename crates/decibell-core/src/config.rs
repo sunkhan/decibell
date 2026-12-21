@@ -158,6 +158,9 @@ pub struct AppSettings {
     /// Local mute toggle for all community soundboards.
     #[serde(default)]
     pub soundboard_muted_all: bool,
+    /// Pinned/favorite soundboard clip IDs per community server (keyed by server wire ID).
+    #[serde(default)]
+    pub soundboard_favorites: std::collections::HashMap<String, Vec<i64>>,
     /// Attachment upload cap in bytes per second. 0 = unlimited.
     #[serde(default)]
     pub upload_limit_bps: u64,

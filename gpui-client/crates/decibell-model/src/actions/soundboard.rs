@@ -156,6 +156,33 @@ pub fn set_soundboard_master_volume(volume: f64, muted_all: bool, cx: &mut App) 
     core_sb::set_soundboard_master_volume(vol as f32, muted_all);
 }
 
+pub fn toggle_soundboard_favorite(server: ServerId, sound_id: i64, cx: &mut App) {
+    let Some(model) = cx.try_global::<Model>().cloned() else { return };
+    let key = server.wire();
+    model.settings.update(cx, |s, cx| {
+        s.change(
+            |v| {
+                let list = v.soundboard_favorites.entry(key.clone()).or_default();
+                if let Some(pos) = list.iter().position(|&id| id == sound_id) {
+                    list.remove(pos);
+                } else {
+                    list.push(sound_id);
+                }
+                if list.is_empty() {
+                    v.soundboard_favorites.remove(&key);
+                }
+            },
+            cx,
+        );
+    });
+}
+
+/// Immediately silence all active local soundboard playback (both in-voice and local preview).
+pub fn stop_all_playback() {
+    core_sb::stop_all_in_voice();
+    core_sb::stop_preview();
+}
+
 pub fn apply_saved_gains(model: &Model, uids: &[Uid], cx: &App) {
     let settings = model.settings.read(cx).get();
     core_sb::set_soundboard_master_volume(
