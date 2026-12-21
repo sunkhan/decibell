@@ -13,6 +13,7 @@ pub mod notifications_hud;
 pub mod placement;
 pub mod quick_actions_hud;
 pub mod state;
+pub mod stream_hud;
 pub mod voice_hud;
 
 pub use edit_canvas::EditCanvasView;

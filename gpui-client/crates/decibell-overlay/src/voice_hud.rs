@@ -1,14 +1,12 @@
-//! Voice HUD overlay view: 2 layouts (`Vertical`, `AvatarsOnly`), 3 participant
-//! chrome styles (`Card`, `Pills`, `Transparent`), crisp flat speaking rings, monochrome
-//! `STUDIO` / semantic `LIVE` & mute badges, optional channel header with ping dot, and the
-//! restrained `"You're muted"` cue with optional shortcut chip.
+//! Voice HUD overlay view: vertical layout, 3 participant chrome styles (`Card`, `Pills`,
+//! `Transparent`), crisp flat speaking rings, monochrome `STUDIO` / semantic `LIVE` & mute
+//! badges, optional channel header with ping dot, and the restrained `"You're muted"` cue with
+//! optional shortcut chip.
 
 use std::collections::HashMap;
 
 use decibell_common::UserAvatar;
-use decibell_core::config::{
-    OverlayLayout, OverlaySettings, VoiceOverlayDisplayMode, VoiceOverlayStyle,
-};
+use decibell_core::config::{OverlaySettings, VoiceOverlayDisplayMode, VoiceOverlayStyle};
 use decibell_core::hotkeys::Action;
 use decibell_model::Model;
 use decibell_model::ids::Uid;
@@ -25,11 +23,11 @@ use gpui::{
 use crate::placement::is_right_aligned;
 use crate::state::{OverlayParticipant, OverlayRuntimeState, select_voice_participants};
 
-/// Fixed compact Small avatar diameter shared across Voice HUD, Edit Canvas, and Settings preview.
-pub(crate) const OVERLAY_AVATAR_PX: f32 = 24.0;
+/// Fixed compact avatar diameter shared across Voice HUD, Edit Canvas, and Settings preview.
+pub(crate) const OVERLAY_AVATAR_PX: f32 = 20.0;
 
-const OUTER_CLEARANCE: f32 = 2.0;
-const DPI_SAFETY_SLACK: f32 = 4.0;
+const OUTER_CLEARANCE: f32 = 1.0;
+const DPI_SAFETY_SLACK: f32 = 2.0;
 const SPEAKING_TRANSITION: Transition = Transition::new(90, EASE_OUT);
 const ENTER_TRANSITION: Transition = Transition::new(160, POP);
 const IDLE_PARTICIPANT_OPACITY: f32 = 0.50;
@@ -53,25 +51,35 @@ pub(crate) fn idle_avatar_veil_alpha(display_mode: VoiceOverlayDisplayMode, spea
     IDLE_AVATAR_VEIL_ALPHA * (1.0 - speak_t.clamp(0.0, 1.0))
 }
 
-/// Single-source-of-truth outer box size for an avatar wrapped in `p(1.5 * scale) + border_2()`.
+/// Combined opacity for a participant row under `voice_opacity` (multiplied with idle dimming).
+#[cfg(test)]
+pub(crate) fn effective_participant_opacity(
+    voice_opacity: f32,
+    display_mode: VoiceOverlayDisplayMode,
+    speak_t: f32,
+) -> f32 {
+    voice_opacity.clamp(0.15, 1.0) * idle_participant_opacity(display_mode, speak_t)
+}
+
+/// Single-source-of-truth outer box size for an avatar wrapped in `p(1.0 * scale) + border_2()`.
 pub(crate) fn avatar_box_px(scale: f32) -> f32 {
-    OVERLAY_AVATAR_PX * scale + 3.0 * scale + 4.0
+    OVERLAY_AVATAR_PX * scale + 2.0 * scale + 4.0
 }
 
 fn vertical_row_pad_y(compact: bool, voice_style: VoiceOverlayStyle, scale: f32) -> f32 {
     match voice_style {
-        VoiceOverlayStyle::Transparent => (if compact { 2.0 } else { 2.5 }) * scale,
+        VoiceOverlayStyle::Transparent => (if compact { 1.0 } else { 1.5 }) * scale,
         VoiceOverlayStyle::Card | VoiceOverlayStyle::Pills => {
-            (if compact { 3.0 } else { 4.5 }) * scale
+            (if compact { 1.5 } else { 2.5 }) * scale
         }
     }
 }
 
 fn vertical_row_gap(compact: bool, voice_style: VoiceOverlayStyle, scale: f32) -> f32 {
     match voice_style {
-        VoiceOverlayStyle::Card => (if compact { 2.0 } else { 3.0 }) * scale,
-        VoiceOverlayStyle::Pills => (if compact { 4.0 } else { 5.0 }) * scale,
-        VoiceOverlayStyle::Transparent => (if compact { 4.0 } else { 6.0 }) * scale,
+        VoiceOverlayStyle::Card => (if compact { 1.5 } else { 2.0 }) * scale,
+        VoiceOverlayStyle::Pills => (if compact { 2.5 } else { 3.5 }) * scale,
+        VoiceOverlayStyle::Transparent => (if compact { 2.5 } else { 4.0 }) * scale,
     }
 }
 
@@ -90,27 +98,28 @@ fn vertical_row_height(
     let core_h = if show_avatars {
         avatar_box_px(scale)
     } else {
-        (if compact { 18.0 } else { 20.0 }) * scale
+        (if compact { 16.0 } else { 18.0 }) * scale
     };
     (core_h + pad_y * 2.0 + pill_border).ceil()
 }
 
 fn vertical_header_height(compact: bool, voice_style: VoiceOverlayStyle, scale: f32) -> f32 {
     match voice_style {
-        VoiceOverlayStyle::Card => ((if compact { 22.0 } else { 26.0 }) * scale).ceil(),
-        VoiceOverlayStyle::Pills => ((if compact { 22.0 } else { 25.0 }) * scale).ceil(),
-        VoiceOverlayStyle::Transparent => ((if compact { 16.0 } else { 18.0 }) * scale).ceil(),
+        VoiceOverlayStyle::Card | VoiceOverlayStyle::Pills => {
+            ((if compact { 18.0 } else { 21.0 }) * scale).ceil()
+        }
+        VoiceOverlayStyle::Transparent => ((if compact { 14.0 } else { 16.0 }) * scale).ceil(),
     }
 }
 
 fn overflow_height(scale: f32) -> f32 {
-    (22.0 * scale).ceil()
+    (18.0 * scale).ceil()
 }
 
 fn shell_pad(compact: bool, voice_style: VoiceOverlayStyle, scale: f32) -> f32 {
     match voice_style {
-        VoiceOverlayStyle::Card => (if compact { 6.0 } else { 8.0 }) * scale,
-        VoiceOverlayStyle::Pills | VoiceOverlayStyle::Transparent => 4.0 * scale,
+        VoiceOverlayStyle::Card => (if compact { 4.0 } else { 6.0 }) * scale,
+        VoiceOverlayStyle::Pills | VoiceOverlayStyle::Transparent => 2.0 * scale,
     }
 }
 
@@ -122,51 +131,19 @@ fn bound_mute_combo(cx: &App) -> Option<String> {
         .map(|b| combo_label(&b.keys))
 }
 
-fn shadowed_label(
+fn plain_label(
     text: impl Into<SharedString>,
     size_px: f32,
     weight: f32,
     color: Hsla,
     role: FontRole,
-    shadowed: bool,
 ) -> AnyElement {
-    let text: SharedString = text.into();
-    if !shadowed {
-        return Label::new(text)
-            .font(role)
-            .size(size_px)
-            .weight(weight)
-            .color(color)
-            .truncate()
-            .into_any_element();
-    }
-    div()
-        .relative()
-        .min_w_0()
-        .overflow_hidden()
-        .child(
-            div()
-                .absolute()
-                .left_0()
-                .top(px(1.0))
-                .right_0()
-                .child(
-                    Label::new(text.clone())
-                        .font(role)
-                        .size(size_px)
-                        .weight(weight)
-                        .color(gpui::hsla(0., 0., 0., 0.90))
-                        .truncate(),
-                ),
-        )
-        .child(
-            Label::new(text)
-                .font(role)
-                .size(size_px)
-                .weight(weight)
-                .color(color)
-                .truncate(),
-        )
+    Label::new(text)
+        .font(role)
+        .size(size_px)
+        .weight(weight)
+        .color(color)
+        .truncate()
         .into_any_element()
 }
 
@@ -196,87 +173,52 @@ pub fn estimate_voice_hud_size(
         0.0
     };
     let cue_h = if has_muted_cue {
-        (36.0 * scale).ceil()
+        (30.0 * scale).ceil()
     } else {
         0.0
     };
 
-    let (w, h) = match s.voice.layout {
-        OverlayLayout::Vertical => {
-            let row_h = vertical_row_height(compact, voice_style, s.voice.show_avatars, scale);
-            let mut width = if s.voice.show_names {
-                254.0 * scale
-            } else {
-                av_box + 46.0 * scale
-            };
-            if has_muted_cue {
-                width = width.max(256.0 * scale);
-            }
-            let overflow_h = if overflow > 0 {
-                overflow_height(scale)
-            } else {
-                0.0
-            };
-            let content_h = row_count as f32 * row_h
-                + row_count.saturating_sub(1) as f32 * gap
-                + if overflow > 0 && row_count > 0 {
-                    gap + overflow_h
-                } else {
-                    overflow_h
-                };
-            let header_block = if header_h > 0.0 {
-                header_h + if content_h > 0.0 { gap } else { 0.0 }
-            } else {
-                0.0
-            };
-            let total_h =
-                OUTER_CLEARANCE * 2.0 + card_border + pad * 2.0 + header_block + content_h + cue_h
-                    + DPI_SAFETY_SLACK;
-            (width, total_h)
-        }
-        OverlayLayout::AvatarsOnly => {
-            let chip = av_box + 6.0 * scale;
-            let items = row_count.max(1) as f32;
-            let overflow_w = if overflow > 0 { 34.0 * scale } else { 0.0 };
-            let item_gap = if voice_style == VoiceOverlayStyle::Transparent {
-                10.0 * scale
-            } else {
-                6.0 * scale
-            };
-            let mut width = (OUTER_CLEARANCE * 2.0
-                + card_border
-                + pad * 2.0
-                + items * chip
-                + (items - 1.0) * item_gap
-                + overflow_w)
-                .clamp(64.0 * scale, 720.0 * scale);
-            if has_muted_cue {
-                width = width.max(256.0 * scale);
-            }
-            let header_block = if header_h > 0.0 {
-                header_h + gap
-            } else {
-                0.0
-            };
-            let total_h = OUTER_CLEARANCE * 2.0
-                + card_border
-                + pad * 2.0
-                + header_block
-                + chip
-                + cue_h
-                + DPI_SAFETY_SLACK;
-            (width, total_h)
-        }
+    let row_h = vertical_row_height(compact, voice_style, s.voice.show_avatars, scale);
+    let mut width = if s.voice.show_names {
+        214.0 * scale
+    } else {
+        av_box + 34.0 * scale
     };
+    if has_muted_cue {
+        width = width.max(220.0 * scale);
+    }
+    let overflow_h = if overflow > 0 {
+        overflow_height(scale)
+    } else {
+        0.0
+    };
+    let content_h = row_count as f32 * row_h
+        + row_count.saturating_sub(1) as f32 * gap
+        + if overflow > 0 && row_count > 0 {
+            gap + overflow_h
+        } else {
+            overflow_h
+        };
+    let header_block = if header_h > 0.0 {
+        header_h + if content_h > 0.0 { gap } else { 0.0 }
+    } else {
+        0.0
+    };
+    let h = OUTER_CLEARANCE * 2.0
+        + card_border
+        + pad * 2.0
+        + header_block
+        + content_h
+        + cue_h
+        + DPI_SAFETY_SLACK;
 
-    size(px(w.ceil()), px(h.ceil().max(40.0)))
+    size(px(width.ceil()), px(h.ceil().max(40.0)))
 }
 
 /// Cached per-participant row view subscribing to keyed `SpeakingChanged` only for its own uid.
 struct VoiceRowView {
     uid: Uid,
     data: OverlayParticipant,
-    layout: OverlayLayout,
     voice_style: VoiceOverlayStyle,
     display_mode: VoiceOverlayDisplayMode,
     show_avatars: bool,
@@ -307,7 +249,6 @@ impl VoiceRowView {
         Self {
             uid,
             data,
-            layout: settings.voice.layout,
             voice_style: settings.voice.style,
             display_mode: settings.voice.display_mode,
             show_avatars: settings.voice.show_avatars,
@@ -320,7 +261,6 @@ impl VoiceRowView {
     }
 
     fn sync(&mut self, data: OverlayParticipant, settings: &OverlaySettings, cx: &mut Context<Self>) {
-        let layout = settings.voice.layout;
         let voice_style = settings.voice.style;
         let display_mode = settings.voice.display_mode;
         let show_avatars = settings.voice.show_avatars;
@@ -329,7 +269,6 @@ impl VoiceRowView {
         let right_aligned = is_right_aligned(settings.voice.placement.anchor);
         let scale = settings.style.scale;
         if self.data != data
-            || self.layout != layout
             || self.voice_style != voice_style
             || self.display_mode != display_mode
             || self.show_avatars != show_avatars
@@ -339,7 +278,6 @@ impl VoiceRowView {
             || (self.scale - scale).abs() > f32::EPSILON
         {
             self.data = data;
-            self.layout = layout;
             self.voice_style = voice_style;
             self.display_mode = display_mode;
             self.show_avatars = show_avatars;
@@ -382,7 +320,7 @@ impl Render for VoiceRowView {
         let muted = self.data.state.muted || self.data.state.server_muted;
         let deafened = self.data.state.deafened || self.data.state.server_deafened;
         let suppressed = self.data.state.suppressed;
-        let icon_sz = (12.0 * scale).max(10.0);
+        let icon_sz = (11.0 * scale).max(9.5);
 
         let pill_bg = motion::mix(theme.t_sidebar, theme.t_raised, speak_t).opacity(0.94);
         let pill_border = motion::mix(theme.t_border, theme.color_success.opacity(0.75), speak_t);
@@ -407,10 +345,9 @@ impl Render for VoiceRowView {
             div()
                 .flex_none()
                 .rounded(avatar_radius + px(2.0))
-                .p(px(1.5 * scale))
+                .p(px(1.0 * scale))
                 .border_2()
                 .border_color(ring_color)
-                .when(is_transparent, |this| this.shadow(theme.shadow_raised.clone()))
                 .child(make_avatar())
         });
 
@@ -422,22 +359,24 @@ impl Render for VoiceRowView {
             .when(self.data.studio && self.show_names, |this| {
                 this.child(
                     div()
+                        .flex()
+                        .flex_none()
+                        .items_center()
                         .rounded(theme.radius_sm)
-                        .bg(if is_transparent {
-                            theme.t_raised.opacity(0.84)
-                        } else {
-                            theme.t_high
-                        })
+                        .bg(theme.color_accent.opacity(0.10))
                         .border_1()
-                        .border_color(theme.t_border)
-                        .px(px(4.5 * scale))
+                        .border_color(theme.color_accent.opacity(0.30))
+                        .px(px(5.0 * scale))
                         .py(px(1.5 * scale))
                         .child(
                             Label::new("STUDIO")
                                 .font(FontRole::Meta)
                                 .size((9.0 * scale).max(8.0))
+                                .line_height((9.0 * scale).max(8.0))
                                 .weight(600.)
-                                .color(theme.color_text_primary),
+                                .tracking(0.05)
+                                .color(theme.color_accent_bright)
+                                .nowrap(),
                         ),
                 )
             })
@@ -457,17 +396,17 @@ impl Render for VoiceRowView {
                         ),
                 )
             })
-            .when(deafened, |this| {
+            .when(muted, |this| {
                 this.child(
-                    Icon::new(IconName::StageHeadphonesOff)
+                    Icon::new(IconName::StageMicOff)
                         .size(px(icon_sz))
                         .stroke_width(2.2)
                         .color(theme.color_error),
                 )
             })
-            .when(!deafened && muted, |this| {
+            .when(deafened, |this| {
                 this.child(
-                    Icon::new(IconName::StageMicOff)
+                    Icon::new(IconName::StageHeadphonesOff)
                         .size(px(icon_sz))
                         .stroke_width(2.2)
                         .color(theme.color_error),
@@ -485,9 +424,9 @@ impl Render for VoiceRowView {
         let pad_x = (if is_transparent {
             2.0
         } else if self.compact {
-            6.0
+            5.0
         } else {
-            8.0
+            6.0
         }) * scale;
 
         let name_color = if is_transparent && !dim_idle {
@@ -496,132 +435,63 @@ impl Render for VoiceRowView {
             motion::mix(theme.color_text_secondary, theme.color_text_bright, speak_t)
         };
         let name_el = self.show_names.then(|| {
-            div().min_w_0().flex_1().overflow_hidden().child(shadowed_label(
+            div().min_w_0().flex_1().overflow_hidden().child(plain_label(
                 self.data.name.clone(),
-                (if self.compact { 12.0 } else { 12.5 }) * scale,
+                (if self.compact { 11.5 } else { 12.0 }) * scale,
                 if self.data.speaking { 600. } else { 500. },
                 name_color,
                 FontRole::Sans,
-                is_transparent,
             ))
         });
 
-        let inner = match self.layout {
-            OverlayLayout::AvatarsOnly => {
-                let mut tile = div()
-                    .relative()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .rounded(theme.avatar_radius(px(avatar_sz)) + px(4.0))
-                    .p(px(1.5 * scale))
-                    .when(!is_transparent, |this| {
-                        this.bg(pill_bg)
-                            .border_1()
-                            .border_color(pill_border)
-                            .shadow(theme.shadow_raised.clone())
-                    })
-                    .when(is_transparent, |this| {
-                        this.border_2()
-                            .border_color(ring_color)
-                            .shadow(theme.shadow_raised.clone())
-                    });
-                tile = tile
-                    .child(make_avatar())
-                    .when(deafened || muted, |this| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .right(px(-2.0))
-                                .bottom(px(-2.0))
-                                .rounded_full()
-                                .bg(theme.t_sidebar)
-                                .border_1()
-                                .border_color(theme.t_border)
-                                .p(px(2.0))
-                                .child(
-                                    Icon::new(if deafened {
-                                        IconName::StageHeadphonesOff
-                                    } else {
-                                        IconName::StageMicOff
-                                    })
-                                    .size(px(10.0 * scale))
-                                    .stroke_width(2.4)
-                                    .color(theme.color_error),
-                                ),
-                        )
-                    })
-                    .when(self.data.streaming && self.show_names, |this| {
-                        this.child(
-                            div()
-                                .absolute()
-                                .left(px(-2.0))
-                                .bottom(px(-2.0))
-                                .size(px(8.0 * scale))
-                                .rounded_full()
-                                .bg(theme.color_live)
-                                .border_1()
-                                .border_color(theme.t_sidebar),
-                        )
-                    });
-                tile
-            }
-            OverlayLayout::Vertical => {
-                let row_h = vertical_row_height(
-                    self.compact,
-                    self.voice_style,
-                    self.show_avatars,
-                    scale,
-                );
-                let mut row = div()
-                    .relative()
-                    .flex()
-                    .h(px(row_h))
-                    .w_full()
-                    .items_center()
-                    .gap(px(8.0 * scale))
-                    .rounded(theme.radius_md)
-                    .px(px(pad_x));
-                if is_pills {
-                    row = row
-                        .bg(pill_bg)
-                        .border_1()
-                        .border_color(pill_border)
-                        .shadow(theme.shadow_raised.clone());
-                } else if !is_transparent {
-                    // Card style: borderless row illuminated by subtle sage wash + 2px edge rail.
-                    row = row
-                        .bg(theme.color_success.opacity(0.075 * speak_t))
-                        .when(speak_t > 0.01, |this| {
-                            this.child(
-                                div()
-                                    .absolute()
-                                    .top(px(5.0 * scale))
-                                    .bottom(px(5.0 * scale))
-                                    .w(px(2.0))
-                                    .rounded_full()
-                                    .bg(theme.color_success.opacity(speak_t))
-                                    .when(self.right_aligned, |r| r.right_0())
-                                    .when(!self.right_aligned, |r| r.left_0()),
-                            )
-                        });
-                }
-                if self.right_aligned {
-                    row = row
-                        .justify_end()
-                        .child(badges)
-                        .children(name_el)
-                        .children(avatar_el);
-                } else {
-                    row = row
-                        .children(avatar_el)
-                        .children(name_el)
-                        .child(badges);
-                }
-                row
-            }
-        };
+        let row_h = vertical_row_height(
+            self.compact,
+            self.voice_style,
+            self.show_avatars,
+            scale,
+        );
+        let mut inner = div()
+            .relative()
+            .flex()
+            .h(px(row_h))
+            .w_full()
+            .items_center()
+            .gap(px(6.5 * scale))
+            .rounded(theme.radius_md)
+            .px(px(pad_x));
+        if is_pills {
+            inner = inner
+                .bg(pill_bg)
+                .border_1()
+                .border_color(pill_border);
+        } else if !is_transparent {
+            // Card style: flat borderless row with crisp 2px speaking edge rail (no shading wash).
+            inner = inner.when(speak_t > 0.01, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .top(px(4.0 * scale))
+                        .bottom(px(4.0 * scale))
+                        .w(px(2.0))
+                        .rounded_full()
+                        .bg(theme.color_success.opacity(speak_t))
+                        .when(self.right_aligned, |r| r.right_0())
+                        .when(!self.right_aligned, |r| r.left_0()),
+                )
+            });
+        }
+        if self.right_aligned {
+            inner = inner
+                .justify_end()
+                .child(badges)
+                .children(name_el)
+                .children(avatar_el);
+        } else {
+            inner = inner
+                .children(avatar_el)
+                .children(name_el)
+                .child(badges);
+        }
 
         inner.opacity(enter_t * activity_opacity)
     }
@@ -759,9 +629,9 @@ impl Render for VoiceHudView {
         let gap = vertical_row_gap(compact, voice_style, scale);
         let header_h = vertical_header_height(compact, voice_style, scale);
 
-        let overall_opacity = settings.style.opacity.clamp(0.15, 1.0);
+        let overall_opacity = settings.voice.opacity.clamp(0.15, 1.0);
         let container_bg = if is_card {
-            motion::mix(theme.t_sidebar, theme.t_raised, 0.35).opacity(0.94)
+            theme.t_sidebar.opacity(0.94)
         } else {
             gpui::transparent_black()
         };
@@ -795,22 +665,20 @@ impl Render for VoiceHudView {
                             .rounded_full()
                             .bg(dot_color),
                     )
-                    .child(shadowed_label(
+                    .child(plain_label(
                         channel_label,
-                        (11.0 * scale).max(9.5),
+                        (10.5 * scale).max(9.0),
                         600.,
                         theme.color_text_primary,
                         FontRole::Sans,
-                        true,
                     ))
                     .when(!ping_text.is_empty(), |this| {
-                        this.child(shadowed_label(
+                        this.child(plain_label(
                             ping_text,
-                            (10.0 * scale).max(9.0),
+                            (9.5 * scale).max(8.5),
                             500.,
                             dot_color,
                             FontRole::Meta,
-                            true,
                         ))
                     })
                     .into_any_element()
@@ -820,23 +688,22 @@ impl Render for VoiceHudView {
                     .h(px(header_h))
                     .flex_none()
                     .items_center()
-                    .gap(px(6.0 * scale))
+                    .gap(px(5.0 * scale))
                     .rounded(theme.radius_md)
                     .bg(theme.t_sidebar.opacity(0.94))
                     .border_1()
                     .border_color(theme.t_border)
-                    .shadow(theme.shadow_raised.clone())
-                    .px(px(8.0 * scale))
+                    .px(px(6.0 * scale))
                     .child(
                         div()
-                            .size(px(6.0 * scale))
+                            .size(px(5.5 * scale))
                             .flex_none()
                             .rounded_full()
                             .bg(dot_color),
                     )
                     .child(
                         Label::new(channel_label)
-                            .size((11.0 * scale).max(9.5))
+                            .size((10.5 * scale).max(9.0))
                             .weight(600.)
                             .color(theme.color_text_primary),
                     )
@@ -844,22 +711,22 @@ impl Render for VoiceHudView {
                         this.child(
                             Label::new(ping_text)
                                 .font(FontRole::Meta)
-                                .size((10.0 * scale).max(9.0))
+                                .size((9.5 * scale).max(8.5))
                                 .color(dot_color),
                         )
                     })
                     .into_any_element()
             } else {
-                // Card + Vertical / AvatarsOnly: full-width header with hairline t_divider rule.
+                // Card: full-width header with hairline t_divider rule.
                 div()
                     .flex()
                     .h(px(header_h))
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0 * scale))
+                    .gap(px(6.0 * scale))
                     .px(px(2.0 * scale))
-                    .pb(px(4.0 * scale))
+                    .pb(px(2.5 * scale))
                     .border_b_1()
                     .border_color(theme.t_divider)
                     .child(
@@ -867,17 +734,17 @@ impl Render for VoiceHudView {
                             .flex()
                             .min_w_0()
                             .items_center()
-                            .gap(px(6.0 * scale))
+                            .gap(px(5.0 * scale))
                             .child(
                                 div()
-                                    .size(px(6.0 * scale))
+                                    .size(px(5.5 * scale))
                                     .flex_none()
                                     .rounded_full()
                                     .bg(dot_color),
                             )
                             .child(
                                 Label::new(channel_label)
-                                    .size((11.5 * scale).max(10.0))
+                                    .size((11.0 * scale).max(9.5))
                                     .weight(600.)
                                     .color(theme.color_text_primary)
                                     .truncate(),
@@ -887,7 +754,7 @@ impl Render for VoiceHudView {
                         this.child(
                             Label::new(ping_text)
                                 .font(FontRole::Meta)
-                                .size((10.5 * scale).max(9.0))
+                                .size((10.0 * scale).max(8.5))
                                 .color(dot_color),
                         )
                     })
@@ -902,13 +769,12 @@ impl Render for VoiceHudView {
                     .flex()
                     .h(px(h))
                     .items_center()
-                    .child(shadowed_label(
+                    .child(plain_label(
                         text,
-                        (10.5 * scale).max(9.0),
+                        (10.0 * scale).max(8.5),
                         500.,
                         theme.color_text_primary,
                         FontRole::Meta,
-                        true,
                     ))
                     .into_any_element()
             } else {
@@ -916,7 +782,7 @@ impl Render for VoiceHudView {
                     .flex()
                     .h(px(h))
                     .items_center()
-                    .px(px(6.0 * scale))
+                    .px(px(5.0 * scale))
                     .rounded(theme.radius_sm)
                     .bg(theme.t_high)
                     .border_1()
@@ -924,45 +790,25 @@ impl Render for VoiceHudView {
                     .child(
                         Label::new(text)
                             .font(FontRole::Meta)
-                            .size((10.0 * scale).max(9.0))
+                            .size((9.5 * scale).max(8.5))
                             .color(theme.color_text_muted),
                     )
                     .into_any_element()
             }
         };
 
-        let body_el: AnyElement = match settings.voice.layout {
-            OverlayLayout::Vertical => div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .gap(px(gap))
-                .when(right_aligned, |this| this.items_end())
-                .children(header)
-                .children(row_views)
-                .when(overflow > 0, |this| {
-                    this.child(overflow_el(format!("+{overflow} more")))
-                })
-                .into_any_element(),
-            OverlayLayout::AvatarsOnly => div()
-                .flex()
-                .flex_col()
-                .gap(px(gap))
-                .when(right_aligned, |this| this.items_end())
-                .children(header)
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(if is_transparent { 10.0 * scale } else { 6.0 * scale }))
-                        .children(row_views)
-                        .when(overflow > 0, |this| {
-                            this.child(overflow_el(format!("+{overflow}")))
-                        }),
-                )
-                .into_any_element(),
-        };
+        let body_el: AnyElement = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .gap(px(gap))
+            .when(right_aligned, |this| this.items_end())
+            .children(header)
+            .children(row_views)
+            .when(overflow > 0, |this| {
+                this.child(overflow_el(format!("+{overflow} more")))
+            })
+            .into_any_element();
 
         let muted_cue = show_muted_cue.then(|| {
             div()
@@ -975,19 +821,18 @@ impl Render for VoiceHudView {
                 .bg(theme.t_raised.opacity(0.95))
                 .border_1()
                 .border_color(theme.color_error.opacity(0.45))
-                .shadow(theme.shadow_raised.clone())
-                .px(px(10.0 * scale))
-                .py(px(5.0 * scale))
+                .px(px(8.0 * scale))
+                .py(px(3.5 * scale))
                 .opacity(pulse)
                 .child(
                     Icon::new(IconName::StageMicOff)
-                        .size(px(13.0 * scale))
+                        .size(px(12.0 * scale))
                         .stroke_width(2.2)
                         .color(theme.color_error),
                 )
                 .child(
                     Label::new("You're muted")
-                        .size((12.0 * scale).max(10.0))
+                        .size((11.5 * scale).max(9.5))
                         .weight(500.)
                         .color(theme.color_text_bright),
                 )
@@ -1032,7 +877,6 @@ impl Render for VoiceHudView {
                                 .bg(container_bg)
                                 .border_1()
                                 .border_color(container_border)
-                                .shadow(theme.shadow_float.clone())
                         })
                         .when(!is_card, |this| this.p(px(pad)))
                         .child(body_el),
@@ -1057,7 +901,6 @@ mod tests {
             for show_avatars in [true, false] {
                 let mut s = OverlaySettings::default();
                 s.voice.style = style;
-                s.voice.layout = OverlayLayout::Vertical;
                 s.voice.show_avatars = show_avatars;
                 s.voice.show_names = !show_avatars;
                 s.voice.show_channel_header = true;
@@ -1119,5 +962,28 @@ mod tests {
                 assert!(v1.abs() < eps);
             }
         }
+    }
+
+    #[test]
+    fn voice_opacity_scales_idle_and_speaking_members_proportionally() {
+        let eps = 1e-5;
+        let mode = VoiceOverlayDisplayMode::All;
+
+        let idle_60 = effective_participant_opacity(0.60, mode, 0.0);
+        let speak_60 = effective_participant_opacity(0.60, mode, 1.0);
+        assert!((idle_60 - 0.60 * IDLE_PARTICIPANT_OPACITY).abs() < eps);
+        assert!((speak_60 - 0.60).abs() < eps);
+        assert!((idle_60 / speak_60 - IDLE_PARTICIPANT_OPACITY).abs() < eps);
+
+        // Clamped below 0.15 and above 1.0.
+        assert!((effective_participant_opacity(0.0, mode, 1.0) - 0.15).abs() < eps);
+        assert!((effective_participant_opacity(2.0, mode, 1.0) - 1.0).abs() < eps);
+
+        // OnlySpeaking mode does not apply idle dimming, only voice.opacity.
+        assert!(
+            (effective_participant_opacity(0.5, VoiceOverlayDisplayMode::OnlySpeaking, 0.0) - 0.5)
+                .abs()
+                < eps
+        );
     }
 }

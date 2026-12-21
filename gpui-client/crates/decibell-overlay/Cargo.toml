@@ -11,6 +11,8 @@ decibell-theme.workspace = true
 decibell-ui.workspace = true
 decibell-model.workspace = true
 decibell-common.workspace = true
+decibell-video.workspace = true
+decibell-voice.workspace = true
 decibell-core = { path = "../../../crates/decibell-core", default-features = false, features = ["zbus-async-io"] }
 anyhow.workspace = true
 log.workspace = true

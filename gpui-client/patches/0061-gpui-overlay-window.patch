@@ -81,7 +81,7 @@ index e4e778e..ac43160 100644
      /// until the modal window is closed
      Dialog,
 diff --git a/crates/gpui/src/window.rs b/crates/gpui/src/window.rs
-index 605c2b5..850b968 100644
+index 605c2b5..5ca4d5b 100644
 --- a/crates/gpui/src/window.rs
 +++ b/crates/gpui/src/window.rs
 @@ -2984,16 +2984,56 @@ impl Window {
@@ -146,6 +146,19 @@ index 605c2b5..850b968 100644
      /// Return the `WindowBounds` to indicate that how a window should be opened
      /// after it has been closed
      pub fn window_bounds(&self) -> WindowBounds {
+@@ -6538,8 +6578,10 @@ impl Window {
+         // doesn't show hover highlights on the item under the mouse cursor.
+         let old_modality = self.last_input_modality;
+         self.last_input_modality = match &event {
+-            PlatformInput::KeyDown(_) => InputModality::Keyboard,
+-            PlatformInput::MouseMove(_) | PlatformInput::MouseDown(_) => InputModality::Mouse,
++            PlatformInput::KeyDown(key_down) if !key_down.is_held => InputModality::Keyboard,
++            PlatformInput::MouseMove(_)
++            | PlatformInput::MouseDown(_)
++            | PlatformInput::MouseUp(_) => InputModality::Mouse,
+             PlatformInput::Touch(_) => InputModality::Touch,
+             _ => self.last_input_modality,
+         };
 diff --git a/crates/gpui_linux/src/linux/display_connection.rs b/crates/gpui_linux/src/linux/display_connection.rs
 index b8f202d..abca094 100644
 --- a/crates/gpui_linux/src/linux/display_connection.rs

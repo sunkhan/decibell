@@ -2050,6 +2050,8 @@ dependencies = [
  "decibell-model",
  "decibell-theme",
  "decibell-ui",
+ "decibell-video",
+ "decibell-voice",
  "gpui",
  "log",
 ]

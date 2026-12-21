@@ -4,8 +4,8 @@
 
 use decibell_common::Watch;
 use decibell_core::config::{
-    OverlayAnchor, OverlayLayout, OverlayPlacement, OverlaySettings, VoiceOverlayDisplayMode,
-    VoiceOverlayStyle,
+    OverlayAnchor, OverlayPlacement, OverlaySettings, STREAM_OVERLAY_DEFAULT_HEIGHT,
+    STREAM_OVERLAY_DEFAULT_WIDTH, VoiceOverlayDisplayMode, VoiceOverlayStyle,
 };
 use decibell_model::Model;
 use decibell_model::live::OverlayCommand;
@@ -192,31 +192,31 @@ fn select_row<T: Clone + PartialEq + 'static>(
 
 fn render_mini_preview(s: &OverlaySettings, cx: &App) -> AnyElement {
     let theme = cx.theme();
-    let avatar = (24.0 * s.style.scale * 0.92).clamp(18.0, 32.0);
+    let avatar = (20.0 * s.style.scale * 0.92).clamp(16.0, 28.0);
     let compact = s.style.compact;
     let voice_style = s.voice.style;
     let is_card = voice_style == VoiceOverlayStyle::Card;
     let is_pills = voice_style == VoiceOverlayStyle::Pills;
     let is_transparent = voice_style == VoiceOverlayStyle::Transparent;
     let pad = if is_card {
-        if compact { 6.0 } else { 8.0 }
+        if compact { 4.0 } else { 6.0 }
     } else {
-        4.0
+        2.0
     };
     let gap = match voice_style {
         VoiceOverlayStyle::Card => {
-            if compact { 2.0 } else { 3.0 }
+            if compact { 1.5 } else { 2.0 }
         }
         VoiceOverlayStyle::Pills => {
-            if compact { 4.0 } else { 5.0 }
+            if compact { 2.5 } else { 3.5 }
         }
         VoiceOverlayStyle::Transparent => {
-            if compact { 4.0 } else { 6.0 }
+            if compact { 2.5 } else { 4.0 }
         }
     };
-    let overall_opacity = s.style.opacity.clamp(0.15, 1.0);
+    let overall_opacity = s.voice.opacity.clamp(0.15, 1.0);
     let dim_idle = s.voice.display_mode != VoiceOverlayDisplayMode::OnlySpeaking;
-    let card_bg = decibell_ui::motion::mix(theme.t_sidebar, theme.t_raised, 0.35).opacity(0.94);
+    let card_bg = theme.t_sidebar.opacity(0.94);
 
     let sample_row = |uid: i64, name: &'static str, speaking: bool, studio: bool, muted: bool| {
         let row_opacity = if dim_idle && !speaking { 0.50 } else { 1.0 };
@@ -249,14 +249,13 @@ fn render_mini_preview(s: &OverlaySettings, cx: &App) -> AnyElement {
             div()
                 .flex_none()
                 .rounded(avatar_radius + px(2.0))
-                .p(px(2.0))
+                .p(px(1.0))
                 .border_2()
                 .border_color(if speaking {
                     theme.color_success
                 } else {
                     gpui::transparent_black()
                 })
-                .when(is_transparent, |el| el.shadow(theme.shadow_raised.clone()))
                 .child(make_avatar())
         });
         let name_el = s.voice.show_names.then(|| {
@@ -268,124 +267,84 @@ fn render_mini_preview(s: &OverlaySettings, cx: &App) -> AnyElement {
                 theme.color_text_secondary
             };
             let weight = if speaking { 600. } else { 500. };
-            let sz = if compact { 11.5 } else { 12.5 };
-            if is_transparent {
-                div()
-                    .relative()
-                    .child(
-                        div().absolute().left_0().top(px(1.0)).child(
-                            Label::new(name)
-                                .size(sz)
-                                .weight(weight)
-                                .color(gpui::hsla(0., 0., 0., 0.90)),
-                        ),
-                    )
-                    .child(Label::new(name).size(sz).weight(weight).color(fg))
-                    .into_any_element()
-            } else {
-                Label::new(name).size(sz).weight(weight).color(fg).into_any_element()
-            }
+            let sz = if compact { 11.0 } else { 12.0 };
+            Label::new(name)
+                .size(sz)
+                .weight(weight)
+                .color(fg)
+                .into_any_element()
         });
-        match s.voice.layout {
-            OverlayLayout::AvatarsOnly => div()
-                .rounded(avatar_radius + px(4.0))
-                .p(px(2.0))
-                .opacity(row_opacity)
-                .when(!is_transparent, |el| {
-                    el.bg(pill_bg)
-                        .border_1()
-                        .border_color(pill_border)
-                        .shadow(theme.shadow_raised.clone())
-                })
-                .when(is_transparent, |el| {
-                    el.border_2()
-                        .border_color(if speaking {
-                            theme.color_success
+        div()
+            .relative()
+            .flex()
+            .items_center()
+            .gap(px(6.5))
+            .rounded(theme.radius_md)
+            .opacity(row_opacity)
+            .when(is_pills, |el| {
+                el.bg(pill_bg).border_1().border_color(pill_border)
+            })
+            .when(is_card && speaking, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(4.0))
+                        .bottom(px(4.0))
+                        .w(px(2.0))
+                        .rounded_full()
+                        .bg(theme.color_success),
+                )
+            })
+            .px(px(if is_transparent {
+                2.0
+            } else if compact {
+                5.0
+            } else {
+                6.0
+            }))
+            .py(px(if is_transparent {
+                1.5
+            } else if compact {
+                1.5
+            } else {
+                2.5
+            }))
+            .children(avatar_el)
+            .children(name_el)
+            .when(studio && s.voice.show_names, |el| {
+                el.child(
+                    div()
+                        .ml_auto()
+                        .rounded(theme.radius_sm)
+                        .bg(if is_transparent {
+                            theme.t_raised.opacity(0.84)
                         } else {
-                            gpui::transparent_black()
+                            theme.t_high
                         })
-                        .shadow(theme.shadow_raised.clone())
-                })
-                .child(make_avatar())
-                .into_any_element(),
-            OverlayLayout::Vertical => div()
-                .relative()
-                .flex()
-                .items_center()
-                .gap(px(7.0))
-                .rounded(theme.radius_md)
-                .opacity(row_opacity)
-                .when(is_pills, |el| {
-                    el.bg(pill_bg)
                         .border_1()
-                        .border_color(pill_border)
-                        .shadow(theme.shadow_raised.clone())
-                })
-                .when(is_card && speaking, |el| {
-                    el.bg(theme.color_success.opacity(0.075))
-                        .when(s.voice.layout == OverlayLayout::Vertical, |r| {
-                            r.child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .top(px(5.0))
-                                    .bottom(px(5.0))
-                                    .w(px(2.0))
-                                    .rounded_full()
-                                    .bg(theme.color_success),
-                            )
-                        })
-                })
-                .px(px(if is_transparent {
-                    2.0
-                } else if compact {
-                    7.0
-                } else {
-                    9.0
-                }))
-                .py(px(if is_transparent {
-                    2.5
-                } else if compact {
-                    3.5
-                } else {
-                    5.0
-                }))
-                .children(avatar_el)
-                .children(name_el)
-                .when(studio && s.voice.show_names, |el| {
-                    el.child(
-                        div()
-                            .ml_auto()
-                            .rounded(theme.radius_sm)
-                            .bg(if is_transparent {
-                                theme.t_raised.opacity(0.84)
-                            } else {
-                                theme.t_high
-                            })
-                            .border_1()
-                            .border_color(theme.t_border)
-                            .px(px(4.5))
-                            .py(px(1.5))
-                            .child(
-                                Label::new("STUDIO")
-                                    .font(FontRole::Meta)
-                                    .size(8.5)
-                                    .weight(600.)
-                                    .color(theme.color_text_primary),
-                            ),
-                    )
-                })
-                .when(muted, |el| {
-                    el.child(
-                        div().ml_auto().child(
-                            Icon::new(IconName::StageMicOff)
-                                .size(px(11.0))
-                                .color(theme.color_error),
+                        .border_color(theme.t_border)
+                        .px(px(4.5))
+                        .py(px(1.5))
+                        .child(
+                            Label::new("STUDIO")
+                                .font(FontRole::Meta)
+                                .size(8.5)
+                                .weight(600.)
+                                .color(theme.color_text_primary),
                         ),
-                    )
-                })
-                .into_any_element(),
-        }
+                )
+            })
+            .when(muted, |el| {
+                el.child(
+                    div().ml_auto().child(
+                        Icon::new(IconName::StageMicOff)
+                            .size(px(11.0))
+                            .color(theme.color_error),
+                    ),
+                )
+            })
+            .into_any_element()
     };
 
     let header = s.voice.show_channel_header.then(|| {
@@ -471,24 +430,14 @@ fn render_mini_preview(s: &OverlaySettings, cx: &App) -> AnyElement {
         }
     });
 
-    let list = match s.voice.layout {
-        OverlayLayout::Vertical => div()
-            .flex()
-            .flex_col()
-            .w(px(228.0))
-            .gap(px(gap))
-            .children(header)
-            .child(sample_row(1, "Alex", true, true, false))
-            .child(sample_row(2, "Jordan", false, false, true)),
-        OverlayLayout::AvatarsOnly => div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(if is_transparent { 10.0 } else { gap }))
-            .children(header)
-            .child(sample_row(1, "Alex", true, false, false))
-            .child(sample_row(2, "Jordan", false, false, true)),
-    };
+    let list = div()
+        .flex()
+        .flex_col()
+        .w(px(204.0))
+        .gap(px(gap))
+        .children(header)
+        .child(sample_row(1, "Alex", true, true, false))
+        .child(sample_row(2, "Jordan", false, false, true));
 
     // Slightly elevated neutral dark backdrop so Transparent, Pills, and Card are all clear.
     div()
@@ -513,7 +462,6 @@ fn render_mini_preview(s: &OverlaySettings, cx: &App) -> AnyElement {
                         .bg(card_bg)
                         .border_1()
                         .border_color(theme.t_border)
-                        .shadow(theme.shadow_float.clone())
                 })
                 .child(list),
         )
@@ -638,6 +586,9 @@ impl Render for OverlayTab {
                                         OverlayPlacement::notifications_default();
                                     o.quick_actions.placement =
                                         OverlayPlacement::quick_actions_default();
+                                    o.stream.width = STREAM_OVERLAY_DEFAULT_WIDTH;
+                                    o.stream.height = STREAM_OVERLAY_DEFAULT_HEIGHT;
+                                    o.stream.placement = OverlayPlacement::stream_default();
                                     o.toolbar_placement = OverlayPlacement::toolbar_default();
                                 });
                             }),
@@ -721,35 +672,21 @@ impl Render for OverlayTab {
                 .disabled(controls_disabled)
                 .on_toggle(move |on, _, cx| change(cx, |o| o.voice.enabled = *on)),
             )
-            .child(
-                card(cx)
-                    .px_4()
-                    .py_3p5()
-                    .flex()
-                    .flex_col()
-                    .gap_2p5()
-                    .child(
-                        Label::new("Layout")
-                            .size(14.)
-                            .weight(500.)
-                            .color(cx.theme().color_text_primary),
-                    )
-                    .child(
-                        SegmentedControl::new(
-                            "overlay-voice-layout",
-                            vec![
-                                Segment::new(OverlayLayout::Vertical, "Vertical"),
-                                Segment::new(OverlayLayout::AvatarsOnly, "Avatars Only"),
-                            ],
-                            s.voice.layout,
-                        )
-                        .disabled(voice_disabled)
-                        .on_change(|v: &OverlayLayout, _, cx| {
-                            let next = *v;
-                            change(cx, |o| o.voice.layout = next);
-                        }),
-                    ),
-            )
+            .child(slider_row(
+                "overlay-voice-opacity",
+                "Voice opacity",
+                format!("{}%", (s.voice.opacity * 100.0).round() as i32),
+                (s.voice.opacity * 100.0).round(),
+                15.0,
+                100.0,
+                5.0,
+                voice_disabled,
+                |v, _, cx| {
+                    let next = (v / 100.0).clamp(0.15, 1.0);
+                    change(cx, |o| o.voice.opacity = next);
+                },
+                cx,
+            ))
             .child(
                 card(cx)
                     .px_4()
@@ -888,7 +825,7 @@ impl Render for OverlayTab {
                 ToggleRow::new(
                     "overlay-voice-names",
                     "Show names",
-                    "Display usernames alongside avatars in Vertical layout.",
+                    "Display usernames alongside avatars.",
                     s.voice.show_names,
                 )
                 .disabled(voice_disabled || !s.voice.show_avatars)
@@ -910,6 +847,33 @@ impl Render for OverlayTab {
                 )
                 .disabled(voice_disabled)
                 .on_toggle(move |on, _, cx| change(cx, |o| o.voice.show_self_muted_cue = *on)),
+            );
+
+        let stream_disabled = controls_disabled || !s.stream.enabled;
+        let stream = div()
+            .flex()
+            .flex_col()
+            .gap_2p5()
+            .child(section_label("Stream Widget", true, cx))
+            .child(
+                ToggleRow::new(
+                    "overlay-stream-enabled",
+                    "Show Stream widget",
+                    "Pick, watch, and resize an active screen share directly in the overlay.",
+                    s.stream.enabled,
+                )
+                .disabled(controls_disabled)
+                .on_toggle(move |on, _, cx| change(cx, |o| o.stream.enabled = *on)),
+            )
+            .child(
+                ToggleRow::new(
+                    "overlay-stream-pinned",
+                    "Pin Stream over game",
+                    "Keep the selected live stream visible on top of the game when the overlay is locked.",
+                    s.stream.pinned,
+                )
+                .disabled(stream_disabled)
+                .on_toggle(move |on, _, cx| change(cx, |o| o.stream.pinned = *on)),
             );
 
         let notif_disabled = controls_disabled || !s.notifications.enabled;
@@ -1082,6 +1046,7 @@ impl Render for OverlayTab {
             .child(preview)
             .child(general)
             .child(voice)
+            .child(stream)
             .child(notifications)
             .child(style);
 

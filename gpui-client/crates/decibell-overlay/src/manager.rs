@@ -25,6 +25,9 @@ use crate::state::{
     OverlayRuntimeState, SurfaceInputs, compute_surface_plan, select_voice_participants,
     should_prewarm_edit_canvas,
 };
+use crate::stream_hud::{
+    StreamHudView, estimate_stream_hud_size, restore_own_stream_focus_gate, session_streams,
+};
 use crate::voice_hud::{VoiceHudView, estimate_voice_hud_size};
 
 struct ManagedWindow {
@@ -48,6 +51,7 @@ pub struct OverlayManager {
     voice_window: Option<ManagedWindow>,
     notif_window: Option<ManagedWindow>,
     quick_actions_window: Option<ManagedWindow>,
+    stream_window: Option<ManagedWindow>,
     edit_window: Option<ManagedWindow>,
     saved_cursor_hide_mode: Option<gpui::CursorHideMode>,
     _subs: Vec<Subscription>,
@@ -80,6 +84,9 @@ impl OverlayManager {
                 this.reconcile(cx);
             }));
             subs.push(cx.observe(&model.live.voice.participants, |this: &mut Self, _, cx| {
+                this.reconcile(cx);
+            }));
+            subs.push(cx.observe(&model.live.voice.streams, |this: &mut Self, _, cx| {
                 this.reconcile(cx);
             }));
             subs.push(cx.observe(&model.live.calls, |this: &mut Self, _, cx| this.reconcile(cx)));
@@ -153,6 +160,7 @@ impl OverlayManager {
                 voice_window: None,
                 notif_window: None,
                 quick_actions_window: None,
+                stream_window: None,
                 edit_window: None,
                 saved_cursor_hide_mode: None,
                 _subs: subs,
@@ -177,6 +185,7 @@ impl OverlayManager {
         close_window(&mut self.voice_window, cx);
         close_window(&mut self.notif_window, cx);
         close_window(&mut self.quick_actions_window, cx);
+        close_window(&mut self.stream_window, cx);
         close_window(&mut self.edit_window, cx);
         if let Some(model) = cx.try_global::<Model>().cloned() {
             model
@@ -216,6 +225,21 @@ impl OverlayManager {
             self.runtime.update(cx, |rt, cx| rt.reset_speaking(cx));
             return;
         }
+
+        let watched_stream_uid = self.runtime.read(cx).watched_stream_uid;
+        if let Some(uid) = watched_stream_uid {
+            let still_live = in_voice_or_call
+                && session_streams(&model, cx)
+                    .iter()
+                    .any(|s| s.owner_uid == uid);
+            if !still_live {
+                self.runtime
+                    .update(cx, |rt, cx| rt.set_watched_stream(None, cx));
+                restore_own_stream_focus_gate(uid, cx);
+                return;
+            }
+        }
+        let has_active_stream = watched_stream_uid.is_some();
 
         let my_uid = model.auth.read(cx).uid;
         let participants = model.live.voice.participants.read(cx).list().to_vec();
@@ -260,6 +284,7 @@ impl OverlayManager {
             has_voice_content,
             has_active_toasts,
             incoming_call_active,
+            has_active_stream,
         };
         let plan = compute_surface_plan(&settings, surface_inputs);
         let has_interact_binding = hotkey_bindings(model.settings.read(cx).get())
@@ -289,6 +314,7 @@ impl OverlayManager {
             hide_window(&mut self.voice_window, cx);
             hide_window(&mut self.notif_window, cx);
             hide_window(&mut self.quick_actions_window, cx);
+            hide_window(&mut self.stream_window, cx);
             let runtime = self.runtime.clone();
             let main_window = self.main_window;
             sync_edit_canvas_window(
@@ -384,11 +410,32 @@ impl OverlayManager {
         } else {
             close_window(&mut self.quick_actions_window, cx);
         }
+
+        if plan.show_stream_hud
+            && let Some(display) = display.as_ref()
+        {
+            let target_size = estimate_stream_hud_size(&settings);
+            let runtime = self.runtime.clone();
+            sync_compact_window(
+                &mut self.stream_window,
+                display.id(),
+                display.bounds(),
+                target_size,
+                &settings.stream.placement,
+                &settings,
+                "decibell-overlay-stream",
+                move |_, cx| cx.new(|cx| StreamHudView::new(runtime, cx)),
+                cx,
+            );
+        } else {
+            close_window(&mut self.stream_window, cx);
+        }
     }
 }
 
 fn close_window(slot: &mut Option<ManagedWindow>, cx: &mut App) {
     if let Some(managed) = slot.take() {
+        decibell_video::VideoHub::global(cx).set_window_visible(managed.handle, false);
         let _ = managed.handle.update(cx, |_, window, _| {
             window.remove_window();
         });
@@ -408,6 +455,7 @@ fn hide_window(slot: &mut Option<ManagedWindow>, cx: &mut App) {
                     window.set_overlay_visible(false, false);
                 })
                 .is_ok();
+            decibell_video::VideoHub::global(cx).set_window_visible(managed.handle, false);
             if ok {
                 managed.visible = false;
             } else {
@@ -498,6 +546,9 @@ fn sync_compact_window<V: gpui::Render + 'static>(
             .is_ok();
 
         if ok {
+            if visibility_changed {
+                decibell_video::VideoHub::global(cx).set_window_visible(managed.handle, true);
+            }
             managed.last_size = target_size;
             managed.last_placement = placement.clone();
             managed.exclude_from_capture = settings.exclude_from_capture;
@@ -523,8 +574,10 @@ fn sync_compact_window<V: gpui::Render + 'static>(
 
     match cx.open_window(options, build) {
         Ok(handle) => {
+            let any_handle: AnyWindowHandle = handle.into();
+            decibell_video::VideoHub::global(cx).set_window_visible(any_handle, true);
             *slot = Some(ManagedWindow {
-                handle: handle.into(),
+                handle: any_handle,
                 display_id,
                 last_size: target_size,
                 last_placement: placement.clone(),
@@ -571,6 +624,9 @@ fn sync_edit_canvas_window<V: gpui::Render + 'static>(
                 })
                 .is_ok();
             if ok {
+                if visibility_changed {
+                    decibell_video::VideoHub::global(cx).set_window_visible(managed.handle, visible);
+                }
                 managed.exclude_from_capture = settings.exclude_from_capture;
                 managed.last_size = display_bounds.size;
                 managed.visible = visible;
@@ -592,8 +648,10 @@ fn sync_edit_canvas_window<V: gpui::Render + 'static>(
     );
     match cx.open_window(options, build) {
         Ok(handle) => {
+            let any_handle: AnyWindowHandle = handle.into();
+            decibell_video::VideoHub::global(cx).set_window_visible(any_handle, visible);
             *slot = Some(ManagedWindow {
-                handle: handle.into(),
+                handle: any_handle,
                 display_id,
                 last_size: display_bounds.size,
                 last_placement: OverlayPlacement::default(),

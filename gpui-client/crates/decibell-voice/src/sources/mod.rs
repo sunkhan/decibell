@@ -77,6 +77,14 @@ fn fixture_requested() -> bool {
         && std::env::var("DECIBELL_GO_LIVE_SOURCES").is_ok_and(|value| value == "fixture")
 }
 
+/// Converts a capture source [`Bitmap`] into a GPUI [`gpui::RenderImage`].
+pub fn bitmap_to_render_image(bitmap: Bitmap) -> Option<std::sync::Arc<gpui::RenderImage>> {
+    let buffer = image::RgbaImage::from_raw(bitmap.width, bitmap.height, bitmap.bgra)?;
+    Some(std::sync::Arc::new(gpui::RenderImage::new(
+        smallvec::SmallVec::from_elem(image::Frame::new(buffer), 1),
+    )))
+}
+
 /// Every screen, then every window that can be shared. Stills are taken for `thumbnails`
 /// only (the tab on screen: the other keeps the stills it had), icons for the windows
 /// `wants_icon` says yes to (those it has none for yet). Blocks; call it off the main thread.

@@ -319,15 +319,13 @@ pub enum OverlayAnchor {
     BottomRight,
 }
 
-/// Visual layout mode for the Voice HUD overlay.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OverlayLayout {
-    AvatarsOnly,
-    #[default]
-    #[serde(other)]
-    Vertical,
-}
+/// Minimum, maximum, and default dimensions (logical px) for the overlay Stream widget.
+pub const STREAM_OVERLAY_MIN_WIDTH: f32 = 220.0;
+pub const STREAM_OVERLAY_MAX_WIDTH: f32 = 960.0;
+pub const STREAM_OVERLAY_MIN_HEIGHT: f32 = 124.0;
+pub const STREAM_OVERLAY_MAX_HEIGHT: f32 = 540.0;
+pub const STREAM_OVERLAY_DEFAULT_WIDTH: f32 = 360.0;
+pub const STREAM_OVERLAY_DEFAULT_HEIGHT: f32 = 203.0;
 
 /// Visual chrome style for Voice HUD participants.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -391,6 +389,14 @@ impl OverlayPlacement {
         }
     }
 
+    pub const fn stream_default() -> Self {
+        Self {
+            anchor: OverlayAnchor::BottomRight,
+            offset_x: 24.0,
+            offset_y: 24.0,
+        }
+    }
+
     pub fn clamped(&self) -> Self {
         let clamp_offset = |v: f32| {
             if v.is_finite() {
@@ -418,9 +424,9 @@ impl Default for OverlayPlacement {
 #[serde(default)]
 pub struct VoiceOverlaySettings {
     pub enabled: bool,
-    pub layout: OverlayLayout,
     pub style: VoiceOverlayStyle,
     pub display_mode: VoiceOverlayDisplayMode,
+    pub opacity: f32,
     pub max_users: u8,
     pub speaking_hold_ms: u32,
     pub show_channel_header: bool,
@@ -434,9 +440,9 @@ impl Default for VoiceOverlaySettings {
     fn default() -> Self {
         Self {
             enabled: true,
-            layout: OverlayLayout::Vertical,
             style: VoiceOverlayStyle::Card,
             display_mode: VoiceOverlayDisplayMode::OnlySpeaking,
+            opacity: 0.82,
             max_users: 8,
             speaking_hold_ms: 600,
             show_channel_header: true,
@@ -496,6 +502,29 @@ impl Default for QuickActionsOverlaySettings {
     }
 }
 
+/// Settings for the movable, resizable Stream overlay widget.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StreamOverlaySettings {
+    pub enabled: bool,
+    pub pinned: bool,
+    pub width: f32,
+    pub height: f32,
+    pub placement: OverlayPlacement,
+}
+
+impl Default for StreamOverlaySettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            pinned: false,
+            width: STREAM_OVERLAY_DEFAULT_WIDTH,
+            height: STREAM_OVERLAY_DEFAULT_HEIGHT,
+            placement: OverlayPlacement::stream_default(),
+        }
+    }
+}
+
 /// Shared visual styling for overlay surfaces.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -529,6 +558,7 @@ pub struct OverlaySettings {
     pub voice: VoiceOverlaySettings,
     pub notifications: NotificationOverlaySettings,
     pub quick_actions: QuickActionsOverlaySettings,
+    pub stream: StreamOverlaySettings,
     pub toolbar_placement: OverlayPlacement,
     pub style: OverlayStyleSettings,
 }
@@ -544,6 +574,7 @@ impl Default for OverlaySettings {
             voice: VoiceOverlaySettings::default(),
             notifications: NotificationOverlaySettings::default(),
             quick_actions: QuickActionsOverlaySettings::default(),
+            stream: StreamOverlaySettings::default(),
             toolbar_placement: OverlayPlacement::toolbar_default(),
             style: OverlayStyleSettings::default(),
         }
@@ -558,6 +589,25 @@ impl OverlaySettings {
             self.style.opacity.clamp(0.15, 1.0)
         } else {
             0.82
+        };
+        let voice_opacity = if self.voice.opacity.is_finite() {
+            self.voice.opacity.clamp(0.15, 1.0)
+        } else {
+            0.82
+        };
+        let stream_width = if self.stream.width.is_finite() {
+            self.stream
+                .width
+                .clamp(STREAM_OVERLAY_MIN_WIDTH, STREAM_OVERLAY_MAX_WIDTH)
+        } else {
+            STREAM_OVERLAY_DEFAULT_WIDTH
+        };
+        let stream_height = if self.stream.height.is_finite() {
+            self.stream
+                .height
+                .clamp(STREAM_OVERLAY_MIN_HEIGHT, STREAM_OVERLAY_MAX_HEIGHT)
+        } else {
+            STREAM_OVERLAY_DEFAULT_HEIGHT
         };
         let scale = if self.style.scale.is_finite() {
             self.style.scale.clamp(0.75, 1.5)
@@ -577,9 +627,9 @@ impl OverlaySettings {
             suppress_os_notifications: self.suppress_os_notifications,
             voice: VoiceOverlaySettings {
                 enabled: self.voice.enabled,
-                layout: self.voice.layout,
                 style: self.voice.style,
                 display_mode: self.voice.display_mode,
+                opacity: voice_opacity,
                 max_users: self.voice.max_users.clamp(1, 20),
                 speaking_hold_ms: self.voice.speaking_hold_ms.clamp(0, 5000),
                 show_channel_header: self.voice.show_channel_header,
@@ -602,6 +652,13 @@ impl OverlaySettings {
                 enabled: self.quick_actions.enabled,
                 pinned: self.quick_actions.pinned,
                 placement: self.quick_actions.placement.clamped(),
+            },
+            stream: StreamOverlaySettings {
+                enabled: self.stream.enabled,
+                pinned: self.stream.pinned,
+                width: stream_width,
+                height: stream_height,
+                placement: self.stream.placement.clamped(),
             },
             toolbar_placement: self.toolbar_placement.clamped(),
             style: OverlayStyleSettings {
@@ -1502,18 +1559,27 @@ mod tests {
         assert_eq!(from_empty.notifications.placement.anchor, OverlayAnchor::TopLeft);
         assert_eq!(from_empty.quick_actions.placement.anchor, OverlayAnchor::TopLeft);
         assert!(!from_empty.quick_actions.pinned);
+        assert!(from_empty.stream.enabled);
+        assert!(!from_empty.stream.pinned);
+        assert_eq!(from_empty.stream.width, STREAM_OVERLAY_DEFAULT_WIDTH);
+        assert_eq!(from_empty.stream.height, STREAM_OVERLAY_DEFAULT_HEIGHT);
+        assert_eq!(from_empty.stream.placement.anchor, OverlayAnchor::BottomRight);
         assert_eq!(from_empty.toolbar_placement.anchor, OverlayAnchor::TopRight);
         assert_eq!(from_empty.voice.style, VoiceOverlayStyle::Card);
+        assert!((from_empty.voice.opacity - 0.82).abs() < 1e-6);
 
-        // Legacy configs carrying removed `avatar_size` still deserialize cleanly.
+        // Legacy configs carrying removed `avatar_size` or `layout` still deserialize cleanly.
         let legacy: OverlaySettings =
             serde_json::from_str(r#"{"voice":{"avatar_size":"large"}}"#).unwrap();
         assert_eq!(legacy, OverlaySettings::default());
 
-        // Legacy configs carrying removed `horizontal` layout fall back to Vertical.
         let legacy_layout: OverlaySettings =
             serde_json::from_str(r#"{"voice":{"layout":"horizontal"}}"#).unwrap();
-        assert_eq!(legacy_layout.voice.layout, OverlayLayout::Vertical);
+        assert_eq!(legacy_layout, OverlaySettings::default());
+
+        let legacy_avatars: OverlaySettings =
+            serde_json::from_str(r#"{"voice":{"layout":"avatars_only"}}"#).unwrap();
+        assert_eq!(legacy_avatars, OverlaySettings::default());
 
         let app_defaults = AppSettings::default();
         assert_eq!(app_defaults.overlay, OverlaySettings::default());
@@ -1521,9 +1587,9 @@ mod tests {
         let mut custom = OverlaySettings::default();
         custom.enabled = true;
         custom.monitor = Some("display-uuid-123".into());
-        custom.voice.layout = OverlayLayout::AvatarsOnly;
         custom.voice.style = VoiceOverlayStyle::Transparent;
         custom.voice.display_mode = VoiceOverlayDisplayMode::SpeakingFirst;
+        custom.voice.opacity = 0.55;
         custom.voice.placement = OverlayPlacement {
             anchor: OverlayAnchor::TopRight,
             offset_x: 24.0,
@@ -1536,6 +1602,14 @@ mod tests {
             anchor: OverlayAnchor::BottomLeft,
             offset_x: 30.0,
             offset_y: 48.0,
+        };
+        custom.stream.pinned = true;
+        custom.stream.width = 480.0;
+        custom.stream.height = 270.0;
+        custom.stream.placement = OverlayPlacement {
+            anchor: OverlayAnchor::MiddleRight,
+            offset_x: 20.0,
+            offset_y: 12.0,
         };
         custom.toolbar_placement = OverlayPlacement {
             anchor: OverlayAnchor::TopCenter,
@@ -1557,6 +1631,7 @@ mod tests {
         assert_eq!(pills_parsed.voice.style, VoiceOverlayStyle::Pills);
 
         let mut wild = OverlaySettings::default();
+        wild.voice.opacity = f32::NAN;
         wild.voice.max_users = 99;
         wild.voice.speaking_hold_ms = 20_000;
         wild.voice.show_avatars = false;
@@ -1567,10 +1642,15 @@ mod tests {
         wild.notifications.max_visible = 12;
         wild.notifications.placement.offset_x = f32::INFINITY;
         wild.notifications.placement.offset_y = 9000.0;
+        wild.stream.width = 5000.0;
+        wild.stream.height = f32::INFINITY;
+        wild.stream.placement.offset_x = -5.0;
+        wild.stream.placement.offset_y = f32::NAN;
         wild.style.opacity = f32::NAN;
         wild.style.scale = f32::INFINITY;
 
         let clamped = wild.clamped();
+        assert!((clamped.voice.opacity - 0.82).abs() < 1e-6);
         assert_eq!(clamped.voice.max_users, 20);
         assert_eq!(clamped.voice.speaking_hold_ms, 5000);
         assert!(clamped.voice.show_avatars);
@@ -1581,6 +1661,10 @@ mod tests {
         assert_eq!(clamped.notifications.max_visible, 5);
         assert_eq!(clamped.notifications.placement.offset_x, 16.0);
         assert_eq!(clamped.notifications.placement.offset_y, 4096.0);
+        assert_eq!(clamped.stream.width, STREAM_OVERLAY_MAX_WIDTH);
+        assert_eq!(clamped.stream.height, STREAM_OVERLAY_DEFAULT_HEIGHT);
+        assert_eq!(clamped.stream.placement.offset_x, 0.0);
+        assert_eq!(clamped.stream.placement.offset_y, 16.0);
         assert!((clamped.style.opacity - 0.82).abs() < 1e-6);
         assert!((clamped.style.scale - 1.0).abs() < 1e-6);
     }

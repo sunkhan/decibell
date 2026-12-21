@@ -28,6 +28,7 @@ pub struct SurfaceInputs {
     pub has_voice_content: bool,
     pub has_active_toasts: bool,
     pub incoming_call_active: bool,
+    pub has_active_stream: bool,
 }
 
 /// Which native overlay windows should be open.
@@ -37,6 +38,7 @@ pub struct SurfacePlan {
     pub show_voice_hud: bool,
     pub show_notifications: bool,
     pub show_quick_actions: bool,
+    pub show_stream_hud: bool,
 }
 
 /// Pure lifecycle policy enforcing zero idle overlay windows.
@@ -50,6 +52,7 @@ pub fn compute_surface_plan(settings: &OverlaySettings, input: SurfaceInputs) ->
             show_voice_hud: false,
             show_notifications: false,
             show_quick_actions: false,
+            show_stream_hud: false,
         };
     }
     if settings.hide_when_focused && input.main_window_focused {
@@ -63,12 +66,15 @@ pub fn compute_surface_plan(settings: &OverlaySettings, input: SurfaceInputs) ->
             || (settings.notifications.show_incoming_calls && input.incoming_call_active));
     let show_quick_actions =
         settings.quick_actions.enabled && settings.quick_actions.pinned && input.in_voice_or_call;
+    let show_stream_hud =
+        settings.stream.enabled && settings.stream.pinned && input.in_voice_or_call && input.has_active_stream;
 
     SurfacePlan {
         show_edit_canvas: false,
         show_voice_hud,
         show_notifications,
         show_quick_actions,
+        show_stream_hud,
     }
 }
 
@@ -391,6 +397,7 @@ pub struct OverlayRuntimeState {
     pub unlocked: bool,
     pub manually_hidden: bool,
     pub main_window_focused: bool,
+    pub watched_stream_uid: Option<Uid>,
     pub speaking: SpeakingHoldTracker,
     pub toasts: OverlayToastQueue,
     speaking_timer: Option<Task<()>>,
@@ -403,6 +410,7 @@ impl Default for OverlayRuntimeState {
             unlocked: false,
             manually_hidden: false,
             main_window_focused: true,
+            watched_stream_uid: None,
             speaking: SpeakingHoldTracker::default(),
             toasts: OverlayToastQueue::default(),
             speaking_timer: None,
@@ -441,6 +449,13 @@ impl OverlayRuntimeState {
     pub fn set_main_focused(&mut self, focused: bool, cx: &mut Context<Self>) {
         if self.main_window_focused != focused {
             self.main_window_focused = focused;
+            cx.notify();
+        }
+    }
+
+    pub fn set_watched_stream(&mut self, uid: Option<Uid>, cx: &mut Context<Self>) {
+        if self.watched_stream_uid != uid {
+            self.watched_stream_uid = uid;
             cx.notify();
         }
     }
@@ -593,7 +608,7 @@ mod tests {
             ),
             SurfacePlan::default()
         );
-        // Unfocused and active -> both compact surfaces (quick actions off when unpinned).
+        // Unfocused and active -> both compact surfaces (quick actions & stream off when unpinned).
         assert_eq!(
             compute_surface_plan(&s, active),
             SurfacePlan {
@@ -601,21 +616,67 @@ mod tests {
                 show_voice_hud: true,
                 show_notifications: true,
                 show_quick_actions: false,
+                show_stream_hud: false,
             }
         );
         // Pinned quick actions opens while in voice/call.
         let mut pinned = s.clone();
         pinned.quick_actions.pinned = true;
+        pinned.stream.pinned = true;
         assert!(compute_surface_plan(&pinned, active).show_quick_actions);
+        // Pinned stream stays off when no active stream is selected.
+        assert!(!compute_surface_plan(&pinned, active).show_stream_hud);
+        // Pinned stream opens while in voice/call with an active stream.
+        let with_stream = SurfaceInputs {
+            has_active_stream: true,
+            ..active
+        };
+        assert!(compute_surface_plan(&pinned, with_stream).show_stream_hud);
+        // Pinned stream stays off when disabled or outside voice/call.
+        let mut stream_disabled = pinned.clone();
+        stream_disabled.stream.enabled = false;
+        assert!(!compute_surface_plan(&stream_disabled, with_stream).show_stream_hud);
+        assert!(
+            !compute_surface_plan(
+                &pinned,
+                SurfaceInputs {
+                    in_voice_or_call: false,
+                    ..with_stream
+                }
+            )
+            .show_stream_hud
+        );
         // Unlocked -> edit canvas only.
         assert_eq!(
-            compute_surface_plan(&pinned, SurfaceInputs { unlocked: true, ..active }),
+            compute_surface_plan(&pinned, SurfaceInputs { unlocked: true, ..with_stream }),
             SurfacePlan {
                 show_edit_canvas: true,
                 show_voice_hud: false,
                 show_notifications: false,
                 show_quick_actions: false,
+                show_stream_hud: false,
             }
+        );
+        // Focused or manually hidden -> nothing even with pinned stream.
+        assert_eq!(
+            compute_surface_plan(
+                &pinned,
+                SurfaceInputs {
+                    main_window_focused: true,
+                    ..with_stream
+                }
+            ),
+            SurfacePlan::default()
+        );
+        assert_eq!(
+            compute_surface_plan(
+                &pinned,
+                SurfaceInputs {
+                    manually_hidden: true,
+                    ..with_stream
+                }
+            ),
+            SurfacePlan::default()
         );
         // Idle -> nothing.
         assert_eq!(
