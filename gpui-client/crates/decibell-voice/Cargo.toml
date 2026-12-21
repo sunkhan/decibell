@@ -20,6 +20,7 @@ gpui.workspace = true
 decibell-theme.workspace = true
 decibell-harness.workspace = true
 decibell-ui.workspace = true
+decibell-text.workspace = true
 decibell-model.workspace = true
 decibell-common.workspace = true
 decibell-shell.workspace = true

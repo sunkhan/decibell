@@ -126,7 +126,7 @@ impl Device {
         });
         let stream = DeviceStream { stop, closed: Arc::clone(&closed), thread: Some(thread) };
         (
-            OutputHandle { stream: Box::new(stream), rate: 48_000, ctl, cues: Some(cues) },
+            OutputHandle { stream: Box::new(stream), rate: 48_000, ctl, cues: Some(cues), soundboard: None },
             Device { tx: Some(tx), ack, played, closed, stats },
         )
     }

@@ -33,6 +33,7 @@ pub mod people;
 pub mod players;
 pub mod plugin_overlay;
 pub mod scrim;
+pub mod soundboard_popover;
 pub mod spatial;
 #[cfg(feature = "fixtures")]
 mod screens;

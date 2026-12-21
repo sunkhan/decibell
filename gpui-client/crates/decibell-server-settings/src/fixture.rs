@@ -304,6 +304,8 @@ pub fn storage() -> StorageInfoReceivedPayload {
             StorageLargestItemPayload { attachment_id: 9002, filename: "tournament-bracket.pdf".into(), size_bytes: (48 * mb) as i64, channel_id: "general".into(), kind: 2 },
             StorageLargestItemPayload { attachment_id: 9003, filename: String::new(), size_bytes: (12 * mb) as i64, channel_id: "off-topic".into(), kind: 0 },
         ],
+        soundboard_bytes: 0,
+        soundboard_count: 0,
     }
 }
 

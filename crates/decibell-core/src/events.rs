@@ -350,6 +350,17 @@ pub const REACTION_USERS_RECEIVED: &str = "reaction_users_received";
 pub const DM_REACTION_UPDATED: &str = "dm_reaction_updated";
 pub const DM_REACTION_ACTION_RESPONDED: &str = "dm_reaction_action_responded";
 
+// --- Community soundboards ---
+pub const SOUNDBOARD_LIST_RECEIVED: &str = "soundboard_list_received";
+pub const SOUNDBOARD_UPSERT: &str = "soundboard_upsert";
+pub const SOUNDBOARD_DELETED: &str = "soundboard_deleted";
+pub const SOUNDBOARD_ACTION_RESPONDED: &str = "soundboard_action_responded";
+pub const SOUNDBOARD_CONFIG_UPDATED: &str = "soundboard_config_updated";
+pub const SOUNDBOARD_CONFIG_UPDATE_RESPONDED: &str = "soundboard_config_update_responded";
+pub const SOUNDBOARD_PLAY_EVENT: &str = "soundboard_play_event";
+pub const SOUNDBOARD_PLAY_REJECTED: &str = "soundboard_play_rejected";
+pub const SOUNDBOARD_USER_PLAYING: &str = "soundboard_user_playing";
+
 // --- Custom server pictures ---
 pub const SERVER_PICTURE_UPDATE_RESPONDED: &str = "server_picture_update_responded";
 pub const SERVER_PICTURE_RECEIVED: &str = "server_picture_received";
@@ -1447,6 +1458,8 @@ pub struct StorageInfoReceivedPayload {
     pub by_kind: Vec<StorageKindUsagePayload>,
     pub by_channel: Vec<StorageChannelUsagePayload>,
     pub largest: Vec<StorageLargestItemPayload>,
+    pub soundboard_bytes: i64,
+    pub soundboard_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2781,4 +2794,147 @@ pub struct StreamPluginDataPayload {
 
 pub fn emit_stream_plugin_data(p: StreamPluginDataPayload) {
     emit(CoreEvent::StreamPluginData(p));
+}
+
+// ── Community Soundboards ─────────────────────────────────────────
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundboardConfigPayload {
+    pub max_sounds: i32,
+    pub max_file_bytes: i64,
+    pub max_duration_ms: i32,
+    pub max_concurrent_plays: i32,
+}
+
+impl Default for SoundboardConfigPayload {
+    fn default() -> Self {
+        Self {
+            max_sounds: 32,
+            max_file_bytes: 512 * 1024,
+            max_duration_ms: 15_000,
+            max_concurrent_plays: 8,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundboardSoundPayload {
+    pub id: i64,
+    pub name: String,
+    pub emoji: String,
+    pub uploader_uid: i64,
+    pub uploader_name: String,
+    pub created_at: i64,
+    pub duration_ms: i32,
+    pub size_bytes: i64,
+    pub volume_percent: i32,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundboardListReceivedPayload {
+    pub server_id: String,
+    pub success: bool,
+    pub message: String,
+    pub sounds: Vec<SoundboardSoundPayload>,
+    pub config: SoundboardConfigPayload,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundboardUpsertPayload {
+    pub server_id: String,
+    pub sound: SoundboardSoundPayload,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundboardDeletedPayload {
+    pub server_id: String,
+    pub sound_id: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundboardActionRespondedPayload {
+    pub server_id: String,
+    pub success: bool,
+    pub message: String,
+    pub action: String,
+    pub sound_id: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundboardConfigUpdatedPayload {
+    pub server_id: String,
+    pub config: SoundboardConfigPayload,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundboardConfigUpdateRespondedPayload {
+    pub server_id: String,
+    pub success: bool,
+    pub message: String,
+    pub config: SoundboardConfigPayload,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundboardPlayEventPayload {
+    pub server_id: String,
+    pub channel_id: String,
+    pub sound_id: i64,
+    pub uid: i64,
+    pub play_id: u64,
+    pub duration_ms: i32,
+    pub volume_percent: i32,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundboardPlayRejectedPayload {
+    pub server_id: String,
+    pub sound_id: i64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundboardUserPlayingPayload {
+    pub uid: i64,
+    pub playing: bool,
+}
+
+pub fn emit_soundboard_list_received(p: SoundboardListReceivedPayload) {
+    emit(CoreEvent::SoundboardListReceived(p));
+}
+pub fn emit_soundboard_upsert(p: SoundboardUpsertPayload) {
+    emit(CoreEvent::SoundboardUpsert(p));
+}
+pub fn emit_soundboard_deleted(p: SoundboardDeletedPayload) {
+    emit(CoreEvent::SoundboardDeleted(p));
+}
+pub fn emit_soundboard_action_responded(p: SoundboardActionRespondedPayload) {
+    emit(CoreEvent::SoundboardActionResponded(p));
+}
+pub fn emit_soundboard_config_updated(p: SoundboardConfigUpdatedPayload) {
+    emit(CoreEvent::SoundboardConfigUpdated(p));
+}
+pub fn emit_soundboard_config_update_responded(p: SoundboardConfigUpdateRespondedPayload) {
+    emit(CoreEvent::SoundboardConfigUpdateResponded(p));
+}
+pub fn emit_soundboard_play_event(p: SoundboardPlayEventPayload) {
+    emit(CoreEvent::SoundboardPlayEvent(p));
+}
+pub fn emit_soundboard_play_rejected(p: SoundboardPlayRejectedPayload) {
+    emit(CoreEvent::SoundboardPlayRejected(p));
+}
+pub fn emit_soundboard_user_playing(uid: i64, playing: bool) {
+    emit(CoreEvent::SoundboardUserPlaying(SoundboardUserPlayingPayload { uid, playing }));
 }

@@ -14,6 +14,8 @@ pub mod color_picker;
 pub mod members;
 pub mod overview;
 pub mod roles;
+pub mod soundboard;
+pub mod soundboard_editor;
 pub mod storage;
 
 use std::cell::Cell;
@@ -47,6 +49,7 @@ pub enum TabId {
     Roles,
     Audit,
     Bans,
+    Soundboard,
     Storage,
 }
 
@@ -58,6 +61,7 @@ impl TabId {
             TabId::Roles => "Roles",
             TabId::Audit => "Audit Log",
             TabId::Bans => "Bans",
+            TabId::Soundboard => "Soundboard",
             TabId::Storage => "Storage",
         }
     }
@@ -69,6 +73,7 @@ impl TabId {
             TabId::Roles => IconName::ServerTabRoles,
             TabId::Audit => IconName::ServerTabAudit,
             TabId::Bans => IconName::ServerTabBans,
+            TabId::Soundboard => IconName::SettingsMusic,
             TabId::Storage => IconName::ServerTabStorage,
         }
     }
@@ -80,6 +85,7 @@ impl TabId {
             TabId::Roles => "roles",
             TabId::Audit => "audit",
             TabId::Bans => "bans",
+            TabId::Soundboard => "soundboard",
             TabId::Storage => "storage",
         }
     }
@@ -93,6 +99,7 @@ pub enum Tab {
     Roles(Entity<roles::RolesTab>),
     Audit(Entity<audit::AuditLogTab>),
     Bans(Entity<bans::BansTab>),
+    Soundboard(Entity<soundboard::SoundboardTab>),
     Storage(Entity<storage::StorageTab>),
 }
 
@@ -104,6 +111,7 @@ impl Tab {
             Tab::Roles(_) => TabId::Roles,
             Tab::Audit(_) => TabId::Audit,
             Tab::Bans(_) => TabId::Bans,
+            Tab::Soundboard(_) => TabId::Soundboard,
             Tab::Storage(_) => TabId::Storage,
         }
     }
@@ -115,6 +123,7 @@ impl Tab {
             Tab::Roles(t) => t.read(cx).dirty(cx),
             Tab::Audit(t) => t.read(cx).dirty(cx),
             Tab::Bans(t) => t.read(cx).dirty(cx),
+            Tab::Soundboard(t) => t.read(cx).dirty(cx),
             Tab::Storage(t) => t.read(cx).dirty(cx),
         }
     }
@@ -126,6 +135,7 @@ impl Tab {
             Tab::Roles(t) => t.clone().into(),
             Tab::Audit(t) => t.clone().into(),
             Tab::Bans(t) => t.clone().into(),
+            Tab::Soundboard(t) => t.clone().into(),
             Tab::Storage(t) => t.clone().into(),
         }
     }
@@ -154,6 +164,7 @@ pub fn visible_tabs(server: ServerId, cx: &App) -> Vec<TabId> {
     if has(perm::BAN_MEMBERS) {
         tabs.push(TabId::Bans);
     }
+    tabs.push(TabId::Soundboard);
     if has(perm::MANAGE_SERVER) {
         tabs.push(TabId::Storage);
     }
@@ -238,6 +249,7 @@ impl ServerSettingsWindow {
             TabId::Roles => Tab::Roles(cx.new(|cx| roles::RolesTab::new(ctx, window, cx))),
             TabId::Audit => Tab::Audit(cx.new(|cx| audit::AuditLogTab::new(ctx, window, cx))),
             TabId::Bans => Tab::Bans(cx.new(|cx| bans::BansTab::new(ctx, cx))),
+            TabId::Soundboard => Tab::Soundboard(cx.new(|cx| soundboard::SoundboardTab::new(ctx, window, cx))),
             TabId::Storage => Tab::Storage(cx.new(|cx| storage::StorageTab::new(ctx, window, cx))),
         };
         self.nudge.set(0);

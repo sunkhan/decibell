@@ -203,6 +203,54 @@ chatproj::Packet build_role_list_packet(chatproj::CommunityDb* db) {
     return p;
 }
 
+void fill_soundboard_sound(chatproj::SoundboardSound* out, const chatproj::DbSoundboardSound& s) {
+    out->set_id(s.id);
+    out->set_name(s.name);
+    out->set_emoji(s.emoji);
+    out->set_uploader_uid(s.uploader_uid);
+    out->set_uploader_name(s.uploader_name);
+    out->set_created_at(s.created_at);
+    out->set_duration_ms(s.duration_ms);
+    out->set_size_bytes(s.size_bytes);
+    out->set_volume_percent(s.volume_percent);
+    out->set_sha256(s.sha256);
+}
+
+void fill_soundboard_config(chatproj::SoundboardConfig* out, const chatproj::DbSoundboardConfig& c) {
+    out->set_max_sounds(c.max_sounds);
+    out->set_max_file_bytes(c.max_file_bytes);
+    out->set_max_duration_ms(c.max_duration_ms);
+    out->set_max_concurrent_plays(c.max_concurrent_plays);
+}
+
+chatproj::Packet build_soundboard_list_packet(chatproj::CommunityDb* db) {
+    chatproj::Packet p;
+    p.set_type(chatproj::Packet::SOUNDBOARD_LIST_RES);
+    auto* res = p.mutable_soundboard_list_res();
+    res->set_success(db != nullptr);
+    if (db) {
+        fill_soundboard_config(res->mutable_config(), db->soundboard_config());
+        for (const auto& s : db->list_soundboard_sounds()) {
+            fill_soundboard_sound(res->add_sounds(), s);
+        }
+    }
+    return p;
+}
+
+chatproj::Packet build_soundboard_upsert_packet(const chatproj::DbSoundboardSound& s) {
+    chatproj::Packet p;
+    p.set_type(chatproj::Packet::SOUNDBOARD_UPSERT);
+    fill_soundboard_sound(p.mutable_soundboard_upsert(), s);
+    return p;
+}
+
+chatproj::Packet build_soundboard_config_packet(const chatproj::DbSoundboardConfig& c) {
+    chatproj::Packet p;
+    p.set_type(chatproj::Packet::SOUNDBOARD_CONFIG_UPDATED);
+    fill_soundboard_config(p.mutable_soundboard_config_updated(), c);
+    return p;
+}
+
 /// Parses plaintext mentions out of `content`, skipping fenced (```...```) and
 /// inline (`...`) code spans. Enforces `PERM_MENTION_EVERYONE` and per-role
 /// `mentionable` flags, and includes `reply_to_sender_uid` (if != sender_uid)
@@ -623,6 +671,14 @@ public:
     void send_channels_to_user(int64_t uid);
     // SERVER_META_UPDATE (name / description / owner) to every session.
     void broadcast_server_meta();
+    // Soundboards: broadcasts and voice-channel relay with concurrency cap.
+    void broadcast_soundboard_upsert(const chatproj::DbSoundboardSound& sound);
+    void broadcast_soundboard_deleted(int64_t sound_id);
+    void broadcast_soundboard_config(const chatproj::DbSoundboardConfig& cfg);
+    bool relay_soundboard_play(const std::string& channel_id,
+                               int64_t uid,
+                               const chatproj::DbSoundboardSound& sound,
+                               std::string& reject_reason);
     // Voice moderation on every live session of `uid`. Returns the
     // number of sessions affected (0 = offline / not in voice for
     // move/disconnect).
@@ -943,8 +999,23 @@ private:
     // a voice_channels_ entry is erased — see mls_drop_if_empty_locked.
     std::unordered_map<std::string, MlsGroupState> mls_groups_;
     void mls_drop_if_empty_locked(const std::string& channel_id) {
-        if (voice_channels_.find(channel_id) == voice_channels_.end()) mls_groups_.erase(channel_id);
+        if (voice_channels_.find(channel_id) == voice_channels_.end()) {
+            mls_groups_.erase(channel_id);
+            active_soundboards_.erase(channel_id);
+        }
     }
+
+    // Active soundboard plays per voice channel (guarded by mutex_). Used to
+    // enforce the server's max_concurrent_plays limit while allowing DJ
+    // re-triggers of the same (uid, sound_id) without consuming an extra slot.
+    struct ActiveSoundPlay {
+        uint64_t play_id = 0;
+        int64_t uid = 0;
+        int64_t sound_id = 0;
+        std::chrono::steady_clock::time_point expires_at;
+    };
+    std::unordered_map<std::string, std::vector<ActiveSoundPlay>> active_soundboards_;
+    uint64_t next_soundboard_play_id_ = 1;
     
     // channel_id -> map of streamer uid -> stream info
     struct StreamInfo {
@@ -1644,6 +1715,7 @@ private:
             // Push the role list up-front so the client can resolve
             // member role_ids and gate its admin UI without a round trip.
             send_packet(build_role_list_packet(manager_.db()));
+            send_packet(build_soundboard_list_packet(manager_.db()));
             manager_.send_initial_voice_presences(shared_from_this());
             // Roster delta: a brand-new or renamed member, or a returning
             // member flipping online — one MemberInfo to everyone. Not for
@@ -4808,6 +4880,158 @@ private:
             std::cout << "[Community] Ownership transferred from " << username_ << " to " << new_owner << "\n";
         }
 
+        // --- COMMUNITY SOUNDBOARDS ---
+        else if (packet.type() == chatproj::Packet::SOUNDBOARD_LIST_REQ) {
+            send_packet(build_soundboard_list_packet(manager_.db()));
+        }
+        else if (packet.type() == chatproj::Packet::SOUNDBOARD_UPDATE_REQ) {
+            const auto& req = packet.soundboard_update_req();
+            chatproj::Packet p;
+            p.set_type(chatproj::Packet::SOUNDBOARD_ACTION_RES);
+            auto* res = p.mutable_soundboard_action_res();
+            res->set_action("update");
+            res->set_sound_id(req.sound_id());
+            if (auto a = manager_.authz().check(chatproj::Action::ManageSoundboard, {uid_, "", 0}); !a) {
+                res->set_success(false);
+                res->set_message(a.reason);
+                send_packet(p);
+                return;
+            }
+            auto* db = manager_.db();
+            if (!db) {
+                res->set_success(false);
+                res->set_message("Server misconfigured.");
+                send_packet(p);
+                return;
+            }
+            std::string name = chatproj::clamp_utf8(req.name(), chatproj::kMaxSoundboardNameBytes);
+            while (!name.empty() && std::isspace(static_cast<unsigned char>(name.front()))) name.erase(name.begin());
+            while (!name.empty() && std::isspace(static_cast<unsigned char>(name.back()))) name.pop_back();
+            if (name.empty()) {
+                res->set_success(false);
+                res->set_message("Sound name is required.");
+                send_packet(p);
+                return;
+            }
+            const int32_t vol = req.volume_percent() > 0 ? std::clamp(req.volume_percent(), 10, 200) : 100;
+            auto updated = db->update_soundboard_sound(req.sound_id(), name, req.emoji(), vol);
+            if (!updated) {
+                res->set_success(false);
+                res->set_message("Sound not found.");
+                send_packet(p);
+                return;
+            }
+            db->add_audit(uid_, username_, "soundboard_update", 0, updated->name, "",
+                          "volume=" + std::to_string(updated->volume_percent) + "%");
+            res->set_success(true);
+            send_packet(p);
+            manager_.broadcast_soundboard_upsert(*updated);
+        }
+        else if (packet.type() == chatproj::Packet::SOUNDBOARD_DELETE_REQ) {
+            const auto& req = packet.soundboard_delete_req();
+            chatproj::Packet p;
+            p.set_type(chatproj::Packet::SOUNDBOARD_ACTION_RES);
+            auto* res = p.mutable_soundboard_action_res();
+            res->set_action("delete");
+            res->set_sound_id(req.sound_id());
+            if (auto a = manager_.authz().check(chatproj::Action::ManageSoundboard, {uid_, "", 0}); !a) {
+                res->set_success(false);
+                res->set_message(a.reason);
+                send_packet(p);
+                return;
+            }
+            auto* db = manager_.db();
+            if (!db) {
+                res->set_success(false);
+                res->set_message("Server misconfigured.");
+                send_packet(p);
+                return;
+            }
+            auto deleted = db->delete_soundboard_sound(req.sound_id());
+            if (!deleted) {
+                res->set_success(false);
+                res->set_message("Sound not found.");
+                send_packet(p);
+                return;
+            }
+            if (!deleted->storage_path.empty()) {
+                std::error_code rm_ec;
+                std::filesystem::remove(deleted->storage_path, rm_ec);
+            }
+            db->add_audit(uid_, username_, "soundboard_delete", 0, deleted->name, "", "");
+            res->set_success(true);
+            send_packet(p);
+            manager_.broadcast_soundboard_deleted(req.sound_id());
+        }
+        else if (packet.type() == chatproj::Packet::SOUNDBOARD_CONFIG_UPDATE_REQ) {
+            const auto& req = packet.soundboard_config_update_req();
+            chatproj::Packet p;
+            p.set_type(chatproj::Packet::SOUNDBOARD_CONFIG_UPDATE_RES);
+            auto* res = p.mutable_soundboard_config_update_res();
+            if (auto a = manager_.authz().check(chatproj::Action::ManageServer, {uid_, "", 0}); !a) {
+                res->set_success(false);
+                res->set_message(a.reason);
+                send_packet(p);
+                return;
+            }
+            auto* db = manager_.db();
+            if (!db) {
+                res->set_success(false);
+                res->set_message("Server misconfigured.");
+                send_packet(p);
+                return;
+            }
+            chatproj::DbSoundboardConfig next;
+            next.max_sounds = req.max_sounds();
+            next.max_file_bytes = req.max_file_bytes();
+            next.max_duration_ms = req.max_duration_ms();
+            next.max_concurrent_plays = req.max_concurrent_plays();
+            const auto applied = db->set_soundboard_config(next);
+            db->add_audit(uid_, username_, "soundboard_config", 0, "", "",
+                          "max_sounds=" + std::to_string(applied.max_sounds) +
+                          " max_file_bytes=" + std::to_string(applied.max_file_bytes) +
+                          " max_duration_ms=" + std::to_string(applied.max_duration_ms) +
+                          " max_concurrent=" + std::to_string(applied.max_concurrent_plays));
+            res->set_success(true);
+            fill_soundboard_config(res->mutable_config(), applied);
+            send_packet(p);
+            manager_.broadcast_soundboard_config(applied);
+        }
+        else if (packet.type() == chatproj::Packet::SOUNDBOARD_PLAY_REQ) {
+            const auto& req = packet.soundboard_play_req();
+            auto reject = [&](const std::string& reason) {
+                chatproj::Packet rp;
+                rp.set_type(chatproj::Packet::SOUNDBOARD_PLAY_REJECTED);
+                auto* r = rp.mutable_soundboard_play_rejected();
+                r->set_sound_id(req.sound_id());
+                r->set_reason(reason);
+                send_packet(rp);
+            };
+            if (current_voice_channel_.empty()) {
+                reject("Join a voice channel to play soundboards.");
+                return;
+            }
+            if (is_server_muted() || is_server_deafened() || !can_speak()) {
+                reject("You cannot play soundboards while server-muted or suppressed.");
+                return;
+            }
+            if (auto a = manager_.authz().check(chatproj::Action::UseSoundboard, {uid_, current_voice_channel_, 0}); !a) {
+                reject(a.reason);
+                return;
+            }
+            auto* db = manager_.db();
+            if (!db) { reject("Server misconfigured."); return; }
+            auto sound = db->get_soundboard_sound(req.sound_id());
+            if (!sound) {
+                reject("Sound not found.");
+                return;
+            }
+            std::string reason;
+            if (!manager_.relay_soundboard_play(current_voice_channel_, uid_, *sound, reason)) {
+                reject(reason);
+            }
+        }
+
         // --- STORAGE INFO (MANAGE_SERVER) ---
         else if (packet.type() == chatproj::Packet::STORAGE_INFO_REQ) {
             chatproj::Packet p;
@@ -5804,6 +6028,9 @@ private:
                 return &msg_bucket_;
             case T::REACTION_TOGGLE_REQ:
                 return &reaction_bucket_;
+            case T::SOUNDBOARD_PLAY_REQ:
+                *rule = RateRule::Refused;
+                return &soundboard_bucket_;
             case T::STREAM_THUMBNAIL_UPDATE:
                 *rule = RateRule::Latest;
                 return &thumb_bucket_;
@@ -5844,6 +6071,7 @@ private:
             case T::THREAD_LIST_REQ:
             case T::THREAD_MEMBERS_REQ:
             case T::REACTION_USERS_REQ:
+            case T::SOUNDBOARD_LIST_REQ:
                 return &query_bucket_;
             case T::CHANNEL_UPDATE_REQ:
             case T::CHANNEL_WIPE_REQ:
@@ -5878,6 +6106,9 @@ private:
             case T::THREAD_DELETE_REQ:
             case T::FORUM_TAG_UPSERT_REQ:
             case T::FORUM_TAG_DELETE_REQ:
+            case T::SOUNDBOARD_UPDATE_REQ:
+            case T::SOUNDBOARD_DELETE_REQ:
+            case T::SOUNDBOARD_CONFIG_UPDATE_REQ:
                 return &admin_bucket_;
             default:
                 *rule = RateRule::Free;
@@ -5902,6 +6133,13 @@ private:
             const auto wait_ms = static_cast<int32_t>(std::ceil(bucket.wait_seconds() * 1000.0));
             send_search_failure(req.seq(), req.cursor() == 0 && req.offset() == 0,
                                 "You're searching too fast.", std::max<int32_t>(wait_ms, 1));
+        } else if (packet.type() == chatproj::Packet::SOUNDBOARD_PLAY_REQ) {
+            chatproj::Packet rp;
+            rp.set_type(chatproj::Packet::SOUNDBOARD_PLAY_REJECTED);
+            auto* r = rp.mutable_soundboard_play_rejected();
+            r->set_sound_id(packet.soundboard_play_req().sound_id());
+            r->set_reason("You're playing soundboards too fast.");
+            send_packet(rp);
         }
     }
 
@@ -6128,6 +6366,7 @@ private:
     chatproj::TokenBucket search_bucket_{6, 1.0};
     chatproj::TokenBucket admin_bucket_{20, 2.0};     // management + moderation
     chatproj::TokenBucket reaction_bucket_{20, 5.0};  // reaction toggles
+    chatproj::TokenBucket soundboard_bucket_{6, 3.0}; // soundboard triggers (allows DJ re-triggers)
     chatproj::TokenBucket mls_bucket_{20, 5.0};       // MLS relay + channel key escrow
     chatproj::TokenBucket typing_bucket_{3, 0.5};     // TYPING_START soft drop (1 per 2s sustained)
     chatproj::TokenBucket rate_limit_log_bucket_{3, 0.2};
@@ -6564,6 +6803,13 @@ void SessionManager::join_voice_channel(std::shared_ptr<Session> session, const 
                 vc_it->second.erase(session);
                 if (vc_it->second.empty()) voice_channels_.erase(vc_it);
             }
+            if (auto sb_it = active_soundboards_.find(old_channel); sb_it != active_soundboards_.end()) {
+                auto& vec = sb_it->second;
+                vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                         [&](const ActiveSoundPlay& a) { return a.uid == session->get_uid(); }),
+                          vec.end());
+                if (vec.empty()) active_soundboards_.erase(sb_it);
+            }
             mls_drop_if_empty_locked(old_channel);
             // Clean up watcher entries from old channel (prune empties)
             auto ch_it = stream_watchers_.find(old_channel);
@@ -6604,6 +6850,13 @@ void SessionManager::leave_voice_channel(std::shared_ptr<Session> session, const
             if (auto vc_it = voice_channels_.find(current_channel); vc_it != voice_channels_.end()) {
                 vc_it->second.erase(session);
                 if (vc_it->second.empty()) voice_channels_.erase(vc_it);
+            }
+            if (auto sb_it = active_soundboards_.find(current_channel); sb_it != active_soundboards_.end()) {
+                auto& vec = sb_it->second;
+                vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                         [&](const ActiveSoundPlay& a) { return a.uid == session->get_uid(); }),
+                          vec.end());
+                if (vec.empty()) active_soundboards_.erase(sb_it);
             }
             mls_drop_if_empty_locked(current_channel);
             // Clean up any watcher entries for this session in this channel
@@ -7067,6 +7320,98 @@ void SessionManager::broadcast_roles() {
     broadcast_to_members(build_role_list_packet(db_));
 }
 
+void SessionManager::broadcast_soundboard_upsert(const chatproj::DbSoundboardSound& sound) {
+    broadcast_to_members(build_soundboard_upsert_packet(sound));
+}
+
+void SessionManager::broadcast_soundboard_deleted(int64_t sound_id) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (auto it = active_soundboards_.begin(); it != active_soundboards_.end();) {
+            auto& vec = it->second;
+            vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                     [&](const ActiveSoundPlay& a) { return a.sound_id == sound_id; }),
+                      vec.end());
+            it = vec.empty() ? active_soundboards_.erase(it) : std::next(it);
+        }
+    }
+    chatproj::Packet p;
+    p.set_type(chatproj::Packet::SOUNDBOARD_DELETED);
+    p.mutable_soundboard_deleted()->set_sound_id(sound_id);
+    broadcast_to_members(p);
+}
+
+void SessionManager::broadcast_soundboard_config(const chatproj::DbSoundboardConfig& cfg) {
+    broadcast_to_members(build_soundboard_config_packet(cfg));
+}
+
+bool SessionManager::relay_soundboard_play(const std::string& channel_id,
+                                           int64_t uid,
+                                           const chatproj::DbSoundboardSound& sound,
+                                           std::string& reject_reason) {
+    if (!db_) { reject_reason = "Server misconfigured."; return false; }
+    const auto cfg = db_->soundboard_config();
+    const auto now = std::chrono::steady_clock::now();
+    const auto expires = now + std::chrono::milliseconds(std::max<int32_t>(sound.duration_ms, 100));
+
+    uint64_t play_id = 0;
+    std::vector<std::shared_ptr<Session>> recipients;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto vc_it = voice_channels_.find(channel_id);
+        if (vc_it == voice_channels_.end()) {
+            reject_reason = "Not connected to a voice channel.";
+            return false;
+        }
+        auto& active = active_soundboards_[channel_id];
+        active.erase(std::remove_if(active.begin(), active.end(),
+                                    [&](const ActiveSoundPlay& a) { return a.expires_at <= now; }),
+                     active.end());
+
+        // DJ re-trigger: same (uid, sound_id) reuses its slot immediately.
+        bool reused = false;
+        for (auto& a : active) {
+            if (a.uid == uid && a.sound_id == sound.id) {
+                play_id = next_soundboard_play_id_++;
+                a.play_id = play_id;
+                a.expires_at = expires;
+                reused = true;
+                break;
+            }
+        }
+        if (!reused) {
+            if (static_cast<int32_t>(active.size()) >= cfg.max_concurrent_plays) {
+                reject_reason = "Too many soundboards playing at once (" +
+                                std::to_string(cfg.max_concurrent_plays) + " max).";
+                return false;
+            }
+            play_id = next_soundboard_play_id_++;
+            active.push_back(ActiveSoundPlay{play_id, uid, sound.id, expires});
+        }
+        recipients.reserve(vc_it->second.size());
+        for (const auto& s : vc_it->second) {
+            if (!s->is_server_deafened()) recipients.push_back(s);
+        }
+    }
+
+    chatproj::Packet p;
+    p.set_type(chatproj::Packet::SOUNDBOARD_PLAY_EVENT);
+    auto* ev = p.mutable_soundboard_play_event();
+    ev->set_channel_id(channel_id);
+    ev->set_sound_id(sound.id);
+    ev->set_uid(uid);
+    ev->set_play_id(play_id);
+    ev->set_duration_ms(sound.duration_ms);
+    ev->set_volume_percent(sound.volume_percent);
+    ev->set_sha256(sound.sha256);
+
+    auto framed = frame_packet(p);
+    for (const auto& s : recipients) {
+        s->deliver(framed);
+    }
+    return true;
+}
+
 void SessionManager::broadcast_channels() {
     if (!db_ || !authz_) return;
     // Per recipient (permissions v2): each user gets only the channels they
@@ -7230,6 +7575,8 @@ void SessionManager::fill_storage_info(chatproj::StorageInfoResponse* res) {
     res->set_attachments_bytes(u.attachments_bytes);
     res->set_thumbnails_bytes(u.thumbnails_bytes);
     res->set_attachment_count(u.attachment_count);
+    res->set_soundboard_bytes(u.soundboard_bytes);
+    res->set_soundboard_count(u.soundboard_count);
     res->set_min_free_bytes(db_->min_free_bytes());
     for (const auto& k : u.by_kind) {
         auto* o = res->add_by_kind();
@@ -9480,6 +9827,10 @@ int main() {
                                                db, jwt_public_pem, attachments_root,
                                                max_attachment_bytes, attachment_limits);
         attachment_server.set_authz(&authz);
+        attachment_server.set_on_soundboard_uploaded(
+            [&manager](const chatproj::DbSoundboardSound& sound) {
+                manager.broadcast_soundboard_upsert(sound);
+            });
         std::cout << "Decibell Community Server running on port 8082...\n";
         std::cout << "[Community] Owner uid: " << db.owner_uid()
                   << " | Members: " << manager.member_count() << "\n";

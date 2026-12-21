@@ -14,6 +14,7 @@ pub mod notifications;
 pub mod presence;
 pub mod servers;
 pub mod settings;
+pub mod soundboard;
 pub mod sounds;
 pub mod takeover;
 pub mod threads;

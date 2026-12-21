@@ -19,6 +19,7 @@ decibell-text.workspace = true
 decibell-model.workspace = true
 decibell-common.workspace = true
 decibell-shell.workspace = true
+decibell-media.workspace = true
 decibell-picture-editor.workspace = true
 # The core's API (the requests, `requests.rs`) and its event payloads. zbus on async-io, as
 # every crate of this client takes the core (HANDOFF.md §5).

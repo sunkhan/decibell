@@ -1527,6 +1527,8 @@ impl CommunityClient {
                         by_kind,
                         by_channel,
                         largest,
+                        soundboard_bytes: resp.soundboard_bytes,
+                        soundboard_count: resp.soundboard_count,
                     });
                 }
                 Some(packet::Payload::VoiceForceNotify(n)) => {
@@ -1855,6 +1857,121 @@ impl CommunityClient {
                 }
                 Some(packet::Payload::StreamPluginData(msg)) => {
                     crate::api::plugin_sideband::handle_inbound_community(&state, msg).await;
+                }
+                Some(packet::Payload::SoundboardListRes(resp)) => {
+                    let config = resp
+                        .config
+                        .map(|c| events::SoundboardConfigPayload {
+                            max_sounds: c.max_sounds,
+                            max_file_bytes: c.max_file_bytes,
+                            max_duration_ms: c.max_duration_ms,
+                            max_concurrent_plays: c.max_concurrent_plays,
+                        })
+                        .unwrap_or_default();
+                    let sounds = resp
+                        .sounds
+                        .into_iter()
+                        .map(|s| events::SoundboardSoundPayload {
+                            id: s.id,
+                            name: s.name,
+                            emoji: s.emoji,
+                            uploader_uid: s.uploader_uid,
+                            uploader_name: s.uploader_name,
+                            created_at: s.created_at,
+                            duration_ms: s.duration_ms,
+                            size_bytes: s.size_bytes,
+                            volume_percent: s.volume_percent,
+                            sha256: s.sha256,
+                        })
+                        .collect();
+                    events::emit_soundboard_list_received(events::SoundboardListReceivedPayload {
+                        server_id: server_id.clone(),
+                        success: resp.success,
+                        message: resp.message,
+                        sounds,
+                        config,
+                    });
+                }
+                Some(packet::Payload::SoundboardUpsert(s)) => {
+                    events::emit_soundboard_upsert(events::SoundboardUpsertPayload {
+                        server_id: server_id.clone(),
+                        sound: events::SoundboardSoundPayload {
+                            id: s.id,
+                            name: s.name,
+                            emoji: s.emoji,
+                            uploader_uid: s.uploader_uid,
+                            uploader_name: s.uploader_name,
+                            created_at: s.created_at,
+                            duration_ms: s.duration_ms,
+                            size_bytes: s.size_bytes,
+                            volume_percent: s.volume_percent,
+                            sha256: s.sha256,
+                        },
+                    });
+                }
+                Some(packet::Payload::SoundboardDeleted(d)) => {
+                    events::emit_soundboard_deleted(events::SoundboardDeletedPayload {
+                        server_id: server_id.clone(),
+                        sound_id: d.sound_id,
+                    });
+                }
+                Some(packet::Payload::SoundboardActionRes(r)) => {
+                    events::emit_soundboard_action_responded(events::SoundboardActionRespondedPayload {
+                        server_id: server_id.clone(),
+                        success: r.success,
+                        message: r.message,
+                        action: r.action,
+                        sound_id: r.sound_id,
+                    });
+                }
+                Some(packet::Payload::SoundboardConfigUpdated(c)) => {
+                    events::emit_soundboard_config_updated(events::SoundboardConfigUpdatedPayload {
+                        server_id: server_id.clone(),
+                        config: events::SoundboardConfigPayload {
+                            max_sounds: c.max_sounds,
+                            max_file_bytes: c.max_file_bytes,
+                            max_duration_ms: c.max_duration_ms,
+                            max_concurrent_plays: c.max_concurrent_plays,
+                        },
+                    });
+                }
+                Some(packet::Payload::SoundboardConfigUpdateRes(r)) => {
+                    let config = r
+                        .config
+                        .map(|c| events::SoundboardConfigPayload {
+                            max_sounds: c.max_sounds,
+                            max_file_bytes: c.max_file_bytes,
+                            max_duration_ms: c.max_duration_ms,
+                            max_concurrent_plays: c.max_concurrent_plays,
+                        })
+                        .unwrap_or_default();
+                    events::emit_soundboard_config_update_responded(
+                        events::SoundboardConfigUpdateRespondedPayload {
+                            server_id: server_id.clone(),
+                            success: r.success,
+                            message: r.message,
+                            config,
+                        },
+                    );
+                }
+                Some(packet::Payload::SoundboardPlayEvent(ev)) => {
+                    events::emit_soundboard_play_event(events::SoundboardPlayEventPayload {
+                        server_id: server_id.clone(),
+                        channel_id: ev.channel_id,
+                        sound_id: ev.sound_id,
+                        uid: ev.uid,
+                        play_id: ev.play_id,
+                        duration_ms: ev.duration_ms,
+                        volume_percent: ev.volume_percent,
+                        sha256: ev.sha256,
+                    });
+                }
+                Some(packet::Payload::SoundboardPlayRejected(r)) => {
+                    events::emit_soundboard_play_rejected(events::SoundboardPlayRejectedPayload {
+                        server_id: server_id.clone(),
+                        sound_id: r.sound_id,
+                        reason: r.reason,
+                    });
                 }
                 Some(packet::Payload::StreamWatcherNotify(notify)) => {
                     if notify.action == 1 {

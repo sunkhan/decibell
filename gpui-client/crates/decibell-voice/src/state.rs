@@ -15,6 +15,8 @@ pub enum PanelPopover {
     Stats(Bounds<Pixels>),
     /// The stream-audio app picker over its button.
     StreamAudio(Bounds<Pixels>),
+    /// The community Soundboard popover over the Soundboard button.
+    Soundboard(Bounds<Pixels>),
     /// The 2D spatial audio stage over the Spatial Audio button.
     SpatialAudio(Bounds<Pixels>),
     /// Quick mic test & noise cancelling popover over the mic-control button.
@@ -121,6 +123,7 @@ impl VoiceUi {
             (self.popover, popover),
             (Some(PanelPopover::Stats(_)), PanelPopover::Stats(_))
                 | (Some(PanelPopover::StreamAudio(_)), PanelPopover::StreamAudio(_))
+                | (Some(PanelPopover::Soundboard(_)), PanelPopover::Soundboard(_))
                 | (Some(PanelPopover::SpatialAudio(_)), PanelPopover::SpatialAudio(_))
                 | (Some(PanelPopover::MicControl(_)), PanelPopover::MicControl(_))
         ) || self.popover == Some(popover);
@@ -137,6 +140,7 @@ impl VoiceUi {
             Some(
                 PanelPopover::Stats(_)
                     | PanelPopover::StreamAudio(_)
+                    | PanelPopover::Soundboard(_)
                     | PanelPopover::SpatialAudio(_)
                     | PanelPopover::MicControl(_)
                     | PanelPopover::StreamMenu { .. }
@@ -292,6 +296,7 @@ pub fn panel_action(action: PanelAction, anchor: Bounds<Pixels>, cx: &mut App) {
         PanelAction::GoLive => open_go_live(cx),
         PanelAction::Latency => ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::Stats(anchor), cx)),
         PanelAction::StreamAudio => ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::StreamAudio(anchor), cx)),
+        PanelAction::Soundboard => ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::Soundboard(anchor), cx)),
         PanelAction::SpatialAudio => ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::SpatialAudio(anchor), cx)),
         PanelAction::MicControl => ui.update(cx, |u, cx| u.toggle_popover(PanelPopover::MicControl(anchor), cx)),
         PanelAction::InputDevices | PanelAction::OutputDevices => {

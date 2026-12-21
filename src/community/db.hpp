@@ -286,6 +286,8 @@ struct StorageUsage {
     int64_t attachments_bytes = 0;   // SUM(size_bytes) where purged_at=0
     int64_t thumbnails_bytes = 0;    // SUM(thumbnail_size_bytes) where purged_at=0
     int64_t attachment_count = 0;    // COUNT(*) where purged_at=0
+    int64_t soundboard_bytes = 0;    // SUM(size_bytes) of live soundboard sounds
+    int64_t soundboard_count = 0;    // COUNT(*) of live soundboard sounds
     struct Kind    { int32_t kind = 0; int64_t bytes = 0; int64_t count = 0; };
     struct Channel { std::string channel_id; int64_t bytes = 0; int64_t count = 0; };
     struct Largest { int64_t id = 0; std::string filename; int64_t size_bytes = 0;
@@ -293,6 +295,43 @@ struct StorageUsage {
     std::vector<Kind> by_kind;        // any order
     std::vector<Channel> by_channel;  // highest bytes first
     std::vector<Largest> largest;     // highest bytes first, capped by caller
+};
+
+// Community soundboard limits & items (migration v21).
+constexpr int32_t kDefaultSoundboardMaxSounds     = 32;
+constexpr int32_t kMinSoundboardMaxSounds         = 0;
+constexpr int32_t kMaxSoundboardMaxSounds         = 200;
+constexpr int64_t kDefaultSoundboardMaxFileBytes  = 512LL * 1024;          // 512 KiB
+constexpr int64_t kMinSoundboardMaxFileBytes      = 32LL * 1024;           // 32 KiB
+constexpr int64_t kMaxSoundboardMaxFileBytes      = 5LL * 1024 * 1024;     // 5 MiB
+constexpr int32_t kDefaultSoundboardMaxDurationMs = 15000;                 // 15 s
+constexpr int32_t kMinSoundboardMaxDurationMs     = 1000;                  // 1 s
+constexpr int32_t kMaxSoundboardMaxDurationMs     = 30000;                 // 30 s
+constexpr int32_t kDefaultSoundboardMaxConcurrent = 8;
+constexpr int32_t kMinSoundboardMaxConcurrent     = 1;
+constexpr int32_t kMaxSoundboardMaxConcurrent     = 32;
+constexpr size_t  kMaxSoundboardNameBytes         = 32;
+constexpr size_t  kMaxSoundboardEmojiBytes        = 16;
+
+struct DbSoundboardConfig {
+    int32_t max_sounds = kDefaultSoundboardMaxSounds;
+    int64_t max_file_bytes = kDefaultSoundboardMaxFileBytes;
+    int32_t max_duration_ms = kDefaultSoundboardMaxDurationMs;
+    int32_t max_concurrent_plays = kDefaultSoundboardMaxConcurrent;
+};
+
+struct DbSoundboardSound {
+    int64_t id = 0;
+    std::string name;
+    std::string emoji;
+    int64_t uploader_uid = 0;
+    std::string uploader_name;  // resolved from members table
+    int64_t created_at = 0;
+    int32_t duration_ms = 0;
+    int64_t size_bytes = 0;
+    int32_t volume_percent = 100;
+    std::string sha256;
+    std::string storage_path;
 };
 
 struct DbAuditEntry {
@@ -363,6 +402,9 @@ constexpr uint64_t kMentionEveryone       = 1ull << 28;
 // message reactions
 constexpr uint64_t kAddReactions          = 1ull << 29;
 constexpr uint64_t kManageReactions       = 1ull << 30;
+// soundboards
+constexpr uint64_t kUseSoundboard         = 1ull << 31;
+constexpr uint64_t kManageSoundboard      = 1ull << 32;
 constexpr uint64_t kAll                   = ~0ull;
 // Every currently-defined permission bit. Role create/update mask
 // client-supplied bitfields with this so undefined bits never reach the
@@ -379,17 +421,19 @@ constexpr uint64_t kKnownMask =
     kMuteMembers | kDeafenMembers | kMoveMembers |
     kCreateInvite | kChangeNickname | kEmbedLinks | kSpeak |
     kCreatePublicThreads | kSendMessagesInThreads | kManageThreads |
-    kMentionEveryone | kAddReactions | kManageReactions;
+    kMentionEveryone | kAddReactions | kManageReactions |
+    kUseSoundboard | kManageSoundboard;
 // What the seeded `everyone` role starts with: every "ordinary member"
 // bit on, so a fresh server behaves like one without permissions until
-// an operator tightens something. Migrations v6 / v11 / v18 / v20 OR the bits that
+// an operator tightens something. Migrations v6 / v11 / v18 / v20 / v21 OR the bits that
 // arrived later into an existing `everyone` once.
 constexpr uint64_t kV2Bits = kViewChannel | kReadHistory | kAttachFiles;
 constexpr uint64_t kV3Bits = kCreateInvite | kChangeNickname | kEmbedLinks | kSpeak;
 constexpr uint64_t kThreadBits = kCreatePublicThreads | kSendMessagesInThreads;
 constexpr uint64_t kReactionBits = kAddReactions;
+constexpr uint64_t kSoundboardBits = kUseSoundboard;
 constexpr uint64_t kDefaultEveryone =
-    kSendMessages | kConnectVoice | kStream | kV2Bits | kV3Bits | kThreadBits | kReactionBits;
+    kSendMessages | kConnectVoice | kStream | kV2Bits | kV3Bits | kThreadBits | kReactionBits | kSoundboardBits;
 } // namespace perms
 
 // Bounds a user-supplied display string (role/channel name, nickname) to
@@ -1238,6 +1282,20 @@ public:
         int32_t kind,
         int64_t cutoff_ts);
 
+    // --- Soundboards (migration v21) ---
+    DbSoundboardConfig soundboard_config() const;
+    DbSoundboardConfig set_soundboard_config(const DbSoundboardConfig& cfg);
+    std::vector<DbSoundboardSound> list_soundboard_sounds() const;
+    std::optional<DbSoundboardSound> get_soundboard_sound(int64_t id) const;
+    int32_t count_soundboard_sounds() const;
+    int64_t insert_soundboard_sound(const DbSoundboardSound& sound);
+    bool set_soundboard_storage_path(int64_t id, const std::string& storage_path);
+    std::optional<DbSoundboardSound> update_soundboard_sound(int64_t id,
+                                                             const std::string& name,
+                                                             const std::string& emoji,
+                                                             int32_t volume_percent);
+    std::optional<DbSoundboardSound> delete_soundboard_sound(int64_t id);
+
 private:
     void init_schema_();
     void migrate_to_v2_();
@@ -1307,6 +1365,7 @@ private:
     void migrate_to_v18_threads_forums_();
     void migrate_to_v19_notifications_();
     void migrate_to_v20_reactions_();
+    void migrate_to_v21_soundboard_();
     void hydrate_mentions_unlocked_(std::vector<DbMessage>& msgs) const;
     void hydrate_reactions_unlocked_(std::vector<DbMessage>& msgs, int64_t viewer_uid) const;
     int32_t count_unread_mentions_unlocked_(int64_t uid,

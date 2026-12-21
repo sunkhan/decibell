@@ -2,6 +2,7 @@
 
 #include <jwt-cpp/traits/nlohmann-json/defaults.h>
 #include <nlohmann/json.hpp>
+#include <openssl/sha.h>
 
 #include <algorithm>
 #include <cctype>
@@ -206,6 +207,166 @@ static std::string safe_content_type(const std::string& mime) {
     return chatproj::safe_mime(mime);
 }
 
+// Percent-decode an HTTP header value (UTF-8 sound names and emojis).
+static std::string percent_decode(const std::string& in) {
+    std::string out;
+    out.reserve(in.size());
+    auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '%' && i + 2 < in.size()) {
+            int hi = hex(in[i + 1]);
+            int lo = hex(in[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(in[i]);
+    }
+    return out;
+}
+
+static std::string sha256_hex(const char* data, size_t len) {
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    SHA256(reinterpret_cast<const unsigned char*>(data), len, digest);
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out(SHA256_DIGEST_LENGTH * 2, '\0');
+    for (size_t i = 0; i < SHA256_DIGEST_LENGTH; ++i) {
+        out[i * 2]     = kHex[(digest[i] >> 4) & 0x0F];
+        out[i * 2 + 1] = kHex[digest[i] & 0x0F];
+    }
+    return out;
+}
+
+// Authoritative RFC 7845 Ogg/Opus framing + duration validator (zero external
+// media library deps). Checks OggS page layout, OpusHead (48 kHz, 1-2 ch,
+// pre_skip), OpusTags, EOS marker, and computes exact duration_ms from the
+// final granule position (always in 48 kHz samples per RFC 7845).
+static bool validate_ogg_opus(const char* data, size_t len, int32_t& duration_ms_out, std::string& err_out) {
+    const auto* u = reinterpret_cast<const uint8_t*>(data);
+    size_t pos = 0;
+    uint32_t serial = 0;
+    bool have_head = false;
+    bool have_tags = false;
+    bool saw_eos = false;
+    uint16_t pre_skip = 0;
+    int64_t last_granule = -1;
+    std::vector<uint8_t> packet_buf;
+    int packet_idx = 0;
+
+    auto read_u32_le = [&](size_t off) -> uint32_t {
+        return static_cast<uint32_t>(u[off]) |
+               (static_cast<uint32_t>(u[off + 1]) << 8) |
+               (static_cast<uint32_t>(u[off + 2]) << 16) |
+               (static_cast<uint32_t>(u[off + 3]) << 24);
+    };
+    auto read_i64_le = [&](size_t off) -> int64_t {
+        uint64_t v = 0;
+        for (int b = 0; b < 8; ++b) v |= (static_cast<uint64_t>(u[off + b]) << (8 * b));
+        return static_cast<int64_t>(v);
+    };
+
+    while (pos < len) {
+        if (pos + 27 > len) { err_out = "Truncated Ogg page header."; return false; }
+        if (std::memcmp(u + pos, "OggS", 4) != 0) {
+            err_out = "Invalid audio format (expected Ogg/Opus).";
+            return false;
+        }
+        if (u[pos + 4] != 0) { err_out = "Unsupported Ogg version."; return false; }
+        const uint8_t header_type = u[pos + 5];
+        const int64_t granule = read_i64_le(pos + 6);
+        const uint32_t page_serial = read_u32_le(pos + 14);
+        const uint8_t seg_count = u[pos + 26];
+        if (pos + 27 + seg_count > len) { err_out = "Truncated Ogg segment table."; return false; }
+
+        if (!have_head) {
+            if ((header_type & 0x02) == 0) { err_out = "Missing Ogg BOS flag."; return false; }
+            serial = page_serial;
+        } else if (page_serial != serial) {
+            err_out = "Multi-stream Ogg files are not supported.";
+            return false;
+        }
+
+        size_t payload_len = 0;
+        for (size_t i = 0; i < seg_count; ++i) payload_len += u[pos + 27 + i];
+        const size_t body_off = pos + 27 + seg_count;
+        if (body_off + payload_len > len) { err_out = "Truncated Ogg page body."; return false; }
+
+        if (packet_idx < 2) {
+            // Reassemble the first two header packets (OpusHead, OpusTags).
+            size_t cursor = body_off;
+            for (size_t i = 0; i < seg_count && packet_idx < 2; ++i) {
+                const uint8_t seg = u[pos + 27 + i];
+                if (packet_buf.size() + seg > 256 * 1024) {
+                    err_out = "Ogg/Opus header packet too large.";
+                    return false;
+                }
+                packet_buf.insert(packet_buf.end(), u + cursor, u + cursor + seg);
+                cursor += seg;
+                if (seg < 255) {
+                    if (packet_idx == 0) {
+                        if (packet_buf.size() < 19 || std::memcmp(packet_buf.data(), "OpusHead", 8) != 0) {
+                            err_out = "Not an Opus audio stream.";
+                            return false;
+                        }
+                        const uint8_t version = packet_buf[8];
+                        const uint8_t channels = packet_buf[9];
+                        if ((version & 0xF0) != 0 || channels < 1 || channels > 2) {
+                            err_out = "Unsupported Opus channel layout (mono or stereo only).";
+                            return false;
+                        }
+                        pre_skip = static_cast<uint16_t>(packet_buf[10]) |
+                                   (static_cast<uint16_t>(packet_buf[11]) << 8);
+                        have_head = true;
+                    } else if (packet_idx == 1) {
+                        if (packet_buf.size() < 8 || std::memcmp(packet_buf.data(), "OpusTags", 8) != 0) {
+                            err_out = "Missing OpusTags header.";
+                            return false;
+                        }
+                        have_tags = true;
+                    }
+                    packet_buf.clear();
+                    ++packet_idx;
+                }
+            }
+        } else {
+            if (granule >= 0) {
+                if (granule < last_granule) {
+                    err_out = "Non-monotonic Ogg granule position.";
+                    return false;
+                }
+                last_granule = granule;
+            }
+        }
+
+        if ((header_type & 0x04) != 0) saw_eos = true;
+        pos = body_off + payload_len;
+        if (saw_eos && pos < len) {
+            err_out = "Trailing data after Ogg EOS.";
+            return false;
+        }
+    }
+
+    if (!have_head || !have_tags || !saw_eos || last_granule <= static_cast<int64_t>(pre_skip)) {
+        err_out = "Incomplete or empty Ogg/Opus audio file.";
+        return false;
+    }
+    const int64_t samples_48k = last_granule - static_cast<int64_t>(pre_skip);
+    if (samples_48k > 48000LL * 3600) {
+        err_out = "Audio duration exceeds maximum allowed.";
+        return false;
+    }
+    duration_ms_out = static_cast<int32_t>((samples_48k * 1000 + 24000) / 48000);
+    if (duration_ms_out < 1) duration_ms_out = 1;
+    return true;
+}
+
 // -------- connection handler --------
 
 // Each incoming TCP/TLS connection lives inside one AttachmentConnection.
@@ -238,6 +399,7 @@ public:
                          ssl::context& ssl_ctx,
                          chatproj::CommunityDb& db,
                          const chatproj::Authorizer* authz,
+                         AttachmentHttpServer::SoundboardUploadCallback on_sb_uploaded,
                          const std::string& jwt_secret,
                          const std::string& storage_root,
                          int64_t max_attachment_bytes,
@@ -249,6 +411,7 @@ public:
           deadline_timer_(socket_.lowest_layer().get_executor()),
           db_(db),
           authz_(authz),
+          on_sb_uploaded_(std::move(on_sb_uploaded)),
           jwt_secret_(jwt_secret),
           storage_root_(storage_root),
           max_attachment_bytes_(max_attachment_bytes) {}
@@ -349,8 +512,14 @@ private:
         if (req_.method == "POST" && req_.path == "/attachments/init") {
             return handle_init();
         }
+        if (req_.method == "POST" && req_.path == "/soundboard") {
+            return handle_soundboard_upload();
+        }
         int64_t id = 0;
         std::string tail;
+        if (parse_soundboard_path(req_.path, id)) {
+            if (req_.method == "GET") return handle_soundboard_get(id);
+        }
         if (parse_attachment_path(req_.path, id, tail)) {
             if (req_.method == "PATCH" && tail.empty())              return handle_patch(id);
             if (req_.method == "HEAD"  && tail.empty())              return handle_head_status(id);
@@ -360,6 +529,19 @@ private:
             if (req_.method == "POST"  && tail == "/thumbnail")      return handle_thumbnail_upload(id);
         }
         send_error(404, "Not Found");
+    }
+
+    // Parses "/soundboard/<id>" (no trailing suffix).
+    static bool parse_soundboard_path(const std::string& path, int64_t& id_out) {
+        constexpr const char* prefix = "/soundboard/";
+        constexpr size_t prefix_len = 12;
+        if (path.size() < prefix_len + 1 || std::memcmp(path.data(), prefix, prefix_len) != 0) return false;
+        size_t i = prefix_len;
+        while (i < path.size() && std::isdigit(static_cast<unsigned char>(path[i]))) ++i;
+        if (i == prefix_len || i != path.size()) return false;
+        try { id_out = std::stoll(path.substr(prefix_len)); }
+        catch (...) { return false; }
+        return id_out > 0;
     }
 
     // Parses "/attachments/<id>" or "/attachments/<id>/suffix". Returns true
@@ -967,6 +1149,243 @@ private:
             });
     }
 
+    // ---- endpoint: POST /soundboard (upload Ogg/Opus clip) ----
+
+    void handle_soundboard_upload() {
+        if (!db_.is_member(uid_)) { send_error(403, "Forbidden"); return; }
+        if (authz_) {
+            if (auto a = authz_->check(chatproj::Action::ManageSoundboard, {uid_, "", 0}); !a) {
+                send_json(403, "Forbidden", json{{"error", a.reason}});
+                return;
+            }
+        }
+        if (!init_rate_limiter().allow(username_)) {
+            send_json(429, "Too Many Requests", json{{"error", "Too many uploads, try again shortly."}});
+            return;
+        }
+        const auto cfg = db_.soundboard_config();
+        if (cfg.max_sounds <= 0 || db_.count_soundboard_sounds() >= cfg.max_sounds) {
+            send_json(409, "Conflict", json{{"error", "Server soundboard limit reached (" + std::to_string(cfg.max_sounds) + ")."}});
+            return;
+        }
+        if (req_.content_length <= 0) {
+            send_json(400, "Bad Request", json{{"error", "Empty audio payload."}});
+            return;
+        }
+        if (req_.content_length > cfg.max_file_bytes) {
+            send_json(413, "Payload Too Large", json{{"error", "Sound exceeds server file size limit."}});
+            return;
+        }
+        {
+            const int64_t min_free = db_.min_free_bytes();
+            if (min_free > 0) {
+                std::error_code sp_ec;
+                const auto sp = std::filesystem::space(storage_root_, sp_ec);
+                if (!sp_ec && static_cast<int64_t>(sp.available) - req_.content_length < min_free) {
+                    send_json(507, "Insufficient Storage", json{{"error", "Server storage headroom limit reached."}});
+                    return;
+                }
+            }
+        }
+
+        sb_name_ = chatproj::clamp_utf8(percent_decode(req_.header("x-sound-name")), chatproj::kMaxSoundboardNameBytes);
+        while (!sb_name_.empty() && std::isspace(static_cast<unsigned char>(sb_name_.front()))) sb_name_.erase(sb_name_.begin());
+        while (!sb_name_.empty() && std::isspace(static_cast<unsigned char>(sb_name_.back()))) sb_name_.pop_back();
+        if (sb_name_.empty()) {
+            send_json(400, "Bad Request", json{{"error", "Sound name is required."}});
+            return;
+        }
+        sb_emoji_ = chatproj::clamp_utf8(percent_decode(req_.header("x-sound-emoji")), chatproj::kMaxSoundboardEmojiBytes);
+        sb_volume_ = 100;
+        if (const std::string v = req_.header("x-sound-volume"); !v.empty()) {
+            try { sb_volume_ = std::clamp(std::stoi(v), 10, 200); } catch (...) { sb_volume_ = 100; }
+        }
+
+        sb_remain_ = req_.content_length;
+        sb_buf_.clear();
+        sb_buf_.reserve(static_cast<size_t>(req_.content_length));
+
+        if (head_buf_.size() > 0) {
+            const size_t have = std::min<size_t>(head_buf_.size(), static_cast<size_t>(sb_remain_));
+            const char* src = boost::asio::buffers_begin(head_buf_.data()).operator->();
+            sb_buf_.insert(sb_buf_.end(), src, src + have);
+            head_buf_.consume(have);
+            sb_remain_ -= static_cast<int64_t>(have);
+        }
+        if (sb_remain_ == 0) return finish_soundboard_upload();
+        read_soundboard_chunk();
+    }
+
+    void read_soundboard_chunk() {
+        auto self = shared_from_this();
+        const size_t want = static_cast<size_t>(std::min<int64_t>(sb_remain_, 64 * 1024));
+        const size_t base = sb_buf_.size();
+        sb_buf_.resize(base + want);
+        boost::asio::async_read(socket_,
+            boost::asio::buffer(sb_buf_.data() + base, want),
+            [this, self](const boost::system::error_code& ec, std::size_t n) {
+                if (ec) { close_now(); return; }
+                arm_deadline();
+                sb_remain_ -= static_cast<int64_t>(n);
+                if (sb_remain_ == 0) return finish_soundboard_upload();
+                read_soundboard_chunk();
+            });
+    }
+
+    void finish_soundboard_upload() {
+        if (!db_.is_member(uid_)) { send_error(403, "Forbidden"); return; }
+        const auto cfg = db_.soundboard_config();
+        if (cfg.max_sounds <= 0 || db_.count_soundboard_sounds() >= cfg.max_sounds) {
+            send_json(409, "Conflict", json{{"error", "Server soundboard limit reached."}});
+            return;
+        }
+        if (static_cast<int64_t>(sb_buf_.size()) > cfg.max_file_bytes) {
+            send_json(413, "Payload Too Large", json{{"error", "Sound exceeds server file size limit."}});
+            return;
+        }
+
+        int32_t duration_ms = 0;
+        std::string err;
+        if (!validate_ogg_opus(sb_buf_.data(), sb_buf_.size(), duration_ms, err)) {
+            send_json(422, "Unprocessable Entity", json{{"error", err}});
+            return;
+        }
+        if (duration_ms < 100) {
+            send_json(422, "Unprocessable Entity", json{{"error", "Sound clip is too short (minimum 0.1s)."}});
+            return;
+        }
+        if (duration_ms > cfg.max_duration_ms) {
+            send_json(422, "Unprocessable Entity", json{{"error", "Sound exceeds server length limit."}});
+            return;
+        }
+
+        const std::string dir = storage_root_ + "/soundboard";
+        std::error_code dir_ec;
+        std::filesystem::create_directories(dir, dir_ec);
+        if (dir_ec) {
+            send_error(500, "Internal Server Error");
+            return;
+        }
+
+        chatproj::DbSoundboardSound s;
+        s.name = sb_name_;
+        s.emoji = sb_emoji_;
+        s.uploader_uid = uid_;
+        s.uploader_name = username_;
+        s.created_at = static_cast<int64_t>(std::time(nullptr));
+        s.duration_ms = duration_ms;
+        s.size_bytes = static_cast<int64_t>(sb_buf_.size());
+        s.volume_percent = sb_volume_;
+        s.sha256 = sha256_hex(sb_buf_.data(), sb_buf_.size());
+        s.storage_path = "";
+
+        const int64_t new_id = db_.insert_soundboard_sound(s);
+        if (new_id <= 0) {
+            send_error(500, "Internal Server Error");
+            return;
+        }
+        const std::string final_path = dir + "/" + std::to_string(new_id) + ".ogg";
+        const std::string tmp_path = final_path + ".tmp";
+        {
+            std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
+            if (!f.good()) {
+                db_.delete_soundboard_sound(new_id);
+                send_error(500, "Internal Server Error");
+                return;
+            }
+            f.write(sb_buf_.data(), static_cast<std::streamsize>(sb_buf_.size()));
+            if (!f.good()) {
+                std::error_code rm_ec;
+                std::filesystem::remove(tmp_path, rm_ec);
+                db_.delete_soundboard_sound(new_id);
+                send_error(500, "Internal Server Error");
+                return;
+            }
+        }
+        std::error_code rn_ec;
+        std::filesystem::rename(tmp_path, final_path, rn_ec);
+        if (rn_ec) {
+            std::error_code rm_ec;
+            std::filesystem::remove(tmp_path, rm_ec);
+            db_.delete_soundboard_sound(new_id);
+            send_error(500, "Internal Server Error");
+            return;
+        }
+        db_.set_soundboard_storage_path(new_id, final_path);
+        sb_buf_.clear();
+        sb_buf_.shrink_to_fit();
+
+        auto saved = db_.get_soundboard_sound(new_id);
+        if (!saved) {
+            send_error(500, "Internal Server Error");
+            return;
+        }
+        db_.add_audit(uid_, username_, "soundboard_upload", 0, saved->name, "",
+                      std::to_string(saved->duration_ms) + "ms, " + std::to_string(saved->size_bytes) + "B");
+        if (on_sb_uploaded_) on_sb_uploaded_(*saved);
+
+        send_json(201, "Created", json{
+            {"id", saved->id},
+            {"name", saved->name},
+            {"emoji", saved->emoji},
+            {"uploader_uid", saved->uploader_uid},
+            {"uploader_name", saved->uploader_name},
+            {"created_at", saved->created_at},
+            {"duration_ms", saved->duration_ms},
+            {"size_bytes", saved->size_bytes},
+            {"volume_percent", saved->volume_percent},
+            {"sha256", saved->sha256},
+        });
+    }
+
+    // ---- endpoint: GET /soundboard/<id> ----
+
+    void handle_soundboard_get(int64_t id) {
+        if (!db_.is_member(uid_)) { send_error(403, "Forbidden"); return; }
+        auto sound = db_.get_soundboard_sound(id);
+        if (!sound || sound->storage_path.empty()) { send_error(404, "Not Found"); return; }
+
+        const std::string etag = "\"" + sound->sha256 + "\"";
+        const std::string inm = req_.header("if-none-match");
+        if (!inm.empty() && (inm == etag || inm == sound->sha256)) {
+            std::string resp =
+                "HTTP/1.1 304 Not Modified\r\n"
+                "ETag: " + etag + "\r\n" +
+                conn_header() + "\r\n";
+            auto self = shared_from_this();
+            auto buf = std::make_shared<std::string>(std::move(resp));
+            boost::asio::async_write(socket_, boost::asio::buffer(*buf),
+                [this, self, buf](const boost::system::error_code& ec, std::size_t) {
+                    if (ec) { close_now(); return; }
+                    after_response();
+                });
+            return;
+        }
+
+        std::error_code ec;
+        if (!std::filesystem::exists(sound->storage_path, ec)) { send_error(404, "Not Found"); return; }
+        const int64_t total = static_cast<int64_t>(std::filesystem::file_size(sound->storage_path, ec));
+        if (ec || total <= 0) { send_error(500, "Internal Server Error"); return; }
+        auto fp = std::make_shared<std::FILE*>(std::fopen(sound->storage_path.c_str(), "rb"));
+        if (!*fp) { send_error(500, "Internal Server Error"); return; }
+
+        std::string headers =
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: audio/ogg\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+            "Cache-Control: private, immutable\r\n"
+            "ETag: " + etag + "\r\n"
+            "Content-Length: " + std::to_string(total) + "\r\n" +
+            conn_header() + "\r\n";
+        auto self = shared_from_this();
+        auto hdr = std::make_shared<std::string>(std::move(headers));
+        boost::asio::async_write(socket_, boost::asio::buffer(*hdr),
+            [this, self, hdr, fp, total](const boost::system::error_code& ec, std::size_t) {
+                if (ec) { std::fclose(*fp); *fp = nullptr; close_now(); return; }
+                send_file_body(fp, total);
+            });
+    }
+
     // ---- endpoint: POST /attachments/<id>/thumbnail ----
     //
     // Uploader-only, called once after /complete. Body is the raw JPEG bytes
@@ -1214,6 +1633,7 @@ private:
     uint64_t deadline_gen_ = 0;  // stamps each arm_deadline() (stale-completion guard)
     chatproj::CommunityDb& db_;
     const chatproj::Authorizer* authz_;
+    AttachmentHttpServer::SoundboardUploadCallback on_sb_uploaded_;
     std::string jwt_secret_;
     std::string storage_root_;
     int64_t max_attachment_bytes_;
@@ -1243,6 +1663,13 @@ private:
     int thumb_size_px_ = 0; // 0 = legacy single-file path
     std::string thumb_path_;
     std::vector<char> thumb_buf_;
+
+    // Soundboard upload state
+    int64_t sb_remain_ = 0;
+    std::string sb_name_;
+    std::string sb_emoji_;
+    int32_t sb_volume_ = 100;
+    std::vector<char> sb_buf_;
 };
 
 } // namespace
@@ -1303,8 +1730,8 @@ void AttachmentHttpServer::do_accept() {
                         std::shared_ptr<AttachmentConnection> conn;
                         try {
                             conn = std::make_shared<AttachmentConnection>(
-                                std::move(socket), ssl_ctx_, db_, authz_, jwt_secret_,
-                                storage_root_, max_attachment_bytes_, &limits_, ip);
+                                std::move(socket), ssl_ctx_, db_, authz_, on_soundboard_uploaded_,
+                                jwt_secret_, storage_root_, max_attachment_bytes_, &limits_, ip);
                         } catch (...) {
                             limits_.release(ip);   // never constructed: its slot isn't held
                             throw;

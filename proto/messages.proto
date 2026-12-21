@@ -376,6 +376,20 @@ message Packet {
     // Stream plugin E2EE sideband (docs/superpowers/specs/2026-12-19-plugin-system-and-dota2-overlay-design.md):
     // opaque encrypted payload from an active streamer to current watchers (never persisted).
     STREAM_PLUGIN_DATA            = 225;  // streamer→community→stream_watchers_
+    // Community soundboards: server-hosted Ogg/Opus clips relayed to connected voice members.
+    SOUNDBOARD_LIST_REQ           = 226;  // client→community
+    SOUNDBOARD_LIST_RES           = 227;  // community→client (also pushed after auth)
+    SOUNDBOARD_UPSERT             = 228;  // community→all members: uploaded or updated
+    SOUNDBOARD_UPDATE_REQ         = 229;  // client→community (MANAGE_SOUNDBOARD)
+    SOUNDBOARD_DELETE_REQ         = 230;  // client→community (MANAGE_SOUNDBOARD)
+    SOUNDBOARD_ACTION_RES         = 231;  // community→requester
+    SOUNDBOARD_DELETED            = 232;  // community→all members
+    SOUNDBOARD_CONFIG_UPDATE_REQ  = 233;  // client→community (MANAGE_SERVER)
+    SOUNDBOARD_CONFIG_UPDATE_RES  = 234;  // community→requester
+    SOUNDBOARD_CONFIG_UPDATED     = 235;  // community→all members
+    SOUNDBOARD_PLAY_REQ           = 236;  // client→community (in voice, USE_SOUNDBOARD + SPEAK)
+    SOUNDBOARD_PLAY_EVENT         = 237;  // community→connected voice members
+    SOUNDBOARD_PLAY_REJECTED      = 238;  // community→requester
   }
 
   Type type = 1;
@@ -642,6 +656,19 @@ message Packet {
     DmReactionActionResponse      dm_reaction_toggle_res        = 223;
     DmReactionUpdated             dm_reaction_updated           = 224;
     StreamPluginData              stream_plugin_data            = 225;
+    SoundboardListRequest         soundboard_list_req           = 226;
+    SoundboardListResponse        soundboard_list_res           = 227;
+    SoundboardSound               soundboard_upsert             = 228;
+    SoundboardUpdateRequest       soundboard_update_req         = 229;
+    SoundboardDeleteRequest       soundboard_delete_req         = 230;
+    SoundboardActionResponse      soundboard_action_res         = 231;
+    SoundboardDeleted             soundboard_deleted            = 232;
+    SoundboardConfigUpdateRequest  soundboard_config_update_req = 233;
+    SoundboardConfigUpdateResponse soundboard_config_update_res = 234;
+    SoundboardConfig              soundboard_config_updated     = 235;
+    SoundboardPlayRequest         soundboard_play_req           = 236;
+    SoundboardPlayEvent           soundboard_play_event         = 237;
+    SoundboardPlayRejected        soundboard_play_rejected      = 238;
   }
 }
 
@@ -2093,6 +2120,9 @@ enum Permission {
   // --- message reactions ---
   PERM_ADD_REACTIONS            = 536870912;  // 1<<29 — add emoji reactions to messages (default on)
   PERM_MANAGE_REACTIONS         = 1073741824; // 1<<30 — remove other members' reactions / clear reactions
+  // --- 64-bit permission bits (> 1<<30, beyond protobuf int32 enum range; carried in uint64 bitfields) ---
+  // PERM_USE_SOUNDBOARD        = 1ull << 31 (2147483648) — play soundboard sounds in voice (channel-overwritable, default on)
+  // PERM_MANAGE_SOUNDBOARD     = 1ull << 32 (4294967296) — upload, edit, and delete server soundboards (server-wide, default off)
 }
 
 message RoleInfo {
@@ -2374,6 +2404,8 @@ message StorageInfoResponse {
   repeated StorageKindUsage    by_kind    = 10;
   repeated StorageChannelUsage by_channel = 11;  // highest first
   repeated StorageLargestItem  largest    = 12;  // highest first, capped
+  int64  soundboard_bytes = 13;   // SUM(size_bytes) of live soundboard sounds
+  int64  soundboard_count = 14;   // live soundboard sound rows
 }
 message StorageConfigSetRequest {
   int64 min_free_bytes = 1;  // clamped server-side to a sane range
@@ -3555,4 +3587,89 @@ message DmReactionUpdated {
   int64 actor_uid = 6;
   int32 new_count = 7;
   repeated int64 sample_uids = 8;
+}
+
+// --- Community Soundboards ---
+
+message SoundboardConfig {
+  int32 max_sounds = 1;            // default 32, clamped [0, 200]
+  int64 max_file_bytes = 2;        // default 524288 (512 KiB), clamped [32 KiB, 5 MiB]
+  int32 max_duration_ms = 3;       // default 15000 (15 s), clamped [1000, 30000]
+  int32 max_concurrent_plays = 4;  // default 8 per voice channel, clamped [1, 32]
+}
+
+message SoundboardSound {
+  int64  id = 1;
+  string name = 2;                 // <= 32 UTF-8 bytes
+  string emoji = 3;                // optional Unicode emoji, <= 16 UTF-8 bytes
+  int64  uploader_uid = 4;
+  string uploader_name = 5;
+  int64  created_at = 6;           // unix seconds
+  int32  duration_ms = 7;          // server-verified from Ogg/Opus granule position
+  int64  size_bytes = 8;
+  int32  volume_percent = 9;       // [10, 200], default 100
+  string sha256 = 10;              // lowercase hex SHA-256 of stored Ogg/Opus bytes
+}
+
+message SoundboardListRequest {}
+
+message SoundboardListResponse {
+  bool success = 1;
+  string message = 2;
+  repeated SoundboardSound sounds = 3;
+  SoundboardConfig config = 4;
+}
+
+message SoundboardUpdateRequest {
+  int64  sound_id = 1;
+  string name = 2;
+  string emoji = 3;
+  int32  volume_percent = 4;
+}
+
+message SoundboardDeleteRequest {
+  int64 sound_id = 1;
+}
+
+message SoundboardActionResponse {
+  bool   success = 1;
+  string message = 2;
+  string action = 3;               // "update" | "delete"
+  int64  sound_id = 4;
+}
+
+message SoundboardDeleted {
+  int64 sound_id = 1;
+}
+
+message SoundboardConfigUpdateRequest {
+  int32 max_sounds = 1;
+  int64 max_file_bytes = 2;
+  int32 max_duration_ms = 3;
+  int32 max_concurrent_plays = 4;
+}
+
+message SoundboardConfigUpdateResponse {
+  bool success = 1;
+  string message = 2;
+  SoundboardConfig config = 3;
+}
+
+message SoundboardPlayRequest {
+  int64 sound_id = 1;
+}
+
+message SoundboardPlayEvent {
+  string channel_id = 1;
+  int64  sound_id = 2;
+  int64  uid = 3;                  // member who triggered the soundboard
+  uint64 play_id = 4;              // server-assigned monotonic play id
+  int32  duration_ms = 5;
+  int32  volume_percent = 6;
+  string sha256 = 7;
+}
+
+message SoundboardPlayRejected {
+  int64  sound_id = 1;
+  string reason = 2;
 }

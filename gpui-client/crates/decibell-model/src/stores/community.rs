@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use decibell_core::events::{
     BanInfoPayload, ChannelInfoPayload, ChannelOverwritePayload, ForumTagPayload, InviteInfoPayload,
-    MemberInfoPayload, RoleInfoPayload, ThreadInfoPayload,
+    MemberInfoPayload, RoleInfoPayload, SoundboardConfigPayload, SoundboardSoundPayload, ThreadInfoPayload,
 };
 use gpui::{App, AppContext as _, Context, Entity, SharedString, Task};
 
@@ -41,6 +41,7 @@ pub struct Community {
     pub roles: Entity<Roles>,
     pub roster: Entity<Roster>,
     pub moderation: Entity<Moderation>,
+    pub soundboard: Entity<Soundboard>,
 }
 
 pub struct Communities {
@@ -82,6 +83,7 @@ impl Communities {
                 roster
             }),
             moderation: cx.new(|_| Moderation::default()),
+            soundboard: cx.new(|_| Soundboard::default()),
         };
         self.map.insert(id, community.clone());
         cx.notify();
@@ -1316,6 +1318,59 @@ impl Moderation {
     pub fn remove_invite(&mut self, code: &str, cx: &mut Context<Self>) {
         self.invites.retain(|i| &*i.code != code);
         cx.notify();
+    }
+}
+
+/// Community soundboard clips and server-configured limits.
+#[derive(Default)]
+pub struct Soundboard {
+    pub sounds: Vec<SoundboardSoundPayload>,
+    pub config: SoundboardConfigPayload,
+    pub loaded: bool,
+}
+
+impl Soundboard {
+    pub fn set_list(
+        &mut self,
+        sounds: Vec<SoundboardSoundPayload>,
+        config: SoundboardConfigPayload,
+        cx: &mut Context<Self>,
+    ) {
+        self.sounds = sounds;
+        self.config = config;
+        self.loaded = true;
+        cx.notify();
+    }
+
+    pub fn upsert(&mut self, sound: SoundboardSoundPayload, cx: &mut Context<Self>) {
+        if let Some(slot) = self.sounds.iter_mut().find(|s| s.id == sound.id) {
+            *slot = sound;
+        } else {
+            self.sounds.push(sound);
+        }
+        self.loaded = true;
+        cx.notify();
+    }
+
+    pub fn remove(&mut self, sound_id: i64, cx: &mut Context<Self>) {
+        let before = self.sounds.len();
+        self.sounds.retain(|s| s.id != sound_id);
+        if self.sounds.len() != before {
+            cx.notify();
+        }
+    }
+
+    pub fn set_config(&mut self, config: SoundboardConfigPayload, cx: &mut Context<Self>) {
+        self.config = config;
+        cx.notify();
+    }
+
+    pub fn sound(&self, sound_id: i64) -> Option<&SoundboardSoundPayload> {
+        self.sounds.iter().find(|s| s.id == sound_id)
+    }
+
+    pub fn total_bytes(&self) -> i64 {
+        self.sounds.iter().map(|s| s.size_bytes.max(0)).sum()
     }
 }
 

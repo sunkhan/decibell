@@ -674,6 +674,7 @@ pub fn leave_voice_channel(cx: &mut App) {
         stop_watches_in(&model, key, cx);
     }
     let key = connected.clone();
+    crate::actions::soundboard::on_voice_left();
     cx.spawn(async move |_| {
         if streaming {
             stop_stream_engine(key.as_ref()).await;
@@ -761,6 +762,7 @@ pub fn apply_saved_gains(model: &Model, uids: impl IntoIterator<Item = Uid>, cx:
     for uid in saved {
         push_user_gain(model, uid, cx);
     }
+    crate::actions::soundboard::apply_saved_gains(model, &all, cx);
     apply_spatial_positions(model, &all, cx);
 }
 

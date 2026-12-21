@@ -9,7 +9,7 @@ use decibell_core::hotkeys::Action;
 use decibell_model::Model;
 use decibell_model::live::calls::CallStatus;
 use decibell_model::live::hotkeys::bindings as hotkey_bindings;
-use decibell_model::live::voice::speaking::SpeakingChanged;
+use decibell_model::live::voice::speaking::{SoundboardPlayingChanged, SpeakingChanged};
 use decibell_model::live::{DesktopNotification, OverlayCommand};
 use gpui::{
     AnyWindowHandle, App, AppContext as _, Bounds, Context, DisplayId, Entity,
@@ -105,7 +105,30 @@ impl OverlayManager {
                             .voice
                             .speaking_hold_ms;
                         rt.update(cx, |rt, cx| {
-                            rt.on_speaking_changed(ev.uid, ev.speaking, hold_ms, cx);
+                            let active = ev.speaking
+                                || Model::global(cx).live.voice.speaking.read(cx).is_soundboard(ev.uid);
+                            rt.on_speaking_changed(ev.uid, active, hold_ms, cx);
+                        });
+                    },
+                ));
+            }
+            {
+                let rt = runtime.clone();
+                subs.push(cx.subscribe(
+                    &model.live.voice.speaking,
+                    move |_, _, ev: &SoundboardPlayingChanged, cx| {
+                        let hold_ms = Model::global(cx)
+                            .settings
+                            .read(cx)
+                            .get()
+                            .overlay
+                            .clamped()
+                            .voice
+                            .speaking_hold_ms;
+                        rt.update(cx, |rt, cx| {
+                            let active = ev.playing
+                                || Model::global(cx).live.voice.speaking.read(cx).is_speaking(ev.uid);
+                            rt.on_speaking_changed(ev.uid, active, hold_ms, cx);
                         });
                     },
                 ));

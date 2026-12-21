@@ -197,6 +197,15 @@ pub fn directory(model: &Model, event: &CoreEvent, cx: &mut App) {
         | E::ReactionActionResponded(_)
         | E::ReactionUsersReceived(_)
         | E::DmReactionUpdated(_)
-        | E::DmReactionActionResponded(_) => {}
+        | E::DmReactionActionResponded(_)
+        | E::SoundboardListReceived(_)
+        | E::SoundboardUpsert(_)
+        | E::SoundboardDeleted(_)
+        | E::SoundboardActionResponded(_)
+        | E::SoundboardConfigUpdated(_)
+        | E::SoundboardConfigUpdateResponded(_)
+        | E::SoundboardPlayEvent(_)
+        | E::SoundboardPlayRejected(_)
+        | E::SoundboardUserPlaying(_) => {}
     }
 }

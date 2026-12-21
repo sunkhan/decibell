@@ -268,5 +268,58 @@ pub fn route(model: &Model, event: CoreEvent, cx: &mut App) {
         E::ReactionUsersReceived(p) => answer(model, E::ReactionUsersReceived(p), cx),
         E::DmReactionUpdated(p) => dm::dm_reaction_updated(model, &p, cx),
         E::DmReactionActionResponded(p) => dm::dm_reaction_action_responded(model, &p, cx),
+
+        // ── Community soundboards ──
+        E::SoundboardListReceived(p) => {
+            if p.success {
+                let server = crate::ids::ServerId::from_wire(&p.server_id);
+                let comm = model.communities.update(cx, |c, cx| c.ensure(server, cx));
+                comm.soundboard.update(cx, |sb, cx| sb.set_list(p.sounds.clone(), p.config.clone(), cx));
+            }
+            answer(model, E::SoundboardListReceived(p), cx);
+        }
+        E::SoundboardUpsert(p) => {
+            let server = crate::ids::ServerId::from_wire(&p.server_id);
+            let comm = model.communities.update(cx, |c, cx| c.ensure(server, cx));
+            comm.soundboard.update(cx, |sb, cx| sb.upsert(p.sound.clone(), cx));
+        }
+        E::SoundboardDeleted(p) => {
+            let server = crate::ids::ServerId::from_wire(&p.server_id);
+            crate::actions::soundboard::evict_sound(server, p.sound_id);
+            if let Some(comm) = model.community(server, cx) {
+                comm.soundboard.update(cx, |sb, cx| sb.remove(p.sound_id, cx));
+            }
+        }
+        E::SoundboardActionResponded(p) => answer(model, E::SoundboardActionResponded(p), cx),
+        E::SoundboardConfigUpdated(p) => {
+            let server = crate::ids::ServerId::from_wire(&p.server_id);
+            let comm = model.communities.update(cx, |c, cx| c.ensure(server, cx));
+            comm.soundboard.update(cx, |sb, cx| sb.set_config(p.config.clone(), cx));
+        }
+        E::SoundboardConfigUpdateResponded(p) => {
+            if p.success {
+                let server = crate::ids::ServerId::from_wire(&p.server_id);
+                let comm = model.communities.update(cx, |c, cx| c.ensure(server, cx));
+                comm.soundboard.update(cx, |sb, cx| sb.set_config(p.config.clone(), cx));
+            }
+            answer(model, E::SoundboardConfigUpdateResponded(p), cx);
+        }
+        E::SoundboardPlayEvent(p) => {
+            crate::actions::soundboard::handle_play_event(model, &p, cx);
+            answer(model, E::SoundboardPlayEvent(p), cx);
+        }
+        E::SoundboardPlayRejected(p) => {
+            if !p.reason.is_empty() {
+                model.toasts.update(cx, |t, cx| {
+                    t.error("Soundboard", Some(p.reason.clone().into()), cx);
+                });
+            }
+            answer(model, E::SoundboardPlayRejected(p), cx);
+        }
+        E::SoundboardUserPlaying(p) => {
+            if p.uid > 0 {
+                model.live.voice.speaking.update(cx, |s, cx| s.set_soundboard(p.uid, p.playing, cx));
+            }
+        }
     }
 }

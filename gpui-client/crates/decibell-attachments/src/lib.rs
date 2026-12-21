@@ -42,6 +42,7 @@ pub mod media;
 pub mod media_probe;
 pub mod names;
 mod pacer;
+pub mod soundboard;
 pub mod thumbhash;
 pub mod picture_limits;
 pub mod thumbs;

@@ -56,6 +56,9 @@ pub fn init(opts: InitOptions, sink: Arc<dyn EventSink>, runtime: tokio::runtime
     crate::rt::init(runtime);
     state::init();
     events::install_sink(sink);
+    media::soundboard::set_activity_sink(Arc::new(|uid, playing| {
+        events::emit_soundboard_user_playing(uid, playing);
+    }));
     crate::api::takeover::install_signal_outbox();
     let e2ee_local_key = opts.e2ee_local_key.as_deref().and_then(|b64| {
         use base64::Engine as _;

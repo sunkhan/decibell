@@ -13,6 +13,7 @@ macro_rules! ink {
         #[derive(Clone, Copy, Debug)]
         pub struct Ink {
             $(pub $field: Hsla,)*
+            pub color_soundboard: Hsla,
             pub radius_sm: Pixels,
             pub radius_md: Pixels,
             pub radius_lg: Pixels,
@@ -23,6 +24,7 @@ macro_rules! ink {
             pub fn of(tokens: &Tokens, theme: &Theme) -> Ink {
                 Ink {
                     $($field: tokens.$field,)*
+                    color_soundboard: theme.color_soundboard,
                     radius_sm: theme.radius_sm,
                     radius_md: theme.radius_md,
                     radius_lg: theme.radius_lg,

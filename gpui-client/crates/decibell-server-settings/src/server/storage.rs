@@ -306,7 +306,7 @@ impl Render for StorageTab {
         let used = (info.volume_total_bytes - info.volume_available_bytes).max(0);
         let used_pct = if info.volume_total_bytes > 0 { (used as f64 / info.volume_total_bytes as f64 * 100.).min(100.) } else { 0. };
         let low = info.volume_available_bytes <= info.min_free_bytes;
-        let footprint = info.attachments_bytes + info.thumbnails_bytes + info.database_bytes;
+        let footprint = info.attachments_bytes + info.thumbnails_bytes + info.soundboard_bytes + info.database_bytes;
         let dirty = self.dirty_min_free(cx);
         let theme = cx.theme();
 
@@ -383,6 +383,7 @@ impl Render for StorageTab {
             .gap_2()
             .child(stat("Attachments", size(info.attachments_bytes), Some(format!("{} files", regional.group_signed(info.attachment_count))), cx))
             .child(stat("Thumbnails", size(info.thumbnails_bytes), None, cx))
+            .child(stat("Soundboard", size(info.soundboard_bytes), Some(format!("{} clips", regional.group_signed(info.soundboard_count))), cx))
             .child(stat("Database", size(info.database_bytes), None, cx));
 
         let mut by_kind = info.by_kind.clone();

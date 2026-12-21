@@ -295,6 +295,9 @@ void CommunityDb::init_schema_() {
 
     // --- v20: message reactions + permissions ---
     migrate_to_v20_reactions_();
+
+    // --- v21: community soundboards ---
+    migrate_to_v21_soundboard_();
 }
 
 void CommunityDb::migrate_to_v17_key_checks_() {
@@ -4524,6 +4527,14 @@ StorageUsage CommunityDb::storage_usage(int max_channels, int max_largest) const
     }
     {
         Stmt q(db_,
+            "SELECT COALESCE(SUM(size_bytes),0), COUNT(*) FROM soundboard_sounds;");
+        if (q.s && q.step() == SQLITE_ROW) {
+            out.soundboard_bytes = q.col_int64(0);
+            out.soundboard_count = q.col_int64(1);
+        }
+    }
+    {
+        Stmt q(db_,
             "SELECT kind, COALESCE(SUM(size_bytes),0), COUNT(*) "
             "FROM attachments WHERE purged_at=0 GROUP BY kind;");
         if (q.s) {
@@ -6298,6 +6309,188 @@ std::vector<DbReactionUserGroup> CommunityDb::list_reaction_users(const std::str
         }
     }
     return out;
+}
+
+// ── v21: community soundboards ──────────────────────────────────────────────
+
+void CommunityDb::migrate_to_v21_soundboard_() {
+    exec_sql(db_,
+        "CREATE TABLE IF NOT EXISTS soundboard_sounds ("
+        "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "  name TEXT NOT NULL,"
+        "  emoji TEXT NOT NULL DEFAULT '',"
+        "  uploader_uid INTEGER NOT NULL,"
+        "  created_at INTEGER NOT NULL,"
+        "  duration_ms INTEGER NOT NULL,"
+        "  size_bytes INTEGER NOT NULL,"
+        "  volume_percent INTEGER NOT NULL DEFAULT 100,"
+        "  sha256 TEXT NOT NULL,"
+        "  storage_path TEXT NOT NULL"
+        ");");
+    if (get_meta_("soundboard_perms_seeded_v21").empty()) {
+        Stmt q(db_, "UPDATE roles SET permissions = permissions | ? WHERE is_default = 1;");
+        if (q.s) {
+            q.bind_int64(1, static_cast<int64_t>(perms::kSoundboardBits));
+            q.step();
+        }
+        set_meta_("soundboard_perms_seeded_v21", "1");
+    }
+    set_meta_("schema_version", "21");
+}
+
+static DbSoundboardConfig clamp_soundboard_config(const DbSoundboardConfig& in) {
+    DbSoundboardConfig c = in;
+    c.max_sounds = std::clamp(c.max_sounds, kMinSoundboardMaxSounds, kMaxSoundboardMaxSounds);
+    c.max_file_bytes = std::clamp(c.max_file_bytes, kMinSoundboardMaxFileBytes, kMaxSoundboardMaxFileBytes);
+    c.max_duration_ms = std::clamp(c.max_duration_ms, kMinSoundboardMaxDurationMs, kMaxSoundboardMaxDurationMs);
+    c.max_concurrent_plays = std::clamp(c.max_concurrent_plays, kMinSoundboardMaxConcurrent, kMaxSoundboardMaxConcurrent);
+    return c;
+}
+
+DbSoundboardConfig CommunityDb::soundboard_config() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    DbSoundboardConfig c;
+    auto parse_i32 = [&](const char* key, int32_t fallback) -> int32_t {
+        const std::string v = get_meta_(key);
+        if (v.empty()) return fallback;
+        try { return static_cast<int32_t>(std::stoll(v)); } catch (...) { return fallback; }
+    };
+    auto parse_i64 = [&](const char* key, int64_t fallback) -> int64_t {
+        const std::string v = get_meta_(key);
+        if (v.empty()) return fallback;
+        try { return std::stoll(v); } catch (...) { return fallback; }
+    };
+    c.max_sounds = parse_i32("soundboard_max_sounds", kDefaultSoundboardMaxSounds);
+    c.max_file_bytes = parse_i64("soundboard_max_file_bytes", kDefaultSoundboardMaxFileBytes);
+    c.max_duration_ms = parse_i32("soundboard_max_duration_ms", kDefaultSoundboardMaxDurationMs);
+    c.max_concurrent_plays = parse_i32("soundboard_max_concurrent", kDefaultSoundboardMaxConcurrent);
+    return clamp_soundboard_config(c);
+}
+
+DbSoundboardConfig CommunityDb::set_soundboard_config(const DbSoundboardConfig& cfg) {
+    const DbSoundboardConfig c = clamp_soundboard_config(cfg);
+    std::lock_guard<std::mutex> lock(mutex_);
+    set_meta_("soundboard_max_sounds", std::to_string(c.max_sounds));
+    set_meta_("soundboard_max_file_bytes", std::to_string(c.max_file_bytes));
+    set_meta_("soundboard_max_duration_ms", std::to_string(c.max_duration_ms));
+    set_meta_("soundboard_max_concurrent", std::to_string(c.max_concurrent_plays));
+    return c;
+}
+
+static DbSoundboardSound read_soundboard_row(Stmt& q) {
+    DbSoundboardSound s;
+    s.id = q.col_int64(0);
+    s.name = clamp_utf8(q.col_text(1), kMaxSoundboardNameBytes);
+    s.emoji = clamp_utf8(q.col_text(2), kMaxSoundboardEmojiBytes);
+    s.uploader_uid = q.col_int64(3);
+    s.created_at = q.col_int64(4);
+    s.duration_ms = q.col_int(5);
+    s.size_bytes = q.col_int64(6);
+    s.volume_percent = std::clamp(q.col_int(7), 10, 200);
+    s.sha256 = q.col_text(8);
+    s.storage_path = q.col_text(9);
+    s.uploader_name = clamp_utf8(q.col_text(10), kMaxUsernameBytes);
+    return s;
+}
+
+std::vector<DbSoundboardSound> CommunityDb::list_soundboard_sounds() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<DbSoundboardSound> out;
+    Stmt q(db_,
+        "SELECT s.id, s.name, s.emoji, s.uploader_uid, s.created_at, s.duration_ms, "
+        "       s.size_bytes, s.volume_percent, s.sha256, s.storage_path, "
+        "       COALESCE(m.username, '') "
+        "FROM soundboard_sounds s "
+        "LEFT JOIN members m ON m.uid = s.uploader_uid "
+        "ORDER BY s.id ASC;");
+    if (!q.s) return out;
+    while (q.step() == SQLITE_ROW) {
+        out.push_back(read_soundboard_row(q));
+    }
+    return out;
+}
+
+std::optional<DbSoundboardSound> CommunityDb::get_soundboard_sound(int64_t id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Stmt q(db_,
+        "SELECT s.id, s.name, s.emoji, s.uploader_uid, s.created_at, s.duration_ms, "
+        "       s.size_bytes, s.volume_percent, s.sha256, s.storage_path, "
+        "       COALESCE(m.username, '') "
+        "FROM soundboard_sounds s "
+        "LEFT JOIN members m ON m.uid = s.uploader_uid "
+        "WHERE s.id = ?;");
+    if (!q.s) return std::nullopt;
+    q.bind_int64(1, id);
+    if (q.step() != SQLITE_ROW) return std::nullopt;
+    return read_soundboard_row(q);
+}
+
+int32_t CommunityDb::count_soundboard_sounds() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Stmt q(db_, "SELECT COUNT(*) FROM soundboard_sounds;");
+    if (q.s && q.step() == SQLITE_ROW) return q.col_int(0);
+    return 0;
+}
+
+int64_t CommunityDb::insert_soundboard_sound(const DbSoundboardSound& sound) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Stmt q(db_,
+        "INSERT INTO soundboard_sounds(name, emoji, uploader_uid, created_at, duration_ms, "
+        "  size_bytes, volume_percent, sha256, storage_path) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?);");
+    if (!q.s) return 0;
+    q.bind_text(1, clamp_utf8(sound.name, kMaxSoundboardNameBytes));
+    q.bind_text(2, clamp_utf8(sound.emoji, kMaxSoundboardEmojiBytes));
+    q.bind_int64(3, sound.uploader_uid);
+    q.bind_int64(4, sound.created_at > 0 ? sound.created_at : now_seconds());
+    q.bind_int(5, sound.duration_ms);
+    q.bind_int64(6, sound.size_bytes);
+    q.bind_int(7, std::clamp(sound.volume_percent, 10, 200));
+    q.bind_text(8, sound.sha256);
+    q.bind_text(9, sound.storage_path);
+    if (q.step() != SQLITE_DONE) return 0;
+    return sqlite3_last_insert_rowid(db_);
+}
+
+bool CommunityDb::set_soundboard_storage_path(int64_t id, const std::string& storage_path) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    Stmt q(db_, "UPDATE soundboard_sounds SET storage_path = ? WHERE id = ?;");
+    if (!q.s) return false;
+    q.bind_text(1, storage_path);
+    q.bind_int64(2, id);
+    return q.step() == SQLITE_DONE;
+}
+
+std::optional<DbSoundboardSound> CommunityDb::update_soundboard_sound(int64_t id,
+                                                                      const std::string& name,
+                                                                      const std::string& emoji,
+                                                                      int32_t volume_percent) {
+    const std::string clean_name = clamp_utf8(name, kMaxSoundboardNameBytes);
+    const std::string clean_emoji = clamp_utf8(emoji, kMaxSoundboardEmojiBytes);
+    const int32_t vol = std::clamp(volume_percent, 10, 200);
+    if (clean_name.empty()) return std::nullopt;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        Stmt q(db_, "UPDATE soundboard_sounds SET name = ?, emoji = ?, volume_percent = ? WHERE id = ?;");
+        if (!q.s) return std::nullopt;
+        q.bind_text(1, clean_name);
+        q.bind_text(2, clean_emoji);
+        q.bind_int(3, vol);
+        q.bind_int64(4, id);
+        if (q.step() != SQLITE_DONE || sqlite3_changes(db_) == 0) return std::nullopt;
+    }
+    return get_soundboard_sound(id);
+}
+
+std::optional<DbSoundboardSound> CommunityDb::delete_soundboard_sound(int64_t id) {
+    auto existing = get_soundboard_sound(id);
+    if (!existing) return std::nullopt;
+    std::lock_guard<std::mutex> lock(mutex_);
+    Stmt q(db_, "DELETE FROM soundboard_sounds WHERE id = ?;");
+    if (!q.s) return std::nullopt;
+    q.bind_int64(1, id);
+    if (q.step() != SQLITE_DONE || sqlite3_changes(db_) == 0) return std::nullopt;
+    return existing;
 }
 
 } // namespace chatproj

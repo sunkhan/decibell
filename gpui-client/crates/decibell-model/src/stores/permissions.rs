@@ -47,6 +47,9 @@ pub mod perm {
     // message reactions
     pub const ADD_REACTIONS: u64 = 536870912;
     pub const MANAGE_REACTIONS: u64 = 1073741824;
+    // soundboards (64-bit bits beyond protobuf int32 enum range)
+    pub const USE_SOUNDBOARD: u64 = 2147483648;
+    pub const MANAGE_SOUNDBOARD: u64 = 4294967296;
 
     /// "Every permission": what owners and ADMINISTRATOR holders resolve to. The
     /// renderer's `Number.MAX_SAFE_INTEGER` (all 53 bits a JS number keeps exact).
@@ -92,7 +95,7 @@ const fn editable(bit: u64, label: &'static str, description: &'static str, grou
 
 /// The permission bits surfaced in role editors and the per-channel overwrite editor, in
 /// display order (grouped). Every bit here is enforced server-side.
-pub const EDITABLE_PERMISSIONS: [EditablePermission; 30] = {
+pub const EDITABLE_PERMISSIONS: [EditablePermission; 32] = {
     use PermissionGroup::*;
     [
         editable(perm::ADMINISTRATOR, "Administrator", "Grants every permission. Hierarchy still applies.", General),
@@ -100,6 +103,7 @@ pub const EDITABLE_PERMISSIONS: [EditablePermission; 30] = {
         editable(perm::MANAGE_SERVER, "Manage Server", "Change the server name, description, picture and storage settings.", General),
         editable(perm::MANAGE_ROLES, "Manage Roles", "Create, edit and assign roles below their own; edit channel permissions.", General),
         editable(perm::MANAGE_CHANNELS, "Manage Channels", "Create, edit, reorder and delete channels; retention, slowmode and wipes.", General),
+        editable(perm::MANAGE_SOUNDBOARD, "Manage Soundboard", "Upload, edit and delete server soundboard clips.", General),
         editable(perm::VIEW_AUDIT_LOG, "View Audit Log", "See who did what in server settings.", General),
         editable(perm::CREATE_INVITE, "Create Invite", "Invite people, and see or revoke their own invites.", Members),
         editable(perm::MANAGE_INVITES, "Manage Invites", "See and revoke everyone's invites.", Members),
@@ -121,6 +125,7 @@ pub const EDITABLE_PERMISSIONS: [EditablePermission; 30] = {
         editable(perm::MANAGE_THREADS, "Manage Threads", "Rename, archive, lock, pin, delete, and apply moderated tags to any thread.", Text),
         editable(perm::CONNECT_VOICE, "Connect", "Join voice channels.", Voice),
         editable(perm::SPEAK, "Speak", "Talk in voice channels. Without it, others don't hear them.", Voice),
+        editable(perm::USE_SOUNDBOARD, "Use Soundboard", "Play server soundboard clips in voice channels.", Voice),
         editable(perm::STREAM, "Stream", "Share the screen in voice channels.", Voice),
         editable(perm::MUTE_MEMBERS, "Mute Members", "Server-mute lower-ranked members in voice.", Voice),
         editable(perm::DEAFEN_MEMBERS, "Deafen Members", "Server-deafen lower-ranked members in voice.", Voice),
@@ -143,6 +148,7 @@ pub const CHANNEL_OVERWRITE_BITS: u64 = perm::VIEW_CHANNEL
     | perm::MANAGE_THREADS
     | perm::CONNECT_VOICE
     | perm::SPEAK
+    | perm::USE_SOUNDBOARD
     | perm::STREAM
     | perm::MUTE_MEMBERS
     | perm::DEAFEN_MEMBERS
@@ -554,10 +560,14 @@ mod tests {
                 value.parse::<u64>().ok().map(|v| (name, v))
             })
             .collect();
-        assert_eq!(consts.len(), 30, "the model's bits: {consts:?}");
+        assert_eq!(consts.len(), 32, "the model's bits: {consts:?}");
+        let mut wire_consts = 0usize;
         for (name, value) in &consts {
-            let wire = Permission::from_str_name(&format!("PERM_{name}")).unwrap_or_else(|| panic!("perm::{name} has no PERM_{name} on the wire"));
-            assert_eq!(wire as i32 as u64, *value, "perm::{name} = {value}, the wire's PERM_{name} = {}", wire as i32);
+            if *value <= (1u64 << 30) {
+                let wire = Permission::from_str_name(&format!("PERM_{name}")).unwrap_or_else(|| panic!("perm::{name} has no PERM_{name} on the wire"));
+                assert_eq!(wire as i32 as u64, *value, "perm::{name} = {value}, the wire's PERM_{name} = {}", wire as i32);
+                wire_consts += 1;
+            }
         }
         let mut on_the_wire = 0;
         for bit in 0..31 {
@@ -567,7 +577,7 @@ mod tests {
             let name = wire.as_str_name().strip_prefix("PERM_").expect("PERM_ names");
             assert!(consts.contains(&(name, value as u64)), "the wire's {} = {value} has no perm::{name} = {value} in the model", wire.as_str_name());
         }
-        assert_eq!(on_the_wire, consts.len(), "bits on the wire {on_the_wire}, in the model {}", consts.len());
+        assert_eq!(on_the_wire, wire_consts, "bits on the wire {on_the_wire}, in the model {wire_consts}");
         assert_eq!(Permission::try_from(0), Ok(Permission::PermNone));
     }
 
@@ -579,7 +589,7 @@ mod tests {
             [
                 "View Channel", "Manage Roles", "Manage Channels", "Read Message History", "Send Messages",
                 "Attach Files", "Embed Links", "Mention @everyone, @here & All Roles", "Add Reactions", "Manage Reactions", "Manage Messages", "Create Threads & Posts", "Send Messages in Threads",
-                "Manage Threads", "Connect", "Speak", "Stream", "Mute Members", "Deafen Members", "Move Members"
+                "Manage Threads", "Connect", "Speak", "Use Soundboard", "Stream", "Mute Members", "Deafen Members", "Move Members"
             ]
         );
         // Every editable bit is distinct.

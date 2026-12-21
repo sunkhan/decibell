@@ -111,6 +111,43 @@ pub fn toggle_local_mute(s: &mut AppSettings, uid: Uid) -> bool {
     }
 }
 
+// ── Per-peer soundboard volume & mute ───────────────────────────────────────
+
+pub fn soundboard_user_db(s: &AppSettings, uid: Uid) -> Option<f64> {
+    s.soundboard_volumes_by_uid
+        .iter()
+        .find(|(k, _)| as_uid(k) == Some(uid))
+        .map(|(_, db)| *db)
+}
+
+pub fn soundboard_locally_muted(s: &AppSettings, uid: Uid) -> bool {
+    s.soundboard_muted_uids.iter().any(|k| as_uid(k) == Some(uid))
+}
+
+pub fn soundboard_effective_gain(s: &AppSettings, uid: Uid) -> f64 {
+    if soundboard_locally_muted(s, uid) {
+        0.0
+    } else {
+        db_to_gain(soundboard_user_db(s, uid).unwrap_or(DEFAULT_DB))
+    }
+}
+
+pub fn set_soundboard_user_db(s: &mut AppSettings, uid: Uid, db: f64) {
+    s.soundboard_volumes_by_uid.retain(|k, _| as_uid(k) != Some(uid));
+    s.soundboard_volumes_by_uid
+        .insert(uid.to_string(), db.clamp(MIN_DB, MAX_DB));
+}
+
+pub fn toggle_soundboard_local_mute(s: &mut AppSettings, uid: Uid) -> bool {
+    if soundboard_locally_muted(s, uid) {
+        s.soundboard_muted_uids.retain(|k| as_uid(k) != Some(uid));
+        false
+    } else {
+        s.soundboard_muted_uids.push(uid.to_string());
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

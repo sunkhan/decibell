@@ -147,6 +147,108 @@ pub fn decode_audio_to_mono_pcm(source: Box<dyn Source>, target_rate: u32, max_s
     Ok(pcm)
 }
 
+/// Decoded 48 kHz float PCM for the soundboard cropper / previewer.
+#[derive(Clone, Debug)]
+pub struct DecodedStereoAudio {
+    pub pcm_l: Vec<f32>,
+    pub pcm_r: Vec<f32>,
+    pub stereo: bool,
+    pub rate: u32,
+    pub duration_ms: u32,
+    /// Pre-computed peak amplitudes (`0.0..=1.0`) for waveform rendering.
+    pub peaks: Vec<f32>,
+}
+
+/// Decodes a sound file's audio track (WAV, MP3, OGG, Opus, FLAC, M4A, AAC, WebM, …)
+/// into 48 kHz float PCM (preserving stereo separation if L != R) + waveform peaks,
+/// capped at `max_secs` seconds. Blocking: call off the UI thread.
+pub fn decode_audio_file_stereo(
+    path: &std::path::Path,
+    target_rate: u32,
+    max_secs: f32,
+    peak_buckets: usize,
+) -> Result<DecodedStereoAudio, OpenError> {
+    let file = std::fs::File::open(path).map_err(|e| OpenError::Read(e.to_string()))?;
+    decode_audio_to_stereo_pcm(Box::new(file), target_rate, max_secs, peak_buckets)
+}
+
+pub fn decode_audio_to_stereo_pcm(
+    source: Box<dyn Source>,
+    target_rate: u32,
+    max_secs: f32,
+    peak_buckets: usize,
+) -> Result<DecodedStereoAudio, OpenError> {
+    let mut demuxer = demux::Demuxer::open(source, Default::default())?;
+    demuxer.drop_video();
+    let Some((params, time_base, start)) = demuxer.audio_parameters() else {
+        return Err(OpenError::Format("file has no audio track".into()));
+    };
+    let mut decoder = audio::AudioDecoder::open(params, time_base, start, target_rate)?;
+    let max_samples = ((target_rate as f64) * (max_secs.max(0.1) as f64)).round() as usize;
+    let mut pcm_l: Vec<f32> = Vec::new();
+    let mut pcm_r: Vec<f32> = Vec::new();
+
+    let mut drain = |decoder: &mut audio::AudioDecoder, pts: Option<i64>| -> Result<bool, OpenError> {
+        while let Some(decoded) = decoder.receive(pts).map_err(OpenError::Format)? {
+            for pair in decoded.samples.chunks_exact(render::CHANNELS) {
+                if pcm_l.len() >= max_samples {
+                    return Ok(true);
+                }
+                pcm_l.push(pair[0].clamp(-1.0, 1.0));
+                pcm_r.push(pair[1].clamp(-1.0, 1.0));
+            }
+        }
+        Ok(false)
+    };
+
+    loop {
+        match demuxer.read()? {
+            demux::Read::Video { .. } => {}
+            demux::Read::Audio { pts } => {
+                decoder.send(demuxer.packet()).map_err(OpenError::Format)?;
+                if drain(&mut decoder, pts)? {
+                    break;
+                }
+            }
+            demux::Read::End => {
+                decoder.send(std::ptr::null()).map_err(OpenError::Format)?;
+                let _ = drain(&mut decoder, None)?;
+                break;
+            }
+        }
+    }
+
+    if pcm_l.is_empty() {
+        return Err(OpenError::Format("audio track is empty".into()));
+    }
+    let stereo = pcm_l.iter().zip(pcm_r.iter()).any(|(l, r)| (l - r).abs() > 1e-4);
+    let duration_ms = ((pcm_l.len() as u64 * 1000 + (target_rate as u64 / 2)) / target_rate as u64).max(1) as u32;
+    let peaks = compute_waveform_peaks(&pcm_l, &pcm_r, peak_buckets.max(32));
+    Ok(DecodedStereoAudio { pcm_l, pcm_r, stereo, rate: target_rate, duration_ms, peaks })
+}
+
+/// Downsample audio to `buckets` peak amplitudes (`0.0..=1.0`) for crisp waveform rendering.
+pub fn compute_waveform_peaks(pcm_l: &[f32], pcm_r: &[f32], buckets: usize) -> Vec<f32> {
+    if pcm_l.is_empty() || buckets == 0 {
+        return Vec::new();
+    }
+    let n = pcm_l.len();
+    let mut out = Vec::with_capacity(buckets);
+    for b in 0..buckets {
+        let start = (b * n) / buckets;
+        let end = (((b + 1) * n) / buckets).max(start + 1).min(n);
+        let mut peak = 0.0f32;
+        for i in start..end {
+            let a = pcm_l[i].abs().max(pcm_r.get(i).copied().unwrap_or(0.0).abs());
+            if a > peak {
+                peak = a;
+            }
+        }
+        out.push(peak.clamp(0.0, 1.0));
+    }
+    out
+}
+
 #[cfg(test)]
 mod decode_tests {
     use super::*;

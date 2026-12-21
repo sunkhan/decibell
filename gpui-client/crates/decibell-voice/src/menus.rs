@@ -31,6 +31,7 @@ use gpui::{
     linear_color_stop, linear_gradient, point, prelude::*, px, relative,
 };
 
+use crate::soundboard_popover::SoundboardPopover;
 use crate::spatial::SpatialStage;
 use crate::state::{PanelPopover, VoiceUi};
 
@@ -191,6 +192,111 @@ pub fn user_menu_volume(uid: Uid, own: bool, cx: &App) -> Option<AnyElement> {
     )
 }
 
+/// Separate per-peer "Mute soundboard" toggle row: none for ourselves.
+pub fn user_menu_soundboard_mute(uid: Uid, own: bool, cx: &App) -> Option<AnyElement> {
+    if own {
+        return None;
+    }
+    let settings = Model::global(cx).settings.read(cx).get();
+    let sb_muted = gain::soundboard_locally_muted(settings, uid);
+    let theme = cx.theme();
+    let (fg, bg) = if sb_muted {
+        (theme.color_error, theme.color_error.opacity(0.1))
+    } else {
+        (theme.color_text_secondary, gpui::transparent_black())
+    };
+    let (hover_bg, hover_fg) = (theme.color_surface_hover, theme.color_text_primary);
+    let row = div()
+        .id("user-menu-soundboard-mute")
+        .relative()
+        .children(decibell_shell::probes::probe("user-menu:user-menu-soundboard-mute"))
+        .flex()
+        .w_full()
+        .items_center()
+        .gap_2()
+        .rounded(theme.radius_md)
+        .bg(bg)
+        .px_2p5()
+        .py_2()
+        .when(!sb_muted, |this| this.hover(move |s| s.bg(hover_bg).text_color(hover_fg)))
+        .text_color(fg)
+        .cursor_pointer()
+        .on_click(move |_: &ClickEvent, _, cx| actions::soundboard::toggle_soundboard_local_mute(uid, cx))
+        .child(
+            Icon::new(if sb_muted { IconName::SettingsMusic } else { IconName::StageSpeakerMuted })
+                .size(px(16.))
+                .color(if sb_muted { theme.color_error } else { theme.color_text_muted }),
+        )
+        .child(Label::new(if sb_muted { "Unmute soundboard" } else { "Mute soundboard" }).size(13.).weight(500.));
+    Some(div().px(px(5.)).py_1().child(row).into_any_element())
+}
+
+/// Separate per-peer "SOUNDBOARD VOLUME" slider (`0%–300%`, snap ±3% around 100%, Reset): none for ourselves.
+pub fn user_menu_soundboard_volume(uid: Uid, own: bool, cx: &App) -> Option<AnyElement> {
+    if own {
+        return None;
+    }
+    let db = gain::soundboard_user_db(Model::global(cx).settings.read(cx).get(), uid).unwrap_or(DEFAULT_DB);
+    let theme = cx.theme();
+    let pct = gain::db_to_loudness_percent(db) as f32;
+    Some(
+        div()
+            .px_3p5()
+            .py_3()
+            .child(
+                div()
+                    .mb_2p5()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(Label::new("SOUNDBOARD VOLUME").size(11.).weight(600.).tracking(0.07).color(theme.color_text_muted))
+                    .child(
+                        div()
+                            .id("user-menu-sb-volume-reset-tip")
+                            .tooltip(decibell_ui::title_tooltip("Reset to 100%"))
+                            .child(
+                                LinkButton::new("user-menu-sb-volume-reset", "Reset")
+                                    .size(11.)
+                                    .weight(500.)
+                                    .recolor()
+                                    .on_click(move |_: &ClickEvent, _, cx| {
+                                        actions::soundboard::set_user_soundboard_volume(uid, DEFAULT_DB, cx);
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .children(decibell_shell::probes::probe("user-menu:user-menu-sb-volume"))
+                    .mb_2()
+                    .py(px(5.))
+                    .child(
+                        Slider::new("user-menu-sb-volume", pct, MIN_PERCENT as f32, MAX_PERCENT as f32)
+                            .ticks([DEFAULT_PERCENT as f32])
+                            .on_change(move |v, window, cx| {
+                                let pct = v.round() as f64;
+                                let pct = if !window.last_input_was_keyboard() && (pct - DEFAULT_PERCENT).abs() <= 3.0 {
+                                    DEFAULT_PERCENT
+                                } else {
+                                    pct
+                                };
+                                actions::soundboard::set_user_soundboard_volume(uid, gain::percent_to_db(pct), cx);
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(Label::new(SharedString::from(gain::db_to_percent(db))).size(11.).weight(500.).color(theme.color_text_primary))
+                    .child(Label::new(SharedString::from(gain::format_db(db))).size(11.).color(theme.color_text_muted)),
+            )
+            .into_any_element(),
+    )
+}
+
 /// "Moderation" (`border-t … px-[5px] py-1`): server mute / deafen, Move to… (unfolding the voice
 /// channels in place), Disconnect from voice, gated as the renderer gates them
 /// ([`voice_moderation`]). Each action closes the menu (`runVoiceMod`).
@@ -316,6 +422,7 @@ pub fn voice_moderation(server: ServerId, uid: Uid, cx: &App) -> Option<VoiceMod
 pub struct PanelPopovers {
     ui: Entity<VoiceUi>,
     spatial: Entity<SpatialStage>,
+    soundboard: Option<Entity<SoundboardPopover>>,
     apps_timer: Option<Task<()>>,
     /// The device menu is open: the model's device lists are watched (read again as it opens,
     /// then on every device change the core reports; nothing while it is closed).
@@ -392,6 +499,7 @@ impl PanelPopovers {
         let mut this = Self {
             ui,
             spatial,
+            soundboard: None,
             apps_timer: None,
             devices_watched: false,
             mic_meter_held: false,
@@ -506,6 +614,20 @@ impl Render for PanelPopovers {
             Some(PanelPopover::Devices { input, anchor }) => Some(device_menu(input, anchor, cx).into_any_element()),
             Some(PanelPopover::StreamAudio(anchor)) if live => Some(stream_audio_popover(anchor, window, cx).into_any_element()),
             Some(PanelPopover::StreamAudio(_)) => None,
+            Some(PanelPopover::Soundboard(anchor)) => {
+                let sb = self
+                    .soundboard
+                    .get_or_insert_with(|| cx.new(|cx| SoundboardPopover::new(window, cx)))
+                    .clone();
+                Some(
+                    Popover::new("soundboard-popover", point(anchor.left(), anchor.top() - px(8.)))
+                        .prefer(Side::Above)
+                        .trigger(anchor)
+                        .on_dismiss(|_: &DismissEvent, _, cx| close_popover(cx))
+                        .child(sb)
+                        .into_any_element(),
+                )
+            }
             Some(PanelPopover::SpatialAudio(anchor)) => Some(
                 Popover::new("spatial-audio", point(anchor.left(), anchor.top() - px(8.)))
                     .prefer(Side::Above)
@@ -523,6 +645,9 @@ impl Render for PanelPopovers {
                 stream_menu(owner, anchor, focus, window, cx)
             }
         };
+        if !matches!(popover, Some(PanelPopover::Soundboard(_))) {
+            self.soundboard = None;
+        }
         if !matches!(popover, Some(PanelPopover::StreamMenu { .. })) && self.stream_menu_focus.take().is_some() {
             MENU_FOCUS.with(|m| m.borrow_mut().clear());
         }

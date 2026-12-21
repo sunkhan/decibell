@@ -9,6 +9,7 @@ use rubato::{SincFixedOut, SincInterpolationParameters, SincInterpolationType, W
 use super::codec::SAMPLE_RATE;
 use super::peer::PeerOutput;
 use super::cue::{CueBus, CueMix, CueVoices};
+use super::soundboard::{SoundboardBus, SoundboardPreviewMix, SoundboardVoices, live_activity_waker};
 use super::pipeline::VoiceEvent;
 
 /// Shared peer list used by the output callback. Swapped atomically by the
@@ -1030,6 +1031,7 @@ pub(crate) struct OutputMix {
     ctl: Arc<OutputCtl>,
     gains: Gains,
     cues: CueVoices,
+    soundboard: SoundboardVoices,
     /// The voices' f32 sum for one pass of at most `MIX_CHUNK` frames.
     voice_acc: Box<[(f32, f32)]>,
     /// Master bus peak limiter for multi-speaker / stream / cue sums.
@@ -1037,6 +1039,7 @@ pub(crate) struct OutputMix {
 }
 
 impl OutputMix {
+    #[allow(dead_code)]
     pub(crate) fn new(
         out_ch: u16,
         peers: PeerList,
@@ -1045,11 +1048,24 @@ impl OutputMix {
         ctl: Arc<OutputCtl>,
         cues: CueVoices,
     ) -> Self {
+        let (_sb_bus, soundboard) = SoundboardBus::new(ctl.rate, None, u64::MAX, None);
+        Self::with_soundboard(out_ch, peers, stream, pull_stats, ctl, cues, soundboard)
+    }
+
+    pub(crate) fn with_soundboard(
+        out_ch: u16,
+        peers: PeerList,
+        stream: Option<(Arc<std::sync::Mutex<HeapCons<f32>>>, Arc<std::sync::atomic::AtomicBool>)>,
+        pull_stats: Arc<OutputPullStats>,
+        ctl: Arc<OutputCtl>,
+        cues: CueVoices,
+        soundboard: SoundboardVoices,
+    ) -> Self {
         // `max(1)` guards against a 0-channel device reaching `chunks_exact_mut`.
         let gains = Gains::new(ctl.rate);
         let limiter = PeakLimiter::new(ctl.rate);
         let voice_acc = vec![(0.0, 0.0); MIX_CHUNK].into_boxed_slice();
-        OutputMix { n: out_ch.max(1) as usize, peers, stream, pull_stats, ctl, gains, cues, voice_acc, limiter }
+        OutputMix { n: out_ch.max(1) as usize, peers, stream, pull_stats, ctl, gains, cues, soundboard, voice_acc, limiter }
     }
 
     pub(crate) fn render<T>(&mut self, data: &mut [T])
@@ -1065,6 +1081,7 @@ impl OutputMix {
             pull_stats.record(frames);
         }
         self.cues.begin();
+        self.soundboard.begin();
         let target_voice = if self.ctl.voice_on.load(Acquire) { 1.0 } else { 0.0 };
         let target_program = if self.ctl.program_on.load(Acquire) { 1.0 } else { 0.0 };
         let target_master = if live { 1.0 } else { 0.0 };
@@ -1074,6 +1091,7 @@ impl OutputMix {
             for sample in data.iter_mut() { *sample = silence; }
             self.ctl.note_silence(frames);
             self.cues.end(frames);
+            self.soundboard.end(frames);
             return;
         }
         let peer_snapshot = self.peers.load();
@@ -1116,7 +1134,7 @@ impl OutputMix {
                 any_peer_stereo |= stereo;
                 add_peer_voice(acc, &mut g, stereo);
             }
-            let render_stereo = n >= 2 && (stream_ring_stereo || any_peer_stereo);
+            let render_stereo = n >= 2 && (stream_ring_stereo || any_peer_stereo || self.soundboard.has_live_stereo());
 
             for (frame, &(raw_vl, raw_vr)) in chunk.chunks_exact_mut(n).zip(self.voice_acc[..pass_frames].iter()) {
                 Gains::approach(&mut self.gains.voice, target_voice, step);
@@ -1127,6 +1145,9 @@ impl OutputMix {
                 let vl = if vg == 1.0 { raw_vl } else { raw_vl * vg };
                 let vr = if vg == 1.0 { raw_vr } else { raw_vr * vg };
                 let c = self.cues.sample() as f32 / 32768.0;
+                let (raw_sbl, raw_sbr) = self.soundboard.sample_stereo();
+                let sbl = raw_sbl * vg;
+                let sbr = raw_sbr * vg;
                 if render_stereo {
                     let (sl, sr) = match (&mut stream_guard, stream_ring_stereo) {
                         // A pair whole or nothing (as a peer's voice).
@@ -1141,7 +1162,7 @@ impl OutputMix {
                         }
                         (None, _) => (0.0, 0.0),
                     };
-                    let (mut ml, mut mr) = self.limiter.process_stereo(vl + sl + c, vr + sr + c);
+                    let (mut ml, mut mr) = self.limiter.process_stereo(vl + sbl + sl + c, vr + sbr + sr + c);
                     if gm != 1.0 {
                         ml *= gm;
                         mr *= gm;
@@ -1158,6 +1179,7 @@ impl OutputMix {
                     for ch in &mut frame[2..] { *ch = left; }
                 } else {
                     let v = if any_peer_stereo { (vl + vr) * 0.5 } else { vl };
+                    let sb = (sbl + sbr) * 0.5;
                     let s = match (&mut stream_guard, stream_ring_stereo) {
                         // Mono output device reading a stereo stream ring: fold (L + R) / 2
                         // whole pair at a time instead of dropping R.
@@ -1170,7 +1192,7 @@ impl OutputMix {
                         (Some(g), false) => f32_scaled(g.try_pop().unwrap_or(0.0), gp),
                         (None, _) => 0.0,
                     };
-                    let mut m = self.limiter.process_mono(v + s + c);
+                    let mut m = self.limiter.process_mono(v + sb + s + c);
                     if gm != 1.0 {
                         m *= gm;
                     }
@@ -1187,6 +1209,7 @@ impl OutputMix {
             pull_stats.note_short();
         }
         self.cues.end(frames);
+        self.soundboard.end(frames);
     }
 }
 
@@ -1384,6 +1407,8 @@ pub struct OutputHandle {
     /// Where interface sounds are sent while this stream is the voice
     /// output; None for the stream-audio-only output.
     pub(crate) cues: Option<Arc<CueBus>>,
+    /// Where community soundboards are mixed while this stream is the voice output.
+    pub(crate) soundboard: Option<Arc<SoundboardBus>>,
 }
 
 /// The device's buffer as we ask for it (`preferred_buffer_frames`), in ms:
@@ -1421,7 +1446,10 @@ pub fn build_output_stream(
     let rate = stream_config.sample_rate.0;
     let ctl = OutputCtl::new(rate);
     let (cues, voices) = CueBus::new(rate, std::thread::current(), u64::MAX);
-    let mix = SharedMix::new(OutputMix::new(out_ch, peers, stream, pull_stats, Arc::clone(&ctl), voices));
+    let (soundboard_bus, soundboard_voices) = SoundboardBus::new(rate, None, u64::MAX, Some(live_activity_waker()));
+    let mix = SharedMix::new(OutputMix::with_soundboard(
+        out_ch, peers, stream, pull_stats, Arc::clone(&ctl), voices, soundboard_voices,
+    ));
     let built = match build_with_buffer_fallback!(stream_config, label, build_output_dispatch!(
         &output_device, stream_config, fmt,
         output_mix_cb(&mix)
@@ -1433,7 +1461,7 @@ pub fn build_output_stream(
         }
     };
     let stream = started(built, what, event_tx)?;
-    Some(OutputHandle { stream: Box::new(stream), rate, ctl, cues: Some(cues) })
+    Some(OutputHandle { stream: Box::new(stream), rate, ctl, cues: Some(cues), soundboard: Some(soundboard_bus) })
 }
 
 /// Stream audio only (with stereo support), for when it is routed to a
@@ -1463,7 +1491,7 @@ pub fn build_stream_output_stream(
         }
     };
     let stream = started(built, "stream output", event_tx)?;
-    Some(OutputHandle { stream: Box::new(stream), rate, ctl, cues: None })
+    Some(OutputHandle { stream: Box::new(stream), rate, ctl, cues: None, soundboard: None })
 }
 
 fn cue_cb<T>(mix: &SharedMix<CueMix>) -> impl FnMut(&mut [T], &cpal::OutputCallbackInfo)
@@ -1562,6 +1590,43 @@ pub(crate) fn build_cue_output_stream(
         },
         Err(e) => {
             log::warn!("[cue] failed to build the sounds output: {}", e);
+            None
+        }
+    }
+}
+
+fn sb_preview_cb<T>(mix: &SharedMix<SoundboardPreviewMix>) -> impl FnMut(&mut [T], &cpal::OutputCallbackInfo)
+where
+    T: SizedSample + FromSample<f32>,
+{
+    let mut mix = mix.take();
+    move |data: &mut [T], _: &cpal::OutputCallbackInfo| mix.render(data)
+}
+
+/// Short-lived stereo output stream for soundboard previews outside a voice session.
+pub(crate) fn build_soundboard_preview_stream(
+    device_name: Option<&str>,
+    make: Box<dyn FnOnce(u32, u16) -> SoundboardPreviewMix + Send>,
+) -> Option<cpal::Stream> {
+    let host = cpal::default_host();
+    let _open = device_open_lock();
+    let output_device = resolve_playback_device(&host, device_name)?;
+    let (stream_config, out_ch, fmt) = output_config(&output_device, "Soundboard preview");
+    let mix = SharedMix::new(make(stream_config.sample_rate.0, out_ch));
+    let built = build_with_buffer_fallback!(stream_config, "Soundboard preview", build_output_dispatch!(
+        &output_device, stream_config, fmt,
+        sb_preview_cb(&mix)
+    ));
+    match built {
+        Ok(stream) => match stream.play() {
+            Ok(()) => Some(stream),
+            Err(e) => {
+                log::warn!("[soundboard] failed to start preview output: {}", e);
+                None
+            }
+        },
+        Err(e) => {
+            log::warn!("[soundboard] failed to build preview output: {}", e);
             None
         }
     }

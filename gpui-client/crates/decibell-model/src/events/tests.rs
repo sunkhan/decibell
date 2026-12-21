@@ -1051,7 +1051,82 @@ fn every_event_name_is_routed(_cx: &mut TestAppContext) {
     // 116: +5 message reaction events (`message_reactions_updated`, `reaction_action_responded`,
     // `reaction_users_received`, `dm_reaction_updated`, `dm_reaction_action_responded`).
     // 117: +1 generic stream plugin sideband (`stream_plugin_data`).
-    assert_eq!(CoreEvent::NAMES.len(), 117);
+    // 126: +9 community soundboards (`soundboard_list_received`, `soundboard_upsert`,
+    // `soundboard_deleted`, `soundboard_action_responded`, `soundboard_config_updated`,
+    // `soundboard_config_update_responded`, `soundboard_play_event`, `soundboard_play_rejected`,
+    // `soundboard_user_playing`).
+    assert_eq!(CoreEvent::NAMES.len(), 126);
+}
+
+#[gpui::test]
+fn soundboard_events_update_store_and_blue_ring(cx: &mut TestAppContext) {
+    let model = signed_in_perf2(cx);
+    let server = ServerId::from_wire("7");
+    let sound = SoundboardSoundPayload {
+        id: 42,
+        name: "Airhorn".into(),
+        emoji: "📯".into(),
+        duration_ms: 1200,
+        size_bytes: 18_000,
+        volume_percent: 100,
+        uploader_uid: 1001,
+        uploader_name: "alice".into(),
+        created_at: 1_764_000_000,
+        sha256: "deadbeef".into(),
+    };
+    let cfg = SoundboardConfigPayload {
+        max_sounds: 32,
+        max_file_bytes: 524_288,
+        max_duration_ms: 15_000,
+        max_concurrent_plays: 8,
+    };
+    deliver(
+        &model,
+        cx,
+        [
+            CoreEvent::SoundboardListReceived(SoundboardListReceivedPayload {
+                server_id: "7".into(),
+                success: true,
+                message: String::new(),
+                sounds: vec![sound.clone()],
+                config: cfg.clone(),
+            }),
+            CoreEvent::SoundboardUserPlaying(SoundboardUserPlayingPayload {
+                uid: 1001,
+                playing: true,
+            }),
+        ],
+    );
+    cx.read(|cx| {
+        let comm = model.community(server, cx).expect("community created");
+        let sb = comm.soundboard.read(cx);
+        assert!(sb.loaded);
+        assert_eq!(sb.sounds.len(), 1);
+        assert_eq!(sb.sounds[0].name, "Airhorn");
+        assert_eq!(sb.config.max_duration_ms, 15_000);
+        assert!(model.live.voice.speaking.read(cx).is_soundboard(1001));
+    });
+
+    // Deleting the sound removes it, and clearing the playing flag turns off the blue ring.
+    deliver(
+        &model,
+        cx,
+        [
+            CoreEvent::SoundboardDeleted(SoundboardDeletedPayload {
+                server_id: "7".into(),
+                sound_id: 42,
+            }),
+            CoreEvent::SoundboardUserPlaying(SoundboardUserPlayingPayload {
+                uid: 1001,
+                playing: false,
+            }),
+        ],
+    );
+    cx.read(|cx| {
+        let comm = model.community(server, cx).unwrap();
+        assert!(comm.soundboard.read(cx).sounds.is_empty());
+        assert!(!model.live.voice.speaking.read(cx).is_soundboard(1001));
+    });
 }
 
 #[gpui::test]

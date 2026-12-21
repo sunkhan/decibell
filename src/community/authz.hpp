@@ -68,6 +68,9 @@ enum class Action {
     // Message reactions.
     AddReaction,        // ADD_REACTIONS in the channel (or thread's parent)
     ManageReactions,    // MANAGE_REACTIONS in the channel (or thread's parent)
+    // Soundboards.
+    UseSoundboard,      // USE_SOUNDBOARD in the voice channel
+    ManageSoundboard,   // MANAGE_SOUNDBOARD server-wide (upload/edit/delete)
 };
 
 // Users by uid (docs/superpowers/specs/2026-10-15-uid-identity-design.md).
@@ -265,6 +268,10 @@ public:
                 return channel(ctx, perms::kAddReactions, "You don't have permission to add reactions here.");
             case Action::ManageReactions:
                 return channel(ctx, perms::kManageReactions, "You don't have permission to manage reactions here.");
+            case Action::UseSoundboard:
+                return channel(ctx, perms::kUseSoundboard, "You don't have permission to use the soundboard here.");
+            case Action::ManageSoundboard:
+                return base(ctx, perms::kManageSoundboard, "You don't have permission to manage soundboards.");
         }
         return deny("Not allowed.");
     }

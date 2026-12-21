@@ -11,6 +11,7 @@ use super::audio_device::{
     build_stream_output_stream, OutputHandle, OutputPullStats, PeerList, DEVICE_BUFFER_MS,
 };
 use super::cue;
+use super::soundboard;
 use super::jitter::Frame;
 use super::media_socket::MediaSocket;
 use super::debug_dump::AudioDump;
@@ -359,12 +360,24 @@ pub(crate) fn studio_switch(
 /// The main output was replaced (or first built, or lost): interface sounds
 /// go to the new one's mix. `old` is the replaced output's bus; with no new
 /// output they play on a stream of their own again.
-fn main_output_changed(old: Option<Arc<cue::CueBus>>, new: &Option<OutputHandle>) {
+fn main_output_changed(
+    old_cues: Option<Arc<cue::CueBus>>,
+    old_sb: Option<Arc<soundboard::SoundboardBus>>,
+    new: &Option<OutputHandle>,
+) {
     match new.as_ref().and_then(|o| o.cues.as_ref()) {
         Some(bus) => cue::register_live(bus),
         None => {
-            if let Some(old) = &old {
+            if let Some(old) = &old_cues {
                 cue::retire_live(old);
+            }
+        }
+    }
+    match new.as_ref().and_then(|o| o.soundboard.as_ref()) {
+        Some(bus) => soundboard::register_live(bus),
+        None => {
+            if let Some(old) = &old_sb {
+                soundboard::retire_live(old);
             }
         }
     }
@@ -582,7 +595,7 @@ pub fn run_audio_pipeline(
         }
     };
     // Interface sounds play in this output's mix while it is live (cue.rs).
-    main_output_changed(None, &output_stream);
+    main_output_changed(None, None, &output_stream);
 
     // ── Build input (capture) stream ──────────────────────────────────────────
     let capture_pull_frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -977,6 +990,7 @@ pub fn run_audio_pipeline(
                     // emptied, and is closed once that has been played.
                     let old = output_stream.take();
                     let old_cues = old.as_ref().and_then(|o| o.cues.clone());
+                    let old_sb = old.as_ref().and_then(|o| o.soundboard.clone());
                     if let Some(old) = old {
                         retire_output(old, &mut retiring);
                     }
@@ -994,7 +1008,7 @@ pub fn run_audio_pipeline(
                         }
                         None => log::info!("[pipeline] Warning: no output device after hot-swap"),
                     }
-                    main_output_changed(old_cues, &output_stream);
+                    main_output_changed(old_cues, old_sb, &output_stream);
                     output_device_changed(&mut main_pull_frames, &main_pull);
                     aec_render_rate = output_sample_rate;
                     chain.set_render_rate(aec_render_rate);
@@ -1023,6 +1037,7 @@ pub fn run_audio_pipeline(
                     // Rebuild main output and stream output
                     let old = output_stream.take();
                     let old_cues = old.as_ref().and_then(|o| o.cues.clone());
+                    let old_sb = old.as_ref().and_then(|o| o.soundboard.clone());
                     // Both fade together, then each is waited for.
                     if let Some(s) = &stream_output {
                         s.ctl.fade_out();
@@ -1056,7 +1071,7 @@ pub fn run_audio_pipeline(
                             output_stream = Some(out);
                         }
                     }
-                    main_output_changed(old_cues, &output_stream);
+                    main_output_changed(old_cues, old_sb, &output_stream);
                     output_device_changed(&mut main_pull_frames, &main_pull);
                     output_device_changed(&mut stream_pull_frames, &stream_pull);
                     aec_render_rate = output_sample_rate;
@@ -2063,6 +2078,9 @@ pub fn run_audio_pipeline(
         // Interface sounds playing in this output's mix (the "disconnect"
         // sound of this very leave) finish on it: later ones play elsewhere,
         // the ring moves. The callback wakes this thread as each ends.
+        if let Some(bus) = &out.soundboard {
+            soundboard::retire_live(bus);
+        }
         if let Some(bus) = &out.cues {
             cue::retire_live(bus);
             let deadline = Instant::now() + Duration::from_secs(3);

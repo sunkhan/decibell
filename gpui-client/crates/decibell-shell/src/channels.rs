@@ -19,7 +19,7 @@ use decibell_core::api;
 use decibell_model::live::presence::UserActivity;
 use decibell_model::live::voice::gain;
 use decibell_model::live::voice::rosters::{VoiceRosterEvent, VoiceUserState};
-use decibell_model::live::voice::speaking::SpeakingChanged;
+use decibell_model::live::voice::speaking::{SoundboardPlayingChanged, SpeakingChanged};
 use decibell_model::live::voice::streams::StreamsChanged;
 use decibell_model::stores::community::{Channel, ChannelKind, Community};
 use decibell_model::stores::navigation::ActiveView;
@@ -193,6 +193,7 @@ impl ChannelSidebar {
                 e.key.as_ref().is_some_and(|(server, _)| Some(*server) == this.nav.1)
             })
             .event(&voice.speaking, cx, |this, e: &SpeakingChanged| this.speakers.contains(&e.uid))
+            .event(&voice.speaking, cx, |this, e: &SoundboardPlayingChanged| this.speakers.contains(&e.uid))
             .event(&model.read_state, cx, |this, e: &ReadStateEvent| match e {
                 ReadStateEvent::ChannelChanged(s, _) | ReadStateEvent::ServerChanged(s) => Some(*s) == this.nav.1,
                 ReadStateEvent::Reset => true,
@@ -546,6 +547,7 @@ struct DragGhost {
     username: SharedString,
     name: SharedString,
     is_speaking: bool,
+    is_soundboard: bool,
     live: bool,
     local_mute: bool,
     state: VoiceUserState,
@@ -558,6 +560,13 @@ impl Render for DragGhost {
         let t = crate::ink::base(cx);
         let text_member = cx.theme().scaled.text_member;
         let border = decibell_ui::motion::mix(t.color_border, t.color_text_bright, 0.14);
+        let ghost_ring = if self.is_soundboard {
+            Some(t.color_soundboard)
+        } else if self.is_speaking {
+            Some(t.color_success)
+        } else {
+            None
+        };
         div()
             .w(self.width)
             .flex()
@@ -575,17 +584,17 @@ impl Render for DragGhost {
                 div()
                     .flex_none()
                     .rounded(cx.theme().avatar_radius(px(20.)))
-                    .when(self.is_speaking, |this| {
+                    .when_some(ghost_ring, |this, ring_col| {
                         this.shadow(vec![
                             gpui::BoxShadow {
-                                color: t.color_success,
+                                color: ring_col,
                                 offset: point(px(0.), px(0.)),
                                 blur_radius: px(0.),
                                 spread_radius: px(2.),
                                 inset: false,
                             },
                             gpui::BoxShadow {
-                                color: t.color_success,
+                                color: ring_col,
                                 offset: point(px(0.), px(0.)),
                                 blur_radius: px(3.),
                                 spread_radius: px(0.),
@@ -598,7 +607,7 @@ impl Render for DragGhost {
             .child(
                 div()
                     .min_w_0()
-                    .text_color(if self.is_speaking { t.color_success } else { t.color_text_primary })
+                    .text_color(ghost_ring.unwrap_or(t.color_text_primary))
                     .child(Label::new(self.name.clone()).font(FontRole::Channel).size(text_member + 0.25).truncate()),
             )
             .child(participant_badges(
@@ -886,6 +895,14 @@ impl Render for ChannelSidebar {
             for (index, (uid, fallback, state)) in list.into_iter().enumerate() {
                 people.insert(uid);
                 let is_speaking = is_connected && speaking.is_speaking(uid);
+                let is_soundboard = is_connected && speaking.is_soundboard(uid);
+                let member_ring = if is_soundboard {
+                    Some(t.color_soundboard)
+                } else if is_speaking {
+                    Some(t.color_success)
+                } else {
+                    None
+                };
                 if is_connected {
                     speakers.insert(uid);
                 }
@@ -987,6 +1004,7 @@ impl Render for ChannelSidebar {
                                 username: username.clone(),
                                 name: drag.name.clone(),
                                 is_speaking,
+                                is_soundboard,
                                 live,
                                 local_mute,
                                 state,
@@ -1011,18 +1029,18 @@ impl Render for ChannelSidebar {
                         div()
                             .flex_none()
                             .rounded(cx.theme().avatar_radius(px(20.)))
-                            // The speaking ring flips instantly, as in the renderer.
-                            .when(is_speaking, |this| {
+                            // The speaking / soundboard ring flips instantly.
+                            .when_some(member_ring, |this, ring_col| {
                                 this.shadow(vec![
                                     gpui::BoxShadow {
-                                        color: t.color_success,
+                                        color: ring_col,
                                         offset: point(px(0.), px(0.)),
                                         blur_radius: px(0.),
                                         spread_radius: px(2.),
                                         inset: false,
                                     },
                                     gpui::BoxShadow {
-                                        color: t.color_success,
+                                        color: ring_col,
                                         offset: point(px(0.), px(0.)),
                                         blur_radius: px(3.),
                                         spread_radius: px(0.),
@@ -1036,8 +1054,8 @@ impl Render for ChannelSidebar {
                     .child(
                         div()
                             .min_w_0()
-                            .text_color(if is_speaking { t.color_success } else { t.color_text_secondary })
-                            .when(!is_speaking, |this| {
+                            .text_color(member_ring.unwrap_or(t.color_text_secondary))
+                            .when(member_ring.is_none(), |this| {
                                 let primary = t.color_text_primary;
                                 this.group_hover(group.clone(), move |s| s.text_color(primary))
                             })

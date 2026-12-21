@@ -58,6 +58,7 @@ pub struct UserPanel {
     spatial_bounds: BoundsCell,
     mic_control_bounds: BoundsCell,
     stream_bounds: BoundsCell,
+    soundboard_bounds: BoundsCell,
     audio_bounds: BoundsCell,
     mute_bounds: BoundsCell,
     deafen_bounds: BoundsCell,
@@ -92,6 +93,7 @@ impl UserPanel {
             })
             .store_if(&voice.stats, cx, |this, stats, _| std::mem::replace(&mut this.latency, stats.latency_ms) != stats.latency_ms)
             .event(&voice.speaking, cx, move |_, e: &decibell_model::live::voice::speaking::SpeakingChanged| e.uid == me || e.uid == 0)
+            .event(&voice.speaking, cx, move |_, e: &decibell_model::live::voice::speaking::SoundboardPlayingChanged| e.uid == me)
             // Us, and the DM call's peer (named, never a uid: "Call · <name>").
             .people(cx, move |this: &Self, uid| uid == me || this.call_peer == Some(uid))
             // The connected channel's name and our SPEAK there.
@@ -109,6 +111,7 @@ impl UserPanel {
             spatial_bounds: BoundsCell::new(),
             mic_control_bounds: BoundsCell::new(),
             stream_bounds: BoundsCell::new(),
+            soundboard_bounds: BoundsCell::new(),
             audio_bounds: BoundsCell::new(),
             mute_bounds: BoundsCell::new(),
             deafen_bounds: BoundsCell::new(),
@@ -345,7 +348,9 @@ impl Render for UserPanel {
         let own_status = own.status;
         let message = own.message.clone();
         let activity = (own_status != OwnStatus::Invisible).then(|| own.activity.clone()).flatten();
-        let speaking = voice.speaking.read(cx).is_speaking(me);
+        let speaking_store = voice.speaking.read(cx);
+        let speaking = speaking_store.is_speaking(me);
+        let soundboard_playing = speaking_store.is_soundboard(me);
 
         let voice_block = channel_name.map(|name| {
             use decibell_model::live::voice::stats::{LatencyLevel, latency_level};
@@ -361,7 +366,8 @@ impl Render for UserPanel {
             let spatial_bounds = self.spatial_bounds.clone();
             let mic_control_bounds = self.mic_control_bounds.clone();
             let latency_bounds = self.latency_bounds.clone();
-            let (stream_bounds, audio_bounds) = (self.stream_bounds.clone(), self.audio_bounds.clone());
+            let (stream_bounds, soundboard_bounds, audio_bounds) =
+                (self.stream_bounds.clone(), self.soundboard_bounds.clone(), self.audio_bounds.clone());
             let spatial_on = self.spatial_audio;
             let ns_active = self.noise_suppression > 0 && !studio_running;
             let is_call = call_peer.is_some();
@@ -636,6 +642,65 @@ impl Render for UserPanel {
                                 this.child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(accent))
                             }),
                     )
+                    .child({
+                        let sb_blue = t.color_soundboard;
+                        let sb_active_border = sb_blue.opacity(0.45);
+                        let sb_active_bg = sb_blue.opacity(0.14);
+                        div()
+                            .id("user-panel-soundboard")
+                            .group("user-panel-soundboard")
+                            .relative()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(36.))
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.))
+                            .overflow_hidden()
+                            .rounded(t.radius_md)
+                            .border_1()
+                            .border_color(if soundboard_playing { sb_active_border } else { t.color_border })
+                            .px_2()
+                            .hover(move |s| {
+                                if soundboard_playing {
+                                    s.bg(sb_active_bg)
+                                } else {
+                                    s.bg(t.color_surface_hover)
+                                }
+                            })
+                            .map(|this| as_button(this, &ring))
+                            .cursor_pointer()
+                            .tooltip(title_tooltip("Soundboard"))
+                            .child(soundboard_bounds.probe())
+                            .children(crate::probes::probe("user-panel-soundboard"))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click({
+                                let bounds = soundboard_bounds.clone();
+                                move |_: &ClickEvent, window, cx| {
+                                    user_panel_action(PanelAction::Soundboard, bounds.get(), window, cx);
+                                }
+                            })
+                            .child(
+                                Icon::new(IconName::SettingsMusic)
+                                    .size(px(16.))
+                                    .color(if soundboard_playing { sb_blue } else { t.color_text_primary })
+                                    .group_hover(
+                                        "user-panel-soundboard",
+                                        if soundboard_playing { sb_blue } else { t.color_text_bright },
+                                    ),
+                            )
+                            .child(
+                                Label::new("Sounds")
+                                    .size(12.5)
+                                    .weight(500.)
+                                    .color(if soundboard_playing { sb_blue } else { t.color_text_primary })
+                                    .truncate(),
+                            )
+                            .when(soundboard_playing, |this| {
+                                this.child(div().absolute().left_0().right_0().bottom_0().h(px(2.)).bg(sb_blue))
+                            })
+                    })
                     .when(audio_button, |this| {
                         this.child(
                             div()
@@ -681,13 +746,20 @@ impl Render for UserPanel {
 
         // Our avatar, name and status line; a button opening the status menu where central
         // understands statuses.
+        let own_ring_color = if soundboard_playing {
+            Some(t.color_soundboard)
+        } else if speaking {
+            Some(t.color_success)
+        } else {
+            None
+        };
         let avatar = div()
             .relative()
             .flex_none()
             .rounded(cx.theme().avatar_radius(px(36.)))
-            // The speaking ring flips instantly (no transition), as in the renderer.
-            .when(speaking, |this| this.shadow(vec![gpui::BoxShadow {
-                color: t.color_success,
+            // The speaking / soundboard ring flips instantly (no transition).
+            .when_some(own_ring_color, |this, ring_col| this.shadow(vec![gpui::BoxShadow {
+                color: ring_col,
                 offset: point(px(0.), px(0.)),
                 blur_radius: px(0.),
                 spread_radius: px(2.),

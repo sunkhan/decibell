@@ -146,6 +146,18 @@ pub struct AppSettings {
     /// Accounts (uid, decimal) locally muted by this client.
     #[serde(default)]
     pub local_muted_uids: Vec<String>,
+    /// Per-user soundboard volume in dB by account uid (decimal). 0 = default (100%).
+    #[serde(default)]
+    pub soundboard_volumes_by_uid: std::collections::HashMap<String, f64>,
+    /// Accounts (uid, decimal) whose soundboards are locally muted by this client.
+    #[serde(default)]
+    pub soundboard_muted_uids: Vec<String>,
+    /// Master community soundboard volume (0.0..=2.0, default 1.0 = 100%).
+    #[serde(default = "default_one")]
+    pub soundboard_master_volume: f64,
+    /// Local mute toggle for all community soundboards.
+    #[serde(default)]
+    pub soundboard_muted_all: bool,
     /// Attachment upload cap in bytes per second. 0 = unlimited.
     #[serde(default)]
     pub upload_limit_bps: u64,

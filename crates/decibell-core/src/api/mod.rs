@@ -38,6 +38,7 @@ pub mod plugin_sideband;
 pub mod presence;
 pub mod servers;
 pub mod settings;
+pub mod soundboard;
 pub mod stream_audio;
 pub mod streaming;
 pub mod takeover;

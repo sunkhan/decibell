@@ -340,4 +340,15 @@ core_events! {
     DmReactionUpdated(DmReactionUpdatedPayload) => DM_REACTION_UPDATED;
     /// Answer to DM_REACTION_TOGGLE_REQ.
     DmReactionActionResponded(DmReactionActionRespondedPayload) => DM_REACTION_ACTION_RESPONDED;
+
+    // ── Community soundboards ──
+    SoundboardListReceived(SoundboardListReceivedPayload) => SOUNDBOARD_LIST_RECEIVED;
+    SoundboardUpsert(SoundboardUpsertPayload) => SOUNDBOARD_UPSERT;
+    SoundboardDeleted(SoundboardDeletedPayload) => SOUNDBOARD_DELETED;
+    SoundboardActionResponded(SoundboardActionRespondedPayload) => SOUNDBOARD_ACTION_RESPONDED;
+    SoundboardConfigUpdated(SoundboardConfigUpdatedPayload) => SOUNDBOARD_CONFIG_UPDATED;
+    SoundboardConfigUpdateResponded(SoundboardConfigUpdateRespondedPayload) => SOUNDBOARD_CONFIG_UPDATE_RESPONDED;
+    SoundboardPlayEvent(SoundboardPlayEventPayload) => SOUNDBOARD_PLAY_EVENT;
+    SoundboardPlayRejected(SoundboardPlayRejectedPayload) => SOUNDBOARD_PLAY_REJECTED;
+    SoundboardUserPlaying(SoundboardUserPlayingPayload) => SOUNDBOARD_USER_PLAYING;
 }

@@ -110,6 +110,8 @@ pub struct Theme {
     pub color_track: Hsla,
     /// An info toast's accent colour.
     pub color_info: Hsla,
+    /// Blue glow ring & active indicator while a member plays a community soundboard.
+    pub color_soundboard: Hsla,
     /// The type scale at the user's text size and list density.
     pub scaled: Scaled,
     pub radius_sm: Pixels,
@@ -142,6 +144,7 @@ impl Theme {
             tokens: Tokens::new(palette),
             color_track: hsla(palette.color_bg_lighter),
             color_info: hsla(palette.color_accent_bright),
+            color_soundboard: hsla(Color::from_rgb(0x3B82F6)),
             scaled: scaled(palette, text_size, row_scale),
             radius_sm: px(palette.radius_sm),
             radius_md: px(palette.radius_md),

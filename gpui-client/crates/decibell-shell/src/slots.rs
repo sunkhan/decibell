@@ -105,6 +105,8 @@ pub enum PanelAction {
     GoLive,
     /// The stream-audio button beside Stop.
     StreamAudio,
+    /// The Soundboard button beside Stream in the user panel island.
+    Soundboard,
     /// The spatial audio button on the voice session row.
     SpatialAudio,
     /// The mic test & noise cancelling button on the voice session row.

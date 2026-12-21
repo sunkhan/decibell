@@ -552,6 +552,8 @@ fn emit_samples() {
             channel_id: "12".into(),
             kind: 1,
         }],
+        soundboard_bytes: 0,
+        soundboard_count: 0,
     });
     emit_voice_force_notify(VoiceForceNotifyPayload {
         server_id: "7".into(),
@@ -1036,6 +1038,72 @@ fn emit_samples() {
         is_snapshot: true,
         body: b"{}".to_vec(),
     });
+    let sb_cfg = SoundboardConfigPayload {
+        max_sounds: 32,
+        max_file_bytes: 524_288,
+        max_duration_ms: 15_000,
+        max_concurrent_plays: 8,
+    };
+    let sb_sound = SoundboardSoundPayload {
+        id: 1,
+        name: "Airhorn".into(),
+        emoji: "📯".into(),
+        duration_ms: 1200,
+        size_bytes: 16_384,
+        volume_percent: 100,
+        uploader_uid: 1001,
+        uploader_name: "alice".into(),
+        created_at: 1_764_000_000,
+        sha256: "0123456789abcdef".into(),
+    };
+    emit_soundboard_list_received(SoundboardListReceivedPayload {
+        server_id: "7".into(),
+        success: true,
+        message: String::new(),
+        sounds: vec![sb_sound.clone()],
+        config: sb_cfg.clone(),
+    });
+    emit_soundboard_upsert(SoundboardUpsertPayload {
+        server_id: "7".into(),
+        sound: sb_sound.clone(),
+    });
+    emit_soundboard_deleted(SoundboardDeletedPayload {
+        server_id: "7".into(),
+        sound_id: 1,
+    });
+    emit_soundboard_action_responded(SoundboardActionRespondedPayload {
+        server_id: "7".into(),
+        action: "update".into(),
+        sound_id: 1,
+        success: true,
+        message: String::new(),
+    });
+    emit_soundboard_config_updated(SoundboardConfigUpdatedPayload {
+        server_id: "7".into(),
+        config: sb_cfg.clone(),
+    });
+    emit_soundboard_config_update_responded(SoundboardConfigUpdateRespondedPayload {
+        server_id: "7".into(),
+        success: true,
+        message: String::new(),
+        config: sb_cfg,
+    });
+    emit_soundboard_play_event(SoundboardPlayEventPayload {
+        server_id: "7".into(),
+        channel_id: "12".into(),
+        play_id: 99,
+        sound_id: 1,
+        uid: 1001,
+        volume_percent: 100,
+        duration_ms: 1200,
+        sha256: "0123456789abcdef".into(),
+    });
+    emit_soundboard_play_rejected(SoundboardPlayRejectedPayload {
+        server_id: "7".into(),
+        sound_id: 1,
+        reason: "Too many soundboards playing at once".into(),
+    });
+    emit_soundboard_user_playing(1001, true);
 }
 
 /// What this thread emitted, as the `{name, payload}` envelopes the napi sink
@@ -1170,6 +1238,16 @@ const NOT_LISTENED: &[&str] = &[
     "dm_reaction_action_responded",
     // Native client only: Plugin sideband.
     "stream_plugin_data",
+    // Native client only: Community soundboards.
+    "soundboard_list_received",
+    "soundboard_upsert",
+    "soundboard_deleted",
+    "soundboard_action_responded",
+    "soundboard_config_updated",
+    "soundboard_config_update_responded",
+    "soundboard_play_event",
+    "soundboard_play_rejected",
+    "soundboard_user_playing",
 ];
 
 /// The renderer's listeners (the committed list) against the core's event

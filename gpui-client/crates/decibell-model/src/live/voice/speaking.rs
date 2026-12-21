@@ -25,16 +25,32 @@ pub struct SpeakingChanged {
     pub speaking: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SoundboardPlayingChanged {
+    pub uid: Uid,
+    pub playing: bool,
+}
+
 #[derive(Default)]
 pub struct Speaking {
     speaking: HashSet<Uid>,
+    soundboard: HashSet<Uid>,
 }
 
 impl EventEmitter<SpeakingChanged> for Speaking {}
+impl EventEmitter<SoundboardPlayingChanged> for Speaking {}
 
 impl Speaking {
     pub fn is_speaking(&self, uid: Uid) -> bool {
         self.speaking.contains(&uid)
+    }
+
+    pub fn is_soundboard(&self, uid: Uid) -> bool {
+        self.soundboard.contains(&uid)
+    }
+
+    pub fn is_active(&self, uid: Uid) -> bool {
+        self.speaking.contains(&uid) || self.soundboard.contains(&uid)
     }
 
     pub fn speakers(&self) -> impl Iterator<Item = Uid> + '_ {
@@ -51,6 +67,15 @@ impl Speaking {
         }
     }
 
+    /// Active soundboard transition for `uid` (drives the blue glow ring).
+    pub fn set_soundboard(&mut self, uid: Uid, playing: bool, cx: &mut Context<Self>) {
+        let changed = if playing { self.soundboard.insert(uid) } else { self.soundboard.remove(&uid) };
+        if changed {
+            cx.emit(SoundboardPlayingChanged { uid, playing });
+            cx.notify();
+        }
+    }
+
     /// A new session starts silent; one that carries on through a moderator's move keeps
     /// `keep` (ourselves, talking: the engine doesn't announce us again).
     pub fn reset(&mut self, keep: Option<Uid>, cx: &mut Context<Self>) {
@@ -59,6 +84,10 @@ impl Speaking {
         for uid in gone {
             self.speaking.remove(&uid);
             cx.emit(SpeakingChanged { uid, speaking: false });
+        }
+        let sb_gone: Vec<Uid> = self.soundboard.drain().collect();
+        for uid in sb_gone {
+            cx.emit(SoundboardPlayingChanged { uid, playing: false });
         }
         cx.notify();
     }

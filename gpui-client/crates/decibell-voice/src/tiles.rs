@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use decibell_common::{BoundsCell, NicknameWatch, UserAvatar, Watch, display_name, open_profile_beside, open_user_menu, user_name, want_member};
-use decibell_model::live::voice::speaking::SpeakingChanged;
+use decibell_model::live::voice::speaking::{SoundboardPlayingChanged, SpeakingChanged};
 use decibell_model::live::voice::streams::{StreamInfo, ThumbnailChanged};
 use decibell_model::{Model, ServerId, Uid, actions};
 use decibell_ui::identity::{avatar_color, person_slot};
@@ -92,6 +92,7 @@ impl ParticipantTile {
         let mut watch = Watch::new();
         watch
             .event(&model.live.voice.speaking, cx, |this: &mut Self, e: &SpeakingChanged| e.uid == this.data.uid)
+            .event(&model.live.voice.speaking, cx, |this: &mut Self, e: &SoundboardPlayingChanged| e.uid == this.data.uid)
             .people(cx, |this: &Self, uid| uid == this.data.uid);
         let mut nickname = NicknameWatch::default();
         nickname.follow(data.server, data.uid, cx);
@@ -134,7 +135,9 @@ impl Render for ParticipantTile {
         crate::trace("ParticipantTile");
         let d = self.data.clone();
         let model = Model::global(cx).clone();
-        let speaking = model.live.voice.speaking.read(cx).is_speaking(d.uid);
+        let speaking_store = model.live.voice.speaking.read(cx);
+        let speaking = speaking_store.is_speaking(d.uid);
+        let soundboard = speaking_store.is_soundboard(d.uid);
         let username = user_name(d.uid, &d.name, cx);
         let shown = display_name(d.server, d.uid, &username, cx);
         if decibell_shell::probes::enabled() {
@@ -149,7 +152,14 @@ impl Render for ParticipantTile {
         let tint = mix(theme.color_bg_light, avatar_color(theme, person_slot(d.uid, &username)), theme.palette.tile_tint);
         let avatar = avatar_for(height);
         let lift = if height < 140. { 20. } else { 0. };
-        let (success, error, accent, on_error) = (theme.color_success, theme.color_error, theme.color_accent, theme.color_on_error);
+        let (success, sb_blue, error, accent, on_error) = (theme.color_success, theme.color_soundboard, theme.color_error, theme.color_accent, theme.color_on_error);
+        let active_ring = if soundboard {
+            Some(sb_blue)
+        } else if speaking {
+            Some(success)
+        } else {
+            None
+        };
         let meta = theme.scaled.text_meta;
         let avatar_radius = theme.avatar_radius(px(avatar));
 
@@ -264,14 +274,13 @@ impl Render for ParticipantTile {
                 div()
                     .relative()
                     .rounded(avatar_radius)
-                    // `ring-4 ring-success/25` while speaking; no transition (a fading ring
-                    // would repaint for its whole duration on every flip).
-                    .when(speaking, |this| this.shadow(ring(success.opacity(0.25), 4.)))
+                    // `ring-4 ring-success/25` while speaking, blue while playing a soundboard.
+                    .when_some(active_ring, |this, ring_col| this.shadow(ring(ring_col.opacity(0.25), 4.)))
                     .child(UserAvatar::new(uid, username, avatar)),
             )
             .when(d.streaming, |this| this.child(div().absolute().left_2().top_2().child(scrim::live_pill(LiveSize::Md, cx))))
             .child(chip)
-            .when(speaking, |this| this.child(inset_outline(success, radius)));
+            .when_some(active_ring, |this, ring_col| this.child(inset_outline(ring_col, radius)));
 
         if cx.reduce_motion() {
             tile.into_any_element()
@@ -888,6 +897,7 @@ impl OverflowTile {
         let mut watch = Watch::new();
         watch
             .event(&model.live.voice.speaking, cx, |this: &mut Self, e: &SpeakingChanged| this.hidden.contains(&e.uid))
+            .event(&model.live.voice.speaking, cx, |this: &mut Self, e: &SoundboardPlayingChanged| this.hidden.contains(&e.uid))
             .people(cx, |this: &Self, uid| this.hidden.contains(&uid))
             // The open list shows each one's flags.
             .store_if(&model.live.voice.participants, cx, |this: &mut Self, _, _| this.open);
@@ -939,6 +949,7 @@ impl Render for OverflowTile {
         let d = self.data.clone();
         let model = Model::global(cx).clone();
         let speaking = model.live.voice.speaking.read(cx);
+        let any_soundboard = d.hidden.iter().any(|u| speaking.is_soundboard(*u));
         let any_speaking = d.hidden.iter().any(|u| speaking.is_speaking(*u));
         let names: Vec<SharedString> =
             d.hidden.iter().zip(d.names.iter()).take(3).map(|(u, name)| user_name(*u, name, cx)).collect();
@@ -962,6 +973,8 @@ impl Render for OverflowTile {
         let radius = theme.radius_lg;
         let outline = if self.open {
             Some(theme.color_accent)
+        } else if any_soundboard {
+            Some(theme.color_soundboard)
         } else if any_speaking {
             Some(theme.color_success)
         } else {
@@ -1066,6 +1079,7 @@ fn overflow_list(d: &OverflowData, cx: &mut Context<OverflowTile>) -> impl IntoE
             let fallback: SharedString = p.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "Unknown user".into());
             let username = user_name(uid, &fallback, cx);
             let shown = display_name(d.server, uid, &username, cx);
+            let sb_playing = speaking.is_soundboard(uid);
             let talking = speaking.is_speaking(uid);
             let local_mute = decibell_model::live::voice::gain::locally_muted(settings, uid);
             let state = p.map(|p| p.state).unwrap_or_default();
@@ -1095,7 +1109,10 @@ fn overflow_list(d: &OverflowData, cx: &mut Context<OverflowTile>) -> impl IntoE
                     div()
                         .flex_none()
                         .rounded(theme.avatar_radius(px(24.)))
-                        .when(talking, |this| this.shadow(ring(theme.color_success, 2.)))
+                        .when(sb_playing || talking, |this| {
+                            let c = if sb_playing { theme.color_soundboard } else { theme.color_success };
+                            this.shadow(ring(c, 2.))
+                        })
                         .child(UserAvatar::new(uid, username, 24.)),
                 )
                 .child(
@@ -1103,7 +1120,13 @@ fn overflow_list(d: &OverflowData, cx: &mut Context<OverflowTile>) -> impl IntoE
                         Label::new(shown)
                             .font(FontRole::Channel)
                             .size(theme.scaled.text_member)
-                            .color(if talking { theme.color_success } else { theme.color_text_secondary })
+                            .color(if sb_playing {
+                                theme.color_soundboard
+                            } else if talking {
+                                theme.color_success
+                            } else {
+                                theme.color_text_secondary
+                            })
                             .truncate(),
                     ),
                 )
