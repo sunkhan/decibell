@@ -16,6 +16,7 @@ mod fmt;
 pub mod fixture;
 pub mod inflight;
 pub mod menu;
+pub mod p2p_card;
 pub mod pictures;
 pub mod playback;
 pub mod player;

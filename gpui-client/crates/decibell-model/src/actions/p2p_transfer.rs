@@ -36,7 +36,11 @@ pub fn send_files(peer_uid: Uid, peer_name: SharedString, paths: Vec<PathBuf>, c
         core_p2p::send(P2pSendArgs { peer_uid, peer_name: name, paths }),
         move |result, cx| match result {
             Ok(_) => {
-                m.live.transfers.update(cx, |t, cx| t.open_panel(Some(TransfersTab::Uploads), cx));
+                // When already viewing the peer's DM, the live transfer card appears inline in
+                // the conversation — only pop open the Transfers panel when sending from outside.
+                if m.dm.list.read(cx).displayed() != Some(peer_uid) {
+                    m.live.transfers.update(cx, |t, cx| t.open_panel(Some(TransfersTab::Uploads), cx));
+                }
             }
             Err(e) => {
                 m.toasts.update(cx, |t, cx| {

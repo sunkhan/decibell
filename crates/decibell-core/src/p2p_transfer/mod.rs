@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::e2ee::session::{self as e2ee, CallKeyAuth};
 use crate::events;
 use crate::media::call_crypto::{self, LocalKeyPair};
-use crate::media::configure_media_udp_socket;
+use crate::media::configure_bulk_udp_socket;
 use crate::media::media_socket::MediaSocket;
 use crate::media::punch::{self, CandidateKind, PunchError, RemoteCandidate};
 use crate::media::stun;
@@ -324,7 +324,7 @@ fn random_txid() -> [u8; 12] {
 
 fn gather_single_socket(stun_servers: Vec<String>) -> Result<(UdpSocket, Vec<CallCandidate>), String> {
     let sock = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("UDP bind failed: {e}"))?;
-    configure_media_udp_socket(&sock);
+    configure_bulk_udp_socket(&sock);
     let port = sock.local_addr().map_err(|e| e.to_string())?.port();
     let sock_c = sock.try_clone().map_err(|e| e.to_string())?;
     let srflx = stun::query(&sock_c, &stun_servers, &random_txid());
@@ -1577,6 +1577,9 @@ async fn spawn_sender_worker(
             }
 
             let mut sender = ReliableSender::new(sealed_w, self_id, stop_w, upload_limit);
+            if let Some(rtt_ms) = punched.rtt_ms {
+                sender.seed_rtt(Duration::from_secs_f64((rtt_ms / 1000.0).clamp(0.001, 2.0)));
+            }
             let mut last_emit = Instant::now();
             let mut last_speed_t = Instant::now();
             let mut last_speed_bytes: u64 = 0;

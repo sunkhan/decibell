@@ -88,6 +88,11 @@ pub fn run_sender_stream(
 
     let total_bytes = batch.manifest.total_bytes;
     let mut buf = vec![0u8; IO_BUF_SIZE];
+    let mut last_base_acked: u64 = tx.bytes_acked;
+    let mut last_base_completed: u64 = completed_bytes;
+    let mut last_item_idx: u32 = resume_item as u32;
+    let mut last_item_start: u64 = resume_offset;
+    let mut last_item_size: u64 = 0;
 
     // 3. Stream each file from `resume_item..`.
     for idx in resume_item..batch.manifest.items.len() {
@@ -128,6 +133,11 @@ pub fn run_sender_stream(
         let mut remaining = item.size_bytes.saturating_sub(start_offset);
         let base_acked = tx.bytes_acked;
         let base_completed = completed_bytes;
+        last_base_acked = base_acked;
+        last_base_completed = base_completed;
+        last_item_idx = item.index;
+        last_item_start = start_offset;
+        last_item_size = item.size_bytes;
 
         while remaining > 0 {
             let want = (remaining as usize).min(buf.len());
@@ -160,18 +170,22 @@ pub fn run_sender_stream(
         end_rec[1..5].copy_from_slice(&item.index.to_le_bytes());
         end_rec[5..37].copy_from_slice(&digest);
         tx.write_all(&end_rec, false, |_| {})?;
-
-        on_progress(ProgressUpdate {
-            transferred_bytes: completed_bytes.min(total_bytes),
-            total_bytes,
-            current_item_index: item.index.saturating_add(1),
-            current_item_offset: 0,
-        });
     }
 
-    // 4. Send BATCH_END with FIN and wait for receiver confirmation.
+    // 4. Send BATCH_END with FIN and drain in-flight packets while still reporting
+    //    real ACKed progress (crucial for small files whose whole body fits in cwnd).
     tx.write_all(&[REC_BATCH_END], true, |_| {})?;
-    tx.finish(|_| {})?;
+    tx.finish(|acked| {
+        let delta = acked.saturating_sub(last_base_acked);
+        let transferred = last_base_completed.saturating_add(delta).min(total_bytes);
+        let item_off = last_item_start.saturating_add(delta).min(last_item_size);
+        on_progress(ProgressUpdate {
+            transferred_bytes: transferred,
+            total_bytes,
+            current_item_index: last_item_idx,
+            current_item_offset: item_off,
+        });
+    })?;
     Ok(())
 }
 

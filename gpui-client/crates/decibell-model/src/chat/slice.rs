@@ -290,9 +290,28 @@ impl MessageSlice {
         self.rows.iter().map(|m| m.id).find(|id| *id > 0).unwrap_or(0)
     }
 
-    /// Optimistic sends not yet confirmed (`id == 0` with a nonce).
+    /// Optimistic sends not yet confirmed (`id == 0` with a nonce, excluding session-live P2P transfer rows).
     pub fn has_unconfirmed(&self) -> bool {
-        self.rows.iter().any(|m| m.id == 0 && m.nonce.is_some())
+        self.rows.iter().any(|m| m.id == 0 && m.nonce.is_some() && m.p2p_transfer_id.is_none())
+    }
+
+    /// Append a session-live Direct P2P transfer card row if not already in this DM slice.
+    pub fn ensure_p2p_transfer(&mut self, row: Row, cx: &mut Context<Self>) {
+        let Some(tid) = row.p2p_transfer_id.as_deref() else { return };
+        if self.rows.iter().any(|m| m.p2p_transfer_id.as_deref() == Some(tid)) {
+            return;
+        }
+        let at = self.rows.len();
+        self.insert_row(at, row);
+        cx.notify();
+    }
+
+    /// Remove a session-live Direct P2P transfer card row from this DM slice.
+    pub fn remove_p2p_transfer(&mut self, transfer_id: &str, cx: &mut Context<Self>) {
+        if let Some(idx) = self.rows.iter().position(|m| m.p2p_transfer_id.as_deref() == Some(transfer_id)) {
+            self.remove_row(idx);
+            cx.notify();
+        }
     }
 
     /// A delete of `id` waits for the server.

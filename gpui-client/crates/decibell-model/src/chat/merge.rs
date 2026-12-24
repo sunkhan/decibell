@@ -41,7 +41,10 @@ pub fn newest_stored_id(slice: &[Row]) -> i64 {
 /// An attachment-only bubble has nothing to compare and waits for its nonce.
 pub fn settled_nonces(slice: &[Row], page: &[Row], own_uid: Uid) -> HashSet<SharedString> {
     let mut out = HashSet::new();
-    let pending: Vec<&Row> = slice.iter().filter(|m| real_id(m) == 0 && m.nonce.is_some()).collect();
+    let pending: Vec<&Row> = slice
+        .iter()
+        .filter(|m| real_id(m) == 0 && m.nonce.is_some() && m.p2p_transfer_id.is_none())
+        .collect();
     if pending.is_empty() {
         return out;
     }

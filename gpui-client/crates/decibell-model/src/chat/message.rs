@@ -275,6 +275,8 @@ pub struct Message {
     pub mentioned_role_ids: Arc<[i64]>,
     /// Aggregated emoji reactions on this message (ordered by first reaction time).
     pub reactions: Arc<[Reaction]>,
+    /// Session-live Direct P2P file transfer rendered inline in a DM timeline (`None` for regular messages).
+    pub p2p_transfer_id: Option<SharedString>,
 }
 
 impl Message {
@@ -321,7 +323,23 @@ impl Message {
             mentioned_uids: NO_UIDS.clone(),
             mentioned_role_ids: NO_ROLES.clone(),
             reactions: NO_REACTIONS.clone(),
+            p2p_transfer_id: None,
         }
+    }
+
+    /// Session-live inline DM row for a Direct P2P file/folder transfer (`id == 0`,
+    /// `pending == false`, keyed by `"p2p:<transfer_id>"`).
+    pub fn p2p_transfer(
+        transfer_id: SharedString,
+        sender: SharedString,
+        sender_uid: Uid,
+        started_at_ms: i64,
+    ) -> Message {
+        let secs = (started_at_ms / 1000).max(1);
+        let mut m = Message::base(sender, sender_uid, SharedString::default(), Some(secs));
+        m.nonce = Some(format!("p2p:{transfer_id}").into());
+        m.p2p_transfer_id = Some(transfer_id);
+        m
     }
 
     /// Our optimistic send (`handleSend`'s bubble): id 0, faded, at the slice's tail.

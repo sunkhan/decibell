@@ -341,7 +341,33 @@ pub fn route(model: &Model, event: CoreEvent, cx: &mut App) {
                 .find(|x| x.transfer_id == snap.transfer_id)
                 .map(|x| x.state);
             let is_new_offer = model.live.transfers.update(cx, |t, cx| t.upsert_p2p(snap.clone(), cx));
-            if is_new_offer {
+
+            // Keep a session-live inline card in the peer's DM timeline.
+            if snap.peer_uid > 0 {
+                let fallback_peer: gpui::SharedString = snap.peer_name.clone().into();
+                let peer_name = model.name_of(snap.peer_uid, &fallback_peer, cx);
+                let (sender_uid, sender_name) = match snap.direction {
+                    crate::live::transfers::P2pTransferDirection::Send => {
+                        let auth = model.auth.read(cx);
+                        (auth.uid, auth.username.clone().unwrap_or_default())
+                    }
+                    crate::live::transfers::P2pTransferDirection::Receive => (snap.peer_uid, peer_name.clone()),
+                };
+                let slice = model
+                    .dm
+                    .list
+                    .update(cx, |list, cx| list.ensure(snap.peer_uid, peer_name, cx).slice.clone());
+                let row = std::sync::Arc::new(crate::chat::Message::p2p_transfer(
+                    snap.transfer_id.clone().into(),
+                    sender_name,
+                    sender_uid,
+                    snap.started_at,
+                ));
+                slice.update(cx, |s, cx| s.ensure_p2p_transfer(row, cx));
+            }
+
+            let viewing_peer_dm = model.dm.list.read(cx).displayed() == Some(snap.peer_uid);
+            if is_new_offer && !viewing_peer_dm {
                 let fallback: gpui::SharedString = snap.peer_name.clone().into();
                 let sender = model.name_of(snap.peer_uid, &fallback, cx);
                 let size = crate::live::transfers::format_size(snap.total_bytes);
@@ -372,9 +398,10 @@ pub fn route(model: &Model, event: CoreEvent, cx: &mut App) {
                 && snap.state == crate::live::transfers::P2pTransferState::Failed
                 && prev_state != Some(crate::live::transfers::P2pTransferState::Failed)
                 && !snap.resumable
+                && !viewing_peer_dm
                 && let Some(reason) = snap.error.as_ref().filter(|r| !r.is_empty())
             {
-                // Smoothly surface recipient privacy / offline refusals on outbound offers.
+                // Surface recipient privacy / offline refusals as a toast when not already viewing the DM.
                 model.toasts.update(cx, |t, cx| {
                     t.push(
                         crate::stores::toasts::Severity::Info,
@@ -388,7 +415,20 @@ pub fn route(model: &Model, event: CoreEvent, cx: &mut App) {
             }
         }
         E::P2pTransferRemoved(p) => {
+            let peer_uid = model
+                .live
+                .transfers
+                .read(cx)
+                .p2p()
+                .iter()
+                .find(|x| x.transfer_id == p.transfer_id)
+                .map(|x| x.peer_uid);
             model.live.transfers.update(cx, |t, cx| t.remove_p2p(&p.transfer_id, cx));
+            if let Some(peer) = peer_uid
+                && let Some(slice) = model.dm.list.read(cx).slice(peer).cloned()
+            {
+                slice.update(cx, |s, cx| s.remove_p2p_transfer(&p.transfer_id, cx));
+            }
         }
         E::P2pTransferSettingsUpdated(p) => {
             // Seed current names of whitelisted UIDs into usersStore so renames stay live.

@@ -1827,6 +1827,13 @@ pub fn configure_media_udp_socket(socket: &UdpSocket) {
     configure_udp_socket_with_tos(socket, 0x88);
 }
 
+/// Configure a bulk P2P transfer UDP socket with 4 MB buffers, standard
+/// best-effort DSCP (`0x00` — avoids router/ISP AF41 QoS policing on large
+/// file transfers), and Windows `SIO_UDP_CONNRESET` disabled.
+pub fn configure_bulk_udp_socket(socket: &UdpSocket) {
+    configure_udp_socket_with_tos(socket, 0x00);
+}
+
 fn configure_udp_socket_with_tos(socket: &UdpSocket, dscp_tos: i32) {
     #[cfg(unix)]
     {

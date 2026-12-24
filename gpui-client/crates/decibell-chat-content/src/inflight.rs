@@ -45,35 +45,75 @@ fn item_height(_p: &PendingAttachment, style: &ContentStyle) -> f32 {
 pub struct InflightSlot {
     /// Pending ids each list shows (from `near`), to redraw it on progress.
     shown: Rc<RefCell<HashMap<EntityId, HashSet<SharedString>>>>,
-    _subscription: Option<Subscription>,
+    /// P2P transfer ids each list shows (from `near`), to redraw on live progress ticks.
+    p2p_shown: Rc<RefCell<HashMap<EntityId, HashSet<SharedString>>>>,
+    /// Folders whose inline manifest preview is expanded in a DM P2P offer card.
+    p2p_expanded: Rc<RefCell<HashSet<String>>>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl InflightSlot {
     pub fn new(cx: &mut App) -> InflightSlot {
         let shown: Rc<RefCell<HashMap<EntityId, HashSet<SharedString>>>> = Rc::default();
         let known: Rc<RefCell<HashSet<SharedString>>> = Rc::default();
-        let subscription = cx.try_global::<Model>().cloned().map(|model| {
-            let (shown, known) = (shown.clone(), known.clone());
-            cx.subscribe(&model.chat.composer, move |composer, _: &ComposerEvent, cx| {
-                let now: HashSet<SharedString> = composer.read(cx).iter().map(|p| p.id.clone()).collect();
-                let gone = known.borrow().iter().any(|id| !now.contains(id));
-                *known.borrow_mut() = now;
-                if gone {
-                    decibell_chat::invalidate_slots(cx);
-                    return;
-                }
-                let lists: Vec<EntityId> = shown.borrow().iter().filter(|(_, ids)| !ids.is_empty()).map(|(list, _)| *list).collect();
-                for list in lists {
-                    cx.notify(list);
-                }
-            })
-        });
-        InflightSlot { shown, _subscription: subscription }
+        let p2p_shown: Rc<RefCell<HashMap<EntityId, HashSet<SharedString>>>> = Rc::default();
+        let p2p_shapes: Rc<RefCell<HashMap<String, crate::p2p_card::CardShape>>> = Rc::default();
+        let p2p_expanded: Rc<RefCell<HashSet<String>>> = Rc::default();
+        let mut subscriptions = Vec::new();
+        if let Some(model) = cx.try_global::<Model>().cloned() {
+            {
+                let (shown, known) = (shown.clone(), known.clone());
+                subscriptions.push(cx.subscribe(&model.chat.composer, move |composer, _: &ComposerEvent, cx| {
+                    let now: HashSet<SharedString> = composer.read(cx).iter().map(|p| p.id.clone()).collect();
+                    let gone = known.borrow().iter().any(|id| !now.contains(id));
+                    *known.borrow_mut() = now;
+                    if gone {
+                        decibell_chat::invalidate_slots(cx);
+                        return;
+                    }
+                    let lists: Vec<EntityId> = shown.borrow().iter().filter(|(_, ids)| !ids.is_empty()).map(|(list, _)| *list).collect();
+                    for list in lists {
+                        cx.notify(list);
+                    }
+                }));
+            }
+            {
+                let (p2p_shown, p2p_shapes) = (p2p_shown.clone(), p2p_shapes.clone());
+                subscriptions.push(cx.observe(&model.live.transfers, move |transfers, cx| {
+                    let p2p = transfers.read(cx).p2p();
+                    let next: HashMap<String, crate::p2p_card::CardShape> = p2p
+                        .iter()
+                        .map(|t| (t.transfer_id.clone(), crate::p2p_card::CardShape::of(t)))
+                        .collect();
+                    let shape_changed = *p2p_shapes.borrow() != next;
+                    if shape_changed {
+                        *p2p_shapes.borrow_mut() = next;
+                        decibell_chat::invalidate_slots(cx);
+                        return;
+                    }
+                    let lists: Vec<EntityId> = p2p_shown.borrow().iter().filter(|(_, ids)| !ids.is_empty()).map(|(list, _)| *list).collect();
+                    for list in lists {
+                        cx.notify(list);
+                    }
+                }));
+            }
+        }
+        InflightSlot { shown, p2p_shown, p2p_expanded, _subscriptions: subscriptions }
     }
 }
 
 impl RowSlot for InflightSlot {
     fn height(&self, message: &Message, _: Option<ServerId>, space: SlotSpace, cx: &App) -> f32 {
+        if let Some(tid) = message.p2p_transfer_id.as_deref() {
+            let Some(model) = cx.try_global::<Model>() else { return 0. };
+            let transfers = model.live.transfers.read(cx);
+            let Some(snap) = transfers.p2p().iter().find(|t| t.transfer_id == tid) else {
+                return 0.;
+            };
+            let style = ContentStyle::get(cx, space.scale);
+            let expanded = self.p2p_expanded.borrow().contains(tid);
+            return MARGIN + crate::p2p_card::card_height(snap, expanded, &style);
+        }
         if message.pending_attachments.is_empty() {
             return 0.;
         }
@@ -90,6 +130,15 @@ impl RowSlot for InflightSlot {
     fn element(&self, message: &Arc<Message>, _: Option<ServerId>, space: SlotSpace, _: &mut Window, cx: &mut App) -> AnyElement {
         let Some(model) = cx.try_global::<Model>().cloned() else { return div().into_any_element() };
         let style = ContentStyle::get(cx, space.scale);
+        if let Some(tid) = message.p2p_transfer_id.as_deref() {
+            let snap = model.live.transfers.read(cx).p2p().iter().find(|t| t.transfer_id == tid).cloned();
+            let Some(snap) = snap else { return div().into_any_element() };
+            return div()
+                .w(px(space.width))
+                .pt(px(MARGIN))
+                .child(crate::p2p_card::render_card(&snap, space, &style, &self.p2p_expanded, cx))
+                .into_any_element();
+        }
         let items: Vec<PendingAttachment> = visible(message, model.chat.composer.read(cx)).into_iter().cloned().collect();
         let mut root = div().w(px(space.width)).pt(px(MARGIN)).flex().flex_col().gap(px(GAP));
         for p in &items {
@@ -105,6 +154,13 @@ impl RowSlot for InflightSlot {
             shown.remove(&list);
         } else {
             shown.insert(list, ids);
+        }
+        let p2p_ids: HashSet<SharedString> = near.iter().filter_map(|m| m.p2p_transfer_id.clone()).collect();
+        let mut p2p_shown = self.p2p_shown.borrow_mut();
+        if p2p_ids.is_empty() {
+            p2p_shown.remove(&list);
+        } else {
+            p2p_shown.insert(list, p2p_ids);
         }
     }
 }
